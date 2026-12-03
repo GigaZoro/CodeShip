@@ -934,7 +934,7 @@ it.effect.each([
     ),
 );
 
-it.effect("fails with a typed SqlError when the database file is not SQLite", () =>
+it.effect("releases the writer before reporting a typed SqlError for an invalid database", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
@@ -949,6 +949,7 @@ it.effect("fails with a typed SqlError when the database file is not SQLite", ()
     assert.isTrue(Exit.isFailure(exit));
     if (Exit.isFailure(exit)) assert.isTrue(SqlError.isSqlError(Cause.squash(exit.cause)));
     if (Exit.isFailure(exit)) assert.isFalse(Cause.hasDies(exit.cause));
+    assert.equal(startedWorkers.at(-1)?.threadId, -1);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 

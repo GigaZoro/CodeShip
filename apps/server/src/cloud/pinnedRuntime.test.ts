@@ -18,6 +18,7 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { cliArchiveFileName, cliArchiveTarCommand } from "@t3tools/shared/cliRelease";
 import { runtimePromotion } from "@t3tools/shared/runtimePromotion";
 import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
+import { linkDirectory } from "@t3tools/shared/testing/symlinks";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
 import { buildNpmLauncher } from "../../../../scripts/build-npm-launcher.ts";
@@ -574,7 +575,7 @@ exec /bin/mv "$@"
           version,
           fs,
           path,
-          platform: "linux",
+          platform: installPlatform,
           arch: "x64",
           httpClient: HttpClient.make((request) =>
             Effect.succeed(
@@ -609,7 +610,7 @@ exec /bin/mv "$@"
         version,
         fs,
         path,
-        platform: "linux",
+        platform: installPlatform,
         arch: "x64",
         httpClient: HttpClient.make((request) => {
           requests.push(request.url);
@@ -675,7 +676,7 @@ exec /bin/mv "$@"
         version,
         fs,
         path,
-        platform: "linux",
+        platform: installPlatform,
         arch: "x64",
         httpClient: HttpClient.make((request) => {
           if (request.url.endsWith("/SHA256SUMS")) {
@@ -931,7 +932,7 @@ exec /bin/mv "$@"
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-pinned-runtime-mirror-" });
-      const cached = pinnedRuntimePaths(path, baseDir, version, "linux");
+      const cached = pinnedRuntimePaths(path, baseDir, version, installPlatform);
       yield* fs.makeDirectory(path.dirname(cached.entryPath), { recursive: true });
       yield* fs.writeFileString(cached.entryPath, "#!/bin/sh\n");
       yield* fs.writeFileString(cached.sentinelPath, `${version}\n`);
@@ -941,7 +942,7 @@ exec /bin/mv "$@"
           version,
           fs,
           path,
-          platform: "linux",
+          platform: installPlatform,
           arch: "x64",
           httpClient: releaseHttpClient(checksums, requests),
           // A signed mirror URL keeps its query on every file it serves.
@@ -1142,15 +1143,14 @@ it.layer(NodeServices.layer)("prunePinnedRuntimes", (it) => {
       yield* install(".staging-abc", "never");
       yield* install(".pruned-0.8.0");
       yield* install("other", "never");
-      yield* fs.symlink(path.join(versionsDir, "other"), path.join(versionsDir, "0.9.0"));
+      yield* linkDirectory(path.join(versionsDir, "other"), path.join(versionsDir, "0.9.0"));
       const binDir = path.join(baseDir, "bin");
       const customBinDir = path.join(baseDir, "custom-bin");
-      yield* fs.makeDirectory(binDir);
-      yield* fs.makeDirectory(customBinDir);
       // Chained: the launcher reaches its runtime through a second link.
-      yield* fs.symlink(path.join(versionsDir, "1.2.0", "t3"), path.join(baseDir, "alias-t3"));
-      yield* fs.symlink(path.join(baseDir, "alias-t3"), path.join(binDir, "t3"));
-      yield* fs.symlink(path.join(versionsDir, "1.2.5", "t3"), path.join(customBinDir, "t3"));
+      const aliasDir = path.join(baseDir, "alias-t3");
+      yield* linkDirectory(path.join(versionsDir, "1.2.0"), aliasDir);
+      yield* linkDirectory(aliasDir, binDir);
+      yield* linkDirectory(path.join(versionsDir, "1.2.5"), customBinDir);
       yield* fs.writeFileString(
         path.join(baseDir, "runtime", "launchers"),
         `${path.join(customBinDir, "t3")}\n`,

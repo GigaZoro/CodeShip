@@ -7,6 +7,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { assert, describe, it } from "@effect/vitest";
+import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -15,7 +16,9 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import * as ServerConfig from "../config.ts";
 import * as CheckoutCloner from "./CheckoutCloner.ts";
+import * as GitVcsDriver from "./GitVcsDriver.ts";
 import { makeGitVcsDriverCore } from "./GitVcsDriverCore.ts";
+import { initRepoWithCommit, makeTmpDir } from "./GitVcsDriverCore.testkit.ts";
 import { makeWorktreeCheckoutCache } from "./worktreeCheckoutCache.ts";
 
 // Tests close their own scope first, so background cache builds finish before the temp folder goes.
@@ -153,8 +156,33 @@ const gitSupportsCache = (() => {
   }
 })();
 
-// The feature is macOS-only, requires Git >= 2.42, and the fixtures need symlinks.
-describe.skipIf(!symlinksSupported || !gitSupportsCache)("worktree checkout cache", () => {
+it.effect.runIf(isWindowsHost)("uses Git checkout on Windows even with fast checkout enabled", () =>
+  Effect.gen(function* () {
+    const cwd = yield* makeTmpDir();
+    const driver = yield* makeGitVcsDriverCore();
+    const { initialBranch } = yield* initRepoWithCommit(cwd).pipe(
+      Effect.provideService(GitVcsDriver.GitVcsDriver, driver),
+    );
+    const worktreePath = NodePath.join(yield* makeTmpDir(), "worktree");
+    const { worktreeCheckoutCacheDir } = yield* ServerConfig.ServerConfig;
+    const cache = yield* makeWorktreeCheckoutCache({
+      cacheDir: worktreeCheckoutCacheDir,
+      execute: driver.execute,
+    });
+
+    assert.isUndefined(cache);
+    yield* driver.createWorktree(
+      { cwd, refName: initialBranch, newRefName: "fast", path: worktreePath },
+      { fastCheckout: true },
+    );
+    assert.deepStrictEqual(snapshot(worktreePath), snapshot(cwd));
+    assert.equal(sh(worktreePath, ["status", "--porcelain"]), "");
+  }).pipe(Effect.provide(Layer.mergeAll(layerTest, CheckoutCloner.layer))),
+);
+
+const skipCacheTests = isWindowsHost || !symlinksSupported || !gitSupportsCache;
+// quarantine: AB#9814 The copy fixture needs POSIX file modes and cp -a.
+describe.skipIf(skipCacheTests)("worktree checkout cache", () => {
   it.effect("clones a cached checkout that matches what git worktree add writes", () =>
     Effect.gen(function* () {
       const fixture = yield* setup;

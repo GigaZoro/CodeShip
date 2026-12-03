@@ -5,6 +5,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import { assert, describe, it } from "@effect/vitest";
+import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import * as Effect from "effect/Effect";
 
@@ -71,8 +72,8 @@ const statAll = (root: string, paths: ReadonlyArray<string>) =>
     }
   });
 
-// The feature is macOS-only; the fixtures need symlinks.
-describe.skipIf(!symlinksSupported)("restatIndex", () => {
+// quarantine: AB#9814 The checkout fixture needs POSIX file modes and cp -a.
+describe.skipIf(isWindowsHost || !symlinksSupported)("restatIndex", () => {
   it.effect("makes Git trust copied files without reading them", () =>
     Effect.gen(function* () {
       const { root, repo, sourceIndex, copy } = yield* makeCopiedCheckout;

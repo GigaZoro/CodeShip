@@ -57,6 +57,12 @@ import {
 
 const encodeGitCommandError = Schema.encodeEffect(Schema.fromJsonString(GitCommandError));
 
+const listedWorktreePaths = (stdout: string) =>
+  stdout
+    .split("\0")
+    .filter((field) => field.startsWith("worktree "))
+    .map((field) => NodePath.normalize(field.slice("worktree ".length)));
+
 it.layer(layerTest)("Git worktree creation", (it) => {
   it.effect("starts a new branch from a branch that exists only on the remote", () =>
     Effect.gen(function* () {
@@ -132,7 +138,10 @@ it.layer(layerTest)("Git worktree creation", (it) => {
         yield* git(cwd, ["worktree", "add", "--", path, "contested"]);
         yield* writeTextFile(path, "owned-by-B.txt", "keep this work\n");
         yield* Fiber.interrupt(creator);
-        assert.include(yield* git(cwd, ["worktree", "list", "--porcelain"]), path);
+        assert.include(
+          listedWorktreePaths(yield* git(cwd, ["worktree", "list", "--porcelain", "-z"])),
+          NodePath.normalize(path),
+        );
         assert.equal(yield* git(path, ["branch", "--show-current"]), "contested");
         assert.equal(
           yield* (yield* FileSystem.FileSystem).readFileString(
@@ -174,6 +183,10 @@ it.layer(layerTest)("Git worktree creation", (it) => {
           Effect.sync(() =>
             NodeNet.createServer((socket) => {
               sockets.add(socket);
+              // Killing the blocked checkout hook can reset its socket on Windows.
+              socket.on("error", (error: NodeJS.ErrnoException) => {
+                if (error.code !== "ECONNRESET") throw error;
+              });
               connected.resolve();
             }),
           ),
@@ -212,7 +225,8 @@ it.layer(layerTest)("Git worktree creation", (it) => {
           refName: initialBranch,
           newRefName: "t3/cancel",
         };
-        const worktrees = git(cwd, ["worktree", "list", "--porcelain"]);
+        const worktrees = git(cwd, ["worktree", "list", "--porcelain", "-z"]);
+        const worktreePaths = worktrees.pipe(Effect.map(listedWorktreePaths));
 
         const cancelled = yield* driver
           .createWorktree(input, {
@@ -225,11 +239,11 @@ it.layer(layerTest)("Git worktree creation", (it) => {
           .pipe(Effect.forkChild);
         yield* Deferred.await(hookStarted);
         yield* Effect.promise(() => connected.promise);
-        assert.include(yield* worktrees, worktreePath);
+        assert.include(yield* worktreePaths, NodePath.normalize(worktreePath));
         yield* Fiber.interrupt(cancelled);
 
         assert.equal(claims, 0);
-        assert.notInclude(yield* worktrees, worktreePath);
+        assert.notInclude(yield* worktreePaths, NodePath.normalize(worktreePath));
         assert.equal(yield* git(cwd, ["branch", "--list", "t3/cancel"]), "");
         assert.isFalse(yield* fs.exists(worktreePath));
 
@@ -243,7 +257,7 @@ it.layer(layerTest)("Git worktree creation", (it) => {
           .pipe(Effect.forkChild);
         yield* Deferred.await(claimed);
         yield* Fiber.interrupt(retry);
-        assert.include(yield* worktrees, worktreePath);
+        assert.include(yield* worktreePaths, NodePath.normalize(worktreePath));
         assert.notInclude(yield* worktrees, "locked");
         assert.equal(yield* git(worktreePath, ["branch", "--show-current"]), "t3/cancel");
       }),

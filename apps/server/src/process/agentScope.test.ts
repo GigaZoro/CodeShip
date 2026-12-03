@@ -172,8 +172,7 @@ const withFakeSystemd = <A, E>(
       ),
       Effect.provideService(FileSystem.FileSystem, {
         ...fileSystem,
-        exists: (path) =>
-          noBinSh && path === "/bin/sh" ? Effect.succeed(false) : fileSystem.exists(path),
+        exists: (path) => (path === "/bin/sh" ? Effect.succeed(!noBinSh) : fileSystem.exists(path)),
         readFileString: (path, encoding) =>
           path === "/proc/meminfo"
             ? Effect.sync(() => `MemTotal:       16384 kB\nSwapTotal:      ${memory.swapKb} kB\n`)
@@ -185,8 +184,7 @@ const withFakeSystemd = <A, E>(
     const breakScopes = () => {
       scopesBroken = true;
     };
-    // The simulated Linux host resolves PATH with POSIX separators, even on a Windows test host.
-    const agentPath = NodePath.posix.join(bin, "agent");
+    const agentPath = NodePath.join(bin, "agent");
     return yield* body({
       scope,
       units,
@@ -712,7 +710,7 @@ describe("AgentScope service", () => {
   it.effect("launches macOS agents through the launcher that runs them below the server", () =>
     Effect.gen(function* () {
       const bin = makeBinDirectory();
-      const agentPath = NodePath.posix.join(bin, "agent");
+      const agentPath = NodePath.join(bin, "agent");
       NodeFS.writeFileSync(agentPath, "", { mode: 0o755 });
       yield* Effect.addFinalizer(() =>
         Effect.sync(() => NodeFS.rmSync(bin, { recursive: true, force: true })),

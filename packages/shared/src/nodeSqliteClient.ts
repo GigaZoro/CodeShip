@@ -235,20 +235,25 @@ const describe = (error) => ({
 let db;
 try {
   // A read-only open cannot be undone by SQL, unlike PRAGMA query_only.
-  const next = new DatabaseSync(workerData.filename, {
+  db = new DatabaseSync(workerData.filename, {
     readOnly: workerData.readOnly,
     allowExtension: workerData.allowExtension,
   });
-  next.exec("PRAGMA busy_timeout = 5000;");
+  db.exec("PRAGMA busy_timeout = 5000;");
   // Reads the header, so a file that is not a database fails here rather than on first use.
-  const mode = String(next.prepare("PRAGMA journal_mode").get().journal_mode).toLowerCase();
+  const mode = String(db.prepare("PRAGMA journal_mode").get().journal_mode).toLowerCase();
   // Without WAL a reader's shared lock blocks the writer's commits, so refuse.
   if (workerData.requireWal && mode !== "wal") {
     throw Object.assign(new Error("database uses journal_mode " + mode + ", not wal"), { code: ${JSON.stringify(NOT_WAL)} });
   }
-  db = next;
   parentPort.postMessage({ type: "ready" });
 } catch (error) {
+  try {
+    db?.close();
+  } catch {
+    // Keep the original startup error.
+  }
+  db = undefined;
   parentPort.postMessage({ type: "unavailable", ...describe(error) });
 }
 const statements = new Map();
@@ -585,7 +590,7 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
 
   const retire = (worker: NodeWorkerThreads.Worker) => {
     if (current?.worker === worker) current = undefined;
-    void worker.terminate();
+    return worker.terminate();
   };
 
   return Effect.suspend((): Effect.Effect<Connection, SqlError> => {
@@ -617,8 +622,8 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
             ? Effect.succeed(entry.connection)
             : Effect.fail(failedWith({ message: `${label} stopped while starting` }, "open"));
         }
-        retire(entry.worker);
-        return Effect.fail(
+        const terminated = retire(entry.worker);
+        const failure = Effect.fail(
           failedWith(
             outcome ?? {
               message: `${label} did not open the database within ${Duration.toMillis(READER_STARTUP_TIMEOUT)} ms`,
@@ -626,6 +631,10 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
             "open",
           ),
         );
+        // Failed writer acquisition can immediately trigger removal of the database directory.
+        return options.role === "writer"
+          ? Effect.promise(() => terminated).pipe(Effect.andThen(failure))
+          : failure;
       },
     );
   });
