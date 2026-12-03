@@ -727,7 +727,10 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
     yield* runStartupPhase("auxiliary-roots.parked", options?.awaitAuxiliaryParked ?? Effect.void);
 
     const updateOutcome = yield* launcher.prepareTrial({ baseDir: serverConfig.baseDir });
-    if (Option.isSome(machineReboot) && (yield* machineReboot.value.rebootAfterInstall)) {
+    if (
+      Option.isSome(machineReboot) &&
+      (yield* machineReboot.value.rebootAfterInstall(updateOutcome))
+    ) {
       yield* Effect.sleep(MachineReboot.REBOOT_STOP_LIMIT);
       yield* Effect.logWarning("Automatic update reboot did not stop this server.");
       // Later starts on this boot would otherwise wait for it too.

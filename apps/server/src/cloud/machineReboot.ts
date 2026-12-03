@@ -1,3 +1,4 @@
+import type { ServerSelfUpdateOutcome } from "@t3tools/contracts/serverUpdate";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as Clock from "effect/Clock";
@@ -36,12 +37,16 @@ export const REBOOT_STOP_LIMIT = Duration.minutes(5);
 
 /**
  * Left by the drained update for the server it installs, which reboots before it activates.
- * `bootId` is set before that server runs the helper, since the launcher may replace it before the
- * helper answers: the server it starts on that boot asks the helper again, and reads "rebooted
- * recently" as the reboot the first run issued.
+ * `bootId` is the boot that handed off: a request read on another boot was answered by that boot.
+ * `helper` records how far a server on that boot got, since the launcher may replace it before
+ * the helper answers: `started` just before it ran the helper, `rebooting` once it answered 10.
  */
 const RebootAfterUpdate = Schema.fromJsonString(
-  Schema.Struct({ targetVersion: Schema.String, bootId: Schema.optional(Schema.String) }),
+  Schema.Struct({
+    targetVersion: Schema.String,
+    bootId: Schema.String,
+    helper: Schema.optional(Schema.Literals(["started", "rebooting"])),
+  }),
 );
 const decodeRebootAfterUpdate = Schema.decodeUnknownEffect(RebootAfterUpdate);
 const encodeRebootAfterUpdate = Schema.encodeEffect(RebootAfterUpdate);
@@ -75,11 +80,14 @@ export class MachineReboot extends Context.Service<
     /** At startup: the update that installed this version may reboot before it activates. */
     readonly rebootPending: Effect.Effect<boolean>;
     /**
-     * At startup, once the launcher committed this version and before activation: reboots when
-     * the update that installed it asked for it. `true` while the machine reboots, which the caller
-     * waits out for `REBOOT_STOP_LIMIT` before it withdraws the request.
+     * At startup, before activation: reboots when the update that installed this version asked
+     * for it and `outcome`, the launcher's answer to this start, committed it. `true` while the
+     * machine reboots, which the caller waits out for `REBOOT_STOP_LIMIT` before it withdraws the
+     * request.
      */
-    readonly rebootAfterInstall: Effect.Effect<boolean>;
+    readonly rebootAfterInstall: (
+      outcome: ServerSelfUpdateOutcome | undefined,
+    ) => Effect.Effect<boolean>;
   }
 >()("t3/cloud/machineReboot") {}
 
@@ -222,46 +230,62 @@ export const make = Effect.fn("cloud.machine_reboot.make")(function* (
   const rebootAfterUpdate = Effect.fn("cloud.machine_reboot.reboot_after_update")(function* (
     targetVersion: string,
   ) {
-    if (!(yield* required)) return yield* cancelRebootAfterUpdate;
-    yield* writeRequest({ targetVersion });
+    const boot = yield* bootId;
+    // Without the boot id, the new version could not tell a reboot since the handoff from none.
+    if (boot === undefined || !(yield* required)) return yield* cancelRebootAfterUpdate;
+    yield* writeRequest({ targetVersion, bootId: boot });
   });
 
-  const rebootPending = Effect.gen(function* () {
+  /**
+   * The request this server may act on. A rolled-back install starts the old version, which must
+   * not reboot for the new one, and a request from an earlier boot was answered by that boot.
+   */
+  const currentRequest = Effect.gen(function* () {
     const request = yield* readRequest;
-    if (request === undefined) return false;
-    if (request.bootId !== undefined) return request.bootId === (yield* bootId);
-    return request.targetVersion === packageJson.version;
-  }).pipe(Effect.withSpan("cloud.machine_reboot.reboot_pending"));
+    if (request === undefined) return undefined;
+    if (request.targetVersion === packageJson.version && request.bootId === (yield* bootId)) {
+      return request;
+    }
+    yield* cancelRebootAfterUpdate;
+    return undefined;
+  });
 
-  const rebootAfterInstall = Effect.gen(function* () {
-    const request = yield* readRequest;
+  const rebootPending = currentRequest.pipe(
+    Effect.map((request) => request !== undefined),
+    Effect.withSpan("cloud.machine_reboot.reboot_pending"),
+  );
+
+  const rebootAfterInstall = Effect.fn("cloud.machine_reboot.reboot_after_install")(function* (
+    outcome: ServerSelfUpdateOutcome | undefined,
+  ) {
+    const request = yield* currentRequest;
     if (request === undefined) return false;
-    const boot = yield* bootId;
-    const askedOnThisBoot = request.bootId !== undefined && request.bootId === boot;
-    // A rolled-back install starts the old version, which must not reboot for the new one, and a
-    // request recorded on an earlier boot was answered by that boot.
-    if (
-      request.targetVersion !== packageJson.version ||
-      (request.bootId !== undefined && !askedOnThisBoot)
-    ) {
+    // Only a committed install boots this version: a start the launcher did not commit, such as
+    // the target binary started by hand after the handoff failed, would boot the old one.
+    if (outcome?.status !== "committed" || outcome.targetVersion !== request.targetVersion) {
       yield* cancelRebootAfterUpdate;
       return false;
     }
-    const recorded =
-      askedOnThisBoot ||
-      (boot !== undefined &&
-        (yield* writeRequest({ targetVersion: request.targetVersion, bootId: boot })));
-    // The helper's own lock makes this wait for a run a replaced server left behind.
-    const answer = yield* helperAnswer;
-    if (answer === REBOOT_HELPER_EXIT.rebooting && recorded) return true;
-    if (answer === REBOOT_HELPER_EXIT.rebootedRecently && askedOnThisBoot) {
+    if (request.helper === "rebooting") {
       yield* Effect.logInfo("Automatic update waits for the reboot an earlier start issued.");
       return true;
     }
-    // A request left without a boot id would run the helper again after the boot.
+    // A server the launcher stopped mid-run may have issued the reboot before the helper answered.
+    const ranBefore = request.helper === "started";
+    if (!ranBefore) yield* writeRequest({ ...request, helper: "started" });
+    // The helper's own lock makes this wait for a run a replaced server left behind.
+    const answer = yield* helperAnswer;
+    if (answer === REBOOT_HELPER_EXIT.rebooting) {
+      yield* writeRequest({ ...request, helper: "rebooting" });
+      return true;
+    }
+    if (answer === REBOOT_HELPER_EXIT.rebootedRecently && ranBefore) {
+      yield* Effect.logInfo("Automatic update waits for the reboot an earlier start issued.");
+      return true;
+    }
     yield* cancelRebootAfterUpdate;
-    return answer === REBOOT_HELPER_EXIT.rebooting;
-  }).pipe(Effect.withSpan("cloud.machine_reboot.reboot_after_install"));
+    return false;
+  });
 
   return MachineReboot.of({
     required,
