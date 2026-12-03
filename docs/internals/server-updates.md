@@ -161,21 +161,23 @@ installs. [`MachineReboot`](../../apps/server/src/cloud/machineReboot.ts) runs i
 12: rebooted within 20 hours; anything else is a failure). The old server cannot reboot: the
 launcher must commit the new version first, or the boot would start the old one. So once the drained
 handoff can no longer be cancelled, it leaves `runtime/automatic-update-reboot.json` naming the
-target. The server the launcher starts on that version skips resuming queued runs and delegated
-tasks, and once its trial commits (the launcher has already made it the active version) it records
-the boot id in the request and runs the helper before it activates, so the reboot cuts nothing and
-the held work resumes after the boot. On Linux the launcher stops that trial server moments after
-the commit, usually before the helper answers, and starts another. That server finds the request for
-its own boot and asks the helper again; the helper's own lock makes it wait for the first run, and
-it then answers 12 when the first run issued the reboot. The server waits for the reboot on 10, or
-on 12 for a request from its own boot, and withdraws the request and activates on any other answer
-or once systemd's stop limit passes without a reboot. A request from an earlier boot or for another
-version is removed. The time of the last helper run is kept on disk, since the server that ran it is
-often replaced. With no release to install, the check within 30 minutes of the install time waits
-for chats, drains and runs the helper itself, once per night, unless a server ran it since the
-install time or managed policy turned updates off. A reboot keeps every start held until systemd
-stops the server. Without the helper, or when it declines or fails, the update restarts T3.CodeShip
-as usual.
+target and the boot id. The server the launcher starts on that version skips resuming queued runs
+and delegated tasks, and runs the helper before it activates only when the launcher's answer to its
+start committed that version and the boot has not changed since the handoff, so the reboot cuts
+nothing and the held work resumes after the boot. Any other start (unmanaged, rolled back, or on a
+later boot) removes the request. On Linux the launcher stops that trial server moments after the
+commit, usually before the helper answers, and starts another, so the request also records how far
+the helper got: `started` just before a server runs it, `rebooting` once it answered 10. The next
+server waits for the reboot without asking again on `rebooting`; otherwise it asks the helper, whose
+own lock makes it wait for the first run, and waits on 10, or on 12 only after a recorded `started`.
+On any other answer, or once systemd's stop limit passes without a reboot, it withdraws the request
+and activates. The time of the last helper run is kept on disk, since the server that ran it is
+often replaced. With no release due (a lookup that failed, or a release waiting for its retry, does
+not count), the check within 30 minutes of the install time waits for chats, drains and runs the
+helper itself, once per night, unless a server ran it since the install time or managed policy
+turned updates off. Unlike an install it cuts nothing: work still running after the drain leaves the
+reboot for another night. A reboot keeps every start held until systemd stops the server. Without the helper, or when it
+declines or fails, the update restarts T3.CodeShip as usual.
 
 Every check that found a due release ends its "Automatic update" log lines with "Automatic update
 handed to its installer.", "Automatic update check ended without an install." (with the target

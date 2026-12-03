@@ -39,6 +39,7 @@ import * as DesktopTelemetryReceiver from "../resourceTelemetry/DesktopTelemetry
 import * as Settings from "../serverSettings.ts";
 import * as AutoUpdate from "./autoUpdate.ts";
 import * as MachineReboot from "./machineReboot.ts";
+import * as ReleaseIndex from "./releaseIndex.ts";
 import * as MachineRestartHold from "./machineRestartHold.ts";
 import { DESKTOP_TEST_SECRET, serveDesktopBackend } from "./machineRestartHold.testkit.ts";
 import { UpdateDrain } from "./updateDrain.ts";
@@ -252,6 +253,7 @@ const makeHarness = Effect.fn("test.make_auto_update_harness")(function* (
   // Runs inside each release lookup.
   const duringLookup = yield* Ref.make<Effect.Effect<void>>(Effect.void);
   const failRead = yield* Ref.make(false);
+  const failLookup = yield* Ref.make(false);
   const failUpdates = yield* Ref.make(options.failUpdates ?? false);
   const settings = yield* Ref.make({
     ...DEFAULT_SERVER_SETTINGS,
@@ -397,6 +399,9 @@ const makeHarness = Effect.fn("test.make_auto_update_harness")(function* (
             Effect.gen(function* () {
               yield* Ref.update(lookups, (count) => count + 1);
               yield* yield* Ref.get(duringLookup);
+              if (yield* Ref.get(failLookup)) {
+                return Stream.fail(new ReleaseIndex.ReleaseIndexError({ reason: "offline" }));
+              }
               const later = yield* Ref.get(undue);
               const now = yield* Clock.currentTimeMillis;
               return Stream.make(
@@ -424,7 +429,7 @@ const makeHarness = Effect.fn("test.make_auto_update_harness")(function* (
             : Ref.set(rebootRequest, undefined),
         cancelRebootAfterUpdate: Ref.set(rebootRequest, undefined),
         rebootPending: Effect.succeed(false),
-        rebootAfterInstall: Effect.succeed(false),
+        rebootAfterInstall: () => Effect.succeed(false),
       }),
     ),
     ManagedPolicy.layerTest(
@@ -487,6 +492,7 @@ const makeHarness = Effect.fn("test.make_auto_update_harness")(function* (
     duringLookup,
     failUpdates,
     failRead,
+    failLookup,
     updateSettings,
     drain,
     draining: SubscriptionRef.get(drain).pipe(Effect.map(({ holders }) => holders > 0)),
@@ -1365,6 +1371,68 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerMac))(
           yield* SubscriptionRef.set(harness.hold, { work: [] });
           yield* Fiber.join(check);
           expect(harness.events).toEqual(["reboot held"]);
+        }),
+      );
+
+      it.effect("leaves the reboot for another night when a turn outlasts the drain", () =>
+        Effect.gen(function* () {
+          const harness = yield* noRelease({ rebootRequired: true, answering: true });
+          yield* atInstallTime(0);
+          const check = yield* Effect.forkChild(updateLines(harness.auto.check()));
+          yield* Queue.take(harness.watchStarts);
+          yield* TestClock.adjust(AutoUpdate.AUTO_UPDATE_IDLE_PATIENCE);
+          yield* Queue.take(harness.watchStarts);
+          yield* TestClock.adjust(AutoUpdate.AUTO_UPDATE_DRAIN_LIMIT);
+          const lines = yield* Fiber.join(check);
+          expect(harness.events).toEqual([]);
+          expect(lines.map(([message]) => message)).toContain(
+            "Automatic update check ended without a reboot.",
+          );
+          expect(yield* harness.draining).toBe(false);
+        }),
+      );
+
+      it.effect("leaves the reboot for another night when background work outlasts the grace", () =>
+        Effect.gen(function* () {
+          const harness = yield* noRelease({ rebootRequired: true, hold: [work("never ends")] });
+          yield* atInstallTime(0);
+          const check = yield* Effect.forkChild(harness.auto.check());
+          yield* Queue.take(harness.watchStarts);
+          yield* TestClock.adjust(AutoUpdate.AUTO_UPDATE_IDLE_PATIENCE);
+          yield* Queue.take(harness.watchStarts);
+          yield* TestClock.adjust(AutoUpdate.AUTO_UPDATE_DRAIN_LIMIT);
+          yield* Queue.take(harness.watchStarts);
+          yield* TestClock.adjust(AutoUpdate.AUTO_UPDATE_CUT_GRACE);
+          yield* Fiber.join(check);
+          expect(harness.events).toEqual([]);
+          expect(yield* harness.draining).toBe(false);
+        }),
+      );
+
+      it.effect("leaves the reboot alone when the release index cannot be read", () =>
+        Effect.gen(function* () {
+          const harness = yield* noRelease({ rebootRequired: true });
+          yield* Ref.set(harness.failLookup, true);
+          yield* atInstallTime(0);
+          yield* harness.auto.check();
+          expect(harness.events).toEqual([]);
+        }),
+      );
+
+      it.effect("leaves the reboot alone while a due release waits for its retry", () =>
+        Effect.gen(function* () {
+          const harness = yield* makeHarness({ rebootRequired: true });
+          yield* atInstallTime(0);
+          yield* harness.writeRecord({
+            fromVersion: packageJson.version,
+            targetVersion: NEWER,
+            attempts: 1,
+            retryAtMillis:
+              (yield* Clock.currentTimeMillis) +
+              Duration.toMillis(AutoUpdate.AUTO_UPDATE_RETRY_BASE),
+          });
+          yield* harness.auto.check();
+          expect(harness.events).toEqual([]);
         }),
       );
 

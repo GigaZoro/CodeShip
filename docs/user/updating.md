@@ -110,7 +110,8 @@ On a Linux server that runs T3.CodeShip as its background service, the update re
 instead of only restarting T3.CodeShip when the operating system asks for a reboot, for example
 after a kernel upgrade. The machine comes back on the new release and chats resume as after any
 update. With no release to install, the check at the automatic update time waits for chats the
-same way and reboots. This needs the machine's reboot helper,
+same way and reboots, but it never stops a chat: if one is still running after the wait, the reboot
+waits for the next night. This needs the machine's reboot helper,
 `/usr/local/sbin/agent-reboot-if-required`, which the service user may run with `sudo -n`; without
 it, updates only restart T3.CodeShip. The helper skips the reboot while a CI job runs or when the
 machine rebooted in the last 20 hours, and the next night tries again.
