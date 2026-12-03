@@ -25,6 +25,7 @@ import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import * as ServerConfig from "../config.ts";
 import { createPendingAttachmentId, resolveAttachmentPath } from "../attachmentStore.ts";
 import { ownedQuotaRoute } from "./autoCoordinatorAccount.ts";
@@ -2322,9 +2323,10 @@ it.effect.each(["stable", "upstream/release"])(
       const fs = yield* FileSystem.FileSystem;
       const git = yield* GitVcsDriver.GitVcsDriver;
       const directory = yield* fs.makeTempDirectoryScoped({ prefix: "launch-remote-base-" });
-      const cwd = `${directory}/repo`;
-      const remote = `${directory}/remote.git`;
-      const worktreePath = `${directory}/worktree`;
+      const path = yield* Path.Path;
+      const cwd = path.join(directory, "repo");
+      const remote = path.join(directory, "remote.git");
+      const worktreePath = path.join(directory, "worktree");
       yield* fs.makeDirectory(cwd);
       const command = (at: string, args: string[]) =>
         git.execute({ operation: "launch-test", cwd: at, args });
@@ -2421,8 +2423,9 @@ const withRealGitRepo = <A, E, R>(
     const fs = yield* FileSystem.FileSystem;
     const git = yield* GitVcsDriver.GitVcsDriver;
     const directory = yield* fs.makeTempDirectoryScoped({ prefix: "launch-base-fallback-" });
-    const cwd = `${directory}/repo`;
-    const worktreePath = `${directory}/worktree`;
+    const path = yield* Path.Path;
+    const cwd = path.join(directory, "repo");
+    const worktreePath = path.join(directory, "worktree");
     yield* fs.makeDirectory(cwd);
     const command = (at: string, args: string[]) =>
       git.execute({ operation: "launch-test", cwd: at, args });
@@ -4221,7 +4224,7 @@ const withLayoutProject = <A, E>(
   }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, layerGit)), Effect.scoped);
 };
 
-it.live(
+it.live.skipIf(isWindowsHost)(
   "a thread started through a link below full access gets no worktree from a project's layout command",
   () =>
     withLayoutProject(({ ran }) =>
@@ -4312,7 +4315,7 @@ it.live(
     ),
 );
 
-it.live(
+it.live.skipIf(isWindowsHost)(
   "an agent's launch runs a project's approved layout command only when the thread that asked is in Full access",
   () =>
     withLayoutProject(({ ran }) =>
