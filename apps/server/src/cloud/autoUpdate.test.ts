@@ -429,7 +429,7 @@ const makeHarness = Effect.fn("test.make_auto_update_harness")(function* (
             : Ref.set(rebootRequest, undefined),
         cancelRebootAfterUpdate: Ref.set(rebootRequest, undefined),
         rebootPending: Effect.succeed(false),
-        rebootAfterInstall: () => Effect.succeed(false),
+        rebootAfterInstall: () => Effect.undefined,
       }),
     ),
     ManagedPolicy.layerTest(

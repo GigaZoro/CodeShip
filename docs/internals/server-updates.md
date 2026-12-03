@@ -167,10 +167,14 @@ start committed that version and the boot has not changed since the handoff, so 
 nothing and the held work resumes after the boot. Any other start (unmanaged, rolled back, or on a
 later boot) removes the request. On Linux the launcher stops that trial server moments after the
 commit, usually before the helper answers, and starts another, so the request also records how far
-the helper got: `started` just before a server runs it, `rebooting` once it answered 10. The next
-server waits for the reboot without asking again on `rebooting`; otherwise it asks the helper, whose
-own lock makes it wait for the first run, and waits on 10, or on 12 only after a recorded `started`.
-On any other answer, or once systemd's stop limit passes without a reboot, it withdraws the request
+the helper got: `started` before a server runs it, which runs the helper only once that record is
+written, and `rebooting` once a server waits for the reboot. The next server waits without asking
+again on `rebooting`; otherwise it asks the helper, whose own lock makes it wait for the first run,
+and waits on 10, or on 12 only after a recorded `started`. The first wait sets one deadline,
+systemd's stop limit from then, in the request, so the servers replacing a waiting one wait only
+what is left of it rather than each starting a new wait. It is wall-clock, since other processes
+read it, and a deadline further off than the whole limit, as after the clock went back, counts as
+passed. On any other answer, or once that deadline passes without a reboot, it withdraws the request
 and activates. The time of the last helper run is kept on disk, since the server that ran it is
 often replaced. With no release due (a lookup that failed, or a release waiting for its retry, does
 not count), the check within 30 minutes of the install time waits for chats, drains and runs the
