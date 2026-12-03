@@ -16,9 +16,24 @@ it("transcodes UTF-16 the way jsi::String::utf8 does", () => {
   const output = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-utf16-test-"));
   try {
     const binary = isWindowsHost ? "utf16-to-utf8.exe" : "utf16-to-utf8";
-    const compiler = process.env.CXX ?? (isWindowsHost ? "clang++" : "c++");
     const args = ["-std=c++20", "-O2", "-Wall", "-Wextra", "-I", cpp, ...sources, "-o", binary];
-    NodeChildProcess.execFileSync(compiler, args, { cwd: output, stdio: "inherit" });
+    // Hosted Windows images ship a clang older than the MSVC STL accepts, so MinGW g++ goes first.
+    const compilers = process.env.CXX
+      ? [process.env.CXX]
+      : isWindowsHost
+        ? ["g++", "clang++"]
+        : ["c++"];
+    let failure: unknown;
+    const compiled = compilers.some((compiler) => {
+      try {
+        NodeChildProcess.execFileSync(compiler, args, { cwd: output, stdio: "inherit" });
+        return true;
+      } catch (error) {
+        failure = error;
+        return false;
+      }
+    });
+    if (!compiled) throw failure;
     NodeChildProcess.execFileSync(NodePath.join(output, binary), [], { stdio: "inherit" });
   } finally {
     NodeFS.rmSync(output, { force: true, recursive: true });
