@@ -24,6 +24,7 @@ const FULL_SHA = /^[0-9a-f]{40}$/;
 const MACOS_IMMEDIATE_ATTEMPTS = 3;
 const MACOS_MAX_ATTEMPTS = 24;
 const MACOS_WORKFLOW = "release-fork-macos.yml";
+const MACOS_RUNNERS = ["macos-26", "macos-15"];
 const MACOS_ALERT_THRESHOLD = 3;
 const RELEASE_TAG = /^v[0-9]+\.[0-9]+\.[0-9]+$/;
 const macosTitle = (tag) => `Release (fork) macOS ${tag}`;
@@ -264,11 +265,58 @@ function gotNoRunner(jobs) {
 }
 
 function alternateMacosRunner(jobs) {
-  if (!gotNoRunner(jobs)) return undefined;
-  const cancelled = jobs.find((job) => job.conclusion === "cancelled");
-  if (cancelled?.labels?.includes("macos-26")) return "macos-15";
-  if (cancelled?.labels?.includes("macos-15")) return "macos-26";
+  const runner = missingMacosRunner(jobs);
+  return runner && MACOS_RUNNERS.find((label) => label !== runner);
+}
+
+function macosRunnerLabel(job) {
+  return MACOS_RUNNERS.find((label) => job.labels?.includes(label));
+}
+
+function missingMacosRunner(jobs) {
+  for (const job of jobs) {
+    const label = macosRunnerLabel(job);
+    if (label && gotNoRunner([job])) return label;
+  }
   return undefined;
+}
+
+function macosRunnerFailure(jobs) {
+  const runner = missingMacosRunner(jobs);
+  return runner && `${runner}: no hosted runner was acquired`;
+}
+
+function macosAttemptJobs(repository, id, attempt, api) {
+  return api(`repos/${repository}/actions/runs/${id}/attempts/${attempt}/jobs?per_page=100`).jobs;
+}
+
+function isTaggedMacosRun(run, repository) {
+  return (
+    run.repository?.full_name === repository &&
+    run.head_repository?.full_name === repository &&
+    RELEASE_TAG.test(run.head_branch) &&
+    run.display_title === macosTitle(run.head_branch)
+  );
+}
+
+function selectMacosRunner(requested, { repository, api = githubApi }) {
+  if (MACOS_RUNNERS.includes(requested)) return requested;
+  if (requested !== "auto") throw new Error("Choose a supported hosted ARM64 runner.");
+  const { workflow_runs: runs } = api(
+    `repos/${repository}/actions/workflows/${MACOS_WORKFLOW}/runs?event=workflow_dispatch&status=completed&per_page=6`,
+  );
+  // A newer pending release can replace a same-tag retry before it starts.
+  for (const run of runs) {
+    if (!isTaggedMacosRun(run, repository)) continue;
+    const jobs = macosAttemptJobs(repository, run.id, run.run_attempt, api);
+    const alternate = alternateMacosRunner(jobs);
+    if (alternate) return alternate;
+    for (const job of jobs) {
+      const label = macosRunnerLabel(job);
+      if (job.runner_id && label) return label;
+    }
+  }
+  return MACOS_RUNNERS[0];
 }
 
 function macosFailureStreak({ repository, api = githubApi }) {
@@ -280,10 +328,7 @@ function macosFailureStreak({ repository, api = githubApi }) {
     const tag = run.head_branch;
     if (
       run.status !== "completed" ||
-      run.repository?.full_name !== repository ||
-      run.head_repository?.full_name !== repository ||
-      !RELEASE_TAG.test(tag) ||
-      run.display_title !== macosTitle(tag) ||
+      !isTaggedMacosRun(run, repository) ||
       !["success", "failure", "timed_out"].includes(run.conclusion)
     )
       continue;
@@ -352,19 +397,18 @@ function recoverMacosRun(tag, sha, options) {
     throw new Error(`${tag} reached its ${MACOS_MAX_ATTEMPTS}-attempt limit across macOS runs.`);
   let alternateRunner;
   if (current) {
-    const currentJobs = api(
-      `${repo}/actions/runs/${current.id}/attempts/${current.run_attempt}/jobs?per_page=100`,
-    ).jobs;
+    const currentJobs =
+      options.currentJobs ?? macosAttemptJobs(repository, current.id, current.run_attempt, api);
     // A cancellation after a runner started (for example a manual cancel) must not respawn itself.
     const cancelledOnRunner = currentJobs.some(
       (job) =>
         job.conclusion === "cancelled" && (Boolean(job.runner_id) || (job.steps ?? []).length > 0),
     );
     if (cancelledOnRunner) return { action: "wait" };
-    if (attempts >= MACOS_IMMEDIATE_ATTEMPTS && !gotNoRunner(currentJobs)) {
+    alternateRunner = alternateMacosRunner(currentJobs);
+    if (attempts >= MACOS_IMMEDIATE_ATTEMPTS && !alternateRunner && !gotNoRunner(currentJobs)) {
       return { action: "wait" };
     }
-    alternateRunner = alternateMacosRunner(currentJobs);
   }
   const publisher = macosPublisherRun(tag, sha, { repository, defaultBranch, api });
   // Legacy preflight logs can take 30 seconds each. Read one only for an available
@@ -514,14 +558,31 @@ function main(argv) {
     process.stdout.write(`${run}\n`);
     return;
   }
+  if (command === "macos-runner" && args.length === 1) {
+    const repository = process.env.GITHUB_REPOSITORY;
+    if (!repository) throw new Error("GITHUB_REPOSITORY is required.");
+    process.stdout.write(`${selectMacosRunner(args[0], { repository })}\n`);
+    return;
+  }
   if (command === "recover-macos" && args.length === 0) {
     const repository = process.env.GITHUB_REPOSITORY;
     if (!repository) throw new Error("GITHUB_REPOSITORY is required.");
+    const currentRunId = process.env.RUN_ID || undefined;
+    const currentAttempt = Number(process.env.RUN_ATTEMPT);
+    const currentJobs = currentRunId
+      ? macosAttemptJobs(repository, currentRunId, currentAttempt, githubApi)
+      : undefined;
+    const runnerFailure = currentJobs && macosRunnerFailure(currentJobs);
+    if (runnerFailure) {
+      console.error(`::error::${runnerFailure}. Recovery can only request another attempt.`);
+      process.exitCode = 1;
+    }
     const plan = recoverLatestMacos({
       repository,
       defaultBranch: process.env.DEFAULT_BRANCH,
-      currentRunId: process.env.RUN_ID || undefined,
-      currentAttempt: Number(process.env.RUN_ATTEMPT),
+      currentRunId,
+      currentAttempt,
+      currentJobs,
     });
     process.stdout.write(
       `${plan.tag}: ${plan.action}${plan.id === undefined ? "" : ` ${plan.id}`}\n`,
@@ -535,16 +596,18 @@ function main(argv) {
     if (!repository) throw new Error("GITHUB_REPOSITORY is required.");
     const streak = macosFailureStreak({ repository });
     if (streak.length > 0) {
-      const failures = streak.map(
-        ({ head_branch, id }) =>
-          `${head_branch} (https://github.com/${repository}/actions/runs/${id})`,
-      );
+      const failures = streak.map(({ head_branch, id, run_attempt }) => {
+        const failure = macosRunnerFailure(
+          macosAttemptJobs(repository, id, run_attempt, githubApi),
+        );
+        return `${head_branch} (https://github.com/${repository}/actions/runs/${id})${failure ? ` — ${failure}` : ""}`;
+      });
       throw new Error(`${streak.length} consecutive macOS releases failed: ${failures.join(", ")}`);
     }
     return;
   }
   throw new Error(
-    "Usage: fork-release.cjs public-config [.env.example] | carry-macos-feed <tag> <latest-mac.yml> | macos-bundle <tag> <sha> | recover-macos | alert-macos-failures",
+    "Usage: fork-release.cjs public-config [.env.example] | carry-macos-feed <tag> <latest-mac.yml> | macos-bundle <tag> <sha> | macos-runner <runner> | recover-macos | alert-macos-failures",
   );
 }
 
@@ -562,6 +625,8 @@ module.exports = {
   macosBundleRun,
   macosFailureStreak,
   macosRecoveryCommand,
+  macosRunnerFailure,
+  selectMacosRunner,
   publicConfig,
   recoverLatestMacos,
   recoverMacosRun,

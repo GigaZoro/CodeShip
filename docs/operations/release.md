@@ -17,7 +17,9 @@ hosted macOS runners for hours and Windows and Linux do not need one. Until it a
 its `latest-mac.yml`, the release serves the previous release's `latest-mac.yml` with its file
 links pointing back at that release, so Macs stay on the build they have instead of failing their
 update check. Only one macOS build runs at a time; a newer release's waiting build replaces an
-older one's.
+older one's. On starting, the waiting build uses recent runner assignments to choose a
+standard hosted ARM64 image. If the preceding build got no runner, it tries the other image
+even when a newer release supersedes the preceding tag before recovery can retry it.
 
 The release is marked latest in the fork's own repository, with the updater manifests, so
 desktop apps built by that workflow offer each new release through the update button. The server,
@@ -44,17 +46,19 @@ A **Release (fork) macOS** run with an unsuccessful or skipped attachment runs r
 It reruns failed jobs from another build of the same release when it can reuse its artifacts,
 or dispatches a replacement from the published tag. This works even when GitHub delivers no
 `workflow_run` event and delays the scheduled catch-up for hours. When GitHub gives the build
-no runner, recovery tries the other hosted ARM64 image (`macos-26` or `macos-15`) and
-continues up to 24 total attempts across all reruns and replacements.
+no runner, recovery records the failed label and tries the other hosted ARM64 image
+(`macos-26` or `macos-15`). The recovery job stays red for that attempt even when it queues
+a replacement. Recovery continues up to 24 total attempts across all reruns and replacements.
 Other failures get two immediate retries, then wait for scheduled catch-up. Before reusing a run,
 recovery checks that its JS bundle came from the publishing run. If only attachment failed and the signed app artifact
 is available, it retries attachment even after the JS bundle expires. When it cannot verify an
 older run’s source, recovery starts a fresh build with the publisher’s bundle if available.
 The scheduled catch-up reports a failed check with run links after three consecutive distinct
-macOS release versions fail. Retries of the same version count once, and a successful build
+macOS release versions fail and names the image when GitHub did not assign a runner.
+Retries of the same version count once, and a successful build
 ends the streak.
 To repair a release by hand, run **Release (fork) macOS** from the published tag and enter its
-version. Older tags also require the publishing run ID.
+version. Select an explicit runner to override automatic image selection.
 
 Main also prepares the macOS Codex metadata package in a separate workflow. A release tag can reuse the verified archive from main when its native build recipe matches. A cold cache can build the tag’s own recipe. Windows and Linux publication run independently of the Mac runner.
 

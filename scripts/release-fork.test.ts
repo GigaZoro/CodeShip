@@ -282,10 +282,10 @@ describe("fork release", () => {
     const file = "release-fork-macos.yml";
     const { jobs, on } = readWorkflow(file);
     expect(on?.workflow_dispatch?.inputs?.runner).toEqual({
-      default: "macos-26",
-      options: ["macos-26", "macos-15"],
+      default: "auto",
+      options: ["auto", "macos-26", "macos-15"],
     });
-    expect(workflowSource(file)).toContain("macos-26|macos-15)");
+    expect(workflowSource(file)).toContain('fork-release.cjs macos-runner "$MACOS_RUNNER"');
     for (const job of [jobs.metadata_mac, jobs.desktop_mac_arm64]) {
       expect(job?.with?.runner).toBe("${{ needs.preflight.outputs.runner }}");
     }

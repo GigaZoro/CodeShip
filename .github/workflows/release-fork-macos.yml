@@ -22,10 +22,10 @@ on:
         required: false
         type: string
       runner:
-        description: "Hosted ARM64 image. Recovery can try the other image when GitHub cannot assign a runner."
+        description: "Hosted ARM64 image. Auto follows recent runner availability."
         type: choice
-        default: macos-26
-        options: [macos-26, macos-15]
+        default: auto
+        options: [auto, macos-26, macos-15]
 
 # A newer pending run replaces an older pending one: Macs only need the newest
 # release. Recovery (fork-release.cjs recover-macos) matches runs to releases by
@@ -46,7 +46,7 @@ jobs:
     timeout-minutes: 10
     outputs:
       sha: ${{ steps.release.outputs.sha }}
-      runner: ${{ steps.release.outputs.runner }}
+      runner: ${{ steps.runner.outputs.runner }}
       clerk_publishable_key: ${{ steps.public_config.outputs.clerk_publishable_key }}
       clerk_jwt_template: ${{ steps.public_config.outputs.clerk_jwt_template }}
       clerk_cli_oauth_client_id: ${{ steps.public_config.outputs.clerk_cli_oauth_client_id }}
@@ -71,7 +71,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.version }}
-          MACOS_RUNNER: ${{ inputs.runner }}
         run: |
           set -euo pipefail
           if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
@@ -84,10 +83,6 @@ jobs:
             exit 1
           fi
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
-          case "$MACOS_RUNNER" in
-            macos-26|macos-15) echo "runner=$MACOS_RUNNER" >> "$GITHUB_OUTPUT" ;;
-            *) echo "::error::Choose a supported hosted ARM64 runner."; exit 1 ;;
-          esac
 
       - name: Checkout
         uses: actions/checkout@v6
@@ -97,6 +92,16 @@ jobs:
             /.env.example
             /.github/scripts/fork-release.cjs
           sparse-checkout-cone-mode: false
+
+      - id: runner
+        name: Select hosted ARM64 runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MACOS_RUNNER: ${{ inputs.runner }}
+        run: |
+          set -euo pipefail
+          runner="$(node .github/scripts/fork-release.cjs macos-runner "$MACOS_RUNNER")"
+          echo "runner=$runner" >> "$GITHUB_OUTPUT"
 
       - id: bundle
         name: Find the publishing run's JS bundle

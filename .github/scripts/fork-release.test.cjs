@@ -4,6 +4,8 @@ const {
   macosBundleRun,
   macosFailureStreak,
   macosRecoveryCommand,
+  selectMacosRunner,
+  macosRunnerFailure,
   recoverLatestMacos,
   recoverMacosRun,
 } = require("./fork-release.cjs");
@@ -175,6 +177,40 @@ const noRunner = {
   runner_id: 0,
   steps: [],
 };
+
+test("a newly published version inherits the fallback after an older tag misses its runner", () => {
+  const older = {
+    ...firstMac,
+    head_branch: "v2026.1124.2",
+    display_title: "Release (fork) macOS v2026.1124.2",
+  };
+  const ignored = { ...older, id: 503, conclusion: "cancelled" };
+  const job = { ...noRunner, labels: ["macos-26"] };
+  const select = (jobs) =>
+    selectMacosRunner("auto", {
+      repository,
+      api: (url) => {
+        if (url.includes("/workflows/")) return page("workflow_runs", [ignored, older]);
+        if (url.includes("/503/")) return page("jobs", []);
+        assert.match(url, /\/502\/attempts\/1\/jobs/);
+        return page("jobs", jobs);
+      },
+    });
+  assert.equal(select([job]), "macos-15");
+  assert.equal(select([{ ...job, runner_id: 3, steps: [ok("Build")] }]), "macos-26");
+  assert.equal(select([{ ...job, runner_id: 3, labels: ["macos-15"] }]), "macos-15");
+  assert.equal(selectMacosRunner("macos-26", { repository, api: () => assert.fail() }), "macos-26");
+});
+
+test("a recovery attempt reports the unavailable ARM64 image even if another job failed", () => {
+  const missed = { ...noRunner, labels: ["macos-26"] };
+  assert.match(
+    macosRunnerFailure([missed, { ...failedBuild, runner_id: 38 }]),
+    /macos-26.*no hosted runner/i,
+  );
+  assert.equal(macosRunnerFailure([{ ...missed, conclusion: "skipped" }]), undefined);
+  assert.equal(macosRunnerFailure([{ ...missed, runner_id: 3 }]), undefined);
+});
 const asking = { ...firstMac, status: "in_progress", conclusion: null };
 /** Recovery as the scheduled catch-up asks it, or as the failing run asks it with `fromRun`. */
 const recovery = ({
