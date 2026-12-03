@@ -101,6 +101,8 @@ export interface BootServicePlan {
 const systemdUnsafeValue = (plan: BootServicePlan) =>
   /[\x00-\x1f\x7f"'\\]/.test(plan.program[0] ?? "");
 
+export const BOOT_SERVICE_STOP_TIMEOUT_SECONDS = 90;
+
 /** Service units cannot rely on the user's shell or PATH. */
 export function renderBootServiceUnit(plan: BootServicePlan): string {
   if (systemdUnsafeValue(plan)) {
@@ -125,6 +127,9 @@ export function renderBootServiceUnit(plan: BootServicePlan): string {
     // Let the launcher mark an explicit stop before it signals the server.
     // systemd still SIGKILLs the whole cgroup if graceful shutdown times out.
     "KillMode=mixed",
+    // Spelled out so the stop budget is not a systemd default: server drain 60s plus the
+    // delegate launcher's 10s (serviceLauncher.ts) fit inside it, and STOP_STEP_TIMEOUT exceeds it.
+    `TimeoutStopSec=${BOOT_SERVICE_STOP_TIMEOUT_SECONDS}s`,
     // Helpers share this cgroup; default OOMPolicy=stop would stop the unit if one is OOM-killed.
     "OOMPolicy=continue",
     "Restart=always",

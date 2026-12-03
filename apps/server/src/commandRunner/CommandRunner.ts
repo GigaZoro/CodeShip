@@ -729,6 +729,10 @@ const make = Effect.gen(function* () {
   const commandsDir = path.join(logsDir, "commands");
   const jobFor = (directory: string) => windowsJobName(path.basename(directory));
   const jobUnitPrefix = "windows-job:";
+  // A systemd scope or Windows job outlives its command while any descendant runs, so an exited
+  // command still stops it; otherwise a daemon it left behind keeps the scope for days.
+  const holdsOwnedUnit = (row: CommandRunRow) =>
+    windows ? row.unit?.startsWith(jobUnitPrefix) === true : row.unit !== null;
   const hostCommandEnv = Object.fromEntries(
     Object.entries(hostEnv).filter(
       (entry): entry is [string, string] => entry[1] !== undefined && !isServerOnlyEnvKey(entry[0]),
@@ -2047,7 +2051,7 @@ const make = Effect.gen(function* () {
         next.status === "timed_out" ||
         next.status === "lost" ||
         (next.status === "unstarted" && next.pid !== null) ||
-        (windows && next.status === "exited" && next.unit?.startsWith(jobUnitPrefix))
+        (next.status === "exited" && holdsOwnedUnit(next))
       ) {
         const killed = yield* killTree(next).pipe(Effect.result);
         if (killed._tag === "Failure" || killed.success !== true) {

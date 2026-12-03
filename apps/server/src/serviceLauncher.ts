@@ -57,13 +57,20 @@ const HANDOFF_DELAY_MS = 2_000;
  * the database, and a missed window rolls the database back, so the next attempt starts over.
  */
 const PREPARED_TIMEOUT_MS = 30 * 60_000;
-const TERMINATE_GRACE_MS = 5_000;
 // Keep SQLite startup and journaling from turning a full filesystem into a restart loop.
 const MIN_SERVICE_START_FREE_BYTES = 64 * 1024 ** 2;
 const DISK_SPACE_RETRY_MS = 30_000;
 // A replacement started by a handoff waits up to two minutes for the stopping launcher.
 const LOCK_RETRY_MS = 500;
 const LOCK_ATTEMPTS = 240;
+/** How long a server may drain after SIGTERM before its launcher SIGKILLs it. */
+export const SERVER_DRAIN_GRACE_MS = 60_000;
+/**
+ * A launcher waits this much longer for its delegate than the delegate waits for the server, so
+ * the delegate's own SIGKILL decides a hung server and the outer one never cuts a drain short.
+ * The total stays below the unit's TimeoutStopSec (bootService.ts).
+ */
+export const DELEGATE_EXTRA_GRACE_MS = 10_000;
 // Match contracts' SERVER_EXIT_CODE_STATE_DIR_OWNED without depending on Effect.
 const STATE_DIR_OWNED_EXIT_CODE = 78;
 const HANDOFF_PROBE_TIMEOUT_MS = 30_000;
@@ -922,6 +929,7 @@ async function terminateChild(
   child: NodeChildProcess.ChildProcess,
   signal: NodeJS.Signals,
   overIpc: boolean,
+  graceMs: number = SERVER_DRAIN_GRACE_MS,
 ): Promise<void> {
   if (child.exitCode !== null || child.signalCode !== null) return;
   if (overIpc) {
@@ -929,7 +937,7 @@ async function terminateChild(
   } else {
     child.kill(signal);
   }
-  const force = setTimeout(() => child.kill("SIGKILL"), TERMINATE_GRACE_MS);
+  const force = setTimeout(() => child.kill("SIGKILL"), graceMs);
   try {
     await waitForExit(child);
   } finally {
@@ -1202,7 +1210,12 @@ export class Launcher {
     const delegate = this.#delegate;
     if (delegate !== null) {
       // The queue is blocked on the delegate, which owns the service and takes the signal.
-      await terminateChild(delegate, signal, false);
+      await terminateChild(
+        delegate,
+        signal,
+        false,
+        SERVER_DRAIN_GRACE_MS + DELEGATE_EXTRA_GRACE_MS,
+      );
       await this.#completion.promise.catch(() => undefined);
       return;
     }

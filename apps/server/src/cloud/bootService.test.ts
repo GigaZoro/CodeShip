@@ -25,6 +25,7 @@ import * as ProcessRunner from "../processRunner.ts";
 import { serverTempRoot } from "../serverTemp.testkit.ts";
 import { serviceLauncherLockPath } from "../serviceLauncher.ts";
 import * as BootService from "./bootService.ts";
+import { DELEGATE_EXTRA_GRACE_MS, SERVER_DRAIN_GRACE_MS } from "../serviceLauncher.ts";
 import { pinnedRuntimePaths } from "./pinnedRuntime.ts";
 import { RESTORE_OOMD_WATCH_SCRIPT } from "./userManagerOom.ts";
 import {
@@ -122,9 +123,16 @@ it("protects the server unit from agents under CPU and memory pressure", () => {
     "MemoryLow=1536M",
     "OOMScoreAdjust=100",
     "OOMPolicy=continue",
+    "TimeoutStopSec=90s",
   ]) {
     expect(service.split("\n")).toContain(line);
   }
+});
+
+it("gives a stop longer than the launcher chain's SIGKILL deadlines", () => {
+  const stopMs = BootService.BOOT_SERVICE_STOP_TIMEOUT_SECONDS * 1_000;
+  expect(SERVER_DRAIN_GRACE_MS + DELEGATE_EXTRA_GRACE_MS).toBeLessThan(stopMs);
+  expect(DELEGATE_EXTRA_GRACE_MS).toBeGreaterThan(0);
 });
 
 it.each([

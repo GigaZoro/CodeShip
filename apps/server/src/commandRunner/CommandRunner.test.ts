@@ -3351,6 +3351,36 @@ it.layer(layerTest, { excludeTestServices: true })("launch reconciliation", (it)
     }),
   );
 
+  it.effect(
+    "stops the systemd scope of a command that exited, so a daemon it left cannot pin it",
+    () =>
+      Effect.gen(function* () {
+        const chat = yield* liveChat("exited-scope-reaped");
+        const fixture = yield* windowsFixture;
+        const agentScope = yield* AgentScope;
+        const stopped = yield* Queue.unbounded<string>();
+        const { taskId, logPath } = yield* withServer((runner) =>
+          runner.run(callerOf(chat.threadId), keyed({ command: "echo exited" })),
+        ).pipe(Effect.provide(fixture.layer));
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`UPDATE command_runs SET unit = 'leaked.scope' WHERE task_id = ${taskId}`;
+        NodeFS.writeFileSync(NodePath.join(NodePath.dirname(logPath), "exit-status"), "0");
+        yield* withServer(() =>
+          Effect.gen(function* () {
+            assert.equal(yield* Queue.take(stopped), "leaked.scope");
+          }),
+        ).pipe(
+          Effect.provideService(AgentScope, {
+            ...agentScope,
+            stopCommand: (name) => Queue.offer(stopped, name).pipe(Effect.as(true)),
+          }),
+          Effect.provideService(HostProcess.Platform, "darwin"),
+          Effect.provide(fixture.layer),
+        );
+        assert.equal((yield* commandRow(taskId))?.status, "exited");
+      }),
+  );
+
   it.effect("reports through task_cancel a command cancelled before its launch started", () =>
     Effect.gen(function* () {
       const chat = yield* liveChat("mcp-cancel-before-launch");
