@@ -27,6 +27,8 @@ import { isActiveRun } from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
+import { implementationGateFailure } from "./ImplementationGates.ts";
+import { makeMainBranchHealth } from "./MainBranchHealth.ts";
 import * as MachinePlacement from "./MachinePlacement.ts";
 import * as RepoCapTuner from "./RepoCapTuner.ts";
 import * as RepoCapTuning from "./RepoCapTuning.ts";
@@ -51,6 +53,8 @@ type HoldersByRepo = Readonly<
 type PeerProbeOutcome =
   | {
       readonly _tag: "answered";
+      readonly finishedByRepo: Readonly<Record<string, number>>;
+      readonly machineLimit: number | undefined;
       readonly countsByRepo: Readonly<Record<string, number>>;
       readonly holdersByRepo: HoldersByRepo | undefined;
       readonly freeCheckSlots: number;
@@ -75,6 +79,8 @@ const decodePeerCapacity = Schema.decodeUnknownOption(
         activeImplementationThreadsByRepo: Schema.optional(
           Schema.Record(Schema.String, Schema.Number),
         ),
+        finishedChangesByRepo: Schema.optional(Schema.Record(Schema.String, Schema.Number)),
+        implementationBudget: Schema.optional(Schema.Struct({ limit: Schema.Number })),
         implementationSlotHoldersByRepo: Schema.optional(Schema.Unknown),
         freeCheckSlots: Schema.optional(Schema.Number),
         landingWaitForTurnByRepo: Schema.optional(
@@ -119,6 +125,8 @@ interface PeerCount {
   readonly answered:
     | {
         readonly freeCheckSlots: number;
+        readonly finished: number;
+        readonly machineLimit: number | undefined;
         readonly landingDay: RepoCapTuner.LandingDayWait | undefined;
         readonly capDecision: RepoCapTuning.RepoCapDecision | undefined;
       }
@@ -132,6 +140,7 @@ export interface RepoConcurrencyDecision {
   readonly limit: number;
   readonly repoKey: string | null;
   readonly breakdown: ReadonlyArray<RepoConcurrencyMachineCount>;
+  readonly gateFailure?: NonNullable<ReturnType<typeof implementationGateFailure>>;
   readonly observedAtMs?: number;
   /** The landing chat whose slot this child shares, so it takes none (`requestedCount` 0). */
   readonly sharesSlotOf?: ThreadId;
@@ -206,6 +215,13 @@ function repoHoldersForKeys(
 
 /** The cap reached, with its counts, as the start of a refusal or of a queued send's reason. */
 function describeRepoConcurrencyFull(decision: RepoConcurrencyDecision): string {
+  if (decision.gateFailure) {
+    return {
+      machine_full: `This machine holds ${decision.activeCount} of ${decision.limit} implementation seats. The request needs ${decision.requestedCount} more.`,
+      main_red: `Checks on main are red for ${decision.repoKey}. Repair main before starting implementation.`,
+      landing_buffer_full: `At least two finished changes are waiting to land in ${decision.repoKey}. Drain the queue before starting implementation.`,
+    }[decision.gateFailure];
+  }
   const details = decision.breakdown
     .filter((entry) => entry.count > 0)
     .map((entry) => `${entry.label}: ${entry.count}`)
@@ -286,6 +302,7 @@ const fallbackOnNonInterrupt = <A, E, R>(
 export class RepoConcurrencyAdmission extends Context.Service<
   RepoConcurrencyAdmission,
   {
+    readonly lastObservedFleetSeats?: Effect.Effect<number | undefined>;
     readonly check: (input: RepoConcurrencyCheckInput) => Effect.Effect<RepoConcurrencyDecision>;
     /**
      * Atomically checks capacity and reserves `requestedCount` local in-flight slots for the
@@ -463,6 +480,15 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
   const peerMcpClient = yield* Effect.serviceOption(PeerMcpClient.PeerMcpClient);
   const serverEnvironment = yield* Effect.serviceOption(ServerEnvironment.ServerEnvironment);
   const tuner = yield* Effect.serviceOption(RepoCapTuner.RepoCapTuner);
+
+  const budget = yield* MachinePlacement.readImplementationBudget;
+  const enforce =
+    (yield* Config.String("T3CODE_IMPLEMENTATION_ADMISSION").pipe(
+      Effect.orElseSucceed(() => "shadow"),
+    )) === "enforce";
+  const mainHealthFor = yield* makeMainBranchHealth;
+  let machineReservations = 0;
+  let lastFleetSeats: number | undefined;
 
   const envCap = Option.getOrUndefined(
     yield* Config.String(RepoCapTuning.REPO_IMPLEMENTATION_CAP_ENV).pipe(
@@ -668,6 +694,8 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
             : {
                 _tag: "answered",
                 countsByRepo,
+                finishedByRepo: capacity?.finishedChangesByRepo ?? {},
+                machineLimit: capacity?.implementationBudget?.limit,
                 holdersByRepo: Option.getOrUndefined(
                   decodePeerHolders(capacity?.implementationSlotHoldersByRepo),
                 ),
@@ -709,6 +737,8 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
           ),
         } satisfies RepoConcurrencyMachineCount,
         answered: {
+          finished: maxRepoCountForKeys(outcome.finishedByRepo, targetKeys),
+          machineLimit: outcome.machineLimit,
           freeCheckSlots: outcome.freeCheckSlots,
           landingDay: peerValueForKeys(outcome.landingWaitForTurnByRepo, targetKeys),
           capDecision: peerValueForKeys(outcome.repoCapDecisionByRepo, targetKeys),
@@ -743,6 +773,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     unitHead?: ThreadId,
   ) {
     const inFlight = maxInFlightForKeys(targetKeys);
+    const pendingSeats = machineReservations;
     // Read before the projections: a child that commits and releases mid-read is then seen by one.
     const pendingChildrenByHead = new Map<ThreadId, number>();
     for (const [head, pending] of inFlightChildrenByHead) {
@@ -756,11 +787,11 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       projections,
       projects,
       worktreeCapacity,
-      targetRepoKeys: targetKeys,
+
       wakeThreadId,
     }).pipe(
       Effect.provideService(HostProcess.Platform, platform),
-      Effect.map(({ capacity, unitChildrenByHead, wakeSlots }) => {
+      Effect.map(({ capacity, unitChildrenByHead, wakeSlots, wakeDrainsBuffer }) => {
         // In-flight children can push a unit past its shared children before they are counted.
         let inFlightUnitOverflow = 0;
         for (const [head, pending] of pendingChildrenByHead) {
@@ -798,6 +829,10 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
             ...(holderEnvironmentId === undefined ? {} : { holderEnvironmentId }),
             inFlight: inFlight + inFlightUnitOverflow,
           } satisfies RepoConcurrencyMachineCount,
+          occupied:
+            (capacity.occupiedImplementationSeats ?? 0) + pendingSeats + inFlightUnitOverflow,
+          finished: maxRepoCountForKeys(capacity.finishedChangesByRepo, targetKeys),
+          wakeDrainsBuffer,
           unitHasRoom,
           wakeSlots,
           freeCheckSlots: capacity.freeCheckSlots,
@@ -812,6 +847,9 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
             count: inFlight,
             inFlight,
           } satisfies RepoConcurrencyMachineCount,
+          occupied: budget.limit,
+          finished: 0,
+          wakeDrainsBuffer: false,
           unitHasRoom: false,
           wakeSlots: requestedCount,
           freeCheckSlots: 0,
@@ -850,7 +888,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       );
     });
 
-    const unitLocal = unitHead === undefined ? undefined : yield* readLocal;
+    const unitLocal = enforce || unitHead !== undefined ? yield* readLocal : undefined;
     // The unit's slot is already counted where its landing chat runs, so peers need no probe.
     if (unitHead !== undefined && unitLocal?.unitHasRoom === true) {
       return {
@@ -863,6 +901,36 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
         sharesSlotOf: unitHead,
       } satisfies RepoConcurrencyDecision;
     }
+    if (enforce && unitLocal) {
+      const requested = wakeThreadId === undefined ? requestedCount : unitLocal.wakeSlots;
+      const gateFailure = implementationGateFailure({
+        occupied: unitLocal.occupied,
+        limit: budget.limit,
+        requested,
+        drainsBuffer: unitLocal.wakeDrainsBuffer,
+        finishedChanges: 0,
+        mainHealth: "unknown",
+      });
+      if (gateFailure) {
+        yield* Effect.logInfo("repo.admission.decision", {
+          mode: "enforce",
+          repoKey: targetKeys[0],
+          gateFailure,
+          occupied: unitLocal.occupied,
+          requested,
+          budget,
+        });
+        return {
+          allowed: false,
+          activeCount: unitLocal.occupied,
+          requestedCount: requested,
+          limit: budget.limit,
+          repoKey: targetKeys[0] ?? null,
+          breakdown: [unitLocal.entry],
+          gateFailure,
+        } satisfies RepoConcurrencyDecision;
+      }
+    }
     const [local, peerCounts] = yield* Effect.all(
       [unitLocal === undefined ? readLocal : Effect.succeed(unitLocal), readPeerCounts],
       { concurrency: "unbounded" },
@@ -874,9 +942,46 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     const answered = peerCounts.flatMap((peer) =>
       peer.answered === undefined ? [] : [peer.answered],
     );
-    const limit = yield* stepCap(targetKeys, workspaceRoot, local.freeCheckSlots, answered);
+    const finishedChanges = answered.reduce((sum, peer) => sum + peer.finished, local.finished);
+    lastFleetSeats = answered.reduce((sum, peer) => sum + (peer.machineLimit ?? 0), budget.limit);
+    const mainHealth = yield* mainHealthFor(targetKeys[0] ?? "");
+    const gateFailure = implementationGateFailure({
+      occupied: local.occupied,
+      limit: budget.limit,
+      requested: slotsNeeded,
+      drainsBuffer: local.wakeDrainsBuffer,
+      finishedChanges,
+      mainHealth,
+    });
+    const limit = enforce
+      ? budget.limit
+      : yield* stepCap(targetKeys, workspaceRoot, local.freeCheckSlots, answered);
+    const legacyAllowed = activeCount + slotsNeeded <= limit;
+    yield* Effect.logInfo("repo.admission.decision", {
+      mode: enforce ? "enforce" : "shadow",
+      repoKey: targetKeys[0],
+      occupied: local.occupied,
+      requested: slotsNeeded,
+      budget,
+      finishedChanges,
+      mainHealth,
+      gateFailure,
+      wouldAdmit: gateFailure === null,
+      fleetSeats: lastFleetSeats,
+      ...(enforce ? {} : { legacyAllowed, legacyLimit: limit, legacyCount: activeCount }),
+    });
+    if (enforce)
+      return {
+        allowed: gateFailure === null,
+        activeCount: local.occupied,
+        requestedCount: slotsNeeded,
+        limit,
+        repoKey: targetKeys[0] ?? null,
+        breakdown: [local.entry],
+        ...(gateFailure && { gateFailure }),
+      } satisfies RepoConcurrencyDecision;
     return {
-      allowed: activeCount + slotsNeeded <= limit,
+      allowed: legacyAllowed,
       activeCount,
       requestedCount: slotsNeeded,
       limit,
@@ -940,11 +1045,12 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     }
 
     return yield* Effect.uninterruptibleMask((restore) => {
+      let reservedSeats = 0;
       let reserved: { readonly sharedWith: ThreadId | undefined } | undefined;
       return Effect.gen(function* () {
         const decision = yield* restore(
           withRepoCheckLocks(
-            targetKeys,
+            enforce ? ["machine", ...targetKeys] : targetKeys,
             Effect.uninterruptibleMask((restoreInLock) =>
               Effect.gen(function* () {
                 const evaluated = yield* restoreInLock(
@@ -960,6 +1066,8 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
                   changeInFlightChildren(evaluated.sharesSlotOf, targetKeys, 1);
                   reserved = { sharedWith: evaluated.sharesSlotOf };
                 } else if (evaluated.allowed) {
+                  reservedSeats = evaluated.requestedCount;
+                  machineReservations += reservedSeats;
                   reserveKeys(targetKeys, requestedCount);
                   reserved = { sharedWith: undefined };
                 }
@@ -979,6 +1087,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
             if (reserved?.sharedWith !== undefined) {
               changeInFlightChildren(reserved.sharedWith, targetKeys, -1);
             } else if (reserved !== undefined) releaseKeys(targetKeys, requestedCount);
+            machineReservations -= reservedSeats;
             reserved = undefined;
           }),
         ),
@@ -986,7 +1095,11 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     });
   });
 
-  return RepoConcurrencyAdmission.of({ check, withReservation });
+  return RepoConcurrencyAdmission.of({
+    check,
+    withReservation,
+    lastObservedFleetSeats: Effect.sync(() => lastFleetSeats),
+  });
 });
 
 export const layerLive = (options?: RepoConcurrencyAdmissionOptions) =>

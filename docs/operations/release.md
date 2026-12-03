@@ -157,9 +157,17 @@ The text report ranks the ten files involved in the most failed rebases for the 
 - `speculative`: `ran` (runs that started a speculative pre-check), `reused`, and `rate` (null when none ran).
 - `phases`: for `waitForTurn`, `preWaitCheck`, `underTurnCheck`, `windowsCheck` and `leaseHold`, the `count` of runs that had the phase and its nearest-rank `p50Ms` and `p90Ms` (null when none had it). `leaseHold` is the time a lander holds main's turn.
 
+### Implementation admission
+
+Servers start in shadow mode. Each admission compares the legacy repository cap with two gates and records both decisions in the server log. The machine gate counts occupied implementation seats across local repositories, including starts in progress. Its default limit is the smaller of one seat per two available CPU cores and one seat per 4 GiB of total RAM after reserving 4 GiB. Both counts round down to whole seats. Set `T3CODE_MACHINE_IMPLEMENTATION_SLOTS` to a nonnegative integer on the server to override it, including zero to stop autonomous starts. Restart the server to apply the setting. MemoryAdmission continues checking live pressure.
+
+The repository gate holds new starts when two finished changes are waiting for review or landing, or when main is red. Landing and rework can continue. The capabilities report includes the machine limit and its derivation. The online fleet sum is informational.
+
 The server tunes the per-repository implementation cap from yesterday's `waitForTurn` p50 of each repository's clone and of its linked machines, which publish theirs in `orchestrator_capabilities`, together with the day's fewest free check slots; it keeps the result in `repo-cap-tuning.json` in its state directory. Each machine first adopts the newest decision a linked machine published (the lower cap for the same day), so machines that skipped days do not drift apart.
 
 The tuner makes one decision per completed UTC day and keeps the automatic cap between 3 and 8. An estimated fleet median wait (the landing-count-weighted median of each machine's p50) under 2 minutes, with at least 4 free check slots at every sample that day, raises the cap by two. A wait under 10 minutes with at least 2 free slots at every sample raises it by one when the two-slot criteria are unmet. An estimated median wait over 60 minutes lowers the cap by two, and a wait over 30 minutes through 60 minutes lowers it by one.
+
+After seven days of shadow data, compare refusals with the actual review and landing queue. Set `T3CODE_IMPLEMENTATION_ADMISSION=enforce` on the server first. Observe it for 48 hours for OOMs, gate p95 within 15% of baseline, and any increase in conflict retries before enabling workstations. Unset the switch and restart to resume shadow mode.
 
 ## Repository capacity replay
 

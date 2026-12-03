@@ -2657,6 +2657,22 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
   for (const [id, pullRequest] of [
     ["wake:pr-watched", { ...link(1), watch }],
     ["wake:pr-unwatched", link(2)],
+    ["wake:pr-ready", { ...link(5), snapshot: { ...merged, state: "open" as const } }],
+    [
+      "wake:pr-draft",
+      { ...link(6), snapshot: { ...merged, state: "open" as const, isDraft: true } },
+    ],
+    [
+      "wake:pr-rework",
+      {
+        ...link(7),
+        snapshot: {
+          ...merged,
+          state: "open" as const,
+          reviewDecision: "changes-requested" as const,
+        },
+      },
+    ],
     ["wake:pr-merged", { ...link(3), watch, snapshot: merged }],
     ["wake:pr-dismissed", { ...link(4), watch, source: "stack-dismissed" as const }],
   ] as const) {
@@ -2670,6 +2686,7 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
     });
   }
 
+  assert.deepEqual(yield* store.getThreadsAwaitingLanding, [ThreadId.make("wake:pr-ready")]);
   assert.deepEqual(
     (yield* store.getRepoCapacityWorktrees())
       .filter((thread) => thread.wakeReason !== null)

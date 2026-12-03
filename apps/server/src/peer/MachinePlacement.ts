@@ -1,3 +1,4 @@
+import { deriveMachineBudget } from "./ImplementationGates.ts";
 import * as NodeOS from "node:os";
 import type { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
@@ -31,6 +32,7 @@ import {
   readMachineCheckPolicy,
 } from "@t3tools/shared/machineCheckPolicy";
 import * as DateTime from "effect/DateTime";
+import * as Config from "effect/Config";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -53,6 +55,14 @@ import {
   isLandingOrCheckCommand,
   isNonImplementationThread,
 } from "./ThreadIntent.ts";
+
+const hostBudget = deriveMachineBudget(NodeOS.totalmem(), NodeOS.availableParallelism());
+export const readImplementationBudget = Config.String("T3CODE_MACHINE_IMPLEMENTATION_SLOTS").pipe(
+  Effect.map((override) =>
+    deriveMachineBudget(hostBudget.totalMemoryBytes, hostBudget.cores, override),
+  ),
+  Effect.orElseSucceed(() => hostBudget),
+);
 
 const PEER_PLACEMENT_PROBE_TIMEOUT = Duration.seconds(5);
 class LandingCheckoutProbeError extends Schema.TaggedError<LandingCheckoutProbeError>()(
@@ -78,7 +88,8 @@ export interface ReadLocalCapacityDeps {
     Pick<
       ProjectionStore.ProjectionStoreV2["Service"],
       "getActiveTurnWorkspaces" | "getOpenCommandTasks" | "getThread" | "getRepoCapacityWorktrees"
-    >
+    > &
+      Partial<Pick<ProjectionStore.ProjectionStoreV2["Service"], "getThreadsAwaitingLanding">>
   >;
   readonly projects: Pick<ProjectService.ProjectService["Service"], "getWithRepositoryIdentity">;
   readonly targetRepoKeys?: ReadonlyArray<string>;
@@ -243,6 +254,7 @@ function landingUnitSlots(childrenByHead: ReadonlyMap<ThreadId, number>): number
 }
 
 export interface LocalCapacityWithUnits {
+  readonly wakeDrainsBuffer: boolean;
   readonly capacity: OrchestratorMcpMachineCapacity;
   /** Each counted landing unit on this machine by its landing chat, with its counted children; kept off the wire. */
   readonly unitChildrenByHead: ReadonlyMap<ThreadId, number>;
@@ -298,6 +310,9 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
     const readShortage = fallbackOnNonInterrupt(deps.memoryAdmission.shortage, () => null);
 
     const readProjectionCounts = Effect.gen(function* () {
+      let occupiedImplementationSeats = 0;
+      const finishedChangesByRepo: Record<string, number> = {};
+      const finishedThreadIds = new Set<ThreadId>();
       let activeThreads = 0;
       let activeLandingCommands = 0;
       const activeImplementationThreadsByRepo: Record<string, number> = {};
@@ -309,6 +324,9 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
 
       if (Option.isNone(deps.projections)) {
         return {
+          occupiedImplementationSeats,
+          finishedChangesByRepo,
+          finishedThreadIds,
           activeThreads,
           activeLandingCommands,
           activeImplementationThreadsByRepo,
@@ -319,11 +337,15 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
       }
 
       const store = deps.projections.value;
-      const [activeWorkspaces, openCommands, worktrees] = yield* Effect.all(
+      const [activeWorkspaces, openCommands, worktrees, awaitingLanding] = yield* Effect.all(
         [
           fallbackOnNonInterrupt(store.getActiveTurnWorkspaces(), () => []),
           fallbackOnNonInterrupt(store.getOpenCommandTasks, () => []),
           fallbackOnNonInterrupt(store.getRepoCapacityWorktrees(), () => []),
+          fallbackOnNonInterrupt(
+            Effect.suspend(() => store.getThreadsAwaitingLanding ?? Effect.succeed([])),
+            () => [],
+          ),
         ],
         { concurrency: "unbounded" },
       );
@@ -338,6 +360,36 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
           (isLandingOrCheckCommand(command) || isCheckOrTestCommand(command)),
       ).length;
       const landingCommands = liveCommands.filter((task) => isLandingOrCheckCommand(task.command));
+      for (const id of awaitingLanding) finishedThreadIds.add(id);
+      for (const command of landingCommands) {
+        if (isLandCommand(command.command)) finishedThreadIds.add(command.parentThreadId);
+      }
+      const finishedByProject = new Map<ProjectId, Set<ThreadId>>();
+      const readThread = (id: ThreadId) => fallbackOnNonInterrupt(store.getThread(id), () => null);
+      yield* Effect.forEach(
+        [...finishedThreadIds],
+        (id) =>
+          Effect.gen(function* () {
+            const thread = yield* readThread(id);
+            if (!thread || thread.archivedAt != null || thread.deletedAt != null) return;
+            const unit = (yield* landingUnitHead(thread, readThread)) ?? id;
+            const units = finishedByProject.get(thread.projectId) ?? new Set<ThreadId>();
+            units.add(unit);
+            finishedThreadIds.add(unit);
+            finishedByProject.set(thread.projectId, units);
+          }),
+        { concurrency: 4, discard: true },
+      );
+      for (const [projectId, units] of finishedByProject) {
+        const project = yield* fallbackOnNonInterrupt(
+          deps.projects.getWithRepositoryIdentity(projectId),
+          () => Option.none(),
+        );
+        if (Option.isNone(project) || !project.value.repositoryIdentity) continue;
+        for (const key of repositoryKeysOf(project.value.repositoryIdentity)) {
+          finishedChangesByRepo[key] = (finishedChangesByRepo[key] ?? 0) + units.size;
+        }
+      }
 
       const turningThreadIds = new Set(activeWorkspaces.map((workspace) => workspace.threadId));
       const commandThreadIds = new Set(liveCommands.map((command) => command.parentThreadId));
@@ -486,6 +538,8 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
         const implementationCountByProject = new Map<ProjectId, number>(
           [...unitsByProject].map(([projectId, units]) => [projectId, landingUnitSlots(units)]),
         );
+        for (const count of implementationCountByProject.values())
+          occupiedImplementationSeats += count;
         // Counted after the others, so its slot is the difference it makes to its own unit.
         if (woken != null) {
           addToUnit(woken.threadId, woken.thread.projectId, woken.head);
@@ -509,6 +563,9 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
       }
 
       return {
+        occupiedImplementationSeats,
+        finishedChangesByRepo,
+        finishedThreadIds,
         activeThreads,
         activeLandingCommands,
         activeImplementationThreadsByRepo,
@@ -536,7 +593,13 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
     const loadPerCore = hostMetrics.loadAverage1m / Math.max(1, hostMetrics.cpuCores);
 
     return {
+      wakeDrainsBuffer:
+        deps.wakeThreadId !== undefined &&
+        projectionCounts.finishedThreadIds.has(deps.wakeThreadId),
       capacity: {
+        implementationBudget: yield* readImplementationBudget,
+        occupiedImplementationSeats: projectionCounts.occupiedImplementationSeats,
+        finishedChangesByRepo: projectionCounts.finishedChangesByRepo,
         loadAverage1m: hostMetrics.loadAverage1m,
         cpuCores: hostMetrics.cpuCores,
         loadPerCore,

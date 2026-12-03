@@ -492,7 +492,79 @@ describe("wakesIdleImplementationThread", () => {
   });
 });
 
+const gateSettings = (mode: "enforce" | "shadow", seats: number) =>
+  ConfigProvider.layer(
+    ConfigProvider.fromEnv({
+      env: {
+        T3CODE_IMPLEMENTATION_ADMISSION: mode,
+        T3CODE_MACHINE_IMPLEMENTATION_SLOTS: String(seats),
+      },
+    }),
+  );
+
 describe("RepoConcurrencyAdmission.check", () => {
+  it.effect("admits the same local batch with zero or three reachable peers", () =>
+    Effect.gen(function* () {
+      for (const reachable of [0, 3]) {
+        const links = Array.from({ length: reachable }, (_, i) =>
+          makeLink(EnvironmentId.make(`env:busy-${i}`)),
+        );
+        const layer = makeAdmissionLayer({
+          peerLinks: links,
+          onPeerCall: () =>
+            Effect.succeed({
+              capacity: {
+                activeImplementationThreadsByRepo: { "github.com/gigazoro/codeship": 100 },
+                finishedChangesByRepo: {},
+              },
+            }),
+        }).pipe(Layer.provide(gateSettings("enforce", 2)));
+        yield* Effect.gen(function* () {
+          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+          assert.isTrue(
+            (yield* admission.check({ projectId: TARGET_PROJECT_ID, requestedCount: 2 })).allowed,
+          );
+          assert.isFalse(
+            (yield* admission.check({ projectId: TARGET_PROJECT_ID, requestedCount: 3 })).allowed,
+          );
+        }).pipe(Effect.provide(layer));
+      }
+    }),
+  );
+
+  it.effect("shadows a full landing buffer and refuses new work when enforcement is enabled", () =>
+    Effect.gen(function* () {
+      for (const mode of ["shadow", "enforce"] as const) {
+        const layer = makeAdmissionLayer({
+          peerLinks: [makeLink(PEER_A_ID)],
+          onPeerCall: () =>
+            Effect.succeed({
+              capacity: {
+                activeImplementationThreadsByRepo: {},
+                finishedChangesByRepo: { "github.com/gigazoro/codeship": 2 },
+              },
+            }),
+        }).pipe(Layer.provide(gateSettings(mode, 8)));
+        const result = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission.use((service) =>
+          service.check({ projectId: TARGET_PROJECT_ID }),
+        ).pipe(Effect.provide(layer));
+        assert.equal(result.allowed, mode === "shadow");
+      }
+    }),
+  );
+
+  it.effect("reserves machine seats across repositories and releases them on completion", () =>
+    Effect.gen(function* () {
+      const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+      const first = yield* admission.withReservation({ projectId: TARGET_PROJECT_ID }, () =>
+        admission.withReservation({ projectId: OTHER_PROJECT_ID }, () => Effect.die("overbooked")),
+      );
+      assert.isTrue(first.admitted);
+      if (first.admitted) assert.isFalse(first.value.admitted);
+      assert.isTrue((yield* admission.check({ projectId: OTHER_PROJECT_ID })).allowed);
+    }).pipe(Effect.provide(makeAdmissionLayer({}).pipe(Layer.provide(gateSettings("enforce", 1))))),
+  );
+
   it.effect(
     "counts local + peer implementation/landing threads across alias keys without double-counting and ignores read-only, archived, or other-repo threads",
     () =>

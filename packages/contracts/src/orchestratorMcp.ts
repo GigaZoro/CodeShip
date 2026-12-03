@@ -1267,6 +1267,19 @@ export const OrchestratorMcpMachineCapacity = Schema.Struct({
   availableMemoryBytes: Schema.NullOr(Schema.Finite),
   totalMemoryBytes: Schema.NullOr(Schema.Finite),
   memoryShort: Schema.Boolean,
+  implementationBudget: Schema.optional(
+    Schema.Struct({
+      totalMemoryBytes: NonNegativeInt,
+      cores: NonNegativeInt,
+      memorySeats: NonNegativeInt,
+      cpuSeats: NonNegativeInt,
+      override: Schema.NullOr(NonNegativeInt),
+      limit: NonNegativeInt,
+    }),
+  ),
+  lastObservedFleetSeats: Schema.optional(NonNegativeInt),
+  occupiedImplementationSeats: Schema.optional(NonNegativeInt),
+  finishedChangesByRepo: Schema.optional(Schema.Record(Schema.String, NonNegativeInt)),
   activeImplementationThreadsByRepo: Schema.optional(Schema.Record(Schema.String, NonNegativeInt)),
   implementationSlotHoldersByRepo: Schema.optional(
     Schema.Record(Schema.String, Schema.Array(OrchestratorMcpImplementationSlotHolder)),

@@ -4723,7 +4723,16 @@ const make = Effect.gen(function* () {
               redeemUsageResets: settings.redeemUsageResets,
             }
           : {}),
-        capacity,
+        capacity: {
+          ...capacity,
+          ...(Option.isSome(repoConcurrencyAdmission) &&
+          repoConcurrencyAdmission.value.lastObservedFleetSeats
+            ? {
+                lastObservedFleetSeats:
+                  yield* repoConcurrencyAdmission.value.lastObservedFleetSeats,
+              }
+            : {}),
+        },
         features: {
           appOwnedSubagents: true,
           asyncPolling: true,

@@ -1028,6 +1028,10 @@ export interface ProjectionStoreV2Shape {
     ReadonlyArray<{ readonly parentThreadId: ThreadId; readonly taskId: NodeId }>,
     ProjectionStoreV2Error
   >;
+  readonly getThreadsAwaitingLanding: Effect.Effect<
+    ReadonlyArray<ThreadId>,
+    ProjectionStoreSetupError
+  >;
   readonly getOpenCommandTasks: Effect.Effect<
     ReadonlyArray<ProjectionOpenCommandTask>,
     ProjectionStoreV2Error
@@ -11045,6 +11049,31 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
     );
 
+    const getThreadsAwaitingLanding = sql<{ thread_id: string }>`
+      SELECT t.thread_id FROM orchestration_v2_projection_threads AS t
+      WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
+        AND json_extract(t.payload_json, '$.settledOverride') IS NOT 'settled'
+        AND json_extract(t.payload_json, '$.settledAt') IS NULL
+        AND (
+          EXISTS (
+            SELECT 1 FROM json_each(t.payload_json, '$.pullRequests') AS link
+            WHERE json_extract(link.value, '$.source') IS NOT 'stack-dismissed'
+              AND json_extract(link.value, '$.snapshot.state') = 'open'
+              AND json_extract(link.value, '$.snapshot.isDraft') = 0
+              AND json_extract(link.value, '$.snapshot.reviewDecision') IS NOT 'changes-requested'
+          )
+          OR EXISTS (
+            SELECT 1 FROM orchestration_v2_projection_subagents AS review
+            WHERE review.thread_id = t.thread_id
+              AND (json_type(review.payload_json, '$.review') = 'object' OR json_extract(review.payload_json, '$.workflowRole') = 'review')
+              AND review.status IN ('pending', 'running', 'waiting', 'completed')
+              AND julianday(review.updated_at) >= julianday('now', '-2 hours')
+          )
+        )
+    `.pipe(
+      Effect.map((rows) => rows.map((row) => ThreadId.make(row.thread_id))),
+      Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
+    );
     const getOpenCommandTasks: ProjectionStoreV2Shape["getOpenCommandTasks"] = sql<{
       readonly thread_id: string;
       readonly subagent_id: string;
@@ -12253,6 +12282,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getActiveTurnWorkspaces: readOnReader(getActiveTurnWorkspaces),
       getRepoCapacityWorktrees: readOnReader(getRepoCapacityWorktrees),
       getOpenRemoteDelegatedTasks: getOpenRemoteDelegatedTasks.pipe(NodeSqliteClient.readOnly),
+      getThreadsAwaitingLanding: getThreadsAwaitingLanding.pipe(NodeSqliteClient.readOnly),
       getOpenCommandTasks: getOpenCommandTasks.pipe(NodeSqliteClient.readOnly),
       getThreadProjection: readOnReader(getThreadProjection),
       getTurnStartContext: readOnReader(getTurnStartContext),
