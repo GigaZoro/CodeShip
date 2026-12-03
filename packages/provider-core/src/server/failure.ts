@@ -140,24 +140,40 @@ const REQUEST_TOO_LARGE_REASON = /\b(?:Request Entity|Payload|Content) Too Large
 const REQUEST_TOO_LARGE_MESSAGE =
   "This thread's request is too large for the provider (HTTP 413), so retrying fails the same way. Start a fresh session with /clear, or continue in a new thread.";
 
+/**
+ * Stable codes of the generic failures below, and of a handoff whose delivery is uncertain.
+ * Consumers (Chat Doctor reads them from stored failures) classify by these instead of the
+ * message prose, which may be reworded. `*_failed` and `event_stream_closed` advise a retry
+ * first; `open_session_failed` needs the provider setup fixed first.
+ */
+export const TURN_START_FAILED_FAILURE_CODE = "turn_start_failed";
+export const EVENT_STREAM_CLOSED_FAILURE_CODE = "event_stream_closed";
+export const OPEN_SESSION_FAILED_FAILURE_CODE = "open_session_failed";
+export const RESUME_THREAD_FAILED_FAILURE_CODE = "resume_thread_failed";
+export const CONTEXT_HANDOFF_DELIVERY_UNCERTAIN_FAILURE_CODE = "context_handoff_delivery_uncertain";
+
 const PROVIDER_FAILURE_CATEGORIES: Partial<
-  Record<string, { readonly summary: string; readonly guidance: string }>
+  Record<string, { readonly summary: string; readonly guidance: string; readonly code: string }>
 > = {
   ProviderAdapterTurnStartError: {
     summary: "The provider could not start this turn",
     guidance: "Retry the turn; if it keeps failing, check the provider setup and server logs.",
+    code: TURN_START_FAILED_FAILURE_CODE,
   },
   ProviderAdapterEventStreamError: {
     summary: "The provider event stream closed unexpectedly",
     guidance: "Retry the turn; if it keeps failing, check the provider and server logs.",
+    code: EVENT_STREAM_CLOSED_FAILURE_CODE,
   },
   ProviderAdapterOpenSessionError: {
     summary: "The provider session could not be opened",
     guidance: "Check that the provider is installed and signed in, then retry the turn.",
+    code: OPEN_SESSION_FAILED_FAILURE_CODE,
   },
   ProviderAdapterResumeThreadError: {
     summary: "The provider conversation could not be resumed",
     guidance: "Retry the turn; if it keeps failing, check the provider and server logs.",
+    code: RESUME_THREAD_FAILED_FAILURE_CODE,
   },
 };
 
@@ -201,6 +217,8 @@ function curatedCauseMessages(cause: unknown): {
   readonly failure?: OrchestrationV2ProviderFailure;
   readonly known: string | undefined;
   readonly category: string | undefined;
+  readonly knownCode?: string;
+  readonly categoryCode?: string;
   readonly reason?: string;
   readonly processExited?: true;
 } {
@@ -346,6 +364,7 @@ function curatedCauseMessages(cause: unknown): {
           return {
             known:
               "T3.CodeShip could not confirm whether conversation history reached the provider. Retry the turn to recover the session.",
+            knownCode: CONTEXT_HANDOFF_DELIVERY_UNCERTAIN_FAILURE_CODE,
             category: categoryMessage(),
           };
         case "ProviderAdapterProtocolError": {
@@ -369,7 +388,12 @@ function curatedCauseMessages(cause: unknown): {
       break;
     }
   }
-  return { known: undefined, category: categoryMessage(), ...(reason ? { reason } : {}) };
+  return {
+    known: undefined,
+    category: categoryMessage(),
+    ...(category === undefined ? {} : { categoryCode: category.code }),
+    ...(reason ? { reason } : {}),
+  };
 }
 
 // Only the structured status; stderr and the spawner cause can carry provider output.
@@ -589,7 +613,14 @@ export function makeProviderFailure(input: {
         : undefined
       : boundedDetail(input.detail);
   const message = boundedText(rawMessage, MAX_PROVIDER_FAILURE_MESSAGE_LENGTH);
-  const rawCode = input.code ?? stringField(input.cause, "code") ?? null;
+  // The curated code names the message used, so it applies only when that message is.
+  const curatedCode =
+    input.message !== undefined || requestTooLarge
+      ? undefined
+      : curated.known !== undefined
+        ? curated.knownCode
+        : curated.categoryCode;
+  const rawCode = input.code ?? stringField(input.cause, "code") ?? curatedCode ?? null;
   const code =
     rawCode === null ? null : boundedText(rawCode, MAX_PROVIDER_FAILURE_CODE_LENGTH) || null;
   const verificationUrl = Option.getOrUndefined(decodeVerificationUrl(input.verificationUrl));

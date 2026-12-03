@@ -6043,7 +6043,7 @@ effectIt.effect.each([
     pause: undefined,
     sinceWakeMs: 30_000,
     class: "provider_error",
-    code: null,
+    code: "turn_start_failed",
   },
   {
     case: "10 minutes after a wake",
@@ -6052,7 +6052,7 @@ effectIt.effect.each([
     pause: undefined,
     sinceWakeMs: 10 * 60_000,
     class: "provider_error",
-    code: null,
+    code: "turn_start_failed",
   },
   {
     case: "30 seconds after a wake, for a reason the provider named",
@@ -6061,7 +6061,7 @@ effectIt.effect.each([
     pause: undefined,
     sinceWakeMs: 30_000,
     class: "provider_error",
-    code: null,
+    code: "turn_start_failed",
   },
   // Explained, but MCP servers reconnecting after a wake miss the registration deadline.
   {
@@ -6127,7 +6127,7 @@ effectIt.effect.each([
     pause: undefined,
     sinceWakeMs: 30_000,
     class: "provider_error",
-    code: null,
+    code: "turn_start_failed",
   },
   {
     case: "across a sleep, for a launch argument the user must fix",

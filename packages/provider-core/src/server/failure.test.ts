@@ -393,6 +393,31 @@ it("does not expose defect text nested inside a known error category", () => {
   assert.isBelow(failure.message.length, MAX_PROVIDER_FAILURE_MESSAGE_LENGTH);
 });
 
+it("gives each generic category failure and an uncertain handoff a stable code", () => {
+  const codeOf = (cause: unknown, message?: string) => makeProviderFailure({ cause, message }).code;
+  assert.equal(codeOf({ _tag: "ProviderAdapterTurnStartError" }), "turn_start_failed");
+  assert.equal(codeOf({ _tag: "ProviderAdapterEventStreamError" }), "event_stream_closed");
+  assert.equal(codeOf({ _tag: "ProviderAdapterOpenSessionError" }), "open_session_failed");
+  assert.equal(codeOf({ _tag: "ProviderAdapterResumeThreadError" }), "resume_thread_failed");
+  assert.equal(
+    codeOf({ _tag: "ContextHandoffDeliveryUncertainError" }),
+    "context_handoff_delivery_uncertain",
+  );
+  assert.equal(
+    codeOf({ _tag: "ProviderAdapterTurnStartError", cause: { _tag: "ContextHandoffBudgetError" } }),
+    null,
+  );
+  assert.equal(codeOf({ _tag: "ProviderAdapterTurnStartError" }, "Caller text"), null);
+  assert.equal(
+    makeProviderFailure({ cause: { _tag: "ProviderAdapterTurnStartError" }, code: "own" }).code,
+    "own",
+  );
+  assert.equal(
+    codeOf({ _tag: "ProviderAdapterTurnStartError", code: "ignored-nested" }),
+    "ignored-nested",
+  );
+});
+
 it("handles cyclic causes and throwing accessors", () => {
   const cyclic: { message: string; cause?: unknown } = {
     message: "Provider disconnected. Retry the turn.",
