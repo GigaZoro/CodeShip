@@ -273,7 +273,8 @@ describe("a reboot after an automatic update", () => {
   const startWithReboot = Effect.fn("test.start_with_reboot")(function* (
     reboot: {
       readonly pending: boolean;
-      readonly afterInstall: boolean;
+      /** How long this start waits for the reboot; `undefined` to activate now. */
+      readonly afterInstall: Duration.Duration | undefined;
       /** The launcher's answer to this start. */
       readonly outcome?: ServerSelfUpdateOutcome;
     },
@@ -315,7 +316,7 @@ describe("a reboot after an automatic update", () => {
   });
 
   it.effect("resumes held work before the trial when no reboot is pending", () =>
-    startWithReboot({ pending: false, afterInstall: false }, ({ steps, ready }) =>
+    startWithReboot({ pending: false, afterInstall: undefined }, ({ steps, ready }) =>
       Effect.gen(function* () {
         yield* Fiber.join(ready);
         assert.deepEqual(steps, [
@@ -329,7 +330,7 @@ describe("a reboot after an automatic update", () => {
   );
 
   it.effect("holds queued runs and delegated tasks until the reboot is settled", () =>
-    startWithReboot({ pending: true, afterInstall: false }, ({ steps, ready }) =>
+    startWithReboot({ pending: true, afterInstall: undefined }, ({ steps, ready }) =>
       Effect.gen(function* () {
         yield* Fiber.join(ready);
         assert.deepEqual(steps, [
@@ -349,31 +350,35 @@ describe("a reboot after an automatic update", () => {
       targetVersion: "0.0.2",
       status: "committed",
     };
-    return startWithReboot({ pending: true, afterInstall: false, outcome }, ({ outcomes, ready }) =>
-      Effect.gen(function* () {
-        yield* Fiber.join(ready);
-        assert.deepEqual(outcomes, [outcome]);
-      }),
+    return startWithReboot(
+      { pending: true, afterInstall: undefined, outcome },
+      ({ outcomes, ready }) =>
+        Effect.gen(function* () {
+          yield* Fiber.join(ready);
+          assert.deepEqual(outcomes, [outcome]);
+        }),
     );
   });
 
-  it.effect("waits for the reboot, then withdraws it and starts the held work", () =>
-    startWithReboot({ pending: true, afterInstall: true }, ({ steps, ready }) =>
-      Effect.gen(function* () {
-        const limit = Duration.toMillis(MachineReboot.REBOOT_STOP_LIMIT);
-        yield* TestClock.adjust(limit - 1);
-        assert.deepEqual(steps, ["prepare trial", "reboot after install"]);
-        yield* TestClock.adjust(1);
-        yield* Fiber.join(ready);
-        assert.deepEqual(steps, [
-          "prepare trial",
-          "reboot after install",
-          "withdraw reboot",
-          "recover delegated tasks",
-          "resume queued runs",
-        ]);
-      }),
-    ),
+  it.effect(
+    "waits what is left of the reboot wait, then withdraws it and starts the held work",
+    () =>
+      startWithReboot({ pending: true, afterInstall: Duration.minutes(2) }, ({ steps, ready }) =>
+        Effect.gen(function* () {
+          const limit = Duration.toMillis(Duration.minutes(2));
+          yield* TestClock.adjust(limit - 1);
+          assert.deepEqual(steps, ["prepare trial", "reboot after install"]);
+          yield* TestClock.adjust(1);
+          yield* Fiber.join(ready);
+          assert.deepEqual(steps, [
+            "prepare trial",
+            "reboot after install",
+            "withdraw reboot",
+            "recover delegated tasks",
+            "resume queued runs",
+          ]);
+        }),
+      ),
   );
 });
 

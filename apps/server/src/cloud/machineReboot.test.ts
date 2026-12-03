@@ -3,11 +3,13 @@ import { describe, expect, it } from "@effect/vitest";
 import type { ServerSelfUpdateOutcome } from "@t3tools/contracts/serverUpdate";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Logger from "effect/Logger";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -59,6 +61,24 @@ const makeHarness = Effect.fn("test.make_machine_reboot_harness")(function* (
   const calls: Array<ReadonlyArray<string>> = [];
   const lines: Array<ReadonlyArray<unknown>> = [];
   const helperStarted = yield* Deferred.make<void>();
+  const requestPath = path.join(dir, "runtime", "automatic-update-reboot.json");
+  /** Set to make the next write of the reboot request fail, as on a full disk. */
+  const failRequestWrite = { next: false };
+  const serverFs = FileSystem.FileSystem.of({
+    ...fs,
+    rename: (fromPath, toPath) => {
+      if (!failRequestWrite.next || toPath !== requestPath) return fs.rename(fromPath, toPath);
+      failRequestWrite.next = false;
+      return Effect.fail(
+        PlatformError.systemError({
+          _tag: "Unknown",
+          module: "FileSystem",
+          method: "rename",
+          description: "Forced reboot request write failure.",
+        }),
+      );
+    },
+  });
   const runner = ProcessRunner.ProcessRunner.of({
     run: (input) =>
       Effect.gen(function* () {
@@ -91,6 +111,7 @@ const makeHarness = Effect.fn("test.make_machine_reboot_harness")(function* (
     MachineReboot.make(paths).pipe(
       Effect.provideService(HostProcess.Platform, options.platform ?? "linux"),
       Effect.provideService(ProcessRunner.ProcessRunner, runner),
+      Effect.provideService(FileSystem.FileSystem, serverFs),
       Effect.provide(ServerConfig.layerTest(dir, dir)),
     );
   const reboot = yield* startServer();
@@ -104,12 +125,14 @@ const makeHarness = Effect.fn("test.make_machine_reboot_harness")(function* (
         ]),
       ),
     );
-  const requestPath = path.join(dir, "runtime", "automatic-update-reboot.json");
   const setBootId = (id: string) => fs.writeFileString(paths.bootId, `${id}\n`);
   const writeRequest = (request: unknown) =>
     fs
       .makeDirectory(path.dirname(requestPath), { recursive: true })
       .pipe(Effect.andThen(fs.writeFileString(requestPath, JSON.stringify(request))));
+  const readRequest = fs
+    .readFileString(requestPath)
+    .pipe(Effect.map((contents): unknown => JSON.parse(contents)));
   return {
     reboot,
     startServer,
@@ -121,6 +144,8 @@ const makeHarness = Effect.fn("test.make_machine_reboot_harness")(function* (
     fs,
     setBootId,
     writeRequest,
+    readRequest,
+    failRequestWrite,
   };
 });
 
@@ -231,12 +256,14 @@ it.layer(NodeServices.layer)("machine reboot", (it) => {
         const h = yield* makeHarness({ exit: MachineReboot.REBOOT_HELPER_EXIT.rebooting });
         yield* h.reboot.rebootAfterUpdate(packageJson.version);
         expect(yield* h.reboot.rebootPending).toBe(true);
-        expect(yield* h.reboot.rebootAfterInstall(committed)).toBe(true);
+        expect(yield* h.reboot.rebootAfterInstall(committed)).toEqual(
+          MachineReboot.REBOOT_STOP_LIMIT,
+        );
         expect(h.calls).toHaveLength(1);
 
         yield* h.setBootId("boot-2");
         expect(yield* h.reboot.rebootPending).toBe(false);
-        expect(yield* h.reboot.rebootAfterInstall(committed)).toBe(false);
+        expect(yield* h.reboot.rebootAfterInstall(committed)).toBeUndefined();
         expect(h.calls).toHaveLength(1);
         expect(yield* h.fs.exists(h.requestPath)).toBe(false);
       }),
@@ -262,7 +289,7 @@ it.layer(NodeServices.layer)("machine reboot", (it) => {
         yield* Fiber.interrupt(trial);
         const next = yield* h.startServer();
         expect(yield* next.rebootPending).toBe(true);
-        expect(yield* next.rebootAfterInstall(committed)).toBe(waits);
+        expect((yield* next.rebootAfterInstall(committed)) !== undefined).toBe(waits);
         // It asks the helper again, which waits for the first run's lock.
         expect(h.calls).toHaveLength(2);
         expect(yield* h.fs.exists(h.requestPath)).toBe(waits);
@@ -278,7 +305,7 @@ it.layer(NodeServices.layer)("machine reboot", (it) => {
           // What the trial left when the launcher stopped it before it started the helper.
           yield* h.writeRequest({ targetVersion: packageJson.version, bootId: "boot-1" });
           const next = yield* h.startServer();
-          expect(yield* next.rebootAfterInstall(committed)).toBe(false);
+          expect(yield* next.rebootAfterInstall(committed)).toBeUndefined();
           expect(h.calls).toHaveLength(1);
           expect(yield* h.fs.exists(h.requestPath)).toBe(false);
         }),
@@ -299,7 +326,7 @@ it.layer(NodeServices.layer)("machine reboot", (it) => {
         const h = yield* makeHarness({ exit: MachineReboot.REBOOT_HELPER_EXIT.rebooting });
         yield* h.reboot.rebootAfterUpdate(packageJson.version);
         const next = yield* h.startServer();
-        expect(yield* next.rebootAfterInstall(outcome)).toBe(false);
+        expect(yield* next.rebootAfterInstall(outcome)).toBeUndefined();
         expect(h.calls).toEqual([]);
         expect(yield* h.fs.exists(h.requestPath)).toBe(false);
       }),
@@ -311,11 +338,99 @@ it.layer(NodeServices.layer)("machine reboot", (it) => {
         Effect.gen(function* () {
           const h = yield* makeHarness({ exit: MachineReboot.REBOOT_HELPER_EXIT.rebooting });
           yield* h.reboot.rebootAfterUpdate(packageJson.version);
-          expect(yield* h.reboot.rebootAfterInstall(committed)).toBe(true);
+          expect(yield* h.reboot.rebootAfterInstall(committed)).toEqual(
+            MachineReboot.REBOOT_STOP_LIMIT,
+          );
           const next = yield* h.startServer();
-          expect(yield* next.rebootAfterInstall(committed)).toBe(true);
+          expect(yield* next.rebootAfterInstall(committed)).toEqual(
+            MachineReboot.REBOOT_STOP_LIMIT,
+          );
           expect(h.calls).toHaveLength(1);
         }),
+    );
+
+    it.effect(
+      "servers replacing the one that waits share its wait instead of starting another",
+      () =>
+        Effect.gen(function* () {
+          const h = yield* makeHarness({ exit: MachineReboot.REBOOT_HELPER_EXIT.rebooting });
+          yield* TestClock.setTime(1_000_000);
+          yield* h.reboot.rebootAfterUpdate(packageJson.version);
+          expect(yield* h.reboot.rebootAfterInstall(committed)).toEqual(
+            MachineReboot.REBOOT_STOP_LIMIT,
+          );
+          // The launcher replaces the waiting server two minutes in.
+          yield* TestClock.adjust(Duration.minutes(2));
+          const next = yield* h.startServer();
+          expect(yield* next.rebootAfterInstall(committed)).toEqual(Duration.minutes(3));
+          // And replaces that one when the first wait is over: it activates at the first deadline.
+          yield* TestClock.adjust(Duration.minutes(3));
+          const last = yield* h.startServer();
+          expect(yield* last.rebootAfterInstall(committed)).toBeUndefined();
+          expect(h.calls).toHaveLength(1);
+          expect(yield* h.fs.exists(h.requestPath)).toBe(false);
+        }),
+    );
+
+    it.effect("a server that replaces one waiting on an earlier reboot shares its wait", () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness({
+          exit: ["hang", MachineReboot.REBOOT_HELPER_EXIT.rebootedRecently],
+        });
+        yield* h.reboot.rebootAfterUpdate(packageJson.version);
+        const trial = yield* Effect.forkChild(h.reboot.rebootAfterInstall(committed));
+        yield* Deferred.await(h.helperStarted);
+        yield* Fiber.interrupt(trial);
+        const second = yield* h.startServer();
+        expect(yield* second.rebootAfterInstall(committed)).toEqual(
+          MachineReboot.REBOOT_STOP_LIMIT,
+        );
+        yield* TestClock.adjust(Duration.minutes(4));
+        const third = yield* h.startServer();
+        expect(yield* third.rebootAfterInstall(committed)).toEqual(Duration.minutes(1));
+        expect(h.calls).toHaveLength(2);
+      }),
+    );
+
+    it.effect.each([
+      { name: "is over", waitUntilMillis: 1_000_000 - 1 },
+      {
+        name: "is further off than the whole limit, as after the clock went back",
+        waitUntilMillis: 1_000_000 + Duration.toMillis(MachineReboot.REBOOT_STOP_LIMIT) + 1,
+      },
+    ])(
+      "a server activates at once when the wait an earlier start began $name",
+      ({ waitUntilMillis }) =>
+        Effect.gen(function* () {
+          const h = yield* makeHarness({ exit: MachineReboot.REBOOT_HELPER_EXIT.rebooting });
+          yield* TestClock.setTime(1_000_000);
+          yield* h.writeRequest({
+            targetVersion: packageJson.version,
+            bootId: "boot-1",
+            helper: "rebooting",
+            waitUntilMillis,
+          });
+          expect(yield* h.logged(h.reboot.rebootAfterInstall(committed))).toBeUndefined();
+          expect(h.lines.map(([level, message]) => [level, message])).toEqual([
+            ["Warn", "Automatic update reboot did not stop an earlier start."],
+          ]);
+          expect(h.calls).toEqual([]);
+          expect(yield* h.fs.exists(h.requestPath)).toBe(false);
+        }),
+    );
+
+    it.effect("starts as usual without running the helper when it cannot record the run", () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness({ exit: MachineReboot.REBOOT_HELPER_EXIT.rebooting });
+        yield* h.reboot.rebootAfterUpdate(packageJson.version);
+        h.failRequestWrite.next = true;
+        expect(yield* h.logged(h.reboot.rebootAfterInstall(committed))).toBeUndefined();
+        expect(h.lines.map(([level, message]) => [level, message])).toEqual([
+          ["Warn", "Automatic update could not record its reboot."],
+        ]);
+        expect(h.calls).toEqual([]);
+        expect(yield* h.fs.exists(h.requestPath)).toBe(false);
+      }),
     );
 
     it.effect("drops a request the machine rebooted after, before the new version started", () =>
@@ -325,7 +440,7 @@ it.layer(NodeServices.layer)("machine reboot", (it) => {
         yield* h.setBootId("boot-2");
         const next = yield* h.startServer();
         expect(yield* next.rebootPending).toBe(false);
-        expect(yield* next.rebootAfterInstall(committed)).toBe(false);
+        expect(yield* next.rebootAfterInstall(committed)).toBeUndefined();
         expect(h.calls).toEqual([]);
         expect(yield* h.fs.exists(h.requestPath)).toBe(false);
       }),
@@ -361,7 +476,7 @@ it.layer(NodeServices.layer)("machine reboot", (it) => {
           ["Warn", "Ignoring an unreadable automatic update reboot request."],
         ]);
         expect(yield* h.fs.exists(h.requestPath)).toBe(false);
-        expect(yield* h.reboot.rebootAfterInstall(committed)).toBe(false);
+        expect(yield* h.reboot.rebootAfterInstall(committed)).toBeUndefined();
         expect(h.calls).toEqual([]);
       }),
     );
@@ -371,7 +486,7 @@ it.layer(NodeServices.layer)("machine reboot", (it) => {
         const h = yield* makeHarness({ exit: MachineReboot.REBOOT_HELPER_EXIT.rebooting });
         yield* h.reboot.rebootAfterUpdate("999.0.0");
         expect(yield* h.reboot.rebootPending).toBe(false);
-        expect(yield* h.reboot.rebootAfterInstall(committed)).toBe(false);
+        expect(yield* h.reboot.rebootAfterInstall(committed)).toBeUndefined();
         expect(h.calls).toEqual([]);
         expect(yield* h.fs.exists(h.requestPath)).toBe(false);
       }),
@@ -390,7 +505,7 @@ it.layer(NodeServices.layer)("machine reboot", (it) => {
         const h = yield* makeHarness({ exit: MachineReboot.REBOOT_HELPER_EXIT.rebooting });
         yield* h.reboot.rebootAfterUpdate(packageJson.version);
         yield* h.reboot.cancelRebootAfterUpdate;
-        expect(yield* h.reboot.rebootAfterInstall(committed)).toBe(false);
+        expect(yield* h.reboot.rebootAfterInstall(committed)).toBeUndefined();
         expect(h.calls).toEqual([]);
       }),
     );
@@ -398,7 +513,7 @@ it.layer(NodeServices.layer)("machine reboot", (it) => {
     it.effect("starts as usual when nothing asked for a reboot", () =>
       Effect.gen(function* () {
         const h = yield* makeHarness({ exit: MachineReboot.REBOOT_HELPER_EXIT.rebooting });
-        expect(yield* h.reboot.rebootAfterInstall(committed)).toBe(false);
+        expect(yield* h.reboot.rebootAfterInstall(committed)).toBeUndefined();
         expect(h.calls).toEqual([]);
       }),
     );

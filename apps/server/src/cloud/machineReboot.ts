@@ -38,14 +38,15 @@ export const REBOOT_STOP_LIMIT = Duration.minutes(5);
 /**
  * Left by the drained update for the server it installs, which reboots before it activates.
  * `bootId` is the boot that handed off: a request read on another boot was answered by that boot.
- * `helper` records how far a server on that boot got, since the launcher may replace it before
- * the helper answers: `started` just before it ran the helper, `rebooting` once it answered 10.
+ * `helper` is how far a server on that boot got, since the launcher may replace it mid-run.
  */
 const RebootAfterUpdate = Schema.fromJsonString(
   Schema.Struct({
     targetVersion: Schema.String,
     bootId: Schema.String,
     helper: Schema.optional(Schema.Literals(["started", "rebooting"])),
+    // Wall-clock, since the servers replacing the first waiting one share its wait.
+    waitUntilMillis: Schema.optional(Schema.Number),
   }),
 );
 const decodeRebootAfterUpdate = Schema.decodeUnknownEffect(RebootAfterUpdate);
@@ -81,13 +82,13 @@ export class MachineReboot extends Context.Service<
     readonly rebootPending: Effect.Effect<boolean>;
     /**
      * At startup, before activation: reboots when the update that installed this version asked
-     * for it and `outcome`, the launcher's answer to this start, committed it. `true` while the
-     * machine reboots, which the caller waits out for `REBOOT_STOP_LIMIT` before it withdraws the
-     * request.
+     * for it and `outcome`, the launcher's answer to this start, committed it. While the machine
+     * reboots, how long the caller still waits for it before it withdraws the request and
+     * activates; `undefined` to activate now.
      */
     readonly rebootAfterInstall: (
       outcome: ServerSelfUpdateOutcome | undefined,
-    ) => Effect.Effect<boolean>;
+    ) => Effect.Effect<Duration.Duration | undefined>;
   }
 >()("t3/cloud/machineReboot") {}
 
@@ -255,36 +256,65 @@ export const make = Effect.fn("cloud.machine_reboot.make")(function* (
     Effect.withSpan("cloud.machine_reboot.reboot_pending"),
   );
 
+  const stopLimitMillis = Duration.toMillis(REBOOT_STOP_LIMIT);
+
+  /** Starts the one wait for the reboot that every later start on this boot shares. */
+  const waitForReboot = Effect.fn("cloud.machine_reboot.wait_for_reboot")(function* (
+    request: typeof RebootAfterUpdate.Type,
+  ) {
+    const waitUntilMillis = (yield* Clock.currentTimeMillis) + stopLimitMillis;
+    yield* writeRequest({ ...request, helper: "rebooting", waitUntilMillis });
+    return REBOOT_STOP_LIMIT;
+  });
+
+  /** What is left of the wait an earlier start began; `undefined` once it is over. */
+  const remainingWait = Effect.fn("cloud.machine_reboot.remaining_wait")(function* (
+    waitUntilMillis: number | undefined,
+  ) {
+    if (waitUntilMillis === undefined) return undefined;
+    const left = waitUntilMillis - (yield* Clock.currentTimeMillis);
+    // More than the whole limit left means the clock went back since; waiting again could repeat
+    // with every replacement, so the wait counts as over.
+    return left > 0 && left <= stopLimitMillis ? Duration.millis(left) : undefined;
+  });
+
   const rebootAfterInstall = Effect.fn("cloud.machine_reboot.reboot_after_install")(function* (
     outcome: ServerSelfUpdateOutcome | undefined,
   ) {
     const request = yield* currentRequest;
-    if (request === undefined) return false;
+    if (request === undefined) return undefined;
     // Only a committed install boots this version: a start the launcher did not commit, such as
     // the target binary started by hand after the handoff failed, would boot the old one.
     if (outcome?.status !== "committed" || outcome.targetVersion !== request.targetVersion) {
       yield* cancelRebootAfterUpdate;
-      return false;
+      return undefined;
     }
     if (request.helper === "rebooting") {
+      const wait = yield* remainingWait(request.waitUntilMillis);
+      if (wait === undefined) {
+        yield* Effect.logWarning("Automatic update reboot did not stop an earlier start.");
+        yield* cancelRebootAfterUpdate;
+        return undefined;
+      }
       yield* Effect.logInfo("Automatic update waits for the reboot an earlier start issued.");
-      return true;
+      return wait;
     }
     // A server the launcher stopped mid-run may have issued the reboot before the helper answered.
     const ranBefore = request.helper === "started";
-    if (!ranBefore) yield* writeRequest({ ...request, helper: "started" });
+    // Without that record, a replacement could not tell a reboot this run issued from none.
+    if (!ranBefore && !(yield* writeRequest({ ...request, helper: "started" }))) {
+      yield* cancelRebootAfterUpdate;
+      return undefined;
+    }
     // The helper's own lock makes this wait for a run a replaced server left behind.
     const answer = yield* helperAnswer;
-    if (answer === REBOOT_HELPER_EXIT.rebooting) {
-      yield* writeRequest({ ...request, helper: "rebooting" });
-      return true;
-    }
+    if (answer === REBOOT_HELPER_EXIT.rebooting) return yield* waitForReboot(request);
     if (answer === REBOOT_HELPER_EXIT.rebootedRecently && ranBefore) {
       yield* Effect.logInfo("Automatic update waits for the reboot an earlier start issued.");
-      return true;
+      return yield* waitForReboot(request);
     }
     yield* cancelRebootAfterUpdate;
-    return false;
+    return undefined;
   });
 
   return MachineReboot.of({
