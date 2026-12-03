@@ -31,6 +31,7 @@ import * as Scope from "effect/Scope";
 import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
 import * as ServerConfig from "./config.ts";
 import * as ServiceLauncherClient from "./cloud/serviceLauncherClient.ts";
+import * as MachineReboot from "./cloud/machineReboot.ts";
 import { UpdateShutdownState } from "./cloud/updateHandoff.ts";
 import { flushCompileCache } from "./compileCache.ts";
 import * as Keybindings from "./keybindings.ts";
@@ -510,6 +511,7 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
   const random = yield* SecureRandom.SecureRandom;
   const launcher = yield* ServiceLauncherClient.ServiceLauncherClient;
   const sessionHostOption = yield* Effect.serviceOption(SessionHostService.SessionHostService);
+  const machineReboot = yield* Effect.serviceOption(MachineReboot.MachineReboot);
   const updateShutdownState = yield* UpdateShutdownState;
 
   const commandGate = yield* makeCommandGate;
@@ -719,6 +721,11 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
     yield* runStartupPhase("auxiliary-roots.parked", options?.awaitAuxiliaryParked ?? Effect.void);
 
     const updateOutcome = yield* launcher.prepareTrial({ baseDir: serverConfig.baseDir });
+    if (Option.isSome(machineReboot) && (yield* machineReboot.value.rebootAfterInstall)) {
+      // Activating would start the runs the reboot is about to cut; they resume after the boot.
+      yield* Effect.sleep(MachineReboot.REBOOT_STOP_LIMIT);
+      yield* Effect.logWarning("Automatic update reboot did not stop this server.");
+    }
 
     yield* Effect.logDebug("startup phase: publishing welcome event", {
       environmentId: environment.environmentId,
