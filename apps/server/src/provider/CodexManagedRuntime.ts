@@ -12,7 +12,7 @@ import * as CodexManagedTokenBroker from "./CodexManagedTokenBroker.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { resolveSelfInvocation, selfInvocationArgs } from "@t3tools/shared/nodeRuntime";
 import * as CodexInstallation from "./CodexInstallation.ts";
-import { makeCodexChatGptAuth } from "./CodexChatGptAuth.ts";
+import { CHATGPT_TOKEN_RENEWAL_MARGIN_MS, makeCodexChatGptAuth } from "./CodexChatGptAuth.ts";
 import { COMMAND_TIMEOUT_MS } from "./CodexManagedTokenProtocol.ts";
 import { materializeCodexShadowHome } from "./Drivers/CodexHomeLayout.ts";
 import { withPrivateMcpSignIns } from "./codexLaunchArgs.ts";
@@ -30,6 +30,10 @@ export interface CodexEffectiveRuntime {
 const decodeSettings = Schema.decodeSync(CodexSettings);
 const isSetupError = Schema.is(ProviderSetupError);
 const encodeCatalog = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+// With 0, Codex keeps the command's first token until a 401, but ChatGPT answers an expired
+// shared token with a bare 400, so a long-lived app-server failed every turn once it expired.
+// Re-asking within the renewal margin means Codex never sends a token the broker would renew.
+const MANAGED_TOKEN_REFRESH_INTERVAL_MS = CHATGPT_TOKEN_RENEWAL_MARGIN_MS / 2;
 const managedCodexLaunchArgs = (
   command: string,
   args: ReadonlyArray<string>,
@@ -38,7 +42,7 @@ const managedCodexLaunchArgs = (
   [
     'model_provider="openai_token_sharing"',
     // Codex persists this provider ID in rollouts and needs it unchanged to resume.
-    `model_providers.openai_token_sharing={name="OpenAI Token Sharing",base_url="https://api.openai.com/v1",wire_api="responses",requires_openai_auth=false,supports_websockets=false,auth={command=${JSON.stringify(command)},args=${JSON.stringify(args)},timeout_ms=${COMMAND_TIMEOUT_MS},refresh_interval_ms=0}}`,
+    `model_providers.openai_token_sharing={name="OpenAI Token Sharing",base_url="https://api.openai.com/v1",wire_api="responses",requires_openai_auth=false,supports_websockets=false,auth={command=${JSON.stringify(command)},args=${JSON.stringify(args)},timeout_ms=${COMMAND_TIMEOUT_MS},refresh_interval_ms=${MANAGED_TOKEN_REFRESH_INTERVAL_MS}}}`,
     `model_catalog_json=${JSON.stringify(catalogPath)}`,
     "agents.enabled=false",
     "features.multi_agent_v2=false",

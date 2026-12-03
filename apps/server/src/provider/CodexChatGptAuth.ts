@@ -46,6 +46,8 @@ export const traceableErrorCode = (code: string | null | undefined) =>
   code && TRACEABLE_CODE.test(code) ? code : undefined;
 const RESOURCE = "https://api.openai.com/v1";
 export const CHATGPT_SHARING_SCOPE = "chatgpt.tokens.use.direct";
+/** A saved token with less time left than this is renewed before anyone receives it. */
+export const CHATGPT_TOKEN_RENEWAL_MARGIN_MS = 60_000;
 const DISCOVERY = "https://auth.openai.com/.well-known/openid-configuration";
 const TokenResponse = Schema.Struct({
   access_token: Schema.NonEmptyString,
@@ -939,7 +941,7 @@ export const makeCodexChatGptAuth = Effect.fn("makeCodexChatGptAuth")(function* 
         );
       const now = yield* Clock.currentTimeMillis;
       if (record.accessToken !== rejected?.accessToken) {
-        if (record.expiresAt - now > 60_000) return record;
+        if (record.expiresAt - now > CHATGPT_TOKEN_RENEWAL_MARGIN_MS) return record;
         if (record.earliestRefreshAt !== null && record.earliestRefreshAt > now) {
           if (record.expiresAt > now) return record;
           return yield* failure(

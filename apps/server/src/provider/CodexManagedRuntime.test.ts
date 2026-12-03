@@ -22,6 +22,7 @@ import * as ServerConfig from "../config.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as CodexInstallation from "./CodexInstallation.ts";
+import { CHATGPT_TOKEN_RENEWAL_MARGIN_MS } from "./CodexChatGptAuth.ts";
 import { makeCodexManagedRuntime } from "./CodexManagedRuntime.ts";
 import * as ProviderCredentialStore from "./ProviderCredentialStore.ts";
 import { codexAppServerArgs } from "./codexLaunchArgs.ts";
@@ -164,9 +165,11 @@ it.live.each(
           )!;
           assert.include(provider, 'base_url="https://api.openai.com/v1"');
           assert.notInclude(provider, "env_key");
-          assert.include(provider, "refresh_interval_ms=0");
-          // regression: #16132 Codex fetches each token through this helper, so a running
-          // session picks up renewals instead of keeping the token it launched with.
+          // regression: AB#9894 with 0, Codex kept its launch token until a 401, but ChatGPT
+          // rejects an expired one with 400, so long-lived sessions failed every turn.
+          const refreshInterval = Number(/refresh_interval_ms=(\d+)/u.exec(provider)?.[1]);
+          assert.isAbove(refreshInterval, 0);
+          assert.isBelow(refreshInterval, CHATGPT_TOKEN_RENEWAL_MARGIN_MS);
           if (source === "managed" && account === "primary") {
             const commandMatch = /auth=\{command=(.*),args=(\[.*\]),timeout_ms=/u.exec(provider);
             assert.isNotNull(commandMatch);
