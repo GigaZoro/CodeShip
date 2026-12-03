@@ -594,6 +594,23 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
         },
       });
     }
+    const recoverDelegatedTasks = runStartupPhase(
+      "orchestration-v2.delegated-tasks.recover",
+      orchestrator.recoverDelegatedTasks,
+    );
+    const resumeQueuedRuns = runStartupPhase(
+      "orchestration-v2.queued-runs.resume",
+      orchestrator.resumeQueuedRuns.pipe(
+        Effect.asVoid,
+        Effect.catch((cause) =>
+          Effect.logWarning("Failed to resume queued runs after recovery", { cause }),
+        ),
+      ),
+    );
+    // A reboot the installing update asked for would cut the runs resumed now, so they resume
+    // once this server knows it activates, or after the boot.
+    const rebootPending =
+      Option.isSome(machineReboot) && (yield* machineReboot.value.rebootPending);
     const { recovery, bootstrap: bootstrapTargets } = yield* runOrderedV2StartupPhases({
       importLegacyShells: runStartupPhase(
         "orchestration-v2.legacy-v1.import-shells",
@@ -606,19 +623,8 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
         ),
       ),
       recover: runStartupPhase("orchestration-v2.recovery", providerRuntimeRecovery.recover),
-      recoverDelegatedTasks: runStartupPhase(
-        "orchestration-v2.delegated-tasks.recover",
-        orchestrator.recoverDelegatedTasks,
-      ),
-      resumeQueuedRuns: runStartupPhase(
-        "orchestration-v2.queued-runs.resume",
-        orchestrator.resumeQueuedRuns.pipe(
-          Effect.asVoid,
-          Effect.catch((cause) =>
-            Effect.logWarning("Failed to resume queued runs after recovery", { cause }),
-          ),
-        ),
-      ),
+      recoverDelegatedTasks: rebootPending ? Effect.void : recoverDelegatedTasks,
+      resumeQueuedRuns: rebootPending ? Effect.void : resumeQueuedRuns,
       startEffectWorker: runStartupPhase(
         "orchestration-v2.effect-worker.start",
         startEffectWorkerWithRelay({
@@ -722,9 +728,14 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
 
     const updateOutcome = yield* launcher.prepareTrial({ baseDir: serverConfig.baseDir });
     if (Option.isSome(machineReboot) && (yield* machineReboot.value.rebootAfterInstall)) {
-      // Activating would start the runs the reboot is about to cut; they resume after the boot.
       yield* Effect.sleep(MachineReboot.REBOOT_STOP_LIMIT);
       yield* Effect.logWarning("Automatic update reboot did not stop this server.");
+      // Later starts on this boot would otherwise wait for it too.
+      yield* machineReboot.value.cancelRebootAfterUpdate;
+    }
+    if (rebootPending) {
+      yield* recoverDelegatedTasks;
+      yield* resumeQueuedRuns;
     }
 
     yield* Effect.logDebug("startup phase: publishing welcome event", {
