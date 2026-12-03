@@ -1,8 +1,8 @@
 const assert = require("node:assert/strict");
 const { execFileSync, spawnSync } = require("node:child_process");
-const { mkdtempSync, readFileSync, rmSync, writeFileSync } = require("node:fs");
-const { tmpdir } = require("node:os");
-const { join } = require("node:path");
+const { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = require("node:fs");
+const { platform, tmpdir } = require("node:os");
+const { join, resolve } = require("node:path");
 const { test } = require("node:test");
 
 const { setMobileVersion } = require("./set-mobile-version.cjs");
@@ -93,7 +93,16 @@ const recordScript = read("actions/record-build-tag/action.yml")
   .replace(/^ {8}/gm, "")
   .replace(/^remote=.*$/m, 'remote="$TEST_REMOTE"');
 
+// A bare "bash" can be the WSL launcher on Windows, so use the bash that ships with Git.
+function bashPath() {
+  if (platform() !== "win32") return "bash";
+  const execPath = execFileSync("git", ["--exec-path"], { encoding: "utf8" }).trim();
+  const gitBash = resolve(execPath, "../../../bin/bash.exe");
+  return existsSync(gitBash) ? gitBash : "bash";
+}
+
 function recordTag(commitOf, failedFetches = 0) {
+  const bash = bashPath();
   const directory = mkdtempSync(join(tmpdir(), "t3-record-tag-"));
   const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
   try {
@@ -131,13 +140,13 @@ function recordTag(commitOf, failedFetches = 0) {
       `git() { if [ "$1" = fetch ] && [ "$(wc -l < "$FETCHES")" -lt "$FAILED_FETCHES" ]; then echo x >> "$FETCHES"; return 1; fi; "$REAL_GIT" "$@"; }\nsleep() { :; }\n`,
     );
     writeFileSync(join(directory, "fetches"), "");
-    const result = spawnSync("bash", ["-c", recordScript], {
+    const result = spawnSync(bash, ["-c", recordScript], {
       cwd: work,
       encoding: "utf8",
       env: {
         PATH: process.env.PATH,
         BASH_ENV: shims.replaceAll("\\", "/"),
-        REAL_GIT: execFileSync("bash", ["-c", "command -v git"], { encoding: "utf8" }).trim(),
+        REAL_GIT: execFileSync(bash, ["-c", "command -v git"], { encoding: "utf8" }).trim(),
         FETCHES: join(directory, "fetches"),
         FAILED_FETCHES: String(failedFetches),
         HOME: directory,
