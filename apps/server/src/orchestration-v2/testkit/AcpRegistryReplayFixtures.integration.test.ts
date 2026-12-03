@@ -9,6 +9,7 @@ import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 import { TestClock } from "effect/testing";
 
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import { AcpRegistryOrchestratorReplayHarness } from "../Adapters/AcpRegistryAdapterV2.testkit.ts";
@@ -196,6 +197,8 @@ describe("ACP registry replay fixtures", () => {
       Effect.scoped,
       provideDeterministicTestRuntime,
       Effect.provide(Layer.merge(IdAllocator.layer, NodeServices.layer)),
+      // The replay spawner has no Windows job identity, so a win32 host would hang on tree stop.
+      Effect.provideService(HostProcess.Platform, "linux"),
     ),
   );
 
