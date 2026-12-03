@@ -440,8 +440,6 @@ it("keeps the brief prefix byte-identical when only roster and quota state chang
   const drained = autoCoordinatorInstructions({
     ...input,
     primary: { model: "other-primary" },
-    otherReviewer: undefined,
-    ownReviewer: undefined,
     otherProviders: [],
   })!;
   expect(drained).not.toBe(full);
