@@ -14,7 +14,7 @@ import * as Socket from "effect/socket/Socket";
 import * as ServerConfig from "../config.ts";
 
 /** A request/response call this slow reads as a hang to the user, and can outlast a client timeout. */
-export const SLOW_RPC_THRESHOLD_MS = 3_000;
+const SLOW_RPC_THRESHOLD_MS = 3_000;
 const SLOW_RPC_THRESHOLD_NANOS = BigInt(SLOW_RPC_THRESHOLD_MS) * 1_000_000n;
 const LOG_FILE = "client-connections.ndjson";
 const LOG_MAX_BYTES = 512 * 1024;
@@ -23,11 +23,11 @@ const encodeLine = Schema.encodeUnknownEffect(Schema.fromJsonString(Schema.Unkno
 
 /**
  * How a client socket ended, seen from its read side. A close code does not say
- * which side closed: 1006 is the runtime's own code for a dropped connection.
+ * which side closed, and 1006 means no close frame arrived at all.
  * The close reason is client text and is never kept.
  */
 export type SocketEnd =
-  | { readonly endedBy: "close-frame"; readonly closeCode: number }
+  | { readonly endedBy: "socket-close"; readonly closeCode: number }
   | { readonly endedBy: "socket-error"; readonly error: string };
 
 export type ClientDisconnect = {
@@ -35,7 +35,7 @@ export type ClientDisconnect = {
   readonly surface?: string | undefined;
   readonly connectedMs: number;
   /** `unobserved`: the server ended the connection before its socket reported an end. */
-  readonly end: SocketEnd | { readonly endedBy: "session-revoked" | "unobserved" };
+  readonly end: SocketEnd | { readonly endedBy: "session-invalidated" | "unobserved" };
 };
 
 export type SlowRpcCall = {
@@ -62,20 +62,24 @@ export class ClientConnectionLog extends Context.Reference<{
 function socketEnd(error: Socket.SocketError): SocketEnd {
   const reason = error.reason;
   return reason._tag === "SocketCloseError"
-    ? { endedBy: "close-frame", closeCode: reason.code }
+    ? { endedBy: "socket-close", closeCode: reason.code }
     : { endedBy: "socket-error", error: reason._tag };
 }
 
-/** Reports the first error that ends the socket's read side, which the RPC server swallows. */
+/**
+ * Reports the error that ends the socket's read side, which the RPC server swallows.
+ * Opening the reader fails too when the peer has already gone.
+ */
 export function observeSocketEnd(
   socket: Socket.Socket,
   onEnd: (end: SocketEnd) => void,
 ): Socket.Socket {
+  const report = (error: Socket.SocketError) => Effect.sync(() => onEnd(socketEnd(error)));
   return Socket.make({
-    reader: Effect.map(socket.reader, (reader) => ({
-      ...reader,
-      pull: Effect.tapError(reader.pull, (error) => Effect.sync(() => onEnd(socketEnd(error)))),
-    })),
+    reader: socket.reader.pipe(
+      Effect.tapError(report),
+      Effect.map((reader) => ({ ...reader, pull: Effect.tapError(reader.pull, report) })),
+    ),
     writer: socket.writer,
   });
 }
@@ -83,7 +87,8 @@ export function observeSocketEnd(
 /**
  * Builds an RPC server `onRequest` hook that reports request/response calls slower
  * than {@link SLOW_RPC_THRESHOLD_MS}, timed through the response write. Streams
- * stay open by design, so they are not timed.
+ * stay open by design, and notifications and discarded calls get no reply to wait
+ * for, so none of them are timed.
  */
 export function slowCallTimer(
   requests: ReadonlyMap<string, { readonly successSchema: Schema.Top }>,
@@ -94,8 +99,15 @@ export function slowCallTimer(
       .map(([tag]) => tag),
   );
   return (onSlowCall: (call: Omit<SlowRpcCall, "connectionId">) => Effect.Effect<void>) =>
-    <X, E, R>(effect: Effect.Effect<X, E, R>, request: { readonly tag: string }) =>
-      streamTags.has(request.tag)
+    <X, E, R>(
+      effect: Effect.Effect<X, E, R>,
+      request: {
+        readonly tag: string;
+        readonly isNotification?: true;
+        readonly discard?: true;
+      },
+    ) =>
+      streamTags.has(request.tag) || request.isNotification || request.discard
         ? effect
         : Effect.flatMap(Clock.currentTimeNanos, (startedAt) =>
             Effect.onExit(effect, (exit) =>

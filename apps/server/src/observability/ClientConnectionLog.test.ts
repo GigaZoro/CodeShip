@@ -38,7 +38,7 @@ describe("ClientConnectionLog", () => {
         closedSocket(new Socket.SocketCloseError({ code: 4001, closeReason: "token=secret" })),
       );
 
-      assert.deepEqual(ends, [{ endedBy: "close-frame", closeCode: 4001 }]);
+      assert.deepEqual(ends, [{ endedBy: "socket-close", closeCode: 4001 }]);
     }),
   );
 
@@ -48,6 +48,24 @@ describe("ClientConnectionLog", () => {
 
       assert.deepEqual(ends, [{ endedBy: "socket-error", error: "SocketReadError" }]);
     }),
+  );
+
+  it.effect("reports a peer that was gone before the reader opened", () =>
+    Effect.gen(function* () {
+      const ends: Array<ClientConnectionLog.SocketEnd> = [];
+      const observed = ClientConnectionLog.observeSocketEnd(
+        Socket.make({
+          reader: Effect.fail(
+            new Socket.SocketError({ reason: new Socket.SocketCloseError({ code: 1006 }) }),
+          ),
+          writer: Effect.never,
+        }),
+        (end) => ends.push(end),
+      );
+      yield* Effect.flip(observed.reader);
+
+      assert.deepEqual(ends, [{ endedBy: "socket-close", closeCode: 1006 }]);
+    }).pipe(Effect.scoped),
   );
 
   it.effect("appends one NDJSON line per disconnect and slow call", () =>
@@ -70,7 +88,7 @@ describe("ClientConnectionLog", () => {
           connectionId: "c1",
           surface: "web",
           connectedMs: 61_000,
-          end: { endedBy: "close-frame", closeCode: 1006 },
+          end: { endedBy: "socket-close", closeCode: 1006 },
         });
       }).pipe(Effect.provide(ClientConnectionLog.layerWith(filePath, 64 * 1024)));
 
@@ -94,7 +112,7 @@ describe("ClientConnectionLog", () => {
           connectionId: "c1",
           surface: "web",
           connectedMs: 61_000,
-          endedBy: "close-frame",
+          endedBy: "socket-close",
           closeCode: 1006,
         },
       ]);
@@ -107,28 +125,41 @@ describe("ClientConnectionLog", () => {
         Rpc.make("quick"),
         Rpc.make("slow"),
         Rpc.make("failing"),
+        Rpc.make("rounded"),
+        Rpc.make("notified"),
+        Rpc.make("discarded"),
         Rpc.make("watch", { stream: true }),
       );
       const calls: Array<unknown> = [];
       const onRequest = ClientConnectionLog.slowCallTimer(group.requests)((call) =>
         Effect.sync(() => void calls.push(call)),
       );
-      const run = (tag: string, durationMs: number, fail = false) =>
-        onRequest(
+      const run = (
+        tag: string,
+        durationMs: number,
+        options: { fail?: boolean; isNotification?: true; discard?: true } = {},
+      ) => {
+        const { fail, ...flags } = options;
+        return onRequest(
           Effect.sleep(durationMs).pipe(Effect.andThen(fail ? Effect.fail("boom") : Effect.void)),
-          { tag },
+          { tag, ...flags },
         ).pipe(Effect.exit, Effect.forkChild);
+      };
 
       const fibers = [
         yield* run("quick", 3_000),
         yield* run("slow", 3_001),
-        yield* run("failing", 4_000, true),
+        yield* run("failing", 4_000, { fail: true }),
+        yield* run("rounded", 3_000.1),
+        yield* run("notified", 10_000, { isNotification: true }),
+        yield* run("discarded", 10_000, { discard: true }),
         yield* run("watch", 60_000),
       ];
       yield* TestClock.adjust(60_000);
       yield* Fiber.joinAll(fibers);
 
       assert.deepEqual(calls, [
+        { method: "rounded", durationMs: 3_000, outcome: "success" },
         { method: "slow", durationMs: 3_001, outcome: "success" },
         { method: "failing", durationMs: 4_000, outcome: "failure" },
       ]);

@@ -4248,7 +4248,7 @@ export const layer = Layer.unwrap(
             }),
           ),
         );
-        let sessionRevoked = false;
+        let sessionInvalidated = false;
         return yield* Effect.acquireUseRelease(
           sessions.markConnected(session.sessionId),
           () =>
@@ -4257,7 +4257,7 @@ export const layer = Layer.unwrap(
               sessions.awaitInvalidation(session.sessionId, session.proofKeyThumbprint).pipe(
                 Effect.tap(() =>
                   Effect.sync(() => {
-                    sessionRevoked = true;
+                    sessionInvalidated = true;
                   }),
                 ),
                 Effect.as(HttpServerResponse.empty()),
@@ -4275,7 +4275,9 @@ export const layer = Layer.unwrap(
                   connectionId,
                   surface: clientAnalyticsProps.surface,
                   connectedMs: Math.round(Number(disconnectedAt - connectedAt) / 1e6),
-                  end: socketEnd ?? { endedBy: sessionRevoked ? "session-revoked" : "unobserved" },
+                  end: socketEnd ?? {
+                    endedBy: sessionInvalidated ? "session-invalidated" : "unobserved",
+                  },
                 }),
               ),
             ),
