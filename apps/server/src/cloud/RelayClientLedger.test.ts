@@ -37,17 +37,43 @@ const entryNames = (stateDir: string) =>
   });
 
 const hostPlatform = HostProcess.Platform.defaultValue();
+const describePosix = describe.skipIf(hostPlatform !== "linux" && hostPlatform !== "darwin");
 // procps accepts the same `ps` flags as macOS, so Linux also covers the macOS path.
-const observedPlatforms: ReadonlyArray<NodeJS.Platform> =
-  hostPlatform === "linux" ? ["linux", "darwin"] : hostPlatform === "darwin" ? ["darwin"] : [];
+const observedPlatforms =
+  hostPlatform === "linux" ? (["linux", "darwin"] as const) : (["darwin"] as const);
 
-describe.each(observedPlatforms)("RelayClientLedger observing as %s", (platform) => {
-  const run = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+const runOn =
+  (platform: NodeJS.Platform) =>
+  <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     effect.pipe(
       Effect.scoped,
       Effect.provideService(HostProcess.Platform, platform),
       Effect.provide(NodeServices.layer),
     );
+
+it.effect("leaves relay client records alone on Windows without process identity support", () =>
+  runOn("win32")(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-relay-ledger-" });
+      const directory = path.join(stateDir, "relay-clients");
+      yield* fs.makeDirectory(directory);
+      yield* fs.writeFileString(path.join(directory, "1.json"), "old record");
+
+      const ledger = yield* RelayClientLedger.make({ stateDir });
+      const forget = yield* ledger.track(process.pid);
+      yield* forget;
+      yield* ledger.reapOrphans;
+
+      expect(yield* fs.readDirectory(directory)).toEqual(["1.json"]);
+      expect(yield* fs.readFileString(path.join(directory, "1.json"))).toBe("old record");
+    }),
+  ),
+);
+
+describePosix.each(observedPlatforms)("RelayClientLedger observing as %s", (platform) => {
+  const run = runOn(platform);
 
   it.live("stops a client left by a dead server and keeps one whose server still runs", () =>
     run(

@@ -18,6 +18,7 @@ import * as Queue from "effect/Queue";
 import type * as Scope from "effect/Scope";
 
 import * as ServerConfig from "../config.ts";
+import { makeFixtureDirectory, removeFixtureDirectory } from "../testUtils/fixtureDirectory.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as TaskFolders from "./TaskFolders.ts";
 import * as TaskFolderStore from "./TaskFolderStore.ts";
@@ -47,7 +48,7 @@ const fixture = Effect.gen(function* () {
   const path = yield* Path.Path;
   const git = yield* GitVcsDriver.GitVcsDriver;
   const tmp = yield* fileSystem.realPath(
-    yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-task-folders-" }),
+    yield* makeFixtureDirectory({ prefix: "t3-task-folders-" }),
   );
   const run = (cwd: string, ...args: ReadonlyArray<string>) =>
     git
@@ -693,7 +694,7 @@ fs.appendFileSync(${JSON.stringify(ran)}, "remove\\n");
       const { taskFolder } = yield* create("feature");
       assert.equal(yield* fileSystem.readFileString(ran), "create\n");
       // A missing checkout comes back plain, and the folder goes without the project's teardown.
-      yield* fileSystem.remove(path.join(taskFolder.root, "api"), { recursive: true });
+      yield* removeFixtureDirectory(path.join(taskFolder.root, "api"));
       yield* run(api, "worktree", "prune");
       yield* taskFolders.restore({
         taskFolder,
@@ -832,7 +833,7 @@ fs.writeFileSync(path.join(checkout, "prepared"), "");
 
         // A folder that went missing is rebuilt by the same command, not as a bare checkout.
         const taskFolders = yield* TaskFolders.TaskFolders;
-        yield* fileSystem.remove(taskFolder.root, { recursive: true });
+        yield* removeFixtureDirectory(taskFolder.root);
         yield* run(mono, "worktree", "prune");
         yield* taskFolders.restore({
           taskFolder,
@@ -1182,7 +1183,7 @@ it.live("restores a recorded repository the project stopped tracking as its work
       const { taskFolder } = yield* create("feature");
       const root = taskFolder.root;
 
-      yield* fileSystem.remove(root, { recursive: true });
+      yield* removeFixtureDirectory(root);
       yield* fileSystem.writeFileString(
         path.join(shop, "t3.json"),
         JSON.stringify({ ignoreRepositories: ["web"] }),
@@ -1217,7 +1218,7 @@ it.live("resumes once an excluded dependency's worktree is replaced by a clone",
       state.workspaceRoot = project;
       const { taskFolder } = yield* create("feature");
       const clone = path.join(taskFolder.projectPath, "deps", "heroicons");
-      yield* fileSystem.remove(clone, { recursive: true });
+      yield* removeFixtureDirectory(clone);
       yield* run(taskFolder.projectPath, "clone", "-q", "--local", dependency, clone);
       yield* fileSystem.writeFileString(
         path.join(project, "t3.json"),
@@ -1338,7 +1339,7 @@ it.live("removes and restores a thread folder without layout commands nobody app
       yield* writeLayout("create-2", "remove-2");
 
       // A missing checkout comes back plain.
-      yield* fileSystem.remove(kept!.worktree.path, { recursive: true });
+      yield* removeFixtureDirectory(kept!.worktree.path);
       yield* run(project, "worktree", "prune");
       yield* taskFolders.restore({
         taskFolder: keptFolder,
@@ -1364,7 +1365,7 @@ it.live("removes and restores a thread folder without layout commands nobody app
 
       // Approved as written now, both run again.
       yield* approveLayoutCommands;
-      yield* fileSystem.remove(kept!.worktree.path, { recursive: true });
+      yield* removeFixtureDirectory(kept!.worktree.path);
       yield* run(project, "worktree", "prune");
       yield* taskFolders.restore({
         taskFolder: keptFolder,
