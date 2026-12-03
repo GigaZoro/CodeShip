@@ -1,11 +1,14 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Logger from "effect/Logger";
 import * as Path from "effect/Path";
 import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as TestClock from "effect/testing/TestClock";
 
 import packageJson from "../../package.json" with { type: "json" };
 import * as ServerConfig from "../config.ts";
@@ -16,8 +19,11 @@ interface HarnessOptions {
   readonly platform?: NodeJS.Platform;
   readonly helper?: boolean;
   readonly flag?: boolean;
-  /** The helper's exit code, or `"spawn"` when sudo cannot start. */
-  readonly exit?: number | "spawn";
+  /**
+   * The helper's exit code, `"spawn"` when sudo cannot start, or `"hang"` for a first run that
+   * never answers, as when the launcher stops the server that runs it.
+   */
+  readonly exit?: number | "spawn" | "hang";
   /** This boot's id; `null` when it cannot be read. */
   readonly bootId?: string | null;
 }
@@ -40,10 +46,13 @@ const makeHarness = Effect.fn("test.make_machine_reboot_harness")(function* (
     yield* fs.writeFileString(paths.flag, "*** System restart required ***\n");
   const calls: Array<ReadonlyArray<string>> = [];
   const lines: Array<ReadonlyArray<unknown>> = [];
+  const helperStarted = yield* Deferred.make<void>();
   const runner = ProcessRunner.ProcessRunner.of({
     run: (input) =>
       Effect.gen(function* () {
         calls.push([input.command, ...input.args]);
+        yield* Deferred.succeed(helperStarted, undefined);
+        if (options.exit === "hang" && calls.length === 1) return yield* Effect.never;
         if (options.exit === "spawn") {
           return yield* new ProcessRunner.ProcessSpawnError({
             command: input.command,
@@ -54,7 +63,9 @@ const makeHarness = Effect.fn("test.make_machine_reboot_harness")(function* (
         return {
           stdout: "",
           stderr: options.exit === 1 ? "sudo: a password is required\n" : "",
-          code: (options.exit ?? 0) as ChildProcessSpawner.ExitCode,
+          code: (typeof options.exit === "number"
+            ? options.exit
+            : 0) as ChildProcessSpawner.ExitCode,
           timedOut: false,
           stdoutTruncated: false,
           stderrTruncated: false,
@@ -63,11 +74,14 @@ const makeHarness = Effect.fn("test.make_machine_reboot_harness")(function* (
         };
       }),
   });
-  const reboot = yield* MachineReboot.make(paths).pipe(
-    Effect.provideService(HostProcess.Platform, options.platform ?? "linux"),
-    Effect.provideService(ProcessRunner.ProcessRunner, runner),
-    Effect.provide(ServerConfig.layerTest(dir, dir)),
-  );
+  /** Another server process on the same machine, as the launcher starts after a handoff. */
+  const startServer = () =>
+    MachineReboot.make(paths).pipe(
+      Effect.provideService(HostProcess.Platform, options.platform ?? "linux"),
+      Effect.provideService(ProcessRunner.ProcessRunner, runner),
+      Effect.provide(ServerConfig.layerTest(dir, dir)),
+    );
+  const reboot = yield* startServer();
   const logged = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     effect.pipe(
       Effect.provide(
@@ -80,7 +94,7 @@ const makeHarness = Effect.fn("test.make_machine_reboot_harness")(function* (
     );
   const requestPath = path.join(dir, "runtime", "automatic-update-reboot.json");
   const setBootId = (id: string) => fs.writeFileString(paths.bootId, `${id}\n`);
-  return { reboot, calls, lines, logged, requestPath, fs, setBootId };
+  return { reboot, startServer, helperStarted, calls, lines, logged, requestPath, fs, setBootId };
 });
 
 it.layer(NodeServices.layer)("machine reboot", (it) => {
@@ -148,12 +162,14 @@ it.layer(NodeServices.layer)("machine reboot", (it) => {
       }),
     );
 
-    it.effect("remembers when it ran the helper", () =>
+    it.effect("remembers when it ran the helper, for the server that replaces this one", () =>
       Effect.gen(function* () {
         const h = yield* makeHarness();
         expect(yield* h.reboot.lastHelperRun).toBeUndefined();
+        yield* TestClock.setTime(1_000);
         yield* h.reboot.rebootIfRequired;
-        expect(yield* h.reboot.lastHelperRun).toBeTypeOf("number");
+        const next = yield* h.startServer();
+        expect(yield* next.lastHelperRun).toBe(1_000);
       }),
     );
 
@@ -199,6 +215,21 @@ it.layer(NodeServices.layer)("machine reboot", (it) => {
         expect(yield* h.reboot.rebootAfterInstall).toBe(false);
         expect(h.calls).toHaveLength(1);
         expect(yield* h.fs.exists(h.requestPath)).toBe(false);
+      }),
+    );
+
+    it.effect("makes a server started while the helper runs wait for the reboot", () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness({ exit: "hang" });
+        yield* h.reboot.rebootAfterUpdate(packageJson.version);
+        const trial = yield* Effect.forkChild(h.reboot.rebootAfterInstall);
+        yield* Deferred.await(h.helperStarted);
+        // The launcher stops the trial server before the helper answers and starts another.
+        yield* Fiber.interrupt(trial);
+        const next = yield* h.startServer();
+        expect(yield* next.rebootPending).toBe(true);
+        expect(yield* next.rebootAfterInstall).toBe(true);
+        expect(h.calls).toHaveLength(1);
       }),
     );
 

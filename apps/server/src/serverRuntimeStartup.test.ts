@@ -1,4 +1,4 @@
-import { assert, it } from "@effect/vitest";
+import { assert, describe, it } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { ProjectId, CommandId, EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { ProviderInstanceId, ProviderDriverKind } from "@t3tools/contracts/providerInstance";
@@ -16,6 +16,7 @@ import * as Fiber from "effect/Fiber";
 import * as Ref from "effect/Ref";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as GitVcsDriver from "./vcs/GitVcsDriver.ts";
 
@@ -23,6 +24,7 @@ import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
 import * as ServerConfig from "./config.ts";
 import * as ServerRuntimeStartup from "./serverRuntimeStartup.ts";
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
+import * as MachineReboot from "./cloud/machineReboot.ts";
 import * as ServiceLauncherClient from "./cloud/serviceLauncherClient.ts";
 import * as ServerEnvironment from "./environment/ServerEnvironment.ts";
 import * as Keybindings from "./keybindings.ts";
@@ -44,6 +46,189 @@ import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
 import * as AnalyticsService from "./telemetry/AnalyticsService.ts";
 import { UpdateShutdownState } from "./cloud/updateHandoff.ts";
 
+type BootstrapScenario =
+  | "disabled-codex"
+  | "disabled-default"
+  | "launch-failure"
+  | "project-failure"
+  | "project-refused";
+
+/** Startup's services; `steps` records, in order, the ones whose order matters. */
+const makeStartupDependencies = Effect.fn("test.make_startup_dependencies")(function* (
+  scenario: BootstrapScenario,
+  machineReboot?: (steps: Array<string>) => Layer.Layer<MachineReboot.MachineReboot>,
+) {
+  const steps: Array<string> = [];
+  const projectId = ProjectId.make("bootstrap-project");
+  const instanceId = ProviderInstanceId.make(scenario === "disabled-default" ? "custom" : "codex");
+  const events: ServerLifecycleStreamEvent[] = [];
+  const recovery = {
+    terminalizedRuns: 0,
+    stoppedSessions: 0,
+    closedRequests: 0,
+    retiredEffects: 0,
+    requeuedEffects: 0,
+  };
+  const imports = { importedThreadCount: 0, importedMessageCount: 0 };
+  const dependencies = Layer.mergeAll(
+    Layer.succeed(UpdateShutdownState, { isPlannedUpdateShutdown: Effect.succeed(false) }),
+    NodeCrypto.layer,
+    Path.layer,
+    Layer.mock(ServerConfig.ServerConfig)({
+      ...(yield* ServerConfig.deriveServerPaths("/bootstrap-project", undefined).pipe(
+        Effect.provide(Path.layer),
+      )),
+      baseDir: "/bootstrap-project",
+      logLevel: "Error",
+      traceMinLevel: "Info",
+      traceTimingEnabled: false,
+      traceBatchWindowMs: 200,
+      traceMaxBytes: 1024,
+      traceMaxFiles: 1,
+      otlpTracesUrl: undefined,
+      otlpMetricsUrl: undefined,
+      otlpLogsUrl: undefined,
+      otlpTracesExport: DEFAULT_SIGNAL_EXPORT,
+      otlpMetricsExport: DEFAULT_SIGNAL_EXPORT,
+      otlpLogsExport: DEFAULT_SIGNAL_EXPORT,
+      otelEnvironment: OtelEnvironment.none,
+      staticDir: undefined,
+      devAllowedOrigins: [],
+      desktopBootstrapToken: undefined,
+      logWebSocketEvents: false,
+      tailscaleServeEnabled: false,
+      tailscaleServePort: 443,
+      mode: "web",
+      cwd: "/bootstrap-project",
+      host: "localhost",
+      port: 3773,
+      devUrl: undefined,
+      noBrowser: true,
+      startupPresentation: "browser",
+      autoBootstrapProjectFromCwd: true,
+    }),
+    Layer.mock(Keybindings.Keybindings)({ start: Effect.void }),
+    Layer.mock(LegacyV1ThreadImporter.LegacyV1ThreadImporter)({
+      pendingThreadCount: Effect.succeed(0),
+      reconcileShells: Effect.succeed(imports),
+      importPendingTranscripts: Effect.succeed(imports),
+    }),
+    Layer.mock(ProviderRuntimeRecovery.ProviderRuntimeRecoveryService)({
+      recover: Effect.succeed(recovery),
+      prepareForShutdown: Effect.void,
+      reconcile: () => Effect.succeed(recovery),
+    }),
+    Layer.mock(Orchestrator.OrchestratorV2)({
+      recoverDelegatedTasks: Effect.sync(() => steps.push("recover delegated tasks")),
+      resumeQueuedRuns: Effect.sync(() => steps.push("resume queued runs")).pipe(Effect.as(0)),
+    }),
+    Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({ shutdown: Effect.void }),
+    Layer.mock(AgentAwarenessRelay.AgentAwarenessRelay)({ start: () => Effect.void }),
+    Layer.mock(EffectWorker.OrchestrationEffectWorkerV2)({ runOnce: () => Effect.never }),
+    Layer.mock(ServerLifecycleEvents.ServerLifecycleEvents)({
+      publish: (event) =>
+        Effect.sync(() => {
+          const published = { ...event, sequence: events.length + 1 };
+          events.push(published);
+          return published;
+        }),
+    }),
+    Layer.mock(BackgroundPolicy.BackgroundPolicy)({}),
+    Layer.mock(ServerSettings.ServerSettingsService)({
+      start: Effect.void,
+      getSettings: Effect.succeed({
+        ...DEFAULT_SERVER_SETTINGS,
+        defaultModelSelection:
+          scenario === "disabled-default" ? { instanceId, model: "custom-model" } : null,
+        providerInstances: {
+          [instanceId]: {
+            driver: ProviderDriverKind.make("codex"),
+            enabled: false,
+            config: {},
+          },
+        },
+      }),
+    }),
+    Layer.mock(ServerEnvironment.ServerEnvironment)({
+      getDescriptor: Effect.succeed({
+        environmentId: EnvironmentId.make("bootstrap-environment"),
+        label: "Test environment",
+        platform: { os: "linux", arch: "x64" },
+        serverVersion: "0.0.0-test",
+        capabilities: { repositoryIdentity: true },
+      }),
+    }),
+    Layer.mock(ProjectStore.ProjectStoreV2)({}),
+    Layer.mock(ProjectService.ProjectService)({
+      bootstrap: () =>
+        scenario === "project-failure"
+          ? Effect.die("project bootstrap failed")
+          : scenario === "project-refused"
+            ? Effect.fail(
+                new ProjectService.ProjectInvalidError({ projectId, detail: "refused folder" }),
+              )
+            : Effect.succeed({
+                created: true,
+                project: {
+                  id: projectId,
+                  title: "Project",
+                  workspaceRoot: "/bootstrap-project",
+                  repositoryIdentity: null,
+                  faviconPath: null,
+                  scripts: [],
+                  createdAt: "2026-01-01T00:00:00Z",
+                  updatedAt: "2026-01-01T00:00:00Z",
+                  deletedAt: null,
+                  defaultModelSelection:
+                    scenario === "disabled-default" ? { instanceId, model: "custom-model" } : null,
+                },
+              }),
+    }),
+    Layer.mock(ThreadManagement.ThreadManagementService)({
+      countThreads: () => Effect.succeed(0),
+      listActiveShellIndex: () => Effect.succeed([]),
+    }),
+    Layer.mock(ThreadLaunch.ThreadLaunchService)({
+      launch: (input) => {
+        assert.equal(input.modelSelection.instanceId, instanceId);
+        return scenario === "launch-failure"
+          ? Effect.fail(
+              new ThreadLaunch.ThreadLaunchError({
+                operation: "create-thread",
+                commandId: CommandId.make("bootstrap-command"),
+                projectId,
+                cause: "test launch failure",
+              }),
+            )
+          : Effect.fail(
+              new ThreadManagement.ThreadManagementProviderInstanceDisabledError({
+                projectId,
+                instanceId,
+              }),
+            );
+      },
+    }),
+    Layer.mock(ServiceLauncherClient.ServiceLauncherClient)({
+      managed: false,
+      protocol: undefined,
+      settledOutcome: undefined,
+      prepareTrial: () => Effect.sync(() => steps.push("prepare trial")).pipe(Effect.as(undefined)),
+    }),
+    Layer.mock(GitVcsDriver.GitVcsDriver)({}),
+    Layer.mock(AnalyticsService.AnalyticsService)({}),
+    // No provider logins or Connect link, so startup records no owners.
+    FileSystem.layerNoop({}),
+    Layer.mock(ServerSecretStore.ServerSecretStore)({ get: () => Effect.succeedNone }),
+    Layer.mock(EnvironmentAuth.EnvironmentAuth)({}),
+    Layer.mock(ExternalLauncher.ExternalLauncher)({}),
+    Layer.mock(HttpServer.HttpServer)({
+      address: NetAddress.inetAddressFromIpStringUnsafe("127.0.0.1", 3773),
+    }),
+    machineReboot?.(steps) ?? Layer.empty,
+  );
+  return { dependencies, events, steps };
+});
+
 it.effect.each([
   "disabled-codex",
   "disabled-default",
@@ -53,175 +238,7 @@ it.effect.each([
 ] as const)("keeps bootstrap launch failures separate from project failures: %s", (scenario) =>
   Effect.gen(function* () {
     const projectId = ProjectId.make("bootstrap-project");
-    const instanceId = ProviderInstanceId.make(
-      scenario === "disabled-default" ? "custom" : "codex",
-    );
-    const events: ServerLifecycleStreamEvent[] = [];
-    const recovery = {
-      terminalizedRuns: 0,
-      stoppedSessions: 0,
-      closedRequests: 0,
-      retiredEffects: 0,
-      requeuedEffects: 0,
-    };
-    const imports = { importedThreadCount: 0, importedMessageCount: 0 };
-    const dependencies = Layer.mergeAll(
-      Layer.succeed(UpdateShutdownState, { isPlannedUpdateShutdown: Effect.succeed(false) }),
-      NodeCrypto.layer,
-      Path.layer,
-      Layer.mock(ServerConfig.ServerConfig)({
-        ...(yield* ServerConfig.deriveServerPaths("/bootstrap-project", undefined).pipe(
-          Effect.provide(Path.layer),
-        )),
-        baseDir: "/bootstrap-project",
-        logLevel: "Error",
-        traceMinLevel: "Info",
-        traceTimingEnabled: false,
-        traceBatchWindowMs: 200,
-        traceMaxBytes: 1024,
-        traceMaxFiles: 1,
-        otlpTracesUrl: undefined,
-        otlpMetricsUrl: undefined,
-        otlpLogsUrl: undefined,
-        otlpTracesExport: DEFAULT_SIGNAL_EXPORT,
-        otlpMetricsExport: DEFAULT_SIGNAL_EXPORT,
-        otlpLogsExport: DEFAULT_SIGNAL_EXPORT,
-        otelEnvironment: OtelEnvironment.none,
-        staticDir: undefined,
-        devAllowedOrigins: [],
-        desktopBootstrapToken: undefined,
-        logWebSocketEvents: false,
-        tailscaleServeEnabled: false,
-        tailscaleServePort: 443,
-        mode: "web",
-        cwd: "/bootstrap-project",
-        host: "localhost",
-        port: 3773,
-        devUrl: undefined,
-        noBrowser: true,
-        startupPresentation: "browser",
-        autoBootstrapProjectFromCwd: true,
-      }),
-      Layer.mock(Keybindings.Keybindings)({ start: Effect.void }),
-      Layer.mock(LegacyV1ThreadImporter.LegacyV1ThreadImporter)({
-        pendingThreadCount: Effect.succeed(0),
-        reconcileShells: Effect.succeed(imports),
-        importPendingTranscripts: Effect.succeed(imports),
-      }),
-      Layer.mock(ProviderRuntimeRecovery.ProviderRuntimeRecoveryService)({
-        recover: Effect.succeed(recovery),
-        prepareForShutdown: Effect.void,
-        reconcile: () => Effect.succeed(recovery),
-      }),
-      Layer.mock(Orchestrator.OrchestratorV2)({
-        recoverDelegatedTasks: Effect.void,
-        resumeQueuedRuns: Effect.succeed(0),
-      }),
-      Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({ shutdown: Effect.void }),
-      Layer.mock(AgentAwarenessRelay.AgentAwarenessRelay)({ start: () => Effect.void }),
-      Layer.mock(EffectWorker.OrchestrationEffectWorkerV2)({ runOnce: () => Effect.never }),
-      Layer.mock(ServerLifecycleEvents.ServerLifecycleEvents)({
-        publish: (event) =>
-          Effect.sync(() => {
-            const published = { ...event, sequence: events.length + 1 };
-            events.push(published);
-            return published;
-          }),
-      }),
-      Layer.mock(BackgroundPolicy.BackgroundPolicy)({}),
-      Layer.mock(ServerSettings.ServerSettingsService)({
-        start: Effect.void,
-        getSettings: Effect.succeed({
-          ...DEFAULT_SERVER_SETTINGS,
-          defaultModelSelection:
-            scenario === "disabled-default" ? { instanceId, model: "custom-model" } : null,
-          providerInstances: {
-            [instanceId]: {
-              driver: ProviderDriverKind.make("codex"),
-              enabled: false,
-              config: {},
-            },
-          },
-        }),
-      }),
-      Layer.mock(ServerEnvironment.ServerEnvironment)({
-        getDescriptor: Effect.succeed({
-          environmentId: EnvironmentId.make("bootstrap-environment"),
-          label: "Test environment",
-          platform: { os: "linux", arch: "x64" },
-          serverVersion: "0.0.0-test",
-          capabilities: { repositoryIdentity: true },
-        }),
-      }),
-      Layer.mock(ProjectStore.ProjectStoreV2)({}),
-      Layer.mock(ProjectService.ProjectService)({
-        bootstrap: () =>
-          scenario === "project-failure"
-            ? Effect.die("project bootstrap failed")
-            : scenario === "project-refused"
-              ? Effect.fail(
-                  new ProjectService.ProjectInvalidError({ projectId, detail: "refused folder" }),
-                )
-              : Effect.succeed({
-                  created: true,
-                  project: {
-                    id: projectId,
-                    title: "Project",
-                    workspaceRoot: "/bootstrap-project",
-                    repositoryIdentity: null,
-                    faviconPath: null,
-                    scripts: [],
-                    createdAt: "2026-01-01T00:00:00Z",
-                    updatedAt: "2026-01-01T00:00:00Z",
-                    deletedAt: null,
-                    defaultModelSelection:
-                      scenario === "disabled-default"
-                        ? { instanceId, model: "custom-model" }
-                        : null,
-                  },
-                }),
-      }),
-      Layer.mock(ThreadManagement.ThreadManagementService)({
-        countThreads: () => Effect.succeed(0),
-        listActiveShellIndex: () => Effect.succeed([]),
-      }),
-      Layer.mock(ThreadLaunch.ThreadLaunchService)({
-        launch: (input) => {
-          assert.equal(input.modelSelection.instanceId, instanceId);
-          return scenario === "launch-failure"
-            ? Effect.fail(
-                new ThreadLaunch.ThreadLaunchError({
-                  operation: "create-thread",
-                  commandId: CommandId.make("bootstrap-command"),
-                  projectId,
-                  cause: "test launch failure",
-                }),
-              )
-            : Effect.fail(
-                new ThreadManagement.ThreadManagementProviderInstanceDisabledError({
-                  projectId,
-                  instanceId,
-                }),
-              );
-        },
-      }),
-      Layer.mock(ServiceLauncherClient.ServiceLauncherClient)({
-        managed: false,
-        protocol: undefined,
-        settledOutcome: undefined,
-        prepareTrial: () => Effect.undefined,
-      }),
-      Layer.mock(GitVcsDriver.GitVcsDriver)({}),
-      Layer.mock(AnalyticsService.AnalyticsService)({}),
-      // No provider logins or Connect link, so startup records no owners.
-      FileSystem.layerNoop({}),
-      Layer.mock(ServerSecretStore.ServerSecretStore)({ get: () => Effect.succeedNone }),
-      Layer.mock(EnvironmentAuth.EnvironmentAuth)({}),
-      Layer.mock(ExternalLauncher.ExternalLauncher)({}),
-      Layer.mock(HttpServer.HttpServer)({
-        address: NetAddress.inetAddressFromIpStringUnsafe("127.0.0.1", 3773),
-      }),
-    );
+    const { dependencies, events } = yield* makeStartupDependencies(scenario);
     yield* Effect.gen(function* () {
       const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
       yield* startup.markHttpListening;
@@ -246,6 +263,84 @@ it.effect.each([
     );
   }),
 );
+
+describe("a reboot after an automatic update", () => {
+  /** Runs `check` while startup runs with the reboot the installing update left. */
+  const startWithReboot = Effect.fn("test.start_with_reboot")(function* (
+    reboot: { readonly pending: boolean; readonly afterInstall: boolean },
+    check: (startup: {
+      readonly steps: ReadonlyArray<string>;
+      readonly ready: Fiber.Fiber<void, ServerRuntimeStartup.ServerRuntimeStartupError>;
+    }) => Effect.Effect<void, ServerRuntimeStartup.ServerRuntimeStartupError>,
+  ) {
+    const asked = yield* Deferred.make<void>();
+    const { dependencies, steps } = yield* makeStartupDependencies("disabled-codex", (steps) =>
+      Layer.mock(MachineReboot.MachineReboot)({
+        rebootPending: Effect.succeed(reboot.pending),
+        rebootAfterInstall: Effect.sync(() => steps.push("reboot after install")).pipe(
+          Effect.andThen(Deferred.succeed(asked, undefined)),
+          Effect.as(reboot.afterInstall),
+        ),
+        cancelRebootAfterUpdate: Effect.sync(() => steps.push("withdraw reboot")),
+      }),
+    );
+    return yield* Effect.gen(function* () {
+      const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
+      yield* startup.markHttpListening;
+      const ready = yield* Effect.forkChild(startup.awaitCommandReady);
+      yield* Deferred.await(asked);
+      yield* check({ steps, ready });
+    }).pipe(
+      Effect.provide(ServerRuntimeStartup.layerWithOptions().pipe(Layer.provide(dependencies))),
+      Effect.provideService(ServerActivation, Effect.never),
+    );
+  });
+
+  it.effect("resumes held work before the trial when no reboot is pending", () =>
+    startWithReboot({ pending: false, afterInstall: false }, ({ steps, ready }) =>
+      Effect.gen(function* () {
+        yield* Fiber.join(ready);
+        assert.deepEqual(steps, [
+          "recover delegated tasks",
+          "resume queued runs",
+          "prepare trial",
+          "reboot after install",
+        ]);
+      }),
+    ),
+  );
+
+  it.effect("holds queued runs and delegated tasks until the reboot is settled", () =>
+    startWithReboot({ pending: true, afterInstall: false }, ({ steps, ready }) =>
+      Effect.gen(function* () {
+        yield* Fiber.join(ready);
+        assert.deepEqual(steps, [
+          "prepare trial",
+          "reboot after install",
+          "recover delegated tasks",
+          "resume queued runs",
+        ]);
+      }),
+    ),
+  );
+
+  it.effect("waits for the reboot, then withdraws it and starts the held work", () =>
+    startWithReboot({ pending: true, afterInstall: true }, ({ steps, ready }) =>
+      Effect.gen(function* () {
+        assert.deepEqual(steps, ["prepare trial", "reboot after install"]);
+        yield* TestClock.adjust(MachineReboot.REBOOT_WAIT_LIMIT);
+        yield* Fiber.join(ready);
+        assert.deepEqual(steps, [
+          "prepare trial",
+          "reboot after install",
+          "withdraw reboot",
+          "recover delegated tasks",
+          "resume queued runs",
+        ]);
+      }),
+    ),
+  );
+});
 
 it.effect("interrupts the effect worker when awareness relay startup fails", () =>
   Effect.gen(function* () {
