@@ -23,6 +23,7 @@ const {
 const { TIMED_OUT_STATUS } = require("./bounded-git.cjs");
 const { GIT_OUTPUT_MAX_BYTES, REAL_HISTORY_ENV, markedFiles } = require("./git-history.cjs");
 const { failedChecksOf, startLandingRecord } = require("./landing-record.cjs");
+const { parseTestFailures } = require("./check-test-failures.cjs");
 const { QUEUE_STALE_MS, createQueueWaiter, machineTag } = require("./lease-queue.cjs");
 const { STOP_TREE_MS, endGroup, probeGroup, spawnChild, spawnTree } = require("./process-tree.cjs");
 const {
@@ -3180,7 +3181,10 @@ function parseFailedSteps(value) {
         FAILED_OUTCOMES.has(step.outcome),
     )
     .slice(0, FAILED_STEPS_MAX)
-    .map(({ name, outcome }) => ({ name, outcome }));
+    .map(({ name, outcome, failedTests }) => {
+      const tests = parseTestFailures(failedTests);
+      return { name, outcome, ...(tests.length > 0 ? { failedTests: tests } : {}) };
+    });
 }
 
 /** Why `land` does not check `head` again: the failed runs, each with its steps, and the way on. */
@@ -3191,6 +3195,11 @@ function formatCheckBackoff(head, failures) {
   for (const { startedAt, stage, failedSteps } of failures) {
     const steps = failedSteps.map(({ name, outcome }) => `${outcome} ${name}`).join(", ");
     lines.push(`- ${startedAt} (${stage}): ${steps}`);
+    for (const step of parseFailedSteps(failedSteps)) {
+      for (const { file, name } of step.failedTests ?? []) {
+        lines.push(`  ${JSON.stringify(file)} :: ${JSON.stringify(name)}`);
+      }
+    }
   }
   lines.push(
     "Reproduce with `vp test run <files>` or `vp run check:changed`, fix the cause and commit: a change to the code, or a move of main, resets this.",

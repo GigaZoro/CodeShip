@@ -1011,10 +1011,12 @@ describe("cachedTestTasks", () => {
       }
       const github = NodePath.join(directory, ".github", "scripts");
       await NodeFSP.mkdir(github, { recursive: true });
-      await NodeFSP.copyFile(
-        NodePath.join(root, ".github/scripts/git-history.cjs"),
-        NodePath.join(github, "git-history.cjs"),
-      );
+      for (const file of ["git-history.cjs", "check-test-failures.cjs"]) {
+        await NodeFSP.copyFile(
+          NodePath.join(root, ".github/scripts", file),
+          NodePath.join(github, file),
+        );
+      }
       await NodeFSP.symlink(
         await NodeFSP.realpath(NodePath.join(root, "node_modules/vite-plus")),
         NodePath.join(directory, "node_modules/vite-plus"),

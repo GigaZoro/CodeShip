@@ -535,7 +535,11 @@ test("a landing refuses a third check:changed of code that failed it twice, nami
       land({ cwd: dir, remote: origin, check, report: (text) => reports.push(text) });
     const lint = [{ name: "lint", outcome: "FAIL" }];
     const tests = [
-      { name: "test (2 files)", outcome: "FAIL" },
+      {
+        name: "test (2 files)",
+        outcome: "FAIL",
+        failedTests: [{ file: "scripts/example.test.ts", name: "fails its assertion" }],
+      },
       { name: "typecheck @t3tools/web", outcome: "TIMEOUT" },
     ];
 
@@ -556,6 +560,7 @@ test("a landing refuses a third check:changed of code that failed it twice, nami
       reports.at(-1),
       /failed 2 times[\s\S]*: FAIL lint\n[\s\S]*: FAIL test \(2 files\), TIMEOUT typecheck @t3tools\/web\n/,
     );
+    assert.match(reports.at(-1), /"scripts\/example\.test\.ts" :: "fails its assertion"/);
     const tree = git(dir, "rev-parse", "HEAD^{tree}");
     assert.deepEqual(
       recordsOf(dir).map((record) => [record.status, record.tree === tree, record.failedSteps]),

@@ -16,6 +16,7 @@ import {
 } from "vite-plus/test/node";
 import { CHECKOUT_HEAD_ENV, relativeTestPath } from "./cached-tests.ts";
 import { validateNestedVitestOptions } from "./cached-vitest-options.ts";
+import { FAILURE_MARKER } from "../../.github/scripts/check-test-failures.cjs";
 
 export const SLOW_TEST_TIMEOUT_RATIO = 0.25;
 export const SLOW_TEST_MARKER = "__T3_SLOW_TEST__=";
@@ -652,6 +653,23 @@ async function runCachedTestGroup(args: string[]) {
         process.stdout.write("\n");
         for (const slow of slowTests.values()) {
           process.stdout.write(`${formatSlowTestMarker(slow)}\n`);
+        }
+      }
+      if (allowExcluded && reason === "failed") {
+        for (const module of _modules) {
+          if (!member(module.moduleId)) continue;
+          const file = relativeTestPath(checkout, module.moduleId);
+          const failures = [...module.children.allTests("failed")];
+          for (const test of failures) {
+            process.stdout.write(
+              `\n${FAILURE_MARKER}${JSON.stringify({ file, name: test.fullName })}\n`,
+            );
+          }
+          if (failures.length === 0 && module.state() === "failed") {
+            process.stdout.write(
+              `\n${FAILURE_MARKER}${JSON.stringify({ file, name: "(file)" })}\n`,
+            );
+          }
         }
       }
     },

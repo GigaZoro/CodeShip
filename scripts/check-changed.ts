@@ -72,6 +72,7 @@ import {
 import { GIT_CALL_TIMEOUT_MS, REAL_HISTORY_ENV } from "../.github/scripts/git-history.cjs";
 import { decide, readWorkspace } from "../.github/scripts/ci-changes.cjs";
 import { checkNodeRuntime } from "../.github/scripts/check-node-runtime.cjs";
+import { FAILURE_MARKER, parseTestFailures } from "../.github/scripts/check-test-failures.cjs";
 import { macAwakeMs } from "../.github/scripts/landing-turn.cjs";
 import { vitePlusCommand } from "./check-changed-command.ts";
 import {
@@ -727,8 +728,25 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
             };
           },
         });
-        if (output) yield* Console.log(output);
-        return { name: step.name, outcome, time, note, slowTests };
+        const markers: Array<unknown> = [];
+        const cleanedOutput = output
+          .split(/\r?\n/)
+          .filter((line) => {
+            const stripped = line.replace(ANSI_CSI_PATTERN, "");
+            const marker = stripped.indexOf(FAILURE_MARKER);
+            if (marker === -1) return true;
+            try {
+              markers.push(JSON.parse(stripped.slice(marker + FAILURE_MARKER.length)));
+              return false;
+            } catch {
+              return true;
+            }
+          })
+          .join("\n")
+          .trimEnd();
+        if (cleanedOutput) yield* Console.log(cleanedOutput);
+        const failedTests = outcome === "pass" ? [] : parseTestFailures(markers);
+        return { name: step.name, outcome, time, note, slowTests, failedTests };
       });
       const limited = Effect.scoped(
         Effect.gen(function* () {
@@ -810,6 +828,9 @@ const encodeCacheEntry = Schema.encodeEffect(CacheEntry);
 const FailedStep = Schema.Struct({
   name: Schema.String,
   outcome: Schema.Literals(["FAIL", "TIMEOUT"]),
+  failedTests: Schema.optional(
+    Schema.Array(Schema.Struct({ file: Schema.String, name: Schema.String })),
+  ),
 });
 type FailedStep = typeof FailedStep.Type;
 const encodeCheckMetrics = Schema.encodeEffect(
@@ -823,10 +844,16 @@ const encodeCheckMetrics = Schema.encodeEffect(
 );
 // The landing turn backs off a commit whose steps failed, so it learns which ones did.
 const failedStepsOf = (
-  results: ReadonlyArray<{ readonly name: string; readonly outcome: Outcome }>,
+  results: ReadonlyArray<{
+    readonly name: string;
+    readonly outcome: Outcome;
+    readonly failedTests?: FailedStep["failedTests"];
+  }>,
 ): Array<FailedStep> =>
-  results.flatMap(({ name, outcome }) =>
-    outcome === "FAIL" || outcome === "TIMEOUT" ? [{ name, outcome }] : [],
+  results.flatMap(({ name, outcome, failedTests }) =>
+    outcome === "FAIL" || outcome === "TIMEOUT"
+      ? [{ name, outcome, ...(failedTests?.length ? { failedTests } : {}) }]
+      : [],
   );
 const TestRequest = Schema.Struct({
   files: Schema.Array(Schema.String),
@@ -2938,7 +2965,17 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
           fs,
           spawner,
           platform,
-          ["exec", "node", "--test", `--test-concurrency=${slots}`, ...batch],
+          [
+            "exec",
+            "node",
+            "--test",
+            `--test-concurrency=${slots}`,
+            "--test-reporter=spec",
+            "--test-reporter-destination=stdout",
+            "--test-reporter=./.github/scripts/check-test-failures.cjs",
+            "--test-reporter-destination=stdout",
+            ...batch,
+          ],
           root,
           {},
           collect,

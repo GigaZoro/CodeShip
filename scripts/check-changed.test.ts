@@ -3684,6 +3684,7 @@ function cachedGroupFixture() {
     "scripts/lib/windows-landing.ts",
     "scripts/lib/cached-vitest-options.ts",
     "scripts/lib/run-cached-test-group.ts",
+    ".github/scripts/check-test-failures.cjs",
     ".github/scripts/git-history.cjs",
   ]) {
     write(file, NodeFS.readFileSync(NodePath.join(import.meta.dirname, "..", file), "utf8"));
@@ -3801,6 +3802,7 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
     ".github/scripts/check-changed-receipt.cjs",
     ".github/scripts/landing-turn.cjs",
     ".github/scripts/landing-record.cjs",
+    ".github/scripts/check-test-failures.cjs",
     ".github/scripts/windows-check.cjs",
     ".github/scripts/bounded-git.cjs",
     ".github/scripts/process-tree.cjs",
@@ -3875,6 +3877,9 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
       });
       if (edit) fs.appendFileSync(process.env.EDIT_FILE, "// edited\\n");
       process.exit(result.status ?? 1);
+    }
+    if (args.slice(0, 3).join(' ') === 'exec node --test' && process.env.RUN_NODE_TESTS) {
+      process.exit(spawnSync(process.execPath, args.slice(2), { stdio: 'inherit' }).status ?? 1);
     }
     console.log('fixture stdout: ' + args[0]);
     console.error('fixture stderr: ' + args[0]);
@@ -4350,6 +4355,30 @@ it("runs node:test files at most as many at once as the budget slots the step ho
   expect(result.status, result.stdout + result.stderr).toBe(0);
   const nodeTest = project.calls().find(({ args }) => args.includes("--test"));
   expect(nodeTest?.args).toContain("--test-concurrency=1");
+});
+
+it("reports the failing node:test case in check metrics", () => {
+  using project = launcherFixture();
+  const metricsFile = NodePath.join(project.root, ".git", "test-metrics.json");
+  project.write(
+    ".github/scripts/example.test.cjs",
+    `const { test } = require("node:test");
+     test("rejects invalid input", () => { throw new Error("failed assertion"); });`,
+  );
+  const result = project.run("", "", project.source, [], {
+    CHECK_CHANGED_METRICS_FILE: metricsFile,
+    RUN_NODE_TESTS: "1",
+  });
+  expect(result.status, result.stdout + result.stderr).toBe(1);
+  expect(result.stdout).toContain("failed assertion");
+  expect(result.stdout).not.toContain("__T3_TEST_FAILURE__=");
+  expect(JSON.parse(NodeFS.readFileSync(metricsFile, "utf8")).failedSteps).toEqual([
+    {
+      name: "node --test (1 files)",
+      outcome: "FAIL",
+      failedTests: [{ file: ".github/scripts/example.test.cjs", name: "rejects invalid input" }],
+    },
+  ]);
 });
 
 it("fails a run whose files changed while its checks ran", () => {
@@ -5380,6 +5409,7 @@ it.each([
 
 it("reports failures from every selected test group", () => {
   using project = launcherFixture();
+  const metricsFile = NodePath.join(project.root, ".git", "test-metrics.json");
   for (const [file, name] of [
     ["a.test.ts", "root failure"],
     ["packages/example/b.test.ts", "package failure"],
@@ -5390,11 +5420,23 @@ it("reports failures from every selected test group", () => {
        it(${JSON.stringify(name)}, () => { throw new Error(${JSON.stringify(name)}); });`,
     );
   }
-  const result = project.run();
+  const result = project.run("", "", project.source, [], {
+    CHECK_CHANGED_METRICS_FILE: metricsFile,
+  });
   expect(result.status, result.stdout + result.stderr).toBe(1);
   expect(result.stdout).toContain("FAIL  test (2 files)");
   expect(result.stdout).toContain("Error: root failure");
   expect(result.stdout).toContain("Error: package failure");
+  expect(JSON.parse(NodeFS.readFileSync(metricsFile, "utf8")).failedSteps).toEqual([
+    {
+      name: "test (2 files)",
+      outcome: "FAIL",
+      failedTests: [
+        { file: "a.test.ts", name: "root failure" },
+        { file: "packages/example/b.test.ts", name: "package failure" },
+      ],
+    },
+  ]);
   // Piped output, as a log gets it, carries no color codes, from cached and uncached groups alike.
   expect(result.stdout).not.toContain("\u001b[");
 });

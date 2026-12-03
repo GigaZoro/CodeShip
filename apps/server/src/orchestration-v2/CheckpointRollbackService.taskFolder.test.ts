@@ -139,7 +139,10 @@ const layerFor = (state: State, options: Options) => {
     Effect.gen(function* () {
       const git = yield* GitVcsDriver.GitVcsDriver;
       return Layer.mock(GitWorkflow.GitWorkflowService)({
-        createWorktree: git.createWorktree,
+        createWorktree: (input, options) =>
+          Effect.sync(() => assert.isFalse(options?.refreshIndexInBackground)).pipe(
+            Effect.andThen(git.createWorktree(input, options)),
+          ),
         pruneWorktrees: git.pruneWorktrees,
       });
     }),

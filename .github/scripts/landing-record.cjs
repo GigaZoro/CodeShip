@@ -1,5 +1,5 @@
 // One JSON line per landing, in the clone's Git folder, so landing speed and failures can be measured. A line holds
-// no error message, absolute worktree path or machine name. Conflicts can name repository-relative files.
+// no command output, absolute paths or machine name. Conflicts can name repository-relative files.
 const fs = require("node:fs");
 const path = require("node:path");
 
