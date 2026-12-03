@@ -47,6 +47,7 @@ import {
 } from "./cloud/serviceProtocol.ts";
 import {
   legacyOwnerStartedBeforeRecord,
+  LEGACY_OWNER_START_TIME_TIMEOUT_MS,
   legacyOwnerStartTimeCommand,
 } from "./legacyServerOwner.ts";
 
@@ -1017,7 +1018,11 @@ export async function stateDirOwned(baseDir: string): Promise<boolean> {
     NodeChildProcess.execFile(
       command,
       args,
-      { env: { ...process.env, ...env }, timeout: 2_000, maxBuffer: 16_384 },
+      {
+        env: { ...process.env, ...env },
+        timeout: LEGACY_OWNER_START_TIME_TIMEOUT_MS,
+        maxBuffer: 16_384,
+      },
       (error, stdout) => resolve(error === null ? stdout : undefined),
     ),
   );

@@ -1,6 +1,10 @@
 // Effect-free so the service launcher shares the pre-lock owner identity check with server startup.
 import { windowsPowerShellPath } from "@t3tools/shared/windowsSystem";
 
+// PowerShell's cold start alone can take several seconds on a busy Windows host; a probe that
+// times out reads as a live owner, so the limit is sized for that start, not for the query.
+export const LEGACY_OWNER_START_TIME_TIMEOUT_MS = 30_000;
+
 export const legacyOwnerStartTimeCommand = (
   pid: number,
   platform: NodeJS.Platform,

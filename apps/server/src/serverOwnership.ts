@@ -28,6 +28,7 @@ import {
   serviceStateActiveVersion,
 } from "./cloud/serviceProtocol.ts";
 import {
+  LEGACY_OWNER_START_TIME_TIMEOUT_MS,
   legacyOwnerStartedBeforeRecord,
   legacyOwnerStartTimeCommand,
 } from "./legacyServerOwner.ts";
@@ -89,7 +90,7 @@ const legacyOwnerIsLive = Effect.fn("legacyOwnerIsLive")(function* (
   const result = yield* runner
     .run({
       ...legacyOwnerStartTimeCommand(state.pid, platform, yield* HostProcess.Environment),
-      timeout: Duration.seconds(30),
+      timeout: Duration.millis(LEGACY_OWNER_START_TIME_TIMEOUT_MS),
       maxOutputBytes: 16_384,
     })
     .pipe(Effect.option);
