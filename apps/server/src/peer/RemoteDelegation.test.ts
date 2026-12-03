@@ -99,6 +99,7 @@ import {
   servePeer,
 } from "./PeerLinks.testkit.ts";
 import * as CommandRunner from "../commandRunner/CommandRunner.ts";
+import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import * as RemoteDelegation from "./RemoteDelegation.ts";
 import * as PeerLinkBack from "./PeerLinkBack.ts";
 import * as PeerLinkRequests from "./PeerLinkRequests.ts";
@@ -844,9 +845,11 @@ const boxToolkitLayer = (
     Layer.provide(layerBoxThreads),
     Layer.provide(layerBoxLaunches),
     Layer.provide(
-      Layer.merge(
+      Layer.mergeAll(
         Layer.mock(RemoteDelegation.RemoteDelegation)({}),
-        Layer.mock(CommandRunner.CommandRunner)({}),
+        // The settle gate refuses a settle unless it can read both; the box's threads have no worktree.
+        Layer.mock(CommandRunner.CommandRunner)({ receipts: () => Effect.succeed([]) }),
+        Layer.mock(GitWorkflowService.GitWorkflowService)({}),
       ),
     ),
     Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
