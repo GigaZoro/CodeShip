@@ -654,7 +654,9 @@ export const make = Effect.gen(function* () {
   const storeDir = path.join(config.stateDir, SCAN_CACHE_DIRECTORY_NAME);
   const previousStoreDir = path.join(config.stateDir, PREVIOUS_SCAN_CACHE_DIRECTORY_NAME);
   const writerId = yield* random.uuidV4().pipe(Effect.orDie);
-  const platform = hostPlatform;
+  // The store sits on this process's disk, whichever host platform a test says the scan reads
+  // transcripts for; Windows locks renames and cannot fsync a directory.
+  const platform = HostProcess.Platform.defaultValue() === "win32" ? "win32" : hostPlatform;
   let snapshotSeq = 0;
   /** Every name this process wrote or tried to write; a full save deletes all but itself. */
   const ownSnapshots = new Set<string>();

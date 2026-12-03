@@ -12,6 +12,7 @@ import { vi } from "vite-plus/test";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import { SpawnExecutableResolution } from "@t3tools/shared/shell";
 import { mergeUsage } from "@t3tools/shared/usageMerge";
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
@@ -3246,7 +3247,8 @@ describe("UsageService", () => {
   it.effect("reads Antigravity history from the default instance's T3-managed profile", () =>
     Effect.gen(function* () {
       const { settings, home } = yield* setup;
-      const prefix = "usage-service-antigravity-default-profile-test";
+      // Short: the profile path below already carries a 64-character hash, and Windows stops at 260.
+      const prefix = "ag-default-profile";
       const stateDir = NodePath.join(home, prefix, "userdata");
       const conversations = NodePath.join(
         stateDir,
@@ -3301,7 +3303,7 @@ describe("UsageService", () => {
   it.effect("keeps Antigravity history from a removed instance's T3-managed profile", () =>
     Effect.gen(function* () {
       const { settings, home } = yield* setup;
-      const prefix = "usage-service-antigravity-removed-profile-test";
+      const prefix = "ag-removed-profile";
       const stateDir = NodePath.join(home, prefix, "userdata");
       const conversations = NodePath.join(
         stateDir,
@@ -6688,7 +6690,8 @@ describe("UsageService", () => {
         const locked = yield* Deferred.make<void>();
         let attempts = 0;
         const service = yield* UsageService.make.pipe(
-          Effect.provideService(HostProcess.Platform, "win32"),
+          // A Windows host with another platform injected must still retry its locked rename.
+          Effect.provideService(HostProcess.Platform, isWindowsHost ? "linux" : "win32"),
           Effect.provideService(FileSystem.FileSystem, {
             ...fs,
             rename: (from, to) =>
