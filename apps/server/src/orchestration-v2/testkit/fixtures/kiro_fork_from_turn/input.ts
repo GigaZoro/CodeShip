@@ -11,6 +11,7 @@ export function kiroForkFromTurnInput(): OrchestratorFixtureInput {
     steps: [
       { type: "message", text: THREAD_FORK_NATIVE_PRIOR_TURN_ALPHA_PROMPT },
       { type: "message", text: THREAD_FORK_NATIVE_PRIOR_TURN_BETA_PROMPT },
+      { type: "advance_clock", duration: "31 minutes", releasesProviderSession: true },
       { type: "fork", fromRunIndex: 1, text: THREAD_FORK_NATIVE_PRIOR_TURN_REPEAT_PROMPT },
     ],
   };

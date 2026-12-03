@@ -43,6 +43,10 @@ function layerKiroProviderAdapterRegistryReplay(
         .makeTempDirectory({ prefix: `t3-orchestration-v2-kiro-replay-${transcript.scenario}-` })
         .pipe(Effect.orDie);
       const statusPath = path.join(replayDir, "status.json");
+      // One transcript can span several runtimes, so verify it after their scopes close.
+      yield* Effect.addFinalizer(() =>
+        makeAcpReplayCompletenessAssertion(fileSystem, statusPath, transcript).pipe(Effect.orDie),
+      );
       const scriptPath = yield* path
         .fromFileUrl(new URL("../../../scripts/acp-replay-agent.ts", import.meta.url))
         .pipe(Effect.orDie);
@@ -59,7 +63,6 @@ function layerKiroProviderAdapterRegistryReplay(
           fileSystem,
           ...(options.replayGate === undefined ? {} : { replayGate: options.replayGate }),
         }),
-        assertComplete: makeAcpReplayCompletenessAssertion(fileSystem, statusPath, transcript),
       });
       return [adapter];
     }),
