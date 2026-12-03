@@ -5,6 +5,7 @@ import * as Logger from "effect/Logger";
 import * as PlatformError from "effect/PlatformError";
 import { assert, expect, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import * as Effect from "effect/Effect";
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
@@ -58,105 +59,108 @@ const makeClient = (host: FakeLauncherProcess, currentVersion: string) =>
   );
 
 // regression: #34502 a remote update never replaces the launcher, so an installed one stays protocol 3
-it.effect.each([3, SERVICE_LAUNCHER_PROTOCOL])(
-  "waits for a protocol-%i launcher to durably commit the trial update ID, then moves owned launchers",
-  (protocol) =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-trial-" });
-      const baseDir = path.join(root, ".t3");
-      const exe = (version: string) => path.join(baseDir, "runtime/versions", version, "t3");
-      const installed = path.join(root, ".local/bin/t3");
-      for (const file of [exe("1.0.0"), exe("1.1.0")]) {
-        yield* fs.makeDirectory(path.dirname(file), { recursive: true });
-        yield* fs.writeFileString(file, "");
-      }
-      yield* fs.makeDirectory(path.dirname(installed), { recursive: true });
-      yield* fs.symlink(exe("1.0.0"), installed);
-
-      const pending = {
-        id: "update-1",
-        fromVersion: "1.0.0",
-        targetVersion: "1.1.0",
-        dbPath: "/tmp/state.sqlite",
-        status: "pending" as const,
-      };
-      const host = new FakeLauncherProcess({ protocol, childVersion: "1.1.0", update: pending });
-      host.env["HOME"] = root;
-      // The launcher reloads the user manager after commit, so oomd's watch must already be mirrored.
-      const bin = path.join(root, "bin");
-      const calls = path.join(root, "systemctl-calls");
-      yield* fs.makeDirectory(bin);
-      yield* fs.writeFileString(
-        path.join(bin, "systemctl"),
-        [
-          "#!/bin/sh",
-          `echo "$*" >>'${calls}'`,
-          'case "$*" in',
-          "  *ControlGroup*) echo /user.slice/user-1000.slice/user@1000.service ;;",
-          "  *ManagedOOMMemoryPressureLimit*) echo 0 ;;",
-          "  *ManagedOOMMemoryPressure\\ *) echo kill ;;",
-          "esac",
-          "",
-        ].join("\n"),
-      );
-      yield* fs.chmod(path.join(bin, "systemctl"), 0o755);
-      host.env["PATH"] = `${bin}:/usr/bin:/bin`;
-      const sentPrepared = yield* Deferred.make<void>();
-      const send = host.send;
-      host.send = (message, callback) => {
-        if (
-          typeof message === "object" &&
-          message !== null &&
-          "type" in message &&
-          message.type === "prepared"
-        ) {
-          Deferred.doneUnsafe(sentPrepared, Effect.void);
+// The Linux launcher is a /bin/sh script and these fixtures stub systemctl and split PATH on ":", none of which a Windows host runs.
+for (const protocol of [3, SERVICE_LAUNCHER_PROTOCOL]) {
+  it.effect.skipIf(isWindowsHost)(
+    `waits for a protocol-${protocol} launcher to durably commit the trial update ID, then moves owned launchers`,
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-trial-" });
+        const baseDir = path.join(root, ".t3");
+        const exe = (version: string) => path.join(baseDir, "runtime/versions", version, "t3");
+        const installed = path.join(root, ".local/bin/t3");
+        for (const file of [exe("1.0.0"), exe("1.1.0")]) {
+          yield* fs.makeDirectory(path.dirname(file), { recursive: true });
+          yield* fs.writeFileString(file, "");
         }
-        return send(message, callback);
-      };
-      const client = yield* makeClient(host, "1.1.0").pipe(
-        Effect.provideService(HostProcess.Platform, "linux"),
-      );
-      yield* client.reportPreparing;
-      yield* Effect.yieldNow;
-      expect(host.sent).toEqual([{ type: "preparing", updateId: "update-1" }]);
-      const prepared = yield* Effect.forkChild(client.prepareTrial({ baseDir }), {
-        startImmediately: true,
-      });
-      yield* Deferred.await(sentPrepared);
-      // Nothing runs systemctl after "prepared", so the log is what ran before it.
-      expect(yield* fs.readFileString(calls)).toContain(
-        "--user set-property --runtime -- -.slice ManagedOOMMemoryPressure=kill",
-      );
-      expect(host.sent.at(-1)).toEqual({ type: "prepared", updateId: "update-1" });
-      assert.equal(yield* fs.readLink(installed), exe("1.0.0"));
+        yield* fs.makeDirectory(path.dirname(installed), { recursive: true });
+        yield* fs.symlink(exe("1.0.0"), installed);
 
-      const committed = {
-        id: pending.id,
-        fromVersion: pending.fromVersion,
-        targetVersion: pending.targetVersion,
-        status: "committed" as const,
-      };
-      host.emit({ type: "committed", updateId: committed.id });
-      expect(yield* Fiber.join(prepared)).toEqual(committed);
-      assert.equal(yield* fs.readFileString(installed), posixLauncherScript(exe("1.1.0")));
+        const pending = {
+          id: "update-1",
+          fromVersion: "1.0.0",
+          targetVersion: "1.1.0",
+          dbPath: "/tmp/state.sqlite",
+          status: "pending" as const,
+        };
+        const host = new FakeLauncherProcess({ protocol, childVersion: "1.1.0", update: pending });
+        host.env["HOME"] = root;
+        // The launcher reloads the user manager after commit, so oomd's watch must already be mirrored.
+        const bin = path.join(root, "bin");
+        const calls = path.join(root, "systemctl-calls");
+        yield* fs.makeDirectory(bin);
+        yield* fs.writeFileString(
+          path.join(bin, "systemctl"),
+          [
+            "#!/bin/sh",
+            `echo "$*" >>'${calls}'`,
+            'case "$*" in',
+            "  *ControlGroup*) echo /user.slice/user-1000.slice/user@1000.service ;;",
+            "  *ManagedOOMMemoryPressureLimit*) echo 0 ;;",
+            "  *ManagedOOMMemoryPressure\\ *) echo kill ;;",
+            "esac",
+            "",
+          ].join("\n"),
+        );
+        yield* fs.chmod(path.join(bin, "systemctl"), 0o755);
+        host.env["PATH"] = `${bin}:/usr/bin:/bin`;
+        const sentPrepared = yield* Deferred.make<void>();
+        const send = host.send;
+        host.send = (message, callback) => {
+          if (
+            typeof message === "object" &&
+            message !== null &&
+            "type" in message &&
+            message.type === "prepared"
+          ) {
+            Deferred.doneUnsafe(sentPrepared, Effect.void);
+          }
+          return send(message, callback);
+        };
+        const client = yield* makeClient(host, "1.1.0").pipe(
+          Effect.provideService(HostProcess.Platform, "linux"),
+        );
+        yield* client.reportPreparing;
+        yield* Effect.yieldNow;
+        expect(host.sent).toEqual([{ type: "preparing", updateId: "update-1" }]);
+        const prepared = yield* Effect.forkChild(client.prepareTrial({ baseDir }), {
+          startImmediately: true,
+        });
+        yield* Deferred.await(sentPrepared);
+        // Nothing runs systemctl after "prepared", so the log is what ran before it.
+        expect(yield* fs.readFileString(calls)).toContain(
+          "--user set-property --runtime -- -.slice ManagedOOMMemoryPressure=kill",
+        );
+        expect(host.sent.at(-1)).toEqual({ type: "prepared", updateId: "update-1" });
+        assert.equal(yield* fs.readLink(installed), exe("1.0.0"));
 
-      // A later start replays the stored outcome; user pins made since then stay put.
-      yield* fs.remove(installed);
-      yield* fs.symlink(exe("1.0.0"), installed);
-      const restarted = new FakeLauncherProcess({
-        protocol,
-        childVersion: "1.1.0",
-        update: committed,
-      });
-      restarted.env["HOME"] = root;
-      const restartedClient = yield* makeClient(restarted, "1.1.0");
-      expect(yield* restartedClient.prepareTrial({ baseDir })).toEqual(committed);
-      assert.equal(yield* fs.readLink(installed), exe("1.0.0"));
-    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
-);
+        const committed = {
+          id: pending.id,
+          fromVersion: pending.fromVersion,
+          targetVersion: pending.targetVersion,
+          status: "committed" as const,
+        };
+        host.emit({ type: "committed", updateId: committed.id });
+        expect(yield* Fiber.join(prepared)).toEqual(committed);
+        assert.equal(yield* fs.readFileString(installed), posixLauncherScript(exe("1.1.0")));
+
+        // A later start replays the stored outcome; user pins made since then stay put.
+        yield* fs.remove(installed);
+        yield* fs.symlink(exe("1.0.0"), installed);
+        const restarted = new FakeLauncherProcess({
+          protocol,
+          childVersion: "1.1.0",
+          update: committed,
+        });
+        restarted.env["HOME"] = root;
+        const restartedClient = yield* makeClient(restarted, "1.1.0");
+        expect(yield* restartedClient.prepareTrial({ baseDir })).toEqual(committed);
+        assert.equal(yield* fs.readLink(installed), exe("1.0.0"));
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+}
 
 it.effect("returns the launcher-generated ID only after update acceptance", () =>
   Effect.gen(function* () {
@@ -251,7 +255,7 @@ it.effect("ignores launcher context inherited without an IPC channel", () =>
 );
 
 it.layer(NodeServices.layer)("self-update launchers", (it) => {
-  it.effect(
+  it.effect.skipIf(isWindowsHost)(
     "updates custom install and PATH launchers, including versions older than fromVersion",
     () =>
       Effect.gen(function* () {
@@ -285,58 +289,60 @@ it.layer(NodeServices.layer)("self-update launchers", (it) => {
       }).pipe(Effect.provideService(HostProcess.Platform, "linux")),
   );
 
-  it.effect("still moves the PATH launcher when the install bin one cannot be rewritten", () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-update-" });
-      const baseDir = path.join(root, ".t3");
-      const exe = (version: string) => path.join(baseDir, "runtime/versions", version, "t3");
-      const installed = path.join(root, ".local/bin/t3");
-      const onPath = path.join(root, "bin/t3");
-      for (const file of [exe("1.0.0"), exe("2.0.0")]) {
-        yield* fs.makeDirectory(path.dirname(file), { recursive: true });
-        yield* fs.writeFileString(file, "");
-      }
-      for (const link of [installed, onPath]) {
-        yield* fs.makeDirectory(path.dirname(link), { recursive: true });
-        yield* fs.symlink(exe("1.0.0"), link);
-      }
-      const warnings: unknown[] = [];
-      const logger = Logger.make(({ logLevel, message }) => {
-        if (logLevel === "Warn") warnings.push(message);
-      });
-      const failingFs = FileSystem.FileSystem.of({
-        ...fs,
-        rename: (source, destination) =>
-          destination === installed
-            ? Effect.fail(
-                new PlatformError.PlatformError(
-                  new PlatformError.SystemError({
-                    _tag: "PermissionDenied",
-                    module: "FileSystem",
-                    method: "rename",
-                    pathOrDescriptor: destination,
-                  }),
-                ),
-              )
-            : fs.rename(source, destination),
-      });
+  it.effect.skipIf(isWindowsHost)(
+    "still moves the PATH launcher when the install bin one cannot be rewritten",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-update-" });
+        const baseDir = path.join(root, ".t3");
+        const exe = (version: string) => path.join(baseDir, "runtime/versions", version, "t3");
+        const installed = path.join(root, ".local/bin/t3");
+        const onPath = path.join(root, "bin/t3");
+        for (const file of [exe("1.0.0"), exe("2.0.0")]) {
+          yield* fs.makeDirectory(path.dirname(file), { recursive: true });
+          yield* fs.writeFileString(file, "");
+        }
+        for (const link of [installed, onPath]) {
+          yield* fs.makeDirectory(path.dirname(link), { recursive: true });
+          yield* fs.symlink(exe("1.0.0"), link);
+        }
+        const warnings: unknown[] = [];
+        const logger = Logger.make(({ logLevel, message }) => {
+          if (logLevel === "Warn") warnings.push(message);
+        });
+        const failingFs = FileSystem.FileSystem.of({
+          ...fs,
+          rename: (source, destination) =>
+            destination === installed
+              ? Effect.fail(
+                  new PlatformError.PlatformError(
+                    new PlatformError.SystemError({
+                      _tag: "PermissionDenied",
+                      module: "FileSystem",
+                      method: "rename",
+                      pathOrDescriptor: destination,
+                    }),
+                  ),
+                )
+              : fs.rename(source, destination),
+        });
 
-      yield* ServiceLauncherClient.repointLaunchers({ baseDir, targetVersion: "2.0.0" }).pipe(
-        Effect.provideService(HostProcess.Environment, {
-          HOME: root,
-          PATH: path.dirname(onPath),
-        }),
-        Effect.provideService(FileSystem.FileSystem, failingFs),
-        Effect.provide(Logger.layer([logger], { mergeWithExisting: false })),
-      );
+        yield* ServiceLauncherClient.repointLaunchers({ baseDir, targetVersion: "2.0.0" }).pipe(
+          Effect.provideService(HostProcess.Environment, {
+            HOME: root,
+            PATH: path.dirname(onPath),
+          }),
+          Effect.provideService(FileSystem.FileSystem, failingFs),
+          Effect.provide(Logger.layer([logger], { mergeWithExisting: false })),
+        );
 
-      assert.lengthOf(warnings, 1);
-      assert.include(JSON.stringify(warnings), installed);
-      assert.equal(yield* fs.readLink(installed), exe("1.0.0"));
-      assert.equal(yield* fs.readFileString(onPath), posixLauncherScript(exe("2.0.0")));
-    }).pipe(Effect.provideService(HostProcess.Platform, "linux")),
+        assert.lengthOf(warnings, 1);
+        assert.include(JSON.stringify(warnings), installed);
+        assert.equal(yield* fs.readLink(installed), exe("1.0.0"));
+        assert.equal(yield* fs.readFileString(onPath), posixLauncherScript(exe("2.0.0")));
+      }).pipe(Effect.provideService(HostProcess.Platform, "linux")),
   );
 
   it.effect("leaves unowned install files and PATH symlinks untouched after self-update", () =>
@@ -410,7 +416,7 @@ it.layer(NodeServices.layer)("self-update launchers", (it) => {
     }).pipe(Effect.provideService(HostProcess.Platform, "linux")),
   );
 
-  it.effect("passes over a working-directory t3 the shell cannot run", () =>
+  it.effect.skipIf(isWindowsHost)("passes over a working-directory t3 the shell cannot run", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;

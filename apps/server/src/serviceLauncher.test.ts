@@ -215,18 +215,23 @@ const fakeServiceUnit = (
 it.layer(NodeServices.layer)("service state persistence", (it) => {
   // The Windows runtime is t3.exe; a shebang script cannot stand in for it there.
   const fakeRuntimeIt = it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32");
+  // `it.effect.skip` has no `.each`, so a Windows host gets no rows for a table of fake-runtime cases.
+  const fakeRuntimeRows = <T>(rows: ReadonlyArray<T>): ReadonlyArray<T> =>
+    HostProcess.Platform.defaultValue() === "win32" ? [] : rows;
 
-  it.effect.each([
-    "startup",
-    "log write fails",
-    "home probe error",
-    "database probe error",
-    "pending update",
-    "update handoff",
-    "trial exit",
-    "failed trial start",
-    "stop",
-  ] as const)("waits for disk recovery during %s without losing the update lifecycle", (scenario) =>
+  it.effect.each(
+    fakeRuntimeRows([
+      "startup",
+      "log write fails",
+      "home probe error",
+      "database probe error",
+      "pending update",
+      "update handoff",
+      "trial exit",
+      "failed trial start",
+      "stop",
+    ] as const),
+  )("waits for disk recovery during %s without losing the update lifecycle", (scenario) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -501,7 +506,7 @@ setInterval(() => {}, 1_000);
     }),
   );
 
-  it.effect("finds its unit through the manager's environment, not service.env", () =>
+  fakeRuntimeIt("finds its unit through the manager's environment, not service.env", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -543,7 +548,7 @@ setInterval(() => {}, 1_000);
     }),
   );
 
-  it.effect(
+  fakeRuntimeIt(
     "repoints the systemd unit the manager loads when environment.d moves XDG_CONFIG_HOME",
     () =>
       Effect.gen(function* () {
@@ -607,7 +612,7 @@ setInterval(() => {}, 1_000);
       }),
   );
 
-  it.effect("keeps the service manager's append log bounded when it starts", () =>
+  fakeRuntimeIt("keeps the service manager's append log bounded when it starts", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -648,7 +653,7 @@ setInterval(() => {}, 1_000);
     }),
   );
 
-  it.effect("adopts a legacy install record without rewriting it", () =>
+  fakeRuntimeIt("adopts a legacy install record without rewriting it", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -681,7 +686,7 @@ process.exit(0);
     }),
   );
 
-  it.effect("starts the runtime in a T3 home whose name ends in a space", () =>
+  fakeRuntimeIt("starts the runtime in a T3 home whose name ends in a space", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -774,7 +779,7 @@ process.exit(0);
     }),
   );
 
-  it.effect("a fresh launcher clears a restart deferred by t3 update", () =>
+  fakeRuntimeIt("a fresh launcher clears a restart deferred by t3 update", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -1008,10 +1013,12 @@ process.exit(0);
       }),
   );
 
-  it.effect.each([
-    { unitVersion: "1.0.0", replacement: "an intentional downgrade" },
-    { unitVersion: "1.2.0", replacement: "another T3 home" },
-  ])(
+  it.effect.each(
+    fakeRuntimeRows([
+      { unitVersion: "1.0.0", replacement: "an intentional downgrade" },
+      { unitVersion: "1.2.0", replacement: "another T3 home" },
+    ]),
+  )(
     "recovers a rolled-back update with unit $unitVersion and preserves $replacement",
     ({ unitVersion, replacement }) =>
       Effect.gen(function* () {
@@ -1107,7 +1114,7 @@ process.exit(0);
       }),
   );
 
-  it.effect("repoints a unit that names this T3 home through a symlink", () =>
+  fakeRuntimeIt("repoints a unit that names this T3 home through a symlink", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -1152,73 +1159,75 @@ process.exit(0);
     }),
   );
 
-  it.effect("waits without exiting and restarts once the other owner releases the T3 home", () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-service-reclaim-" });
-      const statePath = path.join(root, "runtime", "service-state.json");
-      const ownerPath = path.join(root, "userdata", "server-owner.sqlite");
-      yield* fs.makeDirectory(path.dirname(ownerPath), { recursive: true });
-      yield* writeFakeRuntime(
-        fs,
-        path,
-        path.join(root, "runtime", "versions", "1.0.0"),
-        [
-          `const db = new (require("node:sqlite").DatabaseSync)(${JSON.stringify(ownerPath)});`,
-          `try { db.exec("PRAGMA busy_timeout = 0; BEGIN EXCLUSIVE;"); }`,
-          `catch { process.exit(${SERVER_EXIT_CODE_STATE_DIR_OWNED}); }`,
-          'process.send("owner");',
-          "setInterval(() => {}, 1_000);",
-        ].join("\n"),
-      );
-      yield* Effect.promise(() =>
-        writeServiceState(statePath, {
-          protocol: SERVICE_LAUNCHER_PROTOCOL,
-          activeVersion: "1.0.0",
-        }),
-      );
-      using otherOwner = new NodeSqlite.DatabaseSync(ownerPath);
-      otherOwner.exec("BEGIN EXCLUSIVE;");
-      const refused = Promise.withResolvers<void>();
-      const owned = Promise.withResolvers<void>();
-      yield* Effect.acquireRelease(
-        Effect.sync(() =>
-          vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
-            if (String(chunk).includes("owns this T3 home")) refused.resolve();
-            return true;
+  fakeRuntimeIt(
+    "waits without exiting and restarts once the other owner releases the T3 home",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-service-reclaim-" });
+        const statePath = path.join(root, "runtime", "service-state.json");
+        const ownerPath = path.join(root, "userdata", "server-owner.sqlite");
+        yield* fs.makeDirectory(path.dirname(ownerPath), { recursive: true });
+        yield* writeFakeRuntime(
+          fs,
+          path,
+          path.join(root, "runtime", "versions", "1.0.0"),
+          [
+            `const db = new (require("node:sqlite").DatabaseSync)(${JSON.stringify(ownerPath)});`,
+            `try { db.exec("PRAGMA busy_timeout = 0; BEGIN EXCLUSIVE;"); }`,
+            `catch { process.exit(${SERVER_EXIT_CODE_STATE_DIR_OWNED}); }`,
+            'process.send("owner");',
+            "setInterval(() => {}, 1_000);",
+          ].join("\n"),
+        );
+        yield* Effect.promise(() =>
+          writeServiceState(statePath, {
+            protocol: SERVICE_LAUNCHER_PROTOCOL,
+            activeVersion: "1.0.0",
           }),
-        ),
-        (spy) => Effect.sync(() => spy.mockRestore()),
-      );
-      const listener = (child: NodeChildProcess.ChildProcess) =>
-        void child.once("message", () => owned.resolve());
-      spawnListeners.add(listener);
-      yield* Effect.addFinalizer(() => Effect.sync(() => spawnListeners.delete(listener)));
-      const spawnsBefore = spawnedChildren.length;
-      const launcher = new Launcher(
-        root,
-        yield* Effect.promise(() => readServiceState(statePath)),
-        { stateDirOwnerPollMs: 10 },
-      );
-      let completed = false;
-      const running = launcher.run().finally(() => {
-        completed = true;
-      });
-      yield* Effect.promise(() => refused.promise);
-      assert.isFalse(completed);
-      // An idle launcher must not make an SSH launch wait for a server it is not starting.
-      assert.isFalse(yield* Effect.promise(() => serviceLauncherIsServing(root)));
-      otherOwner.close();
-      yield* Effect.promise(() => owned.promise);
-      assert.isTrue(yield* Effect.promise(() => serviceLauncherIsServing(root)));
-      yield* Effect.promise(() => launcher.stop("SIGTERM"));
-      yield* Effect.promise(() => running);
-      assert.strictEqual(spawnedChildren.length - spawnsBefore, 2);
-    }),
+        );
+        using otherOwner = new NodeSqlite.DatabaseSync(ownerPath);
+        otherOwner.exec("BEGIN EXCLUSIVE;");
+        const refused = Promise.withResolvers<void>();
+        const owned = Promise.withResolvers<void>();
+        yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
+              if (String(chunk).includes("owns this T3 home")) refused.resolve();
+              return true;
+            }),
+          ),
+          (spy) => Effect.sync(() => spy.mockRestore()),
+        );
+        const listener = (child: NodeChildProcess.ChildProcess) =>
+          void child.once("message", () => owned.resolve());
+        spawnListeners.add(listener);
+        yield* Effect.addFinalizer(() => Effect.sync(() => spawnListeners.delete(listener)));
+        const spawnsBefore = spawnedChildren.length;
+        const launcher = new Launcher(
+          root,
+          yield* Effect.promise(() => readServiceState(statePath)),
+          { stateDirOwnerPollMs: 10 },
+        );
+        let completed = false;
+        const running = launcher.run().finally(() => {
+          completed = true;
+        });
+        yield* Effect.promise(() => refused.promise);
+        assert.isFalse(completed);
+        // An idle launcher must not make an SSH launch wait for a server it is not starting.
+        assert.isFalse(yield* Effect.promise(() => serviceLauncherIsServing(root)));
+        otherOwner.close();
+        yield* Effect.promise(() => owned.promise);
+        assert.isTrue(yield* Effect.promise(() => serviceLauncherIsServing(root)));
+        yield* Effect.promise(() => launcher.stop("SIGTERM"));
+        yield* Effect.promise(() => running);
+        assert.strictEqual(spawnedChildren.length - spawnsBefore, 2);
+      }),
   );
 
-  it.effect(
+  fakeRuntimeIt(
     "keeps a pending update while owned and rolls a failed resumed trial back to the other owner's writes",
     () =>
       Effect.gen(function* () {
@@ -1307,7 +1316,7 @@ process.exit(0);
       }),
   );
 
-  it.effect("confirms a committed update before dropping its backup", () =>
+  fakeRuntimeIt("confirms a committed update before dropping its backup", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -1400,7 +1409,7 @@ setInterval(() => {}, 1_000);
     }),
   );
 
-  it.effect("fails a pending update when its backup cannot be dropped while owned", () =>
+  fakeRuntimeIt("fails a pending update when its backup cannot be dropped while owned", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -1589,31 +1598,33 @@ if (context.update?.status === "pending") {
       return { fs, root, unit, recover };
     });
 
-  it.effect.each([
-    {
-      name: "systemd after a protocol-3 local upgrade",
-      render: renderBootServiceUnit,
-      legacyInstall: true,
-    },
-    {
-      name: "launchd",
-      legacyInstall: false,
-      render: (plan: Parameters<typeof renderBootServicePlist>[0]) =>
-        renderBootServicePlist(plan, {
-          homeDir: "/Users/test & <user>",
-          environmentPath: "/usr/bin:/custom/runtime/versions/1.0.0",
-        }),
-    },
-    {
-      name: "Task Scheduler",
-      legacyInstall: false,
-      render: (plan: Parameters<typeof renderBootServiceTask>[0]) =>
-        renderBootServiceTask(
-          { ...plan, program: [`${plan.program[0]}.exe`, "__service-launcher"] },
-          { userId: "PC\\theo", homeDir: "C:\\Users\\theo", conhostPath: "conhost.exe" },
-        ),
-    },
-  ])(
+  it.effect.each(
+    fakeRuntimeRows([
+      {
+        name: "systemd after a protocol-3 local upgrade",
+        render: renderBootServiceUnit,
+        legacyInstall: true,
+      },
+      {
+        name: "launchd",
+        legacyInstall: false,
+        render: (plan: Parameters<typeof renderBootServicePlist>[0]) =>
+          renderBootServicePlist(plan, {
+            homeDir: "/Users/test & <user>",
+            environmentPath: "/usr/bin:/custom/runtime/versions/1.0.0",
+          }),
+      },
+      {
+        name: "Task Scheduler",
+        legacyInstall: false,
+        render: (plan: Parameters<typeof renderBootServiceTask>[0]) =>
+          renderBootServiceTask(
+            { ...plan, program: [`${plan.program[0]}.exe`, "__service-launcher"] },
+            { userId: "PC\\theo", homeDir: "C:\\Users\\theo", conhostPath: "conhost.exe" },
+          ),
+      },
+    ]),
+  )(
     "commits and repoints $name only after the trial reports prepared",
     ({ render, legacyInstall }) =>
       Effect.gen(function* () {
@@ -2115,7 +2126,7 @@ if (context.update?.status === "pending") {
     }),
   );
 
-  it.effect.each(["wal", "delete"] as const)(
+  it.effect.each(fakeRuntimeRows(["wal", "delete"] as const))(
     "snapshots a %s-mode database once the server stops and restores its final state",
     (journalMode) =>
       Effect.gen(function* () {
@@ -2327,7 +2338,7 @@ if (context.update?.status === "pending") {
     }),
   );
 
-  it.effect("holds its lock while it serves and stops the server over IPC, marker set", () =>
+  fakeRuntimeIt("holds its lock while it serves and stops the server over IPC, marker set", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -2428,7 +2439,7 @@ process.send({ type: "request-update", targetVersion: "1.1.0", dbPath: paths.dat
     }),
   );
 
-  it.effect("starts no trial when stopped during the pre-update backup", () =>
+  fakeRuntimeIt("starts no trial when stopped during the pre-update backup", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;

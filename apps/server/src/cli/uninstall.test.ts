@@ -173,7 +173,8 @@ it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("t3 uninstall com
 });
 
 it.layer(NodeServices.layer)("t3 uninstall launcher", (it) => {
-  it.effect.skipIf(!symlinksSupported)(
+  // The POSIX launcher search splits PATH on ":", which a Windows drive letter breaks.
+  it.effect.skipIf(!symlinksSupported || HostProcess.Platform.defaultValue() === "win32")(
     "claims only a launcher that points into this home's runtime tree",
     () =>
       Effect.gen(function* () {
@@ -215,21 +216,6 @@ it.layer(NodeServices.layer)("t3 uninstall launcher", (it) => {
         );
         const editedScript = path.join(scriptDir, "t3-edited");
         yield* fs.writeFileString(editedScript, `${posixLauncherScript(exe)}# mine\n`);
-
-        // On Windows, only the shim exactly as written is ours; a user's wrapper stays.
-        const shimDir = path.join(root, "win-bin");
-        const shim = path.join(shimDir, "t3.cmd");
-        yield* fs.makeDirectory(shimDir);
-        const windowsOwner = (contents: string) =>
-          fs
-            .writeFileString(shim, contents)
-            .pipe(
-              Effect.andThen(findOwnedLauncher({ launchedAs: exe, versionsDir })),
-              Effect.provideService(HostProcess.Platform, "win32"),
-              Effect.provideService(HostProcess.Environment, { PATH: shimDir }),
-            );
-        assert.equal(yield* windowsOwner(`@echo off\r\n"${exe}" %*`), shim);
-        assert.isUndefined(yield* windowsOwner(`@echo off\r\nset FOO=1\r\n"${exe}" %*`));
 
         // npx can run another version than the installed one, so uninstall also reads the
         // recorded launchers: through a symlinked home, and dangling after a prune.
@@ -279,23 +265,52 @@ it.layer(NodeServices.layer)("t3 uninstall launcher", (it) => {
             prunedScript,
           ]);
         }
-
-        // On Windows only an unedited t3.cmd is ours; a hand-edited wrapper belongs to the user.
-        const cmd = path.join(root, "bin/t3.cmd");
-        const edited = path.join(root, "bin/edited.cmd");
-        yield* fs.writeFileString(cmd, `@echo off\r\n"${exe}" %*`);
-        yield* fs.writeFileString(
-          edited,
-          `@echo off\r\nset "T3CODE_HOME=D:\\other"\r\n"${exe}" %*`,
-        );
-        yield* fs.writeFileString(path.join(root, "runtime/launchers"), `${cmd}\r\n${edited}\r\n`);
-        assert.deepStrictEqual(
-          yield* findRecordedLaunchers(versionsDir).pipe(
-            Effect.provideService(HostProcess.Platform, "win32"),
-          ),
-          [cmd],
-        );
       }).pipe(Effect.provideService(HostProcess.Platform, "linux")),
+  );
+});
+
+it.layer(NodeServices.layer)("t3 uninstall Windows launcher", (it) => {
+  it.effect("claims only a shim exactly as the installer wrote it", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs
+        .makeTempDirectoryScoped({ prefix: "t3-uninstall-win-" })
+        .pipe(Effect.flatMap(fs.realPath));
+      const versionsDir = path.join(root, "runtime/versions");
+      const exe = path.join(versionsDir, "1.0.0/t3");
+      yield* fs.makeDirectory(path.dirname(exe), { recursive: true });
+      yield* fs.writeFileString(exe, "");
+
+      // On Windows, only the shim exactly as written is ours; a user's wrapper stays.
+      const shimDir = path.join(root, "win-bin");
+      const shim = path.join(shimDir, "t3.cmd");
+      yield* fs.makeDirectory(shimDir);
+      const windowsOwner = (contents: string) =>
+        fs
+          .writeFileString(shim, contents)
+          .pipe(
+            Effect.andThen(findOwnedLauncher({ launchedAs: exe, versionsDir })),
+            Effect.provideService(HostProcess.Platform, "win32"),
+            Effect.provideService(HostProcess.Environment, { PATH: shimDir }),
+          );
+      assert.equal(yield* windowsOwner(`@echo off\r\n"${exe}" %*`), shim);
+      assert.isUndefined(yield* windowsOwner(`@echo off\r\nset FOO=1\r\n"${exe}" %*`));
+
+      // On Windows only an unedited t3.cmd is ours; a hand-edited wrapper belongs to the user.
+      yield* fs.makeDirectory(path.join(root, "bin"));
+      const cmd = path.join(root, "bin/t3.cmd");
+      const edited = path.join(root, "bin/edited.cmd");
+      yield* fs.writeFileString(cmd, `@echo off\r\n"${exe}" %*`);
+      yield* fs.writeFileString(edited, `@echo off\r\nset "T3CODE_HOME=D:\\other"\r\n"${exe}" %*`);
+      yield* fs.writeFileString(path.join(root, "runtime/launchers"), `${cmd}\r\n${edited}\r\n`);
+      assert.deepStrictEqual(
+        yield* findRecordedLaunchers(versionsDir).pipe(
+          Effect.provideService(HostProcess.Platform, "win32"),
+        ),
+        [cmd],
+      );
+    }),
   );
 });
 

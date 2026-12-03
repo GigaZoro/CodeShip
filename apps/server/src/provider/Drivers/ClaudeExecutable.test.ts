@@ -6,6 +6,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import * as FileSystem from "effect/FileSystem";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import { SpawnExecutableResolution } from "@t3tools/shared/shell";
 import * as Effect from "effect/Effect";
 
@@ -137,7 +138,8 @@ describe("claudeProgramReader", () => {
     };
   });
 
-  it.effect("follows a bare command name through PATH", () =>
+  // The installer's extensionless symlink is POSIX-only; Windows resolves `claude` through PATHEXT.
+  it.effect.skipIf(isWindowsHost)("follows a bare command name through PATH", () =>
     Effect.scoped(
       Effect.gen(function* () {
         const { bin, update } = yield* makeInstall;
