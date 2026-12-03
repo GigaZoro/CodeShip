@@ -27,6 +27,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import type { ModelInfo } from "@anthropic-ai/claude-agent-sdk";
 import { describe, it, assert, expect } from "@effect/vitest";
+import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -5140,7 +5141,7 @@ it.layer(
           );
           // A pull subscribes only when first pulled, so a snapshot published before then is lost.
           // One collector subscribes before anything below can publish.
-          const snapshots = yield* Queue.unbounded<ServerProvider>();
+          const snapshots = yield* Queue.unbounded<ServerProvider, Cause.Done>();
           yield* Effect.forkScoped(Stream.runIntoQueue(codexSnapshots, snapshots), {
             startImmediately: true,
           });
