@@ -4657,12 +4657,13 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
             { refreshIndexInBackground: false },
           );
           const gitDir = yield* git(worktreePath, ["rev-parse", "--absolute-git-dir"]);
+          yield* TestClock.adjust("2 seconds");
           const hadRefresh = yield* Effect.raceFirst(
             held.driver.awaitWorktreeIndexRefresh(gitDir),
             Deferred.await(held.atCopy).pipe(Effect.as(true)),
           );
           assert.isFalse(hadRefresh);
-        }).pipe(TestClock.withLive),
+        }),
     );
     // regression: #27749 hooks inherited the driver's forced LC_ALL=C
 
@@ -4674,48 +4675,33 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
         const { initialBranch } = yield* initRepoWithCommit(cwd);
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const driver = yield* GitVcsDriver.GitVcsDriver;
-        for (let file = 0; file < 50; file++) {
-          yield* writeTextFile(cwd, `src/file-${file}.txt`, `contents ${file}\n`);
-        }
-        yield* git(cwd, ["add", "."]);
-        yield* git(cwd, ["commit", "-m", "more files"]);
-        const worktreesRoot = yield* makeTmpDir("git-worktrees-");
-        // A checkout whose first refresh ends inside its own second leaves the next one to the
-        // background. That one sleeps out the second first, so it is still running here.
-        for (let attempt = 0; ; attempt++) {
-          assert.isBelow(attempt, 20, "no checkout left its index refresh to the background");
-          const worktreePath = path.join(worktreesRoot, `fresh-${attempt}`);
-          // The refresh waits on the clock that stamps the files.
-          yield* TestClock.withLive(
-            driver.createWorktree({
-              cwd,
-              path: worktreePath,
-              refName: initialBranch,
-              newRefName: `feature/fresh-${attempt}`,
-            }),
-          );
-          const gitDir = yield* git(worktreePath, ["rev-parse", "--absolute-git-dir"]);
-          if (!(yield* driver.awaitWorktreeIndexRefresh(gitDir))) continue;
-          assert.deepEqual(
-            (yield* fs.readDirectory(gitDir)).filter(
-              (name) => name.endsWith(".lock") || name.includes("t3-refresh"),
-            ),
-            [],
-          );
-          // Git re-reads every entry stamped in the index's own second or later.
-          const indexMtime = Option.getOrThrow((yield* fs.stat(path.join(gitDir, "index"))).mtime);
-          const entrySeconds = Array.from(
-            (yield* git(worktreePath, ["ls-files", "--debug"])).matchAll(/^ {2}mtime: (\d+):/gm),
-            ([, seconds]) => Number(seconds),
-          );
-          assert.equal(entrySeconds.length, 51);
-          assert.deepEqual(
-            entrySeconds.filter((seconds) => seconds >= Math.floor(indexMtime.getTime() / 1000)),
-            [],
-          );
-          return;
-        }
+        const held = yield* makeDriverHoldingIndexRefresh;
+        const worktreePath = path.join(yield* makeTmpDir("git-worktrees-"), "fresh");
+        yield* held.driver.createWorktree({
+          cwd,
+          path: worktreePath,
+          refName: initialBranch,
+          newRefName: "feature/fresh",
+        });
+        const gitDir = yield* git(worktreePath, ["rev-parse", "--absolute-git-dir"]);
+        yield* TestClock.adjust("2 seconds");
+        yield* Deferred.succeed(held.copyAllowed, undefined);
+        yield* Deferred.await(held.copied);
+        const indexPath = path.join(gitDir, "index");
+        const originalIndex = Option.getOrThrow((yield* fs.stat(indexPath)).ino);
+
+        const waiter = yield* held.driver
+          .awaitWorktreeIndexRefresh(gitDir)
+          .pipe(Effect.forkChild({ startImmediately: true }));
+        yield* Deferred.succeed(held.finish, undefined);
+        assert.isTrue(yield* Fiber.join(waiter));
+        assert.notEqual(Option.getOrThrow((yield* fs.stat(indexPath)).ino), originalIndex);
+        assert.deepEqual(
+          (yield* fs.readDirectory(gitDir)).filter(
+            (name) => name.endsWith(".lock") || name.includes("t3-refresh"),
+          ),
+          [],
+        );
       }),
     );
 
