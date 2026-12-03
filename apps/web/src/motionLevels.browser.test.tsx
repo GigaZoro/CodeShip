@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import "~/index.css";
+import { emulateMotionPreference } from "../test/motionPreference";
 import { render } from "../test/render";
 import { WorkingSpark } from "./components/chat/WorkingSpark";
 import { Skeleton } from "./components/ui/skeleton";
@@ -65,6 +66,7 @@ const scopeOf = (animation: Animation) =>
 
 describe("motion levels", () => {
   it("runs loops everywhere at Expressive", async () => {
+    await using _preference = await emulateMotionPreference("no-preference");
     using _motion = setRootMotion("expressive");
     await using _screen = await render(<StreamingChats />);
     await expect
@@ -73,6 +75,7 @@ describe("motion levels", () => {
   });
 
   it("runs every focused-chat loop, and only those, at Calm", async () => {
+    await using _preference = await emulateMotionPreference("no-preference");
     using _motion = setRootMotion("expressive");
     await using _screen = await render(<StreamingChats />);
     await expect.poll(() => runningLoops().map(scopeOf)).toContain("outside");
@@ -90,11 +93,22 @@ describe("motion levels", () => {
     expect(focusLoops()).toEqual(expressiveFocus);
   });
 
+  it("stops expressive loops when the system requests reduced motion", async () => {
+    await using _preference = await emulateMotionPreference("no-preference");
+    using _motion = setRootMotion("expressive");
+    await using _screen = await render(<StreamingChats />);
+    await expect.poll(() => runningLoops().length).toBeGreaterThan(0);
+
+    await using _reduced = await emulateMotionPreference("reduce");
+    await expect.poll(runningLoops).toEqual([]);
+  });
+
   it.each([
     ["off", undefined],
     ["expressive", "paused"],
     ["calm", "paused"],
   ] as const)("runs no loop at %s with indicators %s", async (motion, indicators) => {
+    await using _preference = await emulateMotionPreference("no-preference");
     using _motion = setRootMotion(motion, indicators);
     await using screen = await render(<StreamingChats />);
     await expect.element(screen.getByRole("navigation", { name: "Sidebar" })).toBeVisible();

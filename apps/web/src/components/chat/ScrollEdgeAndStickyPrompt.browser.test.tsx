@@ -408,26 +408,34 @@ describe("CSS scroll-driven edge shadows", () => {
 
   it("drives the diff pane scroll-edge shadow from CSS scroll state", async () => {
     await page.viewport(1280, 800);
-    using shortContext = setupDiffPanel(buildUnifiedPatch(2));
-    await using shortScreen = await render(
-      <RegistryContext.Provider value={shortContext.registry}>
-        <DiffPanel
-          mode="embedded"
-          composerDraftTarget={shortContext.threadRef}
-          workspaceMutationId={null}
-          visible
-        />
-      </RegistryContext.Provider>,
-      { container: sizedContainer(360, 720) },
-    );
+    {
+      using shortContext = setupDiffPanel(buildUnifiedPatch(2));
+      await using shortScreen = await render(
+        <RegistryContext.Provider value={shortContext.registry}>
+          <DiffPanel
+            mode="embedded"
+            composerDraftTarget={shortContext.threadRef}
+            workspaceMutationId={null}
+            visible
+          />
+        </RegistryContext.Provider>,
+        { container: sizedContainer(360, 720) },
+      );
 
-    await vi.waitFor(() => {
+      await expect
+        .poll(() => {
+          const scroller = shortScreen.container.querySelector<HTMLElement>(
+            ".scroll-edge-shadow-target",
+          );
+          if (!scroller || scroller.clientHeight === 0) return null;
+          return scroller.scrollHeight - scroller.clientHeight;
+        })
+        .toBe(0);
       const shadow = shortScreen.container.querySelector<HTMLElement>(
         '[data-scroll-edge-shadow="top"]',
-      );
-      expect(shadow).not.toBeNull();
-      expect(getComputedStyle(shadow!).opacity).toBe("0");
-    });
+      )!;
+      expect(getComputedStyle(shadow).opacity).toBe("0");
+    }
 
     using tallContext = setupDiffPanel(buildUnifiedPatch(80));
     await using tallScreen = await render(
@@ -442,12 +450,15 @@ describe("CSS scroll-driven edge shadows", () => {
       { container: sizedContainer(260, 720) },
     );
 
-    const scroller = await vi.waitFor(() => {
-      const node = tallScreen.container.querySelector<HTMLElement>(".scroll-edge-shadow-target");
-      expect(node).not.toBeNull();
-      expect(node!.scrollHeight).toBeGreaterThan(node!.clientHeight + 80);
-      return node!;
-    });
+    const getScroller = () =>
+      tallScreen.container.querySelector<HTMLElement>(".scroll-edge-shadow-target");
+    await expect
+      .poll(() => {
+        const node = getScroller();
+        return node ? node.scrollHeight - node.clientHeight : 0;
+      })
+      .toBeGreaterThan(80);
+    const scroller = getScroller()!;
     const shadow = tallScreen.container.querySelector<HTMLElement>(
       '[data-scroll-edge-shadow="top"]',
     )!;

@@ -1,10 +1,16 @@
 import { DEFAULT_THEMES, preloadHighlighter } from "@pierre/diffs";
-import { EnvironmentId, ThreadId, type ProjectReadFileResult } from "@t3tools/contracts";
+import {
+  DEFAULT_CLIENT_SETTINGS,
+  EnvironmentId,
+  ThreadId,
+  type ProjectReadFileResult,
+} from "@t3tools/contracts";
 import { AsyncResult } from "effect/reactivity";
 import { StrictMode, type ReactNode } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { cdp, userEvent } from "vite-plus/test/browser";
 import { act, fakeTimers, render } from "../../../test/render";
+import { __setClientSettingsForTests, getClientSettings } from "~/hooks/useSettings";
 import appCss from "~/index.css?inline";
 import { isMacPlatform } from "~/lib/utils";
 import {
@@ -180,6 +186,8 @@ import { splitMarkdown } from "@t3tools/shared/markdownChunks";
 const environmentId = EnvironmentId.make("markdown-preview-test");
 const threadRef = { environmentId, threadId: ThreadId.make("thread") };
 function setup() {
+  const previousSettings = getClientSettings();
+  __setClientSettingsForTests({ ...previousSettings, wordWrap: DEFAULT_CLIENT_SETTINGS.wordWrap });
   const keys = ["t3code.fileExplorerOpen", "t3code.renderMarkdown"];
   const previous = keys.map((key) => localStorage.getItem(key));
   localStorage.setItem(keys[0]!, "false");
@@ -195,6 +203,7 @@ function setup() {
   state.writeFile.mockReset().mockResolvedValue(AsyncResult.success(undefined));
   return {
     [Symbol.dispose]() {
+      __setClientSettingsForTests(previousSettings);
       for (const [index, key] of keys.entries()) {
         const value = previous[index];
         if (value == null) localStorage.removeItem(key);
@@ -424,8 +433,8 @@ describe("source file scroll", () => {
       expect(Math.abs(middle(row(82)) - middle(scroller()))).toBeLessThan(2);
 
     await using screen = await render(hostFile(null));
-    await vi.waitFor(() => expect(scroller()?.scrollHeight).toBeGreaterThan(3000));
-    scroller()!.scrollTop = 2500;
+    await expect.poll(() => row(1)?.getBoundingClientRect().height ?? 0).toBeGreaterThan(0);
+    scroller()!.scrollTop = scroller()!.scrollHeight;
     // The viewer has moved its window of mounted rows to the new offset.
     await vi.waitFor(() => expect(row(1)).toBeNull());
 
@@ -500,35 +509,28 @@ describe("source file scroll", () => {
 
       const shadowRoot = () => screen.container.querySelector("diffs-container")?.shadowRoot;
       const rows = () => shadowRoot()?.querySelectorAll<HTMLElement>("[data-line]") ?? [];
-      await vi.waitFor(() =>
-        expect(
-          shadowRoot()?.querySelector('[data-content][contenteditable="true"]'),
-        ).not.toBeNull(),
-      );
+      await expect
+        .poll(() => shadowRoot()?.querySelector('[data-content][contenteditable="true"]'))
+        .toBeInstanceOf(HTMLElement);
 
       const scroller = screen.container.querySelector<HTMLElement>(".file-preview-virtualizer")!;
+      const row = (line: number) =>
+        shadowRoot()?.querySelector<HTMLElement>(`[data-line="${line}"]`);
       if (initialScrollLine !== null) {
         if (direction === "up") {
-          await vi.waitFor(() => expect(scroller.scrollHeight).toBeGreaterThan(5000));
           scroller.scrollTop = scroller.scrollHeight;
-          await vi.waitFor(() =>
-            expect(
-              [...rows()].some((row) => row.getAttribute("data-line") === String(startLine)),
-            ).toBe(true),
-          );
+        } else {
+          // Bring the anchor into the rendered window using the measured height of an unwrapped row.
+          await expect.poll(() => row(1)?.getBoundingClientRect().height ?? 0).toBeGreaterThan(0);
+          scroller.scrollTop = (initialScrollLine - 1) * row(1)!.getBoundingClientRect().height;
         }
-        const target = [...rows()].find(
-          (row) => row.getAttribute("data-line") === String(initialScrollLine),
-        );
-        expect(target).toBeDefined();
-        target!.scrollIntoView({ block: direction === "up" ? "end" : "start" });
-        await vi.waitFor(() => expect(scroller.scrollTop).toBeGreaterThan(0));
+        await expect.poll(() => row(initialScrollLine)).toBeInstanceOf(HTMLElement);
+        row(initialScrollLine)!.scrollIntoView({ block: direction === "up" ? "end" : "start" });
+        await expect.poll(() => scroller.scrollTop).toBeGreaterThan(0);
       }
 
-      const startRow = [...rows()].find(
-        (row) => row.getAttribute("data-line") === String(startLine),
-      );
-      expect(startRow).toBeDefined();
+      await expect.poll(() => row(startLine)).toBeInstanceOf(HTMLElement);
+      const startRow = row(startLine)!;
       const startRect = startRow!.getBoundingClientRect();
       const scrollerRect = scroller.getBoundingClientRect();
       const nearEdgeY = direction === "down" ? scrollerRect.bottom - 5 : scrollerRect.top + 5;
@@ -610,12 +612,15 @@ describe("source file scroll", () => {
         {filePreview("wrapped.ts")}
       </div>,
     );
-    await vi.waitFor(() => expect(scroller()?.scrollHeight).toBeGreaterThan(20_000));
     const shadowRows = () =>
       [...document.querySelectorAll("*")].flatMap((host) =>
         host.shadowRoot ? [...host.shadowRoot.querySelectorAll<HTMLElement>("[data-line]")] : [],
       );
-    await userEvent.click(shadowRows().find((row) => row.getAttribute("data-line") === "1")!);
+    const firstRow = () => shadowRows().find((row) => row.getAttribute("data-line") === "1");
+    await expect.poll(() => firstRow()).toBeInstanceOf(HTMLElement);
+    expect(firstRow()!.closest('[data-overflow="wrap"]')).not.toBeNull();
+    expect(shadowRows().some((row) => row.getAttribute("data-line") === "801")).toBe(false);
+    await userEvent.click(firstRow()!);
     await vi.waitFor(() => expect(deepActiveElement()?.matches("[data-content]")).toBe(true));
     await userEvent.keyboard(
       isMacPlatform(navigator.platform) ? "{Meta>}f{/Meta}" : "{Control>}f{/Control}",
