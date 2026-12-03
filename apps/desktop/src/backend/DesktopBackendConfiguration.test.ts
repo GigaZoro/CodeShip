@@ -11,6 +11,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as PlatformError from "effect/PlatformError";
 import * as Layer from "effect/Layer";
 import * as ManagedRuntime from "effect/ManagedRuntime";
 import * as Option from "effect/Option";
@@ -1148,7 +1149,16 @@ describe("DesktopBackendConfiguration", () => {
           Layer.succeed(
             ChildProcessSpawner.ChildProcessSpawner,
             ChildProcessSpawner.make(() =>
-              Effect.die("spawner should not be used while probing WSL availability"),
+              // On a Windows host wsl.exe exists, so the availability probe spawns reg.exe; failing the
+              // spawn reads as "WSL absent" and keeps the probe off the machine's real registry.
+              Effect.fail(
+                PlatformError.systemError({
+                  module: "ChildProcess",
+                  method: "spawn",
+                  _tag: "NotFound",
+                  pathOrDescriptor: "reg.exe",
+                }),
+              ),
             ),
           ),
         ),

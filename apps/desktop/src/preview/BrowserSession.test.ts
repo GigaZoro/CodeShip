@@ -160,7 +160,8 @@ describe("BrowserSession", () => {
         clearCache: vi.fn(() => Promise.resolve()),
         clearStorageData: vi.fn(() => Promise.resolve()),
         closeAllConnections: vi.fn(() => Promise.resolve()),
-        // Like Electron, only a `persist:` partition has storage on disk.
+        // Like Electron, only a `persist:` partition has storage on disk, in a folder
+        // without the prefix: a colon is not a valid Windows folder name.
         storagePath:
           storage.root !== "" && partition.startsWith("persist:")
             ? `${storage.root}/Partitions/${partition.slice("persist:".length)}`

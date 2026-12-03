@@ -99,7 +99,7 @@ const fakePowerShell = (initial: string, inherited: Record<string, string> = {})
 const posixPaths = !isWindowsHost;
 
 it.layer(NodeServices.layer)("DesktopCliCommand", (it) => {
-  it.effect.skipIf(!symlinksSupported)(
+  it.effect.skipIf(!(posixPaths && symlinksSupported))(
     "links the launcher onto PATH and removes only that link",
     () =>
       Effect.gen(function* () {
@@ -214,65 +214,67 @@ it.layer(NodeServices.layer)("DesktopCliCommand", (it) => {
       }),
   );
 
-  it.effect.skipIf(!symlinksSupported)("finds and removes a link left by a previous T3 home", () =>
-    Effect.gen(function* () {
-      const env: NodeJS.ProcessEnv = { PATH: "", SHELL: "/bin/zsh" };
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const home = yield* fs.makeTempDirectoryScoped();
-      const before = yield* commandIn({ home, baseDir: path.join(home, "old-t3"), env });
-      const link = (yield* before.install).installedPath;
-      yield* fs.writeFileString(
-        path.join(home, "old-t3", "bin", "t3"),
-        "#!/bin/sh\n# Written by T3 Code: runs the desktop app's bundled t3 CLI.\n",
-      );
+  it.effect.skipIf(!(posixPaths && symlinksSupported))(
+    "finds and removes a link left by a previous T3 home",
+    () =>
+      Effect.gen(function* () {
+        const env: NodeJS.ProcessEnv = { PATH: "", SHELL: "/bin/zsh" };
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const home = yield* fs.makeTempDirectoryScoped();
+        const before = yield* commandIn({ home, baseDir: path.join(home, "old-t3"), env });
+        const link = (yield* before.install).installedPath;
+        yield* fs.writeFileString(
+          path.join(home, "old-t3", "bin", "t3"),
+          "#!/bin/sh\n# Written by T3 Code: runs the desktop app's bundled t3 CLI.\n",
+        );
 
-      const after = yield* commandIn({ home, baseDir: path.join(home, "new-t3"), env });
-      // A first launch leaves another home's command alone; only Install takes it over.
-      yield* after.installOnFirstLaunch;
-      expect(yield* fs.readLink(link!)).toBe(path.join(home, "old-t3", "bin", "t3"));
-      // On PATH, it runs the other home's launcher. Settings offers Install (not Remove, and not
-      // "another t3 runs first"), which updates that link in place.
-      env.PATH = path.dirname(link!);
-      expect(yield* after.state).toMatchObject({ installedPath: null, onPath: false });
-      expect((yield* after.state).shadowedBy).toBeUndefined();
-      env.PATH = "";
-      // Off PATH, Add to PATH would expose the other home's command, not this one.
-      expect((yield* after.state).pathSetup).toBeUndefined();
-      yield* Effect.flip(after.addToPath);
-      expect(yield* fs.exists(path.join(home, ".zshrc"))).toBe(false);
-      // Behind another t3 the install fails, and the old link still works.
-      const shadow = path.join(home, "shadow");
-      yield* fs.makeDirectory(shadow);
-      yield* fs.writeFileString(path.join(shadow, "t3"), "#!/bin/sh\n", { mode: 0o755 });
-      env.PATH = shadow;
-      yield* Effect.flip(after.install);
-      expect(yield* fs.readLink(link!)).toBe(path.join(home, "old-t3", "bin", "t3"));
-      // Install takes it over, also with its folder first on PATH.
-      env.PATH = path.dirname(link!);
-      expect((yield* after.install).installedPath).toBe(link);
-      expect(yield* fs.readLink(link!)).toBe(path.join(home, "new-t3", "bin", "t3"));
-      env.PATH = "";
-      yield* after.uninstall;
-      expect(yield* fs.exists(path.join(home, ".local", "bin", "t3"))).toBe(false);
-      expect(yield* fs.exists(path.join(home, "bin", "t3"))).toBe(false);
+        const after = yield* commandIn({ home, baseDir: path.join(home, "new-t3"), env });
+        // A first launch leaves another home's command alone; only Install takes it over.
+        yield* after.installOnFirstLaunch;
+        expect(yield* fs.readLink(link!)).toBe(path.join(home, "old-t3", "bin", "t3"));
+        // On PATH, it runs the other home's launcher. Settings offers Install (not Remove, and not
+        // "another t3 runs first"), which updates that link in place.
+        env.PATH = path.dirname(link!);
+        expect(yield* after.state).toMatchObject({ installedPath: null, onPath: false });
+        expect((yield* after.state).shadowedBy).toBeUndefined();
+        env.PATH = "";
+        // Off PATH, Add to PATH would expose the other home's command, not this one.
+        expect((yield* after.state).pathSetup).toBeUndefined();
+        yield* Effect.flip(after.addToPath);
+        expect(yield* fs.exists(path.join(home, ".zshrc"))).toBe(false);
+        // Behind another t3 the install fails, and the old link still works.
+        const shadow = path.join(home, "shadow");
+        yield* fs.makeDirectory(shadow);
+        yield* fs.writeFileString(path.join(shadow, "t3"), "#!/bin/sh\n", { mode: 0o755 });
+        env.PATH = shadow;
+        yield* Effect.flip(after.install);
+        expect(yield* fs.readLink(link!)).toBe(path.join(home, "old-t3", "bin", "t3"));
+        // Install takes it over, also with its folder first on PATH.
+        env.PATH = path.dirname(link!);
+        expect((yield* after.install).installedPath).toBe(link);
+        expect(yield* fs.readLink(link!)).toBe(path.join(home, "new-t3", "bin", "t3"));
+        env.PATH = "";
+        yield* after.uninstall;
+        expect(yield* fs.exists(path.join(home, ".local", "bin", "t3"))).toBe(false);
+        expect(yield* fs.exists(path.join(home, "bin", "t3"))).toBe(false);
 
-      // A folder already on PATH wins, even written with a trailing slash.
-      env.PATH = `${path.join(home, "bin")}/`;
-      expect((yield* after.install).installedPath).toBe(path.join(home, "bin", "t3"));
+        // A folder already on PATH wins, even written with a trailing slash.
+        env.PATH = `${path.join(home, "bin")}/`;
+        expect((yield* after.install).installedPath).toBe(path.join(home, "bin", "t3"));
 
-      // An old link of ours is updated where it is, not moved to a folder that may be off PATH.
-      yield* fs.writeFileString(path.join(home, "bin", "t3.staging"), "mine");
-      yield* fs.remove(path.join(home, "bin", "t3"));
-      yield* fs.symlink(path.join(home, "old-t3", "bin", "t3"), path.join(home, "bin", "t3"));
-      env.PATH = "";
-      expect((yield* after.install).installedPath).toBe(path.join(home, "bin", "t3"));
-      expect(yield* fs.readLink(path.join(home, "bin", "t3"))).toBe(
-        path.join(home, "new-t3", "bin", "t3"),
-      );
-      expect(yield* fs.exists(path.join(home, ".local", "bin", "t3"))).toBe(false);
-      expect(yield* fs.readFileString(path.join(home, "bin", "t3.staging"))).toBe("mine");
-    }),
+        // An old link of ours is updated where it is, not moved to a folder that may be off PATH.
+        yield* fs.writeFileString(path.join(home, "bin", "t3.staging"), "mine");
+        yield* fs.remove(path.join(home, "bin", "t3"));
+        yield* fs.symlink(path.join(home, "old-t3", "bin", "t3"), path.join(home, "bin", "t3"));
+        env.PATH = "";
+        expect((yield* after.install).installedPath).toBe(path.join(home, "bin", "t3"));
+        expect(yield* fs.readLink(path.join(home, "bin", "t3"))).toBe(
+          path.join(home, "new-t3", "bin", "t3"),
+        );
+        expect(yield* fs.exists(path.join(home, ".local", "bin", "t3"))).toBe(false);
+        expect(yield* fs.readFileString(path.join(home, "bin", "t3.staging"))).toBe("mine");
+      }),
   );
 
   it.effect.skipIf(!(posixPaths && symlinksSupported))(
