@@ -22,16 +22,16 @@ const MATH_START = /[$\\]/u;
 // The parser, the serializer and the comparisons here recurse once per level of nesting.
 const MAX_DEPTH = 100;
 
-// Every quote or list marker opening a line nests one more level, so text with a line that
-// opens with more than MAX_DEPTH of them, followed by content, is too deep. Parsing such text
-// first can take seconds (it is quadratic in the nesting) before the depth check rejects it.
-// A fence is skipped (its markers are code) and a run with no content is a thematic break.
+// A line opening with more than MAX_DEPTH quote/list markers and then content is too deep, and
+// parsing it first takes seconds (quadratic). Four spaces, a bare marker run (thematic break) and
+// any text with a fence (its markers may be code) are left to the check after parsing.
+const MARKER = "(?:>|[-*+](?=[ \\t])|\\d{1,9}[.)](?=[ \\t]))";
 const OVERNESTED_LINE = new RegExp(
-  `^ {0,3}(?:[ \\t]*(?:>|[-*+](?=[ \\t])|\\d{1,9}[.)](?=[ \\t]))){${MAX_DEPTH + 1}}(?=[ \\t]*[^\\s>*+\\-])`,
+  `^ {0,3}${MARKER}(?:[ \\t]*${MARKER}){${MAX_DEPTH},}(?=[ \\t]*[^\\s>*+\\-])`,
   "mu",
 );
-const FENCE_LINE = /^ {0,3}(?:```|~~~)/mu;
-const isOvernested = (text: string) => OVERNESTED_LINE.test(text) && !FENCE_LINE.test(text);
+const FENCE_LINE = /^ {0,3}(?:>[ \t]*)*(?:```|~~~)/mu;
+export const isOvernested = (text: string) => OVERNESTED_LINE.test(text) && !FENCE_LINE.test(text);
 
 function withinDepth(root: Root): boolean {
   const pending: Array<readonly [Nodes, number]> = [[root, 0]];

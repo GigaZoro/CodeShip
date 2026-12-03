@@ -361,7 +361,7 @@ describe("ssh tunnel scripts", () => {
     },
   );
 
-  it.each([
+  it.skipIf(isWindowsHost).each([
     { installed: ARCHIVE.archiveVersion, status: 0, reuses: true },
     { installed: ARCHIVE.archiveVersion, status: 1, reuses: false },
     { installed: "9.9.9", status: 0, reuses: false },

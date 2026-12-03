@@ -11,6 +11,7 @@ import {
   markdownBlock,
   markdownBlockSeparator,
   standaloneMarkdown,
+  isOvernested,
 } from "./markdownStandalone.ts";
 
 const viewer = unified().use(remarkParse).use(remarkGfm).freeze();
@@ -279,6 +280,15 @@ describe("standaloneMarkdown", () => {
     ["spaced bullets", `${"- ".repeat(150)}x`],
   ])("shows %s nested too deep as source", (_name, source) => {
     expect(showsSource(block(source), source)).toBe(true);
+  });
+
+  it.each([
+    ["spaced quotes", `${"> ".repeat(150)}x`, true],
+    ["a bare run of quotes", `${">".repeat(101)}x`, true],
+    ["a heading before indented code", `# h\n\n    ${">".repeat(150)} x`, false],
+    ["a quoted fence", `> \`\`\`\n> ${">".repeat(150)} x\n> \`\`\``, false],
+  ])("screens %s before parsing", (_name, source, over) => {
+    expect(isOvernested(source)).toBe(over);
   });
 
   it.each([
