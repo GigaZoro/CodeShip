@@ -2,7 +2,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import { KiroSettings } from "@t3tools/provider-kiro/settings";
-import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Deferred from "effect/Deferred";
 import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -129,6 +129,7 @@ const check = (
     const cli = kiroCli(outputs, options.template);
     const snapshot = yield* checkKiroProviderStatus(options.settings ?? settings, {}).pipe(
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, cli.spawner),
+      Effect.provideService(HostProcess.Platform, "linux"),
     );
     return { snapshot, invoked: cli.invoked };
   }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
@@ -362,53 +363,49 @@ describe("KiroProvider", () => {
     }),
   );
 
-  // A mocked ACP process has no Windows job identity, so the runtime cannot stop its tree there
-  // and the probe reports no agents; the descriptor itself is covered below on every host.
-  it.effect.skipIf(isWindowsHost)(
-    "gives every model, custom ones too, the agent picker Kiro's template lists",
-    () =>
-      Effect.gen(function* () {
-        const { snapshot } = yield* check(
-          {
-            "--version": { stdout: "kiro-cli 2.27.0\n", code: 0 },
-            "whoami --format json": { stdout: '{"accountType":"SocialGitHub"}\n', code: 0 },
-            "chat --list-models --format json": { stdout: KIRO_MODEL_LIST, code: 0 },
+  it.effect("gives every model, custom ones too, the agent picker Kiro's template lists", () =>
+    Effect.gen(function* () {
+      const { snapshot } = yield* check(
+        {
+          "--version": { stdout: "kiro-cli 2.27.0\n", code: 0 },
+          "whoami --format json": { stdout: '{"accountType":"SocialGitHub"}\n', code: 0 },
+          "chat --list-models --format json": { stdout: KIRO_MODEL_LIST, code: 0 },
+        },
+        {
+          template: {
+            configOptions: [
+              {
+                type: "select",
+                id: "mode",
+                name: "Mode",
+                currentValue: "vibe",
+                options: [
+                  { value: "vibe", name: "Default" },
+                  { value: "reviewer", name: "reviewer" },
+                ],
+              },
+            ],
           },
-          {
-            template: {
-              configOptions: [
-                {
-                  type: "select",
-                  id: "mode",
-                  name: "Mode",
-                  currentValue: "vibe",
-                  options: [
-                    { value: "vibe", name: "Default" },
-                    { value: "reviewer", name: "reviewer" },
-                  ],
-                },
-              ],
-            },
-            settings: { ...settings, customModels: ["my-model"] },
-          },
-        );
-        assert.deepEqual(
-          snapshot.models.map((model) => [
-            model.slug,
-            model.capabilities?.optionDescriptors?.flatMap((descriptor) =>
-              descriptor.type === "select" && descriptor.id === "mode"
-                ? descriptor.options.map((choice) => choice.id)
-                : [],
-            ),
-          ]),
-          [
-            ["default", ["vibe", "reviewer"]],
-            ["claude-sonnet-4.5", ["vibe", "reviewer"]],
-            ["claude-haiku-4.5", ["vibe", "reviewer"]],
-            ["my-model", ["vibe", "reviewer"]],
-          ],
-        );
-      }),
+          settings: { ...settings, customModels: ["my-model"] },
+        },
+      );
+      assert.deepEqual(
+        snapshot.models.map((model) => [
+          model.slug,
+          model.capabilities?.optionDescriptors?.flatMap((descriptor) =>
+            descriptor.type === "select" && descriptor.id === "mode"
+              ? descriptor.options.map((choice) => choice.id)
+              : [],
+          ),
+        ]),
+        [
+          ["default", ["vibe", "reviewer"]],
+          ["claude-sonnet-4.5", ["vibe", "reviewer"]],
+          ["claude-haiku-4.5", ["vibe", "reviewer"]],
+          ["my-model", ["vibe", "reviewer"]],
+        ],
+      );
+    }),
   );
 
   it("offers Kiro's agents from its config template, Default first", () => {

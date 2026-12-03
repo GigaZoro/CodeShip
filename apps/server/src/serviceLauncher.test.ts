@@ -8,6 +8,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeSqlite from "node:sqlite";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import type * as Scope from "effect/Scope";
 import { assert, describe, expect, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
@@ -215,23 +216,33 @@ const fakeServiceUnit = (
 it.layer(NodeServices.layer)("service state persistence", (it) => {
   // The Windows runtime is t3.exe; a shebang script cannot stand in for it there.
   const fakeRuntimeIt = it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32");
-  // `it.effect.skip` has no `.each`, so a Windows host gets no rows for a table of fake-runtime cases.
-  const fakeRuntimeRows = <T>(rows: ReadonlyArray<T>): ReadonlyArray<T> =>
-    HostProcess.Platform.defaultValue() === "win32" ? [] : rows;
+  // `it.effect.skipIf` has no `.each`, so expand the table by hand: a Windows host then reports
+  // every row as skipped instead of silently registering none.
+  const fakeRuntimeEach =
+    <T>(rows: ReadonlyArray<T>) =>
+    <E>(
+      name: string,
+      run: (row: T) => Effect.Effect<void, E, NodeServices.NodeServices | Scope.Scope>,
+    ) => {
+      for (const row of rows) {
+        const title = name
+          .replace(/\$(\w+)/g, (_, key: string) => String((row as Record<string, unknown>)[key]))
+          .replace("%s", String(row));
+        fakeRuntimeIt(title, () => run(row));
+      }
+    };
 
-  it.effect.each(
-    fakeRuntimeRows([
-      "startup",
-      "log write fails",
-      "home probe error",
-      "database probe error",
-      "pending update",
-      "update handoff",
-      "trial exit",
-      "failed trial start",
-      "stop",
-    ] as const),
-  )("waits for disk recovery during %s without losing the update lifecycle", (scenario) =>
+  fakeRuntimeEach([
+    "startup",
+    "log write fails",
+    "home probe error",
+    "database probe error",
+    "pending update",
+    "update handoff",
+    "trial exit",
+    "failed trial start",
+    "stop",
+  ] as const)("waits for disk recovery during %s without losing the update lifecycle", (scenario) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -1013,12 +1024,10 @@ process.exit(0);
       }),
   );
 
-  it.effect.each(
-    fakeRuntimeRows([
-      { unitVersion: "1.0.0", replacement: "an intentional downgrade" },
-      { unitVersion: "1.2.0", replacement: "another T3 home" },
-    ]),
-  )(
+  fakeRuntimeEach([
+    { unitVersion: "1.0.0", replacement: "an intentional downgrade" },
+    { unitVersion: "1.2.0", replacement: "another T3 home" },
+  ])(
     "recovers a rolled-back update with unit $unitVersion and preserves $replacement",
     ({ unitVersion, replacement }) =>
       Effect.gen(function* () {
@@ -1598,33 +1607,31 @@ if (context.update?.status === "pending") {
       return { fs, root, unit, recover };
     });
 
-  it.effect.each(
-    fakeRuntimeRows([
-      {
-        name: "systemd after a protocol-3 local upgrade",
-        render: renderBootServiceUnit,
-        legacyInstall: true,
-      },
-      {
-        name: "launchd",
-        legacyInstall: false,
-        render: (plan: Parameters<typeof renderBootServicePlist>[0]) =>
-          renderBootServicePlist(plan, {
-            homeDir: "/Users/test & <user>",
-            environmentPath: "/usr/bin:/custom/runtime/versions/1.0.0",
-          }),
-      },
-      {
-        name: "Task Scheduler",
-        legacyInstall: false,
-        render: (plan: Parameters<typeof renderBootServiceTask>[0]) =>
-          renderBootServiceTask(
-            { ...plan, program: [`${plan.program[0]}.exe`, "__service-launcher"] },
-            { userId: "PC\\theo", homeDir: "C:\\Users\\theo", conhostPath: "conhost.exe" },
-          ),
-      },
-    ]),
-  )(
+  fakeRuntimeEach([
+    {
+      name: "systemd after a protocol-3 local upgrade",
+      render: renderBootServiceUnit,
+      legacyInstall: true,
+    },
+    {
+      name: "launchd",
+      legacyInstall: false,
+      render: (plan: Parameters<typeof renderBootServicePlist>[0]) =>
+        renderBootServicePlist(plan, {
+          homeDir: "/Users/test & <user>",
+          environmentPath: "/usr/bin:/custom/runtime/versions/1.0.0",
+        }),
+    },
+    {
+      name: "Task Scheduler",
+      legacyInstall: false,
+      render: (plan: Parameters<typeof renderBootServiceTask>[0]) =>
+        renderBootServiceTask(
+          { ...plan, program: [`${plan.program[0]}.exe`, "__service-launcher"] },
+          { userId: "PC\\theo", homeDir: "C:\\Users\\theo", conhostPath: "conhost.exe" },
+        ),
+    },
+  ])(
     "commits and repoints $name only after the trial reports prepared",
     ({ render, legacyInstall }) =>
       Effect.gen(function* () {
@@ -1636,7 +1643,7 @@ if (context.update?.status === "pending") {
       }),
   );
 
-  it.effect(
+  fakeRuntimeIt(
     "keeps a durable commit through unit failure and retries a failed reload on restart",
     () =>
       Effect.gen(function* () {
@@ -2126,7 +2133,7 @@ if (context.update?.status === "pending") {
     }),
   );
 
-  it.effect.each(fakeRuntimeRows(["wal", "delete"] as const))(
+  fakeRuntimeEach(["wal", "delete"] as const)(
     "snapshots a %s-mode database once the server stops and restores its final state",
     (journalMode) =>
       Effect.gen(function* () {
