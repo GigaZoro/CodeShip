@@ -31,16 +31,14 @@ export const REBOOT_HELPER_EXIT = {
 } as const;
 /** The helper waits up to two minutes for its lock and then reads every Docker container. */
 const REBOOT_HELPER_TIMEOUT = Duration.minutes(10);
-/**
- * How long a server waits for the reboot before it gives up and activates: the helper's whole run,
- * which the server the launcher replaced may have left running, and then systemd's stop.
- */
-export const REBOOT_WAIT_LIMIT = Duration.sum(REBOOT_HELPER_TIMEOUT, Duration.minutes(5));
+/** systemd stops every service within this once the helper issued the reboot. */
+export const REBOOT_STOP_LIMIT = Duration.minutes(5);
 
 /**
  * Left by the drained update for the server it installs, which reboots before it activates.
- * `bootId` is set before that server runs the helper: the launcher may replace it while the helper
- * runs, and a server it starts on that boot waits for the reboot instead of activating.
+ * `bootId` is set before that server runs the helper, since the launcher may replace it before the
+ * helper answers: the server it starts on that boot asks the helper again, and reads "rebooted
+ * recently" as the reboot the first run issued.
  */
 const RebootAfterUpdate = Schema.fromJsonString(
   Schema.Struct({ targetVersion: Schema.String, bootId: Schema.optional(Schema.String) }),
@@ -78,8 +76,8 @@ export class MachineReboot extends Context.Service<
     readonly rebootPending: Effect.Effect<boolean>;
     /**
      * At startup, once the launcher committed this version and before activation: reboots when
-     * the update that installed it asked for it. `true` while the machine may still reboot, which
-     * the caller waits out for `REBOOT_WAIT_LIMIT` before it withdraws the request.
+     * the update that installed it asked for it. `true` while the machine reboots, which the caller
+     * waits out for `REBOOT_STOP_LIMIT` before it withdraws the request.
      */
     readonly rebootAfterInstall: Effect.Effect<boolean>;
   }
@@ -136,6 +134,7 @@ export const make = Effect.fn("cloud.machine_reboot.make")(function* (
     ),
   );
 
+  /** The helper's exit code, or `undefined` when it could not run. */
   const runHelper = Effect.fn("cloud.machine_reboot.run_helper")(function* () {
     yield* encodeHelperRun({ atMillis: yield* Clock.currentTimeMillis }).pipe(
       Effect.flatMap((contents) => writeRuntimeFile(helperRunPath, contents)),
@@ -155,36 +154,39 @@ export const make = Effect.fn("cloud.machine_reboot.make")(function* (
       yield* Effect.logWarning("Automatic update could not run the reboot helper.", {
         reason: result.failure.message,
       });
-      return false;
+      return undefined;
     }
     const { code, stderr } = result.success;
     switch (code) {
       case REBOOT_HELPER_EXIT.notRequired:
-        return false;
+        break;
       case REBOOT_HELPER_EXIT.rebooting:
         yield* Effect.logInfo("Automatic update rebooting the machine.");
-        return true;
+        break;
       case REBOOT_HELPER_EXIT.ciJobRunning:
         yield* Effect.logInfo("Automatic update leaves the reboot for another night.", {
           reason: "a CI job is running",
         });
-        return false;
+        break;
       case REBOOT_HELPER_EXIT.rebootedRecently:
         yield* Effect.logInfo("Automatic update leaves the reboot for another night.", {
           reason: "the machine rebooted less than 20 hours ago, or its clock is behind",
         });
-        return false;
+        break;
       default:
         yield* Effect.logWarning("Automatic update reboot helper failed.", {
           exitCode: code,
           stderrLength: stderr.length,
         });
-        return false;
     }
+    return code;
   });
 
-  const rebootIfRequired = helperInstalled.pipe(
-    Effect.flatMap((installed) => (installed ? runHelper() : Effect.succeed(false))),
+  const helperAnswer = helperInstalled.pipe(
+    Effect.flatMap((installed) => (installed ? runHelper() : Effect.undefined)),
+  );
+  const rebootIfRequired = helperAnswer.pipe(
+    Effect.map((code) => code === REBOOT_HELPER_EXIT.rebooting),
   );
 
   const cancelRebootAfterUpdate = fs
@@ -195,11 +197,15 @@ export const make = Effect.fn("cloud.machine_reboot.make")(function* (
       ),
     );
 
+  /** `false` when the request could not be written, which the warning reports. */
   const writeRequest = (request: typeof RebootAfterUpdate.Type) =>
     encodeRebootAfterUpdate(request).pipe(
       Effect.flatMap((contents) => writeRuntimeFile(requestPath, contents)),
+      Effect.as(true),
       Effect.catch((error) =>
-        Effect.logWarning("Automatic update could not record its reboot.", { error }),
+        Effect.logWarning("Automatic update could not record its reboot.", { error }).pipe(
+          Effect.as(false),
+        ),
       ),
     );
 
@@ -231,23 +237,30 @@ export const make = Effect.fn("cloud.machine_reboot.make")(function* (
     const request = yield* readRequest;
     if (request === undefined) return false;
     const boot = yield* bootId;
-    if (request.bootId !== undefined) {
-      // The launcher replaced the server that ran the helper on this boot; the reboot may come.
-      if (request.bootId === boot) return true;
+    const askedOnThisBoot = request.bootId !== undefined && request.bootId === boot;
+    // A rolled-back install starts the old version, which must not reboot for the new one, and a
+    // request recorded on an earlier boot was answered by that boot.
+    if (
+      request.targetVersion !== packageJson.version ||
+      (request.bootId !== undefined && !askedOnThisBoot)
+    ) {
       yield* cancelRebootAfterUpdate;
       return false;
     }
-    // A rolled-back install starts the old version, which must not reboot for the new one.
-    if (request.targetVersion !== packageJson.version) {
-      yield* cancelRebootAfterUpdate;
-      return false;
+    const recorded =
+      askedOnThisBoot ||
+      (boot !== undefined &&
+        (yield* writeRequest({ targetVersion: request.targetVersion, bootId: boot })));
+    // The helper's own lock makes this wait for a run a replaced server left behind.
+    const answer = yield* helperAnswer;
+    if (answer === REBOOT_HELPER_EXIT.rebooting && recorded) return true;
+    if (answer === REBOOT_HELPER_EXIT.rebootedRecently && askedOnThisBoot) {
+      yield* Effect.logInfo("Automatic update waits for the reboot an earlier start issued.");
+      return true;
     }
-    if (boot !== undefined)
-      yield* writeRequest({ targetVersion: request.targetVersion, bootId: boot });
-    const rebooting = yield* rebootIfRequired;
-    // Without a boot id, a request left behind would run the helper again after the boot.
-    if (!rebooting || boot === undefined) yield* cancelRebootAfterUpdate;
-    return rebooting;
+    // A request left without a boot id would run the helper again after the boot.
+    yield* cancelRebootAfterUpdate;
+    return answer === REBOOT_HELPER_EXIT.rebooting;
   }).pipe(Effect.withSpan("cloud.machine_reboot.reboot_after_install"));
 
   return MachineReboot.of({

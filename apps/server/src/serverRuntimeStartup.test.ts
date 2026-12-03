@@ -9,6 +9,7 @@ import * as OtelEnvironment from "@t3tools/shared/otelEnvironment";
 import { HttpServer } from "effect/http";
 import * as NetAddress from "effect/net/NetAddress";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Exit from "effect/Exit";
@@ -327,8 +328,10 @@ describe("a reboot after an automatic update", () => {
   it.effect("waits for the reboot, then withdraws it and starts the held work", () =>
     startWithReboot({ pending: true, afterInstall: true }, ({ steps, ready }) =>
       Effect.gen(function* () {
+        const limit = Duration.toMillis(MachineReboot.REBOOT_STOP_LIMIT);
+        yield* TestClock.adjust(limit - 1);
         assert.deepEqual(steps, ["prepare trial", "reboot after install"]);
-        yield* TestClock.adjust(MachineReboot.REBOOT_WAIT_LIMIT);
+        yield* TestClock.adjust(1);
         yield* Fiber.join(ready);
         assert.deepEqual(steps, [
           "prepare trial",
