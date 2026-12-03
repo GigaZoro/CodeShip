@@ -206,6 +206,65 @@ index 1e1123a7e7f4df662d656d2128cb9f70349a467f..5e336866c93cab77cf79d6b7a45776c1
  /**
   * Flattens a `Command` into an array of `StandardCommand`s along with pipe
   * options for each connection.
+diff --git a/dist/NodeFileSystem.js b/dist/NodeFileSystem.js
+index 7682ee5849d2bb1f8e6917325d51c9fd99958e57..65340becaa715c48b02d03466a55e80a4aaff01f 100644
+--- a/dist/NodeFileSystem.js
++++ b/dist/NodeFileSystem.js
+@@ -21,6 +21,7 @@ import * as Layer from "effect/Layer";
+ import * as Option from "effect/Option";
+ import * as Error from "effect/PlatformError";
+ import * as Queue from "effect/Queue";
++import * as Schedule from "effect/Schedule";
+ import * as Stream from "effect/Stream";
+ import * as Crypto from "node:crypto";
+ import * as NFS from "node:fs";
+@@ -119,14 +120,27 @@ const removeFactory = method => {
+   });
+ };
+ const remove = /*#__PURE__*/removeFactory("remove");
++// Windows briefly refuses to remove a folder an exiting process or a virus scan still holds.
++// One budget covers the whole removal: Node's own maxRetries restarts for every nested folder.
++const transientRemovalCodes = /*#__PURE__*/new Set(["EBUSY", "EPERM", "ENOTEMPTY"]);
++const scopedRemoveFactory = method => {
++  const nodeRm = effectify(
++  // Looked up per call so a test can stand in for a removal Windows refuses.
++  (path, options, callback) => NFS.rm(path, options, callback), handleErrnoException("FileSystem", method), handleBadArgument(method));
++  return path => nodeRm(path, {
++    recursive: true,
++    force: true
++  }).pipe(Effect.retry({
++    schedule: Schedule.exponential("50 millis"),
++    times: 7,
++    while: error => transientRemovalCodes.has(error.cause?.code ?? "")
++  }), Effect.orDie);
++};
+ // == makeTempDirectoryScoped
+ const makeTempDirectoryScoped = /*#__PURE__*/(() => {
+   const makeDirectory = /*#__PURE__*/makeTempDirectoryFactory("makeTempDirectoryScoped");
+-  const removeDirectory = /*#__PURE__*/removeFactory("makeTempDirectoryScoped");
+-  return options => Effect.acquireRelease(makeDirectory(options), directory => Effect.orDie(removeDirectory(directory, {
+-    recursive: true,
+-    force: true
+-  })));
++  const removeDirectory = /*#__PURE__*/scopedRemoveFactory("makeTempDirectoryScoped");
++  return options => Effect.acquireRelease(makeDirectory(options), removeDirectory);
+ })();
+ // == open
+ const openFlagBits = flag => {
+@@ -348,11 +362,8 @@ const makeTempFile = /*#__PURE__*/makeTempFileFactory("makeTempFile");
+ // == makeTempFileScoped
+ const makeTempFileScoped = /*#__PURE__*/(() => {
+   const makeFile = /*#__PURE__*/makeTempFileFactory("makeTempFileScoped");
+-  const removeDirectory = /*#__PURE__*/removeFactory("makeTempFileScoped");
+-  return options => Effect.acquireRelease(makeFile(options), file => Effect.orDie(removeDirectory(Path.dirname(file), {
+-    recursive: true,
+-    force: true
+-  })));
++  const removeDirectory = /*#__PURE__*/scopedRemoveFactory("makeTempFileScoped");
++  return options => Effect.acquireRelease(makeFile(options), file => removeDirectory(Path.dirname(file)));
+ })();
+ // == readDirectory
+ const readDirectory = (path, options) => Effect.tryPromise({
 diff --git a/src/NodeChildProcessSpawner.ts b/src/NodeChildProcessSpawner.ts
 index 12b2f8146785f3e613289dd9edf94d65f3a59950..d5f31205fe2e05b7d8ddd09e278234759b52fb08 100644
 --- a/src/NodeChildProcessSpawner.ts
@@ -540,3 +599,68 @@ index 12b2f8146785f3e613289dd9edf94d65f3a59950..d5f31205fe2e05b7d8ddd09e27823475
  
  // =============================================================================
  // Internal Helpers
+diff --git a/src/NodeFileSystem.ts b/src/NodeFileSystem.ts
+index 1eb9cc5f78e64b54336a16d039a4453f2d545482..b82b9e6baa6a9756413c77bf92e55d137e4fa513 100644
+--- a/src/NodeFileSystem.ts
++++ b/src/NodeFileSystem.ts
+@@ -21,6 +21,7 @@ import * as Layer from "effect/Layer"
+ import * as Option from "effect/Option"
+ import * as Error from "effect/PlatformError"
+ import * as Queue from "effect/Queue"
++import * as Schedule from "effect/Schedule"
+ import * as Stream from "effect/Stream"
+ import * as Crypto from "node:crypto"
+ import * as NFS from "node:fs"
+@@ -191,15 +192,36 @@ const removeFactory = (method: string): FileSystem.FileSystem["remove"] => {
+ }
+ const remove = removeFactory("remove")
+ 
++// Windows briefly refuses to remove a folder an exiting process or a virus scan still holds.
++// One budget covers the whole removal: Node's own maxRetries restarts for every nested folder.
++const transientRemovalCodes = new Set(["EBUSY", "EPERM", "ENOTEMPTY"])
++const scopedRemoveFactory = (method: string) => {
++  const nodeRm = effectify(
++    // Looked up per call so a test can stand in for a removal Windows refuses.
++    (path: string, options: NFS.RmOptions, callback: NFS.NoParamCallback) => NFS.rm(path, options, callback),
++    handleErrnoException("FileSystem", method),
++    handleBadArgument(method)
++  )
++  return (path: string) =>
++    nodeRm(path, { recursive: true, force: true }).pipe(
++      Effect.retry({
++        schedule: Schedule.exponential("50 millis"),
++        times: 7,
++        while: (error) => transientRemovalCodes.has((error.cause as NodeJS.ErrnoException | undefined)?.code ?? "")
++      }),
++      Effect.orDie
++    )
++}
++
+ // == makeTempDirectoryScoped
+ 
+ const makeTempDirectoryScoped = ((): FileSystem.FileSystem["makeTempDirectoryScoped"] => {
+   const makeDirectory = makeTempDirectoryFactory("makeTempDirectoryScoped")
+-  const removeDirectory = removeFactory("makeTempDirectoryScoped")
++  const removeDirectory = scopedRemoveFactory("makeTempDirectoryScoped")
+   return (options) =>
+     Effect.acquireRelease(
+       makeDirectory(options),
+-      (directory) => Effect.orDie(removeDirectory(directory, { recursive: true, force: true }))
++      removeDirectory
+     )
+ })()
+ 
+@@ -499,11 +521,11 @@ const makeTempFile = makeTempFileFactory("makeTempFile")
+ 
+ const makeTempFileScoped = ((): FileSystem.FileSystem["makeTempFileScoped"] => {
+   const makeFile = makeTempFileFactory("makeTempFileScoped")
+-  const removeDirectory = removeFactory("makeTempFileScoped")
++  const removeDirectory = scopedRemoveFactory("makeTempFileScoped")
+   return (options) =>
+     Effect.acquireRelease(
+       makeFile(options),
+-      (file) => Effect.orDie(removeDirectory(Path.dirname(file), { recursive: true, force: true }))
++      (file) => removeDirectory(Path.dirname(file))
+     )
+ })()
+ 

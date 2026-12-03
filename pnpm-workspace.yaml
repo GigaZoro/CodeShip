@@ -279,7 +279,8 @@ patchedDependencies:
   # (apps/server/src/process/SpawnWorker.ts). On Windows its kill ends only the leader: taskkill /T
   # ends descendants by pid from a snapshot and can end a program that took a pid meanwhile;
   # endingWindowsTrees ends the descendants through its checked walk. After scope closure,
-  # inherited output pipes keep the event loop alive only while a reader needs them.
+  # inherited output pipes keep the event loop alive only while a reader needs them. Scoped temp
+  # folders retry their removal, which Windows briefly refuses while a process or scan holds them.
   "@effect/platform-node-shared@4.1.5": patches/@effect__platform-node-shared@4.1.5.patch
   # Electron net requests never emit "socket", so upstream's idle timeout never fires and a
   # stalled update download hangs forever.
