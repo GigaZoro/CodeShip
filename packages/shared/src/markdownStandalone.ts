@@ -22,15 +22,12 @@ const MATH_START = /[$\\]/u;
 // The parser, the serializer and the comparisons here recurse once per level of nesting.
 const MAX_DEPTH = 100;
 
-// A block opening with more than MAX_DEPTH quote/list markers and then content is too deep, and
+// A text opening with more than MAX_DEPTH quote/list markers and then content is too deep, and
 // parsing it first takes seconds (quadratic). Only a run of single-space-separated markers at the
-// start of a block can be certain of that; anything that could make the markers code is left to
+// start of the text can be certain of that; anything that could make the markers code is left to
 // the check after parsing.
 const UNIT = "(?:>[ ]?|[-*+] |\\d{1,9}[.)] )";
-const OVERNESTED_BLOCK = new RegExp(
-  `(?:^|\\r?\\n[ \\t]*\\r?\\n) {0,3}${UNIT}{${MAX_DEPTH + 1},}(?=[^\\s>*+\\-\\d])`,
-  "u",
-);
+const OVERNESTED_BLOCK = new RegExp(`^ {0,3}${UNIT}{${MAX_DEPTH + 1},}(?=[^\\s>*+\\-\\d])`, "u");
 const FENCE_LINE = /^ {0,3}(?:(?:>|[-*+]|\d{1,9}[.)])[ \t]*)*(?:```|~~~)/mu;
 export const isOvernested = (text: string) => OVERNESTED_BLOCK.test(text) && !FENCE_LINE.test(text);
 

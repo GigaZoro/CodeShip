@@ -290,6 +290,8 @@ describe("standaloneMarkdown", () => {
     ["code inside one quote", `>     ${">".repeat(150)} x`, false],
     ["a list-opened fence", `- \`\`\`\n  ${">".repeat(150)} x`, false],
     ["an html block", `<div>\n${">".repeat(150)} x`, false],
+    ["a quote run after prose", `intro\n\n${"> ".repeat(150)}x`, false],
+    ["a quote run in a comment", `intro\n\n<!--\n\n${"> ".repeat(101)}x\n-->\n\noutro`, false],
   ])("screens %s before parsing", (_name, source, over) => {
     expect(isOvernested(source)).toBe(over);
   });
@@ -298,6 +300,7 @@ describe("standaloneMarkdown", () => {
     ["a thematic break", `${"- ".repeat(150)}`],
     ["a fenced literal", `\`\`\`txt\n${">".repeat(150)} x\n\`\`\``],
     ["code inside one quote", `>     ${">".repeat(150)} x`],
+    ["a quote run in a comment", `intro\n\n<!--\n\n${"> ".repeat(101)}x\n-->\n\noutro`],
     ["a list-opened fence", `- \`\`\`\n  ${">".repeat(150)} x`],
   ])("does not treat %s as nesting", (_name, source) => {
     expect(showsSource(block(source), source)).toBe(false);
