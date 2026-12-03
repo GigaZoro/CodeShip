@@ -247,6 +247,11 @@ const makeCheckpointFixture = Effect.fn("makeCheckpointFixture")(function* (
   return { git, checkpointRef };
 });
 
+// On Windows a filter that is killed, or exits with its barrier connection open, resets it.
+const ignoreFilterReset = (error: NodeJS.ErrnoException) => {
+  if (error.code !== "ECONNRESET") throw error;
+};
+
 it.effect.each(["interrupt", "timeout", "success"] as const)(
   "checkpoint bulk staging cleans operation-owned packs after $0 and can retry",
   (stop) =>
@@ -277,6 +282,7 @@ it.effect.each(["interrupt", "timeout", "success"] as const)(
         Effect.sync(() =>
           NodeNet.createServer((socket) => {
             sockets.add(socket);
+            socket.on("error", ignoreFilterReset);
             connected.resolve(socket);
             // Git can run the filter again while refreshing the staged entry.
             if (released) socket.end();
@@ -426,6 +432,7 @@ it.effect.each(["interrupt", "timeout"] as const)(
         Effect.sync(() =>
           NodeNet.createServer((socket) => {
             sockets.add(socket);
+            socket.on("error", ignoreFilterReset);
             connected.resolve();
           }),
         ),
