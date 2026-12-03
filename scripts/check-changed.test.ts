@@ -4363,8 +4363,10 @@ it("reports the failing node:test case in check metrics", () => {
   project.write(
     ".github/scripts/example.test.cjs",
     `const { test } = require("node:test");
+     test("known failure", { todo: true }, () => { throw new Error("expected todo"); });
      test("rejects invalid input", () => { throw new Error("failed assertion"); });`,
   );
+  project.write(".github/scripts/broken-module.test.cjs", 'throw new Error("file setup failed");');
   const result = project.run("", "", project.source, [], {
     CHECK_CHANGED_METRICS_FILE: metricsFile,
     RUN_NODE_TESTS: "1",
@@ -4374,9 +4376,12 @@ it("reports the failing node:test case in check metrics", () => {
   expect(result.stdout).not.toContain("__T3_TEST_FAILURE__=");
   expect(JSON.parse(NodeFS.readFileSync(metricsFile, "utf8")).failedSteps).toEqual([
     {
-      name: "node --test (1 files)",
+      name: "node --test (2 files)",
       outcome: "FAIL",
-      failedTests: [{ file: ".github/scripts/example.test.cjs", name: "rejects invalid input" }],
+      failedTests: [
+        { file: ".github/scripts/broken-module.test.cjs", name: "(file)" },
+        { file: ".github/scripts/example.test.cjs", name: "rejects invalid input" },
+      ],
     },
   ]);
 });

@@ -473,7 +473,7 @@ export const layer: Layer.Layer<
                 Effect.andThen(
                   gitWorkflow.createWorktree(
                     { cwd: checkout.repositoryPath, refName: branch, path: checkout.worktreePath },
-                    { refreshIndexInBackground: false },
+                    { refreshIndexInBackground: !restoreFiles },
                   ),
                 ),
               ),
@@ -497,7 +497,7 @@ export const layer: Layer.Layer<
                 Effect.andThen(
                   gitWorkflow.createWorktree(
                     { cwd: project.value.workspaceRoot, refName: branch, path: worktreePath },
-                    { refreshIndexInBackground: false },
+                    { refreshIndexInBackground: !restoreFiles },
                   ),
                 ),
               );

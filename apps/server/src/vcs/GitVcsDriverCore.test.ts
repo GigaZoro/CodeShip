@@ -44,6 +44,7 @@ import { gitConfigEnv } from "./VcsProcess.ts";
 import {
   layerServerConfig,
   layerTest,
+  makeDriverHoldingIndexRefresh,
   makeNonRepositoryHandle,
   makeSuccessfulHandle,
   makeTmpDir,
@@ -4642,6 +4643,27 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
   });
 
   describe("worktree operations", () => {
+    it.effect(
+      "does not schedule an index refresh when a caller will immediately write the index",
+      () =>
+        Effect.gen(function* () {
+          const cwd = yield* makeTmpDir();
+          const { initialBranch } = yield* initRepoWithCommit(cwd);
+          const path = yield* Path.Path;
+          const worktreePath = path.join(yield* makeTmpDir("git-worktrees-"), "rewind");
+          const held = yield* makeDriverHoldingIndexRefresh;
+          yield* held.driver.createWorktree(
+            { cwd, path: worktreePath, refName: initialBranch, newRefName: "feature/rewind" },
+            { refreshIndexInBackground: false },
+          );
+          const gitDir = yield* git(worktreePath, ["rev-parse", "--absolute-git-dir"]);
+          const hadRefresh = yield* Effect.raceFirst(
+            held.driver.awaitWorktreeIndexRefresh(gitDir),
+            Deferred.await(held.atCopy).pipe(Effect.as(true)),
+          );
+          assert.isFalse(hadRefresh);
+        }).pipe(TestClock.withLive),
+    );
     // regression: #27749 hooks inherited the driver's forced LC_ALL=C
 
     // regression: #25367 a checkout that writes over 1 MB to stderr failed on the output cap

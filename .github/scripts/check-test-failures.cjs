@@ -4,6 +4,11 @@ const FAILURE_MARKER = "__T3_TEST_FAILURE__=";
 const MAX_FAILURES = 20;
 const MAX_LABEL_LENGTH = 400;
 
+/** @param {{file: string, name: string}} failure */
+function formatTestFailureMarker(failure) {
+  return `${FAILURE_MARKER}${JSON.stringify(failure)}\n`;
+}
+
 /** @returns {value is string} */
 function isLabel(value) {
   return typeof value === "string" && value.length > 0 && value.length <= MAX_LABEL_LENGTH;
@@ -39,17 +44,21 @@ async function* reportNodeFailures(events) {
     const { file, name, details } = event.data;
     if (
       !file ||
+      ("todo" in event.data && event.data.todo !== undefined && event.data.todo !== false) ||
       (details.error &&
         "failureType" in details.error &&
         details.error.failureType === "subtestsFailed")
     )
       continue;
     const relative = path.relative(process.cwd(), file).split(path.sep).join("/");
-    // Node reports top-level file errors with an absolute path as the test name.
-    yield `\n${FAILURE_MARKER}${JSON.stringify({ file: relative, name: name === file ? "(file)" : name })}\n`;
+    yield formatTestFailureMarker({
+      file: relative,
+      name: path.resolve(name) === file ? "(file)" : name,
+    });
   }
 }
 
 module.exports = reportNodeFailures;
 module.exports.FAILURE_MARKER = FAILURE_MARKER;
+module.exports.formatTestFailureMarker = formatTestFailureMarker;
 module.exports.parseTestFailures = parseTestFailures;

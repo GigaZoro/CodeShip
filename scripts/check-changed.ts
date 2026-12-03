@@ -557,26 +557,36 @@ const SlowPassingTestSchema = Schema.Struct({
 const decodeSlowPassingTest = Schema.decodeUnknownOption(
   Schema.fromJsonString(SlowPassingTestSchema),
 );
+const decodeOutputMarker = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
+
+function extractOutputMarkers<A>(
+  output: string,
+  marker: string,
+  decode: (payload: string) => Option.Option<A>,
+) {
+  const entries: Array<A> = [];
+  if (!output.includes(marker)) return { entries, cleanedOutput: output };
+  const keptLines = output.split(/\r?\n/).filter((line) => {
+    const stripped = line.replace(ANSI_CSI_PATTERN, "");
+    const index = stripped.indexOf(marker);
+    if (index < 0) return true;
+    const parsed = decode(stripped.slice(index + marker.length).trim());
+    if (Option.isNone(parsed)) return true;
+    entries.push(parsed.value);
+    return false;
+  });
+  return { entries, cleanedOutput: keptLines.join("\n") };
+}
 
 export const extractSlowPassingTests = (
   output: string,
 ): { readonly tests: ReadonlyArray<SlowPassingTest>; readonly cleanedOutput: string } => {
-  const byKey = new Map<string, SlowPassingTest>();
-  const keptLines: Array<string> = [];
-  for (const line of output.split(/\r?\n/)) {
-    const stripped = line.replace(ANSI_CSI_PATTERN, "");
-    const markerIndex = stripped.indexOf(SLOW_TEST_MARKER);
-    if (markerIndex >= 0) {
-      const parsed = decodeSlowPassingTest(
-        stripped.slice(markerIndex + SLOW_TEST_MARKER.length).trim(),
-      );
-      if (Option.isSome(parsed)) {
-        byKey.set(`${parsed.value.file}\0${parsed.value.name}`, parsed.value);
-        continue;
-      }
-    }
-    keptLines.push(line);
-  }
+  const { entries, cleanedOutput } = extractOutputMarkers(
+    output,
+    SLOW_TEST_MARKER,
+    decodeSlowPassingTest,
+  );
+  const byKey = new Map(entries.map((test) => [`${test.file}\0${test.name}`, test]));
   const tests = [...byKey.values()].toSorted(
     (left, right) =>
       right.durationMs / right.timeoutMs - left.durationMs / left.timeoutMs ||
@@ -584,7 +594,7 @@ export const extractSlowPassingTests = (
       left.file.localeCompare(right.file) ||
       left.name.localeCompare(right.name),
   );
-  return { tests, cleanedOutput: keptLines.join("\n") };
+  return { tests, cleanedOutput };
 };
 
 const formatSlowTestDuration = (ms: number) =>
@@ -728,24 +738,13 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
             };
           },
         });
-        const markers: Array<unknown> = [];
-        const cleanedOutput = output
-          .split(/\r?\n/)
-          .filter((line) => {
-            const stripped = line.replace(ANSI_CSI_PATTERN, "");
-            const marker = stripped.indexOf(FAILURE_MARKER);
-            if (marker === -1) return true;
-            try {
-              markers.push(JSON.parse(stripped.slice(marker + FAILURE_MARKER.length)));
-              return false;
-            } catch {
-              return true;
-            }
-          })
-          .join("\n")
-          .trimEnd();
-        if (cleanedOutput) yield* Console.log(cleanedOutput);
-        const failedTests = outcome === "pass" ? [] : parseTestFailures(markers);
+        const { entries, cleanedOutput } = extractOutputMarkers(
+          output,
+          FAILURE_MARKER,
+          decodeOutputMarker,
+        );
+        if (cleanedOutput.trimEnd()) yield* Console.log(cleanedOutput.trimEnd());
+        const failedTests = outcome === "pass" ? [] : parseTestFailures(entries);
         return { name: step.name, outcome, time, note, slowTests, failedTests };
       });
       const limited = Effect.scoped(

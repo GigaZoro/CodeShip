@@ -16,6 +16,7 @@ const {
   testing: { rebaseOnto, release, runCheck, tryAcquire, withPrivateCheckout },
 } = require("./landing-turn.cjs");
 const { startLandingRecord } = require("./landing-record.cjs");
+const { parseTestFailures } = require("./check-test-failures.cjs");
 const { copyLanderScripts, setup, watchPushRecord } = require("./landing-turn.testkit.cjs");
 
 // oxlint-disable-next-line t3code/no-global-process-runtime -- plain CommonJS node:test script
@@ -503,6 +504,36 @@ test("a landing records a check that failed under the turn apart from one that f
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("test failure metadata keeps unique, bounded repo-relative identities", () => {
+  const valid = { file: "scripts/example.test.ts", name: "rejects invalid input" };
+  const invalidFiles = [
+    "/tmp/example.test.ts",
+    "C:/example.test.ts",
+    "//host/share/example.test.ts",
+    "scripts/../example.test.ts",
+    "scripts//example.test.ts",
+    "scripts\\example.test.ts",
+    "scripts/file:stream",
+    "x".repeat(401),
+  ];
+  assert.deepEqual(parseTestFailures({ file: valid.file, name: valid.name }), []);
+  assert.deepEqual(
+    parseTestFailures([
+      ...invalidFiles.map((file) => ({ file, name: valid.name })),
+      { ...valid, name: "x".repeat(401) },
+      null,
+      valid,
+      valid,
+    ]),
+    [valid],
+  );
+  assert.equal(
+    parseTestFailures(Array.from({ length: 25 }, (_, index) => ({ ...valid, name: String(index) })))
+      .length,
+    20,
+  );
 });
 
 test("a landing refuses a third check:changed of code that failed it twice, naming the failures, until the code or main changes", async () => {

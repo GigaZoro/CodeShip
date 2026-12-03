@@ -1,5 +1,6 @@
 // One JSON line per landing, in the clone's Git folder, so landing speed and failures can be measured. A line holds
-// no command output, absolute paths or machine name. Conflicts can name repository-relative files.
+// no command output, absolute file paths or machine name. Conflicts can name repository-relative files.
+// Test titles are opaque labels.
 const fs = require("node:fs");
 const path = require("node:path");
 
@@ -125,8 +126,8 @@ function startLandingRecord({ now, clock, carried }) {
     /**
      * `branch`, `base`, `head`, `tree`, `stage` ("before-wait", "waiting", "under-turn" or "remote"), `releaseConfirmed`
      * (null while no turn was taken), `speculativeReused` (null unless a speculative pre-check ran), `remote` (null unless
-     * landing ran on a remote host; never a host name or path), `failedSteps` (a failed check's `{ name, outcome }`),
-     * or `conflictFiles` (paths relative to the repository).
+     * landing ran on a remote host; never a host name or path), `failedSteps` (a failed check's name, outcome
+     * and optional validated test identities), or `conflictFiles` (paths relative to the repository).
      */
     note: (values) => Object.assign(fields, values),
     carry: () => JSON.stringify({ startedAt, elapsedMs: elapsed(), phases }),

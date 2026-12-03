@@ -3195,7 +3195,7 @@ function formatCheckBackoff(head, failures) {
   for (const { startedAt, stage, failedSteps } of failures) {
     const steps = failedSteps.map(({ name, outcome }) => `${outcome} ${name}`).join(", ");
     lines.push(`- ${startedAt} (${stage}): ${steps}`);
-    for (const step of parseFailedSteps(failedSteps)) {
+    for (const step of failedSteps) {
       for (const { file, name } of step.failedTests ?? []) {
         lines.push(`  ${JSON.stringify(file)} :: ${JSON.stringify(name)}`);
       }

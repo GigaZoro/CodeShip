@@ -355,13 +355,14 @@ it.effect.each([
                 assert.deepEqual(input, { cwd: workspaceRoot });
                 calls.push("prune");
               }),
-            createWorktree: (input) =>
+            createWorktree: (input, options) =>
               Effect.gen(function* () {
                 assert.deepEqual(input, {
                   cwd: workspaceRoot,
                   refName: branch,
                   path: worktreePath,
                 });
+                assert.equal(options?.refreshIndexInBackground, !restoreFiles);
                 calls.push("create");
                 if (createFails) return yield* Effect.die("the branch is gone");
                 yield* fileSystem
