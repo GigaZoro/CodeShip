@@ -2,8 +2,10 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import type { ProviderReplayTranscript } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import { TestClock } from "effect/testing";
@@ -16,6 +18,7 @@ import * as Orchestrator from "../Orchestrator.ts";
 import { provideDeterministicTestRuntime } from "./DeterministicRuntime.ts";
 import { materializeFixtureInput, SIMPLE_PROMPT } from "./fixtures/shared.ts";
 import {
+  findReplayFixture,
   itRunsReplayFixtures,
   readReplayFixtureTranscript,
   runReplayFixture,
@@ -27,6 +30,32 @@ import {
 import { materializeReplayTranscriptRuntimeInstructions } from "./ReplayRuntimeInstructions.ts";
 
 describe("ACP registry replay fixtures", () => {
+  it.effect("fails the scenario when shutdown leaves an outbound frame unconsumed", () =>
+    Effect.gen(function* () {
+      const harness = AcpRegistryOrchestratorReplayHarness;
+      const fixture = findReplayFixture("simple")!;
+      const driver = fixture.providers.find((variant) => variant.driver === harness.driver)!;
+      const result = yield* runReplayFixture({
+        fixtureName: fixture.name,
+        buildInput: fixture.buildInput,
+        driver,
+        harness,
+        transformTranscript: (transcript) => ({
+          ...transcript,
+          entries: [
+            ...transcript.entries,
+            { type: "expect_outbound", frame: { kind: "request", method: "session/list" } },
+          ],
+        }),
+      }).pipe(Effect.exit);
+
+      assert.include(
+        Exit.isFailure(result) ? Cause.pretty(result.cause) : "replay succeeded",
+        "ACP replay did not consume all frames for simple",
+      );
+    }),
+  );
+
   it.effect.each([
     { name: "open", firstTurn: false, code: -32602 },
     { name: "switch", firstTurn: true, code: -32602 },

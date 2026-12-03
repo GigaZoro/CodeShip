@@ -191,7 +191,6 @@ export interface FxAdapterV2Options {
     EffectAcpErrors.AcpError,
     ChildProcessSpawner.ChildProcessSpawner | SecureRandom.SecureRandom | Scope.Scope
   >;
-  readonly assertComplete?: Effect.Effect<void, EffectAcpErrors.AcpError>;
 }
 
 function makeFxAcpAdapterFlavor(options: FxAdapterV2Options): AcpAdapterV2Flavor {
@@ -228,7 +227,6 @@ function makeFxAcpAdapterFlavor(options: FxAdapterV2Options): AcpAdapterV2Flavor
     permissionDisposition: fxPermissionDisposition,
     extractSubagentUpdate: extractFxSubagentUpdate,
     isCancelledToolCall: fxToolCallWasCancelled,
-    ...(options.assertComplete === undefined ? {} : { assertComplete: options.assertComplete }),
   };
 }
 

@@ -1873,6 +1873,9 @@ describe("AcpAdapterV2", () => {
         } as never,
         ACP_TEST_DRIVER,
       );
+      yield* Effect.addFinalizer(() =>
+        makeAcpReplayCompletenessAssertion(fileSystem, statusPath, transcript).pipe(Effect.orDie),
+      );
       const adapter = yield* makeAcpAdapterV2({
         instanceId,
         selfInvocation: yield* resolveSelfInvocation(),
@@ -1887,7 +1890,6 @@ describe("AcpAdapterV2", () => {
             childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
             fileSystem,
           }),
-          assertComplete: makeAcpReplayCompletenessAssertion(fileSystem, statusPath, transcript),
         },
       });
       const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({

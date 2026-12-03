@@ -221,7 +221,11 @@ export function runOrchestratorV2ProviderReplayScenario<
   });
 
   return Effect.gen(function* () {
-    const result = yield* runOrchestratorV2Scenario(scenario, { replayGate });
+    const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+    const result = yield* runOrchestratorV2Scenario(scenario, {
+      replayGate,
+      closeProviderSession: sessions.close,
+    });
     const recorder = yield* CommandOutputRecorder.CommandOutputRecorder;
     return { ...result, commandOutput: yield* recorder.snapshot };
   }).pipe(Effect.provide(layer));
