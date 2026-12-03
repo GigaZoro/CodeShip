@@ -15,15 +15,18 @@ import * as ServerConfig from "../config.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as MachineReboot from "./machineReboot.ts";
 
+type HelperAnswer = number | "spawn" | "hang";
+
 interface HarnessOptions {
   readonly platform?: NodeJS.Platform;
   readonly helper?: boolean;
   readonly flag?: boolean;
   /**
-   * The helper's exit code, `"spawn"` when sudo cannot start, or `"hang"` for a first run that
-   * never answers, as when the launcher stops the server that runs it.
+   * The helper's answer to each run in turn, the last one repeating: its exit code, `"spawn"`
+   * when sudo cannot start, or `"hang"` for a run that never answers, as when the launcher stops
+   * the server that runs it.
    */
-  readonly exit?: number | "spawn" | "hang";
+  readonly exit?: HelperAnswer | ReadonlyArray<HelperAnswer>;
   /** This boot's id; `null` when it cannot be read. */
   readonly bootId?: string | null;
 }
@@ -52,8 +55,10 @@ const makeHarness = Effect.fn("test.make_machine_reboot_harness")(function* (
       Effect.gen(function* () {
         calls.push([input.command, ...input.args]);
         yield* Deferred.succeed(helperStarted, undefined);
-        if (options.exit === "hang" && calls.length === 1) return yield* Effect.never;
-        if (options.exit === "spawn") {
+        const answers = Array.isArray(options.exit) ? options.exit : [options.exit ?? 0];
+        const exit = answers[Math.min(calls.length, answers.length) - 1];
+        if (exit === "hang") return yield* Effect.never;
+        if (exit === "spawn") {
           return yield* new ProcessRunner.ProcessSpawnError({
             command: input.command,
             argumentCount: input.args.length,
@@ -62,10 +67,8 @@ const makeHarness = Effect.fn("test.make_machine_reboot_harness")(function* (
         }
         return {
           stdout: "",
-          stderr: options.exit === 1 ? "sudo: a password is required\n" : "",
-          code: (typeof options.exit === "number"
-            ? options.exit
-            : 0) as ChildProcessSpawner.ExitCode,
+          stderr: exit === 1 ? "sudo: a password is required\n" : "",
+          code: exit as ChildProcessSpawner.ExitCode,
           timedOut: false,
           stdoutTruncated: false,
           stderrTruncated: false,
@@ -205,9 +208,6 @@ it.layer(NodeServices.layer)("machine reboot", (it) => {
         yield* h.reboot.rebootAfterUpdate(packageJson.version);
         expect(yield* h.reboot.rebootPending).toBe(true);
         expect(yield* h.reboot.rebootAfterInstall).toBe(true);
-        // A server the launcher starts again before the reboot waits for it too.
-        expect(yield* h.reboot.rebootPending).toBe(true);
-        expect(yield* h.reboot.rebootAfterInstall).toBe(true);
         expect(h.calls).toHaveLength(1);
 
         yield* h.setBootId("boot-2");
@@ -218,9 +218,19 @@ it.layer(NodeServices.layer)("machine reboot", (it) => {
       }),
     );
 
-    it.effect("makes a server started while the helper runs wait for the reboot", () =>
+    const H = MachineReboot.REBOOT_HELPER_EXIT;
+    it.effect.each([
+      {
+        name: "waits for the reboot the first run issued",
+        second: H.rebootedRecently,
+        waits: true,
+      },
+      { name: "waits for the reboot it issues itself", second: H.rebooting, waits: true },
+      { name: "activates when the helper declines", second: H.ciJobRunning, waits: false },
+      { name: "activates when the helper fails", second: 1, waits: false },
+    ])("a server that replaces one stopped before the helper answered $name", ({ second, waits }) =>
       Effect.gen(function* () {
-        const h = yield* makeHarness({ exit: "hang" });
+        const h = yield* makeHarness({ exit: ["hang", second] });
         yield* h.reboot.rebootAfterUpdate(packageJson.version);
         const trial = yield* Effect.forkChild(h.reboot.rebootAfterInstall);
         yield* Deferred.await(h.helperStarted);
@@ -228,13 +238,19 @@ it.layer(NodeServices.layer)("machine reboot", (it) => {
         yield* Fiber.interrupt(trial);
         const next = yield* h.startServer();
         expect(yield* next.rebootPending).toBe(true);
-        expect(yield* next.rebootAfterInstall).toBe(true);
-        expect(h.calls).toHaveLength(1);
+        expect(yield* next.rebootAfterInstall).toBe(waits);
+        // It asks the helper again, which waits for the first run's lock.
+        expect(h.calls).toHaveLength(2);
+        expect(yield* h.fs.exists(h.requestPath)).toBe(waits);
       }),
     );
 
     it.effect.each([
       { name: "the helper does not reboot", exit: MachineReboot.REBOOT_HELPER_EXIT.ciJobRunning },
+      {
+        name: "the machine rebooted recently",
+        exit: MachineReboot.REBOOT_HELPER_EXIT.rebootedRecently,
+      },
       { name: "the boot id is unreadable", exit: MachineReboot.REBOOT_HELPER_EXIT.rebooting },
     ])("drops the request once $name", ({ name, exit }) =>
       Effect.gen(function* () {
