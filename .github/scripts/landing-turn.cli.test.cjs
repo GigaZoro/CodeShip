@@ -884,6 +884,32 @@ test("a relaunch keeps only the carried fields of their own type", (t) => {
   );
 });
 
+test("startLandingRecord keeps a failed Windows check's failure lines, bounded", (t) => {
+  const gitDir = fs.mkdtempSync(path.join(os.tmpdir(), "landing-record-windows-"));
+  t.after(() => fs.rmSync(gitDir, { recursive: true, force: true }));
+  const record = startLandingRecord({ now: () => Date.UTC(2026, 0, 1), clock: () => 0 });
+  record.note({
+    windowsFailures: [
+      "apps/server/src/a.test.ts:12 AssertionError: expected 1 to be 2",
+      "x".repeat(1000),
+      42,
+      ...Array.from({ length: 20 }, (_, index) => `line ${index}`),
+    ],
+  });
+  record.write(() => gitDir, "windows-check-failed");
+  const [written] = fs
+    .readFileSync(path.join(gitDir, "t3-landing", "landings.jsonl"), "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  assert.equal(written.windowsFailures.length, 10);
+  assert.equal(
+    written.windowsFailures[0],
+    "apps/server/src/a.test.ts:12 AssertionError: expected 1 to be 2",
+  );
+  assert.equal(written.windowsFailures[1].length, 300);
+});
+
 test("startLandingRecord.add accumulates positive phase durations, ignores invalid values, and survives carry()", (t) => {
   const gitDir = fs.mkdtempSync(path.join(os.tmpdir(), "landing-record-add-"));
   t.after(() => fs.rmSync(gitDir, { recursive: true, force: true }));

@@ -54,6 +54,18 @@ function rotate(file) {
   }
 }
 
+const MAX_WINDOWS_FAILURES = 10;
+const MAX_WINDOWS_FAILURE_LENGTH = 300;
+
+/** The Windows check's failure lines (a failed test's file and message), bounded so one run cannot flood the ledger. */
+function windowsFailuresOf(value) {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter((line) => typeof line === "string" && line.length > 0)
+    .slice(0, MAX_WINDOWS_FAILURES)
+    .map((line) => line.slice(0, MAX_WINDOWS_FAILURE_LENGTH));
+}
+
 const isTime = (value) => typeof value === "number" && Number.isFinite(value);
 
 /** The fields of `carry()` that have their own type, so a mangled value cannot reach the line. */
@@ -127,7 +139,7 @@ function startLandingRecord({ now, clock, carried }) {
      * `branch`, `base`, `head`, `tree`, `stage` ("before-wait", "waiting", "under-turn" or "remote"), `releaseConfirmed`
      * (null while no turn was taken), `speculativeReused` (null unless a speculative pre-check ran), `remote` (null unless
      * landing ran on a remote host; never a host name or path), `failedSteps` (a failed check's name, outcome
-     * and optional validated test identities), or `conflictFiles` (paths relative to the repository).
+     * and optional validated test identities), `windowsFailures` (the failure lines of a failed Windows check), or `conflictFiles` (paths relative to the repository).
      */
     note: (values) => Object.assign(fields, values),
     carry: () => JSON.stringify({ startedAt, elapsedMs: elapsed(), phases }),
@@ -163,6 +175,9 @@ function startLandingRecord({ now, clock, carried }) {
           ...(typeof remote === "boolean" ? { remote } : {}),
           ...(typeof tree === "string" ? { tree } : {}),
           ...(fields.windowsResults?.length ? { windowsResults: fields.windowsResults } : {}),
+          ...(windowsFailuresOf(fields.windowsFailures).length
+            ? { windowsFailures: windowsFailuresOf(fields.windowsFailures) }
+            : {}),
           ...(Array.isArray(failedSteps) ? { failedSteps } : {}),
           ...(fields.conflictFiles?.length ? { conflictFiles: fields.conflictFiles } : {}),
           durationMs: Math.round(elapsed()),

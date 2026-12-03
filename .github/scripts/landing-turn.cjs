@@ -3453,6 +3453,7 @@ async function runLanding(
       if (preWinResult?.observations) record.note({ windowsResults: preWinResult.observations });
       if (!windowsCheckPassed(preWinResult)) {
         reportWindowsCheckFailure(report, preWinResult);
+        record.note({ windowsFailures: preWinResult.failures });
         return {
           status: "windows-check-failed",
           commit: tip,
@@ -3891,6 +3892,7 @@ async function runLanding(
               if (observations) record.note({ windowsResults: observations });
               if (turnWinResult && !windowsCheckPassed(turnWinResult)) {
                 reportWindowsCheckFailure(report, turnWinResult);
+                record.note({ windowsFailures: turnWinResult.failures });
                 return {
                   status: "windows-check-failed",
                   commit: tip,
