@@ -643,7 +643,7 @@ test("a landing that rebases before its wait and its relaunch record one line be
     git(mover, "push", "-q", "origin", "HEAD:main");
     await assert.rejects(
       () => land({ cwd: dir, remote: "origin", check: () => assert.fail("checked") }),
-      /git rebase failed/,
+      /git rebase failed[^]*conflicting files: base\.txt/,
     );
     const conflict = recordsOf(dir).at(-1);
     assert.deepEqual(
@@ -655,7 +655,7 @@ test("a landing that rebases before its wait and its relaunch record one line be
       await main(["land", "--local"], { cwd: dir, check: () => assert.fail("checked") }),
       1,
     );
-    assert.deepEqual(JSON.parse(logs.at(-1)), { status: "conflict" });
+    assert.deepEqual(JSON.parse(logs.at(-1)), { status: "conflict", files: ["base.txt"] });
   } finally {
     delete process.env[RECORD_ENV];
     fs.rmSync(root, { recursive: true, force: true });

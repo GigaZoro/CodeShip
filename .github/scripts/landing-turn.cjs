@@ -1760,6 +1760,15 @@ function staleMigrations(cwd, state, { forkPoint, tip, base }) {
   return [...strays, ...changed.map(([test]) => test)];
 }
 
+const CONFLICT_FILES_MAX = 20;
+
+function unmergedFiles(cwd) {
+  return git(cwd, ["diff", "--name-only", "--diff-filter=U"], { allowFailure: true })
+    .stdout.split("\n")
+    .filter(Boolean)
+    .slice(0, CONFLICT_FILES_MAX);
+}
+
 /**
  * Rebases HEAD onto `base` unless HEAD holds it already. A conflict must not leave the worktree in the middle of the
  * rebase: the next landing would refuse it. Two branches that each appended a migration conflict in Migrations.ts
@@ -1807,7 +1816,15 @@ async function rebaseOnto(
         args = ["rebase", "--continue"];
         continue;
       }
-      if (!signal?.aborted) error.landingStatus = "conflict";
+      if (!signal?.aborted) {
+        error.landingStatus = "conflict";
+        // Git prints the CONFLICT lines to stdout, which the error drops, and the abort below erases the index that
+        // names them. Without them the agent cannot tell what to resolve and lands the same branch again.
+        error.conflictFiles = unmergedFiles(cwd);
+        if (error.conflictFiles.length > 0) {
+          error.message += `\nconflicting files: ${error.conflictFiles.join(", ")}`;
+        }
+      }
       await abort();
       throw error;
     }
@@ -5640,7 +5657,9 @@ async function main(
         // reads it as a conflict to resolve, not as a failure to run again.
         if (error?.landingStatus !== "conflict") throw error;
         console.error(error.message);
-        return { status: "conflict" };
+        return error.conflictFiles?.length
+          ? { status: "conflict", files: error.conflictFiles }
+          : { status: "conflict" };
       });
       if (result.status === "rebased") {
         const relaunch = await relaunchLanding(
