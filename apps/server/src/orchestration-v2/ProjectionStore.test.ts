@@ -10354,6 +10354,20 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         // Attempt 1's earlier work (ordinal 1), late attempt 1 work (ordinal 13 on pt1),
         // and attempt 2's refusal assistant_message notices must NOT mark attempt 2 as work done.
         assert.isFalse(beforeAttempt2Work?.latestRunWorkDone);
+        assert.isUndefined(beforeAttempt2Work?.latestRunResumeDepth);
+        // A zero-progress run that continues another run is a resume that hit a limit again.
+        yield* sql`UPDATE orchestration_v2_projection_runs
+          SET payload_json = json_set(payload_json, '$.usageLimitContinuationOfRunId', 'run:earlier-limited')
+          WHERE thread_id = ${threadId} AND run_id = ${beforeAttempt2Work!.latestRunId!}`;
+        assert.strictEqual(
+          (yield* store.getLimitRecoveryCandidates({ now, autoResume: true, snooze: false })).find(
+            (row) => row.id === threadId,
+          )?.latestRunResumeDepth,
+          1,
+        );
+        yield* sql`UPDATE orchestration_v2_projection_runs
+          SET payload_json = json_remove(payload_json, '$.usageLimitContinuationOfRunId')
+          WHERE thread_id = ${threadId} AND run_id = ${beforeAttempt2Work!.latestRunId!}`;
 
         // Once attempt 2 actually performs work (reasoning / tool call on pt2 after ordinal 10),
         // latestRunWorkDone flips to true.

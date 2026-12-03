@@ -267,6 +267,8 @@ export type ProjectionLimitRecoveryCandidate = Pick<
   readonly latestRunUserMessageId?: MessageId | null;
   /** The limited run did work, so resuming it is not repeating a zero-progress failure. */
   readonly latestRunWorkDone?: boolean;
+  /** How many server resumes in a row led to the limited run; each one hit a limit again. */
+  readonly latestRunResumeDepth?: number;
   /** The person stopped the limited run; its limit can land after the Stop, before anything records it. */
   readonly latestRunStopRequested?: boolean | undefined;
   /**
@@ -2025,6 +2027,9 @@ function booleanInt(value: boolean): 0 | 1 {
 const MEMORY_ADMISSION_QUEUE_LIMIT = 200;
 // More turns than a machine runs at once.
 const RUNS_UNDERWAY_LIMIT = 200;
+
+/** Deep enough that the recovery backoff has reached its cap. */
+const RESUME_DEPTH_LIMIT = 12;
 /** Sends waiting on the repository cap, across threads; far beyond any real backlog. */
 export const REPO_CAP_HELD_RUNS_LIMIT = 500;
 
@@ -5788,6 +5793,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           readonly user_message_id: string | null;
           readonly stop_requested: number;
           readonly work_done: number;
+          readonly resume_depth: number;
         }>`
           SELECT (json_extract(item.payload_json, '$.failure.resetAt') IS NOT NULL
             AND julianday(json_extract(item.payload_json, '$.failure.resetAt')) > julianday(COALESCE(r.completed_at, json_extract(t.payload_json, '$.updatedAt')))
@@ -5843,6 +5849,18 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             ${sql.literal(turnItemPayloadSql("item"))} AS failure_payload_json,
             ${stopRequestedColumn},
             ${workDoneColumn},
+            (
+              WITH RECURSIVE chain(run_id, depth) AS (
+                SELECT r.run_id, 0
+                UNION ALL
+                SELECT json_extract(cur.payload_json, '$.usageLimitContinuationOfRunId'), chain.depth + 1
+                FROM chain
+                INNER JOIN orchestration_v2_projection_runs cur ON cur.run_id = chain.run_id
+                WHERE json_extract(cur.payload_json, '$.usageLimitContinuationOfRunId') IS NOT NULL
+                  AND chain.depth < ${RESUME_DEPTH_LIMIT}
+              )
+              SELECT MAX(depth) FROM chain
+            ) AS resume_depth,
             (
               SELECT json_extract(session.payload_json, '$.lastError')
               -- Keep bindings outermost: one provider instance can hold every session.
@@ -5914,6 +5932,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             readonly user_message_id: string | null;
             readonly stop_requested: number;
             readonly work_done: number;
+            readonly resume_depth?: number;
           },
         ) => ({
           id: thread.id,
@@ -5929,6 +5948,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           latestRunUserMessageId:
             row.user_message_id === null ? null : MessageId.make(row.user_message_id),
           latestRunWorkDone: row.work_done === 1,
+          ...(row.work_done === 0 && (row.resume_depth ?? 0) > 0
+            ? { latestRunResumeDepth: row.resume_depth }
+            : {}),
           latestRunStopRequested: row.stop_requested === 1,
           updatedAt: thread.updatedAt,
           archivedAt: thread.archivedAt,

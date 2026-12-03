@@ -62,6 +62,46 @@ export const MAX_OVERDUE_ARM_MS = 24 * 60 * 60 * 1000;
 // checks again this often.
 const LIFT_RECHECK_MS = 60_000;
 
+// A resume that hits a usage limit again waits this much longer past the reset each time, so a
+// provider that keeps reporting a near reset cannot be hammered. The cap bounds the wait.
+const RESUME_BACKOFF_BASE_MS = 30_000;
+const RESUME_BACKOFF_CAP_MS = 30 * 60_000;
+
+function hashUnit(text: string): number {
+  let hash = 2166136261;
+  for (let index = 0; index < text.length; index += 1) {
+    hash = Math.imul(hash ^ text.charCodeAt(index), 16777619);
+  }
+  return (hash >>> 0) / 0x1_0000_0000;
+}
+
+/**
+ * Full-jitter backoff after `failures` resumes in a row hit a limit again, derived from the stop so
+ * every sweep reads the same instant: a random draw would move the due time each tick.
+ */
+export function resumeBackoffMs(failures: number, seed: string): number {
+  if (failures <= 0) return 0;
+  const ceiling = Math.min(RESUME_BACKOFF_CAP_MS, RESUME_BACKOFF_BASE_MS * 2 ** (failures - 1));
+  return Math.floor(hashUnit(seed) * ceiling);
+}
+
+/** The first instant the reset-time resume may run: the reset, plus the backoff its failed resumes earned. */
+export function limitResumeNotBeforeMs(
+  thread: Pick<
+    ProjectionStore.ProjectionLimitRecoveryCandidate,
+    "id" | "latestRunId" | "usageLimitResetAt" | "latestRunResumeDepth"
+  >,
+): number {
+  const resetMs = Date.parse(thread.usageLimitResetAt ?? "");
+  return (
+    resetMs +
+    resumeBackoffMs(
+      thread.latestRunResumeDepth ?? 0,
+      `${thread.id}:${thread.latestRunId}:${thread.usageLimitResetAt}`,
+    )
+  );
+}
+
 type ArmCommand = Extract<
   OrchestrationV2ServerCommand,
   { readonly type: "thread.limit-recovery.arm" }
@@ -125,6 +165,8 @@ export function limitRecoveryCommand(
     (thread.latestRunProviderInstanceId != null &&
       thread.latestRunProviderInstanceId !== thread.providerInstanceId) ||
     (resetMs > nowMs && (early === null || early.roomAtMs > nowMs)) ||
+    // Resumes that hit the limit again back off past the reset instead of retrying on it.
+    (early === null && nowMs < limitResumeNotBeforeMs(thread)) ||
     (thread.snoozedUntil != null && DateTime.toEpochMillis(thread.snoozedUntil) > nowMs)
   )
     return null;
@@ -803,6 +845,14 @@ const makeSweep = Effect.gen(function* () {
       const command = recover(target);
       if (continuation === null && command?.type !== "message.dispatch") yield* record(null);
       if (command === null) {
+        // The backoff past a reset has no event to end it, so the sweep wakes for it.
+        if (
+          waitingRunId(thread, nowMs) !== null &&
+          thread.limitRecovery?.autoResume &&
+          Date.parse(thread.usageLimitResetAt ?? "") <= nowMs &&
+          limitResumeNotBeforeMs(thread) > nowMs
+        )
+          targetRoomAt = Math.min(targetRoomAt, limitResumeNotBeforeMs(thread));
         // A resume that waits only for room on its target checks again when that room comes.
         if (
           target !== null &&

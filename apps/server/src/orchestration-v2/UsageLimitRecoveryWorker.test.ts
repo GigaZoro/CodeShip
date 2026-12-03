@@ -47,6 +47,8 @@ import {
   limitFailoverCommand,
   limitRecoveryCommand,
   limitRecoveryTarget,
+  limitResumeNotBeforeMs,
+  resumeBackoffMs,
   resetCreditResumeCommand,
   signedInResumeCommand,
   signedOutFailoverCommand,
@@ -1821,6 +1823,64 @@ describe("limitRecoveryCommand arming", () => {
   it("does not arm a reset that is 24 hours and 1ms overdue", () => {
     const thread = failedThread(30 * HOUR_MS, 24 * HOUR_MS + 1);
     assert.isNull(limitRecoveryCommand(thread, true, nowMs));
+  });
+});
+
+describe("resume backoff after repeated limits", () => {
+  const armed = (depth: number) => {
+    const stopped = failedThread(HOUR_MS, 1_000);
+    return {
+      ...stopped,
+      latestRunResumeDepth: depth,
+      limitRecovery: {
+        runId: stopped.latestRunId!,
+        resetAt: stopped.usageLimitResetAt!,
+        autoResume: true,
+        snooze: false,
+      },
+    };
+  };
+
+  it("resumes on the reset when no resume failed before", () => {
+    assert.equal(limitRecoveryCommand(armed(0), true, nowMs)?.type, "message.dispatch");
+  });
+
+  it("holds a resume that failed again until its jittered backoff passes", () => {
+    const stopped = armed(3);
+    const notBefore = limitResumeNotBeforeMs(stopped);
+    const resetMs = Date.parse(stopped.usageLimitResetAt!);
+    assert.isAtLeast(notBefore, resetMs);
+    assert.isAtMost(notBefore - resetMs, 120_000);
+    assert.isNull(limitRecoveryCommand(stopped, true, notBefore - 1));
+    assert.equal(limitRecoveryCommand(stopped, true, notBefore)?.type, "message.dispatch");
+  });
+
+  it("draws the same instant on every sweep and a different one per stop", () => {
+    assert.equal(resumeBackoffMs(4, "a"), resumeBackoffMs(4, "a"));
+    assert.notEqual(resumeBackoffMs(4, "a"), resumeBackoffMs(4, "b"));
+  });
+
+  it("doubles the ceiling per failure and caps it", () => {
+    const seeds = Array.from({ length: 200 }, (_, index) => `seed:${index}`);
+    const peak = (failures: number) =>
+      Math.max(...seeds.map((seed) => resumeBackoffMs(failures, seed)));
+    assert.isAtMost(peak(1), 30_000);
+    assert.isAtMost(peak(2), 60_000);
+    assert.isAbove(peak(3), 60_000);
+    assert.isAtMost(peak(30), 30 * 60_000);
+    assert.equal(resumeBackoffMs(0, "a"), 0);
+  });
+
+  it("replays 26 consecutive limit failures as one growing sequence of waits", () => {
+    let at = 0;
+    const waits: Array<number> = [];
+    for (let failure = 1; failure <= 26; failure += 1) {
+      const wait = resumeBackoffMs(failure, `thread:run-${failure}:reset`);
+      waits.push(wait);
+      at += wait + 1_000;
+    }
+    assert.isAtMost(Math.max(...waits), 30 * 60_000);
+    assert.isAbove(at, 60 * 60_000);
   });
 });
 
