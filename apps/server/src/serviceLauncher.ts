@@ -987,7 +987,7 @@ export async function waitForServiceLauncherExit(
 
 // Mirror acquireServerOwnership: the lock, then a live pre-lock server-runtime.json owner;
 // leave other failures for server startup to report.
-export async function stateDirOwned(baseDir: string): Promise<boolean> {
+export async function stateDirOwned(baseDir: string, signal?: AbortSignal): Promise<boolean> {
   const stateDir = NodePath.join(baseDir, "userdata");
   const lock = await tryAcquireSqliteLock(NodePath.join(stateDir, "server-owner.sqlite")).catch(
     () => null,
@@ -1022,6 +1022,7 @@ export async function stateDirOwned(baseDir: string): Promise<boolean> {
         env: { ...process.env, ...env },
         timeout: LEGACY_OWNER_START_TIME_TIMEOUT_MS,
         maxBuffer: 16_384,
+        signal,
       },
       (error, stdout) => resolve(error === null ? stdout : undefined),
     ),
@@ -1799,8 +1800,13 @@ export class Launcher {
       "[service-launcher] Another T3.CodeShip server owns this T3 home. This service starts again once it stops.\n",
     );
     this.#stateDirFreeProbes = 0;
-    // The interval also keeps Node alive: signal listeners alone do not.
-    this.#timer = setInterval(
+    this.#armStateDirProbe();
+  }
+
+  // Re-armed after each probe rather than an interval: a probe can take as long as the poll, and
+  // probes must not queue up behind a slow one. The timer also keeps Node alive between probes.
+  #armStateDirProbe(): void {
+    this.#timer = setTimeout(
       () => this.#enqueue(() => this.#reclaimStateDir()),
       this.#stateDirOwnerPollMs,
     );
@@ -1812,12 +1818,15 @@ export class Launcher {
       return;
     }
     if (this.#timer === undefined || this.#child !== null) return;
-    const owned = await stateDirOwned(this.#baseDir);
+    const owned = await stateDirOwned(this.#baseDir, this.#stopSignal.signal);
     // A stop during the probe clears the timer.
     if (this.#timer === undefined) return;
     // A relaunching desktop app frees the home for a few seconds; leave it that gap.
     this.#stateDirFreeProbes = owned ? 0 : this.#stateDirFreeProbes + 1;
-    if (this.#stateDirFreeProbes < 2) return;
+    if (this.#stateDirFreeProbes < 2) {
+      this.#armStateDirProbe();
+      return;
+    }
     this.#clearTimer();
     await this.#claimServing();
     this.#log("[service-launcher] The T3 home is free again. Starting the server.\n");
