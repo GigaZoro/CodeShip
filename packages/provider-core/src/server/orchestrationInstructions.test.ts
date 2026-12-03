@@ -5,6 +5,7 @@ import {
   T3_CODE_DEVICE_TOOL_INSTRUCTIONS,
   T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH,
   T3_CODE_ORCHESTRATION_INSTRUCTIONS,
+  auditAutoRoster,
   autoCoordinatorInstructions,
   activeAutoCoordinatorBlock,
   autoModePromptBlock,
@@ -438,6 +439,23 @@ it("leaves the brief untagged and wraps it once for the prompt", () => {
   expect(block.match(/<t3_auto_mode>/g)).toHaveLength(1);
   expect(block.startsWith("<t3_auto_mode>\nAuto:")).toBe(true);
   expect(block.endsWith("\n</t3_auto_mode>")).toBe(true);
+});
+
+it("lists one Claude model per native alias when two share the family alias", () => {
+  const models = [
+    { slug: "claude-fable-5-2", name: "Claude Fable 5.2", aliases: ["fable", "fable-5.2"] },
+    { slug: "claude-fable-5-1", name: "Claude Fable 5.1", aliases: ["fable", "fable-5.1"] },
+    { slug: "claude-opus-5-5", name: "Opus", aliases: ["opus"] },
+  ];
+  const brief = autoCoordinatorInstructions({ ...input, models })!;
+  expect(brief.match(/\(`fable`\)/g)).toHaveLength(1);
+  expect(brief).toContain("Claude Fable 5.2 (`fable`)");
+  expect(brief).not.toContain("Fable 5.1");
+  const { launchable, issues } = auditAutoRoster(models, (model) => model.aliases?.[0]);
+  expect(launchable.map((model) => model.slug)).toEqual(["claude-fable-5-2", "claude-opus-5-5"]);
+  expect(issues).toEqual([
+    expect.objectContaining({ kind: "duplicate-target", slug: "claude-fable-5-1" }),
+  ]);
 });
 
 it("uses native Claude catalog aliases, omits unsupported models, and keeps Codex slugs", () => {

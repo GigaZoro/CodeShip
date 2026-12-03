@@ -148,6 +148,48 @@ interface AutoBriefModel {
     | undefined;
 }
 
+export interface AutoRosterIssue {
+  readonly kind: "duplicate-target" | "unlaunchable";
+  readonly slug: string;
+  readonly target?: string;
+  readonly detail: string;
+}
+
+/**
+ * Each listed model must resolve to one launch target (`target`: its native alias or slug) that no
+ * earlier model already claims. Colliding or unlaunchable models are returned as issues and left
+ * out of `launchable`, so a coordinator never picks between two models behind one name.
+ */
+export function auditAutoRoster<M extends AutoBriefModel>(
+  models: ReadonlyArray<M>,
+  resolveTarget: (model: M) => string | undefined,
+): { readonly launchable: ReadonlyArray<M>; readonly issues: ReadonlyArray<AutoRosterIssue> } {
+  const claimed = new Map<string, string>();
+  const launchable: M[] = [];
+  const issues: AutoRosterIssue[] = [];
+  for (const model of models) {
+    const target = resolveTarget(model);
+    if (target === undefined || target.trim() === "") {
+      issues.push({ kind: "unlaunchable", slug: model.slug, detail: "no launchable alias" });
+      continue;
+    }
+    const key = target.toLowerCase();
+    const owner = claimed.get(key);
+    if (owner !== undefined) {
+      issues.push({
+        kind: "duplicate-target",
+        slug: model.slug,
+        target,
+        detail: `\`${target}\` already launches ${owner}`,
+      });
+      continue;
+    }
+    claimed.set(key, model.slug);
+    launchable.push(model);
+  }
+  return { launchable, issues };
+}
+
 /** Codex delivers the brief as an additionalContext entry under this key and wraps it in the same tag. */
 export const AUTO_MODE_CONTEXT_KEY = "t3_auto_mode";
 
@@ -301,7 +343,7 @@ export function autoCoordinatorInstructions(input: {
     });
     return { common: common ?? null, lines: lines.join("\n") };
   };
-  const nativeModels = input.models.filter((model) => nativeModel(model) !== undefined);
+  const nativeModels = auditAutoRoster(input.models, nativeModel).launchable;
   const own = describeModels(nativeModels.slice(0, MAX_AUTO_COORDINATOR_MODELS), true);
   const nativeEffort =
     nativeEffortKey !== null && own.common !== null
@@ -356,9 +398,10 @@ export function autoCoordinatorInstructions(input: {
       // Each chosen model is listed once, on the first account in failover order with room for it.
       const placed = new Set<string>();
       for (const provider of accounts) {
-        const models = provider.models.filter(
-          (model) => chosen.has(model.slug) && !placed.has(model.slug),
-        );
+        const models = auditAutoRoster(
+          provider.models.filter((model) => chosen.has(model.slug) && !placed.has(model.slug)),
+          (model) => model.slug,
+        ).launchable;
         if (models.length === 0) continue;
         for (const model of models) placed.add(model.slug);
         const group = describeModels(models, false);

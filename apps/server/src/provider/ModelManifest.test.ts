@@ -2,6 +2,8 @@ import { assert, describe, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import * as ModelCatalog from "@t3tools/provider-core/server/ModelCatalog";
+import { auditAutoRoster } from "@t3tools/provider-core/server/orchestrationInstructions";
+import { CLAUDE_MODEL_FAMILIES } from "@t3tools/shared/usageLimits";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -429,5 +431,24 @@ describe("ModelManifest service", () => {
         }),
       ),
     ),
+  );
+});
+
+describe("bundled manifest Auto roster", () => {
+  it.each(Object.keys(ModelManifest.BUNDLED_MODEL_MANIFEST.providers ?? {}))(
+    "%s: every current model launches by a target no other current model claims",
+    (driver) => {
+      const catalog = ModelManifest.resolveProviderCatalog(
+        ModelManifest.BUNDLED_MODEL_MANIFEST,
+        ProviderDriverKind.make(driver),
+      );
+      const current = (catalog?.models ?? []).filter((model) => model.status === "current");
+      const { issues } = auditAutoRoster(current, (model) =>
+        driver === "claudeAgent"
+          ? model.aliases?.find((alias) => CLAUDE_MODEL_FAMILIES.includes(alias))
+          : model.slug,
+      );
+      assert.deepStrictEqual(issues, []);
+    },
   );
 });
