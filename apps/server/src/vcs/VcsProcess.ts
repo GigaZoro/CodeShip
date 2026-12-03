@@ -156,18 +156,23 @@ export const serverGitConfigEnv = (env: NodeJS.ProcessEnv, platform: NodeJS.Plat
   return added;
 };
 
-const REPOSITORY_SELECTORS = new Set([
+const INHERITED_GIT_OVERRIDES = new Set([
   "GIT_DIR",
   "GIT_WORK_TREE",
   "GIT_COMMON_DIR",
   "GIT_INDEX_FILE",
   "GIT_OBJECT_DIRECTORY",
   "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+  "GIT_LITERAL_PATHSPECS",
+  "GIT_GLOB_PATHSPECS",
+  "GIT_NOGLOB_PATHSPECS",
+  "GIT_ICASE_PATHSPECS",
 ]);
 
 /**
  * Unsets repository selectors the server inherited, such as a Git hook's `GIT_DIR`, so Git finds
- * the repository from cwd. Spread it before a command's own env, which may still set them.
+ * the repository from cwd, and pathspec modes, which would change how the pathspecs the server
+ * writes match. Spread it before a command's own env, which may still set them.
  */
 export const unsetInheritedRepositoryEnv = (
   inherited: NodeJS.ProcessEnv,
@@ -175,7 +180,9 @@ export const unsetInheritedRepositoryEnv = (
 ): NodeJS.ProcessEnv =>
   Object.fromEntries(
     Object.keys(inherited)
-      .filter((name) => REPOSITORY_SELECTORS.has(platform === "win32" ? name.toUpperCase() : name))
+      .filter((name) =>
+        INHERITED_GIT_OVERRIDES.has(platform === "win32" ? name.toUpperCase() : name),
+      )
       .map((name) => [name, undefined]),
   );
 

@@ -857,7 +857,15 @@ it.layer(layerTest)("Git upstream status", (it) => {
           spans.length = 0;
           const exit = yield* effect.pipe(Effect.withTracer(tracer), Effect.exit);
           const failedSpans = spans.flatMap((span) =>
-            span.status._tag === "Ended" && Exit.isFailure(span.status.exit) ? [span.name] : [],
+            span.status._tag === "Ended" &&
+            Exit.isFailure(span.status.exit) &&
+            // A timer that loses its race ends interrupted; that is not a failed step.
+            !(
+              span.name === "AwakeTime.sleepAwake" &&
+              Cause.hasInterruptsOnly(span.status.exit.cause)
+            )
+              ? [span.name]
+              : [],
           );
           return { exit, failedSpans };
         });

@@ -2395,7 +2395,10 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
         return false;
       }
       // Folders with checkpoints of their own are another restore's to change.
-      const scope = [".", ...excludedPathspecs(input.excludePaths)];
+      const exclusions = excludedPathspecs(input.excludePaths);
+      const scope = [".", ...exclusions];
+      // A nonempty pathspec matches descendants without letting Git remove the workspace itself.
+      const cleanScope = ["?*", ...exclusions];
 
       const tracked = yield* execute({
         operation,
@@ -2522,7 +2525,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
       const clean = execute({
         operation,
         cwd: input.cwd,
-        args: [...longPaths, "clean", "-fd", "--", ...scope],
+        args: [...longPaths, "clean", "-fd", "--", ...cleanScope],
         env: { LC_ALL: "C" },
         allowNonZeroExit: true,
         onSpawn,
@@ -2542,7 +2545,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
         const remaining = yield* execute({
           operation,
           cwd: input.cwd,
-          args: [...longPaths, "clean", "-dn", "--", ...scope],
+          args: [...longPaths, "clean", "-dn", "--", ...cleanScope],
           env: { LC_ALL: "C" },
         });
         if (/^Would remove /m.test(remaining.stdout)) {

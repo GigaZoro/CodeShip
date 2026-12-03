@@ -247,6 +247,11 @@ const makeCheckpointFixture = Effect.fn("makeCheckpointFixture")(function* (
   return { git, checkpointRef };
 });
 
+// On Windows a filter that is killed, or exits with its barrier connection open, resets it.
+const ignoreFilterReset = (error: NodeJS.ErrnoException) => {
+  if (error.code !== "ECONNRESET") throw error;
+};
+
 it.effect.each(["interrupt", "timeout", "success"] as const)(
   "checkpoint bulk staging cleans operation-owned packs after $0 and can retry",
   (stop) =>
@@ -277,6 +282,7 @@ it.effect.each(["interrupt", "timeout", "success"] as const)(
         Effect.sync(() =>
           NodeNet.createServer((socket) => {
             sockets.add(socket);
+            socket.on("error", ignoreFilterReset);
             connected.resolve(socket);
             // Git can run the filter again while refreshing the staged entry.
             if (released) socket.end();
@@ -426,6 +432,7 @@ it.effect.each(["interrupt", "timeout"] as const)(
         Effect.sync(() =>
           NodeNet.createServer((socket) => {
             sockets.add(socket);
+            socket.on("error", ignoreFilterReset);
             connected.resolve();
           }),
         ),
@@ -2852,6 +2859,54 @@ it.effect("restores empty checkpoints without changing paths outside the workspa
       }
     }
   }).pipe(Effect.provide(layerGitContract), Effect.scoped),
+);
+
+// Git commands inherit the server's real environment, so the test must set it there.
+const setProcessEnv = (name: string, value: string) => {
+  const previous = process.env[name];
+  process.env[name] = value;
+  return () => {
+    if (previous === undefined) delete process.env[name];
+    else process.env[name] = previous;
+  };
+};
+
+it.effect.each(["GIT_NOGLOB_PATHSPECS", "GIT_LITERAL_PATHSPECS"])(
+  "restores a checkpoint when the server inherits %s",
+  (variable) =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const driver = yield* GitVcsDriver.makeVcsDriverShape();
+      const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-pathspec-mode-" });
+      yield* runGit(root, ["init"]);
+      yield* runGit(root, ["config", "user.email", "test@test.com"]);
+      yield* runGit(root, ["config", "user.name", "Test"]);
+      yield* runGit(root, ["commit", "--allow-empty", "-m", "initial"]);
+      const cwd = path.join(root, "nested");
+      yield* fileSystem.makeDirectory(path.join(cwd, "child"), { recursive: true });
+      const checkpointRef = CheckpointRef.make("refs/t3/checkpoints/pathspec-mode");
+      yield* driver.checkpoints.captureCheckpoint({ cwd, checkpointRef, excludePaths: ["child"] });
+      yield* fileSystem.writeFileString(path.join(cwd, "added.txt"), "new\n");
+      yield* fileSystem.writeFileString(path.join(cwd, "child", "own.txt"), "keep\n");
+      yield* Effect.acquireRelease(
+        Effect.sync(() => setProcessEnv(variable, "1")),
+        (restore) => Effect.sync(restore),
+      );
+
+      assert.isTrue(
+        yield* driver.checkpoints.restoreCheckpoint({
+          cwd,
+          checkpointRef,
+          fallbackToHead: false,
+          excludePaths: ["child"],
+        }),
+      );
+
+      assert.isTrue(yield* fileSystem.exists(cwd));
+      assert.isFalse(yield* fileSystem.exists(path.join(cwd, "added.txt")));
+      assert.isTrue(yield* fileSystem.exists(path.join(cwd, "child", "own.txt")));
+    }).pipe(Effect.provide(layerGitContract), Effect.scoped),
 );
 
 it.effect("restores a checkpoint before the first commit without staging its files", () =>

@@ -274,9 +274,10 @@ describe("AgentDevice startup", () => {
   it.effect("uses the SDK a later shell environment selects", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
       const home = yield* fs.makeTempDirectoryScoped({ prefix: "t3-device-sdk-" });
-      const standard = `${home}/Library/Android/sdk`;
-      const profile = `${home}/profile-sdk`;
+      const standard = path.join(home, "Library", "Android", "sdk");
+      const profile = path.join(home, "profile-sdk");
       for (const root of [standard, profile]) {
         for (const tool of ["platform-tools/adb", "emulator/emulator"]) {
           yield* fs.makeDirectory(`${root}/${tool.split("/")[0]}`, { recursive: true });
@@ -303,7 +304,7 @@ describe("AgentDevice startup", () => {
       const ready = yield* host.ensureAgentReady(() => Effect.void);
       yield* ready.run("emulator", ["-list-avds"]);
 
-      const emulator = `${profile}/emulator/emulator`;
+      const emulator = path.join(profile, "emulator", "emulator");
       const sdkRuns = runs.filter(
         (run) => run.command === emulator || run.args.includes("devices"),
       );
@@ -316,7 +317,9 @@ describe("AgentDevice startup", () => {
       ]);
       for (const run of sdkRuns) {
         expect(run.env?.ANDROID_HOME).toBe(profile);
-        expect(run.env?.PATH?.split(":")[0]).toBe(`${profile}/platform-tools`);
+        expect(run.env?.PATH).toBe(
+          `${path.join(profile, "platform-tools")}:${path.join(profile, "emulator")}:`,
+        );
       }
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
