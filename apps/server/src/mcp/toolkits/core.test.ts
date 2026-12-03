@@ -1302,8 +1302,7 @@ it.effect.each([
   Effect.gen(function* () {
     const dispatched: Array<unknown> = [];
     const result = yield* settleCall.pipe(
-      Effect.provide(settleFacts(facts)),
-      Effect.provide(settleThreadLayer(dispatched)),
+      Effect.provide(Layer.merge(settleFacts(facts), settleThreadLayer(dispatched))),
     );
     expect(result.isError === true).toBe(!allowed);
   }),
