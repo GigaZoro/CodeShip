@@ -128,11 +128,54 @@ it("retries only the single uncollected spec whose Windows pool timed out starti
   const file = String.raw`C:\work\src\one.test.ts`;
   const spec = { taskId: "one", moduleId: "C:/work/src/one.test.ts" };
   const error = { message: "[vitest-pool]: Timeout starting forks runner." };
-  assert.equal(unstartedWindowsFile([file], [spec], new Set(), [error]), file);
-  assert.isUndefined(unstartedWindowsFile([file], [spec], new Set(["one"]), [error]));
-  assert.isUndefined(unstartedWindowsFile([file], [spec, spec], new Set(), [error]));
-  assert.isUndefined(unstartedWindowsFile([file], [spec], new Set(), [error, error]));
+  assert.equal(unstartedWindowsFile([file], [spec], new Set(), [error], "passed"), file);
+  assert.isUndefined(unstartedWindowsFile([file], [spec], new Set(["one"]), [error], "failed"));
+  assert.isUndefined(unstartedWindowsFile([file], [spec, spec], new Set(), [error], "failed"));
+  assert.isUndefined(unstartedWindowsFile([file], [spec], new Set(), [error, error], "failed"));
   assert.isUndefined(
-    unstartedWindowsFile([file], [spec], new Set(), [{ message: "failed assertion" }]),
+    unstartedWindowsFile([file], [spec], new Set(), [{ message: "failed assertion" }], "failed"),
+  );
+});
+
+it("retries a Windows worker handshake timeout only for the matching uncollected file", () => {
+  const file = String.raw`D:\a\CodeShip\CodeShip\apps\server\src\orchestration-v2\GuestShare.test.ts`;
+  const spec = {
+    taskId: "guest",
+    moduleId: "D:/a/CodeShip/CodeShip/apps/server/src/orchestration-v2/GuestShare.test.ts",
+  };
+  const timeout = new Error("[vitest-pool-runner]: Timeout waiting for worker to respond");
+  const wrapped = (paths: string, cause: Error) =>
+    new Error(`[vitest-pool]: Failed to start forks worker for test files ${paths}.`, { cause });
+  const error = wrapped(spec.moduleId, timeout);
+
+  assert.equal(unstartedWindowsFile([file], [spec], new Set(), [error], "passed"), file);
+  assert.isUndefined(unstartedWindowsFile([file], [spec], new Set(), [error], "interrupted"));
+  assert.isUndefined(unstartedWindowsFile([file], [spec], new Set(["guest"]), [error], "passed"));
+  assert.isUndefined(
+    unstartedWindowsFile(
+      [file],
+      [spec],
+      new Set(),
+      [wrapped("D:/a/other.test.ts", timeout)],
+      "passed",
+    ),
+  );
+  assert.isUndefined(
+    unstartedWindowsFile(
+      [file],
+      [spec],
+      new Set(),
+      [wrapped(spec.moduleId + ", D:/a/other.test.ts", timeout)],
+      "passed",
+    ),
+  );
+  assert.isUndefined(
+    unstartedWindowsFile(
+      [file],
+      [spec],
+      new Set(),
+      [wrapped(spec.moduleId, new Error("Cannot start worker"))],
+      "passed",
+    ),
   );
 });

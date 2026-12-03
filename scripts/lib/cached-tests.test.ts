@@ -1482,6 +1482,41 @@ describe("cachedTestTasks", () => {
       });
     }));
 
+  it("reports an unstarted fork as an unhandled error even when Vitest reports the run passed", () =>
+    withTestPackage("vp test run", async ({ directory, write, runGroup }) => {
+      await write(
+        "pkg/vite.config.ts",
+        'export default {test:{pool:"forks",execArgv:["--require","./missing-worker-preload.cjs"],reporters:["./reporter.mjs"]}};',
+      );
+      await write(
+        "pkg/reporter.mjs",
+        `import {writeFileSync} from "node:fs";
+        export default class {
+          onTestRunEnd(modules, errors, reason) {
+            writeFileSync("worker-report.json", JSON.stringify({
+              reason, modules: modules.length, errors: errors.map(error => error.message),
+            }));
+          }
+        }`,
+      );
+      await write("pkg/unstarted.test.ts", recordExecution);
+
+      const result = runGroup("pkg", "./unstarted.test.ts", "--", "--passWithNoTests");
+      expect(result.status, result.stdout + result.stderr).toBe(1);
+      const report = JSON.parse(
+        await NodeFSP.readFile(NodePath.join(directory, "pkg/worker-report.json"), "utf8"),
+      );
+      expect(report).toEqual({
+        reason: "passed",
+        modules: 0,
+        errors: [
+          expect.stringMatching(
+            /^\[vitest-pool\]: (?:Worker forks emitted error\.|Failed to start forks worker for test files )/,
+          ),
+        ],
+      });
+    }));
+
   it("uses Vitest's configured teardown timeout when a reporter keeps an interval open", () =>
     withTestPackage("vp test run", async ({ directory, write, cli }) => {
       await write(

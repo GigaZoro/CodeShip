@@ -11,6 +11,7 @@ import {
   type Reporter,
   type TestCase,
   type TestModule,
+  type TestRunEndReason,
   type TestSpecification,
 } from "vite-plus/test/node";
 import { CHECKOUT_HEAD_ENV, relativeTestPath } from "./cached-tests.ts";
@@ -455,20 +456,38 @@ export function unstartedWindowsFile(
   files: readonly string[],
   missing: readonly Pick<TestSpecification, "taskId" | "moduleId">[],
   collected: ReadonlySet<string>,
-  errors: readonly { message?: string }[],
+  errors: readonly { message?: string; cause?: unknown }[],
+  reason: TestRunEndReason,
 ) {
+  // Vitest can report "passed" when a worker never registers a module.
+  if (reason === "interrupted") return;
+
   const spec = missing[0];
+  const error = errors[0];
+  if (!spec || missing.length !== 1 || collected.has(spec.taskId) || !error || errors.length !== 1)
+    return;
+
+  const path = NodePath.win32.resolve(spec.moduleId);
+  const message = error.message ?? "";
+  const workerFile =
+    /^\[vitest-pool\]: Failed to start (?:forks|threads) worker for test files (.+)\.$/.exec(
+      message,
+    )?.[1];
+  const cause = error.cause;
+  const handshakeTimedOut =
+    workerFile !== undefined &&
+    workerFile.replaceAll("\\", "/") === spec.moduleId.replaceAll("\\", "/") &&
+    typeof cause === "object" &&
+    cause !== null &&
+    "message" in cause &&
+    cause.message === "[vitest-pool-runner]: Timeout waiting for worker to respond";
   if (
-    !spec ||
-    missing.length !== 1 ||
-    collected.has(spec.taskId) ||
-    errors.length !== 1 ||
-    !/^\[vitest-pool\]: Timeout starting (?:forks|threads) runner\.$/.test(errors[0]?.message ?? "")
+    !handshakeTimedOut &&
+    !/^\[vitest-pool\]: Timeout starting (?:forks|threads) runner\.$/.test(message)
   )
     return;
-  return files.find(
-    (file) => NodePath.win32.resolve(file) === NodePath.win32.resolve(spec.moduleId),
-  );
+
+  return files.find((file) => NodePath.win32.resolve(file) === path);
 }
 
 async function runCachedTestGroup(args: string[]) {
@@ -615,7 +634,6 @@ async function runCachedTestGroup(args: string[]) {
         NodeOS.platform() === "win32" &&
         process.env.T3_TEST_WINDOWS_RECEIPT &&
         !process.env.T3_TEST_WORKER_RETRY &&
-        reason === "failed" &&
         ambiguousModule === undefined &&
         !_modules.some(
           (module) =>
@@ -627,6 +645,7 @@ async function runCachedTestGroup(args: string[]) {
           scheduled.filter((spec) => !finished.has(identity(spec))),
           collected,
           errors,
+          reason,
         );
       }
       if (allowExcluded && slowTests.size > 0) {
