@@ -23,17 +23,17 @@ it("transcodes UTF-16 the way jsi::String::utf8 does", () => {
       : isWindowsHost
         ? ["g++", "clang++"]
         : ["c++"];
-    let failure: unknown;
+    const failures: string[] = [];
     const compiled = compilers.some((compiler) => {
       try {
         NodeChildProcess.execFileSync(compiler, args, { cwd: output, stdio: "inherit" });
         return true;
       } catch (error) {
-        failure = error;
+        failures.push(`${compiler}: ${error instanceof Error ? error.message : String(error)}`);
         return false;
       }
     });
-    if (!compiled) throw failure;
+    if (!compiled) throw new Error(`no C++ compiler built the test:\n${failures.join("\n")}`);
     NodeChildProcess.execFileSync(NodePath.join(output, binary), [], { stdio: "inherit" });
   } finally {
     NodeFS.rmSync(output, { force: true, recursive: true });
