@@ -32,3 +32,15 @@ test("the quarantine covers only the owned Cursor cleanup operation", () => {
     assert.equal(cursorCleanupOwner("cursor-attribution-", home, other), undefined);
   }
 });
+
+test("keeps the longest measured Windows suites on separate runners", () => {
+  const heavy = [
+    "apps/server/src/git/GitManager.test.ts",
+    "apps/server/src/storageCleanup.test.ts",
+  ];
+  const files = [...heavy, ...Array.from({ length: 10 }, (_, i) => `test-${i}.ts`)];
+  const first = shardFiles(files, 1, 2);
+  assert.deepEqual(first, [heavy[0]]);
+  assert.deepEqual(shardFiles([...files].reverse(), 1, 2), first);
+  assert.deepEqual([...first, ...shardFiles(files, 2, 2)].sort(), files.sort());
+});
