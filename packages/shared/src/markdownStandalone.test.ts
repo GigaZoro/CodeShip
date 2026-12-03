@@ -273,6 +273,21 @@ describe("standaloneMarkdown", () => {
     expectContained([source, "Next"], [source]);
   });
 
+  it.each([
+    ["spaced quotes", `${"> ".repeat(150)}x`],
+    ["quotes with extra spaces", `${">  ".repeat(150)}x`],
+    ["spaced bullets", `${"- ".repeat(150)}x`],
+  ])("shows %s nested too deep as source", (_name, source) => {
+    expect(showsSource(block(source), source)).toBe(true);
+  });
+
+  it.each([
+    ["a thematic break", `${"- ".repeat(150)}`],
+    ["a fenced literal", `\`\`\`txt\n${">".repeat(150)} x\n\`\`\``],
+  ])("does not treat %s as nesting", (_name, source) => {
+    expect(showsSource(block(source), source)).toBe(false);
+  });
+
   it("keeps a copied destination from defining a reference for a later message", () => {
     expectContained(["[a|b]\n\n[a|b]: <a&#10;&#10;[other]:&#32;/x&#10;&#10;z>", "[other]"]);
   });

@@ -777,6 +777,10 @@ it.layer(NodeServices.layer)("dev-runner", (it) => {
         // An explicit ~/.t3 would put state in the live userdata; leaving it implicit selects ~/.t3/dev.
         assert.equal(yield* homeFor("~/.t3"), undefined);
         assert.equal(yield* homeFor("/home/dev/.t3/"), undefined);
+        const platform = yield* HostProcess.Platform;
+        if (platform === "win32") {
+          assert.equal(yield* homeFor("/HOME/DEV/.T3"), undefined);
+        }
       }),
     );
 

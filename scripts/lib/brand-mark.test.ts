@@ -27,6 +27,11 @@ describe("brand mark sources", () => {
     }
   });
 
+  it("keeps the boot splash copy equal to the mark", () => {
+    const html = NodeFS.readFileSync(NodePath.join(repositoryRoot, "apps/web/index.html"), "utf8");
+    expect(html).toContain(BRAND_MARK_CUTS.standard);
+  });
+
   it("keeps the mark geometry in one module", () => {
     const owners = new Set<string>();
     for (const path of Object.values(BRAND_MARK_CUTS)) {

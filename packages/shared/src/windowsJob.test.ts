@@ -175,7 +175,7 @@ const copiedHome = Effect.fn("WindowsJobTest.copiedHome")(function* (prefix: str
       try: () =>
         NodeFSP.rm(directory, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }),
       catch: (cause) => new WindowsJobTestError({ cause }),
-    }).pipe(Effect.ignore({ log: true })),
+    }).pipe(Effect.orDie),
   );
 });
 
