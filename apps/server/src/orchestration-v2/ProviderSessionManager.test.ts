@@ -5509,6 +5509,115 @@ it.effect("ProviderSessionManagerV2 marks pending runtime requests non-live on r
     yield* effect.pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 1000 })));
   }),
 );
+
+it.effect(
+  "ProviderSessionManagerV2 keeps an idle session while a live request awaits its answer",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      yield* Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread-idle-pending-request");
+        const providerSessionId = yield* idAllocator.allocate.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+        });
+        yield* eventSink.write({
+          events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+        });
+        yield* manager.open({ threadId, providerSessionId, modelSelection, runtimePolicy });
+        const pending = yield* makePendingRuntimeRequestEvents({
+          idAllocator,
+          threadId,
+          providerSessionId,
+          providerThread: makeProviderThread({ idAllocator, threadId, providerSessionId, now }),
+          now,
+        });
+        yield* eventSink.write({ events: pending.events });
+
+        yield* TestClock.adjust("3 seconds");
+        assert.isTrue(yield* manager.isLive(providerSessionId));
+
+        const requestEvent = pending.events.find(
+          (event) => event.type === "runtime-request.updated",
+        )!;
+        yield* eventSink.write({
+          events: [
+            {
+              ...requestEvent,
+              id: yield* idAllocator.allocate.event(),
+              payload: { ...requestEvent.payload, status: "resolved", resolvedAt: now },
+            },
+          ],
+        });
+        yield* TestClock.adjust("1 second");
+        assert.isFalse(yield* manager.isLive(providerSessionId));
+        assert.equal(
+          (yield* projectionStore.getThreadProjection(threadId)).runtimeRequests.find(
+            (request) => request.id === pending.requestId,
+          )?.status,
+          "resolved",
+        );
+      }).pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 1000 })));
+    }),
+);
+
+it.effect("ProviderSessionManagerV2 keeps an idle session for a request persisted mid-check", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    const probing = yield* Deferred.make<void>();
+    const resume = yield* Deferred.make<void>();
+    const probes = yield* Ref.make(0);
+    const hasPendingBackgroundWork = Ref.getAndUpdate(probes, (count) => count + 1).pipe(
+      Effect.flatMap((count) =>
+        count === 0
+          ? Deferred.succeed(probing, undefined).pipe(Effect.andThen(Deferred.await(resume)))
+          : Effect.void,
+      ),
+      Effect.as(false),
+    );
+    yield* Effect.gen(function* () {
+      const eventSink = yield* EventSink.EventSinkV2;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      const now = yield* DateTime.now;
+      const threadId = ThreadId.make("thread-idle-request-mid-check");
+      const providerSessionId = yield* idAllocator.allocate.providerSession({
+        providerInstanceId: modelSelection.instanceId,
+        threadId,
+      });
+      yield* eventSink.write({
+        events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+      });
+      yield* manager.open({ threadId, providerSessionId, modelSelection, runtimePolicy });
+      yield* TestClock.adjust("1 second");
+      yield* Deferred.await(probing);
+      const pending = yield* makePendingRuntimeRequestEvents({
+        idAllocator,
+        threadId,
+        providerSessionId,
+        providerThread: makeProviderThread({ idAllocator, threadId, providerSessionId, now }),
+        now,
+      });
+      yield* eventSink.write({ events: pending.events });
+      yield* Deferred.succeed(resume, undefined);
+      yield* TestClock.adjust("2 seconds");
+      assert.isTrue(yield* manager.isLive(providerSessionId));
+      // The kept session still re-checks, so an unanswered request ends with the pin budget.
+      yield* TestClock.adjust("5 seconds");
+      assert.isFalse(yield* manager.isLive(providerSessionId));
+    }).pipe(
+      Effect.provide(
+        layerTest({ state, idleTimeoutMs: 1000, maxIdlePinMs: 3000, hasPendingBackgroundWork }),
+      ),
+    );
+  }),
+);
+
 it.effect("ProviderSessionManagerV2 retries release records that failed to persist", () =>
   Effect.gen(function* () {
     const state = yield* Ref.make(emptyState);

@@ -2355,6 +2355,35 @@ export const layerWithOptions = (
         return before !== undefined && (yield* Ref.get(sessions)).get(key)?.scope !== before.scope;
       });
 
+      // A release expires an open approval or question, and the provider's
+      // background tasks die with its process. A failed read counts as both.
+      const unfinishedLiveRecords = (entry: LiveSessionEntry) => {
+        const providerSessionId = entry.runtime.providerSessionId;
+        return Effect.forEach(entry.attachedThreadIds, (threadId) =>
+          projectionStore.getThreadRecords(threadId, ["runtimeRequests", "providerThreads"], {
+            runtimeRequestStatuses: ["pending"],
+          }),
+        ).pipe(
+          Effect.map((projections) => ({
+            openRequest: projections.some((projection) =>
+              projection.runtimeRequests.some(
+                (request) =>
+                  request.responseCapability.type === "live" &&
+                  request.responseCapability.providerSessionId === providerSessionId,
+              ),
+            ),
+            backgroundTasks: projections.some((projection) =>
+              projection.providerThreads.some(
+                (providerThread) =>
+                  providerThread.providerSessionId === providerSessionId &&
+                  (providerThread.pendingBackgroundTasks ?? []).length > 0,
+              ),
+            ),
+          })),
+          Effect.orElseSucceed(() => ({ openRequest: true, backgroundTasks: true })),
+        );
+      };
+
       const releaseIfStillIdle = Effect.fn("ProviderSessionManager.releaseIfStillIdle")(
         function* (input: {
           readonly providerSessionId: ProviderSessionId;
@@ -2373,6 +2402,8 @@ export const layerWithOptions = (
           // Capture runtime identity before yielding; replacements can reuse the session id.
           const probedRuntime = entry.runtime;
           const hasPendingWork =
+            // Background work is the adapter's to report; a stale projection must not pin for hours.
+            (yield* unfinishedLiveRecords(entry)).openRequest ||
             (probedRuntime.hasPendingBackgroundWork === undefined
               ? false
               : yield* probedRuntime.hasPendingBackgroundWork.pipe(
@@ -2439,6 +2470,14 @@ export const layerWithOptions = (
             reason: "idle_timeout",
             cancelIdleFiber: false,
             onlyIfIdleGeneration: input.generation,
+            // A request whose persist outlasted the probe above lands before this check.
+            ...(hasPendingWork
+              ? {}
+              : {
+                  keepIf: unfinishedLiveRecords(entry).pipe(
+                    Effect.map((records) => records.openRequest),
+                  ),
+                }),
           }).pipe(
             Effect.catchCause((cause) =>
               Effect.logWarning("orchestration-v2.driver-session.idle-release-failed", {
@@ -2447,6 +2486,15 @@ export const layerWithOptions = (
               }),
             ),
           );
+          const kept = (yield* Ref.get(sessions)).get(key);
+          if (
+            !hasPendingWork &&
+            kept?.runtime === probedRuntime &&
+            kept.idleGeneration === input.generation
+          ) {
+            yield* Effect.sleep(Duration.millis(idleTimeoutFor(probedRuntime)));
+            return yield* releaseIfStillIdle(input);
+          }
         },
       );
 
@@ -3155,35 +3203,15 @@ export const layerWithOptions = (
                 Effect.catchCause(() => Effect.succeed(true)),
               );
         if (hasPendingWork) return;
-        // Checked under the request permit so a runless request mid-persist is not cancelled.
-        const hasUnfinishedRecords = Effect.forEach(entry.attachedThreadIds, (threadId) =>
-          projectionStore.getThreadRecords(threadId, ["runtimeRequests", "providerThreads"], {
-            runtimeRequestStatuses: ["pending"],
-          }),
-        ).pipe(
-          Effect.map((projections) =>
-            projections.some(
-              (projection) =>
-                projection.runtimeRequests.some(
-                  (request) =>
-                    request.responseCapability.type === "live" &&
-                    request.responseCapability.providerSessionId === providerSessionId,
-                ) ||
-                projection.providerThreads.some(
-                  (providerThread) =>
-                    providerThread.providerSessionId === providerSessionId &&
-                    (providerThread.pendingBackgroundTasks ?? []).length > 0,
-                ),
-            ),
-          ),
-          Effect.orElseSucceed(() => true),
-        );
         yield* releaseEntry({
           providerSessionId,
           reason: "idle_timeout",
           detail: "Linked environments changed; reopening the provider session.",
           onlyIfIdleGeneration: generation,
-          keepIf: hasUnfinishedRecords,
+          // Checked under the request permit so a runless request mid-persist is not cancelled.
+          keepIf: unfinishedLiveRecords(entry).pipe(
+            Effect.map((records) => records.openRequest || records.backgroundTasks),
+          ),
         }).pipe(logReleaseFailure(providerSessionId));
       });
 

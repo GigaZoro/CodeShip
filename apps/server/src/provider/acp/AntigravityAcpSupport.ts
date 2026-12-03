@@ -30,6 +30,7 @@ import {
   type AcpRuntimePolicy,
 } from "@t3tools/provider-acp/server/clientPolicy";
 import type { AcpSessionModeState } from "@t3tools/provider-acp/server/runtimeModel";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { T3_MCP_TOOL_NAMES } from "@t3tools/shared/t3McpToolPresentation";
 import packageJson from "../../../package.json" with { type: "json" };
 import { normalizeAntigravitySessionUpdate } from "./AntigravityProtocol.ts";
@@ -145,9 +146,14 @@ export const makeAntigravityAcpRuntime = Effect.fn("makeAntigravityAcpRuntime")(
   EffectAcpErrors.AcpError,
   SecureRandom.SecureRandom | Scope.Scope
 > {
+  const processGroupPlatform = yield* HostProcess.Platform;
   const context = yield* Layer.build(
     AcpSessionRuntime.layer({
       ...input,
+      // Release signals agy's own group so its localharness helpers end with it. Descendant
+      // ownership stays off: on Linux it would replace the memory-limited agent scope.
+      ownDetachedProcessGroup: true,
+      processGroupPlatform,
       authMethodId: input.authMethod ?? "oauth-personal",
       authenticateEagerly: true,
       resumeMethod: "resume",
