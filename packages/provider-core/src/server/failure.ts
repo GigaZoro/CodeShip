@@ -146,11 +146,11 @@ const REQUEST_TOO_LARGE_MESSAGE =
  * message prose, which may be reworded. `*_failed` and `event_stream_closed` advise a retry
  * first; `open_session_failed` needs the provider setup fixed first.
  */
-export const TURN_START_FAILED_FAILURE_CODE = "turn_start_failed";
-export const EVENT_STREAM_CLOSED_FAILURE_CODE = "event_stream_closed";
-export const OPEN_SESSION_FAILED_FAILURE_CODE = "open_session_failed";
-export const RESUME_THREAD_FAILED_FAILURE_CODE = "resume_thread_failed";
-export const CONTEXT_HANDOFF_DELIVERY_UNCERTAIN_FAILURE_CODE = "context_handoff_delivery_uncertain";
+const TURN_START_FAILED_FAILURE_CODE = "turn_start_failed";
+const EVENT_STREAM_CLOSED_FAILURE_CODE = "event_stream_closed";
+const OPEN_SESSION_FAILED_FAILURE_CODE = "open_session_failed";
+const RESUME_THREAD_FAILED_FAILURE_CODE = "resume_thread_failed";
+const CONTEXT_HANDOFF_DELIVERY_UNCERTAIN_FAILURE_CODE = "context_handoff_delivery_uncertain";
 
 const PROVIDER_FAILURE_CATEGORIES: Partial<
   Record<string, { readonly summary: string; readonly guidance: string; readonly code: string }>
