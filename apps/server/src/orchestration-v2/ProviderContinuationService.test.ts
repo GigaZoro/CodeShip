@@ -717,6 +717,57 @@ describe("ProviderContinuationService", () => {
     });
   });
 
+  it.effect("declines a timer wake once the last two agent turns were no-ops", () => {
+    const quiet = {
+      thread: { archivedAt: null, deletedAt: null },
+      messages: [
+        { id: "m1", createdBy: "agent" },
+        { id: "m2", createdBy: "agent" },
+      ],
+      runs: [
+        { id: "r1", ordinal: 1, status: "completed", userMessageId: "m1" },
+        { id: "r2", ordinal: 2, status: "completed", userMessageId: "m2" },
+      ],
+      turnItems: [
+        { runId: "r1", type: "dynamic_tool", toolName: "mcp__t3-code__task_status" },
+        { runId: "r2", type: "assistant_message" },
+      ],
+    } as unknown as OrchestrationV2ThreadProjection;
+    const busy = {
+      ...quiet,
+      turnItems: [{ runId: "r2", type: "command_execution" }],
+    } as unknown as OrchestrationV2ThreadProjection;
+    const wakeOf = (source: object) => ({
+      ...request(),
+      notification: { source, outcome: "updated", summary: "s" } as never,
+    });
+    return Effect.gen(function* () {
+      const dispatched = yield* Queue.unbounded<unknown>();
+      yield* Effect.gen(function* () {
+        const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
+        yield* requests.offer(wakeOf({ kind: "background_task" }));
+        yield* requests.offer(wakeOf({ kind: "subagent" }));
+        const command = (yield* Queue.take(dispatched)) as { readonly notification: object };
+        assert.deepEqual((command.notification as { source: object }).source, {
+          kind: "subagent",
+        });
+        yield* Effect.yieldNow;
+        assert.isTrue(Option.isNone(yield* Queue.poll(dispatched)), "the timer wake was declined");
+      }).pipe(
+        Effect.provide(layerTest({ dispatched, getThreadRecords: () => Effect.succeed(quiet) })),
+        Effect.scoped,
+      );
+      yield* Effect.gen(function* () {
+        const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
+        yield* requests.offer(wakeOf({ kind: "background_task" }));
+        yield* Queue.take(dispatched);
+      }).pipe(
+        Effect.provide(layerTest({ dispatched, getThreadRecords: () => Effect.succeed(busy) })),
+        Effect.scoped,
+      );
+    });
+  });
+
   it.effect("dispatches a current request exactly once", () => {
     return Effect.gen(function* () {
       const dispatched = yield* Queue.unbounded<unknown>();

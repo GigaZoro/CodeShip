@@ -15,11 +15,13 @@ import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import type * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
+import { isNoOpRun, isPollWake, noOpStreakRunIds } from "./NoOpTurns.ts";
 import {
   isUndeliveredMailboxSteer,
   PROVIDER_TURNED_OFF_FOR_PROJECT,
 } from "./NotificationMailbox.ts";
 
+const SUSPENDED_FOR_EVENT = "Thread is waiting for an event after consecutive no-op turns.";
 const CONTINUATION_MESSAGE_TEXT = "Background task completed.";
 // A stuck ingestor delays a wake by this much at most, and never blocks it.
 export const EMITTED_EVENTS_STORE_TIMEOUT = "5 seconds";
@@ -159,6 +161,27 @@ export const layer = Layer.effectDiscard(
       });
     });
 
+    // After consecutive turns that changed nothing, only an event (a finished task, a pull-request
+    // change, a message) starts the thread again; a timer wake would just poll once more.
+    const isSuspendedForEvent = Effect.fn("ProviderContinuationService.isSuspendedForEvent")(
+      function* (
+        request: ProviderContinuationRequests.ProviderContinuationRequest,
+        projection: Pick<OrchestrationV2ThreadProjection, "runs" | "messages">,
+      ) {
+        if (!isPollWake(request.notification)) return false;
+        const candidates = noOpStreakRunIds(projection, () => true);
+        if (candidates === null) return false;
+        const { turnItems } = yield* threads.getThreadRecords(request.threadId, ["turnItems"], {
+          turnItemRunIds: [...candidates],
+        });
+        return (
+          noOpStreakRunIds(projection, (runId) =>
+            isNoOpRun(turnItems.filter((item) => item.runId === runId)),
+          ) !== null
+        );
+      },
+    );
+
     const dispatchContinuation = Effect.fn("ProviderContinuationService.dispatchContinuation")(
       function* (request: ProviderContinuationRequests.ProviderContinuationRequest) {
         yield* awaitEmittedEventsStored(request);
@@ -264,6 +287,26 @@ export const layer = Layer.effectDiscard(
               }),
             );
           yield* clearRetryAttempt(retryKey);
+          return;
+        }
+        if (yield* isSuspendedForEvent(request, projection)) {
+          yield* Effect.logInfo("orchestration-v2.provider-continuation.suspended-for-event", {
+            threadId: request.threadId,
+            providerThreadId: request.providerThreadId,
+          });
+          if (request.clearIfCurrent !== undefined) yield* request.clearIfCurrent();
+          if (request.providerSessionId !== undefined) {
+            yield* threads.dispatch({
+              type: "provider-session.detach-idle",
+              commandId: CommandId.make(
+                `provider-continuation:suspend:${request.threadId}:${request.providerSessionId}`,
+              ),
+              threadId: request.threadId,
+              providerThreadId: request.providerThreadId,
+              providerSessionId: request.providerSessionId,
+              reason: SUSPENDED_FOR_EVENT,
+            });
+          }
           return;
         }
         const messageId =
