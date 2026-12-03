@@ -4205,16 +4205,17 @@ it.layer(
 
           return yield* Effect.gen(function* () {
             const registry = yield* ProviderRegistry.ProviderRegistry;
-            const rebuiltPublished = yield* Stream.toPull(
-              registry.streamChanges.pipe(
-                Stream.filter((providers) => providers[0]?.version === provider.version),
-              ),
+            // Subscribed before the rebuild: a pull would subscribe only at its first pull.
+            const rebuiltPublished = yield* registry.streamChanges.pipe(
+              Stream.filter((providers) => providers[0]?.version === provider.version),
+              Stream.runHead,
+              Effect.forkChild({ startImmediately: true }),
             );
             const refresh = yield* run(registry).pipe(Effect.forkChild);
             yield* Deferred.await(probeStarted);
             yield* Ref.set(instances, [rebuiltInstance]);
             yield* PubSub.publish(changes, undefined);
-            yield* rebuiltPublished;
+            assert.isTrue(Option.isSome(yield* Fiber.join(rebuiltPublished)));
             yield* Deferred.succeed(releaseProbe, undefined);
             return {
               provider,
