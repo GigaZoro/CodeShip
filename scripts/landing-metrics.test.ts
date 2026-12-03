@@ -1,7 +1,11 @@
 import { aggregateLandings } from "@t3tools/shared/landingMetrics";
 import { describe, expect, it } from "vite-plus/test";
 
-import { parseLandingMetricsArguments, renderLandingMetrics } from "./landing-metrics.ts";
+import {
+  parseLandingMetricsArguments,
+  renderLandingConflicts,
+  renderLandingMetrics,
+} from "./landing-metrics.ts";
 
 describe("renderLandingMetrics", () => {
   it("says how many lines it skipped even when none was a record", () => {
@@ -21,6 +25,37 @@ describe("renderLandingMetrics", () => {
     expect(renderLandingMetrics(aggregateLandings([line]))).toContain(
       "| 2026-11-29 | 1 | 0 | 0 (-) |",
     );
+  });
+});
+
+describe("renderLandingConflicts", () => {
+  it("ranks distinct paths per attempt for the selected days and keeps fleet metrics name-free", () => {
+    const record = (day: number, status: string, conflictFiles?: string[]) =>
+      JSON.stringify({
+        schema: 1,
+        startedAt: `2026-12-0${day}T08:00:00Z`,
+        status,
+        durationMs: 2000,
+        conflictFiles,
+      });
+    const texts = [
+      [record(2, "conflict", ["outdated.ts"]), record(3, "conflict", ["z.ts", "z.ts"])].join("\n"),
+      [
+        record(3, "conflict", ["a.ts", "z.ts"]),
+        record(3, "conflict"),
+        record(3, "landed", ["unrelated.ts"]),
+      ].join("\n"),
+    ];
+    const metrics = aggregateLandings(texts, { days: 1 });
+    expect(renderLandingConflicts(texts, metrics)).toBe(
+      [
+        "Most frequent landing conflicts (attempts per file)",
+        '  2  "z.ts"',
+        '  1  "a.ts"',
+        "1 conflict attempt(s) with no recorded paths.",
+      ].join("\n"),
+    );
+    expect(JSON.stringify(metrics)).not.toContain(".ts");
   });
 });
 

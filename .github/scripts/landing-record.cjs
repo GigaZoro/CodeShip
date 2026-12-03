@@ -1,5 +1,5 @@
 // One JSON line per landing, in the clone's Git folder, so landing speed and failures can be measured. A line holds
-// no message, file name, path or machine name.
+// no error message, absolute worktree path or machine name. Conflicts can name repository-relative files.
 const fs = require("node:fs");
 const path = require("node:path");
 
@@ -125,7 +125,8 @@ function startLandingRecord({ now, clock, carried }) {
     /**
      * `branch`, `base`, `head`, `tree`, `stage` ("before-wait", "waiting", "under-turn" or "remote"), `releaseConfirmed`
      * (null while no turn was taken), `speculativeReused` (null unless a speculative pre-check ran), `remote` (null unless
-     * landing ran on a remote host; never a host name or path), or `failedSteps` (a failed check's `{ name, outcome }`).
+     * landing ran on a remote host; never a host name or path), `failedSteps` (a failed check's `{ name, outcome }`),
+     * or `conflictFiles` (paths relative to the repository).
      */
     note: (values) => Object.assign(fields, values),
     carry: () => JSON.stringify({ startedAt, elapsedMs: elapsed(), phases }),
@@ -162,6 +163,7 @@ function startLandingRecord({ now, clock, carried }) {
           ...(typeof tree === "string" ? { tree } : {}),
           ...(fields.windowsResults?.length ? { windowsResults: fields.windowsResults } : {}),
           ...(Array.isArray(failedSteps) ? { failedSteps } : {}),
+          ...(fields.conflictFiles?.length ? { conflictFiles: fields.conflictFiles } : {}),
           durationMs: Math.round(elapsed()),
           phases: Object.fromEntries(
             Object.entries(phases).map(([name, ms]) => [name, Math.round(ms)]),

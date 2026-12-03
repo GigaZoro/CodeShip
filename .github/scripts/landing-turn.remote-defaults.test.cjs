@@ -382,3 +382,51 @@ test(
     }
   },
 );
+
+test("remote landing reports source worktree overlap before staging and records remote conflict paths", async (t) => {
+  const { root, origin, git, clone, commit } = setup();
+  try {
+    const local = clone("overlap-source");
+    const sibling = path.join(root, "overlap-sibling");
+    git(local, "worktree", "add", "-qb", "sibling-edit", sibling, "origin/main");
+    commit(sibling, "shared.txt");
+    commit(local, "shared.txt");
+    const stderr = [];
+    t.mock.method(process.stderr, "write", (text) => {
+      if (String(text).includes("sibling-edit")) {
+        assert.equal(git(origin, "for-each-ref", STAGING_REF_PREFIX), "");
+      }
+      stderr.push(String(text));
+      return true;
+    });
+
+    const result = await landRemote({
+      cwd: local,
+      localHostname: "source-machine",
+      hosts: ["remote-machine"],
+      remoteDir: "/srv/CodeShip",
+      probeHost: async ({ host, remoteDir }) => ({
+        host,
+        ok: true,
+        dir: remoteDir,
+        load1: 0,
+        cpus: 4,
+      }),
+      runRemote: async () => ({
+        code: 1,
+        stdout: '{"status":"conflict","files":["shared.txt"]}\n',
+      }),
+    });
+
+    assert.match(stderr[0] ?? "", /sibling-edit[^]*shared\.txt/);
+    assert.deepEqual(result, {
+      status: "conflict",
+      files: ["shared.txt"],
+      remote: "remote-machine",
+    });
+    assert.deepEqual(recordsOf(local)[0].conflictFiles, ["shared.txt"]);
+    assert.equal(git(origin, "for-each-ref", STAGING_REF_PREFIX), "");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

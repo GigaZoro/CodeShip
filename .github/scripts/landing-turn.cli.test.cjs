@@ -646,6 +646,7 @@ test("a landing that rebases before its wait and its relaunch record one line be
       /git rebase failed[^]*conflicting files: base\.txt/,
     );
     const conflict = recordsOf(dir).at(-1);
+    assert.deepEqual(conflict.conflictFiles, ["base.txt"]);
     assert.deepEqual(
       [recordsOf(dir).length, conflict.status, conflict.stage, Object.keys(conflict.phases)],
       [2, "conflict", "before-wait", ["rebase"]],

@@ -8,6 +8,7 @@ import {
   METRICS_SCHEMA,
   REPORTED_PHASES,
   roundMinutes,
+  summarizeLandingConflicts,
   type LandingMetrics,
 } from "@t3tools/shared/landingMetrics";
 import { nonBlankPath, parseCommandLine, positiveInteger } from "./lib/command-line.ts";
@@ -19,7 +20,8 @@ Reads the landing records that .github/scripts/landing-record.cjs appends to
 <git-common-dir>/t3-landing/landings.jsonl (and the rotated landings.1.jsonl) and prints,
 per UTC day: attempts, landings, failed-check minutes and their share of all landing time,
 speculative pre-check reuse, and p50/p90 of waitForTurn, preWaitCheck, underTurnCheck,
-windowsCheck and leaseHold. It never writes anything.
+windowsCheck and leaseHold. The text report also ranks the most frequently conflicted paths.
+It never writes anything.
 
 --json   Prints the report as one JSON object (schema ${METRICS_SCHEMA}); it holds no branch, commit,
          path or machine name, so it can be posted as is.
@@ -29,6 +31,25 @@ windowsCheck and leaseHold. It never writes anything.
 const duration = (ms: number | null) =>
   ms === null ? "-" : ms < 120_000 ? `${Math.round(ms / 1000)}s` : `${roundMinutes(ms)}m`;
 const percent = (share: number | null) => (share === null ? "-" : `${Math.round(share * 100)}%`);
+const DISPLAYED_CONFLICT_FILES = 10;
+
+export function renderLandingConflicts(
+  texts: ReadonlyArray<string>,
+  metrics: LandingMetrics,
+): string {
+  const dates = new Set(metrics.days.map((day) => day.date));
+  const { files, withoutPaths } = summarizeLandingConflicts(texts, dates);
+  if (files.length === 0 && withoutPaths === 0) return "";
+  const lines = files.length > 0 ? ["Most frequent landing conflicts (attempts per file)"] : [];
+  for (const [file, count] of files.slice(0, DISPLAYED_CONFLICT_FILES)) {
+    lines.push(`  ${count}  ${JSON.stringify(file)}`);
+  }
+  if (files.length > DISPLAYED_CONFLICT_FILES) {
+    lines.push(`  ${files.length - DISPLAYED_CONFLICT_FILES} more file(s)`);
+  }
+  if (withoutPaths > 0) lines.push(`${withoutPaths} conflict attempt(s) with no recorded paths.`);
+  return lines.join("\n");
+}
 
 export function renderLandingMetrics(metrics: LandingMetrics): string {
   const skipped =
@@ -98,6 +119,12 @@ if (import.meta.main) {
       texts,
       options.days === undefined ? {} : { days: options.days },
     );
-    console.log(options.json ? JSON.stringify(metrics, null, 2) : renderLandingMetrics(metrics));
+    if (options.json) {
+      console.log(JSON.stringify(metrics, null, 2));
+    } else {
+      const report = renderLandingMetrics(metrics);
+      const conflicts = renderLandingConflicts(texts, metrics);
+      console.log(conflicts ? `${report}\n\n${conflicts}` : report);
+    }
   }
 }

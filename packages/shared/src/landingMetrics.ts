@@ -58,6 +58,7 @@ interface LandingRecord {
   readonly durationMs: number;
   readonly speculativeReused: boolean | undefined;
   readonly phases: Readonly<Record<string, number>>;
+  readonly conflictFiles: ReadonlyArray<string>;
 }
 
 const isMs = (value: unknown): value is number =>
@@ -90,6 +91,12 @@ function parseRecord(line: string): LandingRecord | null {
     speculativeReused:
       typeof record.speculativeReused === "boolean" ? record.speculativeReused : undefined,
     phases,
+    conflictFiles:
+      record.status === "conflict" && Array.isArray(record.conflictFiles)
+        ? record.conflictFiles.filter(
+            (file): file is string => typeof file === "string" && file.length > 0,
+          )
+        : [],
   };
 }
 
@@ -158,5 +165,29 @@ export function aggregateLandings(
     schema: METRICS_SCHEMA,
     skippedLines,
     days: kept.map((date) => summarizeDay(date, byDay.get(date)!)),
+  };
+}
+
+/** Counts each path once per conflict attempt in the selected UTC dates. Keep paths out of fleet metrics. */
+export function summarizeLandingConflicts(
+  texts: ReadonlyArray<string>,
+  dates: ReadonlySet<string>,
+) {
+  const counts = new Map<string, number>();
+  let withoutPaths = 0;
+  for (const text of texts) {
+    for (const line of text.split("\n")) {
+      if (line.trim() === "") continue;
+      const record = parseRecord(line);
+      if (!record || record.status !== "conflict" || !dates.has(record.date)) continue;
+      if (record.conflictFiles.length === 0) withoutPaths += 1;
+      for (const file of new Set(record.conflictFiles)) {
+        counts.set(file, (counts.get(file) ?? 0) + 1);
+      }
+    }
+  }
+  return {
+    files: [...counts].sort(([a, aCount], [b, bCount]) => bCount - aCount || a.localeCompare(b)),
+    withoutPaths,
   };
 }

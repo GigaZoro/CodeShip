@@ -1763,8 +1763,11 @@ function staleMigrations(cwd, state, { forkPoint, tip, base }) {
 const CONFLICT_FILES_MAX = 20;
 
 function unmergedFiles(cwd) {
-  return git(cwd, ["diff", "--name-only", "--diff-filter=U"], { allowFailure: true })
-    .stdout.split("\n")
+  return git(cwd, ["diff", "--no-relative", "--name-only", "--diff-filter=U", "-z"], {
+    allowFailure: true,
+    trimOutput: false,
+  })
+    .stdout.split("\0")
     .filter(Boolean)
     .slice(0, CONFLICT_FILES_MAX);
 }
@@ -1822,7 +1825,8 @@ async function rebaseOnto(
         // names them. Without them the agent cannot tell what to resolve and lands the same branch again.
         error.conflictFiles = unmergedFiles(cwd);
         if (error.conflictFiles.length > 0) {
-          error.message += `\nconflicting files: ${error.conflictFiles.join(", ")}`;
+          const names = error.conflictFiles.map((file) => JSON.stringify(file).slice(1, -1));
+          error.message += `\nconflicting files: ${names.join(", ")}`;
         }
       }
       await abort();
@@ -1838,6 +1842,7 @@ async function rebaseOnto(
       `git rebase stopped: renumbering migrations would leave old numbers in ${stale.join(", ")}`,
     );
     error.landingStatus = "conflict";
+    error.conflictFiles = stale.slice(0, CONFLICT_FILES_MAX);
     throw error;
   }
   for (const { from, id } of moves) report(`renumbered migration ${from} -> ${id}`);
@@ -2815,6 +2820,7 @@ async function land({
     return result;
   } catch (error) {
     status = error?.landingStatus ?? "error";
+    if (status === "conflict") record.note({ conflictFiles: error.conflictFiles });
     throw error;
   } finally {
     if (status !== "rebased") record.write(() => commonGitDir(options.cwd), status);
@@ -5229,6 +5235,19 @@ async function landRemote({
         );
         return { status: "remote-unavailable", reason };
       }
+      try {
+        const { stdout: localBase } = git(
+          cwd,
+          ["rev-parse", "--verify", `refs/remotes/${remote}/${branch}^{commit}`],
+          { allowFailure: true },
+        );
+        if (localBase) {
+          const overlap = formatOverlaps(overlappingWorktrees({ cwd, base: localBase }));
+          if (overlap) process.stderr.write(`${overlap}\n`);
+        }
+      } catch (error) {
+        warnLanding("list overlapping worktrees before offloading", error);
+      }
       record.note({ remote: true, stage: "remote" });
       const runId = randomUUID();
       const stagingRef = `${STAGING_REF_PREFIX}${runId}`;
@@ -5387,6 +5406,13 @@ async function landRemote({
         if (parsed) {
           const finalResult = { ...parsed, remote: selected.host };
           status = finalResult.status;
+          if (status === "conflict" && Array.isArray(finalResult.files)) {
+            record.note({
+              conflictFiles: finalResult.files
+                .slice(0, CONFLICT_FILES_MAX)
+                .filter((file) => typeof file === "string" && file.length > 0),
+            });
+          }
           if (finalResult.status === "landed") {
             record.note({ head: finalResult.commit });
             record.note({ releaseConfirmed: finalResult.releaseConfirmed ?? true });
