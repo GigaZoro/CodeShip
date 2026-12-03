@@ -214,11 +214,24 @@ the service is still installed and will start at the next sign-in.
 
 ### Host-managed agent memory on Linux
 
-By default, T3.CodeShip applies automatic memory limits to the systemd user slice
-`app-t3code-agents.slice`. If you manage that slice's memory budget yourself, set
+By default, T3.CodeShip caps memory on Linux so one runaway process cannot take
+the machine. The systemd user slice `app-t3code-agents.slice` gets a `MemoryMax`
+4 GB below RAM (at least three quarters of RAM), and each agent session (and the
+tools it runs) gets its own cap of 16 GB or a quarter of RAM, whichever is larger.
+A command run through `t3_command_run` gets 16 GB or 40% of RAM. No cap exceeds
+the slice's, so on a 16 GB machine both are 12 GB. The kernel frees file cache
+before it enforces a cap, so reading large files does not trip one. Terminals,
+and the Cursor and OpenCode servers that every session shares, are not capped
+on their own. Per-session caps need systemd 253 or later, which can stop a whole session
+at once; older systemd gets only the slice limit.
+An agent that goes over its cap stops with a "memory cap exceeded" error naming
+the cap; a command reports the same in its result.
+
+If you manage that slice's memory budget yourself, set
 `T3CODE_AGENT_SLICE_MEMORY_POLICY=host-managed` in the server's environment (or
-its `service.env`) and restart the server. T3.CodeShip then leaves `MemoryHigh` and
-`MemoryMax` untouched while keeping per-thread scopes, cleanup and OOM reporting.
+its `service.env`) and restart the server. T3.CodeShip then sets no memory limits
+on the slice or on its scopes while keeping per-thread scopes, cleanup and OOM
+reporting.
 Unset the variable or set it to `automatic` to restore automatic limits on restart.
 
 The slice is shared by T3 servers running as the same OS user, so configure all

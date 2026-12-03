@@ -4,7 +4,7 @@ import * as NodePath from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, expect, it } from "@effect/vitest";
-import { AgentScope, agentScopeCommand } from "@t3tools/shared/AgentScope";
+import { AgentScope, agentScopeCommand, memoryKillFailure } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import * as Effect from "effect/Effect";
@@ -19,10 +19,16 @@ import { pathEntryTempRoot } from "../serverTemp.testkit.ts";
 import { makeCodexAppServerSpawnCommand } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ProviderProcesses from "./providerProcesses.ts";
-import { classifyScope, make, ownedAgentSlice, type ScopeState } from "./agentScope.ts";
+import {
+  classifyScope,
+  make,
+  ownedAgentSlice,
+  scopeMemoryMax,
+  type ScopeState,
+} from "./agentScope.ts";
 
 const GiB = 1024 ** 3;
-const memory = vi.hoisted(() => ({ total: 16 * 1024 ** 3, swapKb: 2 * 1024 ** 2 }));
+const memory = vi.hoisted(() => ({ total: 16 * 1024 ** 3 }));
 vi.mock("node:os", async (importOriginal) => ({
   ...(await importOriginal<typeof import("node:os")>()),
   totalmem: () => memory.total,
@@ -54,6 +60,7 @@ interface FakeUnit {
   activeState: string;
   result: string;
   controlGroup?: string;
+  memoryPeak?: number;
 }
 
 const withFakeSystemd = <A, E>(
@@ -143,7 +150,8 @@ const withFakeSystemd = <A, E>(
             state === undefined
               ? "LoadState=not-found\nActiveState=inactive\nResult=success\n"
               : `LoadState=loaded\nActiveState=${state.activeState}\nResult=${state.result}\n` +
-                  `ControlGroup=${state.controlGroup ?? ""}\n`,
+                  `ControlGroup=${state.controlGroup ?? ""}\n` +
+                  `MemoryPeak=${state.memoryPeak ?? "[not set]"}\n`,
           );
         }),
     });
@@ -173,10 +181,7 @@ const withFakeSystemd = <A, E>(
       Effect.provideService(FileSystem.FileSystem, {
         ...fileSystem,
         exists: (path) => (path === "/bin/sh" ? Effect.succeed(!noBinSh) : fileSystem.exists(path)),
-        readFileString: (path, encoding) =>
-          path === "/proc/meminfo"
-            ? Effect.sync(() => `MemTotal:       16384 kB\nSwapTotal:      ${memory.swapKb} kB\n`)
-            : fileSystem.readFileString(toFakeCgroup(path), encoding),
+        readFileString: (path, encoding) => fileSystem.readFileString(toFakeCgroup(path), encoding),
         writeFileString: (path, data, options) =>
           fileSystem.writeFileString(toFakeCgroup(path), data, options),
       }),
@@ -220,7 +225,15 @@ const exitedAgent = (
   units: Map<string, FakeUnit>,
   cgroupRoot: string,
   unit: string,
-  { populated, oomKills }: { readonly populated: boolean; readonly oomKills: number | undefined },
+  {
+    populated,
+    oomKills,
+    capOoms = 0,
+  }: {
+    readonly populated: boolean;
+    readonly oomKills: number | undefined;
+    readonly capOoms?: number;
+  },
 ) => {
   const controlGroup = `/${unit}`;
   NodeFS.mkdirSync(NodePath.join(cgroupRoot, controlGroup), { recursive: true });
@@ -228,11 +241,16 @@ const exitedAgent = (
     NodePath.join(cgroupRoot, controlGroup, "cgroup.events"),
     `populated ${populated ? 1 : 0}\nfrozen 0\n`,
   );
-  // An undefined count leaves memory.events unreadable.
+  // An undefined count leaves memory.events unreadable. The hierarchical `oom` also
+  // counts a nested container's own limit, so only the local one names this scope's cap.
   if (oomKills !== undefined) {
     NodeFS.writeFileSync(
       NodePath.join(cgroupRoot, controlGroup, "memory.events"),
-      `low 0\nhigh 0\nmax 0\noom ${oomKills}\noom_kill ${oomKills}\noom_group_kill 0\n`,
+      `low 0\nhigh 0\nmax 7\noom ${oomKills}\noom_kill ${oomKills}\noom_group_kill 0\n`,
+    );
+    NodeFS.writeFileSync(
+      NodePath.join(cgroupRoot, controlGroup, "memory.events.local"),
+      `low 0\nhigh 0\nmax 7\noom ${capOoms}\noom_kill ${Math.min(capOoms, oomKills)}\n`,
     );
   }
   units.set(unit, { activeState: "active", result: "success", controlGroup });
@@ -268,7 +286,7 @@ describe("AgentScope service", () => {
               threadId: "a",
             });
             expect(first.args).toContain(`--slice=${ownedAgentSlice(stateDir)}`);
-            expect(first.args).toContain("--property=OOMPolicy=stop");
+            expect(first.args).toContain("--property=OOMPolicy=kill");
             yield* scope.wrap({ command: "agent", args: [], name: "agent", threadId: "b" });
             const limits = calls.filter(
               (args) => args.includes("set-property") && args.includes("app-t3code-agents.slice"),
@@ -276,13 +294,13 @@ describe("AgentScope service", () => {
             expect(limits).toHaveLength(memoryPolicy === "host-managed" ? 0 : 1);
             if (memoryPolicy !== "host-managed") {
               expect(limits[0]).toContain("app-t3code-agents.slice");
-              expect(limits[0]?.some((arg) => arg.startsWith("MemoryHigh="))).toBe(true);
+              expect(limits[0]).toContain("MemoryHigh=infinity");
               expect(limits[0]?.some((arg) => arg.startsWith("MemoryMax="))).toBe(true);
             }
             units.set(unitOf(first), { activeState: "failed", result: "oom-kill" });
-            expect(yield* scope.oomKilled("a")).toBe(true);
+            expect(yield* scope.memoryKill("a")).toBeDefined();
             yield* scope.clear("a");
-            expect(yield* scope.oomKilled("a")).toBe(false);
+            expect(yield* scope.memoryKill("a")).toBeUndefined();
           }),
         memoryPolicy === undefined ? {} : { memoryPolicy },
       ),
@@ -318,28 +336,28 @@ describe("AgentScope service", () => {
         units.set(unitOf(first), { activeState: "failed", result: "oom-kill" });
         const second = yield* scope.wrap({ command: "agent", args: [], name: "t", threadId: "a" });
         units.set(unitOf(second), { activeState: "active", result: "success" });
-        expect(yield* scope.oomKilled("a")).toBe(false);
+        expect(yield* scope.memoryKill("a")).toBeUndefined();
 
         units.set(unitOf(second), { activeState: "failed", result: "oom-kill" });
-        expect(yield* scope.oomKilled("a")).toBe(true);
+        expect(yield* scope.memoryKill("a")).toBeDefined();
         units.delete(unitOf(second));
-        expect(yield* scope.oomKilled("a")).toBe(true);
+        expect(yield* scope.memoryKill("a")).toBeDefined();
 
         yield* scope.clear("a");
-        expect(yield* scope.oomKilled("a")).toBe(false);
+        expect(yield* scope.memoryKill("a")).toBeUndefined();
       }),
     ),
   );
 
   it.effect(
-    "keeps shared Codex scopes running without attributing their OOM to the launch thread",
+    "keeps shared Codex scopes running and attributes no OOM below their cap to the launch thread",
     () =>
-      withFakeSystemd(({ scope, units, calls }) =>
+      withFakeSystemd(({ scope, units }) =>
         Effect.gen(function* () {
           const agent = yield* scope.wrap({ command: "agent", args: [], name: "t", threadId: "a" });
-          expect(agent.args).toContain("--property=OOMPolicy=stop");
+          expect(agent.args).toContain("--property=OOMPolicy=kill");
           units.set(unitOf(agent), { activeState: "failed", result: "oom-kill" });
-          expect(yield* scope.oomKilled("a")).toBe(true);
+          expect(yield* scope.memoryKill("a")).toBeDefined();
 
           const executable = String(agent.args.at(-1));
           const codex = yield* launchCodex(scope, "a", {
@@ -350,16 +368,14 @@ describe("AgentScope service", () => {
           expect(NodePath.isAbsolute(anchored)).toBe(true);
           expect(NodePath.resolve(anchored)).toBe(executable);
           expect(codex.args).toContain("--property=OOMPolicy=continue");
-          expect(codex.args).not.toContain("--property=OOMPolicy=stop");
+          expect(codex.args).not.toContain("--property=OOMPolicy=kill");
           expect(codex.args).toContain("--property=TimeoutStopSec=10s");
-          expect(codex.args).toContain("--collect");
+          // Tracked for its cap, so systemd keeps the unit and its peak after a kill empties it.
+          expect(codex.args).not.toContain("--collect");
           units.set(unitOf(codex), { activeState: "active", result: "success" });
-          expect(yield* scope.oomKilled("a")).toBe(false);
+          expect(yield* scope.memoryKill("a")).toBeUndefined();
           units.set(unitOf(codex), { activeState: "failed", result: "oom-kill" });
-          expect(yield* scope.oomKilled("a")).toBe(false);
-          expect(
-            calls.filter(([, verb, unit]) => verb === "show" && unit === unitOf(codex)),
-          ).toEqual([]);
+          expect(yield* scope.memoryKill("a")).toBeUndefined();
         }),
       ),
   );
@@ -430,7 +446,7 @@ describe("AgentScope service", () => {
           yield* scope.wrap({ command: "agent", args: [], name: "t", threadId: `other-${index}` });
         }
         units.set(unitOf(live), { activeState: "failed", result: "oom-kill" });
-        expect(yield* scope.oomKilled("live")).toBe(true);
+        expect(yield* scope.memoryKill("live")).toBeDefined();
       }),
     ),
   );
@@ -464,7 +480,7 @@ describe("AgentScope service", () => {
             "set-property",
             "--runtime",
             "app-t3code-agents.slice",
-            expect.stringMatching(/^MemoryHigh=\d+$/),
+            "MemoryHigh=infinity",
             expect.stringMatching(/^MemoryMax=\d+$/),
           ],
           [
@@ -481,9 +497,8 @@ describe("AgentScope service", () => {
     ),
   );
 
-  it.effect("follows a live memory or swap change at the next launch", () => {
+  it.effect("follows a live memory change at the next launch", () => {
     memory.total = 16 * GiB;
-    memory.swapKb = 2 * 1024 ** 2;
     return withFakeSystemd(({ scope, calls, failingVerbs }) =>
       Effect.gen(function* () {
         const launch = scope.wrap({ command: "agent", args: [], name: "t", threadId: "a" });
@@ -495,7 +510,7 @@ describe("AgentScope service", () => {
             .map((args) => args.slice(4));
         yield* launch;
         yield* launch;
-        expect(memoryLimits()).toEqual([[`MemoryHigh=${10 * GiB}`, `MemoryMax=${12 * GiB}`]]);
+        expect(memoryLimits()).toEqual([["MemoryHigh=infinity", `MemoryMax=${12 * GiB}`]]);
 
         // A VM balloon or `pct set --memory` grows RAM while the server keeps running.
         memory.total = 22 * GiB;
@@ -505,22 +520,208 @@ describe("AgentScope service", () => {
         failingVerbs.delete("set-property");
         yield* launch;
         yield* launch;
-        const grown = [`MemoryHigh=${16 * GiB}`, `MemoryMax=${18 * GiB}`];
+        const grown = ["MemoryHigh=infinity", `MemoryMax=${18 * GiB}`];
         expect(memoryLimits()).toEqual([
-          [`MemoryHigh=${10 * GiB}`, `MemoryMax=${12 * GiB}`],
+          ["MemoryHigh=infinity", `MemoryMax=${12 * GiB}`],
           grown,
           grown,
           grown,
         ]);
-
-        // Without swap, MemoryHigh only throttles; MemoryMax must OOM-kill the runaway.
-        memory.swapKb = 0;
-        yield* launch;
-        expect(memoryLimits().at(-1)).toEqual(["MemoryHigh=infinity", `MemoryMax=${18 * GiB}`]);
-        memory.swapKb = 2 * 1024 ** 2;
+        memory.total = 16 * GiB;
       }),
     );
   });
+
+  it.effect.each([undefined, "host-managed"])(
+    "caps each agent and command scope on its own, terminals not (memory policy %s)",
+    (memoryPolicy) => {
+      memory.total = 96 * GiB;
+      return withFakeSystemd(
+        ({ scope }) =>
+          Effect.gen(function* () {
+            const claude = yield* scope.wrap({
+              command: "agent",
+              args: [],
+              name: "claude",
+              threadId: "a",
+            });
+            const command = yield* scope.wrap({
+              command: "agent",
+              args: [],
+              name: "command",
+              memoryCap: "command",
+              survivesRestart: true,
+            });
+            const terminal = yield* scope.wrap({
+              command: "agent",
+              args: [],
+              name: "terminal",
+              memoryCap: "none",
+              survivesRestart: true,
+            });
+            const capsOf = (launch: { readonly args: ReadonlyArray<string> }) =>
+              launch.args.filter((arg) => /^--property=Memory(Max|SwapMax|High)=/.test(arg));
+            // A runaway agent dies as one unit; a command loses only its biggest process,
+            // so its runner still records the exit.
+            expect(claude.args).toContain("--property=OOMPolicy=kill");
+            expect(command.args).toContain("--property=OOMPolicy=continue");
+            expect(capsOf(terminal)).toEqual([]);
+            if (memoryPolicy === "host-managed") {
+              expect(capsOf(claude)).toEqual([]);
+              expect(capsOf(command)).toEqual([]);
+            } else {
+              expect(capsOf(claude)).toEqual([
+                `--property=MemoryMax=${24 * GiB}`,
+                "--property=MemorySwapMax=0",
+              ]);
+              expect(capsOf(command)).toEqual([
+                `--property=MemoryMax=${Math.floor(96 * GiB * 0.4)}`,
+                "--property=MemorySwapMax=0",
+              ]);
+            }
+            memory.total = 16 * GiB;
+          }),
+        memoryPolicy === undefined ? {} : { memoryPolicy },
+      );
+    },
+  );
+
+  it("sizes scope caps from RAM and never above the agents slice", () => {
+    expect(scopeMemoryMax("agent", 16 * GiB)).toBe(12 * GiB);
+    expect(scopeMemoryMax("agent", 32 * GiB)).toBe(16 * GiB);
+    expect(scopeMemoryMax("agent", 96 * GiB)).toBe(24 * GiB);
+    expect(scopeMemoryMax("command", 16 * GiB)).toBe(12 * GiB);
+    expect(scopeMemoryMax("command", 8 * GiB)).toBe(6 * GiB);
+  });
+
+  it.effect("names the cap only when the scope died at its own cap", () =>
+    withFakeSystemd(({ scope, units, cgroupRoot }) =>
+      Effect.gen(function* () {
+        const cap = scopeMemoryMax("agent", memory.total);
+        const launch = (threadId: string) =>
+          scope.wrap({ command: "agent", args: [], name: "claude", threadId });
+
+        // The kernel counted an OOM at the scope's own limit; its cgroup is not yet released.
+        const atLimit = unitOf(yield* launch("limit"));
+        exitedAgent(units, cgroupRoot, atLimit, { populated: false, oomKills: 1, capOoms: 1 });
+        units.set(atLimit, {
+          activeState: "failed",
+          result: "oom-kill",
+          controlGroup: `/${atLimit}`,
+        });
+        const killed = yield* scope.memoryKill("limit");
+        expect(killed).toEqual({ scope: "claude", capBytes: cap, peakBytes: undefined });
+        expect(memoryKillFailure(killed!)).toEqual({
+          message: "Killed: the claude scope exceeded its 12.0 GiB memory cap.",
+          code: "memory_cap_exceeded",
+          retryable: false,
+        });
+
+        // systemd 256+ keeps MemoryPeak after the cgroup is gone.
+        const peaked = unitOf(yield* launch("peak"));
+        units.set(peaked, { activeState: "failed", result: "oom-kill", memoryPeak: cap - 4096 });
+        expect((yield* scope.memoryKill("peak"))?.capBytes).toBe(cap);
+
+        // Host or slice pressure picked this scope well below its cap.
+        const pressured = unitOf(yield* launch("host"));
+        units.set(pressured, { activeState: "failed", result: "oom-kill", memoryPeak: 2 * GiB });
+        const victim = yield* scope.memoryKill("host");
+        expect(victim).toEqual({ scope: "claude", capBytes: undefined, peakBytes: 2 * GiB });
+        expect(memoryKillFailure(victim!)).toEqual({
+          message: "Killed: out of memory (peak 2.0 GiB).",
+          code: "oom_kill",
+        });
+
+        // A file read filled the cap with cache, then host pressure killed it: the counter wins.
+        const cached = unitOf(yield* launch("cache"));
+        exitedAgent(units, cgroupRoot, cached, { populated: false, oomKills: 1, capOoms: 0 });
+        units.set(cached, {
+          activeState: "failed",
+          result: "oom-kill",
+          controlGroup: `/${cached}`,
+          memoryPeak: cap,
+        });
+        expect((yield* scope.memoryKill("cache"))?.capBytes).toBeUndefined();
+      }),
+    ),
+  );
+
+  it.effect("reports each kill at a shared scope's cap once, to the failing turn", () =>
+    withFakeSystemd(({ scope, units, cgroupRoot }) =>
+      Effect.gen(function* () {
+        const unit = unitOf(yield* launchCodex(scope, "b"));
+        exitedAgent(units, cgroupRoot, unit, { populated: true, oomKills: 1, capOoms: 0 });
+        expect(yield* scope.memoryKill("b")).toBeUndefined();
+
+        exitedAgent(units, cgroupRoot, unit, { populated: true, oomKills: 2, capOoms: 1 });
+        expect(yield* scope.memoryKill("b")).toMatchObject({
+          scope: "codex",
+          capBytes: scopeMemoryMax("agent", memory.total),
+        });
+        // The app server lives on; a later unrelated failure is not this kill's.
+        expect(yield* scope.memoryKill("b")).toBeUndefined();
+
+        // The leak was the app server itself: its scope emptied, and only the peak is left.
+        const own = unitOf(yield* launchCodex(scope, "c"));
+        units.set(own, {
+          activeState: "failed",
+          result: "oom-kill",
+          memoryPeak: scopeMemoryMax("agent", memory.total),
+        });
+        expect((yield* scope.memoryKill("c"))?.capBytes).toBe(
+          scopeMemoryMax("agent", memory.total),
+        );
+        expect(yield* scope.memoryKill("c")).toBeUndefined();
+      }),
+    ),
+  );
+
+  it.effect("sets no cap where a scope cannot die as one unit", () =>
+    withFakeSystemd(
+      ({ scope }) =>
+        Effect.gen(function* () {
+          const launch = yield* scope.wrap({
+            command: "agent",
+            args: [],
+            name: "claude",
+            threadId: "a",
+          });
+          expect(launch.args.filter((arg) => arg.startsWith("--property=MemoryMax="))).toEqual([]);
+        }),
+      { oomPolicy: false },
+    ),
+  );
+
+  it.effect("reports a command's process killed at its cap while its scope remains", () =>
+    withFakeSystemd(({ scope, units, cgroupRoot }) =>
+      Effect.gen(function* () {
+        const unit = unitOf(
+          yield* scope.wrap({
+            command: "agent",
+            args: [],
+            name: "command",
+            memoryCap: "command",
+            survivesRestart: true,
+          }),
+        );
+        exitedAgent(units, cgroupRoot, unit, { populated: true, oomKills: 0 });
+        expect(yield* scope.commandMemoryKill(unit)).toBeUndefined();
+
+        exitedAgent(units, cgroupRoot, unit, { populated: true, oomKills: 1, capOoms: 1 });
+        NodeFS.writeFileSync(NodePath.join(cgroupRoot, unit, "memory.max"), `${12 * GiB}\n`);
+        NodeFS.writeFileSync(NodePath.join(cgroupRoot, unit, "memory.peak"), `${12 * GiB}\n`);
+        expect(yield* scope.commandMemoryKill(unit)).toEqual({
+          scope: "command",
+          capBytes: 12 * GiB,
+          peakBytes: 12 * GiB,
+        });
+
+        // A 10 GB file read reaches the cap many times and reclaims cache; only OOMs count.
+        exitedAgent(units, cgroupRoot, unit, { populated: true, oomKills: 1, capOoms: 0 });
+        expect((yield* scope.commandMemoryKill(unit))?.capBytes).toBeUndefined();
+      }),
+    ),
+  );
 
   it.effect("stops agents a killed server left before startup completes", () =>
     withFakeSystemd(
@@ -637,7 +838,7 @@ describe("AgentScope service", () => {
         units.get(unit)!.activeState = "active";
         yield* scope.stop(unit);
         expect(stopsOf(calls)).toEqual([["--user", "stop", "--no-block", unit]]);
-        expect(yield* scope.oomKilled("a")).toBe(false);
+        expect(yield* scope.memoryKill("a")).toBeUndefined();
       }),
     ),
   );
@@ -668,9 +869,9 @@ describe("AgentScope service", () => {
 
             if (oomPolicy) {
               units.set(unit, { activeState: "failed", result: "oom-kill" });
-              expect(yield* scope.oomKilled("a")).toBe(true);
+              expect(yield* scope.memoryKill("a")).toBeDefined();
               units.delete(unit);
-              expect(yield* scope.oomKilled("a")).toBe(true);
+              expect(yield* scope.memoryKill("a")).toBeDefined();
             }
           }),
         { oomPolicy },

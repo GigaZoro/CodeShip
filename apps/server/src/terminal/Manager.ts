@@ -3008,6 +3008,8 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         command: lookup.success,
         args: candidate.args ?? [],
         name: "terminal",
+        // A shell is the user's own; a cap would kill their work without them asking.
+        memoryCap: "none",
         env: spawnEnv,
         cwd: session.cwd,
         survivesRestart: true,

@@ -24,7 +24,11 @@ import {
   releaseFifoHolder,
   signalProcessGroup,
 } from "@t3tools/shared/processGroup";
-import { AgentScope } from "@t3tools/shared/AgentScope";
+import {
+  AgentScope,
+  type AgentScopeMemoryKill,
+  memoryKillFailure,
+} from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { formatDuration } from "@t3tools/shared/orchestrationTiming";
 import { probeProcess } from "@t3tools/shared/processProbe";
@@ -755,6 +759,11 @@ const make = Effect.gen(function* () {
   >();
   /** Why a cancelled command was cancelled, for its report; a restart before it loses only this. */
   const cancelReasons = new Map<string, string>();
+  /**
+   * Read once a failed exit is settled, before its report, while the holder still keeps the
+   * command's scope and its counters; null when the exit was not a memory kill.
+   */
+  const memoryKills = new Map<string, AgentScopeMemoryKill | null>();
   // Slow probes and stops have separate limits so an unavailable probe cannot starve a deadline.
   const identitySlots = yield* Semaphore.make(2);
   const stopSlots = yield* Semaphore.make(2);
@@ -1344,6 +1353,7 @@ const make = Effect.gen(function* () {
       identityDue.delete(row.task_id);
       checkFailures.delete(row.task_id);
       cancelReasons.delete(row.task_id);
+      memoryKills.delete(row.task_id);
     }
   };
 
@@ -1450,8 +1460,11 @@ const make = Effect.gen(function* () {
       .slice(0, LEFTOVERS_SHOWN)
       .map((process) => `process ${process.pid} (${process.reason})`)
       .join("; ");
+    const memoryKill = row.status === "exited" ? memoryKills.get(row.task_id) : undefined;
+    const memoryFailure = memoryKill ? memoryKillFailure(memoryKill) : undefined;
     const text = [
       ending,
+      ...(memoryFailure === undefined ? [] : [`[${memoryFailure.code}] ${memoryFailure.message}`]),
       ...(row.exit_status_error === null
         ? []
         : [`Its exit status could not be read: ${row.exit_status_error}`]),
@@ -2046,6 +2059,18 @@ const make = Effect.gen(function* () {
       if (prepared === undefined) return;
       const { row: next, cleanup } = prepared;
       if (
+        next.status === "exited" &&
+        next.exit_code !== 0 &&
+        next.reported_at === null &&
+        !windows &&
+        next.unit !== null &&
+        !memoryKills.has(next.task_id)
+      ) {
+        memoryKills.set(next.task_id, (yield* agentScope.commandMemoryKill(next.unit)) ?? null);
+      }
+      if (
+        // A memory kill leaves the command's other processes running in its scope.
+        memoryKills.get(next.task_id) ||
         cleanup === "never-started" ||
         next.status === "stopped" ||
         next.status === "timed_out" ||
@@ -2411,6 +2436,7 @@ const make = Effect.gen(function* () {
       const scoped = yield* agentScope.wrap({
         ...held,
         name: "command",
+        memoryCap: "command",
         env,
         survivesRestart: true,
       });

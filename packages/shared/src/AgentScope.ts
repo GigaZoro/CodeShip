@@ -16,8 +16,13 @@ export interface AgentScopeShape {
      * Falls back to ordinary scope behavior on older systemd.
      */
     readonly shared?: boolean | undefined;
+    /** The scope's memory cap tier; agents are capped unless they opt out with `none`. */
+    readonly memoryCap?: AgentScopeMemoryCap | "none" | undefined;
   }) => Effect.Effect<AgentScopeCommand>;
-  readonly oomKilled: (threadId: string) => Effect.Effect<boolean>;
+  /** Why the thread's scope died for memory, or a shared one killed a process at its cap. */
+  readonly memoryKill: (threadId: string) => Effect.Effect<AgentScopeMemoryKill | undefined>;
+  /** Whether the kernel OOM-killed a process in a command scope that still exists. */
+  readonly commandMemoryKill: (unit: string) => Effect.Effect<AgentScopeMemoryKill | undefined>;
   /**
    * Reaps processes left after the owning agent exits, including setsid
    * descendants outside its process group. Preserves systemd OOM diagnosis.
@@ -46,10 +51,40 @@ export interface AgentScopeCommand {
   readonly unit?: string | undefined;
 }
 
+export type AgentScopeMemoryCap = "agent" | "command";
+
+export interface AgentScopeMemoryKill {
+  /** The scope's launch name, such as `claude` or `command`. */
+  readonly scope: string;
+  /** Set only when the scope died at its own cap, not under host or slice pressure. */
+  readonly capBytes: number | undefined;
+  readonly peakBytes: number | undefined;
+}
+
+const formatGiB = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(1)} GiB`;
+
+/** The typed failure an agent and the UI see instead of a bare SIGKILL or exit 137. */
+export function memoryKillFailure(kill: AgentScopeMemoryKill): {
+  readonly message: string;
+  readonly code: "memory_cap_exceeded" | "oom_kill";
+  readonly retryable?: false;
+} {
+  const peak = kill.peakBytes === undefined ? "" : ` (peak ${formatGiB(kill.peakBytes)})`;
+  return kill.capBytes === undefined
+    ? { message: `Killed: out of memory${peak}.`, code: "oom_kill" }
+    : {
+        message: `Killed: the ${kill.scope} scope exceeded its ${formatGiB(kill.capBytes)} memory cap${peak}.`,
+        code: "memory_cap_exceeded",
+        // The same work hits the same cap again.
+        retryable: false,
+      };
+}
+
 export const AgentScope = Context.Reference<AgentScopeShape>("@t3tools/shared/AgentScope", {
   defaultValue: () => ({
     wrap: ({ command, args }) => Effect.succeed({ command, args }),
-    oomKilled: () => Effect.succeed(false),
+    memoryKill: () => Effect.undefined,
+    commandMemoryKill: () => Effect.undefined,
     stop: () => Effect.void,
     stopCommand: () => Effect.succeed(false),
     kill: () => Effect.succeed(false),
