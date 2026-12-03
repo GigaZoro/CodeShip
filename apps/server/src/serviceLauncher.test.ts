@@ -1,6 +1,6 @@
 import { SERVER_EXIT_CODE_STATE_DIR_OWNED } from "@t3tools/contracts/desktopBootstrap";
 // @effect-diagnostics-next-line nodeBuiltinImport:off - observes the children the launcher spawns with Node built-ins.
-import type * as NodeChildProcess from "node:child_process";
+import * as NodeChildProcess from "node:child_process";
 // @effect-diagnostics-next-line nodeBuiltinImport:off - the free-space probe is a plain Promise callback.
 import * as NodeFS from "node:fs";
 // @effect-diagnostics-next-line nodeBuiltinImport:off - models the service manager reading disk through the launcher's Promise callback.
@@ -1503,6 +1503,17 @@ setInterval(() => {}, 1_000);
         recordPath,
         JSON.stringify({ ...record, startedAt: "1970-01-01T00:00:00Z" }),
       );
+      const startTime =
+        HostProcess.Platform.defaultValue() === "win32"
+          ? "2000-01-01T00:00:00.000Z"
+          : "Sat Jan  1 00:00:00 2000";
+      using _ownerStartTime = vi
+        .spyOn(NodeChildProcess, "execFile")
+        .mockImplementationOnce((...args) => {
+          const callback = args[3];
+          if (typeof callback === "function") callback(null, startTime, "");
+          return new NodeChildProcess.ChildProcess();
+        });
       assert.isFalse(yield* Effect.promise(() => stateDirOwned(root)));
       yield* fs.writeFileString(recordPath, JSON.stringify({ ...record, pid: 2 ** 22 + 1 }));
       assert.isFalse(yield* Effect.promise(() => stateDirOwned(root)));

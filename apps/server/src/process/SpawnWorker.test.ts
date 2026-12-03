@@ -555,21 +555,28 @@ describe("SpawnWorker", () => {
                 ),
             ),
         );
-        const descendant = `require("node:net").connect(Number(process.argv[1]), "127.0.0.1").on("close", () => process.exit())`;
+        const descendant = `require("node:net").connect(Number(process.argv[1]), "127.0.0.1")
+          .on("connect", () => process.send("ready"))
+          .on("close", () => process.exit())`;
         // Detached, as Windows otherwise ends a node process's children when it exits.
         const child = SpawnWorker.spawnPiped(
           process.execPath,
           [
             "-e",
-            `require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(descendant)}, process.argv[1]], { detached: true, stdio: ["ignore", "inherit", "ignore"] });
-             process.exit(0);`,
+            `const descendant = require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(descendant)}, process.argv[1]], { detached: true, stdio: ["ignore", "inherit", "ignore", "ipc"] });
+             descendant.once("error", () => process.exit(1));
+             descendant.once("exit", () => process.exit(1));
+             descendant.once("message", () => process.exit(0));`,
             String(port),
           ],
           {},
         );
-        const exited = new Promise((resolve) => child.once("exit", resolve));
-        yield* Effect.promise(() => Promise.all([exited, connected.promise]));
-        const closed = new Promise((resolve) => child.once("close", resolve));
+        const exited = NodeEvents.EventEmitter.once(child, "exit");
+        const closed = NodeEvents.EventEmitter.once(child, "close");
+        const [code] = yield* Effect.promise(() => exited);
+        expect(code).toBe(0);
+        yield* Effect.promise(() => connected.promise);
+        expect(child.stdout.readableEnded).toBe(false);
         child.stdout.destroy();
         yield* Effect.promise(() => closed);
       }).pipe(Effect.scoped),

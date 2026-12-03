@@ -1,6 +1,6 @@
 const assert = require("node:assert/strict");
 const { execFileSync, spawnSync } = require("node:child_process");
-const { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = require("node:fs");
+const { existsSync, mkdtempSync, readFileSync, rmSync } = require("node:fs");
 const { platform, tmpdir } = require("node:os");
 const { join, resolve } = require("node:path");
 const { test } = require("node:test");
@@ -132,22 +132,22 @@ function recordTag(commitOf, failedFetches = 0) {
     shas.elsewhere = commit("not on main");
     git(work, "push", "--quiet", remote, "HEAD:refs/heads/other");
     git(work, "checkout", "--quiet", "main");
-    // The first fetches fail, and the waits between attempts are skipped. Shell functions in
-    // BASH_ENV beat a PATH shim, whose lookup differs between Windows-style and POSIX-style PATHs.
-    const shims = join(directory, "shims.sh");
-    writeFileSync(
-      shims,
-      `git() { if [ "$1" = fetch ] && [ "$(wc -l < "$FETCHES")" -lt "$FAILED_FETCHES" ]; then echo x >> "$FETCHES"; return 1; fi; "$REAL_GIT" "$@"; }\nsleep() { :; }\n`,
-    );
-    writeFileSync(join(directory, "fetches"), "");
-    const result = spawnSync(bash, ["-c", recordScript], {
+    // Keep retries in this shell so the fixture works with Git Bash's Windows PATH and startup.
+    const shims = `
+git() {
+  if [ "$1" = fetch ] && [ "$FAILED_FETCHES" -gt 0 ]; then
+    FAILED_FETCHES=$((FAILED_FETCHES - 1))
+    return 1
+  fi
+  command git "$@"
+}
+sleep() { :; }
+`;
+    const result = spawnSync(bash, ["-c", shims + recordScript], {
       cwd: work,
       encoding: "utf8",
       env: {
         PATH: process.env.PATH,
-        BASH_ENV: shims.replaceAll("\\", "/"),
-        REAL_GIT: execFileSync(bash, ["-c", "command -v git"], { encoding: "utf8" }).trim(),
-        FETCHES: join(directory, "fetches"),
         FAILED_FETCHES: String(failedFetches),
         HOME: directory,
         TEST_REMOTE: remote,
@@ -161,7 +161,7 @@ function recordTag(commitOf, failedFetches = 0) {
     const tagged = git(directory, "ls-remote", remote, "refs/tags/build/1").split(/\s/)[0];
     return { status: result.status, tagged, shas };
   } finally {
-    rmSync(directory, { recursive: true, force: true });
+    rmSync(directory, { recursive: true, force: true, maxRetries: 5 });
   }
 }
 

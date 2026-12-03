@@ -1393,6 +1393,23 @@ describe("AssetAccess", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
+  it.effect("tracks a preview dependency through equivalent spellings of the page path", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const revisions = yield* WorkspacePreviewRevisions.WorkspacePreviewRevisions;
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped({
+        prefix: "t3-asset-revision-path-",
+      });
+      const entry = { workspaceRoot, entryRelativePath: "index.html" };
+      yield* fs.writeFileString(path.join(workspaceRoot, "index.html"), "<h1>Preview</h1>");
+      const before = yield* revisions.revision(entry);
+      yield* revisions.observe({ ...entry, entryRelativePath: "./index.html" }, "index.css");
+      yield* fs.writeFileString(path.join(workspaceRoot, "index.css"), "h1 { color: red }");
+      expect(yield* revisions.revision(entry)).not.toBe(before);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
   it.effect("moves an HTML preview's revision only for the page and the files it requested", () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;

@@ -20,6 +20,7 @@ import * as NodePath from "@effect/platform-node/NodePath";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it, vi } from "vite-plus/test";
 import { it as effectIt } from "@effect/vitest";
+import { makeFixtureDirectory, removeFixtureDirectory } from "../testUtils/fixtureDirectory.ts";
 import {
   CheckpointScopeId,
   CommandId,
@@ -2343,7 +2344,7 @@ effectIt.live(
       const gitWorkflow = yield* GitWorkflow.GitWorkflowService;
       const driver = yield* GitVcsDriver.GitVcsDriver;
       const root = yield* fileSystem.realPath(
-        yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-recreate-repo-" }),
+        yield* makeFixtureDirectory({ prefix: "t3-recreate-repo-" }),
       );
       const workspaceRoot = path.join(root, "project");
       const originRoot = path.join(root, "origin.git");
@@ -2477,7 +2478,7 @@ effectIt.live(
           }
           yield* fileSystem.rename(request, request + ".released");
         }
-        yield* fileSystem.remove(worktreePath, { recursive: true });
+        yield* removeFixtureDirectory(worktreePath);
         if (scenario === "leftover") {
           yield* fileSystem.makeDirectory(path.join(worktreePath, "node_modules"), {
             recursive: true,
@@ -3176,7 +3177,7 @@ for (const scenario of [
         if (scenario === "removal interrupted with a missing saved file")
           yield* fileSystem.remove(path.join(ignoredDir, "settings"));
         if (scenario === "removal interrupted with a missing saved root")
-          yield* fileSystem.remove(ignoredDir, { recursive: true });
+          yield* removeFixtureDirectory(ignoredDir);
       }
       const partialRestore = scenario.startsWith("partially restored");
       const newlyReleased = isNewThread || scenario.startsWith("released with");
@@ -3211,8 +3212,7 @@ for (const scenario of [
       );
       yield* fileSystem.rename(file, receipt);
       if (!removalInterrupted) yield* git(workspaceRoot, ["worktree", "remove", worktreePath]);
-      if (aliasWithMissingParent)
-        yield* fileSystem.remove(path.dirname(worktreePath), { recursive: true });
+      if (aliasWithMissingParent) yield* removeFixtureDirectory(path.dirname(worktreePath));
       const lineage = !isNewThread
         ? childLineage
         : unrelatedThread
@@ -5242,7 +5242,7 @@ effectIt.effect.each(["cleanup-first", "startup-first"])(
             expect(harness.projection().runs.at(-1)?.status).toBe("running");
           }
           // Both the leaf and the project directory can disappear before a family follow-up begins.
-          yield* fileSystem.remove(path.dirname(canonical), { recursive: true });
+          yield* removeFixtureDirectory(path.dirname(canonical));
           yield* Deferred.succeed(cleanupHeld, undefined);
           if (order === "cleanup-first") yield* Deferred.await(release);
           cleanupFinished = true;
@@ -8256,7 +8256,7 @@ effectIt.effect(
       yield* git(workspaceRoot, ["worktree", "add", "-b", "sibling", sibling]);
 
       // Delete A on disk while still registered; stage B unpinned.
-      yield* fs.remove(worktreePath, { recursive: true });
+      yield* removeFixtureDirectory(worktreePath);
       yield* fs.rename(sibling, windowsRemovalStage(sibling));
 
       const harness = makeLocalCommandHarness({
