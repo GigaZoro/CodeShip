@@ -10156,6 +10156,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
     () =>
       Effect.gen(function* () {
         const store = yield* ProjectionStore.ProjectionStoreV2;
+        const sql = yield* SqlClient.SqlClient;
         const threadId = yield* addRolledBackRecoveryCandidate("limit-refusal-attempts");
         const original = (yield* store.getThreadProjection(threadId)).runs[0]!;
         const now = yield* DateTime.now;
@@ -10402,7 +10403,6 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           snooze: false,
         })).find((row) => row.id === threadId);
         assert.isTrue(afterAttempt2Work?.latestRunWorkDone);
-        const sql = yield* SqlClient.SqlClient;
         yield* sql`DELETE FROM orchestration_v2_projection_turn_items WHERE thread_id = ${threadId}`;
         yield* sql`UPDATE orchestration_v2_projection_threads SET deleted_at = ${DateTime.formatIso(now)} WHERE thread_id = ${threadId}`;
       }),
