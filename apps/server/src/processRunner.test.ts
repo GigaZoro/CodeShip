@@ -91,6 +91,23 @@ const runWith =
     );
 
 describe("runProcess", () => {
+  it.effect("passes approved Windows shell text verbatim to the process spawner", () => {
+    const shell = String.raw`C:\Windows\System32\cmd.exe`;
+    const shellCommand = 'echo create>>"..\\layout marker"';
+    const spawner = makeSpawner((command) =>
+      Effect.sync(() => {
+        expect(command.command).toBe(shellCommand);
+        expect(command.args).toEqual([]);
+        expect(command.options.shell).toBe(shell);
+        return makeHandle({ stdout: "" });
+      }),
+    );
+
+    return runWith(spawner)({ command: shell, args: [], shellCommand }).pipe(
+      Effect.provideService(HostProcess.Platform, "win32"),
+    );
+  });
+
   it.effect("resolves and escapes Windows command shims before spawning", () => {
     const spawner = makeSpawner((command) =>
       Effect.sync(() => {
