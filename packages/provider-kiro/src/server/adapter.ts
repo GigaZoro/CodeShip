@@ -211,7 +211,6 @@ export interface KiroAdapterV2Options {
     EffectAcpErrors.AcpError,
     ChildProcessSpawner.ChildProcessSpawner | SecureRandom.SecureRandom | Scope.Scope
   >;
-  readonly assertComplete?: Effect.Effect<void, EffectAcpErrors.AcpError>;
   readonly testHooks?: Parameters<typeof makeAcpAdapterV2>[0]["testHooks"];
 }
 
@@ -582,7 +581,6 @@ function makeKiroAcpAdapterFlavor(options: KiroAdapterV2Options): AcpAdapterV2Fl
     steering: kiroSteering,
     forkFromTurn: kiroForkFromTurn,
     // Kiro V3 advertises `promptCapabilities.image`; the shared adapter reads it.
-    ...(options.assertComplete === undefined ? {} : { assertComplete: options.assertComplete }),
   };
 }
 

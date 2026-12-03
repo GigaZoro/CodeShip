@@ -1,4 +1,9 @@
-import type { CommandId, ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
+import type {
+  CommandId,
+  ProviderSessionId,
+  ThreadId,
+  TurnItemId,
+} from "@t3tools/contracts/baseSchemas";
 import type {
   OrchestrationV2Command,
   OrchestrationV2DomainEvent,
@@ -44,6 +49,10 @@ export type OrchestratorV2ScenarioStep =
   | {
       readonly type: "await";
       readonly key: string;
+    }
+  | {
+      readonly type: "close_provider_session";
+      readonly threadId: ThreadId;
     }
   | {
       readonly type: "await_all";
@@ -258,6 +267,7 @@ export function runOrchestratorV2Scenario(
   options: {
     readonly replayGate?: ProviderReplayGate;
     readonly afterSteps?: Effect.Effect<void>;
+    readonly closeProviderSession?: (id: ProviderSessionId) => Effect.Effect<void, Error>;
   } = {},
 ): Effect.Effect<
   OrchestratorV2ScenarioResult,
@@ -780,6 +790,28 @@ export function runOrchestratorV2Scenario(
           case "await":
             yield* awaitDispatch(step.key);
             break;
+          case "close_provider_session": {
+            const projection = yield* orchestrator.getThreadProjection(step.threadId);
+            const providerSessionId = projection.providerThreads.find(
+              (thread) => thread.id === projection.thread.activeProviderThreadId,
+            )?.providerSessionId;
+            if (providerSessionId == null || options.closeProviderSession === undefined) {
+              return yield* new OrchestratorV2ScenarioStepError({
+                scenario: scenario.name,
+                step: `close_provider_session:${step.threadId}:missing_session_or_closer`,
+              });
+            }
+            yield* options.closeProviderSession(providerSessionId).pipe(
+              Effect.mapError(
+                (error) =>
+                  new OrchestratorV2ScenarioStepError({
+                    scenario: scenario.name,
+                    step: `close_provider_session:${step.threadId}:${error.message}`,
+                  }),
+              ),
+            );
+            break;
+          }
           case "await_all":
             for (const key of Array.from(backgroundDispatches.keys())) {
               yield* awaitDispatch(key);

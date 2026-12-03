@@ -274,6 +274,9 @@ export type OrchestratorFixtureInputStep =
       readonly releasesProviderSession?: boolean;
     }
   | {
+      readonly type: "close_provider_session";
+    }
+  | {
       /** Picks another model of the same provider instance; later messages use it. */
       readonly type: "set_model";
       readonly model: string;
@@ -894,6 +897,9 @@ export function materializeFixtureInput(input: {
               ? { awaitProviderSessionRelease: ids.threadId }
               : {}),
           });
+          break;
+        case "close_provider_session":
+          steps.push({ type: "close_provider_session", threadId: ids.threadId });
           break;
         case "set_model":
           modelSelection = { ...input.modelSelection, model: step.model };

@@ -90,7 +90,6 @@ export interface AcpRegistryAdapterV2Options {
     ChildProcessSpawner.ChildProcessSpawner | SecureRandom.SecureRandom | Scope.Scope
   >;
   readonly continuationRequests?: Parameters<typeof makeAcpAdapterV2>[0]["continuationRequests"];
-  readonly assertComplete?: Effect.Effect<void, EffectAcpErrors.AcpError>;
 }
 
 // Mistral Vibe's application rate-limit code, outside ACP.
@@ -411,7 +410,6 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
           withRuntimeStartup: <A, E, R>(effect: Effect.Effect<A, E, R>) =>
             runtimeCoordinator.withForegroundStartup(startupKey, effect),
         }),
-    ...(options.assertComplete === undefined ? {} : { assertComplete: options.assertComplete }),
   };
   return yield* makeAcpAdapterV2({
     instanceId: options.instanceId,

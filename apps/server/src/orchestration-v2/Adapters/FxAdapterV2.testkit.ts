@@ -8,11 +8,8 @@ import {
 } from "@t3tools/provider-fx/testing";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as Effect from "effect/Effect";
-import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
-import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
-import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { resolveSelfInvocation } from "@t3tools/shared/nodeRuntime";
 
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -24,8 +21,7 @@ import {
   type AcpReplayTranscript,
   AcpReplayTranscriptDecodeError,
   decodeAcpReplayTranscript,
-  makeAcpReplayCompletenessAssertion,
-  makeAcpReplayRuntime,
+  makeScopedAcpReplayRuntime,
 } from "./AcpAdapterV2.testkit.ts";
 
 const DEFAULT_FX_SETTINGS = Schema.decodeSync(FxSettings)({});
@@ -41,35 +37,17 @@ function layerFxProviderAdapterRegistryReplay(
 
   return ProviderAdapterRegistry.layerFromAdaptersEffect(
     Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const replayGate = options.replayGate;
-      const replayDir = yield* fileSystem
-        .makeTempDirectoryScoped({
-          prefix: `t3-orchestration-v2-fx-replay-${transcript.scenario}-`,
-        })
-        .pipe(Effect.orDie);
-      const statusPath = path.join(replayDir, "status.json");
-      const scriptPath = yield* path
-        .fromFileUrl(new URL("../../../scripts/acp-replay-agent.ts", import.meta.url))
-        .pipe(Effect.orDie);
+      const makeRuntime = yield* makeScopedAcpReplayRuntime(transcript, {
+        ...(replayGate === undefined ? {} : { replayGate }),
+        cancelBehavior: FX_ACP_CANCEL_BEHAVIOR,
+      });
       const adapter = yield* makeFxAdapterV2({
         instanceId: FX_INSTANCE_ID,
         settings: DEFAULT_FX_SETTINGS,
         environment: {},
         selfInvocation: yield* resolveSelfInvocation(),
-        makeRuntime: (runtimeInput) =>
-          makeAcpReplayRuntime({
-            transcript,
-            statusPath,
-            scriptPath,
-            childProcessSpawner,
-            fileSystem,
-            cancelBehavior: FX_ACP_CANCEL_BEHAVIOR,
-            ...(replayGate === undefined ? {} : { replayGate }),
-          })(runtimeInput),
-        assertComplete: makeAcpReplayCompletenessAssertion(fileSystem, statusPath, transcript),
+        makeRuntime,
         ...(replayGate === undefined
           ? {}
           : {

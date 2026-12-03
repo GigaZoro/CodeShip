@@ -177,7 +177,6 @@ export interface GrokAdapterV2Options {
     EffectAcpErrors.AcpError,
     ChildProcessSpawner.ChildProcessSpawner | SecureRandom.SecureRandom | Scope.Scope
   >;
-  readonly assertComplete?: Effect.Effect<void, EffectAcpErrors.AcpError>;
 }
 
 const registerGrokAcpExtensions: NonNullable<AcpAdapterV2Flavor["registerExtensions"]> = ({
@@ -463,7 +462,6 @@ export function makeGrokAcpAdapterFlavor(
     isProviderWakeNotification: isXAiTaskCompletedWakeNotification,
     deferFinalizeForBackgroundWork: true,
     enablePostSettleContinuation: true,
-    ...(options.assertComplete === undefined ? {} : { assertComplete: options.assertComplete }),
   };
 }
 

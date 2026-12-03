@@ -15,10 +15,12 @@ import {
 import { type ProviderInstanceId, ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import type * as DateTime from "effect/DateTime";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
@@ -254,6 +256,42 @@ export function makeAcpReplayRuntime(input: {
       );
     });
 }
+
+export const makeScopedAcpReplayRuntime = Effect.fn("makeScopedAcpReplayRuntime")(function* (
+  transcript: AcpReplayTranscript,
+  options: Pick<
+    Parameters<typeof makeAcpReplayRuntime>[0],
+    "replayGate" | "cancelBehavior" | "cancelMeta" | "initializeMeta"
+  > = {},
+) {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const replayDir = yield* (
+    fileSystem
+      .makeTempDirectoryScoped({
+        prefix: `t3-orchestration-v2-${transcript.provider}-replay-${transcript.scenario}-`,
+      })
+      // Windows filesystem cleanup can retry after the scenario's test clock stops advancing.
+      .pipe(Effect.provideService(Clock.Clock, Clock.Clock.defaultValue()), Effect.orDie)
+  );
+  const scriptPath = yield* path
+    .fromFileUrl(new URL("../../../scripts/acp-replay-agent.ts", import.meta.url))
+    .pipe(Effect.orDie);
+  const statusPath = path.join(replayDir, "status.json");
+  // Verify after session shutdown, which catches per-session finalizer failures.
+  yield* Effect.addFinalizer(() =>
+    makeAcpReplayCompletenessAssertion(fileSystem, statusPath, transcript).pipe(Effect.orDie),
+  );
+  return makeAcpReplayRuntime({
+    ...options,
+    transcript,
+    statusPath,
+    scriptPath,
+    childProcessSpawner,
+    fileSystem,
+  });
+});
 
 export function makeTurnInput(input: {
   readonly threadId: ThreadId;
