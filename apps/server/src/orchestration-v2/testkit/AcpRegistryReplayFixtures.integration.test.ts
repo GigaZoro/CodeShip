@@ -6,7 +6,6 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import * as Stream from "effect/Stream";
 import { TestClock } from "effect/testing";
 
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -21,7 +20,10 @@ import {
   readReplayFixtureTranscript,
   runReplayFixture,
 } from "./ProviderReplayFixtures.ts";
-import { layerProviderReplay } from "./ProviderReplayHarness.ts";
+import {
+  layerProviderReplay,
+  runOrchestratorV2ProviderReplayScenario,
+} from "./ProviderReplayHarness.ts";
 import { materializeReplayTranscriptRuntimeInstructions } from "./ReplayRuntimeInstructions.ts";
 
 describe("ACP registry replay fixtures", () => {
@@ -105,10 +107,15 @@ describe("ACP registry replay fixtures", () => {
       const materialized = yield* materializeFixtureInput({
         scenario: name,
         fixtureInput: {
-          steps: Array.from({ length: testCase.firstTurn ? 2 : 1 }, () => ({
-            type: "message" as const,
-            text: SIMPLE_PROMPT,
-          })),
+          steps: [
+            { type: "message", text: SIMPLE_PROMPT },
+            ...(testCase.firstTurn
+              ? ([
+                  { type: "set_model", model: rejectedModel },
+                  { type: "message", text: SIMPLE_PROMPT },
+                ] as const)
+              : []),
+          ],
         },
         driver: ProviderDriverKind.make("acpRegistry"),
         modelSelection: {
@@ -127,78 +134,52 @@ describe("ACP registry replay fixtures", () => {
         ),
         runtimePolicyOverride: { cwd: yield* scratchWorkspace(name) },
       };
-      yield* Effect.gen(function* () {
-        const orchestrator = yield* Orchestrator.OrchestratorV2;
-        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
-        for (const [index, command] of materialized.commands.entries()) {
-          const isFirstTurn =
-            testCase.firstTurn && command.type === "message.dispatch" && index === 1;
-          yield* orchestrator.dispatch(
-            command.type === "message.dispatch" && !isFirstTurn
-              ? { ...command, modelSelection }
-              : command,
-          );
-          if (isFirstTurn) {
-            // Wait for the committed terminal event before switching models.
-            const finished = yield* orchestrator.streamStoredEvents.pipe(
-              Stream.filter(
-                ({ event }) =>
-                  event.type === "run.updated" &&
-                  (event.payload.status === "completed" || event.payload.status === "failed"),
-              ),
-              Stream.runHead,
-            );
-            assert.isTrue(
-              Option.isSome(finished) &&
-                finished.value.event.type === "run.updated" &&
-                finished.value.event.payload.status === "completed",
-            );
-          }
-        }
-        if (testCase.firstTurn) {
-          yield* orchestrator.streamStoredEvents.pipe(
-            Stream.filter(
-              ({ event }) => event.type === "run.updated" && event.payload.status === "failed",
+      const threadId = materialized.projectionThreadIds[0]!;
+      const projection = testCase.firstTurn
+        ? (yield* runOrchestratorV2ProviderReplayScenario(
+            scenario,
+            AcpRegistryOrchestratorReplayHarness,
+            { inMemoryCheckpoints: true },
+          )).projections.get(threadId)
+        : yield* Effect.gen(function* () {
+            const orchestrator = yield* Orchestrator.OrchestratorV2;
+            const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+            for (const command of materialized.commands) {
+              yield* orchestrator.dispatch(command);
+            }
+            // Failed opens retry on the outbox schedule. Advance to each recorded
+            // deadline, draining effects instead of polling the projection.
+            for (let attempt = 0; attempt < 10; attempt++) {
+              yield* worker.drain();
+              const next = yield* worker.nextClaimableAt();
+              if (Option.isNone(next)) break;
+              const now = yield* DateTime.now;
+              yield* TestClock.adjust(
+                Math.max(0, DateTime.toEpochMillis(next.value) - DateTime.toEpochMillis(now)),
+              );
+            }
+            return yield* orchestrator.getThreadProjection(threadId);
+          }).pipe(
+            Effect.provide(
+              layerProviderReplay(scenario, AcpRegistryOrchestratorReplayHarness, {
+                runEffectWorker: false,
+                inMemoryCheckpoints: true,
+              }),
             ),
-            Stream.runHead,
           );
-        } else {
-          // Failed opens retry on the outbox schedule. Advance to each recorded
-          // deadline, draining effects instead of polling the projection.
-          for (let attempt = 0; attempt < 10; attempt++) {
-            yield* worker.drain();
-            const next = yield* worker.nextClaimableAt();
-            if (Option.isNone(next)) break;
-            const now = yield* DateTime.now;
-            yield* TestClock.adjust(
-              Math.max(0, DateTime.toEpochMillis(next.value) - DateTime.toEpochMillis(now)),
-            );
-          }
-        }
-        const projection = yield* orchestrator.getThreadProjection(
-          materialized.projectionThreadIds[0]!,
-        );
-        assert.deepEqual(
-          projection.runs.map((run) => run.status),
-          testCase.firstTurn ? ["completed", "failed"] : ["failed"],
-        );
-        const errors = projection.turnItems.filter((item) => item.type === "error");
-        assert.lengthOf(errors, 1);
-        assert.equal(errors[0]?.failure.class, "provider_error");
-        assert.equal(
-          errors[0]?.failure.message,
-          testCase.code === -32602
-            ? 'The agent did not accept the model "replay-model-b". Choose another model for this provider, then retry.'
-            : "The provider needs you to sign in. Sign in from its provider settings or with its own CLI or app, then retry the turn.",
-        );
-      }).pipe(
-        Effect.provide(
-          layerProviderReplay(scenario, AcpRegistryOrchestratorReplayHarness, {
-            runEffectWorker: testCase.firstTurn,
-            // This replay checks ACP model writes; it does not need real Git checkpoints.
-            inMemoryCheckpoints: true,
-          }),
-        ),
+      assert.isDefined(projection);
+      assert.deepEqual(
+        projection.runs.map((run) => run.status),
+        testCase.firstTurn ? ["completed", "failed"] : ["failed"],
+      );
+      const errors = projection.turnItems.filter((item) => item.type === "error");
+      assert.lengthOf(errors, 1);
+      assert.equal(errors[0]?.failure.class, "provider_error");
+      assert.equal(
+        errors[0]?.failure.message,
+        testCase.code === -32602
+          ? 'The agent did not accept the model "replay-model-b". Choose another model for this provider, then retry.'
+          : "The provider needs you to sign in. Sign in from its provider settings or with its own CLI or app, then retry the turn.",
       );
     }).pipe(
       Effect.scoped,
