@@ -6,6 +6,7 @@ import {
   T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH,
   T3_CODE_ORCHESTRATION_INSTRUCTIONS,
   auditAutoRoster,
+  AUTO_BRIEF_ROSTER_MARKER,
   autoCoordinatorInstructions,
   activeAutoCoordinatorBlock,
   autoModePromptBlock,
@@ -264,7 +265,7 @@ describe("autoCoordinatorInstructions", () => {
       expect(brief).toContain("review the diff yourself on your Settings primary, Custom Primary");
       expect(brief).toContain(claude ? "effort xhigh" : "reasoningEffort ultra");
       expect(brief).not.toContain("fresh native subagent");
-      expect(brief).toContain("choose the best model for each task from either Claude or Codex");
+      expect(brief).toContain("Providers: either Claude or Codex.");
       expect(brief).not.toContain("incomplete");
       // The other provider's reviewer comes first, and this provider's takes over when it cannot run.
       expect(
@@ -432,6 +433,25 @@ it("advertises native effort only when the harness supports it", () => {
   expect(managedClaude).toContain("effort low, brutal:");
 });
 
+it("keeps the brief prefix byte-identical when only roster and quota state change", () => {
+  const prefix = (brief: string) => brief.slice(0, brief.indexOf(AUTO_BRIEF_ROSTER_MARKER));
+  const full = autoCoordinatorInstructions(input)!;
+  expect(full).toContain(AUTO_BRIEF_ROSTER_MARKER);
+  const drained = autoCoordinatorInstructions({
+    ...input,
+    primary: { model: "other-primary" },
+    otherReviewer: undefined,
+    ownReviewer: undefined,
+    otherProviders: [],
+  })!;
+  expect(drained).not.toBe(full);
+  expect(prefix(drained)).toBe(prefix(full));
+  const peers = [{ driver: ProviderDriverKind.make("codex"), providerInstanceId: "a", model: "m" }];
+  expect(prefix(autoCoordinatorInstructions({ ...input, quotaPeers: peers })!)).toBe(
+    prefix(autoCoordinatorInstructions({ ...input, quotaPeers: [] })!),
+  );
+});
+
 it("leaves the brief untagged and wraps it once for the prompt", () => {
   const brief = autoCoordinatorInstructions(input)!;
   expect(brief).not.toContain("<t3_auto_mode>");
@@ -561,7 +581,7 @@ it("lists paired and Antigravity targets via delegate_task, keeps Antigravity Cl
       },
     ],
   })!;
-  expect(brief).toContain("from Claude, Codex, or Antigravity.");
+  expect(brief).toContain("Providers: Claude, Codex, or Antigravity.");
   expect(brief.indexOf("- Codex via `delegate_task`")).toBeLessThan(
     brief.indexOf("- Antigravity via `delegate_task`"),
   );
@@ -932,7 +952,7 @@ describe("AB#7422 cross-provider coordination instructions", () => {
       "A review returns its critique once and does not spawn another review.",
     );
     if (coord.driver === "antigravity" && peerCount === 0) {
-      expect(brief).toContain("from Antigravity.");
+      expect(brief).toContain("Providers: Antigravity.");
       expect(brief).not.toContain("either Claude or Codex");
     }
     for (const activePeer of activePeers) {
@@ -1002,7 +1022,7 @@ describe("AB#7422 cross-provider coordination instructions", () => {
     expect(brief).toContain("Auto: coordinate as Fixture Pro.");
     expect(brief).toContain("Use `delegate_task` for delegated work and independent review.");
     expect(brief).toContain("ag_main");
-    expect(brief).toContain("from either fixture4 or Antigravity.");
+    expect(brief).toContain("Providers: either fixture4 or Antigravity.");
   });
 
   it("delivers Auto instructions through t3AcpPromptWithInstructions, preserves slash commands, and restores after reset", () => {

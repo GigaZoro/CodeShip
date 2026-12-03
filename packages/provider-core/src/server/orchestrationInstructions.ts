@@ -190,6 +190,13 @@ export function auditAutoRoster<M extends AutoBriefModel>(
   return { launchable, issues };
 }
 
+/**
+ * Everything before this line depends only on the thread's driver, model and worker policy, so a
+ * provider's prompt cache keeps hitting it. The roster, quota-driven reviewers and Settings primary
+ * follow it; keep new volatile state below, never above.
+ */
+export const AUTO_BRIEF_ROSTER_MARKER = "Roster (can change between turns):";
+
 /** Codex delivers the brief as an additionalContext entry under this key and wraps it in the same tag. */
 export const AUTO_MODE_CONTEXT_KEY = "t3_auto_mode";
 
@@ -266,13 +273,14 @@ export function autoCoordinatorInstructions(input: {
     return [
       `Coordinate this Auto turn on ${input.model}. Handle simple requests directly.`,
       "For cross-provider work use delegate_task. Follow the requested roles and independent rounds. Keep any named model, provider or effort. When the role supplies its model and no target was requested, pass the role without a target.",
+      "Use orchestrator_capabilities to search for other models and their native options. Wait for the delegated results before using them.",
+      AUTO_BRIEF_ROSTER_MARKER,
       ...(targets.length === 0
         ? []
         : [
             `Eligible peer targets, in this driver order: ${listed.map(({ peer }) => peer.driver).join(", ")}.`,
             ...targets,
           ]),
-      "Use orchestrator_capabilities to search for other models and their native options. Wait for the delegated results before using them.",
       review,
     ].join("\n");
   }
@@ -460,14 +468,17 @@ export function autoCoordinatorInstructions(input: {
     const choice = formatProviderChoice(choiceNames);
     const workerGuidance =
       input.workerPolicy === "task-aware"
-        ? `Honor user and skill pins. Keep tiny or tightly coupled work inline; otherwise choose the best model for each task from ${choice}, the cheapest capable one available to the tool. Use low effort for a known edit, medium for a bounded feature and higher for competing causes or interacting invariants, when offered. Check missing evidence first. Include goal, files, prior decisions and checks in the brief.`
-        : `Honor user and skill pins. Do tiny requests yourself; otherwise choose the best model for each task from ${choice}. Use the cheapest capable model and match effort to complexity when offered (\`low\` for searches, mechanical edits, checks; \`medium\` for ordinary features, fixes, tests; \`high\` only for subtle bugs, architecture, reviews). Keep judgment, subtle bugs and review. Brief workers with the goal, files, prior decisions and checks.`;
+        ? `Honor user and skill pins. Keep tiny or tightly coupled work inline; otherwise choose the best model for each task from the roster below, the cheapest capable one available to the tool. Use low effort for a known edit, medium for a bounded feature and higher for competing causes or interacting invariants, when offered. Check missing evidence first. Include goal, files, prior decisions and checks in the brief.`
+        : `Honor user and skill pins. Do tiny requests yourself; otherwise choose the best model for each task from the roster below. Use the cheapest capable model and match effort to complexity when offered (\`low\` for searches, mechanical edits, checks; \`medium\` for ordinary features, fixes, tests; \`high\` only for subtle bugs, architecture, reviews). Keep judgment, subtle bugs and review. Brief workers with the goal, files, prior decisions and checks.`;
     const bodyLines = [...sections, ...kept.map(({ text }) => text)];
     const bodyBlock = bodyLines.length === 0 ? "" : `\n${bodyLines.join("\n")}`;
     return `Auto: coordinate as ${input.models.find((model) => model.slug === input.model)?.name ?? input.model}. ${workerGuidance}${configuredRoles}
-- ${nativeLaunch}${bodyBlock}
-- For non-trivial code changes, review the diff yourself on your Settings primary, ${primary}.${review}${reviewNonRecursive} Skip independent review only for trivial, low-risk edits (typos, docs, comments; never auth, data, money, or concurrency changes).
-- ${recovery}${cut ? "\n- More accounts and models: call `orchestrator_capabilities`." : ""}`;
+- ${nativeLaunch}
+- Skip independent review only for trivial, low-risk edits (typos, docs, comments; never auth, data, money, or concurrency changes).
+- ${recovery}
+${AUTO_BRIEF_ROSTER_MARKER}
+- Providers: ${choice}.${bodyBlock}
+- For non-trivial code changes, review the diff yourself on your Settings primary, ${primary}.${review}${reviewNonRecursive}${cut ? "\n- More accounts and models: call `orchestrator_capabilities`." : ""}`;
   };
   // The review instructions close the brief, so shrink oversized provider catalogs first (keeping
   // at least one model per eligible provider) before dropping trailing duplicate or extra sections
