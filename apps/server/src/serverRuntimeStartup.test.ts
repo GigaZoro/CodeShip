@@ -3,6 +3,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { ProjectId, CommandId, EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { ProviderInstanceId, ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import type { ServerLifecycleStreamEvent } from "@t3tools/contracts/server";
+import type { ServerSelfUpdateOutcome } from "@t3tools/contracts/serverUpdate";
 import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import { DEFAULT_SIGNAL_EXPORT } from "@t3tools/shared/observability";
 import * as OtelEnvironment from "@t3tools/shared/otelEnvironment";
@@ -58,6 +59,7 @@ type BootstrapScenario =
 const makeStartupDependencies = Effect.fn("test.make_startup_dependencies")(function* (
   scenario: BootstrapScenario,
   machineReboot?: (steps: Array<string>) => Layer.Layer<MachineReboot.MachineReboot>,
+  updateOutcome?: ServerSelfUpdateOutcome,
 ) {
   const steps: Array<string> = [];
   const projectId = ProjectId.make("bootstrap-project");
@@ -213,7 +215,8 @@ const makeStartupDependencies = Effect.fn("test.make_startup_dependencies")(func
       managed: false,
       protocol: undefined,
       settledOutcome: undefined,
-      prepareTrial: () => Effect.sync(() => steps.push("prepare trial")).pipe(Effect.as(undefined)),
+      prepareTrial: () =>
+        Effect.sync(() => steps.push("prepare trial")).pipe(Effect.as(updateOutcome)),
     }),
     Layer.mock(GitVcsDriver.GitVcsDriver)({}),
     Layer.mock(AnalyticsService.AnalyticsService)({}),
@@ -268,29 +271,43 @@ it.effect.each([
 describe("a reboot after an automatic update", () => {
   /** Runs `check` while startup runs with the reboot the installing update left. */
   const startWithReboot = Effect.fn("test.start_with_reboot")(function* (
-    reboot: { readonly pending: boolean; readonly afterInstall: boolean },
+    reboot: {
+      readonly pending: boolean;
+      readonly afterInstall: boolean;
+      /** The launcher's answer to this start. */
+      readonly outcome?: ServerSelfUpdateOutcome;
+    },
     check: (startup: {
       readonly steps: ReadonlyArray<string>;
+      readonly outcomes: ReadonlyArray<ServerSelfUpdateOutcome | undefined>;
       readonly ready: Fiber.Fiber<void, ServerRuntimeStartup.ServerRuntimeStartupError>;
     }) => Effect.Effect<void, ServerRuntimeStartup.ServerRuntimeStartupError>,
   ) {
     const asked = yield* Deferred.make<void>();
-    const { dependencies, steps } = yield* makeStartupDependencies("disabled-codex", (steps) =>
-      Layer.mock(MachineReboot.MachineReboot)({
-        rebootPending: Effect.succeed(reboot.pending),
-        rebootAfterInstall: Effect.sync(() => steps.push("reboot after install")).pipe(
-          Effect.andThen(Deferred.succeed(asked, undefined)),
-          Effect.as(reboot.afterInstall),
-        ),
-        cancelRebootAfterUpdate: Effect.sync(() => steps.push("withdraw reboot")),
-      }),
+    const outcomes: Array<ServerSelfUpdateOutcome | undefined> = [];
+    const { dependencies, steps } = yield* makeStartupDependencies(
+      "disabled-codex",
+      (steps) =>
+        Layer.mock(MachineReboot.MachineReboot)({
+          rebootPending: Effect.succeed(reboot.pending),
+          rebootAfterInstall: (outcome) =>
+            Effect.sync(() => {
+              steps.push("reboot after install");
+              outcomes.push(outcome);
+            }).pipe(
+              Effect.andThen(Deferred.succeed(asked, undefined)),
+              Effect.as(reboot.afterInstall),
+            ),
+          cancelRebootAfterUpdate: Effect.sync(() => steps.push("withdraw reboot")),
+        }),
+      reboot.outcome,
     );
     return yield* Effect.gen(function* () {
       const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
       yield* startup.markHttpListening;
       const ready = yield* Effect.forkChild(startup.awaitCommandReady);
       yield* Deferred.await(asked);
-      yield* check({ steps, ready });
+      yield* check({ steps, outcomes, ready });
     }).pipe(
       Effect.provide(ServerRuntimeStartup.layerWithOptions().pipe(Layer.provide(dependencies))),
       Effect.provideService(ServerActivation, Effect.never),
@@ -324,6 +341,21 @@ describe("a reboot after an automatic update", () => {
       }),
     ),
   );
+
+  it.effect("asks for the reboot with the launcher's answer to this start", () => {
+    const outcome: ServerSelfUpdateOutcome = {
+      id: "update-1",
+      fromVersion: "0.0.1",
+      targetVersion: "0.0.2",
+      status: "committed",
+    };
+    return startWithReboot({ pending: true, afterInstall: false, outcome }, ({ outcomes, ready }) =>
+      Effect.gen(function* () {
+        yield* Fiber.join(ready);
+        assert.deepEqual(outcomes, [outcome]);
+      }),
+    );
+  });
 
   it.effect("waits for the reboot, then withdraws it and starts the held work", () =>
     startWithReboot({ pending: true, afterInstall: true }, ({ steps, ready }) =>
