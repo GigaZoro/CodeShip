@@ -14,6 +14,7 @@ import type {
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import { type ThreadIntent, passiveIntentOf, passiveIntentOfTag } from "@t3tools/contracts/repoCap";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import { modelSelectionCommandType } from "@t3tools/shared/model";
 import { topOfPinnedRunOrderKey } from "@t3tools/shared/pinOrderKey";
 
@@ -42,6 +43,9 @@ import { queuedRunsInDeliveryOrder } from "../../../orchestration-v2/QueuedRunOr
 import { rejectionText } from "../../../orchestration-v2/runOutput.ts";
 import { ThreadToolkit } from "./tools.ts";
 import { SettlementRequests } from "../../../peer/SettlementRequests.ts";
+import * as CommandRunner from "../../../commandRunner/CommandRunner.ts";
+import * as GitWorkflowService from "../../../git/GitWorkflowService.ts";
+import { settleRefusals, type SettleGateUnmergedWork } from "../../settleGate.ts";
 
 function queueEntry(
   projection: Pick<OrchestrationV2ThreadProjection, "runs" | "messages">,
@@ -204,6 +208,45 @@ const required = <A>(value: A | undefined, name: string) =>
 const writesThread = <P extends { readonly threadId?: ThreadId | undefined }, A, E, R>(
   handle: (params: P) => Effect.Effect<A, E, R>,
 ) => McpToolAccess.writesThreads((params: P) => [params.threadId], handle);
+
+/** What the server holds about the thread's outcome, read where the agent's own report cannot change it. */
+const refuseUnverifiedSettle = Effect.fn("mcp.refuseUnverifiedSettle")(function* (
+  thread: OrchestrationV2AppThread,
+) {
+  // Optional in the toolkit's context so it stays light; absent means nothing can be verified, so refuse.
+  const gitWorkflow = Option.getOrUndefined(
+    yield* Effect.serviceOption(GitWorkflowService.GitWorkflowService),
+  );
+  const runner = Option.getOrUndefined(yield* Effect.serviceOption(CommandRunner.CommandRunner));
+  if (gitWorkflow === undefined || runner === undefined)
+    return yield* new OrchestratorMcpFailure({
+      code: "orchestration_error",
+      message: "Not settled: the server cannot verify this thread's work right now. Try again.",
+    });
+  const unmergedWork: SettleGateUnmergedWork =
+    thread.worktreePath === null
+      ? null
+      : yield* gitWorkflow.unmergedWork({ cwd: thread.worktreePath }).pipe(
+          Effect.map(({ unmergedCommitCount, changedFileCount }) => ({
+            unmergedCommitCount,
+            changedFileCount,
+          })),
+          Effect.catch((error) =>
+            Effect.succeed({ checkFailed: error instanceof Error ? error.message : String(error) }),
+          ),
+        );
+  const receipts = yield* runner.receipts(thread.id, 100);
+  const reasons = settleRefusals({
+    codeOutcome: thread.worktreePath !== null && !isNonImplementationThread(thread),
+    unmergedWork,
+    receipts,
+  });
+  if (reasons.length > 0)
+    return yield* new OrchestratorMcpFailure({
+      code: "invalid_request",
+      message: `Not settled: ${reasons.join(" ")} Unsettled work stays active; settle again once it is done.`,
+    });
+});
 
 export const layer = McpToolAccess.toLayer(ThreadToolkit, {
   t3_request_settlement: McpToolAccess.writes(
@@ -565,6 +608,7 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
       const { threads, projection, caller } = yield* readThread(input.threadId);
       const common = { commandId: yield* newCommandId(), threadId: projection.thread.id };
       if (input.action === "settle" || input.action === "archive") {
+        if (input.action === "settle") yield* refuseUnverifiedSettle(projection.thread);
         return yield* threads
           .organizeThread({
             ...common,

@@ -67,6 +67,7 @@ import * as PreviewBrowser from "../../preview/PreviewBrowser.ts";
 import * as ProjectService from "../../project/ProjectService.ts";
 import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
 import * as SecretRequests from "../../secrets/SecretRequests.ts";
+import * as GitWorkflowService from "../../git/GitWorkflowService.ts";
 import * as CommandRunner from "../../commandRunner/CommandRunner.ts";
 import * as RemoteDelegation from "../../peer/RemoteDelegation.ts";
 import * as RepoConcurrencyAdmission from "../../peer/RepoConcurrencyAdmission.ts";
@@ -1213,6 +1214,100 @@ it.effect("rejects an unknown organize target instead of archiving the calling t
     ),
   );
 });
+
+const settleThreadLayer = (dispatched: Array<unknown>) =>
+  layerThreadToolkit.pipe(
+    Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+    Layer.provide(NodeCrypto.layer),
+    Layer.provide(
+      Layer.mock(ThreadManagement.ThreadManagementService)({
+        getThreadShell: (id) => Effect.succeed(McpToolAccessTestkit.liveThreadShell(id)),
+        getProjectThreadRecords: ({ threadId: id }) =>
+          Effect.succeed(
+            McpToolAccessTestkit.idleThreadProjection({
+              ...McpToolAccessTestkit.liveThreadShell(id),
+              worktreePath: "/work/tree",
+            }),
+          ),
+        listActiveShellIndex: () => Effect.succeed([]),
+        getShellSnapshot: () => Effect.succeed({ threads: [] } as never),
+        organizeThread: () => Effect.succeed({ sequence: 1 }),
+        dispatch: (command) => {
+          dispatched.push(command);
+          return Effect.succeed({ sequence: 1 } as never);
+        },
+      }),
+    ),
+  );
+
+const settleFacts = (facts: {
+  readonly unmerged: number;
+  readonly receipts: ReadonlyArray<{ command: string; exitCode: number }>;
+}) =>
+  Layer.mergeAll(
+    Layer.mock(GitWorkflowService.GitWorkflowService)({
+      unmergedWork: () =>
+        Effect.succeed({
+          refName: null,
+          changedFileCount: 0,
+          unmergedCommitCount: facts.unmerged,
+        } as never),
+    }),
+    Layer.mock(CommandRunner.CommandRunner)({
+      receipts: () =>
+        Effect.succeed(
+          facts.receipts.map((receipt) => ({ ...receipt, status: "exited" as const })) as never,
+        ),
+    }),
+  );
+
+const settleCall = Effect.gen(function* () {
+  const server = yield* McpServer.McpServer;
+  return yield* server
+    .callTool({ name: "t3_thread_organize", arguments: { action: "settle" } })
+    .pipe(
+      Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+      Effect.provideService(McpSchema.McpServerClient, client),
+    );
+});
+
+it.effect("refuses to settle when the server cannot verify the thread's work", () =>
+  Effect.gen(function* () {
+    const dispatched: Array<unknown> = [];
+    const result = yield* settleCall.pipe(Effect.provide(settleThreadLayer(dispatched)));
+    expect(result.isError).toBe(true);
+    expect(JSON.stringify(result.content)).toContain("Not settled");
+    expect(dispatched).toEqual([]);
+  }),
+);
+
+it.effect.each([
+  [
+    "unmerged work",
+    { unmerged: 2, receipts: [{ command: "vp run check:changed", exitCode: 0 }] },
+    false,
+  ],
+  [
+    "a failed newest check",
+    { unmerged: 0, receipts: [{ command: "vp run check:changed", exitCode: 1 }] },
+    false,
+  ],
+  ["no check receipt", { unmerged: 0, receipts: [] }, false],
+  [
+    "landed work with a passing check",
+    { unmerged: 0, receipts: [{ command: "vp run check:changed", exitCode: 0 }] },
+    true,
+  ],
+] as const)("settle gate: %s", ([, facts, allowed]) =>
+  Effect.gen(function* () {
+    const dispatched: Array<unknown> = [];
+    const result = yield* settleCall.pipe(
+      Effect.provide(settleFacts(facts)),
+      Effect.provide(settleThreadLayer(dispatched)),
+    );
+    expect(result.isError === true).toBe(!allowed);
+  }),
+);
 
 it.effect("keeps unexpected handler defects private through the production registration", () =>
   Effect.gen(function* () {

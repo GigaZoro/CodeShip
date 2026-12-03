@@ -1,0 +1,65 @@
+import { describe, expect, it } from "@effect/vitest";
+
+import { settleRefusals } from "./settleGate.ts";
+
+const passed = { command: "vp run check:changed", status: "exited", exitCode: 0 } as const;
+const landed = { unmergedCommitCount: 0, changedFileCount: 0 };
+
+describe("settleRefusals", () => {
+  it.each([
+    ["landed work with a passing check", { unmergedWork: landed, receipts: [passed] }, 0],
+    [
+      "unmerged commits",
+      { unmergedWork: { ...landed, unmergedCommitCount: 3 }, receipts: [passed] },
+      1,
+    ],
+    [
+      "uncommitted files",
+      { unmergedWork: { ...landed, changedFileCount: 2 }, receipts: [passed] },
+      1,
+    ],
+    [
+      "a failed unmerged-work check",
+      { unmergedWork: { checkFailed: "boom" }, receipts: [passed] },
+      1,
+    ],
+    ["no receipts", { unmergedWork: landed, receipts: [] }, 1],
+    [
+      "a newest check that failed after an older pass",
+      { unmergedWork: landed, receipts: [{ ...passed, exitCode: 1 }, passed] },
+      1,
+    ],
+    [
+      "a failed unrelated command after a pass",
+      {
+        unmergedWork: landed,
+        receipts: [{ command: "ls nope", status: "exited", exitCode: 2 }, passed],
+      },
+      0,
+    ],
+    [
+      "a check still running",
+      { unmergedWork: landed, receipts: [{ ...passed, status: "running", exitCode: null }] },
+      1,
+    ],
+    [
+      "a flaky failure fixed by a newer pass",
+      { unmergedWork: landed, receipts: [passed, { ...passed, exitCode: 1 }] },
+      0,
+    ],
+    ["a thread without a worktree", { unmergedWork: null, receipts: [passed] }, 0],
+  ] as const)("%s", (_name, facts, refusals) => {
+    expect(settleRefusals({ codeOutcome: true, ...facts })).toHaveLength(refusals);
+  });
+
+  it("asks a no-code outcome for no receipts, but still refuses unmerged work", () => {
+    expect(settleRefusals({ codeOutcome: false, unmergedWork: null, receipts: [] })).toEqual([]);
+    expect(
+      settleRefusals({
+        codeOutcome: false,
+        unmergedWork: { ...landed, unmergedCommitCount: 1 },
+        receipts: [],
+      }),
+    ).toHaveLength(1);
+  });
+});
