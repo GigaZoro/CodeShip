@@ -738,12 +738,12 @@ test(
       assert.equal(wasDirty, true);
       assert.equal(ended, false);
 
-      // endGroup rejects immediately on EPERM instead of looping 30s on groupAlive.
+      // endGroup ends on EPERM instead of looping 30s on groupAlive or rejecting.
       const eperm = Object.assign(new Error("Operation not permitted"), { code: "EPERM" });
       t.mock.method(process, "kill", () => {
         throw eperm;
       });
-      await assert.rejects(() => endGroup(424242), { code: "EPERM" });
+      await endGroup(424242);
     } finally {
       childA.resolve();
       childB.resolve();
