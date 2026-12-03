@@ -1261,20 +1261,21 @@ const settleFacts = (facts: {
     }),
   );
 
-const settleCall = Effect.gen(function* () {
-  const server = yield* McpServer.McpServer;
-  return yield* server
-    .callTool({ name: "t3_thread_organize", arguments: { action: "settle" } })
-    .pipe(
-      Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
-      Effect.provideService(McpSchema.McpServerClient, client),
-    );
-});
+const settleCall = (threadArgs: { readonly threadId?: ThreadId } = {}) =>
+  Effect.gen(function* () {
+    const server = yield* McpServer.McpServer;
+    return yield* server
+      .callTool({ name: "t3_thread_organize", arguments: { action: "settle", ...threadArgs } })
+      .pipe(
+        Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+        Effect.provideService(McpSchema.McpServerClient, client),
+      );
+  });
 
 it.effect("refuses to settle when the server cannot verify the thread's work", () =>
   Effect.gen(function* () {
     const dispatched: Array<unknown> = [];
-    const result = yield* settleCall.pipe(Effect.provide(settleThreadLayer(dispatched)));
+    const result = yield* settleCall().pipe(Effect.provide(settleThreadLayer(dispatched)));
     expect(result.isError).toBe(true);
     expect(JSON.stringify(result.content)).toContain("Not settled");
     expect(dispatched).toEqual([]);
@@ -1301,11 +1302,23 @@ it.effect.each([
 ] as const)("settle gate: %s", ([, facts, allowed]) =>
   Effect.gen(function* () {
     const dispatched: Array<unknown> = [];
-    const result = yield* settleCall.pipe(
+    const result = yield* settleCall().pipe(
       Effect.provide(Layer.merge(settleFacts(facts), settleThreadLayer(dispatched))),
     );
     expect(result.isError === true).toBe(!allowed);
   }),
+);
+
+it.effect(
+  "settles another thread without its own receipts, as a parent settles a finished helper",
+  () =>
+    Effect.gen(function* () {
+      const dispatched: Array<unknown> = [];
+      const result = yield* settleCall({ threadId: ThreadId.make("mcp-core-helper-thread") }).pipe(
+        Effect.provide(settleThreadLayer(dispatched)),
+      );
+      expect(result.isError === true, JSON.stringify(result.content)).toBe(false);
+    }),
 );
 
 it.effect("keeps unexpected handler defects private through the production registration", () =>

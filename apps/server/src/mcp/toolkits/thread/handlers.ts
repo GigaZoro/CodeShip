@@ -608,7 +608,10 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
       const { threads, projection, caller } = yield* readThread(input.threadId);
       const common = { commandId: yield* newCommandId(), threadId: projection.thread.id };
       if (input.action === "settle" || input.action === "archive") {
-        if (input.action === "settle") yield* refuseUnverifiedSettle(projection.thread);
+        // A parent settling a finished helper after it holds the helper's result is not the helper
+        // reporting its own work, and the helper's receipts say nothing about that result.
+        if (input.action === "settle" && caller?.id === projection.thread.id)
+          yield* refuseUnverifiedSettle(projection.thread);
         return yield* threads
           .organizeThread({
             ...common,
