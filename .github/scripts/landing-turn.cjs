@@ -2370,11 +2370,16 @@ async function rebuildCheckout(cwd, directory, commit, { trackChild, signal, isS
   if (isStopping?.() || signal?.aborted) return;
   await removeCheckout(cwd, directory, { trackChild, signal, isStopping });
   if (isStopping?.() || signal?.aborted) return;
-  const added = await gitAsync(cwd, ["worktree", "add", "--quiet", "--detach", directory, commit], {
-    trackChild,
-    signal,
-    allowFailure: true,
-  });
+  // The slot lock is held and the directory is gone. An interrupted add can leave Git's initialization lock behind.
+  const added = await gitAsync(
+    cwd,
+    ["worktree", "add", "--quiet", "--detach", "--force", "--force", directory, commit],
+    {
+      trackChild,
+      signal,
+      allowFailure: true,
+    },
+  );
   if (isStopping?.() || signal?.aborted) return;
   if (!added.ok) throw new Error(`git worktree failed: ${added.stderr}`);
 }
@@ -2780,6 +2785,7 @@ async function withPrivateCheckout(
     waitSlot,
     localSlotPollMs,
     onWaitStart,
+    signal,
   },
   run,
 ) {
@@ -2793,7 +2799,7 @@ async function withPrivateCheckout(
     onWaitStart,
   });
   try {
-    return await runInCheckoutSlot(slot, commit, run);
+    return await runInCheckoutSlot(slot, commit, run, { signal });
   } finally {
     slot.release();
   }
@@ -3031,6 +3037,15 @@ function reportWindowsCheckFailure(report, result) {
     parts.push(`failures:\n  - ${result.failures.join("\n  - ")}`);
   }
   report(parts.join(" | "));
+}
+
+function stopLocalCheckOnWindowsFailure(promise, windowsSignal, localController) {
+  const stop = () => {
+    if (!windowsSignal.aborted) localController.abort();
+  };
+  void promise.then((result) => {
+    if (!windowsCheckPassed(result)) stop();
+  }, stop);
 }
 
 /**
@@ -3338,6 +3353,7 @@ async function runLanding(
         platform,
       });
       const preWinController = preWinPlan.run ? new AbortController() : null;
+      const localController = new AbortController();
       let preWinPromise = null;
       let preWinResult = preWinPlan.run ? null : preWinPlan.result;
       try {
@@ -3354,16 +3370,24 @@ async function runLanding(
             platform,
             plan: preWinPlan,
           });
+          stopLocalCheckOnWindowsFailure(preWinPromise, preWinController.signal, localController);
+        } else if (!windowsCheckPassed(preWinResult)) {
+          localController.abort();
         }
+        const { signal: localSignal } = localController;
         let preWaitPassed;
         try {
           preWaitPassed = await record.time("preWaitCheck", () =>
-            runInCheckoutSlot(preSlot, tip, (directory, checkoutContext) =>
-              check(null, checked, undefined, directory, undefined, {
-                ...checkoutContext,
-                recordSlotWait,
-                recordFailedSteps,
-              }),
+            runInCheckoutSlot(
+              preSlot,
+              tip,
+              (directory, checkoutContext) =>
+                check(null, checked, undefined, directory, localSignal, {
+                  ...checkoutContext,
+                  recordSlotWait,
+                  recordFailedSteps,
+                }),
+              { signal: localSignal },
             ),
           );
         } finally {
@@ -3371,12 +3395,12 @@ async function runLanding(
           // one waits on Windows or stops it.
           preSlot.release();
         }
-        if (!preWaitPassed) {
+        if (!preWaitPassed && !localSignal.aborted) {
           if (preWinController) preWinController.abort();
           return { status: "check-failed" };
         }
         if (preWinPromise) {
-          report("landing: local check passed; waiting for the Windows check");
+          if (preWaitPassed) report("landing: local check passed; waiting for the Windows check");
           preWinResult = await record.time("preWaitWindowsCheck", () => preWinPromise);
           preWinPromise = null;
         }
@@ -3401,7 +3425,7 @@ async function runLanding(
     const checkHeadDrift = () => movedFrom(tip);
     const checkUnderTurn = (turn, base, budgetSeconds, signal) =>
       withPrivateCheckout(
-        { cwd, commit: tip, role: "underTurn", warmLimit, now },
+        { cwd, commit: tip, role: "underTurn", warmLimit, now, signal },
         (directory, checkoutContext) =>
           check(turn, base, budgetSeconds, directory, signal, {
             ...checkoutContext,
@@ -3713,6 +3737,8 @@ async function runLanding(
                     windowsCheck,
                     platform,
                   });
+              const turnLocalController = new AbortController();
+              const turnLocalSignal = AbortSignal.any([signal, turnLocalController.signal]);
               if (turnWinPlan.run) {
                 const controller = new AbortController();
                 turnWinController = controller;
@@ -3731,16 +3757,22 @@ async function runLanding(
                   platform,
                   plan: turnWinPlan,
                 });
+                stopLocalCheckOnWindowsFailure(
+                  turnWinPromise,
+                  controller.signal,
+                  turnLocalController,
+                );
               } else if (!windowsCovered) {
                 // A plan that cannot run carries its verdict, so one that cannot read the tip fails closed.
                 turnWinResult = turnWinPlan.result;
+                if (!windowsCheckPassed(turnWinResult)) turnLocalController.abort();
               }
               if (
                 !candidatePublished &&
                 ((rebasedUnderTurn && !speculativeReused) ||
                   Boolean(finalize) ||
                   Boolean(turnWinPromise)) &&
-                !signal.aborted
+                !turnLocalSignal.aborted
               ) {
                 publishCandidate(tip);
                 candidatePublished = true;
@@ -3756,13 +3788,20 @@ async function runLanding(
                 }
                 return null;
               };
-              if (finalize) {
+              if (finalize && !turnLocalSignal.aborted) {
                 const finalizedTip = tip;
                 const finalizedBase = base;
                 const budget = checkBudgetSeconds(leftMs, turnClock() - turnStarted);
                 const approved = await record.time("finalize", () =>
                   withPrivateCheckout(
-                    { cwd, commit: finalizedTip, role: "underTurn", warmLimit, now },
+                    {
+                      cwd,
+                      commit: finalizedTip,
+                      role: "underTurn",
+                      warmLimit,
+                      now,
+                      signal: turnLocalSignal,
+                    },
                     (directory, checkoutContext) =>
                       finalize({
                         turn,
@@ -3771,28 +3810,32 @@ async function runLanding(
                         rebased: rebasedUnderTurn,
                         budgetSeconds: budget,
                         directory,
-                        signal,
+                        signal: turnLocalSignal,
                         trackChild: checkoutContext.trackChild,
                         isStopping: checkoutContext.isStopping,
                       }),
                   ),
                 );
                 if (signal.aborted) return lostTurn();
-                if (!approved) {
-                  return { status: "finalize-failed", commit: finalizedTip, base: finalizedBase };
+                if (!turnLocalSignal.aborted) {
+                  if (!approved) {
+                    return { status: "finalize-failed", commit: finalizedTip, base: finalizedBase };
+                  }
+                  const drift = await verifyUnchanged(finalizedTip, finalizedBase);
+                  if (drift) return drift;
                 }
-                const drift = await verifyUnchanged(finalizedTip, finalizedBase);
-                if (drift) return drift;
               }
-              if (rebasedUnderTurn && !speculativeReused) {
+              if (rebasedUnderTurn && !speculativeReused && !turnLocalSignal.aborted) {
                 const budget = checkBudgetSeconds(leftMs, turnClock() - turnStarted);
                 const passed = await record.time("underTurnCheck", () =>
-                  checkUnderTurn(turn, base, budget, signal),
+                  checkUnderTurn(turn, base, budget, turnLocalSignal),
                 );
                 if (signal.aborted) return lostTurn();
-                if (!passed) return { status: "check-failed" };
-                const drift = await verifyUnchanged(tip, base);
-                if (drift) return drift;
+                if (!turnLocalSignal.aborted) {
+                  if (!passed) return { status: "check-failed" };
+                  const drift = await verifyUnchanged(tip, base);
+                  if (drift) return drift;
+                }
               } else if (rebasedUnderTurn && speculativeReused && !finalize) {
                 const drift = await verifyUnchanged(tip, base);
                 if (drift) return drift;
@@ -3800,8 +3843,8 @@ async function runLanding(
               if (turnWinPromise) {
                 turnWinResult = await record.time("windowsCheck", () => turnWinPromise);
                 turnWinPromise = null;
-                if (signal.aborted) return lostTurn();
               }
+              if (signal.aborted) return lostTurn();
               const observations = (turnWinResult ?? speculativeWindows)?.observations;
               if (observations) record.note({ windowsResults: observations });
               if (turnWinResult && !windowsCheckPassed(turnWinResult)) {

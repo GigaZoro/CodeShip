@@ -1227,16 +1227,28 @@ test("land re-runs Windows check under the turn after an under-turn rebase and r
     const firstBase = git(origin, "rev-parse", "main");
     commit(lander, "mine.txt");
     let racedBase = null;
+    const underTurnStarted = Promise.withResolvers();
+    let underTurnStopped = false;
     const winCalls = [];
     const result = await land({
       cwd: lander,
       remote: origin,
-      check: (turn) => {
+      check: async (turn, _base, _budget, _directory, signal) => {
         if (turn === null && !racedBase) {
           // Move main while lander is about to acquire the turn so it must rebase under the turn.
           commit(racer, "raced.txt");
           racedBase = git(racer, "rev-parse", "HEAD");
           git(racer, "push", "-q", "origin", "HEAD:main");
+        }
+        if (turn !== null) {
+          underTurnStarted.resolve();
+          await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+          assert.ok(
+            git(origin, "rev-parse", LEASE_REF),
+            "the local check must drain under the turn",
+          );
+          underTurnStopped = true;
+          return false;
         }
         return true;
       },
@@ -1249,6 +1261,7 @@ test("land re-runs Windows check under the turn after an under-turn rebase and r
         if (checkedBase === firstBase) {
           return { status: "passed", url: "https://github.com/example/app/actions/runs/101" };
         }
+        await underTurnStarted.promise;
         return {
           status: "failed",
           url: "https://github.com/example/app/actions/runs/102",
@@ -1258,6 +1271,7 @@ test("land re-runs Windows check under the turn after an under-turn rebase and r
       },
     });
     assert.equal(result.status, "windows-check-failed");
+    assert.equal(underTurnStopped, true);
     assert.equal(
       winCalls.length,
       2,
