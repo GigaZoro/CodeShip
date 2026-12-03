@@ -106,6 +106,15 @@ deadline, the app retries later if it cannot confirm which servers are running a
 has paused scheduled starts and reported its work. You can start updates manually on a
 server you run with `t3 serve`.
 
+On a Linux server that runs T3.CodeShip as its background service, the update reboots the machine
+instead of only restarting T3.CodeShip when the operating system asks for a reboot, for example
+after a kernel upgrade. The machine comes back on the new release and chats resume as after any
+update. With no release to install, the check at the automatic update time waits for chats the
+same way and reboots. This needs the machine's reboot helper,
+`/usr/local/sbin/agent-reboot-if-required`, which the service user may run with `sudo -n`; without
+it, updates only restart T3.CodeShip. The helper skips the reboot while a CI job runs or when the
+machine rebooted in the last 20 hours, and the next night tries again.
+
 An update that fails, or restarts the same version, is tried again after 15 minutes, then after
 twice as long each time, up to six hours, also across restarts. A release the launcher rolled
 back, or a desktop update that did not apply, holds off automatic installation until a newer

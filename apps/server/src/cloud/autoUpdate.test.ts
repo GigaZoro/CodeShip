@@ -38,6 +38,7 @@ import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as DesktopTelemetryReceiver from "../resourceTelemetry/DesktopTelemetryReceiver.ts";
 import * as Settings from "../serverSettings.ts";
 import * as AutoUpdate from "./autoUpdate.ts";
+import * as MachineReboot from "./machineReboot.ts";
 import * as MachineRestartHold from "./machineRestartHold.ts";
 import { DESKTOP_TEST_SECRET, serveDesktopBackend } from "./machineRestartHold.testkit.ts";
 import { UpdateDrain } from "./updateDrain.ts";
@@ -233,6 +234,8 @@ interface HarnessOptions {
   readonly otherBackend?: OrchestrationV2RestartHold;
   /** The hold kept after an accepted handoff cannot start. */
   readonly failBackgroundDrain?: boolean;
+  /** The OS asks for a reboot, and the helper to do it is installed. */
+  readonly rebootRequired?: boolean;
 }
 
 const makeHarness = Effect.fn("test.make_auto_update_harness")(function* (
@@ -273,6 +276,9 @@ const makeHarness = Effect.fn("test.make_auto_update_harness")(function* (
   // Runs while the release is prepared, between the wait for idle and the handoff.
   const whilePreparing = yield* Ref.make<Effect.Effect<void>>(Effect.void);
   const handedOff = yield* Deferred.make<void>();
+  // Whether the helper reboots; it answers only while every start is held.
+  const rebooting = yield* Ref.make(true);
+  const rebootRequest = yield* Ref.make<string | undefined>(undefined);
   const fs = yield* FileSystem.FileSystem;
   const baseDir = yield* fs.makeTempDirectoryScoped();
   const path = yield* Path.Path;
@@ -398,6 +404,23 @@ const makeHarness = Effect.fn("test.make_auto_update_harness")(function* (
           ),
       }),
     ),
+    Layer.succeed(
+      MachineReboot.MachineReboot,
+      MachineReboot.MachineReboot.of({
+        required: Effect.succeed(options.rebootRequired === true),
+        rebootIfRequired: Effect.gen(function* () {
+          const { holders, peopleHolders } = yield* SubscriptionRef.get(drain);
+          events.push(holders > 0 && peopleHolders > 0 ? "reboot held" : "reboot unheld");
+          return yield* Ref.get(rebooting);
+        }),
+        rebootAfterUpdate: (targetVersion) =>
+          options.rebootRequired === true
+            ? Ref.set(rebootRequest, targetVersion)
+            : Ref.set(rebootRequest, undefined),
+        cancelRebootAfterUpdate: Ref.set(rebootRequest, undefined),
+        rebootAfterInstall: Effect.succeed(false),
+      }),
+    ),
     ManagedPolicy.layerTest(),
   );
   // Built in the test's scope, so the restart hold's drain links live as long as the test.
@@ -466,6 +489,8 @@ const makeHarness = Effect.fn("test.make_auto_update_harness")(function* (
     startDesktop,
     recordPath,
     otherHold,
+    rebooting,
+    rebootRequest,
   };
 });
 
@@ -1183,5 +1208,152 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerMac))(
         expect(harness.prepareEvents).toEqual([{ version: NEWER, draining: false }]);
       }),
     );
+
+    it.effect("asks the installed release to reboot when the OS needs it", () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness({ rebootRequired: true });
+        yield* harness.auto.check();
+        expect(harness.events).toEqual([`update ${NEWER}`, `handoff ${NEWER}`]);
+        expect(yield* Ref.get(harness.rebootRequest)).toBe(NEWER);
+      }),
+    );
+
+    it.effect("asks for no reboot when the OS does not need one", () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness();
+        yield* harness.auto.check();
+        expect(yield* Ref.get(harness.rebootRequest)).toBeUndefined();
+      }),
+    );
+
+    it.effect("leaves the reboot to the installer's machine only for boot-service installs", () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness({ desktop: true, rebootRequired: true });
+        yield* harness.auto.check();
+        expect(yield* Ref.get(harness.rebootRequest)).toBeUndefined();
+      }),
+    );
+
+    describe("with no release to install", () => {
+      /** The local install time on a fixed day, moved by `minutes`. */
+      const atInstallTime = (minutes: number) =>
+        TestClock.setTime(
+          DateTime.toEpochMillis(
+            DateTime.makeZonedUnsafe(
+              { year: 2026, month: 11, day: 18, hour: 3, minute: 0 },
+              { timeZone: DateTime.zoneMakeLocal(), adjustForTimeZone: true },
+            ),
+          ) +
+            minutes * 60_000,
+        );
+      const noRelease = (options: HarnessOptions) =>
+        Effect.gen(function* () {
+          const harness = yield* makeHarness(options);
+          yield* Ref.set(harness.newest, packageJson.version);
+          return harness;
+        });
+
+      it.effect("reboots at the install time with every start held", () =>
+        Effect.gen(function* () {
+          const harness = yield* noRelease({ rebootRequired: true });
+          yield* atInstallTime(5);
+          const lines = yield* updateLines(harness.auto.check());
+          expect(harness.events).toEqual(["reboot held"]);
+          expect(lines.map(([message]) => message)).toEqual([
+            "Automatic update found that the machine must reboot.",
+          ]);
+          // Until systemd stops this server, nothing new starts.
+          expect(yield* harness.draining).toBe(true);
+          yield* TestClock.adjust(AutoUpdate.AUTO_UPDATE_HANDOFF_STOP_LIMIT);
+          expect(yield* harness.draining).toBe(false);
+        }),
+      );
+
+      it.effect("waits for chats to finish before it reboots", () =>
+        Effect.gen(function* () {
+          const harness = yield* noRelease({ rebootRequired: true, hold: [work("a")] });
+          yield* atInstallTime(0);
+          const check = yield* Effect.forkChild(harness.auto.check());
+          yield* Deferred.await(harness.holdSeen);
+          expect(harness.events).toEqual([]);
+
+          yield* Effect.sync(() => harness.events.push("released"));
+          yield* SubscriptionRef.set(harness.hold, { work: [] });
+          yield* Fiber.join(check);
+          expect(harness.events).toEqual(["released", "reboot held"]);
+        }),
+      );
+
+      it.effect("drains after the patience and reboots once the chats finish", () =>
+        Effect.gen(function* () {
+          const harness = yield* noRelease({ rebootRequired: true, answering: true });
+          yield* atInstallTime(0);
+          const check = yield* Effect.forkChild(harness.auto.check());
+          yield* Deferred.await(harness.holdSeen);
+          yield* TestClock.adjust(AutoUpdate.AUTO_UPDATE_IDLE_PATIENCE);
+          expect(yield* harness.draining).toBe(true);
+          expect(harness.events).toEqual([]);
+
+          yield* SubscriptionRef.set(harness.hold, { work: [] });
+          yield* Fiber.join(check);
+          expect(harness.events).toEqual(["reboot held"]);
+        }),
+      );
+
+      it.effect("lets starts go again when the helper does not reboot", () =>
+        Effect.gen(function* () {
+          const harness = yield* noRelease({ rebootRequired: true });
+          yield* Ref.set(harness.rebooting, false);
+          yield* atInstallTime(0);
+          const lines = yield* updateLines(harness.auto.check());
+          expect(harness.events).toEqual(["reboot held"]);
+          expect(lines.at(-1)?.[0]).toBe("Automatic update check ended without a reboot.");
+          expect(yield* harness.draining).toBe(false);
+        }),
+      );
+
+      it.effect("tries the reboot once per night", () =>
+        Effect.gen(function* () {
+          const harness = yield* noRelease({ rebootRequired: true });
+          yield* Ref.set(harness.rebooting, false);
+          yield* atInstallTime(0);
+          yield* harness.auto.check();
+          yield* atInstallTime(20);
+          yield* harness.auto.check();
+          expect(harness.events).toEqual(["reboot held"]);
+        }),
+      );
+
+      it.effect.each([
+        { name: "before the install time", minutes: -1 },
+        { name: "after the install time's check", minutes: 30 },
+      ])("leaves the reboot alone $name", ({ minutes }) =>
+        Effect.gen(function* () {
+          const harness = yield* noRelease({ rebootRequired: true });
+          yield* atInstallTime(minutes);
+          yield* harness.auto.check();
+          expect(harness.events).toEqual([]);
+        }),
+      );
+
+      it.effect("leaves a desktop app's machine alone", () =>
+        Effect.gen(function* () {
+          const harness = yield* noRelease({ desktop: true, rebootRequired: true });
+          yield* atInstallTime(0);
+          yield* harness.auto.check();
+          expect(harness.events).toEqual([]);
+        }),
+      );
+
+      it.effect("does nothing when no reboot is required", () =>
+        Effect.gen(function* () {
+          const harness = yield* noRelease({});
+          yield* atInstallTime(0);
+          yield* harness.auto.check();
+          expect(harness.events).toEqual([]);
+          expect(yield* harness.draining).toBe(false);
+        }),
+      );
+    });
   },
 );

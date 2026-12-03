@@ -33,6 +33,7 @@ import * as Settings from "../serverSettings.ts";
 import * as ReleaseIndex from "./releaseIndex.ts";
 import * as ServerSelfUpdate from "./selfUpdate.ts";
 import * as ServiceLauncherClient from "./serviceLauncherClient.ts";
+import * as MachineReboot from "./machineReboot.ts";
 import { MachineRestartHold } from "./machineRestartHold.ts";
 import { compareExactServiceVersions } from "./serviceProtocol.ts";
 
@@ -114,6 +115,21 @@ export interface AutomaticUpdateTarget {
 interface HoldOff {
   readonly reason: string;
   readonly chats: boolean;
+}
+
+/** How the last step of a drained check ended; `chats` sends it back to waiting. */
+type DrainedOutcome = "handed-off" | "chats" | undefined;
+
+/** What a check waits for chats to finish before doing: an install, or a reboot. */
+interface DrainedStep {
+  readonly schedule: UpdateSchedule;
+  /** Fields of its log lines. */
+  readonly fields: Readonly<Record<string, string>>;
+  readonly drainLine: string;
+  /** Runs once the patience is over, before the drain; `false` ends the check. */
+  readonly beforeDrain: Effect.Effect<boolean>;
+  readonly finish: (afterPatience: boolean) => Effect.Effect<DrainedOutcome>;
+  readonly fail: (reason: string) => Effect.Effect<void>;
 }
 
 /** The schedule a check found, and the moment it changes. */
@@ -249,6 +265,7 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
   const lookup = yield* ServerReleaseLookup;
   const policy = yield* ManagedPolicy.ManagedPolicy;
   const config = yield* ServerConfig.ServerConfig;
+  const reboot = yield* MachineReboot.MachineReboot;
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const recordPath = path.join(config.baseDir, "runtime", "automatic-update.json");
@@ -382,17 +399,38 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
       newestVersion: target.newest,
       dueVersion: target.due,
     });
+    const version = installerVersion(target);
+    let preStaged: ServerSelfUpdate.PreparedServerSelfUpdate | undefined;
+    return yield* whenDrained({
+      schedule,
+      fields: { targetVersion: version },
+      drainLine: "Automatic update drains: new scheduled starts wait for it.",
+      beforeDrain: canPrestage
+        ? prestage(version, schedule).pipe(
+            Effect.map((prepared) => {
+              preStaged = prepared;
+              return prepared !== undefined;
+            }),
+          )
+        : Effect.succeed(true),
+      finish: (afterPatience) => handOff(schedule, afterPatience, preStaged),
+      fail: (reason) => recordFailure(version, reason),
+    });
+  });
+
+  /**
+   * Waits for chats to finish, up to the patience, then drains: scheduled starts wait, running
+   * turns may finish until the drain limit, and only what outlasts it is cut.
+   */
+  const whenDrained = Effect.fn("cloud.auto_update.when_drained")(function* (step: DrainedStep) {
     const waitFor = (wait: typeof waitUntilIdle) =>
       Effect.raceFirst(
         wait.pipe(
           Effect.catch((error) =>
-            recordFailure(
-              installerVersion(target),
-              `Could not read background work: ${error.message}`,
-            ).pipe(Effect.as(false)),
+            step.fail(`Could not read background work: ${error.message}`).pipe(Effect.as(false)),
           ),
         ),
-        schedule.changed.pipe(Effect.as(false)),
+        step.schedule.changed.pipe(Effect.as(false)),
       );
     /** `true` once idle, `"busy"` when `deadline` passes first, `false` when the wait ends. */
     const idleBefore = (deadline: number) =>
@@ -408,70 +446,56 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
               ),
         ),
       );
+    /** Finishes once idle before `deadline`; `"busy"` when it passes first. */
+    const finishOnceIdle = Effect.fnUntraced(function* (deadline: number) {
+      // A chat that starts while the step is prepared sends it back to waiting with the same
+      // deadline: on a busy machine a fresh wait per such chat could put it off for good.
+      while (true) {
+        const idle = yield* idleBefore(deadline);
+        if (idle === false) return undefined;
+        if (idle === "busy") return "busy" as const;
+        const outcome = yield* step.finish(false);
+        if (outcome !== "chats") return outcome;
+      }
+    });
     const patienceEnds =
       (yield* Clock.currentTimeMillis) + Duration.toMillis(AUTO_UPDATE_IDLE_PATIENCE);
-    // A chat that starts while the release is prepared sends the update back to waiting with the
-    // same deadline: on a busy machine a fresh wait per such chat could put it off for good.
-    while (true) {
-      const idle = yield* idleBefore(patienceEnds);
-      if (idle === false) return;
-      if (idle === "busy") break;
-      const outcome = yield* handOff(schedule, false);
-      if (outcome !== "chats") return outcome;
-    }
-    const preStaged = canPrestage ? yield* prestage(installerVersion(target), schedule) : undefined;
-    if (canPrestage && preStaged === undefined) return;
-    yield* Effect.logInfo("Automatic update drains: new scheduled starts wait for it.", {
-      targetVersion: installerVersion(target),
+    const patient = yield* finishOnceIdle(patienceEnds);
+    if (patient !== "busy") return patient;
+    if (!(yield* step.beforeDrain)) return;
+    yield* Effect.logInfo(step.drainLine, step.fields);
+    const drainThenFinish = Effect.gen(function* () {
+      const drainEnds =
+        (yield* Clock.currentTimeMillis) + Duration.toMillis(AUTO_UPDATE_DRAIN_LIMIT);
+      const drained = yield* finishOnceIdle(drainEnds);
+      if (drained !== "busy") return drained;
+      const hold = yield* machineHold.restartHold;
+      yield* Effect.logWarning("Automatic update stops waiting for chats to be idle.", {
+        ...step.fields,
+        cutThreadIds: (hold.runningTurns ?? []).map((turn) => turn.threadId),
+      });
+      // Work that never ends, such as a stuck tool call, would otherwise hold every later day too.
+      const listedWorkEnded = yield* waitFor(waitForListedWork).pipe(
+        Effect.timeoutOrElse({
+          duration: AUTO_UPDATE_CUT_GRACE,
+          orElse: () =>
+            Effect.logWarning(
+              "Automatic update stops waiting for background work.",
+              step.fields,
+            ).pipe(Effect.as(true)),
+        }),
+      );
+      if (!listedWorkEnded) return;
+      return yield* step.finish(true);
     });
-    return yield* machineHold
-      .whileDraining(
-        drainThenInstall(installerVersion(target), schedule, waitFor, idleBefore, preStaged),
-        // Hours long, so a person's message still starts; the handoff below holds everything.
-        "automatic",
-      )
-      .pipe(Effect.catch((error) => recordFailure(installerVersion(target), error.message)));
-  });
-
-  /** Lets running turns finish with scheduled starts held, then cuts only what outlasts the limit. */
-  const drainThenInstall = Effect.fn("cloud.auto_update.drain_then_install")(function* (
-    version: string,
-    schedule: UpdateSchedule,
-    waitFor: (wait: typeof waitUntilIdle) => Effect.Effect<boolean>,
-    idleBefore: (deadline: number) => Effect.Effect<boolean | "busy">,
-    preStaged?: ServerSelfUpdate.PreparedServerSelfUpdate,
-  ) {
-    const drainEnds = (yield* Clock.currentTimeMillis) + Duration.toMillis(AUTO_UPDATE_DRAIN_LIMIT);
-    while (true) {
-      const drained = yield* idleBefore(drainEnds);
-      if (drained === false) return;
-      if (drained === "busy") break;
-      const outcome = yield* handOff(schedule, false, preStaged);
-      if (outcome !== "chats") return outcome;
-    }
-    const hold = yield* machineHold.restartHold;
-    yield* Effect.logWarning("Automatic update stops waiting for chats to be idle.", {
-      targetVersion: version,
-      cutThreadIds: (hold.runningTurns ?? []).map((turn) => turn.threadId),
-    });
-    // Work that never ends, such as a stuck tool call, would otherwise hold every later day too.
-    const listedWorkEnded = yield* waitFor(waitForListedWork).pipe(
-      Effect.timeoutOrElse({
-        duration: AUTO_UPDATE_CUT_GRACE,
-        orElse: () =>
-          Effect.logWarning("Automatic update stops waiting for background work.", {
-            targetVersion: version,
-          }).pipe(Effect.as(true)),
-      }),
+    return yield* (
+      machineHold
+        // Hours long, so a person's message still starts; the last step holds everything.
+        .whileDraining(drainThenFinish, "automatic")
+        .pipe(Effect.catch((error) => step.fail(error.message).pipe(Effect.as(undefined))))
     );
-    if (!listedWorkEnded) return;
-    return yield* handOff(schedule, true, preStaged);
   });
 
-  /**
-   * `"handed-off"` once the installer has the release, and `"chats"` when a chat that started
-   * while the release was prepared put the handoff off.
-   */
   /** Downloads, verifies, and preflights a boot-service release outside the drain barrier. */
   const prestage = Effect.fn("cloud.auto_update.prestage")(function* (
     version: string,
@@ -494,6 +518,34 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
     );
   });
 
+  /**
+   * The installer, or the reboot, stops this server shortly; until then no scheduled start may
+   * begin. A hold that cannot start is no failure, and the server still says so when it outlives
+   * the stop.
+   */
+  const holdUntilStopped = Effect.fn("cloud.auto_update.hold_until_stopped")(function* (
+    what: "handoff" | "reboot",
+    fields: Readonly<Record<string, string>>,
+  ) {
+    const stopWatch = Effect.sleep(AUTO_UPDATE_HANDOFF_STOP_LIMIT).pipe(
+      Effect.andThen(
+        Effect.logWarning(`Automatic update ${what} did not stop this server.`, fields),
+      ),
+    );
+    yield* machineHold.drainInBackground(stopWatch, "everything").pipe(
+      Effect.catch((error) =>
+        Effect.logWarning(`Automatic update could not hold scheduled starts after its ${what}.`, {
+          ...fields,
+          reason: error.message,
+        }).pipe(Effect.andThen(Effect.forkDetach(stopWatch))),
+      ),
+    );
+  });
+
+  /**
+   * `"handed-off"` once the installer has the release, and `"chats"` when a chat that started
+   * while the release was prepared put the handoff off.
+   */
   const handOff = Effect.fn("cloud.auto_update.hand_off")(function* (
     schedule: UpdateSchedule,
     afterPatience: boolean,
@@ -516,6 +568,8 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
           holdOff === undefined
             ? recordAttempt(version).pipe(
                 Effect.andThen(Ref.set(counted, true)),
+                // The installed server reboots before it starts anything, as this one is drained.
+                Effect.andThen(canPrestage ? reboot.rebootAfterUpdate(version) : Effect.void),
                 Effect.andThen(Deferred.succeed(handingOff, undefined)),
                 Effect.asVoid,
               )
@@ -547,30 +601,7 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
           method: result.method,
           updateId: result.updateId,
         }).pipe(
-          // The installer stops this server shortly; until then no scheduled start may begin. The
-          // installer has the release either way, so a hold that cannot start is no failed
-          // install, and the server still says so when it outlives the handoff.
-          Effect.andThen(
-            Effect.gen(function* () {
-              const stopWatch = Effect.sleep(AUTO_UPDATE_HANDOFF_STOP_LIMIT).pipe(
-                Effect.andThen(
-                  Effect.logWarning("Automatic update handoff did not stop this server.", {
-                    targetVersion: result.targetVersion,
-                  }),
-                ),
-              );
-              yield* machineHold
-                .drainInBackground(stopWatch, "everything")
-                .pipe(
-                  Effect.catch((error) =>
-                    Effect.logWarning(
-                      "Automatic update could not hold scheduled starts after its handoff.",
-                      { targetVersion: result.targetVersion, reason: error.message },
-                    ).pipe(Effect.andThen(Effect.forkDetach(stopWatch))),
-                  ),
-                );
-            }),
-          ),
+          Effect.andThen(holdUntilStopped("handoff", { targetVersion: result.targetVersion })),
           Effect.as("handed-off" as const),
         ),
       ),
@@ -586,6 +617,7 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
             );
           }
           if (yield* Ref.get(counted)) {
+            if (canPrestage) yield* reboot.cancelRebootAfterUpdate;
             return yield* Effect.logWarning("Automatic update failed at the handoff.", {
               targetVersion: version,
               reason: error.reason,
@@ -602,6 +634,77 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
     ).pipe(Effect.catch((error) => recordFailure(version, error.message)));
     if (outcome === "handed-off") return outcome;
     return (yield* Ref.get(heldOff))?.chats === true ? ("chats" as const) : undefined;
+  });
+
+  /**
+   * Reboots once the final check allows it, with every start held: a chat that started meanwhile
+   * sends it back to waiting, as it does a handoff.
+   */
+  const rebootNow = Effect.fn("cloud.auto_update.reboot_now")(function* (
+    schedule: UpdateSchedule,
+    afterPatience: boolean,
+  ) {
+    const attempt = Effect.gen(function* () {
+      const holdOff = yield* reasonToHoldOff(schedule, afterPatience);
+      if (holdOff !== undefined) return holdOff;
+      return yield* reboot.rebootIfRequired;
+    });
+    const outcome = yield* machineHold
+      .whileDraining(attempt, "everything")
+      .pipe(
+        Effect.catch((error) =>
+          Effect.logWarning("Automatic update could not reboot.", { reason: error.message }).pipe(
+            Effect.as(false),
+          ),
+        ),
+      );
+    if (outcome === true) {
+      yield* holdUntilStopped("reboot", {});
+      return "handed-off" as const;
+    }
+    if (outcome === false) return undefined;
+    yield* Effect.logInfo(
+      outcome.chats
+        ? "Automatic update waits for chats again."
+        : "Automatic update put off until the next check.",
+      { reason: outcome.reason },
+    );
+    return outcome.chats ? ("chats" as const) : undefined;
+  });
+
+  // The install time a reboot was last tried for, so later checks of that night leave it.
+  const rebootTriedFor = yield* Ref.make<number | undefined>(undefined);
+
+  /**
+   * A kernel fix must not wait for a release: with no update to install, the check at the install
+   * time drains the machine for the reboot the OS asks for, as an install would.
+   */
+  const rebootIfDue = Effect.fn("cloud.auto_update.reboot_if_due")(function* (
+    schedule: UpdateSchedule,
+  ) {
+    // Only the boot service comes back by itself after a boot.
+    if (!canPrestage) return;
+    const now = yield* nowLocal;
+    const installTime = adjacentInstallTimes(now, schedule.time).latest;
+    if (
+      DateTime.toEpochMillis(now) - installTime >= Duration.toMillis(AUTO_UPDATE_CHECK_INTERVAL) ||
+      (yield* Ref.get(rebootTriedFor)) === installTime ||
+      !(yield* reboot.required)
+    ) {
+      return;
+    }
+    yield* Ref.set(rebootTriedFor, installTime);
+    yield* Effect.logInfo("Automatic update found that the machine must reboot.");
+    const outcome = yield* whenDrained({
+      schedule,
+      fields: {},
+      drainLine: "Automatic update drains for a reboot: new scheduled starts wait for it.",
+      beforeDrain: Effect.succeed(true),
+      finish: (afterPatience) => rebootNow(schedule, afterPatience),
+      fail: (reason) => Effect.logWarning("Automatic update could not reboot.", { reason }),
+    });
+    if (outcome === "handed-off") return;
+    yield* Effect.logInfo("Automatic update check ended without a reboot.");
   });
 
   const findTarget = Effect.fn("cloud.auto_update.find_target")(function* (
@@ -670,7 +773,7 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
       attempted: yield* Ref.make<string | undefined>(undefined),
     };
     const target = yield* findTarget(schedule);
-    if (target === undefined) return;
+    if (target === undefined) return yield* rebootIfDue(schedule);
     if ((yield* install(target, schedule)) === "handed-off") return;
     // A check can end with no line of its own (a schedule change, a release no longer due), and
     // without this one its log would read as an install still under way.
@@ -714,4 +817,6 @@ export const start = Effect.fn("cloud.auto_update.start")(function* () {
   );
 });
 
-export const layer = Layer.effectDiscard(start()).pipe(Layer.provide(layerReleaseLookup));
+export const layer = Layer.effectDiscard(start()).pipe(
+  Layer.provide(Layer.mergeAll(layerReleaseLookup, MachineReboot.layer)),
+);

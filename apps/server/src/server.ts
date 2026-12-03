@@ -256,6 +256,7 @@ import {
 import * as CloudCliTokenManager from "./cloud/CliTokenManager.ts";
 import * as CloudCliState from "./cloud/CliState.ts";
 import * as ServerAutoUpdate from "./cloud/autoUpdate.ts";
+import * as MachineReboot from "./cloud/machineReboot.ts";
 import * as UpdateDrain from "./cloud/updateDrain.ts";
 import * as UpdateReceipts from "./cloud/updateReceipts.ts";
 import * as ServerSelfUpdate from "./cloud/selfUpdate.ts";
@@ -1684,7 +1685,12 @@ const layerMakeServer = Layer.unwrap(
         ],
         { concurrency: "unbounded" },
       ).pipe(Effect.asVoid),
-    }).pipe(Layer.provideMerge(layerRuntimeDependencies), Layer.provide(layerLauncher));
+    }).pipe(
+      Layer.provideMerge(layerRuntimeDependencies),
+      Layer.provide(layerLauncher),
+      // An automatic update that asked for a reboot gets it before this server activates.
+      Layer.provide(MachineReboot.layer),
+    );
 
     const layerRoutes = HttpRouter.serve(layerMakeRoutes.pipe(Layer.provide(layerLauncher)), {
       disableLogger: !config.logWebSocketEvents,

@@ -154,6 +154,20 @@ older version is ignored, and an unreadable one is replaced. A release the launc
 or a desktop update that did not apply, is skipped until a newer release is due. Manual updates
 can be started at any time.
 
+On a Linux boot service, the update also reboots the machine when the OS asks for one
+(`/var/run/reboot-required`), through the root helper agent-config's `setup-linux-server.sh reboot`
+installs. [`MachineReboot`](../../apps/server/src/cloud/machineReboot.ts) runs it as
+`sudo -n /usr/local/sbin/agent-reboot-if-required` (exit 0: not required, 10: rebooting, 11: a CI
+job runs, 12: rebooted within 20 hours; anything else is a failure). The old server cannot
+reboot: the launcher must commit the new version first, or the boot would start the old one. So
+the drained handoff leaves `runtime/automatic-update-reboot.json` naming the target, and the
+server the launcher starts on that version runs the helper after the trial commits and before it
+activates. The runs it queued are not yet executing, so the reboot cuts nothing, and they resume
+after the boot. The request stays until the helper answers, so a server stopped before then asks
+again at its next start. With no release to install, the check within 30 minutes of the install
+time waits for chats, drains and runs the helper itself, once per night. Without the helper, or
+when it declines or fails, the update restarts T3.CodeShip as usual.
+
 Every check that found a due release ends its "Automatic update" log lines with "Automatic update
 handed to its installer.", "Automatic update check ended without an install." (with the target
 and whether the settings changed), or "Automatic update check failed." when the check itself
