@@ -345,76 +345,75 @@ it.layer(NodeServices.layer)("self-update launchers", (it) => {
       }).pipe(Effect.provideService(HostProcess.Platform, "linux")),
   );
 
-  it.effect("leaves unowned install files and PATH symlinks untouched after self-update", () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-update-" });
-      const baseDir = path.join(root, ".t3");
-      const installed = path.join(root, ".local/bin/t3");
-      const onPath = path.join(root, "bin/t3");
-      const foreign = path.join(root, "other-home/runtime/versions/1.0.0/t3");
-      const target = path.join(baseDir, "runtime/versions/2.0.0/t3");
-      for (const file of [installed, foreign, target]) {
-        yield* fs.makeDirectory(path.dirname(file), { recursive: true });
-        yield* fs.writeFileString(file, "user-owned file");
-      }
-      yield* fs.makeDirectory(path.dirname(onPath), { recursive: true });
-      yield* fs.symlink(foreign, onPath);
+  it.effect.skipIf(isWindowsHost)(
+    "leaves unowned install files and PATH symlinks untouched after self-update",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-update-" });
+        const baseDir = path.join(root, ".t3");
+        const installed = path.join(root, ".local/bin/t3");
+        const onPath = path.join(root, "bin/t3");
+        const foreign = path.join(root, "other-home/runtime/versions/1.0.0/t3");
+        const target = path.join(baseDir, "runtime/versions/2.0.0/t3");
+        for (const file of [installed, foreign, target]) {
+          yield* fs.makeDirectory(path.dirname(file), { recursive: true });
+          yield* fs.writeFileString(file, "user-owned file");
+        }
+        yield* fs.makeDirectory(path.dirname(onPath), { recursive: true });
+        yield* fs.symlink(foreign, onPath);
 
-      yield* ServiceLauncherClient.repointLaunchers({ baseDir, targetVersion: "2.0.0" }).pipe(
-        Effect.provideService(HostProcess.Environment, {
-          HOME: root,
-          PATH: path.dirname(onPath),
-        }),
-      );
+        yield* ServiceLauncherClient.repointLaunchers({ baseDir, targetVersion: "2.0.0" }).pipe(
+          Effect.provideService(HostProcess.Environment, {
+            HOME: root,
+            PATH: path.dirname(onPath),
+          }),
+        );
 
-      assert.equal(yield* fs.readFileString(installed), "user-owned file");
-      assert.equal(yield* fs.readLink(onPath), foreign);
-    }).pipe(Effect.provideService(HostProcess.Platform, "linux")),
+        assert.equal(yield* fs.readFileString(installed), "user-owned file");
+        assert.equal(yield* fs.readLink(onPath), foreign);
+      }).pipe(Effect.provideService(HostProcess.Platform, "linux")),
   );
 
-  it.effect.each([
-    // The working-directory t3 is checked by its execute bits, which Windows hosts do not set.
-    ...(HostProcess.Platform.defaultValue() === "win32"
-      ? []
-      : [
-          { name: "leading", searchPath: (missing: string) => `:${missing}`, moved: true },
-          { name: "trailing", searchPath: (missing: string) => `${missing}:`, moved: true },
-        ]),
+  // Windows hosts set no execute bits and cannot always create symlinks.
+  for (const { name, searchPath, moved } of [
+    { name: "leading", searchPath: (missing: string) => `:${missing}`, moved: true },
+    { name: "trailing", searchPath: (missing: string) => `${missing}:`, moved: true },
     { name: "whole", searchPath: () => "", moved: false },
-  ])("treats a $name empty PATH entry like the shell does", ({ searchPath, moved }) =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-update-" });
-      const baseDir = path.join(root, ".t3");
-      const exe = (version: string) => path.join(baseDir, "runtime/versions", version, "t3");
-      const cwd = path.join(root, "work");
-      const inCwd = path.join(cwd, "t3");
-      for (const file of [exe("1.0.0"), exe("2.0.0")]) {
-        yield* fs.makeDirectory(path.dirname(file), { recursive: true });
-        yield* fs.writeFileString(file, "", { mode: 0o755 });
-      }
-      yield* fs.makeDirectory(cwd);
-      yield* fs.symlink(exe("1.0.0"), inCwd);
+  ])
+    it.effect.skipIf(isWindowsHost)(`treats a ${name} empty PATH entry like the shell does`, () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-update-" });
+        const baseDir = path.join(root, ".t3");
+        const exe = (version: string) => path.join(baseDir, "runtime/versions", version, "t3");
+        const cwd = path.join(root, "work");
+        const inCwd = path.join(cwd, "t3");
+        for (const file of [exe("1.0.0"), exe("2.0.0")]) {
+          yield* fs.makeDirectory(path.dirname(file), { recursive: true });
+          yield* fs.writeFileString(file, "", { mode: 0o755 });
+        }
+        yield* fs.makeDirectory(cwd);
+        yield* fs.symlink(exe("1.0.0"), inCwd);
 
-      yield* ServiceLauncherClient.repointLaunchers({ baseDir, targetVersion: "2.0.0" }).pipe(
-        Effect.provideService(HostProcess.Environment, {
-          HOME: root,
-          PATH: searchPath(path.join(root, "missing")),
-        }),
-        Effect.provideService(HostProcess.WorkingDirectory, cwd),
-      );
+        yield* ServiceLauncherClient.repointLaunchers({ baseDir, targetVersion: "2.0.0" }).pipe(
+          Effect.provideService(HostProcess.Environment, {
+            HOME: root,
+            PATH: searchPath(path.join(root, "missing")),
+          }),
+          Effect.provideService(HostProcess.WorkingDirectory, cwd),
+        );
 
-      // A nonempty PATH searches the working directory there; an empty PATH searches nothing.
-      if (moved) {
-        assert.equal(yield* fs.readFileString(inCwd), posixLauncherScript(exe("2.0.0")));
-      } else {
-        assert.equal(yield* fs.readLink(inCwd), exe("1.0.0"));
-      }
-    }).pipe(Effect.provideService(HostProcess.Platform, "linux")),
-  );
+        // A nonempty PATH searches the working directory there; an empty PATH searches nothing.
+        if (moved) {
+          assert.equal(yield* fs.readFileString(inCwd), posixLauncherScript(exe("2.0.0")));
+        } else {
+          assert.equal(yield* fs.readLink(inCwd), exe("1.0.0"));
+        }
+      }).pipe(Effect.provideService(HostProcess.Platform, "linux")),
+    );
 
   it.effect.skipIf(isWindowsHost)("passes over a working-directory t3 the shell cannot run", () =>
     Effect.gen(function* () {
