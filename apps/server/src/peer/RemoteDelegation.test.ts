@@ -55,10 +55,12 @@ import * as Schema from "effect/Schema";
 import { McpSchema, McpServer, Toolkit } from "effect/ai";
 
 import * as ServerConfig from "../config.ts";
+import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import { resultFingerprint } from "../orchestration-v2/taskResultReadEvidence.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as ProjectHandlers from "../mcp/toolkits/project/handlers.ts";
 import { ProjectToolkit } from "../mcp/toolkits/project/tools.ts";
+import { ThreadToolkit } from "../mcp/toolkits/thread/tools.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { idleThreadProjection, liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
 import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
@@ -844,9 +846,10 @@ const boxToolkitLayer = (
     Layer.provide(layerBoxThreads),
     Layer.provide(layerBoxLaunches),
     Layer.provide(
-      Layer.merge(
+      Layer.mergeAll(
         Layer.mock(RemoteDelegation.RemoteDelegation)({}),
-        Layer.mock(CommandRunner.CommandRunner)({}),
+        Layer.mock(CommandRunner.CommandRunner)({ receipts: () => Effect.succeed([]) }),
+        Layer.mock(GitWorkflowService.GitWorkflowService)({}),
       ),
     ),
     Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
@@ -1339,6 +1342,40 @@ it.effect("the box replays a keyed launch with its original run's current status
       expect(yield* Ref.get(hooks)).toBe(2);
       expect(second.runId).not.toBe(first.runId);
       expect((yield* Ref.get(thread.launched))?.initialMessage?.text).toBe("Original suite");
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("the box accepts an explicit settle for a completed thread without a worktree", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const thread = yield* makeBoxThread;
+      const b = yield* serveBox(thread);
+      const linking = yield* Layer.build(layerLinkingEnvironment(laptop));
+      yield* linkTo(Context.get(linking, PeerLinks.PeerLinks), b, "full-access");
+      const client = Context.get(linking, PeerMcpClient.PeerMcpClient);
+      const limits = { runtimeMode: "full-access", interactionMode: "default" } as const;
+      const { threadId } = yield* client.call({
+        environmentId: box.environmentId,
+        tool: "t3_thread_launch",
+        limits,
+        arguments: {
+          projectId: boxProject,
+          modelSelection: { instanceId: boxCodex, model: "gpt-5.4" },
+          title: "Remote suite",
+          message: "Run the suite.",
+        },
+        success: ProjectToolkit.tools.t3_thread_launch.successSchema,
+      });
+      yield* Ref.set(thread.status, "completed");
+      yield* client.call({
+        environmentId: box.environmentId,
+        tool: "t3_thread_organize",
+        limits,
+        arguments: { threadId, action: "settle" },
+        success: ThreadToolkit.tools.t3_thread_organize.successSchema,
+      });
+      expect(yield* Ref.get(thread.settles)).toEqual([threadId]);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
