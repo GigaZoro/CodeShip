@@ -22,6 +22,15 @@ const MATH_START = /[$\\]/u;
 // The parser, the serializer and the comparisons here recurse once per level of nesting.
 const MAX_DEPTH = 100;
 
+// Every quote or list marker opening a line nests one more level, so a line opening with more
+// than MAX_DEPTH of them is too deep. Parsing such text first can take seconds (it is quadratic
+// in the nesting) before the depth check rejects it. Only raw message text is screened: the fenced source built
+// from it holds the same markers as code, which is not nesting.
+const OVERNESTED_LINE = new RegExp(
+  `^ {0,3}(?:>[ \\t]?|[-*+][ \\t]+|\\d{1,9}[.)][ \\t]+){${MAX_DEPTH + 1}}`,
+  "mu",
+);
+
 function withinDepth(root: Root): boolean {
   const pending: Array<readonly [Nodes, number]> = [[root, 0]];
   for (let next = pending.pop(); next !== undefined; next = pending.pop()) {
@@ -552,7 +561,7 @@ export function standaloneMarkdown(
 ): (MarkdownBlock & { readonly labelCount: number }) | null {
   const source = text.replace(/^\uFEFF+/u, "").replace(/\r\n?/gu, "\n");
   if (/^[ \t\n]*$/u.test(source)) return null;
-  const trees = readBoth(source);
+  const trees = OVERNESTED_LINE.test(source) ? null : readBoth(source);
   if (trees === null)
     return { text: fencedSource(source), barrier: AFTER_BLANK_LINE, labelCount: 0 };
   const labels = new Map<string, string>();

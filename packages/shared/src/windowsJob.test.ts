@@ -166,6 +166,19 @@ const exited = (child: NodeChildProcess.ChildProcess) =>
     child.once("exit", (code, signal) => resolve([code, signal]));
   });
 
+// A just-run executable can stay locked for a moment on Windows (EPERM/EBUSY on delete), so the
+// copy of a cache is removed with retries rather than failing the test at scope close.
+const copiedHome = Effect.fn("WindowsJobTest.copiedHome")(function* (prefix: string) {
+  const fs = yield* FileSystem.FileSystem;
+  return yield* Effect.acquireRelease(fs.makeTempDirectory({ prefix }), (directory) =>
+    Effect.tryPromise({
+      try: () =>
+        NodeFSP.rm(directory, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }),
+      catch: (cause) => new WindowsJobTestError({ cause }),
+    }).pipe(Effect.ignore({ log: true })),
+  );
+});
+
 const fixture = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -502,7 +515,7 @@ class TestEntry {
   it.live("rebuilds a truncated cached host before executing it", () =>
     Effect.gen(function* () {
       const { host, home, path, fs } = yield* fixture;
-      const anotherHome = yield* fs.makeTempDirectoryScoped({ prefix: "t3-job-corrupt-" });
+      const anotherHome = yield* copiedHome("t3-job-corrupt-");
       yield* fs.copy(path.join(home, ".cache"), path.join(anotherHome, ".cache"));
       const cached = path.join(anotherHome, ".cache", "t3", "windows-job", path.basename(host));
       yield* fs.writeFileString(cached, "truncated");
@@ -518,7 +531,7 @@ class TestEntry {
     (entry) =>
       Effect.gen(function* () {
         const { host, home, path, fs, spawner } = yield* fixture;
-        const anotherHome = yield* fs.makeTempDirectoryScoped({ prefix: "t3-job-unreadable-" });
+        const anotherHome = yield* copiedHome("t3-job-unreadable-");
         yield* fs.copy(path.join(home, ".cache"), path.join(anotherHome, ".cache"));
         const cache = path.join(anotherHome, ".cache", "t3", "windows-job");
         const manifest = (yield* fs.readDirectory(cache)).find((name) => name.endsWith(".sha256"))!;
@@ -557,7 +570,7 @@ class TestEntry {
   it.live("shares concurrent cache repair and retains the executable another server may use", () =>
     Effect.gen(function* () {
       const { host, home, path, fs } = yield* fixture;
-      const anotherHome = yield* fs.makeTempDirectoryScoped({ prefix: "t3-job-concurrent-" });
+      const anotherHome = yield* copiedHome("t3-job-concurrent-");
       yield* fs.copy(path.join(home, ".cache"), path.join(anotherHome, ".cache"));
       const cached = path.join(anotherHome, ".cache", "t3", "windows-job", path.basename(host));
       yield* fs.writeFileString(cached, "truncated");
