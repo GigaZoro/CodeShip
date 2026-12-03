@@ -1,13 +1,6 @@
 const assert = require("node:assert/strict");
 const { execFileSync, spawnSync } = require("node:child_process");
-const {
-  chmodSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} = require("node:fs");
+const { mkdtempSync, readFileSync, rmSync, writeFileSync } = require("node:fs");
 const { tmpdir } = require("node:os");
 const { join } = require("node:path");
 const { test } = require("node:test");
@@ -130,22 +123,20 @@ function recordTag(commitOf, failedFetches = 0) {
     shas.elsewhere = commit("not on main");
     git(work, "push", "--quiet", remote, "HEAD:refs/heads/other");
     git(work, "checkout", "--quiet", "main");
-    // The first fetches fail, and the waits between attempts are skipped.
-    const bin = join(directory, "bin");
-    mkdirSync(bin);
+    // The first fetches fail, and the waits between attempts are skipped. Shell functions in
+    // BASH_ENV beat a PATH shim, whose lookup differs between Windows-style and POSIX-style PATHs.
+    const shims = join(directory, "shims.sh");
     writeFileSync(
-      join(bin, "git"),
-      `#!/bin/bash\nif [ "$1" = fetch ] && [ "$(wc -l < "$FETCHES")" -lt "$FAILED_FETCHES" ]; then echo x >> "$FETCHES"; exit 1; fi\nexec "$REAL_GIT" "$@"\n`,
+      shims,
+      `git() { if [ "$1" = fetch ] && [ "$(wc -l < "$FETCHES")" -lt "$FAILED_FETCHES" ]; then echo x >> "$FETCHES"; return 1; fi; "$REAL_GIT" "$@"; }\nsleep() { :; }\n`,
     );
-    writeFileSync(join(bin, "sleep"), "#!/bin/bash\n");
-    chmodSync(join(bin, "git"), 0o755);
-    chmodSync(join(bin, "sleep"), 0o755);
     writeFileSync(join(directory, "fetches"), "");
     const result = spawnSync("bash", ["-c", recordScript], {
       cwd: work,
       encoding: "utf8",
       env: {
-        PATH: `${bin}:${process.env.PATH}`,
+        PATH: process.env.PATH,
+        BASH_ENV: shims.replaceAll("\\", "/"),
         REAL_GIT: execFileSync("bash", ["-c", "command -v git"], { encoding: "utf8" }).trim(),
         FETCHES: join(directory, "fetches"),
         FAILED_FETCHES: String(failedFetches),

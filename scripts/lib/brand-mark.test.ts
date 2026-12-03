@@ -12,6 +12,9 @@ import { describe, expect, it } from "vite-plus/test";
 import { GIT_OUTPUT_MAX_BYTES } from "../../.github/scripts/git-history.cjs";
 import { brandMarkSvgOutputs } from "./brand-mark.ts";
 
+// The static boot splash cannot import a module, so it carries its own copy of the mark.
+const STATIC_COPIES = new Set(["apps/web/index.html"]);
+
 const repositoryRoot = NodePath.resolve(import.meta.dirname, "../..");
 
 describe("brand mark sources", () => {
@@ -37,7 +40,7 @@ describe("brand mark sources", () => {
         },
       );
       for (const file of files.split("\n").filter(Boolean)) {
-        if (!brandMarkSvgOutputs().has(file)) owners.add(file);
+        if (!brandMarkSvgOutputs().has(file) && !STATIC_COPIES.has(file)) owners.add(file);
       }
     }
     expect([...owners]).toEqual(["packages/shared/src/brandMark.ts"]);
