@@ -62,13 +62,22 @@ const makeHarness = Effect.fn("test.make_machine_reboot_harness")(function* (
   const lines: Array<ReadonlyArray<unknown>> = [];
   const helperStarted = yield* Deferred.make<void>();
   const requestPath = path.join(dir, "runtime", "automatic-update-reboot.json");
-  /** Set to make the next write of the reboot request fail, as on a full disk. */
-  const failRequestWrite = { next: false };
+  /**
+   * Set to make one later write of the reboot request fail, as on a full disk: `after` is how
+   * many writes succeed before it.
+   */
+  const failRequestWrite: { after: number | undefined } = { after: undefined };
   const serverFs = FileSystem.FileSystem.of({
     ...fs,
     rename: (fromPath, toPath) => {
-      if (!failRequestWrite.next || toPath !== requestPath) return fs.rename(fromPath, toPath);
-      failRequestWrite.next = false;
+      if (failRequestWrite.after === undefined || toPath !== requestPath) {
+        return fs.rename(fromPath, toPath);
+      }
+      if (failRequestWrite.after > 0) {
+        failRequestWrite.after -= 1;
+        return fs.rename(fromPath, toPath);
+      }
+      failRequestWrite.after = undefined;
       return Effect.fail(
         PlatformError.systemError({
           _tag: "Unknown",
@@ -270,30 +279,27 @@ it.layer(NodeServices.layer)("machine reboot", (it) => {
     );
 
     const H = MachineReboot.REBOOT_HELPER_EXIT;
-    it.effect.each([
-      {
-        name: "waits for the reboot the first run issued",
-        second: H.rebootedRecently,
-        waits: true,
-      },
-      { name: "waits for the reboot it issues itself", second: H.rebooting, waits: true },
-      { name: "activates when the helper declines", second: H.ciJobRunning, waits: false },
-      { name: "activates when the helper fails", second: 1, waits: false },
-    ])("a server that replaces one stopped before the helper answered $name", ({ second, waits }) =>
-      Effect.gen(function* () {
-        const h = yield* makeHarness({ exit: ["hang", second] });
-        yield* h.reboot.rebootAfterUpdate(packageJson.version);
-        const trial = yield* Effect.forkChild(h.reboot.rebootAfterInstall(committed));
-        yield* Deferred.await(h.helperStarted);
-        // The launcher stops the trial server before the helper answers and starts another.
-        yield* Fiber.interrupt(trial);
-        const next = yield* h.startServer();
-        expect(yield* next.rebootPending).toBe(true);
-        expect((yield* next.rebootAfterInstall(committed)) !== undefined).toBe(waits);
-        // It asks the helper again, which waits for the first run's lock.
-        expect(h.calls).toHaveLength(2);
-        expect(yield* h.fs.exists(h.requestPath)).toBe(waits);
-      }),
+    it.effect(
+      "a server that replaces one stopped before the helper answered waits out its wait without asking again",
+      () =>
+        Effect.gen(function* () {
+          const h = yield* makeHarness({ exit: ["hang", H.rebooting] });
+          yield* TestClock.setTime(1_000_000);
+          yield* h.reboot.rebootAfterUpdate(packageJson.version);
+          const trial = yield* Effect.forkChild(h.reboot.rebootAfterInstall(committed));
+          yield* Deferred.await(h.helperStarted);
+          // The launcher stops the trial server before the helper answers and starts another.
+          yield* Fiber.interrupt(trial);
+          yield* TestClock.adjust(Duration.minutes(1));
+          const next = yield* h.startServer();
+          expect(yield* next.rebootPending).toBe(true);
+          expect(yield* next.rebootAfterInstall(committed)).toEqual(Duration.minutes(4));
+          yield* TestClock.adjust(Duration.minutes(4));
+          const last = yield* h.startServer();
+          expect(yield* last.rebootAfterInstall(committed)).toBeUndefined();
+          expect(h.calls).toHaveLength(1);
+          expect(yield* h.fs.exists(h.requestPath)).toBe(false);
+        }),
     );
 
     it.effect(
@@ -372,24 +378,23 @@ it.layer(NodeServices.layer)("machine reboot", (it) => {
         }),
     );
 
-    it.effect("a server that replaces one waiting on an earlier reboot shares its wait", () =>
-      Effect.gen(function* () {
-        const h = yield* makeHarness({
-          exit: ["hang", MachineReboot.REBOOT_HELPER_EXIT.rebootedRecently],
-        });
-        yield* h.reboot.rebootAfterUpdate(packageJson.version);
-        const trial = yield* Effect.forkChild(h.reboot.rebootAfterInstall(committed));
-        yield* Deferred.await(h.helperStarted);
-        yield* Fiber.interrupt(trial);
-        const second = yield* h.startServer();
-        expect(yield* second.rebootAfterInstall(committed)).toEqual(
-          MachineReboot.REBOOT_STOP_LIMIT,
-        );
-        yield* TestClock.adjust(Duration.minutes(4));
-        const third = yield* h.startServer();
-        expect(yield* third.rebootAfterInstall(committed)).toEqual(Duration.minutes(1));
-        expect(h.calls).toHaveLength(2);
-      }),
+    it.effect(
+      "servers keep the wait recorded before the helper ran when recording the reboot fails",
+      () =>
+        Effect.gen(function* () {
+          const h = yield* makeHarness({ exit: H.rebooting });
+          yield* TestClock.setTime(1_000_000);
+          yield* h.reboot.rebootAfterUpdate(packageJson.version);
+          // Recording the run succeeds; recording that the helper issued the reboot fails.
+          h.failRequestWrite.after = 1;
+          expect(yield* h.reboot.rebootAfterInstall(committed)).toEqual(
+            MachineReboot.REBOOT_STOP_LIMIT,
+          );
+          yield* TestClock.adjust(Duration.minutes(4));
+          const next = yield* h.startServer();
+          expect(yield* next.rebootAfterInstall(committed)).toEqual(Duration.minutes(1));
+          expect(h.calls).toHaveLength(1);
+        }),
     );
 
     it.effect.each([
@@ -423,7 +428,7 @@ it.layer(NodeServices.layer)("machine reboot", (it) => {
       Effect.gen(function* () {
         const h = yield* makeHarness({ exit: MachineReboot.REBOOT_HELPER_EXIT.rebooting });
         yield* h.reboot.rebootAfterUpdate(packageJson.version);
-        h.failRequestWrite.next = true;
+        h.failRequestWrite.after = 0;
         expect(yield* h.logged(h.reboot.rebootAfterInstall(committed))).toBeUndefined();
         expect(h.lines.map(([level, message]) => [level, message])).toEqual([
           ["Warn", "Automatic update could not record its reboot."],
