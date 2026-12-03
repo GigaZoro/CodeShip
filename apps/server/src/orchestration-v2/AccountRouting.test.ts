@@ -867,6 +867,30 @@ describe("routeAutoAccount", () => {
       });
     });
 
+    it("a scheduled run moves to an account with room but keeps the model its task names", () => {
+      const named = { instanceId: primary, model: "claude-opus-5-5", autoAccount: true } as const;
+      const routed = (scheduled: boolean) =>
+        routeAutoAccount({
+          selection: named,
+          projectId,
+          currentInstanceId: null,
+          started: false,
+          scheduled,
+          mcpSignInsNeeded: signIns(),
+          providers: [provider(primary, { models }), provider(second, { models: secondModels })],
+          settings: {
+            ...settings([primary, second]),
+            autoModeModels: { [claude]: { model: "Claude Sonnet 5.5", options: effort("max") } },
+          },
+          recordedLimits: new Map([
+            [primary, [{ resetAt: null, refusedAt: "2026-11-03T11:00:00Z" }]],
+          ]),
+          nowMs,
+        });
+      assert.deepEqual(routed(true), { ...named, instanceId: second, model: "claude-opus-5-5" });
+      assert.equal(routed(false).model, "sonnet-5-5-latest");
+    });
+
     it("routes an unsaved Antigravity Auto primary across Gemini accounts before falling back to Claude Opus", () => {
       const antigravity = ProviderDriverKind.make("antigravity");
       const agFirst = ProviderInstanceId.make("ag_first");
