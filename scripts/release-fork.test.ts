@@ -151,6 +151,15 @@ const checkFromMac = async (releases: GitHubReleases) => {
 };
 
 describe("fork release", () => {
+  it("launches the signed app without depending on the disabled Node inspector", () => {
+    const smokeCheck = NodeFS.readFileSync(
+      new URL("./smoke-desktop-app.ts", import.meta.url),
+      "utf8",
+    );
+    expect(smokeCheck).not.toContain("_electron");
+    expect(smokeCheck).toContain("chromium.connectOverCDP");
+  });
+
   it("publishes Windows and Linux without waiting for a macOS runner", () => {
     const release = readWorkflow("release-fork.yml");
     const publishedAfter = jobsNeededBy(release.jobs, "release");

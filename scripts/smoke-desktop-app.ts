@@ -2,12 +2,14 @@
 // Launches a packaged desktop app against a seeded T3 home, opens a thread, and checks its
 // messages render. Release jobs run it so a build whose backend or bundle cannot start fails
 // before it is published.
+import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import * as NodeReadline from "node:readline";
 import * as NodeTimersPromises from "node:timers/promises";
 import { parseCommandLine } from "./lib/command-line.ts";
-import { _electron, type ElectronApplication, type Page } from "playwright-core";
+import { chromium, type Browser, type Page } from "playwright-core";
 
 // A snapshot from an older build on purpose: the packaged server must migrate it forward, as it
 // does for every upgrading user. It holds one project and two threads, nothing else.
@@ -37,20 +39,19 @@ NodeFS.mkdirSync(NodePath.join(t3Home, "userdata"), { recursive: true });
 NodeFS.copyFileSync(FIXTURE_DB, NodePath.join(t3Home, "userdata/statev2.sqlite"));
 
 let step = "launching the app";
-let app: ElectronApplication | undefined;
-// A renderer that fails to boot shows only "failed to start"; its error reaches only the console.
-const rendererConsole: string[] = [];
-const recordRendererConsole = (page: Page) => {
-  page.on("console", (message) => rendererConsole.push(`[${message.type()}] ${message.text()}`));
-  page.on("pageerror", (error) => rendererConsole.push(`[pageerror] ${error.stack ?? error}`));
-};
-try {
-  app = await _electron.launch({
-    executablePath: executable,
+let browser: Browser | undefined;
+// Packaged apps disable the Node inspector. Open only the renderer's CDP endpoint on loopback.
+const child = NodeChildProcess.spawn(
+  NodePath.resolve(executable),
+  [
     // Linux CI runners do not allow the Chromium sandbox's user namespaces.
-    args: [...(values.app ? [NodePath.resolve(values.app)] : []), "--no-sandbox"],
-    // HOME stays real: on macOS a fake HOME has no login keychain, and safeStorage blocks the
-    // main process on a keychain dialog. macOS keeps its Electron profile in the runner's HOME.
+    "--no-sandbox",
+    "--remote-debugging-port=0",
+    ...(values.app ? [NodePath.resolve(values.app)] : []),
+  ],
+  {
+    stdio: ["ignore", "ignore", "pipe"],
+    // macOS safeStorage needs the runner's login keychain, so keep its real HOME.
     env: {
       ...process.env,
       XDG_CONFIG_HOME: NodePath.join(home, ".config"),
@@ -59,14 +60,52 @@ try {
       T3CODE_TELEMETRY_ENABLED: "false",
       T3CODE_DISABLE_AUTO_UPDATE: "true",
     },
+  },
+);
+const exited = new Promise<string>((resolve) => {
+  child.once("error", (error) => resolve(error.message));
+  child.once("exit", (code, signal) => resolve(`Electron exited with ${signal ?? code}.`));
+});
+const stderr = NodeReadline.createInterface({ input: child.stderr });
+const appStderr: string[] = [];
+const endpoint = new Promise<string>((resolve) => {
+  stderr.on("line", (line) => {
+    appStderr.push(line);
+    if (appStderr.length > 40) appStderr.shift();
+    const match =
+      /^DevTools listening on (ws:\/\/127\.0\.0\.1:\d+\/devtools\/browser\/[\w-]+)$/.exec(line);
+    if (match?.[1]) resolve(match[1]);
+  });
+});
+// A renderer that fails to boot shows only "failed to start"; its error reaches only the console.
+const rendererConsole: string[] = [];
+const recordRendererConsole = (page: Page) => {
+  page.on("console", (message) => rendererConsole.push(`[${message.type()}] ${message.text()}`));
+  page.on("pageerror", (error) => rendererConsole.push(`[pageerror] ${error.stack ?? error}`));
+};
+try {
+  const url = await Promise.race([
+    endpoint,
+    exited.then((reason) => {
+      throw new Error(reason);
+    }),
+    NodeTimersPromises.setTimeout(STEP_TIMEOUT_MS, undefined, { ref: false }).then(() => {
+      throw new Error("Electron did not publish its renderer DevTools endpoint.");
+    }),
+  ]);
+  browser = await chromium.connectOverCDP(url, {
+    isLocal: true,
     timeout: STEP_TIMEOUT_MS,
   });
-  app.windows().forEach(recordRendererConsole);
-  app.on("window", recordRendererConsole);
+  const [context] = browser.contexts();
+  if (!context) throw new Error("The app did not expose a renderer context.");
+  context.pages().forEach(recordRendererConsole);
+  context.on("page", recordRendererConsole);
   // A backend that never starts leaves no window, or only the "could not start" window, so the
   // thread wait below fails either way and its screenshot shows the startup error.
   step = "waiting for the first window";
-  const page = await app.firstWindow({ timeout: STEP_TIMEOUT_MS });
+  const page =
+    context.pages()[0] ?? (await context.waitForEvent("page", { timeout: STEP_TIMEOUT_MS }));
   try {
     step = `finding "${THREAD_TITLE}" in the sidebar`;
     const thread = page.locator("li[data-thread-item]", { hasText: THREAD_TITLE });
@@ -95,6 +134,14 @@ try {
   console.error(`Desktop launch check failed while ${step}.`);
   NodeFS.mkdirSync(artifactsDir, { recursive: true });
   console.error(error instanceof Error ? error.message : error);
+  if (appStderr.length > 0) {
+    NodeFS.writeFileSync(
+      NodePath.join(artifactsDir, "electron-stderr.log"),
+      `${appStderr.join("\n")}\n`,
+    );
+    console.error("\nLast Electron stderr output:");
+    console.error(appStderr.join("\n"));
+  }
   if (rendererConsole.length > 0) {
     NodeFS.writeFileSync(
       NodePath.join(artifactsDir, "renderer-console.log"),
@@ -114,13 +161,16 @@ try {
   }
   process.exitCode = 1;
 } finally {
-  if (app) {
-    // A hung app never finishes closing; kill it so the job does not wait for its timeout.
-    // Playwright drops the process handle once the app closes, so read it first.
-    const child = app.process();
-    const closed = app.close().catch(() => {});
-    await Promise.race([closed, NodeTimersPromises.setTimeout(10_000, undefined, { ref: false })]);
+  child.kill();
+  const stopped = await Promise.race([
+    exited,
+    NodeTimersPromises.setTimeout(10_000, undefined, { ref: false }),
+  ]);
+  if (stopped === undefined) {
     child.kill("SIGKILL");
+    await exited;
   }
+  stderr.close();
+  await browser?.close().catch(() => {});
   NodeFS.rmSync(home, { recursive: true, force: true, maxRetries: 5 });
 }
