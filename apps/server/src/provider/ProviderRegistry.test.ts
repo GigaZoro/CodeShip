@@ -5138,23 +5138,33 @@ it.layer(
             ),
             Stream.filter((provider): provider is ServerProvider => provider !== undefined),
           );
-          const firstError = yield* Stream.toPull(
-            codexSnapshots.pipe(Stream.filter((provider) => provider.status === "error")),
-          );
+          // A pull subscribes only when first pulled, so a snapshot published before then is lost.
+          // One collector subscribes before anything below can publish.
+          const snapshots = yield* Queue.unbounded<ServerProvider>();
+          yield* Effect.forkScoped(Stream.runIntoQueue(codexSnapshots, snapshots), {
+            startImmediately: true,
+          });
+          yield* Effect.yieldNow;
+          const nextCodex = Effect.fnUntraced(function* (
+            matches: (provider: ServerProvider) => boolean,
+          ) {
+            while (true) {
+              const provider = yield* Queue.take(snapshots);
+              if (matches(provider)) return provider;
+            }
+          });
+          const isError = (provider: ServerProvider) => provider.status === "error";
           const currentCodex = (yield* registry.getProviders).find(
             (provider) => provider.instanceId === "codex",
           );
           const initialCodex =
-            currentCodex?.status === "error" ? currentCodex : (yield* firstError)[0];
-          assert.strictEqual(initialCodex?.status, "error");
-          assert.strictEqual(initialCodex?.installed, false);
+            currentCodex?.status === "error" ? currentCodex : yield* nextCodex(isError);
+          assert.strictEqual(initialCodex.status, "error");
+          assert.strictEqual(initialCodex.installed, false);
           assert.deepStrictEqual(spawnedCommands, [firstMissing]);
+          // What the first build published belongs to the first binaryPath.
+          yield* Queue.clear(snapshots);
 
-          const pendingRebuild = yield* Stream.toPull(
-            codexSnapshots.pipe(
-              Stream.filter((provider) => provider.status === "warning" && !provider.installed),
-            ),
-          );
           yield* serverSettings.updateSettings({
             providerInstances: {
               ...disabledDefaultSlots("claudeAgent", "cursor", "grok", "opencode"),
@@ -5168,15 +5178,12 @@ it.layer(
           yield* Deferred.succeed(allowLazySettingsStream, undefined);
 
           yield* Deferred.await(secondProbeStarted);
-          yield* pendingRebuild;
-          const rebuiltError = yield* Stream.toPull(
-            codexSnapshots.pipe(Stream.filter((provider) => provider.status === "error")),
-          );
+          yield* nextCodex((provider) => provider.status === "warning" && !provider.installed);
           yield* Deferred.succeed(releaseSecondProbe, undefined);
-          const [reprobedCodex] = yield* rebuiltError;
+          const reprobedCodex = yield* nextCodex(isError);
           assert.deepStrictEqual(spawnedCommands, [firstMissing, secondMissing]);
-          assert.strictEqual(reprobedCodex?.status, "error");
-          assert.strictEqual(reprobedCodex?.installed, false);
+          assert.strictEqual(reprobedCodex.status, "error");
+          assert.strictEqual(reprobedCodex.installed, false);
         }).pipe(Effect.provide(runtimeServices));
       }),
     );

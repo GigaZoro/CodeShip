@@ -447,9 +447,12 @@ describe("SpawnWorker", () => {
         const connected = Promise.withResolvers<NodeNet.Socket>();
         const server = NodeNet.createServer(connected.resolve);
         const sockets = new Set<NodeNet.Socket>();
+        const socketErrors: Array<string | undefined> = [];
         server.on("connection", (socket) => {
           sockets.add(socket);
           socket.once("close", () => sockets.delete(socket));
+          // Windows resets the connection of a process it ends; the close after it is the proof.
+          socket.on("error", (error: NodeJS.ErrnoException) => socketErrors.push(error.code));
         });
         yield* Effect.addFinalizer(() =>
           Effect.sync(() => {
@@ -468,6 +471,7 @@ describe("SpawnWorker", () => {
             ),
         );
         const descendant = `require("node:net").connect(Number(process.argv[1]), "127.0.0.1").on("close", () => process.exit())`;
+        // Detached, as Windows otherwise ends a node process's children when it exits.
         const child = SpawnWorker.spawnPiped(
           process.execPath,
           [
@@ -484,9 +488,10 @@ describe("SpawnWorker", () => {
         );
         const exited = NodeEvents.EventEmitter.once(child, "exit");
         const socket = yield* Effect.promise(() => connected.promise);
-        const disconnected = NodeEvents.EventEmitter.once(socket, "close");
+        const disconnected = new Promise((resolve) => socket.once("close", resolve));
         expect(child.kill()).toBe(true);
         yield* Effect.promise(() => Promise.all([exited, disconnected]));
+        expect(socketErrors.filter((code) => code !== "ECONNRESET")).toEqual([]);
       }).pipe(Effect.scoped),
   );
 
@@ -551,11 +556,12 @@ describe("SpawnWorker", () => {
             ),
         );
         const descendant = `require("node:net").connect(Number(process.argv[1]), "127.0.0.1").on("close", () => process.exit())`;
+        // Detached, as Windows otherwise ends a node process's children when it exits.
         const child = SpawnWorker.spawnPiped(
           process.execPath,
           [
             "-e",
-            `require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(descendant)}, process.argv[1]], { stdio: ["ignore", "inherit", "ignore"] });
+            `require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(descendant)}, process.argv[1]], { detached: true, stdio: ["ignore", "inherit", "ignore"] });
              process.exit(0);`,
             String(port),
           ],
