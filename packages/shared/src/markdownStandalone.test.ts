@@ -287,6 +287,9 @@ describe("standaloneMarkdown", () => {
     ["a bare run of quotes", `${">".repeat(101)}x`, true],
     ["a heading before indented code", `# h\n\n    ${">".repeat(150)} x`, false],
     ["a quoted fence", `> \`\`\`\n> ${">".repeat(150)} x\n> \`\`\``, false],
+    ["code inside one quote", `>     ${">".repeat(150)} x`, false],
+    ["a list-opened fence", `- \`\`\`\n  ${">".repeat(150)} x`, false],
+    ["an html block", `<div>\n${">".repeat(150)} x`, false],
   ])("screens %s before parsing", (_name, source, over) => {
     expect(isOvernested(source)).toBe(over);
   });
@@ -294,6 +297,8 @@ describe("standaloneMarkdown", () => {
   it.each([
     ["a thematic break", `${"- ".repeat(150)}`],
     ["a fenced literal", `\`\`\`txt\n${">".repeat(150)} x\n\`\`\``],
+    ["code inside one quote", `>     ${">".repeat(150)} x`],
+    ["a list-opened fence", `- \`\`\`\n  ${">".repeat(150)} x`],
   ])("does not treat %s as nesting", (_name, source) => {
     expect(showsSource(block(source), source)).toBe(false);
   });
