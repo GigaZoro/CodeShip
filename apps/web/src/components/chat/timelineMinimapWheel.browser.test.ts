@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vite-plus/test";
 
+import { emulateMotionPreference } from "../../../test/motionPreference";
 import { fakeTimers } from "../../../test/render";
 import { forwardWheelToTimeline } from "./timelineMinimapWheel";
 
@@ -22,13 +23,15 @@ describe("forwardWheelToTimeline", () => {
   it.each([
     ["macOS", -360],
     ["Linux and Windows", -120],
-  ])("scrolls %s trackpad deltas immediately", (_platform, wheelDeltaY) => {
+  ])("scrolls %s trackpad deltas immediately", async (_platform, wheelDeltaY) => {
+    await using _motion = await emulateMotionPreference("no-preference");
     using timeline = mountTimeline();
     forwardWheelToTimeline(wheel(120, wheelDeltaY), timeline);
     expect(timeline.scrollTop).toBe(120);
   });
 
-  it("glides mouse wheel notches and accumulates them", () => {
+  it("glides mouse wheel notches and accumulates them", async () => {
+    await using _motion = await emulateMotionPreference("no-preference");
     using timeline = mountTimeline();
     using _timers = fakeTimers();
     forwardWheelToTimeline(wheel(100, -120), timeline);
@@ -41,7 +44,16 @@ describe("forwardWheelToTimeline", () => {
     expect(timeline.scrollTop).toBe(200);
   });
 
-  it("stops gliding when the user clicks or navigates", () => {
+  it("scrolls mouse wheel notches immediately with reduced motion", async () => {
+    await using _motion = await emulateMotionPreference("reduce");
+    using timeline = mountTimeline();
+    forwardWheelToTimeline(wheel(100, -120), timeline);
+    forwardWheelToTimeline(wheel(100, -120), timeline);
+    expect(timeline.scrollTop).toBe(200);
+  });
+
+  it("stops gliding when the user clicks or navigates", async () => {
+    await using _motion = await emulateMotionPreference("no-preference");
     using timeline = mountTimeline();
     using _timers = fakeTimers();
     forwardWheelToTimeline(wheel(100, -120), timeline);
