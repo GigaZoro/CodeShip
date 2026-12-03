@@ -1900,6 +1900,9 @@ function formatOverlaps(overlaps) {
 }
 
 const LOCAL_SLOT_POLL_MS = 250;
+// A wait for a checkout slot lasted up to an hour, and a conflict with the main that moved meanwhile showed only after
+// it. Looking this often keeps that wait from outliving the conflict.
+const SLOT_WAIT_REBASE_MS = 30 * 1000;
 const CLEANUP_GIT_TIMEOUT_MS = 15 * 1000;
 const RM_OPTIONS = { recursive: true, force: true, maxRetries: 3, retryDelay: 100 };
 const QUEUE_FOLDER = "queue";
@@ -2501,6 +2504,7 @@ async function acquireCheckoutSlot({
   waitSlot = defaultWaitSlot,
   localSlotPollMs = LOCAL_SLOT_POLL_MS,
   onWaitStart = () => {},
+  onWaitPoll = async () => {},
   signal,
 }) {
   if (role !== "preWait" && role !== "underTurn") {
@@ -2604,6 +2608,7 @@ async function acquireCheckoutSlot({
           return makeSlot(warm.index, warm.db, true, { extra: false });
         }
       }
+      await onWaitPoll();
       await waitWithSignal(() => waitSlot(localSlotPollMs, signal), signal);
     }
   } finally {
@@ -3206,6 +3211,7 @@ async function runLanding(
     mainCallMs = MAIN_CALL_MS,
     after = runAfter,
     turnClock = () => performance.now(),
+    waitClock = () => performance.now(),
     now,
     awakeClock = awakeNow,
     report = (text) => console.error(text),
@@ -3293,6 +3299,31 @@ async function runLanding(
     // Before the wait too, so a failure holds no turn and the turn lasts for the push alone while main stays still.
     let endSlotWait = null;
     let preSlot;
+    let scriptsMovedDuringWait = false;
+    let lastWaitPoll = waitClock();
+    // Rebases onto a main that moved while the wait goes on, so a conflict ends the landing then, not after the wait.
+    const rebaseWhileWaiting = async () => {
+      if (waitClock() - lastWaitPoll < SLOT_WAIT_REBASE_MS) return;
+      lastWaitPoll = waitClock();
+      const latestBase = await fetchMain(cwd, remote, branch, randomUUID(), mainCall);
+      if (latestBase === checked || movedFrom(tip) || stoppedRebase(cwd)) return;
+      if (git(cwd, ["status", "--porcelain"]).stdout) return;
+      record.note({ base: latestBase });
+      if (!holds(cwd, latestBase)) {
+        const previous = checked;
+        await record.time("rebase", () => rebaseOnto(cwd, latestBase, { remote, report }));
+        tip = git(cwd, ["rev-parse", "HEAD"]).stdout;
+        worktreeLock.updateHead(tip);
+        noteHead();
+        if (
+          git(cwd, ["diff", "--name-only", `${previous}..${latestBase}`, "--", ".github/scripts/"])
+            .stdout
+        ) {
+          scriptsMovedDuringWait = true;
+        }
+      }
+      checked = latestBase;
+    };
     try {
       preSlot = await acquireCheckoutSlot({
         cwd,
@@ -3304,6 +3335,7 @@ async function runLanding(
         onWaitStart: () => {
           endSlotWait = record.begin("localSlotWait");
         },
+        onWaitPoll: rebaseWhileWaiting,
       });
     } finally {
       endSlotWait?.();
@@ -3321,6 +3353,7 @@ async function runLanding(
         }
         const markedAfterWait = markedFiles(cwd);
         if (markedAfterWait.length > 0) return { status: "marked-files", files: markedAfterWait };
+        if (scriptsMovedDuringWait) return { status: "rebased", base: checked, head: tip };
         const latestBase = await fetchMain(cwd, remote, branch, randomUUID(), mainCall);
         if (movedFrom(tip)) return { status: "head-moved" };
         if (latestBase !== checked) {

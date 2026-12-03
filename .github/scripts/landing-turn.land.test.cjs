@@ -1446,3 +1446,46 @@ test("a lander refuses to renumber a migration main already has by name, or one 
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("a lander waiting for a checkout slot ends on a conflict with a main that moved meanwhile", async () => {
+  const { root, origin, git, clone } = setup();
+  try {
+    const lander = clone("lander");
+    const mover = clone("mover");
+    fs.writeFileSync(path.join(lander, "shared.txt"), "mine\n");
+    git(lander, "add", ".");
+    git(lander, "commit", "-qm", "mine");
+    const held = await acquireCheckoutSlot({ cwd: lander, role: "preWait", warmLimit: 1 });
+    try {
+      let clock = 0;
+      let waits = 0;
+      await assert.rejects(
+        () =>
+          land({
+            cwd: lander,
+            remote: origin,
+            warmLimit: 1,
+            waitClock: () => clock,
+            check: () => assert.fail("checked a tree that conflicts with main"),
+            waitSlot: () => {
+              waits += 1;
+              assert.ok(waits <= 2, "kept waiting after main conflicted");
+              if (waits === 1) {
+                fs.writeFileSync(path.join(mover, "shared.txt"), "theirs\n");
+                git(mover, "add", ".");
+                git(mover, "commit", "-qm", "theirs");
+                git(mover, "push", "-q", "origin", "HEAD:main");
+                clock += 60_000;
+              }
+            },
+          }),
+        (error) => error.landingStatus === "conflict",
+      );
+      assert.equal(git(lander, "status", "--porcelain"), "");
+    } finally {
+      held.release();
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
