@@ -1,14 +1,26 @@
+import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 import { it } from "vite-plus/test";
 
 // The converter is C++, so its test compiles and runs on the host.
 it("transcodes UTF-16 the way jsi::String::utf8 does", () => {
-  NodeChildProcess.execFileSync(
-    "bash",
-    [NodeURL.fileURLToPath(new URL("./run.sh", import.meta.url))],
-    {
-      stdio: "pipe",
-    },
-  );
+  const cpp = NodeURL.fileURLToPath(new URL("../cpp", import.meta.url));
+  const sources = [
+    NodePath.join(cpp, "Utf16ToUtf8.cpp"),
+    NodeURL.fileURLToPath(new URL("./utf16-to-utf8.cpp", import.meta.url)),
+  ];
+  const output = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-utf16-test-"));
+  try {
+    const binary = isWindowsHost ? "utf16-to-utf8.exe" : "utf16-to-utf8";
+    const compiler = process.env.CXX ?? (isWindowsHost ? "clang++" : "c++");
+    const args = ["-std=c++20", "-O2", "-Wall", "-Wextra", "-I", cpp, ...sources, "-o", binary];
+    NodeChildProcess.execFileSync(compiler, args, { cwd: output, stdio: "inherit" });
+    NodeChildProcess.execFileSync(NodePath.join(output, binary), [], { stdio: "inherit" });
+  } finally {
+    NodeFS.rmSync(output, { force: true, recursive: true });
+  }
 });

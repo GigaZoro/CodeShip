@@ -77,9 +77,8 @@ describe("formatMessageTimestamp", () => {
 });
 
 describe("createMessageTimeFormatter", () => {
-  const now = new Date(2026, 0, 1, 20, 0).getTime();
-
   it("follows the system clock preference over the locale's hour cycle", () => {
+    const now = new Date(2026, 0, 1, 20, 0).getTime();
     const format24 = createMessageTimeFormatter(true, "en-US");
     expect(format24(new Date(2026, 0, 1, 15, 7).toISOString(), now)).toBe("15:07");
     expect(format24(new Date(2026, 0, 1, 0, 7).toISOString(), now)).toBe("00:07");

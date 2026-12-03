@@ -14,6 +14,7 @@ import { afterAll, expect } from "vite-plus/test";
 import * as NodeChildProcess from "node:child_process";
 
 import { ManagedPolicyFileError } from "@t3tools/shared/managedPolicyFile";
+import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import * as DesktopManagedPolicy from "../app/DesktopManagedPolicy.ts";
@@ -39,22 +40,17 @@ import {
 const REQUIRED_SHELL_TOOLS = ["flock", "sha256sum", "tar", "mktemp"] as const;
 
 const posixShellRunner = (() => {
-  const candidates = [
-    { file: "bash", args: [] as ReadonlyArray<string> },
-    { file: "wsl.exe", args: ["-e", "bash"] as ReadonlyArray<string> },
-  ];
+  const runner = isWindowsHost
+    ? { file: "wsl.exe", args: ["-e", "bash"] }
+    : { file: "bash", args: [] };
   const probe = [
     "[ -d /proc/1 ] || exit 1",
     ...REQUIRED_SHELL_TOOLS.map((tool) => `command -v ${tool} >/dev/null || exit 1`),
   ].join("\n");
-  return (
-    candidates.find((candidate) => {
-      const result = NodeChildProcess.spawnSync(candidate.file, [...candidate.args, "-c", probe], {
-        encoding: "utf8",
-      });
-      return result.status === 0;
-    }) ?? null
-  );
+  const result = NodeChildProcess.spawnSync(runner.file, [...runner.args, "-c", probe], {
+    encoding: "utf8",
+  });
+  return result.status === 0 ? runner : null;
 })();
 
 const runShell = (script: string) => {
@@ -607,8 +603,7 @@ describe.skipIf(posixShellRunner === null)("WSL runtime install script (executed
     expect(selected.status, `${selected.stdout}\n${selected.stderr}`).toBe(0);
   });
 
-  // Runs the distro side on the local bash, so a Windows dev box using the wsl.exe runner skips it.
-  describe.skipIf(posixShellRunner?.file !== "bash")("prepareRuntime through wsl.exe", () => {
+  describe("prepareRuntime through wsl.exe", () => {
     // Emulates `wsl.exe [-d <distro>] [--cd <dir>] [--|--exec] <argv>` in a distro with automount off.
     const layerFakeWslExe = (home: string) =>
       Layer.effect(
@@ -643,11 +638,17 @@ describe.skipIf(posixShellRunner === null)("WSL runtime install script (executed
                   ]
                 : args;
             return local.spawn(
-              ChildProcess.make(file, rest, {
-                ...command.options,
-                env: { ...command.options.env, HOME: home },
-                extendEnv: true,
-              }),
+              posixShellRunner?.file === "wsl.exe"
+                ? ChildProcess.make(
+                    "wsl.exe",
+                    ["-e", "env", `HOME=${home}`, file, ...rest],
+                    command.options,
+                  )
+                : ChildProcess.make(file, rest, {
+                    ...command.options,
+                    env: { ...command.options.env, HOME: home },
+                    extendEnv: true,
+                  }),
             );
           }),
         ),
@@ -674,16 +675,22 @@ describe.skipIf(posixShellRunner === null)("WSL runtime install script (executed
 
     it.live("installs the runtime when wslpath cannot translate the archive's Windows path", () => {
       const fixture = createFixture();
+      let hostArchive = fixture.archivePath;
+      if (posixShellRunner?.file === "wsl.exe") {
+        const result = runShell(`wslpath -w ${sh(fixture.archivePath)}`);
+        expect(result.status, result.stderr).toBe(0);
+        hostArchive = result.stdout.trim();
+      }
       return Effect.gen(function* () {
         const wsl = yield* DesktopWslEnvironment;
-        // The archive's Windows path; with no drives mounted, wslpath cannot map it into the distro.
-        const translated = yield* wsl.windowsToWslPath("Ubuntu", fixture.archivePath);
+        // The distro refuses the host path, but the host can still stream the archive.
+        const translated = yield* wsl.windowsToWslPath("Ubuntu", hostArchive);
         expect(translated._tag).toBe("None");
 
         const prepared = yield* wsl.prepareRuntime(
           "Ubuntu",
           {
-            windowsPath: fixture.archivePath,
+            windowsPath: hostArchive,
             runtimeId: fixture.runtimeId,
             sha256: fixture.archiveSha,
           },

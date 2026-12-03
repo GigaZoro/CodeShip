@@ -1,6 +1,7 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
+  DESKTOP_UPDATE_IN_PROGRESS_MARKER_FILE,
   DESKTOP_UPDATE_RESTART_MARKER_FILE,
   DESKTOP_UPDATE_RESUME_THREADS_MARKER_FILE,
   type DesktopUpdateState,
@@ -252,6 +253,7 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
   const installRecords = new Map<string, string>();
   const deletedFiles = new Set<string>();
   let previousInstallRecord = options.installRecord;
+  const basename = (path: string) => path.split(/[\\/]/).at(-1);
   const isInstallRecord = (path: string) =>
     path.endsWith(DesktopUpdates.DESKTOP_UPDATE_INSTALL_RECORD_FILE);
   const layerFileSystem = FileSystem.layerNoop({
@@ -279,9 +281,10 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
       Effect.sync(() => {
         if (isInstallRecord(path)) installRecords.set(path, data);
         else {
+          const file = basename(path);
           if (
-            path.endsWith(`/${DESKTOP_UPDATE_RESTART_MARKER_FILE}`) ||
-            path.endsWith(`/${DESKTOP_UPDATE_RESUME_THREADS_MARKER_FILE}`)
+            file === DESKTOP_UPDATE_RESTART_MARKER_FILE ||
+            file === DESKTOP_UPDATE_RESUME_THREADS_MARKER_FILE
           ) {
             updateRestartMarkers.add(path);
           }
@@ -331,7 +334,9 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
     installSteps,
     updateRestartMarkers,
     updateInProgressMarker: () =>
-      [...updateMarkerContents].find(([path]) => path.endsWith("/desktop-update-in-progress"))?.[1],
+      [...updateMarkerContents].find(
+        ([path]) => basename(path) === DESKTOP_UPDATE_IN_PROGRESS_MARKER_FILE,
+      )?.[1],
     installRecords,
     /** Paths removed behind the app's back, as by a cache cleaner. */
     deletedFiles,
