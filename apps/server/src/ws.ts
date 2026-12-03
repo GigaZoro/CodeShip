@@ -122,6 +122,7 @@ import * as PeerLinks from "./peer/PeerLinks.ts";
 import * as PeerThreadRelay from "./peer/PeerThreadRelay.ts";
 
 import * as DateTime from "effect/DateTime";
+import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Base64 from "effect/encoding/Base64";
 import * as Effect from "effect/Effect";
@@ -297,6 +298,7 @@ import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
 import { requiredScopeForDeviceList, rpcAuthorizationError } from "./auth/RpcAuthorization.ts";
 import * as RpcAuthorization from "./auth/RpcAuthorization.ts";
+import * as ClientConnectionLog from "./observability/ClientConnectionLog.ts";
 import { RpcInstrumentation, rpcInstrumentationLayer } from "./observability/RpcInstrumentation.ts";
 import * as ProcessDiagnostics from "./diagnostics/ProcessDiagnostics.ts";
 import * as ProcessResourceMonitor from "./diagnostics/ProcessResourceMonitor.ts";
@@ -4049,6 +4051,8 @@ export const WS_RPC_SERVER_OPTIONS = {
   disableFatalDefects: true,
 } as const;
 
+const timeSlowCalls = ClientConnectionLog.slowCallTimer(ServerWsRpcGroup.requests);
+
 export const layer = Layer.unwrap(
   Effect.gen(function* () {
     const serverBrowser = yield* ServerBrowser.ServerBrowser;
@@ -4111,10 +4115,19 @@ export const layer = Layer.unwrap(
         }
         const clientAnalyticsProps = readClientAnalyticsProps(request);
         yield* analytics.recordOwners(readClientOwners(request), "client");
+        const connectionLog = yield* ClientConnectionLog.ClientConnectionLog;
+        const connectionId = NodeCrypto.randomUUID();
+        const connectedAt = yield* Clock.currentTimeNanos;
+        let socketEnd: ClientConnectionLog.SocketEnd | undefined;
         const reportProfiles = yield* serverBrowser.profileReporter;
         const rpcWebSocketHttpEffect = yield* Effect.gen(function* () {
           const { protocol, httpEffect } = yield* RpcServer.makeProtocolWithHttpEffectWebsocket;
-          yield* RpcServer.make(ServerWsRpcGroup, WS_RPC_SERVER_OPTIONS).pipe(
+          yield* RpcServer.make(ServerWsRpcGroup, {
+            ...WS_RPC_SERVER_OPTIONS,
+            onRequest: timeSlowCalls((call) =>
+              connectionLog.recordSlowCall({ connectionId, ...call }),
+            ),
+          }).pipe(
             Effect.provideService(RpcServer.Protocol, withOutputWindow(protocol)),
             Effect.provide(
               Layer.merge(
@@ -4224,18 +4237,29 @@ export const layer = Layer.unwrap(
             Object.create(request, {
               upgrade: {
                 value: Effect.map(request.upgrade, (socket) =>
-                  withSocketHeartbeat(splitFrames ? splitLargeSocketFrames(socket) : socket),
+                  ClientConnectionLog.observeSocketEnd(
+                    withSocketHeartbeat(splitFrames ? splitLargeSocketFrames(socket) : socket),
+                    (end) => {
+                      socketEnd ??= end;
+                    },
+                  ),
                 ),
               },
             }),
           ),
         );
+        let sessionRevoked = false;
         return yield* Effect.acquireUseRelease(
           sessions.markConnected(session.sessionId),
           () =>
             Effect.raceFirst(
               framedRpcWebSocketHttpEffect,
               sessions.awaitInvalidation(session.sessionId, session.proofKeyThumbprint).pipe(
+                Effect.tap(() =>
+                  Effect.sync(() => {
+                    sessionRevoked = true;
+                  }),
+                ),
                 Effect.as(HttpServerResponse.empty()),
                 Effect.catchTags({
                   SessionCredentialVerificationError: (error) =>
@@ -4243,7 +4267,18 @@ export const layer = Layer.unwrap(
                 }),
               ),
             ),
-          () => sessions.markDisconnected(session.sessionId),
+          () =>
+            sessions.markDisconnected(session.sessionId).pipe(
+              Effect.andThen(Clock.currentTimeNanos),
+              Effect.flatMap((disconnectedAt) =>
+                connectionLog.recordDisconnect({
+                  connectionId,
+                  surface: clientAnalyticsProps.surface,
+                  connectedMs: Math.round(Number(disconnectedAt - connectedAt) / 1e6),
+                  end: socketEnd ?? { endedBy: sessionRevoked ? "session-revoked" : "unobserved" },
+                }),
+              ),
+            ),
         );
       }).pipe(
         Effect.catchTags({
