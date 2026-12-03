@@ -236,6 +236,8 @@ interface HarnessOptions {
   readonly failBackgroundDrain?: boolean;
   /** The OS asks for a reboot, and the helper to do it is installed. */
   readonly rebootRequired?: boolean;
+  /** A managed policy turned updates off. */
+  readonly updatesOff?: boolean;
 }
 
 const makeHarness = Effect.fn("test.make_auto_update_harness")(function* (
@@ -279,6 +281,7 @@ const makeHarness = Effect.fn("test.make_auto_update_harness")(function* (
   // Whether the helper reboots; it answers only while every start is held.
   const rebooting = yield* Ref.make(true);
   const rebootRequest = yield* Ref.make<string | undefined>(undefined);
+  const helperRan = yield* Ref.make<number | undefined>(undefined);
   const fs = yield* FileSystem.FileSystem;
   const baseDir = yield* fs.makeTempDirectoryScoped();
   const path = yield* Path.Path;
@@ -411,17 +414,24 @@ const makeHarness = Effect.fn("test.make_auto_update_harness")(function* (
         rebootIfRequired: Effect.gen(function* () {
           const { holders, peopleHolders } = yield* SubscriptionRef.get(drain);
           events.push(holders > 0 && peopleHolders > 0 ? "reboot held" : "reboot unheld");
+          yield* Ref.set(helperRan, yield* Clock.currentTimeMillis);
           return yield* Ref.get(rebooting);
         }),
+        lastHelperRun: Ref.get(helperRan),
         rebootAfterUpdate: (targetVersion) =>
           options.rebootRequired === true
             ? Ref.set(rebootRequest, targetVersion)
             : Ref.set(rebootRequest, undefined),
         cancelRebootAfterUpdate: Ref.set(rebootRequest, undefined),
+        rebootPending: Effect.succeed(false),
         rebootAfterInstall: Effect.succeed(false),
       }),
     ),
-    ManagedPolicy.layerTest(),
+    ManagedPolicy.layerTest(
+      options.updatesOff === true
+        ? { schemaVersion: 1, organization: "Example Corp", limits: { updates: { mode: "off" } } }
+        : undefined,
+    ),
   );
   // Built in the test's scope, so the restart hold's drain links live as long as the test.
   const services = yield* Layer.build(
@@ -491,6 +501,7 @@ const makeHarness = Effect.fn("test.make_auto_update_harness")(function* (
     otherHold,
     rebooting,
     rebootRequest,
+    helperRan,
   };
 });
 
@@ -1264,6 +1275,63 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerMac))(
           ]);
           // Until systemd stops this server, nothing new starts.
           expect(yield* harness.draining).toBe(true);
+          yield* TestClock.adjust(AutoUpdate.AUTO_UPDATE_HANDOFF_STOP_LIMIT);
+          expect(yield* harness.draining).toBe(false);
+        }),
+      );
+
+      it.effect("lets nothing start between the reboot and the stop", () =>
+        Effect.gen(function* () {
+          const harness = yield* noRelease({ rebootRequired: true });
+          yield* atInstallTime(0);
+          const holders: Array<number> = [];
+          const watch = yield* SubscriptionRef.changes(harness.drain).pipe(
+            Stream.runForEach(({ holders: count }) => Effect.sync(() => holders.push(count))),
+            Effect.forkChild,
+          );
+          yield* Effect.yieldNow;
+          yield* harness.auto.check();
+          yield* Effect.yieldNow;
+          yield* Fiber.interrupt(watch);
+          const drained = holders.indexOf(
+            0,
+            holders.findIndex((count) => count > 0),
+          );
+          expect(holders.length).toBeGreaterThan(1);
+          expect(drained).toBe(-1);
+        }),
+      );
+
+      it.effect("leaves the reboot to the update installed tonight", () =>
+        Effect.gen(function* () {
+          const harness = yield* noRelease({ rebootRequired: true });
+          yield* atInstallTime(1);
+          yield* Ref.set(harness.helperRan, yield* Clock.currentTimeMillis);
+          yield* atInstallTime(5);
+          yield* harness.auto.check();
+          expect(harness.events).toEqual([]);
+          expect(yield* harness.draining).toBe(false);
+        }),
+      );
+
+      it.effect("leaves the reboot alone when a managed policy turned updates off", () =>
+        Effect.gen(function* () {
+          const harness = yield* noRelease({ rebootRequired: true, updatesOff: true });
+          yield* atInstallTime(0);
+          const lines = yield* updateLines(harness.auto.check());
+          expect(lines).toEqual([]);
+          expect(harness.events).toEqual([]);
+        }),
+      );
+
+      it.effect("still reboots after a helper run before the install time", () =>
+        Effect.gen(function* () {
+          const harness = yield* noRelease({ rebootRequired: true });
+          yield* atInstallTime(-60);
+          yield* Ref.set(harness.helperRan, yield* Clock.currentTimeMillis);
+          yield* atInstallTime(0);
+          yield* harness.auto.check();
+          expect(harness.events).toEqual(["reboot held"]);
           yield* TestClock.adjust(AutoUpdate.AUTO_UPDATE_HANDOFF_STOP_LIMIT);
           expect(yield* harness.draining).toBe(false);
         }),

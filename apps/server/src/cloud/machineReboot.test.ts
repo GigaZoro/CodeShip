@@ -18,6 +18,8 @@ interface HarnessOptions {
   readonly flag?: boolean;
   /** The helper's exit code, or `"spawn"` when sudo cannot start. */
   readonly exit?: number | "spawn";
+  /** This boot's id; `null` when it cannot be read. */
+  readonly bootId?: string | null;
 }
 
 const makeHarness = Effect.fn("test.make_machine_reboot_harness")(function* (
@@ -26,7 +28,13 @@ const makeHarness = Effect.fn("test.make_machine_reboot_harness")(function* (
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const dir = yield* fs.makeTempDirectoryScoped();
-  const paths = { helper: path.join(dir, "helper"), flag: path.join(dir, "reboot-required") };
+  const paths = {
+    helper: path.join(dir, "helper"),
+    flag: path.join(dir, "reboot-required"),
+    bootId: path.join(dir, "boot_id"),
+  };
+  const bootId = options.bootId === undefined ? "boot-1" : options.bootId;
+  if (bootId !== null) yield* fs.writeFileString(paths.bootId, `${bootId}\n`);
   if (options.helper ?? true) yield* fs.writeFileString(paths.helper, "#!/bin/sh\n");
   if (options.flag ?? true)
     yield* fs.writeFileString(paths.flag, "*** System restart required ***\n");
@@ -71,7 +79,8 @@ const makeHarness = Effect.fn("test.make_machine_reboot_harness")(function* (
       ),
     );
   const requestPath = path.join(dir, "runtime", "automatic-update-reboot.json");
-  return { reboot, calls, lines, logged, requestPath, fs };
+  const setBootId = (id: string) => fs.writeFileString(paths.bootId, `${id}\n`);
+  return { reboot, calls, lines, logged, requestPath, fs, setBootId };
 });
 
 it.layer(NodeServices.layer)("machine reboot", (it) => {
@@ -133,9 +142,18 @@ it.layer(NodeServices.layer)("machine reboot", (it) => {
           [
             "Warn",
             "Automatic update reboot helper failed.",
-            { exitCode: 1, stderr: "sudo: a password is required" },
+            { exitCode: 1, stderrLength: "sudo: a password is required\n".length },
           ],
         ]);
+      }),
+    );
+
+    it.effect("remembers when it ran the helper", () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness();
+        expect(yield* h.reboot.lastHelperRun).toBeUndefined();
+        yield* h.reboot.rebootIfRequired;
+        expect(yield* h.reboot.lastHelperRun).toBeTypeOf("number");
       }),
     );
 
@@ -165,13 +183,53 @@ it.layer(NodeServices.layer)("machine reboot", (it) => {
   });
 
   describe("reboot after an automatic update", () => {
-    it.effect("reboots the installed version before it activates, once", () =>
+    it.effect("reboots the installed version before it activates, once per boot", () =>
       Effect.gen(function* () {
         const h = yield* makeHarness({ exit: MachineReboot.REBOOT_HELPER_EXIT.rebooting });
         yield* h.reboot.rebootAfterUpdate(packageJson.version);
+        expect(yield* h.reboot.rebootPending).toBe(true);
         expect(yield* h.reboot.rebootAfterInstall).toBe(true);
+        // A server the launcher starts again before the reboot waits for it too.
+        expect(yield* h.reboot.rebootPending).toBe(true);
+        expect(yield* h.reboot.rebootAfterInstall).toBe(true);
+        expect(h.calls).toHaveLength(1);
+
+        yield* h.setBootId("boot-2");
+        expect(yield* h.reboot.rebootPending).toBe(false);
         expect(yield* h.reboot.rebootAfterInstall).toBe(false);
         expect(h.calls).toHaveLength(1);
+        expect(yield* h.fs.exists(h.requestPath)).toBe(false);
+      }),
+    );
+
+    it.effect.each([
+      { name: "the helper does not reboot", exit: MachineReboot.REBOOT_HELPER_EXIT.ciJobRunning },
+      { name: "the boot id is unreadable", exit: MachineReboot.REBOOT_HELPER_EXIT.rebooting },
+    ])("drops the request once $name", ({ name, exit }) =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness({
+          exit,
+          bootId: name === "the boot id is unreadable" ? null : "boot-1",
+        });
+        yield* h.reboot.rebootAfterUpdate(packageJson.version);
+        yield* h.reboot.rebootAfterInstall;
+        expect(yield* h.fs.exists(h.requestPath)).toBe(false);
+        expect(yield* h.reboot.rebootPending).toBe(false);
+      }),
+    );
+
+    it.effect("drops an unreadable request", () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness({ exit: MachineReboot.REBOOT_HELPER_EXIT.rebooting });
+        yield* h.reboot.rebootAfterUpdate(packageJson.version);
+        yield* h.fs.writeFileString(h.requestPath, "{");
+        expect(yield* h.logged(h.reboot.rebootPending)).toBe(false);
+        expect(h.lines.map(([level, message]) => [level, message])).toEqual([
+          ["Warn", "Ignoring an unreadable automatic update reboot request."],
+        ]);
+        expect(yield* h.fs.exists(h.requestPath)).toBe(false);
+        expect(yield* h.reboot.rebootAfterInstall).toBe(false);
+        expect(h.calls).toEqual([]);
       }),
     );
 
@@ -179,6 +237,7 @@ it.layer(NodeServices.layer)("machine reboot", (it) => {
       Effect.gen(function* () {
         const h = yield* makeHarness({ exit: MachineReboot.REBOOT_HELPER_EXIT.rebooting });
         yield* h.reboot.rebootAfterUpdate("999.0.0");
+        expect(yield* h.reboot.rebootPending).toBe(false);
         expect(yield* h.reboot.rebootAfterInstall).toBe(false);
         expect(h.calls).toEqual([]);
         expect(yield* h.fs.exists(h.requestPath)).toBe(false);

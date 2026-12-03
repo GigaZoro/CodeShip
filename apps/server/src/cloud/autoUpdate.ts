@@ -568,9 +568,10 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
           holdOff === undefined
             ? recordAttempt(version).pipe(
                 Effect.andThen(Ref.set(counted, true)),
+                Effect.andThen(Deferred.succeed(handingOff, undefined)),
+                // After the handoff can no longer be cancelled, so a cancelled one leaves no request.
                 // The installed server reboots before it starts anything, as this one is drained.
                 Effect.andThen(canPrestage ? reboot.rebootAfterUpdate(version) : Effect.void),
-                Effect.andThen(Deferred.succeed(handingOff, undefined)),
                 Effect.asVoid,
               )
             : Ref.set(heldOff, holdOff).pipe(
@@ -647,7 +648,10 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
     const attempt = Effect.gen(function* () {
       const holdOff = yield* reasonToHoldOff(schedule, afterPatience);
       if (holdOff !== undefined) return holdOff;
-      return yield* reboot.rebootIfRequired;
+      const rebooting = yield* reboot.rebootIfRequired;
+      // Taken before this drain ends, so nothing held starts in between.
+      if (rebooting) yield* holdUntilStopped("reboot", {});
+      return rebooting;
     });
     const outcome = yield* machineHold
       .whileDraining(attempt, "everything")
@@ -658,10 +662,7 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
           ),
         ),
       );
-    if (outcome === true) {
-      yield* holdUntilStopped("reboot", {});
-      return "handed-off" as const;
-    }
+    if (outcome === true) return "handed-off" as const;
     if (outcome === false) return undefined;
     yield* Effect.logInfo(
       outcome.chats
@@ -686,9 +687,13 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
     if (!canPrestage) return;
     const now = yield* nowLocal;
     const installTime = adjacentInstallTimes(now, schedule.time).latest;
+    // The server an update installed tonight already ran the helper before it activated.
+    const helperRan = yield* reboot.lastHelperRun;
     if (
       DateTime.toEpochMillis(now) - installTime >= Duration.toMillis(AUTO_UPDATE_CHECK_INTERVAL) ||
       (yield* Ref.get(rebootTriedFor)) === installTime ||
+      (helperRan !== undefined && helperRan >= installTime) ||
+      managedUpdateRefusal(policy.document, schedule.channel) !== undefined ||
       !(yield* reboot.required)
     ) {
       return;
@@ -817,6 +822,4 @@ export const start = Effect.fn("cloud.auto_update.start")(function* () {
   );
 });
 
-export const layer = Layer.effectDiscard(start()).pipe(
-  Layer.provide(Layer.mergeAll(layerReleaseLookup, MachineReboot.layer)),
-);
+export const layer = Layer.effectDiscard(start()).pipe(Layer.provide(layerReleaseLookup));

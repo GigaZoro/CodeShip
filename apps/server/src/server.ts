@@ -1688,8 +1688,8 @@ const layerMakeServer = Layer.unwrap(
     }).pipe(
       Layer.provideMerge(layerRuntimeDependencies),
       Layer.provide(layerLauncher),
-      // An automatic update that asked for a reboot gets it before this server activates.
-      Layer.provide(MachineReboot.layer),
+      // One for startup and the automatic update: the reboot a startup tried counts for the night.
+      Layer.provideMerge(MachineReboot.layer),
     );
 
     const layerRoutes = HttpRouter.serve(layerMakeRoutes.pipe(Layer.provide(layerLauncher)), {

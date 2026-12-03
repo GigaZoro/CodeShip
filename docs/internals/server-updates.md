@@ -160,13 +160,19 @@ installs. [`MachineReboot`](../../apps/server/src/cloud/machineReboot.ts) runs i
 `sudo -n /usr/local/sbin/agent-reboot-if-required` (exit 0: not required, 10: rebooting, 11: a CI
 job runs, 12: rebooted within 20 hours; anything else is a failure). The old server cannot
 reboot: the launcher must commit the new version first, or the boot would start the old one. So
-the drained handoff leaves `runtime/automatic-update-reboot.json` naming the target, and the
-server the launcher starts on that version runs the helper after the trial commits and before it
-activates. The runs it queued are not yet executing, so the reboot cuts nothing, and they resume
-after the boot. The request stays until the helper answers, so a server stopped before then asks
-again at its next start. With no release to install, the check within 30 minutes of the install
-time waits for chats, drains and runs the helper itself, once per night. Without the helper, or
-when it declines or fails, the update restarts T3.CodeShip as usual.
+once the drained handoff can no longer be cancelled, it leaves `runtime/automatic-update-reboot.json`
+naming the target. The server the launcher starts on that version skips resuming queued runs and
+delegated tasks, and once its trial commits (the launcher has already made it the active version)
+it runs the helper before it activates, so the reboot cuts nothing and the held work resumes after
+the boot. The launcher may still replace that trial server with one its new launcher starts; on
+exit 10 the request records the boot id, and any server started on that same boot waits for the
+reboot instead of activating; one still running five minutes later withdraws the request and
+activates. A request from an earlier boot, for another version, or that the
+helper declined is removed, so it cannot hold a server twice. With no release to install, the
+check within 30 minutes of the install time waits for chats, drains and runs the helper itself,
+once per night, unless a server tonight already ran it or managed policy turned updates off. A
+reboot keeps every start held until systemd stops the server. Without the helper, or when it
+declines or fails, the update restarts T3.CodeShip as usual.
 
 Every check that found a due release ends its "Automatic update" log lines with "Automatic update
 handed to its installer.", "Automatic update check ended without an install." (with the target
