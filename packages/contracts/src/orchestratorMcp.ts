@@ -1616,6 +1616,81 @@ export const OrchestratorMcpClaimScheduledTaskOccurrenceResult = Schema.Struct({
 export type OrchestratorMcpClaimScheduledTaskOccurrenceResult =
   typeof OrchestratorMcpClaimScheduledTaskOccurrenceResult.Type;
 
+const FleetPauseId = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(80));
+
+/**
+ * `t3_fleet_pause`: pauses every scheduled task on the named machines and keeps the pause until
+ * each one confirms it, however long a machine is offline. `pause` lists the machines to pause
+ * (this one included) and those left out on purpose; `resume` ends the pause and turns back on
+ * what it turned off; `status` reads it.
+ */
+export const OrchestratorMcpFleetPauseInput = Schema.Struct({
+  action: Schema.Literals(["pause", "resume", "status"]),
+  environmentIds: Schema.optional(Schema.Array(EnvironmentId)).annotate({
+    description: "pause only: machines to pause, this machine's own id included.",
+  }),
+  exemptEnvironmentIds: Schema.optional(Schema.Array(EnvironmentId)).annotate({
+    description: "pause only: machines the pause leaves running. They are recorded, never touched.",
+  }),
+  reason: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(300))),
+});
+export type OrchestratorMcpFleetPauseInput = typeof OrchestratorMcpFleetPauseInput.Type;
+
+export const OrchestratorMcpFleetPauseHost = Schema.Struct({
+  environmentId: EnvironmentId,
+  label: Schema.String,
+  /** `pending` until the machine's own scheduler was read back with no task on. */
+  state: Schema.Literals(["pending", "verified", "exempt"]),
+  verifiedAt: Schema.NullOr(IsoDateTime),
+  /** Tasks still on at the last read-back; null before one. */
+  enabledTasks: Schema.NullOr(NonNegativeInt),
+  checkedAt: Schema.NullOr(IsoDateTime),
+  error: Schema.NullOr(Schema.String),
+});
+export type OrchestratorMcpFleetPauseHost = typeof OrchestratorMcpFleetPauseHost.Type;
+
+export const OrchestratorMcpFleetPause = Schema.Struct({
+  pauseId: FleetPauseId,
+  requestedAt: IsoDateTime,
+  reason: Schema.NullOr(Schema.String),
+  resumedAt: Schema.NullOr(IsoDateTime),
+  hosts: Schema.Array(OrchestratorMcpFleetPauseHost),
+});
+export type OrchestratorMcpFleetPause = typeof OrchestratorMcpFleetPause.Type;
+
+/** The latest pause, or null when none was ever requested. */
+export const OrchestratorMcpFleetPauseResult = Schema.Struct({
+  pause: Schema.NullOr(OrchestratorMcpFleetPause),
+});
+export type OrchestratorMcpFleetPauseResult = typeof OrchestratorMcpFleetPauseResult.Type;
+
+/** For a linked machine: the pauses it must hold or release, so it reconciles with no client open. */
+export const OrchestratorMcpFleetPausesInput = Schema.Struct({ forEnvironmentId: EnvironmentId });
+export type OrchestratorMcpFleetPausesInput = typeof OrchestratorMcpFleetPausesInput.Type;
+
+export const OrchestratorMcpFleetPausesResult = Schema.Struct({
+  pauses: Schema.Array(Schema.Struct({ pauseId: FleetPauseId, held: Schema.Boolean })),
+});
+export type OrchestratorMcpFleetPausesResult = typeof OrchestratorMcpFleetPausesResult.Type;
+
+/**
+ * For a linked machine: holds (or releases) one pause on this machine's own scheduler, and reads
+ * the scheduler back. Repeating it changes nothing more.
+ */
+export const OrchestratorMcpFleetPauseHoldInput = Schema.Struct({
+  pauseId: FleetPauseId,
+  held: Schema.Boolean,
+});
+export type OrchestratorMcpFleetPauseHoldInput = typeof OrchestratorMcpFleetPauseHoldInput.Type;
+
+export const OrchestratorMcpFleetPauseHoldResult = Schema.Struct({
+  pauseId: FleetPauseId,
+  held: Schema.Boolean,
+  /** Tasks on after the call: 0 for a held pause. */
+  enabledTasks: NonNegativeInt,
+});
+export type OrchestratorMcpFleetPauseHoldResult = typeof OrchestratorMcpFleetPauseHoldResult.Type;
+
 /**
  * What a scheduled run's agent reports about its own occurrence: `completed` when the work was done
  * or verified to need none, `incomplete` when a required step could not be done.

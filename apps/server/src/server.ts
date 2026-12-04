@@ -119,6 +119,7 @@ import * as SettlementRequests from "./peer/SettlementRequests.ts";
 import * as PeerLinks from "./peer/PeerLinks.ts";
 import * as SharedTaskPeerCheck from "./scheduledTasks/SharedTaskPeerCheck.ts";
 import * as SharedTaskPull from "./scheduledTasks/SharedTaskPull.ts";
+import * as FleetPause from "./scheduledTasks/FleetPause.ts";
 import * as SharedSettings from "./sharedSettings/SharedSettings.ts";
 import * as SharedSettingsPull from "./sharedSettings/SharedSettingsPull.ts";
 import * as LaunchJournal from "./scheduledTasks/LaunchJournal.ts";
@@ -907,6 +908,9 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
   SharedTaskPull.layerWorker.pipe(
     Layer.provide(PeerMcpClient.layer.pipe(Layer.provideMerge(PeerLinks.layer))),
   ),
+  FleetPause.layerWorker.pipe(
+    Layer.provide(PeerMcpClient.layer.pipe(Layer.provideMerge(PeerLinks.layer))),
+  ),
   SharedSettingsPull.layerWorker.pipe(
     Layer.provide(SharedSettings.layer),
     Layer.provide(PeerMcpClient.layer.pipe(Layer.provideMerge(PeerLinks.layer))),
@@ -1204,6 +1208,12 @@ const layerMakeRoutes = Layer.mergeAll(
     // Linked machines' last task lists, kept up to date in the background while the server runs.
     Layer.provide(
       LinkedScheduledTasks.layer.pipe(
+        Layer.provide(PeerMcpClient.layer.pipe(Layer.provideMerge(PeerLinks.layer))),
+      ),
+    ),
+    // Fleet pauses asked of this machine or by it, served to agents and to linked machines by /mcp.
+    Layer.provide(
+      FleetPause.layer.pipe(
         Layer.provide(PeerMcpClient.layer.pipe(Layer.provideMerge(PeerLinks.layer))),
       ),
     ),

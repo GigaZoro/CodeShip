@@ -33,6 +33,12 @@ import {
   OrchestratorMcpFailure,
   OrchestratorMcpListScheduledTasksInput,
   OrchestratorMcpListScheduledTasksResult,
+  OrchestratorMcpFleetPauseHoldInput,
+  OrchestratorMcpFleetPauseHoldResult,
+  OrchestratorMcpFleetPauseInput,
+  OrchestratorMcpFleetPauseResult,
+  OrchestratorMcpFleetPausesInput,
+  OrchestratorMcpFleetPausesResult,
   OrchestratorMcpSharedScheduledTasksInput,
   OrchestratorMcpSharedScheduledTasksResult,
   OrchestratorMcpSharedSettingsResult,
@@ -66,6 +72,7 @@ import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
 import * as PeerLinkBack from "../../../peer/PeerLinkBack.ts";
 import * as PeerLinkRequests from "../../../peer/PeerLinkRequests.ts";
 import * as PeerLinks from "../../../peer/PeerLinks.ts";
+import * as ScheduledTaskService from "../../../scheduledTasks/ScheduledTaskService.ts";
 import * as SharedSettings from "../../../sharedSettings/SharedSettings.ts";
 import * as RemoteDelegation from "../../../peer/RemoteDelegation.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
@@ -89,6 +96,8 @@ const linkingDependencies = [
 const linkBackDependencies = [...dependencies, PeerLinkBack.PeerLinkBack];
 /** Serving the settings shared with other machines. */
 const sharedSettingsDependencies = [...dependencies, SharedSettings.SharedSettings];
+/** Holding a fleet pause on this machine's own scheduler. */
+const fleetPauseHoldDependencies = [...dependencies, ScheduledTaskService.ScheduledTaskService];
 /** A send there may record a follow-up to a remote task. */
 const sendDependencies = [...dependencies, RemoteDelegation.RemoteDelegation];
 const threadMetadataDependencies = [
@@ -258,6 +267,50 @@ const ClaimScheduledTaskOccurrenceTool = Tool.make("t3_claim_scheduled_task_occu
   dependencies,
 })
   .annotate(Tool.Title, "Claim a shared task occurrence")
+  .annotate(Tool.Readonly, false)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.visibleToPeerLinks);
+
+const FleetPauseTool = Tool.make("t3_fleet_pause", {
+  description:
+    "Pause every scheduled task on the named linked machines (this one too) and keep the pause until each machine confirms it, even if one is offline: it applies the pause when it returns, before it starts due tasks. `pause` takes `environmentIds` and the machines left running in `exemptEnvironmentIds`; `resume` ends it; `status` reports each machine as pending, verified or exempt. A machine is verified only when its own scheduler, read back, has no task on.",
+  parameters: OrchestratorMcpFleetPauseInput,
+  success: OrchestratorMcpFleetPauseResult,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies,
+})
+  .annotate(Tool.Title, "Pause scheduled tasks across machines")
+  .annotate(Tool.Readonly, false)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, false);
+
+const FleetPausesTool = Tool.make("t3_fleet_pauses", {
+  description:
+    "For a linked machine: the fleet pauses this environment asks it to hold or release.",
+  parameters: OrchestratorMcpFleetPausesInput,
+  success: OrchestratorMcpFleetPausesResult,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies,
+})
+  .annotate(Tool.Title, "Read fleet pauses")
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.visibleToPeerLinks);
+
+const FleetPauseHoldTool = Tool.make("t3_fleet_pause_hold", {
+  description:
+    "For a linked machine: hold or release one fleet pause on this machine's scheduler, and report how many tasks are still on.",
+  parameters: OrchestratorMcpFleetPauseHoldInput,
+  success: OrchestratorMcpFleetPauseHoldResult,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies: fleetPauseHoldDependencies,
+})
+  .annotate(Tool.Title, "Hold a fleet pause")
   .annotate(Tool.Readonly, false)
   .annotate(Tool.Destructive, false)
   .annotate(Tool.Idempotent, true)
@@ -498,6 +551,9 @@ export const OrchestratorToolkit = Toolkit.make(
   ListScheduledTasksTool,
   SharedScheduledTasksTool,
   ClaimScheduledTaskOccurrenceTool,
+  FleetPauseTool,
+  FleetPausesTool,
+  FleetPauseHoldTool,
   ReportScheduledRunTool,
   SharedSettingsTool,
   DeleteScheduledTaskTool,

@@ -704,6 +704,19 @@ export class ScheduledTaskService extends Context.Service<
      * Pausing turns off the listed tasks that are on and in a group, and marks them; resuming
      * turns back on only marked ones, leaving any that can no longer run off and saying why.
      */
+    /**
+     * Holds or releases a fleet pause on this machine's own scheduler, for every task here, local-only
+     * ones included. Repeating a call changes nothing more. Returns the tasks still on afterwards.
+     */
+    readonly holdFleetPause: (input: {
+      readonly pauseId: string;
+      readonly held: boolean;
+    }) => Effect.Effect<{ readonly enabledTasks: number }, ScheduledTaskError>;
+    /** The fleet pauses this machine holds, so a returning machine reports what it already applied. */
+    readonly heldFleetPauses: Effect.Effect<ReadonlyArray<string>, ScheduledTaskError>;
+    /** Stops starting due tasks until `releaseLaunches`, while a returning machine learns of pauses. */
+    readonly holdLaunches: Effect.Effect<void>;
+    readonly releaseLaunches: Effect.Effect<void>;
     readonly setGroupPaused: (
       input: ScheduledTaskSetGroupPausedInput,
       by: ScheduledTaskChanger,
@@ -1298,6 +1311,7 @@ export const layer = Layer.effect(
     // Notifications re-emit the full list; slow subscribers need only the newest dirty signal.
     const changesPubSub = yield* PubSub.sliding<void>(1);
     const dueTasks = DueHint.make();
+    const launchesHeld = yield* Ref.make(false);
     const pendingWebhooks = DueHint.make();
     // Every scheduled_tasks write that can change next_run_at, enabled or run state notifies.
     const notifyChanged = dueTasks.invalidate.pipe(
@@ -1424,6 +1438,23 @@ export const layer = Layer.effect(
         task_id TEXT PRIMARY KEY,
         label TEXT NOT NULL,
         paused_with_group INTEGER NOT NULL DEFAULT 0
+      )
+    `;
+    // A fleet pause turns off every task on the machine. A hold row says it was applied, so a repeat
+    // never turns off what someone switched on since; a mark row says which tasks it turned off, at
+    // which update, so releasing it turns back on only those still untouched.
+    yield* sql`
+      CREATE TABLE IF NOT EXISTS scheduled_task_fleet_holds (
+        pause_id TEXT PRIMARY KEY,
+        held_at TEXT NOT NULL
+      )
+    `;
+    yield* sql`
+      CREATE TABLE IF NOT EXISTS scheduled_task_fleet_marks (
+        task_id TEXT NOT NULL,
+        pause_id TEXT NOT NULL,
+        paused_updated_at TEXT NOT NULL,
+        PRIMARY KEY (task_id, pause_id)
       )
     `;
     // A row is a chat one of the task's runs used, kept after run history drops it. filed_folder is
@@ -5280,6 +5311,7 @@ export const layer = Layer.effect(
 
     const runDueTasks = Effect.fn("ScheduledTaskService.runDueTasks", { attributes: routineSpan })(
       function* () {
+        if (yield* Ref.get(launchesHeld)) return;
         const now = yield* localNow;
         const nowMs = DateTime.toEpochMillis(now);
         if (yield* dueTasks.isIdle(nowMs)) return;
@@ -6721,6 +6753,95 @@ export const layer = Layer.effect(
       };
     });
 
+    const FLEET_PAUSE_CHANGER: ScheduledTaskChanger = {
+      kind: "mcp",
+      threadId: null,
+      client: "fleet pause",
+    };
+
+    const countEnabled = sql<{
+      n: number;
+    }>`SELECT COUNT(*) AS n FROM scheduled_tasks WHERE enabled = 1`.pipe(
+      Effect.map((rows) => rows[0]?.n ?? 0),
+    );
+
+    const holdFleetPause: ScheduledTaskService["Service"]["holdFleetPause"] = Effect.fn(
+      "ScheduledTaskService.holdFleetPause",
+    )(
+      function* ({ pauseId, held }) {
+        const now = yield* localNow;
+        const [hold] = yield* sql<{ pause_id: string }>`
+        SELECT pause_id FROM scheduled_task_fleet_holds WHERE pause_id = ${pauseId}`;
+        const marked = held
+          ? []
+          : yield* sql<{ task_id: ScheduledTaskId; paused_updated_at: string }>`
+            SELECT task_id, paused_updated_at FROM scheduled_task_fleet_marks
+            WHERE pause_id = ${pauseId}`;
+        // Read before the write, which checks each task is still off and unedited.
+        const toResume: Array<{ readonly task: ScheduledTask; readonly updatedAt: string }> = [];
+        for (const mark of marked) {
+          const [row] = yield* getRows(mark.task_id);
+          if (row === undefined || row.enabled === 1 || row.updated_at !== mark.paused_updated_at) {
+            continue;
+          }
+          toResume.push({ task: yield* decodeRow(row), updatedAt: row.updated_at });
+        }
+        yield* sql
+          .withTransaction(
+            Effect.gen(function* () {
+              if (held) {
+                if (hold !== undefined) return;
+                yield* sql`INSERT INTO scheduled_task_fleet_holds (pause_id, held_at)
+                VALUES (${pauseId}, ${iso(now)})`;
+                const turnedOff = yield* sql<{ task_id: ScheduledTaskId }>`
+                UPDATE scheduled_tasks
+                SET enabled = 0, next_run_at = NULL, updated_at = ${iso(now)}
+                WHERE enabled = 1
+                RETURNING task_id`;
+                for (const { task_id } of turnedOff) {
+                  yield* sql`INSERT OR REPLACE INTO scheduled_task_fleet_marks
+                  (task_id, pause_id, paused_updated_at) VALUES (${task_id}, ${pauseId}, ${iso(now)})`;
+                  yield* recordChange(task_id, FLEET_PAUSE_CHANGER);
+                }
+                return;
+              }
+              for (const { task, updatedAt } of toResume) {
+                if (enableRefusal(task, now) !== undefined) continue;
+                yield* sql`
+                UPDATE scheduled_tasks
+                SET enabled = 1, next_run_at = ${nextRunAt({ ...task, enabled: true }, now)},
+                    updated_at = ${iso(now)}
+                WHERE task_id = ${task.id} AND enabled = 0 AND updated_at = ${updatedAt}`;
+                yield* recordChange(task.id, FLEET_PAUSE_CHANGER);
+              }
+              yield* sql`DELETE FROM scheduled_task_fleet_marks WHERE pause_id = ${pauseId}`;
+              yield* sql`DELETE FROM scheduled_task_fleet_holds WHERE pause_id = ${pauseId}`;
+            }),
+          )
+          .pipe(
+            Effect.mapError((cause) =>
+              isScheduledTaskError(cause)
+                ? cause
+                : taskError("Could not update the fleet pause.", { cause }),
+            ),
+          );
+        yield* notifyChanged;
+        return { enabledTasks: yield* countEnabled };
+      },
+      Effect.mapError((cause) =>
+        isScheduledTaskError(cause)
+          ? cause
+          : taskError("Could not update the fleet pause.", { cause }),
+      ),
+    );
+
+    const heldFleetPauses: ScheduledTaskService["Service"]["heldFleetPauses"] = sql<{
+      pause_id: string;
+    }>`SELECT pause_id FROM scheduled_task_fleet_holds`.pipe(
+      Effect.map((rows) => rows.map((row) => row.pause_id)),
+      Effect.mapError((cause) => taskError("Could not read the fleet pauses.", { cause })),
+    );
+
     const setGroupPaused: ScheduledTaskService["Service"]["setGroupPaused"] = Effect.fn(
       "ScheduledTaskService.setGroupPaused",
     )(function* (input, by) {
@@ -8161,6 +8282,10 @@ export const layer = Layer.effect(
       setEnabled,
       setPlacement,
       setGroupPaused,
+      holdFleetPause,
+      heldFleetPauses,
+      holdLaunches: Ref.set(launchesHeld, true),
+      releaseLaunches: Ref.set(launchesHeld, false).pipe(Effect.andThen(notifyChanged)),
       setGroup,
       reorderPinned,
       setFollowsDefaultModel,

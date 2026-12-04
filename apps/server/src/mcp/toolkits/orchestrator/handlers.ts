@@ -10,6 +10,8 @@ import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
 import * as PeerLinkBack from "../../../peer/PeerLinkBack.ts";
 import * as PeerLinkRequests from "../../../peer/PeerLinkRequests.ts";
 import * as PeerLinks from "../../../peer/PeerLinks.ts";
+import * as FleetPause from "../../../scheduledTasks/FleetPause.ts";
+import * as ScheduledTaskService from "../../../scheduledTasks/ScheduledTaskService.ts";
 import * as SharedSettings from "../../../sharedSettings/SharedSettings.ts";
 import { assertFullAccess, readableThread, readCaller } from "../../threadAccess.ts";
 import * as RemoteDelegation from "../../../peer/RemoteDelegation.ts";
@@ -24,6 +26,20 @@ const reviewAssignment = Effect.fnUntraced(function* (input: OrchestratorMcpRevi
   const service = yield* OrchestratorMcpService.OrchestratorMcpService;
   return yield* service.reviewAssignment(scope, input);
 });
+
+// Optional so a runtime without peer links answers the tool with a refusal instead of failing to start.
+const fleetPause = Effect.serviceOption(FleetPause.FleetPause).pipe(
+  Effect.flatMap((service) =>
+    service._tag === "Some"
+      ? Effect.succeed(service.value)
+      : Effect.fail(
+          new OrchestratorMcpFailure({
+            code: "capability_denied",
+            message: "Fleet pauses are not available in this runtime.",
+          }),
+        ),
+  ),
+);
 
 const handlers = {
   orchestrator_capabilities: McpToolAccess.reads((input) =>
@@ -158,6 +174,38 @@ const handlers = {
         const scope = yield* McpInvocationContext.McpInvocationContext;
         const service = yield* OrchestratorMcpService.OrchestratorMcpService;
         return yield* service.claimScheduledTaskOccurrence(scope, input);
+      }),
+    { linkedCallers: "allowed" },
+  ),
+  t3_fleet_pause: McpToolAccess.writes((input) =>
+    fleetPause.pipe(Effect.flatMap((service) => service.handle(input))),
+  ),
+  t3_fleet_pauses: McpToolAccess.reads((input) =>
+    fleetPause.pipe(
+      Effect.flatMap((service) => service.pausesFor(input.forEnvironmentId)),
+      Effect.map((pauses) => ({ pauses })),
+    ),
+  ),
+  t3_fleet_pause_hold: McpToolAccess.writes(
+    (input) =>
+      Effect.gen(function* () {
+        const scope = yield* McpInvocationContext.McpInvocationContext;
+        if (scope.client?.linked !== true) {
+          return yield* new OrchestratorMcpFailure({
+            code: "capability_denied",
+            message: "Only a linked machine can hold a fleet pause here.",
+          });
+        }
+        const tasks = yield* ScheduledTaskService.ScheduledTaskService;
+        const held = yield* tasks
+          .holdFleetPause(input)
+          .pipe(
+            Effect.mapError(
+              (error) =>
+                new OrchestratorMcpFailure({ code: "orchestration_error", message: error.message }),
+            ),
+          );
+        return { pauseId: input.pauseId, held: input.held, enabledTasks: held.enabledTasks };
       }),
     { linkedCallers: "allowed" },
   ),
