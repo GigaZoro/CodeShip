@@ -563,6 +563,56 @@ test("runner-acquisition recovery tries the other ARM64 image instead of rerunni
   }
 });
 
+test("recovery gives each blocked downstream job one retry with its existing macOS artifact", () => {
+  for (const [jobName, uploadStep, artifactNames] of [
+    ["Sign macOS arm64", "Upload staged build output", ["desktop-stage-mac-arm64"]],
+    [
+      "Verify",
+      "Upload build artifacts",
+      ["desktop-mac-arm64", "verify-unpacked-mac-arm64", "verify-scripts-mac-arm64"],
+    ],
+  ]) {
+    const copiedBundle = preflight(publisherDownload);
+    const prepared = {
+      ...copiedBundle,
+      steps: [...copiedBundle.steps, ok("Identify the published tag and runner")],
+    };
+    const upstream = {
+      ...failedBuild,
+      conclusion: "success",
+      steps: [ok(uploadStep)],
+      labels: ["macos-26"],
+    };
+    const missed = {
+      ...noRunner,
+      name: `Desktop macOS arm64 / ${jobName}`,
+      labels: ["macos-26"],
+    };
+    const jobs = [prepared, upstream, missed];
+    const responses = Object.assign(
+      ready(42, "js-bundle"),
+      ...artifactNames.map((name) => ready(502, name)),
+    );
+    assert.deepEqual(recovery({ runs: [asking], fromRun: true, currentJobs: jobs, responses }), {
+      action: "wait",
+    });
+    assert.deepEqual(recovery({ jobs, responses }), { action: "rerun", id: 502 });
+    const dispatch = { action: "dispatch", id: 42, runner: "macos-15" };
+    assert.deepEqual(
+      recovery({ jobs, responses: { ...responses, ...missing(502, artifactNames.at(-1)) } }),
+      dispatch,
+    );
+    assert.deepEqual(
+      recovery({
+        runs: [{ ...firstMac, run_attempt: 2 }],
+        jobs: [...jobs, { ...missed, id: missed.id + 1 }],
+        responses,
+      }),
+      dispatch,
+    );
+  }
+});
+
 test("scheduled recovery tries the other ARM64 image only on tags that accept the input", () => {
   const cancelled = { ...noRunner, labels: ["macos-26"] };
   const legacy = preflight(publisherDownload);

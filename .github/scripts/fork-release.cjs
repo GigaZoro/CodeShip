@@ -286,6 +286,34 @@ function macosRunnerFailure(jobs) {
   return runner && `${runner}: no hosted runner was acquired`;
 }
 
+function reusableMacosStage(jobs, missed, history = jobs) {
+  if (!macosRunnerLabel(missed) || !gotNoRunner([missed])) return undefined;
+  const stages = {
+    "Desktop macOS arm64 / Sign macOS arm64": [
+      "Upload staged build output",
+      ["desktop-stage-mac-arm64"],
+    ],
+    "Desktop macOS arm64 / Verify": [
+      "Upload build artifacts",
+      ["desktop-mac-arm64", "verify-unpacked-mac-arm64", "verify-scripts-mac-arm64"],
+    ],
+  };
+  const stage = stages[missed.name];
+  if (!stage) return undefined;
+  const [upload, artifacts] = stage;
+  const uploaded = jobs.find(
+    (job) =>
+      job.conclusion === "success" &&
+      job.steps?.some((step) => step.name === upload && step.conclusion === "success"),
+  );
+  if (!uploaded) return undefined;
+  const alreadyRetried = history.some(
+    (job) =>
+      job.name === missed.name && job.id > uploaded.id && job.id < missed.id && gotNoRunner([job]),
+  );
+  return alreadyRetried ? undefined : artifacts;
+}
+
 function macosAttemptJobs(repository, id, attempt, api) {
   return api(`repos/${repository}/actions/runs/${id}/attempts/${attempt}/jobs?per_page=100`).jobs;
 }
@@ -406,6 +434,12 @@ function recoverMacosRun(tag, sha, options) {
     );
     if (cancelledOnRunner) return { action: "wait" };
     alternateRunner = alternateMacosRunner(currentJobs);
+    const missed = currentJobs.find((job) => macosRunnerLabel(job) && gotNoRunner([job]));
+    const reusableStage = missed && reusableMacosStage(currentJobs, missed);
+    // The active run cannot rerun itself. Leave its uploaded stage for scheduled recovery.
+    if (reusableStage?.every((name) => availableArtifact(repo, current.id, name, api, now))) {
+      return { action: "wait" };
+    }
     if (attempts >= MACOS_IMMEDIATE_ATTEMPTS && !alternateRunner && !gotNoRunner(currentJobs)) {
       return { action: "wait" };
     }
@@ -432,6 +466,15 @@ function recoverMacosRun(tag, sha, options) {
         !["success", "skipped", "neutral"].includes(j.conclusion),
     );
     if (!failed.length) continue;
+    if (!current && run === others[0] && failed.length === 1) {
+      const reusableStage = reusableMacosStage([...latest.values()], failed[0], jobs);
+      if (
+        reusableStage?.every((name) => availableArtifact(repo, run.id, name, api, now)) &&
+        copiedPublishersBundle(preflight, publisher, repository, readLog)
+      ) {
+        return { action: "rerun", id: run.id };
+      }
+    }
     // Older tags cannot accept the runner input. This step identifies the preflight that supports it.
     if (
       !current &&

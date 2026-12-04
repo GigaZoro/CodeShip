@@ -47,7 +47,9 @@ It reruns failed jobs from another build of the same release when it can reuse i
 or dispatches a replacement from the published tag. This works even when GitHub delivers no
 `workflow_run` event and delays the scheduled catch-up for hours. When GitHub gives the build
 no runner, recovery records the failed label and tries the other hosted ARM64 image
-(`macos-26` or `macos-15`). The recovery job stays red for that attempt even when it queues
+(`macos-26` or `macos-15`). When signing or verification misses its runner after the
+preceding stage uploaded its artifact, scheduled recovery can retry the failed job once
+with that artifact before switching images. The recovery job stays red for that attempt even when it queues
 a replacement. Recovery continues up to 24 total attempts across all reruns and replacements.
 Other failures get two immediate retries, then wait for scheduled catch-up. Before reusing a run,
 recovery checks that its JS bundle came from the publishing run. If only attachment failed and the signed app artifact
