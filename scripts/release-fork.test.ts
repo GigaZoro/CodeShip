@@ -201,6 +201,13 @@ describe("fork release", () => {
     }
   });
 
+  it("shares one metadata archive across runner images of a target", () => {
+    const source = workflowSource("release-codex-metadata.yml");
+    const keyLine = source.split("\n").find((line) => line.includes('echo "key=codex-metadata-'));
+    expect(keyLine).toBeDefined();
+    expect(keyLine).not.toMatch(/IMAGE|inputs\.runner/);
+  });
+
   it("builds the Linux metadata runtime where musl links working static binaries", () => {
     // Ubuntu 22.04's musl 1.2.2 links Rust 1.99 binaries that crash on start; 24.04's musl
     // 1.2.4 works. The build's own musl check stops an older musl before cargo runs.

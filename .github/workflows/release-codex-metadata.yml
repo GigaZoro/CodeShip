@@ -51,8 +51,9 @@ jobs:
         env:
           RECIPE: ${{ hashFiles('codeship/docs/operations/codex-metadata/*.patch', 'codeship/docs/operations/codex-metadata/*.diff', 'codeship/docs/operations/codex-metadata/package.mjs', 'codeship/docs/operations/codex-metadata/smoke.py', 'codeship/.github/workflows/release-codex-metadata.yml') }}
           TARGET: ${{ inputs.target }}
-          IMAGE: ${{ inputs.runner }}
-        run: echo "key=codex-metadata-$IMAGE-$TARGET-$RECIPE" >> "$GITHUB_OUTPUT"
+        # The runner image stays out of the key: a macOS release that falls back to another
+        # image reuses main's archive instead of needing a second hosted runner for a cold build.
+        run: echo "key=codex-metadata-$TARGET-$RECIPE" >> "$GITHUB_OUTPUT"
       - id: cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
