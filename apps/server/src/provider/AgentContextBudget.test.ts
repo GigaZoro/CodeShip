@@ -256,3 +256,66 @@ it.effect("agent context on every platform matches the committed budget", () =>
     ).toEqual(budget);
   }),
 );
+
+// A budget total lets one sentence copied onto many tools through once the number is raised.
+const MAX_TOOLS_PER_SENTENCE = 5;
+const MIN_SENTENCE_CHARS = 40;
+
+// Descriptions nested in the input schema count: the repeated environmentId sentence lived there.
+const schemaDescriptions = (node: unknown): string[] => {
+  if (Array.isArray(node)) return node.flatMap(schemaDescriptions);
+  if (node === null || typeof node !== "object") return [];
+  return Object.entries(node).flatMap(([key, value]) =>
+    key === "description" && typeof value === "string" ? [value] : schemaDescriptions(value),
+  );
+};
+
+const toolsBySentence = (descriptions: ReadonlyArray<readonly [string, string]>) => {
+  const sentences = new Map<string, Set<string>>();
+  for (const [name, description] of descriptions) {
+    for (const raw of description.split(/(?<=[.!?])\s+/)) {
+      const sentence = raw.trim();
+      if (sentence.length < MIN_SENTENCE_CHARS) continue;
+      const tools = sentences.get(sentence) ?? new Set<string>();
+      tools.add(name);
+      sentences.set(sentence, tools);
+    }
+  }
+  return sentences;
+};
+
+it.effect("no description sentence is repeated on more than a few tools", () =>
+  Effect.gen(function* () {
+    const mcp = yield* McpServer.McpServer;
+    const sentences = toolsBySentence(
+      mcp.tools
+        .filter(({ tool }) => !PEER_LINK_ONLY_TOOLS.has(tool.name))
+        .map(
+          ({ tool }) =>
+            [
+              tool.name,
+              [tool.description ?? "", ...schemaDescriptions(tool.inputSchema)].join(" "),
+            ] as const,
+        ),
+    );
+    const repeated = [...sentences]
+      .filter(([, tools]) => tools.size > MAX_TOOLS_PER_SENTENCE)
+      .map(
+        ([sentence, tools]) => `"${sentence}" is on ${tools.size} tools: ${[...tools].join(", ")}`,
+      );
+    expect(
+      repeated,
+      `Move a sentence shared by more than ${MAX_TOOLS_PER_SENTENCE} tools into the shared server instructions instead of repeating it on each tool.`,
+    ).toEqual([]);
+  }).pipe(Effect.provide(layerAdvertisedTools)),
+);
+
+it("finds a sentence shared by tools", () => {
+  const shared = "Pass the environment id of the machine this call should run on.";
+  const sentences = toolsBySentence([
+    ["a", `Does a. ${shared}`],
+    ["b", `Does b. ${shared}`],
+  ]);
+  expect([...sentences.get(shared)!]).toEqual(["a", "b"]);
+  expect(sentences.size).toBe(1);
+});

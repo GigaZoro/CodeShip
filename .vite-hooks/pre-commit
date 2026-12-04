@@ -15,4 +15,9 @@ if [ ! -e node_modules/.bin/vp ]; then
   echo "pre-commit: no install in this checkout (run vp i), so staged files were not formatted."
   exit 0
 fi
-PATH="$PWD/node_modules/.bin:$PATH" exec vp staged
+PATH="$PWD/node_modules/.bin:$PATH"
+vp staged || exit 1
+# The tool list is the agent-context budget's biggest part; catch growth and repeated text here, not at push.
+if git diff --cached --name-only | grep -Eq '^(packages/contracts/src/.*Mcp.*\.ts|apps/server/src/mcp/)'; then
+  vp test run apps/server/src/provider/AgentContextBudget.test.ts || exit 1
+fi
