@@ -276,7 +276,8 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
           : "Antigravity is disabled in T3.CodeShip settings.",
       },
     }),
-    setup: { canAuthenticate: true, canInstall: true },
+    // Installation refuses an instance with a custom executable; it would never run the managed runtime.
+    setup: { canAuthenticate: true, canInstall: !settings.binaryPath },
     supportsConversationRollback: true,
     supportsTextGeneration: false,
     workspaceSnapshots: [],

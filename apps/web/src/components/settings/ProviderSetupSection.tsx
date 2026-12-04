@@ -221,10 +221,12 @@ function ProviderSetupActions({
           <div className="space-y-2">
             {usesCustomBinary ? (
               <p className="text-muted-foreground">
-                {t("Uses the custom binary path below. Installation keeps that path.")}
+                {t(
+                  "Uses the custom binary path below. Clear it to let T3.CodeShip install and update Antigravity.",
+                )}
               </p>
             ) : null}
-            {!installed && !provider.setup?.canInstall ? (
+            {!installed && !usesCustomBinary && !provider.setup?.canInstall ? (
               <p className="text-muted-foreground">
                 {t(
                   "Automatic installation unavailable. Set a binary path or use another environment.",
@@ -300,7 +302,7 @@ function ProviderSetupActions({
                   </Button>
                 ) : null}
               </div>
-              {installation?.canRemove && !installActive ? (
+              {installation?.canRemove && provider.setup?.canInstall && !installActive ? (
                 <SharedTooltipTrigger
                   render={
                     <Button

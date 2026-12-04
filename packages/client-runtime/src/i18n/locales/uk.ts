@@ -1470,6 +1470,7 @@ const catalog: MessageCatalog = {
   "{first}, and {last}": "{first} і {last}",
   "{for} needs a reason.": "Для «{for}» потрібно вказати причину.",
   "{foreground} on {background}": "{foreground} на {background}",
+  "{foreground} on {background} ({base})": "{foreground} на {background} ({base})",
   "{formatted} approvals": {
     one: "{formatted} погодження",
     few: "{formatted} погодження",
@@ -4779,6 +4780,7 @@ const catalog: MessageCatalog = {
   "Code & Diffs": "Код і зміни",
   "Code and terminal need a fixed-width font, so the current font was kept.":
     "Для коду й терміналу потрібен шрифт фіксованої ширини, тому поточний шрифт збережено.",
+  "Code background": "Тло коду",
   "Code block actions": "Дії блоку коду",
   "Code blocks, diffs, and file previews.": "Блоки коду, зміни та попередній перегляд файлів.",
   "Code blocks, diffs, file previews, and the terminal.":
@@ -4787,6 +4789,7 @@ const catalog: MessageCatalog = {
   "Code font size": "Розмір шрифту коду",
   "Code language: {language}": "Мова коду: {language}",
   "Code surface": "Поверхня коду",
+  "Code text": "Текст коду",
   "Code to approve {access}": "Код для схвалення: {access}",
   "Code with your ChatGPT subscription.": "Пишіть код за підпискою ChatGPT.",
   "CodeShip signs this account in with ChatGPT.":
@@ -6810,6 +6813,7 @@ const catalog: MessageCatalog = {
   "Deregister server": "Скасувати реєстрацію сервера",
   "Deregister server?": "Скасувати реєстрацію сервера?",
   "Deregistering…": "Скасування реєстрації…",
+  Derived: "Похідний",
   "Describe this change request": "Описати цей запит на зміни",
   "Describe this merge request": "Описати цей запит на злиття",
   "Describe this pull request": "Описати цей пул-реквест",
@@ -6927,10 +6931,15 @@ const catalog: MessageCatalog = {
   "Did instead": "Альтернативна дія",
   Diff: "Зміни",
   "Diff {status}": "Зміни: {status}",
+  "Diff added": "Різниця: додано",
+  "Diff added background": "Тло доданого в різниці",
+  "Diff added changed words": "Різниця: змінені слова в доданому",
   "diff colors": "кольори змін",
   "Diff colors": "Кольори змін",
   "Diff file contents are unavailable for this selection.":
     "Вміст файлів зі змінами недоступний для цього вибору.",
+  "Diff hunk header background": "Тло заголовка фрагмента різниці",
+  "Diff hunk header text": "Текст заголовка фрагмента різниці",
   "Diff is only available for server threads in Git repositories.":
     "Зміни доступні лише для серверних чатів у репозиторіях Git.",
   "Diff layout": "Вигляд змін",
@@ -6941,6 +6950,9 @@ const catalog: MessageCatalog = {
     "Вивід змін досяг ліміту розміру на сервері. Показано доступний фрагмент.",
   "Diff preview is not available for this file format.":
     "Попередній перегляд змін недоступний для цього формату файлу.",
+  "Diff removed": "Різниця: видалено",
+  "Diff removed background": "Тло видаленого в різниці",
+  "Diff removed changed words": "Різниця: змінені слова у видаленому",
   "Diff scope: {scope}": "Обсяг змін: {scope}",
   "Diff too large to display here.": "Зміни завеликі, щоб показати їх тут.",
   "Diff too large to display.": "Зміни завеликі для показу.",
@@ -6957,6 +6969,7 @@ const catalog: MessageCatalog = {
   "Differs on {machines}": "Інакше на: {machines}",
   diffs: "зміни",
   Diffs: "Зміни",
+  "Diffs and tool calls": "Різниці та виклики інструментів",
   Dimensions: "Розміри",
   Direct: "Прямо",
   Directories: "Каталоги",
@@ -7405,6 +7418,7 @@ const catalog: MessageCatalog = {
   "Enter a time in 24-hour HH:MM format.": "Введіть час у 24-годинному форматі HH:MM.",
   "Enter a URL": "Введіть URL",
   "Enter a valid API key.": "Введіть дійсний ключ API.",
+  "Enter a valid colour such as #1a2b3c.": "Введіть дійсний колір, наприклад #1a2b3c.",
   "Enter a valid environment variable name.": "Введіть дійсну назву змінної середовища.",
   "Enter a valid secret reference.": "Введіть дійсне посилання на секрет.",
   "Enter a valid value. It was not saved.": "Введіть коректне значення. Його не збережено.",
@@ -18300,8 +18314,11 @@ const catalog: MessageCatalog = {
   "Tool calls": "Виклики інструментів",
   "tool calls in chat": "виклики інструментів у чаті",
   "Tool calls in chat": "Виклики інструментів у чаті",
+  "Tool error": "Помилка інструмента",
   "Tool input\n{input}": "Вхідні дані інструмента\n{input}",
   "Tool output image": "Зображення з виводу інструмента",
+  "Tool running": "Інструмент працює",
+  "Tool success": "Інструмент виконано",
   "Toolbar background": "Тло панелі інструментів",
   "Toolbar border": "Рамка панелі інструментів",
   "Toolbar control": "Елемент керування панелі інструментів",
@@ -19744,24 +19761,6 @@ const catalog: MessageCatalog = {
   "Use a sign-in code instead": "Використати натомість код входу",
   "Use a specific checkout": "Використовувати конкретну робочу копію",
   "Use active login": "Використовувати активний вхід",
-  Derived: "Похідний",
-  "Use derived": "Використати похідний",
-  "Diffs and tool calls": "Різниці та виклики інструментів",
-  "Diff added": "Різниця: додано",
-  "Diff removed": "Різниця: видалено",
-  "Diff hunk header text": "Текст заголовка фрагмента різниці",
-  "Tool running": "Інструмент працює",
-  "Tool success": "Інструмент виконано",
-  "Tool error": "Помилка інструмента",
-  "Diff added background": "Тло доданого в різниці",
-  "Diff removed background": "Тло видаленого в різниці",
-  "Diff hunk header background": "Тло заголовка фрагмента різниці",
-  "Code background": "Тло коду",
-  "Code text": "Текст коду",
-  "Diff added changed words": "Різниця: змінені слова в доданому",
-  "Diff removed changed words": "Різниця: змінені слова у видаленому",
-  "Enter a valid colour such as #1a2b3c.": "Введіть дійсний колір, наприклад #1a2b3c.",
-  "{foreground} on {background} ({base})": "{foreground} на {background} ({base})",
   "Use advanced theme colors": "Використовувати розширені кольори теми",
   "Use another account": "Використати інший обліковий запис",
   "Use arrow keys to adjust the focused value. Hold Shift for larger steps. Use Home and End for the minimum and maximum. Press Tab to move between saturation and brightness.":
@@ -19780,6 +19779,7 @@ const catalog: MessageCatalog = {
   "Use default for all": "Використовувати стандартну для всіх",
   "Use default model": "Використовувати модель за замовчуванням",
   "Use defaults": "Використовувати типові",
+  "Use derived": "Використати похідний",
   "Use devices": "Використовувати пристрої",
   "Use each machine's worktree cleanup settings.":
     "Використовувати налаштування очищення worktree кожного комп’ютера.",
@@ -19925,8 +19925,8 @@ const catalog: MessageCatalog = {
   "Uses the API key saved on this environment. The model choice applies only to this device.":
     "Використовує ключ API, збережений у цьому середовищі. Вибір моделі стосується лише цього пристрою.",
   "Uses the clock on {name}.": "Використовує годинник на {name}.",
-  "Uses the custom binary path below. Installation keeps that path.":
-    "Використовує власний шлях до бінарного файлу нижче. Встановлення зберігає цей шлях.",
+  "Uses the custom binary path below. Clear it to let T3.CodeShip install and update Antigravity.":
+    "Використовує власний шлях до бінарного файлу нижче. Очистьте його, щоб T3.CodeShip встановлював і оновлював Antigravity.",
   "Uses the latest commit of the base branch’s tracked remote branch, even if its name differs. Otherwise uses the same-named branch on origin. Uses your local branch if that remote branch is missing.":
     "Використовує останній коміт відстежуваної віддаленої гілки базової гілки, навіть якщо її назва відрізняється. Інакше використовує гілку з такою самою назвою на origin. Якщо такої віддаленої гілки немає, використовує вашу локальну гілку.",
   "Uses the server's local time in 24-hour HH:MM format.":

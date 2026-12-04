@@ -266,6 +266,26 @@ describe("Antigravity setup", () => {
     expect(setup.authState).toHaveBeenLastCalledWith({ environmentId, input: { instanceId } });
   });
 
+  it("points a custom executable to its binary path instead of offering an install", async () => {
+    resetSetup();
+    setup.auth = authState({ phase: "idle", flowId: null, authorizationUrl: null });
+    setup.installation = {
+      ...setup.installation!,
+      installedVersion: "0.9.0",
+      version: "1.0.0",
+      canRemove: true,
+    };
+    await using screen = await renderSetup({
+      provider: { ...provider, setup: { canAuthenticate: true, canInstall: false } },
+      binaryPath: "~/.local/bin/agy",
+    });
+    expect(screen.button("Update Antigravity")).toBeNull();
+    expect(screen.button("Remove downloaded runtime")).toBeNull();
+    expect(screen.occurrences("Clear it to let T3.CodeShip install and update Antigravity.")).toBe(
+      1,
+    );
+  });
+
   it("does not let a shared managed install hide an invalid custom binary path", async () => {
     resetSetup();
     setup.auth = authState({ phase: "idle", flowId: null, authorizationUrl: null });
