@@ -8,6 +8,7 @@ import { parseBehaviorArguments } from "./mobile-behavior.ts";
 import { parseE2eArguments } from "./mobile-e2e.ts";
 import { parseShowcaseCliArgs } from "./mobile-showcase.ts";
 import { parseLandingMetricsArguments } from "./landing-metrics.ts";
+import { parseMobileShareArguments } from "./mobile-share-replay.ts";
 import { parseRenderMetricsArguments } from "./render-metrics.ts";
 import { parseCachedTestArguments } from "./test-cached.ts";
 import { isChangedTestScript } from "./lib/cached-tests.ts";
@@ -291,6 +292,7 @@ const PARSER_CHECKS = {
   "./mobile-e2e.ts": parseE2eArguments,
   "./mobile-showcase.ts": parseShowcaseCliArgs,
   "./landing-metrics.ts": parseLandingMetricsArguments,
+  "./mobile-share-replay.ts": parseMobileShareArguments,
   "./render-metrics.ts": (args: ReadonlyArray<string>) =>
     parseRenderMetricsArguments(["run", ...args]),
 };

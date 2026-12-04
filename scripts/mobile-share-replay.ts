@@ -100,9 +100,9 @@ export function parseLog(output: string): Array<{ commit: string; files: Array<s
     });
 }
 
-if (import.meta.main) {
+export function parseMobileShareArguments(argv: ReadonlyArray<string>) {
   const { values } = parseCommandLine({
-    args: process.argv.slice(2),
+    args: [...argv],
     options: {
       days: { type: "string" },
       ref: { type: "string" },
@@ -111,15 +111,28 @@ if (import.meta.main) {
     },
   });
   if (values.help) {
+    if (argv.length > 1) throw new Error("--help must be used alone.");
+    return { command: "help" } as const;
+  }
+  return {
+    command: "report",
+    csv: values.csv,
+    days: values.days === undefined ? 30 : positiveInteger(values.days, "--days"),
+    ref: values.ref ?? "origin/main",
+  } as const;
+}
+
+if (import.meta.main) {
+  const options = parseMobileShareArguments(process.argv.slice(2));
+  if (options.command === "help") {
     console.log(HELP);
   } else {
-    const days = values.days === undefined ? 30 : positiveInteger(values.days, "--days");
     const log = NodeChildProcess.execFileSync(
       "git",
       [
         "log",
-        values.ref ?? "origin/main",
-        `--since=${days}.days`,
+        options.ref,
+        `--since=${options.days}.days`,
         "--no-merges",
         "--name-only",
         "--format=%x00%H",
@@ -128,6 +141,6 @@ if (import.meta.main) {
     );
     const packages = readWorkspace();
     const rows = parseLog(log).map(({ commit, files }) => replayCommit(commit, files, packages));
-    console.log(values.csv ? renderCsv(rows) : summarize(rows));
+    console.log(options.csv ? renderCsv(rows) : summarize(rows));
   }
 }
