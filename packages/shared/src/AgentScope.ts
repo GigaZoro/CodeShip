@@ -54,7 +54,7 @@ export const AgentScope = Context.Reference<AgentScopeShape>("@t3tools/shared/Ag
     oomKilled: () => Effect.succeed(false),
     stop: () => Effect.void,
     stopCommand: () => Effect.succeed(false),
-    cpuSeconds: () => Effect.succeed(undefined),
+    cpuSeconds: () => Effect.undefined,
     kill: () => Effect.succeed(false),
     clear: () => Effect.void,
   }),
