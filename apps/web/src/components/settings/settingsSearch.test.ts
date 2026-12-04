@@ -254,6 +254,7 @@ describe("searchSettings", () => {
       "tailscale-https",
       "wsl-backend",
       "auto-settle-inactive-threads",
+      "auto-settle-idle-landed-threads",
       "auto-settle-merged-threads",
       "auto-settle-scheduled-threads",
       "days-before-auto-settle",
@@ -401,6 +402,7 @@ describe("auto-settlement search availability", () => {
     });
     expect(searchSettings("auto-settle", items).map((item) => item.id)).toEqual([
       "auto-settle-inactive-threads",
+      "auto-settle-idle-landed-threads",
       "auto-settle-merged-threads",
       "auto-settle-scheduled-threads",
       "days-before-auto-settle",

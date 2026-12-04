@@ -684,6 +684,7 @@ export function useSettingsRestore(page: string | null, onRestored?: () => void)
   };
 }
 
+const IDLE_LANDED_HOUR_CHOICES = [1, 3, 6, 12, 24, 72] as const;
 const AUTO_SETTLE_DEFAULT_DAYS = DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleAfterDays ?? 7;
 
 const STALLED_THREAD_DEFAULT_MINUTES = DEFAULT_UNIFIED_SETTINGS.stalledThreadAfterMinutes ?? 10;
@@ -2280,6 +2281,68 @@ export function ThreadsSettingsPanel() {
                   />
                 ) : null}
               </>
+            )}
+          </SettingScope>
+          <SettingScope setting="auto-settle-idle-landed-threads">
+            {({ settings, updateSettings }) => (
+              <SettingsRow
+                serverScoped
+                settingKeys={["sidebarAutoSettleIdleLandedHours"]}
+                {...searchableSetting("auto-settle-idle-landed-threads")}
+                description={t(
+                  "A finished thread in a worktree settles once it has been idle this long and its work is on the default branch or it has no changes. Threads with unmerged work stay.",
+                )}
+                resetAction={
+                  settings.sidebarAutoSettleIdleLandedHours !==
+                  DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleIdleLandedHours ? (
+                    <SettingResetButton
+                      label={t("idle auto-settle")}
+                      onClick={() =>
+                        updateSettings({
+                          sidebarAutoSettleIdleLandedHours:
+                            DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleIdleLandedHours,
+                        })
+                      }
+                    />
+                  ) : null
+                }
+                control={
+                  <Select
+                    value={String(settings.sidebarAutoSettleIdleLandedHours ?? "off")}
+                    onValueChange={(value) =>
+                      updateSettings({
+                        sidebarAutoSettleIdleLandedHours: value === "off" ? null : Number(value),
+                      })
+                    }
+                  >
+                    <SelectTrigger
+                      size="sm"
+                      className="w-full sm:w-36"
+                      aria-label={t("Hours idle before auto-settle")}
+                    >
+                      <SelectValue>
+                        {settings.sidebarAutoSettleIdleLandedHours === null
+                          ? t("Off")
+                          : tn(
+                              settings.sidebarAutoSettleIdleLandedHours,
+                              "{count} hour",
+                              "{count} hours",
+                            )}
+                      </SelectValue>
+                    </SelectTrigger>
+                    <SelectPopup align="end" alignItemWithTrigger={false}>
+                      <SelectItem hideIndicator value="off">
+                        {t("Off")}
+                      </SelectItem>
+                      {IDLE_LANDED_HOUR_CHOICES.map((hours) => (
+                        <SelectItem hideIndicator key={hours} value={String(hours)}>
+                          {tn(hours, "{count} hour", "{count} hours")}
+                        </SelectItem>
+                      ))}
+                    </SelectPopup>
+                  </Select>
+                }
+              />
             )}
           </SettingScope>
           {/* Servers that check worktrees for unmerged work are the ones that read this setting. */}

@@ -799,6 +799,14 @@ export const SETTINGS_SEARCH_ITEMS = [
     scope: "project-defaults",
   },
   {
+    id: "auto-settle-idle-landed-threads",
+    title: msg("Auto-settle finished threads whose work landed"),
+    to: "/settings/threads",
+    searchTerms: ["idle hours worktree merged landed clean sidebar automatically"],
+    requiresThreadAutoSettlement: true,
+    scope: "project-defaults",
+  },
+  {
     id: "stalled-threads",
     title: msg("Mark stalled threads"),
     to: "/settings/threads",

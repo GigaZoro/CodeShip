@@ -346,6 +346,8 @@ type AutoSettlementInput = {
   readonly pullRequest: SettlementPullRequest | null;
   readonly nowMs: number;
   readonly autoSettleAfterDays: number | null;
+  /** Hours idle before a finished chat in a worktree settles; the unmerged-work check still gates it. */
+  readonly autoSettleIdleLandedHours?: number | null;
   readonly autoSettleOnMerge: boolean;
   readonly autoSettleAgentStartedThreads?: boolean;
   readonly autoSettleLegacyRules?: boolean;
@@ -415,15 +417,31 @@ export function resolveAutoSettlement(input: AutoSettlementInput): {
     return { settledAt: DateTime.makeUnsafe(activityAtMs), reason: "pull_request" };
   }
   if (input.autoSettleKeepPullRequests === true && hasPullRequest) return null;
-  if (input.autoSettleAfterDays === null) return null;
+  const idleLandedHours = input.autoSettleIdleLandedHours ?? null;
+  if (input.autoSettleAfterDays === null && idleLandedHours === null) return null;
   const snoozedUntilMs = toMillis(thread.snoozedUntil);
   const timerWakeAtMs =
     snoozedUntilMs !== null && snoozedUntilMs <= input.nowMs ? snoozedUntilMs : null;
   const inactivityAtMs =
     latestMillis([activityAtMs, toMillis(thread.lastSnoozeWakeAt), timerWakeAtMs]) ?? activityAtMs;
-  return inactivityAtMs < input.nowMs - input.autoSettleAfterDays * DAY_MS
-    ? { settledAt: DateTime.makeUnsafe(inactivityAtMs), reason: "inactivity" }
-    : null;
+  if (
+    input.autoSettleAfterDays !== null &&
+    inactivityAtMs < input.nowMs - input.autoSettleAfterDays * DAY_MS
+  ) {
+    return { settledAt: DateTime.makeUnsafe(inactivityAtMs), reason: "inactivity" };
+  }
+  // Only a chat with a worktree has work to land, and an open pull request is still unfinished.
+  // The unmerged-work check decides whether the work landed; this only says the chat is idle.
+  if (
+    idleLandedHours !== null &&
+    thread.worktreePath !== null &&
+    !hasOpenLink &&
+    thread.status === "completed" &&
+    inactivityAtMs < input.nowMs - idleLandedHours * HOUR_MS
+  ) {
+    return { settledAt: DateTime.makeUnsafe(inactivityAtMs), reason: "idle_landed" };
+  }
+  return null;
 }
 
 export class ThreadSettlementServiceV2 extends Context.Service<
@@ -439,13 +457,20 @@ export class ThreadSettlementServiceV2 extends Context.Service<
 function autoSettlementConfigured(
   settings: import("@t3tools/contracts/settings").ServerSettings,
 ): boolean {
-  if (settings.sidebarAutoSettleOnMerge || settings.sidebarAutoSettleAfterDays !== null) {
+  if (
+    settings.sidebarAutoSettleOnMerge ||
+    settings.sidebarAutoSettleAfterDays !== null ||
+    settings.sidebarAutoSettleIdleLandedHours !== null
+  ) {
     return true;
   }
   return Object.values(settings.projectSettingsOverrides).some(
     (entry) =>
       entry.sidebarAutoSettleOnMerge === true ||
-      (entry.sidebarAutoSettleAfterDays !== undefined && entry.sidebarAutoSettleAfterDays !== null),
+      (entry.sidebarAutoSettleAfterDays !== undefined &&
+        entry.sidebarAutoSettleAfterDays !== null) ||
+      (entry.sidebarAutoSettleIdleLandedHours !== undefined &&
+        entry.sidebarAutoSettleIdleLandedHours !== null),
   );
 }
 
@@ -457,6 +482,7 @@ export function autoSettlementSettingsKey(
     settings.sidebarAutoSettleScheduledThreads,
     settings.sidebarAutoSettleOnMerge,
     settings.sidebarAutoSettleAfterDays,
+    settings.sidebarAutoSettleIdleLandedHours,
     settings.sidebarAutoSettleKeepPullRequests,
     settings.sidebarAutoSettleOpensPullRequests,
     Object.entries(settings.projectSettingsOverrides)
@@ -465,6 +491,7 @@ export function autoSettlementSettingsKey(
           entry.sidebarAutoSettleScheduledThreads !== undefined ||
           entry.sidebarAutoSettleOnMerge !== undefined ||
           entry.sidebarAutoSettleAfterDays !== undefined ||
+          entry.sidebarAutoSettleIdleLandedHours !== undefined ||
           entry.sidebarAutoSettleKeepPullRequests !== undefined ||
           entry.sidebarAutoSettleOpensPullRequests !== undefined,
       )
@@ -476,6 +503,9 @@ export function autoSettlementSettingsKey(
         entry.sidebarAutoSettleAfterDays === undefined
           ? "inherit"
           : entry.sidebarAutoSettleAfterDays,
+        entry.sidebarAutoSettleIdleLandedHours === undefined
+          ? "inherit"
+          : entry.sidebarAutoSettleIdleLandedHours,
         entry.sidebarAutoSettleKeepPullRequests ?? "inherit",
         entry.sidebarAutoSettleOpensPullRequests ?? "inherit",
       ]),
@@ -841,6 +871,7 @@ export const make = Effect.gen(function* () {
             pullRequest,
             nowMs: decisionNowMs,
             autoSettleAfterDays: currentSettings.sidebarAutoSettleAfterDays,
+            autoSettleIdleLandedHours: currentSettings.sidebarAutoSettleIdleLandedHours,
             autoSettleOnMerge: currentSettings.sidebarAutoSettleOnMerge,
             autoSettleAgentStartedThreads: currentSettings.sidebarAutoSettleScheduledThreads,
             autoSettleLegacyRules: automaticSettlementEnabled,
@@ -867,7 +898,8 @@ export const make = Effect.gen(function* () {
         }
         const releases = releasesUnmergedWork(
           thread,
-          currentSettings.sidebarAutoSettleOpensPullRequests,
+          // An hours-idle chat is not abandoned, so it never gets a pull request opened for it.
+          currentSettings.sidebarAutoSettleOpensPullRequests && settledReason !== "idle_landed",
           deliveredAt !== null,
           decisionNowMs,
         );
@@ -883,6 +915,7 @@ export const make = Effect.gen(function* () {
           requiresPersonWritten:
             deliveredAt === null &&
             currentSettings.sidebarAutoSettleOpensPullRequests &&
+            settledReason !== "idle_landed" &&
             thread.hasPersonWrittenMessage,
         };
         const check = yield* worktreeDecisions.withLock(
@@ -950,6 +983,7 @@ export const make = Effect.gen(function* () {
           pullRequest: null,
           nowMs,
           autoSettleAfterDays: projectSettings.sidebarAutoSettleAfterDays,
+          autoSettleIdleLandedHours: projectSettings.sidebarAutoSettleIdleLandedHours,
           autoSettleOnMerge: projectSettings.sidebarAutoSettleOnMerge,
           autoSettleAgentStartedThreads: projectSettings.sidebarAutoSettleScheduledThreads,
           autoSettleLegacyRules: automaticSettlementEnabled,
@@ -1065,6 +1099,7 @@ export const make = Effect.gen(function* () {
             pullRequest,
             nowMs: DateTime.toEpochMillis(decisionNow),
             autoSettleAfterDays: settings.sidebarAutoSettleAfterDays,
+            autoSettleIdleLandedHours: settings.sidebarAutoSettleIdleLandedHours,
             autoSettleOnMerge: settings.sidebarAutoSettleOnMerge,
             autoSettleAgentStartedThreads: settings.sidebarAutoSettleScheduledThreads,
             autoSettleLegacyRules: automaticSettlementEnabled,

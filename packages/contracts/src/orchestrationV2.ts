@@ -192,6 +192,7 @@ export const OrchestrationV2LaunchedFrom = Schema.Struct({ threadId: ThreadId })
 export const ThreadAutoSettledReason = Schema.Literals([
   "inactivity",
   "pull_request",
+  "idle_landed",
   "delivered",
   "agent_started_complete",
 ]);

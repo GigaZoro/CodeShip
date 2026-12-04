@@ -72,6 +72,7 @@ import * as ThreadSettlementService from "./ThreadSettlementService.ts";
 
 const NOW_MS = Date.parse("2026-06-10T12:00:00.000Z");
 const DAY_MS = 24 * 60 * 60 * 1_000;
+const HOUR_MS = 60 * 60 * 1_000;
 
 function at(offsetMs: number): DateTime.Utc {
   return DateTime.makeUnsafe(NOW_MS + offsetMs);
@@ -432,6 +433,60 @@ describe("resolveAutoSettlementAt", () => {
     expect(
       ThreadSettlementService.resolveAutoSettlementAt({ ...input, autoSettleAfterDays: null }),
     ).toBeNull();
+  });
+
+  it("settles a finished worktree chat after its idle hours, long before the inactivity days", () => {
+    const finished = shell({
+      worktreePath: "/worktrees/feature",
+      status: "completed",
+      latestUserMessageAt: at(-5 * HOUR_MS),
+      latestRunCompletedAt: at(-4 * HOUR_MS),
+    });
+    const input = {
+      thread: finished,
+      pullRequest: null,
+      nowMs: NOW_MS,
+      autoSettleAfterDays: 7,
+      autoSettleIdleLandedHours: 3,
+      autoSettleOnMerge: false,
+    };
+    expect(ThreadSettlementService.resolveAutoSettlement(input)).toEqual({
+      settledAt: at(-4 * HOUR_MS),
+      reason: "idle_landed",
+    });
+    expect(
+      ThreadSettlementService.resolveAutoSettlement({ ...input, autoSettleIdleLandedHours: 5 }),
+    ).toBeNull();
+    expect(
+      ThreadSettlementService.resolveAutoSettlement({ ...input, autoSettleIdleLandedHours: null }),
+    ).toBeNull();
+    // Without a worktree there is nothing to land, and an unfinished chat is not done.
+    expect(
+      ThreadSettlementService.resolveAutoSettlement({
+        ...input,
+        thread: { ...finished, worktreePath: null },
+      }),
+    ).toBeNull();
+    expect(
+      ThreadSettlementService.resolveAutoSettlement({
+        ...input,
+        thread: { ...finished, status: "failed" },
+      }),
+    ).toBeNull();
+    // Whichever rule applies, the idle hours name the reason until the inactivity days pass.
+    expect(
+      ThreadSettlementService.resolveAutoSettlement({ ...input, autoSettleAfterDays: 1 })?.reason,
+    ).toBe("idle_landed");
+    expect(
+      ThreadSettlementService.resolveAutoSettlement({
+        ...input,
+        thread: {
+          ...finished,
+          latestUserMessageAt: at(-8 * DAY_MS),
+          latestRunCompletedAt: at(-8 * DAY_MS),
+        },
+      })?.reason,
+    ).toBe("inactivity");
   });
 
   it("anchors an empty thread's inactivity at its creation time", () => {
@@ -1289,6 +1344,7 @@ describe("ThreadSettlementServiceV2 worker", () => {
             settings: {
               ...DEFAULT_SERVER_SETTINGS,
               sidebarAutoSettleAfterDays: null,
+              sidebarAutoSettleIdleLandedHours: null,
               sidebarAutoSettleOnMerge: false,
               sidebarAutoSettleScheduledThreads: true,
             },
@@ -1311,6 +1367,7 @@ describe("ThreadSettlementServiceV2 worker", () => {
     const settings = {
       ...DEFAULT_SERVER_SETTINGS,
       sidebarAutoSettleAfterDays: null,
+      sidebarAutoSettleIdleLandedHours: null,
       sidebarAutoSettleOnMerge: false,
       sidebarAutoSettleScheduledThreads: true,
     };
@@ -1592,6 +1649,58 @@ describe("ThreadSettlementServiceV2 worker", () => {
     ),
   );
 
+  it.effect("settles an idle finished worktree chat only once its work has landed", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(NOW));
+        const cases = [
+          { name: "landed", work: undefined, settles: true },
+          {
+            name: "uncommitted",
+            work: { refName: "f", changedFileCount: 1, unmergedCommitCount: 0 },
+            settles: false,
+          },
+          {
+            name: "unlanded commits",
+            work: { refName: "f", changedFileCount: 0, unmergedCommitCount: 2 },
+            settles: false,
+          },
+        ] as const;
+        for (const testCase of cases) {
+          const thread = makeThread(`idle-${testCase.name}`, {
+            branch: "f",
+            worktreePath: "/worktrees/f",
+            status: "completed",
+            latestRunCompletedAt: at(-4 * HOUR_MS),
+            latestUserMessageAt: at(-5 * HOUR_MS),
+          });
+          const fixture = yield* makeHarness({
+            snapshot: makeSnapshot([thread]),
+            settings: {
+              ...DEFAULT_SERVER_SETTINGS,
+              sidebarAutoSettleAfterDays: null,
+              sidebarAutoSettleIdleLandedHours: 3,
+              sidebarAutoSettleOpensPullRequests: true,
+            },
+            existingWorktreePaths: ["/worktrees/f"],
+            ...(testCase.work === undefined ? {} : { unmergedWork: testCase.work }),
+            branchPullRequest: () => Effect.succeed(null),
+          });
+          yield* Effect.gen(function* () {
+            const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+            yield* startHarness(service, fixture.activation, fixture.snapshotReads);
+            expect(
+              (yield* Ref.get(fixture.commands)).map((command) => command.threadId),
+              testCase.name,
+            ).toEqual(testCase.settles ? [thread.id] : []);
+            // An idle chat is not abandoned, so holding its work never publishes it.
+            expect(yield* Ref.get(fixture.stackedActions), testCase.name).toEqual([]);
+          }).pipe(Effect.provide(fixture.layer));
+        }
+      }),
+    ),
+  );
+
   it.effect("keeps idle unlinked branch threads with an open PR under retention", () =>
     Effect.gen(function* () {
       yield* TestClock.setTime(Date.parse(NOW));
@@ -1685,6 +1794,7 @@ describe("ThreadSettlementServiceV2 worker", () => {
         settings: {
           ...DEFAULT_SERVER_SETTINGS,
           sidebarAutoSettleAfterDays: null,
+          sidebarAutoSettleIdleLandedHours: null,
           sidebarAutoSettleOnMerge: false,
           projectSettingsOverrides: { [PROJECT_ID]: { sidebarAutoSettleAfterDays: 2 } },
         },
@@ -1711,6 +1821,7 @@ describe("ThreadSettlementServiceV2 worker", () => {
         settings: {
           ...DEFAULT_SERVER_SETTINGS,
           sidebarAutoSettleAfterDays: null,
+          sidebarAutoSettleIdleLandedHours: null,
           sidebarAutoSettleOnMerge: false,
           projectSettingsOverrides: { [PROJECT_ID]: { sidebarAutoSettleOnMerge: true } },
         },
@@ -2006,6 +2117,7 @@ describe("ThreadSettlementServiceV2 worker", () => {
           yield* Ref.set(fixture.settings, {
             ...DEFAULT_SERVER_SETTINGS,
             sidebarAutoSettleAfterDays: null,
+            sidebarAutoSettleIdleLandedHours: null,
             sidebarAutoSettleOnMerge: false,
           });
           const event = settledEvent({
@@ -2063,6 +2175,7 @@ describe("ThreadSettlementServiceV2 worker", () => {
           settings: {
             ...DEFAULT_SERVER_SETTINGS,
             sidebarAutoSettleAfterDays: null,
+            sidebarAutoSettleIdleLandedHours: null,
             sidebarAutoSettleOnMerge: false,
           },
         });
@@ -2120,6 +2233,7 @@ describe("ThreadSettlementServiceV2 worker", () => {
           settings: {
             ...DEFAULT_SERVER_SETTINGS,
             sidebarAutoSettleAfterDays: null,
+            sidebarAutoSettleIdleLandedHours: null,
             sidebarAutoSettleOnMerge: false,
           },
           projections: {
@@ -3464,6 +3578,7 @@ describe("ThreadSettlementServiceV2 worker", () => {
             settings: {
               ...DEFAULT_SERVER_SETTINGS,
               sidebarAutoSettleAfterDays: null,
+              sidebarAutoSettleIdleLandedHours: null,
               sidebarAutoSettleOnMerge: false,
             },
           });
@@ -3584,6 +3699,7 @@ describe("ThreadSettlementServiceV2 worker", () => {
           ...DEFAULT_SERVER_SETTINGS,
           sidebarAutoSettleOnMerge: true,
           sidebarAutoSettleAfterDays: null,
+          sidebarAutoSettleIdleLandedHours: null,
         },
         branchPullRequest: () => Effect.succeed(makeBranchPullRequest("merged")),
       });
@@ -3625,6 +3741,7 @@ describe("ThreadSettlementServiceV2 worker", () => {
           ...DEFAULT_SERVER_SETTINGS,
           sidebarAutoSettleOnMerge: true,
           sidebarAutoSettleAfterDays: null,
+          sidebarAutoSettleIdleLandedHours: null,
         },
         branchPullRequest: () => Effect.succeed(makeBranchPullRequest("merged")),
       });

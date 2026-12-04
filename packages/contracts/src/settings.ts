@@ -123,6 +123,18 @@ export const SidebarAutoSettleAfterDays = Schema.Number.check(
 export type SidebarAutoSettleAfterDays = typeof SidebarAutoSettleAfterDays.Type;
 const DEFAULT_SIDEBAR_AUTO_SETTLE_AFTER_DAYS: SidebarAutoSettleAfterDays = 7;
 
+const MIN_SIDEBAR_AUTO_SETTLE_IDLE_LANDED_HOURS = 1;
+const MAX_SIDEBAR_AUTO_SETTLE_IDLE_LANDED_HOURS = 72;
+/** Hours a finished chat in a worktree sits idle before it settles, once its work has landed. */
+export const SidebarAutoSettleIdleLandedHours = Schema.Int.check(
+  Schema.isBetween({
+    minimum: MIN_SIDEBAR_AUTO_SETTLE_IDLE_LANDED_HOURS,
+    maximum: MAX_SIDEBAR_AUTO_SETTLE_IDLE_LANDED_HOURS,
+  }),
+);
+export type SidebarAutoSettleIdleLandedHours = typeof SidebarAutoSettleIdleLandedHours.Type;
+const DEFAULT_SIDEBAR_AUTO_SETTLE_IDLE_LANDED_HOURS: SidebarAutoSettleIdleLandedHours = 3;
+
 // Clients read a streaming thread's last event to the minute, so a 1-minute limit would flash Stalled.
 export const MIN_STALLED_THREAD_AFTER_MINUTES = 2;
 export const MAX_STALLED_THREAD_AFTER_MINUTES = 240;
@@ -1520,6 +1532,7 @@ export const PROJECT_SCOPED_SERVER_SETTING_KEYS = [
   "sidebarAutoSettleScheduledThreads",
   "sidebarAutoSettleOnMerge",
   "sidebarAutoSettleAfterDays",
+  "sidebarAutoSettleIdleLandedHours",
   "sidebarAutoSettleKeepPullRequests",
   "sidebarAutoSettleOpensPullRequests",
   "continueThreadsAfterServerUpdate",
@@ -1563,6 +1576,9 @@ export const ProjectSettingsOverrides = Schema.Struct({
   sidebarAutoSettleScheduledThreads: Schema.optionalKey(Schema.Boolean),
   sidebarAutoSettleOnMerge: Schema.optionalKey(Schema.Boolean),
   sidebarAutoSettleAfterDays: Schema.optionalKey(Schema.NullOr(SidebarAutoSettleAfterDays)),
+  sidebarAutoSettleIdleLandedHours: Schema.optionalKey(
+    Schema.NullOr(SidebarAutoSettleIdleLandedHours),
+  ),
   sidebarAutoSettleKeepPullRequests: Schema.optionalKey(Schema.Boolean),
   sidebarAutoSettleOpensPullRequests: Schema.optionalKey(Schema.Boolean),
   continueThreadsAfterServerUpdate: Schema.optionalKey(Schema.Boolean),
@@ -1599,6 +1615,7 @@ const NULLABLE_PROJECT_SETTINGS_OVERRIDES: ReadonlySet<ProjectScopedServerSettin
   "reviewGuideModelSelection",
   "pullRequestMergeMethod",
   "sidebarAutoSettleAfterDays",
+  "sidebarAutoSettleIdleLandedHours",
 ]);
 
 /** Reclaimable bytes from which the offline `t3 doctor` repair is worth suggesting. */
@@ -1841,6 +1858,10 @@ export const ServerSettings = Schema.Struct({
   threadPage: ThreadPageSettings.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
   sidebarAutoSettleAfterDays: Schema.NullOr(SidebarAutoSettleAfterDays).pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_SIDEBAR_AUTO_SETTLE_AFTER_DAYS)),
+  ),
+  /** Null turns the idle-and-landed rule off. */
+  sidebarAutoSettleIdleLandedHours: Schema.NullOr(SidebarAutoSettleIdleLandedHours).pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_SIDEBAR_AUTO_SETTLE_IDLE_LANDED_HOURS)),
   ),
   /** Null turns the Stalled state off. */
   stalledThreadAfterMinutes: Schema.NullOr(StalledThreadAfterMinutes).pipe(
@@ -2417,6 +2438,9 @@ export const ServerSettingsPatch = Schema.Struct({
     Schema.Struct({ apiToken: Schema.optionalKey(SettingsSecretValue) }),
   ),
   sidebarAutoSettleAfterDays: Schema.optionalKey(Schema.NullOr(SidebarAutoSettleAfterDays)),
+  sidebarAutoSettleIdleLandedHours: Schema.optionalKey(
+    Schema.NullOr(SidebarAutoSettleIdleLandedHours),
+  ),
   stalledThreadAfterMinutes: Schema.optionalKey(Schema.NullOr(StalledThreadAfterMinutes)),
   compactIdleThreads: Schema.optionalKey(LegacyCompactIdleThreads),
   scheduledTaskDefaultPlacement: Schema.optionalKey(ScheduledTaskPlacement),

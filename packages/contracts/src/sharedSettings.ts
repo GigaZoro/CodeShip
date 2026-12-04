@@ -27,6 +27,7 @@ export const MACHINE_SHARED_SETTING_KEYS = [
   "autoResumeLimitedThreads",
   "failoverLimitedThreads",
   "sidebarAutoSettleAfterDays",
+  "sidebarAutoSettleIdleLandedHours",
   "stalledThreadAfterMinutes",
   "sidebarAutoSettleScheduledThreads",
   "sidebarAutoSettleOnMerge",

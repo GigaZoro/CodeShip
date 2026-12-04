@@ -2356,6 +2356,8 @@ const catalog: MessageCatalog = {
     "Значно вищий ліміт запитів API, ніж із персональним токеном або після входу через CLI.",
   "A far higher GitHub API rate limit than a personal token or gh login.":
     "Значно вищий ліміт запитів GitHub API, ніж у персонального токена або входу через gh.",
+  "A finished thread in a worktree settles once it has been idle this long and its work is on the default branch or it has no changes. Threads with unmerged work stay.":
+    "Готовий потік у робочому дереві завершується, коли він простоює стільки часу, а його робота вже в основній гілці або змін немає. Потоки з нескинутою роботою залишаються.",
   "A folder for each machine. Grouped by project too, it holds its project folders.":
     "Папка для кожного комп’ютера. Якщо також згруповано за проєктом, вона містить папки проєктів.",
   "A folder for each project.": "Папка для кожного проєкту.",
@@ -3502,6 +3504,8 @@ const catalog: MessageCatalog = {
   "Auto-settle defaults differ": "Типові значення автозавершення відрізняються",
   "Auto-settle finished threads an agent started":
     "Автоматично завершувати виконані чати, запущені агентом",
+  "Auto-settle finished threads whose work landed":
+    "Автоматично завершувати готові потоки з уже злитою роботою",
   "Auto-settle inactive threads": "Автоматично завершувати неактивні чати",
   "Auto-settle merged threads": "Автоматично завершувати злиті чати",
   "auto-settle on merge": "автозавершення після злиття",
@@ -8716,6 +8720,7 @@ const catalog: MessageCatalog = {
     other: "години",
   },
   Hours: "Години",
+  "Hours idle before auto-settle": "Годин простою до автозавершення",
   "Hours to wait for a plan reset": "Годин очікування скидання тарифу",
   "Hover in the preview browser": "Навести вказівник у браузері попереднього перегляду",
   "Hovered in the preview browser": "Наведено вказівник у браузері попереднього перегляду",
@@ -8766,6 +8771,7 @@ const catalog: MessageCatalog = {
   idle: "очікує",
   Idle: "Неактивний",
   "Idle · resumable": "Простій · можна відновити",
+  "idle auto-settle": "автозавершення за простою",
   "Idle host monitor": "Моніторинг неактивного хоста",
   "idle host power interval": "інтервал живлення неактивного хоста",
   "Idle minutes": "Хвилин бездіяльності",
@@ -14879,6 +14885,7 @@ const catalog: MessageCatalog = {
   },
   "Settled {time}": "Завершено {time}",
   "Settled {title}": "Завершено: {title}",
+  "Settled after going idle with its work landed": "Завершено після простою, робота вже злита",
   "Settled after handing back its result": "Завершено після передачі результату",
   "Settled after no activity": "Завершено через відсутність активності",
   "Settled by its agent": "Завершено його агентом",

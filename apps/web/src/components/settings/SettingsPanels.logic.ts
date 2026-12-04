@@ -421,6 +421,9 @@ const RESTORABLE_SETTINGS: ReadonlyArray<RestorableSettings> = [
   restorable("/settings/threads", msg("Auto-settle inactive threads"), [
     "sidebarAutoSettleAfterDays",
   ]),
+  restorable("/settings/threads", msg("Auto-settle finished threads whose work landed"), [
+    "sidebarAutoSettleIdleLandedHours",
+  ]),
   restorable("/settings/threads", msg("Keep threads with a PR"), [
     "sidebarAutoSettleKeepPullRequests",
   ]),
