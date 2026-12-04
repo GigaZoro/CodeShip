@@ -587,6 +587,10 @@ export const OrchestratorMcpCommandReceipt = Schema.Struct({
     description:
       "SHA-256 of the UTF-8 last output its end reported; null until that report. A quoted tail that hashes otherwise was changed.",
   }),
+  cpuSeconds: Schema.NullOr(Schema.Number).annotate({
+    description:
+      "CPU seconds the command's cgroup used, last sampled while it ran or as it was stopped; null off Linux/systemd or when never sampled.",
+  }),
   logPath: Schema.String,
 });
 export type OrchestratorMcpCommandReceipt = typeof OrchestratorMcpCommandReceipt.Type;

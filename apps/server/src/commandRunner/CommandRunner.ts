@@ -282,6 +282,8 @@ interface CommandRunRow {
   readonly head_commit: string | null;
   /** SHA-256 of the output tail its end reported, set with `reported_at`. */
   readonly output_tail_sha256: string | null;
+  /** CPU seconds its cgroup had used at the last sample: while it ran, or as it was stopped. */
+  readonly cpu_seconds: number | null;
 }
 
 /** Why a queued command could not start, for its task. */
@@ -1332,7 +1334,8 @@ const make = Effect.gen(function* () {
         lost_output = ${row.lost_output}, launch_error = ${row.launch_error}, reported_at = ${row.reported_at},
         windows_created_at = ${row.windows_created_at}, exit_status_error = ${row.exit_status_error},
         stop_leftovers = ${row.stop_leftovers}, worktree = ${row.worktree},
-        head_commit = ${row.head_commit}, output_tail_sha256 = ${row.output_tail_sha256}
+        head_commit = ${row.head_commit}, output_tail_sha256 = ${row.output_tail_sha256},
+        cpu_seconds = ${row.cpu_seconds}
       WHERE task_id = ${row.task_id}
     `;
 
@@ -1897,6 +1900,15 @@ const make = Effect.gen(function* () {
     return current === undefined ? undefined : { row: current, cleanup: "done" as const };
   });
 
+  /** The row with its cgroup's CPU seconds as they stand; the row itself when there is nothing newer to record. */
+  const sampleCpu = Effect.fn("CommandRunner.sampleCpu")(function* (row: CommandRunRow) {
+    if (windows || row.unit === null) return row;
+    const seconds = yield* agentScope.cpuSeconds(row.unit);
+    return seconds === undefined || seconds === row.cpu_seconds
+      ? row
+      : { ...row, cpu_seconds: seconds };
+  });
+
   /** Slow evidence and process operations belong to one row, never to the shared lock. */
   const check = Effect.fn("CommandRunner.check")(function* (initial: CommandRunRow) {
     let claimedStopping = false;
@@ -2029,7 +2041,11 @@ const make = Effect.gen(function* () {
             }
             return claimStopping(yield* recordLoss(row, loss));
           }
-          const seen = { ...row, last_alive_at: yield* nowIso, probe_error: null };
+          const seen = {
+            ...(yield* sampleCpu(row)),
+            last_alive_at: yield* nowIso,
+            probe_error: null,
+          };
           const minuteOf = (at: string | null) =>
             at === null ? -1 : Math.floor(Date.parse(at) / 60_000);
           if (
@@ -2046,7 +2062,19 @@ const make = Effect.gen(function* () {
       if (ended === undefined) return;
       const prepared = yield* lock.withPermits(1)(prepareCleanup(ended));
       if (prepared === undefined) return;
-      const { row: next, cleanup } = prepared;
+      const { cleanup } = prepared;
+      // Sampled before the stop removes the cgroup; a lock-held swap keeps the watched row's identity.
+      const sampled = yield* sampleCpu(prepared.row);
+      const next =
+        sampled === prepared.row
+          ? sampled
+          : yield* lock.withPermits(1)(
+              Effect.sync(() => {
+                if (watched.get(sampled.task_id) !== prepared.row) return prepared.row;
+                watched.set(sampled.task_id, sampled);
+                return sampled;
+              }),
+            );
       if (
         cleanup === "never-started" ||
         next.status === "stopped" ||
@@ -3102,6 +3130,7 @@ const make = Effect.gen(function* () {
                       worktree: null,
                       head_commit: null,
                       output_tail_sha256: null,
+                      cpu_seconds: null,
                     };
                     // Recorded before it starts, so a server that stops in between leaves the next
                     // one a record to adopt it by, never a command nothing watches. A queued command
@@ -3521,10 +3550,11 @@ const make = Effect.gen(function* () {
           | "started_at"
           | "ended_at"
           | "output_tail_sha256"
+          | "cpu_seconds"
         >
       >`
         SELECT task_id, label, command, cwd, directory, worktree, head_commit, status, exit_code,
-          started_at, ended_at, output_tail_sha256
+          started_at, ended_at, output_tail_sha256, cpu_seconds
         FROM command_runs WHERE thread_id = ${threadId} ORDER BY rowid DESC LIMIT ${limit}
       `.pipe(
         Effect.tapError((cause) => Effect.logWarning("command-runner.receipts-failed", { cause })),
@@ -3542,6 +3572,7 @@ const make = Effect.gen(function* () {
         startedAt: row.started_at,
         endedAt: row.ended_at,
         outputTailSha256: row.output_tail_sha256,
+        cpuSeconds: row.cpu_seconds,
         logPath: logPathOf(row),
       }));
     },

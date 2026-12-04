@@ -203,6 +203,7 @@ import CodeShipMigration0062 from "./CodeShipMigrations/062_ApiCreditGrantStop.t
 import CodeShipMigration0063 from "./CodeShipMigrations/063_LiveWorktreeIndex.ts";
 import CodeShipMigration0064 from "./CodeShipMigrations/064_LiveWorktreeIndexJsonValid.ts";
 import CodeShipMigration0065 from "./CodeShipMigrations/065_ServerUpdateReceipts.ts";
+import CodeShipMigration0066 from "./CodeShipMigrations/066_CommandRunCpuSeconds.ts";
 
 const migrationEntries = [
   [1, "OrchestrationEvents", Migration0001],
@@ -393,6 +394,7 @@ const codeShipMigrationEntries = [
   [63, "LiveWorktreeIndex", CodeShipMigration0063],
   [64, "LiveWorktreeIndexJsonValid", CodeShipMigration0064],
   [65, "ServerUpdateReceipts", CodeShipMigration0065],
+  [66, "CommandRunCpuSeconds", CodeShipMigration0066],
 ] as const;
 
 export const codeShipMigrationManifest = codeShipMigrationEntries.map(

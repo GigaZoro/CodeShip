@@ -25,6 +25,8 @@ export interface AgentScopeShape {
   readonly stop: (unit: string) => Effect.Effect<void>;
   /** True only when a command scope is verified empty, inactive or unloaded. */
   readonly stopCommand: (unit: string) => Effect.Effect<boolean>;
+  /** CPU seconds the unit's cgroup has used so far; undefined once the cgroup is gone or unreadable. */
+  readonly cpuSeconds: (unit: string) => Effect.Effect<number | undefined>;
   /**
    * SIGKILLs every process in the thread's own scope, which works even while
    * the kernel throttles them. Shared scopes serve other threads and are never
@@ -52,6 +54,7 @@ export const AgentScope = Context.Reference<AgentScopeShape>("@t3tools/shared/Ag
     oomKilled: () => Effect.succeed(false),
     stop: () => Effect.void,
     stopCommand: () => Effect.succeed(false),
+    cpuSeconds: () => Effect.succeed(undefined),
     kill: () => Effect.succeed(false),
     clear: () => Effect.void,
   }),

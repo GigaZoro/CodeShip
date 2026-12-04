@@ -522,10 +522,11 @@ const commandRow = (taskId: string) =>
       readonly lost_output: string | null;
       readonly exit_status_error: string | null;
       readonly stop_leftovers: string | null;
+      readonly cpu_seconds: number | null;
     }>`
       SELECT status, exit_code, pid, directory, process_identity, started_at, deadline_at,
         delivered_at, last_alive_at, probe_error, lost_reason, lost_output, reported_at,
-        windows_created_at, exit_status_error, stop_leftovers
+        windows_created_at, exit_status_error, stop_leftovers, cpu_seconds
       FROM command_runs WHERE task_id = ${taskId}
     `;
     return rows[0];
@@ -1002,6 +1003,7 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
             startedAt: receipts[0]!.startedAt,
             endedAt: receipts[0]!.endedAt,
             outputTailSha256: NodeCrypto.createHash("sha256").update(tail!).digest("hex"),
+            cpuSeconds: null,
             logPath: started.logPath,
           },
         ]);
@@ -3405,6 +3407,35 @@ it.layer(layerTest, { excludeTestServices: true })("launch reconciliation", (it)
         );
         assert.equal((yield* commandRow(taskId))?.status, "exited");
       }),
+  );
+
+  it.effect("records the CPU seconds its scope's cgroup used before the stop removes it", () =>
+    Effect.gen(function* () {
+      const chat = yield* liveChat("exited-scope-cpu");
+      const fixture = yield* windowsFixture;
+      const agentScope = yield* AgentScope;
+      const stopped = yield* Queue.unbounded<string>();
+      const { taskId, logPath } = yield* withServer((runner) =>
+        runner.run(callerOf(chat.threadId), keyed({ command: "echo exited" })),
+      ).pipe(Effect.provide(fixture.layer));
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`UPDATE command_runs SET unit = 'leaked.scope' WHERE task_id = ${taskId}`;
+      NodeFS.writeFileSync(NodePath.join(NodePath.dirname(logPath), "exit-status"), "0");
+      const delivered = yield* Deferred.make<void>();
+      yield* withServer(() =>
+        Queue.take(stopped).pipe(Effect.andThen(Deferred.await(delivered))),
+      ).pipe(
+        Effect.provideService(Statement.CurrentTransformer, observeDelivery(taskId, delivered)),
+        Effect.provideService(AgentScope, {
+          ...agentScope,
+          cpuSeconds: (name) => Effect.succeed(name === "leaked.scope" ? 12.5 : undefined),
+          stopCommand: (name) => Queue.offer(stopped, name).pipe(Effect.as(true)),
+        }),
+        Effect.provideService(HostProcess.Platform, "darwin"),
+        Effect.provide(fixture.layer),
+      );
+      assert.equal((yield* commandRow(taskId))?.cpu_seconds, 12.5);
+    }),
   );
 
   it.effect("reports through task_cancel a command cancelled before its launch started", () =>

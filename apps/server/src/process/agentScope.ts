@@ -452,6 +452,21 @@ export const make = Effect.gen(function* () {
     return yield* isEmpty(yield* readScope(systemctl, unit));
   });
 
+  const cpuSeconds: AgentScopeShape["cpuSeconds"] = Effect.fn("AgentScope.cpuSeconds")(
+    function* (unit) {
+      if (!unit.startsWith("t3code-command-") || !unit.endsWith(".scope")) return undefined;
+      const systemctl = yield* resolve("systemctl", hostEnvironment);
+      if (systemctl === null) return undefined;
+      const state = yield* readScope(systemctl, unit);
+      if (state === undefined || state.controlGroup === "") return undefined;
+      const usage = parseCgroupCounter(
+        yield* readCgroupFile(state.controlGroup, "cpu.stat"),
+        "usage_usec",
+      );
+      return usage === undefined ? undefined : usage / 1_000_000;
+    },
+  );
+
   const kill: AgentScopeShape["kill"] = Effect.fn("AgentScope.kill")(function* (threadId) {
     const tracked = scopeByThread.get(threadId);
     if (tracked === undefined || tracked.shared) return false;
@@ -556,6 +571,7 @@ export const make = Effect.gen(function* () {
     oomKilled,
     stop,
     stopCommand,
+    cpuSeconds,
     kill,
     clear,
   } satisfies AgentScopeShape;
