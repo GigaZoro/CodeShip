@@ -760,6 +760,38 @@ it.layer(NodeServices.layer)("automatic server update", (it) => {
     }),
   );
 
+  it.effect("installs the newest release when one came out during the idle wait", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness({ hold: [work("a")] });
+      const check = yield* Effect.forkChild(harness.auto.check());
+      yield* Deferred.await(harness.holdSeen);
+      yield* Ref.set(harness.newest, NEWEST_AFTER);
+      yield* SubscriptionRef.set(harness.hold, { work: [] });
+      yield* Fiber.join(check);
+      expect(harness.events).toEqual([`update ${NEWEST_AFTER}`, `handoff ${NEWEST_AFTER}`]);
+    }),
+  );
+
+  it.effect("names the work that held the update when the grace runs out", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness({ hold: [work("never ends")] });
+      const check = yield* Effect.forkChild(updateLines(harness.auto.check()));
+      yield* Queue.take(harness.watchStarts);
+      yield* TestClock.adjust(AutoUpdate.AUTO_UPDATE_IDLE_PATIENCE);
+      yield* Queue.take(harness.watchStarts);
+      yield* TestClock.adjust(AutoUpdate.AUTO_UPDATE_DRAIN_LIMIT);
+      yield* Queue.take(harness.watchStarts);
+      yield* TestClock.adjust(AutoUpdate.AUTO_UPDATE_CUT_GRACE);
+      const lines = yield* Fiber.join(check);
+      const stopped = lines.find(
+        (line) => line[0] === "Automatic update stops waiting for background work.",
+      );
+      expect(stopped?.[1]).toMatchObject({
+        heldBy: [{ threadId: "thread-1", kind: "subagent", label: "Review never ends" }],
+      });
+    }),
+  );
+
   it.effect("ends the wait when the schedule changes while releases are looked up", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness({ hold: [work("a")] });

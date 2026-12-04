@@ -459,9 +459,20 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
       Effect.timeoutOrElse({
         duration: AUTO_UPDATE_CUT_GRACE,
         orElse: () =>
-          Effect.logWarning("Automatic update stops waiting for background work.", {
-            targetVersion: version,
-          }).pipe(Effect.as(true)),
+          machineHold.restartHold.pipe(
+            Effect.flatMap((held) =>
+              Effect.logWarning("Automatic update stops waiting for background work.", {
+                targetVersion: version,
+                heldBy: held.work.map((item) => ({
+                  threadId: item.threadId,
+                  kind: item.kind,
+                  label: item.label,
+                })),
+              }),
+            ),
+            Effect.ignore({ log: true }),
+            Effect.as(true),
+          ),
       }),
     );
     if (!listedWorkEnded) return;
