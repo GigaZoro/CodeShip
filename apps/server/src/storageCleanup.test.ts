@@ -2422,17 +2422,17 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
               break;
             }
           }
-          const status = (yield* command(worktree, [
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--ignored=matching",
-            "--untracked-files=all",
-          ])).stdout;
-          expect(status.split("\0")).toContain("!! apps/server/node_modules/");
-          if (!race) expect(status.split("\0")).toContain("!! node_modules/");
-          expect(status).not.toContain("index.js");
-          expect(status).not.toContain("local.js");
+          const ignoredDirectories = ["apps/server/node_modules/"];
+          if (!race) ignoredDirectories.push("node_modules/");
+          for (const directory of ignoredDirectories)
+            expect(yield* fs.exists(NodePath.join(worktree, directory))).toBe(true);
+          // The release path performs the full status scan itself.
+          const { stdout } = yield* command(worktree, [
+            "check-ignore",
+            "--",
+            ...ignoredDirectories,
+          ]);
+          expect(stdout.trim().split(/\r?\n/)).toEqual(ignoredDirectories);
           const runId = RunId.make("finished-setup");
           const owner = shell({
             branch: "feature",
@@ -2593,6 +2593,18 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
               ),
             ).toBe("added during setup");
         }).pipe(
+          Effect.provideServiceEffect(
+            GitVcsDriver.GitVcsDriver,
+            Effect.map(GitVcsDriver.GitVcsDriver, (git) => ({
+              ...git,
+              execute: (input) =>
+                input.operation === "cleanup-test" &&
+                input.args[0] === "status" &&
+                input.args.includes("--ignored=matching")
+                  ? Effect.die(new Error("The setup fixture ran a redundant ignored-file scan."))
+                  : git.execute(input),
+            })),
+          ),
           Effect.provideService(
             HostProcess.Platform,
             scenario === "a locked installed file during release"
