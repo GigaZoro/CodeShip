@@ -17,6 +17,7 @@ import * as TestClock from "effect/testing/TestClock";
 
 import * as ProviderHost from "./ProviderHost.ts";
 import { makeManagedServerProvider } from "./managedProvider.ts";
+import { makeUsageLimits } from "./usageLimits.ts";
 
 const emptyCapabilities = createModelCapabilities({ optionDescriptors: [] });
 const fastModeCapabilities = createModelCapabilities({
@@ -1316,4 +1317,72 @@ describe("makeManagedServerProvider", () => {
       }),
     ).pipe(Effect.provide(layerAlwaysRunTest)),
   );
+
+  describe("readUsageAfterStatus", () => {
+    const usage = makeUsageLimits({
+      checkedAt: "2026-04-10T00:00:02.000Z",
+      windows: [{ id: "totalPercentUsed", kind: "monthly", label: "Total", usedPercent: 12 }],
+    });
+
+    it.effect("publishes the status before the usage read answers, then adds the usage", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const releaseUsage = yield* Deferred.make<void>();
+          const releaseCheck = yield* Deferred.make<void>();
+          const provider = yield* makeManagedServerProvider<TestSettings>({
+            resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+            getSettings: Effect.succeed({ enabled: true }),
+            streamSettings: Stream.empty,
+            haveSettingsChanged: (previous, next) => previous.enabled !== next.enabled,
+            initialSnapshot: () => Effect.succeed(initialSnapshot),
+            checkProvider: Deferred.await(releaseCheck).pipe(Effect.as(refreshedSnapshot)),
+            readUsageAfterStatus: Deferred.await(releaseUsage).pipe(Effect.as(usage)),
+            refreshInterval: "1 hour",
+          });
+          const seen = yield* Queue.unbounded<ServerProvider>();
+          const updatesFiber = yield* Stream.take(provider.streamChanges, 2).pipe(
+            Stream.tap((update) => Queue.offer(seen, update)),
+            Stream.runCollect,
+            Effect.forkChild,
+          );
+          yield* Effect.yieldNow;
+          yield* Deferred.succeed(releaseCheck, undefined);
+
+          yield* Queue.take(seen);
+          assert.deepStrictEqual((yield* provider.getSnapshot).usageLimits, undefined);
+          yield* Deferred.succeed(releaseUsage, undefined);
+
+          const updates = Array.from(yield* Fiber.join(updatesFiber));
+          assert.deepStrictEqual(
+            updates.map((update) => update.usageLimits?.windows.map((w) => w.usedPercent)),
+            [undefined, [12]],
+          );
+        }),
+      ).pipe(Effect.provide(layerAlwaysRunTest)),
+    );
+
+    it.effect("refreshUsage returns only after the usage read landed", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const provider = yield* makeManagedServerProvider<TestSettings>({
+            resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+            getSettings: Effect.succeed({ enabled: true }),
+            streamSettings: Stream.empty,
+            haveSettingsChanged: (previous, next) => previous.enabled !== next.enabled,
+            initialSnapshot: () => Effect.succeed(initialSnapshot),
+            checkProvider: Effect.succeed(refreshedSnapshot),
+            readUsageAfterStatus: Effect.succeed(usage),
+            refreshInterval: "1 hour",
+          });
+
+          yield* provider.refreshUsage!;
+
+          assert.deepStrictEqual(
+            (yield* provider.getSnapshot).usageLimits?.windows.map((w) => w.usedPercent),
+            [12],
+          );
+        }),
+      ).pipe(Effect.provide(layerAlwaysRunTest)),
+    );
+  });
 });

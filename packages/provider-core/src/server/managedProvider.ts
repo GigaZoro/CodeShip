@@ -97,6 +97,11 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
   /** Allows a fresh native session to publish when its protocol does not report login state. */
   readonly acceptUsageDuringUnknownAuth?: boolean;
   readonly checkUsageLimits?: Effect.Effect<ServerProvider["usageLimits"]>;
+  /**
+   * Usage read that must not delay a status publish. The status probe publishes first and this
+   * read follows in the background; `refreshUsage` and `refreshAfterRedemption` await it instead.
+   */
+  readonly readUsageAfterStatus?: Effect.Effect<ServerProvider["usageLimits"]>;
   readonly invalidateUsageCache?: Effect.Effect<void>;
   readonly enrichSnapshot?: (input: {
     readonly settings: Settings;
@@ -134,6 +139,42 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
   const recheckPendingRef = yield* Ref.make(false);
   const enrichmentFiberRef = yield* Ref.make<Fiber.Fiber<void, unknown> | null>(null);
   const scope = yield* Effect.scope;
+
+  const canReadUsage = (snapshot: ServerProvider) =>
+    snapshot.enabled && snapshot.installed && snapshot.auth.status === "authenticated";
+
+  const readUsageAfterStatus = Effect.fn("ManagedServerProvider.readUsageAfterStatus")(function* (
+    generation: number,
+    read: Effect.Effect<ServerProvider["usageLimits"]>,
+  ) {
+    const probed = yield* read;
+    const next = yield* Ref.modify(snapshotStateRef, (state) => {
+      if (state.enrichmentGeneration !== generation) {
+        return [null, state] as const;
+      }
+      const usageLimits = resolveUsageLimitsAfterProbe({
+        published: state.snapshot.usageLimits,
+        probed,
+      });
+      const snapshot = withUsageLimits(state.snapshot, usageLimits);
+      if (snapshot === state.snapshot) {
+        return [null, state] as const;
+      }
+      return [
+        snapshot,
+        {
+          ...state,
+          snapshot,
+          usageGeneration:
+            state.usageGeneration + Number(!sameUsageOwner(state.snapshot, snapshot)),
+        },
+      ] as const;
+    });
+    if (next !== null) {
+      yield* PubSub.publish(changesPubSub, next);
+    }
+    return probed;
+  });
 
   const publishEnrichedSnapshot = Effect.fn("publishEnrichedSnapshot")(function* (
     generation: number,
@@ -177,31 +218,46 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
     settings: Settings,
     snapshot: ServerProvider,
     generation: number,
+    options?: { readonly readUsage?: boolean },
   ) {
     const previousFiber = yield* Ref.getAndSet(enrichmentFiberRef, null);
     if (previousFiber) {
       yield* Fiber.interrupt(previousFiber).pipe(Effect.ignore);
     }
 
-    if (!input.enrichSnapshot || !snapshot.enabled) {
+    const readUsage =
+      options?.readUsage !== false && canReadUsage(snapshot)
+        ? input.readUsageAfterStatus
+        : undefined;
+    if ((!input.enrichSnapshot && !readUsage) || !snapshot.enabled) {
       return;
     }
 
-    const fiber = yield* input
-      .enrichSnapshot({
-        settings,
-        snapshot,
-        getSnapshot: Ref.get(snapshotStateRef).pipe(Effect.map((state) => state.snapshot)),
-        publishSnapshot: (nextSnapshot) => publishEnrichedSnapshot(generation, nextSnapshot),
-      })
-      .pipe(Effect.ignoreCause({ log: true }), Effect.forkIn(scope));
+    const fiber = yield* Effect.all(
+      [
+        input.enrichSnapshot
+          ? input.enrichSnapshot({
+              settings,
+              snapshot,
+              getSnapshot: Ref.get(snapshotStateRef).pipe(Effect.map((state) => state.snapshot)),
+              publishSnapshot: (nextSnapshot) => publishEnrichedSnapshot(generation, nextSnapshot),
+            })
+          : Effect.void,
+        readUsage ? readUsageAfterStatus(generation, readUsage) : Effect.void,
+      ],
+      { concurrency: "unbounded", discard: true },
+    ).pipe(Effect.ignoreCause({ log: true }), Effect.forkIn(scope));
 
     yield* Ref.set(enrichmentFiberRef, fiber);
   });
 
   const applySnapshotBase = Effect.fn("applySnapshot")(function* (
     nextSettings: Settings,
-    options?: { readonly forceRefresh?: boolean; readonly deferFailure?: boolean },
+    options?: {
+      readonly forceRefresh?: boolean;
+      readonly deferFailure?: boolean;
+      readonly awaitUsage?: boolean;
+    },
   ) {
     const previousSettings = yield* Ref.get(settingsRef);
     const settingsChanged =
@@ -252,9 +308,10 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
     const { snapshot: nextSnapshot, generation: nextGeneration } = yield* Ref.modify(
       snapshotStateRef,
       (state) => {
-        const generation = input.enrichSnapshot
-          ? state.enrichmentGeneration + 1
-          : state.enrichmentGeneration;
+        const generation =
+          input.enrichSnapshot || input.readUsageAfterStatus
+            ? state.enrichmentGeneration + 1
+            : state.enrichmentGeneration;
         // Failed reads retain limits only for the same account and original workspace.
         const previous = state.snapshot.auth;
         const differs = (a: string | undefined, b: string | undefined) =>
@@ -273,8 +330,10 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
             probedSnapshot.auth.workspaceId !== previous.workspaceId);
         const usageLimits = switchedAccount
           ? probedSnapshot.usageLimits
-          : probedSnapshot.usageLimits === undefined &&
-              state.snapshot.usageLimits !== usageBeforeProbe
+          : // The deferred read replaces these limits; until it lands the published ones stay.
+            (probedSnapshot.usageLimits === undefined &&
+                state.snapshot.usageLimits !== usageBeforeProbe) ||
+              (input.readUsageAfterStatus && canReadUsage(probedSnapshot))
             ? state.snapshot.usageLimits
             : resolveUsageLimitsAfterProbe({
                 published: state.snapshot.usageLimits,
@@ -318,8 +377,15 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
     );
     yield* Ref.set(settingsRef, nextSettings);
     yield* PubSub.publish(changesPubSub, nextSnapshot);
-    yield* restartSnapshotEnrichment(nextSettings, nextSnapshot, nextGeneration);
-    return { snapshot: nextSnapshot, probed: probedSnapshot.usageLimits };
+    const awaitedRead = options?.awaitUsage === true ? input.readUsageAfterStatus : undefined;
+    yield* restartSnapshotEnrichment(nextSettings, nextSnapshot, nextGeneration, {
+      readUsage: awaitedRead === undefined,
+    });
+    const probed =
+      awaitedRead && canReadUsage(nextSnapshot)
+        ? yield* readUsageAfterStatus(nextGeneration, awaitedRead)
+        : probedSnapshot.usageLimits;
+    return { snapshot: nextSnapshot, probed };
   });
   const applySnapshot = (nextSettings: Settings, options?: { readonly forceRefresh?: boolean }) =>
     refreshSemaphore
@@ -404,7 +470,10 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
     yield* input.invalidateUsageCache ?? Effect.void;
     // Only the probe's own newer read confirms the reset: a failed probe keeps the usage before
     // it, which a streamed update may have refreshed meanwhile.
-    const { probed } = yield* applySnapshotBase(settings, { forceRefresh: true });
+    const { probed } = yield* applySnapshotBase(settings, {
+      forceRefresh: true,
+      awaitUsage: true,
+    });
     return probed !== undefined && probed.unavailable === undefined && probed.checkedAt !== before;
   });
 
@@ -425,7 +494,8 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
       (!snapshot.usageLimits &&
         !input.readsUsageOnRefresh &&
         !input.invalidateUsageCache &&
-        !input.checkUsageLimits) ||
+        !input.checkUsageLimits &&
+        !input.readUsageAfterStatus) ||
       snapshot.usageLimits?.unavailable?.reason === "unsupported"
     )
       return;
@@ -443,7 +513,7 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
                     Effect.andThen(input.invalidateUsageCache ?? Effect.void),
                     Effect.andThen(input.getSettings),
                     Effect.flatMap((settings) =>
-                      applySnapshotBase(settings, { forceRefresh: true }),
+                      applySnapshotBase(settings, { forceRefresh: true, awaitUsage: true }),
                     ),
                   ),
                 ),

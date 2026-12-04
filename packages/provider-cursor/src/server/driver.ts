@@ -235,20 +235,6 @@ export const CursorDriver: ProviderDriver<
             CURSOR_API_KEY: apiKey,
           },
           auth.usesApiKey ? "api-key" : "browser",
-        ).pipe(
-          Effect.filterOrElse(
-            (snapshot) =>
-              !(
-                effectiveConfig.enabled &&
-                snapshot.installed &&
-                snapshot.auth.status === "authenticated"
-              ),
-            (snapshot) =>
-              readCursorUsageLimits(effectiveConfig, {
-                ...processEnv,
-                CURSOR_API_KEY: apiKey,
-              }).pipe(Effect.map((usageLimits) => ({ ...snapshot, usageLimits }))),
-          ),
         ),
       ),
       Effect.provideService(FileSystem.FileSystem, fileSystem),
@@ -279,9 +265,21 @@ export const CursorDriver: ProviderDriver<
       Effect.provideService(HttpClient.HttpClient, httpClient),
     );
 
+    // Cursor's dashboard can take 10 s to answer, so a status publish never waits on it.
+    const readUsageAfterStatus = auth.readApiKey.pipe(
+      Effect.orElseSucceed(() => undefined),
+      Effect.flatMap((apiKey) =>
+        readCursorUsageLimits(effectiveConfig, { ...processEnv, CURSOR_API_KEY: apiKey }),
+      ),
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provideService(Path.Path, path),
+      Effect.provideService(HttpClient.HttpClient, httpClient),
+      Effect.orElseSucceed(() => undefined),
+    );
+
     const snapshotSettings = yield* makeProviderSnapshotSettingsSource(effectiveConfig);
     const snapshot = yield* makeManagedServerProvider<ProviderSnapshotSettings<CursorSettings>>({
-      readsUsageOnRefresh: true,
+      readUsageAfterStatus,
       resolveMaintenance: () => Effect.succeed(MAINTENANCE_CAPABILITIES),
       getSettings: snapshotSettings.getSettings,
       streamSettings: snapshotSettings.streamSettings,
