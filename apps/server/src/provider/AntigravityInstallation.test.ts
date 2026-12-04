@@ -347,11 +347,15 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("Antigravity inst
     (platform) =>
       Effect.gen(function* () {
         const archive = platform === "win32" ? Buffer.from(serverContents) : cliTarball;
-        const { installation, validations, requests, fs, path, baseDir, stagingReleased } =
-          yield* makeHarness({ native: true, archive, platform });
+        const first = yield* makeHarness({ native: true, archive, platform });
+        const { fs, path, baseDir } = first;
         // A 1.4.x install recorded agy_acp_server with its localharness_external sibling.
         const legacyId = "2".repeat(64);
-        const legacyDirectory = path.join(installation.managedDirectory, "versions", legacyId);
+        const legacyDirectory = path.join(
+          first.installation.managedDirectory,
+          "versions",
+          legacyId,
+        );
         yield* fs.makeDirectory(legacyDirectory, { recursive: true });
         yield* fs.writeFileString(
           path.join(legacyDirectory, "agy_acp_server.par"),
@@ -370,12 +374,26 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("Antigravity inst
           }),
         );
         yield* fs.writeFileString(
-          path.join(installation.managedDirectory, "active.json"),
+          path.join(first.installation.managedDirectory, "active.json"),
           encodeJsonString({ releaseId: legacyId }),
         );
-        expect(yield* installation.resolve().pipe(Effect.flip)).toMatchObject({
+        expect(yield* first.installation.resolve().pipe(Effect.flip)).toMatchObject({
           operation: "resolve",
-          detail: expect.stringContaining("Antigravity 1.4.5 predates the Antigravity CLI"),
+          detail: expect.stringContaining(
+            "Antigravity 1.4.5 predates the Antigravity CLI and no longer works with this T3.CodeShip release.",
+          ),
+        });
+        // Setup is told to update, so a restart must report the outdated runtime as installed.
+        const { installation, validations, requests, stagingReleased } = yield* makeHarness({
+          baseDir,
+          native: true,
+          archive,
+          platform,
+        });
+        expect(yield* installation.state).toMatchObject({
+          phase: "failed",
+          installedVersion: "1.4.5",
+          message: expect.stringContaining("Antigravity 1.4.5 predates the Antigravity CLI"),
         });
         yield* installation.start;
         expect(yield* terminalState(installation)).toMatchObject({

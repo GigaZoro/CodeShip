@@ -506,10 +506,11 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
     const record = decoded.value;
     if (record.releaseId === releaseId && record.executable.name !== cliExecutableName) {
       return {
-        _tag: "repairable" as const,
+        _tag: "outdated" as const,
+        version: record.version,
         error: installationError(
           "resolve",
-          `Antigravity ${record.version} predates the Antigravity CLI and no longer works with this T3 Code release. Update it in Antigravity setup.`,
+          `Antigravity ${record.version} predates the Antigravity CLI and no longer works with this T3.CodeShip release. Update it in Antigravity setup.`,
         ),
       };
     }
@@ -548,7 +549,7 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
     releaseId: string,
   ) {
     const inspected = yield* inspectRelease(releaseId);
-    if (inspected._tag === "repairable") return yield* inspected.error;
+    if (inspected._tag !== "valid") return yield* inspected.error;
     return inspected.executable;
   });
 
@@ -661,7 +662,7 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
       if (yield* isWithdrawn(installed.version))
         return yield* installationError(
           "resolve",
-          `Antigravity ${installed.version} no longer works with this T3 Code release. Update it in Antigravity setup.`,
+          `Antigravity ${installed.version} no longer works with this T3.CodeShip release. Update it in Antigravity setup.`,
         );
       return installed;
     }
@@ -1605,7 +1606,16 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
           }
           yield* ensureRealManagedRoot("activate");
           const active = yield* readRecord(activePath, ActiveRelease);
-          const installed = yield* completedRelease(active.releaseId);
+          const inspected = yield* inspectRelease(active.releaseId);
+          // An outdated runtime still counts as installed, so setup offers the update its error asks for.
+          if (inspected._tag === "outdated") {
+            yield* SubscriptionRef.update(state, (current) => ({
+              ...current,
+              installedVersion: inspected.version,
+            }));
+          }
+          if (inspected._tag !== "valid") return yield* inspected.error;
+          const installed = inspected.executable;
           if (installed.managedVersionDirectory !== null) {
             yield* lockReleaseDirectory(
               installed.managedVersionDirectory,
