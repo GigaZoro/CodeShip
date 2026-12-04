@@ -1,0 +1,150 @@
+// @effect-diagnostics nodeBuiltinImport:off -- Real git repositories in temp folders are the fixture.
+import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+
+import { assert, describe, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+
+import { decideReviewCarry, type ReviewGit } from "./reviewCarryForward.ts";
+
+const makeRepo = () => {
+  const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "review-carry-"));
+  const run = (...args: string[]) =>
+    NodeChildProcess.execFileSync("git", args, {
+      cwd: dir,
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: "t",
+        GIT_AUTHOR_EMAIL: "t@t",
+        GIT_COMMITTER_NAME: "t",
+        GIT_COMMITTER_EMAIL: "t@t",
+      },
+    }).trim();
+  const write = (file: string, content: string) => {
+    NodeFS.mkdirSync(NodePath.dirname(NodePath.join(dir, file)), { recursive: true });
+    NodeFS.writeFileSync(NodePath.join(dir, file), content);
+  };
+  const commit = (message: string) => {
+    run("add", "-A");
+    run("commit", "-qm", message);
+    return run("rev-parse", "HEAD");
+  };
+  const git: ReviewGit = (args) =>
+    Effect.sync(() => {
+      try {
+        return run(...args);
+      } catch {
+        return null;
+      }
+    });
+  run("init", "-q", "-b", "main");
+  write("src/a.ts", "export const a = 1;\n");
+  write("src/b.ts", "export const b = 1;\n");
+  commit("base");
+  return { run, write, commit, git, dir };
+};
+
+// A change on `feature` reviewed at its head, then main moves and the change is rebased onto it.
+const reviewedThenRebased = (movedFile: string, movedContent: string) => {
+  const repo = makeRepo();
+  repo.run("checkout", "-q", "-b", "feature");
+  repo.write("src/feature.ts", 'import { a } from "./a.ts";\nexport const f = a;\n');
+  const reviewed = repo.commit("feature");
+  repo.run("checkout", "-q", "main");
+  repo.write(movedFile, movedContent);
+  repo.commit("main moves");
+  repo.run("checkout", "-q", "feature");
+  repo.run("rebase", "-q", "main");
+  return { ...repo, reviewed, head: repo.run("rev-parse", "HEAD") };
+};
+
+describe("decideReviewCarry", () => {
+  it.effect("carries an unchanged head", () =>
+    Effect.gen(function* () {
+      const repo = makeRepo();
+      const head = repo.run("rev-parse", "HEAD");
+      const decision = yield* decideReviewCarry({
+        git: repo.git,
+        reviewed: head,
+        head,
+        baseRef: "main",
+      });
+      assert.deepEqual(decision, { kind: "carry", rebased: false });
+    }),
+  );
+
+  it.effect("carries a rebase over files the change neither touches nor imports", () =>
+    Effect.gen(function* () {
+      const repo = reviewedThenRebased("docs/readme.md", "hello\n");
+      const decision = yield* decideReviewCarry({
+        git: repo.git,
+        reviewed: repo.reviewed,
+        head: repo.head,
+        baseRef: "main",
+      });
+      assert.deepEqual(decision, { kind: "carry", rebased: true });
+    }),
+  );
+
+  it.effect("does not carry a rebase onto a change to a module the change imports", () =>
+    Effect.gen(function* () {
+      const repo = reviewedThenRebased("src/a.ts", "export const a = 'renamed';\n");
+      const decision = yield* decideReviewCarry({
+        git: repo.git,
+        reviewed: repo.reviewed,
+        head: repo.head,
+        baseRef: "main",
+      });
+      assert.equal(decision.kind, "interface");
+    }),
+  );
+
+  it.effect("does not carry a rebase onto a new file that imports the change's module", () =>
+    Effect.gen(function* () {
+      const repo = reviewedThenRebased(
+        "src/user.ts",
+        'import { f } from "./feature.ts";\nexport const u = f;\n',
+      );
+      const decision = yield* decideReviewCarry({
+        git: repo.git,
+        reviewed: repo.reviewed,
+        head: repo.head,
+        baseRef: "main",
+      });
+      assert.equal(decision.kind, "interface");
+    }),
+  );
+
+  it.effect("reviews only the delta when a commit was added after the reviewed head", () =>
+    Effect.gen(function* () {
+      const repo = reviewedThenRebased("docs/readme.md", "hello\n");
+      repo.write("src/feature.ts", "export const f = 2;\n");
+      const head = repo.commit("fix finding");
+      const decision = yield* decideReviewCarry({
+        git: repo.git,
+        reviewed: repo.reviewed,
+        head,
+        baseRef: "main",
+      });
+      assert.deepEqual(decision, { kind: "delta", from: repo.reviewed });
+    }),
+  );
+
+  it.effect("starts over when a reviewed commit was rewritten", () =>
+    Effect.gen(function* () {
+      const repo = makeRepo();
+      repo.run("checkout", "-q", "-b", "feature");
+      repo.write("src/feature.ts", "export const f = 1;\n");
+      const reviewed = repo.commit("feature");
+      repo.write("src/feature.ts", "export const f = 3;\n");
+      repo.run("add", "-A");
+      repo.run("commit", "-q", "--amend", "-m", "feature");
+      const head = repo.run("rev-parse", "HEAD");
+      const decision = yield* decideReviewCarry({ git: repo.git, reviewed, head, baseRef: "main" });
+      assert.equal(decision.kind, "full");
+    }),
+  );
+});

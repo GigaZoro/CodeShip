@@ -15852,7 +15852,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         rounds: latest.round,
       });
     }
-    return { ...place, ...(reason === undefined ? {} : { newPartReason: reason }) };
+    return {
+      ...place,
+      ...(reason === undefined ? {} : { newPartReason: reason }),
+      ...(command.review.head === undefined ? {} : { head: command.review.head }),
+    };
   });
 
   const loadProjectionForCommand = <K extends ProjectionRecordField>(

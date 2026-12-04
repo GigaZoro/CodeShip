@@ -1392,9 +1392,13 @@ export const DelegatedReviewNewPartReason = TrimmedNonEmptyString.check(
   Schema.isPattern(/^[^\r\n\u2028\u2029]+$/),
 );
 
+const GitCommitSha = Schema.String.check(Schema.isPattern(/^[0-9a-f]{40,64}$/));
+
 /** What a `delegated_task.request` asks of the parent's review count. */
 export const OrchestrationV2DelegatedReviewRequest = Schema.Struct({
   newPartReason: Schema.optional(DelegatedReviewNewPartReason),
+  /** The parent checkout's HEAD when the review was requested, recorded by the server. */
+  head: Schema.optional(GitCommitSha),
 });
 export type OrchestrationV2DelegatedReviewRequest =
   typeof OrchestrationV2DelegatedReviewRequest.Type;
@@ -1405,6 +1409,8 @@ export const OrchestrationV2SubagentReview = Schema.Struct({
   round: PositiveInt,
   // Checked when asked for; a stored record keeps whatever was accepted.
   newPartReason: Schema.optional(Schema.String),
+  /** The commit the reviewer was asked to review, so a later round can tell what changed since. */
+  head: Schema.optional(GitCommitSha),
 });
 export type OrchestrationV2SubagentReview = typeof OrchestrationV2SubagentReview.Type;
 

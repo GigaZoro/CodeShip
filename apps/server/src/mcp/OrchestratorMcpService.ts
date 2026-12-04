@@ -238,8 +238,10 @@ import {
   refuseAgentModePick,
   resolveInteractionMode,
   resolveRuntimeMode,
+  reviewDeltaNote,
   reviewRequest,
   reviewRoundLimitFailure,
+  reviewUnchangedFailure,
   reviewRoundText,
   runtimeModeRank,
   taskPrompt,
@@ -251,6 +253,7 @@ import {
   launchRefusalFailure,
   parseLaunchRefusal,
 } from "./delegatedLaunchRefusal.ts";
+import { decideReviewCarry } from "./reviewCarryForward.ts";
 import { assertTargetWithinLimits, isLiveCallerShell, threadNotFound } from "./threadAccess.ts";
 import {
   providerUsageFields,
@@ -4979,6 +4982,75 @@ const make = Effect.gen(function* () {
             });
           }
         }
+        let reviewForDispatch = review;
+        let reviewNote = "";
+        if (review !== undefined && original === undefined) {
+          // Best effort: a checkout that cannot be read reviews as it always did.
+          const probed = yield* Effect.gen(function* () {
+            const cwd =
+              parent.thread.worktreePath ??
+              (yield* requireProject(parent.thread.projectId)).workspaceRoot;
+            const git = (args: ReadonlyArray<string>) =>
+              gitDriver
+                .execute({
+                  operation: "OrchestratorMcpService.reviewProbe",
+                  cwd,
+                  args,
+                  timeoutMs: 15_000,
+                })
+                .pipe(
+                  Effect.map((result) => (result.exitCode === 0 ? result.stdout : null)),
+                  Effect.orElseSucceed(() => null),
+                );
+            const head = (yield* git(["rev-parse", "HEAD"]))?.trim();
+            if (head === undefined || !/^[0-9a-f]{40,64}$/.test(head)) return undefined;
+            // A review of a new part starts fresh, so only a later round of the same part compares.
+            const previous =
+              review.newPartReason !== undefined
+                ? undefined
+                : (yield* threadManagement
+                    .getThreadRecords(scope.thread.threadId, ["subagents"])
+                    .pipe(Effect.mapError(threadManagementFailure))).subagents
+                    .filter(
+                      (task) => task.review?.head !== undefined && task.status === "completed",
+                    )
+                    .toSorted(
+                      (a, b) =>
+                        (b.review?.part ?? 0) - (a.review?.part ?? 0) ||
+                        (b.review?.round ?? 0) - (a.review?.round ?? 0),
+                    )[0];
+            if (previous?.review?.head === undefined) return { head, previous: undefined };
+            const baseRef = (yield* defaultWorktreeStrategy(gitDriver, cwd).pipe(
+              Effect.orElseSucceed(() => undefined),
+            ))?.baseRef;
+            const decision =
+              baseRef === undefined
+                ? ({ kind: "full" } as const)
+                : yield* decideReviewCarry({
+                    git,
+                    reviewed: previous.review.head,
+                    head,
+                    baseRef,
+                  });
+            return { head, previous: { task: previous, reviewed: previous.review.head, decision } };
+          }).pipe(Effect.catchCause(() => Effect.undefined));
+          if (probed !== undefined) {
+            reviewForDispatch = { ...review, head: probed.head };
+            const { previous } = probed;
+            if (previous?.decision.kind === "carry") {
+              return yield* reviewUnchangedFailure({
+                round: previous.task.review?.round ?? 1,
+                reviewed: previous.reviewed,
+                head: probed.head,
+                rebased: previous.decision.rebased,
+                childThreadId: previous.task.childThreadId,
+              });
+            }
+            if (previous !== undefined) {
+              reviewNote = reviewDeltaNote(previous.decision, previous.reviewed, probed.head);
+            }
+          }
+        }
         if (input.role === undefined && input.workflowParticipation) {
           const declaration =
             input.workflowParticipation.rounds ??
@@ -5591,7 +5663,7 @@ const make = Effect.gen(function* () {
                 parentThreadId: scope.thread.threadId,
                 parentRunId: parentRun.id,
                 parentNodeId,
-                task: taskPrompt(input),
+                task: taskPrompt(input) + reviewNote,
                 ...(input.title === undefined ? {} : { title: input.title }),
                 modelSelection: target.modelSelection,
                 ...(crossProviderFailoverFrom === undefined
@@ -5616,7 +5688,7 @@ const make = Effect.gen(function* () {
                 // delegations deliver through the blocking tool call until `awaitTask`
                 // gives up the wait (timeout, cancelled call) and upgrades the wake.
                 completionWake: input.mode === "wait" ? "settled_only" : "always",
-                ...(review === undefined ? {} : { review }),
+                ...(reviewForDispatch === undefined ? {} : { review: reviewForDispatch }),
                 ...(reviewAssignment === undefined ? {} : { reviewAssignment }),
                 ...(nonImplementationRole === undefined ? {} : { tags: [nonImplementationRole] }),
                 ...(repoCapBypass === undefined ? {} : { repoCapBypass }),

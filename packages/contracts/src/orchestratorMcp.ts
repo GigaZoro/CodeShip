@@ -2070,6 +2070,7 @@ export class OrchestratorMcpFailure extends Schema.TaggedError<OrchestratorMcpFa
       "landing_not_allowed",
       /** A fourth review round of one part of a change, refused until it is re-planned or split. */
       "review_round_limit",
+      "review_unchanged",
       /** Auto mode is off where the thread would start, or its provider has no enabled account there. */
       "auto_mode_unavailable",
       /**

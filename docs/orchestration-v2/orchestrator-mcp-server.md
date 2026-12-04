@@ -68,7 +68,15 @@ review rule that a third round still finding blocking defects means re-plan or
 split the change. A call with `newReviewPart`, one line saying how the change
 was re-planned or split, starts round 1 of a new part instead. While that round
 is unanswered, more reviewers of the part join it by repeating the same line or
-leaving `newReviewPart` out; a different line starts another part. A round is
+leaving `newReviewPart` out; a different line starts another part.
+The server records the parent checkout's HEAD on each review task. A later review
+of the same part compares it with the last answered round: when HEAD is unchanged,
+or is a rebase whose commits all have patch-equivalent twins (`git cherry`) and no file
+main changed meanwhile is touched, imported or imported by the change, the call is
+refused with `review_unchanged` and starts no reviewer or round. When only part of the
+change is new, the reviewer's brief names the delta since the reviewed commit. The check
+does not prove CI is green on the commit.
+A round is
 answered once a run in one of its reviewers' threads completes; a failed or
 cancelled reviewer leaves it open for a retry, and follow-up work in a
 reviewer's thread is not a round of its own.

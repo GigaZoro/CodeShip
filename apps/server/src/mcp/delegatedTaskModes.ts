@@ -4,6 +4,7 @@ import {
   type ProviderOptionSelection,
 } from "@t3tools/contracts/model";
 import type { DelegatedTaskRole } from "@t3tools/contracts/delegatedTaskRole";
+import type { ReviewCarryDecision } from "./reviewCarryForward.ts";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   DELEGATED_REVIEW_ROUND_LIMIT,
@@ -349,4 +350,44 @@ export function withRoleEffort(input: {
   );
   if (choice === undefined) return input.options;
   return overrideOptions(input.options, [{ id: descriptor.id, value: choice }]);
+}
+
+/** The refusal of a review that would only repeat an answered round on the same change. */
+export function reviewUnchangedFailure(input: {
+  readonly round: number;
+  readonly reviewed: string;
+  readonly head: string;
+  readonly rebased: boolean;
+  readonly childThreadId: string | null;
+}): Effect.Effect<never, OrchestratorMcpFailure> {
+  const where =
+    input.childThreadId === null ? "" : ` Its answer is in thread ${input.childThreadId}.`;
+  return Effect.fail(
+    new OrchestratorMcpFailure({
+      code: "review_unchanged",
+      message: [
+        input.rebased
+          ? `No review started: ${input.head} is ${input.reviewed} rebased. Every commit has a patch-equivalent twin, and no file main changed since is touched, imported or imported by the change.`
+          : `No review started: HEAD is still ${input.reviewed}, which review round ${input.round} already covered.`,
+        `Round ${input.round}'s outcome stands.${where} Nothing here proves CI is green on this commit: check that before relying on it.`,
+        "Push a change, or call with `newReviewPart` if the change was re-planned or split, to review again.",
+      ].join("\n"),
+    }),
+  );
+}
+
+/** What a later review round is told about the change since the round before it. */
+export function reviewDeltaNote(
+  decision: ReviewCarryDecision,
+  reviewed: string,
+  head: string,
+): string {
+  switch (decision.kind) {
+    case "delta":
+      return `\n\nA previous round reviewed ${reviewed}. Review only the delta: \`git diff ${reviewed}..${head}\`, and confirm earlier findings were fixed.`;
+    case "interface":
+      return `\n\nA previous round reviewed ${reviewed}, and the change is otherwise unchanged by the rebase, but main changed files it touches or shares imports with: ${decision.files.join(", ")}. Check only the interface between them.`;
+    default:
+      return "";
+  }
 }
