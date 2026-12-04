@@ -1278,6 +1278,64 @@ const make = Effect.gen(function* () {
     return file === undefined ? null : `has ignored files (${file})`;
   });
 
+  // Git recreates none of this from a remote: it only exists in the embedded repository.
+  const RECREATABLE_GIT_ENTRIES = new Set([
+    "HEAD",
+    "config",
+    "description",
+    "hooks",
+    "info",
+    "objects",
+    "refs",
+    "packed-refs",
+    "logs",
+    "index",
+    "modules",
+    "ORIG_HEAD",
+    "FETCH_HEAD",
+    "COMMIT_EDITMSG",
+    "shallow",
+    "gitdir",
+    "commondir",
+    "worktrees",
+  ]);
+  const RECREATABLE_CONFIG_KEY =
+    /^(core\.(repositoryformatversion|filemode|bare|logallrefupdates|worktree|ignorecase|precomposeunicode|symlinks)|remote\.[^.\n]+\.(url|fetch)|branch\..+\.(remote|merge)|submodule\..+\.(url|active)|user\.(name|email))$/;
+
+  const localAdministrationReason = Effect.fn("StorageCleanup.localAdministrationReason")(
+    function* (directory: string) {
+      const reason = (what: string) => `submodule repository has local ${what}`;
+      for (const name of yield* fs.readDirectory(directory))
+        if (!RECREATABLE_GIT_ENTRIES.has(name)) return reason(`file (${name})`);
+      const config = yield* git.execute({
+        operation: "StorageCleanup.submoduleConfig",
+        cwd: directory,
+        args: ["config", "--file", path.join(directory, "config"), "--list", "--name-only", "-z"],
+        maxOutputBytes: 64 * 1024,
+      });
+      if (config.stdoutTruncated) return "submodule inspection exceeded the limit";
+      const key = config.stdout
+        .split("\0")
+        .find((entry) => entry !== "" && !RECREATABLE_CONFIG_KEY.test(entry));
+      if (key !== undefined) return reason(`configuration (${key})`);
+      const info = path.join(directory, "info");
+      if (yield* fs.exists(info)) {
+        for (const name of yield* fs.readDirectory(info)) {
+          if (name !== "exclude") return reason(`file (info/${name})`);
+          const rules = yield* fs.readFileString(path.join(info, name));
+          if (rules.split(/\r?\n/).some((line) => line.trim() !== "" && !line.startsWith("#")))
+            return reason("exclude rules");
+        }
+      }
+      const hooks = path.join(directory, "hooks");
+      if (yield* fs.exists(hooks)) {
+        const hook = (yield* fs.readDirectory(hooks)).find((name) => !name.endsWith(".sample"));
+        if (hook !== undefined) return reason(`hook (${hook})`);
+      }
+      return null;
+    },
+  );
+
   const submoduleRemoval = Effect.fn("StorageCleanup.submoduleRemoval")(
     function* (cwd: string, rules: WorktreeCleanupRules) {
       const inspect = (args: string[], maxOutputBytes = 64 * 1024) =>
@@ -1312,6 +1370,7 @@ const make = Effect.gen(function* () {
         pending.push(directory.stdout.replace(/\n$/, ""));
       }
       const visited = new Set<string>();
+      const repositories: string[] = [];
       while (pending.length > 0) {
         const directory = pending.pop()!;
         if (!(yield* fs.exists(directory))) continue;
@@ -1342,11 +1401,16 @@ const make = Effect.gen(function* () {
             return { force: false, reason: "submodule inspection exceeded the limit" };
           if (unpushed.stdout.trim() !== "")
             return { force: false, reason: "submodule has commits not on a remote-tracking ref" };
+          repositories.push(directory);
           pending.push(path.join(directory, "modules"));
         } else {
           for (const name of yield* fs.readDirectory(directory))
             pending.push(path.join(directory, name));
         }
+      }
+      for (const repository of repositories) {
+        const local = yield* localAdministrationReason(repository);
+        if (local !== null) return { force: false, reason: local };
       }
       // Check files after walking stored history to shorten the gap before forced removal.
       for (const submodule of paths) {

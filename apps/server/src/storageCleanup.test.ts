@@ -4670,6 +4670,35 @@ it.live("keeps unpushed submodule history after checkout and deinitialization", 
   ),
 );
 
+it.live.each(["exclude rules", "configuration", "hook"] as const)(
+  "keeps an old-form submodule whose embedded repository has local %s",
+  (kind) =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const { service, fs, repo, worktree, command } = yield* cleanupFixture();
+        const legacy = `${worktree}/legacy`;
+        yield* command(repo, ["clone", "--no-hardlinks", repo, legacy]);
+        yield* command(worktree, ["submodule", "add", repo, "legacy"]);
+        yield* command(worktree, ["commit", "-am", "record legacy"]);
+        expect((yield* fs.stat(`${legacy}/.git`)).type).toBe("Directory");
+        const local =
+          kind === "exclude rules"
+            ? `${legacy}/.git/info/exclude`
+            : kind === "hook"
+              ? `${legacy}/.git/hooks/pre-commit`
+              : `${legacy}/.git/config`;
+        if (kind === "configuration") yield* command(legacy, ["config", "local.only", "keep me"]);
+        else yield* fs.writeFileString(local, "# local\nlocal-only.txt\n");
+        const report = yield* service.runNow;
+        expect(report.entries.find((entry) => entry.path === worktree)).toMatchObject({
+          outcome: "kept",
+          reason: expect.stringContaining("local"),
+        });
+        expect(yield* fs.exists(local)).toBe(true);
+      }),
+    ),
+);
+
 it.live("keeps submodules when stored repository metadata is malformed", () =>
   runCleanupTest(
     Effect.gen(function* () {
