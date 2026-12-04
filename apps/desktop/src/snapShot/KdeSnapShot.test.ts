@@ -7,6 +7,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 const execute = vi.hoisted(() => vi.fn());
 const startEffects = vi.hoisted(() => vi.fn());
 vi.mock("node:child_process", () => ({ execFile: execute }));
+vi.mock("node:fs/promises", { spy: true });
 vi.mock("./NativeCaptureFeedback.ts", () => ({ startNativeCaptureFeedback: startEffects }));
 vi.mock("electron", () => ({
   nativeImage: {
@@ -172,6 +173,15 @@ it("retains the frozen screenshot for feedback and removes it after the renderer
   });
   const capture = await captureKdeWindow(paths, { flash: true, animate: true });
   const [, args] = execute.mock.calls.find(([, args]) => args[0] === "capture")!;
+  const { rm: remove } = await vi.importActual<typeof NodeFSP>("node:fs/promises");
+  using cleanup = vi.spyOn(NodeFSP, "rm").mockImplementation(async (path, options) => {
+    if (path === args[1] && cleanup.mock.calls.filter(([target]) => target === path).length > 1) {
+      throw Object.assign(new Error("Capture directory is already being removed"), {
+        code: "EPERM",
+      });
+    }
+    return remove(path, options);
+  });
   expect(await NodeFSP.readFile(NodePath.join(args[1], "capture.png"))).toEqual(png);
   expect(capture.feedback?.animationStarted).toBe(true);
   await capture.feedback?.activate("Draft");

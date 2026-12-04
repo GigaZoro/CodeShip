@@ -11,7 +11,11 @@ import type { DesktopCaptureHelperState } from "@t3tools/contracts";
 
 import { escapeDesktopEntryExecArgument } from "../app/DesktopLinuxUrlHandler.ts";
 import type { LinuxWindowSnapshot } from "./LinuxSnapShot.ts";
-import { CaptureSetupRequiredError, readPortalPng } from "./linuxCaptureSession.ts";
+import {
+  CaptureSetupRequiredError,
+  captureDirectoryCleanup,
+  readPortalPng,
+} from "./linuxCaptureSession.ts";
 import { startNativeCaptureFeedback } from "./NativeCaptureFeedback.ts";
 export { isKdeCaptureSession } from "./linuxCaptureSession.ts";
 
@@ -229,7 +233,7 @@ export async function captureKdeWindow(
   const { executable } = kdeCapturePaths(paths);
   const directory = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-kde-capture-"));
   let retained = false;
-  const cleanup = () => NodeFSP.rm(directory, { recursive: true, force: true });
+  const cleanup = captureDirectoryCleanup(directory);
   try {
     const result = decodeCapture(await run(executable, ["capture", directory]));
     const png = await readPortalPng(
