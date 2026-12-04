@@ -60,6 +60,7 @@ import type { OrchestrationProjectShell } from "@t3tools/contracts/orchestration
 import {
   ORCHESTRATION_V2_WS_METHODS,
   type OrchestrationV2Command,
+  type OrchestrationV2ServerCommand,
   OrchestrationV2DispatchCommandError,
   OrchestrationV2GetShellSnapshotError,
   OrchestrationV2GetThreadProjectionError,
@@ -2103,6 +2104,16 @@ export const layerWsRpc = (
         return yield* mutateProjectWithClone(projectService, projectCloneTracker, mutation);
       });
 
+      const stampAnswerer = (
+        command: OrchestrationV2ServerCommand,
+        rpcClientId: RpcClientId,
+      ): Effect.Effect<OrchestrationV2ServerCommand> =>
+        command.type === "runtime-request.respond"
+          ? backgroundPolicy
+              .answererOf(currentSessionId, rpcClientId)
+              .pipe(Effect.map((answeredVia) => ({ ...command, answeredVia })))
+          : Effect.succeed(command);
+
       const handlers = ServerWsRpcGroup.of({
         [WS_METHODS.issuesList]: (input) => issues.list(input),
         [WS_METHODS.issuesDetail]: (input) => issues.detail(input),
@@ -2118,7 +2129,7 @@ export const layerWsRpc = (
         [WS_METHODS.issueTrackersList]: () => issueTrackers.list,
         [WS_METHODS.issueTrackersConnect]: (input) => issueTrackers.connect(input),
         [WS_METHODS.issueTrackersBindProject]: (input) => issueTrackers.bindProject(input),
-        [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command) =>
+        [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command, metadata) =>
           Effect.annotateCurrentSpan({
             "orchestration_v2.command_id": command.commandId,
             "orchestration_v2.command_type": command.type,
@@ -2141,16 +2152,20 @@ export const layerWsRpc = (
                 .enqueueCommand(
                   (command.type === "prepared-run.retry"
                     ? threadLaunch.retryPreparation(command)
-                    : ThreadMessageIntake.dispatchCommand(
+                    : stampAnswerer(
                         ThreadManagementService.withCreationProvenance(command, {
                           createdBy: "user",
                           creationSource:
                             "creationSource" in command ? command.creationSource : "web",
                         }),
-                        {
-                          managesProviders:
-                            currentSession.scopes.includes(AuthProvidersManageScope),
-                        },
+                        RpcClientId.make(metadata.client.id),
+                      ).pipe(
+                        Effect.flatMap((stamped) =>
+                          ThreadMessageIntake.dispatchCommand(stamped, {
+                            managesProviders:
+                              currentSession.scopes.includes(AuthProvidersManageScope),
+                          }),
+                        ),
                       )
                   ).pipe(Effect.provide(intakeContext)),
                 )

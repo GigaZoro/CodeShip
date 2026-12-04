@@ -240,3 +240,7 @@ A selection mismatch, loss of an available route, credible panel regression, una
 duplicate work or lost owned result calls for rollback. Record the affected request locally,
 unset `T3CODE_QUOTA_AWARE_AUTO` (or set it to `off`) and restart the trial server. Existing bound
 runs keep their route. Use the same report after rollback to reconcile outcomes still in flight.
+
+## Approval metrics
+
+`node scripts/approval-metrics.ts <copy of statev2.sqlite> [--days <n>] [--json]` counts approval and question requests per answering client (the server stamps `answeredVia` from the connection's activity lease), with waited minutes (the time the blocked chat held its run slot), p50/p90, unanswered requests, and answers a phone gave while no web or desktop client was in use. It reads a copy, never the live database. Run it after two weeks to compare phone against desktop-only answering; the away-from-desk count is the share desktop-only answering could not have served promptly.

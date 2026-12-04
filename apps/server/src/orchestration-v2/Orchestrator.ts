@@ -14741,6 +14741,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(answers !== undefined && command.answeredByAgent
           ? { answeredByAgent: true as const }
           : {}),
+        ...(command.answeredVia === undefined ? {} : { answeredVia: command.answeredVia }),
       };
       const emitEvent = emit(events, command);
       const requestNode = context.node;

@@ -1,3 +1,4 @@
+import { ClientKind } from "./background.ts";
 import { ProviderWorkflowParticipation } from "./providerWorkflow.ts";
 import { DelegatedTaskRole } from "./delegatedTaskRole.ts";
 import { OrchestrationMessageContext } from "./composerContext.ts";
@@ -1845,6 +1846,14 @@ export function isQueuedProviderThreadPlaceholder(
   );
 }
 
+/** Which client answered a request, stamped by the server so a client cannot choose it. */
+export const OrchestrationV2AnsweredVia = Schema.Struct({
+  client: ClientKind,
+  /** No web or desktop client was in use when the answer arrived. */
+  awayFromDesk: Schema.Boolean,
+});
+export type OrchestrationV2AnsweredVia = typeof OrchestrationV2AnsweredVia.Type;
+
 export const OrchestrationV2RuntimeRequest = Schema.Struct({
   id: RuntimeRequestId,
   nodeId: NodeId,
@@ -1871,6 +1880,7 @@ export const OrchestrationV2RuntimeRequest = Schema.Struct({
   answers: Schema.optional(ProviderUserInputAnswers),
   /** An agent, not the person, gave the answers. */
   answeredByAgent: Schema.optional(Schema.Literal(true)),
+  answeredVia: Schema.optional(OrchestrationV2AnsweredVia),
 });
 export type OrchestrationV2RuntimeRequest = typeof OrchestrationV2RuntimeRequest.Type;
 
@@ -4976,6 +4986,7 @@ export type OrchestrationV2ServerCommand =
   | (RuntimeRequestRespondCommand & {
       /** Server-only: an agent, not the person, answered. */
       readonly answeredByAgent?: true;
+      readonly answeredVia?: OrchestrationV2AnsweredVia;
     })
   | (LaunchCommand & {
       readonly crossProviderFailoverFrom?: ProviderInstanceId;

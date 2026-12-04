@@ -82,6 +82,29 @@ describe("BackgroundPolicy", () => {
     }).pipe(Effect.provide(layerFor(nominalHostPower))),
   );
 
+  it.effect("names the answering client and whether no desk client is in use", () =>
+    Effect.gen(function* () {
+      const policy = yield* BackgroundPolicy.BackgroundPolicy;
+      const session = AuthSessionId.make("session-1");
+      yield* policy.reportClientActivity(
+        session,
+        RpcClientId.make(1),
+        makeReport({ clientKind: "mobile", visible: true, focused: true }),
+      );
+      const phoneOnly = yield* policy.answererOf(session, RpcClientId.make(1));
+      yield* policy.reportClientActivity(
+        session,
+        RpcClientId.make(2),
+        makeReport({ clientId: "client-2", clientKind: "web" }),
+      );
+      const withDesk = yield* policy.answererOf(session, RpcClientId.make(1));
+      const unknown = yield* policy.answererOf(session, RpcClientId.make(9));
+      assert.deepStrictEqual(phoneOnly, { client: "mobile", awayFromDesk: true });
+      assert.deepStrictEqual(withDesk, { client: "mobile", awayFromDesk: false });
+      assert.equal(unknown.client, "unknown");
+    }).pipe(Effect.provide(layerFor(nominalHostPower))),
+  );
+
   it.effect("keeps leases from another session when rpc client ids are reused", () =>
     Effect.gen(function* () {
       const policy = yield* BackgroundPolicy.BackgroundPolicy;

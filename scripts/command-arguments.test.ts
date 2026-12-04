@@ -7,6 +7,7 @@ import ts from "typescript-legacy";
 import { parseBehaviorArguments } from "./mobile-behavior.ts";
 import { parseE2eArguments } from "./mobile-e2e.ts";
 import { parseShowcaseCliArgs } from "./mobile-showcase.ts";
+import { parseApprovalMetricsArguments } from "./approval-metrics.ts";
 import { parseLandingMetricsArguments } from "./landing-metrics.ts";
 import { parseMobileShareArguments } from "./mobile-share-replay.ts";
 import { parseRenderMetricsArguments } from "./render-metrics.ts";
@@ -293,6 +294,7 @@ const PARSER_CHECKS = {
   "./mobile-showcase.ts": parseShowcaseCliArgs,
   "./landing-metrics.ts": parseLandingMetricsArguments,
   "./mobile-share-replay.ts": parseMobileShareArguments,
+  "./approval-metrics.ts": parseApprovalMetricsArguments,
   "./render-metrics.ts": (args: ReadonlyArray<string>) =>
     parseRenderMetricsArguments(["run", ...args]),
 };

@@ -3,6 +3,7 @@ import type {
   BackgroundScope,
   ClientActivityLease,
   ClientActivityReportInput,
+  ClientKind,
   HostPowerSnapshot,
 } from "@t3tools/contracts/background";
 import type { AuthSessionId, RpcClientId } from "@t3tools/contracts/baseSchemas";
@@ -33,6 +34,11 @@ export class BackgroundPolicy extends Context.Service<
       rpcClientId: RpcClientId,
     ) => Effect.Effect<void>;
     readonly snapshot: Effect.Effect<BackgroundPolicySnapshot>;
+    /** Which kind of client an RPC connection is, and whether no desktop or web client is in use. */
+    readonly answererOf: (
+      sessionId: AuthSessionId,
+      rpcClientId: RpcClientId,
+    ) => Effect.Effect<{ readonly client: ClientKind; readonly awayFromDesk: boolean }>;
     readonly shouldRunScopeWork: (scope: BackgroundScope) => Effect.Effect<boolean>;
     readonly shouldRunOpportunisticWork: Effect.Effect<boolean>;
     /** Host power and lock state only, for server-owned work that no client lease asks for. */
@@ -192,6 +198,26 @@ function computeSnapshot(input: {
   };
 }
 
+const DESK_CLIENT_KINDS: ReadonlySet<ClientKind> = new Set(["web", "desktop-renderer"]);
+
+/** The newest lease of the connection names its client; a desk client in use means the owner is at a desk. */
+function describeAnswerer(
+  leases: ReadonlyArray<ClientActivityLease>,
+  sessionId: AuthSessionId,
+  rpcClientId: RpcClientId,
+  now: DateTime.Utc,
+): { readonly client: ClientKind; readonly awayFromDesk: boolean } {
+  const own = leases
+    .filter((lease) => lease.sessionId === sessionId && lease.rpcClientId === rpcClientId)
+    .toSorted((a, b) => DateTime.toEpochMillis(b.updatedAt) - DateTime.toEpochMillis(a.updatedAt));
+  return {
+    client: own[0]?.clientKind ?? "unknown",
+    awayFromDesk: !leases.some(
+      (lease) => DESK_CLIENT_KINDS.has(lease.clientKind) && isForegroundLease(lease, now),
+    ),
+  };
+}
+
 /** @public */
 export const make = Effect.fn("background.policy.make")(function* () {
   const hostPowerMonitor = yield* HostPowerMonitor.HostPowerMonitor;
@@ -262,6 +288,13 @@ export const make = Effect.fn("background.policy.make")(function* () {
     );
   });
 
+  const answererOf: BackgroundPolicy["Service"]["answererOf"] = (sessionId, rpcClientId) =>
+    snapshot.pipe(
+      Effect.map((current) =>
+        describeAnswerer(current.leases, sessionId, rpcClientId, current.updatedAt),
+      ),
+    );
+
   const shouldRunHostWork = Effect.all([
     hostPowerMonitor.snapshot,
     backgroundActivitySettings,
@@ -295,6 +328,7 @@ export const make = Effect.fn("background.policy.make")(function* () {
     reportClientActivity,
     removeRpcClient,
     snapshot,
+    answererOf,
     shouldRunScopeWork,
     shouldRunOpportunisticWork,
     shouldRunHostWork,
