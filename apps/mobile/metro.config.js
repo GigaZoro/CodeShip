@@ -9,12 +9,6 @@ const extraThemes = require("./generated-uniwind-theme-names.json");
 const config = getDefaultConfig(__dirname);
 const workspaceRoot = path.resolve(__dirname, "../..");
 const generatedLicenseModuleRoot = path.join(__dirname, ".generated", "third-party-licenses");
-const licenseGeneratorSource = path.join(
-  workspaceRoot,
-  "scripts",
-  "lib",
-  "third-party-licenses.ts",
-);
 const escapedWorkspaceRoot = workspaceRoot.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const generatedDeviceStreamRoot = path.join(__dirname, ".generated", "device-stream");
 const generatedPreviewStreamRoot = path.join(__dirname, ".generated", "preview-stream");
@@ -38,44 +32,18 @@ config.resolver = {
   },
 };
 
-async function writeFileIfChanged(filePath, contents) {
-  try {
-    if ((await fs.promises.readFile(filePath, "utf8")) === contents) return;
-  } catch (error) {
-    if (error?.code !== "ENOENT") throw error;
-  }
-  await fs.promises.writeFile(filePath, contents, "utf8");
-}
-
-async function generateMobileThirdPartyLicenses() {
-  await fs.promises.mkdir(generatedLicenseModuleRoot, { recursive: true });
-  const generatorVersion = (await fs.promises.stat(licenseGeneratorSource)).mtimeMs;
-  const { generateThirdPartyLicenseManifest, shippedThirdPartyLicenses } = await import(
-    `${pathToFileURL(licenseGeneratorSource).href}?version=${String(generatorVersion)}`
+// Metro's own entry points generate the modules it resolves. check:changed sets T3_METRO_NO_GENERATE
+// so knip and tests that only read this config write nothing; it runs `generate:metro` itself.
+async function prepareGeneratedModules() {
+  const { generateMetroModules } = await import(
+    pathToFileURL(path.join(__dirname, "scripts", "generate-metro-modules.mts")).href
   );
-  const manifest = await generateThirdPartyLicenseManifest(
-    shippedThirdPartyLicenses(pathToFileURL(`${workspaceRoot}${path.sep}`)).mobile,
-  );
-
-  await Promise.all([
-    writeFileIfChanged(
-      path.join(generatedLicenseModuleRoot, "index.js"),
-      `module.exports = ${JSON.stringify(manifest)};\n`,
-    ),
-    writeFileIfChanged(
-      path.join(generatedLicenseModuleRoot, "package.json"),
-      '{"main":"index.js"}\n',
-    ),
-  ]);
-}
-
-async function prepareStreamScripts() {
   const { generateDeviceStreamScript, generatePreviewStreamScript } = await import(
     pathToFileURL(path.join(__dirname, "scripts", "generate-device-stream.mts")).href
   );
   const generateAll = () =>
     Promise.all([generateDeviceStreamScript(), generatePreviewStreamScript()]);
-  await generateAll();
+  await generateMetroModules();
   if (process.env.NODE_ENV !== "production") {
     let rebuild = Promise.resolve();
     for (const [directory, files, generate] of [
@@ -109,11 +77,12 @@ async function prepareStreamScripts() {
   }
 }
 
-module.exports = Promise.all([generateMobileThirdPartyLicenses(), prepareStreamScripts()]).then(
-  () =>
-    withUniwindConfig(config, {
-      cssEntryFile: "./global.css",
-      extraThemes,
-      polyfills: { rem: 14 },
-    }),
+module.exports = (
+  process.env.T3_METRO_NO_GENERATE === "1" ? Promise.resolve() : prepareGeneratedModules()
+).then(() =>
+  withUniwindConfig(config, {
+    cssEntryFile: "./global.css",
+    extraThemes,
+    polyfills: { rem: 14 },
+  }),
 );

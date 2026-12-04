@@ -3855,7 +3855,7 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
     import { fileURLToPath, pathToFileURL } from 'node:url';
     const args = process.argv.slice(2);
     // Windows gives a finished step's pid to the next process at once, so a pid-named record could be replaced.
-    const settings = Object.fromEntries(Object.entries(process.env).filter(([name]) => /^(?:CHECK_CHANGED_|T3_LANDING_TURN)/i.test(name)));
+    const settings = Object.fromEntries(Object.entries(process.env).filter(([name]) => /^(?:CHECK_CHANGED_|T3_LANDING_TURN|T3_METRO_)/i.test(name)));
     fs.writeFileSync(path.join(process.env.RECORDS, randomUUID() + '.json'), JSON.stringify({ args, cwd: process.cwd(), settings, workers: process.env.T3CODE_TEST_MAX_WORKERS }), { flag: 'wx' });
     const edit = args[0] === process.env.EDIT_STEP || args.includes(process.env.EDIT_STEP);
     if (edit && !args.includes('test-cache')) {
@@ -5244,34 +5244,45 @@ it("discards test results when an ignored runtime input changes", () => {
   expect(summaryOf(first.stdout)).toContain(".env.local (ignored input)");
 });
 
-// knip and a mobile test load Metro's config while the tests run, and loading it writes the generated
-// modules, ignored inputs of the tests, which a new checkout does not hold yet.
-it("passes the tests of a new checkout while a config that writes their inputs loads", () => {
-  using project = launcherFixture();
-  const config = "apps/mobile/metro.config.js";
-  project.write("apps/mobile/package.json", '{ "type": "commonjs" }\n');
-  project.write(
-    config,
-    `const fs = require("node:fs");
-    const path = require("node:path");
-    const file = path.join(__dirname, ".generated", "stream", "index.js");
-    const contents = "module.exports = 'stream';\\n";
-    module.exports = (async () => {
-      if (fs.existsSync(file) && fs.readFileSync(file, "utf8") === contents) return {};
-      fs.mkdirSync(path.dirname(file), { recursive: true });
-      fs.writeFileSync(file, contents);
-      return {};
-    })();`,
-  );
-  project.commit("mobile config");
-  project.write(
-    "fixture.test.ts",
-    `import { it } from "vite-plus/test";\nit("passes", () => {});\n`,
-  );
+// The mobile app's generated modules are ignored inputs of knip and the mobile tests. check:changed
+// generates them once, only when the change or a new checkout needs them, and tells the Metro config
+// not to write while the tests load it.
+describe("mobile generated modules", () => {
+  const generator = "apps/mobile/scripts/generate-metro-modules.mts";
+  const generations = (project: ReturnType<typeof launcherFixture>) =>
+    project
+      .calls()
+      .filter((call) => call.args.join(" ") === "run generate:metro" && call.cwd.endsWith("mobile"));
 
-  const result = project.run("", "", project.source, [], { TEST_STEP_LOADS: config });
-  expect(result.status, result.stdout + result.stderr).toBe(0);
-  expect(result.stdout).toContain("pass  test (1 files)");
+  it("does not generate them for a change that cannot affect them", () => {
+    using project = launcherFixture();
+    project.write(generator, "export {};\n");
+    for (const output of [
+      "third-party-licenses",
+      "device-stream",
+      "preview-stream",
+    ]) {
+      project.write(`apps/mobile/.generated/${output}/index.js`, "module.exports = '';\n");
+    }
+    project.commit("mobile generator");
+    project.write("fixture.test.ts", `import { it } from "vite-plus/test";\nit("passes", () => {});\n`);
+
+    const result = project.run();
+    expect(result.status, result.stdout + result.stderr).toBe(0);
+    expect(generations(project)).toEqual([]);
+    expect(project.settings().some((settings) => settings.T3_METRO_NO_GENERATE === "1")).toBe(true);
+  });
+
+  it("generates them in a new checkout and before the tests load the config", () => {
+    using project = launcherFixture();
+    project.write(generator, "export {};\n");
+    project.commit("mobile generator");
+    project.write("fixture.test.ts", `import { it } from "vite-plus/test";\nit("passes", () => {});\n`);
+
+    const result = project.run();
+    expect(result.status, result.stdout + result.stderr).toBe(0);
+    expect(generations(project)).toHaveLength(1);
+  });
 });
 
 it.skipIf(isWindowsHost)(

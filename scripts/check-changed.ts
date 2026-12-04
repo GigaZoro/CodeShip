@@ -36,7 +36,6 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
-import * as NodeURL from "node:url";
 import { readMachineCheckPolicy } from "@t3tools/shared/machineCheckPolicy";
 
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
@@ -2088,60 +2087,18 @@ const discardedTestsNote = (changes: ReadonlyArray<string>) => [
     : []),
 ];
 
-// Loading Metro's config writes the mobile app's generated modules, ignored files the test step reads
-// as inputs. knip and a mobile test load it while the tests run, so check:changed loads it before it
-// fingerprints the inputs, and those later loads find every module current.
-const INPUT_WRITING_CONFIGS = ["apps/mobile/metro.config.js"];
-const CONFIG_LOAD_SECONDS = 300;
-
-// A config that fails to load here fails again where knip or a test loads it, which reports why.
-const loadConfig = Effect.fn("checkChanged.loadConfig")(function* (
-  root: string,
-  platform: NodeJS.Platform,
-  file: string,
-) {
-  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-  const started = yield* Clock.currentTimeMillis;
-  const run = Effect.scoped(
-    Effect.gen(function* () {
-      const handle = yield* endingWindowsTrees(spawner, platform, "always").spawn(
-        ChildProcess.make(
-          process.execPath,
-          [
-            "--input-type=module",
-            "-e",
-            "await (await import(process.env.CHECK_CHANGED_CONFIG)).default",
-          ],
-          {
-            cwd: root,
-            extendEnv: true,
-            env: {
-              ...clearMetricsEnv(),
-              CHECK_CHANGED_CONFIG: NodeURL.pathToFileURL(NodePath.join(root, file)).href,
-            },
-            forceKillAfter: "5 seconds",
-          },
-        ),
-      );
-      const [output, exitCode] = yield* Effect.all([collectBytes(handle.all), handle.exitCode], {
-        concurrency: "unbounded",
-      });
-      return exitCode === 0 ? "" : `exited with ${exitCode}:\n${output.toString().trimEnd()}`;
-    }),
-  ).pipe(Effect.catch((error) => Effect.succeed(error.message)));
-  const failure = yield* awakeTimeoutOption(run, CONFIG_LOAD_SECONDS);
-  const seconds = (((yield* Clock.currentTimeMillis) - started) / 1000).toFixed(1);
-  if (Option.isNone(failure) || failure.value !== "") {
-    const reason = Option.isNone(failure)
-      ? `did not finish within ${CONFIG_LOAD_SECONDS}s`
-      : failure.value;
-    yield* Console.warn(
-      `check:changed: loading ${file} ${reason}\nknip or a mobile test may write its generated files while the tests run.`,
-    );
-    return;
-  }
-  yield* Console.log(`check:changed: loaded ${file} in ${seconds}s`);
-});
+// The mobile app's generated modules are ignored files that knip and mobile tests read. Metro's own
+// entry points generate them when they load its config, so check:changed generates them here, before
+// it fingerprints the inputs, and tells the config not to write while knip and the tests load it.
+const METRO_MODULES_GENERATOR = "apps/mobile/scripts/generate-metro-modules.mts";
+const METRO_MODULE_OUTPUTS = [
+  "apps/mobile/.generated/third-party-licenses/index.js",
+  "apps/mobile/.generated/device-stream/index.js",
+  "apps/mobile/.generated/preview-stream/index.js",
+];
+// What the modules are built from: the app, the stream scripts' shared sources, and the license data.
+const METRO_MODULE_INPUT =
+  /^(apps\/mobile\/|packages\/client-runtime\/src\/(device|preview)\/|scripts\/lib\/third-party-licenses\.ts$|pnpm-lock\.yaml$)/;
 
 const checkChangedRun = Effect.fn("checkChanged.run")(function* (
   input: {
@@ -2369,8 +2326,25 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     return yield* Effect.fail(`check:changed could not install pnpm-lock.yaml:\n${install.output}`);
   }
 
-  for (const config of INPUT_WRITING_CONFIGS) {
-    if (yield* fs.exists(inRoot(config))) yield* loadConfig(root, platform, config);
+  if (yield* fs.exists(inRoot(METRO_MODULES_GENERATOR))) {
+    const present = yield* Effect.forEach(METRO_MODULE_OUTPUTS, (file) => fs.exists(inRoot(file)));
+    const needed =
+      files.some((file) => METRO_MODULE_INPUT.test(file)) ||
+      (present.includes(false) && files.some((file) => CODE.test(file)));
+    if (needed) {
+      const started = yield* Clock.currentTimeMillis;
+      const generated = yield* vp(["run", "generate:metro"], inRoot("apps/mobile"));
+      if (!generated.ok) {
+        return yield* Effect.fail(
+          `check:changed could not generate the mobile modules:\n${generated.output}`,
+        );
+      }
+      const seconds = (((yield* Clock.currentTimeMillis) - started) / 1000).toFixed(1);
+      yield* Console.log(`check:changed: generated the mobile modules in ${seconds}s`);
+    }
+    yield* Effect.sync(() => {
+      process.env.T3_METRO_NO_GENERATE = "1";
+    });
   }
 
   const hostCapabilities = yield* Effect.promise(probeHostCapabilities);
