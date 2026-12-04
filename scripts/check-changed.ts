@@ -1814,7 +1814,7 @@ export const spawnVpIsolated = (
     }),
   ).pipe(Effect.catch((error) => Effect.succeed({ ok: false, output: error.message })));
 
-// Every worktree of this repository shares its git directory, so their runs share one budget.
+// Every worktree of this repository shares its git directory: its test cache lives there.
 const budgetDirectory = Effect.fn("checkChanged.budgetDirectory")(function* (root: string) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -1828,6 +1828,24 @@ const budgetDirectory = Effect.fn("checkChanged.budgetDirectory")(function* (roo
   const slotDirectory = path.join(gitDirectory, "t3-check-changed");
   yield* fs.makeDirectory(slotDirectory, { recursive: true });
   return slotDirectory;
+});
+
+// Worker slots and landing markers are one budget per machine and user, whatever clone or repository
+// runs: two checkouts each holding a full budget would run twice the safe worker count.
+export const hostBudgetPath = (
+  env: Readonly<Record<string, string | undefined>>,
+  tmpdir: string,
+  user: string,
+) => {
+  const override = env["CHECK_CHANGED_BUDGET_DIR"]?.trim();
+  return override ? NodePath.resolve(override) : NodePath.join(tmpdir, `t3-check-budget-${user}`);
+};
+
+const hostBudgetDirectory = Effect.fn("checkChanged.hostBudgetDirectory")(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const directory = hostBudgetPath(process.env, NodeOS.tmpdir(), NodeOS.userInfo().username);
+  yield* fs.makeDirectory(directory, { recursive: true });
+  return directory;
 });
 
 export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
@@ -2263,7 +2281,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
         concurrency,
         ...workerOptions,
         timeoutSeconds: explicitTimeout ? timeoutSeconds : TEST_STEP_MAX_SECONDS,
-        slotDirectory: yield* budgetDirectory(root),
+        slotDirectory: yield* hostBudgetDirectory(),
         landing,
         onSlotWaitMs: metrics.onSlotWaitMs,
       },
@@ -2812,7 +2830,8 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     serverGroups <= 1 ? serverGroups : Math.min(serverGroups, MAX_SERVER_CHAINS) * 2;
   const testWorkers = nonServerTests + serverSlots;
 
-  const slotDirectory = yield* budgetDirectory(root);
+  const cacheDirectory = yield* budgetDirectory(root);
+  const slotDirectory = yield* hostBudgetDirectory();
   const testStep: Step<never> = {
     name: `test (${vitestTests.length} files)`,
     run: (slots, collect) =>
@@ -2832,7 +2851,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
           const { install, state } = started;
           const cache = path.join(temp, "cache");
           const { finish } = yield* stageTestCache(
-            yield* testCachePartition(path.join(slotDirectory, "tests"), install),
+            yield* testCachePartition(path.join(cacheDirectory, "tests"), install),
             cache,
             Effect.gen(function* () {
               const current = yield* gitCommit(root, "HEAD");
@@ -3161,7 +3180,7 @@ export const checkChangedCommand = Command.make(
     ),
     concurrency: Flag.Int("concurrency").pipe(
       Flag.withDescription(
-        "Budget of parallel steps and test workers, shared by every run in this repository's worktrees; also CHECK_CHANGED_CONCURRENCY. Defaults to one per two cores and per 6 GiB of available memory.",
+        "Budget of parallel steps and test workers, shared by every run on this machine, in any clone or repository (slots live in the temp folder, or CHECK_CHANGED_BUDGET_DIR); also CHECK_CHANGED_CONCURRENCY. Defaults to one per two cores and per 6 GiB of available memory.",
       ),
       Flag.optional,
     ),

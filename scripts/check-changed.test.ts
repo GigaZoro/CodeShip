@@ -48,6 +48,7 @@ import {
   gitLines,
   ignoredInputs,
   isMountExecutable,
+  hostBudgetPath,
   isTestInput,
   keepModuleCache,
   makeScopedTempDir,
@@ -760,6 +761,52 @@ describe("check:changed", () => {
         results.map((result) => result.outcome),
         ["pass", "pass", "pass", "pass"],
       );
+      assert.strictEqual(maxActive, 2);
+    }),
+  );
+
+  it("hostBudgetPath_twoClonesOneHost_sharesOneBudgetDirectory", () => {
+    const tmp = NodePath.join(NodePath.sep, "tmp", "host");
+    const first = hostBudgetPath({}, tmp, "dev");
+    const second = hostBudgetPath({}, tmp, "dev");
+    assert.strictEqual(first, second);
+    assert.strictEqual(first.startsWith(tmp), true);
+  });
+
+  it("hostBudgetPath_overrideSet_usesOverride", () => {
+    const override = NodePath.resolve("budget-override");
+    assert.strictEqual(
+      hostBudgetPath({ CHECK_CHANGED_BUDGET_DIR: override }, "/tmp", "dev"),
+      override,
+    );
+  });
+
+  it.effect("two runs in two clones on one host never exceed the host budget combined", () =>
+    Effect.gen(function* () {
+      const host = yield* slotDirectory;
+      let active = 0;
+      let maxActive = 0;
+      const step = (name: string): Step<never> => ({
+        name,
+        run: () =>
+          Effect.gen(function* () {
+            maxActive = Math.max(maxActive, ++active);
+            yield* Effect.sleep("1 second");
+            active--;
+            return { ok: true, output: "" };
+          }),
+      });
+      const clone = (prefix: string) =>
+        runSteps([step(`${prefix} 1`), step(`${prefix} 2`)], {
+          concurrency: 2,
+          timeoutSeconds: 60,
+          slotDirectory: hostBudgetPath({ CHECK_CHANGED_BUDGET_DIR: host }, "/unused", "dev"),
+        }).pipe(Effect.forkChild);
+      const first = yield* clone("clone-a");
+      const second = yield* clone("clone-b");
+      yield* TestClock.adjust("10 seconds");
+      yield* Fiber.join(first);
+      yield* Fiber.join(second);
       assert.strictEqual(maxActive, 2);
     }),
   );
@@ -3971,6 +4018,7 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
       JSON.parse(NodeFS.readFileSync(NodePath.join(records, file), "utf8")),
     );
   // `vp run check:changed` puts the checkout's bin folder first.
+  const budgetDir = NodePath.join(host, "check-budget");
   const checkEnv = (checkout: string, extraEnv: Record<string, string> = {}) => ({
     ...withoutCallerSettings({ ...env, ...caller }),
     HOME: host,
@@ -3983,12 +4031,14 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
       env[pathKey] ?? "",
     ].join(NodePath.delimiter),
     RECORDS: records,
+    CHECK_CHANGED_BUDGET_DIR: budgetDir,
     T3CODE_TEST_MAX_WORKERS: "6",
     ...extraEnv,
   });
   const worktrees: Array<string> = [];
   return {
     root,
+    budgetDir,
     source,
     capabilities,
     git,
@@ -4128,7 +4178,9 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
     },
     calls: (): Array<{ args: Array<string>; cwd: string }> =>
       recorded().map(({ args, cwd }) => ({ args, cwd })),
-    settings: (): Array<Record<string, string>> => recorded().map(({ settings }) => settings),
+    // The budget folder is the fixture's own, inherited on purpose so a nested check:changed shares it.
+    settings: (): Array<Record<string, string>> =>
+      recorded().map(({ settings: { CHECK_CHANGED_BUDGET_DIR: _own, ...settings } }) => settings),
     testWorkers: (cwd: string): Array<string | undefined> =>
       recorded()
         .filter((call) => call.cwd === cwd && call.args.includes("test-cache"))
@@ -5595,7 +5647,7 @@ it("writes CHECK_CHANGED_METRICS_FILE on pass and fail, excludes slot wait from 
 
     // Hold the sole budget slot until check:changed announces waiting, then release it so the run
     // records a real non-zero slotWaitMs and logs `slot wait:` in live output without caching it.
-    const budgetDir = NodePath.join(project.root, ".git", "t3-check-changed");
+    const budgetDir = project.budgetDir;
     NodeFS.mkdirSync(budgetDir, { recursive: true });
     const slotDb = new NodeSqlite.DatabaseSync(NodePath.join(budgetDir, "slot-0.sqlite"));
     slotDb.exec("BEGIN EXCLUSIVE;");
