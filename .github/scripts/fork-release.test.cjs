@@ -594,7 +594,8 @@ test("recovery gives each blocked downstream job one retry with its existing mac
       ...artifactNames.map((name) => ready(502, name)),
     );
     assert.deepEqual(recovery({ runs: [asking], fromRun: true, currentJobs: jobs, responses }), {
-      action: "wait",
+      action: "handoff",
+      id: 502,
     });
     assert.deepEqual(recovery({ jobs, responses }), { action: "rerun", id: 502 });
     const dispatch = { action: "dispatch", id: 42, runner: "macos-15" };
@@ -730,6 +731,17 @@ test("a recovery plan dispatches the macOS build from the release tag or reruns 
     "--failed",
     "--repo",
     repository,
+  ]);
+  assert.deepEqual(macosRecoveryCommand({ action: "handoff", id: 502, tag }, repository, "main"), [
+    "workflow",
+    "run",
+    "release-fork-retry.yml",
+    "--repo",
+    repository,
+    "--ref",
+    "main",
+    "-f",
+    "macos_run=502",
   ]);
   assert.equal(macosRecoveryCommand({ action: "wait", tag }, repository), null);
   assert.equal(macosRecoveryCommand({ action: "done", tag }, repository), null);

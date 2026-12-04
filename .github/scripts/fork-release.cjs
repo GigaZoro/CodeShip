@@ -436,9 +436,9 @@ function recoverMacosRun(tag, sha, options) {
     alternateRunner = alternateMacosRunner(currentJobs);
     const missed = currentJobs.find((job) => macosRunnerLabel(job) && gotNoRunner([job]));
     const reusableStage = missed && reusableMacosStage(currentJobs, missed);
-    // The active run cannot rerun itself. Leave its uploaded stage for scheduled recovery.
+    // The active run cannot rerun itself. Hand recovery off before this job exits.
     if (reusableStage?.every((name) => availableArtifact(repo, current.id, name, api, now))) {
-      return { action: "wait" };
+      return { action: "handoff", id: current.id };
     }
     if (attempts >= MACOS_IMMEDIATE_ATTEMPTS && !alternateRunner && !gotNoRunner(currentJobs)) {
       return { action: "wait" };
@@ -557,7 +557,20 @@ function recoverLatestMacos(options) {
 }
 
 /** The gh arguments that carry out a recovery plan, or null when it needs none. */
-function macosRecoveryCommand(plan, repository) {
+function macosRecoveryCommand(plan, repository, defaultBranch) {
+  if (plan.action === "handoff") {
+    return [
+      "workflow",
+      "run",
+      "release-fork-retry.yml",
+      "--repo",
+      repository,
+      "--ref",
+      defaultBranch,
+      "-f",
+      `macos_run=${plan.id}`,
+    ];
+  }
   if (plan.action === "rerun") {
     return ["run", "rerun", String(plan.id), "--failed", "--repo", repository];
   }
@@ -630,7 +643,7 @@ function main(argv) {
     process.stdout.write(
       `${plan.tag}: ${plan.action}${plan.id === undefined ? "" : ` ${plan.id}`}\n`,
     );
-    const ghArgs = macosRecoveryCommand(plan, repository);
+    const ghArgs = macosRecoveryCommand(plan, repository, process.env.DEFAULT_BRANCH);
     if (ghArgs) execFileSync("gh", ghArgs, { stdio: "inherit", timeout: 60_000 });
     return;
   }

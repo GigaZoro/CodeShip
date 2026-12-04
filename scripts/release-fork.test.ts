@@ -50,6 +50,9 @@ const Workflow = Schema.Struct({
           Schema.Struct({
             inputs: Schema.optional(
               Schema.Struct({
+                macos_run: Schema.optional(
+                  Schema.Struct({ required: Schema.Boolean, type: Schema.String }),
+                ),
                 runner: Schema.optional(
                   Schema.Struct({ default: Schema.String, options: Schema.Array(Schema.String) }),
                 ),
@@ -262,7 +265,25 @@ describe("fork release", () => {
   it("reports consecutive Mac release failures even when scheduled recovery fails", () => {
     const job = readWorkflow("release-fork-retry.yml").jobs["catch-up-macos"]!;
     const alert = job.steps!.find((step) => step.run?.includes("alert-macos-failures"));
-    expect(alert?.if).toBe("always()");
+    expect(alert?.if).toBe("always() && github.event_name == 'schedule'");
+  });
+
+  it("waits for the dispatched macOS run to finish before retrying its failed jobs", () => {
+    const retry = readWorkflow("release-fork-retry.yml");
+    const job = retry.jobs["catch-up-macos"]!;
+    expect(retry.on?.workflow_dispatch?.inputs?.macos_run).toEqual({
+      required: true,
+      type: "string",
+    });
+    expect(job.if).toContain("github.event_name == 'workflow_dispatch'");
+    expect(job.if).toContain("github.event.repository.default_branch");
+    const steps = job.steps!;
+    const wait = steps.findIndex((step) => step.env?.MACOS_RUN === "${{ inputs.macos_run }}");
+    const recover = steps.findIndex((step) => step.run?.endsWith(" recover-macos"));
+    expect(wait).toBeGreaterThanOrEqual(0);
+    expect(recover).toBeGreaterThan(wait);
+    expect(steps[wait]?.if).toBe("github.event_name == 'workflow_dispatch'");
+    expect(steps[wait]?.run).toContain('--jq .status)" == completed');
   });
 
   it("recovers a Mac build only from a dispatch on its published tag", () => {
