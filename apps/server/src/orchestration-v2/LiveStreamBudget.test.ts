@@ -1,9 +1,11 @@
 import { it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
+import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { describe, expect } from "vite-plus/test";
 
@@ -45,6 +47,39 @@ describe("LiveStreamBudget", () => {
         }),
       );
       expect(yield* budget.usage).toEqual({ retainedItems: 0, retainedSerializedBytes: 0 });
+    }),
+  );
+
+  it.effect("waits for a failure-triggered source close before the owner's close returns", () =>
+    Effect.gen(function* () {
+      const budget = yield* makeLiveStreamBudget({ maxItems: 1 });
+      const sourceClosing = yield* Deferred.make<void>();
+      const releaseSource = yield* Deferred.make<void>();
+      const sourceFinished = yield* Deferred.make<void>();
+      const owner = yield* Scope.make();
+      const queue = yield* Queue.unbounded<RetainedLiveItem<{ text: string }>>();
+      yield* Queue.offer(queue, yield* budget.retain({ text: "first" }));
+      const pull = yield* Stream.toPull(
+        budget.deliver(
+          Stream.fromQueue(queue).pipe(
+            Stream.ensuring(
+              Deferred.succeed(sourceClosing, undefined).pipe(
+                Effect.andThen(Deferred.await(releaseSource)),
+                Effect.andThen(Deferred.succeed(sourceFinished, undefined)),
+              ),
+            ),
+          ),
+        ),
+      ).pipe(Scope.provide(owner));
+      yield* pull;
+      yield* budget.retain({ text: "overflow" }).pipe(Effect.result);
+      yield* Deferred.await(sourceClosing);
+      const ownerClose = yield* Scope.close(owner, Exit.void).pipe(Effect.forkChild);
+      yield* Effect.yieldNow;
+      expect(ownerClose.pollUnsafe()).toBeUndefined();
+      yield* Deferred.succeed(releaseSource, undefined);
+      yield* Fiber.join(ownerClose);
+      expect(yield* Deferred.isDone(sourceFinished)).toBe(true);
     }),
   );
 });

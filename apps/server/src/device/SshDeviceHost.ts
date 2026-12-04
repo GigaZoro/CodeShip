@@ -515,6 +515,7 @@ export const make = Effect.fn("SshDeviceHost.make")(function* (
         if (misses >= UNHEALTHY_PROBE_LIMIT) return;
       }
     });
+    // scope-close-awaited: forkIn(parentScope) interrupts and awaits this monitor when the host stops.
     yield* Effect.gen(function* () {
       yield* Effect.raceFirst(child.exitCode.pipe(Effect.ignore), unhealthy);
       if (stopped || connectionScope !== scope) return;

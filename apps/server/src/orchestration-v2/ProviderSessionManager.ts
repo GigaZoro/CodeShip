@@ -2161,6 +2161,7 @@ export const layerWithOptions = (
         scope: Scope.Closeable,
         annotations: { readonly providerSessionId?: ProviderSessionId; readonly reason: string },
       ) {
+        // scope-close-awaited: joined below, and a late close is tracked in lateScopeCloses.
         const closeFiber = yield* Scope.close(scope, Exit.void).pipe(
           Effect.tap(() => Effect.sync(() => scopeWorkspaces.delete(scope))),
           Effect.exit,

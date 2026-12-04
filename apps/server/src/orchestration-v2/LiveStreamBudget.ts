@@ -149,6 +149,8 @@ export const makeLiveStreamBudget = Effect.fn("makeLiveStreamBudget")(function* 
             source.pull = Effect.interrupt;
           }),
         );
+        // scope-close-awaited: forkScoped's finalizer interrupts and awaits this fiber, and the
+        // close inside it is uninterruptible, so the owner's close returns only after it finishes.
         yield* Deferred.await(failed).pipe(
           Effect.catchTags({
             LiveStreamBufferError: (error) =>
