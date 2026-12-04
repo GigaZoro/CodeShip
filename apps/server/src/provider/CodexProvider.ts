@@ -868,6 +868,7 @@ const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(fun
   const processScope = yield* Scope.make();
   let pid: number | undefined;
   // Returning the snapshot must not wait for Codex's own startup work.
+  // scope-close-awaited: the no-pid branch closes inline; the detached close is deliberate, as above.
   yield* Effect.addFinalizer(() =>
     pid === undefined
       ? Scope.close(processScope, Exit.void)
