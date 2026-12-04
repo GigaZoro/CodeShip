@@ -5,7 +5,7 @@ import {
   RouterProvider,
   type AnyRouter,
 } from "@tanstack/react-router";
-import { act as reactAct, createContext, use, type ReactNode } from "react";
+import { act as reactAct, createContext, isValidElement, use, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { vi } from "vite-plus/test";
 import { page, utils, type Locator, type LocatorSelectors } from "vite-plus/test/browser";
@@ -25,6 +25,14 @@ export async function act<T>(callback: () => T | Promise<T>): Promise<T> {
   } finally {
     globalThis.IS_REACT_ACT_ENVIRONMENT = previous;
   }
+}
+
+function sameElement(a: ReactNode, b: ReactNode): boolean {
+  if (!isValidElement(a) || !isValidElement(b) || a.type !== b.type || a.key !== b.key) return false;
+  const left = a.props as Record<string, unknown>;
+  const right = b.props as Record<string, unknown>;
+  const keys = Object.keys(left);
+  return keys.length === Object.keys(right).length && keys.every((key) => Object.is(left[key], right[key]));
 }
 
 export interface RenderOptions {
@@ -85,12 +93,23 @@ export async function render(
     mounted = false;
     await act(() => root.unmount());
   };
+  let current: ReactNode;
+  const show = (next: ReactNode) => {
+    // The compiler memoizes the tree, so this render reaches only the root, never a hook below it.
+    if (sameElement(current, next)) {
+      throw new Error(
+        "rerender() got an element with the same type and shallow-equal props, which re-renders nothing under the React Compiler. Change mocked hook state through mockState() (test/mockState.ts) inside act() instead, and assert that the component saw it.",
+      );
+    }
+    current = next;
+    return act(() => root.render(wrap(next)));
+  };
   const screen: Screen = {
     ...utils.getElementLocatorSelectors(container),
     container,
     locator: page.elementLocator(container),
     router,
-    rerender: (next) => act(() => root.render(wrap(next))),
+    rerender: show,
     unmount,
     async [Symbol.asyncDispose]() {
       try {
@@ -102,7 +121,7 @@ export async function render(
   };
 
   try {
-    await screen.rerender(ui);
+    await show(ui);
   } catch (error) {
     await screen[Symbol.asyncDispose]();
     throw error;

@@ -321,6 +321,12 @@ and runs in headless Chromium with the React Compiler on, like the app. There is
 installs it, and before running browser tests yourself on a new machine or Playwright version, run
 `node apps/web/node_modules/playwright/cli.js install --only-shell chromium`.
 
+Under the compiler, `screen.rerender` with an element of the same type and shallow-equal props
+re-renders nothing below the root, so a test that flips plain mocked state and rerenders can pass
+without testing anything. `render` throws on such a call. Give the mocked hook state from
+`mockState()` (`apps/web/test/mockState.ts`), change it with `set` inside `act`, and assert the
+component showed the change.
+
 TypeScript workspaces typecheck with `tsc`. The `typescript` catalog entry is
 `@tsc-rs/typescript`, the tsc-rs drop-in, with Effect diagnostics, quick fixes, and
 refactors built in. VS Code uses it through `js/ts.tsdk.path` in `.vscode/settings.json`.

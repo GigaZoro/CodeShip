@@ -3,30 +3,15 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
+import { mockState } from "../../../test/mockState";
 import { act, render } from "../../../test/render";
 import { SidebarUpdatePill } from "./SidebarUpdatePill";
 
-const mocks = vi.hoisted(() => {
-  const listeners = new Set<() => void>();
-  return {
-    update: null as DesktopUpdateState | null,
-    hasUpdates: false,
-    subscribe: (listener: () => void) => {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
-    notify: () => {
-      for (const listener of listeners) listener();
-    },
-  };
-});
+const update = mockState<DesktopUpdateState | null>(null);
+const mocks = vi.hoisted(() => ({ hasUpdates: false }));
 vi.mock("../../state/desktopUpdate", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../state/desktopUpdate")>()),
-  useDesktopUpdateState: (await import("react")).useSyncExternalStore.bind(
-    null,
-    mocks.subscribe,
-    () => mocks.update,
-  ),
+  useDesktopUpdateState: () => update.use(),
 }));
 // The pill only renders in the desktop app.
 vi.mock("../../env", async (importOriginal) => ({
@@ -69,17 +54,12 @@ const RELEASE_NOTES: DesktopUpdateState["releaseNotes"] = [
   { version: "0.0.50-nightly.2", items: ["Faster sidebar."], totalItems: 1 },
 ];
 
-function setup(update: DesktopUpdateState | null, { hasUpdates = false } = {}) {
-  mocks.update = update;
+function setup(initial: DesktopUpdateState | null, { hasUpdates = false } = {}) {
+  update.set(initial);
   mocks.hasUpdates = hasUpdates;
 }
 
-function publish(update: DesktopUpdateState | null) {
-  return act(() => {
-    mocks.update = update;
-    mocks.notify();
-  });
-}
+const publish = (next: DesktopUpdateState | null) => act(() => update.set(next));
 
 const releaseNotes = () => document.querySelector('[aria-label="Update release notes"]');
 

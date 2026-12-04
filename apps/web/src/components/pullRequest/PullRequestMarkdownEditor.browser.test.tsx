@@ -1,28 +1,22 @@
+import { mockState } from "../../../test/mockState";
 import { act, render, type Screen } from "../../../test/render";
 import { AuthSourceControlWriteScope, EnvironmentId } from "@t3tools/contracts";
 import { expect, it, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 
-const permissions = vi.hoisted(() => ({
-  allowed: new Set<string>(),
-  listeners: new Set<() => void>(),
-}));
+const permissions = mockState<ReadonlySet<string>>(new Set());
 
 vi.mock(import("~/state/session"), async (original) => {
-  const { useSyncExternalStore } = await import("react");
-  const canWrite = (environmentId: string | null, scope: string) =>
-    scope === AuthSourceControlWriteScope && permissions.allowed.has(environmentId ?? "");
+  const canWrite = (
+    environmentId: string | null,
+    scope: string,
+    allowed: ReadonlySet<string> = permissions.get(),
+  ) => scope === AuthSourceControlWriteScope && allowed.has(environmentId ?? "");
   return {
     ...(await original()),
     readEnvironmentScope: canWrite,
     useEnvironmentScope: (environmentId, scope) =>
-      useSyncExternalStore(
-        (listener) => {
-          permissions.listeners.add(listener);
-          return () => permissions.listeners.delete(listener);
-        },
-        () => canWrite(environmentId, scope),
-      ),
+      permissions.use((allowed) => canWrite(environmentId, scope, allowed)),
   };
 });
 
@@ -33,8 +27,7 @@ const onSave = vi.fn<(next: string) => void>();
 const onCancel = vi.fn<() => void>();
 
 function setup() {
-  permissions.allowed.clear();
-  permissions.listeners.clear();
+  permissions.set(new Set());
   onSave.mockReset();
   onCancel.mockReset();
 }
@@ -66,15 +59,18 @@ const clickSave = (screen: Screen) => act(async () => button(screen, "Save").cli
 
 async function grant(allowed: boolean) {
   await act(async () => {
-    if (allowed) permissions.allowed.add(secondary);
-    else permissions.allowed.delete(secondary);
-    permissions.listeners.forEach((listener) => listener());
+    permissions.set((current) => {
+      const next = new Set(current);
+      if (allowed) next.add(secondary);
+      else next.delete(secondary);
+      return next;
+    });
   });
 }
 
 it("keeps an edited draft through revocation and saves it after access returns without remounting", async () => {
   setup();
-  permissions.allowed.add(secondary);
+  permissions.set(new Set([secondary]));
   await using screen = await openEditor();
   const textarea = screen.container.querySelector("textarea")!;
   await userEvent.clear(textarea);

@@ -9,11 +9,11 @@ import {
   ThreadId,
   type ScheduledTask,
 } from "@t3tools/contracts";
-import { useSyncExternalStore } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
+import { mockState } from "../../../test/mockState";
 import { act, render } from "../../../test/render";
 import { ThreadFolderNameDialogHost } from "../ThreadFolderNameDialog";
 import { ScheduledTasksSettings } from "./ScheduledTasksSettings";
@@ -57,38 +57,22 @@ const threadFamilyRead = {
 };
 
 const state = vi.hoisted(() => ({
-  connected: true,
-  tasksLoaded: true,
   secondary: false,
   checked: false,
   describes: false,
 }));
-// The web build runs the React Compiler, so a memoized form re-renders only when a hook it calls
-// changes. The environment mocks read the connection through this store, as the real hooks
-// subscribe to theirs; a plain flag and a rerender would leave the form showing the old target.
-const connection = vi.hoisted(() => {
-  const listeners = new Set<() => void>();
-  return {
-    subscribe: (listener: () => void) => {
-      listeners.add(listener);
-      return () => {
-        listeners.delete(listener);
-      };
-    },
-    set: (connected: boolean) => {
-      state.connected = connected;
-      for (const listener of listeners) listener();
-    },
-  };
-});
-const useConnected = () => useSyncExternalStore(connection.subscribe, () => state.connected);
+// A memoized form re-renders only when a hook it calls changes, so the environment mocks read
+// the connection through mockState, as the real hooks subscribe to theirs.
+const connection = mockState(true);
+const tasksLoaded = mockState(true);
+const useConnected = () => connection.use();
 const secondaryId = EnvironmentId.make("secondary");
 const permissions = new Map<string, Atom.Writable<boolean>>();
 const savedFolders = Atom.family((_id: EnvironmentId) => Atom.make<ReadonlyArray<string>>([]));
 
 function setup() {
-  state.connected = true;
-  state.tasksLoaded = true;
+  connection.set(true);
+  tasksLoaded.set(true);
   state.secondary = false;
   state.checked = false;
   state.describes = false;
@@ -106,8 +90,8 @@ function environment() {
   return {
     environmentId,
     label: "Laptop",
-    connection: { phase: state.connected ? "connected" : "disconnected" },
-    serverConfig: state.connected
+    connection: { phase: connection.get() ? "connected" : "disconnected" },
+    serverConfig: connection.get()
       ? {
           environment: {
             platform: "linux",
@@ -130,7 +114,7 @@ vi.mock(import("./SettingsScopeContext"), async (original) => {
     return {
       scope: { kind: "all", label: "All", members: [], environmentIds: [environmentId] },
       environments: state.secondary ? [entry, secondaryEnvironment()] : [entry],
-      connectedEnvironments: state.connected
+      connectedEnvironments: connection.get()
         ? state.secondary
           ? [entry, secondaryEnvironment()]
           : [entry]
@@ -182,15 +166,18 @@ vi.mock(import("../../state/threads"), async (original) => {
 // Mirrors the real query: a null request (disconnected environment) has no data.
 vi.mock(import("../../state/query"), async (original) => ({
   ...(await original()),
-  useEnvironmentQuery: ((request: unknown) => ({
+  useEnvironmentQuery: ((request: unknown) => {
+    const loaded = tasksLoaded.use();
+    return {
     data:
       request === null || request === threadFamilyRead
         ? request
-        : { tasks: state.tasksLoaded ? [state.checked ? checkedTask : task] : [] },
+        : { tasks: loaded ? [state.checked ? checkedTask : task] : [] },
     error: null,
     isPending: false,
     refresh: vi.fn(),
-  })) as never,
+  };
+  }) as never,
 }));
 vi.mock(import("../../state/environments"), async (original) => ({
   ...(await original()),
@@ -211,7 +198,7 @@ vi.mock(import("../../hooks/useSettings"), async (original) => ({
 describe("ScheduledTasksSettings", () => {
   it("creates a folder from the empty scheduled tasks list", async () => {
     setup();
-    state.tasksLoaded = false;
+    tasksLoaded.set(false);
     const registry = AtomRegistry.make();
     using _registry = { [Symbol.dispose]: () => registry.dispose() };
     await using screen = await render(
@@ -260,7 +247,7 @@ describe("ScheduledTasksSettings", () => {
 
   it("disables creation without a connected target", async () => {
     setup();
-    state.connected = false;
+    connection.set(false);
     await using screen = await render(<ScheduledTasksSettings />);
     await expect.element(screen.getByRole("button", { name: "New task" })).toBeDisabled();
   });
@@ -342,15 +329,14 @@ describe("ScheduledTasksSettings", () => {
 
   it("keeps an editor the user opened when the linked task loads later", async () => {
     setup();
-    state.tasksLoaded = false;
-    await using screen = await render(<ScheduledTasksSettings taskId={task.id} />);
+    tasksLoaded.set(false);
+    await using _screen = await render(<ScheduledTasksSettings taskId={task.id} />);
     await userEvent.click(page.getByRole("button", { name: "New task" }));
     const dialog = page.getByRole("dialog");
     const name = dialog.getByRole("textbox", { name: "Name" });
     await userEvent.fill(name, "My draft");
 
-    state.tasksLoaded = true;
-    await screen.rerender(<ScheduledTasksSettings taskId={task.id} />);
+    await act(() => tasksLoaded.set(true));
 
     await expect.element(dialog.getByRole("heading", { name: "New task" })).toBeInTheDocument();
     await expect.element(name).toHaveValue("My draft");
