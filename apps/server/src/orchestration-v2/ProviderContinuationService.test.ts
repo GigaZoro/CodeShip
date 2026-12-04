@@ -39,6 +39,7 @@ const delegatedMessageId = MessageId.make("message-provider-continuation-delegat
 const projection = {
   thread: { archivedAt: null, deletedAt: null },
   messages: [],
+  runs: [],
 } as unknown as OrchestrationV2ThreadProjection;
 
 const request = (
