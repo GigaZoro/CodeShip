@@ -83,7 +83,10 @@ const decodePeerCapacity = Schema.decodeUnknownOption(
             Schema.Struct({
               date: Schema.String,
               count: Schema.Number,
-              p50Ms: Schema.NullOr(Schema.Number),
+              below2Min: Schema.Number,
+              below10Min: Schema.Number,
+              atMost30Min: Schema.Number,
+              atMost60Min: Schema.Number,
             }),
           ),
         ),

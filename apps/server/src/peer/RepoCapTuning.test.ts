@@ -1,5 +1,7 @@
 import { assert, describe, it } from "@effect/vitest";
 
+import { countWaitForTurn } from "@t3tools/shared/landingMetrics";
+
 import * as RepoCapTuning from "./RepoCapTuning.ts";
 
 const MINUTE = 60_000;
@@ -10,7 +12,9 @@ const day = (
   freeCheckSlots: number | null,
 ): RepoCapTuning.RepoCapDay => ({
   date,
-  waitForTurnP50Ms: waitForTurnP50Minutes === null ? null : waitForTurnP50Minutes * MINUTE,
+  waitForTurn: countWaitForTurn(
+    waitForTurnP50Minutes === null ? [] : [waitForTurnP50Minutes * MINUTE],
+  ),
   freeCheckSlots,
 });
 
@@ -198,27 +202,35 @@ describe("RepoCapTuning.adoptFleetDecision", () => {
   });
 });
 
-describe("RepoCapTuning.fleetWaitForTurnP50Ms", () => {
-  it("weights each machine's p50 by the attempts that waited", () => {
-    assert.strictEqual(
-      RepoCapTuning.fleetWaitForTurnP50Ms([
-        { count: 1, p50Ms: 40 * MINUTE },
-        { count: 9, p50Ms: 5 * MINUTE },
-      ]),
-      5 * MINUTE,
+describe("RepoCapTuning.poolWaitForTurn", () => {
+  const hostA = countWaitForTurn([1, 1, 100].map((minutes) => minutes * MINUTE));
+  const hostB = countWaitForTurn([100, 100].map((minutes) => minutes * MINUTE));
+
+  it("pools to the median of all waits, where each host's own median would say 1 minute", () => {
+    // A's p50 is 1 minute and B's 100; a count-weighted median of those would pick 1. The pooled p50 is 100.
+    const pooled = RepoCapTuning.poolWaitForTurn([hostA, hostB]);
+    assert.deepStrictEqual(pooled, {
+      count: 5,
+      below2Min: 2,
+      below10Min: 2,
+      atMost30Min: 2,
+      atMost60Min: 2,
+    });
+    assert.isFalse(pooled.below10Min >= Math.ceil(pooled.count / 2));
+    const state = RepoCapTuning.stepRepoCap(
+      { cap: 6, decidedDate: null },
+      { date: "2026-11-26", waitForTurn: pooled, freeCheckSlots: 6 },
+      "2026-11-27",
     );
-    assert.strictEqual(
-      RepoCapTuning.fleetWaitForTurnP50Ms([
-        { count: 6, p50Ms: 40 * MINUTE },
-        { count: 4, p50Ms: 5 * MINUTE },
-      ]),
-      40 * MINUTE,
-    );
+    assert.strictEqual(state.cap, 4);
   });
 
-  it("is null when no machine waited that day", () => {
-    assert.isNull(RepoCapTuning.fleetWaitForTurnP50Ms([]));
-    assert.isNull(RepoCapTuning.fleetWaitForTurnP50Ms([{ count: 0, p50Ms: null }]));
+  it("changes only who is covered when a host is offline", () => {
+    assert.deepStrictEqual(RepoCapTuning.poolWaitForTurn([hostB]), countWaitForTurn([6e6, 6e6]));
+  });
+
+  it("is empty when no machine waited that day", () => {
+    assert.strictEqual(RepoCapTuning.poolWaitForTurn([]).count, 0);
   });
 });
 

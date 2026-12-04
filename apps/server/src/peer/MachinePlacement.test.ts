@@ -1,4 +1,5 @@
 import { assert, describe, it } from "@effect/vitest";
+import { countWaitForTurn } from "@t3tools/shared/landingMetrics";
 import { EnvironmentId, NodeId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { RepositoryIdentity } from "@t3tools/contracts/environment";
 import type { OrchestrationV2AppThread } from "@t3tools/contracts/orchestrationV2";
@@ -620,7 +621,10 @@ describe("MachinePlacement.readLocalCapacity", () => {
           "github.com/example/repo": { cap: 6, decidedDate: "2026-11-29" },
         },
         landingWaitForTurnByRepo: {
-          "github.com/example/repo": { date: "2026-11-29", count: 3, p50Ms: 90_000 },
+          "github.com/example/repo": {
+            date: "2026-11-29",
+            ...countWaitForTurn([90_000, 90_000, 90_000]),
+          },
         },
       };
       const capacity = yield* MachinePlacement.readLocalCapacity({

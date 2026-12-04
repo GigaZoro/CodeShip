@@ -1,5 +1,6 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
+import { countWaitForTurn } from "@t3tools/shared/landingMetrics";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -97,7 +98,7 @@ it.layer(NodeServices.layer)("RepoCapTuner", (it) => {
               targetKeys: KEYS,
               workspaceRoot: "/work/repo",
               // A late report for an older day must not count toward yesterday.
-              peerDays: [{ date: "2026-11-01", count: 50, p50Ms: 90 * MINUTE }],
+              peerDays: [{ date: "2026-11-01", ...countWaitForTurn(Array(50).fill(90 * MINUTE)) }],
               peerDecisions: [],
               fleetFreeCheckSlots: slots + admission,
             });
@@ -119,8 +120,8 @@ it.layer(NodeServices.layer)("RepoCapTuner", (it) => {
             [KEYS[1]!]: { cap: 3, decidedDate: "2026-11-26" },
           },
           landingWaitForTurnByRepo: {
-            [KEYS[0]!]: { date: "2026-11-26", count: 1, p50Ms: 40 * MINUTE },
-            [KEYS[1]!]: { date: "2026-11-26", count: 1, p50Ms: 40 * MINUTE },
+            [KEYS[0]!]: { date: "2026-11-26", ...countWaitForTurn([40 * MINUTE]) },
+            [KEYS[1]!]: { date: "2026-11-26", ...countWaitForTurn([40 * MINUTE]) },
           },
         });
       }),
@@ -144,7 +145,7 @@ it.layer(NodeServices.layer)("RepoCapTuner", (it) => {
         const cap = yield* tuner.stepIfDue({
           targetKeys: KEYS,
           workspaceRoot: "/work/repo",
-          peerDays: [{ date: "2026-11-20", count: 9, p50Ms: 2 * MINUTE }],
+          peerDays: [{ date: "2026-11-20", ...countWaitForTurn(Array(9).fill(2 * MINUTE)) }],
           peerDecisions: [],
           fleetFreeCheckSlots: 4,
         });

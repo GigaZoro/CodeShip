@@ -1,5 +1,9 @@
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
-import { aggregateLandings } from "@t3tools/shared/landingMetrics";
+import {
+  aggregateLandings,
+  countWaitForTurn,
+  type WaitForTurnCounts,
+} from "@t3tools/shared/landingMetrics";
 import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -20,10 +24,8 @@ const LANDING_RECORD_FILES = ["landings.1.jsonl", "landings.jsonl"] as const;
 const GIT_COMMON_DIR_TIMEOUT_MS = 5_000;
 
 /** One UTC day of this machine's landing-turn waits for a repository. */
-export interface LandingDayWait {
+export interface LandingDayWait extends WaitForTurnCounts {
   readonly date: string;
-  readonly count: number;
-  readonly p50Ms: number | null;
 }
 
 const RepoCapEntry = Schema.Struct({
@@ -86,7 +88,7 @@ const utcDates = Effect.gen(function* () {
   };
 });
 
-const noWait = (date: string): LandingDayWait => ({ date, count: 0, p50Ms: null });
+const noWait = (date: string): LandingDayWait => ({ date, ...countWaitForTurn([]) });
 
 const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
@@ -177,8 +179,7 @@ const make = Effect.gen(function* () {
     );
     const day = aggregateLandings(texts).days.find((entry) => entry.date === date);
     if (day === undefined) return noWait(date);
-    const { count, p50Ms } = day.phases.waitForTurn;
-    return { date, count, p50Ms } satisfies LandingDayWait;
+    return { date, ...day.waitForTurnCounts } satisfies LandingDayWait;
   });
 
   // Landing records change at most by appends; yesterday's numbers are read once per repository a day.
@@ -229,12 +230,14 @@ const make = Effect.gen(function* () {
         Effect.gen(function* () {
           const entry = entryFor(input.targetKeys);
           const adopted = RepoCapTuning.adoptFleetDecision(entry, input.peerDecisions);
+          const yesterdayReports = [
+            local,
+            ...input.peerDays.filter((peer) => peer.date === yesterday),
+          ];
+          const reporting = yesterdayReports.filter((report) => report.count > 0).length;
           const day: RepoCapTuning.RepoCapDay = {
             date: yesterday,
-            waitForTurnP50Ms: RepoCapTuning.fleetWaitForTurnP50Ms([
-              local,
-              ...input.peerDays.filter((peer) => peer.date === yesterday),
-            ]),
+            waitForTurn: RepoCapTuning.poolWaitForTurn(yesterdayReports),
             freeCheckSlots: entry.slots?.date === yesterday ? entry.slots.min : null,
           };
           // Yesterday's slot minimum is read above, before today's first sample replaces it.
@@ -260,7 +263,9 @@ const make = Effect.gen(function* () {
                 from: entry.cap,
                 to: next.cap,
                 adoptedFromPeer: adopted !== entry,
-                waitForTurnP50Ms: day.waitForTurnP50Ms,
+                waitForTurnCount: day.waitForTurn.count,
+                waitForTurnBelow10Min: day.waitForTurn.below10Min,
+                machinesReporting: reporting,
                 freeCheckSlots: day.freeCheckSlots,
                 overridden: override !== null,
               }),

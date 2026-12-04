@@ -12,6 +12,38 @@ export const REPORTED_PHASES = [
 ] as const;
 export type LandingPhase = (typeof REPORTED_PHASES)[number];
 
+/** The wait lengths the fleet's cap tuning decides on, in minutes: the one source for the tuner and the counts below. */
+export const WAIT_FOR_TURN_THRESHOLD_MINUTES = {
+  fastRaise: 2,
+  raise: 10,
+  lower: 30,
+  fastLower: 60,
+} as const;
+
+/**
+ * Counts of waits by threshold, which add across machines where medians cannot: the pooled nearest-rank p50 is
+ * below a threshold exactly when `below` reaches ceil(count / 2), and above it when `atMost` stays under that.
+ */
+export interface WaitForTurnCounts {
+  readonly count: number;
+  readonly below2Min: number;
+  readonly below10Min: number;
+  readonly atMost30Min: number;
+  readonly atMost60Min: number;
+}
+
+export const countWaitForTurn = (waitsMs: ReadonlyArray<number>): WaitForTurnCounts => {
+  const minutes = WAIT_FOR_TURN_THRESHOLD_MINUTES;
+  const where = (test: (ms: number) => boolean) => waitsMs.filter(test).length;
+  return {
+    count: waitsMs.length,
+    below2Min: where((ms) => ms < minutes.fastRaise * 60_000),
+    below10Min: where((ms) => ms < minutes.raise * 60_000),
+    atMost30Min: where((ms) => ms <= minutes.lower * 60_000),
+    atMost60Min: where((ms) => ms <= minutes.fastLower * 60_000),
+  };
+};
+
 // A check that failed before the wait or under the turn; the time spent on that attempt is lost.
 const FAILED_CHECK_STATUSES = new Set(["check-failed", "windows-check-failed"]);
 
@@ -42,6 +74,8 @@ export interface DayMetrics {
     readonly rate: number | null;
   };
   readonly phases: Readonly<Record<LandingPhase, PhaseStats>>;
+  /** The day's waitForTurn samples as threshold counts, for pooling across machines. */
+  readonly waitForTurnCounts: WaitForTurnCounts;
 }
 
 export interface LandingMetrics {
@@ -140,6 +174,11 @@ function summarizeDay(date: string, records: ReadonlyArray<LandingRecord>): DayM
     },
     speculative: { ran: speculated.length, reused, rate: ratio(reused, speculated.length) },
     phases,
+    waitForTurnCounts: countWaitForTurn(
+      records.flatMap((record) =>
+        record.phases.waitForTurn === undefined ? [] : [record.phases.waitForTurn],
+      ),
+    ),
   };
 }
 

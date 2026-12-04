@@ -1277,14 +1277,17 @@ export const OrchestratorMcpMachineCapacity = Schema.Struct({
   repoCapDecisionByRepo: Schema.optional(
     Schema.Record(Schema.String, Schema.Struct({ cap: PositiveInt, decidedDate: Schema.String })),
   ),
-  /** Yesterday's (UTC) local landing-turn wait per repository key, for the fleet's cap tuning. */
+  /** Yesterday's (UTC) local landing-turn waits per repository key as threshold counts, which pool exactly across machines. */
   landingWaitForTurnByRepo: Schema.optional(
     Schema.Record(
       Schema.String,
       Schema.Struct({
         date: Schema.String,
         count: NonNegativeInt,
-        p50Ms: Schema.NullOr(Schema.Finite),
+        below2Min: NonNegativeInt,
+        below10Min: NonNegativeInt,
+        atMost30Min: NonNegativeInt,
+        atMost60Min: NonNegativeInt,
       }),
     ),
   ),

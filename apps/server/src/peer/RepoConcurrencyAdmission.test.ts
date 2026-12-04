@@ -1,4 +1,5 @@
 import { assert, describe, it } from "@effect/vitest";
+import { countWaitForTurn } from "@t3tools/shared/landingMetrics";
 import { EnvironmentId, NodeId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { RepositoryIdentity } from "@t3tools/contracts/environment";
 import type { OrchestrationV2AppThread } from "@t3tools/contracts/orchestrationV2";
@@ -1298,7 +1299,7 @@ describe("RepoConcurrencyAdmission.check", () => {
           archivedAt: null,
         } as unknown as OrchestrationV2AppThread;
         const threadIds = [1, 2, 3, 4].map((index) => ThreadId.make(`thread:tuned-${index}`));
-        const yesterday = { date: "2026-11-29", count: 2, p50Ms: 120_000 };
+        const yesterday = { date: "2026-11-29", ...countWaitForTurn([120_000, 120_000]) };
         const decision = { cap: 5, decidedDate: "2026-11-29" };
         const stepInputs: Array<RepoCapTuner.RepoCapStepInput> = [];
         const tuner = (cap: number) =>

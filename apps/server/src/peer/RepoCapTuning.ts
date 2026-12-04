@@ -1,3 +1,5 @@
+import type { WaitForTurnCounts } from "@t3tools/shared/landingMetrics";
+
 /**
  * Derives the per-repository implementation cap from the fleet's landing metrics (AB#8051).
  * Pure: the caller supplies one completed day of fleet numbers and the stored state.
@@ -7,21 +9,18 @@ export const REPO_CAP_MIN = 3;
 export const REPO_CAP_MAX = 8;
 export const REPO_CAP_INITIAL = 4;
 export const REPO_IMPLEMENTATION_CAP_ENV = "T3CODE_REPO_IMPLEMENTATION_CAP";
-const RAISE_BELOW_WAIT_FOR_TURN_MS = 10 * 60_000;
-const LOWER_ABOVE_WAIT_FOR_TURN_MS = 30 * 60_000;
+
 const RAISE_MIN_FREE_CHECK_SLOTS = 2;
 // Move faster when sustained spare capacity or a long queue makes the daily signal clear.
-const FAST_RAISE_BELOW_WAIT_FOR_TURN_MS = 2 * 60_000;
 const FAST_RAISE_MIN_FREE_CHECK_SLOTS = 4;
-const FAST_LOWER_ABOVE_WAIT_FOR_TURN_MS = 60 * 60_000;
 const FAST_STEP = 2;
 
 /** One completed UTC day of fleet landing numbers. */
 export interface RepoCapDay {
   /** YYYY-MM-DD, the `date` of the landing-metrics report's day. */
   readonly date: string;
-  /** Fleet p50 of the landing-turn wait; null when no attempt waited that day. */
-  readonly waitForTurnP50Ms: number | null;
+  /** The fleet's pooled landing-turn waits as threshold counts; `count` 0 when no attempt waited that day. */
+  readonly waitForTurn: WaitForTurnCounts;
   /** Fewest free check slots seen fleet-wide that day; null when none was sampled. */
   readonly freeCheckSlots: number | null;
 }
@@ -53,21 +52,14 @@ export function stepRepoCap(state: RepoCapState, day: RepoCapDay, today: string)
   if (day.date >= today) return state;
   if (state.decidedDate !== null && day.date <= state.decidedDate) return state;
   const cap = clampRepoCap(state.cap);
-  const wait = day.waitForTurnP50Ms;
+  const { count, below2Min, below10Min, atMost30Min, atMost60Min } = day.waitForTurn;
+  const half = Math.ceil(count / 2);
   const slots = day.freeCheckSlots;
   let next = cap;
-  if (
-    wait !== null &&
-    wait < RAISE_BELOW_WAIT_FOR_TURN_MS &&
-    slots !== null &&
-    slots >= RAISE_MIN_FREE_CHECK_SLOTS
-  ) {
-    next +=
-      wait < FAST_RAISE_BELOW_WAIT_FOR_TURN_MS && slots >= FAST_RAISE_MIN_FREE_CHECK_SLOTS
-        ? FAST_STEP
-        : 1;
-  } else if (wait !== null && wait > LOWER_ABOVE_WAIT_FOR_TURN_MS) {
-    next -= wait > FAST_LOWER_ABOVE_WAIT_FOR_TURN_MS ? FAST_STEP : 1;
+  if (count > 0 && below10Min >= half && slots !== null && slots >= RAISE_MIN_FREE_CHECK_SLOTS) {
+    next += below2Min >= half && slots >= FAST_RAISE_MIN_FREE_CHECK_SLOTS ? FAST_STEP : 1;
+  } else if (count > 0 && atMost30Min < half) {
+    next -= atMost60Min < half ? FAST_STEP : 1;
   }
   return { cap: clampRepoCap(next), decidedDate: day.date };
 }
@@ -97,26 +89,17 @@ export function adoptFleetDecision(
 }
 
 /**
- * Fleet p50 of one day's waitForTurn from each machine's report: the median of the machines' p50s, each weighted
- * by how many attempts waited there. Exact with one machine; with several it approximates the pooled median,
- * which the reports cannot give since they carry no samples.
+ * Pools one day's waitForTurn counts from every machine that reported. Counts add where medians do not, so a
+ * machine that is offline changes who is covered, never what the covered machines' waits were.
  */
-export function fleetWaitForTurnP50Ms(
-  machines: ReadonlyArray<{ readonly count: number; readonly p50Ms: number | null }>,
-): number | null {
-  const weighted = machines
-    .flatMap((machine) =>
-      machine.p50Ms !== null && machine.count > 0
-        ? [{ p50Ms: machine.p50Ms, count: machine.count }]
-        : [],
-    )
-    .toSorted((a, b) => a.p50Ms - b.p50Ms);
-  const total = weighted.reduce((sum, machine) => sum + machine.count, 0);
-  if (total === 0) return null;
-  let seen = 0;
-  for (const machine of weighted) {
-    seen += machine.count;
-    if (seen * 2 >= total) return machine.p50Ms;
+export function poolWaitForTurn(machines: ReadonlyArray<WaitForTurnCounts>): WaitForTurnCounts {
+  const total = { count: 0, below2Min: 0, below10Min: 0, atMost30Min: 0, atMost60Min: 0 };
+  for (const machine of machines) {
+    total.count += machine.count;
+    total.below2Min += machine.below2Min;
+    total.below10Min += machine.below10Min;
+    total.atMost30Min += machine.atMost30Min;
+    total.atMost60Min += machine.atMost60Min;
   }
-  return null;
+  return total;
 }
