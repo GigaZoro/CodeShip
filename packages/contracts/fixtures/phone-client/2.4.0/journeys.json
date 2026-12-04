@@ -1,0 +1,105 @@
+{
+  "appVersion": "2.4.0",
+  "recordedFrom": "wire shapes of mobile 2.4.0 (T3CODE_MOBILE_VERSION default in apps/mobile/app.config.ts); sanitized, no tokens or PII",
+  "journeys": [
+    {
+      "name": "pair: exchange the one-time credential",
+      "journey": "pair",
+      "schema": "AuthBrowserSessionRequest",
+      "payload": { "credential": "SANITIZED-ONE-TIME-CREDENTIAL" }
+    },
+    {
+      "name": "pair: server accepts and grants a bearer session",
+      "journey": "pair",
+      "schema": "AuthBrowserSessionResult",
+      "payload": {
+        "authenticated": true,
+        "scopes": ["orchestration:read", "orchestration:operate"],
+        "sessionMethod": "bearer-access-token",
+        "expiresAt": "2030-01-01T00:00:00.000Z"
+      }
+    },
+    {
+      "name": "reconnect: session state read",
+      "journey": "reconnect",
+      "schema": "AuthSessionState",
+      "payload": {
+        "authenticated": true,
+        "auth": {
+          "policy": "remote-reachable",
+          "bootstrapMethods": ["one-time-token"],
+          "sessionMethods": ["bearer-access-token"],
+          "sessionCookieName": "t3_session"
+        },
+        "scopes": ["orchestration:read", "orchestration:operate"],
+        "sessionMethod": "bearer-access-token"
+      }
+    },
+    {
+      "name": "alert: device registration for approval notifications",
+      "journey": "alert",
+      "schema": "RelayDeviceRegistrationRequest",
+      "payload": {
+        "deviceId": "device-sanitized",
+        "label": "Phone",
+        "platform": "ios",
+        "iosMajorVersion": 18,
+        "appVersion": "2.4.0",
+        "preferences": {
+          "liveActivitiesEnabled": true,
+          "notificationsEnabled": true,
+          "notifyOnApproval": true,
+          "notifyOnInput": true,
+          "notifyOnCompletion": true,
+          "notifyOnFailure": true
+        }
+      }
+    },
+    {
+      "name": "alert: live activity snapshot with nothing running",
+      "journey": "alert",
+      "schema": "RelayAgentActivitySnapshotResponse",
+      "payload": { "aggregate": null }
+    },
+    {
+      "name": "approve: accept the pending command approval",
+      "journey": "approve",
+      "schema": "OrchestrationV2Command",
+      "payload": {
+        "type": "runtime-request.respond",
+        "commandId": "phone-approve",
+        "threadId": "thread:phone-client",
+        "requestId": "request:phone-approval",
+        "decision": "accept"
+      }
+    },
+    {
+      "name": "deny: decline the pending command approval",
+      "journey": "deny",
+      "schema": "OrchestrationV2Command",
+      "payload": {
+        "type": "runtime-request.respond",
+        "commandId": "phone-deny",
+        "threadId": "thread:phone-client",
+        "requestId": "request:phone-denial",
+        "decision": "decline"
+      }
+    },
+    {
+      "name": "project action: send a message to a thread",
+      "journey": "project-action",
+      "schema": "OrchestrationV2Command",
+      "payload": {
+        "type": "message.dispatch",
+        "commandId": "phone-send",
+        "createdBy": "user",
+        "creationSource": "mobile",
+        "threadId": "thread:phone-client",
+        "messageId": "message:phone-send",
+        "text": "Run the tests",
+        "attachments": [],
+        "dispatchMode": { "type": "queue_after_active" }
+      }
+    }
+  ]
+}

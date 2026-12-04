@@ -1181,6 +1181,8 @@ export const ignoredInputs = Effect.fn("checkChanged.ignoredInputs")(function* (
     catch: (cause) => `check:changed cannot enumerate inputs under ${root}: ${String(cause)}`,
   });
 });
+const PHONE_CLIENT_WIRE_PATH =
+  /^(packages\/(contracts|client-runtime)\/(src|fixtures)\/|apps\/server\/src\/(ws|orchestration-v2\/Orchestrator)\.ts$)/;
 // Directories `scripts/i18n-catalog.ts` reads messages from.
 const TRANSLATED_SOURCE = /^(apps\/(web|mobile|desktop)|packages\/(client-runtime|shared))\/src\//;
 // The render scenarios mount most of the web client, so any of its source or the harness can move a budget.
@@ -2634,6 +2636,12 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
   for (const test of docReaderTests(files)) tests.add(test);
   // It reads files other than the ones beside it, so no changed file selects it.
   if (affected.includes("t3")) tests.add("apps/server/src/provider/AgentContextBudget.test.ts");
+  // The released phone build keeps speaking the old wire format, and its fixtures sit beside no
+  // production file the change touches, so these paths select its replay tests by name.
+  if (files.some((file) => PHONE_CLIENT_WIRE_PATH.test(file))) {
+    tests.add("packages/contracts/src/phoneClientCompat.test.ts");
+    tests.add("apps/server/src/orchestration-v2/SteeringCompletion.integration.test.ts");
+  }
   yield* requireOnDisk(tests);
   // A test the change deletes has nothing to run.
   const { vitestTests: selectedTests, nodeTests } = splitTests(

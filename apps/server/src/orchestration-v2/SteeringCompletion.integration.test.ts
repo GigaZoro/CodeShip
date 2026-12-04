@@ -1,3 +1,6 @@
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+import * as NodeURL from "node:url";
 import { assert, it } from "@effect/vitest";
 import * as TestClock from "effect/testing/TestClock";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -34,8 +37,9 @@ import {
   ComposerContextId,
 } from "@t3tools/contracts/composerContext";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
-import type {
-  OrchestrationV2DomainEvent,
+import {
+  OrchestrationV2Command,
+  type OrchestrationV2DomainEvent,
   OrchestrationV2Run,
 } from "@t3tools/contracts/orchestrationV2";
 import { USER_STOP_REASON } from "./runInterruptResult.ts";
@@ -52,6 +56,7 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as Result from "effect/Result";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import { DispatchModeLimit } from "./DispatchModeLimit.ts";
@@ -5889,4 +5894,88 @@ it.effect(
         }).pipe(Effect.provide(layer));
       }),
     ),
+);
+
+// The phone installed from the released build keeps sending these commands whatever the server
+// becomes, so each recorded one must still decode and still do its job (packages/contracts/fixtures).
+const phoneClientCommands = (() => {
+  const root = NodePath.join(
+    NodePath.dirname(NodeURL.fileURLToPath(import.meta.url)),
+    "../../../../packages/contracts/fixtures/phone-client",
+  );
+  const byJourney = new Map<string, OrchestrationV2Command>();
+  for (const version of NodeFS.readdirSync(root).toSorted()) {
+    const file = JSON.parse(NodeFS.readFileSync(NodePath.join(root, version, "journeys.json"), "utf8"));
+    for (const entry of file.journeys as ReadonlyArray<{
+      journey: string;
+      schema: string;
+      payload: unknown;
+    }>) {
+      if (entry.schema !== "OrchestrationV2Command") continue;
+      byJourney.set(
+        entry.journey,
+        Schema.decodeUnknownSync(OrchestrationV2Command)(entry.payload),
+      );
+    }
+  }
+  return byJourney;
+})();
+
+it.effect("replays the released phone's approve, deny and send against the server", () =>
+  Effect.gen(function* () {
+    const { started, layer, startFirstTurn } = yield* nextTurnSelectionHarness("phone-client");
+    yield* Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const threadId = yield* startFirstTurn;
+      const now = yield* DateTime.now;
+      const session = (yield* orchestrator.getThreadProjection(threadId)).providerSessions[0]!;
+      const approve = phoneClientCommands.get("approve");
+      const deny = phoneClientCommands.get("deny");
+      const send = phoneClientCommands.get("project-action");
+      assert.ok(approve?.type === "runtime-request.respond");
+      assert.ok(deny?.type === "runtime-request.respond");
+      assert.ok(send?.type === "message.dispatch");
+      assert.equal(approve.threadId, threadId);
+      yield* (yield* EventSink.EventSinkV2).write({
+        events: [approve, deny].map((command) => ({
+          id: EventId.make(`seed:${command.requestId}`),
+          type: "runtime-request.updated" as const,
+          threadId,
+          occurredAt: now,
+          payload: {
+            id: command.requestId,
+            nodeId: started[0]!.rootNodeId,
+            providerTurnId: null,
+            nativeRequestRef: null,
+            kind: "command" as const,
+            status: "pending" as const,
+            responseCapability: { type: "live" as const, providerSessionId: session.id },
+            createdAt: now,
+            resolvedAt: null,
+          },
+        })),
+      });
+
+      for (const command of [approve, deny]) {
+        yield* orchestrator.dispatch(command);
+        const request = (yield* orchestrator.getThreadProjection(threadId)).runtimeRequests.find(
+          (row) => row.id === command.requestId,
+        );
+        assert.equal(request?.status, "resolved", `${command.commandId} resolves its request`);
+        const effects = yield* outbox.listByCommandId(command.commandId);
+        assert.deepEqual(
+          effects.map((effect) => effect.request.type),
+          ["runtime-request.respond"],
+          `${command.commandId} hands its decision to the waiting run`,
+        );
+      }
+
+      yield* orchestrator.dispatch(send);
+      const sent = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+        (run) => run.userMessageId === send.messageId,
+      );
+      assert.equal(sent?.status, "queued");
+    }).pipe(Effect.provide(layer));
+  }),
 );
