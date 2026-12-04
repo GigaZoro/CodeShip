@@ -108,6 +108,40 @@ const findSigningJobViolations = (candidate: typeof Workflow.Type): Array<string
 };
 
 describe("desktop release build", () => {
+  it.skipIf(isWindowsHost)("selects a compatible SDK when macOS defaults to an older Xcode", () => {
+    const sdkIndex = build.steps.findIndex((step) => step.name === "Select macOS build SDK");
+    const stage = extractPackagerCalls("build", build).find((call) => call.kind === "desktop");
+    expect(sdkIndex).toBeGreaterThanOrEqual(0);
+    expect(sdkIndex).toBeLessThan(stage!.index);
+    const step = build.steps[sdkIndex]!;
+    expect(step.if).toBe("inputs.platform == 'mac'");
+
+    const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-release-sdk-"));
+    try {
+      const developerDir = NodePath.join(root, "Xcode_26.3.app", "Contents", "Developer");
+      const githubEnv = NodePath.join(root, "github-env");
+      NodeFS.mkdirSync(developerDir, { recursive: true });
+      const selection = runOf(step).replace("/Applications/", '"$TEST_APPLICATIONS"/');
+      const script = [
+        'xcrun() { if [[ -n "${DEVELOPER_DIR:-}" ]]; then echo 26.2; else echo 15.5; fi; }',
+        selection,
+      ].join("\n");
+      const result = NodeChildProcess.spawnSync("bash", ["-c", script], {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          DEVELOPER_DIR: "",
+          GITHUB_ENV: githubEnv,
+          TEST_APPLICATIONS: root,
+        },
+      });
+      expect(result.status, result.stderr).toBe(0);
+      expect(NodeFS.readFileSync(githubEnv, "utf8")).toBe(`DEVELOPER_DIR=${developerDir}\n`);
+    } finally {
+      NodeFS.rmSync(root, { force: true, recursive: true });
+    }
+  });
+
   it("isolates signing secrets to a dedicated sign job separate from build and verify", () => {
     expect(build).toBeDefined();
     expect(sign).toBeDefined();

@@ -584,6 +584,32 @@ jobs:
           name: cli-linux-${{ inputs.arch }}
           path: wsl-runtime
 
+      # The Apple Speech helper needs the macOS 26 SDK. A macOS 15 runner
+      # can have that SDK installed while still defaulting to Xcode 16.
+      - name: Select macOS build SDK
+        if: inputs.platform == 'mac'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk_version() {
+            xcrun --sdk macosx --show-sdk-version
+          }
+          if sdk="$(sdk_version)" && [[ "${sdk%%.*}" -ge 26 ]]; then
+            echo "Using the default macOS SDK $sdk."
+            exit 0
+          fi
+          for xcode in /Applications/Xcode_*.app; do
+            developer_dir="$xcode/Contents/Developer"
+            [[ -d "$developer_dir" ]] || continue
+            if sdk="$(DEVELOPER_DIR="$developer_dir" sdk_version)" && [[ "${sdk%%.*}" -ge 26 ]]; then
+              echo "Using macOS SDK $sdk from $xcode."
+              printf 'DEVELOPER_DIR=%s\n' "$developer_dir" >> "$GITHUB_ENV"
+              exit 0
+            fi
+          done
+          echo "::error::The desktop build requires macOS SDK 26 or newer for Apple Speech."
+          exit 1
+
       - name: Stage desktop artifact
         shell: bash
         env:
