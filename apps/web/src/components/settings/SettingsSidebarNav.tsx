@@ -17,6 +17,7 @@ import {
   GaugeIcon,
   GitBranchIcon,
   GlobeIcon,
+  InfoIcon,
   MessageSquareTextIcon,
   MessagesSquareIcon,
   PanelsTopLeftIcon,
@@ -34,6 +35,7 @@ import {
 import { resolveEventKeys } from "@t3tools/shared/keybindings";
 import { useLocation, useNavigate } from "@tanstack/react-router";
 
+import { APP_VERSION } from "../../branding";
 import { useMediaQuery } from "../../hooks/useMediaQuery";
 import { cn } from "../../lib/utils";
 import { useEnvironments } from "../../state/environments";
@@ -55,6 +57,8 @@ import {
   isSettingsPageSearchItem,
   searchSettings,
   revealSettingsSearchTarget,
+  searchableSetting,
+  settingsSearchItemPage,
   settingsNavGroups,
   SETTINGS_SEARCH_APP_PAGES,
   SETTINGS_SECTION_LABELS,
@@ -262,14 +266,17 @@ export function SettingsSidebarNav({
         : navigate({ to: item.to }));
       return;
     }
-    const targetId = item.targetId ?? item.id;
+    openSettingsTarget(item.to, item.targetId ?? item.id);
+  };
+
+  const openSettingsTarget = (to: SettingsPath, targetId: string) => {
     revealSettingsSearchTarget(targetId);
-    if (pathname === item.to && currentHash.replace(/^#/, "") === targetId) {
+    if (pathname === to && currentHash.replace(/^#/, "") === targetId) {
       scrollToSettingsTarget(targetId);
       return;
     }
     void navigate({
-      to: item.to,
+      to,
       hash: targetId,
       replace: true,
       hashScrollIntoView: false,
@@ -505,6 +512,22 @@ export function SettingsSidebarNav({
         </SidebarGroup>
       </SidebarContent>
       <SidebarFooter className="max-md:hidden">
+        <SidebarMenu>
+          <SidebarMenuItem>
+            <SidebarMenuButton
+              size="sm"
+              onClick={() =>
+                openSettingsTarget(
+                  settingsSearchItemPage("app-version"),
+                  searchableSetting("app-version").id,
+                )
+              }
+            >
+              <InfoIcon />
+              <span className="truncate">{t("Version {version}", { version: APP_VERSION })}</span>
+            </SidebarMenuButton>
+          </SidebarMenuItem>
+        </SidebarMenu>
         <Suspense fallback={null}>
           <T3ConnectSidebarSignIn />
         </Suspense>

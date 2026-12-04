@@ -3,6 +3,7 @@ import { activateLanguage } from "@t3tools/shared/i18n";
 import { expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
+import { APP_VERSION } from "../../branding";
 import { act, render } from "../../../test/render";
 import { SettingsTestWorkspace } from "./settingsTestWorkspace";
 import { SidebarProvider } from "../ui/sidebar";
@@ -165,4 +166,21 @@ it("renders the real Ukrainian catalog and searches in either language", async (
     await search.fill(query);
     await expect.element(page.getByRole("option", { name: /Тема/ })).toBeVisible();
   }
+});
+
+it("shows the app version and opens its row in Maintenance", async () => {
+  await using screen = await render(
+    <SidebarProvider defaultOpen>
+      <SettingsSidebarNav pathname="/settings/general" />
+    </SidebarProvider>,
+    { router: "/settings/general" },
+  );
+  const version = page.getByRole("button", { name: `Version ${APP_VERSION}`, exact: true });
+  await expect.element(version).toBeVisible();
+
+  await version.click();
+  await vi.waitFor(() => {
+    expect(screen.router?.state.location.pathname).toBe("/settings/maintenance");
+    expect(screen.router?.state.location.hash).toBe("app-version");
+  });
 });
