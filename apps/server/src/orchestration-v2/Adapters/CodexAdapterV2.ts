@@ -86,6 +86,7 @@ import {
 } from "../../provider/codexUsageLimits.ts";
 import { SKILL_MENTION_PATTERN } from "@t3tools/shared/composerInlineTokens";
 import { AgentScope } from "@t3tools/shared/AgentScope";
+import { makeToolStepTracker, type ToolStepTracker } from "@t3tools/shared/ToolStepTracker";
 import { CHATGPT_APP_CAP_CODE } from "@t3tools/shared/usageLimits";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { endingWindowsTrees } from "@t3tools/shared/windowsProcessTree";
@@ -760,6 +761,16 @@ function codexNativeItemRef(nativeItemId: string) {
     nativeId: nativeItemId,
     strength: "strong" as const,
   };
+}
+
+function providerStepIdFor(
+  context: Pick<ActiveCodexTurnContext, "toolSteps" | "providerTurnId">,
+  nativeItemId: string,
+  settled: boolean,
+): string {
+  const step = `${context.providerTurnId}:${context.toolSteps.stepFor(nativeItemId)}`;
+  if (settled) context.toolSteps.settle(nativeItemId);
+  return step;
 }
 
 const codexReasoningPartKey = (
@@ -1752,6 +1763,8 @@ const isChatGptSharingLimit = (failure: OrchestrationV2ProviderFailure) =>
   classifyCodexManagedError(failure.code)?.code === "subscription_sharing_usage_limit_exceeded";
 
 interface ActiveCodexTurnContext extends CodexItemPositions {
+  /** Codex names no model step, so tool calls are grouped by settlement. */
+  readonly toolSteps: ToolStepTracker;
   promptPending?: boolean;
   hookStopReason?: string;
   appliedServiceTier?: string;
@@ -3449,6 +3462,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             subagent: null,
             startedAt: input.startedAt,
             itemPositions: new Map(),
+            toolSteps: makeToolStepTracker(),
             nextItemOrdinal: firstCodexItemOrdinal(input.turnInput.providerTurnOrdinal),
             fileChangeKindsByItem: new Map(),
             messagePhases: new Map(),
@@ -4153,6 +4167,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               subagent,
               startedAt: turn.startedAt,
               itemPositions: new Map(),
+              toolSteps: makeToolStepTracker(),
               nextItemOrdinal: firstCodexItemOrdinal(providerTurnOrdinal),
               fileChangeKindsByItem: new Map(),
               messagePhases: new Map(),
@@ -5113,6 +5128,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             startedAt,
             completedAt,
             updatedAt,
+            providerStepId: providerStepIdFor(context, item.id, status.completed),
             type: "command_execution",
             input: item.command,
             ...(context.subagent === null && continuationRequests !== undefined
@@ -5307,6 +5323,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               startedAt,
               completedAt,
               updatedAt,
+              providerStepId: providerStepIdFor(context, item.id, status.completed),
               type: "dynamic_tool",
               ...projection,
             };
@@ -8643,6 +8660,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             subagent: null,
             startedAt: now,
             itemPositions: new Map(),
+            toolSteps: makeToolStepTracker(),
             nextItemOrdinal: firstCodexItemOrdinal(turnInput.providerTurnOrdinal),
             fileChangeKindsByItem: new Map(),
             messagePhases: new Map(),

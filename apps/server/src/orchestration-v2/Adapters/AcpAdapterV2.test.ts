@@ -4058,6 +4058,107 @@ describe("AcpAdapterV2", () => {
       }).pipe(Effect.provide(layerTest)),
   );
 
+  it.effect(
+    "groups parallel ACP tool calls into one model step and starts another after they settle",
+    () =>
+      Effect.gen(function* () {
+        type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
+        let handler: Parameters<RuntimeService["handleSessionUpdate"]>[0] | undefined;
+        const instanceId = ProviderInstanceId.make("acp-tool-steps");
+        const adapter = yield* makeAcpAdapterV2({
+          instanceId,
+          selfInvocation: yield* resolveSelfInvocation(),
+          flavor: {
+            driver: ACP_TEST_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            makeRuntime: makeMockRuntime({
+              childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
+              mockAgentPath: yield* bundledMockAgentPath,
+              wrapRuntime: (runtime) => ({
+                ...runtime,
+                handleSessionUpdate: (next) =>
+                  Effect.sync(() => {
+                    handler = next;
+                  }).pipe(Effect.andThen(runtime.handleSessionUpdate(next))),
+                prompt: () =>
+                  Effect.gen(function* () {
+                    assert.isDefined(handler);
+                    const start = (id: string) =>
+                      ({
+                        sessionUpdate: "tool_call",
+                        toolCallId: id,
+                        kind: "execute",
+                        title: "Run command",
+                        status: "in_progress",
+                        rawInput: { command: id },
+                      }) satisfies EffectAcpSchema.SessionUpdate;
+                    const fail = (id: string) =>
+                      ({
+                        sessionUpdate: "tool_call_update",
+                        toolCallId: id,
+                        status: "failed",
+                      }) satisfies EffectAcpSchema.SessionUpdate;
+                    for (const update of [
+                      start("a"),
+                      start("b"),
+                      start("c"),
+                      fail("a"),
+                      fail("b"),
+                      fail("c"),
+                      start("d"),
+                      fail("d"),
+                    ]) {
+                      yield* handler!({ sessionId: "mock-session-1", update });
+                    }
+                    return { stopReason: "end_turn" as const };
+                  }),
+              }),
+            }),
+          },
+        });
+        const threadId = ThreadId.make("thread-acp-tool-steps");
+        const modelSelection = { instanceId, model: "default" };
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: process.cwd(),
+        });
+        const runtime = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("session-acp-tool-steps"),
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = yield* runtime.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        yield* runtime.startTurn(
+          makeTurnInput({
+            threadId,
+            providerThread,
+            instanceId,
+            runtimePolicy,
+            now: yield* DateTime.now,
+          }),
+        );
+        const events = yield* runtime.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runCollect,
+        );
+        const steps = new Map<string, string | undefined>();
+        for (const event of events) {
+          if (event.type === "turn_item.updated" && event.turnItem.type === "command_execution") {
+            steps.set(event.turnItem.input, event.turnItem.providerStepId);
+          }
+        }
+        assert.isString(steps.get("a"));
+        assert.deepEqual([steps.get("b"), steps.get("c")], [steps.get("a"), steps.get("a")]);
+        assert.notStrictEqual(steps.get("d"), steps.get("a"));
+      }).pipe(Effect.provide(layerTest)),
+  );
+
   const textChunk = (
     sessionUpdate: "agent_message_chunk" | "agent_thought_chunk",
     messageId: string | undefined,

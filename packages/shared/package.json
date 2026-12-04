@@ -416,6 +416,10 @@
       "types": "./src/nodeRuntime.ts",
       "import": "./src/nodeRuntime.ts"
     },
+    "./ToolStepTracker": {
+      "types": "./src/ToolStepTracker.ts",
+      "import": "./src/ToolStepTracker.ts"
+    },
     "./AgentScope": {
       "types": "./src/AgentScope.ts",
       "import": "./src/AgentScope.ts"
