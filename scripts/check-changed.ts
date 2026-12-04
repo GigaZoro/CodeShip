@@ -2639,7 +2639,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
   // The released phone build keeps speaking the old wire format, and its fixtures sit beside no
   // production file the change touches, so these paths select its replay tests by name.
   if (files.some((file) => PHONE_CLIENT_WIRE_PATH.test(file))) {
-    tests.add("packages/contracts/src/phoneClientCompat.test.ts");
+    tests.add("apps/server/src/orchestration-v2/PhoneClientCompat.test.ts");
     tests.add("apps/server/src/orchestration-v2/SteeringCompletion.integration.test.ts");
   }
   yield* requireOnDisk(tests);

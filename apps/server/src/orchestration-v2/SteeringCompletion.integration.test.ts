@@ -1,6 +1,4 @@
-import * as NodeFS from "node:fs";
-import * as NodePath from "node:path";
-import * as NodeURL from "node:url";
+import { loadPhoneJourneys, phoneClientVersions } from "./testkit/phoneClientFixtures.ts";
 import { assert, it } from "@effect/vitest";
 import * as TestClock from "effect/testing/TestClock";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -5898,28 +5896,14 @@ it.effect(
 
 // The phone installed from the released build keeps sending these commands whatever the server
 // becomes, so each recorded one must still decode and still do its job (packages/contracts/fixtures).
-const phoneClientCommands = (() => {
-  const root = NodePath.join(
-    NodePath.dirname(NodeURL.fileURLToPath(import.meta.url)),
-    "../../../../packages/contracts/fixtures/phone-client",
-  );
-  const byJourney = new Map<string, OrchestrationV2Command>();
-  for (const version of NodeFS.readdirSync(root).toSorted()) {
-    const file = JSON.parse(NodeFS.readFileSync(NodePath.join(root, version, "journeys.json"), "utf8"));
-    for (const entry of file.journeys as ReadonlyArray<{
-      journey: string;
-      schema: string;
-      payload: unknown;
-    }>) {
-      if (entry.schema !== "OrchestrationV2Command") continue;
-      byJourney.set(
-        entry.journey,
-        Schema.decodeUnknownSync(OrchestrationV2Command)(entry.payload),
-      );
-    }
-  }
-  return byJourney;
-})();
+const decodePhoneCommand = Schema.decodeUnknownSync(OrchestrationV2Command);
+const phoneClientCommands = new Map<string, OrchestrationV2Command>(
+  phoneClientVersions.flatMap((version) =>
+    loadPhoneJourneys(version)
+      .filter((entry) => entry.schema === "OrchestrationV2Command")
+      .map((entry) => [entry.journey, decodePhoneCommand(entry.payload)] as const),
+  ),
+);
 
 it.effect("replays the released phone's approve, deny and send against the server", () =>
   Effect.gen(function* () {
