@@ -494,6 +494,19 @@ const sha256 = (bytes: Uint8Array | string) =>
 export const windowsFrameworkCompiler = (systemRoot: string) =>
   NodePath.join(systemRoot, "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe");
 
+const COMPILE_ATTEMPTS = 3;
+
+const compileHost = (systemRoot: string, binary: string, source: string) =>
+  new Promise<void>((resolve, reject) => {
+    NodeChildProcess.execFile(
+      windowsFrameworkCompiler(systemRoot),
+      ["/nologo", "/target:exe", "/platform:anycpu", `/out:${binary}`, source],
+      { windowsHide: true, timeout: 120_000 },
+      (error, stdout, stderr) =>
+        error === null ? resolve() : reject(new Error(`${error.message}: ${stdout}${stderr}`)),
+    );
+  });
+
 const prepareHost = async (
   cache: string,
   manifest: string,
@@ -518,15 +531,15 @@ const prepareHost = async (
     const source = NodePath.join(build, "JobHost.cs");
     const binary = NodePath.join(build, "JobHost.exe");
     await NodeFSP.writeFile(source, SOURCE);
-    await new Promise<void>((resolve, reject) => {
-      NodeChildProcess.execFile(
-        windowsFrameworkCompiler(systemRoot),
-        ["/nologo", "/target:exe", "/platform:anycpu", `/out:${binary}`, source],
-        { windowsHide: true, timeout: 120_000 },
-        (error, stdout, stderr) =>
-          error === null ? resolve() : reject(new Error(`${error.message}: ${stdout}${stderr}`)),
-      );
-    });
+    // A hosted runner's csc.exe sometimes exits non-zero with no output (AB#10072), so one failed compile is repeated.
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await compileHost(systemRoot, binary, source);
+        break;
+      } catch (error) {
+        if (attempt === COMPILE_ATTEMPTS) throw error;
+      }
+    }
     const digest = sha256(await NodeFSP.readFile(binary));
     // Publishers never replace or unlink another server's executable, including a damaged one.
     const filename = `${digest}-${NodeCrypto.randomUUID().replaceAll("-", "")}.exe`;

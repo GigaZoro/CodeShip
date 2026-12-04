@@ -586,6 +586,31 @@ class TestEntry {
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
+  it.live("repeats a compile that fails once with no output", () =>
+    Effect.gen(function* () {
+      const { host, home, path, fs } = yield* fixture;
+      const anotherHome = yield* copiedHome("t3-job-flaky-compile-");
+      yield* fs.copy(path.join(home, ".cache"), path.join(anotherHome, ".cache"));
+      yield* fs.writeFileString(
+        path.join(anotherHome, ".cache", "t3", "windows-job", path.basename(host)),
+        "truncated",
+      );
+      using compile = vi.spyOn(NodeChildProcess, "execFile");
+      compile.mockClear();
+      compile.mockImplementationOnce(((...args: Array<unknown>) => {
+        (args[args.length - 1] as (error: Error, stdout: string, stderr: string) => void)(
+          new Error("Command failed: csc.exe"),
+          "",
+          "",
+        );
+      }) as never);
+      yield* prepareWindowsJobHost().pipe(
+        Effect.provideService(HostProcess.HomeDirectory, anotherHome),
+      );
+      assert.equal(compile.mock.calls.length, 2);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
   it.live.each(["before start", "referenced", "unreferenced", "referenced again"] as const)(
     "owns the command when the worker control pipe closes, %s",
     (state) =>
