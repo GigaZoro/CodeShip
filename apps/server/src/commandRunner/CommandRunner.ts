@@ -3250,28 +3250,25 @@ const make = Effect.gen(function* () {
         const probe = probeProcess(pid);
         if (probe.state === "unknown") return { outcome: "unresolved" };
         if (probe.state === "alive") {
-          if (!windows && (yield* isHeld(row))) {
+          // A pid file with no creation time proves nothing here: the file's write time and the
+          // row's start are wall-clock readings that a clock step reverses or widens. Its identity
+          // check then rules a process out by its recorded millisecond or reports it unproven.
+          if (windows)
+            return {
+              outcome: "started",
+              row: {
+                ...row,
+                pid,
+                process_identity: pid === row.pid ? row.process_identity : null,
+              },
+            };
+          if (yield* isHeld(row)) {
             identity = (yield* identityOf(pid)) ?? null;
           } else {
             const startedAt = yield* startedAtOf(pid);
             if (startedAt === undefined) return { outcome: "unresolved" };
-            const precision = windows ? 0 : 1_000;
-            if (
-              startedAt < Date.parse(row.started_at) - precision ||
-              startedAt > writtenAt + precision
-            )
+            if (startedAt < Date.parse(row.started_at) - 1_000 || startedAt > writtenAt + 1_000)
               return ended("pid-reused", pid);
-            // Its identity check then proves the process from the recorded millisecond or reports
-            // that nothing it holds can.
-            if (windows)
-              return {
-                outcome: "started",
-                row: {
-                  ...row,
-                  pid,
-                  process_identity: pid === row.pid ? row.process_identity : null,
-                },
-              };
             identity = platform === "linux" ? yield* identityOf(pid) : timeIdentity(startedAt);
             if (identity === undefined) return { outcome: "unresolved" };
           }

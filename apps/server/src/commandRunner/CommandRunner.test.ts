@@ -3956,6 +3956,59 @@ it.layer(layerTest, { excludeTestServices: true })("launch reconciliation", (it)
       }),
   );
 
+  it.effect.each(["matching", "other process", "no creation time"] as const)(
+    "recovers a Windows command from its pid file after the clock was set back: %s",
+    (named) =>
+      Effect.gen(function* () {
+        const chat = yield* liveChat(`launch-clock-back-${named.replaceAll(" ", "-")}`);
+        const fixture = yield* windowsFixture;
+        const result = yield* withServer((runner) =>
+          runner.run(callerOf(chat.threadId), keyed({ command: "echo clock back" })),
+        ).pipe(Effect.provide(fixture.layer));
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`UPDATE command_runs SET pid = NULL, windows_created_at = NULL, process_identity = NULL, unit = NULL WHERE task_id = ${result.taskId}`;
+        const directory = NodePath.dirname(result.logPath);
+        const pidFile = NodePath.join(directory, "pid");
+        const own = fixture.processes.get(2147483000)!;
+        const other = { identity: own.identity + 5_000, alive: true, directory: "elsewhere" };
+        fixture.processes.set(2147483999, other);
+        const text =
+          named === "matching"
+            ? `2147483000 ft:${windowsTicks(own.identity)}`
+            : named === "other process"
+              ? `2147483999 ft:${windowsTicks(own.identity)}`
+              : "2147483999";
+        NodeFS.writeFileSync(pidFile, text);
+        NodeFS.utimesSync(pidFile, (fixture.now + 10) / 1_000, (fixture.now + 10) / 1_000);
+        NodeFS.rmdirSync(NodePath.join(directory, "launch-started"));
+        // An hour back puts the pid file's write time before the row's start.
+        fixture.state.now -= 3_600_000;
+        const delivered = yield* Deferred.make<void>();
+        yield* withServer(() =>
+          Effect.gen(function* () {
+            const orchestrator = yield* Orchestrator.OrchestratorV2;
+            yield* orchestrator.dispatch(cancellationOf(chat.threadId, result.taskId));
+            yield* Deferred.await(delivered);
+          }),
+        ).pipe(
+          Effect.provideService(
+            Statement.CurrentTransformer,
+            observeDelivery(result.taskId, delivered),
+          ),
+          Effect.provide(fixture.layer),
+        );
+        const row = yield* commandRow(result.taskId);
+        if (named === "matching") {
+          assert.isFalse(own.alive);
+          assert.equal(fixture.state.kills, 1);
+          assert.isNull(row?.lost_reason);
+        } else {
+          assert.isTrue(other.alive);
+          assert.equal(fixture.state.kills, 0);
+        }
+      }),
+  );
+
   it.effect("keeps a replacement job alive when restart cleanup stops the recorded child", () =>
     Effect.gen(function* () {
       const chat = yield* liveChat("launch-replaced-job");
