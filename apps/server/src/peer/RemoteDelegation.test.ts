@@ -547,6 +547,17 @@ const boxToolkitLayer = (
     getThreadRecords: (threadId) => projectionOf(threadId),
     getRunCount: (threadId) =>
       projectionOf(threadId).pipe(Effect.map((projection) => projection.runs.length)),
+    hasReceipt: () => Effect.succeed(false),
+    getMessagesById: (threadId, messageIds) => {
+      const message = launches.get(threadId)?.input.initialMessage;
+      return Effect.succeed(
+        new Map(
+          message?.messageId !== undefined && messageIds.includes(message.messageId)
+            ? [[message.messageId, message] as const]
+            : [],
+        ) as never,
+      );
+    },
     waitForThread: (input) =>
       Effect.gen(function* () {
         const { state: thread, runId, laterRunId } = launches.get(input.threadId)!;
@@ -1338,7 +1349,7 @@ it.effect("the box replays a keyed launch with its original run's current status
       yield* Ref.set(thread.status, "completed");
       const second = yield* launch("suite-b", "Another suite");
       expect(second.status).toBe("running");
-      expect(yield* launch("suite-a", "Changed suite")).toEqual({ ...first, status: "completed" });
+      expect(yield* launch("suite-a", "Original suite")).toEqual({ ...first, status: "completed" });
       expect(yield* Ref.get(hooks)).toBe(2);
       expect(second.runId).not.toBe(first.runId);
       expect((yield* Ref.get(thread.launched))?.initialMessage?.text).toBe("Original suite");
@@ -3535,11 +3546,11 @@ it.effect.each(["local", "remote"] as const)(
         yield* seedParent(a);
 
         const local = a.call("delegate_task", {
-          task: "Run the suite locally.",
+          task: "Run the suite.",
           clientRequestId: "suite-on-box",
         });
         const remote = a.call("delegate_task", {
-          task: "Run the suite on the box.",
+          task: "Run the suite.",
           clientRequestId: "suite-on-box",
           target: { environmentId: box.environmentId, projectId: boxProject },
         });
@@ -3755,7 +3766,7 @@ it.effect.each(["user_input", "command"] as const)(
         const sql = Context.get(database, SqlClient.SqlClient);
         yield* sql`DELETE FROM orchestration_command_receipts WHERE command_id = ${commandId}`;
         const args = {
-          task: "Retry",
+          task: "Review locally.",
           clientRequestId: "retained-wait",
           target: { environmentId: box.environmentId },
         };
@@ -3837,7 +3848,7 @@ it.effect.each(["remote only", "remote first", "local first", "missing receipt"]
         }
 
         const replay = yield* a.call("delegate_task", {
-          task: "Retry with the same key.",
+          task: order === "local first" ? "Original local task." : "Retry with the same key.",
           clientRequestId: "suite-on-box",
           ...(order === "local first" ? { target: { environmentId: box.environmentId } } : {}),
         });

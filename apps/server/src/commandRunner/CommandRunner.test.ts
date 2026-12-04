@@ -1923,6 +1923,32 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
     }),
   );
 
+  it.effect(
+    "refuses a reused clientRequestId whose command differs and replays an identical resend",
+    () =>
+      Effect.gen(function* () {
+        const chat = yield* liveChat("reused-request-id");
+        const request = {
+          command: "echo first",
+          cwd: chat.workspace,
+          clientRequestId: "reused-request-id",
+        };
+        yield* withServer((runner) =>
+          Effect.gen(function* () {
+            const first = yield* runner.run(callerOf(chat.threadId), request);
+            const refused = yield* runner
+              .run(callerOf(chat.threadId), { ...request, command: "echo second" })
+              .pipe(Effect.flip);
+            assert.equal(refused.code, "invalid_request");
+            assert.include(refused.message, "clientRequestId-reused");
+            assert.include(refused.message, "echo first");
+            const resent = yield* runner.run(callerOf(chat.threadId), request);
+            assert.equal(resent.taskId, first.taskId);
+          }).pipe(Effect.tap(() => nextWake(chat.threadId))),
+        );
+      }),
+  );
+
   it.effect.skipIf(isWindowsHost)(
     "never starts a command for a retry of a request that could not start it",
     () =>

@@ -4571,13 +4571,19 @@ describe("OrchestratorMcpService provider resolution", () => {
           NodeCrypto.layer,
           Layer.mock(ThreadManagementService.ThreadManagementService)({
             getThreadRecords: (threadId) =>
-              Ref.get(accepted).pipe(
-                Effect.map((isAccepted) =>
-                  threadId === parentThreadId
-                    ? parentProjection(isAccepted ? [task] : [])
-                    : childProjection,
-                ),
-              ),
+              Effect.gen(function* () {
+                const isAccepted = yield* Ref.get(accepted);
+                if (threadId !== parentThreadId) return childProjection;
+                const first = (yield* Ref.get(dispatched))[0] as
+                  | { commandId: CommandId }
+                  | undefined;
+                // A retry finds the task under the id its request key derives.
+                return parentProjection(
+                  isAccepted && first !== undefined
+                    ? [{ ...task, id: derive.delegatedTaskNode({ commandId: first.commandId }) }]
+                    : [],
+                );
+              }),
             getThreadShell: (id) =>
               Effect.gen(function* () {
                 const command = (yield* Ref.get(dispatched))[0] as { commandId: CommandId };
@@ -4609,7 +4615,13 @@ describe("OrchestratorMcpService provider resolution", () => {
                     {
                       sequence: 1,
                       commandId: null,
-                      event: { type: "subagent.updated", payload: task },
+                      event: {
+                        type: "subagent.updated",
+                        payload: {
+                          ...task,
+                          id: derive.delegatedTaskNode({ commandId: command.commandId }),
+                        },
+                      },
                     },
                   ],
                 } as never),
@@ -4675,6 +4687,18 @@ describe("OrchestratorMcpService provider resolution", () => {
             }),
             first,
           );
+
+          const reused = yield* service
+            .delegateTask(scope, {
+              task: "Review a different change.",
+              target,
+              mode: "async",
+              clientRequestId: "delegate-driver-retry-after-disable-1",
+            })
+            .pipe(Effect.flip);
+          assert.equal(reused.code, "invalid_request");
+          assert.include(reused.message, "clientRequestId-reused");
+          assert.equal((yield* Ref.get(dispatched)).length, 2);
 
           yield* Ref.set(everyCandidateDisabled, true);
           yield* Ref.set(limit, {
@@ -11166,6 +11190,7 @@ describe("OrchestratorMcpService thread lookup", () => {
             getThreadShell: (threadId) =>
               Effect.succeed(shells.find((shell) => shell.id === threadId) ?? null),
             sendToThread: () => Ref.update(sent, (count) => count + 1).pipe(Effect.as({} as never)),
+            hasReceipt: () => Effect.succeed(false),
             ...overrides,
           }),
           ServerSettings.layerTest(),
@@ -11256,6 +11281,32 @@ describe("OrchestratorMcpService thread lookup", () => {
         [error.code, error.message],
         ["auto_mode_unavailable", "No eligible route."],
       );
+    }),
+  );
+
+  it.effect("refuses a send whose clientRequestId already carried another message", () =>
+    Effect.gen(function* () {
+      const sent = yield* Ref.make(0);
+      const resend = (message: string) =>
+        Effect.gen(function* () {
+          const mcp = yield* OrchestratorMcpService.OrchestratorMcpService;
+          return yield* mcp
+            .sendToThread(client, { threadId: launched.id, message, clientRequestId: "same-key" })
+            .pipe(Effect.flip);
+        }).pipe(
+          Effect.provide(
+            service([launched], sent, {
+              getProjectThreadRecords: () => Effect.succeed(idleThreadProjection(launched)),
+              hasReceipt: () => Effect.succeed(true),
+              getMessagesById: () =>
+                Effect.succeed({ get: () => ({ text: "first message" }) } as never),
+            }),
+          ),
+        );
+      const refused = yield* resend("another message");
+      assert.equal(refused.code, "invalid_request");
+      assert.include(refused.message, "clientRequestId-reused");
+      assert.equal(yield* Ref.get(sent), 0);
     }),
   );
 

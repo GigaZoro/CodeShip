@@ -7,6 +7,8 @@ import { admitWorkspaceProcess } from "../workspace/workspaceLease.ts";
 
 import { CommandId, NodeId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import { clientRequestIdReusedMessage } from "../mcp/clientRequestReuse.ts";
+import type { OrchestrationV2TaskCommand } from "@t3tools/contracts/orchestrationV2";
 import {
   ORCHESTRATOR_MCP_COMMAND_DEFAULT_TIMEOUT_MINUTES,
   ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
@@ -2922,6 +2924,27 @@ const make = Effect.gen(function* () {
         NodeCrypto.createHash("sha256").update(commandId).digest("hex").slice(0, 32),
       );
       const logPath = path.join(directory, LOG_FILE);
+      // A reused key names the first request's task, so a different command must not get it back.
+      const requireSameRequest = (
+        task: { readonly command?: OrchestrationV2TaskCommand | undefined } | undefined,
+      ) => {
+        const earlier = task?.command;
+        if (
+          earlier === undefined ||
+          (earlier.command === input.command &&
+            earlier.cwd === cwd &&
+            earlier.timeoutMinutes === timeoutMinutes)
+        )
+          return Effect.void;
+        return failure(
+          "invalid_request",
+          clientRequestIdReusedMessage(input.clientRequestId, {
+            what: "command",
+            text: `${earlier.command} in ${earlier.cwd}`,
+          }),
+        );
+      };
+      yield* requireSameRequest(parent.subagents.find((task) => task.command?.logPath === logPath));
       const result = (taskId: NodeId): OrchestratorMcpRunCommandResult => ({
         taskId,
         // A queued command reads its agent's environment as it starts; the host's names it till then.
@@ -2985,6 +3008,7 @@ const make = Effect.gen(function* () {
                       (task) => task.command?.logPath === logPath,
                     ))
                   : undefined;
+              yield* requireSameRequest(prior);
               const taskId =
                 taskEvent?.event.type === "subagent.updated"
                   ? taskEvent.event.payload.id

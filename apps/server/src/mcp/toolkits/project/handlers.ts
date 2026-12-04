@@ -77,6 +77,7 @@ import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as OrchestrationMcp from "../../OrchestratorMcpService.ts";
 import { assertSameLink } from "../../linkOrigin.ts";
+import { clientRequestIdReusedMessage } from "../../clientRequestReuse.ts";
 import {
   assertTargetWithinLimits,
   type Caller,
@@ -599,6 +600,19 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             : yield* context.threads.getThreadShell(threadId).pipe(Effect.mapError(unavailable));
         const limits = { runtimeMode, interactionMode };
         if (launched !== null) yield* checkKeyedLaunchTarget(context, limits, projectId, launched);
+        if (launched !== null && input.message !== undefined) {
+          const earlier = (yield* context.threads
+            .getMessagesById(threadId, [messageId])
+            .pipe(Effect.mapError(unavailable))).get(messageId);
+          if (earlier !== undefined && earlier.text !== input.message)
+            return yield* new OrchestratorMcpFailure({
+              code: "invalid_request",
+              message: clientRequestIdReusedMessage(input.clientRequestId ?? "", {
+                what: "launch",
+                text: earlier.text,
+              }),
+            });
+        }
         if (launched === null && input.scopeKey !== undefined) {
           const open = yield* context.threads
             .getShellSnapshot({

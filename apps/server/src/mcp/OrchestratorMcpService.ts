@@ -262,6 +262,7 @@ import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 import * as CommandRunner from "../commandRunner/CommandRunner.ts";
+import { clientRequestIdReusedMessage } from "./clientRequestReuse.ts";
 import * as ReviewAssignmentRegistry from "./ReviewAssignmentRegistry.ts";
 import {
   RESTRICTED_REVIEW_DRIVERS,
@@ -4832,6 +4833,15 @@ const make = Effect.gen(function* () {
                 : { childThreadId: original.childThreadId },
             requested: reviewAssignment,
           });
+          // A task on a linked environment holds the prompt that box resolved, with its own role.
+          if (original.remoteChild === undefined && original.prompt !== taskPrompt(input))
+            return yield* failure(
+              "invalid_request",
+              clientRequestIdReusedMessage(input.clientRequestId ?? key, {
+                what: "task",
+                text: original.prompt,
+              }),
+            );
         }
         // A retained task without its receipt is still readable, but its creation cannot be safely dispatched again.
         if (
@@ -6494,6 +6504,16 @@ const make = Effect.gen(function* () {
         requestKey: key,
         operation: "thread-send",
       });
+      const earlierMessage = (yield* threadManagement.hasReceipt(commandId))
+        ? (yield* threadManagement
+            .getMessagesById(input.threadId, [messageId])
+            .pipe(Effect.mapError(threadManagementFailure))).get(messageId)
+        : undefined;
+      if (earlierMessage !== undefined && earlierMessage.text !== input.message)
+        return yield* failure(
+          "invalid_request",
+          clientRequestIdReusedMessage(key, { what: "message", text: earlierMessage.text }),
+        );
       const wakeInput = {
         target,
         senderThreadId: parent?.thread.id,

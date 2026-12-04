@@ -1133,6 +1133,7 @@ it("readThread and sendToThread reach threads in other projects", async () => {
                     threadId: input.threadId,
                   }),
                 ),
+          hasReceipt: () => Effect.succeed(false),
           sendToThread: () =>
             Effect.succeed({
               run: { id: "run-foreign", status: "queued" },
@@ -1792,6 +1793,7 @@ it("an agent waking an idle implementation thread takes a repository slot, or qu
                 : null,
             ),
           hasReceipt: () => Effect.succeed(replayed),
+          getMessagesById: () => Effect.succeed(new Map()),
           sendToThread: (input) =>
             Effect.suspend(() => {
               sends.push(input.threadId);

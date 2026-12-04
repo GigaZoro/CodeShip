@@ -258,6 +258,19 @@ const clientLaunchHarness = (input: {
         const launch = input.launched.find((candidate) => candidate.threadId === threadId);
         return Effect.succeed(launch === undefined ? null : launchShell(launch, "lookup"));
       },
+      getMessagesById: (threadId, messageIds) =>
+        Effect.succeed(
+          new Map(
+            input.launched
+              .filter((launch) => launch.threadId === threadId)
+              .flatMap((launch) =>
+                launch.initialMessage?.messageId !== undefined &&
+                messageIds.includes(launch.initialMessage.messageId)
+                  ? [[launch.initialMessage.messageId, launch.initialMessage] as const]
+                  : [],
+              ),
+          ) as never,
+        ),
       getShellSnapshot: (options) =>
         Effect.succeed({
           threads: input.launched
@@ -1268,6 +1281,46 @@ it.effect("a launch retried with the same clientRequestId replays the first one"
     expect(ids[2]).not.toEqual(ids[0]);
     // Without a key every launch is new.
     expect(ids[3]).not.toEqual(ids[4]);
+  }),
+);
+
+it.effect("a launch reusing a clientRequestId with a different message is refused", () =>
+  Effect.gen(function* () {
+    const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+    const { projectId, dependencies } = clientLaunchHarness({
+      runtimeModeCeiling: "auto",
+      launched,
+    });
+    const toolkit = yield* ProjectToolkit.pipe(
+      Effect.provide(
+        McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(Layer.provide(dependencies)),
+      ),
+    );
+    const launch = (message: string) =>
+      toolkit
+        .handle("t3_thread_launch", { title: "Fix", projectId, message, clientRequestId: "reused" })
+        .pipe(
+          Stream.unwrap,
+          Stream.runCollect,
+          Effect.provide(dependencies),
+          Effect.map((replies) => replies.at(-1)),
+        );
+
+    yield* toolkit
+      .handle("t3_thread_launch", {
+        title: "Fix",
+        projectId,
+        message: "Fix the bug",
+        clientRequestId: "reused",
+      })
+      .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
+    const refused = yield* launch("Something else");
+    expect(refused).toMatchObject({
+      isFailure: true,
+      result: { code: "invalid_request" },
+    });
+    expect(JSON.stringify(refused?.result)).toContain("clientRequestId-reused");
+    expect(launched).toHaveLength(1);
   }),
 );
 
