@@ -820,6 +820,14 @@ it.live("retains unknown ignored build files without relinking installed depende
       yield* Effect.promise(() => changeAcl("-a"));
     }
     expect(yield* releaseHold(request, project)).toBeNull();
+    const editMessage = path.join(admin, "COMMIT_EDITMSG");
+    yield* fs.writeFileString(editMessage, "\0".repeat(95));
+    expect(yield* releaseHold(request, project)).toBeNull();
+    yield* fs.writeFileString(editMessage, "a message no commit kept\n");
+    expect(yield* releaseHold(request, project)).toBe(
+      "worktree contains an unpreserved commit message",
+    );
+    yield* fs.remove(editMessage);
     const privateRefs = path.join(refs, "worktree");
     yield* fs.makeDirectory(privateRefs);
     yield* fs.writeFileString(path.join(privateRefs, "local-work"), head + "\n");

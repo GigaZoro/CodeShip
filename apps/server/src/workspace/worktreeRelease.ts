@@ -1780,6 +1780,8 @@ const releaseHistory = Effect.fn("WorktreeRelease.inspectHistory")(function* (in
       return "worktree metadata exceeds inspection limit";
     const contents = yield* fs.readFileString(file);
     if (name === "COMMIT_EDITMSG") {
+      // A power cut can leave the file zero-filled; with no text it holds no message to keep.
+      if (contents.replaceAll("\0", "").trim() === "") continue;
       if (
         contents.replaceAll("\r\n", "\n") !==
         (yield* readHistoryGit(["log", "-1", "--format=format:%B", "HEAD"])).replaceAll(
