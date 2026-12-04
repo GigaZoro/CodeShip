@@ -73,7 +73,7 @@ const BURST_CHILD_SCRIPT = `
 const net = require("node:net");
 const control = net.createServer((socket) => {
   socket.on("data", () => {
-    process.stdout.write(JSON.stringify({ kind: "burst", pad: "x".repeat(200) }) + "\\n", () => {
+    process.stdout.write(("x".repeat(255) + "\\n").repeat(16384), () => {
       socket.end("done\\n");
     });
   });
@@ -1189,7 +1189,8 @@ it.live(
 
       yield* Effect.gen(function* () {
         const sessionHost = yield* SessionHostService.SessionHostService;
-        // The buffer holds less than two bursts, so the second evicts the first unread one.
+        // A 4 MiB burst spans multiple pipe reads even when writes coalesce. The broker
+        // must drain unread frames before the child can acknowledge the completed write.
         const handle = yield* sessionHost.spawn({
           providerSessionId,
           providerThreadId,
@@ -1207,7 +1208,6 @@ it.live(
         };
         childPid = ready.pid;
         yield* sessionHost.detachAllForUpdate();
-        yield* Effect.promise(() => sendBurst(ready.port));
         yield* Effect.promise(() => sendBurst(ready.port));
       }).pipe(Effect.provide(sessionHostLayer));
 
