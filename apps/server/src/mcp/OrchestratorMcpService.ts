@@ -243,6 +243,7 @@ import {
   reviewRoundText,
   runtimeModeRank,
   taskPrompt,
+  withRoleEffort,
 } from "./delegatedTaskModes.ts";
 import { assertTargetWithinLimits, isLiveCallerShell, threadNotFound } from "./threadAccess.ts";
 import {
@@ -2691,6 +2692,8 @@ const make = Effect.gen(function* () {
     readonly skipAgentModeRefusal?: boolean;
     readonly validateInheritedModel?: boolean;
     readonly requireOptionCatalog?: boolean;
+    readonly role?: OrchestratorMcpTaskRole | undefined;
+    readonly auto?: boolean | undefined;
   }): Effect.fn.Return<ResolvedTarget, OrchestratorMcpFailure> {
     const requestedInstanceId = input.target?.providerInstanceId;
     const requestedDriver = input.target?.driverKind;
@@ -2873,12 +2876,6 @@ const make = Effect.gen(function* () {
     const inheritsOptions =
       instanceId === inheritedSelection.instanceId &&
       slug === advertisedSlug(provider, inheritedSelection.model);
-    const options = overrideOptions(
-      inheritsOptions
-        ? acceptedOptionSelections(descriptors, inheritedSelection.options)
-        : undefined,
-      namedOptions,
-    );
     // A child whose target names nothing runs as its parent, or its role's model, does: Auto
     // stays Auto. Auto picks its own provider, account, model and options when a child starts,
     // so a target that names any of them runs exactly as named instead.
@@ -2887,6 +2884,28 @@ const make = Effect.gen(function* () {
       requestedDriver === undefined &&
       requestedModel === undefined &&
       input.target?.options === undefined;
+    const inheritedOptions = inheritsOptions
+      ? acceptedOptionSelections(descriptors, inheritedSelection.options)
+      : undefined;
+    const merged = overrideOptions(inheritedOptions, namedOptions);
+    const heldOptions = acceptedOptionSelections(descriptors, heldSelection.options);
+    // Options a role or Auto setting chose are kept; only the coordinator's own are replaced.
+    const coordinatorOptions =
+      !inheritsOptions ||
+      modelSelectionsEqual(
+        { instanceId, model: slug, ...(inheritedOptions ? { options: inheritedOptions } : {}) },
+        {
+          instanceId,
+          model: slug,
+          ...(heldOptions ? { options: heldOptions } : {}),
+        },
+      );
+    const options =
+      namedOptions === undefined &&
+      coordinatorOptions &&
+      !(namesNothing && inheritedSelection.autoAccount === true && input.auto !== false)
+        ? withRoleEffort({ role: input.role, descriptors, options: merged })
+        : merged;
     return {
       modelSelection: {
         instanceId,
@@ -5039,6 +5058,8 @@ const make = Effect.gen(function* () {
                   skipAgentModeRefusal: isRetryOfAcceptedDelegation,
                   validateInheritedModel,
                   requireOptionCatalog: true,
+                  role: input.role,
+                  auto: input.auto,
                 },
                 recheckBy,
               );

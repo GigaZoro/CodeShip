@@ -9458,7 +9458,11 @@ describe("OrchestratorMcpService provider resolution", () => {
             commands.map((command) => command.modelSelection),
             [
               parentSelection,
-              { instanceId: claudeInstanceId, model: "claude-opus" },
+              {
+                instanceId: claudeInstanceId,
+                model: "claude-opus",
+                options: [{ id: "effort", value: "high" }],
+              },
               {
                 instanceId: claudeInstanceId,
                 model: "claude-opus",
@@ -9467,7 +9471,11 @@ describe("OrchestratorMcpService provider resolution", () => {
               active === "codex"
                 ? { instanceId: codexInstanceId, model: "gpt-5.4", autoAccount: true }
                 : parentSelection,
-              { instanceId: claudeInstanceId, model: "claude-opus" },
+              {
+                instanceId: claudeInstanceId,
+                model: "claude-opus",
+                options: [{ id: "effort", value: "high" }],
+              },
             ],
           );
 
@@ -10091,6 +10099,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           assert.deepEqual(commands[4]?.modelSelection, {
             instanceId: claudeInstanceId,
             model: "claude-opus-5-5",
+            options: [{ id: "effort", value: "medium" }],
           });
         }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provideMerge(dependencies))));
         yield* Effect.gen(function* () {

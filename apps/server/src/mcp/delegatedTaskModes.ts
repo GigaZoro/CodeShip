@@ -1,4 +1,9 @@
-import type { ProviderOptionDescriptor, ProviderOptionSelection } from "@t3tools/contracts/model";
+import {
+  REASONING_EFFORT_OPTION_IDS,
+  type ProviderOptionDescriptor,
+  type ProviderOptionSelection,
+} from "@t3tools/contracts/model";
+import type { DelegatedTaskRole } from "@t3tools/contracts/delegatedTaskRole";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   DELEGATED_REVIEW_ROUND_LIMIT,
@@ -312,4 +317,36 @@ export function reviewRoundText(
       ? ""
       : " The last one: if it still finds a blocking defect, re-plan or split the change instead of starting another.";
   return `Review round ${review.round} of ${DELEGATED_REVIEW_ROUND_LIMIT} in this chat${part}.${last}`;
+}
+
+/** Efforts a role may run at, best first; the first one the model offers wins. */
+const ROLE_EFFORT_PREFERENCE: Record<DelegatedTaskRole, ReadonlyArray<string>> = {
+  research: ["low", "minimal", "medium"],
+  test: ["low", "minimal", "medium"],
+  implementation: ["medium", "low", "high"],
+  design: ["medium", "low", "high"],
+  general: ["medium", "low", "high"],
+  review: ["high", "medium", "xhigh"],
+};
+
+/**
+ * An omitted effort would run the child on the coordinator's, often the top one, so a child whose
+ * target names no effort gets its role's. A model without an effort control is left alone.
+ */
+export function withRoleEffort(input: {
+  readonly role: DelegatedTaskRole | undefined;
+  readonly descriptors: ReadonlyArray<ProviderOptionDescriptor> | undefined;
+  readonly options: ReadonlyArray<ProviderOptionSelection> | undefined;
+}): ReadonlyArray<ProviderOptionSelection> | undefined {
+  const descriptor = input.descriptors?.find(
+    (candidate) =>
+      candidate.type === "select" &&
+      (candidate.role === "reasoning" || REASONING_EFFORT_OPTION_IDS.includes(candidate.id)),
+  );
+  if (descriptor?.type !== "select") return input.options;
+  const choice = ROLE_EFFORT_PREFERENCE[input.role ?? "general"].find((id) =>
+    descriptor.options.some((option) => option.id === id),
+  );
+  if (choice === undefined) return input.options;
+  return overrideOptions(input.options, [{ id: descriptor.id, value: choice }]);
 }
