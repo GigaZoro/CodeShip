@@ -1,3 +1,9 @@
+import * as Cause from "effect/Cause";
+import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Schema from "effect/Schema";
+
 import { reportAtomCommandResult, settlePromise } from "../state/runtime.ts";
 
 /**
@@ -12,6 +18,30 @@ export interface CloudAccountSource {
       readonly user?: { readonly id: string } | null | undefined;
     }) => void,
   ) => () => void;
+  /** Clerk's current user, undefined until it loads. Lets `resync` re-read without waiting for an emission. */
+  readonly user?: { readonly id: string } | null | undefined;
+}
+
+/** Cleanup or preparation that hangs would otherwise queue every later activation behind it. */
+const ACCOUNT_OPERATION_TIMEOUT = Duration.seconds(30);
+
+class CloudAccountOperationTimeout extends Schema.TaggedError<CloudAccountOperationTimeout>()(
+  "CloudAccountOperationTimeout",
+  {},
+) {}
+
+async function withDeadline<A>(operation: () => Promise<A>): Promise<A> {
+  const exit = await Effect.runPromiseExit(
+    // A rejection becomes a defect, so `Cause.squash` hands the original error back.
+    Effect.promise(operation).pipe(
+      Effect.timeoutOrElse({
+        duration: ACCOUNT_OPERATION_TIMEOUT,
+        orElse: () => Effect.fail(new CloudAccountOperationTimeout()),
+      }),
+    ),
+  );
+  if (Exit.isSuccess(exit)) return exit.value;
+  throw Cause.squash(exit.cause);
 }
 
 /**
@@ -113,6 +143,12 @@ export interface CloudAccountService<S extends CloudAccountSource> {
    */
   readonly attach: (source: S) => () => void;
   readonly getState: () => CloudAccountState;
+  /**
+   * Re-reads the attached source's current user and retries a failed or stalled
+   * activation, so a signed-in client whose session never became visible recovers
+   * without waiting for Clerk's next emission or a window reload.
+   */
+  readonly resync: () => void;
 }
 
 export function createCloudAccountService<S extends CloudAccountSource>(
@@ -151,22 +187,29 @@ export function createCloudAccountService<S extends CloudAccountSource>(
     if (step.switchFromAccountId !== null) handlers.deactivate();
     enqueue("cloud account activation", async () => {
       try {
-        if (step.switchFromAccountId !== null) {
-          await handlers.cleanUp({ source, accountId: step.switchFromAccountId, wasActive });
-        }
-        if (!isCurrent()) return;
-        await handlers.prepare?.({ source, accountId: step.accountId, isCurrent });
+        await withDeadline(async () => {
+          if (step.switchFromAccountId !== null) {
+            await handlers.cleanUp({ source, accountId: step.switchFromAccountId, wasActive });
+          }
+          if (!isCurrent()) return;
+          await handlers.prepare?.({ source, accountId: step.accountId, isCurrent });
+        });
       } catch (error) {
         if (isCurrent()) state = { _tag: "Failed", accountId: step.accountId, step, wasActive };
         throw error;
       }
       if (!isCurrent()) return;
+      try {
+        handlers.activate({
+          source,
+          accountId: step.accountId,
+          isAccountTransition: step.isAccountTransition,
+        });
+      } catch (error) {
+        state = { _tag: "Failed", accountId: step.accountId, step, wasActive };
+        throw error;
+      }
       state = { _tag: "Active", accountId: step.accountId };
-      handlers.activate({
-        source,
-        accountId: step.accountId,
-        isAccountTransition: step.isAccountTransition,
-      });
     });
   };
 
@@ -187,12 +230,21 @@ export function createCloudAccountService<S extends CloudAccountSource>(
       if (step.isAccountTransition) handlers.onSignOutTransition?.();
       handlers.deactivate();
       enqueue("cloud account cleanup", () =>
-        handlers.cleanUp({ source, accountId: step.previousAccountId, wasActive }),
+        withDeadline(() =>
+          handlers.cleanUp({ source, accountId: step.previousAccountId, wasActive }),
+        ),
       );
       return;
     }
 
     activate(source, step, wasActive);
+  };
+
+  const resync = () => {
+    if (!attached) return;
+    const user = attached.source.user;
+    if (user === undefined) return;
+    observe(attached.source, user?.id ?? null);
   };
 
   const detach = () => {
@@ -205,6 +257,7 @@ export function createCloudAccountService<S extends CloudAccountSource>(
   };
 
   return {
+    resync,
     attach(source) {
       detach();
       const current = {

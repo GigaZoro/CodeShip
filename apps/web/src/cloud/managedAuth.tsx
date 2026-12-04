@@ -3,6 +3,7 @@ import {
   createCloudAccountService,
   ManagedRelay,
   setManagedRelaySession,
+  setManagedRelaySessionRecovery,
 } from "@t3tools/client-runtime/relay";
 import {
   reportAtomCommandResult,
@@ -69,6 +70,13 @@ export function ManagedRelayAuthProvider({ children }: { readonly children: Reac
   // account service observes it for as long as this provider is mounted.
   const clerk = useClerk();
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- attaches the Clerk instance to the managed relay account service for the provider's lifetime
-  useEffect(() => managedRelayAccountService.attach(clerk), [clerk]);
+  useEffect(() => {
+    const detach = managedRelayAccountService.attach(clerk);
+    setManagedRelaySessionRecovery(appAtomRegistry, managedRelayAccountService.resync);
+    return () => {
+      setManagedRelaySessionRecovery(appAtomRegistry, null);
+      detach();
+    };
+  }, [clerk]);
   return children;
 }

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 
 import {
   type CloudAccountSource,
@@ -212,9 +212,7 @@ describe("createCloudAccountService", () => {
         attempts += 1;
         log.push(`prepare:${accountId}`);
         if (attempts === 1) {
-          // Queued before the rejection, so the service's catch runs before
-          // the test's `await failed.promise` continuation.
-          queueMicrotask(failed.resolve);
+          failed.resolve();
           throw new Error("restore failed");
         }
       },
@@ -228,7 +226,9 @@ describe("createCloudAccountService", () => {
     emit(null);
     emit({ id: "a" });
     await failed.promise;
-    expect(service.getState()).toMatchObject({ _tag: "Failed", accountId: "a" });
+    await vi.waitFor(() =>
+      expect(service.getState()).toMatchObject({ _tag: "Failed", accountId: "a" }),
+    );
 
     emit({ id: "a" });
     await activated.promise;
@@ -241,6 +241,71 @@ describe("createCloudAccountService", () => {
       "prepare:a",
       "activate:a:true",
     ]);
+  });
+
+  it("resync retries a failed activation without a Clerk emission", async () => {
+    const activated = Promise.withResolvers<void>();
+    let attempts = 0;
+    const service = createCloudAccountService<CloudAccountSource>({
+      deactivate: () => undefined,
+      detach: () => undefined,
+      cleanUp: async () => undefined,
+      prepare: async () => {
+        attempts += 1;
+        if (attempts === 1) throw new Error("restore failed");
+      },
+      activate: () => activated.resolve(),
+    });
+    const { source, emit } = makeSource();
+    const signedIn = { ...source, user: { id: "a" } };
+    service.attach(signedIn);
+    emit({ id: "a" });
+    await vi.waitFor(() => expect(service.getState()._tag).toBe("Failed"));
+
+    service.resync();
+    await activated.promise;
+
+    expect(service.getState()).toEqual({ _tag: "Active", accountId: "a" });
+  });
+
+  it("resync recovers after a hung preparation instead of queueing behind it forever", async () => {
+    using _timers = (vi.useFakeTimers(), { [Symbol.dispose]: () => vi.useRealTimers() });
+    const activated = Promise.withResolvers<void>();
+    let attempts = 0;
+    const service = createCloudAccountService<CloudAccountSource>({
+      deactivate: () => undefined,
+      detach: () => undefined,
+      cleanUp: async () => undefined,
+      prepare: async () => {
+        attempts += 1;
+        if (attempts === 1) await new Promise<never>(() => undefined);
+      },
+      activate: () => activated.resolve(),
+    });
+    const { source, emit } = makeSource();
+    service.attach({ ...source, user: { id: "a" } });
+    emit({ id: "a" });
+    expect(service.getState()._tag).toBe("Activating");
+
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(service.getState()._tag).toBe("Failed");
+    service.resync();
+    await activated.promise;
+
+    expect(service.getState()).toEqual({ _tag: "Active", accountId: "a" });
+  });
+
+  it("resync ignores a Clerk instance that has not loaded and a genuine sign-out stays signed out", () => {
+    const { service, log } = makeService();
+    const { source, emit } = makeSource();
+    service.attach({ ...source, user: undefined });
+    service.resync();
+    expect(service.getState()).toEqual({ _tag: "Unobserved" });
+
+    emit(null);
+    service.resync();
+    expect(service.getState()).toEqual({ _tag: "SignedOut" });
+    expect(log.filter((entry) => entry.startsWith("activate"))).toEqual([]);
   });
 
   it("detaches from a replaced Clerk instance", () => {

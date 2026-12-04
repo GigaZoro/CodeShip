@@ -74,6 +74,27 @@ export const managedRelaySessionAtom = Atom.make<ManagedRelaySession | null>(nul
   Atom.withLabel("managed-relay:session"),
 );
 
+/**
+ * Set by whoever observes the sign-in provider. Connection attempts call it when
+ * they find no session, so a signed-in client whose session failed to load
+ * retries the load instead of waiting for a reload.
+ */
+const managedRelaySessionRecoveryAtom = Atom.make<(() => void) | null>(null).pipe(
+  Atom.keepAlive,
+  Atom.withLabel("managed-relay:session-recovery"),
+);
+
+export function setManagedRelaySessionRecovery(
+  registry: AtomRegistry.AtomRegistry,
+  recover: (() => void) | null,
+): void {
+  registry.set(managedRelaySessionRecoveryAtom, recover);
+}
+
+export function requestManagedRelaySessionRecovery(registry: AtomRegistry.AtomRegistry): void {
+  registry.get(managedRelaySessionRecoveryAtom)?.();
+}
+
 const managedRelaySessionControls = new WeakMap<ManagedRelaySession, ManagedRelaySessionControl>();
 
 export function createManagedRelaySession(input: ManagedRelaySessionInput): ManagedRelaySession {

@@ -5,7 +5,11 @@ import {
   Connectivity,
   Wakeups,
 } from "@t3tools/client-runtime/connection";
-import { managedRelayAccountChanges, managedRelaySessionAtom } from "@t3tools/client-runtime/relay";
+import {
+  managedRelayAccountChanges,
+  managedRelaySessionAtom,
+  requestManagedRelaySessionRecovery,
+} from "@t3tools/client-runtime/relay";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -174,9 +178,11 @@ const layerCapabilities = Layer.effectContext(
     return Context.make(
       ClientCapabilities.CloudSession,
       ClientCapabilities.CloudSession.of({
-        identity: Effect.sync(() =>
-          Option.fromNullishOr(appAtomRegistry.get(managedRelaySessionAtom)),
-        ),
+        identity: Effect.sync(() => {
+          const session = appAtomRegistry.get(managedRelaySessionAtom);
+          if (session === null) requestManagedRelaySessionRecovery(appAtomRegistry);
+          return Option.fromNullishOr(session);
+        }),
         clerkToken: Effect.gen(function* () {
           const session = appAtomRegistry.get(managedRelaySessionAtom);
           if (session === null) {
