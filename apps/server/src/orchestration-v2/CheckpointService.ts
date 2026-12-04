@@ -19,6 +19,7 @@ import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Base64Url from "effect/encoding/Base64Url";
@@ -38,9 +39,15 @@ import * as WorkspaceFolders from "../workspace/WorkspaceFolders.ts";
 
 const CHECKPOINT_REFS_PREFIX = "refs/t3/orchestration-v2/checkpoints";
 const ROOT_CHECKPOINT_SCOPE_NAME = "root";
-// The provider turn waits on the baseline, so a workspace too slow for this starts without one.
-// It bounds only the snapshot: waiting on the lock lets an in-flight capture finish the same ref.
-const BASELINE_CAPTURE_BUDGET = "5 seconds";
+/**
+ * The provider turn waits on the baseline, so a workspace too slow for this starts without one.
+ * It bounds only the snapshot: waiting on the lock lets an in-flight capture finish the same ref.
+ * Live-clock tests of what a rewind restores lift it, so a loaded machine cannot change their answer.
+ */
+export const BaselineCaptureBudget = Context.Reference<Duration.Duration>(
+  "t3/orchestration-v2/CheckpointService/BaselineCaptureBudget",
+  { defaultValue: () => Duration.seconds(5) },
+);
 // Git processes are already capped server-wide; this keeps one thread from taking every slot.
 const REPOSITORY_SCOPE_CONCURRENCY = 6;
 
@@ -388,6 +395,7 @@ export const layer: Layer.Layer<
     const checkpointRefFor = (input: Parameters<typeof checkpointRefForScopeOrdinal>[0]) =>
       checkpointRefForScopeOrdinal(input).pipe(Effect.provideService(Digest.Digest, crypto));
     const idAllocator = yield* IdAllocator.IdAllocatorV2;
+    const baselineCaptureBudget = yield* BaselineCaptureBudget;
     const workspaceLocks = yield* KeyedLock.make<string>();
     const withWorkspaceLock = <A, E, R>(cwd: string, effect: Effect.Effect<A, E, R>) =>
       workspaceLocks.withLock(cwd, effect);
@@ -418,7 +426,7 @@ export const layer: Layer.Layer<
         const bounded: Effect.Effect<
           CheckpointStore.CheckpointRange | null,
           CheckpointStoreError | Cause.TimeoutError
-        > = baseline ? capture.pipe(Effect.timeout(BASELINE_CAPTURE_BUDGET)) : capture;
+        > = baseline ? capture.pipe(Effect.timeout(baselineCaptureBudget)) : capture;
         return yield* bounded.pipe(
           Effect.tap(() =>
             Effect.andThen(
@@ -1015,7 +1023,7 @@ export const layer: Layer.Layer<
               ),
             ),
           { concurrency: REPOSITORY_SCOPE_CONCURRENCY, discard: true },
-        ).pipe(Effect.timeoutOption(BASELINE_CAPTURE_BUDGET));
+        ).pipe(Effect.timeoutOption(baselineCaptureBudget));
         if (Option.isNone(captured)) {
           yield* Effect.logWarning(
             "orchestration V2 repository baselines ran out of time; the rest start without one",

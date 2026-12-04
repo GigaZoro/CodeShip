@@ -16,6 +16,7 @@ import {
 import type { OrchestrationV2DomainEvent } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -108,6 +109,9 @@ const layerFor = (state: State, options: Options) => {
   const layerCheckpoints = CheckpointService.layer.pipe(
     Layer.provide(
       Layer.mergeAll(
+        // These tests assert what a rewind restores; a slow runner must not leave a turn without
+        // its baseline. CheckpointService.test.ts covers the budget on the test clock.
+        Layer.succeed(CheckpointService.BaselineCaptureBudget, Duration.infinity),
         IdAllocator.layer,
         layerNode,
         layerCheckpointStore,
