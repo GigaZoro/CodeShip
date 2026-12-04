@@ -13,7 +13,7 @@ export const REPORTED_PHASES = [
 export type LandingPhase = (typeof REPORTED_PHASES)[number];
 
 /** The wait lengths the fleet's cap tuning decides on, in minutes: the one source for the tuner and the counts below. */
-export const WAIT_FOR_TURN_THRESHOLD_MINUTES = {
+const WAIT_FOR_TURN_THRESHOLD_MINUTES = {
   fastRaise: 2,
   raise: 10,
   lower: 30,
