@@ -33,6 +33,7 @@ import {
   deriveMessagesTimelineRows,
   timelineTurnFoldRunIdsByEntryId,
   liveAnswerPreview,
+  liveCommandPeekEntryId,
   deriveMessagesTimelineRowsWithState,
   isTimelineMinimapTurnVisible,
   resolveAssistantMessageCopyState,
@@ -6020,5 +6021,55 @@ describe("resolveTimelineMinimapMarkerPercent", () => {
 
   it("draws no marker while the rail is hidden", () => {
     expect(resolveTimelineMinimapMarkerPercent([2], 1)).toBe(null);
+  });
+});
+
+describe("liveCommandPeekEntryId", () => {
+  const runId = RunId.make("run-peek");
+  const otherRun = RunId.make("run-earlier");
+  const createdAt = "2026-01-01T00:00:01Z";
+  const command = (
+    id: string,
+    status: "inProgress" | "completed",
+    run: RunId = runId,
+    itemType: "command_execution" | "dynamic_tool" = "command_execution",
+  ): TimelineEntry => ({
+    id,
+    kind: "work",
+    createdAt,
+    entry: {
+      id,
+      createdAt,
+      runId: run,
+      label: "Ran command",
+      tone: "tool",
+      itemType,
+      toolLifecycleStatus: status,
+    },
+  });
+
+  it("picks only the newest running command of the latest run", () => {
+    expect(
+      liveCommandPeekEntryId(
+        [
+          command("older", "inProgress"),
+          command("newest", "inProgress"),
+          command("done", "completed"),
+        ],
+        runId,
+      ),
+    ).toBe("newest");
+  });
+
+  it("ignores running commands of earlier runs and other running tools", () => {
+    expect(
+      liveCommandPeekEntryId(
+        [
+          command("stale", "inProgress", otherRun),
+          command("tool", "inProgress", runId, "dynamic_tool"),
+        ],
+        runId,
+      ),
+    ).toBeNull();
   });
 });

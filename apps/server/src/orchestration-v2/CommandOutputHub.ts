@@ -12,6 +12,7 @@ import {
   type TerminalOutputState,
   TERMINAL_OUTPUT_TAIL_CHARS,
   terminalOutputResumeText,
+  terminalOutputTail,
 } from "@t3tools/shared/terminalOutput";
 import { commandItemOutput } from "@t3tools/shared/commandOutput";
 import * as Cause from "effect/Cause";
@@ -87,6 +88,65 @@ function persistedCommandOutput(output: string | undefined): {
     text: normalized.text,
     truncated: normalized.truncated || source.length !== output.length,
   };
+}
+
+/** Share of the display budget a settled command's head keeps when its middle is cut. */
+const PERSISTED_HEAD_CHARS = TERMINAL_OUTPUT_TAIL_CHARS / 4;
+
+function countNewlines(text: string, from = 0, to = text.length): number {
+  let count = 0;
+  for (let index = text.indexOf("\n", from); index !== -1 && index < to;) {
+    count += 1;
+    index = text.indexOf("\n", index + 1);
+  }
+  return count;
+}
+
+/**
+ * Long settled output as its head and tail, like Codex's middle truncation: a build's first error
+ * usually sits near the top and its summary at the bottom. Null when it cannot be cut at line
+ * breaks, which leaves the tail-only cut.
+ */
+function persistedCommandOutputHeadTail(output: string): {
+  readonly text: string;
+  readonly truncated: true;
+  readonly omitted: { readonly afterLine: number; readonly lines: number };
+} | null {
+  const headEnd = output.lastIndexOf("\n", PERSISTED_HEAD_CHARS - 1);
+  if (headEnd <= 0) return null;
+  const head = normalizeTerminalOutput(output.slice(0, headEnd), PERSISTED_HEAD_CHARS);
+  if (head.truncated || head.text.length === 0) return null;
+  let restStart = headEnd + 1;
+  if (output.length - restStart > MAX_FINAL_SOURCE_CHARS) {
+    const newline = output.indexOf("\n", output.length - MAX_FINAL_SOURCE_CHARS);
+    if (newline === -1) return null;
+    restStart = newline + 1;
+  }
+  // Bounded like the source: cursor moves can pad a few bytes into a long line.
+  const normalizedRest = normalizeTerminalOutput(output.slice(restStart), MAX_FINAL_SOURCE_CHARS);
+  if (normalizedRest.truncated) return null;
+  const rest = normalizedRest.text;
+  // The newline the cut removed separates the head from the tail.
+  const tail = terminalOutputTail(rest, TERMINAL_OUTPUT_TAIL_CHARS - head.text.length - 1);
+  const cutAtLineStart = rest.at(-tail.text.length - 1) === "\n";
+  if (!tail.truncated || !cutAtLineStart || tail.text.length === 0) return null;
+  const lines =
+    countNewlines(output, headEnd + 1, restStart) + countNewlines(rest) - countNewlines(tail.text);
+  // Cursor movement can merge lines while normalizing; never report a cut that dropped none.
+  if (lines <= 0) return null;
+  return {
+    text: `${head.text}\n${tail.text}`,
+    truncated: true,
+    omitted: { afterLine: countNewlines(head.text) + 1, lines },
+  };
+}
+
+/** A finished command keeps its head too when its output is too long for the tail alone. */
+function settledCommandOutput(output: string | undefined) {
+  const whole = persistedCommandOutput(output);
+  return (
+    (output !== undefined && whole.truncated && persistedCommandOutputHeadTail(output)) || whole
+  );
 }
 
 function setBounded<V>(
@@ -260,7 +320,7 @@ export const make = Effect.gen(function* () {
             }
             return {
               kind: "replace",
-              ...persistedCommandOutput(commandItemOutput(settled)),
+              ...settledCommandOutput(commandItemOutput(settled)),
               running: false,
             };
           }

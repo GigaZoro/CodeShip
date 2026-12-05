@@ -567,6 +567,12 @@ const catalog: MessageCatalog = {
     many: "{count} рядків",
     other: "{count} рядка",
   },
+  "{count} lines not shown": {
+    one: "{count} рядок не показано",
+    few: "{count} рядки не показано",
+    many: "{count} рядків не показано",
+    other: "{count} рядка не показано",
+  },
   "{count} lines selected": "Вибрано рядків: {count}",
   "{count} linked {plural}, overall {state}": {
     one: "{count} прикріплений {singular}, загальний стан: {state}",
@@ -1348,6 +1354,7 @@ const catalog: MessageCatalog = {
     many: "{current} / {count} сторінок",
     other: "{current} / {count} сторінки",
   },
+  "{current} of {total}": "{current} з {total}",
   "{days} at {time}": "{days} о {time}",
   "{days}d": "{days} д",
   "{days}d {hours}h": "{days} д {hours} год",
@@ -8211,6 +8218,7 @@ const catalog: MessageCatalog = {
   "Find a machine on the map": "Знайти комп’ютер на мапі",
   "Find a model": "Знайти модель",
   "Find in current thread": "Знайти в поточному чаті",
+  "Find in output": "Знайти у виводі",
   "Find in page": "Знайти на сторінці",
   "Find in PDF": "Шукати в PDF",
   "Find in thread": "Знайти в чаті",
@@ -10853,6 +10861,7 @@ const catalog: MessageCatalog = {
     "Жодне середовище не відповідає поточним фільтрам. Змініть фільтри, щоб створити завдання.",
   "No environments match these filters. Change the filter above.":
     "Жодне середовище не відповідає цим фільтрам. Змініть фільтр вище.",
+  "No error lines.": "Рядків з помилками немає.",
   "no events for {elapsed}": "немає подій {elapsed}",
   "No events yet.": "Подій ще немає.",
   "No failed spans found.": "Невдалих спанів не знайдено.",
@@ -10913,6 +10922,7 @@ const catalog: MessageCatalog = {
     "Жоден комп’ютер зараз не може перейти на канал {channel}.",
   "No machine is available.": "Немає доступного комп’ютера.",
   "No machines connected": "Немає підключених комп’ютерів",
+  "No matches": "Збігів немає",
   "No matches found.": "Збігів не знайдено.",
   "No matches.": "Збігів немає.",
   "No matching actions.": "Немає відповідних дій.",
@@ -11949,6 +11959,7 @@ const catalog: MessageCatalog = {
   "Outline of {turns}, {text}, shortened to fit":
     "Огляд: {turns}, {text}, скорочено до допустимого розміру",
   Output: "Вихід",
+  "Output controls": "Керування виводом",
   "Output is no longer available.": "Вивід більше недоступний.",
   "Output tokens": "Вихідні токени",
   "Over 1 MB": "Понад 1 МБ",
@@ -15005,6 +15016,7 @@ const catalog: MessageCatalog = {
   "Show {tasks} in {label}?": "Показувати {tasks} у: {label}?",
   "Show {title} in: {label}": "Показувати «{title}» у: {label}",
   "Show 3D phone": "Показати 3D-телефон",
+  "Show 5 lines of output": "Показати 5 рядків виводу",
   "Show a gentle cue on the captured window.": "Показувати легку підказку на захопленому вікні.",
   "Show a predicted next message in the empty composer after a Claude or Codex turn. Tab uses it. Each is an extra cached request on your plan. Needs Codex 0.165+. Claude threads update on restart.":
     "Показувати передбачуване наступне повідомлення в порожньому полі повідомлення після ходу Claude або Codex. Tab підставляє його. Кожне є додатковим кешованим запитом у вашому плані. Потрібен Codex 0.165+. Чати Claude оновлюються після перезапуску.",
@@ -15082,6 +15094,7 @@ const catalog: MessageCatalog = {
   "Show more ({count} left)": "Показати більше (залишилось {count})",
   "Show more ({count} settled hidden)": "Показати більше (приховано завершених: {count})",
   "Show more cells ({count} remaining)": "Показати більше комірок (залишилось {count})",
+  "Show more output": "Показати більше виводу",
   "Show mouse presses in recordings": "Показувати натискання миші в записах",
   "Show new scheduled tasks in": "Показувати нові заплановані завдання у",
   "Show new scheduled tasks in: {label}": "Показувати нові заплановані завдання у: {label}",
@@ -15094,6 +15107,7 @@ const catalog: MessageCatalog = {
   "Show on map": "Показати на мапі",
   "Show only {COMMENT_PAGE} recent conversations":
     "Показати лише останні обговорення: {COMMENT_PAGE}",
+  "Show only error lines": "Показати лише рядки з помилками",
   "Show only this chat's family": "Показати лише родину цього чату",
   "Show pressed keys and shortcuts in new recordings. Password fields are excluded.":
     "Показувати натиснуті клавіші та комбінації в нових записах. Поля паролів виключено.",

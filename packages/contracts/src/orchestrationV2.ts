@@ -5064,11 +5064,16 @@ export type OrchestrationV2SubscribeCommandOutputInput =
 export const OrchestrationV2CommandOutputFrame = Schema.Struct({
   kind: Schema.Literals(["replace", "append"]),
   text: Schema.String,
-  /** Earlier output was dropped to keep the tail bounded. */
+  /** Output was dropped to keep it bounded: the earliest, or the middle when `omitted` is set. */
   truncated: Schema.Boolean,
   running: Schema.Boolean,
   /** Retention removed this settled command's output; older servers never send it. */
   removed: Schema.optional(Schema.Boolean),
+  /**
+   * A settled command's long output keeps its first `afterLine` lines and its tail; `lines` lines
+   * between them were dropped. Live output keeps only its tail; older servers never send it.
+   */
+  omitted: Schema.optional(Schema.Struct({ afterLine: PositiveInt, lines: PositiveInt })),
 });
 export type OrchestrationV2CommandOutputFrame = typeof OrchestrationV2CommandOutputFrame.Type;
 

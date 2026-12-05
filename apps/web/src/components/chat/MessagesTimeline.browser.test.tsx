@@ -374,6 +374,64 @@ describe("MessagesTimeline work rows", () => {
     });
   });
 
+  it("peeks at the running command's live output under its collapsed row, and stops once the run ends", async () => {
+    const runId = RunId.make("peek-run");
+    const projectedItem = makeStreamingTimelineFixture().visibleTurnItems[1]!;
+    // This file stubs useEnvironmentQuery, so every command output query answers with this.
+    environmentQuery.data = {
+      output: { text: "compiling\nPEEK_TAIL_LINE\n", truncated: false },
+      running: true,
+    };
+    environmentQuery.error = null;
+    const props = {
+      ...baseProps(),
+      turnItemSource: {
+        detail: () => Atom.make(AsyncResult.initial()),
+        withholdsFileDiffs: false,
+        commandOutput: () => Atom.make(AsyncResult.initial()),
+      },
+    };
+    const entries = [
+      work("command-live", {
+        label: "Ran command",
+        tone: "tool",
+        itemType: "command_execution",
+        toolLifecycleStatus: "inProgress",
+        runId,
+        projectedItem,
+        structuredPayload: projectedItem.item,
+      }),
+    ];
+    const peeks = () => [...document.querySelectorAll("[data-command-output-peek]")];
+    const liveRow = () => document.querySelector('[data-timeline-row-id="live-activity-row"]');
+    await using screen = await renderTimeline(entries, {
+      ...props,
+      isWorking: true,
+      latestRun: { runId, status: "running", startedAt: CREATED_AT, completedAt: null },
+    });
+    await vi.waitFor(() => expect(peeks()[0]?.textContent).toContain("PEEK_TAIL_LINE"));
+    expect(peeks()).toHaveLength(1);
+    expect(liveRow()?.contains(peeks()[0]!)).toBe(true);
+
+    // Expanded, the group lists the command itself, which carries the one peek instead.
+    await screen.getByRole("button", { name: /Running command/ }).click();
+    await vi.waitFor(() =>
+      expect(liveRow()?.querySelector("[data-command-output-peek]")).toBeNull(),
+    );
+    expect(peeks()).toHaveLength(1);
+
+    // An interrupted run can leave its command marked in progress while a new send is pending.
+    await screen.rerender(
+      <MessagesTimeline
+        {...props}
+        timelineEntries={entries}
+        isWorking
+        latestRun={{ runId, status: "interrupted", startedAt: CREATED_AT, completedAt: CREATED_AT }}
+      />,
+    );
+    await vi.waitFor(() => expect(peeks()).toHaveLength(0));
+  });
+
   it("keeps following a streaming turn after a heading is expanded at the bottom", async () => {
     const props = { ...baseProps(), isWorking: true };
     const runId = RunId.make("live-run");

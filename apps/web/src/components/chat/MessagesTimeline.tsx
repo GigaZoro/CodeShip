@@ -104,6 +104,7 @@ import {
   timelineTurnFoldRunIdsByEntryId,
   timelineRowContentTime,
   liveAnswerPreview,
+  liveCommandPeekEntryId,
   timelineEntryRunId,
   resolveTimelineMinimapMarkerPercent,
   type MessagesTimelineRow,
@@ -142,6 +143,7 @@ import {
   type TimelineRowSharedState,
   type TimelineRowActivityState,
   TimelineRowCtx,
+  LiveCommandPeekCtx,
   TimelineRowActivityCtx,
   type WorkGroupViewState,
   type TimelineRow,
@@ -402,6 +404,19 @@ export function MessagesTimeline(props: MessagesTimelineProps) {
       liveFollowEnabled={!findOpen && props.liveFollowEnabled}
     />
   );
+}
+
+/**
+ * Kept out of ConversationTimeline: computed inline, it changed how the compiler memoized the
+ * timeline and rows shifted while scrolling (ScrollEdgeAndStickyPrompt's CLS check).
+ */
+function LiveCommandPeekProvider(props: {
+  readonly entries: ReadonlyArray<TimelineEntry>;
+  readonly runId: RunId | null;
+  readonly children: ReactNode;
+}) {
+  const entryId = props.runId === null ? null : liveCommandPeekEntryId(props.entries, props.runId);
+  return <LiveCommandPeekCtx value={entryId}>{props.children}</LiveCommandPeekCtx>;
 }
 
 const ConversationTimeline = memo(function ConversationTimeline({
@@ -1818,94 +1833,102 @@ const ConversationTimeline = memo(function ConversationTimeline({
       {activityAnnouncer}
       <MarkdownFindContext value={findActive}>
         <TimelineRowActivityCtx value={activityState}>
-          <TooltipScrollDismissArea
-            ref={attachTimelineViewportElement}
-            className="relative h-full min-h-0"
-            data-assistant-citation-viewport="true"
-            data-scroll-edge-scope="true"
+          <LiveCommandPeekProvider
+            entries={timelineEntries}
+            runId={latestRun?.status === "running" ? latestRun.runId : null}
           >
-            <ScrollEdgeShadow />
-            {currentStickyPromptKey !== null && stickyPromptCandidate !== null && !findActive ? (
-              <StickyCurrentPromptHeader
-                promptKey={currentStickyPromptKey}
-                promptRowIndex={stickyPromptCandidate.rowIndex}
-                promptText={stickyPromptCandidate.text}
-                visibilityStore={stickyPromptVisibilityStore}
-                onJumpToPrompt={handleJumpToCurrentPrompt}
+            <TooltipScrollDismissArea
+              ref={attachTimelineViewportElement}
+              className="relative h-full min-h-0"
+              data-assistant-citation-viewport="true"
+              data-scroll-edge-scope="true"
+            >
+              <ScrollEdgeShadow />
+              {currentStickyPromptKey !== null && stickyPromptCandidate !== null && !findActive ? (
+                <StickyCurrentPromptHeader
+                  promptKey={currentStickyPromptKey}
+                  promptRowIndex={stickyPromptCandidate.rowIndex}
+                  promptText={stickyPromptCandidate.text}
+                  visibilityStore={stickyPromptVisibilityStore}
+                  onJumpToPrompt={handleJumpToCurrentPrompt}
+                />
+              ) : null}
+              {onCiteAssistantText && citationThreadRef ? (
+                <AssistantSelectionToolbar
+                  viewport={timelineViewportElement}
+                  threadRef={citationThreadRef}
+                  onCite={onCiteAssistantText}
+                />
+              ) : null}
+              <LegendList<MessagesTimelineRow>
+                ref={setTimelineList}
+                data={rows}
+                extraData={listExtraData}
+                keyExtractor={keyExtractor}
+                getItemType={getItemType}
+                renderItem={renderItem}
+                estimatedItemSize={TIMELINE_ESTIMATED_ITEM_SIZE[interfaceDensity]}
+                initialScrollAtEnd={
+                  !findActive && citationRequest === null && rememberedPosition?.atEnd !== false
+                }
+                // Legend needs a data refresh to mount new pins without a scroll event.
+                dataVersion={`${readyCitationRequest?.key ?? listIdentityKey}:${alwaysRenderKeys.join(",")}`}
+                {...(alwaysRender ? { alwaysRender } : {})}
+                onLoad={handleListLoad}
+                {...(anchoredEndSpace ? { anchoredEndSpace } : {})}
+                contentInsetEndAdjustment={anchoredEndSpace ? contentInsetEndAdjustment : 0}
+                maintainScrollAtEnd={
+                  citationPositioning ||
+                  (restoringThreadPosition && rememberedPosition?.atEnd === false) ||
+                  anchoredEndSpace ||
+                  !liveFollowEnabled ||
+                  fullscreenAppRowId !== null
+                    ? false
+                    : isWorking &&
+                        !syncing &&
+                        !prefersReducedMotion &&
+                        settlingListIdentity === null
+                      ? TIMELINE_MAINTAIN_SCROLL_AT_END_SMOOTH
+                      : TIMELINE_MAINTAIN_SCROLL_AT_END
+                }
+                // A restore owns the scroll position until it lands. Anchoring would
+                // move it for the previous thread's header as the list swaps threads.
+                maintainVisibleContentPosition={
+                  findActive || citationPositioning || restoringThreadPosition
+                    ? false
+                    : maintainVisibleContentPosition
+                }
+                maintainScrollAtEndThreshold={1}
+                onScroll={handleListScroll}
+                onItemSizeChanged={scheduleMinimapRefresh}
+                onMetricsChange={scheduleMinimapRefresh}
+                // Keyboard scrolling only moves the focused element; F6 and clicks land here.
+                tabIndex={-1}
+                data-workspace-focus-default
+                className={cn(
+                  "messages-timeline-scroll scroll-edge-shadow-target scrollbar-gutter-both h-full min-h-0 overflow-x-hidden overscroll-y-contain [overflow-anchor:none]",
+                  topFadeEnabled && "topbar-scroll-fade",
+                )}
+                ListHeaderComponent={listHeader}
+                ListFooterComponent={timelineListFooter}
               />
-            ) : null}
-            {onCiteAssistantText && citationThreadRef ? (
-              <AssistantSelectionToolbar
-                viewport={timelineViewportElement}
-                threadRef={citationThreadRef}
-                onCite={onCiteAssistantText}
+              <TimelineMinimap
+                threadDetailRef={threadDetailRef}
+                items={minimapItems}
+                promptItems={minimapPrompts}
+                hasPersistentGutter={minimapHasPersistentGutter}
+                hitStrip={minimapHitStrip}
+                position={minimapPosition}
+                stripMap={minimapStripMap}
+                unseenTopPercent={minimapUnseenPercent}
+                onWheel={forwardMinimapWheel}
+                onSelect={(item) => {
+                  if (item.starredMessageId === null) scrollToTimelineRow(item.rowIndex);
+                  else revealStarred(item.starredMessageId);
+                }}
               />
-            ) : null}
-            <LegendList<MessagesTimelineRow>
-              ref={setTimelineList}
-              data={rows}
-              extraData={listExtraData}
-              keyExtractor={keyExtractor}
-              getItemType={getItemType}
-              renderItem={renderItem}
-              estimatedItemSize={TIMELINE_ESTIMATED_ITEM_SIZE[interfaceDensity]}
-              initialScrollAtEnd={
-                !findActive && citationRequest === null && rememberedPosition?.atEnd !== false
-              }
-              // Legend needs a data refresh to mount new pins without a scroll event.
-              dataVersion={`${readyCitationRequest?.key ?? listIdentityKey}:${alwaysRenderKeys.join(",")}`}
-              {...(alwaysRender ? { alwaysRender } : {})}
-              onLoad={handleListLoad}
-              {...(anchoredEndSpace ? { anchoredEndSpace } : {})}
-              contentInsetEndAdjustment={anchoredEndSpace ? contentInsetEndAdjustment : 0}
-              maintainScrollAtEnd={
-                citationPositioning ||
-                (restoringThreadPosition && rememberedPosition?.atEnd === false) ||
-                anchoredEndSpace ||
-                !liveFollowEnabled ||
-                fullscreenAppRowId !== null
-                  ? false
-                  : isWorking && !syncing && !prefersReducedMotion && settlingListIdentity === null
-                    ? TIMELINE_MAINTAIN_SCROLL_AT_END_SMOOTH
-                    : TIMELINE_MAINTAIN_SCROLL_AT_END
-              }
-              // A restore owns the scroll position until it lands. Anchoring would
-              // move it for the previous thread's header as the list swaps threads.
-              maintainVisibleContentPosition={
-                findActive || citationPositioning || restoringThreadPosition
-                  ? false
-                  : maintainVisibleContentPosition
-              }
-              maintainScrollAtEndThreshold={1}
-              onScroll={handleListScroll}
-              onItemSizeChanged={scheduleMinimapRefresh}
-              onMetricsChange={scheduleMinimapRefresh}
-              // Keyboard scrolling only moves the focused element; F6 and clicks land here.
-              tabIndex={-1}
-              data-workspace-focus-default
-              className={cn(
-                "messages-timeline-scroll scroll-edge-shadow-target scrollbar-gutter-both h-full min-h-0 overflow-x-hidden overscroll-y-contain [overflow-anchor:none]",
-                topFadeEnabled && "topbar-scroll-fade",
-              )}
-              ListHeaderComponent={listHeader}
-              ListFooterComponent={timelineListFooter}
-            />
-            <TimelineMinimap
-              threadDetailRef={threadDetailRef}
-              items={minimapItems}
-              promptItems={minimapPrompts}
-              hasPersistentGutter={minimapHasPersistentGutter}
-              hitStrip={minimapHitStrip}
-              position={minimapPosition}
-              stripMap={minimapStripMap}
-              unseenTopPercent={minimapUnseenPercent}
-              onWheel={forwardMinimapWheel}
-              onSelect={(item) => {
-                if (item.starredMessageId === null) scrollToTimelineRow(item.rowIndex);
-                else revealStarred(item.starredMessageId);
-              }}
-            />
-          </TooltipScrollDismissArea>
+            </TooltipScrollDismissArea>
+          </LiveCommandPeekProvider>
         </TimelineRowActivityCtx>
       </MarkdownFindContext>
     </>

@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { applyCommandOutputFrame, EMPTY_COMMAND_OUTPUT } from "./commandOutput.ts";
+import {
+  applyCommandOutputFrame,
+  commandOutputParts,
+  EMPTY_COMMAND_OUTPUT,
+} from "./commandOutput.ts";
 
 describe("applyCommandOutputFrame", () => {
   it("continues an escape and a redraw split across appends", () => {
@@ -28,5 +32,51 @@ describe("applyCommandOutputFrame", () => {
       true,
     );
     expect(applyCommandOutputFrame(EMPTY_COMMAND_OUTPUT, frame).removed).toBe(false);
+  });
+});
+
+describe("commandOutputParts", () => {
+  const settled = { kind: "replace", running: false } as const;
+
+  it("splits a head-and-tail frame around the lines it dropped", () => {
+    const view = applyCommandOutputFrame(EMPTY_COMMAND_OUTPUT, {
+      ...settled,
+      text: "first\nsecond\nlast",
+      truncated: true,
+      omitted: { afterLine: 2, lines: 40 },
+    });
+    expect(commandOutputParts(view)).toEqual([
+      { kind: "text", text: "first\nsecond" },
+      { kind: "omitted", lines: 40 },
+      { kind: "text", text: "last" },
+    ]);
+  });
+
+  it("marks a tail-only cut before the output", () => {
+    const view = applyCommandOutputFrame(EMPTY_COMMAND_OUTPUT, {
+      ...settled,
+      text: "last",
+      truncated: true,
+    });
+    expect(commandOutputParts(view)).toEqual([
+      { kind: "omitted", lines: null },
+      { kind: "text", text: "last" },
+    ]);
+  });
+
+  it("keeps whole output whole, and forgets a cut once a live replace arrives", () => {
+    const cut = applyCommandOutputFrame(EMPTY_COMMAND_OUTPUT, {
+      ...settled,
+      text: "a\nb",
+      truncated: true,
+      omitted: { afterLine: 1, lines: 3 },
+    });
+    const live = applyCommandOutputFrame(cut, {
+      kind: "replace",
+      text: "a\nb",
+      truncated: false,
+      running: true,
+    });
+    expect(commandOutputParts(live)).toEqual([{ kind: "text", text: "a\nb" }]);
   });
 });

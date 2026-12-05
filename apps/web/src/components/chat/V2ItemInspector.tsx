@@ -34,7 +34,11 @@ import ChatMarkdown from "../ChatMarkdown";
 import { ChatMarkdownAssetImage } from "./ChatMarkdownMedia";
 import { RenderErrorBoundary } from "../RenderErrorBoundary";
 import { FileSearchResults } from "./FileSearchResults";
-import { CommandOutputPanel, useCommandOutputStreaming } from "./CommandOutputPanel";
+import {
+  CommandOutputPanel,
+  type OpenOutputFile,
+  useCommandOutputStreaming,
+} from "./CommandOutputPanel";
 import { resolveExternalWebLinkHref } from "./externalLinkContextMenu";
 import type { ExpandedImagePreview } from "./ExpandedImagePreview";
 import { ShellCommandBlock } from "./ShellCommandBlock";
@@ -56,6 +60,10 @@ interface V2ItemInspectorProps {
   readonly onRunShellCommand?: ((command: string) => void) | undefined;
   /** Absent where there is no composer to add to. */
   readonly onAddToComposer?: ((text: string) => void) | undefined;
+  /** A command row's receipt, shown in its output cell's header. */
+  readonly receipt?: string | undefined;
+  /** Opens a file a command's output names; absent where there is no file panel. */
+  readonly onOpenFile?: OpenOutputFile | undefined;
 }
 
 function SyntaxTokens({
@@ -367,6 +375,8 @@ function ToolCallActions(props: {
   readonly output: string | null;
   readonly onRunShellCommand?: ((command: string) => void) | undefined;
   readonly onAddToComposer?: ((text: string) => void) | undefined;
+  /** False where the output cell has its own copy button. */
+  readonly copyOutput?: boolean | undefined;
 }) {
   const [copiedTarget, setCopiedTarget] = useState<ToolCallCopyTarget | null>(null);
   const { copyToClipboard, isCopied } = useCopyToClipboard<ToolCallCopyTarget>({
@@ -392,7 +402,7 @@ function ToolCallActions(props: {
           {copiedLabel("command", t("Copy command"))}
         </Button>
       ) : null}
-      {output ? (
+      {output && props.copyOutput !== false ? (
         <Button size="xs" variant="ghost-muted" onClick={() => copyToClipboard(output, "output")}>
           <CopyIcon aria-hidden />
           {copiedLabel("output", t("Copy output"))}
@@ -461,7 +471,7 @@ function WebSearchResultLink(props: {
 
 function ToolCallBody(
   props: ToolOutputState & {
-    readonly command?: string;
+    readonly command?: string | undefined;
     readonly args?: unknown;
     readonly toolName?: string | null;
     readonly exitCode?: number | undefined;
@@ -545,7 +555,8 @@ export const V2ItemInspector = memo(function V2ItemInspector(props: V2ItemInspec
 
       {item.type === "command_execution" ? (
         <ToolCallBody
-          command={item.input}
+          // The output cell's header names a one-line command; a longer one keeps its block.
+          command={streamsOutput && !item.input.trim().includes("\n") ? undefined : item.input}
           exitCode={item.exitCode}
           {...outputState}
           onImageExpand={props.onImageExpand}
@@ -564,8 +575,16 @@ export const V2ItemInspector = memo(function V2ItemInspector(props: V2ItemInspec
                 threadId={props.projectedItem.sourceThreadId}
                 itemId={props.projectedItem.sourceItemId}
                 source={props.source?.commandOutput}
+                command={item.input}
+                receipt={props.receipt}
+                onOpenFile={props.onOpenFile}
                 renderActions={(output) => (
-                  <ToolCallActions command={item.input} output={output} {...actionCallbacks} />
+                  <ToolCallActions
+                    command={item.input}
+                    output={output}
+                    copyOutput={false}
+                    {...actionCallbacks}
+                  />
                 )}
               />
             ) : undefined

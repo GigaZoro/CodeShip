@@ -262,7 +262,7 @@ layer("CommandOutputHub", (it) => {
     }),
   );
 
-  it.effect("a finished command sends only its bounded final output", () =>
+  it.effect("a finished command's long output keeps its head and tail and counts the middle", () =>
     Effect.gen(function* () {
       const threadId = yield* seedThread;
       const huge = Array.from({ length: 400_000 }, (_, index) => `line ${index}`).join("\n");
@@ -273,8 +273,64 @@ layer("CommandOutputHub", (it) => {
       assert.isFalse(final.running);
       assert.isTrue(final.truncated);
       assert.isAtMost(final.text.length, TERMINAL_OUTPUT_TAIL_CHARS);
-      assert.isTrue(final.text.endsWith("line 399999"));
+      const lines = final.text.split("\n");
+      assert.isDefined(final.omitted);
+      const { afterLine, lines: omittedLines } = final.omitted!;
+      assert.equal(lines[0], "line 0");
+      assert.equal(lines[afterLine - 1], `line ${afterLine - 1}`);
+      assert.equal(lines[afterLine], `line ${afterLine + omittedLines}`);
+      assert.equal(lines.at(-1), "line 399999");
+      assert.equal(lines.length + omittedLines, 400_000);
+      // The client keeps a head-and-tail frame whole, so the marker lands between the same lines.
+      assert.equal(applyFrame(EMPTY_TERMINAL_OUTPUT, final).text, final.text);
       assert.equal(yield* Queue.take(frames), "ended");
+    }),
+  );
+
+  it.effect(
+    "a finished command whose cursor moves would blow up its middle keeps only its tail",
+    () =>
+      Effect.gen(function* () {
+        const threadId = yield* seedThread;
+        const head = Array.from({ length: 2_000 }, (_, index) => `line ${index}`);
+        // Each 9-byte line pads to a 1,000-column line once normalized.
+        const padded = Array.from({ length: 8_000 }, () => "\u001b[1000Gx");
+        const output = [...head, ...padded, "done"].join("\n");
+        yield* writeCommandItem(threadId, { status: "completed", exitCode: 1, output });
+        const frames = yield* subscribeFrames(threadId);
+        const final = yield* takeFrame(frames);
+        assert.isTrue(final.truncated);
+        assert.isUndefined(final.omitted);
+        assert.isAtMost(final.text.length, TERMINAL_OUTPUT_TAIL_CHARS);
+        assert.isTrue(final.text.endsWith("done"));
+      }),
+  );
+
+  it.effect("a finished command whose output fits is sent whole, with nothing omitted", () =>
+    Effect.gen(function* () {
+      const threadId = yield* seedThread;
+      yield* writeCommandItem(threadId, { status: "completed", exitCode: 0, output: "a\nb\n" });
+      const frames = yield* subscribeFrames(threadId);
+      assert.deepEqual(yield* takeFrame(frames), {
+        kind: "replace",
+        text: "a\nb\n",
+        truncated: false,
+        running: false,
+      });
+    }),
+  );
+
+  it.effect("a running command's snapshot output keeps only its tail", () =>
+    Effect.gen(function* () {
+      const threadId = yield* seedThread;
+      const huge = Array.from({ length: 100_000 }, (_, index) => `line ${index}`).join("\n");
+      yield* writeCommandItem(threadId, { status: "running", output: huge });
+      const frames = yield* subscribeFrames(threadId);
+      const live = yield* takeFrame(frames);
+      assert.isTrue(live.running);
+      assert.isTrue(live.truncated);
+      assert.isUndefined(live.omitted);
+      assert.isTrue(live.text.endsWith("line 99999"));
     }),
   );
 
@@ -293,6 +349,7 @@ layer("CommandOutputHub", (it) => {
       assert.isTrue(final.truncated);
       assert.isTrue(final.text.includes("xxxx"));
       assert.isAtMost(final.text.length, TERMINAL_OUTPUT_TAIL_CHARS);
+      assert.isUndefined(final.omitted);
     }),
   );
 

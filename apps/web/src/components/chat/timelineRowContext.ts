@@ -143,6 +143,10 @@ export const TimelineRowCtx = createContext<TimelineRowSharedState>(null!);
 
 export const TimelineRowActivityCtx = createContext<TimelineRowActivityState>(null!);
 
+/** The work entry whose collapsed command row peeks at its live output; a primitive, so a
+ * change re-renders only the peeks that read it, not every row. */
+export const LiveCommandPeekCtx = createContext<string | null>(null);
+
 export interface WorkGroupViewState {
   scrollPositions: Map<string, WorkGroupScrollAnchor>;
   expandedEntries: Set<string>;

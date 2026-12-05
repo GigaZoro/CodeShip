@@ -1583,6 +1583,25 @@ export function liveAnswerPreview(entries: ReadonlyArray<TimelineEntry>): string
   return null;
 }
 
+/** The one running command whose collapsed row peeks at its output: the latest run's newest. */
+export function liveCommandPeekEntryId(
+  entries: ReadonlyArray<TimelineEntry>,
+  runId: RunId,
+): string | null {
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const entry = entries[index]!;
+    if (
+      entry.kind === "work" &&
+      entry.entry.runId === runId &&
+      entry.entry.itemType === "command_execution" &&
+      entry.entry.toolLifecycleStatus === "inProgress"
+    ) {
+      return entry.entry.id;
+    }
+  }
+  return null;
+}
+
 /** Reads entries before tool visibility filters them, so hidden newer parent work still counts. */
 function runningSubagentsAtRunTail(entries: ReadonlyArray<TimelineEntry>, runId: RunId): number {
   let running = 0;

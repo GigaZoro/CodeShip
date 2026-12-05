@@ -65,8 +65,11 @@ import { cn } from "~/lib/utils";
 import { formatUpcomingTimestamp } from "../../timestampFormat";
 import { DiffStatLabel, hasNonZeroStat } from "./DiffStatLabel";
 import { FetchedToolOutput, V2ItemInspector } from "./V2ItemInspector";
+import { CommandOutputPeek } from "./CommandOutputPanel";
+import { useRightPanelStore } from "../../rightPanelStore";
 import { SubagentNotificationLink } from "./V2LifecycleRow";
 import {
+  LiveCommandPeekCtx,
   TimelineRowCtx,
   TimelineRowActivityCtx,
   WorkGroupViewCtx,
@@ -259,6 +262,24 @@ export function ViewedImagesTimelineRow({
         ) : null;
       })}
     </div>
+  );
+}
+
+/** Reads the live peek id itself so a change re-renders this leaf, not the whole row. */
+export function LiveCommandPeek(props: {
+  readonly entryId: string;
+  readonly projectedItem: NonNullable<TimelineWorkEntry["projectedItem"]>;
+}) {
+  const live = use(LiveCommandPeekCtx) === props.entryId;
+  const ctx = use(TimelineRowCtx);
+  if (!live) return null;
+  return (
+    <CommandOutputPeek
+      environmentId={ctx.activeThreadEnvironmentId}
+      threadId={props.projectedItem.sourceThreadId}
+      itemId={props.projectedItem.sourceItemId}
+      source={ctx.turnItemSource}
+    />
   );
 }
 
@@ -740,6 +761,13 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
               source={ctx.turnItemSource}
               onRunShellCommand={ctx.onRunShellCommand}
               onAddToComposer={ctx.onAddToComposer}
+              receipt={receiptText || undefined}
+              onOpenFile={
+                // A guest view has no file panel to open into.
+                threadRef && ctx.turnItemSource === undefined
+                  ? (path, line) => useRightPanelStore.getState().openFile(threadRef, path, line)
+                  : undefined
+              }
             />
           ) : (
             <>
@@ -758,6 +786,9 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
             </>
           )}
         </WorkLogDetails>
+      ) : null}
+      {!expanded && workEntry.itemType === "command_execution" && workEntry.projectedItem ? (
+        <LiveCommandPeek entryId={workEntry.id} projectedItem={workEntry.projectedItem} />
       ) : null}
     </WorkLogRow>
   );
