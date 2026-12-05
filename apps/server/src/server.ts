@@ -53,6 +53,7 @@ import { fixPath } from "./os-jank.ts";
 import * as Ws from "./ws.ts";
 import * as CommandRunner from "./commandRunner/CommandRunner.ts";
 import * as AgentScopeLive from "./process/agentScope.ts";
+import * as ServerMemory from "./process/serverMemory.ts";
 import * as ServerPriority from "./process/serverPriority.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
 import * as ProcessLauncher from "./process/ProcessLauncher.ts";
@@ -918,6 +919,7 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
     Layer.provide(PeerMcpClient.layer.pipe(Layer.provideMerge(PeerLinks.layer))),
   ),
   KeepAwake.layer,
+  ServerMemory.layer.pipe(Layer.provide(ProcessRunner.layer)),
   DelegatedTaskAnalytics.layer,
   Layer.effectDiscard(
     Effect.gen(function* () {
