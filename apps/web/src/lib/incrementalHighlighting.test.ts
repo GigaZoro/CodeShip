@@ -1,6 +1,15 @@
 import { toHtml } from "hast-util-to-html";
 import { disposeHighlighter, getSharedHighlighter } from "@pierre/diffs";
-import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vite-plus/test";
 
 import { createIncrementalHighlightedDocument } from "./incrementalHighlighting";
 
@@ -28,6 +37,14 @@ describe.each(["shiki-wasm", "highlights"] as const)(
   (engine) => {
     beforeAll(() => disposeHighlighter());
     afterAll(() => disposeHighlighter());
+    // Shiki gives up on a line after 500 ms of wall clock and returns its rest as one token, so a
+    // loaded runner changes the HTML compared here. A stopped clock never reaches that limit.
+    beforeEach(() => {
+      vi.spyOn(Date, "now").mockReturnValue(0);
+    });
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
     it.each(Object.entries(samples))(
       "matches full HTML at every streaming prefix in %s",
       async (language, code) => {
