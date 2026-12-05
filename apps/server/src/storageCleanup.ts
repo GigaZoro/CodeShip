@@ -2196,6 +2196,19 @@ const make = Effect.gen(function* () {
           )
         )
           return keep("work is parked");
+        // Un-settling drops the parked reason and the activity dates stay old, so until the chat runs
+        // again the same files have nothing else keeping them.
+        if (
+          !deleted &&
+          group.some(
+            (member) =>
+              member.settledOverride === "active" &&
+              member.unsettledAt != null &&
+              (member.latestRunRequestedAt == null ||
+                DateTime.isLessThan(member.latestRunRequestedAt, member.unsettledAt)),
+          )
+        )
+          return keep("reopened and not run since");
         if (members.length > 1 && worktreeOwner(members) === undefined)
           return keep(`shared by ${members.length} threads`);
         if (project === undefined) return keep("project is unavailable");

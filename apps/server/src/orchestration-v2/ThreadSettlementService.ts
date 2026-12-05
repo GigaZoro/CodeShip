@@ -584,6 +584,8 @@ export const make = Effect.gen(function* () {
   const threadsHeldUntilMs = new Map<ThreadId, number>();
   // A worktree another thread or sweep is checking counts as held until that check sets its hold.
   const worktreesBeingChecked = new Set<string>();
+  // A worktree being parked: no check may publish it until the chat reads as parked.
+  const worktreesBeingParked = new Set<string>();
   // Deferring to another live chat in a worktree happens one chat at a time, so two chats that
   // share it cannot both count on the other to look after its unmerged work and settle together.
   const worktreeDecisions = yield* KeyedLock.make<string>();
@@ -704,6 +706,8 @@ export const make = Effect.gen(function* () {
     const cwd = thread.worktreePath;
     if (cwd === null || !(yield* fileSystem.exists(cwd))) return true;
     if (holdsThread(thread.id, nowMs) || holdsUnmergedWork(cwd, nowMs)) return false;
+    // Checked in the same step as the claim below, so parking and publishing never overlap.
+    if (worktreesBeingParked.has(cwd)) return false;
     worktreesBeingChecked.add(cwd);
     return yield* Effect.gen(function* () {
       // Only a thread the user wrote in is theirs to publish; agents and scheduled tasks decide how
@@ -753,6 +757,8 @@ export const make = Effect.gen(function* () {
     thread.lineage.relationshipToParent !== "subagent" &&
     // A queued or held follow-up is work the chat still owes, however long it has waited.
     !thread.hasPendingScheduledWork &&
+    !thread.hasScheduledFollowUp &&
+    !thread.hasActiveLaunchedChat &&
     isAutoSettlementCandidate(thread, nowMs) &&
     threadActivityAtMs(thread) < nowMs - parkAfterHours * HOUR_MS;
 
@@ -819,6 +825,8 @@ export const make = Effect.gen(function* () {
     yield* withPinnedWorkspace(
       queuedPath,
       Effect.gen(function* () {
+        // Claimed before the read below, which refuses a worktree a check already holds.
+        worktreesBeingParked.add(queuedPath);
         const found = yield* readParkable(threadId);
         if (found === null || found.worktreePath !== queuedPath) return;
         const { thread, worktreePath, handoffCommand } = found;
@@ -874,7 +882,7 @@ export const make = Effect.gen(function* () {
           handoff: result.handoff,
         });
         yield* recordDecision({ threadId, outcome: "settled", reason: "parked", blockers: [] });
-      }),
+      }).pipe(Effect.ensuring(Effect.sync(() => worktreesBeingParked.delete(queuedPath)))),
     );
   });
 

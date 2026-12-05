@@ -194,12 +194,13 @@ inactivity: it saves a pointer to the branch's latest commit in that repository,
 chat so it stops holding a repository slot. Nothing is copied or published. The worktree stays on
 disk with its uncommitted, untracked and ignored files and staged changes: storage cleanup keeps it
 and the project's settle script does not run. Un-settle a parked chat to continue where it stopped.
+Storage cleanup also keeps the worktree of an un-settled chat until the chat runs again.
 
-Chats with a running turn, queued or scheduled work, an open command or a pending result are never
-parked, and neither are chats that share a worktree with another active chat. A chat stays active
-when the pointer cannot be saved or the handoff command fails. Chats that span several repositories
-are not parked yet. Change the delay, or turn parking off, under **Settings → Threads →
-Auto-settle**.
+Chats with a running turn, queued or scheduled work, an open command, a pending result or a
+launched chat that is still active are never parked, and neither are chats that share a worktree
+with another active chat. A chat stays active when the pointer cannot be saved or the handoff
+command fails. Chats that span several repositories are not parked yet. Change the delay, or turn
+parking off, under **Settings → Threads → Auto-settle**.
 
 The **Scheduled tasks** page lists tasks from every environment this app is connected to, and
 each task shows its machine and project. Machines your computer links to (see

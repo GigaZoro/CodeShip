@@ -1876,6 +1876,16 @@ describe("ThreadSettlementServiceV2 worker", () => {
           options: {},
         },
         {
+          name: "scheduled follow-up",
+          thread: idleThread("park-follow-up", 13, { hasScheduledFollowUp: true }),
+          options: {},
+        },
+        {
+          name: "launched chat",
+          thread: idleThread("park-launcher", 13, { hasActiveLaunchedChat: true }),
+          options: {},
+        },
+        {
           name: "terminal command",
           thread: idleThread("park-busy"),
           options: { hasActiveSubprocess: () => Effect.succeed(true) },
@@ -1960,6 +1970,54 @@ describe("ThreadSettlementServiceV2 worker", () => {
       expect(outcome.settled).toEqual([]);
       expect(outcome.decisions).toEqual(["park-held-wake-raced"]);
     }),
+  );
+
+  it.effect("lets no pull request start for a worktree while it is being parked", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(NOW));
+        const thread = idleThread("park-publisher", 72);
+        const parkStarted = yield* Deferred.make<void>();
+        const finishPark = yield* Deferred.make<void>();
+        const fixture = yield* parkHarness(thread, {
+          settings: {
+            ...DEFAULT_SERVER_SETTINGS,
+            sidebarAutoParkIdleHours: 12,
+            sidebarAutoSettleAfterDays: null,
+            sidebarAutoSettleIdleLandedHours: null,
+            sidebarAutoSettleOnMerge: false,
+            sidebarAutoSettleOpensPullRequests: true,
+          },
+          hasPrimaryRemote: true,
+          park: () =>
+            Deferred.succeed(parkStarted, undefined).pipe(
+              Effect.andThen(Deferred.await(finishPark)),
+              Effect.as(parkedResult),
+            ),
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+          yield* service.start();
+          yield* Deferred.succeed(fixture.activation, undefined);
+          yield* Deferred.await(parkStarted);
+          const fullReads = Ref.get(fixture.candidateReads).pipe(
+            Effect.map((reads) => reads.filter((read) => read.threadId === undefined).length),
+          );
+          const before = yield* fullReads;
+          // Full sweeps run one at a time, so the second one starting means the first finished.
+          for (const [sweeps, days] of [
+            [1, 1],
+            [2, 2],
+          ] as const) {
+            yield* fixture.updateSettings({ sidebarAutoSettleAfterDays: days });
+            while ((yield* fullReads) < before + sweeps) yield* Queue.take(fixture.snapshotReads);
+          }
+          expect(yield* Ref.get(fixture.stackedActions)).toEqual([]);
+          yield* Deferred.succeed(finishPark, undefined);
+          yield* service.drain;
+        }).pipe(Effect.provide(fixture.layer));
+      }),
+    ),
   );
 
   it.effect("pins the checkout until the chat reads as parked", () =>

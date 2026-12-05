@@ -4951,6 +4951,36 @@ describe("subagent worktree ownership", () => {
       }).pipe(Effect.provide(cleanupTestLayer)),
   );
 
+  it.effect("keeps a reopened chat's untracked and ignored files until it runs again", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(NOW_MS);
+      const fixture = yield* cleanupFixture({
+        ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+        worktreeSettledAfterDays: 0,
+        worktreeAfterDays: 8,
+        worktreeKeepWhen: "tracked-changes",
+      });
+      const { worktree, fs } = fixture;
+      yield* fs.writeFileString(`${worktree}/draft.txt`, "untracked\n");
+      // Un-settled from parked: no settled reason is left, and nothing ran since.
+      fixture.setThreads([
+        shell({
+          id: ThreadId.make("child"),
+          branch: "feature",
+          worktreePath: worktree,
+          updatedAt: at(-DAY_MS),
+          latestRunRequestedAt: at(-20 * DAY_MS),
+          latestUserMessageAt: at(-20 * DAY_MS),
+          settledOverride: "active",
+          settledAt: null,
+          unsettledAt: at(-DAY_MS),
+        }),
+      ]);
+      yield* fixture.service.runNow;
+      expect(yield* fs.readFileString(`${worktree}/draft.txt`)).toBe("untracked\n");
+    }).pipe(Effect.provide(cleanupTestLayer)),
+  );
+
   it.effect.each(["merge", "squash"] as const)(
     "removes an isolated subagent worktree whose branch reached the default branch through its parent's merged pull request (%s)",
     (strategy) =>

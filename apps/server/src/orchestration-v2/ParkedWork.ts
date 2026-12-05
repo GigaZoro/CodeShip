@@ -58,7 +58,7 @@ export type ParkResult =
     }
   | { readonly status: "held"; readonly reason: ParkHoldReason; readonly detail: string };
 
-/** A git step or a handoff command that did not do its part; the detail is what it reported. */
+/** A git step or a handoff command that did not do its part. */
 class ParkStepError extends Schema.TaggedError<ParkStepError>()("ParkStepError", {
   detail: Schema.String,
 }) {
@@ -80,6 +80,10 @@ export class ParkedWork extends Context.Service<
 // Also a ref component, so no dots; the end of a thread id is the part that tells threads apart.
 const safeName = (value: string) => value.replace(/[^A-Za-z0-9_-]/g, "-").slice(-120);
 const clip = (value: string) => value.trim().slice(-DETAIL_LIMIT);
+// A hold's detail reaches logs and the decision list, and what a program printed or was given may
+// hold credentials, so it names only the step and how it ended.
+const failureDetail = (error: { readonly _tag: string; readonly detail?: unknown }) =>
+  error._tag === "ParkStepError" ? String(error.detail) : error._tag;
 
 const make = Effect.gen(function* () {
   const driver = yield* GitVcsDriver.GitVcsDriver;
@@ -93,7 +97,8 @@ const make = Effect.gen(function* () {
   const handoffsDir = path.join(config.stateDir, "parked-work");
 
   // Parking runs unattended and outside the chat's access mode, so it runs only Git commands that
-  // read or write refs, which no filter or fsmonitor takes part in, and disables hooks.
+  // read or write refs, which no filter or fsmonitor takes part in, disables hooks, and lets a
+  // partial clone fetch nothing, since a fetch runs whatever transport the repository configures.
   const git = (cwd: string, args: ReadonlyArray<string>) =>
     driver
       .execute({
@@ -101,7 +106,7 @@ const make = Effect.gen(function* () {
         cwd,
         args,
         timeoutMs: GIT_TIMEOUT_MS,
-        // The driver's own failure message omits stderr, which an audit of a hold needs.
+        env: { GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" },
         allowNonZeroExit: true,
       })
       .pipe(
@@ -110,9 +115,7 @@ const make = Effect.gen(function* () {
           result.exitCode === 0
             ? Effect.succeed(result.stdout.trim())
             : Effect.fail(
-                new ParkStepError({
-                  detail: `git ${args[0]}: ${clip(result.stderr || result.stdout)}`,
-                }),
+                new ParkStepError({ detail: `git ${args[0]} exited ${result.exitCode}` }),
               ),
         ),
       );
@@ -122,7 +125,8 @@ const make = Effect.gen(function* () {
     const cwd = input.worktreePath;
     const sha = yield* git(cwd, ["rev-parse", "--verify", "HEAD^{commit}"]);
     const ref = `${REF_PREFIX}/${safeName(input.threadId)}/${sha.slice(0, 12)}`;
-    yield* git(cwd, ["update-ref", ref, sha]);
+    // A symbolic ref at this name would otherwise move the branch it points to.
+    yield* git(cwd, ["update-ref", "--no-deref", ref, sha]);
     const written = yield* git(cwd, ["rev-parse", "--verify", `${ref}^{commit}`]);
     if (written !== sha) {
       return yield* new ParkStepError({ detail: `${ref} reads ${written}` });
@@ -160,7 +164,9 @@ const make = Effect.gen(function* () {
       maxOutputBytes: HANDOFF_OUTPUT_BYTES,
     });
     if (output.exitCode !== 0) {
-      return yield* new ParkStepError({ detail: clip(output.stderr || output.stdout) });
+      return yield* new ParkStepError({
+        detail: `handoff command exited with code ${output.exitCode}`,
+      });
     }
   });
 
@@ -171,7 +177,7 @@ const make = Effect.gen(function* () {
       detail: clip(detail),
     });
     const pinned = yield* pinTip(input).pipe(Effect.result);
-    if (pinned._tag === "Failure") return held("ref-failed", pinned.failure.message);
+    if (pinned._tag === "Failure") return held("ref-failed", failureDetail(pinned.failure));
     const { sha, ref } = pinned.success;
     const command = input.handoffCommand;
     if (command === null) {
@@ -181,7 +187,7 @@ const make = Effect.gen(function* () {
     return yield* Effect.gen(function* () {
       // Written after the command succeeded, so a restart before the settle does not run it again.
       const doneFile = path.join(handoffsDir, safeName(input.threadId));
-      const episode = `${sha} ${input.activityAtMs}`;
+      const episode = [sha, input.activityAtMs, command].join("\n");
       const done = yield* fileSystem
         .readFileString(doneFile)
         .pipe(Effect.orElseSucceed(() => null));
@@ -201,7 +207,7 @@ const make = Effect.gen(function* () {
         yield* fileSystem.writeFileString(doneFile, episode);
       }
       return { status: "parked", sha, ref, handoff: "done" } as const;
-    }).pipe(Effect.catch((error) => Effect.succeed(held("handoff-failed", error.message))));
+    }).pipe(Effect.catch((error) => Effect.succeed(held("handoff-failed", failureDetail(error)))));
   });
 
   return ParkedWork.of({ park });

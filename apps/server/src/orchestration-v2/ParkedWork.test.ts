@@ -93,7 +93,8 @@ it.layer(layer)("ParkedWork", (it) => {
           assert.equal(failing.status, "held");
           if (failing.status === "held") {
             assert.equal(failing.reason, "handoff-failed");
-            assert.include(failing.detail, "tracker down");
+            // The detail reaches logs, so it carries nothing the command printed.
+            assert.equal(failing.detail, "handoff command exited with code 3");
           }
           const command = `echo "$T3_PARK_SHA" >> "${marker}"`;
           const first = yield* parked.park(input("thread:handoff", command));
@@ -170,6 +171,57 @@ it.layer(layer)("ParkedWork", (it) => {
       ),
   );
 
+  // POSIX shell fixtures.
+  it.effect.skipIf(isWindowsHost)("runs a finished handoff again once its command changed", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { parked, input, stateDir, fileSystem } = yield* repo;
+        const marker = `${stateDir}/handoff-changed`;
+        yield* parked.park(input("thread:changed", `echo a >> "${marker}"`));
+        yield* parked.park(input("thread:changed", `echo b >> "${marker}"`));
+        assert.equal(yield* fileSystem.readFileString(marker), "a\nb\n");
+      }),
+    ),
+  );
+
+  it.effect("replaces a symbolic parked ref instead of moving the branch it names", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { git, commit, parked, input } = yield* repo;
+        const first = yield* git(["rev-parse", "HEAD"]);
+        yield* git(["branch", "other"]);
+        yield* commit("b");
+        const head = yield* git(["rev-parse", "HEAD"]);
+        const ref = `refs/t3/parked/thread-symbolic/${head.slice(0, 12)}`;
+        yield* git(["symbolic-ref", ref, "refs/heads/other"]);
+        const result = yield* parked.park(input("thread:symbolic"));
+        assert.equal(result.status, "parked");
+        assert.equal(yield* git(["rev-parse", "refs/heads/other"]), first);
+        assert.equal(yield* git(["rev-parse", ref]), head);
+      }),
+    ),
+  );
+
+  // POSIX shell fixtures.
+  it.effect.skipIf(isWindowsHost)("fetches no object a partial clone is missing", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { git, parked, input, cwd, fileSystem, stateDir } = yield* repo;
+        const ran = `${stateDir}/transport-ran`;
+        const head = yield* git(["rev-parse", "HEAD"]);
+        yield* git(["config", "core.repositoryformatversion", "1"]);
+        yield* git(["config", "extensions.partialClone", "origin"]);
+        yield* git(["config", "remote.origin.url", "ssh://example.invalid/repo"]);
+        yield* git(["config", "remote.origin.promisor", "true"]);
+        yield* git(["config", "core.sshCommand", `touch "${ran}"; false`]);
+        yield* fileSystem.remove(`${cwd}/.git/objects/${head.slice(0, 2)}/${head.slice(2)}`);
+        const result = yield* parked.park(input("thread:partial"));
+        assert.equal(result.status === "held" ? result.reason : null, "ref-failed");
+        assert.isFalse(yield* fileSystem.exists(ran));
+      }),
+    ),
+  );
+
   it.effect("holds with the git failure when the branch tip cannot be read", () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -177,6 +229,7 @@ it.layer(layer)("ParkedWork", (it) => {
         yield* fileSystem.writeFileString(`${cwd}/.git/HEAD`, "ref: refs/heads/unborn\n");
         const result = yield* parked.park(input("thread:unborn"));
         assert.equal(result.status === "held" ? result.reason : null, "ref-failed");
+        assert.equal(result.status === "held" ? result.detail : null, "git rev-parse exited 128");
       }),
     ),
   );
