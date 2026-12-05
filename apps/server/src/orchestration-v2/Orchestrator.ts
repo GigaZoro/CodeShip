@@ -9157,8 +9157,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   /**
    * Why a subagent's parent no longer waits on `run`'s work: it holds that work's result or
    * cancelled it, so resuming the run would redo work the parent has moved past or replaced.
-   * Null while the parent still waits, and always for work a person started. A chat another
-   * machine delegated is settled by that machine's follower once it takes the result.
+   * Null while the parent still waits, and always for work a person started. Only the delegating
+   * machine knows whether it still waits on a chat it delegated here.
    */
   const abandonedDelegateNotice = Effect.fnUntraced(function* (
     threadId: ThreadId,

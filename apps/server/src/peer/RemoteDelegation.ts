@@ -1304,10 +1304,10 @@ const make = Effect.gen(function* () {
     });
 
   /**
-   * Settles a task's thread there once the task here holds a result, so a finished or failed
-   * helper is neither listed nor resumed there; a cancelled task is left alone. Each attempt
-   * needs the thread still resting on `runId`: a lost answer, a later message there, or a
-   * cancel or Stop here ends the retries.
+   * Settles a task's thread there once the task here holds its run's result, so a finished
+   * helper leaves that machine's active list. Each attempt settles only while the thread still
+   * rests on `runId`, so a settle whose answer was lost, or a message there since, ends the
+   * retries; so does a cancel or Stop here, which then owns the thread there instead.
    */
   const settleThere = Effect.fn("RemoteDelegation.settleThere")(function* (
     scope: ThreadScope,
@@ -1324,10 +1324,7 @@ const make = Effect.gen(function* () {
       return readTask(parentThreadId, taskId);
     }).pipe(
       Effect.flatMap(({ task }) =>
-        task === undefined ||
-        task.status === "cancelled" ||
-        task.result === null ||
-        task.remoteChild?.stoppedThere !== true
+        task?.status !== "completed" || task.remoteChild?.stoppedThere !== true
           ? Effect.void
           : forwarding
               .readThread(scope, remote.environmentId, {
@@ -1567,7 +1564,9 @@ const make = Effect.gen(function* () {
       undefined,
       result.executedModel,
     );
-    yield* settleThere(scope, remote, parentThreadId, taskId, resultRun.runId);
+    if (resultRun.status === "completed") {
+      yield* settleThere(scope, remote, parentThreadId, taskId, resultRun.runId);
+    }
     return yield* settled(parentThreadId, taskId);
   });
 
