@@ -624,19 +624,23 @@ const make = Effect.gen(function* () {
    */
   const request = (input: PeerCallInput<Schema.Decoder<unknown>>) =>
     requestOnce(input).pipe(
+      Effect.catchTags({ OutdatedLinkToken: ({ token }) => renewThenRequest(input, token) }),
+    );
+
+  /** Renews the link the peer called outdated, then calls once more. */
+  const renewThenRequest = (
+    input: PeerCallInput<Schema.Decoder<unknown>>,
+    token: Redacted.Redacted<string>,
+  ) =>
+    links.renewOutdated(input.environmentId, Redacted.value(token)).pipe(
+      Effect.mapError(fromLinkError),
+      Effect.andThen(requestOnce(input)),
       Effect.catchTags({
-        OutdatedLinkToken: ({ token }) =>
-          links.renewOutdated(input.environmentId, Redacted.value(token)).pipe(
-            Effect.mapError(fromLinkError),
-            Effect.andThen(requestOnce(input)),
-            Effect.catchTags({
-              OutdatedLinkToken: () =>
-                Effect.fail(
-                  new OrchestratorMcpFailure({
-                    code: "capability_denied",
-                    message: `The linked environment still answered ${PEER_LINK_FORMAT_OUTDATED} after renewing this link. Link it again with a new pairing code.`,
-                  }),
-                ),
+        OutdatedLinkToken: () =>
+          Effect.fail(
+            new OrchestratorMcpFailure({
+              code: "capability_denied",
+              message: `The linked environment still answered ${PEER_LINK_FORMAT_OUTDATED} after renewing this link. Link it again with a new pairing code.`,
             }),
           ),
       }),
