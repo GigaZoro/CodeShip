@@ -9,6 +9,7 @@ import type { ExecutionEnvironmentCapabilities } from "@t3tools/contracts/enviro
 import { EnvironmentHttpApi } from "@t3tools/contracts/environmentHttp";
 import {
   LINKED_ENVIRONMENTS_SETTINGS_PATH,
+  PEER_LINK_FORMAT_OUTDATED,
   type PeerLink,
   type PeerLinkCreateInput,
   PeerLinkError,
@@ -95,6 +96,16 @@ const RENEW_ON_CONTACT_INTERVAL = Duration.minutes(10);
 /** A renewal that failed, such as on a network still settling after wake, is retried sooner. */
 const RENEW_ON_CONTACT_RETRY = Duration.minutes(1);
 
+/** The peer refused to renew a link it asked to renew: its token predates v2026.1202.4. */
+export const outdatedLinkRefusedMessage = (label: string) =>
+  `${label} answered ${PEER_LINK_FORMAT_OUTDATED}: this link was made before T3.CodeShip v2026.1202.4 and ${label} would not renew it. Link it again with a new pairing code from ${label}.`;
+
+/** Why a link the peer turned away cannot be used. */
+const rejectedLinkMessage = (link: PeerLink) =>
+  link.lastError?.includes(PEER_LINK_FORMAT_OUTDATED) === true
+    ? link.lastError
+    : `${link.label} no longer accepts this link. It may have been revoked there. Link it again with a new pairing code from ${link.label}.`;
+
 /** A usable link: where to reach the peer and the token to send there. */
 export interface ResolvedPeerLink {
   readonly link: PeerLink;
@@ -148,7 +159,20 @@ export class PeerLinks extends Context.Service<
       input: PeerLinkCreateInput,
       options?: { readonly onlyNew?: boolean },
     ) => Effect.Effect<PeerLink, PeerLinkError>;
+    /**
+     * Renews a link that expires within `RENEW_BEFORE_EXPIRY`, or at once when the peer turned
+     * it away, since an earlier version took an outdated token's refusal for a revoked link.
+     */
     readonly renew: (environmentId: EnvironmentId) => Effect.Effect<void, PeerLinkError>;
+    /**
+     * Renews now because the peer answered `peer_link_format_outdated` to `token`. Does nothing
+     * when the link already holds another token. Fails, and marks the link rejected, when the
+     * peer refuses the renewal.
+     */
+    readonly renewOutdated: (
+      environmentId: EnvironmentId,
+      token: string,
+    ) => Effect.Effect<void, PeerLinkError>;
     /**
      * Renews the link in the background because the peer just answered or called in, so a
      * machine that is up only for minutes between the hourly checks still renews it. Asks
@@ -744,7 +768,11 @@ const make = Effect.gen(function* () {
   ): Effect.fn.Return<PeerLinkSummary> {
     if (DateTime.isLessThanOrEqualTo(link.expiresAt, now)) return { ...link, status: "expired" };
     // Its token is refused, so the peer answering says nothing about whether the link works.
-    if (link.rejectedAt !== undefined) return { ...link, status: "rejected" };
+    if (link.rejectedAt !== undefined) {
+      // A link an earlier version latched for an outdated token heals once it renews.
+      yield* renewOnContact(link.environmentId);
+      return { ...link, status: "rejected" };
+    }
     // A race over no addresses never settles.
     if (link.urls.length === 0) return { ...link, status: "unreachable" };
     const answered = yield* Effect.raceAll(
@@ -893,10 +921,8 @@ const make = Effect.gen(function* () {
         });
       }
       if (link.rejectedAt !== undefined) {
-        return yield* new PeerLinkError({
-          reason: "expired",
-          message: `${link.label} no longer accepts this link. It may have been revoked there. Link it again with a new pairing code from ${link.label}.`,
-        });
+        yield* renewOnContact(environmentId);
+        return yield* new PeerLinkError({ reason: "expired", message: rejectedLinkMessage(link) });
       }
       const stored = yield* secrets.get(row.value.secret_name).pipe(Effect.catch(failStorage));
       if (Option.isNone(stored)) {
@@ -987,15 +1013,20 @@ const make = Effect.gen(function* () {
     );
 
   // The `PeerLinks.renew` span below covers this; it holds the link's lock.
-  const renewLocked = Effect.fnUntraced(function* (environmentId: EnvironmentId) {
+  const renewLocked = Effect.fnUntraced(function* (
+    environmentId: EnvironmentId,
+    /** The token the peer answered `peer_link_format_outdated` to, which renews it now. */
+    outdatedToken?: string,
+  ) {
     if (!(yield* enabled)) return;
     const row = yield* readRow(environmentId);
     if (Option.isNone(row)) return;
     const link = yield* toLink(row.value);
     const now = yield* DateTime.now;
+    const early = outdatedToken !== undefined || link.rejectedAt !== undefined;
     if (
       DateTime.isLessThanOrEqualTo(link.expiresAt, now) ||
-      DateTime.isGreaterThan(link.expiresAt, DateTime.add(now, RENEW_BEFORE_EXPIRY))
+      (!early && DateTime.isGreaterThan(link.expiresAt, DateTime.add(now, RENEW_BEFORE_EXPIRY)))
     )
       return;
     const { primary, peer } = yield* answeringAs(link.urls, environmentId, link.label);
@@ -1007,12 +1038,15 @@ const make = Effect.gen(function* () {
     }
     const stored = yield* secrets.get(row.value.secret_name).pipe(Effect.catch(failStorage));
     if (Option.isNone(stored)) return;
+    const storedToken = new TextDecoder().decode(stored.value);
+    // Another call already renewed the token this one was refused for.
+    if (outdatedToken !== undefined && outdatedToken !== storedToken) return;
     const client = yield* clientFor(primary);
     const issued = yield* client.mcpOAuth
       .token({
         payload: {
           grant_type: "urn:ietf:params:oauth:grant-type:token-exchange",
-          subject_token: Redacted.make(new TextDecoder().decode(stored.value)),
+          subject_token: Redacted.make(storedToken),
           subject_token_type: "urn:ietf:params:oauth:token-type:access_token",
           resource: `${primary}/mcp`,
         },
@@ -1028,6 +1062,13 @@ const make = Effect.gen(function* () {
             SET last_error = ${`Update ${link.label} so this link can renew itself.`}
             WHERE environment_id = ${environmentId} AND secret_name = ${row.value.secret_name}
           `.pipe(Effect.catch(failStorage));
+            } else if (outdatedToken !== undefined) {
+              yield* sql`
+            UPDATE peer_environment_links
+            SET rejected_at = ${DateTime.formatIso(now)},
+                last_error = ${outdatedLinkRefusedMessage(link.label)}
+            WHERE environment_id = ${environmentId} AND secret_name = ${row.value.secret_name}
+          `.pipe(Effect.catch(failStorage));
             }
             return Option.none();
           }),
@@ -1040,7 +1081,13 @@ const make = Effect.gen(function* () {
             }),
         ),
       );
-    if (Option.isNone(issued)) return;
+    if (Option.isNone(issued)) {
+      if (outdatedToken === undefined) return;
+      return yield* new PeerLinkError({
+        reason: "expired",
+        message: outdatedLinkRefusedMessage(link.label),
+      });
+    }
     if (!Number.isFinite(issued.value.expires_in) || issued.value.expires_in <= 0) {
       return yield* new PeerLinkError({
         reason: "incompatible",
@@ -1048,7 +1095,8 @@ const make = Effect.gen(function* () {
       });
     }
     const expiresAt = DateTime.add(now, { seconds: issued.value.expires_in });
-    if (!DateTime.isGreaterThan(expiresAt, link.expiresAt)) {
+    // A renewal before it is due may leave the peer's expiry where it was.
+    if (!early && !DateTime.isGreaterThan(expiresAt, link.expiresAt)) {
       return yield* new PeerLinkError({
         reason: "incompatible",
         message: `${link.label} returned an invalid link expiry.`,
@@ -1061,7 +1109,8 @@ const make = Effect.gen(function* () {
         .pipe(Effect.catch(failStorage));
       const updated = yield* sql<{ environment_id: string }>`
         UPDATE peer_environment_links SET
-          secret_name = ${secretName}, expires_at = ${DateTime.formatIso(expiresAt)}, last_error = NULL
+          secret_name = ${secretName}, expires_at = ${DateTime.formatIso(expiresAt)}, last_error = NULL,
+          rejected_at = NULL
         WHERE environment_id = ${environmentId} AND secret_name = ${row.value.secret_name}
         RETURNING environment_id
       `.pipe(
@@ -1077,15 +1126,23 @@ const make = Effect.gen(function* () {
   // One renewal per link at a time: two would both exchange the same token, and the session the
   // losing one gets stays live on the peer until it expires. The next sees the renewed expiry.
   const renewLocks = yield* Ref.make<ReadonlyMap<EnvironmentId, Semaphore.Semaphore>>(new Map());
+  const renewLockFor = (environmentId: EnvironmentId) =>
+    Ref.modify(renewLocks, (current) => {
+      const existing = current.get(environmentId);
+      if (existing !== undefined) return [existing, current];
+      const created = Semaphore.makeUnsafe(1);
+      return [created, new Map(current).set(environmentId, created)];
+    });
   const renew: PeerLinks["Service"]["renew"] = Effect.fn("PeerLinks.renew")(
     function* (environmentId) {
-      const lock = yield* Ref.modify(renewLocks, (current) => {
-        const existing = current.get(environmentId);
-        if (existing !== undefined) return [existing, current];
-        const created = Semaphore.makeUnsafe(1);
-        return [created, new Map(current).set(environmentId, created)];
-      });
+      const lock = yield* renewLockFor(environmentId);
       return yield* lock.withPermit(renewLocked(environmentId));
+    },
+  );
+  const renewOutdated: PeerLinks["Service"]["renewOutdated"] = Effect.fn("PeerLinks.renewOutdated")(
+    function* (environmentId, token) {
+      const lock = yield* renewLockFor(environmentId);
+      return yield* lock.withPermit(renewLocked(environmentId, token));
     },
   );
 
@@ -1156,6 +1213,7 @@ const make = Effect.gen(function* () {
     enabled,
     link,
     renew,
+    renewOutdated,
     renewOnContact,
     start,
     describe: describeUrl,

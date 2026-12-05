@@ -12,6 +12,7 @@ import {
   type PeerLinkThreadHistoryInput,
   type PeerLinkThreadInput,
   type PeerLinkThreadItemInput,
+  PEER_LINK_FORMAT_OUTDATED,
   PeerLinkThreadReadError,
 } from "@t3tools/contracts/peerLink";
 import * as Context from "effect/Context";
@@ -116,7 +117,9 @@ const fromStatus = (status: number, code: string | undefined, label: string) => 
       message:
         code === "linked_environments_off"
           ? `${label} has Linked environments turned off. Turn it on in its ${LINKED_ENVIRONMENTS_SETTINGS_PATH}.`
-          : `${label} refused the read. Its link may have been revoked there; link it again.`,
+          : code === PEER_LINK_FORMAT_OUTDATED
+            ? `${label} still answered ${PEER_LINK_FORMAT_OUTDATED} after this link renewed; link it again.`
+            : `${label} refused the read. Its link may have been revoked there; link it again.`,
     });
   }
   return unreachable(label, `HTTP ${status}`);
@@ -134,6 +137,8 @@ const make = Effect.gen(function* () {
     input: PeerLinkThreadInput,
     route: string,
     params: Record<string, string>,
+    /** Set on the one retry after renewing a link the peer called outdated. */
+    renewed = false,
   ): Effect.fn.Return<
     {
       readonly label: string;
@@ -199,7 +204,14 @@ const make = Effect.gen(function* () {
         Effect.map(decodeRefusal),
         Effect.orElseSucceed(() => Option.none()),
       );
-      const failure = fromStatus(response.status, Option.getOrUndefined(refusal)?.error, label);
+      const code = Option.getOrUndefined(refusal)?.error;
+      if (response.status === 401 && code === PEER_LINK_FORMAT_OUTDATED && !renewed) {
+        yield* links
+          .renewOutdated(input.environmentId, resolved.token)
+          .pipe(Effect.mapError((error) => fromLinkError(error, label)));
+        return yield* open(input, route, params, true);
+      }
+      const failure = fromStatus(response.status, code, label);
       // A refusal is still an answer: the link reached the peer, except where it was turned away.
       yield* links.recordOutcome(input.environmentId, {
         error: failure.reason === "thread_not_found" ? null : failure.message,

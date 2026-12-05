@@ -2,6 +2,7 @@ import { type AuthEnvironmentScope, AuthStandardClientScopes } from "@t3tools/co
 import type { AuthSessionId } from "@t3tools/contracts/baseSchemas";
 import { EnvironmentHttpApi } from "@t3tools/contracts/environmentHttp";
 import {
+  PEER_LINK_FORMAT_OUTDATED,
   type PeerLinkClientPairingCredential,
   type PeerLinkClientPairingInput,
   type PeerLinkClientPairingRequest,
@@ -221,31 +222,45 @@ const make = Effect.gen(function* () {
     ) {
       return unsupported("version", peer.link.label);
     }
-    const api = yield* HttpApiClient.make(ClientPairingApi, { baseUrl: peer.url }).pipe(
-      Effect.provideService(HttpClient.HttpClient, httpClient),
-    );
-    return yield* api.peerLink
-      .clientPairing({
-        headers: { authorization: `Bearer ${peer.token}` },
-        payload: request,
-      })
-      .pipe(
-        Effect.timeout(PeerLinks.probeTimeout(peer.url)),
-        Effect.map((issued): PeerLinkClientPairingResult => ({
+    const pairAt = (at: PeerLinks.ResolvedPeerLink) =>
+      HttpApiClient.make(ClientPairingApi, { baseUrl: at.url }).pipe(
+        Effect.provideService(HttpClient.HttpClient, httpClient),
+        Effect.flatMap((api) =>
+          api.peerLink.clientPairing({
+            headers: { authorization: `Bearer ${at.token}` },
+            payload: request,
+          }),
+        ),
+        Effect.timeout(PeerLinks.probeTimeout(at.url)),
+        Effect.map((issued): PeerLinkClientPairingResult | "outdated" => ({
           type: "credential",
           environmentId,
-          label: peer.link.label,
+          label: at.link.label,
           urls,
           credential: issued.credential,
           expiresAt: issued.expiresAt,
         })),
         // No cause is logged or returned: a response this version cannot read may hold the credential.
         Effect.catchTags({
-          HttpClientError: () => Effect.succeed(unsupported("unreachable", peer.link.label)),
-          TimeoutError: () => Effect.succeed(unsupported("unreachable", peer.link.label)),
+          HttpClientError: () => Effect.succeed(unsupported("unreachable", at.link.label)),
+          TimeoutError: () => Effect.succeed(unsupported("unreachable", at.link.label)),
+          EnvironmentHttpUnauthorizedError: (error) =>
+            Effect.succeed(
+              error.code === PEER_LINK_FORMAT_OUTDATED
+                ? ("outdated" as const)
+                : unsupported("refused", at.link.label),
+            ),
         }),
-        Effect.orElseSucceed(() => unsupported("refused", peer.link.label)),
+        Effect.orElseSucceed(() => unsupported("refused", at.link.label)),
       );
+    const answered = yield* pairAt(peer);
+    if (answered !== "outdated") return answered;
+    // A link made before v2026.1202.4 renews, as for `/mcp`, and asks once more.
+    yield* links.renewOutdated(environmentId, peer.token);
+    const renewed = yield* links.resolve(environmentId).pipe(Effect.option);
+    if (Option.isNone(renewed)) return unsupported("unreachable", peer.link.label);
+    const again = yield* pairAt(renewed.value);
+    return again === "outdated" ? unsupported("refused", peer.link.label) : again;
   });
 
   const request: PeerClientPairing["Service"]["request"] = (input, client) =>
