@@ -2855,15 +2855,21 @@ const FORMAT_CHECK_TIMEOUT_MS = 5 * 60 * 1000;
 // Windows caps a command line at 32,767 characters.
 const FORMAT_BATCH_FILES = 100;
 
-// Before a landing queues, since `git rebase --continue` runs no pre-commit hook; a formatter that cannot run leaves
-// the question to check:changed. Repairs a stale or partial install, never a worktree without one: an SSH landing's
-// temporary worktree has none, and its volume may be small.
-async function formatFailure(
-  cwd,
-  base,
-  head,
-  { report, installCommand = INSTALL_COMMAND, timeoutMs = REFRESH_INSTALL_TIMEOUT_MS },
-) {
+// Best effort before a landing queues, since `git rebase --continue` runs no pre-commit hook. It installs nothing: a
+// worktree without the gate's formatter, or one that cannot run, is left to check:changed. Returns `format-failed`, or
+// null.
+function formatFailure(cwd, base, head, report) {
+  const installed = installedVitePlus(cwd);
+  const locked = lockedVitePlus(cwd);
+  if (!installed || (locked && installed !== locked)) {
+    // Silent for a repository that locks no formatter: there is nothing it could have run.
+    if (locked) {
+      report(
+        `landing: skipped the early format check, since vite-plus here is ${installed ?? "missing"} and the gate's is ${locked}; check:changed still checks the format`,
+      );
+    }
+    return null;
+  }
   const changed = git(
     cwd,
     ["diff", "--no-relative", "--name-only", "--diff-filter=ACMR", "-z", `${base}...HEAD`],
@@ -2871,27 +2877,7 @@ async function formatFailure(
   )
     .stdout.split("\0")
     .filter(Boolean);
-  if (changed.length === 0) return null;
-  const locked = lockedVitePlus(cwd);
   const bin = path.join(cwd, "node_modules", "vite-plus", "bin", "vp");
-  // An interrupted install can leave the package's version and not its binary.
-  const runnableVitePlus = () => (fs.existsSync(bin) ? installedVitePlus(cwd) : null);
-  if (locked && runnableVitePlus() !== locked && fs.existsSync(path.join(cwd, "node_modules"))) {
-    report(
-      `landing: installing ${LOCKFILE} here so the early format check uses the gate's formatter`,
-    );
-    await installDependencies(cwd, { installCommand, timeoutMs });
-  }
-  const installed = runnableVitePlus();
-  if (!installed || (locked && installed !== locked)) {
-    // Silent for a repository that locks no formatter: there is nothing it could have run.
-    if (locked) {
-      report(
-        `landing: skipped the early format check, since vite-plus here is ${installed ?? "missing"} and the gate's is ${locked}`,
-      );
-    }
-    return null;
-  }
   const files = [];
   for (let at = 0; at < changed.length; at += FORMAT_BATCH_FILES) {
     const batch = changed.slice(at, at + FORMAT_BATCH_FILES);
@@ -3374,10 +3360,7 @@ async function runLanding(
     }
     const heldBeforeCheck = heldBySync(checked);
     if (heldBeforeCheck) return heldBeforeCheck;
-    const unformatted = await formatFailure(cwd, checked, tip, {
-      report,
-      installCommand: rest.installCommand,
-    });
+    const unformatted = formatFailure(cwd, checked, tip, report);
     if (unformatted) return unformatted;
     // Before the wait too, so a failure holds no turn and the turn lasts for the push alone while main stays still.
     let endSlotWait = null;
@@ -4038,23 +4021,6 @@ function lockedVitePlus(cwd) {
   return /^ {2}'?vite-plus@([^:(']+)/m.exec(packages)?.[1] ?? null;
 }
 
-/** Runs the frozen install in the lander's own worktree, ended after `timeoutMs`. */
-async function installDependencies(cwd, { installCommand, timeoutMs }) {
-  const timeout = new AbortController();
-  const cancelTimer = runAfter(timeoutMs, () => timeout.abort());
-  try {
-    // stderr, so the CLI's last stdout line stays its JSON result.
-    return await runTreeCommand(installCommand, {
-      cwd,
-      stdio: ["ignore", 2, 2],
-      signal: timeout.signal,
-      onSpawn: () => {},
-    });
-  } finally {
-    cancelTimer();
-  }
-}
-
 /**
  * A landing that stops after rebasing leaves the worktree on main's lockfile with the old dependencies installed, so
  * its own `vp fmt` and hooks no longer match the gate, which installs fresh. Brings them up to the rebased lockfile.
@@ -4073,7 +4039,20 @@ async function refreshRebasedDependencies(
   report(
     `landing: the rebase changed ${LOCKFILE}; installing it here so local format and hooks match the gate`,
   );
-  const install = await installDependencies(cwd, { installCommand, timeoutMs });
+  const timeout = new AbortController();
+  const cancelTimer = runAfter(timeoutMs, () => timeout.abort());
+  let install;
+  try {
+    // stderr, so the CLI's last stdout line stays its JSON result.
+    install = await runTreeCommand(installCommand, {
+      cwd,
+      stdio: ["ignore", 2, 2],
+      signal: timeout.signal,
+      onSpawn: () => {},
+    });
+  } finally {
+    cancelTimer();
+  }
   const after = installedVitePlus(cwd);
   const versions = `vite-plus here ${after ?? "missing"}${before === after ? "" : ` (was ${before ?? "missing"})`}, gate ${lockedVitePlus(cwd) ?? "unknown"}`;
   if (!install.ok) {
@@ -5514,9 +5493,7 @@ async function landRemote({
       try {
         const unformatted =
           localBase &&
-          (await formatFailure(cwd, localBase, tip, {
-            report: (line) => process.stderr.write(`${line}\n`),
-          }));
+          formatFailure(cwd, localBase, tip, (line) => process.stderr.write(`${line}\n`));
         if (unformatted) {
           status = unformatted.status;
           return unformatted;
