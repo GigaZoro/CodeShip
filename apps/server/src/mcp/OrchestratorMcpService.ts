@@ -5650,7 +5650,7 @@ const make = Effect.gen(function* () {
               ? original?.workflowParticipation
               : input.workflowParticipation;
             const workflowRole = isRetryOfAcceptedDelegation ? original?.workflowRole : input.role;
-            const result = yield* threadManagement
+            const createDelegate = threadManagement
               .dispatch({
                 type: "delegated_task.request",
                 ...(workflowParticipation ? { workflowParticipation } : {}),
@@ -5708,6 +5708,21 @@ const make = Effect.gen(function* () {
                           ),
                 ),
               );
+            const drainPurpose =
+              reviewAssignment !== undefined || nonImplementationRole === "review"
+                ? "review"
+                : repoCapBypass === "broken_main"
+                  ? "broken_main"
+                  : undefined;
+            const result =
+              isRetryOfAcceptedDelegation || drainPurpose === undefined
+                ? yield* createDelegate
+                : yield* RepoConcurrencyAdmission.withRepoConcurrencySlot({
+                    admission: repoConcurrencyAdmission,
+                    projectId,
+                    purpose: drainPurpose,
+                    use: () => createDelegate,
+                  });
             const taskEvent = result.storedEvents.find(
               (stored) =>
                 stored.event.type === "subagent.updated" &&

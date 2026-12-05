@@ -1149,20 +1149,34 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
               ),
           );
         });
-        const result = !needsRepoSlot
-          ? yield* performLaunch(undefined)
-          : input.capExemption !== undefined
-            ? yield* performLaunch(input.capExemption)
-            : yield* withRepoSlotOrUserRequest({
-                admission: yield* Effect.serviceOption(
-                  RepoConcurrencyAdmission.RepoConcurrencyAdmission,
-                ),
-                projections: yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2),
+        const admission = yield* Effect.serviceOption(
+          RepoConcurrencyAdmission.RepoConcurrencyAdmission,
+        );
+        const drainPurpose =
+          !replaying && (nonImplementationDelegatedRole === "review" || passiveIntent === "review")
+            ? "review"
+            : needsRepoSlot && input.capExemption === "broken_main"
+              ? "broken_main"
+              : undefined;
+        const result =
+          drainPurpose !== undefined
+            ? yield* RepoConcurrencyAdmission.withRepoConcurrencySlot({
+                admission,
                 projectId,
-                caller,
-                runId: caller?.activeRunId ?? null,
-                use: performLaunch,
-              });
+                purpose: drainPurpose,
+                use: () =>
+                  performLaunch(drainPurpose === "broken_main" ? input.capExemption : undefined),
+              })
+            : !needsRepoSlot || input.capExemption !== undefined
+              ? yield* performLaunch(needsRepoSlot ? input.capExemption : undefined)
+              : yield* withRepoSlotOrUserRequest({
+                  admission,
+                  projections: yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2),
+                  projectId,
+                  caller,
+                  runId: caller?.activeRunId ?? null,
+                  use: performLaunch,
+                });
         const thread = result.projection.thread;
         // A concurrent request can accept the key after the shell lookup.
         if (input.clientRequestId !== undefined)

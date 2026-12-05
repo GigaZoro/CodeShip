@@ -1,5 +1,5 @@
 import type { OrchestrationV2AppThread } from "@t3tools/contracts/orchestrationV2";
-import { isPassiveThreadIntentTag } from "@t3tools/contracts/repoCap";
+import { isPassiveThreadIntentTag, passiveIntentOfTag } from "@t3tools/contracts/repoCap";
 
 const CHECK_OR_TEST_COMMAND_PATTERN =
   /(?:^|[;&|()]\s*)(?:\w+=\S+\s+)*(?:timeout\s+\d+[smh]?\s+)?(?:vp\s+(?:run\s+(?:--filter(?:=|\s+)\S+\s+)?)?(?:build|test|typecheck|check[:-]?changed|check)|node\s+(?:--test|(?:\S*\/)?check-changed\.ts)|(?:npx\s+)?vitest|(?:pnpm|dotnet)\s+test)(?=[:\s;&|()]|$)/i;
@@ -22,4 +22,13 @@ export function isNonImplementationThread(
   if (thread.interactionMode === "plan") return true;
   if (thread.reviewAssignment !== undefined) return true;
   return thread.tags?.some(isPassiveThreadIntentTag) === true;
+}
+
+export function isReviewThread(
+  thread: Pick<OrchestrationV2AppThread, "reviewAssignment" | "tags">,
+): boolean {
+  return (
+    thread.reviewAssignment !== undefined ||
+    thread.tags?.some((tag) => passiveIntentOfTag(tag) === "review") === true
+  );
 }

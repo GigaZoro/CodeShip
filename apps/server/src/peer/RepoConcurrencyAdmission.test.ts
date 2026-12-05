@@ -568,11 +568,12 @@ describe("RepoConcurrencyAdmission.check", () => {
           ),
         );
         yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission.use((service) =>
-          service.check({ projectId: TARGET_PROJECT_ID }),
+          service.check({ projectId: TARGET_PROJECT_ID, purpose: "drain" }),
         ).pipe(Effect.provide(layer));
         assert.equal(records.length, 1);
         const record = records[0]!;
         assert.equal(record.mode, mode);
+        assert.equal(record.purpose, "drain");
         assert.equal(record.repoKey, "github.com/gigazoro/codeship");
         assert.equal(record.gateFailure, "machine_full");
         assert.equal(record.availableMemoryBytes, 24 * GIB);

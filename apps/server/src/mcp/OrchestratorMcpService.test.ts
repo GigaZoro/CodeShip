@@ -12590,9 +12590,9 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
             const dependencies = Layer.mergeAll(
               NodeServices.layer,
               ServerSettings.layerTest(),
-              RepoConcurrencyAdmission.layerTest(({ requestedCount }) =>
+              RepoConcurrencyAdmission.layerTest(({ requestedCount, purpose }) =>
                 Effect.succeed({
-                  allowed: input.activeCount + (requestedCount ?? 1) <= 4,
+                  allowed: purpose === "review" || input.activeCount + (requestedCount ?? 1) <= 4,
                   activeCount: input.activeCount,
                   requestedCount: requestedCount ?? 1,
                   limit: 4,

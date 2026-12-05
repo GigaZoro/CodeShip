@@ -2849,19 +2849,21 @@ it.effect(
       let activeCount = 3;
       const limit = 4;
       const checkCalls: Array<ProjectId> = [];
-      const admissionLayer = RepoConcurrencyAdmission.layerTest(({ projectId, requestedCount }) =>
-        Effect.sync(() => {
-          checkCalls.push(projectId);
-          const req = requestedCount ?? 1;
-          return {
-            allowed: activeCount + req <= limit,
-            activeCount,
-            requestedCount: req,
-            limit,
-            repoKey: "github.com/pingdotgg/t3code",
-            breakdown: [{ environmentId: "local" as const, label: "local", count: activeCount }],
-          };
-        }),
+      const admissionLayer = RepoConcurrencyAdmission.layerTest(
+        ({ projectId, requestedCount, purpose }) =>
+          Effect.sync(() => {
+            checkCalls.push(projectId);
+            const req = requestedCount ?? 1;
+            return {
+              allowed:
+                purpose === "review" || purpose === "broken_main" || activeCount + req <= limit,
+              activeCount,
+              requestedCount: req,
+              limit,
+              repoKey: "github.com/pingdotgg/t3code",
+              breakdown: [{ environmentId: "local" as const, label: "local", count: activeCount }],
+            };
+          }),
       );
 
       const runLaunch = (

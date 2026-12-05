@@ -54,6 +54,7 @@ import {
   isCheckOrTestCommand,
   isLandingOrCheckCommand,
   isNonImplementationThread,
+  isReviewThread,
 } from "./ThreadIntent.ts";
 
 const hostBudget = deriveMachineBudget(NodeOS.totalmem(), NodeOS.availableParallelism());
@@ -255,6 +256,7 @@ function landingUnitSlots(childrenByHead: ReadonlyMap<ThreadId, number>): number
 
 export interface LocalCapacityWithUnits {
   readonly wakeDrainsBuffer: boolean;
+  readonly memoryShortage: boolean;
   readonly capacity: OrchestratorMcpMachineCapacity;
   /** Each counted landing unit on this machine by its landing chat, with its counted children; kept off the wire. */
   readonly unitChildrenByHead: ReadonlyMap<ThreadId, number>;
@@ -313,6 +315,7 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
       let occupiedImplementationSeats = 0;
       const finishedChangesByRepo: Record<string, number> = {};
       const finishedThreadIds = new Set<ThreadId>();
+      let wakeHasOpenChange = false;
       let activeThreads = 0;
       let activeLandingCommands = 0;
       const activeImplementationThreadsByRepo: Record<string, number> = {};
@@ -327,6 +330,7 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
           occupiedImplementationSeats,
           finishedChangesByRepo,
           finishedThreadIds,
+          wakeHasOpenChange,
           activeThreads,
           activeLandingCommands,
           activeImplementationThreadsByRepo,
@@ -430,6 +434,14 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
 
         const getThread = (threadId: ThreadId) =>
           fallbackOnNonInterrupt(store.getThread(threadId), () => null);
+        // Reviewers use machine seats without contributing to the legacy repository count.
+        occupiedImplementationSeats += liveThreads.filter(
+          ({ threadId, thread }) =>
+            threadId !== deps.wakeThreadId &&
+            !landingThreadIds.has(threadId) &&
+            (turningThreadIds.has(threadId) || commandThreadIds.has(threadId)) &&
+            isReviewThread(thread),
+        ).length;
         // A thread switched to a passive intent mid-landing still lands, so it keeps its slot.
         const implementationCandidates = liveThreads.filter(
           ({ threadId, thread }) =>
@@ -542,6 +554,10 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
           occupiedImplementationSeats += count;
         // Counted after the others, so its slot is the difference it makes to its own unit.
         if (woken != null) {
+          wakeHasOpenChange =
+            woken.thread.pullRequests?.some(
+              (link) => link.source !== "stack-dismissed" && link.snapshot?.state === "open",
+            ) === true;
           addToUnit(woken.threadId, woken.thread.projectId, woken.head);
           wakeSlots =
             landingUnitSlots(unitsByProject.get(woken.thread.projectId) ?? new Map()) -
@@ -566,6 +582,7 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
         occupiedImplementationSeats,
         finishedChangesByRepo,
         finishedThreadIds,
+        wakeHasOpenChange,
         activeThreads,
         activeLandingCommands,
         activeImplementationThreadsByRepo,
@@ -595,7 +612,9 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
     return {
       wakeDrainsBuffer:
         deps.wakeThreadId !== undefined &&
-        projectionCounts.finishedThreadIds.has(deps.wakeThreadId),
+        (projectionCounts.finishedThreadIds.has(deps.wakeThreadId) ||
+          projectionCounts.wakeHasOpenChange),
+      memoryShortage: shortage !== null,
       capacity: {
         implementationBudget: yield* readImplementationBudget,
         occupiedImplementationSeats: projectionCounts.occupiedImplementationSeats,
