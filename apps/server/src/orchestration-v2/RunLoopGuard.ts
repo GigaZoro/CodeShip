@@ -354,8 +354,15 @@ interface ShellSegment {
   readonly next: "&&" | "||" | "|" | ";" | undefined;
 }
 
-/** Splits a command line at its top-level operators, keeping quoted text whole. */
-function shellSegments(command: string): ReadonlyArray<ShellSegment> {
+// Forms whose exit status this parser cannot follow: substitutions and heredocs.
+const UNFOLLOWED_SYNTAX = /\$\(|`|<<|<\(|>\(/;
+
+/**
+ * Splits a command line at its top-level operators, keeping quoted and escaped text whole.
+ * Undefined for a line whose status it cannot follow: UNFOLLOWED_SYNTAX, a subshell, a background `&`.
+ */
+function shellSegments(command: string): ReadonlyArray<ShellSegment> | undefined {
+  if (UNFOLLOWED_SYNTAX.test(command)) return undefined;
   const segments: ShellSegment[] = [];
   let words: string[] = [];
   let word = "";
@@ -372,23 +379,43 @@ function shellSegments(command: string): ReadonlyArray<ShellSegment> {
   for (let index = 0; index < command.length; index++) {
     const char = command[index]!;
     const pair = command.slice(index, index + 2);
-    if (quote !== undefined) {
+    if (char === "\\" && quote !== "'") {
+      const escaped = command[index + 1];
+      if (escaped === undefined) return undefined;
+      if (quote === '"' && !/["\\$\n]/.test(escaped)) word += char;
+      if (escaped !== "\n") word += escaped;
+      index++;
+    } else if (quote !== undefined) {
       if (char === quote) quote = undefined;
       else word += char;
     } else if (char === "'" || char === '"') quote = char;
     else if (pair === "&&" || pair === "||") {
       endSegment(pair);
       index++;
+    } else if (char === "(") {
+      return undefined;
+    } else if (char === "&") {
+      // `2>&1` and `&>` redirect; any other lone `&` backgrounds a job.
+      if (command[index - 1] !== ">" && command[index + 1] !== ">") return undefined;
+      word += char;
     } else if (char === "|" || char === ";" || char === "\n") {
       endSegment(char === "|" ? "|" : ";");
     } else if (/\s/.test(char)) endWord();
     else word += char;
   }
+  if (quote !== undefined) return undefined;
   endSegment(undefined);
   return segments;
 }
 
-function segmentCheckName(segmentWords: ReadonlyArray<string>): string | undefined {
+interface CheckIdentity {
+  /** A fixed name for records, built from known words only. */
+  readonly label: string;
+  /** Kept in memory only: tells `test:unit` from `test:e2e`, which share a label. */
+  readonly key: string;
+}
+
+function segmentCheck(segmentWords: ReadonlyArray<string>): CheckIdentity | undefined {
   let words = segmentWords;
   for (;;) {
     const [first = "", second = ""] = words;
@@ -403,26 +430,30 @@ function segmentCheckName(segmentWords: ReadonlyArray<string>): string | undefin
   }
   const executable = (words[0] ?? "").split("/").pop() ?? "";
   const [sub = "", script = ""] = words.slice(1);
-  if (SINGLE_WORD_CHECKS.has(executable)) return executable;
-  if (SUBCOMMAND_CHECKS.get(executable)?.has(sub)) return `${executable} ${sub}`;
+  if (SINGLE_WORD_CHECKS.has(executable)) return { label: executable, key: executable };
+  if (SUBCOMMAND_CHECKS.get(executable)?.has(sub)) {
+    const label = `${executable} ${sub}`;
+    return { label, key: label };
+  }
   if (!SCRIPT_RUNNERS.has(executable)) return undefined;
   const runCategory = sub === "run" ? CHECK_SCRIPT.exec(script)?.[1] : undefined;
-  if (runCategory !== undefined) return `${executable} run ${runCategory}`;
+  if (runCategory !== undefined)
+    return { label: `${executable} run ${runCategory}`, key: `${executable} run ${script}` };
   const category = CHECK_SCRIPT.exec(sub)?.[1];
   if (executable !== "vp" && executable !== "vpr" && category !== undefined)
-    return `${executable} ${category}`;
+    return { label: `${executable} ${category}`, key: `${executable} ${sub}` };
   return undefined;
 }
 
 /**
- * The known check whose exit status is the command's, as a fixed name (never free command text).
- * Only the last segment sets the status; a pipe or `||` hides it, and an earlier `&&` segment
+ * The known check whose exit status is the command's.
+ * Only the last segment sets the status. A pipe or `||` hides it, and an earlier `&&` segment
  * other than setup (`cd`, `export`) could be the one that failed.
  */
-function checkName(command: string): string | undefined {
+function commandCheck(command: string): CheckIdentity | undefined {
   const segments = shellSegments(command);
-  const last = segments.at(-1);
-  if (last === undefined) return undefined;
+  const last = segments?.at(-1);
+  if (segments === undefined || last === undefined) return undefined;
   for (const segment of segments.slice(0, -1)) {
     if (segment.next === "|" || segment.next === "||") return undefined;
     const setup =
@@ -430,7 +461,7 @@ function checkName(command: string): string | undefined {
       segment.words.every((word) => ENV_ASSIGNMENT.test(word));
     if (segment.next === "&&" && !setup) return undefined;
   }
-  return segmentCheckName(last.words);
+  return segmentCheck(last.words);
 }
 
 /**
@@ -456,11 +487,11 @@ export function stepFailedCheckDetector(
     return null;
   }
   state.countedCheckCallIds.add(item.id);
-  const check = checkName(item.input);
+  const check = commandCheck(item.input);
   if (check === undefined || !commandExecutionFailed(item)) return null;
-  const failureCount = (state.failedCheckCounts.get(check) ?? 0) + 1;
-  state.failedCheckCounts.set(check, failureCount);
-  return failureCount === 2 ? { check, failureCount } : null;
+  const failureCount = (state.failedCheckCounts.get(check.key) ?? 0) + 1;
+  state.failedCheckCounts.set(check.key, failureCount);
+  return failureCount === 2 ? { check: check.label, failureCount } : null;
 }
 
 function recordAbort(

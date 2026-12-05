@@ -765,8 +765,21 @@ describe("RunLoopGuard", () => {
       assert.notInclude(JSON.stringify(trip), "canary");
     });
 
+    it("counts different scripts of one category apart", () => {
+      const state = makeRunLoopGuardState({ role: "delegated" });
+      assert.equal(step(state, failing("a", "npm run test:unit")), null);
+      assert.equal(step(state, failing("b", "npm run test:e2e")), null);
+      assert.deepEqual(step(state, failing("c", "npm run test:unit")), {
+        check: "npm run test",
+        failureCount: 2,
+      });
+    });
+
     it.each([
       ["cd apps/server && vp test run src/a.test.ts", "vp test"],
+      ["vp test run 2>&1", "vp test"],
+      ["npm test &> out.log", "npm test"],
+      [String.raw`npm test -- -t "a \"b\" c"`, "npm test"],
       ["git stash list; npm test", "npm test"],
       ["node ~/.agents/tools/test-slots.mjs run -- vp test run a.test.ts", "vp test"],
       ["vp run check:changed", "vp run check"],
@@ -798,6 +811,15 @@ describe("RunLoopGuard", () => {
       "npm test; git status",
       "npm test || true",
       "vp test run 2>&1 | tail -20",
+      String.raw`false "a\"; npm test"`,
+      "npm test & false",
+      "false & npm test",
+      "(npm test)",
+      "cd x && (false; npm test)",
+      "echo $(false) && npm test",
+      "echo `false` && npm test",
+      "cat <<EOF\nnpm test\nEOF",
+      `npm test "unclosed`,
     ])("ignores %s, whose exit status may not be the check's", (command) => {
       const state = makeRunLoopGuardState({ role: "delegated" });
       assert.equal(step(state, failing("a", command)), null);
