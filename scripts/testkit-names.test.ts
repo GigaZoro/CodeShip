@@ -1,5 +1,6 @@
 // @test-input ../**/*[Tt]est[Kk]it*
 // @test-input ../.github/**/*[Tt]est[Kk]it*
+// @effect-diagnostics nodeBuiltinImport:off - Lists the tracked testkits with git.
 import * as NodeChildProcess from "node:child_process";
 import * as NodePath from "node:path";
 import { expect, it } from "vite-plus/test";
