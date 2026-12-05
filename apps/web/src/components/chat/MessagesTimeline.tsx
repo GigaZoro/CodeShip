@@ -112,6 +112,7 @@ import {
   nextStarredMessage,
   resolveStarJump,
   type StarJumpTarget,
+  failedWorkRowIndexes,
 } from "./MessagesTimeline.logic";
 import { deriveRetryTarget, type RetryTarget } from "./timelineRetry";
 import { type ThreadFindMatch } from "./threadFind";
@@ -1649,28 +1650,73 @@ const ConversationTimeline = memo(function ConversationTimeline({
     const item = minimapPrompts.find((candidate) => candidate.id === promptId);
     if (item) scrollToTimelineRow(item.rowIndex);
   });
-  // Measured from where a jump lands a prompt, so repeated presses walk prompt by prompt.
-  const stepPrompt = useStableCallback((direction: TimelinePromptStep) => {
+  const readyScrollState = () => {
     const state = listRef.current?.getState();
-    if (restoringThreadPosition || !state || state.data !== rows) return false;
+    return restoringThreadPosition || !state || state.data !== rows ? undefined : state;
+  };
+  // Measured from where a jump lands a row, so repeated presses walk row by row.
+  const stepPrompt = useStableCallback((direction: TimelinePromptStep) => {
+    const state = readyScrollState();
+    if (!state) return false;
     const landing = readRowSpaceScroll(state) + TIMELINE_MINIMAP_TARGET_OFFSET;
-    const top = (item: (typeof minimapPrompts)[number]) => state.positionAtIndex(item.rowIndex);
     const target =
       direction === "previous"
-        ? minimapPrompts.findLast((item) => top(item) < landing - 2)
-        : minimapPrompts.find((item) => top(item) > landing + 2);
-    if (!target) return false;
-    scrollToTimelineRow(target.rowIndex);
+        ? minimapPromptRowIndices.findLast((index) => state.positionAtIndex(index) < landing - 2)
+        : minimapPromptRowIndices.find((index) => state.positionAtIndex(index) > landing + 2);
+    if (target === undefined) return false;
+    scrollToTimelineRow(target);
+    return true;
+  });
+  // Steps from the focused failed call, since the scroll position stops moving at either end
+  // of the list. With none focused, next starts at the top of the view and previous at its
+  // bottom, so either key first picks a failure already on screen. Focus follows the jump so
+  // Enter opens the call's output.
+  const stepFailure = useStableCallback((direction: TimelinePromptStep) => {
+    const state = readyScrollState();
+    const scrollNode = viewportRef.current?.scrollNode;
+    if (!state || !scrollNode) return false;
+    const focusedRowId = scrollNode.contains(document.activeElement)
+      ? document.activeElement?.closest<HTMLElement>("[data-timeline-row-id]")?.dataset
+          .timelineRowId
+      : undefined;
+    const focusedIndex = rows.findIndex((row) => row.id === focusedRowId);
+    const viewTop = readRowSpaceScroll(state);
+    const viewBottom = viewTop + scrollNode.clientHeight;
+    const failedRows = failedWorkRowIndexes(rows);
+    const target =
+      direction === "previous"
+        ? failedRows.findLast((index) =>
+            focusedIndex === -1
+              ? state.positionAtIndex(index) < viewBottom - 2
+              : index < focusedIndex,
+          )
+        : failedRows.find((index) =>
+            focusedIndex === -1
+              ? state.positionAtIndex(index) >= viewTop - 2
+              : index > focusedIndex,
+          );
+    if (target === undefined) return false;
+    const rowId = rows[target]!.id;
+    const list = listRef.current;
+    void scrollToTimelineRow(target)?.then(() => {
+      if (list !== listRef.current) return;
+      const row = viewportRef.current?.scrollNode.querySelector<HTMLElement>(
+        `[data-timeline-row-id="${CSS.escape(rowId)}"]`,
+      );
+      row?.querySelector<HTMLElement>('[role="button"]')?.focus({ preventScroll: true });
+    });
     return true;
   });
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- registers this timeline's scrolling with the outline registry the details card and prompt shortcuts use
   useLayoutEffect(
     () =>
-      attachTimelineOutline(listIdentityKey, revealOutlinePrompt, stepPrompt, {
-        reveal: revealStarred,
-        next: nextStarred,
+      attachTimelineOutline(listIdentityKey, {
+        reveal: revealOutlinePrompt,
+        step: stepPrompt,
+        stepFailure,
+        starred: { reveal: revealStarred, next: nextStarred },
       }),
-    [listIdentityKey, revealOutlinePrompt, stepPrompt, revealStarred, nextStarred],
+    [listIdentityKey, revealOutlinePrompt, stepPrompt, stepFailure, revealStarred, nextStarred],
   );
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- mirrors the prompts and the one on screen into the outline store; it skips unchanged writes
   useEffect(() => {

@@ -129,6 +129,8 @@ export const STATIC_KEYBINDING_COMMANDS = [
   "chat.find",
   "chat.previousPrompt",
   "chat.nextPrompt",
+  "chat.previousFailure",
+  "chat.nextFailure",
   "editor.openFavorite",
   "uiFeedback.capture",
   "usage.cost",

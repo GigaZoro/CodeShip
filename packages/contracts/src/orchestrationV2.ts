@@ -2513,6 +2513,8 @@ export const OrchestrationV2TurnItem = Schema.Union([
     /** Lines of the withheld output, so a receipt can show its size. */
     outputLineCount: Schema.optional(NonNegativeInt),
     outputIndicatesFailure: Schema.optional(Schema.Boolean),
+    /** Why a failed call failed: its first error line, at most 160 characters, kept on the wire. */
+    failureSummary: Schema.optional(Schema.String),
     exitCode: Schema.optional(Schema.Int),
     completionWake: Schema.optional(Schema.Literal("always")),
     /** Set when the command is a monitor, so background work lists it as a monitor. */
@@ -2659,6 +2661,8 @@ export const OrchestrationV2TurnItem = Schema.Union([
     output: Schema.optional(Schema.Unknown),
     /** Set on the wire when output was withheld; fetch it with getTurnItem. */
     outputOmitted: Schema.optional(Schema.Boolean),
+    /** Why a failed call failed: its first error line, at most 160 characters, kept on the wire. */
+    failureSummary: Schema.optional(Schema.String),
   }),
 ]);
 export type OrchestrationV2TurnItem = typeof OrchestrationV2TurnItem.Type;
@@ -3510,6 +3514,8 @@ export const OrchestrationV2TurnItemJson = Schema.Union([
     /** Lines of the withheld output, so a receipt can show its size. */
     outputLineCount: Schema.optional(NonNegativeInt),
     outputIndicatesFailure: Schema.optional(Schema.Boolean),
+    /** Why a failed call failed: its first error line, at most 160 characters, kept on the wire. */
+    failureSummary: Schema.optional(Schema.String),
     exitCode: Schema.optional(Schema.Int),
     completionWake: Schema.optional(Schema.Literal("always")),
     /** Set when the command is a monitor, so background work lists it as a monitor. */
@@ -3652,6 +3658,8 @@ export const OrchestrationV2TurnItemJson = Schema.Union([
     output: Schema.optional(Schema.Unknown),
     /** Set on the wire when output was withheld; fetch it with getTurnItem. */
     outputOmitted: Schema.optional(Schema.Boolean),
+    /** Why a failed call failed: its first error line, at most 160 characters, kept on the wire. */
+    failureSummary: Schema.optional(Schema.String),
   }),
 ]);
 export type OrchestrationV2TurnItemJson = typeof OrchestrationV2TurnItemJson.Type;

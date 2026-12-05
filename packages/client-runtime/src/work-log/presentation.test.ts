@@ -11,6 +11,7 @@ import {
   type WorkLogPresentationEntry,
   workEntryIndicatesToolFailure,
   workEntryDisplayIndicatesToolFailure,
+  workEntryFailureSummary,
   workEntriesViewedImagePaths,
   workEntriesViewedImages,
   workEntryViewedImagePath,
@@ -110,6 +111,43 @@ describe("workEntryIndicatesToolFailure", () => {
 
     expect(workEntryIndicatesToolFailure(entry)).toBe(true);
     expect(workEntryDisplayIndicatesToolFailure({ ...entry, detail: "File not found" })).toBe(true);
+  });
+});
+
+describe("workEntryFailureSummary", () => {
+  const base = { id: "w1", createdAt: "2026-01-01T00:00:00.000Z", label: "Ran command" };
+
+  it("uses the line the server projected for a failed command", () => {
+    const entry: WorkLogPresentationEntry = {
+      ...base,
+      tone: "tool",
+      itemType: "command_execution",
+      toolLifecycleStatus: "completed",
+      structuredPayload: commandItem({ exitCode: 1, failureSummary: "FAIL src/a.test.ts" }),
+    };
+    expect(workEntryFailureSummary(entry)).toBe("FAIL src/a.test.ts");
+  });
+
+  it("derives the line from full output a client already holds", () => {
+    const entry: WorkLogPresentationEntry = {
+      ...base,
+      tone: "tool",
+      itemType: "command_execution",
+      toolLifecycleStatus: "completed",
+      structuredPayload: commandItem({ exitCode: 2, output: "step 1\nerror: no such file\n" }),
+    };
+    expect(workEntryFailureSummary(entry)).toBe("error: no such file");
+  });
+
+  it("shows no line for a command that succeeded", () => {
+    const entry: WorkLogPresentationEntry = {
+      ...base,
+      tone: "tool",
+      itemType: "command_execution",
+      toolLifecycleStatus: "completed",
+      structuredPayload: commandItem({ exitCode: 0, output: "Error: boom\n" }),
+    };
+    expect(workEntryFailureSummary(entry)).toBeUndefined();
   });
 });
 

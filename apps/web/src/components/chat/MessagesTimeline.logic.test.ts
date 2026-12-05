@@ -31,6 +31,7 @@ import {
   nextStarredMessage,
   resolveStarJump,
   deriveMessagesTimelineRows,
+  failedWorkRowIndexes,
   timelineTurnFoldRunIdsByEntryId,
   liveAnswerPreview,
   liveCommandPeekEntryId,
@@ -2556,7 +2557,11 @@ describe("deriveMessagesTimelineRows", () => {
     expect(viewedImages(false)).toEqual([{ after: "work-live", paths }]);
     // A settled turn's fold keeps hiding its work, images included, until it is opened.
     expect(viewedImages(true)).toEqual([]);
-    expect(viewedImages(true, new Set([runId]))).toEqual([{ after: "work-toggle", paths }]);
+    // The failed read stands on its own row, so each group around it keeps its own strip.
+    expect(viewedImages(true, new Set([runId]))).toEqual([
+      { after: "work-toggle", paths: ["/repo/docs/sidebar.png"] },
+      { after: "work-toggle", paths },
+    ]);
   });
 
   it("keeps imported V1 turns folded once the thread's first V2 run starts", () => {
@@ -2983,62 +2988,72 @@ describe("deriveMessagesTimelineRows", () => {
     expect(rows.map((row) => row.id)).toContain("live-activity-row");
   });
 
-  it.each([
-    ["the later success is hidden", ["failed", "completed", "info"], false],
-    ["the later success is visible", ["failed", "info", "completed"], false],
-    ["an error-toned entry recovers", ["error", "info", "completed"], false],
-    ["the final failure is hidden", ["completed", "failed", "info"], true],
-    ["the final failure is visible", ["failed", "info", "failed"], true],
-    ["the only failure is visible", ["completed", "info", "failed"], true],
-  ] as const)(
-    "uses the final tool call for mixed work groups when %s",
-    (_, statuses, hasFailure) => {
-      const timelineEntries = statuses.map((status, index) => {
-        const id = `work-${index}`;
-        const createdAt = `2026-01-01T00:00:0${index}Z`;
+  it("puts a failed tool call on its own row between the groups around it", () => {
+    const statuses = ["completed", "completed", "failed", "info", "completed"] as const;
+    const timelineEntries = statuses.map((status, index) => {
+      const id = `work-${index}`;
+      const createdAt = `2026-01-01T00:00:0${index}Z`;
+      return {
+        id: `work-entry-${index}`,
+        kind: "work" as const,
+        createdAt,
+        entry:
+          status === "info"
+            ? { id, createdAt, label: "Status updated", tone: "info" as const }
+            : {
+                id,
+                createdAt,
+                label: "Ran command",
+                tone: "tool" as const,
+                toolLifecycleStatus: status,
+              },
+      };
+    });
 
-        return {
-          id: `work-entry-${index}`,
-          kind: "work" as const,
-          createdAt,
-          entry:
-            status === "info"
-              ? { id, createdAt, label: "Status updated", tone: "info" as const }
-              : status === "error"
-                ? { id, createdAt, label: "Command failed", tone: "error" as const }
-                : {
-                    id,
-                    createdAt,
-                    label: "Ran command",
-                    tone: "tool" as const,
-                    toolLifecycleStatus: status,
-                  },
-        };
-      });
+    const rows = deriveMessagesTimelineRows({
+      timelineEntries,
+      isWorking: false,
+      activeTurnStartedAt: null,
+      turnDiffSummaries: [],
+      supportsConversationRollback: false,
+    });
 
-      const rows = deriveMessagesTimelineRows({
-        timelineEntries,
-        isWorking: false,
-        activeTurnStartedAt: null,
-        turnDiffSummaries: [],
-        supportsConversationRollback: false,
-      });
+    expect(
+      rows.map((row) =>
+        row.kind === "work-toggle"
+          ? `toggle:${row.hiddenCount}`
+          : row.kind === "work"
+            ? `work:${row.groupedEntries.map((entry) => entry.id).join(",")}`
+            : row.kind,
+      ),
+    ).toEqual(["toggle:2", "work:work-2", "toggle:2"]);
+  });
+});
 
-      expect(rows.find((row) => row.kind === "work-toggle")).toMatchObject({
-        hiddenCount: statuses.some((status) => status === "error") ? 2 : 3,
-        summary: statuses.some((status) => status === "error")
-          ? "Received 1 update and used 1 tool"
-          : "Used 2 tools and received 1 update",
-        hasFailure,
-      });
-      if (statuses.some((status) => status === "error")) {
-        expect(rows[0]).toMatchObject({
-          kind: "work",
-          groupedEntries: [{ tone: "error", label: "Command failed" }],
-        });
-      }
-    },
-  );
+describe("failedWorkRowIndexes", () => {
+  it("lists the rows of failed calls, for stepping between them", () => {
+    const entry = (id: string, status: "completed" | "failed") => ({
+      id,
+      kind: "work" as const,
+      createdAt: "2026-01-01T00:00:00Z",
+      entry: {
+        id,
+        createdAt: "2026-01-01T00:00:00Z",
+        label: "Ran command",
+        tone: "tool" as const,
+        toolLifecycleStatus: status,
+      },
+    });
+    const rows = deriveMessagesTimelineRows({
+      timelineEntries: [entry("a", "failed"), entry("b", "completed"), entry("c", "failed")],
+      isWorking: false,
+      activeTurnStartedAt: null,
+      turnDiffSummaries: [],
+      supportsConversationRollback: false,
+    });
+
+    expect(failedWorkRowIndexes(rows).map((index) => rows[index]?.id)).toEqual(["a", "c"]);
+  });
 });
 
 describe("v2 run and attempt history", () => {
@@ -3178,6 +3193,59 @@ describe("v2 run and attempt history", () => {
       expect.objectContaining({ id: "provider-recovered" }),
     ]);
   });
+  it("keeps a failed tool call visible outside a folded turn", () => {
+    const runId = RunId.make("turn-1");
+    const at = (second: number) => `2026-01-01T00:00:${String(second).padStart(2, "0")}Z`;
+    const message = (id: string, role: "user" | "assistant", second: number): TimelineEntry => ({
+      id,
+      kind: "message",
+      createdAt: at(second),
+      message: {
+        id: MessageId.make(id),
+        role,
+        text: id,
+        runId: role === "user" ? null : runId,
+        createdAt: at(second),
+        updatedAt: at(second),
+        streaming: false,
+      },
+    });
+    const command = (
+      id: string,
+      status: "completed" | "failed",
+      second: number,
+    ): TimelineEntry => ({
+      id,
+      kind: "work",
+      createdAt: at(second),
+      entry: {
+        id,
+        createdAt: at(second),
+        runId,
+        label: "Ran command",
+        tone: "tool",
+        itemType: "command_execution",
+        toolLifecycleStatus: status,
+      },
+    });
+    const rows = deriveMessagesTimelineRows({
+      timelineEntries: [
+        message("user", "user", 0),
+        message("step", "assistant", 5),
+        command("passed", "completed", 8),
+        command("failed", "failed", 9),
+        command("passed-again", "completed", 10),
+        message("final", "assistant", 20),
+        message("next", "user", 30),
+      ],
+      isWorking: false,
+      turnDiffSummaries: [],
+      supportsConversationRollback: false,
+    }).map((row) => row.id);
+
+    expect(rows).toEqual(["user", "turn-fold:turn-1", "failed", "final", "next"]);
+  });
+
   it("hides tool calls or everything but the final answer", () => {
     const runId = RunId.make("turn-1");
     const at = (second: number) => `2026-01-01T00:00:${String(second).padStart(2, "0")}Z`;
@@ -3301,6 +3369,76 @@ describe("v2 run and attempt history", () => {
       "live-activity-row",
     ]);
   });
+  it("keeps a failed call visible outside a superseded attempt's fold", () => {
+    const runId = "run-retried" as never;
+    const attempt = (id: string, ordinal: number, status: "superseded" | "running") => ({
+      id: id as never,
+      runId,
+      attemptOrdinal: ordinal,
+      rootNodeId: `node-${id}` as never,
+      status,
+      completedAt: null,
+    });
+    const superseded = attempt("attempt-1", 1, "superseded");
+    const active = attempt("attempt-2", 2, "running");
+    const at = (second: number) => `2026-01-01T00:00:${String(second).padStart(2, "0")}Z`;
+    const message = (
+      id: string,
+      role: "user" | "assistant",
+      second: number,
+      onAttempt: typeof superseded,
+    ): TimelineEntry => ({
+      id,
+      kind: "message",
+      createdAt: at(second),
+      attempt: onAttempt,
+      message: {
+        id: MessageId.make(id),
+        role,
+        text: id,
+        runId,
+        createdAt: at(second),
+        updatedAt: at(second),
+        streaming: false,
+      },
+    });
+    const command = (
+      id: string,
+      status: "completed" | "failed",
+      second: number,
+    ): TimelineEntry => ({
+      id,
+      kind: "work",
+      createdAt: at(second),
+      attempt: superseded,
+      entry: {
+        id,
+        createdAt: at(second),
+        runId,
+        label: "Ran command",
+        tone: "tool",
+        itemType: "command_execution",
+        toolLifecycleStatus: status,
+      },
+    });
+    const rows = deriveMessagesTimelineRows({
+      timelineEntries: [
+        message("user", "user", 0, superseded),
+        message("old-step", "assistant", 1, superseded),
+        command("old-failed", "failed", 2),
+        command("old-passed", "completed", 3),
+        message("retry", "user", 4, active),
+        message("answer", "assistant", 5, active),
+      ],
+      latestRun: { runId, status: "running", startedAt: at(0), completedAt: null },
+      isWorking: false,
+      turnDiffSummaries: [],
+      supportsConversationRollback: false,
+    }).map((row) => row.id);
+
+    expect(rows).toEqual(["user", "attempt-fold:attempt-1", "old-failed", "retry", "answer"]);
+  });
+
   it("collapses only output from a superseded V2 attempt within the active logical run", () => {
     const runId = "run-steered" as never;
     const supersededAttemptId = "attempt-1" as never;

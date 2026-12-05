@@ -978,6 +978,15 @@ function isEmptyMessage(entry: RawThreadFeedEntry): boolean {
  * `onRestart` hears each entry after which no group is open, with the grouped
  * length so far: the entries before it group the same whatever follows.
  */
+/** A settled failed tool call: its own row, kept out of folds so its failure line stays in view. */
+function activityStandsAloneAsFailure(
+  activity: Pick<ThreadFeedActivity, "toolLike" | "status" | "lifecycleStatus">,
+): boolean {
+  return (
+    activity.toolLike && activity.status === "failure" && activity.lifecycleStatus !== "inProgress"
+  );
+}
+
 function groupAdjacentActivities(
   entries: ReadonlyArray<RawThreadFeedEntry>,
   childrenByRun: ReadonlyMap<RunId, ReadonlySet<string>>,
@@ -1042,6 +1051,7 @@ function groupAdjacentActivities(
     }
 
     const isStandaloneActivity =
+      activityStandsAloneAsFailure(entry.activity) ||
       entry.activity.workEntry.questionAnswer !== undefined ||
       entry.activity.projectedItem.item.type === "compaction" ||
       entry.activity.projectedItem.item.type === "handoff" ||
@@ -1514,6 +1524,7 @@ function staysOutOfFold(entry: ThreadFeedEntry): boolean {
       entry.activities.some(
         (activity) =>
           activity.prominent ||
+          activityStandsAloneAsFailure(activity) ||
           activity.workEntry.questionAnswer !== undefined ||
           activity.projectedItem.item.type === "notification" ||
           activity.projectedItem.item.type === "handoff" ||

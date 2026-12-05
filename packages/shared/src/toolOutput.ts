@@ -15,6 +15,7 @@ import {
   readMcpAppReference,
   type McpAppReference,
 } from "./mcpApp.ts";
+import { redactSensitiveText, stripTerminalEscapes } from "./redaction.ts";
 import { resolveT3McpToolId } from "./t3McpToolPresentation.ts";
 
 export const SEND_TO_USER_TOOL_NAME = "send_to_user";
@@ -113,11 +114,10 @@ function readResult(value: unknown, budget: ResultReadBudget, depth = 0): Result
     value._tag === "OrchestratorMcpFailure" ||
     value.error != null;
   const terminal = typeof value.output === "string" ? value.output : "";
-  const marker = terminal.indexOf(TERMINAL_OUTPUT_MARKER);
   const content =
     value.structuredContent ??
     value.content ??
-    (marker === -1 ? undefined : terminal.slice(marker + TERMINAL_OUTPUT_MARKER.length));
+    (terminal.includes(TERMINAL_OUTPUT_MARKER) ? terminalToolPayload(terminal) : undefined);
   if (content !== undefined) {
     const nested = readResult(content, budget, depth + 1);
     return { ...nested, failed: failed || nested.failed };
@@ -351,6 +351,118 @@ export function commandIndicatesFailure(command: {
     command.outputIndicatesFailure === true ||
     (command.output !== undefined && toolOutputIndicatesFailure(command.output.slice(0, 32_768)))
   );
+}
+
+export const FAILURE_SUMMARY_MAX_LENGTH = 160;
+const FAILURE_SCAN_CHARS = 32_768;
+const ERROR_LINE =
+  /\b(?:error|errors|fatal|failed|failure|failures|fail|exception|panic|denied|refused|not found|no such|cannot|can't|unable|invalid|traceback|enoent|eacces)\b|ERR!/i;
+const ZERO_TALLY = /\b0 (?:errors?|failed|failures?)\b/i;
+
+/**
+ * One line that says why output describes a failure: its first error line, else its last line,
+ * whitespace collapsed and cut to FAILURE_SUMMARY_MAX_LENGTH. Undefined for blank output.
+ */
+export function failureSummaryLine(text: string | undefined): string | undefined {
+  let last: string | undefined;
+  for (const line of summaryLines(text)) {
+    if (ERROR_LINE.test(line) && !ZERO_TALLY.test(line)) return boundSummary(line);
+    last = line;
+  }
+  return last === undefined ? undefined : boundSummary(last);
+}
+
+/** An error message's first line, cleaned and bounded like failureSummaryLine. */
+export function errorMessageSummary(text: string | undefined): string | undefined {
+  for (const line of summaryLines(text)) return boundSummary(line);
+  return undefined;
+}
+
+// Long output is read at both ends: compilers report first, test runners summarize last.
+function* summaryLines(text: string | undefined): Generator<string> {
+  if (!text) return;
+  if (text.length <= FAILURE_SCAN_CHARS * 2) {
+    yield* windowLines(text);
+    return;
+  }
+  yield* windowLines(
+    text.slice(0, text.lastIndexOf("\n", FAILURE_SCAN_CHARS) + 1 || FAILURE_SCAN_CHARS),
+  );
+  const tail = text.slice(-FAILURE_SCAN_CHARS);
+  yield* windowLines(tail.slice(tail.indexOf("\n") + 1));
+}
+
+// Redacted before splitting, since a credential's name can sit on the line before its value.
+function* windowLines(text: string): Generator<string> {
+  for (const raw of stripTerminalEscapes(redactSensitiveText(text)).split(/\r\n|\r|\n/)) {
+    const line = raw.replace(/\s+/g, " ").trim();
+    if (line !== "") yield line;
+  }
+}
+
+function boundSummary(line: string): string {
+  if (line.length <= FAILURE_SUMMARY_MAX_LENGTH) return line;
+  let end = FAILURE_SUMMARY_MAX_LENGTH - 1;
+  const lastUnit = line.charCodeAt(end - 1);
+  if (lastUnit >= 0xd800 && lastUnit <= 0xdbff) end -= 1;
+  return `${line.slice(0, end).trimEnd()}…`;
+}
+
+/** The error text a failed tool result carries, as plain text, for errorMessageSummary. */
+export function toolResultErrorText(value: unknown): string | undefined {
+  return readErrorText(value, { remainingNodes: MAX_ENVELOPE_NODES }, 0);
+}
+
+// Walks the envelopes readResult reads, within the same depth and node budget. Content is
+// read before structuredContent: it is the text a person reads, the other is data.
+function readErrorText(
+  value: unknown,
+  budget: { remainingNodes: number },
+  depth: number,
+): string | undefined {
+  if (depth > MAX_ENVELOPE_DEPTH || budget.remainingNodes-- <= 0) return undefined;
+  if (typeof value === "string") {
+    const serialized = parseSerializedResult(value);
+    if (serialized === "text") return value;
+    // A parsed body without an error field is result data, never a diagnostic.
+    return serialized === "unreadable"
+      ? undefined
+      : readErrorText(serialized.value, budget, depth + 1);
+  }
+  if (Array.isArray(value)) {
+    for (const block of value.slice(0, MAX_CONTENT_BLOCKS)) {
+      const text = readErrorText(block, budget, depth + 1);
+      if (text?.trim()) return text;
+    }
+    return undefined;
+  }
+  if (!Predicate.isObject(value)) return undefined;
+  if (typeof value.text === "string") return readErrorText(value.text, budget, depth);
+  if (typeof value.message === "string") return value.message;
+  return (
+    readErrorText(value.error, budget, depth + 1) ??
+    readErrorText(value.content, budget, depth + 1) ??
+    readErrorText(value.structuredContent, budget, depth + 1) ??
+    (typeof value.output === "string"
+      ? readErrorText(terminalToolPayload(value.output), budget, depth)
+      : undefined)
+  );
+}
+
+function parseSerializedResult(value: string): { value: unknown } | "text" | "unreadable" {
+  const trimmed = value.trim();
+  if (!/^[[{]/.test(trimmed)) return "text";
+  if (trimmed.length > MAX_PARSED_BYTES) return "unreadable";
+  try {
+    return { value: JSON.parse(trimmed) };
+  } catch {
+    return "text";
+  }
+}
+
+function terminalToolPayload(output: string): string {
+  const marker = output.indexOf(TERMINAL_OUTPUT_MARKER);
+  return marker === -1 ? output : output.slice(marker + TERMINAL_OUTPUT_MARKER.length);
 }
 
 /** Lines of command output, not counting a trailing line break; 0 for blank output. */

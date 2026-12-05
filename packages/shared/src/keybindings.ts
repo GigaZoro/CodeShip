@@ -123,6 +123,8 @@ export const DEFAULT_KEYBINDINGS: ReadonlyArray<KeybindingRule> = [
   { key: "mod+f", command: "chat.find", when: "!terminalFocus && !previewFocus" },
   { key: "mod+alt+arrowup", command: "chat.previousPrompt", when: "!terminalFocus" },
   { key: "mod+alt+arrowdown", command: "chat.nextPrompt", when: "!terminalFocus" },
+  { key: "f8", command: "chat.nextFailure", when: "!terminalFocus" },
+  { key: "shift+f8", command: "chat.previousFailure", when: "!terminalFocus" },
   { key: "mod+shift+m", command: "modelPicker.toggle", when: "!terminalFocus" },
   { key: "mod+shift+h", command: "composer.host", when: "!terminalFocus" },
   { key: "mod+shift+e", command: "composer.effort", when: "!terminalFocus" },

@@ -4,12 +4,16 @@ import {
   compactDynamicToolOutput,
   compactT3McpToolOutput,
   countOutputLines,
+  errorMessageSummary,
+  failureSummaryLine,
+  FAILURE_SUMMARY_MAX_LENGTH,
   MAX_TOOL_OUTPUT_IMAGES,
   mcpToolResultOutput,
   SEND_TO_USER_MAX_LENGTH,
   sentMessageFromToolItem,
   toolOutputImages,
   toolOutputIndicatesFailure,
+  toolResultErrorText,
 } from "./toolOutput.ts";
 
 describe("compactDynamicToolOutput", () => {
@@ -232,6 +236,109 @@ describe("toolOutputIndicatesFailure", () => {
     ]) {
       expect(toolOutputIndicatesFailure(text)).toBe(false);
     }
+  });
+});
+
+describe("failureSummaryLine", () => {
+  it("picks the first line that reads as an error", () => {
+    const output =
+      "> vp test\nrunning 12 tests\nsrc/a.ts(3,1): error TS2322: Type 'string' is not assignable\nFound 1 error\n";
+    expect(failureSummaryLine(output)).toBe(
+      "src/a.ts(3,1): error TS2322: Type 'string' is not assignable",
+    );
+  });
+
+  it("falls back to the last non-blank line when no line reads as an error", () => {
+    expect(failureSummaryLine("building\nstep 2 of 3\n\n  exit status 2  \n\n")).toBe(
+      "exit status 2",
+    );
+  });
+
+  it("skips a tally of zero failures", () => {
+    expect(
+      failureSummaryLine("Found 0 errors\n2 passed, 0 failed\nnpm ERR! missing script: lint\n"),
+    ).toBe("npm ERR! missing script: lint");
+  });
+
+  it("removes terminal escapes and collapses whitespace", () => {
+    expect(failureSummaryLine("\u001b[31mError:\u001b[0m   cannot\tread  config\r\n")).toBe(
+      "Error: cannot read config",
+    );
+  });
+
+  it("bounds a long line with an ellipsis", () => {
+    const summary = failureSummaryLine(`Error: ${"x".repeat(500)}`)!;
+    expect(summary).toHaveLength(FAILURE_SUMMARY_MAX_LENGTH);
+    expect(summary.endsWith("…")).toBe(true);
+  });
+
+  it("does not split a surrogate pair at the bound", () => {
+    const summary = failureSummaryLine(`Error: ${"a".repeat(151)}😀😀😀`)!;
+    expect(summary.length).toBeLessThanOrEqual(FAILURE_SUMMARY_MAX_LENGTH);
+    expect(summary).not.toMatch(/[\uD800-\uDBFF]…$/u);
+  });
+
+  it("finds an error line past the start of long output", () => {
+    const output = `${"compiling module\n".repeat(5_000)}error[E0308]: mismatched types\n${"note: see above\n".repeat(10)}`;
+    expect(failureSummaryLine(output)).toBe("error[E0308]: mismatched types");
+  });
+
+  it("falls back to the last line of long output", () => {
+    expect(failureSummaryLine(`${"step\n".repeat(20_000)}exit status 2\n`)).toBe("exit status 2");
+  });
+
+  it.each([undefined, "", "  \n\t\n"])("returns undefined for blank output %j", (output) => {
+    expect(failureSummaryLine(output)).toBeUndefined();
+  });
+});
+
+describe("errorMessageSummary", () => {
+  it("keeps an error message's first line, not the trace under it", () => {
+    expect(
+      errorMessageSummary("\n  Provider exited: code 3\n    at run (a.ts:1)\nerror cause"),
+    ).toBe("Provider exited: code 3");
+  });
+
+  it("reads the text a failed MCP result carries", () => {
+    const output = {
+      isError: true,
+      content: [{ type: "image" }, { type: "text", text: "Denied" }],
+    };
+    expect(errorMessageSummary(toolResultErrorText(output))).toBe("Denied");
+  });
+
+  it("reads a nested error message", () => {
+    expect(toolResultErrorText({ error: { message: "rate limited" } })).toBe("rate limited");
+  });
+
+  it("reads the error inside a serialized JSON result", () => {
+    const output = {
+      isError: true,
+      content: [
+        { type: "text", text: JSON.stringify({ data: { id: 7 }, error: "quota exceeded" }) },
+      ],
+    };
+    expect(errorMessageSummary(toolResultErrorText(output))).toBe("quota exceeded");
+  });
+
+  it("keeps a text result that only looks like JSON", () => {
+    expect(toolResultErrorText("[warn] disk almost full")).toBe("[warn] disk almost full");
+  });
+
+  it("never returns a serialized result body that carries no error", () => {
+    const output = {
+      isError: true,
+      content: [
+        { type: "text", text: JSON.stringify({ records: [{ name: "Private customer" }] }) },
+        { type: "text", text: "Permission denied" },
+      ],
+    };
+    expect(toolResultErrorText(output)).toBe("Permission denied");
+  });
+
+  it("reads the diagnostic after a terminal tool's status preamble", () => {
+    const output = { output: "Process exited with code 1\nCommand output:\nPermission denied\n" };
+    expect(errorMessageSummary(toolResultErrorText(output))).toBe("Permission denied");
   });
 });
 

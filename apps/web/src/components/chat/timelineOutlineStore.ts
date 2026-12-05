@@ -79,21 +79,28 @@ const starredNavigationByThreadKey = new Map<string, StarredMessageNavigation>()
 
 const revealByThreadKey = new Map<string, (promptId: string) => void>();
 const stepByThreadKey = new Map<string, (direction: TimelinePromptStep) => boolean>();
+const stepFailureByThreadKey = new Map<string, (direction: TimelinePromptStep) => boolean>();
 
-/** Attaches the timeline showing a thread, which scrolls to a prompt; returns the detach. */
+/** Attaches the timeline showing a thread, which scrolls to a prompt or failure; returns the detach. */
 export function attachTimelineOutline(
   threadKey: string,
-  reveal: (promptId: string) => void,
-  step: (direction: TimelinePromptStep) => boolean,
-  starred: StarredMessageNavigation,
+  navigation: {
+    readonly reveal: (promptId: string) => void;
+    readonly step: (direction: TimelinePromptStep) => boolean;
+    readonly stepFailure: (direction: TimelinePromptStep) => boolean;
+    readonly starred: StarredMessageNavigation;
+  },
 ): () => void {
+  const { reveal } = navigation;
   revealByThreadKey.set(threadKey, reveal);
-  stepByThreadKey.set(threadKey, step);
-  starredNavigationByThreadKey.set(threadKey, starred);
+  stepByThreadKey.set(threadKey, navigation.step);
+  stepFailureByThreadKey.set(threadKey, navigation.stepFailure);
+  starredNavigationByThreadKey.set(threadKey, navigation.starred);
   return () => {
     if (revealByThreadKey.get(threadKey) !== reveal) return;
     revealByThreadKey.delete(threadKey);
     stepByThreadKey.delete(threadKey);
+    stepFailureByThreadKey.delete(threadKey);
     starredNavigationByThreadKey.delete(threadKey);
     const { [threadKey]: _detached, ...rest } = useTimelineOutlineStore.getState().byThreadKey;
     useTimelineOutlineStore.setState({ byThreadKey: rest });
@@ -107,6 +114,11 @@ export function revealTimelinePrompt(threadKey: string, promptId: string): void 
 /** Scrolls the thread's timeline to the prompt before or after the one in view; false when none. */
 export function stepTimelinePrompt(threadKey: string, direction: TimelinePromptStep): boolean {
   return stepByThreadKey.get(threadKey)?.(direction) ?? false;
+}
+
+/** Scrolls to and focuses the failed call before or after the one in view; false when none. */
+export function stepTimelineFailure(threadKey: string, direction: TimelinePromptStep): boolean {
+  return stepFailureByThreadKey.get(threadKey)?.(direction) ?? false;
 }
 
 export function revealTimelineStarredMessage(threadKey: string, messageId: MessageId): void {

@@ -22,7 +22,12 @@ import { sourceControlClients } from "@t3tools/client-runtime/source-control-cli
 import { isWorkspaceImagePreviewPath } from "@t3tools/shared/mediaPreview";
 import { formatTokens } from "@t3tools/shared/usageFormat";
 import { classifyToolActivity } from "@t3tools/shared/toolActivity";
-import { toolOutputIndicatesFailure } from "@t3tools/shared/toolOutput";
+import {
+  errorMessageSummary,
+  failureSummaryLine,
+  toolOutputIndicatesFailure,
+  toolResultErrorText,
+} from "@t3tools/shared/toolOutput";
 
 import {
   summarizeT3ToolCalls,
@@ -374,7 +379,12 @@ function workEntryIndicatesToolFailureFromOutput(
 // their item is unchanged, so these per-entry checks are computed once.
 const entryChecks = new WeakMap<
   WorkLogPresentationEntry,
-  { failure?: boolean; displayFailure?: boolean; action?: ToolGroupAction }
+  {
+    failure?: boolean;
+    displayFailure?: boolean;
+    failureSummary?: string | null;
+    action?: ToolGroupAction;
+  }
 >();
 
 function checksFor(entry: WorkLogPresentationEntry) {
@@ -395,6 +405,28 @@ export function workEntryDisplayIndicatesToolFailure(entry: WorkLogPresentationE
     entry,
     false,
   ));
+}
+
+/** Why a failed command or tool failed, in one bounded line; undefined for anything else. */
+export function workEntryFailureSummary(entry: WorkLogPresentationEntry): string | undefined {
+  const checks = checksFor(entry);
+  if (checks.failureSummary === undefined) {
+    checks.failureSummary = workEntryDisplayIndicatesToolFailure(entry)
+      ? (turnItemFailureSummary(entry.structuredPayload) ?? null)
+      : null;
+  }
+  return checks.failureSummary ?? undefined;
+}
+
+function turnItemFailureSummary(item: OrchestrationV2TurnItem | undefined): string | undefined {
+  switch (item?.type) {
+    case "command_execution":
+      return item.failureSummary ?? failureSummaryLine(item.output);
+    case "dynamic_tool":
+      return item.failureSummary ?? errorMessageSummary(toolResultErrorText(item.output));
+    default:
+      return undefined;
+  }
 }
 
 const HIDEABLE_TOOL_CALL_ITEM_TYPES: ReadonlySet<WorkLogPresentationEntry["itemType"]> = new Set([

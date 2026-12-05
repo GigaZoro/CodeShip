@@ -77,6 +77,7 @@ import {
   ActivityIcon,
   ChartNoAxesColumnIcon,
   CheckIcon,
+  CircleAlertIcon,
   ChevronDownIcon,
   ChevronRightIcon,
   ChevronUpIcon,
@@ -114,7 +115,11 @@ import {
   WorkflowIcon,
 } from "lucide-react";
 import { openThreadFind } from "./chat/threadFindStore";
-import { stepTimelinePrompt, stepTimelineStarredMessage } from "./chat/timelineOutlineStore";
+import {
+  stepTimelineFailure,
+  stepTimelinePrompt,
+  stepTimelineStarredMessage,
+} from "./chat/timelineOutlineStore";
 import { dispatchPreviewAction } from "./preview/previewActionBus";
 import { previewBridge } from "./preview/previewBridge";
 import {
@@ -1647,6 +1652,28 @@ function OpenCommandPaletteDialog(props: {
         shortcutCommand: "chat.nextPrompt",
         run: async () => {
           stepTimelinePrompt(activeThreadKey, "next");
+        },
+      },
+      {
+        kind: "action",
+        value: "action:next-failure",
+        title: t("Jump to next failed call"),
+        searchTerms: ["next", "failure", "failed", "error", "jump", "command", "tool"],
+        icon: <CircleAlertIcon className={ITEM_ICON_CLASS} />,
+        shortcutCommand: "chat.nextFailure",
+        run: async () => {
+          stepTimelineFailure(activeThreadKey, "next");
+        },
+      },
+      {
+        kind: "action",
+        value: "action:previous-failure",
+        title: t("Jump to previous failed call"),
+        searchTerms: ["previous", "failure", "failed", "error", "jump", "command", "tool"],
+        icon: <CircleAlertIcon className={ITEM_ICON_CLASS} />,
+        shortcutCommand: "chat.previousFailure",
+        run: async () => {
+          stepTimelineFailure(activeThreadKey, "previous");
         },
       },
     );

@@ -18,6 +18,7 @@ import { notificationChildThreadId } from "@t3tools/client-runtime/state/thread-
 import {
   resolveViewedImageAsset,
   toolGroupAction,
+  workEntryFailureSummary,
   workEntryViewedImagePath,
 } from "@t3tools/client-runtime/work-log/presentation";
 import { t3ToolResultIndicatesFailure } from "@t3tools/client-runtime/t3ToolSummary";
@@ -440,6 +441,10 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
       ? { additions: editItem.additions ?? 0, deletions: editItem.deletions ?? 0 }
       : null;
   const editStat = fileStat && hasNonZeroStat(fileStat) ? fileStat : null;
+  const failureSummary = showFailedIndicator ? workEntryFailureSummary(workEntry) : undefined;
+  // Mounted for every command and tool row, so a summary that arrives when a call fails is announced.
+  const announcesFailure =
+    workEntry.itemType === "command_execution" || workEntry.itemType === "dynamic_tool";
   const receipt = commandReceipt(workEntry.structuredPayload);
   const receiptText = receipt ? commandReceiptText(receipt) : "";
   const questionHeading = workEntry.questionAnswer
@@ -724,6 +729,15 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
         </>
       }
     >
+      {announcesFailure ? (
+        <p
+          aria-live="polite"
+          data-failure-summary={workEntry.id}
+          className="ms-7 truncate pb-0.5 text-xs leading-relaxed text-muted-foreground empty:hidden"
+        >
+          {!expanded ? failureSummary : null}
+        </p>
+      ) : null}
       {expanded && viewedImage && threadRef ? (
         <WorkLogDetails kind="media">
           <ChatMarkdownAssetImage

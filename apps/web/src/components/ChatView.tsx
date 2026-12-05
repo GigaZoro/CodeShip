@@ -45,7 +45,7 @@ import { limitAlternativeSelection } from "@t3tools/client-runtime/usage-holds";
 import { providerLimitBannerItem, useThreadLimitStand } from "./chat/ProviderLimitBanner";
 import { ThreadFind, ThreadFindCanvas } from "./chat/ThreadFindProvider";
 import { closeThreadFind, openThreadFind, useThreadFindOpen } from "./chat/threadFindStore";
-import { stepTimelinePrompt } from "./chat/timelineOutlineStore";
+import { stepTimelineFailure, stepTimelinePrompt } from "./chat/timelineOutlineStore";
 import {
   unseenThreadWindow,
   type UnseenThreadWindow,
@@ -3188,6 +3188,8 @@ export default function ChatView(props: ChatViewProps) {
       },
       "chat.previousPrompt": () => stepTimelinePrompt(displayedTimelineKey, "previous"),
       "chat.nextPrompt": () => stepTimelinePrompt(displayedTimelineKey, "next"),
+      "chat.previousFailure": () => stepTimelineFailure(displayedTimelineKey, "previous"),
+      "chat.nextFailure": () => stepTimelineFailure(displayedTimelineKey, "next"),
       "composer.cycleHost": ({ event }) => {
         if (!canChangeEnvironment) return false;
         if (event.repeat) return;

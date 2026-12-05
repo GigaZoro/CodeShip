@@ -1,4 +1,5 @@
 // @effect-diagnostics globalTimers:off - Shelf placement timers run in web and native clients, outside an Effect runtime.
+import { errorMessageSummary } from "@t3tools/shared/toolOutput";
 import * as DateTime from "effect/DateTime";
 
 import { threadRuntimeIsActive, type EnvironmentThreadShell } from "./models.ts";
@@ -102,6 +103,15 @@ export function threadNeedsYouReason(
     return null;
   }
   return status;
+}
+
+/** Why a failed or usage-limited run stopped, in one bounded line; undefined for other reasons. */
+export function needsYouFailureSummary(
+  thread: Pick<EnvironmentThreadShell, "runtime">,
+  reason: NeedsYouReason,
+): string | undefined {
+  if (reason !== "failed" && reason !== "limited") return undefined;
+  return errorMessageSummary(thread.runtime?.lastError ?? undefined);
 }
 
 /** When the thread started waiting on the user, in epoch milliseconds. */

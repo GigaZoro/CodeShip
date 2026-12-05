@@ -111,6 +111,7 @@ import {
   readThreadFolderTargets,
   useThreadFolderActions,
 } from "./useThreadFolderActions";
+import { needsYouFailureSummary } from "@t3tools/client-runtime/state/thread-inbox";
 import { NeedsYouRowApproval } from "./NeedsYouRowApproval";
 import { NeedsYouRowQuestion } from "./NeedsYouRowQuestion";
 import type { PendingNewTask } from "../../state/use-pending-new-tasks";
@@ -1266,8 +1267,8 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
               : null;
   const spokenDuration = useMinuteDurationLabel(variant === "card" ? durationStartedAt : null);
   const errorText =
-    (rawStatus === "failed" || rawStatus === "limited") && thread.runtime?.lastError
-      ? thread.runtime.lastError
+    rawStatus === "failed" || rawStatus === "limited"
+      ? (needsYouFailureSummary(thread, rawStatus) ?? null)
       : null;
   const searchExcerpt = props.searchMatch
     ? `${props.searchMatch.source === "user" ? t("You:") : t("Agent:")} ${props.searchMatch.snippet}`

@@ -730,7 +730,6 @@ export function WorkGroupToggleTimelineRow({
       label={row.summary}
       iconName={row.toolSurface ?? toolGroupSummaryIconName(row.summaryKind)}
       toolIcon={row.toolIcon}
-      failed={row.hasFailure}
       expanded={row.expanded}
       createdAt={row.createdAt}
       timestampFormat={ctx.timestampFormat}
@@ -743,7 +742,6 @@ function WorkGroupHeader(props: {
   label: string;
   iconName: WorkEntryIconName;
   toolIcon?: ToolActivityIcon | undefined;
-  failed?: boolean | undefined;
   expanded: boolean;
   createdAt: string;
   timestampFormat: TimestampFormat;
@@ -751,7 +749,7 @@ function WorkGroupHeader(props: {
 }) {
   return (
     <WorkLogButton
-      aria-label={props.failed ? t("{text}, tool call failed", { text: props.label }) : props.label}
+      aria-label={props.label}
       aria-expanded={props.expanded}
       onClick={props.onToggle}
       icon={

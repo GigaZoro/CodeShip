@@ -17,12 +17,16 @@ import {
   dedupeTurnItemBodies,
 } from "@t3tools/shared/orchestrationV2DedupedBodies";
 import { MCP_APP_OUTPUT_KEY, readMcpAppReference } from "@t3tools/shared/mcpApp";
+import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
 import {
   commandIndicatesFailure,
   compactDynamicToolOutput,
   countOutputLines,
+  errorMessageSummary,
+  failureSummaryLine,
   omitToolOutputImageData,
   toolOutputImages,
+  toolResultErrorText,
 } from "@t3tools/shared/toolOutput";
 
 // A checkpoint over vendored or generated trees can list 15k+ files; the card needs a prefix.
@@ -165,13 +169,18 @@ export function projectTurnItemForWire(item: OrchestrationV2TurnItem): Orchestra
       return projected;
     }
     case "command_execution": {
-      const { output, ...projected } = item;
+      const { output, failureSummary: reportedSummary, ...projected } = item;
       // A successful search can print "ENOENT" or "exit code 2", so output text
       // decides only when the provider reported no exit code.
       const failed = commandIndicatesFailure(item);
+      const failureSummary =
+        failed || item.status === "failed"
+          ? (errorMessageSummary(reportedSummary) ?? failureSummaryLine(output))
+          : undefined;
       return {
         ...projected,
         ...(failed ? { outputIndicatesFailure: true } : {}),
+        ...(failureSummary === undefined ? {} : { failureSummary }),
         ...(output?.trim()
           ? { outputOmitted: true, outputLineCount: countOutputLines(output) }
           : {}),
@@ -193,11 +202,21 @@ export function projectTurnItemForWire(item: OrchestrationV2TurnItem): Orchestra
         result: item.result === null ? null : (truncateDetail(item.result) ?? null),
       };
     case "dynamic_tool": {
-      const { output: rawOutput, ...projected } = item;
+      const { output: rawOutput, failureSummary: reportedSummary, ...projected } = item;
       const output = compactDynamicToolOutput(rawOutput);
+      // Clients trust a completed call's result error only from T3 tools: other tools' results
+      // can carry an `error` field as data, and adapters already mark a protocol error failed.
+      const failed =
+        item.status === "failed" ||
+        (output?.isError === true && resolveT3McpToolId(item.toolName) !== null);
+      const failureSummary = failed
+        ? (errorMessageSummary(reportedSummary) ??
+          errorMessageSummary(toolResultErrorText(rawOutput)))
+        : undefined;
       return {
         ...projected,
         input: summarizeDynamicValue(item.input),
+        ...(failureSummary === undefined ? {} : { failureSummary }),
         ...(output === undefined ? {} : { output }),
         ...(hasDynamicValue(rawOutput) ? { outputOmitted: true } : {}),
       };

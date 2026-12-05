@@ -12,7 +12,10 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import type { NeedsYouReason } from "@t3tools/client-runtime/state/thread-inbox";
+import {
+  needsYouFailureSummary,
+  type NeedsYouReason,
+} from "@t3tools/client-runtime/state/thread-inbox";
 import {
   resolveThreadStatus,
   THREAD_STATUS_DISPLAY,
@@ -315,9 +318,12 @@ export const NeedsYouBoxRow = memo(function NeedsYouBoxRow(props: {
     />
   );
   const reasonLabel = t(THREAD_STATUS_DISPLAY[reason].summary);
+  const failureSummary = needsYouFailureSummary(thread, reason);
+  const statusLine =
+    failureSummary === undefined ? reasonLabel : `${reasonLabel}: ${failureSummary}`;
   const accessibility = resolveSidebarRowAccessibility({
     title: thread.title,
-    statusLabel: reasonLabel,
+    statusLabel: statusLine,
     projectDisplayName: props.projectDisplayName,
     isActive: props.isOpen,
   });
@@ -431,7 +437,7 @@ export const NeedsYouBoxRow = memo(function NeedsYouBoxRow(props: {
           />
         ) : (
           <RequestLine icon={reasonIcon}>
-            <RequestSummary>{reasonLabel}</RequestSummary>
+            <RequestSummary>{statusLine}</RequestSummary>
           </RequestLine>
         )}
         {failure && props.settlementSupported ? (

@@ -36,6 +36,7 @@ import "~/index.css";
 import { environmentThreadDetails } from "../../state/threads";
 import { act, fakeTimers, render, stubGlobal } from "../../../test/render";
 import { MessagesTimeline } from "./MessagesTimeline";
+import { stepTimelineFailure } from "./timelineOutlineStore";
 import { createWorkspaceFocusController, workspaceAreaProps } from "../../lib/workspaceFocus";
 import { resolveTimelineIsAtEnd } from "./MessagesTimeline.logic";
 import { makeStreamingTimelineFixture } from "../../test-fixtures";
@@ -565,6 +566,65 @@ describe("MessagesTimeline work rows", () => {
     expect(output!.closest('[role="button"]')).toBeNull();
     expect(document.getElementById(toggle.getAttribute("aria-controls") ?? "")).toContain(output);
   });
+  it("shows why a failed command failed on its collapsed row and announces it politely", async () => {
+    setup();
+    const { item: failedItem } = v2Item("command_execution", {
+      id: "tool-failed",
+      input: "vp test",
+      exitCode: 1,
+      outputIndicatesFailure: true,
+      failureSummary: "FAIL src/a.test.ts > adds",
+    }) as { item: unknown };
+    await using screen = await renderTimeline([
+      work("tool-failed", {
+        label: "Ran command",
+        tone: "tool",
+        itemType: "command_execution",
+        toolLifecycleStatus: "completed",
+        command: "vp test",
+        detail: "FAIL src/a.test.ts > adds",
+        structuredPayload: failedItem,
+      }),
+    ]);
+    const line = document.querySelector<HTMLElement>('[data-failure-summary="tool-failed"]');
+    expect(line?.getAttribute("aria-live")).toBe("polite");
+    expect(line?.textContent).toBe("FAIL src/a.test.ts > adds");
+    await click(screen.button(/vp test/));
+    expect(line?.textContent).toBe("");
+  });
+
+  it("walks failed calls one by one even when the whole conversation fits on screen", async () => {
+    setup();
+    const failedCommand = (id: string) =>
+      work(id, {
+        label: "Ran command",
+        tone: "tool",
+        itemType: "command_execution",
+        toolLifecycleStatus: "failed",
+        command: `run ${id}`,
+      });
+    const props = baseProps();
+    await using _screen = await renderTimeline(
+      [failedCommand("fail-1"), failedCommand("fail-2"), failedCommand("fail-3")],
+      props,
+    );
+    const focusedRowId = () =>
+      document.activeElement?.closest<HTMLElement>("[data-timeline-row-id]")?.dataset.timelineRowId;
+    const press = async (direction: "next" | "previous", expected: string) => {
+      await act(async () => {
+        expect(stepTimelineFailure(props.routeThreadKey, direction)).toBe(true);
+      });
+      await vi.waitFor(() => expect(focusedRowId()).toBe(expected));
+    };
+
+    await press("previous", "fail-3");
+    await act(async () => (document.activeElement as HTMLElement | null)?.blur());
+    await press("next", "fail-1");
+    await press("next", "fail-2");
+    await press("next", "fail-3");
+    await press("previous", "fail-2");
+  });
+
   it("opens a web search result in the thread's Browser when links open in T3 Code", async () => {
     setup();
     previewAccess.granted = true;
@@ -1344,7 +1404,12 @@ describe("MessagesTimeline messages", () => {
         `tall-${index}`,
       ),
     );
-    const projectedItem = makeStreamingTimelineFixture().visibleTurnItems[1]!;
+    const failedItem = makeStreamingTimelineFixture().visibleTurnItems[1]!;
+    // A failed call stands alone, so a passing one is what groups with the next tool.
+    const projectedItem = {
+      ...failedItem,
+      item: { ...failedItem.item, status: "completed", exitCode: 0 } as typeof failedItem.item,
+    };
     const source = {
       detail: () => Atom.make(AsyncResult.initial()),
       commandOutput: () => Atom.make(AsyncResult.initial()),

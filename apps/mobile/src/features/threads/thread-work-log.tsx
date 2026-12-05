@@ -12,6 +12,7 @@ import {
 import { QuestionAnswerHistory } from "./QuestionAnswerHistory";
 import { McpSignInSheet, type McpSignInTarget } from "./McpSignInSheet";
 import { ThreadCommandOutput, useCommandOutputStreaming } from "./thread-command-output";
+import { useFailureAnnouncement } from "./useFailureAnnouncement";
 import {
   getQuestionAnswerPreview,
   hasQuestionAnswer,
@@ -97,6 +98,7 @@ import {
   resolveWorkEntryToolPresentation,
   toolGroupAction,
   type ToolGroupSummaryKind,
+  workEntryFailureSummary,
   workEntryViewedImagePath,
 } from "@t3tools/client-runtime/work-log/presentation";
 import { notificationChildThreadId } from "@t3tools/client-runtime/state/thread-execution";
@@ -922,6 +924,13 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
       ? { environmentId: props.environmentId, row: row.projectedItem }
       : null,
   );
+  const failureSummary =
+    row.status === "failure" ? workEntryFailureSummary(row.workEntry) : undefined;
+  useFailureAnnouncement(
+    failureSummary === undefined
+      ? undefined
+      : `${row.groupStandIn?.label ?? workEntryRowLabel(row.workEntry, false, t)}, ${failureSummary}`,
+  );
   const failureItem = row.projectedItem.item;
   if (failureItem.type === "error" && failureItem.status === "failed") {
     const warning = failureItem.failure.class === "usage_limit";
@@ -1107,9 +1116,9 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
   const failed = row.status === "failure";
   const receipt = commandReceipt(row.projectedItem.item);
   const receiptText = receipt ? commandReceiptText(receipt) : "";
-  const accessiblePreviewWithReceipt = receiptText
-    ? `${accessiblePreview}, ${receiptText}`
-    : accessiblePreview;
+  const accessiblePreviewWithReceipt = [accessiblePreview, receiptText, failureSummary]
+    .filter(Boolean)
+    .join(", ");
   const toolIcon = row.workEntry.toolIcon ?? row.workEntry.toolSource?.icon;
   const icon = reasoning ? "brain" : (toolPresentation?.icon ?? workRowSymbolName(row.icon));
 
@@ -1286,6 +1295,16 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
           </View>
         </View>
       </WorkLogPressable>
+      {failureSummary !== undefined && !expanded ? (
+        <Text
+          className="ml-7 pb-0.5 text-xs text-foreground-muted"
+          numberOfLines={1}
+          accessibilityElementsHidden
+          importantForAccessibility="no-hide-descendants"
+        >
+          {failureSummary}
+        </Text>
+      ) : null}
       {mcpSignInOpen && mcpSignInTarget !== null ? (
         <McpSignInSheet
           environmentId={props.environmentId}

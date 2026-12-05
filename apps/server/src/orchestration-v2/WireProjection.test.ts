@@ -397,6 +397,166 @@ describe("orchestration V2 wire projection", () => {
     });
   });
 
+  it("projects a failed command's first error line as its failure summary", () => {
+    const projected = projectTurnItemForWire({
+      ...base,
+      type: "command_execution" as const,
+      input: "vp test",
+      output: "RUN v3\n FAIL src/a.test.ts > adds\nAssertionError: expected 3 to be 4\n",
+      exitCode: 1,
+    });
+    expect(projected).toMatchObject({ failureSummary: "FAIL src/a.test.ts > adds" });
+    expect(projectTurnItemForWire(projected)).toEqual(projected);
+  });
+
+  it("projects a failure summary for a command the provider marked failed without an exit code", () => {
+    const projected = projectTurnItemForWire({
+      ...base,
+      type: "command_execution" as const,
+      input: "vp test run src/a.test.ts",
+      status: "failed" as const,
+      output:
+        " RUN  v3.2.4 /repo\n\n FAIL  src/a.test.ts > adds\nAssertionError: expected 3 to be 4\n",
+    });
+    expect(projected).toMatchObject({ failureSummary: "FAIL src/a.test.ts > adds" });
+  });
+
+  it("drops a stale failure summary from a command that succeeded", () => {
+    const projected = projectTurnItemForWire({
+      ...base,
+      type: "command_execution" as const,
+      input: "vp test",
+      output: "ok\n",
+      exitCode: 0,
+      failureSummary: "FAIL src/a.test.ts > adds",
+    });
+    expect(projected).not.toHaveProperty("failureSummary");
+  });
+
+  it("drops a stale failure summary from a tool call that succeeded", () => {
+    const projected = projectTurnItemForWire({
+      ...base,
+      type: "dynamic_tool" as const,
+      toolName: "mcp__github__get_issue",
+      input: { number: 1 },
+      output: { content: [{ type: "text", text: "issue 1" }] },
+      failureSummary: "Not Found",
+    });
+    expect(projected).not.toHaveProperty("failureSummary");
+  });
+
+  it.each(["command_execution", "dynamic_tool"] as const)(
+    "bounds a %s failure summary that arrives oversized and multi-line",
+    (type) => {
+      const incoming = `\u001b[31m${"x".repeat(400)}\u001b[0m\nsecond line`;
+      const projected = projectTurnItemForWire(
+        type === "command_execution"
+          ? { ...base, type, input: "vp test", exitCode: 1, failureSummary: incoming }
+          : {
+              ...base,
+              type,
+              toolName: "t",
+              input: {},
+              status: "failed" as const,
+              failureSummary: incoming,
+            },
+      ) as { failureSummary?: string };
+      expect(projected.failureSummary).toBe(`${"x".repeat(159)}…`);
+    },
+  );
+
+  it("gives a successful command no failure summary", () => {
+    const projected = projectTurnItemForWire({
+      ...base,
+      type: "command_execution" as const,
+      input: "rg error",
+      output: "src/errors.ts:1: Error: boom\n",
+      exitCode: 0,
+    });
+    expect(projected).not.toHaveProperty("failureSummary");
+  });
+
+  it("projects a failed tool's error text as its failure summary", () => {
+    const projected = projectTurnItemForWire({
+      ...base,
+      type: "dynamic_tool" as const,
+      toolName: "mcp__github__get_issue",
+      input: { number: 1 },
+      status: "failed" as const,
+      output: {
+        isError: true,
+        content: [{ type: "text", text: "Not Found: issue 1 does not exist\nrequest id 42" }],
+      },
+    });
+    expect(projected).toMatchObject({ failureSummary: "Not Found: issue 1 does not exist" });
+    expect(projectTurnItemForWire(projected)).toEqual(projected);
+  });
+
+  it.each([
+    [
+      "command_execution",
+      "Error: Authorization: Bearer ghp_abcdefghijklmnopqrstuvwxyz0123 rejected",
+    ],
+    ["dynamic_tool", "Error: Authorization: Bearer ghp_abcdefghijklmnopqrstuvwxyz0123 rejected"],
+  ] as const)("keeps credentials out of a %s failure summary", (type, text) => {
+    const projected = projectTurnItemForWire(
+      type === "command_execution"
+        ? { ...base, type, input: "curl", output: `${text}\n`, exitCode: 1 }
+        : {
+            ...base,
+            type,
+            status: "failed" as const,
+            output: { isError: true, content: [{ type: "text", text }] },
+          },
+    ) as { failureSummary?: string };
+    expect(projected.failureSummary).toBe("Error: Authorization: Bearer [redacted] rejected");
+  });
+
+  it("keeps a credential on the line after its name out of a failure summary", () => {
+    const projected = projectTurnItemForWire({
+      ...base,
+      type: "command_execution" as const,
+      input: "deploy",
+      output: "password: |\n  opaque-value\n",
+      exitCode: 1,
+    });
+    expect(JSON.stringify(projected)).not.toContain("opaque-value");
+    expect(JSON.stringify(projectTurnItemForWire(projected))).not.toContain("opaque-value");
+  });
+
+  it("projects a failure summary only for a tool error the clients also show", () => {
+    const thirdParty = projectTurnItemForWire({
+      ...base,
+      output: { results: [{ title: "Fix", error: "flaky on CI" }], error: "partial" },
+    });
+    const t3Tool = projectTurnItemForWire({
+      ...base,
+      toolName: "mcp__t3-code__device_screenshot",
+      output: { isError: true, content: [{ type: "text", text: "No device is open" }] },
+    });
+    expect(thirdParty).not.toHaveProperty("failureSummary");
+    expect(t3Tool).toMatchObject({ failureSummary: "No device is open" });
+  });
+
+  it("reads a failed tool's error from its structured content", () => {
+    const projected = projectTurnItemForWire({
+      ...base,
+      status: "failed" as const,
+      output: { structuredContent: { error: { message: "quota exceeded" } } },
+    });
+    expect(projected).toMatchObject({ failureSummary: "quota exceeded" });
+  });
+
+  it("falls back to a failed tool's output when its reported summary is blank", () => {
+    const projected = projectTurnItemForWire({
+      ...base,
+      status: "failed" as const,
+      failureSummary: " ",
+      output: { error: "rate limited" },
+    });
+    expect(projected).toMatchObject({ failureSummary: "rate limited" });
+  });
+
   it.each([
     "logs/app.log:12: Error: ENOENT: no such file or directory",
     "fixtures/ci.txt:3: Process exited with exit code 2",
@@ -456,18 +616,19 @@ describe("orchestration V2 wire projection", () => {
     const output = {
       isError: true,
       structuredContent: { threadId: "child-thread", messageId: "message", text: "PRIVATE_BODY" },
-      content: [{ type: "text", text: "PRIVATE_BODY" }],
+      content: [{ type: "text", text: "Not Found: thread\nPRIVATE_BODY" }],
     };
     const event = {
       id: EventId.make("result-event"),
       type: "turn-item.updated" as const,
       threadId: base.threadId,
       occurredAt: base.updatedAt,
-      payload: { ...base, output },
+      payload: { ...base, status: "failed" as const, output },
     };
     const projected = projectDomainEventForWire(event);
     expect(projected.payload).toMatchObject({
       output: { isError: true, threadId: "child-thread", messageId: "message" },
+      failureSummary: "Not Found: thread",
     });
     expect(JSON.stringify(projected)).not.toContain("PRIVATE_BODY");
     expect(event.payload.output).toBe(output);

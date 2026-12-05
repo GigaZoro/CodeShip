@@ -613,7 +613,6 @@ type MessagesTimelineRowContent =
       summaryKind: ToolGroupSummaryKind;
       toolSurface?: WorkLogEntry["toolSurface"];
       toolIcon?: WorkLogEntry["toolIcon"];
-      hasFailure: boolean;
     }
   | {
       /** Images the agent opened in the tool group above, kept visible while the group is collapsed. */
@@ -926,7 +925,8 @@ function deriveSupersededAttemptFolds(
       entry.kind === "sent-message" ||
       timelineEntryIsPersistentResourceCard(entry) ||
       liveSubagentEntryIds.has(entry.id) ||
-      (entry.kind === "work" && entry.entry.itemType === "system_notice")
+      (entry.kind === "work" &&
+        (entry.entry.itemType === "system_notice" || workEntryStandsAloneAsFailure(entry.entry)))
     ) {
       continue;
     }
@@ -1128,6 +1128,26 @@ function itemizedFailedRunIds(
   );
 }
 
+/** A finished call that failed: it shows on its own row and stays out of folds and groups. */
+function workEntryStandsAloneAsFailure(entry: WorkLogEntry): boolean {
+  return (
+    entry.toolLifecycleStatus !== "inProgress" &&
+    workLogEntryIsToolLike(entry) &&
+    workEntryDisplayIndicatesToolFailure(entry)
+  );
+}
+
+/** Rows that show one failed call, in timeline order. */
+export function failedWorkRowIndexes(rows: ReadonlyArray<MessagesTimelineRow>): number[] {
+  return rows.flatMap((row, index) =>
+    row.kind === "work" &&
+    row.groupedEntries.length === 1 &&
+    workEntryStandsAloneAsFailure(row.groupedEntries[0]!)
+      ? [index]
+      : [],
+  );
+}
+
 function deriveTurnFolds(input: {
   timelineEntries: ReadonlyArray<TimelineEntry>;
   foldFinishedWork: FoldFinishedWork;
@@ -1291,6 +1311,7 @@ function deriveTurnFolds(input: {
       }
       if (entry.kind === "work" && entry.entry.itemType === "notification") continue;
       if (entry.kind === "work" && entry.entry.questionAnswer !== undefined) continue;
+      if (entry.kind === "work" && workEntryStandsAloneAsFailure(entry.entry)) continue;
       hiddenEntryIds.add(entry.id);
     }
     if (hiddenEntryIds.size === 0) {
@@ -2393,11 +2414,15 @@ export function deriveMessagesTimelineRows(
       }
       const groupedEntries = [timelineEntry.entry];
       let cursor = index + 1;
-      while (cursor < timelineEntries.length) {
+      while (
+        cursor < timelineEntries.length &&
+        !workEntryStandsAloneAsFailure(timelineEntry.entry)
+      ) {
         const nextEntry = timelineEntries[cursor];
         if (
           !nextEntry ||
           nextEntry.kind !== "work" ||
+          workEntryStandsAloneAsFailure(nextEntry.entry) ||
           nextEntry.entry.sourceActivityKind === "context-compaction" ||
           (nextEntry.entry.itemType === "error" &&
             nextEntry.entry.toolLifecycleStatus === "failed") ||
@@ -2482,7 +2507,6 @@ export function deriveMessagesTimelineRows(
           const groupToolIcon =
             primarySourceIcon ??
             visibleGroupedEntries.findLast((entry) => entry.toolIcon !== undefined)?.toolIcon;
-          const latestToolEntry = visibleGroupedEntries.findLast(workLogEntryIsToolLike);
           const singleEntry =
             visibleGroupedEntries.length === 1 ? (visibleGroupedEntries[0] ?? null) : null;
           nextRows.push({
@@ -2500,9 +2524,6 @@ export function deriveMessagesTimelineRows(
             summaryKind,
             ...(groupToolSurface ? { toolSurface: groupToolSurface } : {}),
             ...(groupToolIcon ? { toolIcon: groupToolIcon } : {}),
-            hasFailure:
-              latestToolEntry !== undefined &&
-              workEntryDisplayIndicatesToolFailure(latestToolEntry),
           });
           if (expanded) {
             nextRows.push(
@@ -3230,8 +3251,7 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
         a.summary === bw.summary &&
         a.summaryKind === bw.summaryKind &&
         a.toolSurface === bw.toolSurface &&
-        Equal.equals(a.toolIcon, bw.toolIcon) &&
-        a.hasFailure === bw.hasFailure
+        Equal.equals(a.toolIcon, bw.toolIcon)
       );
     }
 

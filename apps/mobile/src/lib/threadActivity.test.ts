@@ -611,6 +611,34 @@ describe("buildThreadFeed", () => {
     },
   );
 
+  it("keeps a failed tool call on its own row outside settled work", () => {
+    const failed = {
+      ...command(),
+      ...base("failed-command", "2026-06-20T00:00:02.200Z", 2),
+      status: "failed" as const,
+      exitCode: 1,
+      failureSummary: "FAIL src/a.test.ts > adds",
+    };
+    const later = { ...command(), ...base("later-command", "2026-06-20T00:00:02.400Z", 3) };
+    const feed = buildThreadFeed([
+      projected(userMessage(), 0),
+      projected(command(), 1),
+      projected(failed, 2),
+      projected(later, 3),
+      projected(assistantMessage(), 4),
+    ]);
+    const presented = deriveThreadFeedPresentation(feed, null, new Set());
+    expect(presented.map((entry) => entry.type)).toEqual([
+      "message",
+      "run-fold",
+      "activity-group",
+      "message",
+    ]);
+    expect(presented[2]).toMatchObject({
+      activities: [{ workEntry: { structuredPayload: { failureSummary: failed.failureSummary } } }],
+    });
+  });
+
   it("omits cached tool output and patch bodies from expanded and copied activity", () => {
     const rawOutput = "RAW_TOOL_OUTPUT";
     const items: OrchestrationV2TurnItem[] = [

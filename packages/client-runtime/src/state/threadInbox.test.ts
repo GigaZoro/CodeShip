@@ -5,6 +5,7 @@ import {
   collectNeedsYouThreads,
   createInboxReturnTracker,
   isThreadWorking,
+  needsYouFailureSummary,
   nextNeedsYouThread,
   sortInboxThreadsByReturn,
   sortWorkingThreadsBySend,
@@ -360,6 +361,22 @@ describe("Needs you", () => {
         { now },
       ),
     ).toBeNull();
+  });
+
+  it("says why a failed run failed in one bounded line", () => {
+    const failure = failed("failed", "2026-06-01T10:00:00.000Z");
+    const withError = {
+      ...failure,
+      runtime: { ...failure.runtime, lastError: "\u001b[31mProvider exited\u001b[0m\nstack line" },
+    };
+    expect(needsYouFailureSummary(withError, "failed")).toBe("Provider exited");
+    expect(needsYouFailureSummary(withError, "stalled")).toBeUndefined();
+    expect(
+      needsYouFailureSummary(
+        { ...failure, runtime: { ...failure.runtime, lastError: null } },
+        "failed",
+      ),
+    ).toBeUndefined();
   });
 
   it("keeps a waiting request listed even after the thread is settled", () => {

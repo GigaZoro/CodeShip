@@ -214,6 +214,9 @@ through the pages you have visited, like a browser's back and forward buttons.
 `chat.previousPrompt` (`mod+alt+arrowup` by default) and `chat.nextPrompt`
 (`mod+alt+arrowdown`) scroll the thread to the prompt you sent before or after the one in view.
 
+`chat.nextFailure` (`f8` by default) and `chat.previousFailure` (`shift+f8`) scroll to the next or
+previous failed command or tool call and focus it, so `Enter` opens its output.
+
 In the Diff panel, `[` (`diff.previousFile`) and `]` (`diff.nextFile`) move to the previous or
 next file. Click into the diff first so the panel has the keyboard.
 
