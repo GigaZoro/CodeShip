@@ -3912,34 +3912,40 @@ it.live.each([{ queuedBy: "the delegate during its run" }, { queuedBy: "the pare
           published: true,
         });
 
-        // The command reads the server's database file to bind the checkout's owners.
+        // The command reads the server's database file to bind the checkout's owners. Close it
+        // here: the layer removes its folder before the test scope ends, and Windows keeps open files.
         const dbPath = NodePath.join(fixture.config.stateDir, "release-owners.sqlite");
         yield* fixture.fs.makeDirectory(fixture.config.stateDir, { recursive: true });
-        const db = yield* Effect.acquireRelease(
+        yield* Effect.acquireUseRelease(
           Effect.sync(() => new NodeSqlite.DatabaseSync(dbPath)),
-          (database) => Effect.sync(() => database.close()),
-        );
-        db.exec(`
-        CREATE TABLE orchestration_v2_projection_threads (
-          thread_id TEXT PRIMARY KEY, project_id TEXT, payload_json TEXT, deleted_at TEXT);
-        CREATE TABLE orchestration_v2_projection_runs (
-          thread_id TEXT, run_id TEXT, ordinal INTEGER);
-      `);
-        for (const member of [delegate, reviewer]) {
-          db.prepare("INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?, NULL)").run(
-            member.id,
-            member.projectId,
-            JSON.stringify({
-              worktreePath: fixture.worktree,
-              branch: member.branch,
-              lineage: member.lineage,
+          (db) =>
+            Effect.sync(() => {
+              db.exec(`
+                CREATE TABLE orchestration_v2_projection_threads (
+                  thread_id TEXT PRIMARY KEY, project_id TEXT, payload_json TEXT, deleted_at TEXT);
+                CREATE TABLE orchestration_v2_projection_runs (
+                  thread_id TEXT, run_id TEXT, ordinal INTEGER);
+              `);
+              for (const member of [delegate, reviewer]) {
+                db.prepare(
+                  "INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?, NULL)",
+                ).run(
+                  member.id,
+                  member.projectId,
+                  JSON.stringify({
+                    worktreePath: fixture.worktree,
+                    branch: member.branch,
+                    lineage: member.lineage,
+                  }),
+                );
+                db.prepare("INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, 1)").run(
+                  member.id,
+                  member.latestRunId,
+                );
+              }
             }),
-          );
-          db.prepare("INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, 1)").run(
-            member.id,
-            member.latestRunId,
-          );
-        }
+          (db) => Effect.sync(() => db.close()),
+        );
         const duringRun = queuedBy === "the delegate during its run";
         if (duringRun)
           fixture.setThreads([
