@@ -47,6 +47,17 @@ describe("settleRefusals", () => {
       { unmergedWork: landed, receipts: [passed, { ...passed, exitCode: 1 }] },
       0,
     ],
+    [
+      "a newer pass run through pnpm exec after a failed vitest run",
+      {
+        unmergedWork: landed,
+        receipts: [
+          { command: "pnpm exec vp test run a.test.ts", status: "exited", exitCode: 0 },
+          { command: "npx vitest run a.test.ts", status: "exited", exitCode: 1 },
+        ],
+      },
+      0,
+    ],
     ["a thread without a worktree", { unmergedWork: null, receipts: [passed] }, 0],
   ] as const)("%s", (_name, facts, refusals) => {
     expect(settleRefusals({ codeOutcome: true, ...facts })).toHaveLength(refusals);
