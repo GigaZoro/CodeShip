@@ -4,25 +4,74 @@ import { useLocation, useNavigate, useRouter, type AnyRouter } from "@tanstack/r
 import { GUEST_PAGE_PATH } from "../../guestPage";
 import { withoutAssistantCitationHash } from "../../lib/assistantCitationNavigation";
 
-/** Every place the nav rail can link to; uiSlotLimits.test.ts caps how many there are. */
+/**
+ * Every place the nav rail links to; uiSlotLimits.test.ts caps how many there are. Work and Fleet
+ * open grouped pages that switch between their members with tabs (RAIL_GROUP_PAGES).
+ */
 export const SIDEBAR_NAV_DESTINATIONS = [
   "threads",
   "projects",
-  "pull-requests",
-  "artifacts",
-  "extensions",
-  "scheduled-tasks",
-  "thread-page",
-  "manual-steps",
-  "machines",
+  "work",
+  "fleet",
   "usage",
-  "monitoring",
   "settings",
 ] as const;
 
 export type SidebarNavDestination = (typeof SIDEBAR_NAV_DESTINATIONS)[number];
 
-export function isSettingsPage(pathname: string) {
+export type RailGroup = Extract<SidebarNavDestination, "work" | "fleet">;
+
+/**
+ * The pages behind each grouped rail destination, in tab order, each served at "/<page>". Opening
+ * the group lands on its first available page, so the page people act on most comes first.
+ */
+export const RAIL_GROUP_PAGES = {
+  work: [
+    "manual-steps",
+    "pull-requests",
+    "scheduled-tasks",
+    "artifacts",
+    "extensions",
+    "thread-page",
+  ],
+  fleet: ["monitoring", "machines"],
+} as const satisfies Record<RailGroup, ReadonlyArray<string>>;
+
+export type RailGroupPage = (typeof RAIL_GROUP_PAGES)[RailGroup][number];
+
+export const RAIL_GROUPS = Object.keys(RAIL_GROUP_PAGES) as ReadonlyArray<RailGroup>;
+
+/** Pages a group leaves out where they cannot work: pull requests need a forge, ThreadPage needs desktop. */
+export function railGroupPages(
+  group: RailGroup,
+  available: { readonly pullRequests: boolean; readonly threadPage: boolean },
+): ReadonlyArray<RailGroupPage> {
+  return RAIL_GROUP_PAGES[group].filter(
+    (page) =>
+      (page !== "pull-requests" || available.pullRequests) &&
+      (page !== "thread-page" || available.threadPage),
+  );
+}
+
+export function railGroupOfPath(pathname: string): RailGroup | null {
+  return RAIL_GROUPS.find((group) => railGroupPageOfPath(group, pathname) !== null) ?? null;
+}
+
+export function railGroupPageOfPath(group: RailGroup, pathname: string): RailGroupPage | null {
+  return RAIL_GROUP_PAGES[group].find((page) => pathname === `/${page}`) ?? null;
+}
+
+/** The rail destination a location highlights; Archived and other section pages highlight none. */
+export function resolveRailDestination(pathname: string): SidebarNavDestination | null {
+  if (pathname === "/projects") return "projects";
+  if (pathname === "/usage") return "usage";
+  const group = railGroupOfPath(pathname);
+  if (group) return group;
+  if (isSettingsPage(pathname)) return "settings";
+  return isSidebarSectionPage(pathname) ? null : "threads";
+}
+
+function isSettingsPage(pathname: string) {
   return pathname === "/settings" || pathname.startsWith("/settings/");
 }
 

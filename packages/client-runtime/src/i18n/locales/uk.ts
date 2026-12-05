@@ -1553,6 +1553,7 @@ const catalog: MessageCatalog = {
   "{from} to {to}": "{from} – {to}",
   "{grant} grant · spend unknown": "Грант {grant} · витрати невідомі",
   "{grant} in grants, remaining unknown": "Гранти на {grant}, залишок невідомий",
+  "{group} pages": "Сторінки: {group}",
   "{group}: {count} environments with no links, {range}":
     "{group}: середовищ без зв’язків: {count}, {range}",
   "{head}, and {last}": "{head} і {last}",
@@ -8275,6 +8276,8 @@ const catalog: MessageCatalog = {
   "Flash captured window": "Спалах захопленого вікна",
   Flat: "Плоский",
   "Flat view": "Плоский вигляд",
+  Fleet: "Парк машин",
+  "Fleet ({shortcut})": "Парк машин ({shortcut})",
   "Float device over chat": "Показати пристрій поверх чату",
   "Float preview over chat": "Показати перегляд поверх чату",
   "Floating browser preview": "Плаваючий перегляд у браузері",
@@ -10444,7 +10447,6 @@ const catalog: MessageCatalog = {
   Monitor: "Монітор",
   "Monitor overhead": "Накладні витрати монітора",
   Monitoring: "Моніторинг",
-  "Monitoring ({shortcut})": "Моніторинг ({shortcut})",
   "Monitoring breadcrumb": "Навігація моніторингу",
   "Monitoring period": "Період моніторингу",
   "Monitoring reads the chats of the environments you are connected to.":

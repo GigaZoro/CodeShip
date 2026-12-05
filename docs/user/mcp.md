@@ -1,7 +1,7 @@
 # MCP servers
 
 MCP servers give Claude and Codex tools from other apps and services, such as an issue tracker or a
-documentation search. Open **Extensions** in the sidebar rail and choose the **MCP servers** tab, or **Open MCP servers** from the
+documentation search. Open **Work** in the sidebar rail, then **Extensions**, and choose the **MCP servers** tab, or **Open MCP servers** from the
 command palette, to see every provider's servers on one page, add new ones, sign in to them, turn
 them off, edit them, and remove them. With more than one machine, pick the machine at the top right;
 the page remembers it.

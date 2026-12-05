@@ -1,7 +1,7 @@
 # ThreadPage notes
 
 [ThreadPage](https://thread.page) is a separate note-taking app that keeps one thread of notes per
-project, task or question. T3.CodeShip opens it from **ThreadPage** in the sidebar rail or from
+project, task or question. T3.CodeShip opens it from **Work** → **ThreadPage** in the sidebar rail or from
 **Open ThreadPage** in the command palette.
 
 The desktop app shows ThreadPage in place. In a web browser it opens in a new tab, because
@@ -86,5 +86,5 @@ less often, up to once an hour. A
 [scheduled task's check](project-settings.md#read-and-write-threadpage-from-a-check) on a machine
 uses that machine's token, so save one wherever such checks run, with **Can add notes** access if a
 check adds notes, or **Can edit and organize** if it changes a thread's description or status. The token stays on its machine and is never sent to apps or checks, and every app
-connected to it shows the list: on the **Manual steps** page in the sidebar rail and the command
+connected to it shows the list: on the **Manual steps** page (**Work** in the sidebar rail) and the command
 palette, and on mobile in the thread list. The list never sends notifications.

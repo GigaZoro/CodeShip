@@ -366,7 +366,7 @@ directory.
 The slash menu also includes skills unless you turn off **Settings → Chat & diffs →
 Show skills in slash menu**, under Advanced. This follows the same skill availability setting.
 
-On web and desktop, the **Skills** tab of **Extensions** in the sidebar rail lists every provider's skills
+On web and desktop, the **Skills** tab of **Extensions** (under **Work** in the sidebar rail) lists every provider's skills
 on each connected machine, with what each one does and where its `SKILL.md`
 lives. Project skills appear once a thread has used that project with the
 provider. With several machines, each gets its own column, and a skill that the

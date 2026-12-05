@@ -1,16 +1,11 @@
 import { useAtomValue } from "@effect/atom-react";
 import {
   ActivityIcon,
-  CalendarClockIcon,
   ChartNoAxesColumnIcon,
-  GaugeIcon,
-  HandIcon,
   LayoutGridIcon,
-  PuzzleIcon,
+  ListChecksIcon,
   MessagesSquareIcon,
-  NotebookPenIcon,
   SettingsIcon,
-  ShapesIcon,
 } from "lucide-react";
 import {
   collectLimitPools,
@@ -20,14 +15,10 @@ import {
 import { memo, type ReactNode } from "react";
 import { useLocation, useNavigate } from "@tanstack/react-router";
 
-import { isElectron } from "../../env";
 import { useUsageLimitNow } from "../../hooks/useUsageNow";
 import { shortcutLabelForCommand } from "../../keybindings";
 import { MachinesGlance } from "../machines/MachineResources";
 import { primaryServerKeybindingsAtom } from "../../state/server";
-import { usePullRequestsSupported } from "../../state/environments";
-import { PullRequestGlyph } from "../pullRequest/pullRequestIcons";
-import { readPullRequestListPreferences } from "../pullRequest/pullRequestListPreferences";
 import { THREAD_SIDEBAR_NAV_RAIL_WIDTH } from "../threadSidebarWidth";
 import { ProgressRing } from "../ui/progress-ring";
 import { SidebarMenu, SidebarMenuButton, SidebarMenuItem, useSidebar } from "../ui/sidebar";
@@ -40,33 +31,17 @@ import {
   useLimitAccounts,
 } from "../usage/UsageLimitsGlance";
 import {
-  isSettingsPage,
-  isSidebarSectionPage,
+  resolveRailDestination,
   type SidebarNavDestination,
   useNavigateToMainApp,
 } from "./mainAppLocation";
+import { useNavigateToRailPage, useRailGroupPages } from "./RailGroupTabs";
 import { SidebarUpdatePill } from "./SidebarUpdatePill";
 import { SidebarNavRailProblemsItem } from "./SidebarNavRailProblems";
 import { useSidebarMachines } from "./useSidebarMachines";
 import { useThreadsRailBadge } from "./useSidebarNavRailBadges";
 
 import { t } from "~/i18n";
-function resolveActiveDestination(pathname: string): SidebarNavDestination | null {
-  if (pathname === "/projects") return "projects";
-  if (pathname === "/pull-requests") return "pull-requests";
-  if (pathname === "/artifacts") return "artifacts";
-  if (pathname === "/extensions") return "extensions";
-  if (pathname === "/usage") return "usage";
-  if (pathname === "/monitoring") return "monitoring";
-  if (pathname === "/machines") return "machines";
-  if (pathname === "/scheduled-tasks") return "scheduled-tasks";
-  if (pathname === "/thread-page") return "thread-page";
-  if (pathname === "/manual-steps") return "manual-steps";
-  if (isSettingsPage(pathname)) return "settings";
-  // Section pages without a rail item (Archived) highlight nothing.
-  return isSidebarSectionPage(pathname) ? null : "threads";
-}
-
 function SidebarNavRailItem({
   destination,
   icon,
@@ -105,27 +80,6 @@ function SidebarNavRailItem({
       </Tooltip>
       {badge}
     </SidebarMenuItem>
-  );
-}
-
-function SidebarNavRailMonitoringItem({
-  isActive,
-  onClick,
-}: {
-  isActive: boolean;
-  onClick: () => void;
-}) {
-  const keybindings = useAtomValue(primaryServerKeybindingsAtom);
-  const shortcut = shortcutLabelForCommand(keybindings, "monitoring.open");
-  return (
-    <SidebarNavRailItem
-      destination="monitoring"
-      icon={<ActivityIcon />}
-      label={t("Monitoring")}
-      tooltip={shortcut ? t("Monitoring ({shortcut})", { shortcut }) : t("Monitoring")}
-      isActive={isActive}
-      onClick={onClick}
-    />
   );
 }
 
@@ -189,21 +143,31 @@ export function SidebarNavRailUsageItem({
   );
 }
 
-/** Hover reads each machine's CPU, memory and disk; click opens Machines. */
-function SidebarNavRailMachinesItem({
+/** Hover reads each machine's CPU, memory and disk; click opens the group's first page, Monitoring. */
+function SidebarNavRailFleetItem({
   isActive,
   onClick,
 }: {
   isActive: boolean;
   onClick: () => void;
 }) {
+  const keybindings = useAtomValue(primaryServerKeybindingsAtom);
+  const shortcut = shortcutLabelForCommand(keybindings, "monitoring.open");
   const machines = useSidebarMachines();
   return (
     <SidebarNavRailItem
-      destination="machines"
-      icon={<GaugeIcon />}
-      label={t("Machines")}
-      tooltip={machines.length === 0 ? t("Machines") : <MachinesGlance machines={machines} />}
+      destination="fleet"
+      icon={<ActivityIcon />}
+      label={t("Fleet")}
+      tooltip={
+        machines.length > 0 ? (
+          <MachinesGlance machines={machines} />
+        ) : shortcut ? (
+          t("Fleet ({shortcut})", { shortcut })
+        ) : (
+          t("Fleet")
+        )
+      }
       isActive={isActive}
       onClick={onClick}
     />
@@ -215,8 +179,9 @@ export const SidebarNavRail = memo(function SidebarNavRail() {
   const navigate = useNavigate();
   const navigateToMainApp = useNavigateToMainApp();
   const { isMobile, setOpenMobile } = useSidebar();
-  const active = useLocation({ select: (location) => resolveActiveDestination(location.pathname) });
-  const pullRequestsSupported = usePullRequestsSupported();
+  const navigateToRailPage = useNavigateToRailPage();
+  const workPages = useRailGroupPages("work");
+  const active = useLocation({ select: (location) => resolveRailDestination(location.pathname) });
   const threads = useThreadsRailBadge();
   const go = (destination: () => unknown) => () => {
     if (isMobile) setOpenMobile(false);
@@ -247,66 +212,20 @@ export const SidebarNavRail = memo(function SidebarNavRail() {
           isActive={active === "projects"}
           onClick={go(() => navigate({ to: "/projects" }))}
         />
-        {pullRequestsSupported ? (
-          <SidebarNavRailItem
-            destination="pull-requests"
-            icon={<PullRequestGlyph.pullRequest />}
-            label={t("Pull requests")}
-            isActive={active === "pull-requests"}
-            onClick={go(() =>
-              navigate({ to: "/pull-requests", search: readPullRequestListPreferences() }),
-            )}
-          />
-        ) : null}
         <SidebarNavRailItem
-          destination="scheduled-tasks"
-          icon={<CalendarClockIcon />}
-          label={t("Scheduled tasks")}
-          isActive={active === "scheduled-tasks"}
-          onClick={go(() => navigate({ to: "/scheduled-tasks" }))}
+          destination="work"
+          icon={<ListChecksIcon />}
+          label={t("Work")}
+          isActive={active === "work"}
+          onClick={go(() => navigateToRailPage(workPages[0] ?? "manual-steps"))}
         />
-        <SidebarNavRailItem
-          destination="extensions"
-          icon={<PuzzleIcon />}
-          label={t("Extensions")}
-          isActive={active === "extensions"}
-          onClick={go(() => navigate({ to: "/extensions" }))}
-        />
-        <SidebarNavRailItem
-          destination="artifacts"
-          icon={<ShapesIcon />}
-          label={t("Artifacts")}
-          isActive={active === "artifacts"}
-          onClick={go(() => navigate({ to: "/artifacts" }))}
-        />
-        <SidebarNavRailItem
-          destination="manual-steps"
-          icon={<HandIcon />}
-          label={t("Manual steps")}
-          isActive={active === "manual-steps"}
-          onClick={go(() => navigate({ to: "/manual-steps" }))}
-        />
-        {/* The browser cannot embed thread.page, so the page is desktop only. */}
-        {isElectron ? (
-          <SidebarNavRailItem
-            destination="thread-page"
-            icon={<NotebookPenIcon />}
-            label={"ThreadPage"}
-            isActive={active === "thread-page"}
-            onClick={go(() => navigate({ to: "/thread-page" }))}
-          />
-        ) : null}
       </SidebarMenu>
       <SidebarMenu className="items-center">
         <SidebarNavRailProblemsItem go={go} />
         <SidebarUpdatePill />
-        <SidebarNavRailMachinesItem
-          isActive={active === "machines"}
-          onClick={go(() => navigate({ to: "/machines" }))}
-        />
-        <SidebarNavRailMonitoringItem
-          isActive={active === "monitoring"}
-          onClick={go(() => navigate({ to: "/monitoring" }))}
+        <SidebarNavRailFleetItem
+          isActive={active === "fleet"}
+          onClick={go(() => navigateToRailPage("monitoring"))}
         />
         <SidebarNavRailUsageItem
           isActive={active === "usage"}

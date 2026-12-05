@@ -149,6 +149,12 @@ The count also shows on the **Threads** icon in the side rail, the desktop dock 
 and the mobile app icon. On web and desktop the window or tab title starts with it, like
 `(3) Fix login - T3.CodeShip`, and drops it at zero, whatever your notification settings.
 
+The rail keeps six places: **Threads**, **Projects**, **Work**, **Fleet**, **Usage** and **Settings**.
+**Work** holds tabs for **Manual steps**, **Pull requests**, **Scheduled tasks**, **Artifacts**,
+**Extensions** and, on desktop, **ThreadPage**; **Fleet** holds **Monitoring** and **Machines**.
+Every page stays in the command palette, and links and keybindings such as `usage.open` and
+`monitoring.open` open it directly.
+
 On web and desktop the rail's **Threads** count also includes money decisions waiting in
 **Manual steps**. Failures share one **Problems** icon, which appears at the bottom of the rail only
 while something has failed: installed providers with an error or signed out, MCP servers that failed

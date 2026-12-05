@@ -8,8 +8,8 @@ import { SIDEBAR_NAV_DESTINATIONS } from "./components/sidebar/mainAppLocation";
 // slot or remove one"). Raising any limit here needs the user's agreement, quoted in the change
 // description.
 const THREAD_DETAILS_DEFAULT_VISIBLE_LIMIT = 7;
-// Today's count until the rail is trimmed from the usage counters (AB#7516); then lower it.
-const NAV_RAIL_ITEM_LIMIT = 12;
+// Set from the usage counters (AB#7516): the other destinations are tabs of Work and Fleet.
+const NAV_RAIL_ITEM_LIMIT = 6;
 const COMPOSER_RESTING_CONTROL_LIMIT = 3;
 
 describe("default-visible UI counts", () => {

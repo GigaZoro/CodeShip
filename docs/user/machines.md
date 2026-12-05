@@ -1,11 +1,11 @@
 # Machine resources
 
-Open **Machines** from the bottom of the sidebar rail or the command palette. On mobile, open
+Open **Fleet** from the bottom of the sidebar rail, then the **Machines** tab, or **Open machines** from the command palette. On mobile, open
 **Settings** and choose **Machines** at the top.
 
 **Machines** shows each machine you are connected to, this one first: CPU use with its core count
 and 1, 5 and 15 minute load averages, memory, swap, free disk space and how long the machine has been
-up. Hover **Machines** in the rail for CPU, memory and disk on every machine without leaving your
+up. Hover **Fleet** in the rail for CPU, memory and disk on every machine without leaving your
 thread.
 
 Values refresh every 5 seconds while the page or the hover summary is on screen, and machines are

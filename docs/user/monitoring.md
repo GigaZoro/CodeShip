@@ -1,7 +1,7 @@
 # Monitoring
 
 **Monitoring** shows where the time of your chats went and what slowed them down. Open it from
-the sidebar or the command palette, or on mobile from **Settings → Monitoring**. Bind
+**Fleet** in the sidebar rail or the command palette, or on mobile from **Settings → Monitoring**. Bind
 `monitoring.open` in **Settings → Keybindings** for a shortcut; it has no default.
 
 A chat appears once it has settled and been analyzed. The page updates by itself when a chat
