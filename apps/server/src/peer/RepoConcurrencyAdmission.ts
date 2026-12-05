@@ -770,6 +770,10 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     };
   });
 
+  const enforcesDrainAdmission = (
+    purpose: RepoConcurrencyCheckInput["scheduledPurpose"],
+  ): boolean => enforce && purpose === "drain";
+
   const evaluateForKeys = Effect.fn("RepoConcurrencyAdmission.evaluateForKeys")(function* (
     targetKeys: ReadonlyArray<string>,
     workspaceRoot: string,
@@ -919,11 +923,8 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       });
     });
 
-    const unitLocal =
-      enforce || unitHead !== undefined || scheduledPurpose === "drain"
-        ? yield* readLocal
-        : undefined;
-    if (scheduledPurpose === "drain" && unitLocal !== undefined) {
+    const unitLocal = enforce || unitHead !== undefined ? yield* readLocal : undefined;
+    if (enforcesDrainAdmission(scheduledPurpose) && unitLocal !== undefined) {
       // The scheduler checks before queued work, so sample again under the admission lock.
       const memoryShortage = yield* memoryAdmission.shortage;
       if (memoryShortage !== null) {
@@ -1049,7 +1050,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
   )(function* (input) {
     const requestedCount = Math.max(1, Math.floor(input.requestedCount ?? 1));
     const target = yield* resolveTarget(input.projectId);
-    if (target.keys.length === 0) {
+    if (target.keys.length === 0 && !enforcesDrainAdmission(input.scheduledPurpose)) {
       return {
         allowed: true,
         activeCount: 0,
@@ -1060,7 +1061,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       } satisfies RepoConcurrencyDecision;
     }
     const unitHead =
-      requestedCount === 1
+      requestedCount === 1 && target.keys.length > 0
         ? yield* resolveUnitHead(input.delegatingThreadId, input.projectId)
         : undefined;
     return yield* evaluateForKeys(
@@ -1085,7 +1086,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       requestedCount === 1 && targetKeys.length > 0
         ? yield* resolveUnitHead(input.delegatingThreadId, input.projectId)
         : undefined;
-    if (targetKeys.length === 0) {
+    if (targetKeys.length === 0 && !enforcesDrainAdmission(input.scheduledPurpose)) {
       const decision: RepoConcurrencyDecision = {
         allowed: true,
         activeCount: 0,

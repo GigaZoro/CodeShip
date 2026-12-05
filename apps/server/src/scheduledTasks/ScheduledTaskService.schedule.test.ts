@@ -2306,6 +2306,7 @@ it.effect.each([
   },
   {
     name: "memory pressure",
+    mode: "enforce",
     seats: 4,
     shortage: {
       kind: "available",
@@ -2316,14 +2317,36 @@ it.effect.each([
     reviewOutcome: "skipped",
     reviewSkip: "memory",
   },
+  {
+    name: "late memory pressure in shadow",
+    mode: "shadow",
+    seats: 4,
+    shortage: {
+      kind: "available",
+      totalBytes: 24 * 1024 ** 3,
+      availableBytes: 1024,
+      reserveBytes: 2 * 1024 ** 3,
+    } as const,
+    reviewOutcome: "succeeded",
+    reviewSkip: null,
+  },
+  {
+    name: "plan mode on a full machine",
+    seats: 0,
+    shortage: null,
+    interactionMode: "plan",
+    reviewOutcome: "succeeded",
+    reviewSkip: null,
+  },
 ])(
   "admits scheduled review work according to its purpose with $name",
-  ({ seats, shortage, reviewOutcome, reviewSkip }) =>
+  ({ seats, shortage, reviewOutcome, reviewSkip, mode, interactionMode }) =>
     Effect.gen(function* () {
       yield* TestClock.setTime(Date.parse("2026-11-10T12:00:00.000Z"));
       const projectId = ProjectId.make("project-run-history");
+      const beginReservation = yield* Ref.make(mode !== "shadow");
       const admissionMemory = Layer.mock(MemoryAdmission.MemoryAdmission)({
-        shortage: Effect.succeed(shortage),
+        shortage: Ref.get(beginReservation).pipe(Effect.map((begun) => (begun ? shortage : null))),
       });
       const repoAdmission = RepoConcurrencyAdmission.layerLive().pipe(
         Layer.provide(
@@ -2331,7 +2354,7 @@ it.effect.each([
             ConfigProvider.layer(
               ConfigProvider.fromEnv({
                 env: {
-                  T3CODE_IMPLEMENTATION_ADMISSION: "enforce",
+                  T3CODE_IMPLEMENTATION_ADMISSION: mode ?? "enforce",
                   T3CODE_MACHINE_IMPLEMENTATION_SLOTS: String(seats),
                 },
               }),
@@ -2351,7 +2374,7 @@ it.effect.each([
                       remoteUrl: "https://dev.azure.com/diamonddogtrade/PolyBot/_git/PolyBot",
                     },
                   },
-                } as Project),
+                } as Project).pipe(Effect.tap(() => Ref.set(beginReservation, true))),
             }),
             Layer.mock(ProjectionStore.ProjectionStoreV2)({
               getActiveTurnWorkspaces: () => Effect.succeed([]),
@@ -2374,7 +2397,7 @@ it.effect.each([
             resumed: false,
           } as never),
         Layer.empty,
-        MemoryAdmission.layerTest(),
+        mode === "shadow" ? admissionMemory : MemoryAdmission.layerTest(),
         layerSharedTaskDependencies(
           [
             {
@@ -2399,25 +2422,32 @@ it.effect.each([
         const { task: reviewer } = yield* service.upsert(
           yield* historyTask("PolyBot PR Reviewer", {
             schedule,
-            runCondition: { command: "node review.mjs needs-run" },
+            ...(mode === "shadow"
+              ? {}
+              : { runCondition: { command: "node review.mjs needs-run" } }),
+            ...(interactionMode === undefined ? {} : { interactionMode }),
             capExemption: "drain",
           }),
           ScheduledTaskService.CHANGED_IN_APP,
         );
-        const { task: implementation } = yield* service.upsert(
-          yield* historyTask("New implementation", { schedule }),
-          ScheduledTaskService.CHANGED_IN_APP,
-        );
+        const implementation =
+          mode === "shadow"
+            ? null
+            : (yield* service.upsert(
+                yield* historyTask("New implementation", { schedule }),
+                ScheduledTaskService.CHANGED_IN_APP,
+              )).task;
 
         yield* TestClock.adjust("35 seconds");
         expect((yield* service.listRuns({ id: reviewer.id })).runs).toMatchObject([
           { outcome: reviewOutcome, skipReason: reviewSkip },
         ]);
-        expect((yield* service.listRuns({ id: implementation.id })).runs).toMatchObject([
-          shortage
-            ? { outcome: "succeeded", skipReason: null }
-            : { outcome: "skipped", skipReason: "repo_capacity" },
-        ]);
+        if (implementation !== null)
+          expect((yield* service.listRuns({ id: implementation.id })).runs).toMatchObject([
+            shortage
+              ? { outcome: "succeeded", skipReason: null }
+              : { outcome: "skipped", skipReason: "repo_capacity" },
+          ]);
       }).pipe(Effect.provide(layer));
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );

@@ -595,6 +595,63 @@ describe("RepoConcurrencyAdmission.check", () => {
     }).pipe(Effect.provide(makeAdmissionLayer({}).pipe(Layer.provide(gateSettings("enforce", 1))))),
   );
 
+  it.effect("reserves a machine seat for a drain without a repository identity", () =>
+    Effect.gen(function* () {
+      const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+      const drain = { projectId: NONGIT_PROJECT_ID, scheduledPurpose: "drain" } as const;
+      const first = yield* admission.withReservation(drain, () =>
+        Effect.all([
+          admission.check(drain),
+          admission.withReservation(drain, () => Effect.void),
+          admission.withReservation({ projectId: TARGET_PROJECT_ID }, () => Effect.void),
+        ]),
+      );
+      assert.isTrue(first.admitted);
+      if (first.admitted) {
+        const [precheck, drainReservation, implementation] = first.value;
+        assert.deepEqual(
+          [precheck.allowed, drainReservation.admitted, implementation.admitted],
+          [false, false, false],
+        );
+      }
+      assert.isTrue((yield* admission.check(drain)).allowed);
+    }).pipe(Effect.provide(makeAdmissionLayer({}).pipe(Layer.provide(gateSettings("enforce", 1))))),
+  );
+
+  const shortage = {
+    kind: "available",
+    totalBytes: 32 * GIB,
+    availableBytes: 1024,
+    reserveBytes: 2 * GIB,
+  } as const;
+
+  it.effect("checks live memory for an enforced drain without repository keys", () =>
+    Effect.gen(function* () {
+      const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+      const drain = { projectId: NONGIT_PROJECT_ID, scheduledPurpose: "drain" } as const;
+      const precheck = yield* admission.check(drain);
+      const reservation = yield* admission.withReservation(drain, () => Effect.void);
+      assert.deepEqual(
+        [precheck.memoryShortage, reservation.decision.memoryShortage],
+        [shortage, shortage],
+      );
+      assert.isFalse(precheck.allowed);
+      assert.isFalse(reservation.admitted);
+    }).pipe(
+      Effect.provide(
+        RepoConcurrencyAdmission.layerLive().pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              makeAdmissionDependencies({}),
+              MemoryAdmission.layerTest(shortage),
+              gateSettings("enforce", 1),
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+
   it.effect(
     "counts local + peer implementation/landing threads across alias keys without double-counting and ignores read-only, archived, or other-repo threads",
     () =>

@@ -3787,13 +3787,9 @@ export const layer = Layer.effect(
       );
 
     const repoAdmissionInput = Effect.fnUntraced(function* (task: ScheduledTask) {
+      if (task.interactionMode === "plan") return null;
       const exemption = yield* capExemptionOf(task.id).pipe(Effect.orElseSucceed(() => null));
-      if (
-        exemption !== "drain" &&
-        (task.interactionMode === "plan" || exemption === "broken_main" || exemption === "incident")
-      ) {
-        return null;
-      }
+      if (exemption === "broken_main" || exemption === "incident") return null;
       return {
         projectId: task.projectId,
         scheduledPurpose: exemption === "drain" ? "drain" : "implementation",
