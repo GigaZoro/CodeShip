@@ -33,6 +33,7 @@ import * as MachinePlacement from "./MachinePlacement.ts";
 import * as RepoCapTuner from "./RepoCapTuner.ts";
 import * as RepoCapTuning from "./RepoCapTuning.ts";
 import * as RepoWorktreeCapacity from "./RepoWorktreeCapacity.ts";
+import * as AdmissionJournal from "./AdmissionJournal.ts";
 import { isNonImplementationThread } from "./ThreadIntent.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 import * as PeerMcpClient from "./PeerMcpClient.ts";
@@ -487,6 +488,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       Effect.orElseSucceed(() => "shadow"),
     )) === "enforce";
   const mainHealthFor = yield* makeMainBranchHealth;
+  const journal = yield* AdmissionJournal.AdmissionJournal;
   let machineReservations = 0;
   let lastFleetSeats: number | undefined;
 
@@ -772,6 +774,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     wakeThreadId: ThreadId | undefined,
     unitHead?: ThreadId,
   ) {
+    const startedAtNanos = yield* Clock.monotonicTimeNanos;
     const inFlight = maxInFlightForKeys(targetKeys);
     const pendingSeats = machineReservations;
     // Read before the projections: a child that commits and releases mid-read is then seen by one.
@@ -836,6 +839,8 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
           unitHasRoom,
           wakeSlots,
           freeCheckSlots: capacity.freeCheckSlots,
+          availableMemoryBytes: capacity.availableMemoryBytes,
+          memoryShort: capacity.memoryShort,
         };
       }),
       // Unread units could be full, so a child then takes a slot of its own.
@@ -853,6 +858,8 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
           unitHasRoom: false,
           wakeSlots: requestedCount,
           freeCheckSlots: 0,
+          availableMemoryBytes: null,
+          memoryShort: null,
         }),
       ),
     );
@@ -888,6 +895,25 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       );
     });
 
+    // What each decision saw of this machine, so a week of them can be judged afterwards.
+    const journalDecision = Effect.fnUntraced(function* (
+      local: Effect.Success<typeof readLocal>,
+      decision: object,
+    ) {
+      yield* journal.record({
+        mode: enforce ? "enforce" : "shadow",
+        repoKey: targetKeys[0],
+        wakeThreadId,
+        occupied: local.occupied,
+        budget,
+        availableMemoryBytes: local.availableMemoryBytes,
+        memoryShort: local.memoryShort,
+        freeCheckSlots: local.freeCheckSlots,
+        evaluationMs: Number((yield* Clock.monotonicTimeNanos) - startedAtNanos) / 1e6,
+        ...decision,
+      });
+    });
+
     const unitLocal = enforce || unitHead !== undefined ? yield* readLocal : undefined;
     // The unit's slot is already counted where its landing chat runs, so peers need no probe.
     if (unitHead !== undefined && unitLocal?.unitHasRoom === true) {
@@ -912,14 +938,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
         mainHealth: "unknown",
       });
       if (gateFailure) {
-        yield* Effect.logInfo("repo.admission.decision", {
-          mode: "enforce",
-          repoKey: targetKeys[0],
-          gateFailure,
-          occupied: unitLocal.occupied,
-          requested,
-          budget,
-        });
+        yield* journalDecision(unitLocal, { gateFailure, requested, wouldAdmit: false });
         return {
           allowed: false,
           activeCount: unitLocal.occupied,
@@ -957,12 +976,8 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       ? budget.limit
       : yield* stepCap(targetKeys, workspaceRoot, local.freeCheckSlots, answered);
     const legacyAllowed = activeCount + slotsNeeded <= limit;
-    yield* Effect.logInfo("repo.admission.decision", {
-      mode: enforce ? "enforce" : "shadow",
-      repoKey: targetKeys[0],
-      occupied: local.occupied,
+    yield* journalDecision(local, {
       requested: slotsNeeded,
-      budget,
       finishedChanges,
       mainHealth,
       gateFailure,

@@ -38,6 +38,7 @@ import * as RepoCapTuner from "./RepoCapTuner.ts";
 import * as RepoCapTuning from "./RepoCapTuning.ts";
 import * as RepoConcurrencyAdmission from "./RepoConcurrencyAdmission.ts";
 import * as RepoWorktreeCapacity from "./RepoWorktreeCapacity.ts";
+import * as AdmissionJournal from "./AdmissionJournal.ts";
 
 const GIB = 1024 ** 3;
 const LOCAL_ENV_ID = EnvironmentId.make("env:local");
@@ -549,6 +550,35 @@ describe("RepoConcurrencyAdmission.check", () => {
           service.check({ projectId: TARGET_PROJECT_ID }),
         ).pipe(Effect.provide(layer));
         assert.equal(result.allowed, mode === "shadow");
+      }
+    }),
+  );
+
+  it.effect("journals each decision with the evidence the shadow comparison reads", () =>
+    Effect.gen(function* () {
+      for (const mode of ["shadow", "enforce"] as const) {
+        const records: Array<Record<string, unknown>> = [];
+        const layer = makeAdmissionLayer({}).pipe(
+          Layer.provide(gateSettings(mode, 0)),
+          Layer.provide(
+            Layer.succeed(AdmissionJournal.AdmissionJournal, {
+              record: (decision) =>
+                Effect.sync(() => void records.push(decision as Record<string, unknown>)),
+            }),
+          ),
+        );
+        yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission.use((service) =>
+          service.check({ projectId: TARGET_PROJECT_ID }),
+        ).pipe(Effect.provide(layer));
+        assert.equal(records.length, 1);
+        const record = records[0]!;
+        assert.equal(record.mode, mode);
+        assert.equal(record.repoKey, "github.com/gigazoro/codeship");
+        assert.equal(record.gateFailure, "machine_full");
+        assert.equal(record.availableMemoryBytes, 24 * GIB);
+        assert.equal(record.memoryShort, false);
+        assert.isNumber(record.freeCheckSlots);
+        assert.isNumber(record.evaluationMs);
       }
     }),
   );
