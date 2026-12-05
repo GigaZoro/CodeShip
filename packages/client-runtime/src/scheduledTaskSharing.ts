@@ -15,6 +15,7 @@ import {
   type ScheduledTaskListResult,
   type ScheduledTaskProjectMachineOrder,
   type ScheduledTaskRunRecord,
+  scheduledTaskCapExemptionForPeer,
   type ScheduledTaskSharedCopy,
   type ScheduledTaskSharedDeletion,
   type ScheduledTaskSharedProject,
@@ -27,6 +28,7 @@ const SHARED_SYNC_RETRY_AFTER_MS = 5 * 60_000;
 export interface SharedScheduledTaskSnapshot {
   readonly environmentId: EnvironmentId;
   readonly tasks: ReadonlyArray<ScheduledTask>;
+  readonly supportsDrainCapExemption?: boolean;
   readonly sharedDeletions: ReadonlyArray<ScheduledTaskSharedDeletion>;
   readonly projectMachineOrders?: ReadonlyArray<ScheduledTaskProjectMachineOrder>;
   readonly peerLinks?: {
@@ -45,6 +47,7 @@ export function sharedScheduledTaskSnapshot(
   return {
     environmentId,
     tasks: list.tasks,
+    ...(list.supportsDrainCapExemption === true ? { supportsDrainCapExemption: true } : {}),
     sharedDeletions: list.sharedDeletions ?? [],
     projectMachineOrders: list.projectMachineOrders ?? [],
     ...(list.peerLinks ? { peerLinks: list.peerLinks } : {}),
@@ -172,7 +175,18 @@ export function planSharedScheduledTaskSync(
       current.kind === "copy" &&
       candidate.copy.fallbackModelSelections !== undefined &&
       current.copy.fallbackModelSelections === undefined;
-    if (order > 0 || (order === 0 && (candidate.kind === "deletion" || suppliesFallbacks))) {
+    const drainComparison =
+      candidate.kind === "copy" && current.kind === "copy"
+        ? Number(candidate.copy.capExemption === "drain") -
+          Number(current.copy.capExemption === "drain")
+        : 0;
+    if (
+      order > 0 ||
+      (order === 0 &&
+        (candidate.kind === "deletion" ||
+          drainComparison > 0 ||
+          (drainComparison === 0 && suppliesFallbacks)))
+    ) {
       winners.set(id, candidate);
     }
   };
@@ -202,6 +216,7 @@ export function planSharedScheduledTaskSync(
           : compareScheduledTaskSharedRevisions(localRevision, winnerRevision);
       const behind = revisionOrder < 0;
       let completesFallbacks = false;
+      let completesDrainExemption = false;
       let input: ScheduledTaskApplySharedInput | null = null;
       if (winner.kind === "deletion") {
         if (behind) input = { type: "delete", deletion: winner.deletion };
@@ -213,8 +228,21 @@ export function planSharedScheduledTaskSync(
           local !== undefined &&
           local.fallbackModelSelections === undefined &&
           winner.copy.fallbackModelSelections !== undefined;
-        if (excluded ? local !== undefined : behind || completesFallbacks) {
-          input = { type: "upsert", task: winner.copy };
+        const { capExemption, ...copy } = winner.copy;
+        const exemption = scheduledTaskCapExemptionForPeer(
+          capExemption,
+          snapshot.supportsDrainCapExemption,
+        );
+        completesDrainExemption =
+          !excluded &&
+          revisionOrder === 0 &&
+          local !== undefined &&
+          local.capExemption !== "drain" &&
+          exemption.capExemption === "drain";
+        if (
+          excluded ? local !== undefined : behind || completesFallbacks || completesDrainExemption
+        ) {
+          input = { type: "upsert", task: { ...copy, ...exemption } };
         }
       }
       if (input === null) continue;
@@ -223,7 +251,7 @@ export function planSharedScheduledTaskSync(
         subject: taskId,
         input,
         // An upsert without fallbacks may have already finished for this revision.
-        key: `${snapshot.environmentId}:${taskId}:${winnerRevision.at}:${winnerRevision.environmentId}${completesFallbacks ? ":fallbacks" : ""}`,
+        key: `${snapshot.environmentId}:${taskId}:${winnerRevision.at}:${winnerRevision.environmentId}${completesFallbacks ? ":fallbacks" : ""}${completesDrainExemption ? ":drain" : ""}`,
       });
     }
   }

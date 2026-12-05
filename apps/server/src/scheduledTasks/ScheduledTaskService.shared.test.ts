@@ -2852,6 +2852,7 @@ it.effect("a linked machine gets this machine's stored copies, minus those that 
             id: "scheduled-task:kept",
             modelSelection: own,
             followsDefaultModel: true,
+            capExemption: "drain",
             shared: { excludedEnvironmentIds: [], machineOrder: [OTHER] },
             runCondition: { command: "node ~/check.mjs" },
           }),
@@ -2878,6 +2879,20 @@ it.effect("a linked machine gets this machine's stored copies, minus those that 
         const pulled = yield* service.sharedCopies(OTHER as never, { recordPuller: true });
         expect(pulled.tasks.map((task) => task.id)).toEqual(["scheduled-task:kept"]);
         // The copy's own model, not the scheduled tasks default shown here.
+        expect(pulled.tasks[0]).not.toHaveProperty("capExemption");
+        const capablePeer = yield* service.sharedCopies(OTHER as never, {
+          recordPuller: false,
+          supportsDrainCapExemption: true,
+        });
+        expect(capablePeer.tasks[0]?.capExemption).toBe("drain");
+        const sharedReviewer = capablePeer.tasks[0]!;
+        yield* service.applyShared({
+          type: "upsert",
+          task: { ...sharedReviewer, capExemption: "broken_main" },
+        });
+        expect(
+          (yield* service.list()).tasks.find((task) => task.id === sharedReviewer.id),
+        ).toMatchObject({ capExemption: "drain" });
         expect(pulled.tasks[0]?.modelSelection).toEqual(own);
         expect(pulled.tasks[0]?.runCondition).toEqual({
           command: "node ~/check.mjs",

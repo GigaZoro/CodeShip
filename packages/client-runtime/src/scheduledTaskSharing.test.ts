@@ -166,6 +166,19 @@ describe("planSharedScheduledTaskSync", () => {
     expect(op?.key).not.toBe(planSharedScheduledTaskSync([snap(A, [complete]), snap(B)])[0]?.key);
   });
 
+  it("restores drain metadata on an upgraded recipient at the same revision", () => {
+    const source = { ...shared("1"), capExemption: "drain" as const };
+    const legacy = { ...source, capExemption: null };
+    expect(
+      planSharedScheduledTaskSync([
+        { ...snap(B, [legacy]), supportsDrainCapExemption: true },
+        { ...snap(A, [source]), supportsDrainCapExemption: true },
+      ]),
+    ).toMatchObject([
+      { environmentId: B, input: { type: "upsert", task: { capExemption: "drain" } } },
+    ]);
+  });
+
   it.each([
     {
       name: "a source that lists optional fields sends them, including cleared values",
@@ -198,6 +211,11 @@ describe("planSharedScheduledTaskSync", () => {
         capExemption: "broken_main",
         routingConstraints: { minTier: "deep", excludeVendorFamily: "anthropic" },
       },
+    },
+    {
+      name: "a shared copy omits the drain exemption for an older recipient",
+      fields: { capExemption: "drain" as const },
+      expected: {},
     },
     {
       name: "a source on an older version omits these fields, so the receiver keeps its own",

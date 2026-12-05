@@ -1,4 +1,5 @@
 import type { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { MemoryShortage } from "@t3tools/contracts/hostMemory";
 import type { DelegatedTaskRole } from "@t3tools/contracts/delegatedTaskRole";
 import { repositoryKeysOf } from "@t3tools/contracts/environment";
 import type {
@@ -142,6 +143,7 @@ export interface RepoConcurrencyDecision {
   readonly repoKey: string | null;
   readonly breakdown: ReadonlyArray<RepoConcurrencyMachineCount>;
   readonly gateFailure?: NonNullable<ReturnType<typeof implementationGateFailure>>;
+  readonly memoryShortage?: MemoryShortage;
   readonly observedAtMs?: number;
   /** The landing chat whose slot this child shares, so it takes none (`requestedCount` 0). */
   readonly sharesSlotOf?: ThreadId;
@@ -153,6 +155,7 @@ export type RepoConcurrencyReservationResult<A> =
 
 export interface RepoConcurrencyCheckInput {
   readonly projectId: ProjectId;
+  readonly scheduledPurpose?: "implementation" | "drain";
   /** Number of new implementation threads being admitted in this request (defaults to 1). */
   readonly requestedCount?: number;
   /** An idle local thread this request wakes: it is the requested slot, so it is not also counted. */
@@ -772,6 +775,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     workspaceRoot: string,
     requestedCount: number,
     wakeThreadId: ThreadId | undefined,
+    scheduledPurpose: RepoConcurrencyCheckInput["scheduledPurpose"],
     unitHead?: ThreadId,
   ) {
     const startedAtNanos = yield* Clock.monotonicTimeNanos;
@@ -904,6 +908,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
         mode: enforce ? "enforce" : "shadow",
         repoKey: targetKeys[0],
         wakeThreadId,
+        purpose: scheduledPurpose,
         occupied: local.occupied,
         budget,
         availableMemoryBytes: local.availableMemoryBytes,
@@ -914,7 +919,31 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       });
     });
 
-    const unitLocal = enforce || unitHead !== undefined ? yield* readLocal : undefined;
+    const unitLocal =
+      enforce || unitHead !== undefined || scheduledPurpose === "drain"
+        ? yield* readLocal
+        : undefined;
+    if (scheduledPurpose === "drain" && unitLocal !== undefined) {
+      // The scheduler checks before queued work, so sample again under the admission lock.
+      const memoryShortage = yield* memoryAdmission.shortage;
+      if (memoryShortage !== null) {
+        yield* journalDecision(unitLocal, {
+          gateFailure: "memory_short",
+          memoryShort: true,
+          requested: requestedCount,
+          wouldAdmit: false,
+        });
+        return {
+          allowed: false,
+          activeCount: unitLocal.occupied,
+          requestedCount,
+          limit: budget.limit,
+          repoKey: targetKeys[0] ?? null,
+          breakdown: [unitLocal.entry],
+          memoryShortage,
+        } satisfies RepoConcurrencyDecision;
+      }
+    }
     // The unit's slot is already counted where its landing chat runs, so peers need no probe.
     if (unitHead !== undefined && unitLocal?.unitHasRoom === true) {
       yield* journalDecision(unitLocal, {
@@ -942,16 +971,20 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
         finishedChanges: 0,
         mainHealth: "unknown",
       });
-      if (gateFailure) {
-        yield* journalDecision(unitLocal, { gateFailure, requested, wouldAdmit: false });
+      if (gateFailure || scheduledPurpose === "drain") {
+        yield* journalDecision(unitLocal, {
+          gateFailure,
+          requested,
+          wouldAdmit: gateFailure === null,
+        });
         return {
-          allowed: false,
+          allowed: gateFailure === null,
           activeCount: unitLocal.occupied,
           requestedCount: requested,
           limit: budget.limit,
           repoKey: targetKeys[0] ?? null,
           breakdown: [unitLocal.entry],
-          gateFailure,
+          ...(gateFailure && { gateFailure }),
         } satisfies RepoConcurrencyDecision;
       }
     }
@@ -973,7 +1006,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       occupied: local.occupied,
       limit: budget.limit,
       requested: slotsNeeded,
-      drainsBuffer: local.wakeDrainsBuffer,
+      drainsBuffer: scheduledPurpose === "drain" || local.wakeDrainsBuffer,
       finishedChanges,
       mainHealth,
     });
@@ -1035,6 +1068,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       target.workspaceRoot,
       requestedCount,
       input.wakeThreadId,
+      input.scheduledPurpose,
       unitHead,
     );
   });
@@ -1079,6 +1113,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
                     workspaceRoot,
                     requestedCount,
                     input.wakeThreadId,
+                    input.scheduledPurpose,
                     unitHead,
                   ),
                 );

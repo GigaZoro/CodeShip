@@ -116,7 +116,10 @@ it.effect("pulls each live link with this machine's id and applies what it retur
     const made = yield* Ref.get(calls);
     // The expired link is skipped; the failing peer neither blocks nor hides the good one.
     expect(made.map((call) => call.environmentId).toSorted()).toEqual([DOWN, GOOD]);
-    expect(made[0]?.arguments).toEqual({ forEnvironmentId: HERE_ENVIRONMENT_ID });
+    expect(made[0]?.arguments).toEqual({
+      forEnvironmentId: HERE_ENVIRONMENT_ID,
+      supportsDrainCapExemption: true,
+    });
     expect(yield* Ref.get(applied)).toEqual(["Good"]);
   }),
 );

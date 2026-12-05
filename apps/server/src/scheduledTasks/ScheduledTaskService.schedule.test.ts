@@ -17,6 +17,7 @@ import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { expect, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -2284,6 +2285,139 @@ it.effect(
           skipReason: "repo_capacity",
           threadId: null,
         });
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect.each([
+  {
+    name: "full landing buffer",
+    seats: 4,
+    shortage: null,
+    reviewOutcome: "succeeded",
+    reviewSkip: null,
+  },
+  {
+    name: "full machine",
+    seats: 0,
+    shortage: null,
+    reviewOutcome: "skipped",
+    reviewSkip: "repo_capacity",
+  },
+  {
+    name: "memory pressure",
+    seats: 4,
+    shortage: {
+      kind: "available",
+      totalBytes: 24 * 1024 ** 3,
+      availableBytes: 1024,
+      reserveBytes: 2 * 1024 ** 3,
+    } as const,
+    reviewOutcome: "skipped",
+    reviewSkip: "memory",
+  },
+])(
+  "admits scheduled review work according to its purpose with $name",
+  ({ seats, shortage, reviewOutcome, reviewSkip }) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-11-10T12:00:00.000Z"));
+      const projectId = ProjectId.make("project-run-history");
+      const admissionMemory = Layer.mock(MemoryAdmission.MemoryAdmission)({
+        shortage: Effect.succeed(shortage),
+      });
+      const repoAdmission = RepoConcurrencyAdmission.layerLive().pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            ConfigProvider.layer(
+              ConfigProvider.fromEnv({
+                env: {
+                  T3CODE_IMPLEMENTATION_ADMISSION: "enforce",
+                  T3CODE_MACHINE_IMPLEMENTATION_SLOTS: String(seats),
+                },
+              }),
+            ),
+            Layer.succeed(HostProcess.Platform, "linux"),
+            admissionMemory,
+            Layer.mock(ProjectService.ProjectService)({
+              getWithRepositoryIdentity: () =>
+                Effect.succeedSome({
+                  id: projectId,
+                  workspaceRoot: "/work/run-history",
+                  repositoryIdentity: {
+                    canonicalKey: "dev.azure.com/diamonddogtrade/polybot/_git/polybot",
+                    locator: {
+                      source: "git-remote",
+                      remoteName: "origin",
+                      remoteUrl: "https://dev.azure.com/diamonddogtrade/PolyBot/_git/PolyBot",
+                    },
+                  },
+                } as Project),
+            }),
+            Layer.mock(ProjectionStore.ProjectionStoreV2)({
+              getActiveTurnWorkspaces: () => Effect.succeed([]),
+              getOpenCommandTasks: Effect.succeed([]),
+              getRepoCapacityWorktrees: () => Effect.succeed([]),
+              getThreadsAwaitingLanding: Effect.succeed(
+                shortage
+                  ? []
+                  : [ThreadId.make("finished-change-1"), ThreadId.make("finished-change-2")],
+              ),
+              getThread: () => Effect.succeed({ projectId } as OrchestrationV2AppThread),
+            }),
+          ),
+        ),
+      );
+      const layer = runHistoryLayer(
+        (input) =>
+          Effect.succeed({
+            threadId: ThreadId.make(`thread:${input.title}`),
+            resumed: false,
+          } as never),
+        Layer.empty,
+        MemoryAdmission.layerTest(),
+        layerSharedTaskDependencies(
+          [
+            {
+              id: projectId,
+              title: "PolyBot",
+              workspaceRoot: "/work/run-history",
+              canonicalKey: null,
+            },
+          ],
+          undefined,
+          Layer.mock(RunConditionCheck.RunConditionCheck)({
+            run: () => Effect.succeed({ outcome: "run", failure: null, exitCode: 0, detail: null }),
+          }),
+        ),
+        Layer.mock(ThreadManagementService.ThreadManagementService)({}),
+        repoAdmission,
+      );
+
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const schedule = { type: "once", runAt: "2026-11-10T12:00:30.000Z" };
+        const { task: reviewer } = yield* service.upsert(
+          yield* historyTask("PolyBot PR Reviewer", {
+            schedule,
+            runCondition: { command: "node review.mjs needs-run" },
+            capExemption: "drain",
+          }),
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        const { task: implementation } = yield* service.upsert(
+          yield* historyTask("New implementation", { schedule }),
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+
+        yield* TestClock.adjust("35 seconds");
+        expect((yield* service.listRuns({ id: reviewer.id })).runs).toMatchObject([
+          { outcome: reviewOutcome, skipReason: reviewSkip },
+        ]);
+        expect((yield* service.listRuns({ id: implementation.id })).runs).toMatchObject([
+          shortage
+            ? { outcome: "succeeded", skipReason: null }
+            : { outcome: "skipped", skipReason: "repo_capacity" },
+        ]);
       }).pipe(Effect.provide(layer));
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );

@@ -4105,7 +4105,12 @@ const make = Effect.gen(function* () {
         const recordPuller =
           scope.client?.linked === true && scope.client.linkedFrom === input.forEnvironmentId;
         return yield* scheduledTasks
-          .sharedCopies(input.forEnvironmentId, { recordPuller })
+          .sharedCopies(input.forEnvironmentId, {
+            recordPuller,
+            ...(input.supportsDrainCapExemption === undefined
+              ? {}
+              : { supportsDrainCapExemption: input.supportsDrainCapExemption }),
+          })
           .pipe(
             Effect.mapError((error) =>
               failure("orchestration_error", `Could not read shared tasks: ${error.message}`),

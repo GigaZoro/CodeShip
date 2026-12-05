@@ -28,6 +28,7 @@ import { ServerProviderApiCredit } from "./provider.ts";
 import { RepoCapExemption, ThreadIntent } from "./repoCap.ts";
 import {
   RUN_CONDITION_FAILING_STREAK,
+  ScheduledTaskCapExemption,
   ScheduledTaskChangedBy,
   ScheduledTaskDescription,
   ScheduledTaskGroupLabel,
@@ -1434,7 +1435,7 @@ export const OrchestratorMcpScheduleTaskInput = Schema.Struct({
   ...scheduledTaskMachineOrderField,
   placement: Schema.optional(ScheduledTaskPlacement).annotate({
     description:
-      "Where it shows in the user's thread list: none (hidden), chat (runs as normal chats), pinned (a task row). Omit to keep the current one, or for new tasks the user's default.",
+      "Where it goes in the thread list: none (hidden), chat (runs as normal chats), pinned (a task row). Omit to keep the current one, or for new tasks the user's default.",
   }),
   ...scheduledTaskRunConditionField,
   catchUpMissedRun: Schema.optional(OrchestratorMcpCatchUpMissedRun),
@@ -1444,7 +1445,7 @@ export const OrchestratorMcpScheduleTaskInput = Schema.Struct({
   }),
   delegateProviders: Schema.optional(OrchestratorMcpDelegateProviders),
   maxLiveRuns: Schema.optional(OrchestratorMcpMaxLiveRuns),
-  capExemption: Schema.optional(Schema.NullOr(RepoCapExemption)),
+  capExemption: Schema.optional(Schema.NullOr(ScheduledTaskCapExemption)),
   routingConstraints: Schema.optional(Schema.NullOr(AutoRoutingConstraints)).annotate({
     description:
       "Auto routing constraints (`capabilityTier`, `minTier`, `excludeVendorFamily`) when running in Auto mode; ignored for explicit non-Auto model pins. Null clears; omit to keep.",
@@ -1545,7 +1546,7 @@ export const OrchestratorMcpScheduledTask = Schema.Struct({
   }),
   delegateProviders: Schema.optional(ScheduledTaskDelegateProviders),
   maxLiveRuns: Schema.optional(ScheduledTaskMaxLiveRuns),
-  capExemption: Schema.optional(Schema.NullOr(RepoCapExemption)),
+  capExemption: Schema.optional(Schema.NullOr(ScheduledTaskCapExemption)),
   routingConstraints: Schema.optional(Schema.NullOr(AutoRoutingConstraints)),
   liveRuns: Schema.optional(NonNegativeInt).annotate({
     description:
@@ -1602,6 +1603,7 @@ export type OrchestratorMcpListScheduledTasksResult =
 /** For a linked machine: the shared tasks it may hold, so it can pull newer copies with no client open. */
 export const OrchestratorMcpSharedScheduledTasksInput = Schema.Struct({
   forEnvironmentId: EnvironmentId,
+  supportsDrainCapExemption: Schema.optional(Schema.Boolean),
 });
 export type OrchestratorMcpSharedScheduledTasksInput =
   typeof OrchestratorMcpSharedScheduledTasksInput.Type;

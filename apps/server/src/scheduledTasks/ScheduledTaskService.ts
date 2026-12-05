@@ -17,7 +17,6 @@ import { AutoRoutingConstraints, type ModelSelection } from "@t3tools/contracts/
 import { isOrchestrationV2TerminalRunStatus } from "@t3tools/contracts/orchestrationV2";
 import type { OrchestratorMcpSharedScheduledTasksResult } from "@t3tools/contracts/orchestratorMcp";
 import type { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
-import { RepoCapExemption } from "@t3tools/contracts/repoCap";
 import {
   compareScheduledTaskSharedRevisions,
   DEFAULT_RUN_CONDITION_TIMEOUT_SECONDS,
@@ -30,6 +29,8 @@ import {
   ScheduledTask,
   type ScheduledTaskApplySharedInput,
   type ScheduledTaskApplySharedResult,
+  ScheduledTaskCapExemption,
+  scheduledTaskCapExemptionForPeer,
   ScheduledTaskChangedBy,
   ScheduledTaskDelegateProviders,
   type ScheduledTaskDeleteInput,
@@ -438,7 +439,7 @@ const encodeRunMemoryJson = Schema.encodeSync(RunMemoryJson);
 const ONCE_MEMORY_RETRY = Duration.minutes(5);
 // An automated scheduled occurrence deferred by the per-repo cap retries once a slot can open.
 const REPO_CAPACITY_RETRY = Duration.minutes(2);
-const decodeCapExemption = Schema.decodeUnknownOption(RepoCapExemption);
+const decodeCapExemption = Schema.decodeUnknownOption(ScheduledTaskCapExemption);
 const RoutingConstraintsJson = Schema.fromJsonString(AutoRoutingConstraints);
 const decodeRoutingConstraintsJson = Schema.decodeUnknownOption(RoutingConstraintsJson);
 const encodeRoutingConstraintsJson = Schema.encodeSync(RoutingConstraintsJson);
@@ -746,7 +747,7 @@ export class ScheduledTaskService extends Context.Service<
      */
     readonly sharedCopies: (
       forEnvironmentId: EnvironmentId,
-      options: { readonly recordPuller: boolean },
+      options: { readonly recordPuller: boolean; readonly supportsDrainCapExemption?: boolean },
     ) => Effect.Effect<OrchestratorMcpSharedScheduledTasksResult, ScheduledTaskError>;
     /**
      * Machines a shared task in this project reaches without a link from here: those in the
@@ -3738,8 +3739,9 @@ export const layer = Layer.effect(
         readonly check: ScheduledTaskRunCheck;
         readonly startedAt: DateTime.DateTime;
       },
+      liveShortage?: MemoryShortage,
     ) {
-      const shortage = yield* memoryAdmission.shortage;
+      const shortage = liveShortage ?? (yield* memoryAdmission.shortage);
       if (shortage === null) return false;
       const now = yield* localNow;
       const unmoved =
@@ -3784,10 +3786,18 @@ export const layer = Layer.effect(
         Effect.map((rows) => rows[0]?.constraints_json ?? null),
       );
 
-    const isRepoCapacityExempt = Effect.fnUntraced(function* (task: ScheduledTask) {
-      if (task.interactionMode === "plan") return true;
+    const repoAdmissionInput = Effect.fnUntraced(function* (task: ScheduledTask) {
       const exemption = yield* capExemptionOf(task.id).pipe(Effect.orElseSucceed(() => null));
-      return exemption !== null;
+      if (
+        exemption !== "drain" &&
+        (task.interactionMode === "plan" || exemption === "broken_main" || exemption === "incident")
+      ) {
+        return null;
+      }
+      return {
+        projectId: task.projectId,
+        scheduledPurpose: exemption === "drain" ? "drain" : "implementation",
+      } satisfies RepoConcurrencyAdmission.RepoConcurrencyCheckInput;
     });
 
     const recordRepoCapacityDeferral = Effect.fn("ScheduledTaskService.recordRepoCapacityDeferral")(
@@ -3801,6 +3811,9 @@ export const layer = Layer.effect(
           readonly startedAt: DateTime.DateTime;
         },
       ) {
+        if (decision.memoryShortage !== undefined) {
+          return yield* skippedForMemory(task, fire, checked, decision.memoryShortage);
+        }
         const now = yield* localNow;
         const retryAt = iso(DateTime.addDuration(now, REPO_CAPACITY_RETRY));
         const following = nextRunAt(task, now);
@@ -3856,10 +3869,9 @@ export const layer = Layer.effect(
         },
       ) {
         if (Option.isNone(repoConcurrencyAdmission)) return false;
-        if (yield* isRepoCapacityExempt(task)) return false;
-        const decision = yield* repoConcurrencyAdmission.value.check({
-          projectId: task.projectId,
-        });
+        const input = yield* repoAdmissionInput(task);
+        if (input === null) return false;
+        const decision = yield* repoConcurrencyAdmission.value.check(input);
         if (decision.allowed) return false;
         return yield* recordRepoCapacityDeferral(task, fire, decision, checked);
       },
@@ -3896,13 +3908,16 @@ export const layer = Layer.effect(
           readonly startedAt: DateTime.DateTime;
         },
       ) {
-        if (Option.isNone(repoConcurrencyAdmission) || (yield* isRepoCapacityExempt(task))) {
+        const input = Option.isNone(repoConcurrencyAdmission)
+          ? null
+          : yield* repoAdmissionInput(task);
+        if (Option.isNone(repoConcurrencyAdmission) || input === null) {
           yield* run();
           return "ran" as const;
         }
         const admission = repoConcurrencyAdmission.value;
         const outcome = yield* admission
-          .withReservation({ projectId: task.projectId }, () => Effect.exit(run()))
+          .withReservation(input, () => Effect.exit(run()))
           .pipe(
             Effect.catchCauseIf(
               (cause) => !Cause.hasInterruptsOnly(cause),
@@ -4514,7 +4529,7 @@ export const layer = Layer.effect(
 
     const writeCapExemption = (
       id: ScheduledTaskId,
-      exemption: RepoCapExemption | null | undefined,
+      exemption: ScheduledTaskCapExemption | null | undefined,
     ) =>
       exemption === undefined
         ? Effect.void
@@ -5604,6 +5619,7 @@ export const layer = Layer.effect(
     const list: ScheduledTaskService["Service"]["list"] = (options) =>
       Effect.all({
         tasks: listRows(options?.resolveModels),
+        supportsDrainCapExemption: Effect.succeed(true),
         sharedDeletions: readSharedDeletions,
         peerLinks: peerCheck.linkStatus,
         projectMachineOrders: readMachineOrders,
@@ -5613,7 +5629,7 @@ export const layer = Layer.effect(
     const sharedCopies: ScheduledTaskService["Service"]["sharedCopies"] = Effect.fn(
       "ScheduledTaskService.sharedCopies",
     )(
-      function* (forEnvironmentId, { recordPuller }) {
+      function* (forEnvironmentId, { recordPuller, supportsDrainCapExemption }) {
         if (recordPuller && forEnvironmentId !== hereEnvironmentId) {
           const now = yield* DateTime.now;
           const pulledAt = DateTime.formatIso(now);
@@ -5661,7 +5677,7 @@ export const layer = Layer.effect(
                     ? {}
                     : { delegateProviders: task.delegateProviders }),
                   ...(task.maxLiveRuns === undefined ? {} : { maxLiveRuns: task.maxLiveRuns }),
-                  ...(task.capExemption === undefined ? {} : { capExemption: task.capExemption }),
+                  ...scheduledTaskCapExemptionForPeer(task.capExemption, supportsDrainCapExemption),
                   ...(task.routingConstraints === undefined
                     ? {}
                     : { routingConstraints: task.routingConstraints }),
@@ -6425,9 +6441,12 @@ export const layer = Layer.effect(
             const liveRunLimitDiffers =
               task.maxLiveRuns !== undefined &&
               task.maxLiveRuns !== (yield* liveRunLimitOf(taskId));
+            const localCapExemption = yield* capExemptionOf(taskId);
+            // An older machine may echo a copy after dropping the drain exemption for this revision.
             const capExemptionDiffers =
               task.capExemption !== undefined &&
-              task.capExemption !== (yield* capExemptionOf(taskId));
+              task.capExemption !== localCapExemption &&
+              localCapExemption !== "drain";
             const routingConstraintsDiffers =
               task.routingConstraints !== undefined &&
               (task.routingConstraints === null || !hasRoutingConstraints(task.routingConstraints)
