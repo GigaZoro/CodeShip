@@ -218,6 +218,7 @@ import {
   restartRetryNotices,
   runOutcome,
   supersededRun,
+  cancelledBeforeStart,
 } from "./RestartBackgroundNote.ts";
 import {
   isBufferedProviderNotification,
@@ -1170,6 +1171,15 @@ function metadataUpdateContinuation(
         createdBy: "agent",
         creationSource: "mcp",
       };
+}
+
+/** Marks the message a recovery worker resumes a failed run with: nobody asked anything new. */
+function automaticResumeMark(
+  command: Extract<OrchestrationV2ServerCommand, { readonly type: "message.dispatch" }>,
+) {
+  return command.automaticContinuationOfRunId !== undefined && command.creationSource === "server"
+    ? { automaticResume: true as const }
+    : {};
 }
 
 // A later command for the first message would leave the new thread committed with no run,
@@ -8507,6 +8517,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ...(input.senderThreadId === undefined ? {} : { senderThreadId: input.senderThreadId }),
           ...(input.linkedSender === undefined ? {} : { linkedSender: input.linkedSender }),
           ...(input.idleCompaction === undefined ? {} : { idleCompaction: input.idleCompaction }),
+          ...(input.command.type === "message.dispatch" ? automaticResumeMark(input.command) : {}),
           id: input.messageId,
           threadId: input.command.threadId,
           runId: messageInput.runId,
@@ -10072,7 +10083,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ? projection.runs.find((run) => run.id === continuedRunId)
         : projection.thread.lineage.relationshipToParent === "subagent" &&
             isServerPrompt({ ...command, createdBy: command.createdBy ?? "user" })
-          ? projection.runs.toSorted((a, b) => b.ordinal - a.ordinal)[0]
+          ? projection.runs
+              .filter((run) => run.outputSchema !== undefined && !cancelledBeforeStart(run))
+              .toSorted((a, b) => b.ordinal - a.ordinal)[0]
           : undefined;
     const outputSchema = command.outputSchema ?? owingRun?.outputSchema;
     const schemaProblem =
@@ -10845,6 +10858,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(command.linkedSender === undefined ? {} : { linkedSender: command.linkedSender }),
         ...(command.idleCompaction === undefined ? {} : { idleCompaction: command.idleCompaction }),
         ...(followsThreadSelection ? { followsThreadSelection: true as const } : {}),
+        ...automaticResumeMark(command),
         id: command.messageId,
         threadId: command.threadId,
         runId,
@@ -11299,6 +11313,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(command.linkedSender === undefined ? {} : { linkedSender: command.linkedSender }),
         ...(command.idleCompaction === undefined ? {} : { idleCompaction: command.idleCompaction }),
         ...(followsThreadSelection ? { followsThreadSelection: true as const } : {}),
+        ...automaticResumeMark(command),
         id: command.messageId,
         threadId: command.threadId,
         runId,
@@ -12123,6 +12138,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ...(command.senderThreadId === undefined ? {} : { senderThreadId: command.senderThreadId }),
       ...(command.linkedSender === undefined ? {} : { linkedSender: command.linkedSender }),
       ...(command.idleCompaction === undefined ? {} : { idleCompaction: command.idleCompaction }),
+      ...automaticResumeMark(command),
       id: command.messageId,
       threadId: command.threadId,
       runId,
@@ -15874,6 +15890,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       command.attachments === undefined ? {} : { attachments: command.attachments };
     const { followsThreadSelection: _followsThreadSelection, ...pinnedMessage } = queuedMessage;
     const editor = command.editedBy ?? {};
+    // An edited resume is someone's words.
+    const { automaticResume: _automaticResume, ...edited } =
+      command.modelSelection === undefined ? queuedMessage : pinnedMessage;
     yield* emitEvent({
       type: "message.updated",
       threadId: command.threadId,
@@ -15882,7 +15901,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       providerInstanceId: queuedRun.providerInstanceId,
       occurredAt: now,
       payload: withoutGuestAttribution({
-        ...(command.modelSelection === undefined ? queuedMessage : pinnedMessage),
+        ...edited,
         text: command.text,
         ...editedAttachments,
         ...(command.context ? { context: command.context } : {}),

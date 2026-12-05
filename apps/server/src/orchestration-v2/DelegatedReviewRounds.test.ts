@@ -124,7 +124,7 @@ const endReviewerRun = (
   parent: Parent,
   key: string,
   ordinal: number,
-  status: "running" | "completed" | "failed" | "rolled_back",
+  status: "running" | "completed" | "failed" | "interrupted" | "rolled_back",
 ) =>
   Effect.gen(function* () {
     const threadId = (yield* taskFor(parent, key)).childThreadId!;
@@ -372,8 +372,9 @@ const editInstruction = (parent: Parent, key: string) =>
 const messageReviewer = (
   parent: Parent,
   key: string,
-  from: "server" | "person",
+  from: "server" | "provider" | "person",
   dispatchMode: "start_immediately" | "queue_after_active",
+  messageKey = key,
 ) =>
   Effect.gen(function* () {
     const threadId = (yield* taskFor(parent, key)).childThreadId!;
@@ -381,12 +382,21 @@ const messageReviewer = (
       Effect.gen(function* () {
         yield* orchestrator.dispatch({
           type: "message.dispatch",
-          ...(from === "server"
-            ? { createdBy: "agent" as const, creationSource: "server" as const }
-            : { createdBy: "user" as const, creationSource: "web" as const }),
-          commandId: CommandId.make(`command:message-reviewer:${key}`),
+          ...(from === "person"
+            ? { createdBy: "user" as const, creationSource: "web" as const }
+            : { createdBy: "agent" as const, creationSource: from }),
+          ...(from === "provider"
+            ? {
+                notification: {
+                  source: { kind: "background_task" as const },
+                  outcome: "updated" as const,
+                  summary: "Background activity updated",
+                },
+              }
+            : {}),
+          commandId: CommandId.make(`command:message-reviewer:${messageKey}`),
           threadId,
-          messageId: MessageId.make(`message:message-reviewer:${key}`),
+          messageId: MessageId.make(`message:message-reviewer:${messageKey}`),
           text: "A command you left running has finished.",
           attachments: [],
           dispatchMode: { type: dispatchMode },
@@ -450,26 +460,63 @@ it.layer(layerFor(SqlitePersistence.layerMemory))("delegated review rounds", (it
     }),
   );
 
-  it.effect("ask a woken reviewer for the verdict again, and record what it submits", () =>
+  it.effect.each([
+    { wake: "server" as const, head: "8".repeat(40) },
+    // As Claude's buffered wake of native background work is projected.
+    { wake: "provider" as const, head: "6".repeat(40) },
+  ])("ask a reviewer woken by the $wake for the verdict again, and record it", ({ wake, head }) =>
     Effect.gen(function* () {
-      const parent = yield* seedLiveParent("review-record-woken");
-      const head = "8".repeat(40);
-      yield* requestLocalReview(parent, "woken", { head });
-      yield* reviewerSays(parent, "woken", "Waiting for the tests.");
+      const parent = yield* seedLiveParent(`review-record-woken-${wake}`);
+      yield* requestLocalReview(parent, `woken-${wake}`, { head });
+      yield* reviewerSays(parent, `woken-${wake}`, "Waiting for the tests.");
 
-      const { run } = yield* messageReviewer(parent, "woken", "server", "queue_after_active");
+      const { run } = yield* messageReviewer(parent, `woken-${wake}`, wake, "queue_after_active");
       assert.equal(run.ordinal, 2);
       assert.deepEqual(run.outputSchema, REVIEW_VERDICT_SCHEMA);
 
-      yield* endReviewerRun(parent, "woken", 1, "completed");
-      yield* endReviewerRun(parent, "woken", 2, "running");
-      yield* submitVerdict(parent, "woken", "approved", 2);
-      yield* endReviewerRun(parent, "woken", 2, "completed");
+      yield* endReviewerRun(parent, `woken-${wake}`, 1, "completed");
+      yield* endReviewerRun(parent, `woken-${wake}`, 2, "running");
+      yield* submitVerdict(parent, `woken-${wake}`, "approved", 2);
+      yield* endReviewerRun(parent, `woken-${wake}`, 2, "completed");
       yield* Orchestrator.OrchestratorV2.use((orchestrator) => orchestrator.recoverDelegatedTasks);
 
       assert.deepEqual(
         (yield* recordsFor(parent, { head })).map((record) => record.verdict),
         ["approved"],
+      );
+    }),
+  );
+
+  it.effect("mark the message a recovery worker resumes a reviewer with", () =>
+    Effect.gen(function* () {
+      const parent = yield* seedLiveParent("review-record-resumed");
+      const head = "5".repeat(40);
+      yield* requestLocalReview(parent, "resumed", { head });
+      yield* endReviewerRun(parent, "resumed", 1, "interrupted");
+      const threadId = (yield* taskFor(parent, "resumed")).childThreadId!;
+      const resumed = yield* Orchestrator.OrchestratorV2.use((orchestrator) =>
+        Effect.gen(function* () {
+          const failed = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+          // As the network recovery worker signs its resume.
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "user",
+            creationSource: "server",
+            commandId: CommandId.make("command:resume-reviewer"),
+            threadId,
+            messageId: MessageId.make("message:resume-reviewer"),
+            manualContinuationOfRunId: failed.id,
+            automaticContinuationOfRunId: failed.id,
+            text: "Continue where you left off.",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+          });
+          return yield* orchestrator.getThreadProjection(threadId);
+        }),
+      );
+      assert.isTrue(
+        resumed.messages.find((message) => message.id === "message:resume-reviewer")
+          ?.automaticResume,
       );
     }),
   );
@@ -491,6 +538,22 @@ it.layer(layerFor(SqlitePersistence.layerMemory))("delegated review rounds", (it
           commandId: CommandId.make("command:cancel-unsent"),
           threadId,
           runId: run.id,
+        }),
+      );
+      const wake = yield* messageReviewer(
+        parent,
+        "unsent",
+        "server",
+        "queue_after_active",
+        "unsent-wake",
+      );
+      assert.deepEqual(wake.run.outputSchema, REVIEW_VERDICT_SCHEMA);
+      yield* Orchestrator.OrchestratorV2.use((orchestrator) =>
+        orchestrator.dispatch({
+          type: "queued-run.cancel",
+          commandId: CommandId.make("command:cancel-unsent-wake"),
+          threadId,
+          runId: wake.run.id,
         }),
       );
       const reviewerRuns = yield* Orchestrator.OrchestratorV2.use((orchestrator) =>
@@ -671,7 +734,9 @@ it.effect("keeps a verdict when the server itself resumed the reviewer's failed 
       createdBy: "agent" | "user",
       creationSource: "mcp" | "server",
       text: string,
+      automaticResume?: true,
     ) => ({
+      ...(automaticResume ? { automaticResume } : {}),
       id: MessageId.make(id),
       runId: RunId.make(`run:${id}`),
       createdBy,
@@ -691,23 +756,22 @@ it.effect("keeps a verdict when the server itself resumed the reviewer's failed 
           messages: [
             message("task", "agent", "mcp", "Review the diff."),
             // As the network recovery worker signs its resume.
-            message("resume", "user", "server", "Continue where you left off."),
+            message(
+              "resume",
+              "user",
+              "server",
+              "Continue where you left off.",
+              automatic ? true : undefined,
+            ),
           ],
-          runs: [
-            {
-              id: RunId.make("run:resume"),
-              status: "completed",
-              startedAt: completedAt,
-              userMessageId: MessageId.make("resume"),
-              ...(automatic ? { automaticContinuationOfRunId: RunId.make("run:task") } : {}),
-            },
-          ],
+          runs: [],
           submitted: { verdict: "approved" },
           reviewer: { driver, providerInstanceId: instanceId, model: "gpt-5.4" },
         },
       ).review?.outcome?.verdict;
 
     assert.equal(outcomeWhen(true), "approved");
+    // The same words relayed for a person, such as an answer, are a further instruction.
     assert.isUndefined(outcomeWhen(false));
   }),
 );

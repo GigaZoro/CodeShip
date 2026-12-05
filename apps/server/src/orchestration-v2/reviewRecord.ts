@@ -30,33 +30,34 @@ type ThreadMessage = Pick<
   | "createdBy"
   | "creationSource"
   | "scheduledTaskId"
+  | "automaticResume"
+  | "notification"
   | "text"
   | "attachments"
   | "context"
 >;
 
-/** A prompt the server wrote itself, such as a restart continuation or a wake: it asks nothing new. */
+/** A turn the server or provider opened itself, such as a resume or a wake: it asks nothing new. */
 export function isServerPrompt(
-  message: Pick<ThreadMessage, "createdBy" | "creationSource" | "scheduledTaskId">,
+  message: Pick<
+    ThreadMessage,
+    "createdBy" | "creationSource" | "scheduledTaskId" | "automaticResume" | "notification"
+  >,
 ): boolean {
-  if (message.createdBy === "system") return true;
-  // A person's answer is relayed by the server too, and a scheduled prompt is someone's words.
+  if (message.createdBy === "system" || message.automaticResume === true) return true;
+  if (message.createdBy !== "agent") return false;
+  // A buffered wake is the provider's own turn. A person's answer is relayed by the server too,
+  // and a scheduled prompt is someone's words.
   return (
-    message.createdBy === "agent" &&
-    message.creationSource === "server" &&
-    message.scheduledTaskId === undefined
+    (message.creationSource === "provider" && message.notification !== undefined) ||
+    (message.creationSource === "server" && message.scheduledTaskId === undefined)
   );
 }
 
 /** How a completed reviewer answered: what its thread was told, and what the result run submitted. */
 export interface ReviewAnswer {
   readonly messages: ReadonlyArray<ThreadMessage>;
-  readonly runs: ReadonlyArray<
-    Pick<
-      OrchestrationV2Run,
-      "id" | "status" | "startedAt" | "userMessageId" | "automaticContinuationOfRunId"
-    >
-  >;
+  readonly runs: ReadonlyArray<Pick<OrchestrationV2Run, "id" | "status" | "startedAt">>;
   /** The value the run gave `t3_submit_output`, absent when it gave none. */
   readonly submitted: unknown;
   readonly reviewer: OrchestrationV2ReviewOutcome["reviewer"];
@@ -79,17 +80,9 @@ export function withReviewOutcome(
       .filter((run) => run.status === "cancelled" && run.startedAt === null)
       .map((run) => run.id),
   );
-  // The server's own resume of a failed run is signed like a person's message.
-  const resumes = new Set(
-    answer?.runs
-      .filter((run) => run.automaticContinuationOfRunId !== undefined)
-      .map((run) => run.userMessageId),
-  );
   const asked = answer?.messages.filter(
     (message) =>
-      !isServerPrompt(message) &&
-      !resumes.has(message.id) &&
-      (message.runId === null || !undelivered.has(message.runId)),
+      !isServerPrompt(message) && (message.runId === null || !undelivered.has(message.runId)),
   );
   const instruction = asked?.length === 1 ? asked[0] : undefined;
   if (

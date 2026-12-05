@@ -89,9 +89,11 @@ what the reviewer saw and what answered: a task whose call passed `role: "review
 only by a workflow records nothing), in this environment and project, with `isolation: "worktree"`.
 The server creates that checkout at the asking thread's HEAD (commits only, so uncommitted edits are
 not covered), and every provider turn that owes the verdict starts only while the reviewer's own
-checkout is at that commit, however it was prepared, released or recreated. The reviewer's thread
-must have been told nothing but the task, unedited; the server's own wakes and resumes, and a queued
-message cancelled before delivery, tell it nothing. A shared, assignment-isolated,
+checkout is at that commit, however it was prepared, released or recreated. The check is made as
+the turn starts: it does not hold HEAD still while the turn runs, where the reviewer or a setup
+script still running can move it. The reviewer's thread
+must have been told nothing but the task, unedited; the server's wakes and automatic resumes, the
+provider's own wakes, and a queued message cancelled before delivery, tell it nothing. A shared, assignment-isolated,
 linked-environment or foreign-project review, an edited, follow-up or steering message, and a failed
 or cancelled run record nothing. The record keeps HEAD, where it left the default branch, its tree,
 the branch and the account and model that ran, written in the event that completes the task. Only
