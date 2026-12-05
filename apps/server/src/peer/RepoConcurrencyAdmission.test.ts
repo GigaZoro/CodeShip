@@ -124,6 +124,8 @@ function makeAdmissionDependencies(input: {
     ReturnType<ProjectionStoreV2["Service"]["getRepoCapacityWorktrees"]>
   >;
   readonly threads?: ReadonlyMap<ThreadId, OrchestrationV2AppThread>;
+  readonly awaitingLanding?: ReadonlyArray<ThreadId>;
+  readonly drainSenders?: ReadonlyArray<ThreadId>;
   readonly peerLinks?: ReadonlyArray<PeerLinkSummary>;
   readonly onPeerList?: () => Effect.Effect<ReadonlyArray<PeerLinkSummary>>;
   readonly peerLinksEnabled?: boolean;
@@ -161,6 +163,9 @@ function makeAdmissionDependencies(input: {
         }),
       getOpenCommandTasks: Effect.succeed(input.openCommands ?? []),
       getRepoCapacityWorktrees: () => Effect.succeed(input.worktrees ?? []),
+      getThreadsAwaitingLanding: Effect.succeed(input.awaitingLanding ?? []),
+      hasDrainSender: (threadIds) =>
+        Effect.succeed(threadIds.some((id) => input.drainSenders?.includes(id) === true)),
       getThread: (threadId) => {
         const found = threads.get(threadId);
         return found === undefined
@@ -192,6 +197,8 @@ function makeAdmissionLayer(input: {
     ReturnType<ProjectionStoreV2["Service"]["getRepoCapacityWorktrees"]>
   >;
   readonly threads?: ReadonlyMap<ThreadId, OrchestrationV2AppThread>;
+  readonly awaitingLanding?: ReadonlyArray<ThreadId>;
+  readonly drainSenders?: ReadonlyArray<ThreadId>;
   readonly peerLinks?: ReadonlyArray<PeerLinkSummary>;
   readonly onPeerList?: () => Effect.Effect<ReadonlyArray<PeerLinkSummary>>;
   readonly peerLinksEnabled?: boolean;
@@ -550,6 +557,135 @@ describe("RepoConcurrencyAdmission.check", () => {
           service.check({ projectId: TARGET_PROJECT_ID }),
         ).pipe(Effect.provide(layer));
         assert.equal(result.allowed, mode === "shadow");
+      }
+    }),
+  );
+
+  const gateThread = {
+    projectId: TARGET_PROJECT_ID,
+    interactionMode: "default",
+    archivedAt: null,
+  } as unknown as OrchestrationV2AppThread;
+  const turnIn = (threadId: ThreadId) => ({
+    threadId,
+    projectId: TARGET_PROJECT_ID,
+    worktreePath: `/worktrees/${threadId}`,
+  });
+
+  it.effect(
+    "hands a one-seat host from a parent to its reviewer and back without overbooking",
+    () =>
+      Effect.gen(function* () {
+        const parent = ThreadId.make("thread:parent");
+        const reviewer = ThreadId.make("thread:reviewer");
+        const activeWorkspaces = [turnIn(parent)];
+        const worktrees = [
+          {
+            threadId: parent,
+            projectId: TARGET_PROJECT_ID,
+            revision: "initial",
+            wakeReason: "active delegate" as const,
+          },
+        ];
+        const layer = makeAdmissionLayer({
+          activeWorkspaces,
+          worktrees,
+          threads: new Map([
+            [parent, gateThread],
+            [reviewer, { ...gateThread, tags: ["review"] }],
+          ]),
+        }).pipe(Layer.provide(gateSettings("enforce", 1)));
+        yield* Effect.gen(function* () {
+          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+          const competing = admission.check({ projectId: TARGET_PROJECT_ID });
+          // The parent waits on its reviewer, which runs beside it on no seat.
+          activeWorkspaces.push(turnIn(reviewer));
+          const during = yield* competing;
+          assert.equal(during.gateFailure, "machine_full");
+          assert.equal(during.activeCount, 1);
+          // The parent's turn ends; it keeps the seat it will be woken in.
+          activeWorkspaces.splice(0, 1);
+          assert.equal((yield* competing).activeCount, 1);
+          activeWorkspaces.splice(0, 1);
+          assert.isFalse((yield* competing).allowed);
+          const resumed = yield* admission.check({
+            projectId: TARGET_PROJECT_ID,
+            wakeThreadId: parent,
+          });
+          assert.isTrue(resumed.allowed);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect("starts exempt work on a full host and holds its seats while it starts", () =>
+    Effect.gen(function* () {
+      for (const [seats, requestedCount] of [
+        [0, 1],
+        [2, 2],
+      ] as const) {
+        const layer = makeAdmissionLayer({}).pipe(Layer.provide(gateSettings("enforce", seats)));
+        yield* Effect.gen(function* () {
+          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+          const ordinary = admission.check({ projectId: TARGET_PROJECT_ID });
+          const exempt = yield* admission.withReservation(
+            { projectId: TARGET_PROJECT_ID, requestedCount, exempt: true },
+            () => ordinary,
+          );
+          assert.isTrue(exempt.admitted);
+          if (exempt.admitted) assert.equal(exempt.value.gateFailure, "machine_full");
+          assert.equal((yield* ordinary).allowed, seats > 0);
+        }).pipe(Effect.provide(layer));
+      }
+    }),
+  );
+
+  it.effect("lets exempt work skip every probe in shadow mode", () =>
+    Effect.gen(function* () {
+      let peerLists = 0;
+      const layer = makeAdmissionLayer({
+        onPeerList: () => Effect.sync(() => (peerLists++, [])),
+      }).pipe(Layer.provide(gateSettings("shadow", 0)));
+      yield* Effect.gen(function* () {
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        const input = { projectId: TARGET_PROJECT_ID, exempt: true } as const;
+        assert.isTrue((yield* admission.check(input)).allowed);
+        assert.isTrue((yield* admission.withReservation(input, () => Effect.void)).admitted);
+        assert.equal(peerLists, 0);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect("passes a full landing buffer only for a reviewer's message to a finished chat", () =>
+    Effect.gen(function* () {
+      const first = ThreadId.make("thread:finished-1");
+      const second = ThreadId.make("thread:finished-2");
+      const peer = ThreadId.make("thread:unrelated");
+      const reviewer = ThreadId.make("thread:reviewer");
+      for (const seats of [1, 0]) {
+        const layer = makeAdmissionLayer({
+          threads: new Map([
+            [first, gateThread],
+            [second, gateThread],
+          ]),
+          awaitingLanding: [first, second],
+          drainSenders: [reviewer],
+        }).pipe(Layer.provide(gateSettings("enforce", seats)));
+        yield* Effect.gen(function* () {
+          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+          const wake = (senderThreadIds: ReadonlyArray<ThreadId>) =>
+            admission.check({
+              projectId: TARGET_PROJECT_ID,
+              wakeThreadId: first,
+              senderThreadIds,
+            });
+          assert.equal(
+            (yield* wake([peer])).gateFailure,
+            seats === 0 ? "machine_full" : "landing_buffer_full",
+          );
+          assert.equal((yield* wake([])).allowed, false);
+          // Rework still occupies a machine seat.
+          assert.equal((yield* wake([peer, reviewer])).allowed, seats > 0);
+        }).pipe(Effect.provide(layer));
       }
     }),
   );

@@ -104,6 +104,7 @@ export const layer = McpToolAccess.toLayer(
                   retryAdmissionIfBecameIdle: mayWakeImplementationThread,
                   projectId: projection.thread.projectId,
                   wakeThreadId: projection.thread.id,
+                  senderThreadId: caller?.id,
                   use: (holdForRepoCap, options) =>
                     ThreadMessageIntake.sendToThread({
                       projectId: projection.thread.projectId,

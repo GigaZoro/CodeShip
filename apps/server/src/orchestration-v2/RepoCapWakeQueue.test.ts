@@ -18,6 +18,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as TestClock from "effect/testing/TestClock";
@@ -65,6 +66,7 @@ const createIdleThread = Effect.fn("test.repoCapWakeQueue.createIdleThread")(fun
   name: string,
   worktreePath: string | null = null,
   targetProjectId: ProjectId = projectId,
+  tags?: ReadonlyArray<string>,
 ) {
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   const threadId = ThreadId.make(`thread:${name}`);
@@ -81,6 +83,7 @@ const createIdleThread = Effect.fn("test.repoCapWakeQueue.createIdleThread")(fun
     interactionMode: "default",
     branch: null,
     worktreePath,
+    ...(tags === undefined ? {} : { tags }),
   });
   return threadId;
 });
@@ -90,9 +93,11 @@ const agentSend = Effect.fn("test.repoCapWakeQueue.agentSend")(function* (
   threadId: ThreadId,
   name: string,
   holdForRepoCap: boolean,
+  senderThreadId?: ThreadId,
 ) {
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   yield* orchestrator.dispatch({
+    ...(senderThreadId === undefined ? {} : { senderThreadId }),
     type: "message.dispatch",
     commandId: CommandId.make(`command:msg:${name}`),
     threadId,
@@ -290,6 +295,55 @@ it.effect(
     }).pipe(Effect.provide(Layer.merge(layerTest, layerAdmission(slots, attempts))));
   },
 );
+
+it.effect("a reviewer's held send passes one that a repository gate holds ahead of it", () => {
+  const attempts: Array<{ thread: ThreadId | undefined; senders: ReadonlyArray<ThreadId> }> = [];
+  let reviewer: ThreadId | undefined;
+  const admission = RepoConcurrencyAdmission.layerTest({
+    withReservation: (input, use) =>
+      Effect.gen(function* () {
+        const senders = input.senderThreadIds ?? [];
+        attempts.push({ thread: input.wakeThreadId, senders });
+        const drains = reviewer !== undefined && senders.includes(reviewer);
+        const decision = {
+          allowed: drains,
+          activeCount: 0,
+          requestedCount: 1,
+          limit: 4,
+          repoKey: "github.com/gigazoro/codeship",
+          breakdown: [],
+          ...(drains ? {} : { gateFailure: "landing_buffer_full" as const }),
+        };
+        if (!drains) return { admitted: false as const, decision };
+        return { admitted: true as const, decision, value: yield* use(decision) };
+      }),
+  });
+  return Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`CREATE TABLE IF NOT EXISTS scheduled_task_cap_exemption (task_id TEXT PRIMARY KEY, exemption TEXT NOT NULL)`;
+    const plain = yield* createIdleThread("gate-plain-sender");
+    reviewer = yield* createIdleThread("gate-reviewer", null, projectId, ["review"]);
+    const blocked = yield* createIdleThread("gate-blocked");
+    const alsoBlocked = yield* createIdleThread("gate-also-blocked");
+    const rework = yield* createIdleThread("gate-rework");
+    // The line is oldest first, so each send needs its own instant.
+    yield* agentSend(blocked, "gate-blocked", true, plain);
+    yield* TestClock.adjust("1 second");
+    yield* agentSend(alsoBlocked, "gate-also-blocked", true, plain);
+    yield* TestClock.adjust("1 second");
+    const [held] = yield* agentSend(rework, "gate-rework", true, reviewer);
+    const queue = yield* RepoCapWakeQueue.make;
+    yield* queue.queueChanged;
+
+    assert.deepEqual(attempts, [
+      { thread: blocked, senders: [plain] },
+      { thread: rework, senders: [reviewer] },
+    ]);
+    assert.notEqual((yield* runsOf(rework)).find((run) => run.id === held?.id)?.status, "queued");
+    assert.equal((yield* runsOf(blocked))[0]?.status, "queued");
+    assert.isTrue(yield* queue.isWaiting);
+  }).pipe(Effect.provide(Layer.merge(layerTest, admission)));
+});
 
 it.effect("without an admission service the queue starts every held send", () =>
   Effect.gen(function* () {

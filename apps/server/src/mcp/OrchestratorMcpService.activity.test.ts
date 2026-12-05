@@ -1778,6 +1778,8 @@ it("an agent waking an idle implementation thread takes a repository slot, or qu
   const holds: Array<boolean | undefined> = [];
   const requireActives: Array<boolean | undefined> = [];
   let full = true;
+  // The gates ask who is messaging, so a reviewer can pass a full landing buffer.
+  const wakeCheck = { projectId, wakeThreadId: idleThreadId, senderThreadIds: [parentThreadId] };
 
   const layer = layerOrchestratorService.pipe(
     Layer.provide(
@@ -1855,7 +1857,7 @@ it("an agent waking an idle implementation thread takes a repository slot, or qu
     expect(queued.delivery).toBe("queued");
     expect(queued.queuedReason).toContain("4/4 active or landing implementation threads");
     expect(queued.queuedReason).toContain("starts by itself");
-    expect(checks).toEqual([{ projectId, wakeThreadId: idleThreadId }]);
+    expect(checks).toEqual([wakeCheck]);
     expect(sends).toEqual([idleThreadId]);
     expect(holds).toEqual([true]);
 
@@ -1880,10 +1882,7 @@ it("an agent waking an idle implementation thread takes a repository slot, or qu
     });
     expect(schemaRestart.delivery).toBe("queued");
     expect(schemaRestart.queuedReason).toContain("4/4 active or landing implementation threads");
-    expect(checks).toEqual([
-      { projectId, wakeThreadId: idleThreadId },
-      { projectId, wakeThreadId: idleThreadId },
-    ]);
+    expect(checks).toEqual([wakeCheck, wakeCheck]);
     expect(sends).toEqual([idleThreadId, idleThreadId]);
     expect(holds).toEqual([true, true]);
 
@@ -1912,7 +1911,7 @@ it("an agent waking an idle implementation thread takes a repository slot, or qu
     const started = yield* wake();
     expect(started.delivery).toBe("started");
     expect(started.queuedReason).toBeUndefined();
-    expect(checks).toEqual([{ projectId, wakeThreadId: idleThreadId }]);
+    expect(checks).toEqual([wakeCheck]);
     expect(holds).toEqual([undefined]);
     full = true;
     checks.length = 0;
@@ -1949,7 +1948,7 @@ it("an agent waking an idle implementation thread takes a repository slot, or qu
     const racedHeld = yield* wake();
     expect(racedHeld.delivery).toBe("queued");
     expect(racedHeld.queuedReason).toContain("4/4 active or landing implementation threads");
-    expect(checks).toEqual([{ projectId, wakeThreadId: idleThreadId }]);
+    expect(checks).toEqual([wakeCheck]);
     expect(holds).toEqual([undefined, true]);
     expect(requireActives).toEqual([true, undefined]);
     becameIdleBetweenReads = false;

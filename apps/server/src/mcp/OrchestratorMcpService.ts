@@ -5751,7 +5751,14 @@ const make = Effect.gen(function* () {
           const { taskId, prepareChildRun } = !needsRepoSlot
             ? yield* dispatchDelegation(undefined)
             : input.capExemption !== undefined
-              ? yield* dispatchDelegation(input.capExemption)
+              ? yield* RepoConcurrencyAdmission.withRepoConcurrencySlot({
+                  // A child on a named machine takes no seat here.
+                  admission:
+                    explicitEnvironmentId === undefined ? repoConcurrencyAdmission : Option.none(),
+                  projectId: input.target?.projectId ?? parent.thread.projectId,
+                  exempt: true,
+                  use: () => dispatchDelegation(input.capExemption),
+                })
               : yield* withRepoSlotOrUserRequest({
                   admission: repoConcurrencyAdmission,
                   projections,
@@ -6066,18 +6073,16 @@ const make = Effect.gen(function* () {
           return passive === undefined ? {} : { tags: [passive] };
         };
         let requestedImplementationCount = 0;
-        if (input.capExemption === undefined) {
-          for (const [index, request] of input.threads.entries()) {
-            const itemCommandId = stableCommandId({
-              scope,
-              requestKey: key,
-              operation: "create-thread",
-              index,
-            });
-            if (yield* threadManagement.hasReceipt(itemCommandId)) continue;
-            if (!holdsNoSlot(request)) {
-              requestedImplementationCount += 1;
-            }
+        for (const [index, request] of input.threads.entries()) {
+          const itemCommandId = stableCommandId({
+            scope,
+            requestKey: key,
+            operation: "create-thread",
+            index,
+          });
+          if (yield* threadManagement.hasReceipt(itemCommandId)) continue;
+          if (!holdsNoSlot(request)) {
+            requestedImplementationCount += 1;
           }
         }
         const createBatch = Effect.fn("OrchestratorMcpService.createThreadsBatch")(function* (
@@ -6392,10 +6397,17 @@ const make = Effect.gen(function* () {
           );
         });
         const created =
-          input.capExemption !== undefined
+          requestedImplementationCount === 0
             ? yield* createBatch(input.capExemption)
-            : requestedImplementationCount > 0
-              ? yield* withRepoSlotOrUserRequest({
+            : input.capExemption !== undefined
+              ? yield* RepoConcurrencyAdmission.withRepoConcurrencySlot({
+                  admission: repoConcurrencyAdmission,
+                  projectId: parent.thread.projectId,
+                  requestedCount: requestedImplementationCount,
+                  exempt: true,
+                  use: () => createBatch(input.capExemption),
+                })
+              : yield* withRepoSlotOrUserRequest({
                   admission: repoConcurrencyAdmission,
                   projections,
                   projectId: parent.thread.projectId,
@@ -6403,8 +6415,7 @@ const make = Effect.gen(function* () {
                   caller: parent.thread,
                   runId: parentRun.id,
                   use: createBatch,
-                })
-              : yield* createBatch(undefined);
+                });
         return { threads: created };
       },
     ),
@@ -6721,6 +6732,7 @@ const make = Effect.gen(function* () {
         retryAdmissionIfBecameIdle: mayWakeImplementationThread,
         projectId: target.thread.projectId,
         wakeThreadId: target.thread.id,
+        senderThreadId: parent?.thread.id,
         use: send,
         isAdmissionRequiredError: (error) =>
           error._tag === "OrchestratorRepoCapAdmissionRequiredError",

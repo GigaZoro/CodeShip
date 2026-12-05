@@ -134,6 +134,19 @@ export const make = Effect.gen(function* () {
     );
   });
 
+  // The held sends start together, so any one of them can be the rework that drains the buffer.
+  const heldSenders = Effect.fn("RepoCapWakeQueue.heldSenders")(function* (threadId: ThreadId) {
+    const messageIds = (yield* threadRuns(threadId))
+      .filter(isHeldByRepoCap)
+      .map((run) => run.userMessageId);
+    const messages = yield* projections
+      .getMessagesById(threadId, messageIds)
+      .pipe(NodeSqliteClient.inBackground);
+    return [...messages.values()].flatMap((message) =>
+      message.senderThreadId === undefined ? [] : [message.senderThreadId],
+    );
+  });
+
   const projectOf = (threadId: ThreadId) =>
     projections.getThread(threadId).pipe(
       Effect.map((thread) => (thread === null ? null : thread.projectId)),
@@ -161,6 +174,8 @@ export const make = Effect.gen(function* () {
     }
     // Once a repository refuses its oldest send, later ones for it wait behind that one.
     const refused = new Set<ProjectId>();
+    // A repository gate is the exception: the rework that clears it may be further back in line.
+    const gated = new Set<ProjectId>();
     // Once a thread's oldest held send is seen in this sweep, later sends on it wait behind it.
     const seenThreads = new Set<ThreadId>();
     const seenHeldIds = new Set<RunId>();
@@ -196,12 +211,26 @@ export const make = Effect.gen(function* () {
           if (!admitted.lifted || admitted.threadStillHasHeld) stillWaiting = true;
           continue;
         }
+        const senderThreadIds = yield* heldSenders(run.threadId);
+        if (
+          gated.has(projectId) &&
+          !(yield* projections.hasDrainSender(senderThreadIds).pipe(
+            Effect.orElseSucceed(() => false),
+            NodeSqliteClient.inBackground,
+          ))
+        ) {
+          stillWaiting = true;
+          continue;
+        }
         const result = yield* admission.value.withReservation(
-          { projectId, wakeThreadId: run.threadId },
+          { projectId, wakeThreadId: run.threadId, senderThreadIds },
           () => admit(run, nowMs),
         );
         if (!result.admitted) {
-          refused.add(projectId);
+          const { gateFailure } = result.decision;
+          if (gateFailure === "landing_buffer_full" || gateFailure === "main_red") {
+            gated.add(projectId);
+          } else refused.add(projectId);
           stillWaiting = true;
         } else if (!result.value.lifted || result.value.threadStillHasHeld) {
           stillWaiting = true;

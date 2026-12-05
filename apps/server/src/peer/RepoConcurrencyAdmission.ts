@@ -162,6 +162,13 @@ export interface RepoConcurrencyCheckInput {
   readonly wakeThreadId?: ThreadId;
   /** The thread delegating this one, whose landing unit the new child joins while it has room. */
   readonly delegatingThreadId?: ThreadId;
+  /** Who sent the messages this wake starts; only a drain sender makes it rework. */
+  readonly senderThreadIds?: ReadonlyArray<ThreadId>;
+  /**
+   * An exempt start (broken main, incident, a person's request): never refused, since the seat
+   * holders may be waiting on it, but under enforcement it holds its seats while it starts.
+   */
+  readonly exempt?: boolean;
 }
 
 export interface RepoConcurrencyAdmissionOptions {
@@ -366,6 +373,7 @@ export const withRepoConcurrencySlot = <A, E, R>(input: {
   readonly projectId: ProjectId;
   readonly requestedCount?: number;
   readonly delegatingThreadId?: ThreadId;
+  readonly exempt?: boolean;
   readonly use: (decision: RepoConcurrencyDecision | undefined) => Effect.Effect<A, E, R>;
 }): Effect.Effect<A, E | OrchestratorMcpFailure, R> => {
   if (Option.isNone(input.admission)) return input.use(undefined);
@@ -377,6 +385,7 @@ export const withRepoConcurrencySlot = <A, E, R>(input: {
         ...(input.delegatingThreadId === undefined
           ? {}
           : { delegatingThreadId: input.delegatingThreadId }),
+        ...(input.exempt === true ? { exempt: true } : {}),
       },
       (decision) => input.use(decision),
     )
@@ -411,6 +420,7 @@ export const withRepoSlotOrHold = <A, E, R>(input: {
   readonly retryAdmissionIfBecameIdle?: boolean;
   readonly projectId: ProjectId;
   readonly wakeThreadId: ThreadId;
+  readonly senderThreadId?: ThreadId | undefined;
   readonly use: (
     hold: boolean,
     options?: { readonly requireActive?: boolean },
@@ -425,8 +435,15 @@ export const withRepoSlotOrHold = <A, E, R>(input: {
   const admissionService = input.admission.value;
   const runWithAdmission = (): Effect.Effect<RepoWakeOutcome<A>, E, R> =>
     admissionService
-      .withReservation({ projectId: input.projectId, wakeThreadId: input.wakeThreadId }, () =>
-        input.use(false),
+      .withReservation(
+        {
+          projectId: input.projectId,
+          wakeThreadId: input.wakeThreadId,
+          ...(input.senderThreadId === undefined
+            ? {}
+            : { senderThreadIds: [input.senderThreadId] }),
+        },
+        () => input.use(false),
       )
       .pipe(
         Effect.flatMap((result) =>
@@ -780,6 +797,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     requestedCount: number,
     wakeThreadId: ThreadId | undefined,
     scheduledPurpose: RepoConcurrencyCheckInput["scheduledPurpose"],
+    senderThreadIds: RepoConcurrencyCheckInput["senderThreadIds"],
     unitHead?: ThreadId,
   ) {
     const startedAtNanos = yield* Clock.monotonicTimeNanos;
@@ -923,6 +941,18 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       });
     });
 
+    // An open pull request alone does not say that a message continues it.
+    const drains = Effect.fnUntraced(function* (wakeDrainsBuffer: boolean) {
+      if (scheduledPurpose === "drain") return true;
+      if (!wakeDrainsBuffer || !senderThreadIds?.length || Option.isNone(projections)) {
+        return false;
+      }
+      return yield* fallbackOnNonInterrupt(
+        projections.value.hasDrainSender(senderThreadIds),
+        () => false,
+      );
+    });
+
     const unitLocal = enforce || unitHead !== undefined ? yield* readLocal : undefined;
     if (enforcesDrainAdmission(scheduledPurpose) && unitLocal !== undefined) {
       // The scheduler checks before queued work, so sample again under the admission lock.
@@ -968,7 +998,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
         occupied: unitLocal.occupied,
         limit: budget.limit,
         requested,
-        drainsBuffer: unitLocal.wakeDrainsBuffer,
+        drainsBuffer: yield* drains(unitLocal.wakeDrainsBuffer),
         finishedChanges: 0,
         mainHealth: "unknown",
       });
@@ -1007,7 +1037,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       occupied: local.occupied,
       limit: budget.limit,
       requested: slotsNeeded,
-      drainsBuffer: scheduledPurpose === "drain" || local.wakeDrainsBuffer,
+      drainsBuffer: yield* drains(local.wakeDrainsBuffer),
       finishedChanges,
       mainHealth,
     });
@@ -1045,10 +1075,45 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     } satisfies RepoConcurrencyDecision;
   });
 
+  const exemptDecision = (requestedCount: number): RepoConcurrencyDecision => ({
+    allowed: true,
+    activeCount: 0,
+    requestedCount,
+    limit: budget.limit,
+    repoKey: null,
+    breakdown: [],
+  });
+
+  // No repository lock, peer probe or main-health read: an urgent start waits for none of them.
+  const withExemptSeats = <A, E, R>(
+    requestedCount: number,
+    use: (decision: RepoConcurrencyDecision) => Effect.Effect<A, E, R>,
+  ): Effect.Effect<RepoConcurrencyReservationResult<A>, E, R> => {
+    const decision = exemptDecision(requestedCount);
+    const run = use(decision).pipe(
+      Effect.map((value): RepoConcurrencyReservationResult<A> => ({
+        admitted: true,
+        decision,
+        value,
+      })),
+    );
+    if (!enforce) return run;
+    // Taken under the machine lock, so an ordinary admission cannot count before it and reserve after.
+    return Effect.acquireUseRelease(
+      withRepoCheckLocks(
+        ["machine"],
+        Effect.sync(() => void (machineReservations += requestedCount)),
+      ),
+      () => run,
+      () => Effect.sync(() => void (machineReservations -= requestedCount)),
+    );
+  };
+
   const check: RepoConcurrencyAdmission["Service"]["check"] = Effect.fn(
     "RepoConcurrencyAdmission.check",
   )(function* (input) {
     const requestedCount = Math.max(1, Math.floor(input.requestedCount ?? 1));
+    if (input.exempt === true) return exemptDecision(requestedCount);
     const target = yield* resolveTarget(input.projectId);
     if (target.keys.length === 0 && !enforcesDrainAdmission(input.scheduledPurpose)) {
       return {
@@ -1070,6 +1135,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       requestedCount,
       input.wakeThreadId,
       input.scheduledPurpose,
+      input.senderThreadIds,
       unitHead,
     );
   });
@@ -1081,6 +1147,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     use: (decision: RepoConcurrencyDecision) => Effect.Effect<A, E, R>,
   ) {
     const requestedCount = Math.max(1, Math.floor(input.requestedCount ?? 1));
+    if (input.exempt === true) return yield* withExemptSeats(requestedCount, use);
     const { keys: targetKeys, workspaceRoot } = yield* resolveTarget(input.projectId);
     const unitHead =
       requestedCount === 1 && targetKeys.length > 0
@@ -1115,6 +1182,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
                     requestedCount,
                     input.wakeThreadId,
                     input.scheduledPurpose,
+                    input.senderThreadIds,
                     unitHead,
                   ),
                 );
@@ -1168,6 +1236,20 @@ export const layerTest = (
     | Partial<RepoConcurrencyAdmission["Service"]>
     | ((input: RepoConcurrencyCheckInput) => Effect.Effect<RepoConcurrencyDecision>),
 ): Layer.Layer<RepoConcurrencyAdmission> => {
+  // Every fake keeps the service's promise that an exempt start is never refused.
+  const honorExempt =
+    (checkFn: RepoConcurrencyAdmission["Service"]["check"]) =>
+    (input: RepoConcurrencyCheckInput): Effect.Effect<RepoConcurrencyDecision> =>
+      input.exempt === true
+        ? Effect.succeed({
+            allowed: true,
+            activeCount: 0,
+            requestedCount: Math.max(1, Math.floor(input.requestedCount ?? 1)),
+            limit: RepoCapTuning.REPO_CAP_INITIAL,
+            repoKey: null,
+            breakdown: [],
+          })
+        : checkFn(input);
   const defaultWithReservation = (
     checkFn: RepoConcurrencyAdmission["Service"]["check"],
   ): RepoConcurrencyAdmission["Service"]["withReservation"] =>
@@ -1185,21 +1267,22 @@ export const layerTest = (
 
   if (typeof impl === "function") {
     return Layer.succeed(RepoConcurrencyAdmission, {
-      check: impl,
-      withReservation: defaultWithReservation(impl),
+      check: honorExempt(impl),
+      withReservation: defaultWithReservation(honorExempt(impl)),
     });
   }
-  const check =
+  const check = honorExempt(
     impl?.check ??
-    ((input) =>
-      Effect.succeed({
-        allowed: true,
-        activeCount: 0,
-        requestedCount: Math.max(1, Math.floor(input.requestedCount ?? 1)),
-        limit: RepoCapTuning.REPO_CAP_INITIAL,
-        repoKey: null,
-        breakdown: [],
-      }));
+      ((input) =>
+        Effect.succeed({
+          allowed: true,
+          activeCount: 0,
+          requestedCount: Math.max(1, Math.floor(input.requestedCount ?? 1)),
+          limit: RepoCapTuning.REPO_CAP_INITIAL,
+          repoKey: null,
+          breakdown: [],
+        })),
+  );
   return Layer.succeed(RepoConcurrencyAdmission, {
     check,
     withReservation: impl?.withReservation ?? defaultWithReservation(check),

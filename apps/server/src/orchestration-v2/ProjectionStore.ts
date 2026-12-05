@@ -1032,6 +1032,13 @@ export interface ProjectionStoreV2Shape {
     ReadonlyArray<ThreadId>,
     ProjectionStoreSetupError
   >;
+  /**
+   * Whether any of these threads exists to move finished changes on: a reviewer, or a run of a
+   * schedule exempt as `drain`.
+   */
+  readonly hasDrainSender: (
+    threadIds: ReadonlyArray<ThreadId>,
+  ) => Effect.Effect<boolean, ProjectionStoreSetupError>;
   readonly getOpenCommandTasks: Effect.Effect<
     ReadonlyArray<ProjectionOpenCommandTask>,
     ProjectionStoreV2Error
@@ -11083,6 +11090,30 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       Effect.map((rows) => rows.map((row) => ThreadId.make(row.thread_id))),
       Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
     );
+    const hasDrainSender: ProjectionStoreV2Shape["hasDrainSender"] = (threadIds) =>
+      threadIds.length === 0
+        ? Effect.succeed(false)
+        : sql`
+            SELECT 1 FROM orchestration_v2_projection_threads AS t
+            WHERE t.thread_id IN ${sql.in(threadIds)}
+              AND (
+                json_type(t.payload_json, '$.reviewAssignment') = 'object'
+                OR EXISTS (
+                  SELECT 1 FROM json_each(t.payload_json, '$.tags') AS tag
+                  WHERE lower(trim(tag.value)) = 'review'
+                )
+                OR EXISTS (
+                  SELECT 1 FROM orchestration_v2_projection_messages AS message
+                  JOIN scheduled_task_cap_exemption AS exemption
+                    ON exemption.task_id = json_extract(message.payload_json, '$.scheduledTaskId')
+                  WHERE message.thread_id = t.thread_id AND exemption.exemption = 'drain'
+                )
+              )
+            LIMIT 1
+          `.pipe(
+            Effect.map((rows) => rows.length > 0),
+            Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
+          );
     const getOpenCommandTasks: ProjectionStoreV2Shape["getOpenCommandTasks"] = sql<{
       readonly thread_id: string;
       readonly subagent_id: string;
@@ -12292,6 +12323,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getRepoCapacityWorktrees: readOnReader(getRepoCapacityWorktrees),
       getOpenRemoteDelegatedTasks: getOpenRemoteDelegatedTasks.pipe(NodeSqliteClient.readOnly),
       getThreadsAwaitingLanding: getThreadsAwaitingLanding.pipe(NodeSqliteClient.readOnly),
+      hasDrainSender: (threadIds) => hasDrainSender(threadIds).pipe(NodeSqliteClient.readOnly),
       getOpenCommandTasks: getOpenCommandTasks.pipe(NodeSqliteClient.readOnly),
       getThreadProjection: readOnReader(getThreadProjection),
       getTurnStartContext: readOnReader(getTurnStartContext),

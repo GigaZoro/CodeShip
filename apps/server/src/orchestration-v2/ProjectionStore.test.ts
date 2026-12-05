@@ -26,6 +26,7 @@ import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   isListedThreadLineage,
   isLiveSubagentShell,
+  ReviewAssignmentHandle,
   ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
   ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
   type OrchestrationV2DomainEvent,
@@ -2343,10 +2344,14 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
       archived?: boolean;
       settledOverride?: "settled";
       settled?: boolean;
+      tags?: ReadonlyArray<string>;
+      reviewAssignment?: { handle: string };
     },
   ) => {
     const threadId = ThreadId.make(id);
     const thread = {
+      ...(input.tags === undefined ? {} : { tags: input.tags }),
+      ...(input.reviewAssignment === undefined ? {} : { reviewAssignment: input.reviewAssignment }),
       createdBy: "user" as const,
       creationSource: "web" as const,
       id: threadId,
@@ -2697,6 +2702,53 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
       .toSorted(),
     ["thread:active", "wake:pr-watched", "wake:task-open"],
   );
+
+  // The schedule service owns this table; an exempt schedule's runs are known by their prompt.
+  yield* sql`CREATE TABLE IF NOT EXISTS scheduled_task_cap_exemption (task_id TEXT PRIMARY KEY, exemption TEXT NOT NULL)`;
+  yield* sql`INSERT INTO scheduled_task_cap_exemption (task_id, exemption) VALUES ('task:drain', 'drain'), ('task:incident', 'incident')`;
+  yield* create("sender:review", { worktreePath: null, tags: ["Review"] });
+  yield* create("sender:assigned", {
+    worktreePath: null,
+    reviewAssignment: { handle: ReviewAssignmentHandle.make("review_1") },
+  });
+  yield* create("sender:plain", { worktreePath: null, tags: ["research"] });
+  for (const task of ["drain", "incident"]) {
+    const threadId = (yield* create(`sender:${task}`, { worktreePath: null })).id;
+    yield* store.apply({
+      id: EventId.make(`event:sender:${task}:prompt`),
+      type: "message.updated",
+      threadId,
+      occurredAt: now,
+      payload: {
+        id: MessageId.make(`message:sender:${task}`),
+        threadId,
+        runId: null,
+        nodeId: null,
+        role: "user",
+        text: "Run the schedule",
+        attachments: [],
+        streaming: false,
+        createdBy: "system",
+        creationSource: "web",
+        scheduledTaskId: ScheduledTaskId.make(`task:${task}`),
+        createdAt: now,
+        updatedAt: now,
+      },
+    });
+  }
+  for (const [name, drains] of [
+    ["review", true],
+    ["assigned", true],
+    ["drain", true],
+    ["incident", false],
+    ["plain", false],
+  ] as const) {
+    assert.equal(yield* store.hasDrainSender([ThreadId.make(`sender:${name}`)]), drains, name);
+  }
+  assert.isTrue(
+    yield* store.hasDrainSender([ThreadId.make("sender:plain"), ThreadId.make("sender:review")]),
+  );
+  assert.isFalse(yield* store.hasDrainSender([]));
 });
 
 const commandReadsSkipSettledLeafNodes = Effect.gen(function* () {

@@ -35,8 +35,10 @@ export function implementationGateFailure(input: {
   readonly finishedChanges: number;
   readonly mainHealth: "red" | "green" | "unknown";
 }) {
-  if (input.drainsBuffer || input.requested === 0) return null;
+  if (input.requested === 0) return null;
   if (!machineHasSeats(input.limit, input.occupied, input.requested)) return "machine_full";
+  // Draining passes only the repository gates: the machine still has to run it.
+  if (input.drainsBuffer) return null;
   if (!repoAllowsImplementation(input.finishedChanges, input.mainHealth === "red")) {
     return input.mainHealth === "red" ? "main_red" : "landing_buffer_full";
   }

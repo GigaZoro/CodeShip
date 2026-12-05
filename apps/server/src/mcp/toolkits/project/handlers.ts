@@ -1152,7 +1152,14 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
         const result = !needsRepoSlot
           ? yield* performLaunch(undefined)
           : input.capExemption !== undefined
-            ? yield* performLaunch(input.capExemption)
+            ? yield* RepoConcurrencyAdmission.withRepoConcurrencySlot({
+                admission: yield* Effect.serviceOption(
+                  RepoConcurrencyAdmission.RepoConcurrencyAdmission,
+                ),
+                projectId,
+                exempt: true,
+                use: () => performLaunch(input.capExemption),
+              })
             : yield* withRepoSlotOrUserRequest({
                 admission: yield* Effect.serviceOption(
                   RepoConcurrencyAdmission.RepoConcurrencyAdmission,

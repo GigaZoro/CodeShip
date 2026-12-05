@@ -113,7 +113,16 @@ export const withRepoSlotOrUserRequest = <A, E, R>(input: {
             const requested =
               input.caller !== undefined &&
               (yield* isUserRequestedLaunch(input.projections, input.caller, input.runId));
-            return requested ? yield* input.use("user_requested") : yield* full;
+            if (!requested) return yield* full;
+            return yield* RepoConcurrencyAdmission.withRepoConcurrencySlot({
+              admission: input.admission,
+              projectId: input.projectId,
+              ...(input.requestedCount === undefined
+                ? {}
+                : { requestedCount: input.requestedCount }),
+              exempt: true,
+              use: () => input.use("user_requested"),
+            });
           }),
       ),
     );

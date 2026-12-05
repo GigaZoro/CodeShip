@@ -3789,7 +3789,12 @@ export const layer = Layer.effect(
     const repoAdmissionInput = Effect.fnUntraced(function* (task: ScheduledTask) {
       if (task.interactionMode === "plan") return null;
       const exemption = yield* capExemptionOf(task.id).pipe(Effect.orElseSucceed(() => null));
-      if (exemption === "broken_main" || exemption === "incident") return null;
+      if (exemption === "broken_main" || exemption === "incident") {
+        return {
+          projectId: task.projectId,
+          exempt: true,
+        } satisfies RepoConcurrencyAdmission.RepoConcurrencyCheckInput;
+      }
       return {
         projectId: task.projectId,
         scheduledPurpose: exemption === "drain" ? "drain" : "implementation",
