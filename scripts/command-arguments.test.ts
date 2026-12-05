@@ -104,6 +104,10 @@ const REFUSES: Readonly<Record<string, ReadonlyArray<Refusal>>> = {
     [["--full", "positional"], 1, "Unexpected argument 'positional'"],
     [["--paths", "one", "--paths", "two"], 1, "Pass --paths at most once."],
   ],
+  "../.github/scripts/desktop-package-changes.cjs": [
+    [[UNREAD], 2, "usage: desktop-package-changes.cjs <base> [commit]"],
+    [["HEAD", "HEAD", UNREAD], 2, "usage: desktop-package-changes.cjs <base> [commit]"],
+  ],
   "../.github/scripts/fork-release.cjs": [
     [["public-config", ".env.example", UNREAD], 1, "Usage: fork-release.cjs public-config"],
     [
