@@ -1532,13 +1532,11 @@ const make = Effect.gen(function* () {
   });
   const isIncompletePendingCopy = (pending: string, claim: string) =>
     pending.length < claim.trimEnd().length && claim.startsWith(pending);
-  const newerPublicationHold = Effect.fnUntraced(function* (release: {
-    file: string;
-    contents: string;
-  }) {
-    if (!release.file.endsWith(withdrawReleaseSuffix)) return null;
-    const pending = yield* allowMissingRequest(fs.readFileString(releaseBase(release.file)));
-    if (pending !== null && !isIncompletePendingCopy(pending, release.contents))
+  const newerPublicationHold = Effect.fnUntraced(function* (claim: string, contents: string) {
+    // Check once the receipt is in its promoted name, including when resuming that name.
+    // The bare name is another publication even when its receipt repeats the same bytes.
+    const pending = yield* allowMissingRequest(fs.readFileString(releaseBase(claim)));
+    if (pending !== null && !isIncompletePendingCopy(pending, contents))
       return "a newer queued receipt takes precedence";
     return null;
   });
@@ -2748,8 +2746,6 @@ const make = Effect.gen(function* () {
                 if (missingHold !== null) return missingHold;
                 const admissionHold = yield* beginReconciliation;
                 if (admissionHold !== null) return admissionHold;
-                const publicationHold = yield* newerPublicationHold(release);
-                if (publicationHold !== null) return publicationHold;
                 if (release.file !== claimed) {
                   yield* withdrawEarlierReconciliation(base);
                   if ((yield* allowMissingRequest(fs.rename(release.file, claimed))) === null)
@@ -2760,6 +2756,8 @@ const make = Effect.gen(function* () {
                   return withdrawn;
                 if (yield* directoryEntryExists(worktreePath))
                   return "checkout path reappeared during removal";
+                const publicationHold = yield* newerPublicationHold(claimed, release.contents);
+                if (publicationHold !== null) return publicationHold;
                 yield* fs.link(claimed, completed);
                 yield* fs.remove(claimed);
                 return null;
@@ -3151,11 +3149,16 @@ const make = Effect.gen(function* () {
                 if (Result.isFailure(prepared)) return yield* prepared.failure;
                 const admissionHold = yield* beginRemoval;
                 if (admissionHold !== null) return admissionHold;
-                const publicationHold = yield* newerPublicationHold(release);
-                if (publicationHold !== null) return publicationHold;
                 const base = releaseBase(release.file);
                 const claimed = base + ".releasing";
-                if (release.file !== claimed) yield* withdrawEarlierReconciliation(base);
+                if (release.file !== claimed) {
+                  yield* withdrawEarlierReconciliation(base);
+                  const earlier = yield* readReleaseFile(claimed, releaseRoot);
+                  if (earlier) {
+                    const hold = yield* archiveRelease(claimed, earlier.request);
+                    if (hold !== null) return hold;
+                  }
+                }
                 const won =
                   release.file === claimed ||
                   (yield* allowMissingRequest(fs.rename(release.file, claimed))) !== null;
@@ -3165,6 +3168,8 @@ const make = Effect.gen(function* () {
                   (yield* allowMissingRequest(fs.readFileString(claimed))) !== release.contents
                 )
                   return withdrawn;
+                const publicationHold = yield* newerPublicationHold(claimed, release.contents);
+                if (publicationHold !== null) return publicationHold;
                 yield* prepared.success;
                 yield* fs.rename(claimed, base + ".released");
                 return null;

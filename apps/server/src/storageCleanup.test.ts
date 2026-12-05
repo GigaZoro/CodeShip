@@ -6771,6 +6771,102 @@ it.live.each([".reconciling", ".releasing"])(
     ),
 );
 
+it.live.each([
+  [".reconciling", "changed", "promotion"],
+  [".reconciling", "identical", "promotion"],
+  [".releasing", "changed", "promotion"],
+  [".releasing", "identical", "promotion"],
+  [".reconciling", "identical", "resume"],
+  [".releasing", "identical", "resume"],
+] as const)(
+  "gives a fresh publication precedence over %s (%s, %s)",
+  ([stage, publication, timing]) =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        let pending: string | undefined;
+        let publish: Effect.Effect<void, PlatformError.PlatformError> = Effect.void;
+        let published = false;
+        const publishOnce = Effect.suspend(() => {
+          if (published) return Effect.void;
+          published = true;
+          return publish;
+        });
+        const fixture = yield* cleanupFixture(undefined, true).pipe(
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fs,
+            rename: (from, to) =>
+              Effect.suspend(() => {
+                const rename = fs.rename(from, to);
+                return timing === "promotion" &&
+                  pending !== undefined &&
+                  from === pending + ".withdrawing" &&
+                  to === pending + stage
+                  ? publishOnce.pipe(Effect.andThen(rename))
+                  : rename;
+              }),
+            readFileString: (file, encoding) =>
+              Effect.suspend(() => {
+                const read = fs.readFileString(file, encoding);
+                return timing === "resume" && pending !== undefined && file === pending + stage
+                  ? read.pipe(Effect.tap(() => publishOnce))
+                  : read;
+              }),
+          }),
+        );
+        fixture.disable();
+        const runId = RunId.make("finished");
+        const owner = shell({
+          branch: "feature",
+          worktreePath: fixture.worktree,
+          status: "completed",
+          latestRunId: runId,
+          latestRunCompletedAt: at(-DAY_MS),
+        });
+        fixture.setThreads([owner]);
+        const { file } = yield* queueWorktreeRelease({
+          stateDir: fixture.config.stateDir,
+          threadId: owner.id,
+          runId,
+          worktreePath: fixture.worktree,
+          durableRef: "refs/heads/main",
+        });
+        const original = yield* fixture.fs.readFileString(file);
+        const request = yield* decodeReleaseRequest(original);
+        const replacement =
+          publication === "identical"
+            ? original
+            : yield* encodeRequest({ ...request, durableRef: "refs/heads/retry-anchor" });
+        if (stage === ".reconciling")
+          yield* fixture.command(fixture.repo, ["worktree", "remove", "--", fixture.worktree]);
+        yield* fixture.fs.rename(file, file + (timing === "promotion" ? ".withdrawing" : stage));
+        pending = file;
+        publish = fs
+          .writeFileString(file + ".publisher", replacement)
+          .pipe(Effect.andThen(fs.rename(file + ".publisher", file)));
+
+        const report = yield* fixture.service.runNow;
+        expect(published, report.entries[0]?.reason ?? "No worktree report").toBe(true);
+        expect(yield* fixture.fs.exists(file + ".released")).toBe(false);
+        expect(yield* fixture.fs.exists(fixture.worktree)).toBe(stage === ".releasing");
+        expect(yield* fixture.fs.readFileString(file)).toBe(replacement);
+        expect(yield* fixture.fs.readFileString(file + stage)).toBe(original);
+
+        if (publication === "changed") {
+          yield* fixture.service.runNow;
+          expect(yield* fixture.fs.exists(file + ".released")).toBe(false);
+          expect(yield* fixture.fs.readFileString(file)).toBe(replacement);
+          yield* fixture.command(fixture.repo, ["update-ref", "refs/heads/retry-anchor", "main"]);
+        }
+        yield* fixture.service.runNow;
+        expect(yield* fixture.fs.exists(fixture.worktree)).toBe(false);
+        expect(yield* fixture.fs.exists(file)).toBe(false);
+        expect(yield* fixture.fs.exists(file + stage)).toBe(false);
+        expect(yield* fixture.fs.readFileString(file + ".released")).toBe(replacement);
+      }),
+    ),
+);
+
 it.live("records the durable ref hold and stale age for a missing checkout", () =>
   runCleanupTest(
     Effect.gen(function* () {
