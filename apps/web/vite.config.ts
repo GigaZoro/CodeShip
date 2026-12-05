@@ -117,6 +117,7 @@ const browserTestProject = {
       "@base-ui/react/autocomplete",
       "@effect/vitest",
       "@pierre/diffs/ssr",
+      "axe-core",
       "effect/testing",
       "saxes",
       "@betteroffice/docx/editor",

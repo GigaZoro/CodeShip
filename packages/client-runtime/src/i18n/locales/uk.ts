@@ -634,6 +634,12 @@ const catalog: MessageCatalog = {
     many: "Для {count} комп’ютерів потрібні коди сполучення, тому їх немає у списку.",
     other: "Для {count} комп’ютера потрібен код сполучення, тому його немає у списку.",
   },
+  "{count} machines need attention": {
+    one: "{count} комп’ютер потребує уваги",
+    few: "{count} комп’ютери потребують уваги",
+    many: "{count} комп’ютерів потребують уваги",
+    other: "{count} комп’ютера потребує уваги",
+  },
   "{count} machines stay one-way.": {
     one: "Для {count} комп’ютера зв’язок залишиться одностороннім.",
     few: "Для {count} комп’ютерів зв’язок залишиться одностороннім.",
@@ -1157,6 +1163,12 @@ const catalog: MessageCatalog = {
     few: "Знайдено {count} підтримувані теми.",
     many: "Знайдено {count} підтримуваних тем.",
     other: "Знайдено {count} підтримуваної теми.",
+  },
+  "{count} switched off": {
+    one: "{count} вимкнений",
+    few: "{count} вимкнені",
+    many: "{count} вимкнених",
+    other: "{count} вимкненого",
   },
   "{count} tabs open": "Відкрито вкладок: {count}",
   "{count} tags": {
@@ -1940,7 +1952,6 @@ const catalog: MessageCatalog = {
   "{policy} Nightly builds are not available; switch to Stable to keep getting updates.":
     "{policy} Нічні збірки недоступні; перемкніться на Стабільну, щоб і далі отримувати оновлення.",
   "{policy} Nightly builds are not available.": "{policy} Нічні збірки недоступні.",
-  "{pool} {window}: {percent}% left": "{pool} {window}: залишилося {percent}%",
   "{position} of {size}": "{position} з {size}",
   "{position} of {total}": "{position} з {total}",
   "{position}. {machine} (always-on witness)": "{position}. {machine} (постійний свідок)",
@@ -2887,6 +2898,12 @@ const catalog: MessageCatalog = {
   "Alias for {term}": "Псевдонім для {term}",
   All: "Усі",
   "All {count} comments are hidden by the filter.": "Усі коментарі ({count}) приховано фільтром.",
+  "All {count} normal": {
+    one: "{count} комп’ютер у нормі",
+    few: "Усі {count} комп’ютери в нормі",
+    many: "Усі {count} комп’ютерів у нормі",
+    other: "Усі {count} комп’ютера в нормі",
+  },
   "All {count} workflows": "Усі робочі процеси ({count})",
   "All activity": "Уся активність",
   "All authors": "Усі автори",
@@ -4518,8 +4535,6 @@ const catalog: MessageCatalog = {
     "Натисніть «Додати середовище», щоб зв’язати інше середовище, або підключіть його з T3 Connect.",
   "Click “Add environment” to pair another environment.":
     "Натисніть «Додати середовище», щоб зв’язати інше середовище.",
-  "Click for details": "Клацніть для докладніших відомостей",
-  "Click for details ({shortcut})": "Клацніть для докладніших відомостей ({shortcut})",
   "Click in the preview browser": "Натиснути в браузері попереднього перегляду",
   "Click the citation to try again.": "Натисніть цитату, щоб спробувати ще раз.",
   "Click the shortcut, then press the keys you want.":
@@ -10190,6 +10205,7 @@ const catalog: MessageCatalog = {
   "Median active time": "Медіанний активний час",
   "Median lifetime": "Медіанна тривалість життя",
   Medium: "Середній",
+  Mem: "Пам’ять",
   memory: "пам’ять",
   Memory: "Пам’ять",
   "memory limits": "ліміти пам’яті",
@@ -11142,6 +11158,7 @@ const catalog: MessageCatalog = {
   "No transcription models": "Немає моделей транскрипції",
   "No trusted authority issued this certificate.":
     "Цей сертифікат не видав жоден довірений центр сертифікації.",
+  "No usage limits reported yet.": "Дані про ліміти використання ще не надходили.",
   "No usage sources configured.": "Джерела даних про використання не налаштовано.",
   "No video received from the device. Reconnect to try again.":
     "Від пристрою не надійшло відео. Перепідключіться й спробуйте ще раз.",
@@ -11621,6 +11638,7 @@ const catalog: MessageCatalog = {
   "Open microphone settings": "Відкрити налаштування мікрофона",
   "Open Models": "Відкрити моделі",
   "Open monitoring": "Відкрити моніторинг",
+  "Open Monitoring": "Відкрити «Моніторинг»",
   "Open new terminal": "Відкрити новий термінал",
   "Open on {host}": "Відкрити на {host}",
   "Open on {label}": "Відкрити на {label}",
@@ -11748,6 +11766,7 @@ const catalog: MessageCatalog = {
   "Open ThreadPage connections": "Відкрити підключення ThreadPage",
   "Open unresolved discussion in {path}": "Відкрити невирішене обговорення в {path}",
   "Open usage": "Відкрити використання",
+  "Open Usage": "Відкрити «Використання»",
   "Open voice settings": "Відкрити налаштування голосу",
   "Open VSX returned an unexpectedly large detail response.":
     "Open VSX повернув неочікувано велику відповідь із відомостями.",

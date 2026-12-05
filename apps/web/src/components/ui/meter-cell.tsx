@@ -14,7 +14,6 @@ const tones = {
 const layoutClassName = {
   default: "inline-grid grid-cols-[auto_minmax(2rem,1fr)_auto] gap-x-2",
   subgrid: "col-span-full grid grid-cols-subgrid",
-  compact: "inline-grid grid-cols-[auto_1rem_auto] gap-x-1",
 };
 
 function boundedPercent(value: number | null): number | undefined {

@@ -101,6 +101,7 @@
     "@vercel/config": "^0.3.0",
     "@vitejs/plugin-react": "^6.1.2",
     "@vitest/browser-playwright": "5.1.1",
+    "axe-core": "4.14.1",
     "compression": "^1.8.2",
     "oxc-transform-react": "~0.152.0",
     "playwright": "1.64.1",

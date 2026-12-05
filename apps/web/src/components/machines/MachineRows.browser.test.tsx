@@ -1,0 +1,282 @@
+import { RegistryContext } from "@effect/atom-react";
+import { EnvironmentId, type HostResourcesSnapshot } from "@t3tools/contracts";
+import type { LimitPresentations } from "@t3tools/shared/usageLimits";
+import { AtomRegistry } from "effect/reactivity";
+import type { ReactNode } from "react";
+import { expect, it, vi } from "vite-plus/test";
+import { page, userEvent } from "vite-plus/test/browser";
+
+import "~/index.css";
+import { axeViolations } from "../../../test/axe";
+import { codexLimitPresentations } from "../../../test/limitPresentations";
+import { render } from "../../../test/render";
+import type { SidebarMachine } from "../sidebar/SidebarFolderHeader";
+import { SidebarMachineStrip } from "../sidebar/SidebarMachineStrip";
+import { SidebarNavRailFleetItem } from "../sidebar/SidebarNavRail";
+import { SidebarMenu, SidebarProvider } from "../ui/sidebar";
+import { MachineRows } from "./MachineRows";
+
+const state = vi.hoisted(() => ({
+  machines: [] as readonly SidebarMachine[],
+  machineListeners: new Set<() => void>(),
+  snapshots: new Map<string, HostResourcesSnapshot>(),
+  presentations: new Map() as LimitPresentations,
+  reconnect: vi.fn(async () => {}),
+}));
+
+vi.mock("../../state/server", async (importOriginal) => {
+  const { AsyncResult, Atom } = await import("effect/reactivity");
+  const actual = await importOriginal<typeof import("../../state/server")>();
+  const load = Atom.family((environmentId: string) =>
+    Atom.make(() => {
+      const snapshot = state.snapshots.get(environmentId);
+      return snapshot ? AsyncResult.success(snapshot) : AsyncResult.initial();
+    }),
+  );
+  return {
+    ...actual,
+    serverEnvironment: {
+      ...actual.serverEnvironment,
+      liveHostResources: ({ environmentId }: { environmentId: string }) => load(environmentId),
+    },
+  };
+});
+vi.mock("../../state/presentation", async (importOriginal) => {
+  const { Atom } = await import("effect/reactivity");
+  const actual = await importOriginal<typeof import("../../state/presentation")>();
+  return {
+    ...actual,
+    environmentPresentations: {
+      ...actual.environmentPresentations,
+      presentationsWithProvidersAtom: Atom.make(() => state.presentations),
+    },
+  };
+});
+// Subscribes like the real hook, so a mounted list hears about a later seed.
+vi.mock("../sidebar/useSidebarMachines", async () => {
+  const { useSyncExternalStore } = await import("react");
+  const subscribe = (listener: () => void) => {
+    state.machineListeners.add(listener);
+    return () => void state.machineListeners.delete(listener);
+  };
+  return { useSidebarMachines: () => useSyncExternalStore(subscribe, () => state.machines) };
+});
+vi.mock("../../hooks/useReconnectEnvironment", () => ({
+  useReconnectEnvironment: () => state.reconnect,
+}));
+
+function machine(label: string, overrides: Partial<SidebarMachine> = {}): SidebarMachine {
+  return {
+    environmentId: EnvironmentId.make(label.toLowerCase()),
+    label,
+    machineKind: "server",
+    disconnected: false,
+    availability: "live",
+    enabled: true,
+    lastSeenAt: null,
+    ...overrides,
+  };
+}
+
+const offline = { disconnected: true, availability: "offline" } as const;
+
+function snapshot(diskUsed = 42): HostResourcesSnapshot {
+  return {
+    sampledAt: 0,
+    cpuUtilization: 0.14,
+    cpuCount: 8,
+    availableMemoryBytes: 39,
+    totalMemoryBytes: 100,
+    swap: { totalBytes: 100, availableBytes: 100 },
+    disk: { totalBytes: 100, availableBytes: 100 - diskUsed },
+    uptimeSeconds: 90_000,
+  };
+}
+
+/** Call at the top of each test: seeds the machines and their readings. */
+function seed(machines: readonly SidebarMachine[], disks: Record<string, number> = {}) {
+  state.reconnect.mockClear();
+  state.presentations = new Map();
+  state.machines = machines;
+  state.snapshots = new Map(
+    machines
+      .filter((entry) => entry.availability === "live")
+      .map((entry) => [entry.environmentId, snapshot(disks[entry.label])]),
+  );
+  for (const listener of state.machineListeners) listener();
+}
+
+// Readings are cached per registry, so no test may share one.
+function atoms() {
+  const registry = AtomRegistry.make();
+  return {
+    wrap: (ui: ReactNode) => <RegistryContext value={registry}>{ui}</RegistryContext>,
+    [Symbol.dispose]: () => registry.dispose(),
+  };
+}
+
+it("keeps healthy machines to a quiet line and says that all are normal", async () => {
+  seed([machine("Desk"), machine("Server")]);
+  using store = atoms();
+  await using screen = await render(store.wrap(<MachineRows machines={state.machines} />));
+
+  await expect.element(screen.getByRole("status")).toHaveTextContent("All 2 normal");
+  expect(screen.getByText("CPU 14% · Mem 61% · Disk 42%").elements()).toHaveLength(2);
+  expect(screen.getByRole("meter").elements()).toEqual([]);
+  expect(screen.getByRole("button").elements()).toEqual([]);
+});
+
+it("draws one bar for a usage limit that is running out on a healthy machine", async () => {
+  seed([machine("Desk")]);
+  state.presentations = codexLimitPresentations("2026-11-21T12:00:00.000Z", [
+    { id: "weekly", kind: "weekly", label: "Weekly", usedPercent: 95 },
+  ]);
+  using store = atoms();
+  await using screen = await render(store.wrap(<MachineRows machines={state.machines} />));
+
+  await expect.element(screen.getByRole("status")).toHaveTextContent("1 machine needs attention");
+  expect(screen.getByRole("meter").elements()).toHaveLength(1);
+  await expect
+    .element(screen.getByRole("meter", { name: "Codex Weekly 5% left, critical level" }))
+    .toBeVisible();
+});
+
+it("draws exactly one bar, with icon and text, for a disk at 94%", async () => {
+  seed([machine("Desk"), machine("Server")], { Server: 94 });
+  using store = atoms();
+  await using screen = await render(store.wrap(<MachineRows machines={state.machines} />));
+
+  await expect.element(screen.getByRole("status")).toHaveTextContent("1 machine needs attention");
+  expect(screen.getByRole("meter").elements()).toHaveLength(1);
+  const meter = screen.getByRole("meter", { name: "Disk 6 B free of 100 B, critical level" });
+  await expect.element(meter).toBeVisible();
+  await expect.element(meter).toMatchTextContent("Disk6 B free of 100 B");
+  expect(meter.element().querySelector(".lucide-octagon-alert")).toBeVisible();
+});
+
+it("does not report a switched-off machine, and counts an unanswered one as unchecked", async () => {
+  const off = machine("Laptop", { ...offline, enabled: false });
+  seed([machine("Desk"), off]);
+  using store = atoms();
+  await using screen = await render(store.wrap(<MachineRows machines={state.machines} />));
+  await expect
+    .element(screen.getByRole("status"))
+    .toHaveTextContent("1 machine normal · 1 switched off");
+  await expect.element(screen.getByRole("button", { name: "Switch on" })).toBeVisible();
+
+  seed([machine("Desk"), machine("Server", { availability: "connecting" })]);
+  await screen.rerender(store.wrap(<MachineRows machines={state.machines} />));
+  await expect.element(screen.getByRole("status")).toHaveTextContent("Checking machines…");
+
+  seed([machine("Desk")]);
+  await screen.rerender(store.wrap(<MachineRows machines={state.machines} />));
+  await expect.element(screen.getByRole("status")).toHaveTextContent("1 machine normal");
+});
+
+it("shows every reading behind Details on the page that offers them", async () => {
+  seed([machine("Desk")], { Desk: 94 });
+  using store = atoms();
+  await using screen = await render(store.wrap(<MachineRows machines={state.machines} detailed />));
+  expect(screen.getByRole("meter").elements()).toHaveLength(1);
+
+  const details = screen.getByRole("button", { name: "Details" });
+  await details.click();
+  await expect.element(details).toHaveAttribute("aria-expanded", "true");
+  // CPU, memory, swap and disk, without repeating the disk's exception above them.
+  await expect.poll(() => screen.getByRole("meter").elements().length).toBe(4);
+  await expect.element(screen.getByText("Up 1d 1h")).toBeVisible();
+  expect(await axeViolations(screen.container)).toEqual([]);
+});
+
+it("reaches Reconnect from the rail Machines item by keyboard alone", async () => {
+  seed([machine("Desk"), machine("Server", offline)]);
+  const openPage = vi.fn();
+  using store = atoms();
+  await using screen = await render(
+    store.wrap(
+      <SidebarProvider>
+        <button type="button">Before the rail</button>
+        <SidebarMenu>
+          <SidebarNavRailFleetItem isActive={false} onOpenPage={openPage} />
+        </SidebarMenu>
+      </SidebarProvider>,
+    ),
+  );
+  const trigger = screen.getByRole("button", { name: "Fleet" });
+
+  (screen.getByRole("button", { name: "Before the rail" }).element() as HTMLElement).focus();
+  await userEvent.tab();
+  await expect.element(trigger).toHaveFocus();
+  await expect.element(page.getByText("Fleet", { exact: true })).toBeVisible();
+  await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
+  // The closed rail does not follow machines.
+  expect(state.machineListeners.size).toBe(0);
+  await userEvent.keyboard("{Enter}");
+
+  const popover = page.getByRole("dialog", { name: "Machines" });
+  const reconnect = popover.getByRole("button", { name: "Reconnect" });
+  await expect.element(reconnect).toHaveFocus();
+  await expect.element(reconnect).toHaveAccessibleDescription("Server");
+  expect(state.machineListeners.size).toBeGreaterThan(0);
+  await expect.element(popover.getByRole("status")).toHaveTextContent("1 machine needs attention");
+  expect(await axeViolations(popover.element())).toEqual([]);
+  await userEvent.keyboard("{Enter}");
+  expect(state.reconnect).toHaveBeenCalledExactlyOnceWith("server");
+
+  await userEvent.keyboard("{Escape}");
+  await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
+  await expect.element(trigger).toHaveFocus();
+  expect(openPage).not.toHaveBeenCalled();
+  await expect.poll(() => state.machineListeners.size).toBe(0);
+
+  await userEvent.keyboard("{Enter}");
+  await expect.element(reconnect).toHaveFocus();
+  await userEvent.tab();
+  await userEvent.tab();
+  await expect.element(popover.getByRole("button", { name: "Open machines" })).toHaveFocus();
+  await userEvent.keyboard("{Enter}");
+  expect(openPage).toHaveBeenCalledExactlyOnceWith("machines");
+  await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
+});
+
+it("keeps focus in the popover when a machine comes back and its Reconnect leaves", async () => {
+  seed([machine("Desk"), machine("Server", offline)]);
+  using store = atoms();
+  await using screen = await render(
+    store.wrap(
+      <SidebarProvider>
+        <SidebarMenu>
+          <SidebarNavRailFleetItem isActive={false} onOpenPage={() => {}} />
+        </SidebarMenu>
+      </SidebarProvider>,
+    ),
+  );
+  await screen.getByRole("button", { name: "Fleet" }).click();
+  const popover = page.getByRole("dialog", { name: "Machines" });
+  const reconnect = popover.getByRole("button", { name: "Reconnect" });
+  (reconnect.element() as HTMLElement).focus();
+
+  seed([machine("Desk"), machine("Server")]);
+
+  await expect.element(reconnect).not.toBeInTheDocument();
+  await expect.element(popover.getByRole("status")).toHaveTextContent("All 2 normal");
+  await expect.poll(() => popover.element().contains(document.activeElement)).toBe(true);
+});
+
+it("opens the footer strip's machines in an accessible popover", async () => {
+  seed([machine("Desk"), machine("Server", { ...offline, lastSeenAt: 0 })], { Desk: 85 });
+  using store = atoms();
+  await using screen = await render(store.wrap(<SidebarMachineStrip />));
+  const trigger = screen.getByRole("button", { name: /^Machines:/ });
+  await trigger.click();
+
+  const popover = page.getByRole("dialog", { name: "Machines" });
+  await expect.element(popover.getByRole("status")).toHaveTextContent("2 machines need attention");
+  expect(popover.getByRole("meter").elements()).toHaveLength(1);
+  await expect.element(popover.getByRole("button", { name: "Reconnect" })).toBeVisible();
+  expect(await axeViolations(popover.element())).toEqual([]);
+
+  await userEvent.keyboard("{Escape}");
+  await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
+  await expect.element(trigger).toHaveFocus();
+});

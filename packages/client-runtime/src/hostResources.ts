@@ -8,13 +8,21 @@ import { t, tn } from "@t3tools/shared/i18n";
 
 export type ResourceTone = "default" | "warning" | "error";
 
-const WARNING_FRACTION = 0.8;
-const ERROR_FRACTION = 0.9;
+export interface ResourceThresholds {
+  readonly warning: number;
+  readonly error: number;
+}
 
-export function resourceTone(fraction: number | null): ResourceTone {
+/** The used fraction at which a resource reads as a warning, then as critical. */
+export const RESOURCE_THRESHOLDS: ResourceThresholds = { warning: 0.8, error: 0.9 };
+
+export function resourceTone(
+  fraction: number | null,
+  thresholds: ResourceThresholds = RESOURCE_THRESHOLDS,
+): ResourceTone {
   if (fraction === null) return "default";
-  if (fraction >= ERROR_FRACTION) return "error";
-  return fraction >= WARNING_FRACTION ? "warning" : "default";
+  if (fraction >= thresholds.error) return "error";
+  return fraction >= thresholds.warning ? "warning" : "default";
 }
 
 export interface ResourceMeter {
@@ -58,6 +66,31 @@ export function presentHostResources(snapshot: HostResourcesSnapshot): HostResou
     disk: meter(snapshot.disk),
     uptimeSeconds: snapshot.uptimeSeconds ?? null,
   };
+}
+
+export type MachineResource = "cpu" | "memory" | "swap" | "disk";
+
+export interface MachineException {
+  readonly resource: MachineResource;
+  readonly fraction: number;
+  readonly tone: Exclude<ResourceTone, "default">;
+}
+
+/** The resources that need attention, in a fixed order; empty while the machine is healthy. */
+export function machineExceptions(
+  resources: Pick<HostResourcesView, "cpuFraction" | "memory" | "swap" | "disk">,
+  thresholds: ResourceThresholds = RESOURCE_THRESHOLDS,
+): ReadonlyArray<MachineException> {
+  const readings: ReadonlyArray<readonly [MachineResource, number | null]> = [
+    ["cpu", resources.cpuFraction],
+    ["memory", resources.memory?.fraction ?? null],
+    ["swap", resources.swap?.fraction ?? null],
+    ["disk", resources.disk?.fraction ?? null],
+  ];
+  return readings.flatMap(([resource, fraction]) => {
+    const tone = resourceTone(fraction, thresholds);
+    return fraction === null || tone === "default" ? [] : [{ resource, fraction, tone }];
+  });
 }
 
 /** "12 cores · Load 4.8 · 8.7 · 15"; the load part is left out where the machine has none. */

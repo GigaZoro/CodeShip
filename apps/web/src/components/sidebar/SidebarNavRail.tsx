@@ -7,19 +7,17 @@ import {
   MessagesSquareIcon,
   SettingsIcon,
 } from "lucide-react";
-import {
-  collectLimitPools,
-  nearLimitWindow,
-  tightestLimitWindow,
-} from "@t3tools/shared/usageLimits";
-import { memo, type ReactNode } from "react";
+import { collectLimitPools, nearLimitWindow } from "@t3tools/shared/usageLimits";
+import { memo, useState, type ReactNode } from "react";
 import { useLocation, useNavigate } from "@tanstack/react-router";
 
 import { useUsageLimitNow } from "../../hooks/useUsageNow";
 import { shortcutLabelForCommand } from "../../keybindings";
-import { MachinesGlance } from "../machines/MachineResources";
+import { MachineRows } from "../machines/MachineRows";
 import { primaryServerKeybindingsAtom } from "../../state/server";
 import { THREAD_SIDEBAR_NAV_RAIL_WIDTH } from "../threadSidebarWidth";
+import { Button } from "../ui/button";
+import { Popover, PopoverPopup, PopoverTitle, PopoverTrigger } from "../ui/popover";
 import { ProgressRing } from "../ui/progress-ring";
 import { SidebarMenu, SidebarMenuButton, SidebarMenuItem, useSidebar } from "../ui/sidebar";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
@@ -46,7 +44,6 @@ function SidebarNavRailItem({
   destination,
   icon,
   label,
-  tooltip = label,
   badge,
   isActive,
   onClick,
@@ -54,7 +51,6 @@ function SidebarNavRailItem({
   destination: SidebarNavDestination;
   icon: ReactNode;
   label: string;
-  tooltip?: ReactNode;
   badge?: ReactNode;
   isActive: boolean;
   onClick: () => void;
@@ -76,7 +72,7 @@ function SidebarNavRailItem({
             </SidebarMenuButton>
           }
         />
-        <TooltipPopup side="right">{tooltip}</TooltipPopup>
+        <TooltipPopup side="right">{label}</TooltipPopup>
       </Tooltip>
       {badge}
     </SidebarMenuItem>
@@ -84,90 +80,169 @@ function SidebarNavRailItem({
 }
 
 /**
- * Rings the limit closest to running out once it nears its limit; hover summarizes every
- * provider, click opens Usage.
+ * A rail item whose click, tap or Enter opens a glance with the way to its pages. Hover and
+ * keyboard focus show one line of text.
+ */
+function SidebarNavRailGlanceItem({
+  destination,
+  icon,
+  label,
+  tooltip,
+  isActive,
+  title,
+  actions,
+  children,
+}: {
+  destination: SidebarNavDestination;
+  icon: ReactNode;
+  label: string;
+  tooltip: string;
+  isActive: boolean;
+  title: string;
+  actions: ReadonlyArray<{ usage: string; label: string; onClick: () => void }>;
+  children: ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
+  return (
+    <SidebarMenuItem>
+      <Popover open={open} onOpenChange={setOpen}>
+        <Tooltip disabled={open}>
+          <TooltipTrigger
+            render={
+              <PopoverTrigger
+                render={
+                  <SidebarMenuButton
+                    data-ui-usage={destination}
+                    aria-label={label}
+                    aria-current={isActive ? "page" : undefined}
+                    isActive={isActive}
+                    size="icon"
+                  />
+                }
+              />
+            }
+          >
+            {icon}
+          </TooltipTrigger>
+          <TooltipPopup side="right">{tooltip}</TooltipPopup>
+        </Tooltip>
+        <PopoverPopup side="right" align="end" width="lg">
+          <div className="flex flex-col gap-3">
+            <PopoverTitle>{title}</PopoverTitle>
+            {children}
+            <div
+              data-ui-usage-area="nav-rail"
+              className="flex flex-wrap justify-end gap-2 border-t border-border/60 pt-3"
+            >
+              {actions.map((action) => (
+                <Button
+                  key={action.usage}
+                  data-ui-usage={action.usage}
+                  size="xs"
+                  variant="outline"
+                  onClick={() => {
+                    setOpen(false);
+                    action.onClick();
+                  }}
+                >
+                  {action.label}
+                </Button>
+              ))}
+            </div>
+          </div>
+        </PopoverPopup>
+      </Popover>
+    </SidebarMenuItem>
+  );
+}
+
+/**
+ * Rings the limit closest to running out once it nears its limit; its glance summarizes every
+ * provider and opens Usage.
  */
 export function SidebarNavRailUsageItem({
   isActive,
-  onClick,
+  onOpenUsage,
 }: {
   isActive: boolean;
-  onClick: () => void;
+  onOpenUsage: () => void;
 }) {
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
   const shortcut = shortcutLabelForCommand(keybindings, "usage.open");
   const accounts = useLimitAccounts();
   const now = useUsageLimitNow(undefined, false);
-  const pools = collectLimitPools(accounts, now);
-  const tightest = nearLimitWindow(pools, now);
-  if (!tightest) {
-    return (
-      <SidebarNavRailItem
-        destination="usage"
-        icon={<ChartNoAxesColumnIcon />}
-        label={t("Usage")}
-        tooltip={
-          tightestLimitWindow(pools, now) ? (
-            <UsageLimitsGlance accounts={accounts} shortcut={shortcut} />
-          ) : shortcut ? (
-            t("Usage ({shortcut})", { shortcut })
-          ) : (
-            t("Usage")
-          )
-        }
-        isActive={isActive}
-        onClick={onClick}
-      />
-    );
-  }
-  const { pool, window } = tightest;
+  const tightest = nearLimitWindow(collectLimitPools(accounts, now), now);
+  const label = tightest
+    ? t("Usage: {pool} {window} {percent}% left", {
+        pool: limitPoolLabel(tightest.pool),
+        window: limitWindowLabel(tightest.pool, tightest.window),
+        percent: tightest.window.remainingPercent,
+      })
+    : t("Usage");
   return (
-    <SidebarNavRailItem
+    <SidebarNavRailGlanceItem
       destination="usage"
       icon={
-        <ProgressRing
-          value={window.usedPercent}
-          tone={limitTone(window.remainingPercent)}
-          className="size-4"
-        />
+        tightest ? (
+          <ProgressRing
+            value={tightest.window.usedPercent}
+            tone={limitTone(tightest.window.remainingPercent)}
+            className="size-4"
+          />
+        ) : (
+          <ChartNoAxesColumnIcon />
+        )
       }
-      label={t("Usage: {pool} {window} {percent}% left", {
-        pool: limitPoolLabel(pool),
-        window: limitWindowLabel(pool, window),
-        percent: window.remainingPercent,
-      })}
-      tooltip={<UsageLimitsGlance accounts={accounts} shortcut={shortcut} />}
+      label={label}
+      tooltip={!tightest && shortcut ? t("Usage ({shortcut})", { shortcut }) : label}
       isActive={isActive}
-      onClick={onClick}
-    />
+      title={t("Usage limits")}
+      actions={[{ usage: "open-usage", label: t("Open Usage"), onClick: onOpenUsage }]}
+    >
+      <UsageLimitsGlance accounts={accounts} />
+    </SidebarNavRailGlanceItem>
   );
 }
 
-/** Hover reads each machine's CPU, memory and disk; click opens the group's first page, Monitoring. */
-function SidebarNavRailFleetItem({
+/** Mounted only while the Fleet glance is open, so the closed rail does not follow machines. */
+function FleetMachineRows() {
+  const machines = useSidebarMachines();
+  return <MachineRows machines={machines} />;
+}
+
+/** Its glance reads each machine, and opens the group's pages. */
+export function SidebarNavRailFleetItem({
   isActive,
-  onClick,
+  onOpenPage,
 }: {
   isActive: boolean;
-  onClick: () => void;
+  onOpenPage: (page: "monitoring" | "machines") => void;
 }) {
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
   const shortcut = shortcutLabelForCommand(keybindings, "monitoring.open");
-  const machines = useSidebarMachines();
   return (
-    <SidebarNavRailItem
+    <SidebarNavRailGlanceItem
       destination="fleet"
       icon={<ActivityIcon />}
       label={t("Fleet")}
-      tooltip={
-        <div className="flex flex-col gap-1">
-          <span>{shortcut ? t("Fleet ({shortcut})", { shortcut }) : t("Fleet")}</span>
-          {machines.length > 0 ? <MachinesGlance machines={machines} /> : null}
-        </div>
-      }
+      tooltip={shortcut ? t("Fleet ({shortcut})", { shortcut }) : t("Fleet")}
       isActive={isActive}
-      onClick={onClick}
-    />
+      title={t("Machines")}
+      actions={[
+        {
+          usage: "open-monitoring",
+          label: t("Open Monitoring"),
+          onClick: () => onOpenPage("monitoring"),
+        },
+        {
+          usage: "open-machines",
+          label: t("Open machines"),
+          onClick: () => onOpenPage("machines"),
+        },
+      ]}
+    >
+      <FleetMachineRows />
+    </SidebarNavRailGlanceItem>
   );
 }
 
@@ -222,11 +297,11 @@ export const SidebarNavRail = memo(function SidebarNavRail() {
         <SidebarUpdatePill />
         <SidebarNavRailFleetItem
           isActive={active === "fleet"}
-          onClick={go(() => navigateToRailPage("monitoring"))}
+          onOpenPage={(page) => go(() => navigateToRailPage(page))()}
         />
         <SidebarNavRailUsageItem
           isActive={active === "usage"}
-          onClick={go(() => navigate({ to: "/usage" }))}
+          onOpenUsage={go(() => navigate({ to: "/usage" }))}
         />
         <SidebarNavRailItem
           destination="settings"

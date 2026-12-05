@@ -24,7 +24,7 @@ it.each([
 ] as const)(
   "shows and announces the $tone severity",
   async ({ tone, label, value, valueText, severity, icon }) => {
-    const layouts = ["default", "subgrid", "compact"] as const;
+    const layouts = ["default", "subgrid"] as const;
     await using screen = await render(
       <div className="grid w-56 grid-cols-[auto_minmax(2rem,1fr)_auto] gap-2">
         {layouts.map((layout) => (

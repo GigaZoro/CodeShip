@@ -2,17 +2,15 @@ import { RegistryContext } from "@effect/atom-react";
 import { AtomRegistry } from "effect/reactivity";
 import { minuteTick } from "@t3tools/client-runtime/clock";
 import { UsageLimitsSection } from "../usage/UsageLimits";
-import {
-  DEFAULT_SERVER_SETTINGS,
-  EnvironmentId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-} from "@t3tools/contracts";
+import { DEFAULT_SERVER_SETTINGS, EnvironmentId } from "@t3tools/contracts";
 import { collectLimitAccounts, type LimitPresentations } from "@t3tools/shared/usageLimits";
 import { Profiler } from "react";
 import { expect, it, vi } from "vite-plus/test";
-import { page } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 
+import "~/index.css";
+import { axeViolations } from "../../../test/axe";
+import { codexLimitPresentations } from "../../../test/limitPresentations";
 import { act, fakeTimers, render } from "../../../test/render";
 import { SidebarMenu, SidebarProvider } from "../ui/sidebar";
 import { UsageLimitsGlance } from "../usage/UsageLimitsGlance";
@@ -33,43 +31,15 @@ vi.mock("../../state/presentation", async (importOriginal) => {
 });
 
 function readings(checkedAt: string, resetsAt?: string): LimitPresentations {
-  return new Map([
-    [
-      EnvironmentId.make("desk"),
-      {
-        entry: { target: { label: "Desk" } },
-        serverConfig: {
-          providers: [
-            {
-              instanceId: ProviderInstanceId.make("codex"),
-              driver: ProviderDriverKind.make("codex"),
-              enabled: true,
-              installed: true,
-              version: null,
-              status: "ready",
-              auth: { status: "authenticated" },
-              checkedAt,
-              models: [],
-              slashCommands: [],
-              skills: [],
-              usageLimits: {
-                checkedAt,
-                windows: [
-                  {
-                    id: "primary",
-                    kind: "session",
-                    label: "5-hour",
-                    usedPercent: 90,
-                    ...(resetsAt === undefined ? {} : { resetsAt }),
-                  },
-                  { id: "weekly", kind: "weekly", label: "Weekly", usedPercent: 80 },
-                ],
-              },
-            },
-          ],
-        },
-      },
-    ],
+  return codexLimitPresentations(checkedAt, [
+    {
+      id: "primary",
+      kind: "session",
+      label: "5-hour",
+      usedPercent: 90,
+      ...(resetsAt === undefined ? {} : { resetsAt }),
+    },
+    { id: "weekly", kind: "weekly", label: "Weekly", usedPercent: 80 },
   ]);
 }
 
@@ -85,7 +55,7 @@ it.each(["timer", "focus", "visibilitychange"] as const)(
       <SidebarProvider>
         <SidebarMenu>
           <Profiler id="usage" onRender={rendered}>
-            <SidebarNavRailUsageItem isActive={false} onClick={() => {}} />
+            <SidebarNavRailUsageItem isActive={false} onOpenUsage={() => {}} />
           </Profiler>
         </SidebarMenu>
       </SidebarProvider>,
@@ -112,6 +82,44 @@ it.each(["timer", "focus", "visibilitychange"] as const)(
     expect(rendered).toHaveBeenCalledTimes(1);
   },
 );
+
+it("the Usage rail item opens a focused popover that reaches Usage and closes on Escape", async () => {
+  state.presentations = readings("2026-11-21T12:00:00.000Z");
+  const openUsage = vi.fn();
+  await using screen = await render(
+    <SidebarProvider>
+      <button type="button">Before the rail</button>
+      <SidebarMenu>
+        <SidebarNavRailUsageItem isActive={false} onOpenUsage={openUsage} />
+      </SidebarMenu>
+    </SidebarProvider>,
+    { router: "/projects" },
+  );
+  const trigger = screen.getByRole("button", { name: /^Usage:.*% left/ });
+
+  (screen.getByRole("button", { name: "Before the rail" }).element() as HTMLElement).focus();
+  await userEvent.tab();
+  await expect.element(trigger).toHaveFocus();
+  await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
+  await userEvent.keyboard("{Enter}");
+
+  const popover = page.getByRole("dialog", { name: "Usage limits" });
+  await expect.element(popover.getByText("20% left")).toBeVisible();
+  const open = popover.getByRole("button", { name: "Open Usage" });
+  await expect.element(open).toHaveFocus();
+  expect(await axeViolations(popover.element())).toEqual([]);
+
+  await userEvent.keyboard("{Escape}");
+  await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
+  await expect.element(trigger).toHaveFocus();
+  expect(openUsage).not.toHaveBeenCalled();
+
+  await userEvent.keyboard("{Enter}");
+  await expect.element(open).toHaveFocus();
+  await userEvent.keyboard("{Enter}");
+  expect(openUsage).toHaveBeenCalledOnce();
+  await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
+});
 
 it("an open Usage glance with no future reset does not subscribe to minute ticks", async () => {
   const checkedAt = "2026-11-21T12:00:00.000Z";

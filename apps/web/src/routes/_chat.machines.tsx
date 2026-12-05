@@ -1,6 +1,6 @@
 import { createFileRoute } from "@tanstack/react-router";
 
-import { MachineResourcesCard } from "../components/machines/MachineResources";
+import { MachineRows } from "../components/machines/MachineRows";
 import { useSidebarMachines } from "../components/sidebar/useSidebarMachines";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "../components/ui/empty";
 import { SidebarInset } from "../components/ui/sidebar";
@@ -27,7 +27,7 @@ function MachinesRoute() {
         </WorkspaceBreadcrumb>
       </WorkspacePageHeader>
       <div className="min-h-0 flex-1 overflow-y-auto scrollbar-gutter-both px-4 py-6 sm:px-8">
-        <div className="mx-auto w-full max-w-5xl">
+        <div className="mx-auto w-full max-w-3xl">
           {machines.length === 0 ? (
             <Empty>
               <EmptyHeader>
@@ -38,11 +38,12 @@ function MachinesRoute() {
               </EmptyHeader>
             </Empty>
           ) : (
-            <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-2">
-              {machines.map((machine) => (
-                <MachineResourcesCard key={machine.environmentId} machine={machine} />
-              ))}
-            </div>
+            <section
+              aria-label={t("Machines")}
+              className="rounded-xl border bg-card p-4 text-card-foreground"
+            >
+              <MachineRows machines={machines} detailed />
+            </section>
           )}
         </div>
       </div>

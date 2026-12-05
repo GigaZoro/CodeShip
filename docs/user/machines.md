@@ -1,17 +1,28 @@
 # Machine resources
 
-Open **Fleet** from the bottom of the sidebar rail, then the **Machines** tab, or **Open machines** from the command palette. On mobile, open
-**Settings** and choose **Machines** at the top.
+Open **Fleet** from the bottom of the sidebar rail, then **Open machines**, or choose **Open
+machines** from the command palette. On mobile, open **Settings** and choose **Machines** at the
+top.
 
-**Machines** shows each machine you are connected to, this one first: CPU use with its core count
-and 1, 5 and 15 minute load averages, memory, swap, free disk space and how long the machine has been
-up. Hover **Fleet** in the rail for CPU, memory and disk on every machine without leaving your
-thread.
+On web and desktop, **Fleet** in the rail and the machine badges at the bottom of the sidebar list
+every machine without leaving your thread, and the **Machines** page shows the same list. A healthy
+machine is one line with its CPU, memory and disk use and how many of its threads are working or
+need you, and the list starts with **All N normal** (**1 machine normal** with one machine). Only
+what is out of the ordinary gets more:
 
-Values refresh every 5 seconds while the page or the hover summary is on screen, and machines are
-not asked otherwise. A value turns amber at 80% and red at 90%.
+- A bar for CPU, memory, swap or disk use at 80% or higher: amber, and red from 90%.
+- A bar for a usage limit that is close to running out.
+- For a machine that is offline, when it was last seen and **Reconnect**, or **Switch on** if you
+  switched it off. A switched-off machine does not count as needing attention.
+
+On the **Machines** page, **Details** under a machine shows all its readings: CPU use with its core
+count and 1, 5 and 15 minute load averages, memory, swap, free disk space and how long it has been
+up. On mobile, **Machines** shows these readings for each machine, this one first.
+
+Values refresh every 5 seconds while the page or one of these lists is on screen, and machines are
+not asked otherwise.
 
 Disk space is for the drive that holds the machine's T3 home, where its worktrees live. Windows
 machines show no load average or swap. A machine running an older T3.CodeShip shows only CPU
-and memory until it is updated. An offline machine shows when it was last seen and a button to
-reconnect it.
+and memory until it is updated. On mobile too, a value turns amber at 80% and red at 90%, and an
+offline machine shows when it was last seen and a button to reconnect it.

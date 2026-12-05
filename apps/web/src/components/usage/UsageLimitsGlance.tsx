@@ -47,21 +47,17 @@ export function limitWindowLabel(pool: LimitPool, window: LimitPoolWindow): stri
   );
 }
 
-/** Remaining quota per provider window, pooled across accounts, for a hover summary. */
-export function UsageLimitsGlance({
-  accounts,
-  shortcut = null,
-}: {
-  readonly accounts: readonly LimitAccount[];
-  readonly shortcut?: string | null;
-}) {
+/** Remaining quota per provider window, pooled across accounts, for the rail popover. */
+export function UsageLimitsGlance({ accounts }: { readonly accounts: readonly LimitAccount[] }) {
   const now = useUsageLimitNow(undefined, false);
-  const pools = collectLimitPools(accounts, now);
+  // Accounts whose limits could not be read are explained on the Usage page.
+  const pools = collectLimitPools(accounts, now).filter((pool) => pool.windows.length > 0);
+  if (pools.length === 0) {
+    return <p className="text-xs text-muted-foreground">{t("No usage limits reported yet.")}</p>;
+  }
   return (
-    <div className="flex w-64 max-w-full flex-col gap-2.5 py-1">
+    <div className="flex min-w-0 flex-col gap-2.5 text-xs">
       {pools.map((pool) => {
-        // Accounts whose limits could not be read are explained on the Usage page.
-        if (pool.windows.length === 0) return null;
         const label = limitPoolLabel(pool);
         return (
           <section key={pool.driver} className="flex min-w-0 flex-col gap-1">
@@ -106,9 +102,6 @@ export function UsageLimitsGlance({
           </section>
         );
       })}
-      <p className="border-t border-border/60 pt-1.5 text-muted-foreground">
-        {shortcut ? t("Click for details ({shortcut})", { shortcut }) : t("Click for details")}
-      </p>
     </div>
   );
 }
