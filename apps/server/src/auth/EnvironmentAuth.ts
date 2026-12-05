@@ -1758,15 +1758,16 @@ export const make = Effect.gen(function* () {
         : { peerEnvironmentId: session.peerEnvironmentId }),
     });
     // A legacy token renews in place, so threads its link started and a renewal whose answer was
-    // lost keep working; a session older releases left behind a revoked one stays ended.
+    // lost keep working. Only the latest session of its client may: an older one, which releases
+    // before v2026.1202.4 left live on renewing, cannot be told apart from a revoked link's.
     if (
       SessionStore.isLegacyPeerLinkSession(session) &&
-      (yield* sessions
-        .laterSessionRevoked(session.sessionId)
+      !(yield* sessions
+        .isLatestOfItsClient(session.sessionId)
         .pipe(Effect.mapError((cause) => new ServerAuthSessionTokenIssueError({ cause }))))
     ) {
       return yield* new ServerAuthInvalidCredentialError({
-        diagnostic: "This linked environment's link was revoked after this session.",
+        diagnostic: "A later session replaced this linked environment's session.",
       });
     }
     const expiresAt = yield* renewPeerLinkSession(session.sessionId, session.expiresAt);
