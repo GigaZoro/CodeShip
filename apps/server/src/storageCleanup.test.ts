@@ -399,6 +399,7 @@ const getCleanupTemplateRepo = (
   command: (
     cwd: string,
     args: string[],
+    env?: Record<string, string>,
   ) => Effect.Effect<{ readonly stdout: string }, GitCommandError>,
   managedLayout: boolean,
 ) =>
@@ -417,7 +418,8 @@ const getCleanupTemplateRepo = (
     const templateRepo = NodePath.join(root, "repo");
     const templateWorktree = NodePath.join(root, "feature");
     yield* fs.makeDirectory(templateRepo, { recursive: true });
-    yield* command(templateRepo, ["init", "-b", "main"]);
+    // The oversized checkpoint fixture writes packed-refs directly.
+    yield* command(templateRepo, ["init", "-b", "main"], { GIT_DEFAULT_REF_FORMAT: "files" });
     yield* command(templateRepo, ["config", "user.email", "cleanup@example.test"]);
     yield* command(templateRepo, ["config", "user.name", "Cleanup test"]);
     yield* fs.writeFileString(`${templateRepo}/tracked.txt`, "original\n");
@@ -454,8 +456,8 @@ const cleanupFixture = (
     const config = yield* ServerConfig.ServerConfig;
     const git = yield* GitVcsDriver.GitVcsDriver;
     const repo = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({ prefix: "cleanup-repo-" }));
-    const command = (cwd: string, args: string[]) =>
-      git.execute({ operation: "cleanup-test", cwd, args });
+    const command = (cwd: string, args: string[], env?: Record<string, string>) =>
+      git.execute({ operation: "cleanup-test", cwd, args, ...(env === undefined ? {} : { env }) });
     const template = yield* getCleanupTemplateRepo(fs, command, managedLayout);
     yield* fs.copy(template.repo, repo, { overwrite: true });
     yield* fs.makeDirectory(config.worktreesDir, { recursive: true });
@@ -1048,49 +1050,32 @@ describe("checkpoint ref cleanup", () => {
     ),
   );
 
-  // 12,283 checkpoint ref names overflow Git's default output; the test seeds 32.
-  const CHECKPOINT_REFS_OVER_DEFAULT_OUTPUT = 12_283;
-  const SCALED_CHECKPOINT_REFS = 32;
-  it.live("cleans more checkpoint refs than default git output holds", () =>
+  it.live("cleans checkpoint refs listed past Git's default output cap", () =>
     runCleanupTest(
       Effect.gen(function* () {
-        const { service, repo, addThread, listRefs } = yield* checkpointCleanupFixture();
-        const git = yield* GitVcsDriver.GitVcsDriver;
-        const prefix = (yield* addThread("many-checkpoints", { deleted: true }))[0]!.slice(0, -1);
-        yield* git.execute({
-          operation: "cleanup-test.seed-checkpoints",
-          cwd: repo,
-          args: ["update-ref", "--stdin"],
-          stdin: Array.from(
-            { length: SCALED_CHECKPOINT_REFS },
-            (_, ordinal) => `update ${prefix}${ordinal} HEAD\n`,
-          ).join(""),
-        });
+        const { service, fs, repo, command, addThread, listRefs } =
+          yield* checkpointCleanupFixture();
+        const ownedRefs = yield* addThread("many-checkpoints", { deleted: true });
+        // Pack the filler in one write to avoid thousands of loose ref locks. Its encoded
+        // legacy ref names sort before all owned refs, including the owned legacy ref.
+        const unrelatedRefs = Array.from({ length: 12_283 }, (_, ordinal) =>
+          legacyCheckpointRef("Unrelated-checkpoint-output-regression-scope", ordinal),
+        ).sort();
+        const head = (yield* command(repo, ["rev-parse", "HEAD"])).stdout.trim();
+        yield* command(repo, ["pack-refs", "--all"]);
+        const packedRefsPath = NodePath.join(repo, ".git", "packed-refs");
+        const existingRefs = (yield* fs.readFileString(packedRefsPath)).replace(/^#.*\n/, "");
+        yield* fs.writeFileString(
+          packedRefsPath,
+          existingRefs + unrelatedRefs.map((ref) => `${head} ${ref}\n`).join(""),
+        );
+        const listing = Buffer.from(`${(yield* listRefs()).join("\n")}\n`);
+        for (const ref of ownedRefs) {
+          expect(listing.indexOf(`${ref}\n`), ref).toBeGreaterThanOrEqual(DEFAULT_MAX_OUTPUT_BYTES);
+        }
         yield* service.runNow;
-        expect(yield* listRefs()).toEqual([]);
-      }).pipe(
-        Effect.provideServiceEffect(
-          GitVcsDriver.GitVcsDriver,
-          Effect.map(GitVcsDriver.GitVcsDriver, (git) => ({
-            ...git,
-            execute: (input) =>
-              git.execute(
-                input.operation === "StorageCleanup.listCheckpointRefs"
-                  ? // Scaled down with the ref count, so an omitted or undersized cap still truncates.
-                    {
-                      ...input,
-                      maxOutputBytes: Math.floor(
-                        ((input.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES) *
-                          SCALED_CHECKPOINT_REFS) /
-                          CHECKPOINT_REFS_OVER_DEFAULT_OUTPUT,
-                      ),
-                    }
-                  : input,
-              ),
-          })),
-        ),
-        Effect.provide(Sqlite.layerMemory),
-      ),
+        expect(yield* listRefs()).toEqual(unrelatedRefs);
+      }).pipe(Effect.provide(Sqlite.layerMemory)),
     ),
   );
 });
