@@ -225,7 +225,8 @@ export class PeerLinks extends Context.Service<
     ) => Effect.Effect<void>;
     /**
      * Records that the peer answered 401 to `token`: it no longer accepts this link. False, and
-     * nothing recorded, when the link has renewed past `token` since, so the caller asks again.
+     * nothing recorded, when the link has renewed or been linked again since, so the caller asks
+     * again.
      */
     readonly recordRejected: (
       environmentId: EnvironmentId,
@@ -1140,13 +1141,15 @@ const make = Effect.gen(function* () {
             return false;
           }
           const now = yield* DateTime.now;
-          yield* sql`
+          // Linking again replaces the row outside the lock: latch only the link that was refused.
+          const latched = yield* sql`
             UPDATE peer_environment_links
             SET rejected_at = ${DateTime.formatIso(now)},
                 last_error = ${"The linked environment no longer accepts this link. Link it again with a new pairing code."}
-            WHERE environment_id = ${environmentId}
+            WHERE environment_id = ${environmentId} AND secret_name = ${row.value.secret_name}
+            RETURNING environment_id
           `;
-          return true;
+          return latched.length > 0;
         }),
       );
     },

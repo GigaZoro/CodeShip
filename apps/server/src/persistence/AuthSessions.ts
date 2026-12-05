@@ -142,8 +142,8 @@ export class AuthSessionRepository extends Context.Service<
     readonly getProofKeyThumbprint: (
       input: GetAuthSessionByIdInput,
     ) => Effect.Effect<Option.Option<string>, AuthSessionRepositoryError>;
-    /** Whether a session for the same subject, method and client label, issued after this one, was revoked. */
-    readonly hasLaterRevokedForClient: (
+    /** Whether a session for the same subject, method and client label was issued after this one, revoked or not. */
+    readonly hasLaterForClient: (
       input: GetAuthSessionByIdInput,
     ) => Effect.Effect<boolean, AuthSessionRepositoryError>;
     readonly revokeByProofKey: (
@@ -381,7 +381,7 @@ export const make = Effect.gen(function* () {
       `,
   });
 
-  const laterRevokedForClientRows = SqlSchema.findAll({
+  const laterForClientRows = SqlSchema.findAll({
     Request: GetAuthSessionByIdInput,
     Result: Schema.Struct({ sessionId: AuthSessionId }),
     execute: ({ sessionId }) =>
@@ -393,7 +393,6 @@ export const make = Effect.gen(function* () {
           AND later.method = own.method
           AND later.client_label IS own.client_label
           AND later.issued_at > own.issued_at
-          AND later.revoked_at IS NOT NULL
         WHERE own.session_id = ${sessionId}
         LIMIT 1
       `,
@@ -559,15 +558,13 @@ export const make = Effect.gen(function* () {
       Effect.map((rows) => rows.length > 0),
     );
 
-  const hasLaterRevokedForClient: AuthSessionRepository["Service"]["hasLaterRevokedForClient"] = (
-    input,
-  ) =>
-    laterRevokedForClientRows(input).pipe(
+  const hasLaterForClient: AuthSessionRepository["Service"]["hasLaterForClient"] = (input) =>
+    laterForClientRows(input).pipe(
       NodeSqliteClient.readOnly,
       Effect.mapError(
         toPersistenceSqlOrDecodeError(
-          "AuthSessionRepository.hasLaterRevokedForClient:query",
-          "AuthSessionRepository.hasLaterRevokedForClient:decodeRows",
+          "AuthSessionRepository.hasLaterForClient:query",
+          "AuthSessionRepository.hasLaterForClient:decodeRows",
           { sessionId: input.sessionId },
         ),
       ),
@@ -634,7 +631,7 @@ export const make = Effect.gen(function* () {
     revokeAllExcept,
     setLastConnectedAt,
     getProofKeyThumbprint,
-    hasLaterRevokedForClient,
+    hasLaterForClient,
     revokeByProofKey,
   } satisfies AuthSessionRepository["Service"];
 });

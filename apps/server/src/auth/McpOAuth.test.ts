@@ -223,9 +223,9 @@ const pairOutdatedLink = Effect.gen(function* () {
       const payload = base64UrlEncode(edit(base64UrlDecodeUtf8(token.split(".")[0]!)));
       return `${payload}.${yield* by.sign(payload)}`;
     });
-  const pair = (peerLink: boolean) =>
+  const pair = (peerLink: boolean, label = "T3.CodeShip · Laptop") =>
     auth.issueMcpClientSession({
-      label: "T3.CodeShip · Laptop",
+      label,
       access: "auto",
       peerLink,
       peerEnvironmentId: EnvironmentId.make("environment-laptop"),
@@ -261,8 +261,10 @@ const pairOutdatedLink = Effect.gen(function* () {
 it.effect("renews a link paired before v2026.1202.4 in place, as a current, revocable token", () =>
   Effect.gen(function* () {
     const { auth, pair, link, outdated, authenticate, exchange } = yield* pairOutdatedLink;
-    const independent = yield* pair(true);
-    const ordinary = yield* pair(false);
+    // Sessions of other clients, issued later, leave the link its renewal.
+    yield* TestClock.adjust(Duration.hours(1));
+    const independent = yield* pair(true, "T3.CodeShip · Desktop");
+    const ordinary = yield* pair(false, "Claude Code");
     const before = yield* auth.listSessions();
 
     const renewed = yield* exchange(outdated);
@@ -273,7 +275,8 @@ it.effect("renews a link paired before v2026.1202.4 in place, as a current, revo
       rtc: "auto",
     });
     expect(renewed.scope.split(" ")).toEqual([...mcpClientScopes("auto")]);
-    expect(renewed.expires_in).toBe(30 * 24 * 60 * 60);
+    // Its session's deadline, 30 days from pairing, an hour ago.
+    expect(renewed.expires_in).toBe(30 * 24 * 60 * 60 - 60 * 60);
     const current = yield* authenticate(renewed.access_token);
     expect(current).toMatchObject({
       label: "T3.CodeShip · Laptop",
@@ -304,18 +307,21 @@ it.effect("renews a link paired before v2026.1202.4 in place, as a current, revo
 );
 
 it.effect(
-  "keeps a link revoked when an older session of it, from before v2026.1202.4, asks to renew",
+  "renews no older session of a link from before v2026.1202.4, before or after its revocation",
   () =>
     Effect.gen(function* () {
       const { auth, pair, outdated, exchange } = yield* pairOutdatedLink;
       // Releases before v2026.1202.4 renewed a link into a new session and left the old one live.
       yield* TestClock.adjust(Duration.hours(1));
       const renewedThen = yield* pair(true);
+
+      expect(yield* exchange(outdated).pipe(Effect.flip)).toMatchObject({
+        error: "invalid_grant",
+      });
       yield* auth.revokeSession(renewedThen.sessionId);
-
-      const refused = yield* exchange(outdated).pipe(Effect.flip);
-
-      expect(refused).toMatchObject({ error: "invalid_grant" });
+      expect(yield* exchange(outdated).pipe(Effect.flip)).toMatchObject({
+        error: "invalid_grant",
+      });
     }).pipe(Effect.provide(layerRenewal(() => Effect.void))),
 );
 

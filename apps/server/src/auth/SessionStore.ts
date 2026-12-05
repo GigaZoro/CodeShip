@@ -473,11 +473,12 @@ export class SessionStore extends Context.Service<
       options?: { readonly acceptLegacyPeerLink?: boolean },
     ) => Effect.Effect<VerifiedSession, SessionCredentialError>;
     /**
-     * Whether a session for the same client, issued after this one, was revoked. Releases before
-     * v2026.1202.4 renewed a link into a new session and left the old one live, so revoking the
-     * link revoked only its latest session: an older one must not outlive that revocation.
+     * Whether no session for the same client was issued after this one, revoked ones included.
+     * Releases before v2026.1202.4 renewed a link into a new session and left the old one live, so
+     * only the latest of them is the link's grant; an older one cannot be tied to a link that is
+     * still granted, and must not renew.
      */
-    readonly laterSessionRevoked: (
+    readonly isLatestOfItsClient: (
       sessionId: AuthSessionId,
     ) => Effect.Effect<boolean, SessionCredentialInternalError>;
     /**
@@ -1021,10 +1022,11 @@ const make = Effect.gen(function* () {
     },
   );
 
-  const laterSessionRevoked: SessionStore["Service"]["laterSessionRevoked"] = (sessionId) =>
-    authSessions.hasLaterRevokedForClient({ sessionId }).pipe(
+  const isLatestOfItsClient: SessionStore["Service"]["isLatestOfItsClient"] = (sessionId) =>
+    authSessions.hasLaterForClient({ sessionId }).pipe(
+      Effect.map((later) => !later),
       Effect.mapError((cause) => new SessionCredentialVerificationError({ sessionId, cause })),
-      Effect.withSpan("SessionStore.laterSessionRevoked"),
+      Effect.withSpan("SessionStore.isLatestOfItsClient"),
     );
 
   const extend: SessionStore["Service"]["extend"] = Effect.fn("SessionStore.extend")(
@@ -1435,7 +1437,7 @@ const make = Effect.gen(function* () {
     legacyCookieName,
     issue,
     reissuePeerLinkToken,
-    laterSessionRevoked,
+    isLatestOfItsClient,
     renew,
     extend,
     verify,
