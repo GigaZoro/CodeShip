@@ -638,7 +638,7 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
               yield* session.ensureThread({ threadId, modelSelection, runtimePolicy });
             }),
           ).pipe(Effect.flip);
-          const target = agentVersion === "1.4.5" ? ">=1.5.12 <2" : "1.5.1 or newer";
+          const target = agentVersion === "1.4.5" ? ">=1.5.22 <2" : "1.5.1 or newer";
           const message = `Antigravity ${agentVersion} ${expected}. Update the Antigravity executable at ${old.executablePath} to ${target}, then retry.`;
           expect(knownProviderFailureMessage(error)).toBe(message);
           expect((yield* h.refresh().pipe(Effect.flip)).detail).toBe(message);
@@ -940,12 +940,23 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
       }),
   );
 
-  const QUOTA_REPORT_152 = [
-    "### Quota Limits",
-    "- **Gemini Models**",
-    "  - **Five Hour Limit Remaining:** 80% remaining",
-    "  - **Weekly Limit Remaining:** 90% remaining",
-  ].join("\n");
+  const USAGE_JSON = JSON.stringify({
+    status: "SUCCESS",
+    command: {
+      name: "usage",
+      data: {
+        groups: [
+          {
+            name: "Gemini Models",
+            buckets: [
+              { id: "gemini-5h", window: "5h", remaining_fraction: 0.8 },
+              { id: "gemini-weekly", window: "weekly", remaining_fraction: 0.9 },
+            ],
+          },
+        ],
+      },
+    },
+  });
 
   const makeManagedAntigravityInstallation = Effect.fn("makeManagedAntigravityInstallation")(
     function* (baseDir: string) {
@@ -966,7 +977,7 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
         path.join(versionDir, ".install-complete.json"),
         JSON.stringify({
           releaseId,
-          version: "1.5.2",
+          version: "1.5.25",
           executable: { name: executableName, bytes: 4 },
         }),
       );
@@ -981,14 +992,63 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
     },
   );
 
-  const makeQuotaSpawner = (
-    onQuotaLaunch: (context: { readonly attempt: number }) => {
-      readonly beforeInitialize?: Effect.Effect<void>;
-      readonly report?: string;
+  // Sign-out runs over ACP: the runtime advertises logout, then answers it.
+  const makeSignOutRuntime = Effect.fn("makeSignOutRuntime")(function* () {
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder();
+    const stdout = yield* Queue.unbounded<Uint8Array, Cause.Done>();
+    const exited = yield* Deferred.make<ChildProcessSpawner.ExitCode>();
+    const close = Queue.end(stdout).pipe(
+      Effect.ignore,
+      Effect.andThen(Deferred.succeed(exited, ChildProcessSpawner.ExitCode(0))),
+      Effect.asVoid,
+    );
+    yield* Effect.addFinalizer(() => close);
+    const reply = (id: unknown, result: unknown) =>
+      Queue.offer(stdout, encoder.encode(`${JSON.stringify({ jsonrpc: "2.0", id, result })}\n`));
+    let buffer = "";
+    const stdin = Sink.forEach<Uint8Array, void, never, never>((chunk) =>
+      Effect.gen(function* () {
+        buffer += decoder.decode(chunk, { stream: true });
+        const lines = buffer.split("\n");
+        buffer = lines.pop() ?? "";
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          const message = JSON.parse(line) as { readonly id?: number; readonly method?: string };
+          if (message.method === "initialize") {
+            yield* reply(message.id, {
+              protocolVersion: 1,
+              agentInfo: { name: "antigravity-acp", version: "1.5.25" },
+              agentCapabilities: { auth: { logout: {} } },
+              authMethods: [{ id: "oauth-personal", name: "Log in with Google" }],
+            });
+          } else if (message.method === "logout") {
+            yield* reply(message.id, {});
+          }
+        }
+      }),
+    );
+    return ChildProcessSpawner.makeHandle({
+      pid: ChildProcessSpawner.ProcessId(300),
+      exitCode: Deferred.await(exited),
+      isRunning: Deferred.isDone(exited).pipe(Effect.map((done) => !done)),
+      kill: () => close,
+      stdin,
+      stdout: Stream.fromQueue(stdout),
+      stderr: Stream.empty,
+      all: Stream.empty,
+      getInputFd: () => Sink.drain,
+      getOutputFd: () => Stream.empty,
+      unref: Effect.succeed(Effect.void),
+    });
+  });
+
+  const makeUsageSpawner = (
+    onUsageRead: (context: { readonly attempt: number }) => {
+      readonly beforeExit?: Effect.Effect<void>;
     },
   ) => {
     const encoder = new TextEncoder();
-    const decoder = new TextDecoder();
     let attempts = 0;
     let active = 0;
     let maxConcurrent = 0;
@@ -1014,119 +1074,28 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
               unref: Effect.succeed(Effect.void),
             });
           }
+          if (command.args.join(" ") !== "usage --json") return yield* makeSignOutRuntime();
           attempts++;
           active++;
           maxConcurrent = Math.max(maxConcurrent, active);
-          const behavior = onQuotaLaunch({ attempt: attempts });
-          const stdout = yield* Queue.unbounded<Uint8Array, Cause.Done>();
-          const exited = yield* Deferred.make<ChildProcessSpawner.ExitCode>();
-          const scope = yield* Effect.scope;
+          const behavior = onUsageRead({ attempt: attempts });
           let released = false;
           const release = Effect.sync(() => {
             if (released) return;
             released = true;
             active--;
           });
-          yield* Effect.addFinalizer(() =>
-            release.pipe(
-              Effect.andThen(Queue.end(stdout).pipe(Effect.ignore)),
-              Effect.andThen(
-                Deferred.succeed(exited, ChildProcessSpawner.ExitCode(0)).pipe(Effect.ignore),
-              ),
-            ),
-          );
-          const send = (payload: unknown) =>
-            Queue.offer(stdout, encoder.encode(`${JSON.stringify(payload)}\n`)).pipe(Effect.asVoid);
-          let buffer = "";
-          const handleMessage = (rawLine: string) =>
-            Effect.gen(function* () {
-              const message = JSON.parse(rawLine) as {
-                readonly id?: number;
-                readonly method?: string;
-              };
-              if (message.method === "initialize") {
-                if (behavior.beforeInitialize) yield* behavior.beforeInitialize;
-                yield* send({
-                  jsonrpc: "2.0",
-                  id: message.id,
-                  result: {
-                    protocolVersion: 1,
-                    agentInfo: { name: "antigravity-acp", version: "1.5.2" },
-                    agentCapabilities: {
-                      loadSession: true,
-                      sessionCapabilities: { resume: {} },
-                      auth: { logout: {} },
-                    },
-                    authMethods: [{ id: "oauth-personal", name: "Log in with Google" }],
-                  },
-                });
-              } else if (
-                message.method === "authenticate" ||
-                message.method === "auth/login" ||
-                message.method === "logout"
-              ) {
-                yield* send({ jsonrpc: "2.0", id: message.id, result: {} });
-              } else if (message.method === "session/new") {
-                yield* send({
-                  jsonrpc: "2.0",
-                  id: message.id,
-                  result: { sessionId: "quota-session" },
-                });
-                yield* send({
-                  jsonrpc: "2.0",
-                  method: "session/update",
-                  params: {
-                    sessionId: "quota-session",
-                    update: {
-                      sessionUpdate: "available_commands_update",
-                      availableCommands: [{ name: "usage", description: "Usage" }],
-                    },
-                  },
-                });
-              } else if (message.method === "session/prompt") {
-                yield* send({
-                  jsonrpc: "2.0",
-                  method: "session/update",
-                  params: {
-                    sessionId: "quota-session",
-                    update: {
-                      sessionUpdate: "agent_message_chunk",
-                      content: { type: "text", text: behavior.report ?? QUOTA_REPORT_152 },
-                    },
-                  },
-                });
-                yield* send({
-                  jsonrpc: "2.0",
-                  id: message.id,
-                  result: { stopReason: "end_turn" },
-                });
-              }
-            });
-          const stdin = Sink.forEach<Uint8Array, void, never, never>((chunk) =>
-            Effect.gen(function* () {
-              buffer += decoder.decode(chunk, { stream: true });
-              const lines = buffer.split("\n");
-              buffer = lines.pop() ?? "";
-              for (const line of lines) {
-                const trimmed = line.trim();
-                if (!trimmed) continue;
-                yield* handleMessage(trimmed).pipe(Effect.ignore, Effect.forkIn(scope));
-              }
-            }),
-          );
+          yield* Effect.addFinalizer(() => release);
           return ChildProcessSpawner.makeHandle({
             pid: ChildProcessSpawner.ProcessId(200 + attempts),
-            exitCode: Deferred.await(exited),
-            isRunning: Deferred.isDone(exited).pipe(Effect.map((done) => !done)),
-            kill: () =>
-              release.pipe(
-                Effect.andThen(Queue.end(stdout).pipe(Effect.ignore)),
-                Effect.andThen(
-                  Deferred.succeed(exited, ChildProcessSpawner.ExitCode(0)).pipe(Effect.ignore),
-                ),
-              ),
-            stdin,
-            stdout: Stream.fromQueue(stdout),
+            exitCode: (behavior.beforeExit ?? Effect.void).pipe(
+              Effect.andThen(release),
+              Effect.as(ChildProcessSpawner.ExitCode(0)),
+            ),
+            isRunning: Effect.sync(() => !released),
+            kill: () => release,
+            stdin: Sink.drain,
+            stdout: Stream.make(encoder.encode(USAGE_JSON)),
             stderr: Stream.empty,
             all: Stream.empty,
             getInputFd: () => Sink.drain,
@@ -1217,15 +1186,15 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
   };
 
   it.effect(
-    "does not cache timed-out quota probes and retries immediately on the next refresh",
+    "does not cache timed-out usage reads and retries immediately on the next refresh",
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-retry-" });
         const installation = yield* makeManagedAntigravityInstallation(baseDir);
         const attempt1Started = yield* Deferred.make<void>();
-        const fake = makeQuotaSpawner(({ attempt }) => ({
-          beforeInitialize:
+        const fake = makeUsageSpawner(({ attempt }) => ({
+          beforeExit:
             attempt === 1
               ? Deferred.succeed(attempt1Started, undefined).pipe(Effect.andThen(Effect.never))
               : Effect.void,
@@ -1247,7 +1216,7 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
 
         const firstRefresh = yield* instance.snapshot.refreshUsage!.pipe(Effect.forkChild);
         yield* Deferred.await(attempt1Started);
-        yield* TestClock.adjust("91 seconds");
+        yield* TestClock.adjust("31 seconds");
         yield* Fiber.join(firstRefresh);
 
         const failedSnapshot = yield* instance.snapshot.getSnapshot;
@@ -1268,7 +1237,7 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
   );
 
   it.effect(
-    "serializes quota probes across drivers and gives a queued 50s probe its full 90s timeout budget",
+    "serializes usage reads across drivers and gives a queued 20s read its full 30s timeout budget",
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
@@ -1276,11 +1245,11 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
         const installation = yield* makeManagedAntigravityInstallation(baseDir);
         const firstStarted = yield* Deferred.make<void>();
         const secondStarted = yield* Deferred.make<void>();
-        const fake = makeQuotaSpawner(({ attempt }) => ({
-          beforeInitialize: (attempt === 1
+        const fake = makeUsageSpawner(({ attempt }) => ({
+          beforeExit: (attempt === 1
             ? Deferred.succeed(firstStarted, undefined)
             : Deferred.succeed(secondStarted, undefined)
-          ).pipe(Effect.andThen(Effect.sleep("50 seconds"))),
+          ).pipe(Effect.andThen(Effect.sleep("20 seconds"))),
         }));
         const google = makeGoogleIdentityHttpClient({});
         const firstId = ProviderInstanceId.make("agy-serial-1");
@@ -1312,12 +1281,12 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
         expect(fake.getAttempts()).toBe(1);
         expect(fake.getMaxConcurrent()).toBe(1);
 
-        yield* TestClock.adjust("40 seconds");
+        yield* TestClock.adjust("10 seconds");
         yield* Deferred.await(secondStarted);
         expect(fake.getAttempts()).toBe(2);
         expect(fake.getMaxConcurrent()).toBe(1);
 
-        yield* TestClock.adjust("50 seconds");
+        yield* TestClock.adjust("20 seconds");
         yield* Fiber.join(firstFiber);
         yield* Fiber.join(secondFiber);
 
@@ -1338,7 +1307,7 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
         const fs = yield* FileSystem.FileSystem;
         const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-identity-" });
         const installation = yield* makeManagedAntigravityInstallation(baseDir);
-        const fake = makeQuotaSpawner(() => ({}));
+        const fake = makeUsageSpawner(() => ({}));
         let failUserInfo = false;
         const google = makeGoogleIdentityHttpClient({
           userIdByRefreshToken: {
@@ -1436,13 +1405,13 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
   );
 
   it.effect(
-    "probes Gemini Enterprise usage only when acp_business_token.json exists without starting interactive sign-in",
+    "names why Gemini Enterprise sign-ins show no limits without starting the CLI or a sign-in",
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-enterprise-" });
         const installation = yield* makeManagedAntigravityInstallation(baseDir);
-        const fake = makeQuotaSpawner(() => ({}));
+        const fake = makeUsageSpawner(() => ({}));
         const google = makeGoogleIdentityHttpClient({
           userIdByRefreshToken: { "refresh-enterprise": "google-enterprise-sub-1" },
         });
@@ -1465,25 +1434,30 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
             Effect.provideService(HttpClient.HttpClient, google.client),
           );
 
-        // Signed-out Enterprise profile with only an unrelated personal token must stay unsupported and never spawn.
+        // A signed-out Enterprise profile with only an unrelated personal token asks for sign-in.
         const signedOutId = ProviderInstanceId.make("agy-enterprise-signed-out");
         yield* writeTokenFile(signedOutId, "refresh-personal-only", "acp_token.json");
         const signedOutDriver = yield* createEnterpriseDriver(signedOutId, "Enterprise Signed Out");
         yield* signedOutDriver.snapshot.refreshUsage!;
         const signedOutSnap = yield* signedOutDriver.snapshot.getSnapshot;
-        expect(signedOutSnap.usageLimits?.unavailable?.reason).toBe("unsupported");
+        expect(signedOutSnap.usageLimits?.unavailable).toEqual({
+          reason: "unsupported",
+          message: "Sign in with Google to see Antigravity limits.",
+        });
         expect(fake.getAttempts()).toBe(0);
 
-        // Signed-in Enterprise profile with acp_business_token.json probes /usage and computes credentialFingerprint.
+        // `agy usage` has no business sign-in, so a signed-in Enterprise profile says so.
         const signedInId = ProviderInstanceId.make("agy-enterprise-signed-in");
         yield* writeTokenFile(signedInId, "refresh-enterprise", "acp_business_token.json");
         const signedInDriver = yield* createEnterpriseDriver(signedInId, "Enterprise Signed In");
         yield* signedInDriver.snapshot.refreshUsage!;
         const signedInSnap = yield* signedInDriver.snapshot.getSnapshot;
-        expect(signedInSnap.usageLimits?.unavailable).toBeUndefined();
-        expect(signedInSnap.usageLimits?.windows.length).toBeGreaterThan(0);
+        expect(signedInSnap.usageLimits?.unavailable).toEqual({
+          reason: "unsupported",
+          message: "Limits are not available for Antigravity business sign-ins yet.",
+        });
         expect(signedInSnap.usageLimits?.credentialFingerprint).toBeDefined();
-        expect(fake.getAttempts()).toBe(1);
+        expect(fake.getAttempts()).toBe(0);
       }).pipe(Effect.scoped),
   );
 });

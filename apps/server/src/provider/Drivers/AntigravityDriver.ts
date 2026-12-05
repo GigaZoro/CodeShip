@@ -14,7 +14,6 @@ import {
 } from "@t3tools/shared/nodeRuntime";
 import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
-import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -52,7 +51,6 @@ import {
 } from "../antigravityAuthSupport.ts";
 import {
   antigravityModelOptions,
-  isQualifiedAntigravityRelease,
   makeAntigravityAcpRuntime,
   type AntigravityAcpRuntimeInput,
   antigravityServesT3Code,
@@ -74,11 +72,7 @@ import {
 import { makeAcpNativeLoggerFactory } from "@t3tools/provider-acp/server/nativeLogging";
 import { ProviderDriverError } from "../Errors.ts";
 import { makeAntigravityProvider } from "../AntigravityProvider.ts";
-import {
-  makeAntigravityUsageProbe,
-  readAntigravityAcpQuota,
-  unavailableAntigravityLimits,
-} from "../antigravityUsageLimits.ts";
+import { makeAntigravityUsageProbe } from "../antigravityUsageLimits.ts";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import * as ModelCatalog from "@t3tools/provider-core/server/ModelCatalog";
 import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
@@ -287,7 +281,6 @@ export const AntigravityDriver: ProviderDriver<
       cwd: string,
       baseEnv: NodeJS.ProcessEnv,
       profileDirectory = profiles.active,
-      quotaOnly = false,
     ): Effect.fn.Return<
       {
         readonly executable: AntigravityInstallation.AntigravityExecutable;
@@ -316,17 +309,6 @@ export const AntigravityDriver: ProviderDriver<
             }),
         ),
       );
-      if (
-        quotaOnly &&
-        (executable.source !== "managed" || !isQualifiedAntigravityRelease(executable.version))
-      ) {
-        return yield* new ProviderSetupError({
-          instanceId,
-          operation: "resolve",
-          detail: "This Antigravity runtime does not support quota checks.",
-          retryable: false,
-        });
-      }
       const profile = yield* prepareAntigravityProfile({
         profileDirectory,
         baseEnv: processEnvironment,
@@ -389,7 +371,6 @@ export const AntigravityDriver: ProviderDriver<
     const makeRuntime = Effect.fn("AntigravityDriver.makeRuntime")(function* (
       input: AntigravityAdapterV2RuntimeInput,
       profileDirectory = profiles.active,
-      quotaOnly = false,
     ): Effect.fn.Return<
       AcpSessionRuntime.AcpSessionRuntime["Service"],
       AcpErrors.AcpError | ProviderSetupError,
@@ -404,7 +385,6 @@ export const AntigravityDriver: ProviderDriver<
           ? processEnvironment
           : { ...processEnvironment, ...threadEnvironment },
         profileDirectory,
-        quotaOnly,
       );
       const runtime = yield* makeAntigravityAcpRuntime({
         ...runtimeInput,
@@ -436,9 +416,7 @@ export const AntigravityDriver: ProviderDriver<
         return yield* runtime.start();
       });
       const notifyAuthRequired = (cause: unknown): Effect.Effect<void> =>
-        !quotaOnly &&
-        runtimeInput.onAuthorizationUrl === undefined &&
-        isAntigravitySignInRequiredError(cause)
+        runtimeInput.onAuthorizationUrl === undefined && isAntigravitySignInRequiredError(cause)
           ? provider.onAuthRequired
           : Effect.void;
       return {
@@ -457,7 +435,6 @@ export const AntigravityDriver: ProviderDriver<
     const makeDisposableRuntime = Effect.fn("AntigravityDriver.makeDisposableRuntime")(function* (
       input: Pick<AntigravityAcpRuntimeInput, "onAuthorizationUrl"> & {
         readonly profileDirectory?: string;
-        readonly quotaOnly?: boolean;
       },
     ) {
       const profileDirectory = input.profileDirectory ?? profiles.active;
@@ -491,7 +468,6 @@ export const AntigravityDriver: ProviderDriver<
           ...(input.onAuthorizationUrl ? { onAuthorizationUrl: input.onAuthorizationUrl } : {}),
         },
         profileDirectory,
-        input.quotaOnly,
       );
       return {
         ...runtime,
@@ -669,64 +645,31 @@ export const AntigravityDriver: ProviderDriver<
     const withDisposableRuntime = Effect.fn("AntigravityDriver.withDisposableRuntime")(function* <
       A,
       E,
-    >(
-      quotaOnly: boolean,
-      use: (runtime: AcpSessionRuntime.AcpSessionRuntime["Service"]) => Effect.Effect<A, E>,
-      profileDirectory?: string,
-    ) {
+    >(use: (runtime: AcpSessionRuntime.AcpSessionRuntime["Service"]) => Effect.Effect<A, E>) {
       const processScope = yield* Scope.make();
       yield* Effect.addFinalizer((exit) => Scope.close(processScope, exit));
       return yield* authFlow
         .withProcess(
           Scope.close(processScope, Exit.void),
-          makeDisposableRuntime({
-            quotaOnly,
-            ...(profileDirectory !== undefined ? { profileDirectory } : {}),
-          }).pipe(Effect.flatMap(use)),
+          makeDisposableRuntime({}).pipe(Effect.flatMap(use)),
         )
         .pipe(Effect.provideService(Scope.Scope, processScope));
     }, Effect.scoped);
 
-    const readUsage = Effect.fn("AntigravityDriver.readUsage")(function* (
-      profileDirectory: string,
-    ) {
-      const checkedAt = DateTime.formatIso(yield* DateTime.now);
-      const installed = yield* installation.resolve(settings.binaryPath, processEnvironment);
-      if (installed.source !== "managed" || !isQualifiedAntigravityRelease(installed.version)) {
-        return unavailableAntigravityLimits(checkedAt, "unsupported");
-      }
-      // Probes share one permit across accounts; the timeout starts once this probe holds it.
-      const limits = yield* installation.withQuotaProbePermit(
-        withDisposableRuntime(true, readAntigravityAcpQuota, profileDirectory).pipe(
-          Effect.timeout("90 seconds"),
-        ),
-      );
-      if (limits.unavailable?.reason === "probeFailed") {
-        return yield* new ProviderDriverError({
-          driver: DRIVER,
-          instanceId,
-          detail: "Antigravity quota probe returned no usable limits.",
-        });
-      }
-      return limits;
-    });
     const usage = yield* makeAntigravityUsageProbe({
       get profileDirectory() {
         return profiles.active;
       },
+      usageHome: path.join(directories.profile, "usage-home"),
       authMethod: auth.authMethod,
-      readQuota: (profileDirectory) =>
-        readUsage(profileDirectory).pipe(
-          Effect.tapError((error) =>
-            Effect.logWarning("Antigravity quota probe failed", {
-              instanceId,
-              errorTag: error._tag,
-            }),
-          ),
-        ),
+      environment: processEnvironment,
+      executable: installation.acquire(settings.binaryPath, processEnvironment),
+      // Reads share one permit across accounts; the timeout starts once a read holds it.
+      withReadPermit: installation.withQuotaProbePermit,
     }).pipe(
       Effect.provideService(FileSystem.FileSystem, fileSystem),
       Effect.provideService(Path.Path, path),
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
       Effect.provideService(Digest.Digest, digest),
       Effect.provideService(HttpClient.HttpClient, httpClient),
     );
@@ -824,7 +767,7 @@ export const AntigravityDriver: ProviderDriver<
 
     const refreshModels = Effect.fn("AntigravityDriver.refreshModels")(
       () =>
-        withDisposableRuntime(false, (runtime) =>
+        withDisposableRuntime((runtime) =>
           runtime.start().pipe(Effect.flatMap((started) => publishCatalog(started, runtime))),
         ),
       Effect.timeoutOrElse({

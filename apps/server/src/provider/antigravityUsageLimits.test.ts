@@ -1,68 +1,164 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import * as Layer from "effect/Layer";
 import { describe, expect, it } from "@effect/vitest";
-import type { AcpSessionRuntimeEvent } from "@t3tools/provider-acp/server/AcpSessionRuntime";
-import * as Deferred from "effect/Deferred";
+import type { AntigravityAuthMethod } from "@t3tools/contracts/settings";
+import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import * as Effect from "effect/Effect";
-import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
-import * as Queue from "effect/Queue";
-import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
-import * as EffectAcpErrors from "effect-acp/errors";
 import { HttpClient, HttpClientResponse } from "effect/http";
 
-import {
-  makeAntigravityUsageProbe,
-  parseAntigravityUsageReport,
-  readAntigravityAcpQuota,
-} from "./antigravityUsageLimits.ts";
+import { makeAntigravityUsageProbe } from "./antigravityUsageLimits.ts";
 
-const checkedAt = "2026-10-01T08:22:00.000Z";
-const report = [
-  "### Session Usage",
-  "- **Session total:** 1,200 tokens (prompt: 1,000, completion: 200)",
-  "",
-  "### Quota Limits",
-  "- **Gemini Models**",
-  "  - **Weekly Limit Remaining:** 91% remaining (resets Oct 02, 2026, 08:22 UTC)",
-  "  - **5h:** 100% remaining (resets Oct 01, 2026, 13:22 UTC)",
-  "- **Gemini 4 Argon**",
-  "  - **Weekly Limit Remaining:** 60% remaining",
-  "- **Claude and GPT models**",
-  "  - **Weekly Limit Remaining:** 0% remaining",
-  "  - **5-hour limit:** Disabled",
-  "- **Preview**",
-  "  - **Requests:** 1,000 units remaining",
-  "  - **Daily:** 50% remaining",
-].join("\n");
+// Recorded from `agy usage --json` 1.5.25 (descriptions trimmed).
+const USAGE_OUTPUT = {
+  conversation_id: "",
+  status: "SUCCESS",
+  response: "",
+  duration_seconds: 0,
+  num_turns: 0,
+  command: {
+    name: "usage",
+    data: {
+      groups: [
+        {
+          name: "Gemini Models",
+          description: "",
+          buckets: [
+            {
+              id: "gemini-weekly",
+              name: "Weekly Limit Remaining",
+              description: "",
+              window: "weekly",
+              remaining_fraction: 0.5576344132423401,
+              reset_time: "2026-12-08T18:09:41Z",
+            },
+            {
+              id: "gemini-5h",
+              name: "Five Hour Limit Remaining",
+              window: "5h",
+              remaining_fraction: 1,
+              reset_time: "2026-12-05T18:01:33Z",
+            },
+          ],
+        },
+        {
+          name: "Claude and GPT models",
+          description: "",
+          buckets: [
+            {
+              id: "3p-weekly",
+              name: "Weekly Limit Remaining",
+              window: "weekly",
+              remaining_fraction: 0,
+              reset_time: "2026-12-09T10:00:00Z",
+            },
+            {
+              id: "3p-5h",
+              name: "Five Hour Limit Remaining",
+              window: "5h",
+              remaining_fraction: 1,
+              reset_time: "1970-01-01T00:00:00Z",
+            },
+          ],
+        },
+      ],
+    },
+  },
+};
+
+// Like agy 1.5.25, the fake reads only its own token shape: a sign-in's refresh token with the
+// consumer auth method. Anything else, the ACP token copied as is included, asks for sign-in.
+const FAKE_AGY = String.raw`
+import fs from "node:fs";
+import path from "node:path";
+
+const root = path.dirname(process.argv[1]);
+const respond = JSON.parse(fs.readFileSync(path.join(root, "respond.json"), "utf8"));
+if (process.argv.slice(2).join(" ") !== "usage --json") process.exit(9);
+const tokenPath = path.join(process.env.HOME, ".gemini", "antigravity-cli", "antigravity-oauth-token");
+let signedIn = false;
+try {
+  const token = JSON.parse(fs.readFileSync(tokenPath, "utf8"));
+  signedIn =
+    (fs.statSync(tokenPath).mode & 0o077) === 0 &&
+    token.auth_method === "consumer" &&
+    typeof token.token?.refresh_token === "string" &&
+    token.token.refresh_token.length > 0;
+} catch {}
+fs.appendFileSync(path.join(root, "spawns"), "x");
+if (!signedIn && respond.exitCode === 0) {
+  process.stderr.write("Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.\n");
+  process.exit(1);
+}
+process.stdout.write(respond.stdout ?? "");
+process.stderr.write(respond.stderr ?? "");
+process.exit(respond.exitCode);
+`;
+
+interface Respond {
+  readonly stdout?: string;
+  readonly stderr?: string;
+  readonly exitCode: number;
+}
+const SUCCESS: Respond = { stdout: JSON.stringify(USAGE_OUTPUT), exitCode: 0 };
+const FAILED = "Could not read Antigravity limits. Refresh provider status to retry.";
 
 const fixture = Effect.fn("AntigravityUsageTest.fixture")(function* (
   options: {
-    authMethod?: "oauth-personal" | "oauth-business";
+    authMethod?: AntigravityAuthMethod;
     refreshToken?: string;
     userId?: string;
-    quotaReport?: string;
+    respond?: Respond;
+    version?: string | null;
     tokenStatus?: number;
     afterUserInfo?: Effect.Effect<void>;
-    afterQuota?: Effect.Effect<void>;
+    afterRead?: Effect.Effect<void>;
   } = {},
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const profileDirectory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-antigravity-quota-" });
+  const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-usage-" });
+  const profileDirectory = path.join(root, "profile");
   const acpDirectory = path.join(profileDirectory, "antigravity-acp");
-  yield* fs.makeDirectory(acpDirectory);
+  const usageHome = path.join(root, "usage-home");
+  const usageTokenPath = path.join(
+    usageHome,
+    ".gemini",
+    "antigravity-cli",
+    "antigravity-oauth-token",
+  );
+  yield* fs.makeDirectory(acpDirectory, { recursive: true });
+  const executablePath = path.join(root, "agy");
+  yield* fs.writeFileString(path.join(root, "fake-agy.mjs"), FAKE_AGY);
+  yield* fs.writeFileString(
+    executablePath,
+    `#!/bin/sh\nexec '${process.execPath}' '${path.join(root, "fake-agy.mjs")}' "$@"\n`,
+  );
+  yield* fs.chmod(executablePath, 0o755);
+  const respond = (response: Respond) =>
+    fs
+      .writeFileString(path.join(root, "respond.json"), JSON.stringify(response))
+      .pipe(Effect.orDie);
+  yield* respond(options.respond ?? SUCCESS);
   const writeTokenRecord = (record: object, file = "acp_token.json") =>
     fs.writeFileString(path.join(acpDirectory, file), JSON.stringify(record)).pipe(Effect.orDie);
+  // A fork sign-in stores only the ACP token, never the CLI's `antigravity-oauth-token`.
   const writeToken = (refreshToken: string, file = "acp_token.json") =>
     writeTokenRecord(
-      { client_id: "client-id", client_secret: "client-secret", refresh_token: refreshToken },
+      {
+        client_id: "client-id",
+        client_secret: "client-secret",
+        refresh_token: refreshToken,
+        token_uri: "https://oauth2.googleapis.com/token",
+        scopes: ["openid"],
+        project_id: "",
+      },
       file,
     );
-  yield* writeToken(options.refreshToken ?? "first-login");
+  if (options.refreshToken !== "") yield* writeToken(options.refreshToken ?? "first-login");
   let ownerRequests = 0;
   const http = HttpClient.make((request) => {
     if (request.url === "https://oauth2.googleapis.com/token") {
@@ -87,230 +183,233 @@ const fixture = Effect.fn("AntigravityUsageTest.fixture")(function* (
         ),
       );
     }
-    return Effect.die("Unexpected Google quota endpoint request");
+    return Effect.die("Unexpected Google request");
   });
-  let quotaReads = 0;
+  let reads = 0;
+  let permits = 0;
   const usage = yield* makeAntigravityUsageProbe({
     profileDirectory,
+    usageHome,
     authMethod: options.authMethod ?? "oauth-personal",
-    readQuota: (directory) =>
-      Effect.gen(function* () {
-        expect(directory).toBe(profileDirectory);
-        quotaReads++;
-        const result = parseAntigravityUsageReport(options.quotaReport ?? report, checkedAt);
-        yield* options.afterQuota ?? Effect.void;
-        return result;
+    environment: { PATH: "/usr/bin:/bin" },
+    // The release runs once the read has finished, before the probe checks the credential again.
+    executable: Effect.acquireRelease(
+      Effect.sync(() => {
+        reads++;
+        return {
+          executablePath,
+          version: options.version === undefined ? "1.5.25" : options.version,
+        };
       }),
+      () => Effect.suspend(() => options.afterRead ?? Effect.void),
+    ),
+    withReadPermit: (read) =>
+      Effect.sync(() => {
+        permits++;
+      }).pipe(Effect.andThen(read)),
   }).pipe(Effect.provideService(HttpClient.HttpClient, http));
   return {
     ...usage,
+    respond,
     writeToken,
     writeTokenRecord,
+    usageHome,
+    usageTokenPath,
     ownerRequests: () => ownerRequests,
-    quotaReads: () => quotaReads,
+    reads: () => reads,
+    permits: () => permits,
+    spawns: fs.readFileString(path.join(root, "spawns")).pipe(
+      Effect.map((text) => text.length),
+      Effect.orElseSucceed(() => 0),
+    ),
   };
 });
 
-// The usage probe hashes refresh tokens, so every probe test needs Node's Digest.
+// The probe hashes refresh tokens, so every probe test needs Node's Digest.
 const probeServices = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer);
 
-describe("Antigravity subscription limits", () => {
-  it("uses the managed ACP report's groups, percentages and reset clocks", () => {
-    const reading = parseAntigravityUsageReport(report, checkedAt);
-    expect(reading.source).toBe("antigravity-acp");
-    expect(
-      reading.windows.map(({ id, usedPercent, scope, resetsAt, observedAt }) => [
-        id,
-        usedPercent,
-        scope,
-        resetsAt,
-        observedAt,
-      ]),
-    ).toEqual([
-      ["gemini-5h", 0, "gemini-default", undefined, checkedAt],
-      ["3p-weekly", 100, "third-party", undefined, checkedAt],
-      ["gemini-argon-weekly", 40, "gemini-argon", undefined, checkedAt],
-      ["gemini-weekly", 9, "gemini-default", "2026-10-02T08:22:00.000Z", checkedAt],
-      ["group-preview-daily", 50, "unknown", undefined, checkedAt],
-    ]);
-    for (const unusable of [
-      "- data not available yet",
-      "- No quota limits reported.",
-      "- Unable to retrieve quota status",
-    ]) {
-      expect(parseAntigravityUsageReport(`### Quota Limits\n${unusable}`, checkedAt)).toMatchObject(
-        {
-          source: "antigravity-acp",
-          windows: [],
-          unavailable: { reason: "probeFailed" },
-        },
-      );
-    }
-  });
-
-  it("parses Antigravity 1.5.2 Five Hour Limit Remaining as a 5h session window", () => {
-    const report152 = [
-      "### Session Usage",
-      "- **Session total:** 0 tokens",
-      "",
-      "### Quota Limits",
-      "- **Gemini Models**",
-      "  - **Weekly Limit Remaining:** 92% remaining (resets Oct 07, 2026, 08:22 UTC)",
-      "  - **Five Hour Limit Remaining:** 80% remaining (resets Oct 01, 2026, 11:22 UTC)",
-      "- **Claude & GPT Models**",
-      "  - **Weekly Limit Remaining:** 100% remaining (resets Oct 08, 2026, 08:22 UTC)",
-      "  - **Five Hour Limit Remaining:** 40% remaining (resets Oct 01, 2026, 12:22 UTC)",
-    ].join("\n");
-    const reading = parseAntigravityUsageReport(report152, checkedAt);
-    expect(
-      reading.windows.map(({ id, kind, scope, usedPercent, windowDurationMins, resetsAt }) => ({
-        id,
-        kind,
-        scope,
-        usedPercent,
-        windowDurationMins,
-        resetsAt,
-      })),
-    ).toEqual([
-      {
-        id: "3p-5h",
-        kind: "session",
-        scope: "third-party",
-        usedPercent: 60,
-        windowDurationMins: 300,
-        resetsAt: "2026-10-01T12:22:00.000Z",
-      },
-      {
-        id: "gemini-5h",
-        kind: "session",
-        scope: "gemini-default",
-        usedPercent: 20,
-        windowDurationMins: 300,
-        resetsAt: "2026-10-01T11:22:00.000Z",
-      },
-      {
-        id: "3p-weekly",
-        kind: "weekly",
-        scope: "third-party",
-        usedPercent: 0,
-        windowDurationMins: 10_080,
-        resetsAt: undefined,
-      },
-      {
-        id: "gemini-weekly",
-        kind: "weekly",
-        scope: "gemini-default",
-        usedPercent: 8,
-        windowDurationMins: 10_080,
-        resetsAt: "2026-10-07T08:22:00.000Z",
-      },
-    ]);
-  });
-
-  it.effect("only sends the built-in command after the qualified runtime advertises it", () =>
+// The fake agy is a POSIX shell script.
+describe.skipIf(isWindowsHost)("Antigravity usage limits", () => {
+  it.effect("reads `agy usage --json` for a fork sign-in that holds only the ACP token", () =>
     Effect.gen(function* () {
-      const makeRuntime = (
-        version: string,
-        onStart: (queue: Queue.Queue<AcpSessionRuntimeEvent>) => Effect.Effect<void>,
-      ) =>
-        Effect.gen(function* () {
-          const queue = yield* Queue.unbounded<AcpSessionRuntimeEvent>();
-          let prompts = 0;
-          const runtime = {
-            start: () =>
-              onStart(queue).pipe(
-                Effect.as({
-                  sessionId: "test",
-                  modelConfigId: undefined,
-                  sessionSetupResult: { sessionId: "test" },
-                  initializeResult: {
-                    protocolVersion: 1,
-                    agentInfo: { name: "antigravity-acp", version },
-                  },
-                }),
-              ),
-            getEvents: () => Stream.fromQueue(queue),
-            drainEvents: Effect.gen(function* () {
-              const acknowledge = yield* Deferred.make<void>();
-              yield* Queue.offer(queue, { _tag: "EventStreamBarrier", acknowledge });
-              yield* Deferred.await(acknowledge);
-            }),
-            prompt: (request: {
-              readonly prompt: ReadonlyArray<{ readonly type: string; readonly text?: string }>;
-            }) =>
-              Effect.gen(function* () {
-                prompts++;
-                expect(request.prompt).toEqual([{ type: "text", text: "/usage" }]);
-                yield* Queue.offer(queue, { _tag: "ContentDelta", text: report, rawPayload: {} });
-                return { stopReason: "end_turn" as const };
-              }),
-          };
-          return { queue, runtime, getPrompts: () => prompts };
-        });
+      const fs = yield* FileSystem.FileSystem;
+      const usage = yield* fixture({ userId: "google-user" });
+      const reading = yield* usage.probe;
 
-      for (const [version, names, probesQuota, lateAnnouncement] of [
-        ["1.4.5", ["usage"], true],
-        ["1.4.5", ["plan"], false],
-        ["1.4.5", ["usage"], true, true],
-        ["1.5.2", ["usage"], true],
-        ["1.5.2", ["plan"], false],
-        ["1.5.2", ["usage"], true, true],
-        ["1.3.0", ["usage"], false],
-      ] as const) {
-        const sessionStarted = yield* Deferred.make<void>();
-        const announcement = {
-          _tag: "AvailableCommandsUpdated",
-          rawPayload: {},
-          availableCommands: names.map((name) => ({ name, description: name })),
-        } as const;
-        const { queue, runtime, getPrompts } = yield* makeRuntime(version, (eventQueue) =>
-          Effect.gen(function* () {
-            if (!lateAnnouncement) yield* Queue.offer(eventQueue, announcement);
-            yield* Deferred.succeed(sessionStarted, undefined);
-          }),
-        );
-        const probe = yield* readAntigravityAcpQuota(runtime).pipe(Effect.forkChild);
-        if (lateAnnouncement) {
-          yield* Deferred.await(sessionStarted);
-          yield* TestClock.adjust("2 seconds");
-          yield* Queue.offer(queue, announcement);
-        }
-        const result = yield* Fiber.join(probe);
-        if (probesQuota) {
-          expect(result.windows).toHaveLength(5);
-          expect(getPrompts()).toBe(1);
-        } else {
-          expect(result.unavailable?.reason).toBe("unsupported");
-          expect(getPrompts()).toBe(0);
-        }
-      }
-
-      // Connection termination before commands arrive fails the probe immediately without dispatching /usage.
-      const terminatedStart = yield* Deferred.make<void>();
-      const terminated = yield* makeRuntime("1.5.2", () =>
-        Deferred.succeed(terminatedStart, undefined).pipe(Effect.asVoid),
-      );
-      const terminatedFiber = yield* Effect.forkChild(readAntigravityAcpQuota(terminated.runtime));
-      yield* Deferred.await(terminatedStart);
-      yield* Queue.offer(terminated.queue, {
-        _tag: "ConnectionTerminated",
-        error: new EffectAcpErrors.AcpTransportError({ detail: "closed", cause: undefined }),
-      });
-      const terminatedResult = yield* Fiber.join(terminatedFiber);
-      expect(terminatedResult.unavailable?.reason).toBe("probeFailed");
-      expect(terminated.getPrompts()).toBe(0);
-    }),
+      expect(reading.unavailable).toBeUndefined();
+      expect(reading.source).toBe("antigravity-acp");
+      expect(reading.credentialFingerprint).toMatch(/^[0-9a-f]{64}$/);
+      expect(reading.windows).toEqual([
+        {
+          id: "3p-5h",
+          kind: "session",
+          scope: "third-party",
+          label: "Claude and GPT models · 5-hour",
+          usedPercent: 0,
+          windowDurationMins: 300,
+          observedAt: reading.checkedAt,
+        },
+        {
+          id: "gemini-5h",
+          kind: "session",
+          scope: "gemini-default",
+          label: "Gemini Models · 5-hour",
+          usedPercent: 0,
+          resetsAt: "2026-12-05T18:01:33.000Z",
+          windowDurationMins: 300,
+          observedAt: reading.checkedAt,
+        },
+        {
+          id: "3p-weekly",
+          kind: "weekly",
+          scope: "third-party",
+          label: "Claude and GPT models · Weekly",
+          usedPercent: 100,
+          resetsAt: "2026-12-09T10:00:00.000Z",
+          windowDurationMins: 10_080,
+          observedAt: reading.checkedAt,
+        },
+        {
+          id: "gemini-weekly",
+          kind: "weekly",
+          scope: "gemini-default",
+          label: "Gemini Models · Weekly",
+          usedPercent: expect.closeTo(44.24, 2),
+          resetsAt: "2026-12-08T18:09:41.000Z",
+          windowDurationMins: 10_080,
+          observedAt: reading.checkedAt,
+        },
+      ]);
+      // The converted sign-in stays private to this account's usage home.
+      expect(((yield* fs.stat(usage.usageTokenPath)).mode ?? 0) & 0o077).toBe(0);
+      expect(usage.permits()).toBe(1);
+    }).pipe(Effect.scoped, Effect.provide(probeServices)),
   );
 
-  it.effect("attributes the native reading to the same Google account across sign-ins", () =>
+  it.effect("reuses a reading for five minutes and retries a failed one at once", () =>
+    Effect.gen(function* () {
+      const usage = yield* fixture({ respond: { stderr: "network unreachable", exitCode: 1 } });
+      expect((yield* usage.probe).unavailable).toEqual({ reason: "probeFailed", message: FAILED });
+      yield* usage.respond(SUCCESS);
+      expect((yield* usage.probe).windows).toHaveLength(4);
+      expect((yield* usage.probe).windows).toHaveLength(4);
+      expect(yield* usage.spawns).toBe(2);
+      yield* TestClock.adjust("6 minutes");
+      yield* usage.probe;
+      expect(yield* usage.spawns).toBe(3);
+    }).pipe(Effect.scoped, Effect.provide(probeServices)),
+  );
+
+  // A Google sign-in always has limits, so a reading without them says why. A bare unsupported
+  // reading would drop the account from Usage → Limits without a word, as the retired `/usage`
+  // command did once the managed runtime stopped advertising it.
+  it.effect.each([
+    {
+      name: "a signed-out profile",
+      options: { refreshToken: "" },
+      message: "Sign in with Google to see Antigravity limits.",
+      spawns: 0,
+    },
+    {
+      name: "a sign-in the CLI rejects",
+      options: { respond: { stderr: "Error: Please sign in to view account usage.", exitCode: 1 } },
+      message: "Sign in with Google to see Antigravity limits.",
+      spawns: 1,
+    },
+    {
+      name: "a runtime older than 1.5.22",
+      options: { version: "1.5.21" },
+      message: "Update Antigravity to 1.5.22 or newer to see limits.",
+      spawns: 0,
+    },
+    {
+      name: "an unversioned runtime without the subcommand",
+      options: {
+        version: null,
+        respond: { stderr: `Error: unexpected argument "usage".`, exitCode: 2 },
+      },
+      message: "Update Antigravity to 1.5.22 or newer to see limits.",
+      spawns: 1,
+    },
+    {
+      name: "a qualified runtime that dropped the subcommand",
+      options: { respond: { stderr: `Error: unexpected argument "usage".`, exitCode: 2 } },
+      message: "Antigravity 1.5.25 does not report limits through `agy usage`.",
+      spawns: 1,
+    },
+    {
+      name: "a business sign-in",
+      options: { authMethod: "oauth-business" as const, refreshToken: "" },
+      message: "Limits are not available for Antigravity business sign-ins yet.",
+      spawns: 0,
+    },
+  ])("names why $name has no limits", ({ options, message, spawns }) =>
+    Effect.gen(function* () {
+      const usage = yield* fixture(options);
+      if (options.authMethod === "oauth-business") {
+        yield* usage.writeToken("business-login", "acp_business_token.json");
+      }
+      const reading = yield* usage.probe;
+
+      expect(reading.source).toBe("antigravity-acp");
+      expect(reading.windows).toEqual([]);
+      expect(reading.unavailable).toEqual({ reason: "unsupported", message });
+      expect(yield* usage.spawns).toBe(spawns);
+    }).pipe(Effect.scoped, Effect.provide(probeServices)),
+  );
+
+  it.effect("reports an unexpected payload as a failed read", () =>
+    Effect.gen(function* () {
+      const usage = yield* fixture({
+        respond: {
+          stdout: `{"status":"SUCCESS","command":{"name":"usage","data":{}}}`,
+          exitCode: 0,
+        },
+      });
+      expect((yield* usage.probe).unavailable?.reason).toBe("probeFailed");
+    }).pipe(Effect.scoped, Effect.provide(probeServices)),
+  );
+
+  it.effect("leaves API-key sign-ins without limits and without a read", () =>
+    Effect.gen(function* () {
+      const usage = yield* fixture({ authMethod: "gemini-api-key" });
+      expect(yield* usage.probe).toMatchObject({
+        source: "antigravity-acp",
+        windows: [],
+        unavailable: { reason: "unsupported" },
+      });
+      expect((yield* usage.probe).unavailable?.message).toBeUndefined();
+      expect(usage.reads()).toBe(0);
+    }).pipe(Effect.scoped, Effect.provide(probeServices)),
+  );
+
+  it.effect("starts a fresh usage home for another credential and on sign-out", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const usage = yield* fixture({ userId: "first" });
+      yield* usage.probe;
+      // The CLI caches the account's project beside its token.
+      const cached = path.join(usage.usageHome, ".gemini", "antigravity-cli", "cache.txt");
+      yield* fs.writeFileString(cached, "first account");
+      yield* usage.writeToken("second-login");
+      yield* usage.probe;
+      expect(yield* fs.exists(cached)).toBe(false);
+      expect(yield* fs.exists(usage.usageTokenPath)).toBe(true);
+
+      yield* usage.clear;
+      expect(yield* fs.exists(usage.usageHome)).toBe(false);
+    }).pipe(Effect.scoped, Effect.provide(probeServices)),
+  );
+
+  it.effect("attributes the reading to the same Google account across sign-ins", () =>
     Effect.gen(function* () {
       const a = yield* fixture({ userId: "google-user", refreshToken: "machine-a" });
       const lookup: { userId?: string; refreshToken: string } = { refreshToken: "machine-b" };
       const b = yield* fixture(lookup);
       const reading = yield* a.probe;
 
-      expect(reading.source).toBe("antigravity-acp");
-      expect(reading.windows).toHaveLength(5);
+      expect(reading.windows).toHaveLength(4);
       expect(reading.credentialFingerprint).toMatch(/^[0-9a-f]{64}$/);
       // A refreshed token whose account lookup failed is retried soon, not kept for minutes.
       expect((yield* b.probe).credentialFingerprint).not.toBe(reading.credentialFingerprint);
@@ -321,93 +420,93 @@ describe("Antigravity subscription limits", () => {
     }).pipe(Effect.scoped, Effect.provide(probeServices)),
   );
 
-  it.effect(
-    "retains a known Google owner when the account lookup and quota report are unavailable",
-    () =>
-      Effect.gen(function* () {
-        const options: { userId?: string; quotaReport?: string; tokenStatus?: number } = {
-          userId: "google-user",
-        };
-        const { probe, confirmCredentialOwner } = yield* fixture(options);
-        const owner = (yield* probe).credentialFingerprint!;
-        delete options.userId;
-        options.quotaReport = "### Quota Limits\n- No quota limits reported.";
-        yield* TestClock.adjust("6 minutes");
+  it.effect("retains a known Google owner when the account lookup and the read fail", () =>
+    Effect.gen(function* () {
+      const options: { userId?: string; tokenStatus?: number } = { userId: "google-user" };
+      const usage = yield* fixture(options);
+      const owner = (yield* usage.probe).credentialFingerprint!;
+      delete options.userId;
+      yield* usage.respond({ stderr: "network unreachable", exitCode: 1 });
+      yield* TestClock.adjust("6 minutes");
 
-        expect(yield* probe).toMatchObject({
-          source: "antigravity-acp",
-          windows: [],
-          unavailable: { reason: "probeFailed" },
-          credentialFingerprint: owner,
-        });
-        expect(yield* confirmCredentialOwner(owner)).toBe(true);
+      expect(yield* usage.probe).toMatchObject({
+        source: "antigravity-acp",
+        windows: [],
+        unavailable: { reason: "probeFailed" },
+        credentialFingerprint: owner,
+      });
+      expect(yield* usage.confirmCredentialOwner(owner)).toBe(true);
 
-        options.tokenStatus = 400;
-        yield* TestClock.adjust("6 minutes");
-        expect((yield* probe).credentialFingerprint).toBe(owner);
-        expect(yield* confirmCredentialOwner(owner)).toBe(false);
-      }).pipe(Effect.scoped, Effect.provide(probeServices)),
+      options.tokenStatus = 400;
+      yield* TestClock.adjust("6 minutes");
+      expect((yield* usage.probe).credentialFingerprint).toBe(owner);
+      expect(yield* usage.confirmCredentialOwner(owner)).toBe(false);
+    }).pipe(Effect.scoped, Effect.provide(probeServices)),
   );
 
-  it.effect(
-    "drops native quota and reloads its cache when the credential changes during the report",
-    () =>
-      Effect.gen(function* () {
-        const options: { userId?: string; afterQuota?: Effect.Effect<void> } = { userId: "first" };
-        const { probe, confirmCredentialOwner, quotaReads, writeToken } = yield* fixture(options);
-        const owner = (yield* probe).credentialFingerprint!;
-        expect((yield* probe).credentialFingerprint).toBe(owner);
-        expect(quotaReads()).toBe(1);
-        yield* TestClock.adjust("6 minutes");
-        options.afterQuota = writeToken("second-login");
+  it.effect("reads the new sign-in again when the credential changes during the read", () =>
+    Effect.gen(function* () {
+      const options: { userId?: string; afterRead?: Effect.Effect<void> } = { userId: "first" };
+      const usage = yield* fixture(options);
+      const owner = (yield* usage.probe).credentialFingerprint!;
+      expect((yield* usage.probe).credentialFingerprint).toBe(owner);
+      expect(usage.reads()).toBe(1);
+      yield* TestClock.adjust("6 minutes");
+      options.afterRead = usage.writeToken("second-login").pipe(
+        Effect.andThen(
+          Effect.sync(() => {
+            options.userId = "second";
+            delete options.afterRead;
+          }),
+        ),
+      );
 
-        const changed = yield* probe;
-        expect(changed.unavailable?.reason).toBe("unsupported");
-        expect(changed.credentialFingerprint).toBeUndefined();
-        delete options.afterQuota;
-        options.userId = "second";
-        const current = yield* probe;
-        expect(current.credentialFingerprint).toMatch(/^[0-9a-f]{64}$/);
-        expect(current.credentialFingerprint).not.toBe(owner);
-        expect(yield* confirmCredentialOwner(owner)).toBe(false);
-        expect(quotaReads()).toBe(3);
-      }).pipe(Effect.scoped, Effect.provide(probeServices)),
+      const current = yield* usage.probe;
+      expect(current.windows).toHaveLength(4);
+      expect(current.credentialFingerprint).not.toBe(owner);
+      expect(yield* usage.confirmCredentialOwner(owner)).toBe(false);
+      expect(usage.reads()).toBe(3);
+    }).pipe(Effect.scoped, Effect.provide(probeServices)),
   );
 
-  it.effect("rejects owner confirmation after a sign-in changes during Google account lookup", () =>
+  it.effect("gives up after a second credential change during the read", () =>
+    Effect.gen(function* () {
+      let logins = 0;
+      const options: { afterRead?: Effect.Effect<void> } = {};
+      const usage = yield* fixture(options);
+      options.afterRead = Effect.suspend(() => usage.writeToken(`login-${++logins}`));
+
+      const reading = yield* usage.probe;
+      expect(reading.unavailable).toEqual({ reason: "probeFailed", message: FAILED });
+      expect(reading.credentialFingerprint).toBeUndefined();
+      expect(usage.reads()).toBe(2);
+    }).pipe(Effect.scoped, Effect.provide(probeServices)),
+  );
+
+  it.effect("rejects owner confirmation after a sign-in changes during the account lookup", () =>
     Effect.gen(function* () {
       const options: { userId: string; afterUserInfo?: Effect.Effect<void> } = { userId: "first" };
-      const { probe, clear, writeToken, confirmCredentialOwner } = yield* fixture(options);
-      const expected = (yield* probe).credentialFingerprint!;
-      yield* clear;
-      options.afterUserInfo = writeToken("different-login");
+      const usage = yield* fixture(options);
+      const expected = (yield* usage.probe).credentialFingerprint!;
+      yield* usage.clear;
+      options.afterUserInfo = usage.writeToken("different-login");
 
-      expect(yield* confirmCredentialOwner(expected)).toBe(false);
+      expect(yield* usage.confirmCredentialOwner(expected)).toBe(false);
     }).pipe(Effect.scoped, Effect.provide(probeServices)),
   );
 
-  it.effect("keeps native quota visible for a credential format Auto cannot confirm", () =>
+  it.effect("passes a sign-in already in the CLI's format through unchanged", () =>
     Effect.gen(function* () {
       const usage = yield* fixture();
-      yield* usage.writeTokenRecord({ nativeCredential: "opaque" });
+      yield* usage.writeTokenRecord({
+        token: { access_token: "", token_type: "Bearer", refresh_token: "cli-login" },
+        auth_method: "consumer",
+      });
       const reading = yield* usage.probe;
 
-      expect(reading.windows).toHaveLength(5);
+      expect(reading.windows).toHaveLength(4);
       expect(yield* usage.confirmCredentialOwner(reading.credentialFingerprint!)).toBe(false);
       expect(usage.ownerRequests()).toBe(0);
-    }).pipe(Effect.scoped, Effect.provide(probeServices)),
-  );
-
-  it.effect("uses the enterprise credential marker for Gemini Enterprise", () =>
-    Effect.gen(function* () {
-      const usage = yield* fixture({ authMethod: "oauth-business", userId: "enterprise-user" });
-      expect((yield* usage.probe).unavailable?.reason).toBe("unsupported");
-      expect(usage.quotaReads()).toBe(0);
-
-      yield* usage.writeToken("enterprise-credential", "acp_business_token.json");
-      const reading = yield* usage.probe;
-      expect(reading.windows).toHaveLength(5);
-      expect(yield* usage.confirmCredentialOwner(reading.credentialFingerprint!)).toBe(true);
     }).pipe(Effect.scoped, Effect.provide(probeServices)),
   );
 });

@@ -10,7 +10,7 @@ T3.CodeShip runs Google's official Antigravity ACP agent on your selected enviro
 
 - **Remote sign-in**: Paste the temporary code (or full URL) from Google's completion page into T3.CodeShip's code field.
 - **Manual binary**: Install [Antigravity CLI](https://antigravity.google/docs/getting-started) and set **Binary path** to `agy`. Leave blank to use the managed runtime (or `PATH`).
-- **Updates**: Click **Update Antigravity** in provider settings. T3.CodeShip requires Antigravity **1.5.1+** (1.5.12+ recommended); running threads finish on their original runtime.
+- **Updates**: Click **Update Antigravity** in provider settings. T3.CodeShip requires Antigravity **1.5.1+** (1.5.22+ recommended); running threads finish on their original runtime.
 
 ### Sign-in methods
 
@@ -56,7 +56,7 @@ During browser sign-in, chats continue using the current Google account. CodeShi
 
 ## Usage and troubleshooting
 
-- Open **Usage** to see tokens and estimated API cost from Antigravity's local conversation history. With the managed runtime and a Google sign-in, **Usage > Limits** shows the remaining allowances reported by the built-in `/usage` command.
+- Open **Usage** to see tokens and estimated API cost from Antigravity's local conversation history. With a Google sign-in and Antigravity 1.5.22+, **Usage > Limits** shows your Gemini and Claude/GPT allowances, read with `agy usage`. Business (Gemini Enterprise) sign-ins show a notice instead of limits; `agy usage` does not read them yet.
 - Use **Refresh provider status** (web/desktop) or **Refresh models** (mobile) to reload models and access.
 - For `SUBSCRIPTION_REQUIRED` or account restriction errors, see [Google's account plans](https://antigravity.google/docs/plans).
 - Google meters Antigravity in separate quotas: Claude and GPT models share one, Gemini models another, and Gemini Argon and Carbon have their own. When one runs out, only the models on that quota wait for its reset. Other models on the same account keep working, and a chat waiting on the quota resumes after the reset.

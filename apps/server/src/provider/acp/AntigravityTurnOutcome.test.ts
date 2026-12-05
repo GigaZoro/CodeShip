@@ -118,6 +118,29 @@ const BROKEN_STREAM_ERROR = errorPayload(
 const UNKNOWN_ERROR = errorPayload(
   "trajectory converter lost the cascade token=ghp_abcdefghijklmnopqrstuvwxyz0123456789",
 );
+// Antigravity 1.5 can attach the quota details only as the HTTP JSON body, pretty-printed or compact.
+const jsonQuotaError = (metadata: Record<string, string>, compact = false) => {
+  const response = {
+    error: {
+      code: 429,
+      details: [
+        {
+          "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+          domain: "cloudcode-pa.googleapis.com",
+          metadata,
+          reason: "QUOTA_EXHAUSTED",
+        },
+        { "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay: "42s" },
+      ],
+      message: "Quota exhausted for test model.",
+      status: "RESOURCE_EXHAUSTED",
+    },
+  };
+  const body = compact ? JSON.stringify(response) : JSON.stringify(response, null, 2);
+  return errorPayload(
+    `RESOURCE_EXHAUSTED (code 429): Quota exhausted for test model.\u001aHTTP 429 Too Many Requests\n\n${body}\n`,
+  );
+};
 // The model's reply quoting the agent's quota notice is an ordinary planner response.
 const QUOTED_NOTICE = Buffer.from(
   "Usage Limit Reached\n\nYou have reached your current quota for this period. Your limit will reset in 1 hour.",
@@ -192,6 +215,51 @@ describe("watchAntigravityPromptOutcome", () => {
         ]))?.failure,
         { class: "usage_limit", resetAt: "1970-01-01T00:04:42.000Z", modelScope: "gemini-default" },
       );
+      for (const compact of [false, true]) {
+        assert.deepEqual(
+          yield* turn([
+            [USER_INPUT, input],
+            [
+              ERROR_MESSAGE,
+              jsonQuotaError(
+                { quotaResetDelay: "3600s", quotaResetTimeStamp: "2026-11-09T01:05:00Z" },
+                compact,
+              ),
+            ],
+          ]),
+          reusable({
+            class: "usage_limit",
+            message: "You have reached your Antigravity quota for this period.",
+            code: "RESOURCE_EXHAUSTED",
+            retryable: true,
+            resetAt: "2026-11-09T01:05:00.000Z",
+            modelScope: "gemini-default",
+          }),
+        );
+        // The quota reset delay outranks the retry delay here too.
+        assert.equal(
+          (yield* turn([
+            [USER_INPUT, input],
+            [ERROR_MESSAGE, jsonQuotaError({ quotaResetDelay: "3600s" }, compact)],
+          ]))?.failure.resetAt,
+          "1970-01-01T01:00:00.000Z",
+        );
+        assert.equal(
+          (yield* turn([
+            [USER_INPUT, input],
+            [ERROR_MESSAGE, jsonQuotaError({}, compact)],
+          ]))?.failure.resetAt,
+          "1970-01-01T00:00:42.000Z",
+        );
+        // The JSON body names the refused model as the Go map does.
+        assert.equal(
+          (yield* turn([
+            [USER_INPUT, input],
+            [ERROR_MESSAGE, jsonQuotaError({ model: "claude-opus-5-5-high" }, compact)],
+          ]))?.failure.modelScope,
+          "third-party",
+        );
+      }
       assert.deepEqual(
         yield* turn([
           [USER_INPUT, input],
