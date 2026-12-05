@@ -78,8 +78,7 @@ export type LegacyPeerLinkSession = VerifiedSession & {
 
 export const isLegacyPeerLinkSession = (
   session: VerifiedSession,
-): session is LegacyPeerLinkSession =>
-  session.peerLink === true && session.legacyPeerLink === true;
+): session is LegacyPeerLinkSession => session.peerLink === true && session.legacyPeerLink === true;
 
 export interface VerifiedWebSocketTicket extends VerifiedSession {
   readonly audience?: AuthWebSocketTicketUse;
@@ -805,107 +804,107 @@ const make = Effect.gen(function* () {
   const issueSession = Effect.fnUntraced(function* (
     input: IssueInput & { readonly onlyIfReplaced?: true },
   ) {
-      const sessionId = AuthSessionId.make(
-        yield* random
-          .uuidV4()
-          .pipe(Effect.mapError((cause) => new SessionCredentialIssueError({ cause }))),
-      );
-      const issuedAt = yield* DateTime.now;
-      const expiresAt = DateTime.add(issuedAt, {
-        milliseconds: Duration.toMillis(input.ttl ?? DEFAULT_SESSION_TTL),
-      });
-      const sessionExpiresAt = input.renewalWindow
-        ? DateTime.add(issuedAt, { milliseconds: Duration.toMillis(input.renewalWindow) })
-        : expiresAt;
-      const claims: SessionClaims = {
-        v: 1,
-        kind: "session",
-        sid: sessionId,
-        sub: input.subject ?? "browser",
-        scopes: input.scopes ?? AuthStandardClientScopes,
-        method: input.method ?? "browser-session-cookie",
-        ...(input.proofKeyThumbprint ? { jkt: input.proofKeyThumbprint } : {}),
-        ...(input.runtimeModeCeiling ? { rtc: input.runtimeModeCeiling } : {}),
-        ...(input.peerLink === true ? { plk: PEER_LINK_CLAIM_VERSION } : {}),
-        ...(input.peerLink === true && input.peerEnvironmentId !== undefined
-          ? { ple: input.peerEnvironmentId }
-          : {}),
-        ...(input.renewalWindow ? { rnw: 1 as const } : {}),
-        iat: issuedAt.epochMilliseconds,
-        exp: expiresAt.epochMilliseconds,
-      };
+    const sessionId = AuthSessionId.make(
+      yield* random
+        .uuidV4()
+        .pipe(Effect.mapError((cause) => new SessionCredentialIssueError({ cause }))),
+    );
+    const issuedAt = yield* DateTime.now;
+    const expiresAt = DateTime.add(issuedAt, {
+      milliseconds: Duration.toMillis(input.ttl ?? DEFAULT_SESSION_TTL),
+    });
+    const sessionExpiresAt = input.renewalWindow
+      ? DateTime.add(issuedAt, { milliseconds: Duration.toMillis(input.renewalWindow) })
+      : expiresAt;
+    const claims: SessionClaims = {
+      v: 1,
+      kind: "session",
+      sid: sessionId,
+      sub: input.subject ?? "browser",
+      scopes: input.scopes ?? AuthStandardClientScopes,
+      method: input.method ?? "browser-session-cookie",
+      ...(input.proofKeyThumbprint ? { jkt: input.proofKeyThumbprint } : {}),
+      ...(input.runtimeModeCeiling ? { rtc: input.runtimeModeCeiling } : {}),
+      ...(input.peerLink === true ? { plk: PEER_LINK_CLAIM_VERSION } : {}),
+      ...(input.peerLink === true && input.peerEnvironmentId !== undefined
+        ? { ple: input.peerEnvironmentId }
+        : {}),
+      ...(input.renewalWindow ? { rnw: 1 as const } : {}),
+      iat: issuedAt.epochMilliseconds,
+      exp: expiresAt.epochMilliseconds,
+    };
 
-      const token = yield* signClaims(claims);
-      const client = input.client ?? createDefaultClientMetadata();
-      const sessionRecord = {
+    const token = yield* signClaims(claims);
+    const client = input.client ?? createDefaultClientMetadata();
+    const sessionRecord = {
+      sessionId,
+      subject: claims.sub,
+      scopes: claims.scopes,
+      method: claims.method,
+      client: {
+        label: client.label ?? null,
+        ipAddress: client.ipAddress ?? null,
+        userAgent: client.userAgent ?? null,
+        deviceType: client.deviceType,
+        os: client.os ?? null,
+        browser: client.browser ?? null,
+      },
+      issuedAt,
+      expiresAt: sessionExpiresAt,
+      ...(claims.jkt ? { proofKeyThumbprint: claims.jkt } : {}),
+    } satisfies AuthSessions.CreateAuthSessionInput;
+    const replacedSessionIds = yield* (
+      input.replaceSessionId !== undefined || input.replaceActiveForSubjectAndMethod
+        ? authSessions.createReplacingActive({
+            session: sessionRecord,
+            revokedAt: issuedAt,
+            ...(input.replaceSessionId !== undefined
+              ? { replaceSessionId: input.replaceSessionId }
+              : {}),
+            ...(input.onlyIfReplaced ? { onlyIfReplaced: true } : {}),
+          })
+        : authSessions.create(sessionRecord).pipe(Effect.as([] as ReadonlyArray<AuthSessionId>))
+    ).pipe(Effect.mapError((cause) => new SessionCredentialIssueError({ sessionId, cause })));
+    if (input.onlyIfReplaced && replacedSessionIds.length === 0) {
+      return Option.none<IssuedSession>();
+    }
+    if (claims.jkt) latestSessionByProofKey.set(claims.jkt, sessionId);
+    if (replacedSessionIds.length > 0) {
+      yield* Ref.update(connectedSessionsRef, (current) => {
+        const next = new Map(current);
+        for (const replacedSessionId of replacedSessionIds) {
+          next.delete(replacedSessionId);
+        }
+        return next;
+      });
+      yield* Effect.forEach(replacedSessionIds, emitRemoved, {
+        concurrency: "unbounded",
+        discard: true,
+      });
+    }
+    yield* emitUpsert(
+      toAuthClientSession({
         sessionId,
         subject: claims.sub,
         scopes: claims.scopes,
         method: claims.method,
-        client: {
-          label: client.label ?? null,
-          ipAddress: client.ipAddress ?? null,
-          userAgent: client.userAgent ?? null,
-          deviceType: client.deviceType,
-          os: client.os ?? null,
-          browser: client.browser ?? null,
-        },
+        client,
         issuedAt,
         expiresAt: sessionExpiresAt,
-        ...(claims.jkt ? { proofKeyThumbprint: claims.jkt } : {}),
-      } satisfies AuthSessions.CreateAuthSessionInput;
-      const replacedSessionIds = yield* (
-        input.replaceSessionId !== undefined || input.replaceActiveForSubjectAndMethod
-          ? authSessions.createReplacingActive({
-              session: sessionRecord,
-              revokedAt: issuedAt,
-              ...(input.replaceSessionId !== undefined
-                ? { replaceSessionId: input.replaceSessionId }
-                : {}),
-              ...(input.onlyIfReplaced ? { onlyIfReplaced: true } : {}),
-            })
-          : authSessions.create(sessionRecord).pipe(Effect.as([] as ReadonlyArray<AuthSessionId>))
-      ).pipe(Effect.mapError((cause) => new SessionCredentialIssueError({ sessionId, cause })));
-      if (input.onlyIfReplaced && replacedSessionIds.length === 0) {
-        return Option.none<IssuedSession>();
-      }
-      if (claims.jkt) latestSessionByProofKey.set(claims.jkt, sessionId);
-      if (replacedSessionIds.length > 0) {
-        yield* Ref.update(connectedSessionsRef, (current) => {
-          const next = new Map(current);
-          for (const replacedSessionId of replacedSessionIds) {
-            next.delete(replacedSessionId);
-          }
-          return next;
-        });
-        yield* Effect.forEach(replacedSessionIds, emitRemoved, {
-          concurrency: "unbounded",
-          discard: true,
-        });
-      }
-      yield* emitUpsert(
-        toAuthClientSession({
-          sessionId,
-          subject: claims.sub,
-          scopes: claims.scopes,
-          method: claims.method,
-          client,
-          issuedAt,
-          expiresAt: sessionExpiresAt,
-          lastConnectedAt: null,
-          connected: false,
-        }),
-      );
+        lastConnectedAt: null,
+        connected: false,
+      }),
+    );
 
-      return Option.some<IssuedSession>({
-        sessionId,
-        token,
-        method: claims.method,
-        client,
-        expiresAt: expiresAt,
-        scopes: claims.scopes,
-        ...(claims.jkt ? { proofKeyThumbprint: claims.jkt } : {}),
-      });
+    return Option.some<IssuedSession>({
+      sessionId,
+      token,
+      method: claims.method,
+      client,
+      expiresAt: expiresAt,
+      scopes: claims.scopes,
+      ...(claims.jkt ? { proofKeyThumbprint: claims.jkt } : {}),
+    });
   });
   const issue: SessionStore["Service"]["issue"] = Effect.fn("SessionStore.issue")(
     function* (input) {

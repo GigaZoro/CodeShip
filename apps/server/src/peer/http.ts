@@ -54,8 +54,8 @@ export const layer = HttpApiBuilder.group(
                     message: "Only a linked environment's session is accepted here.",
                   })
                 : new EnvironmentHttpInternalServerError({
-                  message: "The session could not be checked.",
-                }),
+                    message: "The session could not be checked.",
+                  }),
           ),
         );
         return yield* issuer.issue(caller, args.payload).pipe(

@@ -375,7 +375,12 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
         : undefined);
     if (invocation === PEER_LINK_FORMAT_OUTDATED) {
       yield* Effect.logInfo("asked a linked environment to renew its link before calling");
-      return unauthorized({ request, presentedToken: true, offerOAuth: false, outdatedPeerLink: true });
+      return unauthorized({
+        request,
+        presentedToken: true,
+        offerOAuth: false,
+        outdatedPeerLink: true,
+      });
     }
     // A restricted reviewer's credential works only on its own endpoint, never here.
     if (!invocation || invocation.capabilities.has("review-assignment")) {

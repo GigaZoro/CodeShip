@@ -529,30 +529,6 @@ const make = Effect.gen(function* () {
     }
   });
 
-  /**
-   * The peer's result decoded with `success`, or none when the peer has no such tool. Its callers
-   * own the span and record the outcome on the link.
-   */
-  const request = (input: PeerCallInput<Schema.Decoder<unknown>>) =>
-    requestOnce(input).pipe(
-      Effect.catchTags({
-        OutdatedLinkToken: ({ token }) =>
-          links.renewOutdated(input.environmentId, Redacted.value(token)).pipe(
-            Effect.mapError(fromLinkError),
-            Effect.andThen(requestOnce(input)),
-            Effect.catchTags({
-              OutdatedLinkToken: () =>
-                Effect.fail(
-                  new OrchestratorMcpFailure({
-                    code: "capability_denied",
-                    message: `The linked environment still answered ${PEER_LINK_FORMAT_OUTDATED} after renewing this link. Link it again with a new pairing code.`,
-                  }),
-                ),
-            }),
-          ),
-      }),
-    );
-
   const requestOnce = Effect.fnUntraced(function* (input: PeerCallInput<Schema.Decoder<unknown>>) {
     const resolved = yield* links.resolve(input.environmentId).pipe(Effect.mapError(fromLinkError));
     const peer: Peer = {
@@ -641,6 +617,30 @@ const make = Effect.gen(function* () {
       ),
     );
   });
+
+  /**
+   * The peer's result decoded with `success`, or none when the peer has no such tool. Its callers
+   * own the span and record the outcome on the link.
+   */
+  const request = (input: PeerCallInput<Schema.Decoder<unknown>>) =>
+    requestOnce(input).pipe(
+      Effect.catchTags({
+        OutdatedLinkToken: ({ token }) =>
+          links.renewOutdated(input.environmentId, Redacted.value(token)).pipe(
+            Effect.mapError(fromLinkError),
+            Effect.andThen(requestOnce(input)),
+            Effect.catchTags({
+              OutdatedLinkToken: () =>
+                Effect.fail(
+                  new OrchestratorMcpFailure({
+                    code: "capability_denied",
+                    message: `The linked environment still answered ${PEER_LINK_FORMAT_OUTDATED} after renewing this link. Link it again with a new pairing code.`,
+                  }),
+                ),
+            }),
+          ),
+      }),
+    );
 
   const recorded = <A>(
     effect: Effect.Effect<

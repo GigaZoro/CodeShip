@@ -257,21 +257,23 @@ it.effect("tells a client why a linked environment's thread cannot be read", () 
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect("renews a link made before v2026.1202.4 when the linked environment asks, then reads", () =>
-  Effect.scoped(
-    Effect.gen(function* () {
-      const b = yield* serveBox;
-      const a = yield* makeLaptop;
-      yield* linkTo(a.links, b);
-      yield* outdateStoredLinkToken(a, b, box.environmentId);
+it.effect(
+  "renews a link made before v2026.1202.4 when the linked environment asks, then reads",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const b = yield* serveBox;
+        const a = yield* makeLaptop;
+        yield* linkTo(a.links, b);
+        yield* outdateStoredLinkToken(a, b, box.environmentId);
 
-      const page = yield* a.relay.historyPage({ ...input, cursor: "cursor-1" });
+        const page = yield* a.relay.historyPage({ ...input, cursor: "cursor-1" });
 
-      expect(page).toMatchObject({ nextCursor: "cursor-1" });
-      expect(yield* b.linkedSessions).toHaveLength(1);
-      expect((yield* a.links.list)[0]).toMatchObject({ status: "reachable", lastError: null });
-    }),
-  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+        expect(page).toMatchObject({ nextCursor: "cursor-1" });
+        expect(yield* b.linkedSessions).toHaveLength(1);
+        expect((yield* a.links.list)[0]).toMatchObject({ status: "reachable", lastError: null });
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
 it.effect("tells a client to link again, with the code, when an outdated link cannot renew", () =>
