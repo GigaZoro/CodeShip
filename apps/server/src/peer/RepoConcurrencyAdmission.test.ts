@@ -1907,7 +1907,15 @@ describe("RepoConcurrencyAdmission landing units", () => {
       for (const name of ["other-1", "other-2", "other-3"]) {
         fixture.startTurn(fixture.addThread(name));
       }
-      const layer = makeAdmissionLayer(fixture);
+      const records: Array<Record<string, unknown>> = [];
+      const layer = makeAdmissionLayer(fixture).pipe(
+        Layer.provide(
+          Layer.succeed(AdmissionJournal.AdmissionJournal, {
+            record: (decision) =>
+              Effect.sync(() => void records.push(decision as Record<string, unknown>)),
+          }),
+        ),
+      );
 
       yield* Effect.gen(function* () {
         const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
@@ -1946,6 +1954,11 @@ describe("RepoConcurrencyAdmission landing units", () => {
         );
         assert.isTrue(afterRelease.admitted);
         if (afterRelease.admitted) assert.equal(afterRelease.value, head);
+        // Three shared children, the refused fourth and the one after release.
+        assert.deepEqual(
+          records.map((record) => record.sharesSlotOf),
+          [head, head, head, undefined, head],
+        );
       }).pipe(Effect.provide(layer));
     }),
   );
