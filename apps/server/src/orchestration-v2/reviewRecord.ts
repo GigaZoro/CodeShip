@@ -64,15 +64,6 @@ function answeredInOneTurn(task: OrchestrationV2Subagent, answer: ReviewAnswer):
 }
 
 /**
- * Whether a task left a verdict about its commit: a later review may be refused as a repeat of it,
- * or narrowed to what changed since. A blocked, unstated or unrecorded one answered nothing.
- */
-export function hasRecordedVerdict(task: OrchestrationV2Subagent): boolean {
-  const verdict = task.review?.outcome?.verdict;
-  return verdict === "approved" || verdict === "changes_required";
-}
-
-/**
  * A review task with its answer judged, in the write that ends it. A verdict is recorded only for a
  * pinned commit that was reviewed in one turn; a task that ends any other way drops an earlier one.
  */

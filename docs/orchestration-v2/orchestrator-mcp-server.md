@@ -74,15 +74,10 @@ of the same part compares it with the last answered round: when HEAD is unchange
 or is a rebase whose commits all have patch-equivalent twins (`git cherry`) and no file
 main changed meanwhile is touched, imported or imported by the change, the call is
 refused with `review_unchanged` and starts no reviewer or round. When only part of the
-change is new, the reviewer's brief names the delta since the reviewed commit. Such a brief
-stays in the part it compared within: if another call opens a new part before the task starts,
-the call fails and starts nothing, and delegating again compares afresh. The check
+change is new, the reviewer's brief names the delta since the reviewed commit. The check
 does not prove CI is green on the commit. A review run in its own worktree here, which can
-[leave a record](#t3_review_records), compares only with rounds whose record says `approved`
-or `changes_required`. A round that recorded nothing, `blocked` or `unstated` is passed over:
-the comparison is with the latest recorded round of the same part, and with none the whole
-change is reviewed, the same commit included.
-A round is
+[leave a record](#t3_review_records), is never compared: its record claims the whole commit, so it
+is never refused or narrowed. A round is
 answered once a run in one of its reviewers' threads completes; a failed or
 cancelled reviewer leaves it open for a retry, and follow-up work in a
 reviewer's thread is not a round of its own.
@@ -90,9 +85,10 @@ reviewer's thread is not a round of its own.
 ## `t3_review_records`
 
 A completed review task can leave its verdict as a server object, so an approval can be read after
-the chat moved on. A rebase or landing gate trusts it, so a record exists only when the server knows
-what the reviewer saw and what answered: a task whose call passed `role: "review"` (a role declared
-only by a workflow records nothing), in this environment and project, with `isolation: "worktree"`.
+the chat moved on. No rebase or landing gate may rely on one until AB#10400 closes. A record exists
+only when the server knows what the reviewer saw and what answered: a task whose call passed
+`role: "review"` (a role declared only by a workflow records nothing), in this environment and
+project, with `isolation: "worktree"`.
 The server creates that checkout at the asking thread's HEAD (commits only, so uncommitted edits are
 not covered), and every provider turn that owes the verdict starts only while the reviewer's own
 checkout is at that commit, however it was prepared, released or recreated. The check is made as

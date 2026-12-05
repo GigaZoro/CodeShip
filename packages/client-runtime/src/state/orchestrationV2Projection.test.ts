@@ -218,6 +218,29 @@ describe("applyOrchestrationV2ProjectionEvent", () => {
     expect(next?.updatedAt).toEqual(archivedAt);
   });
 
+  it("keeps a run's submitted result only through the attempt that submitted it", () => {
+    const attempt = (id: string) => ({ ...run, activeAttemptId: id });
+    const output = { value: { verdict: "approved" }, submittedAt: "2026-11-11T00:00:00.000Z" };
+    const projection = {
+      ...emptyProjection,
+      runs: [{ ...attempt("first"), output }],
+    } as unknown as OrchestrationV2ThreadProjection;
+    const updated = (payload: object) =>
+      applyOrchestrationV2ProjectionEvent(projection, {
+        id: "event-run-attempt",
+        type: "run.updated",
+        threadId,
+        runId,
+        occurredAt: now,
+        payload,
+      } as unknown as OrchestrationV2DomainEvent)?.runs[0]?.output;
+
+    expect(updated(attempt("first"))).toEqual(output);
+    expect(updated(attempt("second"))).toBeUndefined();
+    // A writer that read the run before the attempt changed copies the earlier result along.
+    expect(updated({ ...attempt("second"), output })).toBeUndefined();
+  });
+
   it("preserves visible row identity when run updates do not change membership", () => {
     const item = commandItem("item-stable");
     const visibleTurnItems = [

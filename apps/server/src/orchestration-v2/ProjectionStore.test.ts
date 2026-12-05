@@ -9156,6 +9156,26 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         })).subagents,
         [],
       );
+
+      // A new attempt owes its own result, even when its writer copied the earlier one.
+      const attemptId = RunAttemptId.make("attempt:projection-delegated-completion:second");
+      for (const id of ["new-attempt", "new-attempt-stale"]) {
+        const restarted = {
+          id: EventId.make(`event:projection-delegated-completion:${id}`),
+          type: "run.updated" as const,
+          threadId,
+          runId,
+          nodeId: rootNodeId,
+          providerInstanceId,
+          occurredAt: later,
+          payload: { ...run, activeAttemptId: attemptId, output },
+        };
+        assert.isUndefined(
+          ProjectionStore.applyToProjection(projection, restarted).runs[0]?.output,
+        );
+        yield* projectionStore.apply(restarted);
+        assert.isUndefined((yield* projectionStore.getThreadProjection(threadId)).runs[0]?.output);
+      }
     }),
   );
 

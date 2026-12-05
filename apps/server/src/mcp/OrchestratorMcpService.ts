@@ -257,7 +257,6 @@ import {
   parseLaunchRefusal,
 } from "./delegatedLaunchRefusal.ts";
 import { probeReviewedCheckout } from "./reviewProbe.ts";
-import { hasRecordedVerdict } from "../orchestration-v2/reviewRecord.ts";
 import { decideReviewCarry } from "./reviewCarryForward.ts";
 import { assertTargetWithinLimits, isLiveCallerShell, threadNotFound } from "./threadAccess.ts";
 import {
@@ -5000,8 +4999,8 @@ const make = Effect.gen(function* () {
         const reviewsThisCheckout =
           input.target?.projectId === undefined ||
           input.target.projectId === parent.thread.projectId;
-        // A review that can be recorded must cover the whole change, itself or through recorded
-        // rounds, so one that recorded no verdict neither refuses it nor narrows it to a delta.
+        // A record claims its reviewer read the whole commit, and no comparison of commits proves
+        // what an earlier round covered, so one that can be recorded is never narrowed or refused.
         const canBeRecorded =
           input.isolation === "worktree" &&
           PeerForwarding.remoteTarget(scope, input.target?.environmentId) === undefined;
@@ -5030,23 +5029,20 @@ const make = Effect.gen(function* () {
             if (checkout === undefined) return undefined;
             const { head } = checkout;
             // A review of a new part starts fresh, so only a later round of the same part compares.
-            const tasks =
-              review.newPartReason !== undefined
-                ? []
+            const previous =
+              canBeRecorded || review.newPartReason !== undefined
+                ? undefined
                 : (yield* threadManagement
                     .getThreadRecords(scope.thread.threadId, ["subagents"])
-                    .pipe(Effect.mapError(threadManagementFailure))).subagents;
-            // The current part counts every review, so one with nothing to compare stays fresh.
-            const part = Math.max(0, ...tasks.map((task) => task.review?.part ?? 0));
-            const previous = tasks
-              .filter(
-                (task) =>
-                  task.review?.part === part &&
-                  task.review.head !== undefined &&
-                  task.status === "completed" &&
-                  (!canBeRecorded || hasRecordedVerdict(task)),
-              )
-              .toSorted((a, b) => (b.review?.round ?? 0) - (a.review?.round ?? 0))[0];
+                    .pipe(Effect.mapError(threadManagementFailure))).subagents
+                    .filter(
+                      (task) => task.review?.head !== undefined && task.status === "completed",
+                    )
+                    .toSorted(
+                      (a, b) =>
+                        (b.review?.part ?? 0) - (a.review?.part ?? 0) ||
+                        (b.review?.round ?? 0) - (a.review?.round ?? 0),
+                    )[0];
             if (previous?.review?.head === undefined) return { checkout, previous: undefined };
             const decision =
               baseRef === undefined
@@ -5077,12 +5073,6 @@ const make = Effect.gen(function* () {
             }
             if (previous !== undefined) {
               deltaNote = reviewDeltaNote(previous.decision, previous.reviewed, checkout.head);
-              if (deltaNote !== "") {
-                reviewForDispatch = {
-                  ...reviewForDispatch,
-                  comparedPart: previous.task.review?.part,
-                };
-              }
             }
           }
         }

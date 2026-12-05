@@ -5135,17 +5135,13 @@ describe("OrchestratorMcpService provider resolution", () => {
   );
 
   it.effect.each([
-    { before: "left no record", verdict: undefined, answers: false },
-    { before: "was blocked", verdict: "blocked" as const, answers: false },
-    { before: "submitted no verdict", verdict: "unstated" as const, answers: false },
-    { before: "recorded an approval", verdict: "approved" as const, answers: true },
-    { before: "recorded changes", verdict: "changes_required" as const, answers: true },
-    // A re-planned part starts fresh: an approval of the part before it answers nothing in it.
-    { before: "left no record in a re-planned part", verdict: undefined, answers: false, part: 2 },
-    { before: "failed in a re-planned part", status: "failed", answers: false, part: 2 },
+    { before: "recorded an approval", verdict: "approved" as const },
+    { before: "recorded changes", verdict: "changes_required" as const },
+    { before: "left no record", verdict: undefined },
+    { before: "recorded an approval in a re-planned part", verdict: "approved" as const, part: 2 },
   ])(
-    "a review that can be recorded builds only on a recorded round: one that $before",
-    ({ verdict, answers, part = 1, status = "completed" }) =>
+    "a review that can be recorded covers the whole change after a round that $before",
+    ({ verdict, part = 1 }) =>
       Effect.gen(function* () {
         const head = "a".repeat(40);
         const earlier = "e".repeat(40);
@@ -5170,7 +5166,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         });
         const reviewedAt = (commit: string) => [
           ...(part === 1 ? [] : [round(1, "completed", commit, "approved")]),
-          round(part, status, commit, verdict),
+          round(part, "completed", commit, verdict),
         ];
         const answered: Record<string, string> = {
           "rev-parse HEAD": head,
@@ -5196,15 +5192,15 @@ describe("OrchestratorMcpService provider resolution", () => {
             Effect.as("started"),
             Effect.catch((error) => Effect.succeed(error.code)),
           );
-          assert.equal(same, answers ? "review_unchanged" : "started");
+          assert.equal(same, "started");
           yield* Ref.set(tasks, reviewedAt(earlier));
           yield* review("next-commit");
           const command = (yield* Ref.get(dispatched)).at(-1);
           assert.equal(command?.type, "delegated_task.request");
           if (command?.type !== "delegated_task.request") return;
-          assert.equal(command.task.includes("Review only the delta"), answers);
-          // A narrowed brief names the part it compared within, for the orchestrator to hold it to.
-          assert.equal(command.review?.comparedPart, answers ? part : undefined);
+          // Its record claims the whole commit, so nothing narrows what its reviewer is told to read.
+          assert.notInclude(command.task, "previous round");
+          assert.deepEqual(command.review, { head });
         }).pipe(
           Effect.provide(
             layerOrchestratorServiceWithGit({

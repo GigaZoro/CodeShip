@@ -347,11 +347,17 @@ export function applyOrchestrationV2ProjectionEvent(
     case "run.updated": {
       const known = base.runs.find((run) => run.id === event.payload.id);
       // Output and delegated completion arrive on separate events and survive sparse lifecycle updates.
+      const { output: copied, ...written } = event.payload;
+      // A new attempt owes its own result; one copied from the earlier attempt is not it.
+      const output =
+        known === undefined
+          ? copied
+          : known.activeAttemptId === event.payload.activeAttemptId
+            ? known.output
+            : undefined;
       const run = {
-        ...event.payload,
-        ...(event.payload.output === undefined && known?.output !== undefined
-          ? { output: known.output }
-          : {}),
+        ...written,
+        ...(output === undefined ? {} : { output }),
         ...(event.payload.delegatedCompletion === undefined &&
         known?.delegatedCompletion !== undefined
           ? { delegatedCompletion: known.delegatedCompletion }

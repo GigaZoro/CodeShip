@@ -1420,8 +1420,9 @@ function preserveRunRecordedFields(
   next: OrchestrationV2Run,
 ): OrchestrationV2Run {
   if (current === undefined) return next;
+  const { output: _copied, ...written } = next;
   return {
-    ...next,
+    ...written,
     ...(next.delegatedCompletion === undefined && current.delegatedCompletion !== undefined
       ? { delegatedCompletion: current.delegatedCompletion }
       : {}),
@@ -1432,8 +1433,11 @@ function preserveRunRecordedFields(
     ...(next.explicitQueue === undefined && current.explicitQueue !== undefined
       ? { explicitQueue: current.explicitQueue }
       : {}),
-    // Only a submission sets the output; a lifecycle write carries it as it was when read.
-    ...(current.output !== undefined ? { output: current.output } : {}),
+    // Only a submission sets the output, and only for its attempt: a lifecycle write carries it as
+    // it was when read, and a new attempt owes its own.
+    ...(current.output !== undefined && current.activeAttemptId === next.activeAttemptId
+      ? { output: current.output }
+      : {}),
   };
 }
 
@@ -3095,6 +3099,20 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         ELSE ${payload}
       END
     `;
+    // `run.output-submitted` owns the output, and it lasts as long as the attempt that gave it.
+    const keepAttemptOutput = (payload: Statement.Fragment) => sql`
+      CASE
+        WHEN json_type(orchestration_v2_projection_runs.payload_json, '$.output') IS NOT NULL
+          AND (orchestration_v2_projection_runs.payload_json ->> '$.activeAttemptId')
+            IS (excluded.payload_json ->> '$.activeAttemptId')
+        THEN json_set(
+          ${payload},
+          '$.output',
+          orchestration_v2_projection_runs.payload_json -> '$.output'
+        )
+        ELSE json_remove(${payload}, '$.output')
+      END
+    `;
     type TimelineIndexItem = Pick<
       OrchestrationV2TurnItem,
       "id" | "threadId" | "runId" | "nodeId" | "parentItemId" | "type" | "status" | "ordinal"
@@ -3320,7 +3338,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 status = excluded.status,
                 requested_at = excluded.requested_at,
                 completed_at = excluded.completed_at,
-                payload_json = ${keepStoredRunField(
+                payload_json = ${keepAttemptOutput(
                   keepRecordedRunField(
                     keepStoredRunField(
                       keepRecordedRunField(sql`excluded.payload_json`, "$.delegatedCompletion"),
@@ -3328,7 +3346,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                     ),
                     "$.explicitQueue",
                   ),
-                  "$.output",
                 )}
             `;
               break;
