@@ -4982,125 +4982,184 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
       }),
     );
 
-    it.effect("refuses another agent's resume of a child whose parent already has its result", () =>
+    it.effect.each([
+      {
+        case: "another chat here",
+        name: "doctor-resume",
+        sender: { senderThreadId: ThreadId.make("thread:doctor") },
+      },
+      {
+        case: "a chat on a linked machine",
+        name: "linked-resume",
+        sender: {
+          linkedSender: {
+            environmentId: EnvironmentId.make("environment:linked"),
+            threadId: ThreadId.make("thread:linked-doctor"),
+            title: "Chat Doctor",
+          },
+        },
+      },
+    ])(
+      "refuses $case a resume of a child whose parent already has its result",
+      ({ name, sender }) =>
+        Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const now = yield* DateTime.now;
+          const child = yield* seedLimitedChildWithResult({
+            parentThreadId: ThreadId.make(`thread:${name}-parent`),
+            name,
+            now,
+          });
+          const exit = yield* Effect.exit(
+            orchestrator.dispatch({
+              type: "message.dispatch",
+              threadId: child.childThreadId,
+              commandId: CommandId.make(`command:${name}`),
+              messageId: MessageId.make(`message:${name}`),
+              text: "Continue from where you stopped.",
+              attachments: [],
+              dispatchMode: { type: "start_immediately" },
+              manualContinuationOfRunId: child.childRunId,
+              ...sender,
+              createdBy: "agent",
+              creationSource: "mcp",
+            }),
+          );
+
+          assert(Exit.isFailure(exit));
+          assert.include(String(exit.cause), "can no longer be resumed from that run");
+          const childAfter = yield* orchestrator.getThreadProjection(child.childThreadId);
+          assert.isFalse(
+            childAfter.runs.some((run) => run.userMessageId === MessageId.make(`message:${name}`)),
+          );
+        }),
+    );
+
+    it.effect("lets the parent resume a child it already has the result of", () =>
       Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
         const now = yield* DateTime.now;
+        const parentThreadId = ThreadId.make("thread:parent-resume-parent");
         const child = yield* seedLimitedChildWithResult({
-          parentThreadId: ThreadId.make("thread:doctor-resume-parent"),
-          name: "doctor-resume",
+          parentThreadId,
+          name: "parent-resume",
           now,
         });
-        const exit = yield* Effect.exit(
-          orchestrator.dispatch({
-            type: "message.dispatch",
-            threadId: child.childThreadId,
-            commandId: CommandId.make("command:doctor-resume"),
-            messageId: MessageId.make("message:doctor-resume"),
-            text: "Continue from where you stopped.",
-            attachments: [],
-            dispatchMode: { type: "start_immediately" },
-            manualContinuationOfRunId: child.childRunId,
-            senderThreadId: ThreadId.make("thread:doctor"),
-            createdBy: "agent",
-            creationSource: "mcp",
-          }),
-        );
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          threadId: child.childThreadId,
+          commandId: CommandId.make("command:parent-resume"),
+          messageId: MessageId.make("message:parent-resume"),
+          text: "Continue from where you stopped.",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          manualContinuationOfRunId: child.childRunId,
+          senderThreadId: parentThreadId,
+          createdBy: "agent",
+          creationSource: "mcp",
+        });
 
-        assert(Exit.isFailure(exit));
-        assert.include(String(exit.cause), "can no longer be resumed from that run");
         const childAfter = yield* orchestrator.getThreadProjection(child.childThreadId);
-        assert.isFalse(
+        assert.isTrue(
           childAfter.runs.some(
-            (run) => run.userMessageId === MessageId.make("message:doctor-resume"),
+            (run) => run.userMessageId === MessageId.make("message:parent-resume"),
           ),
         );
       }),
     );
 
-    it.effect("does not auto-resume a chat another machine delegated once its run stopped", () =>
-      Effect.gen(function* () {
-        const orchestrator = yield* Orchestrator.OrchestratorV2;
-        const eventSink = yield* EventSink.EventSinkV2;
-        const now = yield* DateTime.now;
-        const threadId = ThreadId.make("thread:remote-limit-resume");
-        const runId = RunId.make("run:remote-limit-resume:1");
-        yield* eventSink.write({
-          commandId: CommandId.make("command:seed-remote-limit-resume"),
-          events: [
-            {
-              id: EventId.make("event:remote-limit-resume:thread"),
-              type: "thread.created",
-              threadId,
-              occurredAt: now,
-              payload: {
-                createdBy: "agent",
-                creationSource: "server",
-                id: threadId,
-                projectId: ProjectId.make("project:remote-limit-resume"),
-                title: "remote-limit-resume",
-                providerInstanceId: modelSelection.instanceId,
-                modelSelection,
-                runtimeMode: "full-access",
-                interactionMode: "default",
-                branch: null,
-                worktreePath: null,
-                activeProviderThreadId: null,
-                lineage: {
-                  parentThreadId: null,
-                  relationshipToParent: null,
-                  rootThreadId: threadId,
+    // Only the parent's machine knows whether it still waits; its follower settles the chat once it does not.
+    it.effect(
+      "auto-resumes a chat another machine delegated while that machine leaves it active",
+      () =>
+        Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const eventSink = yield* EventSink.EventSinkV2;
+          const now = yield* DateTime.now;
+          const threadId = ThreadId.make("thread:remote-limit-resume");
+          const runId = RunId.make("run:remote-limit-resume:1");
+          yield* (yield* ProjectService.ProjectService).create({
+            commandId: CommandId.make("command:seed-project:remote-limit-resume"),
+            projectId: ProjectId.make("project:remote-limit-resume"),
+            title: "Remote limit resume",
+            workspaceRoot: "/workspace/remote-limit-resume",
+          });
+          yield* eventSink.write({
+            commandId: CommandId.make("command:seed-remote-limit-resume"),
+            events: [
+              {
+                id: EventId.make("event:remote-limit-resume:thread"),
+                type: "thread.created",
+                threadId,
+                occurredAt: now,
+                payload: {
+                  createdBy: "agent",
+                  creationSource: "server",
+                  id: threadId,
+                  projectId: ProjectId.make("project:remote-limit-resume"),
+                  title: "remote-limit-resume",
+                  providerInstanceId: modelSelection.instanceId,
+                  modelSelection,
+                  runtimeMode: "full-access",
+                  interactionMode: "default",
+                  branch: null,
+                  worktreePath: null,
+                  activeProviderThreadId: null,
+                  lineage: {
+                    parentThreadId: null,
+                    relationshipToParent: null,
+                    rootThreadId: threadId,
+                  },
+                  forkedFrom: null,
+                  delegatedFrom: {
+                    environmentId: EnvironmentId.make("environment:upstream"),
+                    threadId: ThreadId.make("thread:upstream"),
+                    title: "upstream",
+                  },
+                  createdAt: now,
+                  updatedAt: now,
+                  archivedAt: null,
+                  settledOverride: null,
+                  settledAt: null,
+                  lastVisitedAt: null,
+                  deletedAt: null,
                 },
-                forkedFrom: null,
-                delegatedFrom: {
-                  environmentId: EnvironmentId.make("environment:upstream"),
-                  threadId: ThreadId.make("thread:upstream"),
-                  title: "upstream",
-                },
-                createdAt: now,
-                updatedAt: now,
-                archivedAt: null,
-                settledOverride: null,
-                settledAt: null,
-                lastVisitedAt: null,
-                deletedAt: null,
               },
-            },
-          ],
-        });
-        yield* eventSink.write({
-          commandId: reconcileCommandId("remote-limit-resume"),
-          events: [runEvent({ threadId, runId, ordinal: 1, status: "completed", now })],
-        });
-        yield* failWithUsageLimit({ threadId, runId, name: "remote-limit-resume", now });
-        const shell = Effect.map(orchestrator.getShellSnapshot(), (snapshot) =>
-          snapshot.threads.find((thread) => thread.id === threadId),
-        );
-        const arm = limitRecoveryCommand((yield* shell)!, true, DateTime.toEpochMillis(now));
-        assert(arm?.type === "thread.limit-recovery.arm");
-        yield* orchestrator.autoArmLimitRecovery({
-          commandId: arm.commandId,
-          threadId: arm.threadId,
-          limitRecovery: arm.limitRecovery,
-        });
-        yield* TestClock.adjust("1 minute");
-        const resume = limitRecoveryCommand(
-          (yield* shell)!,
-          true,
-          DateTime.toEpochMillis(yield* DateTime.now),
-        );
-        assert(resume?.type === "message.dispatch");
-        yield* orchestrator.dispatch(resume);
+            ],
+          });
+          yield* eventSink.write({
+            commandId: reconcileCommandId("remote-limit-resume"),
+            events: [runEvent({ threadId, runId, ordinal: 1, status: "completed", now })],
+          });
+          yield* failWithUsageLimit({ threadId, runId, name: "remote-limit-resume", now });
+          const shell = Effect.map(orchestrator.getShellSnapshot(), (snapshot) =>
+            snapshot.threads.find((thread) => thread.id === threadId),
+          );
+          const arm = limitRecoveryCommand((yield* shell)!, true, DateTime.toEpochMillis(now));
+          assert(arm?.type === "thread.limit-recovery.arm");
+          yield* orchestrator.autoArmLimitRecovery({
+            commandId: arm.commandId,
+            threadId: arm.threadId,
+            limitRecovery: arm.limitRecovery,
+          });
+          yield* TestClock.adjust("1 minute");
+          const resume = limitRecoveryCommand(
+            (yield* shell)!,
+            true,
+            DateTime.toEpochMillis(yield* DateTime.now),
+          );
+          assert(resume?.type === "message.dispatch");
+          yield* orchestrator.dispatch(resume);
 
-        const after = yield* orchestrator.getThreadProjection(threadId);
-        assert.deepEqual(
-          {
-            resumed: after.runs.some((run) => run.userMessageId === resume.messageId),
-            settled: after.thread.settledOverride,
-          },
-          { resumed: false, settled: "settled" },
-        );
-      }),
+          const after = yield* orchestrator.getThreadProjection(threadId);
+          assert.deepEqual(
+            {
+              resumed: after.runs.some((run) => run.userMessageId === resume.messageId),
+              settled: after.thread.settledOverride,
+            },
+            { resumed: true, settled: null },
+          );
+        }),
     );
 
     it.effect("serializes a recovered child answer with its parent and tracks the follow-up", () =>

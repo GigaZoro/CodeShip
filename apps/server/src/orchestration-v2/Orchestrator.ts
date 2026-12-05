@@ -26,7 +26,6 @@ import {
   isAppOwnedTaskWork,
   isCompactionCommandMessage,
   isDeliveredProviderTurn,
-  isDelegatedAppThread,
   isOrchestrationV2TerminalRunStatus,
   isOrchestrationV2WorkActive,
   isProviderNativeSubagentThread,
@@ -204,6 +203,7 @@ import {
   continuationFailedBeforePrompt,
   continuationSource,
   continuationStartRetryDelayMs,
+  delegatedWorkSource,
   delegatedTaskAwaitsWork,
   delegatedTaskResultRun,
   delegatedTaskRuns,
@@ -9135,11 +9135,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     run: OrchestrationV2Run,
     projection: Pick<OrchestrationV2ThreadProjection, "runs" | "messages">,
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+    walk: typeof continuationSource = continuationSource,
   ) {
     const find = (from: Pick<OrchestrationV2ThreadProjection, "runs" | "messages">) => {
-      const source = continuationSource(run, from);
+      const source = walk(run, from);
       const message = from.messages.find((item) => item.id === source.userMessageId);
-      return { source, message };
+      return {
+        source,
+        message,
+        firstRun: from.runs.every((other) => other.ordinal >= source.ordinal),
+      };
     };
     const found = find(projection);
     // A compacted read keeps only recent runs' messages; the continuations can start earlier.
@@ -9149,40 +9154,33 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   });
 
   /**
-   * Why a delegate's parent no longer waits on `run`'s work: it holds that work's result or
+   * Why a subagent's parent no longer waits on `run`'s work: it holds that work's result or
    * cancelled it, so resuming the run would redo work the parent has moved past or replaced.
-   * Null while the parent still waits, and always for work a person started.
-   * `waitedThrough` marks a restart's continuation, which the parent waits for.
+   * Null while the parent still waits, and always for work a person started. A chat another
+   * machine delegated is settled by that machine's follower once it takes the result.
    */
   const abandonedDelegateNotice = Effect.fnUntraced(function* (
     threadId: ThreadId,
     run: OrchestrationV2Run,
-    waitedThrough: boolean,
     projection: Pick<OrchestrationV2ThreadProjection, "thread" | "runs" | "messages">,
-    origin: Effect.Success<ReturnType<typeof continuationOrigin>>,
+    events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
   ) {
     const { lineage, forkedFrom } = projection.thread;
-    const local = lineage.relationshipToParent === "subagent" && lineage.parentThreadId !== null;
-    if (
-      !local &&
-      (lineage.relationshipToParent === "subagent" || !isDelegatedAppThread(projection.thread))
-    )
-      return null;
+    if (lineage.relationshipToParent !== "subagent" || lineage.parentThreadId === null) return null;
+    const origin = yield* continuationOrigin(
+      threadId,
+      run,
+      projection,
+      events,
+      delegatedWorkSource,
+    );
     const startedBy = origin.message?.creationSource;
     if (startedBy === "web" || startedBy === "mobile") return null;
-    if (!local) {
-      // The other machine's follower takes a stopped run as the task's result at once.
-      return waitedThrough || !isOrchestrationV2TerminalRunStatus(run.status)
-        ? null
-        : "Not resumed: the chat that delegated this work has its result.";
-    }
     // A chat that took follow-ups has a task per run; its first run's task is the one it forked from.
-    const firstRun = projection.runs.every((other) => other.ordinal >= origin.source.ordinal);
     const taskId =
-      run.delegatedTaskId ??
       origin.source.delegatedTaskId ??
-      (firstRun && forkedFrom?.type === "node" ? forkedFrom.nodeId : undefined);
-    if (taskId === undefined || lineage.parentThreadId === null) return null;
+      (origin.firstRun && forkedFrom?.type === "node" ? forkedFrom.nodeId : undefined);
+    if (taskId === undefined) return null;
     const parent = yield* projectionStore
       .getThreadRecords(lineage.parentThreadId, ["subagents"], { subagentIds: [taskId] })
       .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
@@ -9290,17 +9288,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
       return { cancelUnsettledEffects: undefined };
     }
-    const origin = yield* continuationOrigin(command.threadId, candidate, projection, events);
     const delegateNotice = yield* abandonedDelegateNotice(
       command.threadId,
       candidate,
-      command.type === "message.dispatch" && command.restartContinuationOfRunId !== undefined,
       projection,
-      origin,
+      events,
     );
     const skip =
       delegateNotice === null
-        ? yield* staleScheduledNotice(command, candidate, projection, origin)
+        ? yield* staleScheduledNotice(
+            command,
+            candidate,
+            projection,
+            yield* continuationOrigin(command.threadId, candidate, projection, events),
+          )
         : // A child whose parent moved on settles as one that handed its work back.
           { notice: delegateNotice, settledReason: "delivered" as const };
     if (skip === null) return null;
@@ -9577,22 +9578,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       command.dispatchMode.targetRunId === command.manualContinuationOfRunId;
     if (command.manualContinuationOfRunId !== undefined) {
       const source = projection.runs.find((run) => run.id === command.manualContinuationOfRunId);
-      // Another agent, such as a recovery sweep, must not redo work the delegate's parent moved past.
+      // Another agent, such as a recovery sweep or a linked machine, must not redo work the
+      // subagent's parent moved past.
       const resumesForOtherAgent =
         automaticSourceRunId === undefined &&
-        isDelegatedAppThread(projection.thread) &&
+        projection.thread.lineage.relationshipToParent === "subagent" &&
         command.createdBy !== "user" &&
-        command.senderThreadId !== undefined &&
         command.senderThreadId !== projection.thread.lineage.parentThreadId;
       const abandoned =
         resumesForOtherAgent && source !== undefined
-          ? yield* abandonedDelegateNotice(
-              command.threadId,
-              source,
-              false,
-              projection,
-              yield* continuationOrigin(command.threadId, source, projection, events),
-            )
+          ? yield* abandonedDelegateNotice(command.threadId, source, projection, events)
           : null;
       const stopped = latestRootProviderFailure(source ?? null, projection.turnItems);
       const resumesStoppedRun =

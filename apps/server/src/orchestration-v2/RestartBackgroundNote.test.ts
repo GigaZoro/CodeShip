@@ -19,7 +19,9 @@ import {
   compactionDelegatedTasksNote,
   cancelledRosterTaskWork,
   cancelledTurnItemWork,
+  continuationSource,
   conversationProviderThreadIds,
+  delegatedWorkSource,
   isAwaitedWork,
   isRestartNoteContinuation,
   lostBackgroundWorkRecord,
@@ -604,4 +606,33 @@ it("tells the next completed turn about delegated tasks its Stop interrupted, on
   assert.deepEqual(pending([spawning, racing, run(3, claudeThread, { requestedAt: at(2) })]), []);
   // A fresh-context turn on another provider thread never carried the note.
   assert.deepEqual(pending([spawning, run(3, codexThread, { requestedAt: at(2) })]), [stopped]);
+});
+
+it("traces a subagent's completion wake to the run that started it, past a later follow-up", () => {
+  const original = run(1, claudeThread);
+  const followUp = run(2, claudeThread, { delegatedTaskId: NodeId.make("node:follow-up") });
+  const wake = run(3, claudeThread);
+  const resumed = run(4, claudeThread, { automaticContinuationOfRunId: wake.id });
+  const projection = {
+    runs: [original, followUp, wake, resumed],
+    messages: [
+      { id: original.userMessageId, creationSource: "mcp" },
+      { id: followUp.userMessageId, creationSource: "mcp" },
+      {
+        id: wake.userMessageId,
+        creationSource: "server",
+        delegatedCompletion: { parentRunId: original.id },
+      },
+      { id: resumed.userMessageId, creationSource: "server" },
+    ],
+  } as unknown as Parameters<typeof continuationSource>[1];
+
+  assert.deepEqual(
+    {
+      continuation: continuationSource(resumed, projection).id,
+      delegatedWork: delegatedWorkSource(resumed, projection).id,
+      followUp: delegatedWorkSource(followUp, projection).id,
+    },
+    { continuation: followUp.id, delegatedWork: original.id, followUp: followUp.id },
+  );
 });

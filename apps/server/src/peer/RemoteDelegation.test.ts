@@ -5472,7 +5472,9 @@ it.effect("a follow-up sent after the parent's own run ended is still a task", (
 
 it.effect.each([
   { case: "its run completed", status: "completed", settled: true },
-  { case: "its run failed", status: "failed", settled: false },
+  { case: "its run failed", status: "failed", settled: true },
+  { case: "its run was interrupted", status: "interrupted", settled: true },
+  { case: "its run was cancelled there", status: "cancelled", settled: false },
   { case: "a question waits there", status: "completed", question: true, settled: false },
   { case: "a message is queued there", status: "completed", laterRun: "queued", settled: false },
   { case: "a later run ended there", status: "completed", laterRun: "completed", settled: false },

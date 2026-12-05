@@ -687,6 +687,39 @@ export function continuationSource(
   return source;
 }
 
+/**
+ * The run that started the delegated work `run` carries: back through continuations and
+ * through a subagent's completion wake to the run that started that subagent, stopping at a
+ * run a follow-up task tags. `delegatedTaskRuns` attributes wakes the same way.
+ */
+export function delegatedWorkSource(
+  run: OrchestrationV2Run,
+  projection: {
+    readonly runs: ReadonlyArray<OrchestrationV2Run>;
+    readonly messages: ReadonlyArray<
+      Pick<OrchestrationV2ConversationMessage, "id" | "delegatedCompletion">
+    >;
+  },
+): OrchestrationV2Run {
+  let source = run;
+  const visited = new Set<RunId>();
+  while (source.delegatedTaskId === undefined && !visited.has(source.id)) {
+    visited.add(source.id);
+    const previousId =
+      source.automaticContinuationOfRunId ??
+      source.restartContinuationOfRunId ??
+      projection.messages.find((item) => item.id === source.userMessageId)?.delegatedCompletion
+        ?.parentRunId;
+    const previous =
+      previousId === undefined
+        ? undefined
+        : projection.runs.find((candidate) => candidate.id === previousId);
+    if (previous === undefined) break;
+    source = previous;
+  }
+  return source;
+}
+
 /** A later run took the thread past `run`, so resuming `run` now would reorder the work. */
 export function supersededRun(
   run: Pick<OrchestrationV2Run, "id" | "ordinal" | "completedAt">,
