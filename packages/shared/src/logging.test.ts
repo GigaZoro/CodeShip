@@ -116,6 +116,31 @@ effectIt.layer(NodeServices.layer)("rotating file sinks", (it) => {
       expect(NodeFS.readFileSync(filePath, "utf8")).toBe("end\n");
     }),
   );
+
+  it.effect("removes the fragment a failed append left, so the next line stays whole", () =>
+    Effect.gen(function* () {
+      const directory = makeTempDirectory();
+      const filePath = NodePath.join(directory, "short.ndjson");
+      NodeFS.writeFileSync(filePath, "old\n");
+      const fs = yield* FileSystem.FileSystem;
+      let attempts = 0;
+      const sink = yield* makeAsyncRotatingFileSink({ filePath, maxBytes: 64, maxFiles: 1 }).pipe(
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fs,
+          // A full disk: part of the line lands, then the append fails.
+          writeFile: (path, bytes, options) =>
+            ++attempts === 1
+              ? fs
+                  .writeFile(path, bytes.slice(0, 2), options)
+                  .pipe(Effect.andThen(fs.writeFile(directory, bytes, options)))
+              : fs.writeFile(path, bytes, options),
+        }),
+      );
+      expect((yield* sink.write("lost\n").pipe(Effect.result))._tag).toBe("Failure");
+      yield* sink.write("next\n");
+      expect(NodeFS.readFileSync(filePath, "utf8")).toBe("old\nnext\n");
+    }),
+  );
 });
 
 describe("RotatingFileSink", () => {

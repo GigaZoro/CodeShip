@@ -1,5 +1,6 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -10,6 +11,10 @@ import * as ServerConfig from "../config.ts";
 import * as AdmissionJournal from "./AdmissionJournal.ts";
 
 const decodeLine = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
+
+const testServices = ServerConfig.layerTest(process.cwd(), {
+  prefix: "admission-journal-test-",
+}).pipe(Layer.provideMerge(NodeServices.layer));
 
 describe("AdmissionJournal", () => {
   it.effect("appends one dated line per decision next to the server trace", () =>
@@ -29,12 +34,29 @@ describe("AdmissionJournal", () => {
         { time: "1970-01-01T00:00:00.000Z", mode: "shadow", occupied: 3 },
         { time: "1970-01-01T00:00:00.000Z", mode: "shadow", occupied: 4 },
       ]);
-    }).pipe(
-      Effect.provide(
-        ServerConfig.layerTest(process.cwd(), { prefix: "admission-journal-test-" }).pipe(
-          Layer.provideMerge(NodeServices.layer),
-        ),
-      ),
-    ),
+    }).pipe(Effect.provide(testServices)),
+  );
+
+  it.effect("returns before a stalled disk takes the line, and writes it before closing", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { serverTracePath } = yield* ServerConfig.ServerConfig;
+      const disk = yield* Deferred.make<void>();
+      yield* Effect.gen(function* () {
+        const journal = yield* AdmissionJournal.AdmissionJournal;
+        yield* journal.record({ occupied: 3 });
+        yield* Deferred.succeed(disk, undefined);
+      }).pipe(
+        Effect.provide(AdmissionJournal.layer),
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fs,
+          writeFile: (target, bytes, options) =>
+            Deferred.await(disk).pipe(Effect.andThen(fs.writeFile(target, bytes, options))),
+        }),
+      );
+      const filePath = path.join(path.dirname(serverTracePath), AdmissionJournal.JOURNAL_FILE);
+      assert.include(yield* fs.readFileString(filePath), '"occupied":3');
+    }).pipe(Effect.provide(testServices)),
   );
 });
