@@ -755,6 +755,7 @@ it.effect("task_cancel stops a remote descendant without reacquiring its parent 
   cancelBackgroundOnlyTask("command", { remote: true }),
 );
 
-it.effect("a native background subagent delegates after its parent's run completes", () =>
+// delegate_task waits on a real clock for the child's session to open, which this child never does.
+it.live("a native background subagent delegates after its parent's run completes", () =>
   cancelBackgroundOnlyTask("subagent", { cancelAt: "delegate" }),
 );

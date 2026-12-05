@@ -2024,6 +2024,22 @@ export const OrchestratorMcpDeleteScheduledTaskResult = Schema.Struct({
 export type OrchestratorMcpDeleteScheduledTaskResult =
   typeof OrchestratorMcpDeleteScheduledTaskResult.Type;
 
+/**
+ * An open work item that already tracks a failure. Only these allow-listed fields cross to the
+ * caller and the child's failure text, never free text taken from the item.
+ */
+export const OrchestratorMcpKnownIncident = Schema.Struct({
+  /** The work item number, as in AB#9409. */
+  item: Schema.Number,
+  seenCount: Schema.Number,
+  /** ISO date of the first sighting. */
+  since: Schema.String,
+  /** A scoped hint that stops applying at `expiresAt`. */
+  workaround: Schema.optional(Schema.String),
+  expiresAt: Schema.optional(Schema.String),
+});
+export type OrchestratorMcpKnownIncident = typeof OrchestratorMcpKnownIncident.Type;
+
 export class OrchestratorMcpFailure extends Schema.TaggedError<OrchestratorMcpFailure>()(
   "OrchestratorMcpFailure",
   {
@@ -2068,7 +2084,15 @@ export class OrchestratorMcpFailure extends Schema.TaggedError<OrchestratorMcpFa
       "unreachable",
       /** A linked environment answered, but its version answers in a way this one cannot read. */
       "version_mismatch",
+      /** The provider refused a requested option value as the child's session opened. */
+      "option_unsupported",
     ]),
     message: Schema.String,
+    /** The refused option id, with `value`, for `option_unsupported`. */
+    option: Schema.optional(Schema.String),
+    value: Schema.optional(Schema.String),
+    /** The options the launch would have run with, so the caller need not guess what was refused. */
+    effectiveOptions: Schema.optional(Schema.Array(ProviderOptionSelection)),
+    knownIncident: Schema.optional(OrchestratorMcpKnownIncident),
   },
 ) {}

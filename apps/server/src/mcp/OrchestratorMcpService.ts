@@ -245,6 +245,12 @@ import {
   taskPrompt,
   withRoleEffort,
 } from "./delegatedTaskModes.ts";
+import {
+  LAUNCH_REFUSAL_WAIT_MS,
+  knownIncidentFor,
+  launchRefusalFailure,
+  parseLaunchRefusal,
+} from "./delegatedLaunchRefusal.ts";
 import { assertTargetWithinLimits, isLiveCallerShell, threadNotFound } from "./threadAccess.ts";
 import {
   providerUsageFields,
@@ -1311,6 +1317,11 @@ function isTerminalTaskStatus(
     status === "cancelled" ||
     status === "interrupted"
   );
+}
+
+/** The child's session has opened, or its launch already ended: nothing more to learn about a refusal. */
+function launchSettled(result: OrchestratorMcpDelegateTaskResult): boolean {
+  return endsTaskWait(result) || (result.status !== "queued" && result.status !== "starting");
 }
 
 function endsTaskWait(result: OrchestratorMcpDelegateTaskResult): boolean {
@@ -3260,6 +3271,46 @@ const make = Effect.gen(function* () {
     return response;
   });
 
+  const refusalsSeen = new Map<string, number>();
+
+  /** The coded refusal a failed child's result amounts to, or nothing for any other outcome. */
+  const launchRefusalOf = Effect.fn("OrchestratorMcpService.launchRefusalOf")(function* (
+    result: OrchestratorMcpDelegateTaskResult,
+  ) {
+    if (result.status !== "failed") return Option.none<OrchestratorMcpFailure>();
+    const refusal = parseLaunchRefusal(result.summary);
+    if (refusal === undefined) return Option.none<OrchestratorMcpFailure>();
+    const key = `${refusal.model ?? ""}\0${refusal.option}=${refusal.value}`;
+    const seen = (refusalsSeen.get(key) ?? 0) + 1;
+    refusalsSeen.set(key, seen);
+    return Option.some(
+      launchRefusalFailure({
+        refusal,
+        effectiveOptions: result.options ?? [],
+        knownIncident: knownIncidentFor(refusal, seen, yield* Clock.currentTimeMillis),
+      }),
+    );
+  });
+
+  /**
+   * Waits up to LAUNCH_REFUSAL_WAIT_MS for the child's session to open. When the provider refused a
+   * requested option in that time the caller gets a coded refusal, not a task id to find out
+   * from; a slower open returns pending as before and the task carries the failure later.
+   */
+  const refuseLaunchOptions = Effect.fn("OrchestratorMcpService.refuseLaunchOptions")(function* (
+    scope: McpThreadInvocationScope,
+    taskId: NodeId,
+    reader: TaskResultReader,
+    restore: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>,
+  ): Effect.fn.Return<void, OrchestratorMcpFailure> {
+    const settled = yield* restore(
+      waitForTask(scope, taskId, reader, LAUNCH_REFUSAL_WAIT_MS, launchSettled),
+    ).pipe(Effect.orElseSucceed(() => Option.none<OrchestratorMcpDelegateTaskResult>()));
+    if (Option.isNone(settled)) return;
+    const refused = yield* launchRefusalOf(settled.value);
+    if (Option.isSome(refused)) return yield* refused.value;
+  });
+
   /**
    * Blocks for `mode=wait`. A wait that ends without a terminal result, including an
    * interrupted tools/call, upgrades the wake so a later result still reaches the parent.
@@ -3312,7 +3363,7 @@ const make = Effect.gen(function* () {
     // The finalizer runs uninterruptibly, and only the wait and the fallback read are
     // restored, so a cancel just before or after the wait still upgrades without the read
     // acknowledging a result the caller never receives.
-    const waited = yield* restore(waitForTask(scope, taskId, reader, timeoutMs)).pipe(
+    const waited = yield* restore(waitForTask(scope, taskId, reader, timeoutMs, undefined)).pipe(
       Effect.onExit((exit) =>
         Exit.isSuccess(exit) && delivered(exit.value) ? Effect.void : upgradeWake,
       ),
@@ -3424,7 +3475,9 @@ const make = Effect.gen(function* () {
       taskId: NodeId,
       reader: TaskResultReader,
       _timeoutMs: number,
+      until?: (result: OrchestratorMcpDelegateTaskResult) => boolean,
     ) {
+      const wakes = until ?? endsTaskWait;
       const streamError = (error: unknown) =>
         failure(
           "orchestration_error",
@@ -3435,7 +3488,7 @@ const make = Effect.gen(function* () {
         .getThreadEventSequence(scope.thread.threadId)
         .pipe(Effect.mapError(streamError));
       const initial = yield* readTask(scope, taskId, false, reader);
-      if (endsTaskWait(initial)) {
+      if (wakes(initial)) {
         return Option.some(initial);
       }
       // One stream per event type, so transcript events never fill a buffer.
@@ -3469,11 +3522,11 @@ const make = Effect.gen(function* () {
       ).pipe(
         Stream.mapError(streamError),
         Stream.mapEffect(() => readTask(scope, taskId, false, reader)),
-        Stream.filter(endsTaskWait),
+        Stream.filter(wakes),
         Stream.runHead,
       );
     },
-    (effect, _scope, _taskId, _reader, timeoutMs) =>
+    (effect, _scope, _taskId, _reader, timeoutMs, _until) =>
       effect.pipe(Effect.timeoutOption(Duration.millis(timeoutMs)), Effect.map(Option.flatten)),
   );
 
@@ -6794,6 +6847,16 @@ const make = Effect.gen(function* () {
                 admission,
                 restore,
               );
+          // A blocking wait registers its wake upgrade only inside awaitTask, so it must not be
+          // interrupted by an earlier wait; its refusal is read from the settled result.
+          if (input.mode !== "wait") {
+            yield* refuseLaunchOptions(
+              admitted.scope,
+              admitted.taskId,
+              admitted.parentRun,
+              restore,
+            );
+          }
           const result = yield* input.mode === "wait"
             ? awaitTask(
                 admitted.scope,
@@ -6803,6 +6866,10 @@ const make = Effect.gen(function* () {
                 restore,
               )
             : restore(readTask(admitted.scope, admitted.taskId, false, admitted.parentRun));
+          if (input.mode === "wait") {
+            const refused = yield* launchRefusalOf(result);
+            if (Option.isSome(refused)) return yield* refused.value;
+          }
           return admitted.existingForScopeKey
             ? { ...result, existingForScopeKey: true as const }
             : result;

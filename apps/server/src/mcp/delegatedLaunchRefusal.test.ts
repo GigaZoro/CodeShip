@@ -1,0 +1,58 @@
+import { describe, expect, it } from "vite-plus/test";
+
+import {
+  formatKnownIncident,
+  knownIncidentFor,
+  launchRefusalFailure,
+  parseLaunchRefusal,
+} from "./delegatedLaunchRefusal.ts";
+
+const REFUSAL = "model gpt-6.2-astra does not support reasoningEffort=ultra/max";
+const BEFORE_EXPIRY = Date.parse("2026-12-05T00:00:00Z");
+
+describe("delegated launch refusal", () => {
+  it("reads the refused option and value from the provider's text", () => {
+    expect(parseLaunchRefusal(`Turn failed: ${REFUSAL}.`)).toEqual({
+      model: "gpt-6.2-astra",
+      option: "reasoningEffort",
+      value: "ultra/max",
+    });
+    expect(parseLaunchRefusal("The sandbox crashed")).toBeUndefined();
+    expect(parseLaunchRefusal(null)).toBeUndefined();
+  });
+
+  it("maps the refusal to its open item with only allow-listed fields", () => {
+    const refusal = parseLaunchRefusal(REFUSAL)!;
+    const incident = knownIncidentFor({ ...refusal, value: "max" }, 1, BEFORE_EXPIRY);
+    expect(incident).toEqual({
+      item: 9409,
+      seenCount: 5,
+      since: "2026-12-02",
+      workaround: "use reasoningEffort=high",
+      expiresAt: "2026-12-16",
+    });
+    expect(formatKnownIncident(incident!)).toBe(
+      "Known incident AB#9409, seen 5 times since 2026-12-02; workaround: use reasoningEffort=high (until 2026-12-16)",
+    );
+  });
+
+  it("drops the workaround once it expires and ignores an unknown refusal", () => {
+    const refusal = { model: "gpt-6.2-astra", option: "reasoningEffort", value: "max" };
+    const expired = knownIncidentFor(refusal, 0, Date.parse("2027-01-01T00:00:00Z"));
+    expect(expired?.workaround).toBeUndefined();
+    expect(knownIncidentFor({ ...refusal, value: "low" }, 0, BEFORE_EXPIRY)).toBeUndefined();
+    expect(knownIncidentFor({ ...refusal, model: "other" }, 0, BEFORE_EXPIRY)).toBeUndefined();
+  });
+
+  it("builds a coded refusal that echoes the effective options", () => {
+    const failure = launchRefusalFailure({
+      refusal: { model: "gpt-6.2-astra", option: "reasoningEffort", value: "max" },
+      effectiveOptions: [{ id: "reasoningEffort", value: "max" }],
+      knownIncident: undefined,
+    });
+    expect(failure.code).toBe("option_unsupported");
+    expect(failure.option).toBe("reasoningEffort");
+    expect(failure.value).toBe("max");
+    expect(failure.effectiveOptions).toEqual([{ id: "reasoningEffort", value: "max" }]);
+  });
+});

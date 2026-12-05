@@ -3530,7 +3530,8 @@ it.effect("a task whose thread there waits on its own task ends with the answer 
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect.each(["local", "remote"] as const)(
+// A local delegation waits on a real clock for the child's session to open, so this runs live.
+it.live.each(["local", "remote"] as const)(
   "replays the first %s delegation when the same request key changes destination",
   (first) =>
     Effect.scoped(
@@ -3568,7 +3569,8 @@ it.effect.each(["local", "remote"] as const)(
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect("simultaneous local and remote requests with the same key accept one task", () =>
+// A local delegation waits on a real clock for the child's session to open, so this runs live.
+it.live("simultaneous local and remote requests with the same key accept one task", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const thread = yield* makeBoxThread;
@@ -3791,7 +3793,8 @@ it.effect.each(["user_input", "command"] as const)(
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect.each(["remote only", "remote first", "local first", "missing receipt"] as const)(
+// A local delegation waits on a real clock for the child's session to open, so this runs live.
+it.live.each(["remote only", "remote first", "local first", "missing receipt"] as const)(
   "replays the first delegation accepted with the historical remote command id (%s)",
   (order) =>
     Effect.scoped(
