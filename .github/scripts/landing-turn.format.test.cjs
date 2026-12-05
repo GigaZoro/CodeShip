@@ -61,11 +61,14 @@ test("a landing with an unformatted file stops before it waits for a checkout, a
   }
 });
 
-test("a landing with no matching formatter installs it before the check, and a later batch that fails keeps what was found", async () => {
+test("a landing with a partial install repairs it before the check, and a later batch that fails keeps what was found", async () => {
   const { root, origin, git, clone } = setup();
   try {
     const dir = clone("lander");
     fs.appendFileSync(path.join(dir, ".git", "info", "exclude"), "node_modules/\nbroken\n");
+    // An interrupted install: the locked version's package.json without its binary.
+    installFormatter(dir);
+    fs.rmSync(path.join(dir, "node_modules", "vite-plus", "bin"), { recursive: true });
     fs.writeFileSync(
       path.join(dir, "pnpm-lock.yaml"),
       "packages:\n\n  vite-plus@1.0.0:\n    resolution: {}\n",
@@ -96,6 +99,31 @@ test("a landing with no matching formatter installs it before the check, and a l
 
     assert.equal(refused.status, "format-failed");
     assert.deepEqual(refused.files, ["a-resolved.ts"]);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a worktree without an install gets none for the early check", async () => {
+  const { root, origin, git, clone } = setup();
+  try {
+    const dir = clone("lander");
+    fs.writeFileSync(
+      path.join(dir, "pnpm-lock.yaml"),
+      "packages:\n\n  vite-plus@1.0.0:\n    resolution: {}\n",
+    );
+    git(dir, "add", ".");
+    git(dir, "commit", "-qm", "locked");
+    const installed = path.join(root, "installed");
+
+    await land({
+      cwd: dir,
+      remote: origin,
+      installCommand: `"${process.execPath}" -e "require('node:fs').writeFileSync(process.argv[1], '')" "${installed}"`,
+      check: () => ({ ok: true }),
+    });
+
+    assert.equal(fs.existsSync(installed), false);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

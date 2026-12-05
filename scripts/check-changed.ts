@@ -1536,6 +1536,8 @@ export const uncachedTests = [
   // These skip cases without a cgroup this process may join or delegate.
   "apps/server/src/orchestration-v2/Adapters/AcpAdapterV2.test.ts",
   "apps/server/src/provider/acp/AcpSessionRuntime.processTree.test.ts",
+  // Lists files through git, whose reads no input covers.
+  "scripts/testkit-names.test.ts",
   // These fixtures start their own Vite+ task cache and file tracker.
   "scripts/check-changed.test.ts",
   "scripts/lib/cached-tests.test.ts",

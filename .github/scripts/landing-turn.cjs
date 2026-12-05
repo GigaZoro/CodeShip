@@ -2855,9 +2855,9 @@ const FORMAT_CHECK_TIMEOUT_MS = 5 * 60 * 1000;
 // Windows caps a command line at 32,767 characters.
 const FORMAT_BATCH_FILES = 100;
 
-// Before a landing queues: `git rebase --continue` runs no pre-commit hook on a conflict resolved by hand, and
-// check:changed would report the unformatted file only after the wait. Returns `format-failed`, or null; a formatter
-// that cannot run even after the install leaves the question to check:changed.
+// Before a landing queues, since `git rebase --continue` runs no pre-commit hook; a formatter that cannot run leaves
+// the question to check:changed. Repairs a stale or partial install, never a worktree without one: an SSH landing's
+// temporary worktree has none, and its volume may be small.
 async function formatFailure(
   cwd,
   base,
@@ -2873,13 +2873,16 @@ async function formatFailure(
     .filter(Boolean);
   if (changed.length === 0) return null;
   const locked = lockedVitePlus(cwd);
-  if (locked && installedVitePlus(cwd) !== locked) {
+  const bin = path.join(cwd, "node_modules", "vite-plus", "bin", "vp");
+  // An interrupted install can leave the package's version and not its binary.
+  const runnableVitePlus = () => (fs.existsSync(bin) ? installedVitePlus(cwd) : null);
+  if (locked && runnableVitePlus() !== locked && fs.existsSync(path.join(cwd, "node_modules"))) {
     report(
       `landing: installing ${LOCKFILE} here so the early format check uses the gate's formatter`,
     );
     await installDependencies(cwd, { installCommand, timeoutMs });
   }
-  const installed = installedVitePlus(cwd);
+  const installed = runnableVitePlus();
   if (!installed || (locked && installed !== locked)) {
     // Silent for a repository that locks no formatter: there is nothing it could have run.
     if (locked) {
@@ -2889,7 +2892,6 @@ async function formatFailure(
     }
     return null;
   }
-  const bin = path.join(cwd, "node_modules", "vite-plus", "bin", "vp");
   const files = [];
   for (let at = 0; at < changed.length; at += FORMAT_BATCH_FILES) {
     const batch = changed.slice(at, at + FORMAT_BATCH_FILES);
