@@ -1,5 +1,3 @@
-import * as NodeFS from "node:fs";
-
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -10,7 +8,9 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import { McpSchema, McpServer } from "effect/ai";
 
 import { AssetSigner } from "../assets/AssetSigner.ts";
@@ -240,14 +240,17 @@ const mcpToolListJson = (platform: NodeJS.Platform) =>
 
 it.effect("agent context on every platform matches the committed budget", () =>
   Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const agentsMdPath = yield* (yield* Path.Path).fromFileUrl(
+      new URL("../../../../AGENTS.md", import.meta.url),
+    );
     const linux = yield* mcpToolListJson("linux");
     expect(
       yield* mcpToolListJson("darwin"),
       "macOS registers Linux's tools; give it its own budget value if that changes.",
     ).toBe(linux);
     const measured = {
-      agentsMdBytes: NodeFS.readFileSync(new URL("../../../../AGENTS.md", import.meta.url))
-        .byteLength,
+      agentsMdBytes: (yield* fileSystem.readFile(agentsMdPath)).byteLength,
       claudeSystemAppendBytes: utf8Bytes(claudeSystemAppend()),
       codexAdditionalContextBytes: utf8Bytes(codexAdditionalContext()),
       mcpToolListJsonBytes: utf8Bytes(linux),
@@ -258,7 +261,7 @@ it.effect("agent context on every platform matches the committed budget", () =>
       measured,
       "Set agentContextBudget.json to the measured values. Before you cut text to fit, run the evals that cover it (evals/README.md).",
     ).toEqual(budget);
-  }),
+  }).pipe(Effect.provide(NodeServices.layer)),
 );
 
 // A budget total lets one sentence copied onto many tools through once the number is raised.
