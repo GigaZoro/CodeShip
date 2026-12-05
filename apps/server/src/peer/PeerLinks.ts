@@ -1035,6 +1035,7 @@ const make = Effect.gen(function* () {
     // Another call already renewed the token this one was refused for.
     if (outdatedToken !== undefined && outdatedToken !== storedToken) return;
     const client = yield* clientFor(primary);
+    let relinked = false;
     const issued = yield* client.mcpOAuth
       .token({
         payload: {
@@ -1056,12 +1057,15 @@ const make = Effect.gen(function* () {
             WHERE environment_id = ${environmentId} AND secret_name = ${row.value.secret_name}
           `.pipe(Effect.catch(failStorage));
             } else if (outdatedToken !== undefined) {
-              yield* sql`
+              const latched = yield* sql`
             UPDATE peer_environment_links
             SET rejected_at = ${DateTime.formatIso(now)},
                 last_error = ${outdatedLinkRefusedMessage(link.label)}
             WHERE environment_id = ${environmentId} AND secret_name = ${row.value.secret_name}
+            RETURNING environment_id
           `.pipe(Effect.catch(failStorage));
+              // Linked again meanwhile: the caller asks once more with the new link.
+              relinked = latched.length === 0;
             }
             return Option.none();
           }),
@@ -1075,7 +1079,7 @@ const make = Effect.gen(function* () {
         ),
       );
     if (Option.isNone(issued)) {
-      if (outdatedToken === undefined) return;
+      if (outdatedToken === undefined || relinked) return;
       return yield* new PeerLinkError({
         reason: "expired",
         message: outdatedLinkRefusedMessage(link.label),
