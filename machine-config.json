@@ -13,9 +13,13 @@
   "automations": {
     "CodeShip: keep translations up to date": "one",
     "CodeShip: weekly sync from T3 Code": "one",
-    "CodeShip: weekly UI feedback triage": ["MacBook-Pro-Andrii"]
+    "CodeShip: weekly UI feedback triage": {
+      "one": ["Zoro-PC", "MacBook-Pro-Andrii"],
+      "needs": "the CodeShip desktop app in use there, which writes ~/.t3/userdata/ui-feedback/ui-feedback.md, and the Azure DevOps sign-in",
+      "ready": "ui-feedback-export"
+    }
   },
-  "$scheduled_tasks": "The weekly sync runs on Opus at xhigh effort with automatic account choice and is gated by scripts/upstream-drift-radar.mjs --needs-run so clean upstream merges without conflicts or security advisories skip with 0 LLM calls. Translations follow the machine's default scheduled-task model and are gated by scripts/i18n-diff-gate.mjs --needs-run so zero-drift days skip with 0 LLM calls. Weekly UI feedback triage stays on MacBook-Pro-Andrii because the Electron desktop app writes ~/.t3/userdata/ui-feedback/ui-feedback.md locally there (absent on headless Zoro-VPS). Fixed schedules are staggered on prime minutes (:07, :17, :23), and every recurring task declares 3-provider fallbackModelSelections (Claude + Codex + Antigravity). The former weekly dependency upgrade task was retired.",
+  "$scheduled_tasks": "The weekly sync runs on Opus at xhigh effort with automatic account choice and is gated by scripts/upstream-drift-radar.mjs --needs-run so clean upstream merges without conflicts or security advisories skip with 0 LLM calls. Translations follow the machine's default scheduled-task model and are gated by scripts/i18n-diff-gate.mjs --needs-run so zero-drift days skip with 0 LLM calls. Weekly UI feedback triage runs on Zoro-PC, with MacBook-Pro-Andrii as its backup, because only a machine that runs the Electron desktop app has ~/.t3/userdata/ui-feedback/ui-feedback.md (absent on headless Zoro-VPS). Each holds only its own captures, so a run reads the other one's export through Linked environments. Fixed schedules are staggered on prime minutes (:07, :17, :23), and every recurring task declares 3-provider fallbackModelSelections (Claude + Codex + Antigravity). The former weekly dependency upgrade task was retired.",
   "scheduled_tasks": {
     "CodeShip: keep translations up to date": {
       "group": "CodeShip maintenance",
