@@ -1511,14 +1511,13 @@ const readAutoMergeMarker = Effect.fn("WorktreeRelease.readAutoMergeMarker")(fun
 const windowsInspectionHold = (
   root: string,
   options: Parameters<typeof checkWindowsWorktreeFiles>[1],
-  timeout: "15 seconds" | "10 minutes",
   reason: string,
 ) =>
   Effect.tryPromise({
     try: (signal) => checkWindowsWorktreeFiles(root, { ...options, signal }),
     catch: releaseIoError("inspect Windows worktree files", root),
   }).pipe(
-    Effect.timeout(timeout),
+    Effect.timeout("10 minutes"),
     Effect.as(null),
     Effect.catch((error) =>
       Effect.succeed(
@@ -1846,8 +1845,7 @@ const releaseHistory = Effect.fn("WorktreeRelease.inspectHistory")(function* (in
   if (windowsSetupHost && !staged) {
     const hold = yield* windowsInspectionHold(
       admin,
-      {},
-      "15 seconds",
+      { scanTimeoutMs: 15_000 },
       "worktree metadata requires its owner",
     );
     if (hold) return hold;
@@ -1985,7 +1983,6 @@ export const releaseHold = Effect.fn("WorktreeRelease.inspect")(function* (
         links: [...trackedLinks, ...(setupProof?.links.map((link) => link.name) ?? [])],
         modules: fullBackup ? [] : Object.keys(setupProof?.modules ?? {}),
       },
-      "10 minutes",
       "Windows worktree contains data or filesystem entries that could not be verified",
     );
     if (hold) return hold;
@@ -2027,7 +2024,6 @@ export const releaseHold = Effect.fn("WorktreeRelease.inspect")(function* (
           const hold = yield* windowsInspectionHold(
             cwd,
             { targets: additions },
-            "10 minutes",
             "Windows worktree contains data or filesystem entries that could not be verified",
           );
           if (hold) return hold;

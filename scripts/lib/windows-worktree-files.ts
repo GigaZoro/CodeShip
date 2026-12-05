@@ -1,10 +1,12 @@
-// @effect-diagnostics nodeBuiltinImport:off -- Worktree setup runs before dependencies are installed.
+// @effect-diagnostics nodeBuiltinImport:off globalTimers:off -- Worktree setup runs before dependencies are installed.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 // oxlint-disable-next-line t3code/no-global-process-runtime -- Setup runs before workspace dependencies are available.
 export const windowsSetupHost = NodeOS.platform() === "win32";
+
+const readyMarker = "ready\n";
 
 // NTFS exposes streams and reparse tags on the entry itself when opened without traversal.
 const inspect = String.raw`
@@ -247,6 +249,8 @@ public static class WorktreeFiles {
   }
 }
 '@
+[Console]::Write("ready" + [char]10)
+[Console]::Out.Flush()
 $inputData = [Console]::In.ReadToEnd() | ConvertFrom-Json
 $targets = if ($null -eq $inputData.targets) { $null } else { ,([string[]]$inputData.targets) }
 [Console]::Write([WorktreeFiles]::Check($inputData.root, [string[]]$inputData.links, [string[]]$inputData.modules, $inputData.privateStage, $targets))
@@ -272,6 +276,7 @@ export const checkWindowsWorktreeFiles = (
     modules?: readonly string[];
     privateStage?: boolean;
     targets?: readonly string[];
+    scanTimeoutMs?: number;
     signal?: AbortSignal;
   } = {},
 ) =>
@@ -281,6 +286,7 @@ export const checkWindowsWorktreeFiles = (
       reject(new WindowsWorktreeInspectionError("local-ntfs-required"));
       return;
     }
+    let scanTimer: ReturnType<typeof setTimeout> | undefined;
     const child = NodeChildProcess.execFile(
       NodePath.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
       [
@@ -292,11 +298,15 @@ export const checkWindowsWorktreeFiles = (
       ],
       { windowsHide: true, signal: options.signal, timeout: 600_000, maxBuffer: 64 * 1024 },
       (error, stdout) => {
+        clearTimeout(scanTimer);
+        const result = stdout.startsWith(readyMarker) ? stdout.slice(readyMarker.length) : stdout;
         if (error) reject(new WindowsWorktreeInspectionError("powershell-process"));
-        else if (stdout !== "verified")
+        else if (stdout !== readyMarker + "verified")
           reject(
             new WindowsWorktreeInspectionError(
-              /^[a-z-]{1,40}(?:\/-?\d{1,10})?$/.test(stdout) ? stdout : "incomplete-result",
+              result !== "verified" && /^[a-z-]{1,40}(?:\/-?\d{1,10})?$/.test(result)
+                ? result
+                : "incomplete-result",
             ),
           );
         else resolve();
@@ -308,7 +318,21 @@ export const checkWindowsWorktreeFiles = (
       /[^\x20-\x7e]/g,
       (character) => "\\u" + character.charCodeAt(0).toString(16).padStart(4, "0"),
     );
-    child.stdin
-      ?.on("error", () => reject(new WindowsWorktreeInspectionError("powershell-input")))
-      .end(payload);
+    child.stdin?.on("error", () => reject(new WindowsWorktreeInspectionError("powershell-input")));
+    let preamble = "";
+    const onOutput = (chunk: Buffer | string) => {
+      preamble += chunk.toString();
+      if (preamble.length < readyMarker.length) return;
+      child.stdout?.off("data", onOutput);
+      if (preamble !== readyMarker) return;
+      // PowerShell startup and Add-Type can dominate the wall time on a busy host.
+      if (options.scanTimeoutMs !== undefined) {
+        scanTimer = setTimeout(() => {
+          reject(new WindowsWorktreeInspectionError("scan-timeout"));
+          child.kill();
+        }, options.scanTimeoutMs);
+      }
+      child.stdin?.end(payload);
+    };
+    child.stdout?.on("data", onOutput);
   });
