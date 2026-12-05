@@ -193,6 +193,7 @@ export const ThreadAutoSettledReason = Schema.Literals([
   "inactivity",
   "pull_request",
   "idle_landed",
+  "parked",
   "delivered",
   "agent_started_complete",
 ]);

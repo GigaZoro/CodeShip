@@ -68,6 +68,7 @@ import * as TerminalManager from "../terminal/Manager.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import * as ParkedWork from "./ParkedWork.ts";
 import * as ThreadSettlementService from "./ThreadSettlementService.ts";
 
 const NOW_MS = Date.parse("2026-06-10T12:00:00.000Z");
@@ -884,6 +885,7 @@ interface HarnessOptions {
   readonly currentThreads?: ReadonlyArray<OrchestrationV2AppThread>;
   readonly projections?: ProjectionStore.ProjectionStoreV2Shape;
   readonly scheduledFollowUpThreadIds?: ReadonlyArray<ThreadId>;
+  readonly park?: ParkedWork.ParkedWork["Service"]["park"];
 }
 
 const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options: HarnessOptions) {
@@ -1149,6 +1151,9 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
       ),
       subscribeRefreshes: Stream.fromPubSub(pullRequestRefreshes),
     }),
+    options.park === undefined
+      ? Layer.empty
+      : Layer.succeed(ParkedWork.ParkedWork, ParkedWork.ParkedWork.of({ park: options.park })),
     Layer.succeed(ServerSettings.ServerSettingsService, serverSettings),
     Layer.succeed(ServerActivation.ServerActivation, Deferred.await(activation)),
     Layer.succeed(SecureRandom.SecureRandom, testCrypto),
@@ -1768,6 +1773,127 @@ describe("ThreadSettlementServiceV2 worker", () => {
         expect(
           (yield* Ref.get(fixture.commands)).map((command) => command.threadId).toSorted(),
         ).toEqual([failed.id, merged.id, noPr.id]);
+      }).pipe(Effect.provide(fixture.layer));
+    }),
+  );
+
+  it.effect("parks idle unlanded work, holds a failed park, and leaves recent work alone", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(NOW));
+        const unmerged = { refName: "feature", changedFileCount: 1, unmergedCommitCount: 2 };
+        const cases = [
+          { name: "idle", idleHours: 13, held: false, parks: true },
+          { name: "recent", idleHours: 1, held: false, parks: false },
+          { name: "held", idleHours: 13, held: true, parks: true },
+        ] as const;
+        for (const testCase of cases) {
+          const activityAt = DateTime.makeUnsafe(Date.parse(NOW) - testCase.idleHours * 3_600_000);
+          const thread = makeThread(`park-${testCase.name}`, {
+            branch: "feature",
+            worktreePath: "/worktrees/feature",
+            updatedAt: activityAt,
+            latestUserMessageAt: activityAt,
+          });
+          const parked: ParkedWork.ParkInput[] = [];
+          const fixture = yield* makeHarness({
+            snapshot: makeSnapshot([thread]),
+            settings: { ...DEFAULT_SERVER_SETTINGS, sidebarAutoParkIdleHours: 12 },
+            existingWorktreePaths: ["/worktrees/feature", "/worktrees/feature/.git"],
+            unmergedWork: unmerged,
+            currentThreads: [appThread(thread.id, null, "/worktrees/feature")],
+            park: (input) =>
+              Effect.sync(() => {
+                parked.push(input);
+                return testCase.held
+                  ? { status: "held", reason: "push-failed", detail: "remote down" }
+                  : {
+                      status: "parked",
+                      sha: "abc",
+                      headSha: "abc",
+                      ref: "refs/heads/parked/x/abc",
+                      dirty: false,
+                      handoff: "not-configured",
+                    };
+              }),
+          });
+          yield* Effect.gen(function* () {
+            const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+            yield* startHarness(service, fixture.activation, fixture.snapshotReads);
+            expect(parked.length > 0, testCase.name).toBe(testCase.parks);
+            const commands = yield* Ref.get(fixture.commands);
+            expect(
+              commands.map((command) => [command.threadId, command.settledReason]),
+              testCase.name,
+            ).toEqual(testCase.parks && !testCase.held ? [[thread.id, "parked"]] : []);
+          }).pipe(Effect.provide(fixture.layer));
+        }
+      }),
+    ),
+  );
+
+  const parkHarness = (
+    thread: SettlementShell,
+    options: {
+      readonly park: ParkedWork.ParkedWork["Service"]["park"];
+    },
+  ) =>
+    makeHarness({
+      snapshot: makeSnapshot([thread]),
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        sidebarAutoParkIdleHours: 12,
+        sidebarAutoSettleAfterDays: 1,
+      },
+      existingWorktreePaths: ["/worktrees/feature", "/worktrees/feature/.git"],
+      unmergedWork: { refName: "feature", changedFileCount: 1, unmergedCommitCount: 2 },
+      currentThreads: [appThread(thread.id, null, "/worktrees/feature")],
+      park: options.park,
+    });
+
+  const idleThread = (id: string, overrides: Partial<SettlementShell> = {}) => {
+    const activityAt = DateTime.makeUnsafe(Date.parse(NOW) - 5 * 86_400_000);
+    return makeThread(id, {
+      branch: "feature",
+      worktreePath: "/worktrees/feature",
+      updatedAt: activityAt,
+      latestUserMessageAt: activityAt,
+      ...overrides,
+    });
+  };
+
+  it.effect("keeps the other settle rules off a chat whose parking is held", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(NOW));
+      const thread = idleThread("park-held-inactive");
+      const fixture = yield* parkHarness(thread, {
+        park: () =>
+          Effect.succeed({ status: "held", reason: "push-failed", detail: "remote down" }),
+      });
+      yield* Effect.gen(function* () {
+        const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+        yield* startHarness(service, fixture.activation, fixture.snapshotReads);
+        expect(yield* Ref.get(fixture.commands)).toEqual([]);
+      }).pipe(Effect.provide(fixture.layer));
+    }),
+  );
+
+  it.effect("does not park a chat that still owes queued work", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(NOW));
+      const thread = idleThread("park-queued", { hasPendingScheduledWork: true });
+      let parks = 0;
+      const fixture = yield* parkHarness(thread, {
+        park: () =>
+          Effect.sync(() => {
+            parks++;
+            return { status: "held", reason: "push-failed", detail: "unexpected" } as const;
+          }),
+      });
+      yield* Effect.gen(function* () {
+        const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+        yield* startHarness(service, fixture.activation, fixture.snapshotReads);
+        expect(parks).toBe(0);
       }).pipe(Effect.provide(fixture.layer));
     }),
   );

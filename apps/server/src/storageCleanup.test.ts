@@ -4774,6 +4774,7 @@ describe("subagent worktree ownership", () => {
     "fork",
     "missing-parent",
     "cycle",
+    "parked",
   ] as const)("checks isolated subagent settlement (%s)", (scenario) =>
     Effect.gen(function* () {
       yield* TestClock.setTime(NOW_MS);
@@ -4791,6 +4792,7 @@ describe("subagent worktree ownership", () => {
                 ? at(-120_000)
                 : at(-20 * DAY_MS),
         settledOverride: scenario === "active-parent" ? null : "settled",
+        ...(scenario === "parked" ? { settledReason: "parked" as const } : {}),
         updatedAt: scenario === "settle-grace" ? at(-30_000) : at(-10 * DAY_MS),
       });
       const child = shell({
@@ -4838,15 +4840,17 @@ describe("subagent worktree ownership", () => {
           ? scenario === "immediate"
             ? "Settled for 0 days"
             : "Settled for 20 days"
-          : scenario === "settle-grace"
-            ? "Settled moments ago"
-            : scenario === "recent-settle"
-              ? "Settled for 0 of 8 days"
-              : scenario === "recent-child-activity"
-                ? "Settled for 2 of 8 days"
-                : scenario === "running-child" || scenario === "pending-child"
-                  ? "Thread is running or has pending work"
-                  : "Not settled",
+          : scenario === "parked"
+            ? "Work is parked"
+            : scenario === "settle-grace"
+              ? "Settled moments ago"
+              : scenario === "recent-settle"
+                ? "Settled for 0 of 8 days"
+                : scenario === "recent-child-activity"
+                  ? "Settled for 2 of 8 days"
+                  : scenario === "running-child" || scenario === "pending-child"
+                    ? "Thread is running or has pending work"
+                    : "Not settled",
       });
     }).pipe(Effect.provide(cleanupTestLayer)),
   );

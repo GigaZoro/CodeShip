@@ -84,6 +84,7 @@ const SHARED_SETTING_PRESENTATION: Record<
   failoverLimitedThreads: "grouped",
   sidebarAutoSettleAfterDays: { id: "days-before-auto-settle" },
   sidebarAutoSettleIdleLandedHours: { id: "auto-settle-idle-landed-threads" },
+  sidebarAutoParkIdleHours: { id: "park-idle-unlanded-threads" },
   stalledThreadAfterMinutes: { id: "minutes-before-stalled" },
   sidebarAutoSettleScheduledThreads: { id: "auto-settle-scheduled-threads" },
   sidebarAutoSettleOnMerge: { id: "auto-settle-merged-threads" },

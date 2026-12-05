@@ -189,6 +189,17 @@ that chat, or chat it launched that is still in your active list. A chat you wri
 in becomes yours and stays in the active list. To keep all of these chats after completion, turn
 off **Auto-settle finished threads an agent started** under **Settings → Threads → Auto-settle**.
 
+CodeShip parks a chat that has sat idle for 12 hours (configurable) with work that never landed: it
+copies the branch and any uncommitted or untracked files to a private repository on the machine
+running the chat, then settles the chat so it stops holding a repository slot. The chat's worktree
+stays on disk, with its ignored files and staged changes: storage cleanup keeps it and the project's
+settle script does not run. Un-settle a parked chat to continue where it stopped.
+
+Chats with a running turn, queued work, an open command or a pending result are never parked. A
+chat is not parked, and stays active, when the save fails or its worktree holds a merge conflict, a
+changed submodule or a nested repository. Chats that span several repositories are not parked yet.
+Change the delay, or turn parking off, under **Settings → Threads → Auto-settle**.
+
 The **Scheduled tasks** page lists tasks from every environment this app is connected to, and
 each task shows its machine and project. Machines your computer links to (see
 [Remote access](remote-access.md)) that the app can't reach directly appear under **Linked

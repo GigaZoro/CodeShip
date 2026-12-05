@@ -29,7 +29,9 @@ import {
   DEFAULT_UNIFIED_SETTINGS,
   MAX_SIDEBAR_AUTO_SETTLE_AFTER_DAYS,
   MIN_SIDEBAR_AUTO_SETTLE_AFTER_DAYS,
+  MAX_SIDEBAR_AUTO_PARK_IDLE_HOURS,
   MAX_STALLED_THREAD_AFTER_MINUTES,
+  MIN_SIDEBAR_AUTO_PARK_IDLE_HOURS,
   MIN_STALLED_THREAD_AFTER_MINUTES,
   type ResponseStreamingMode,
   type QuitConfirmationMode,
@@ -687,6 +689,7 @@ export function useSettingsRestore(page: string | null, onRestored?: () => void)
 const IDLE_LANDED_HOUR_CHOICES = [1, 3, 6, 12, 24, 72] as const;
 const AUTO_SETTLE_DEFAULT_DAYS = DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleAfterDays ?? 7;
 
+const PARK_IDLE_DEFAULT_HOURS = DEFAULT_UNIFIED_SETTINGS.sidebarAutoParkIdleHours ?? 12;
 const STALLED_THREAD_DEFAULT_MINUTES = DEFAULT_UNIFIED_SETTINGS.stalledThreadAfterMinutes ?? 10;
 
 function AutoSettleDaysInput({
@@ -2434,6 +2437,65 @@ export function ThreadsSettingsPanel() {
                       max={MAX_STALLED_THREAD_AFTER_MINUTES}
                       label={t("Minutes without events before Stalled")}
                       onCommit={(minutes) => updateSettings({ stalledThreadAfterMinutes: minutes })}
+                    />
+                  }
+                />
+              ) : null}
+            </>
+          )}
+        </SettingScope>
+        <SettingScope setting="park-unlanded-threads">
+          {({ settings, updateSettings }) => (
+            <>
+              <SettingsRow
+                serverScoped
+                settingKeys={["sidebarAutoParkIdleHours"]}
+                {...searchableSetting("park-unlanded-threads")}
+                description={t(
+                  "A thread in a worktree that has sat idle with unlanded work is saved to a parked branch and settled, so it stops holding a repository slot. Unsettle it to continue.",
+                )}
+                resetAction={
+                  settings.sidebarAutoParkIdleHours !==
+                  DEFAULT_UNIFIED_SETTINGS.sidebarAutoParkIdleHours ? (
+                    <SettingResetButton
+                      label={t("parking")}
+                      onClick={() =>
+                        updateSettings({
+                          sidebarAutoParkIdleHours:
+                            DEFAULT_UNIFIED_SETTINGS.sidebarAutoParkIdleHours,
+                        })
+                      }
+                    />
+                  ) : null
+                }
+                control={
+                  <ScopedSwitch
+                    settingKeys={["sidebarAutoParkIdleHours"]}
+                    checked={settings.sidebarAutoParkIdleHours !== null}
+                    onCheckedChange={(checked) =>
+                      updateSettings({
+                        sidebarAutoParkIdleHours: checked ? PARK_IDLE_DEFAULT_HOURS : null,
+                      })
+                    }
+                    aria-label={t("Park idle threads with unlanded work")}
+                  />
+                }
+              />
+              {settings.sidebarAutoParkIdleHours !== null ? (
+                <SettingsRow
+                  serverScoped
+                  settingKeys={["sidebarAutoParkIdleHours"]}
+                  title={searchableSetting("park-idle-unlanded-threads").title}
+                  description={t(
+                    "Threads with a running turn, a queued start, an open command or a pending result never park.",
+                  )}
+                  control={
+                    <WholeNumberInput
+                      value={settings.sidebarAutoParkIdleHours}
+                      min={MIN_SIDEBAR_AUTO_PARK_IDLE_HOURS}
+                      max={MAX_SIDEBAR_AUTO_PARK_IDLE_HOURS}
+                      label={t("Hours idle before parking")}
+                      onCommit={(hours) => updateSettings({ sidebarAutoParkIdleHours: hours })}
                     />
                   }
                 />
