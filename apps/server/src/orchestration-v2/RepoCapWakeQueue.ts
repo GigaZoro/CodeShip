@@ -145,6 +145,10 @@ export const make = Effect.gen(function* () {
     return senderThreadId === undefined ? [] : [senderThreadId];
   };
 
+  /** A linked environment's thread sent it, judged there to drain the landing buffer. */
+  const linkedSenderDrains = (messages: HeldMessages, run: OrchestrationV2Run) =>
+    messages.get(run.userMessageId)?.linkedSender?.drains === true;
+
   const firstFromDrainSender = Effect.fn("RepoCapWakeQueue.firstFromDrainSender")(function* (
     messages: HeldMessages,
     runs: ReadonlyArray<OrchestrationV2Run>,
@@ -152,6 +156,7 @@ export const make = Effect.gen(function* () {
     // One lookup per sender, however many sends it has waiting.
     const checked = new Set<ThreadId>();
     for (const run of runs) {
+      if (linkedSenderDrains(messages, run)) return run;
       const [senderThreadId] = sendersOf(messages, run);
       if (senderThreadId === undefined || checked.has(senderThreadId)) continue;
       checked.add(senderThreadId);
@@ -247,6 +252,7 @@ export const make = Effect.gen(function* () {
               projectId,
               wakeThreadId: target.threadId,
               senderThreadIds: sendersOf(messages, target),
+              ...(linkedSenderDrains(messages, target) ? { linkedSenderDrains: true } : {}),
             },
             () => admit(target, nowMs),
           );

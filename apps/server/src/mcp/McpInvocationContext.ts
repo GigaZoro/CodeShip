@@ -104,6 +104,13 @@ export const LINK_EXPIRES_AT_HEADER = "t3-link-expires-at";
 export const SENDER_THREAD_HEADER = "t3-sender-thread";
 
 /**
+ * `T3-Sender-Drains: 1` says the `T3-Sender-Thread` thread moves finished changes on, judged from
+ * the sending environment's own records. A separate header, so a peer that predates it still reads
+ * the sender's name. Read only from a linked client, and only with a sender thread.
+ */
+export const SENDER_DRAINS_HEADER = "t3-sender-drains";
+
+/**
  * `T3-Demand: <demandId>` names the demand the agent calling through a peer link serves. Only a
  * link's is taken, and a malformed one is dropped: attribution never refuses the work.
  */

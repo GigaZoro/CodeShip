@@ -29,6 +29,7 @@ import { assertNotLinked } from "../mcp/linkOrigin.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { readCaller, unavailable } from "../mcp/threadAccess.ts";
 import { ThreadToolkit } from "../mcp/toolkits/thread/tools.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 import * as PeerMcpClient from "./PeerMcpClient.ts";
@@ -149,11 +150,14 @@ export const readNewestOrRetry = Effect.fn("PeerForwarding.readNewestOrRetry")(f
   return yield* read(newest).pipe(Effect.catchIf(refusesBeforePosition, () => read(params)));
 });
 
+const SEND_TOOL = "t3_thread_send";
+
 const make = Effect.gen(function* () {
   const peers = yield* PeerMcpClient.PeerMcpClient;
   const links = yield* PeerLinks.PeerLinks;
   const crypto = yield* Digest.Digest;
   const threads = yield* ThreadManagement.ThreadManagementService;
+  const projections = yield* ProjectionStore.ProjectionStoreV2;
 
   /**
    * The caller's own limits and thread, which travel with every forwarded call: the peer sees only the
@@ -226,6 +230,24 @@ const make = Effect.gen(function* () {
     });
   });
 
+  /**
+   * Whether a message this caller sends there moves finished changes on, judged from this
+   * environment's records, which the peer cannot read. Only a message is judged by its sender there.
+   */
+  const sendDrains = (toolName: string, callerId: ThreadId) =>
+    toolName !== SEND_TOOL
+      ? Effect.succeed(false)
+      : projections
+          .hasDrainSender([callerId])
+          .pipe(
+            Effect.catch((cause) =>
+              Effect.logWarning(
+                "Could not read whether the sender drains the landing buffer; the message goes as ordinary work",
+                { threadId: callerId, cause },
+              ).pipe(Effect.as(false)),
+            ),
+          );
+
   /** Tool and contract schemas are plain data: they encode and decode without services. */
   const forward = Effect.fn("PeerForwarding.forward")(function* <A>(
     scope: Scope,
@@ -264,6 +286,7 @@ const make = Effect.gen(function* () {
             environmentId: scope.environmentId,
             threadId: caller.id,
             title: caller.title,
+            ...((yield* sendDrains(toolName, caller.id)) ? { drains: true as const } : {}),
           };
     return yield* peers.call({
       environmentId,

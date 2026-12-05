@@ -3,6 +3,7 @@ import type { MemoryShortage } from "@t3tools/contracts/hostMemory";
 import type { DelegatedTaskRole } from "@t3tools/contracts/delegatedTaskRole";
 import { repositoryKeysOf } from "@t3tools/contracts/environment";
 import type {
+  OrchestrationV2LinkedSender,
   OrchestrationV2Run,
   OrchestrationV2ThreadProjection,
 } from "@t3tools/contracts/orchestrationV2";
@@ -164,6 +165,11 @@ export interface RepoConcurrencyCheckInput {
   readonly delegatingThreadId?: ThreadId;
   /** Who sent the messages this wake starts; only a drain sender makes it rework. */
   readonly senderThreadIds?: ReadonlyArray<ThreadId>;
+  /**
+   * A linked environment's thread sent them and that environment judged it a drain sender
+   * (`OrchestrationV2LinkedSender.drains`): it has no thread here for `senderThreadIds`.
+   */
+  readonly linkedSenderDrains?: boolean;
   /**
    * An exempt start (broken main, incident, a person's request): never refused, since the seat
    * holders may be waiting on it, but under enforcement it holds its seats while it starts.
@@ -421,6 +427,8 @@ export const withRepoSlotOrHold = <A, E, R>(input: {
   readonly projectId: ProjectId;
   readonly wakeThreadId: ThreadId;
   readonly senderThreadId?: ThreadId | undefined;
+  /** The linked environment's thread that sent this, when no thread here did. */
+  readonly linkedSender?: OrchestrationV2LinkedSender | undefined;
   readonly use: (
     hold: boolean,
     options?: { readonly requireActive?: boolean },
@@ -442,6 +450,7 @@ export const withRepoSlotOrHold = <A, E, R>(input: {
           ...(input.senderThreadId === undefined
             ? {}
             : { senderThreadIds: [input.senderThreadId] }),
+          ...(input.linkedSender?.drains === true ? { linkedSenderDrains: true } : {}),
         },
         () => input.use(false),
       )
@@ -798,6 +807,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     wakeThreadId: ThreadId | undefined,
     scheduledPurpose: RepoConcurrencyCheckInput["scheduledPurpose"],
     senderThreadIds: RepoConcurrencyCheckInput["senderThreadIds"],
+    linkedSenderDrains: boolean,
     unitHead?: ThreadId,
   ) {
     const startedAtNanos = yield* Clock.monotonicTimeNanos;
@@ -944,6 +954,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     // An open pull request alone does not say that a message continues it.
     const drains = Effect.fnUntraced(function* (wakeDrainsBuffer: boolean) {
       if (scheduledPurpose === "drain") return true;
+      if (wakeDrainsBuffer && linkedSenderDrains) return true;
       if (!wakeDrainsBuffer || !senderThreadIds?.length || Option.isNone(projections)) {
         return false;
       }
@@ -1136,6 +1147,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       input.wakeThreadId,
       input.scheduledPurpose,
       input.senderThreadIds,
+      input.linkedSenderDrains === true,
       unitHead,
     );
   });
@@ -1183,6 +1195,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
                     input.wakeThreadId,
                     input.scheduledPurpose,
                     input.senderThreadIds,
+                    input.linkedSenderDrains === true,
                     unitHead,
                   ),
                 );

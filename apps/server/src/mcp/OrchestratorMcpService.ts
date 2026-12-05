@@ -6733,6 +6733,7 @@ const make = Effect.gen(function* () {
         projectId: target.thread.projectId,
         wakeThreadId: target.thread.id,
         senderThreadId: parent?.thread.id,
+        linkedSender: parent === undefined ? scope.client?.senderThread : undefined,
         use: send,
         isAdmissionRequiredError: (error) =>
           error._tag === "OrchestratorRepoCapAdmissionRequiredError",

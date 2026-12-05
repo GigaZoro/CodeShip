@@ -85,6 +85,9 @@ export const layer = McpToolAccess.toLayer(
               linkedCaller: context.scope.client?.linked === true,
               mode: "auto" as const,
             };
+            // A linked environment's agent has no thread here; the link names it.
+            const linkedSender =
+              caller === undefined ? context.scope.client?.senderThread : undefined;
             const mayWakeImplementationThread =
               RepoConcurrencyAdmission.mayWakeImplementationThread(wakeInput);
             const wakesIdleImplementationThread =
@@ -105,6 +108,7 @@ export const layer = McpToolAccess.toLayer(
                   projectId: projection.thread.projectId,
                   wakeThreadId: projection.thread.id,
                   senderThreadId: caller?.id,
+                  linkedSender,
                   use: (holdForRepoCap, options) =>
                     ThreadMessageIntake.sendToThread({
                       projectId: projection.thread.projectId,
@@ -121,6 +125,7 @@ export const layer = McpToolAccess.toLayer(
                             ),
                           }
                         : { senderThreadId: caller.id }),
+                      ...(linkedSender === undefined ? {} : { linkedSender }),
                       text: input.message ?? "",
                       attachments,
                       mode: "auto",

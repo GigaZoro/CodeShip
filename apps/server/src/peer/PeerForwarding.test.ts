@@ -22,6 +22,7 @@ import * as TestClock from "effect/testing/TestClock";
 import { McpSchema, McpServer } from "effect/ai";
 
 import * as ServerConfig from "../config.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import type { ProjectionTimelinePageOptions } from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
@@ -40,6 +41,7 @@ import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as CommandRunner from "../commandRunner/CommandRunner.ts";
 import * as RemoteDelegation from "./RemoteDelegation.ts";
+import * as RepoConcurrencyAdmission from "./RepoConcurrencyAdmission.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { liveThreadShell, threadRecordsFromShell } from "../mcp/McpToolAccess.testkit.ts";
@@ -82,6 +84,10 @@ const nothingSeen: Seen = {
 
 /** The box user's own thread, which no link started. */
 const usersThread = ThreadId.make("thread:box-users-own");
+/** A finished thread the laptop's link started on the box: a send there wakes it. */
+const boxIdleThread = ThreadId.make("thread:box-idle");
+/** The laptop's thread that its own records say moves finished changes on. */
+const laptopReviewer = ThreadId.make("thread:laptop-reviewer");
 
 /**
  * B's threads: one `auto` thread in `boxProject` that the laptop's link
@@ -108,12 +114,21 @@ const boxThreads = (seen: Ref.Ref<Seen>, linkSession: Ref.Ref<string>) => {
       completedAt: null,
     }) as unknown as OrchestrationV2Run;
   const shellOf = (threadId: ThreadId): Effect.Effect<OrchestrationV2ThreadShell | null> =>
-    threadId === boxThread ? linked : Effect.succeed(threadId === usersThread ? users : null);
+    threadId === boxThread
+      ? linked
+      : threadId === boxIdleThread
+        ? linked.pipe(Effect.map((shell) => ({ ...shell, id: boxIdleThread })))
+        : Effect.succeed(threadId === usersThread ? users : null);
   const projectionOf = (threadId: ThreadId) =>
     shellOf(threadId).pipe(
       Effect.map(
         (thread) =>
-          ({ thread, runs: [run("running")], runtimeRequests: [], providerTurns: [] }) as never,
+          ({
+            thread,
+            runs: threadId === boxIdleThread ? [] : [run("running")],
+            runtimeRequests: [],
+            providerTurns: [],
+          }) as never,
       ),
     );
   return Layer.mock(ThreadManagement.ThreadManagementService)({
@@ -247,7 +262,11 @@ const boxProjects = (seen: Ref.Ref<Seen>) =>
  * OAuth. `linkSession` is filled in once A links, so B's fixture thread reads
  * as one that link started.
  */
-const serveBox = (seen: Ref.Ref<Seen>, linkSession: Ref.Ref<string>) => {
+const serveBox = (
+  seen: Ref.Ref<Seen>,
+  linkSession: Ref.Ref<string>,
+  admission?: Layer.Layer<RepoConcurrencyAdmission.RepoConcurrencyAdmission>,
+) => {
   const threads = boxThreads(seen, linkSession);
   return servePeer(
     box,
@@ -295,7 +314,7 @@ const serveBox = (seen: Ref.Ref<Seen>, linkSession: Ref.Ref<string>) => {
           Layer.mock(SharedSettings.SharedSettings)({}),
         ),
       ),
-      Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
+      Layer.provide(Layer.merge(Layer.mock(PeerLinks.PeerLinks)({}), admission ?? Layer.empty)),
     ),
     Layer.empty,
     { threads },
@@ -342,6 +361,11 @@ const makeLaptop = Effect.gen(function* () {
     ),
     Layer.provide(NodeServices.layer),
     Layer.provide(PeerForwarding.layer),
+    Layer.provide(
+      Layer.mock(ProjectionStore.ProjectionStoreV2)({
+        hasDrainSender: (threadIds) => Effect.succeed(threadIds.includes(laptopReviewer)),
+      }),
+    ),
     Layer.provide(Layer.succeedContext(linking)),
     Layer.provide(NodeCrypto.layer),
     Layer.provideMerge(
@@ -542,6 +566,55 @@ it.effect("an agent here works on a linked environment's threads within its own 
       ]);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "the box passes a full landing buffer for the laptop's reviewer, not for its ordinary chat",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const seen = yield* Ref.make<Seen>(nothingSeen);
+        const linkSession = yield* Ref.make("");
+        // The box enforces its gates: only a drain sender's message passes its full landing buffer.
+        const admission = RepoConcurrencyAdmission.layerTest({
+          withReservation: (input, use) =>
+            Effect.gen(function* () {
+              const drains = input.linkedSenderDrains === true;
+              const decision = {
+                allowed: drains,
+                activeCount: 0,
+                requestedCount: 1,
+                limit: 4,
+                repoKey: "github.com/gigazoro/codeship",
+                breakdown: [],
+                ...(drains ? {} : { gateFailure: "landing_buffer_full" as const }),
+              };
+              if (!drains) return { admitted: false as const, decision };
+              return { admitted: true as const, decision, value: yield* use(decision) };
+            }),
+        });
+        const b = yield* serveBox(seen, linkSession, admission);
+        const a = yield* makeLaptop;
+        yield* linkTo(a.links, b, "auto");
+        yield* Ref.set(linkSession, (yield* b.linkedSessions)[0]!.sessionId);
+
+        const sendFrom = (caller: string, clientRequestId: string) =>
+          a.call(caller, "t3_thread_send", {
+            environmentId: box.environmentId,
+            threadId: boxIdleThread,
+            message: "Address the review.",
+            clientRequestId,
+          });
+        expect((yield* sendFrom(laptopReviewer, "review-1")).isError).toBe(false);
+        expect((yield* sendFrom("thread:laptop-full", "ordinary-1")).isError).toBe(false);
+
+        const sends = (yield* Ref.get(seen)).sends;
+        expect(sends.map((send) => [send.linkedSender?.drains, send.holdForRepoCap])).toEqual([
+          [true, undefined],
+          [undefined, true],
+        ]);
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
 it.effect("an agent here reaches a thread by the link a tool returned, here or linked", () =>

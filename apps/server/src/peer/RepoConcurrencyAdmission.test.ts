@@ -690,6 +690,31 @@ describe("RepoConcurrencyAdmission.check", () => {
     }),
   );
 
+  it.effect("passes a full landing buffer for a linked environment's drain sender only", () =>
+    Effect.gen(function* () {
+      const finished = ThreadId.make("thread:finished-1");
+      const other = ThreadId.make("thread:finished-2");
+      const layer = makeAdmissionLayer({
+        threads: new Map([
+          [finished, gateThread],
+          [other, gateThread],
+        ]),
+        awaitingLanding: [finished, other],
+      }).pipe(Layer.provide(gateSettings("enforce", 1)));
+      yield* Effect.gen(function* () {
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        const wake = (linkedSenderDrains: boolean) =>
+          admission.check({
+            projectId: TARGET_PROJECT_ID,
+            wakeThreadId: finished,
+            linkedSenderDrains,
+          });
+        assert.equal((yield* wake(false)).gateFailure, "landing_buffer_full");
+        assert.isTrue((yield* wake(true)).allowed);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
   it.effect("journals each decision with the evidence the shadow comparison reads", () =>
     Effect.gen(function* () {
       for (const mode of ["shadow", "enforce"] as const) {

@@ -172,6 +172,11 @@ export const OrchestrationV2LinkedSender = Schema.Struct({
   environmentId: EnvironmentId,
   threadId: ThreadId,
   title: Schema.String,
+  /**
+   * The sending environment judged that thread to move finished changes on (a review thread or a
+   * drain schedule's chat) when it sent, so the message may pass a full landing buffer here.
+   */
+  drains: Schema.optional(Schema.Literal(true)),
 });
 export type OrchestrationV2LinkedSender = typeof OrchestrationV2LinkedSender.Type;
 

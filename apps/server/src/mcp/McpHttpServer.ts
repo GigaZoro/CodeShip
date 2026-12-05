@@ -274,6 +274,9 @@ const withSenderThread = (
       environmentId: decodeURIComponent(environmentId),
       threadId: decodeURIComponent(threadId),
       title: decodeURIComponent(title),
+      ...(request.headers[McpInvocationContext.SENDER_DRAINS_HEADER]?.trim() === "1"
+        ? { drains: true }
+        : {}),
     });
   } catch {
     return invocation;

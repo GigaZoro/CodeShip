@@ -1,6 +1,7 @@
 import { assert, it } from "@effect/vitest";
 import {
   CommandId,
+  EnvironmentId,
   EventId,
   MessageId,
   ProjectId,
@@ -9,7 +10,10 @@ import {
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
-import { orchestrationV2RunAwaitsMemory } from "@t3tools/contracts/orchestrationV2";
+import {
+  type OrchestrationV2LinkedSender,
+  orchestrationV2RunAwaitsMemory,
+} from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
@@ -94,10 +98,12 @@ const agentSend = Effect.fn("test.repoCapWakeQueue.agentSend")(function* (
   name: string,
   holdForRepoCap: boolean,
   senderThreadId?: ThreadId,
+  linkedSender?: OrchestrationV2LinkedSender,
 ) {
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   yield* orchestrator.dispatch({
     ...(senderThreadId === undefined ? {} : { senderThreadId }),
+    ...(linkedSender === undefined ? {} : { linkedSender }),
     type: "message.dispatch",
     commandId: CommandId.make(`command:msg:${name}`),
     threadId,
@@ -345,6 +351,67 @@ it.effect("a reviewer's held send passes one that a repository gate holds ahead 
     assert.isTrue(yield* queue.isWaiting);
   }).pipe(Effect.provide(Layer.merge(layerTest, admission)));
 });
+
+it.effect(
+  "a linked environment's reviewer's held send passes a repository gate; its ordinary thread's does not",
+  () => {
+    const attempts: Array<{ thread: ThreadId | undefined; drains: boolean }> = [];
+    const admission = RepoConcurrencyAdmission.layerTest({
+      withReservation: (input, use) =>
+        Effect.gen(function* () {
+          const drains = input.linkedSenderDrains === true;
+          attempts.push({ thread: input.wakeThreadId, drains });
+          const decision = {
+            allowed: drains,
+            activeCount: 0,
+            requestedCount: 1,
+            limit: 4,
+            repoKey: "github.com/gigazoro/codeship",
+            breakdown: [],
+            ...(drains ? {} : { gateFailure: "landing_buffer_full" as const }),
+          };
+          if (!drains) return { admitted: false as const, decision };
+          return { admitted: true as const, decision, value: yield* use(decision) };
+        }),
+    });
+    const linked = (threadId: string, drains: boolean): OrchestrationV2LinkedSender => ({
+      environmentId: EnvironmentId.make("environment:desk"),
+      threadId: ThreadId.make(threadId),
+      title: threadId,
+      ...(drains ? { drains: true as const } : {}),
+    });
+    return Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`CREATE TABLE IF NOT EXISTS scheduled_task_cap_exemption (task_id TEXT PRIMARY KEY, exemption TEXT NOT NULL)`;
+      const blocked = yield* createIdleThread("linked-blocked");
+      const rework = yield* createIdleThread("linked-rework");
+      yield* agentSend(
+        blocked,
+        "linked-blocked",
+        true,
+        undefined,
+        linked("thread:desk-chat", false),
+      );
+      yield* TestClock.adjust("1 second");
+      const [held] = yield* agentSend(
+        rework,
+        "linked-rework",
+        true,
+        undefined,
+        linked("thread:desk-reviewer", true),
+      );
+      const queue = yield* RepoCapWakeQueue.make;
+      yield* queue.queueChanged;
+
+      assert.deepEqual(attempts, [
+        { thread: blocked, drains: false },
+        { thread: rework, drains: true },
+      ]);
+      assert.notEqual((yield* runsOf(rework)).find((run) => run.id === held?.id)?.status, "queued");
+      assert.equal((yield* runsOf(blocked))[0]?.status, "queued");
+    }).pipe(Effect.provide(Layer.merge(layerTest, admission)));
+  },
+);
 
 it.effect("a refusal for lack of a seat does not hold back a later send that needs none", () => {
   let owner: ThreadId | undefined;

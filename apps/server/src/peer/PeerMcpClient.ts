@@ -527,6 +527,9 @@ const make = Effect.gen(function* () {
               ]
                 .map((part) => encodeURIComponent(part.toWellFormed()))
                 .join("/"),
+              ...(input.sender.drains === true
+                ? { [McpInvocationContext.SENDER_DRAINS_HEADER]: "1" }
+                : {}),
             }),
         ...(input.demandId === undefined
           ? {}
