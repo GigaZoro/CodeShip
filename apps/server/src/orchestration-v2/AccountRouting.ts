@@ -1011,12 +1011,12 @@ export interface AutoRouteInput extends AccountRoutingContext, McpSignIns {
   readonly routingConstraints?: AutoRoutingConstraints | undefined;
 }
 
-/** A started thread moved to another provider because every account of its own is out of plan usage. */
+/** A started thread moved to another provider because no account of its own has plan usage or can run. */
 export interface CrossProviderMove {
   readonly from: ProviderInstanceId;
   /** When the first account of the provider it left gets plan usage back, as an ISO time, or null when unknown. */
   readonly until: string | null;
-  /** What the thread shows the person: which provider is out, until when, and where it continued. */
+  /** What the thread shows the person: why its provider can't take the turn and where it continued. */
   readonly notice: string;
 }
 
@@ -1041,16 +1041,20 @@ function accountLabel(account: ServerProvider | undefined, instanceId: ProviderI
 function crossProviderNotice(
   input: Pick<AccountRoutingContext, "providers">,
   from: ProviderInstanceId,
-  until: string | null,
+  why: { readonly until: string | null } | "unavailable",
   to: ModelSelection,
 ): string {
   const named = (id: ProviderInstanceId) => input.providers.find((p) => p.instanceId === id);
   const left = named(from);
   const provider = left === undefined ? from : (PROVIDER_DISPLAY_NAMES[left.driver] ?? from);
   const destination = accountLabel(named(to.instanceId), to.instanceId);
-  return until === null
-    ? `Every ${provider} account is out of plan usage. Continued on ${destination} (${to.model}).`
-    : `Every ${provider} account is out of plan usage until ${until.slice(0, 16).replace("T", " ")} UTC. Continued on ${destination} (${to.model}).`;
+  const reason =
+    why === "unavailable"
+      ? `No ${provider} account can run right now (signed out, disabled or unavailable).`
+      : why.until === null
+        ? `Every ${provider} account is out of plan usage.`
+        : `Every ${provider} account is out of plan usage until ${why.until.slice(0, 16).replace("T", " ")} UTC.`;
+  return `${reason} Continued on ${destination} (${to.model}).`;
 }
 
 function resolveCandidateModelForProvider(
@@ -1086,7 +1090,7 @@ function resolveCandidateModelForProvider(
 }
 
 /**
- * Resolves an Auto selection, any cross-provider move (`planFirstMove`), and any constraint
+ * Resolves an Auto selection, any cross-provider move (`unavailableProviderMove`, `planFirstMove`), and any constraint
  * degradation reason. `crossProvider` false keeps a started thread on its own provider.
  */
 export function autoRoute(input: AutoRouteInput, crossProvider = true): AutoRouteResult {
@@ -1106,6 +1110,23 @@ export function autoRoute(input: AutoRouteInput, crossProvider = true): AutoRout
   const background = isBackgroundContext(input);
   const excludedFamilies = excludedVendorFamilies(input.routingConstraints);
   const { selection, driver, searchModel } = resolveAutoRoute(input);
+  const crossProviderAuto =
+    crossProvider &&
+    input.started &&
+    input.settings.failoverLimitedThreads &&
+    input.selection.autoAccount === true;
+  const rescued = crossProviderAuto ? unavailableProviderMove(input, selection) : null;
+  if (rescued !== null) {
+    return {
+      selection: rescued.selection,
+      move: {
+        from: selection.instanceId,
+        until: null,
+        notice: crossProviderNotice(input, selection.instanceId, "unavailable", rescued.selection),
+      },
+      ...(rescued.degradedReason === undefined ? {} : { degradedReason: rescued.degradedReason }),
+    };
+  }
   const namedModelAuto = keepsNamedModel(input);
   const startedKnownRoomAuto =
     input.started &&
@@ -1122,12 +1143,7 @@ export function autoRoute(input: AutoRouteInput, crossProvider = true): AutoRout
   ) {
     return stay(selection);
   }
-  if (
-    crossProvider &&
-    input.started &&
-    input.settings.failoverLimitedThreads &&
-    input.selection.autoAccount === true
-  ) {
+  if (crossProviderAuto) {
     const moved = planFirstMove(input, selection, true);
     if (moved !== null) {
       const until = limitEndIso(moved.until);
@@ -1136,7 +1152,7 @@ export function autoRoute(input: AutoRouteInput, crossProvider = true): AutoRout
         move: {
           from: selection.instanceId,
           until,
-          notice: crossProviderNotice(input, selection.instanceId, until, moved.selection),
+          notice: crossProviderNotice(input, selection.instanceId, { until }, moved.selection),
         },
         ...(moved.degradedReason === undefined ? {} : { degradedReason: moved.degradedReason }),
       };
@@ -1878,6 +1894,36 @@ function planFirstMove(
   );
   const picked = pickCrossProviderRoute(input, eligible, started);
   return picked === null ? null : { ...picked, until: planWait.end };
+}
+
+/** An enabled account whose provider check has not reported yet, as every one is while the server starts. */
+const awaitingFirstCheck = (provider: ServerProvider) =>
+  provider.enabled &&
+  !provider.installed &&
+  provider.status !== "error" &&
+  provider.auth.status === "unknown";
+
+/**
+ * Where a started Auto thread goes when no account of its provider can run at all (signed out,
+ * disabled or unavailable): no plan window will bring it back, so without this the thread stays
+ * stuck on a provider that refuses every turn. Null while any account of the provider can run or
+ * has not been checked yet, so a server that just started does not move threads it cannot judge.
+ */
+function unavailableProviderMove(
+  input: AccountRoutingContext & McpSignIns & LaunchInput,
+  selection: ModelSelection,
+): ReturnType<typeof pickCrossProviderRoute> {
+  const own = input.providers.find((provider) => provider.instanceId === selection.instanceId);
+  if (own === undefined) return null;
+  const background = isBackgroundContext(input);
+  const ownDriverMayRun = input.providers.some(
+    (provider) =>
+      provider.driver === own.driver &&
+      (canAccountRun(provider, input.settings, input.projectId, { background }) ||
+        awaitingFirstCheck(provider)),
+  );
+  if (ownDriverMayRun) return null;
+  return pickCrossProviderRoute(input, crossProviderRoutes(input, own.driver), true);
 }
 
 /**
