@@ -15,7 +15,8 @@ const {
   verifyPush,
   withTurn,
 } = require("./landing-turn.cjs");
-const { ZERO, setup, setupGatedRepo } = require("./landing-turn.testkit.cjs");
+const { ZERO } = require("./landing-turn.testkit.env.cjs");
+const { setup, setupGatedRepo } = require("./landing-turn.testkit.repo.cjs");
 const { recordPass } = require("./check-changed-receipt.cjs");
 
 // The pre-push hook is a process of its own, which reads the real clock: a lease taken at LIVE is

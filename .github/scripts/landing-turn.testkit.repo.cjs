@@ -1,0 +1,289 @@
+// The repositories and checkouts the landing-turn tests build.
+
+const { execFileSync, spawnSync } = require("node:child_process");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const {
+  testing: { checkoutsFolder },
+} = require("./landing-turn.cjs");
+const { ACTIVE_TOKEN_ENV } = require("./worktree-lock.cjs");
+const { EMPTY_TREE, QUEUE_PREFIX } = require("./landing-turn.testkit.env.cjs");
+
+/** Git as anyone but the lander runs it: without a landing's token. */
+function foreignGit(cwd, args, extraEnv = {}) {
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (key.toUpperCase() === ACTIVE_TOKEN_ENV) delete env[key];
+  }
+  return spawnSync("git", ["-C", cwd, ...args], { encoding: "utf8", env: { ...env, ...extraEnv } });
+}
+
+function setup() {
+  // `.native` also writes out a Windows short name (RUNNER~1), as git does in the paths it prints.
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "landing-turn-")));
+  const git = (cwd, ...args) =>
+    execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" }).trim();
+  const origin = path.join(root, "origin.git");
+  git(root, "init", "--bare", "-b", "main", origin);
+  const clone = (name) => {
+    const dir = path.join(root, name);
+    git(root, "clone", "-q", origin, dir);
+    return dir;
+  };
+  const seed = clone("seed");
+  fs.copyFileSync(path.join(__dirname, "../../.gitattributes"), path.join(seed, ".gitattributes"));
+  fs.writeFileSync(path.join(seed, "base.txt"), "base\n");
+  git(seed, "add", ".");
+  git(seed, "commit", "-qm", "base");
+  git(seed, "push", "-q", "origin", "HEAD:main");
+  const commit = (dir, file) => {
+    fs.writeFileSync(path.join(dir, file), `${file}\n`);
+    git(dir, "add", ".");
+    git(dir, "commit", "-qm", file);
+  };
+  const entryMessage = (runId, waitingSince) =>
+    JSON.stringify({
+      kind: "land",
+      host: "fixture",
+      run_id: runId,
+      waiting_since: new Date(waitingSince).toISOString(),
+    });
+  // A queue entry's commit as another lander writes it.
+  const entryCommit = (dir, runId, waitingSince) =>
+    git(dir, "commit-tree", EMPTY_TREE, "-m", entryMessage(runId, waitingSince));
+  const updateRefs = (lines) =>
+    execFileSync("git", ["-C", origin, "update-ref", "--stdin"], { input: lines.join("") });
+  // The entries of many other landers, `[runId, waitingSince]` each, put on origin in a few git calls.
+  const seedEntries = (entries) => {
+    const folder = fs.mkdtempSync(path.join(root, "entries-"));
+    const files = entries.map(([runId, waitingSince], index) => {
+      const file = path.join(folder, String(index));
+      const author = "Fixture <fixture@example.invalid> 1767225600 +0000";
+      fs.writeFileSync(
+        file,
+        `tree ${EMPTY_TREE}\nauthor ${author}\ncommitter ${author}\n\n${entryMessage(runId, waitingSince)}\n`,
+      );
+      return file;
+    });
+    execFileSync("git", ["-C", origin, "hash-object", "-t", "tree", "-w", "--stdin"], {
+      input: "",
+    });
+    const shas = execFileSync(
+      "git",
+      ["-C", origin, "hash-object", "-t", "commit", "-w", "--stdin-paths"],
+      { input: `${files.join("\n")}\n`, encoding: "utf8" },
+    )
+      .trim()
+      .split("\n");
+    fs.rmSync(folder, { recursive: true });
+    updateRefs(
+      entries.map(([runId], index) => `create ${QUEUE_PREFIX}${runId}.1 ${shas[index]}\n`),
+    );
+    return shas;
+  };
+  const dropEntries = (runIds) =>
+    updateRefs(runIds.map((runId) => `delete ${QUEUE_PREFIX}${runId}.1\n`));
+  // The tickets of the queue entries on origin whose names `own` picks.
+  const ticketsOn = (own) =>
+    git(origin, "for-each-ref", "--format=%(refname) %(objectname)", QUEUE_PREFIX)
+      .split("\n")
+      .filter(Boolean)
+      .map((row) => row.split(" "))
+      .filter(([ref]) => own(ref.slice(QUEUE_PREFIX.length)))
+      .map(([, sha]) =>
+        Date.parse(
+          JSON.parse(git(origin, "show", "-s", "--format=%B", sha).split("\n")[0]).waiting_since,
+        ),
+      );
+  return { root, origin, git, clone, commit, entryCommit, seedEntries, dropEntries, ticketsOn };
+}
+
+const REPO_ROOT = path.resolve(__dirname, "../..");
+
+// What the lander and the pre-push hook run with `node`; whatever those require comes with them.
+const LANDER_ENTRY_SCRIPTS = [
+  ".github/scripts/landing-turn.cjs",
+  ".github/scripts/bounded-git.cjs",
+  ".github/scripts/release-notes.cjs",
+  ".github/scripts/check-changed-receipt.cjs",
+];
+
+const RELATIVE_SPECIFIER = /(?:require(?:\.resolve)?\(\s*|\bfrom\s+)["'`](\.\.?\/[^"'`]+)["'`]/g;
+
+/**
+ * Copies the lander's scripts into `repo` at their own paths, with every file they reach by a relative
+ * `require`, `require.resolve` or `import`/`export ... from`, resolved the way Node resolves it, so a dependency
+ * loaded on one platform only (process-tree.cjs needs packages/shared/src/windowsProcessTreeScript.ts on Windows)
+ * comes too. Returns the copied paths.
+ */
+function copyLanderScripts(repo) {
+  const pending = [...LANDER_ENTRY_SCRIPTS];
+  const copied = new Set();
+  while (pending.length > 0) {
+    const file = pending.pop();
+    if (copied.has(file)) continue;
+    copied.add(file);
+    const source = path.join(REPO_ROOT, file);
+    fs.mkdirSync(path.dirname(path.join(repo, file)), { recursive: true });
+    fs.copyFileSync(source, path.join(repo, file));
+    for (const [, request] of fs.readFileSync(source, "utf8").matchAll(RELATIVE_SPECIFIER)) {
+      const resolved = require.resolve(request, { paths: [path.dirname(source)] });
+      pending.push(path.relative(REPO_ROOT, resolved).replaceAll("\\", "/"));
+    }
+  }
+  return [...copied].sort();
+}
+
+/** Sets up an origin + gated clone fixture with tracked landing scripts, real pre-push hook, and push log. */
+function setupGatedRepo({ extraHooks = [] } = {}) {
+  const env = setup();
+  const { root, origin, git, clone } = env;
+  const pushLog = path.join(root, "main-pushes.log");
+
+  const seed = clone("gated-seed");
+  copyLanderScripts(seed);
+  const viteHooksTarget = path.join(seed, ".vite-hooks");
+  fs.mkdirSync(viteHooksTarget, { recursive: true });
+  // The lock hooks run their check through check-landing-lock.
+  for (const hook of [
+    "pre-push",
+    ...extraHooks,
+    ...(extraHooks.length > 0 ? ["check-landing-lock"] : []),
+  ]) {
+    const src = path.join(__dirname, "../../.vite-hooks", hook);
+    const dst = path.join(viteHooksTarget, hook);
+    fs.copyFileSync(src, dst);
+    fs.chmodSync(dst, 0o755);
+  }
+  fs.mkdirSync(path.join(seed, "docs"), { recursive: true });
+  fs.writeFileSync(
+    path.join(seed, "docs", "release-notes.md"),
+    "## 2026-11-27 — Seed release\n\n- Initial gated fixture.\n",
+  );
+  git(seed, "add", ".");
+  git(seed, "commit", "-qm", "seed gated landing scripts and hooks");
+  git(seed, "push", "-q", "origin", "HEAD:main");
+
+  // Install after seed push so pushLog tracks only test-initiated main push attempts.
+  const hooksDir = path.join(origin, "hooks");
+  fs.mkdirSync(hooksDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(hooksDir, "pre-receive"),
+    `#!/bin/sh
+while IFS=' ' read -r old_sha new_sha ref_name; do
+  if [ "$ref_name" = "refs/heads/main" ]; then
+    printf '%s %s\\n' "$old_sha" "$new_sha" >> ${JSON.stringify(pushLog)}
+  fi
+done
+`,
+    { mode: 0o755 },
+  );
+
+  const cloneGated = (name) => {
+    const dir = clone(name);
+    git(dir, "config", "core.hooksPath", ".vite-hooks");
+    return dir;
+  };
+  const commitChange = (dir, file, noteTitle) => {
+    fs.writeFileSync(path.join(dir, file), `${file}\n`);
+    const slug = noteTitle.toLowerCase().replace(/[^a-z0-9]+/g, "-");
+    const fragments = path.join(dir, "docs", "release-notes.d");
+    fs.mkdirSync(fragments, { recursive: true });
+    fs.writeFileSync(
+      path.join(fragments, `2026-11-27-${slug}.md`),
+      `## 2026-11-27 — ${noteTitle}\n\n- Added ${file}.\n`,
+    );
+    git(dir, "add", ".");
+    git(dir, "commit", "-qm", noteTitle);
+  };
+  const readMainPushes = () =>
+    fs.existsSync(pushLog)
+      ? fs
+          .readFileSync(pushLog, "utf8")
+          .split("\n")
+          .filter(Boolean)
+          .map((line) => {
+            const [oldSha, newSha] = line.split(" ");
+            return { oldSha, newSha };
+          })
+      : [];
+  return { ...env, cloneGated, commitChange, readMainPushes };
+}
+
+let symrefUpdatesReported;
+
+/**
+ * Whether this git passes symbolic-ref updates (HEAD moving to another branch) to the reference-transaction hook.
+ * Git 2.43 passes only the new branch's ref, so no hook can refuse `git checkout -b` there.
+ */
+function gitReportsSymrefUpdates() {
+  if (symrefUpdatesReported !== undefined) return symrefUpdatesReported;
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "landing-turn-symref-"));
+  try {
+    const run = (...args) => execFileSync("git", ["-C", repo, ...args], { stdio: "pipe" });
+    run("init", "-q", "-b", "main");
+    run(
+      "-c",
+      "user.name=probe",
+      "-c",
+      "user.email=probe@example.invalid",
+      "commit",
+      "-q",
+      "--allow-empty",
+      "-m",
+      "base",
+    );
+    const seen = path.join(repo, "seen.txt");
+    const hook = path.join(repo, ".git", "hooks", "reference-transaction");
+    fs.writeFileSync(hook, `#!/bin/sh\ncat >> "${seen.replaceAll("\\", "/")}"\n`, { mode: 0o755 });
+    run("checkout", "-q", "-b", "probe");
+    symrefUpdatesReported = / HEAD$/m.test(fs.readFileSync(seen, "utf8"));
+    return symrefUpdatesReported;
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+}
+
+/** A lander clone whose second commit removes the `gone` package, for tests of kept warm checkouts. */
+function checkoutFixture() {
+  const { root, origin, git, clone, commit } = setup();
+  const dir = clone("lander");
+  const write = (file, text = "") => {
+    fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+    fs.writeFileSync(path.join(dir, file), text);
+  };
+  write(".gitignore", "node_modules\n*.tsbuildinfo\n");
+  write("package.json", "{}\n");
+  write("kept/package.json", "{}\n");
+  write("gone/package.json", "{}\n");
+  git(dir, "add", ".");
+  git(dir, "commit", "-qm", "packages");
+  const first = git(dir, "rev-parse", "HEAD");
+  git(dir, "rm", "-q", "gone/package.json");
+  git(dir, "commit", "-qm", "drop gone");
+  const second = git(dir, "rev-parse", "HEAD");
+  // Normalize worktree paths with path.resolve so assertions match on Windows (C:/ vs C:\) and POSIX.
+  const listed = () =>
+    git(dir, "worktree", "list", "--porcelain")
+      .split("\n")
+      .filter((line) => line.startsWith("worktree "))
+      .map((line) => path.resolve(line.slice("worktree ".length)));
+  const poolFolder = () =>
+    checkoutsFolder(
+      fs.realpathSync.native(git(dir, "rev-parse", "--path-format=absolute", "--git-common-dir")),
+    );
+  return { root, origin, git, clone, commit, dir, first, second, listed, poolFolder };
+}
+
+const EXTRA_BASENAME = /^extra-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+module.exports = {
+  foreignGit,
+  setup,
+  copyLanderScripts,
+  setupGatedRepo,
+  gitReportsSymrefUpdates,
+  checkoutFixture,
+  EXTRA_BASENAME,
+};

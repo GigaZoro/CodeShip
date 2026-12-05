@@ -1,0 +1,77 @@
+const assert = require("node:assert/strict");
+const { test } = require("node:test");
+const fs = require("node:fs");
+const path = require("node:path");
+
+const { land } = require("./landing-turn.cjs");
+const { setup } = require("./landing-turn.testkit.repo.cjs");
+const { readLandings } = require("./landing-turn.testkit.records.cjs");
+
+// Stands in for the worktree's `vp fmt --list-different`: a file that holds "unformatted" is not formatted, and a
+// "broken" file in the worktree makes the formatter fail without naming one.
+function installFormatter(dir) {
+  const install = path.join(dir, "node_modules", "vite-plus");
+  fs.mkdirSync(path.join(install, "bin"), { recursive: true });
+  fs.writeFileSync(path.join(install, "package.json"), JSON.stringify({ version: "1.0.0" }));
+  fs.writeFileSync(
+    path.join(install, "bin", "vp"),
+    [
+      'const fs = require("node:fs");',
+      'if (fs.existsSync("broken")) process.exit(1);',
+      "const files = process.argv.slice(2).filter((arg) => !arg.startsWith('--') && arg !== 'fmt');",
+      'const bad = files.filter((file) => fs.readFileSync(file, "utf8").includes("unformatted"));',
+      "for (const file of bad) console.log(file);",
+      "process.exit(bad.length > 0 ? 1 : 0);",
+    ].join("\n"),
+  );
+  fs.appendFileSync(path.join(dir, ".git", "info", "exclude"), "node_modules/\nbroken\n");
+}
+
+test("a landing with an unformatted file stops before it waits for a checkout, and checks once it is formatted", async () => {
+  const { root, origin, git, clone, commit } = setup();
+  try {
+    const dir = clone("lander");
+    installFormatter(dir);
+    // As a conflict resolved by hand leaves it after `git rebase --continue`.
+    fs.writeFileSync(path.join(dir, "resolved.ts"), "unformatted\n");
+    git(dir, "add", ".");
+    git(dir, "commit", "-qm", "resolved");
+    const before = git(origin, "rev-parse", "main");
+
+    const refused = await land({
+      cwd: dir,
+      remote: origin,
+      check: () => assert.fail("checked an unformatted tree"),
+      waitSlot: () => assert.fail("waited for a checkout"),
+    });
+
+    assert.equal(refused.status, "format-failed");
+    assert.deepEqual(refused.files, ["resolved.ts"]);
+    assert.equal(git(origin, "rev-parse", "main"), before);
+    assert.equal(git(origin, "for-each-ref", "refs/heads/landing-lease"), "");
+    assert.equal(readLandings(dir, git).at(-1).status, "format-failed");
+
+    fs.writeFileSync(path.join(dir, "resolved.ts"), "formatted\n");
+    commit(dir, "other.txt");
+    const landed = await land({ cwd: dir, remote: origin, check: () => true });
+    assert.equal(landed.status, "landed");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a formatter that fails without naming a file leaves the landing to check:changed", async () => {
+  const { root, origin, clone, commit } = setup();
+  try {
+    const dir = clone("lander");
+    installFormatter(dir);
+    commit(dir, "change.txt");
+    fs.writeFileSync(path.join(dir, "broken"), "");
+
+    const landed = await land({ cwd: dir, remote: origin, check: () => true });
+
+    assert.equal(landed.status, "landed");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

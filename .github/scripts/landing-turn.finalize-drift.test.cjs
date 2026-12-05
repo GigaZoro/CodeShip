@@ -8,7 +8,8 @@ const {
   testing: { release, tryAcquire },
 } = require("./landing-turn.cjs");
 const { recordPass, requirePass } = require("./check-changed-receipt.cjs");
-const { QUEUE_PREFIX, setupGatedRepo } = require("./landing-turn.testkit.cjs");
+const { QUEUE_PREFIX } = require("./landing-turn.testkit.env.cjs");
+const { setupGatedRepo } = require("./landing-turn.testkit.repo.cjs");
 
 async function runDriftScenario(scenario) {
   const { root, origin, git, cloneGated, commitChange, readMainPushes } = setupGatedRepo();

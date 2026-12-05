@@ -2951,6 +2951,9 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     ...batched(code, (batch, part) =>
       command(`lint${part}`, ["lint", "--no-error-on-unmatched-pattern", ...batch]),
     ),
+    ...(present.includes("docs/operations/development.md")
+      ? [command("doc lines", ["exec", "node", ".github/scripts/doc-lines.cjs"])]
+      : []),
     ...(code.some((file) => TRANSLATED_SOURCE.test(file))
       ? [command("translations", ["run", "i18n:check"])]
       : []),

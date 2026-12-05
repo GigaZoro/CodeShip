@@ -2851,6 +2851,70 @@ function checkLocalWorktree(cwd) {
   return null;
 }
 
+const FORMAT_CHECK_TIMEOUT_MS = 5 * 60 * 1000;
+// Windows caps a command line at 32,767 characters.
+const FORMAT_BATCH_FILES = 100;
+
+/**
+ * Checks the format of the files HEAD changes since `base` with this worktree's own formatter, before a landing queues.
+ * A conflict resolved by hand reaches `git rebase --continue`, which runs no pre-commit hook, so the file is often
+ * unformatted, and check:changed would say so only after the wait for a warm checkout. Returns the unformatted files.
+ * A worktree with no install, or one whose formatter is not the gate's, is left to check:changed.
+ */
+function unformattedFiles(cwd, base, { report = () => {} } = {}) {
+  const installed = installedVitePlus(cwd);
+  const locked = lockedVitePlus(cwd);
+  if (!installed || (locked && installed !== locked)) {
+    // Silent for a repository that locks no formatter: there is nothing it could have run.
+    if (locked) {
+      report(
+        `landing: skipped the early format check, since vite-plus here is ${installed ?? "missing"} and the gate's is ${locked}`,
+      );
+    }
+    return [];
+  }
+  const changed = git(
+    cwd,
+    ["diff", "--no-relative", "--name-only", "--diff-filter=ACMR", "-z", `${base}...HEAD`],
+    { trimOutput: false },
+  )
+    .stdout.split("\0")
+    .filter(Boolean);
+  const bin = path.join(cwd, "node_modules", "vite-plus", "bin", "vp");
+  const unformatted = [];
+  for (let at = 0; at < changed.length; at += FORMAT_BATCH_FILES) {
+    const batch = changed.slice(at, at + FORMAT_BATCH_FILES);
+    const run = spawnSync(
+      process.execPath,
+      [bin, "fmt", "--list-different", "--no-error-on-unmatched-pattern", ...batch],
+      { cwd, encoding: "utf8", timeout: FORMAT_CHECK_TIMEOUT_MS, maxBuffer: GIT_OUTPUT_MAX_BYTES },
+    );
+    if (run.status === 0) continue;
+    const listed = new Set(
+      (run.stdout ?? "").split(/\r?\n/).map((line) => line.replaceAll("\\", "/")),
+    );
+    const named = batch.filter((file) => listed.has(file));
+    // A formatter that failed without naming a file says nothing about the files: check:changed decides.
+    if (named.length === 0) {
+      report(
+        `landing: the early format check did not run (${run.error?.message ?? (run.stderr ?? "").trim().slice(-500)})`,
+      );
+      return [];
+    }
+    unformatted.push(...named);
+  }
+  return unformatted;
+}
+
+function formatFailure(cwd, base, head, report) {
+  const files = unformattedFiles(cwd, base, { report });
+  if (files.length === 0) return null;
+  report(
+    `landing: these files are not formatted, so check:changed would fail: ${files.join(", ")}\nRun \`vp fmt <files>\`, commit and land again.`,
+  );
+  return { status: "format-failed", head, files };
+}
+
 // Windows refuses to replace a file another process holds open without delete sharing, such as a virus scan
 // of the lock just written; that ends within moments, and a landing failing on it loses its whole check.
 const RENAME_BUSY_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
@@ -3305,6 +3369,8 @@ async function runLanding(
     }
     const heldBeforeCheck = heldBySync(checked);
     if (heldBeforeCheck) return heldBeforeCheck;
+    const unformatted = formatFailure(cwd, checked, tip, report);
+    if (unformatted) return unformatted;
     // Before the wait too, so a failure holds no turn and the turn lasts for the push alone while main stays still.
     let endSlotWait = null;
     let preSlot;
@@ -4720,6 +4786,7 @@ const REMOTE_TERMINAL_STATUSES = new Set([
   "low-disk",
   "check-backoff",
   "sync-lease",
+  "format-failed",
 ]);
 
 function isValidRemoteLandingResult(parsed) {
@@ -5322,12 +5389,14 @@ async function landRemote({
         );
         return { status: "remote-unavailable", reason };
       }
+      // Empty when this clone has never fetched the branch.
+      let localBase = "";
       try {
-        const { stdout: localBase } = git(
+        ({ stdout: localBase } = git(
           cwd,
           ["rev-parse", "--verify", `refs/remotes/${remote}/${branch}^{commit}`],
           { allowFailure: true },
-        );
+        ));
         if (localBase) {
           const overlap = formatOverlaps(overlappingWorktrees({ cwd, base: localBase }));
           if (overlap) process.stderr.write(`${overlap}\n`);
@@ -5431,6 +5500,13 @@ async function landRemote({
       for (const stopSignal of STOP_SIGNALS) process.on(stopSignal, onStop);
 
       try {
+        const unformatted =
+          localBase &&
+          formatFailure(cwd, localBase, tip, (line) => process.stderr.write(`${line}\n`));
+        if (unformatted) {
+          status = unformatted.status;
+          return unformatted;
+        }
         stagingPushedOrStarted = true;
         await record.time("stagingPush", () =>
           gitAsync(cwd, ["push", "--quiet", remote, `${tip}:${stagingRef}`], {

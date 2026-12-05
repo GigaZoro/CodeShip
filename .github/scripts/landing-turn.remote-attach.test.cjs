@@ -13,10 +13,8 @@ const {
     createRemoteRunReader,
   },
 } = require("./landing-turn.cjs");
-const { runShell } = require("./landing-turn.testkit.cjs");
-
-// oxlint-disable-next-line t3code/no-global-process-runtime -- plain CommonJS node:test script
-const POSIX_ONLY = { skip: process.platform === "win32" };
+const { runShell } = require("./landing-turn.testkit.signals.cjs");
+const { POSIX_ONLY } = require("./landing-turn.testkit.env.cjs");
 
 test(
   "AB#8993: attach frames resume from whole-frame byte offsets across dropped sessions",

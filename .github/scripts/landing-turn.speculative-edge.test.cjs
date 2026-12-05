@@ -11,14 +11,10 @@ const {
   withTurn,
   testing: { acquireCheckoutSlot, checkoutsFolder, deleteLease, tryAcquire },
 } = require("./landing-turn.cjs");
-const {
-  ELSEWHERE,
-  QUEUE_PREFIX,
-  loseNextAnswer,
-  readLandings,
-  setup,
-  stderrOf,
-} = require("./landing-turn.testkit.cjs");
+const { ELSEWHERE, QUEUE_PREFIX } = require("./landing-turn.testkit.env.cjs");
+const { setup } = require("./landing-turn.testkit.repo.cjs");
+const { loseNextAnswer, readLandings } = require("./landing-turn.testkit.records.cjs");
+const { stderrOf } = require("./landing-turn.testkit.signals.cjs");
 
 const NO_RENEWAL = () => () => {};
 const NOW = 1_800_000_000_000;

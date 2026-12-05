@@ -14,16 +14,14 @@ const {
   verifyPush,
   withTurn,
 } = require("./landing-turn.cjs");
+const { ELSEWHERE, ZERO } = require("./landing-turn.testkit.env.cjs");
+const { setup } = require("./landing-turn.testkit.repo.cjs");
 const {
-  ELSEWHERE,
-  ZERO,
   LANDING_UPDATES,
-  setup,
-  signalServer,
   logTransactions,
   landingTransaction,
-  stderrOf,
-} = require("./landing-turn.testkit.cjs");
+} = require("./landing-turn.testkit.records.cjs");
+const { signalServer, stderrOf } = require("./landing-turn.testkit.signals.cjs");
 
 test("a renewal that applies during the next lease update keeps the same holder's turn", async () => {
   const { root, origin, git, clone } = setup();

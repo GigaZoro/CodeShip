@@ -14,7 +14,9 @@ const {
   verifyPush,
   withTurn,
 } = require("./landing-turn.cjs");
-const { LANDING_UPDATES, setup, loseNextAnswer, stderrOf } = require("./landing-turn.testkit.cjs");
+const { setup } = require("./landing-turn.testkit.repo.cjs");
+const { LANDING_UPDATES, loseNextAnswer } = require("./landing-turn.testkit.records.cjs");
+const { stderrOf } = require("./landing-turn.testkit.signals.cjs");
 
 const SKEWS = [
   [0, "runs with the holder's"],

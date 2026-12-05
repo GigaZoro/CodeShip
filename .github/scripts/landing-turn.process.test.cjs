@@ -19,15 +19,13 @@ const {
 } = require("./landing-turn.cjs");
 const { probeProcess } = require("../../packages/shared/src/processProbe.ts");
 const { isWindowsHost } = require("../../packages/shared/src/testing/hostPlatform.ts");
+const { setup } = require("./landing-turn.testkit.repo.cjs");
 const {
   LANDING_UPDATES,
-  setup,
-  signalServer,
   logTransactions,
   landingTransaction,
-  stderrOf,
-  running,
-} = require("./landing-turn.testkit.cjs");
+} = require("./landing-turn.testkit.records.cjs");
+const { signalServer, stderrOf, running } = require("./landing-turn.testkit.signals.cjs");
 
 /** Writes the scripts `files` maps to their lines into `root`, beside forever.js; returns the command running check.js. */
 function writeScripts(root, files) {

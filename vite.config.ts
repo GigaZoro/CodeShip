@@ -836,7 +836,7 @@ export default defineConfig({
         // node --test runs a file's tests one at a time, so one big file sets check:changed's pace.
         // Split it by area and move what the files share into a testkit.
         files: [".github/scripts/**/*.test.cjs"],
-        rules: { "eslint/max-lines": ["error", { max: 1500 }] },
+        rules: { "eslint/max-lines": ["error", { max: 1000 }] },
       },
     ],
     options: {

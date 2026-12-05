@@ -19,20 +19,10 @@ const {
     resolveRemoteConfig,
   },
 } = require("./landing-turn.cjs");
-const { copyLanderScripts, runShell, setup } = require("./landing-turn.testkit.cjs");
-
-// oxlint-disable-next-line t3code/no-global-process-runtime -- plain CommonJS node:test script
-const POSIX_ONLY = { skip: process.platform === "win32" };
-
-function recordsOf(lander) {
-  const file = path.join(lander, ".git", "t3-landing", "landings.jsonl");
-  if (!fs.existsSync(file)) return [];
-  return fs
-    .readFileSync(file, "utf8")
-    .split("\n")
-    .filter(Boolean)
-    .map((line) => JSON.parse(line));
-}
+const { copyLanderScripts, setup } = require("./landing-turn.testkit.repo.cjs");
+const { runShell } = require("./landing-turn.testkit.signals.cjs");
+const { POSIX_ONLY } = require("./landing-turn.testkit.env.cjs");
+const { recordsOf } = require("./landing-turn.testkit.records.cjs");
 
 test("AB#7790: isSelfRemoteTarget matches local hostname, short name, user@host, IPv6 brackets, and loopback without matching other hosts", () => {
   // Exact, case-insensitive, trailing-dot, user@host, and FQDN short-name matches.

@@ -1,0 +1,526 @@
+const assert = require("node:assert/strict");
+const { test } = require("node:test");
+const { spawn } = require("node:child_process");
+const { randomUUID } = require("node:crypto");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const {
+  TURN_MAX_MS,
+  testing: {
+    KEPT_CHECKOUTS,
+    acquireCheckoutSlot,
+    release,
+    stopDirtyGroup,
+    tryAcquire,
+    withPrivateCheckout,
+  },
+} = require("./landing-turn.cjs");
+const { dirtyMarkerHost, readProcessStarted } = require("./worktree-lock.cjs");
+const { endGroup } = require("./process-tree.cjs");
+const { checkoutFixture, EXTRA_BASENAME } = require("./landing-turn.testkit.repo.cjs");
+const { running, holdInChild } = require("./landing-turn.testkit.signals.cjs");
+const { recordsOf } = require("./landing-turn.testkit.records.cjs");
+const { POSIX_ONLY } = require("./landing-turn.testkit.env.cjs");
+
+// Holds an extra checkout while running a tracked child process inside it, printing directory and child pid.
+const EXTRA_WITH_CHILD = `
+const { withPrivateCheckout, runCheck } = require(process.env.LANDING_TURN).testing;
+const warmLimit = Number(process.env.WARM_LIMIT);
+withPrivateCheckout(
+  { cwd: process.env.LANDER, commit: process.env.COMMIT, role: "underTurn", warmLimit },
+  async (directory, context) => {
+    const command = \`"\${process.execPath}" -e "console.log('CHILD ' + process.pid); setInterval(() => {}, 60 * 60 * 1000)"\`;
+    console.log("DIR " + directory);
+    await runCheck(directory, "turn", process.env.COMMIT, 60, undefined, {
+      ...context,
+      command,
+      stdio: "inherit",
+    });
+  },
+);
+`;
+
+/** Runs `run` while `count` warm checkouts are held, and returns the held directories. */
+async function withKeptHeld(cwd, commit, run, count = KEPT_CHECKOUTS) {
+  const held = [];
+  const hold = (left) =>
+    withPrivateCheckout({ cwd, commit, warmLimit: count }, async (directory) => {
+      held.push(directory);
+      if (left > 1) return hold(left - 1);
+      return run(held);
+    });
+  await hold(count);
+  return held;
+}
+
+// Runs land() in a child process where origin advances before the turn so underTurnCheck uses an extra slot,
+// then waits inside a tracked child until SIGTERM arrives.
+const LAND_EXTRA_SIGTERM = `
+const { land, testing: { runCheck } } = require(process.env.LANDING_TURN);
+const { spawnSync } = require("node:child_process");
+const fs = require("node:fs");
+const path = require("node:path");
+(async () => {
+  let announcedWait = false;
+  await land({
+    cwd: process.env.LANDER,
+    remote: process.env.ORIGIN,
+    warmLimit: 1,
+    pollMs: 25,
+    sleep: (ms) => {
+      if (!announcedWait) {
+        announcedWait = true;
+        console.log("WAITING_TURN");
+      }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+    },
+    check: async (turn, base, budget, directory, signal, checkoutContext) => {
+      if (turn === null) {
+        // Advance origin before the turn so underTurnCheck runs in an extra slot while slot 0 is held.
+        fs.writeFileSync(path.join(process.env.MOVER, "advance.txt"), "moved\\n");
+        spawnSync("git", ["-C", process.env.MOVER, "add", "advance.txt"], { stdio: "ignore" });
+        spawnSync("git", ["-C", process.env.MOVER, "commit", "-qm", "advance"], { stdio: "ignore" });
+        spawnSync("git", ["-C", process.env.MOVER, "push", "-q", "origin", "HEAD:main"], { stdio: "ignore" });
+        return true;
+      }
+      console.log("EXTRA_DIR " + directory);
+      const command = \`"\${process.execPath}" -e "console.log('EXTRA_CHILD ' + process.pid); setInterval(() => {}, 60 * 60 * 1000)"\`;
+      return runCheck(directory, turn, base, budget, signal, {
+        ...checkoutContext,
+        command,
+        stdio: "inherit",
+      });
+    },
+  });
+})();
+`;
+
+test(
+  "dirty-slot recovery verifies boot-scoped host and process start time before killing, and still rebuilds when skipped",
+  POSIX_ONLY,
+  async () => {
+    const { root, dir, second, poolFolder } = checkoutFixture();
+    const stray = spawn(process.execPath, ["-e", "setInterval(() => {}, 60 * 60 * 1000)"], {
+      detached: true,
+      stdio: "ignore",
+    });
+    const strayExited = new Promise((resolve) => stray.on("exit", resolve));
+    try {
+      assert.equal(running(stray.pid), true);
+      const here = dirtyMarkerHost();
+      const started = readProcessStarted(stray.pid);
+      assert.equal(typeof here, "string");
+      assert.equal(typeof started, "string");
+      assert.ok(started.length > 0);
+
+      // Seed warm slot 0, then verify markers with missing host, wrong host, bare hostname, wrong started, or legacy pgid
+      // rebuild cleanly WITHOUT killing the unrelated live process group.
+      await withPrivateCheckout({ cwd: dir, commit: second, warmLimit: 1 }, () => {});
+      const dirtyPath = path.join(poolFolder(), "0.dirty");
+      const unsafeMarkers = [
+        { pid: stray.pid, childGroups: [{ group: stray.pid, started }] },
+        {
+          pid: stray.pid,
+          host: "other-host other-boot",
+          childGroups: [{ group: stray.pid, started }],
+        },
+        { pid: stray.pid, host: os.hostname(), childGroups: [{ group: stray.pid, started }] },
+        { pid: stray.pid, host: here, childGroups: [{ group: stray.pid, started: "0" }] },
+        { pid: stray.pid, host: here, childGroups: [{ group: stray.pid, started: "" }] },
+        { pid: stray.pid, host: here, pgid: stray.pid },
+      ];
+      for (const marker of unsafeMarkers) {
+        fs.writeFileSync(dirtyPath, JSON.stringify(marker));
+        await withPrivateCheckout(
+          { cwd: dir, commit: second, warmLimit: 1 },
+          (_directory, context) => {
+            assert.equal(context.reused, false);
+          },
+        );
+        assert.equal(
+          running(stray.pid),
+          true,
+          `unsafe marker must not kill: ${JSON.stringify(marker)}`,
+        );
+      }
+
+      // Matching boot-scoped host + group + exact start time DOES stop the lingering process group.
+      fs.writeFileSync(
+        dirtyPath,
+        JSON.stringify({
+          pid: stray.pid,
+          host: here,
+          childGroups: [{ group: stray.pid, started }],
+        }),
+      );
+      await withPrivateCheckout(
+        { cwd: dir, commit: second, warmLimit: 1 },
+        (_directory, context) => {
+          assert.equal(context.reused, false);
+        },
+      );
+      await strayExited;
+      assert.equal(running(stray.pid), false);
+    } finally {
+      if (stray.exitCode === null && stray.signalCode === null) {
+        try {
+          // oxlint-disable-next-line t3code/no-raw-process-group-signal -- standalone CommonJS test cleanup while detached leader has not exited
+          process.kill(-stray.pid, "SIGKILL");
+        } catch {
+          // Already exited.
+        }
+      }
+      await strayExited;
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  "dirty marker tracks all active child groups atomically, and EPERM in stopDirtyGroup/endGroup does not hang",
+  POSIX_ONLY,
+  async (t) => {
+    const { root, dir, second, poolFolder } = checkoutFixture();
+    const childA = Promise.withResolvers();
+    const childB = Promise.withResolvers();
+    try {
+      await withPrivateCheckout(
+        { cwd: dir, commit: second, warmLimit: 1 },
+        async (_directory, context) => {
+          let procA;
+          let procB;
+          let untrackA;
+          let untrackB;
+          const waitExit = (proc) =>
+            !proc || proc.exitCode !== null || proc.signalCode !== null
+              ? Promise.resolve()
+              : new Promise((resolve) => proc.once("exit", resolve));
+          try {
+            procA = spawn(process.execPath, ["-e", "setInterval(() => {}, 60 * 60 * 1000)"], {
+              detached: true,
+              stdio: "ignore",
+            });
+            procB = spawn(process.execPath, ["-e", "setInterval(() => {}, 60 * 60 * 1000)"], {
+              detached: true,
+              stdio: "ignore",
+            });
+            untrackA = context.trackChild({
+              group: procA.pid,
+              stop: () => procA.kill("SIGKILL"),
+              done: childA.promise,
+            });
+            untrackB = context.trackChild({
+              group: procB.pid,
+              stop: () => procB.kill("SIGKILL"),
+              done: childB.promise,
+            });
+            const dirtyPath = path.join(poolFolder(), "0.dirty");
+            assert.equal(fs.existsSync(`${dirtyPath}.tmp`), false);
+            const marker = JSON.parse(fs.readFileSync(dirtyPath, "utf8"));
+            assert.equal(marker.pid, process.pid);
+            assert.equal(marker.host, dirtyMarkerHost());
+            assert.equal("pgid" in marker, false);
+            assert.equal(Array.isArray(marker.childGroups), true);
+            assert.deepEqual(
+              marker.childGroups.map((entry) => entry.group).sort((a, b) => a - b),
+              [procA.pid, procB.pid].sort((a, b) => a - b),
+            );
+            for (const entry of marker.childGroups) {
+              assert.equal(entry.started, readProcessStarted(entry.group));
+            }
+          } finally {
+            untrackA?.();
+            untrackB?.();
+            const exited = Promise.all([waitExit(procA), waitExit(procB)]);
+            if (procA && procA.exitCode === null && procA.signalCode === null)
+              procA.kill("SIGKILL");
+            if (procB && procB.exitCode === null && procB.signalCode === null)
+              procB.kill("SIGKILL");
+            await exited;
+            childA.resolve();
+            childB.resolve();
+          }
+        },
+      );
+
+      // stopDirtyGroup skips EPERM groups immediately without invoking endGroup.
+      const dirtyPath = path.join(poolFolder(), "0.dirty");
+      fs.writeFileSync(
+        dirtyPath,
+        JSON.stringify({
+          pid: 999999,
+          host: "linux-boot",
+          childGroups: [{ group: 424242, started: "12345" }],
+        }),
+      );
+      let ended = false;
+      const wasDirty = await stopDirtyGroup(dirtyPath, {
+        platform: "linux",
+        currentHost: () => "linux-boot",
+        readStarted: () => "12345",
+        probe: () => "eperm",
+        getOwnPgid: () => 100,
+        end: () => {
+          ended = true;
+          throw new Error("should not call endGroup on EPERM");
+        },
+      });
+      assert.equal(wasDirty, true);
+      assert.equal(ended, false);
+
+      // endGroup rejects immediately on EPERM instead of looping 30s on groupAlive.
+      const eperm = Object.assign(new Error("Operation not permitted"), { code: "EPERM" });
+      t.mock.method(process, "kill", () => {
+        throw eperm;
+      });
+      await assert.rejects(() => endGroup(424242), { code: "EPERM" });
+    } finally {
+      childA.resolve();
+      childB.resolve();
+      t.mock.restoreAll();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  "SIGTERM on an extra checkout stops its active child process before removing the checkout",
+  POSIX_ONLY,
+  async () => {
+    const { root, dir, second, listed } = checkoutFixture();
+    try {
+      await withKeptHeld(
+        dir,
+        second,
+        async () => {
+          const stopped = spawn(process.execPath, ["-e", EXTRA_WITH_CHILD], {
+            env: {
+              ...process.env,
+              LANDING_TURN: require.resolve("./landing-turn.cjs"),
+              LANDER: dir,
+              COMMIT: second,
+              WARM_LIMIT: "1",
+            },
+            stdio: ["ignore", "pipe", "inherit"],
+          });
+          const exited = new Promise((resolve) =>
+            stopped.on("exit", (code, signal) => resolve({ code, signal })),
+          );
+          let own;
+          let innerPid;
+          let exit = null;
+          try {
+            ({ own, innerPid } = await new Promise((resolve, reject) => {
+              let out = "";
+              stopped.stdout.on("data", (chunk) => {
+                out += chunk;
+                const dirMatch = /^DIR (.+)$/m.exec(out);
+                const childMatch = /^CHILD (\d+)$/m.exec(out);
+                if (dirMatch && childMatch) {
+                  resolve({ own: dirMatch[1].trim(), innerPid: Number(childMatch[1]) });
+                }
+              });
+              stopped.on("exit", () => reject(new Error(`extra holder exited early: ${out}`)));
+            }));
+            assert.match(path.basename(own), EXTRA_BASENAME);
+            assert.ok(fs.existsSync(own));
+            assert.equal(running(innerPid), true);
+
+            stopped.kill("SIGTERM");
+            exit = await exited;
+          } finally {
+            if (exit === null) {
+              stopped.kill("SIGKILL");
+              await exited;
+            }
+          }
+
+          assert.deepEqual(exit, { code: null, signal: "SIGTERM" });
+          assert.equal(running(innerPid), false);
+          assert.equal(fs.existsSync(own), false);
+          assert.equal(fs.existsSync(`${own}.lock`), false);
+          assert.equal(fs.existsSync(`${own}.dirty`), false);
+          assert.equal(listed().includes(path.resolve(own)), false);
+        },
+        1,
+      );
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  "SIGTERM during an under-turn extra checkout run tears down once without recording a bogus check-failed",
+  POSIX_ONLY,
+  async () => {
+    const { root, origin, git, clone, commit, dir, listed } = checkoutFixture();
+    let holder = null;
+    let parentLease = null;
+    try {
+      git(dir, "push", "-q", "origin", "HEAD:main");
+      commit(dir, "mine.txt");
+      const mover = clone("mover");
+
+      // Hold the remote lease so the child finishes preWait (releasing slot 0) and pauses waiting for the turn.
+      parentLease = tryAcquire({ cwd: mover, remote: origin, runId: "parent-gate" });
+      assert.ok(parentLease);
+
+      const child = spawn(process.execPath, ["-e", LAND_EXTRA_SIGTERM], {
+        env: {
+          ...process.env,
+          LANDING_TURN: require.resolve("./landing-turn.cjs"),
+          LANDER: dir,
+          ORIGIN: origin,
+          MOVER: mover,
+        },
+        stdio: ["ignore", "pipe", "inherit"],
+      });
+      const exited = new Promise((resolve) =>
+        child.on("exit", (code, signal) => resolve({ code, signal })),
+      );
+      let extraDir;
+      let innerPid;
+      let exit = null;
+      try {
+        await new Promise((resolve, reject) => {
+          let out = "";
+          const onData = (chunk) => {
+            out += chunk;
+            if (out.includes("WAITING_TURN")) {
+              child.stdout.off("data", onData);
+              resolve();
+            }
+          };
+          child.stdout.on("data", onData);
+          child.on("exit", () =>
+            reject(new Error(`land child exited before WAITING_TURN: ${out}`)),
+          );
+        });
+
+        // Child has released warm slot 0 and is waiting for the turn; hold slot 0, then release the turn.
+        const extraReady = new Promise((resolve, reject) => {
+          let out = "";
+          child.stdout.on("data", (chunk) => {
+            out += chunk;
+            const dirMatch = /^EXTRA_DIR (.+)$/m.exec(out);
+            const childMatch = /^EXTRA_CHILD (\d+)$/m.exec(out);
+            if (dirMatch && childMatch) {
+              resolve({ extraDir: dirMatch[1].trim(), innerPid: Number(childMatch[1]) });
+            }
+          });
+          child.on("exit", () => reject(new Error(`land child exited before EXTRA_CHILD: ${out}`)));
+        });
+        holder = await acquireCheckoutSlot({ cwd: dir, role: "preWait", warmLimit: 1 });
+        release({ cwd: mover, remote: origin }, parentLease);
+        parentLease = null;
+        ({ extraDir, innerPid } = await extraReady);
+
+        assert.match(path.basename(extraDir), EXTRA_BASENAME);
+        assert.equal(running(innerPid), true);
+
+        child.kill("SIGTERM");
+        exit = await exited;
+      } finally {
+        if (exit === null) {
+          child.kill("SIGKILL");
+          await exited;
+        }
+        if (parentLease) {
+          release({ cwd: mover, remote: origin }, parentLease);
+          parentLease = null;
+        }
+        holder?.release();
+      }
+
+      assert.deepEqual(exit, { code: null, signal: "SIGTERM" });
+      assert.equal(running(innerPid), false);
+      assert.equal(fs.existsSync(extraDir), false);
+      assert.equal(fs.existsSync(`${extraDir}.lock`), false);
+      assert.equal(fs.existsSync(`${extraDir}.dirty`), false);
+      assert.equal(listed().includes(path.resolve(extraDir)), false);
+      // Must NOT have resumed runLanding to write a bogus check-failed/error record.
+      assert.deepEqual(recordsOf(dir), []);
+    } finally {
+      holder?.release();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
+
+test("a killed extra checkout is skipped by under-turn runs and swept (with its lock and legacy overflow) by the next pre-turn landing", async () => {
+  const { root, dir, second, listed, poolFolder } = checkoutFixture();
+  try {
+    let killed;
+    await withKeptHeld(
+      dir,
+      second,
+      async () => {
+        const dead = holdInChild(dir, second, { role: "underTurn", warmLimit: 1 });
+        try {
+          killed = await dead.directory;
+        } finally {
+          dead.child.kill("SIGKILL");
+          await dead.exited;
+        }
+        assert.match(path.basename(killed), EXTRA_BASENAME);
+        assert.ok(fs.existsSync(killed));
+      },
+      1,
+    );
+
+    // Also plant a legacy numeric overflow directory (>= warmLimit) and an orphan extra dirty marker.
+    const legacyDir = path.join(poolFolder(), "2");
+    fs.mkdirSync(legacyDir, { recursive: true });
+    fs.writeFileSync(`${legacyDir}.dirty`, JSON.stringify({ pid: 1, host: null, childGroups: [] }));
+    const orphanDirty = path.join(poolFolder(), `extra-${randomUUID()}.dirty`);
+    fs.writeFileSync(orphanDirty, JSON.stringify({ pid: 1, host: null, childGroups: [] }));
+
+    // An under-turn checkout skips sweepCheckouts so it never stalls on sweep work under the main lease.
+    await withPrivateCheckout(
+      { cwd: dir, commit: second, role: "underTurn", warmLimit: 1 },
+      () => {},
+    );
+    assert.ok(fs.existsSync(killed));
+    assert.ok(fs.existsSync(legacyDir));
+
+    // The next pre-turn landing sweeps the abandoned extra checkout, orphan extra dirty marker, and legacy numeric overflow.
+    await withPrivateCheckout(
+      { cwd: dir, commit: second, role: "preWait", warmLimit: 1 },
+      () => {},
+    );
+    assert.equal(fs.existsSync(killed), false);
+    assert.equal(fs.existsSync(`${killed}.lock`), false);
+    assert.equal(fs.existsSync(`${killed}.dirty`), false);
+    assert.equal(fs.existsSync(legacyDir), false);
+    assert.equal(fs.existsSync(`${legacyDir}.lock`), false);
+    assert.equal(fs.existsSync(`${legacyDir}.dirty`), false);
+    assert.equal(fs.existsSync(orphanDirty), false);
+    assert.equal(listed().includes(path.resolve(killed)), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a landing removes the temp-folder checkouts older landings left, once no turn can still use them", async () => {
+  const { root, git, dir, second, listed } = checkoutFixture();
+  const old = path.join(os.tmpdir(), `t3-landing-${randomUUID()}`);
+  const recent = path.join(os.tmpdir(), `t3-landing-${randomUUID()}`);
+  try {
+    for (const directory of [old, recent]) git(dir, "worktree", "add", "-q", "--detach", directory);
+    const now = Date.parse("2026-01-01T00:00:00Z");
+    const oldAdded = new Date(now - TURN_MAX_MS - 60 * 1000);
+    fs.utimesSync(path.join(old, ".git"), oldAdded, oldAdded);
+    fs.utimesSync(path.join(recent, ".git"), new Date(now), new Date(now));
+
+    await withPrivateCheckout({ cwd: dir, commit: second, now: () => now }, () => {});
+
+    assert.equal(fs.existsSync(old), false);
+    assert.equal(listed().includes(path.resolve(old)), false);
+    assert.ok(fs.existsSync(recent));
+  } finally {
+    for (const directory of [old, recent]) fs.rmSync(directory, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

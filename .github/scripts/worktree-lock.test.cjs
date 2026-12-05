@@ -20,7 +20,7 @@ const {
   worktreeLockCheckPath,
   worktreeLockPath,
 } = require("./worktree-lock.cjs");
-const { foreignGit, setup, setupGatedRepo } = require("./landing-turn.testkit.cjs");
+const { foreignGit, setup, setupGatedRepo } = require("./landing-turn.testkit.repo.cjs");
 
 const FIXED_NOW = Date.parse("2026-11-28T12:00:00Z");
 
