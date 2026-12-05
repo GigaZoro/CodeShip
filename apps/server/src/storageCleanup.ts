@@ -1531,7 +1531,7 @@ const make = Effect.gen(function* () {
     return (yield* allowMissingRequest(fs.rename(file, retired))) === null ? withdrawn : null;
   });
   const isIncompletePendingCopy = (pending: string, claim: string) =>
-    pending.length < claim.length && claim.startsWith(pending);
+    pending.length < claim.trimEnd().length && claim.startsWith(pending);
   const newerPublicationHold = Effect.fnUntraced(function* (release: {
     file: string;
     contents: string;
@@ -1874,12 +1874,13 @@ const make = Effect.gen(function* () {
         if (!stat.isFile() || stat.size > 1024 * 1024) return null;
         const contents = yield* allowMissingRequest(fs.readFileString(file));
         if (contents === null) return undefined;
-        const withdrawal = withdrawalClaims.get(key);
-        if (name === key && withdrawal && isIncompletePendingCopy(contents, withdrawal.contents)) {
+        // The bare name is loaded after its claims, including claims recovered after promotion.
+        const claim = releases.get(key);
+        if (name === key && claim && isIncompletePendingCopy(contents, claim.contents)) {
           noteReleaseHold(
             name,
             "incomplete pending copy was preserved while its intact claim is processed",
-            withdrawal.request.worktreePath,
+            claim.request.worktreePath,
           );
           return undefined;
         }

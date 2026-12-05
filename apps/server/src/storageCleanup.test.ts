@@ -6727,6 +6727,50 @@ it.live.each([false, true])(
     ),
 );
 
+it.live.each([".reconciling", ".releasing"])(
+  "resumes a promoted %s claim beside a legacy partial pending file",
+  (stage) =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const fixture = yield* cleanupFixture(undefined, true);
+        fixture.disable();
+        const runId = RunId.make("finished");
+        const owner = shell({
+          branch: "feature",
+          worktreePath: fixture.worktree,
+          status: "completed",
+          latestRunId: runId,
+          latestRunCompletedAt: at(-DAY_MS),
+        });
+        fixture.setThreads([owner]);
+        const { file } = yield* queueWorktreeRelease({
+          stateDir: fixture.config.stateDir,
+          threadId: owner.id,
+          runId,
+          worktreePath: fixture.worktree,
+          durableRef: "refs/heads/main",
+        });
+        const contents = yield* fixture.fs.readFileString(file);
+        if (stage === ".reconciling")
+          yield* fixture.command(fixture.repo, ["worktree", "remove", "--", fixture.worktree]);
+        yield* fixture.fs.rename(file, file + stage);
+        const partial = contents.slice(0, 25);
+        yield* fixture.fs.writeFileString(file, partial);
+        const report = yield* fixture.service.runNow;
+        expect(yield* fixture.fs.exists(file + stage), report.entries[0]?.reason).toBe(false);
+        expect(yield* fixture.fs.exists(fixture.worktree)).toBe(false);
+        expect(yield* fixture.fs.readFileString(file + ".released")).toBe(contents);
+        expect(yield* fixture.fs.readFileString(file)).toBe(partial);
+
+        yield* fixture.fs.writeFileString(file + ".publish", contents);
+        yield* fixture.fs.rename(file + ".publish", file);
+        yield* fixture.service.runNow;
+        expect(yield* fixture.fs.exists(file)).toBe(false);
+        expect(yield* fixture.fs.readFileString(file + ".released")).toBe(contents);
+      }),
+    ),
+);
+
 it.live("records the durable ref hold and stale age for a missing checkout", () =>
   runCleanupTest(
     Effect.gen(function* () {
