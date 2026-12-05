@@ -6867,7 +6867,7 @@ it.live.each([
       }[scenario];
       expect(pending?.reason).toContain(expected);
       if (scenario === "shared checkout")
-        expect(pending?.reason).toContain("Re-release from the root thread with its family");
+        expect(pending?.reason).toContain("Re-release from the owner thread with its family");
       expect(yield* fixture.fs.exists(file)).toBe(true);
     }),
   ),

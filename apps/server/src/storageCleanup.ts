@@ -2348,7 +2348,7 @@ const make = Effect.gen(function* () {
           if (members.length > 1) {
             const names = members.map(({ title, id }) => `${title} (${id})`).join(", ");
             const instruction = worktreeOwner(members)
-              ? "Re-release from the root thread with its family, or detach the other threads"
+              ? "Re-release from the owner thread with its family, or detach the other threads"
               : "Detach the unrelated threads, then re-release from the remaining owner";
             return keep(`checkout is shared by ${names}. ${instruction}`);
           }
