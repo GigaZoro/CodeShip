@@ -27,6 +27,7 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import type * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
+import * as TestClock from "effect/testing/TestClock";
 import type * as SqlClient from "effect/sql/SqlClient";
 import type { MigrationError } from "effect/sql/Migrator";
 import type { SqlError } from "effect/sql/SqlError";
@@ -126,6 +127,7 @@ const endReviewerRun = (
   key: string,
   ordinal: number,
   status: "running" | "completed" | "failed" | "interrupted" | "rolled_back",
+  completedAt?: DateTime.Utc,
 ) =>
   Effect.gen(function* () {
     const threadId = (yield* taskFor(parent, key)).childThreadId!;
@@ -156,7 +158,7 @@ const endReviewerRun = (
               ...run,
               status,
               startedAt: run.startedAt ?? now,
-              completedAt: status === "running" ? null : now,
+              completedAt: status === "running" ? null : (completedAt ?? now),
             },
           },
         ],
@@ -581,15 +583,11 @@ it.layer(layerFor(SqlitePersistence.layerMemory))("delegated review rounds", (it
 
       const { run } = yield* messageReviewer(parent, `woken-${wake}`, wake, "queue_after_active");
       assert.equal(run.ordinal, 2);
+      assert.isUndefined(run.outputSchema);
 
+      yield* submitOutput(parent, `woken-${wake}`, { verdict: "approved" });
       yield* endReviewerRun(parent, `woken-${wake}`, 1, "completed");
       yield* endReviewerRun(parent, `woken-${wake}`, 2, "running");
-      yield* submitOutput(
-        parent,
-        `woken-${wake}`,
-        { verdict: "approved" },
-        run.outputSchema ? 2 : 1,
-      );
       yield* endReviewerRun(parent, `woken-${wake}`, 2, "completed");
 
       yield* assertNoRecord(parent, `woken-${wake}`, head);
@@ -612,18 +610,33 @@ it.layer(layerFor(SqlitePersistence.layerMemory))("delegated review rounds", (it
         key: "foreign-wake",
       });
       yield* cancelQueuedRun(followUp.threadId, followUp.run.id);
+      assert.isUndefined(wake.run.outputSchema);
 
+      yield* submitOutput(parent, "foreign", { verdict: "approved" });
       yield* endReviewerRun(parent, "foreign", 1, "completed");
       yield* endReviewerRun(parent, "foreign", wake.run.ordinal, "running");
-      yield* submitOutput(
-        parent,
-        "foreign",
-        { verdict: "approved", artifact: "build" },
-        wake.run.outputSchema ? wake.run.ordinal : 1,
-      );
       yield* endReviewerRun(parent, "foreign", wake.run.ordinal, "completed");
 
       yield* assertNoRecord(parent, "foreign", head);
+    }),
+  );
+
+  it.effect("read a verdict submitted after the reviewer's run completed as no verdict", () =>
+    Effect.gen(function* () {
+      const parent = yield* seedLiveParent("review-record-late");
+      const head = "2".repeat(40);
+      yield* requestLocalReview(parent, "late", { head });
+      const completedAt = yield* DateTime.now;
+      yield* TestClock.adjust("1 second");
+      // The run ended before the submission was handled, and the parent had not recorded it yet.
+      yield* submitOutput(parent, "late", { verdict: "approved" });
+      yield* endReviewerRun(parent, "late", 1, "completed", completedAt);
+      yield* Orchestrator.OrchestratorV2.use((orchestrator) => orchestrator.recoverDelegatedTasks);
+
+      assert.deepEqual(
+        (yield* recordsFor(parent, { head })).map((record) => record.verdict),
+        ["unstated"],
+      );
     }),
   );
 

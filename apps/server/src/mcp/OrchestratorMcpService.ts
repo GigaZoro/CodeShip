@@ -257,6 +257,7 @@ import {
   parseLaunchRefusal,
 } from "./delegatedLaunchRefusal.ts";
 import { probeReviewedCheckout } from "./reviewProbe.ts";
+import { hasRecordedVerdict } from "../orchestration-v2/reviewRecord.ts";
 import { decideReviewCarry } from "./reviewCarryForward.ts";
 import { assertTargetWithinLimits, isLiveCallerShell, threadNotFound } from "./threadAccess.ts";
 import {
@@ -4999,6 +5000,11 @@ const make = Effect.gen(function* () {
         const reviewsThisCheckout =
           input.target?.projectId === undefined ||
           input.target.projectId === parent.thread.projectId;
+        // A review that can be recorded must cover the whole change, itself or through recorded
+        // rounds, so one that recorded no verdict neither refuses it nor narrows it to a delta.
+        const canBeRecorded =
+          input.isolation === "worktree" &&
+          PeerForwarding.remoteTarget(scope, input.target?.environmentId) === undefined;
         if (review !== undefined && original === undefined && reviewsThisCheckout) {
           // Best effort: a checkout that cannot be read reviews as it always did.
           const probed = yield* Effect.gen(function* () {
@@ -5031,7 +5037,10 @@ const make = Effect.gen(function* () {
                     .getThreadRecords(scope.thread.threadId, ["subagents"])
                     .pipe(Effect.mapError(threadManagementFailure))).subagents
                     .filter(
-                      (task) => task.review?.head !== undefined && task.status === "completed",
+                      (task) =>
+                        task.review?.head !== undefined &&
+                        task.status === "completed" &&
+                        (!canBeRecorded || hasRecordedVerdict(task)),
                     )
                     .toSorted(
                       (a, b) =>

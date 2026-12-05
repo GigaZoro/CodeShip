@@ -5134,6 +5134,80 @@ describe("OrchestratorMcpService provider resolution", () => {
       }),
   );
 
+  it.effect.each([
+    { before: "left no record", verdict: undefined, answers: false },
+    { before: "was blocked", verdict: "blocked" as const, answers: false },
+    { before: "submitted no verdict", verdict: "unstated" as const, answers: false },
+    { before: "recorded an approval", verdict: "approved" as const, answers: true },
+    { before: "recorded changes", verdict: "changes_required" as const, answers: true },
+  ])(
+    "a review that can be recorded builds only on a recorded round: one that $before",
+    ({ verdict, answers }) =>
+      Effect.gen(function* () {
+        const head = "a".repeat(40);
+        const earlier = "e".repeat(40);
+        const base = "b".repeat(40);
+        const reviewedAt = (commit: string) => ({
+          id: NodeId.make("node:earlier-review"),
+          origin: "app_owned",
+          status: "completed",
+          childThreadId,
+          review: {
+            part: 1,
+            round: 1,
+            head: commit,
+            subject: { head: commit },
+            ...(verdict === undefined ? {} : { outcome: { verdict } }),
+          },
+        });
+        const answered: Record<string, string> = {
+          "rev-parse HEAD": head,
+          [`merge-base ${earlier} ${head}`]: earlier,
+          [`merge-base origin/main ${head}`]: base,
+          [`cherry ${head} ${earlier} ${earlier}`]: "",
+          [`cherry ${earlier} ${head} ${base}`]: `+ ${head}`,
+        };
+        const tasks = yield* Ref.make<ReadonlyArray<Record<string, unknown>>>([reviewedAt(head)]);
+        const dispatched = yield* Ref.make<ReadonlyArray<OrchestrationV2ServerCommand>>([]);
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const review = (clientRequestId: string) =>
+            service.delegateTask(scope, {
+              task: "Review it.",
+              mode: "async",
+              role: "review",
+              isolation: "worktree",
+              clientRequestId,
+            });
+          // Asking again for the same commit, then after one more commit.
+          const same = yield* review("same-commit").pipe(
+            Effect.as("started"),
+            Effect.catch((error) => Effect.succeed(error.code)),
+          );
+          assert.equal(same, answers ? "review_unchanged" : "started");
+          yield* Ref.set(tasks, [reviewedAt(earlier)]);
+          yield* review("next-commit");
+          const command = (yield* Ref.get(dispatched)).at(-1);
+          assert.equal(command?.type, "delegated_task.request");
+          if (command?.type !== "delegated_task.request") return;
+          assert.equal(command.task.includes("Review only the delta"), answers);
+        }).pipe(
+          Effect.provide(
+            layerOrchestratorServiceWithGit({
+              execute: ({ args }) =>
+                Effect.succeed({
+                  exitCode: answered[args.join(" ")] === undefined ? 1 : 0,
+                  stdout: answered[args.join(" ")] ?? "",
+                } as never),
+              resolvePrimaryRemoteName: () => Effect.succeed("origin"),
+              resolveDefaultBranchName: () => Effect.succeed("main"),
+              resolveCommit: () => Effect.succeed({ commitSha: head }),
+            }).pipe(Layer.provide(spawnDependencies({ tasks, dispatched }))),
+          ),
+        );
+      }),
+  );
+
   it.effect("an unchanged commit is not compared with a review in another project", () =>
     Effect.gen(function* () {
       const head = "a".repeat(40);

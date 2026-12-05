@@ -37,8 +37,8 @@ export interface ReviewAnswer {
   readonly runtimeRequests: ReadonlyArray<
     Pick<OrchestrationV2RuntimeRequest, "answers" | "feedback">
   >;
-  /** The value the run gave `t3_submit_output`, absent when it gave none. */
-  readonly submitted: unknown;
+  /** The run the task ends on, with what it gave `t3_submit_output`. */
+  readonly answeringRun: Pick<OrchestrationV2Run, "output" | "completedAt">;
   readonly reviewer: OrchestrationV2ReviewOutcome["reviewer"];
 }
 
@@ -64,6 +64,26 @@ function answeredInOneTurn(task: OrchestrationV2Subagent, answer: ReviewAnswer):
 }
 
 /**
+ * What the run submitted while it was running. A submission still on its way when the run ends is
+ * accepted by the run, but whether the parent sees it depends on timing, so it is never a verdict.
+ */
+function submittedInTime({ output, completedAt }: ReviewAnswer["answeringRun"]): unknown {
+  if (output === undefined || completedAt === null) return undefined;
+  return Date.parse(output.submittedAt) <= DateTime.toEpochMillis(completedAt)
+    ? output.value
+    : undefined;
+}
+
+/**
+ * Whether a task left a verdict about its commit: a later review may be refused as a repeat of it,
+ * or narrowed to what changed since. A blocked, unstated or unrecorded one answered nothing.
+ */
+export function hasRecordedVerdict(task: OrchestrationV2Subagent): boolean {
+  const verdict = task.review?.outcome?.verdict;
+  return verdict === "approved" || verdict === "changes_required";
+}
+
+/**
  * A review task with its answer judged, in the write that ends it. A verdict is recorded only for a
  * pinned commit that was reviewed in one turn; a task that ends any other way drops an earlier one.
  */
@@ -81,7 +101,7 @@ export function withReviewOutcome(
   ) {
     return { ...task, review };
   }
-  const verdict = Option.match(decodeSubmission(answer.submitted), {
+  const verdict = Option.match(decodeSubmission(submittedInTime(answer.answeringRun)), {
     onNone: () => "unstated" as const,
     onSome: (submission) => submission.verdict,
   });
