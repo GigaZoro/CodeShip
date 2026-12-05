@@ -197,8 +197,9 @@ and the project's settle script does not run. Un-settle a parked chat to continu
 Storage cleanup also keeps the worktree of an un-settled chat until the chat runs again.
 
 Chats with a running turn, queued or scheduled work, an open command, a pending result or a
-launched chat that is still active are never parked, and neither are chats that share a worktree
-with another active chat. A chat stays active when the pointer cannot be saved or the handoff
+launched chat that is still active are never parked. An open command counts even in a terminal set
+to stop when the chat settles. Neither are chats that share a worktree with another active chat, or
+with a side chat or subagent that is still working or running a command there. A chat stays active when the pointer cannot be saved or the handoff
 command fails. Chats that span several repositories are not parked yet. Change the delay, or turn
 parking off, under **Settings → Threads → Auto-settle**.
 

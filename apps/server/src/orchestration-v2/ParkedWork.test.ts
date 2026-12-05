@@ -180,6 +180,12 @@ it.layer(layer)("ParkedWork", (it) => {
         yield* parked.park(input("thread:changed", `echo a >> "${marker}"`));
         yield* parked.park(input("thread:changed", `echo b >> "${marker}"`));
         assert.equal(yield* fileSystem.readFileString(marker), "a\nb\n");
+        // The command can hold a token, so the finished marker keeps only a digest.
+        const done = yield* fileSystem.readDirectory(`${stateDir}/parked-work`);
+        for (const name of done) {
+          const kept = yield* fileSystem.readFileString(`${stateDir}/parked-work/${name}`);
+          assert.notInclude(kept, "echo");
+        }
       }),
     ),
   );

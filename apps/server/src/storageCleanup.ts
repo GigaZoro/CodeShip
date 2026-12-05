@@ -279,6 +279,32 @@ export function storageCleanupActivityAt(thread: OrchestrationV2ThreadShell): nu
   );
 }
 
+/** Why a checkout whose work never landed stays: only it holds the uncommitted and ignored files. */
+function unlandedWorkHold(
+  group: ReadonlyArray<OrchestrationV2ThreadShell>,
+  ancestors: ReadonlyArray<OrchestrationV2ThreadShell>,
+) {
+  if (
+    [...group, ...ancestors].some(
+      (member) => member.settledOverride === "settled" && member.settledReason === "parked",
+    )
+  )
+    return "work is parked";
+  // Un-settling drops the parked reason and the activity dates stay old, so until the chat runs
+  // again the same files have nothing else keeping them.
+  if (
+    group.some(
+      (member) =>
+        member.settledOverride === "active" &&
+        member.unsettledAt != null &&
+        (member.latestRunRequestedAt == null ||
+          DateTime.isLessThan(member.latestRunRequestedAt, member.unsettledAt)),
+    )
+  )
+    return "reopened and not run since";
+  return null;
+}
+
 function familyMemberSettled(
   member: OrchestrationV2ThreadShell,
   owner: Pick<OrchestrationV2ThreadShell, "id" | "settledAt" | "settledOverride">,
@@ -2188,27 +2214,8 @@ const make = Effect.gen(function* () {
               : "checkout does not have the requested sole owner",
           );
         if (deleted && !settings.worktreeOnDelete) return keep("no rules apply");
-        // Parked work was never landed, and only this checkout holds its uncommitted and ignored files.
-        if (
-          !deleted &&
-          [...members, ...settlementChain].some(
-            (member) => member.settledOverride === "settled" && member.settledReason === "parked",
-          )
-        )
-          return keep("work is parked");
-        // Un-settling drops the parked reason and the activity dates stay old, so until the chat runs
-        // again the same files have nothing else keeping them.
-        if (
-          !deleted &&
-          group.some(
-            (member) =>
-              member.settledOverride === "active" &&
-              member.unsettledAt != null &&
-              (member.latestRunRequestedAt == null ||
-                DateTime.isLessThan(member.latestRunRequestedAt, member.unsettledAt)),
-          )
-        )
-          return keep("reopened and not run since");
+        const unlanded = deleted ? null : unlandedWorkHold(group, settlementChain);
+        if (unlanded !== null) return keep(unlanded);
         if (members.length > 1 && worktreeOwner(members) === undefined)
           return keep(`shared by ${members.length} threads`);
         if (project === undefined) return keep("project is unavailable");
@@ -2341,6 +2348,9 @@ const make = Effect.gen(function* () {
             projections.getThreadShell(entry.threadId),
           );
           const latestGroup = latestShells.filter((shell) => shell !== null);
+          // A park and un-settle between the two reads can leave every compared date unchanged.
+          const latestUnlanded = deleted ? null : unlandedWorkHold(latestGroup, []);
+          if (latestUnlanded !== null) return latestUnlanded;
           if (release) {
             for (const shell of latestGroup)
               if (shell.worktreePath === null || !(yield* boundToCheckout(shell.worktreePath)))
@@ -2444,16 +2454,14 @@ const make = Effect.gen(function* () {
               return withdrawn;
           }
           if (settlementChain.length > 1) {
-            const ancestors = yield* Effect.forEach(settlementChain.slice(1), (ancestor) =>
+            const ancestors = (yield* Effect.forEach(settlementChain.slice(1), (ancestor) =>
               projections.getThreadShell(ancestor.id),
-            );
+            )).filter((ancestor) => ancestor !== null);
+            const ancestorHold = deleted ? null : unlandedWorkHold([], ancestors);
+            if (ancestorHold !== null) return ancestorHold;
             const latestSettlement = worktreeSettlementChain(
               latestGroup.find((shell) => shell.id === thread.id)!,
-              new Map(
-                [...latestGroup, ...ancestors.filter((ancestor) => ancestor !== null)].map(
-                  (ancestor) => [ancestor.id, ancestor],
-                ),
-              ),
+              new Map([...latestGroup, ...ancestors].map((ancestor) => [ancestor.id, ancestor])),
               now,
               serverSettings,
             ).at(-1);

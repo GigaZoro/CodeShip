@@ -1,7 +1,9 @@
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { windowsSystem32Path } from "@t3tools/shared/windowsSystem";
 import * as Context from "effect/Context";
+import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
+import * as Hex from "effect/encoding/Hex";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
@@ -89,6 +91,7 @@ const make = Effect.gen(function* () {
   const driver = yield* GitVcsDriver.GitVcsDriver;
   const processes = yield* VcsProcess.VcsProcess;
   const config = yield* ServerConfig.ServerConfig;
+  const crypto = yield* Digest.Digest;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const hostEnvironment = yield* HostProcess.Environment;
@@ -187,7 +190,13 @@ const make = Effect.gen(function* () {
     return yield* Effect.gen(function* () {
       // Written after the command succeeded, so a restart before the settle does not run it again.
       const doneFile = path.join(handoffsDir, safeName(input.threadId));
-      const episode = [sha, input.activityAtMs, command].join("\n");
+      // A digest, since the command can hold a token.
+      const episode = Hex.encode(
+        yield* crypto.digest(
+          Digest.sha256,
+          new TextEncoder().encode([sha, input.activityAtMs, command].join("\n")),
+        ),
+      );
       const done = yield* fileSystem
         .readFileString(doneFile)
         .pipe(Effect.orElseSucceed(() => null));

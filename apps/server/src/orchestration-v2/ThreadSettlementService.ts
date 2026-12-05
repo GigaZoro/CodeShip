@@ -710,6 +710,13 @@ export const make = Effect.gen(function* () {
     if (worktreesBeingParked.has(cwd)) return false;
     worktreesBeingChecked.add(cwd);
     return yield* Effect.gen(function* () {
+      // A park that finished since the sweep read the chat has settled it; none starts while claimed.
+      const [current] = yield* projections.getSettlementCandidates(thread.id);
+      if (
+        current === undefined ||
+        DateTime.toEpochMillis(current.updatedAt) !== DateTime.toEpochMillis(thread.updatedAt)
+      )
+        return false;
       // Only a thread the user wrote in is theirs to publish; agents and scheduled tasks decide how
       // the work of the threads they started lands.
       const action: UnmergedWorkAction = handedBack
@@ -763,16 +770,27 @@ export const make = Effect.gen(function* () {
     threadActivityAtMs(thread) < nowMs - parkAfterHours * HOUR_MS;
 
   /** The thread as it reads now, while it is an idle chat that nothing else is using. */
-  const readParkable = Effect.fnUntraced(function* (threadId: ThreadId) {
-    if (yield* terminals.hasActiveSubprocess({ threadId })) return null;
+  const readParkable = Effect.fnUntraced(function* (threadId: ThreadId, worktreePath: string) {
+    // Side chats and subagents use the checkout without owning it, so their work holds it too.
+    const turns = yield* projections.getActiveTurnWorkspaces();
+    if (turns.some((turn) => turn.threadId !== threadId && turn.worktreePath === worktreePath))
+      return null;
+    const bound = yield* projections.getThreadWorktreePaths({ includeArchived: true });
+    const users = new Set([
+      threadId,
+      ...bound.flatMap((other) => (other.worktreePath === worktreePath ? [other.threadId] : [])),
+    ]);
+    for (const user of users) {
+      if (yield* terminals.hasActiveSubprocess({ threadId: user, includeStopOnSettle: true }))
+        return null;
+    }
     // Read after the terminal inspection, so a wake during it is seen.
     const settings = yield* settingsService.getSettings;
     const hours = settings.sidebarAutoParkIdleHours;
     if (hours === null) return null;
     const [thread] = yield* projections.getSettlementCandidates(threadId);
     const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-    if (thread === undefined || !isParkable(thread, hours, nowMs)) return null;
-    const worktreePath = thread.worktreePath!;
+    if (thread?.worktreePath !== worktreePath || !isParkable(thread, hours, nowMs)) return null;
     // An ordinary sweep reading or publishing this worktree finishes first.
     if (worktreesBeingChecked.has(worktreePath)) return null;
     const shared = yield* worktreeDecisions.withLock(
@@ -782,7 +800,6 @@ export const make = Effect.gen(function* () {
     if (shared) return null;
     return {
       thread,
-      worktreePath,
       handoffCommand: settings.sidebarAutoParkHandoffCommand?.trim() || null,
     };
   });
@@ -827,18 +844,18 @@ export const make = Effect.gen(function* () {
       Effect.gen(function* () {
         // Claimed before the read below, which refuses a worktree a check already holds.
         worktreesBeingParked.add(queuedPath);
-        const found = yield* readParkable(threadId);
-        if (found === null || found.worktreePath !== queuedPath) return;
-        const { thread, worktreePath, handoffCommand } = found;
+        const found = yield* readParkable(threadId, queuedPath);
+        if (found === null) return;
+        const { thread, handoffCommand } = found;
         // A multi-repository thread folder holds its checkouts beneath it, with no one branch tip.
-        if (!(yield* fileSystem.exists(path.join(worktreePath, ".git")))) {
+        if (!(yield* fileSystem.exists(path.join(queuedPath, ".git")))) {
           return yield* holdPark(
             thread,
             "park-held-unsupported-layout",
-            `${worktreePath} is not a single checkout`,
+            `${queuedPath} is not a single checkout`,
           );
         }
-        const stillIdle = readParkable(threadId).pipe(
+        const stillIdle = readParkable(threadId, queuedPath).pipe(
           Effect.map(
             (current) =>
               current !== null &&
@@ -852,7 +869,7 @@ export const make = Effect.gen(function* () {
         const result = yield* parked.park({
           threadId,
           title: shell.title ?? threadId,
-          worktreePath,
+          worktreePath: queuedPath,
           branch: thread.branch,
           activityAtMs: threadActivityAtMs(thread),
           handoffCommand,

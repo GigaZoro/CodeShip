@@ -882,7 +882,10 @@ interface HarnessOptions {
     input: ProjectSetupScriptRunner.ProjectSetupScriptRunnerInput,
   ) => Effect.Effect<void>;
   readonly onCloseIdle?: () => Effect.Effect<void>;
-  readonly hasActiveSubprocess?: (input: { readonly threadId: string }) => Effect.Effect<boolean>;
+  readonly hasActiveSubprocess?: (input: {
+    readonly threadId: string;
+    readonly includeStopOnSettle?: boolean;
+  }) => Effect.Effect<boolean>;
   readonly currentThreads?: ReadonlyArray<OrchestrationV2AppThread>;
   readonly projections?: ProjectionStore.ProjectionStoreV2Shape;
   readonly scheduledFollowUpThreadIds?: ReadonlyArray<ThreadId>;
@@ -1038,6 +1041,20 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
           ),
         ),
       getScheduledFollowUpThreadIds: () => Ref.get(scheduledFollowUpThreadIds),
+      getThreadWorktreePaths:
+        options.projections?.getThreadWorktreePaths ??
+        (() =>
+          Ref.get(snapshots).pipe(
+            Effect.map((snapshot) =>
+              snapshot.threads.flatMap((thread) =>
+                thread.worktreePath === null
+                  ? []
+                  : [{ threadId: thread.id, worktreePath: thread.worktreePath }],
+              ),
+            ),
+          )),
+      getActiveTurnWorkspaces:
+        options.projections?.getActiveTurnWorkspaces ?? (() => Effect.succeed([])),
       hasOtherLiveWorktreeOwner: ({ threadId, worktreePath, requiresPersonWritten }) =>
         Effect.gen(function* () {
           const autoSettled = new Set(
@@ -2018,6 +2035,80 @@ describe("ThreadSettlementServiceV2 worker", () => {
         }).pipe(Effect.provide(fixture.layer));
       }),
     ),
+  );
+
+  it.effect("publishes nothing for a chat that changed after the sweep read it", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(NOW));
+      const thread = idleThread("park-stale-publisher", 72);
+      const fixture = yield* parkHarness(thread, {
+        settings: {
+          ...DEFAULT_SERVER_SETTINGS,
+          sidebarAutoParkIdleHours: null,
+          sidebarAutoSettleAfterDays: 1,
+          sidebarAutoSettleOpensPullRequests: true,
+        },
+        hasPrimaryRemote: true,
+        projections: {
+          // The sweep's read still shows the open chat; a park has settled it since.
+          getSettlementCandidates: (threadId?: ThreadId) =>
+            Effect.succeed(threadId === undefined ? [thread] : []),
+          getThread: () => Effect.succeed(appThread(thread.id, null, parkWorktree)),
+          hasOtherLiveWorktreeOwner: () => Effect.succeed(false),
+        } as unknown as ProjectionStore.ProjectionStoreV2Shape,
+      });
+      yield* Effect.gen(function* () {
+        const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+        yield* startHarness(service, fixture.activation, fixture.snapshotReads);
+        expect(yield* Ref.get(fixture.stackedActions)).toEqual([]);
+        expect(yield* Ref.get(fixture.commands)).toEqual([]);
+      }).pipe(Effect.provide(fixture.layer));
+    }),
+  );
+
+  it.effect("does not park while another chat in the worktree is working", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(NOW));
+      const thread = idleThread("park-parent");
+      const sideId = ThreadId.make("park-side-chat");
+      const bindings = {
+        getThreadWorktreePaths: () =>
+          Effect.succeed([
+            { threadId: thread.id, worktreePath: parkWorktree },
+            { threadId: sideId, worktreePath: parkWorktree },
+          ]),
+        getSettlementCandidates: () => Effect.succeed([thread]),
+        getThread: () => Effect.succeed(appThread(thread.id, null, parkWorktree)),
+        hasOtherLiveWorktreeOwner: () => Effect.succeed(false),
+      };
+      const running = yield* sweepOnce(thread, {
+        projections: {
+          ...bindings,
+          getActiveTurnWorkspaces: () =>
+            Effect.succeed([{ threadId: sideId, worktreePath: parkWorktree }]),
+        } as unknown as ProjectionStore.ProjectionStoreV2Shape,
+      });
+      expect(running.parks).toBe(0);
+      const command = yield* sweepOnce(thread, {
+        projections: {
+          ...bindings,
+          getActiveTurnWorkspaces: () => Effect.succeed([]),
+        } as unknown as ProjectionStore.ProjectionStoreV2Shape,
+        hasActiveSubprocess: (input) => Effect.succeed(input.threadId === sideId),
+      });
+      expect(command.parks).toBe(0);
+    }),
+  );
+
+  it.effect("waits for a command in a terminal that settling would close", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(NOW));
+      const outcome = yield* sweepOnce(idleThread("park-stop-on-settle"), {
+        hasActiveSubprocess: (input) => Effect.succeed(input.includeStopOnSettle === true),
+      });
+      expect(outcome.parks).toBe(0);
+      expect(outcome.settled).toEqual([]);
+    }),
   );
 
   it.effect("pins the checkout until the chat reads as parked", () =>

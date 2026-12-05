@@ -488,6 +488,7 @@ const cleanupFixture = (
     let projectRoots = [repo];
     let editBeforeRemoval = false;
     let beforeRemoval: Effect.Effect<void> = Effect.void;
+    let onStatus: Effect.Effect<void> = Effect.void;
     let openSessionCwd: string | null = null;
     let sessionLive = true;
     let sessionLiveChecks = 0;
@@ -524,7 +525,10 @@ const cleanupFixture = (
         execute: (input) =>
           Effect.gen(function* () {
             gitInspections++;
-            if (input.args[0] === "status") statusCommands++;
+            if (input.args[0] === "status") {
+              statusCommands++;
+              yield* onStatus;
+            }
             // Before Git's own clean check: inside `git worktree remove`, or on
             // Windows the same status check the removal makes before deleting.
             if (input.args.includes("remove") || input.args.includes("--porcelain"))
@@ -714,6 +718,10 @@ const cleanupFixture = (
         terminalListener?.({ type: "snapshot", terminals }) ?? Effect.void,
       setBeforeRemoval: (hook: Effect.Effect<void>) => {
         beforeRemoval = hook;
+      },
+      // The first status check runs between cleanup's first and second reads of a chat.
+      setOnStatus: (hook: Effect.Effect<void>) => {
+        onStatus = hook;
       },
       editBeforeRemoval: () => {
         editBeforeRemoval = true;
@@ -4977,6 +4985,41 @@ describe("subagent worktree ownership", () => {
         }),
       ]);
       yield* fixture.service.runNow;
+      expect(yield* fs.readFileString(`${worktree}/draft.txt`)).toBe("untracked\n");
+    }).pipe(Effect.provide(cleanupTestLayer)),
+  );
+
+  it.effect("keeps files when a chat is parked and un-settled while cleanup checks it", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(NOW_MS);
+      const fixture = yield* cleanupFixture({
+        ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+        worktreeAfterDays: 8,
+        worktreeKeepWhen: "tracked-changes",
+      });
+      const { worktree, fs } = fixture;
+      yield* fs.writeFileString(`${worktree}/draft.txt`, "untracked\n");
+      const open = shell({
+        id: ThreadId.make("child"),
+        branch: "feature",
+        worktreePath: worktree,
+        updatedAt: at(-20 * DAY_MS),
+        latestRunRequestedAt: at(-20 * DAY_MS),
+        latestUserMessageAt: at(-20 * DAY_MS),
+      });
+      fixture.setThreads([open]);
+      fixture.setOnStatus(
+        Effect.sync(() =>
+          fixture.setThreads([
+            { ...open, settledOverride: "active", unsettledAt: at(0), updatedAt: at(0) },
+          ]),
+        ),
+      );
+      const report = yield* fixture.service.runNow;
+      expect(report.entries[0]).toMatchObject({
+        outcome: "kept",
+        reason: "Reopened and not run since",
+      });
       expect(yield* fs.readFileString(`${worktree}/draft.txt`)).toBe("untracked\n");
     }).pipe(Effect.provide(cleanupTestLayer)),
   );

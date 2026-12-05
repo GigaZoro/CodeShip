@@ -259,7 +259,10 @@ export class TerminalManager extends Context.Service<
       readonly terminalId?: string;
     }) => Effect.Effect<void>;
 
-    readonly hasActiveSubprocess: (input: { readonly threadId: string }) => Effect.Effect<boolean>;
+    readonly hasActiveSubprocess: (input: {
+      readonly threadId: string;
+      readonly includeStopOnSettle?: boolean;
+    }) => Effect.Effect<boolean>;
 
     readonly subscribe: (
       listener: (event: TerminalEvent) => Effect.Effect<void>,
@@ -4452,11 +4455,15 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
 
   const hasActiveSubprocess = Effect.fn("terminal.hasActiveSubprocess")(function* (input: {
     readonly threadId: string;
+    readonly includeStopOnSettle?: boolean;
   }) {
-    // Settling closes stopOnSettle sessions, so their work must not hold settlement back.
+    // Settling closes stopOnSettle sessions, so their work must not hold settlement back. Parking
+    // counts them too: it never stops a command that is still running.
     const running = (yield* sessionsForThread(input.threadId)).filter(
       (session): session is TerminalSessionState & { pid: number } =>
-        session.status === "running" && Number.isInteger(session.pid) && !session.stopOnSettle,
+        session.status === "running" &&
+        Number.isInteger(session.pid) &&
+        (input.includeStopOnSettle === true || !session.stopOnSettle),
     );
     if (running.length === 0) return false;
     const { inspector } = yield* acquireSubprocessInspector(

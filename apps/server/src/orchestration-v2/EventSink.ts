@@ -426,6 +426,7 @@ export interface EventSinkV2Shape {
     readonly autoSettleGuard?: ProjectionStore.AutoSettleParentExpectation & {
       readonly snapshotAt: DateTime.Utc;
       readonly agentStarted?: true;
+      readonly parked?: true;
       readonly sharedWorktree?: OrchestrationV2SharedWorktreeSettlement;
     };
   }) => Effect.Effect<
@@ -1161,6 +1162,21 @@ const layerBase: Layer.Layer<
         const [candidate] = yield* projectionStore.getSettlementCandidates(threadId);
         if (candidate === undefined || agentStartedSettlementBlockers(candidate).length > 0) {
           return `Thread ${threadId} no longer finished cleanly before automatic settlement.`;
+        }
+      }
+      if (guard.parked === true) {
+        const [candidate] = yield* projectionStore.getSettlementCandidates(threadId);
+        const turns = yield* projectionStore.getActiveTurnWorkspaces();
+        if (
+          candidate === undefined ||
+          candidate.hasPendingScheduledWork ||
+          candidate.hasScheduledFollowUp ||
+          candidate.hasActiveLaunchedChat ||
+          turns.some(
+            (turn) => turn.threadId !== threadId && turn.worktreePath === thread.worktreePath,
+          )
+        ) {
+          return `Thread ${threadId}'s work resumed before it was parked.`;
         }
       }
       if (
