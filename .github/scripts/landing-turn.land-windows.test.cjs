@@ -96,6 +96,9 @@ test("land pushes to a temporary ref, runs Windows check alongside local check, 
       ].join("\n"),
       { mode: 0o755 },
     );
+    // A new candidate: the first one passed its local check, which a landing does not run twice.
+    commit(lander, "again.txt");
+    const next = git(lander, "rev-parse", "HEAD");
     let markLocalDone;
     const localDone = new Promise((resolve) => {
       markLocalDone = resolve;
@@ -126,9 +129,9 @@ test("land pushes to a temporary ref, runs Windows check alongside local check, 
         return true;
       },
       windowsCheck: async ({ commit: checkedCommit, base: checkedBase, ref }) => {
-        assert.equal(checkedCommit, tip);
+        assert.equal(checkedCommit, next);
         assert.equal(checkedBase, base);
-        assert.equal(git(origin, "rev-parse", ref), tip);
+        assert.equal(git(origin, "rev-parse", ref), next);
         await localDone;
         (await otherLanderSlot.promise).release();
         mainAtWinCheck = git(origin, "rev-parse", "main");
@@ -140,7 +143,7 @@ test("land pushes to a temporary ref, runs Windows check alongside local check, 
     assert.equal(fs.existsSync(refusedOnce), true);
     assert.equal(winResolved, true);
     assert.equal(mainAtWinCheck, base, "push to main must wait until Windows check finishes");
-    assert.equal(git(origin, "rev-parse", "main"), tip);
+    assert.equal(git(origin, "rev-parse", "main"), next);
     assert.equal(
       git(origin, "for-each-ref", "refs/heads/landing-win-check"),
       "",

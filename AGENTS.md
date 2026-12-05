@@ -71,7 +71,7 @@ See [00_development.md](docs/operations/00_development.md) for setup, ports, see
 
 ## Verifying
 
-- Before you push, run `vp run check:changed`. **Do not run repo-wide checks** (`vp check`, `vp run -r test`, `vp run -r typecheck`) unless asked—CI owns the full suite.
+- Push a branch only after `vp run check:changed` (`land` runs it). **No repo-wide checks** (`vp check`, `vp run -r test`, `vp run -r typecheck`) unless asked: CI does.
 - Iterate with `vp test run <files>` (`-t "<name>"` for large files) and `vp run typecheck`. Run `node -e` snippets from the owning package (`effect` does not resolve from repo root).
 - Follow [15_testing.md](docs/internals/15_testing.md) for what to test, draining async work (no sleeps/polling), web browser tests, and real-app [Scenarios](docs/internals/15_testing.md#scenarios).
 - Every user-visible frontend change gets one integrated pass in a real client before it lands (primary agent only; subagents do not launch dev servers): `test-t3-app` for web and desktop, `test-t3-mobile` for mobile. Use the changed flow as a user would from each entry point and keep the screenshots; fix what feels confusing, slow, or inconsistent in scope and file the rest. Use the free `Replay (dev)` provider unless the change needs a real one (then its cheapest model).

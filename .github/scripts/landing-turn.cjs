@@ -22,7 +22,12 @@ const {
 } = require("../../packages/shared/src/machineCheckPolicy.ts");
 const { TIMED_OUT_STATUS } = require("./bounded-git.cjs");
 const { GIT_OUTPUT_MAX_BYTES, REAL_HISTORY_ENV, markedFiles } = require("./git-history.cjs");
-const { failedChecksOf, startLandingRecord } = require("./landing-record.cjs");
+const {
+  failedChecksOf,
+  landingPassed,
+  recordLandingPass,
+  startLandingRecord,
+} = require("./landing-record.cjs");
 const { parseTestFailures } = require("./check-test-failures.cjs");
 const { QUEUE_STALE_MS, createQueueWaiter, machineTag } = require("./lease-queue.cjs");
 const { STOP_TREE_MS, endGroup, probeGroup, spawnChild, spawnTree } = require("./process-tree.cjs");
@@ -2812,7 +2817,8 @@ async function withPrivateCheckout(
 }
 
 /**
- * Lands HEAD on main: checks before the wait, again under the turn only if main moved. `finalize` runs under the turn
+ * Lands HEAD on main: checks before the wait, again under the turn only if main moved, and never a candidate that
+ * passed already. `finalize` runs under the turn
  * on that candidate first, and drift afterwards aborts. Every end appends one record (landing-record.cjs) but a rebase
  * before the wait: `onRebased` gets its state, which the relaunch takes as `carried`.
  */
@@ -3329,6 +3335,23 @@ async function runLanding(
     const { expiresAt, paths } = refusal;
     return { status: "sync-lease", head: tip, expiresAt, paths };
   };
+  const reusedChecks = [];
+  // A candidate is a tree against a base. One a landing's check already passed, this one's or an earlier one's, is not
+  // checked again at any stage; the pass check:changed recorded for the push gate then still covers it.
+  const checkOnce = async (stage, tree, base, run) => {
+    const gitDir = () => commonGitDir(cwd);
+    if (landingPassed(gitDir, tree, base)) {
+      reusedChecks.push(stage);
+      record.note({ reusedChecks: [...reusedChecks] });
+      report(
+        `landing: check:changed already passed for this code against ${base.slice(0, 12)}, so it does not run again`,
+      );
+      return true;
+    }
+    const passed = await run();
+    if (passed) recordLandingPass(gitDir, tree, base);
+    return passed;
+  };
   if (rebased && tip !== rebased.head) return { status: "head-moved" };
   const preflightIssue = checkLocalWorktree(cwd);
   if (preflightIssue) return preflightIssue;
@@ -3483,17 +3506,19 @@ async function runLanding(
         const { signal: localSignal } = localController;
         let preWaitPassed;
         try {
-          preWaitPassed = await record.time("preWaitCheck", () =>
-            runInCheckoutSlot(
-              preSlot,
-              tip,
-              (directory, checkoutContext) =>
-                check(null, checked, undefined, directory, localSignal, {
-                  ...checkoutContext,
-                  recordSlotWait,
-                  recordFailedSteps,
-                }),
-              { signal: localSignal },
+          preWaitPassed = await checkOnce("preWait", tipTree, checked, () =>
+            record.time("preWaitCheck", () =>
+              runInCheckoutSlot(
+                preSlot,
+                tip,
+                (directory, checkoutContext) =>
+                  check(null, checked, undefined, directory, localSignal, {
+                    ...checkoutContext,
+                    recordSlotWait,
+                    recordFailedSteps,
+                  }),
+                { signal: localSignal },
+              ),
             ),
           );
         } finally {
@@ -3663,13 +3688,8 @@ async function runLanding(
                     rebuild: (rebuildSignal) => checkoutContext.rebuild(rebuildSignal, specTip),
                     recordSlotWait,
                   };
-                  return await check(
-                    null,
-                    candidate,
-                    undefined,
-                    directory,
-                    specSignal,
-                    specCheckoutContext,
+                  return await checkOnce("speculative", task.specTree, candidate, () =>
+                    check(null, candidate, undefined, directory, specSignal, specCheckoutContext),
                   );
                 },
                 { signal: specSignal },
@@ -3934,8 +3954,10 @@ async function runLanding(
               }
               if (rebasedUnderTurn && !speculativeReused && !turnLocalSignal.aborted) {
                 const budget = checkBudgetSeconds(leftMs, turnClock() - turnStarted);
-                const passed = await record.time("underTurnCheck", () =>
-                  checkUnderTurn(turn, base, budget, turnLocalSignal),
+                const passed = await checkOnce("underTurn", tipTree, base, () =>
+                  record.time("underTurnCheck", () =>
+                    checkUnderTurn(turn, base, budget, turnLocalSignal),
+                  ),
                 );
                 if (signal.aborted) return lostTurn();
                 if (!turnLocalSignal.aborted) {

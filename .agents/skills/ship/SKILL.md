@@ -27,7 +27,7 @@ On a resumed handoff with a confirmed landing SHA, start at step 6. Use the reco
 ## 3. Pre-check
 
 - For code changes, run the harness's pre-commit step (such as `/simplify`) first when it has one. Skip it when only docs or tests changed.
-- Before you land, run `vp test run <files>` on the test files you touched and those beside the source files you changed, and `vp run typecheck` in each package you touched (`node --test <file>` for `.github/scripts/*.test.cjs`). `land` is not the first test run: its `check:changed` takes a check slot every other lander waits for.
+- Before you land, run `vp test run <files>` on the test files you touched and those beside the source files you changed, and `vp run typecheck` in each package you touched (`node --test <file>` for `.github/scripts/*.test.cjs`). `land` is not the first test run: its `check:changed` takes a check slot every other lander waits for. Don't run `vp run check:changed` yourself first: `land` runs it and does not reuse yours.
 - Fix what they find before you commit. The check that counts runs in step 5.
 
 ## 4. Commit

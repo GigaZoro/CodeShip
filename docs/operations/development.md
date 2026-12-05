@@ -194,6 +194,10 @@ Once a waiting lander takes a slot, it re-checks its worktree and rebases onto f
 Only the turn holder (`turn !== null`, for `finalize` or an under-turn re-check) falls back to a transient overflow checkout when all warm slots are busy,
 stopping any active child tree before removing it after the run or on stop, so it never stalls behind pre-turn landers.
 Thus an edit to the lander's worktree meanwhile cannot reach the checks, and a turn lasts for the push alone unless main moved during the wait; then the lander rebases and checks again under the turn.
+A landing notes each `check:changed` it passes by tree and base in `t3-landing/passed/` in the clone's common Git folder,
+and for a day no landing of that clone checks the same pair again, before the wait, in speculation or under the turn:
+a rerun after a Windows rejection, a lost turn or a refused push goes straight on, and its record names the skipped stages (`reusedChecks`).
+Only a landing's own passes count, since they read a private checkout; a `vp run check:changed` in a worktree is not reused, so don't run one just before `land`.
 When a holder must run `finalize`, an under-turn re-check, or await an in-flight speculative pre-check,
 it atomically publishes its candidate commit to `refs/heads/landing-lease/candidate` (and records `candidate` on the lease commit) and removes it on push, release, or lapsed-lease takeover;
 the first waiter in the queue speculatively rebases and pre-checks a private checkout against that candidate without touching its worktree or claiming under-turn priority,

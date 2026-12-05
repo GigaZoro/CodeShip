@@ -10,6 +10,9 @@ const FILE_MAX_LINES = 1000;
 // A rotation takes milliseconds, so a lock this old was left by a lander that died in one.
 const STALE_LOCK_MS = 60 * 1000;
 const RECORDS_FOLDER = "t3-landing";
+const PASSES_FOLDER = "passed";
+// The tree names the code and its lockfile, not the machine's toolchain, so a pass is trusted for a day.
+const PASS_TTL_MS = 24 * 60 * 60 * 1000;
 // Oldest first: the rotated file, then the current one.
 const RECORD_FILES = ["landings.1.jsonl", "landings.jsonl"];
 
@@ -104,6 +107,7 @@ function startLandingRecord({ now, clock, carried }) {
     stage: "before-wait",
     releaseConfirmed: null,
     speculativeReused: null,
+    reusedChecks: null,
     remote: null,
     tree: null,
     failedSteps: null,
@@ -136,10 +140,9 @@ function startLandingRecord({ now, clock, carried }) {
       }
     },
     /**
-     * `branch`, `base`, `head`, `tree`, `stage` ("before-wait", "waiting", "under-turn" or "remote"), `releaseConfirmed`
-     * (null while no turn was taken), `speculativeReused` (null unless a speculative pre-check ran), `remote` (null unless
-     * landing ran on a remote host; never a host name or path), `failedSteps` (a failed check's name, outcome
-     * and optional validated test identities), `windowsFailures` (the failure lines of a failed Windows check), or `conflictFiles` (paths relative to the repository).
+     * Fields `write` records; unset ones are null. `stage` is "before-wait", "waiting", "under-turn" or "remote",
+     * `reusedChecks` the stages an earlier pass covered, `remote` never a host name or path, `failedSteps` and
+     * `windowsFailures` what failed, `conflictFiles` repository-relative paths.
      */
     note: (values) => Object.assign(fields, values),
     carry: () => JSON.stringify({ startedAt, elapsedMs: elapsed(), phases }),
@@ -173,6 +176,7 @@ function startLandingRecord({ now, clock, carried }) {
           releaseConfirmed,
           ...(typeof speculativeReused === "boolean" ? { speculativeReused } : {}),
           ...(typeof remote === "boolean" ? { remote } : {}),
+          ...(fields.reusedChecks ? { reusedChecks: fields.reusedChecks } : {}),
           ...(typeof tree === "string" ? { tree } : {}),
           ...(fields.windowsResults?.length ? { windowsResults: fields.windowsResults } : {}),
           ...(windowsFailuresOf(fields.windowsFailures).length
@@ -241,4 +245,39 @@ function failedChecksOf(gitDir, tree, base) {
   return failures;
 }
 
-module.exports = { failedChecksOf, startLandingRecord };
+const passFile = (gitDir, tree, base) =>
+  path.join(gitDir, RECORDS_FOLDER, PASSES_FOLDER, `${tree}.${base}`);
+
+/**
+ * Notes that a landing's check passed for `tree` against `base`, and drops expired notes. Only landings write these, so
+ * a note means the check read a private checkout, which a `vp run check:changed` in a worktree does not.
+ * It never throws: without the note the next landing checks again.
+ */
+function recordLandingPass(gitDir, tree, base) {
+  try {
+    const file = passFile(gitDir(), tree, base);
+    const folder = path.dirname(file);
+    fs.mkdirSync(folder, { recursive: true });
+    for (const name of fs.readdirSync(folder)) {
+      const old = path.join(folder, name);
+      const stat = fs.statSync(old, { throwIfNoEntry: false });
+      if (stat && Date.now() - stat.mtimeMs > PASS_TTL_MS) fs.rmSync(old, { force: true });
+    }
+    fs.writeFileSync(file, "");
+  } catch (error) {
+    warn("note the check's pass", error);
+  }
+}
+
+/** Whether a landing's check passed for `tree` against `base` within the last day. */
+function landingPassed(gitDir, tree, base) {
+  try {
+    const stat = fs.statSync(passFile(gitDir(), tree, base), { throwIfNoEntry: false });
+    return stat !== undefined && Date.now() - stat.mtimeMs <= PASS_TTL_MS;
+  } catch (error) {
+    warn("read the earlier passes", error);
+    return false;
+  }
+}
+
+module.exports = { failedChecksOf, landingPassed, recordLandingPass, startLandingRecord };
