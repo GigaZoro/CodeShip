@@ -246,6 +246,7 @@ describe("runMigrations", () => {
           [64, "LiveWorktreeIndexJsonValid"],
           [65, "ServerUpdateReceipts"],
           [66, "CommandRunCpuSeconds"],
+          [67, "PeerLinkRejected"],
         ]);
         assert.deepEqual(yield* runMigrations(), []);
       }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),

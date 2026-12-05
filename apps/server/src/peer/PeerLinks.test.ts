@@ -1005,6 +1005,40 @@ it.effect(
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
+it.effect("lists a link the peer rejected as rejected and relinks it from a new pairing code", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const b = yield* serveB(box);
+      const a = yield* makeA(laptop);
+      yield* a.links.link({
+        url: b.url,
+        pairingCode: (yield* b.auth.issuePairingCredential()).credential,
+        access: "auto",
+      });
+      yield* probe(a);
+      expect((yield* a.links.list).map((link) => link.status)).toEqual(["reachable"]);
+
+      const [session] = yield* linkedSessions(b);
+      yield* b.auth.revokeSession(session!.sessionId);
+      yield* probe(a).pipe(Effect.flip);
+      expect((yield* a.links.list).map((link) => link.status)).toEqual(["rejected"]);
+      expect((yield* a.links.resolve(box.environmentId).pipe(Effect.flip)).message).toContain(
+        "no longer accepts",
+      );
+
+      // The stored row would otherwise answer "already linked" and refuse the new code.
+      const relinked = yield* a.links.linkUnlessLinked({
+        url: b.url,
+        pairingCode: (yield* b.auth.issuePairingCredential()).credential,
+        access: "auto",
+      });
+      expect(relinked.alreadyLinked).toBe(false);
+      expect((yield* a.links.list).map((link) => link.status)).toEqual(["reachable"]);
+      yield* probe(a);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
 it.effect("tells the agent to link again once the peer revokes the link or it expires", () =>
   Effect.scoped(
     Effect.gen(function* () {

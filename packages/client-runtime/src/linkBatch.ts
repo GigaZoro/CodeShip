@@ -129,7 +129,10 @@ export const linkBackOffer = (input: {
   if (
     target.links === null ||
     target.links.some(
-      (link) => link.environmentId === source.environmentId && link.status !== "expired",
+      (link) =>
+        link.environmentId === source.environmentId &&
+        link.status !== "expired" &&
+        link.status !== "rejected",
     )
   ) {
     return { kind: "hidden" };

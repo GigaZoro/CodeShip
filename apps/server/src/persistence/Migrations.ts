@@ -204,6 +204,7 @@ import CodeShipMigration0063 from "./CodeShipMigrations/063_LiveWorktreeIndex.ts
 import CodeShipMigration0064 from "./CodeShipMigrations/064_LiveWorktreeIndexJsonValid.ts";
 import CodeShipMigration0065 from "./CodeShipMigrations/065_ServerUpdateReceipts.ts";
 import CodeShipMigration0066 from "./CodeShipMigrations/066_CommandRunCpuSeconds.ts";
+import CodeShipMigration0067 from "./CodeShipMigrations/067_PeerLinkRejected.ts";
 
 const migrationEntries = [
   [1, "OrchestrationEvents", Migration0001],
@@ -395,6 +396,7 @@ const codeShipMigrationEntries = [
   [64, "LiveWorktreeIndexJsonValid", CodeShipMigration0064],
   [65, "ServerUpdateReceipts", CodeShipMigration0065],
   [66, "CommandRunCpuSeconds", CodeShipMigration0066],
+  [67, "PeerLinkRejected", CodeShipMigration0067],
 ] as const;
 
 export const codeShipMigrationManifest = codeShipMigrationEntries.map(

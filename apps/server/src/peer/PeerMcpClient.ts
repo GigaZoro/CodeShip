@@ -314,6 +314,7 @@ const make = Effect.gen(function* () {
       );
       const sessionId = initialized.headers["mcp-session-id"];
       if (initialized.status === 403) return yield* linkedEnvironmentsOffThere;
+      if (initialized.status === 401) yield* links.recordRejected(link.environmentId);
       if (initialized.status !== 200 || sessionId === undefined) {
         return yield* new OrchestratorMcpFailure({
           code: initialized.status === 401 ? "capability_denied" : "orchestration_error",
@@ -396,6 +397,7 @@ const make = Effect.gen(function* () {
     }
     const { response } = sent;
     if (response.status === 401) {
+      yield* links.recordRejected(peer.link.environmentId);
       return yield* new OrchestratorMcpFailure({
         code: "capability_denied",
         message:

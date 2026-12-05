@@ -199,6 +199,13 @@ export function peerLinkHealth(link: PeerLinkSummary, now: DateTime.Utc): PeerLi
     return { kind: "expired" };
   }
   const lastError = link.lastError === link.versionWarning ? null : link.lastError;
+  // The peer refuses the token: only the recorded reason, which says to link again, helps.
+  if (link.status === "rejected") {
+    return {
+      kind: "failing",
+      detail: link.lastError ?? "",
+    };
+  }
   if (link.status === "unreachable") return { kind: "unreachable", detail: lastError };
   if (lastError !== null) return { kind: "failing", detail: lastError };
   const days = Math.ceil(Duration.toDays(DateTime.distance(now, link.expiresAt)));

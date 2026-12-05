@@ -42,6 +42,8 @@ export const PeerLink = Schema.Struct({
   expiresAt: Schema.DateTimeUtc,
   lastReachedAt: Schema.NullOr(Schema.DateTimeUtc),
   lastError: Schema.NullOr(Schema.String),
+  /** When the peer answered 401 to this link's token: it no longer accepts it, so only a new pairing code brings it back. */
+  rejectedAt: Schema.optionalKey(Schema.DateTimeUtc),
 });
 export type PeerLink = typeof PeerLink.Type;
 
@@ -54,7 +56,7 @@ export const PEER_LINK_AGENTS_ONLY_NOTE =
   "Linked for agents only: this does not add the machine to the app's machine list (bottom-left of the sidebar). To see it there, open Settings → Machines & access → Linked environments and choose Add to this app, or use Add environment.";
 
 /** Whether a link can be used now, as worked out when it is listed. */
-export const PeerLinkStatus = Schema.Literals(["reachable", "unreachable", "expired"]);
+export const PeerLinkStatus = Schema.Literals(["reachable", "unreachable", "expired", "rejected"]);
 export type PeerLinkStatus = typeof PeerLinkStatus.Type;
 
 export const PeerLinkSummary = Schema.Struct({

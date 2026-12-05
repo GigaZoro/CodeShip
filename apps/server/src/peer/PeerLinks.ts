@@ -199,6 +199,8 @@ export class PeerLinks extends Context.Service<
       environmentId: EnvironmentId,
       serverVersion: string,
     ) => Effect.Effect<void>;
+    /** Records that the peer answered 401: it no longer accepts this link's token. */
+    readonly recordRejected: (environmentId: EnvironmentId) => Effect.Effect<void>;
     /** Records a later end the peer gives the link's session: using a link renews it there. */
     readonly recordExpiry: (
       environmentId: EnvironmentId,
@@ -217,6 +219,7 @@ interface PeerLinkRow {
   readonly expires_at: string;
   readonly last_reached_at: string | null;
   readonly last_error: string | null;
+  readonly rejected_at: string | null;
   readonly fenced: number;
 }
 
@@ -388,6 +391,7 @@ const make = Effect.gen(function* () {
       expiresAt: DateTime.makeUnsafe(row.fenced === 1 ? row.expires_at : row.linked_at),
       lastReachedAt: row.last_reached_at === null ? null : DateTime.makeUnsafe(row.last_reached_at),
       lastError: row.last_error,
+      ...(row.rejected_at === null ? {} : { rejectedAt: DateTime.makeUnsafe(row.rejected_at) }),
     } satisfies PeerLink;
   }, Effect.catch(failStorage));
 
@@ -610,7 +614,9 @@ const make = Effect.gen(function* () {
     const row = yield* readRow(peer.environmentId);
     const stored = Option.isSome(row) ? yield* toLink(row.value) : undefined;
     const current =
-      stored !== undefined && DateTime.isGreaterThan(stored.expiresAt, yield* DateTime.now)
+      stored !== undefined &&
+      stored.rejectedAt === undefined &&
+      DateTime.isGreaterThan(stored.expiresAt, yield* DateTime.now)
         ? stored
         : undefined;
     if (keepLinked && current !== undefined) return { link: current, alreadyLinked: true };
@@ -699,7 +705,8 @@ const make = Effect.gen(function* () {
           linked_at = excluded.linked_at,
           expires_at = excluded.expires_at,
           last_reached_at = excluded.last_reached_at,
-          last_error = NULL
+          last_error = NULL,
+          rejected_at = NULL
       `.pipe(Effect.catch(failStorage));
       return previous;
     }).pipe(Effect.onError(() => secrets.remove(secretName).pipe(Effect.ignore)));
@@ -736,6 +743,8 @@ const make = Effect.gen(function* () {
     now: DateTime.Utc,
   ): Effect.fn.Return<PeerLinkSummary> {
     if (DateTime.isLessThanOrEqualTo(link.expiresAt, now)) return { ...link, status: "expired" };
+    // Its token is refused, so the peer answering says nothing about whether the link works.
+    if (link.rejectedAt !== undefined) return { ...link, status: "rejected" };
     // A race over no addresses never settles.
     if (link.urls.length === 0) return { ...link, status: "unreachable" };
     const answered = yield* Effect.raceAll(
@@ -883,6 +892,12 @@ const make = Effect.gen(function* () {
           message: `The link to ${link.label} expired. Link it again with a new pairing code from ${link.label}.`,
         });
       }
+      if (link.rejectedAt !== undefined) {
+        return yield* new PeerLinkError({
+          reason: "expired",
+          message: `${link.label} no longer accepts this link. It may have been revoked there. Link it again with a new pairing code from ${link.label}.`,
+        });
+      }
       const stored = yield* secrets.get(row.value.secret_name).pipe(Effect.catch(failStorage));
       if (Option.isNone(stored)) {
         // An unlink between the two reads removes the row before its secret.
@@ -952,6 +967,20 @@ const make = Effect.gen(function* () {
               UPDATE peer_environment_links SET last_error = ${outcome.error}
               WHERE environment_id = ${environmentId}
             `,
+      ),
+      Effect.asVoid,
+      Effect.ignoreCause({ log: true }),
+    );
+
+  const recordRejected: PeerLinks["Service"]["recordRejected"] = (environmentId) =>
+    DateTime.now.pipe(
+      Effect.flatMap(
+        (now) => sql`
+          UPDATE peer_environment_links
+          SET rejected_at = ${DateTime.formatIso(now)},
+              last_error = ${"The linked environment no longer accepts this link. Link it again with a new pairing code."}
+          WHERE environment_id = ${environmentId}
+        `,
       ),
       Effect.asVoid,
       Effect.ignoreCause({ log: true }),
@@ -1140,6 +1169,7 @@ const make = Effect.gen(function* () {
     recordOutcome,
     recordUnreadable,
     recordExpiry,
+    recordRejected,
   });
 });
 

@@ -1677,6 +1677,13 @@ export const make = Effect.gen(function* () {
     const token = parseBearerToken(request);
     if (token === null) return Effect.fail(new ServerAuthMissingCredentialError({}));
     return sessions.verify(token).pipe(
+      // The caller only hears "unusable credential"; this is the one place the cause is known.
+      Effect.tapError((cause) =>
+        Effect.logWarning("rejected an MCP client session token", {
+          reason: cause._tag,
+          ...("sessionId" in cause ? { sessionId: cause.sessionId } : {}),
+        }),
+      ),
       mapSessionVerificationErrors,
       Effect.flatMap(
         Effect.fnUntraced(function* (session) {
