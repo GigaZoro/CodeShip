@@ -6248,7 +6248,11 @@ function claudeEchoedPromptUuids(message: SDKMessage): ReadonlyArray<string> {
 }
 
 function claudeOwnsNativePrompt(context: ActiveClaudeTurnContext, uuid: string): boolean {
-  return context.promptUuid === uuid || context.nativeTaskWait.ownedPromptUuids.has(uuid);
+  return (
+    context.promptUuid === uuid ||
+    context.steerUuids.has(uuid) ||
+    context.nativeTaskWait.reportUuids.has(uuid)
+  );
 }
 
 function claudeNativeTaskReportText(receipts: Iterable<string>): string {
@@ -6822,7 +6826,7 @@ interface ActiveClaudeTurnContext {
     readonly pending: Set<string>;
     readonly missing: Map<string, symbol>;
     readonly receipts: Map<string, string>;
-    readonly ownedPromptUuids: Set<string>;
+    readonly reportUuids: Set<string>;
     latestSteerUuid: string | null;
     rootBoundaryUuid: string | null | undefined;
     rootStartedUuid: string | undefined;
@@ -13161,7 +13165,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             }
             const report = { uuid, started: false, working: false, progress: 0 };
             wait.report = report;
-            wait.ownedPromptUuids.add(uuid);
+            wait.reportUuids.add(uuid);
             const prompt = makeClaudeUserMessage({
               uuid,
               priority: "next",
@@ -17863,7 +17867,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 pending: new Set(),
                 missing: new Map(),
                 receipts: new Map(),
-                ownedPromptUuids: new Set(),
+                reportUuids: new Set(),
                 latestSteerUuid: null,
                 rootBoundaryUuid: undefined,
                 rootStartedUuid: undefined,
@@ -18558,8 +18562,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               yield* applySelectionLive(existing, liveSteerSelection);
             }
             const wait = currentTurn.nativeTaskWait;
-            const ownsSteer = wait.pending.size > 0 || wait.receipts.size > 0;
-            const uuid = ownsSteer ? steerUuid : null;
+            const waitActive = wait.pending.size > 0 || wait.receipts.size > 0;
+            const uuid = waitActive ? steerUuid : null;
             // The turn can end while the moves or the selection change are answered.
             // A steer offered then would start a new turn the orchestrator never
             // asked for, so the steer fails and the orchestrator starts the follow-up turn.
@@ -18592,10 +18596,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 ? { uuid, started: false, working: false, progress: 0 }
                 : null;
             let prompt = userMessage;
-            if (uuid !== null) {
-              wait.ownedPromptUuids.add(uuid);
-              wait.latestSteerUuid = uuid;
-            }
+            if (uuid !== null) wait.latestSteerUuid = uuid;
             if (replacement !== null) {
               wait.report = replacement;
               const receiptText = claudeNativeTaskReportText(wait.receipts.values());
@@ -18625,7 +18626,6 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 Effect.ensuring(
                   Effect.sync(() => {
                     if (offerCommitted || uuid === null) return;
-                    wait.ownedPromptUuids.delete(uuid);
                     if (wait.latestSteerUuid === uuid) wait.latestSteerUuid = previousSteerUuid;
                     if (replacement !== null && wait.report === replacement)
                       wait.report = previousReport;

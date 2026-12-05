@@ -125,7 +125,7 @@ import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2Pe
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
-import { linkDirectory } from "@t3tools/shared/testing/symlinks";
+import { linkDirectory, symlinksSupported } from "@t3tools/shared/testing/symlinks";
 
 import { getModelSelectionStringOptionValue } from "@t3tools/shared/model";
 
@@ -12547,7 +12547,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       ),
   );
 
-  describe("a model change after a Claude Code update", () => {
+  describe.skipIf(!symlinksSupported)("a model change after a Claude Code update", () => {
     /** An install as the Claude installer lays it out: one file per version and a link. */
     const makeInstall = Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
@@ -22017,6 +22017,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     ["Monitor", "before the original result", "local_bash"],
     ["Monitor", "during another notification wake", "monitor_ws"],
     ["Bash", "while steered before and during its report", "local_bash"],
+    ["Bash", "after a steer folded into the root turn before its marker", "local_bash"],
     ["Bash", "with its report answered in the task's own notification turn", "local_bash"],
   ] as const)(
     "keeps the original turn open after explicitly awaiting native %s notified %s",
@@ -22114,6 +22115,20 @@ describe("ClaudeAdapterV2 background wake turns", () => {
               attachments: [],
             }),
           );
+          const steerAwait = (id: string) =>
+            harness.runtime.steerTurn({
+              threadId: harness.threadId,
+              runId: RunId.make("run-attempt-claude-native-task-wait"),
+              providerThread: harness.providerThread,
+              providerTurnId,
+              message: {
+                createdBy: "user",
+                creationSource: "web",
+                messageId: MessageId.make(id),
+                text: "Include the build exit status.",
+                attachments: [],
+              },
+            });
           const toolUse = (uuid: string, id: string, name: string, input: unknown) =>
             claudeSdkFrame({
               type: "assistant",
@@ -22365,6 +22380,9 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           expect(yield* awaitTask("toolu_wrong_task", "unrelated-task")).toMatchObject(refused);
           expect(yield* awaitTask("toolu_wrong_task")).toMatchObject(refused);
 
+          const steeredBeforeMark =
+            notificationTiming === "after a steer folded into the root turn before its marker";
+          if (steeredBeforeMark) yield* steerAwait("steer-before-awaited-task");
           const caller = "toolu_root_await";
           assert.deepEqual(yield* authorize(caller), {});
           expect(yield* awaitTask(caller, WAKE_TASK_ID, "agent123")).toMatchObject(refused);
@@ -22540,7 +22558,15 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             return;
           }
           const notifiedEarly = notificationTiming === "before the original result";
-          if (!notifiedEarly) yield* harness.offerAndWait(turnOneResult);
+          if (steeredBeforeMark) {
+            yield* harness.offerAndWait(
+              claudeSdkFrame({
+                ...turnOneResult,
+                user_message_uuid: harness.promptUuid(0),
+                user_message_uuids: [harness.promptUuid(0), harness.promptUuid(1)],
+              }),
+            );
+          } else if (!notifiedEarly) yield* harness.offerAndWait(turnOneResult);
           const beforeEmpty = harness.events.length;
           yield* harness.offerAndWait(
             claudeSdkFrame({
@@ -22651,20 +22677,6 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             );
           }
           const steered = notificationTiming === "while steered before and during its report";
-          const steerAwait = (id: string) =>
-            harness.runtime.steerTurn({
-              threadId: harness.threadId,
-              runId: RunId.make("run-attempt-claude-native-task-wait"),
-              providerThread: harness.providerThread,
-              providerTurnId,
-              message: {
-                createdBy: "user",
-                creationSource: "web",
-                messageId: MessageId.make(id),
-                text: "Include the build exit status.",
-                attachments: [],
-              },
-            });
           if (steered) {
             yield* steerAwait("awaited-task-before-receipt");
             assert.equal(harness.offeredMessages[1]?.priority, "next");
@@ -22696,7 +22708,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
               }),
             );
           }
-          const reportIndex = steered ? 2 : 1;
+          const reportIndex = steered || steeredBeforeMark ? 2 : 1;
           assert.lengthOf(harness.offeredMessages, reportIndex + 1);
           const reportPrompt = harness.offeredMessages[reportIndex]!;
           const reportBody = reportPrompt.message.content;
@@ -22821,7 +22833,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           const terminal = yield* Queue.take(harness.terminalReceipts);
           assert.equal(terminal.providerTurnId, providerTurnId);
           assert.equal(terminal.status, hasEcho && !providerFailed ? "completed" : "failed");
-          assert.lengthOf(harness.offeredMessages, steered ? 4 : 2);
+          assert.lengthOf(harness.offeredMessages, steered ? 4 : steeredBeforeMark ? 3 : 2);
           assert.lengthOf(harness.continuationRequests, 0);
           assert.deepEqual(
             harness.events.flatMap((event) =>
