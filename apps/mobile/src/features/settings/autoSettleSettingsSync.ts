@@ -2,7 +2,10 @@ import type { EnvironmentId, ProjectId, ServerSettings } from "@t3tools/contract
 
 export type AutoSettleSettings = Pick<
   ServerSettings,
-  "sidebarAutoSettleAfterDays" | "sidebarAutoSettleOnMerge" | "sidebarAutoSettleScheduledThreads"
+  | "sidebarAutoSettleAfterDays"
+  | "sidebarAutoSettleIdleLandedHours"
+  | "sidebarAutoSettleOnMerge"
+  | "sidebarAutoSettleScheduledThreads"
 >;
 
 interface AutoSettleSyncTarget {
@@ -22,6 +25,7 @@ export function planAutoSettleSettingsSync(
 ) {
   const patch: AutoSettleSettings = {
     sidebarAutoSettleAfterDays: reference.settings.sidebarAutoSettleAfterDays,
+    sidebarAutoSettleIdleLandedHours: reference.settings.sidebarAutoSettleIdleLandedHours,
     sidebarAutoSettleOnMerge: reference.settings.sidebarAutoSettleOnMerge,
     sidebarAutoSettleScheduledThreads: reference.settings.sidebarAutoSettleScheduledThreads,
   };
@@ -31,6 +35,8 @@ export function planAutoSettleSettingsSync(
         target.projectId !== reference.projectId) &&
       target.settings !== null &&
       (target.settings.sidebarAutoSettleAfterDays !== patch.sidebarAutoSettleAfterDays ||
+        target.settings.sidebarAutoSettleIdleLandedHours !==
+          patch.sidebarAutoSettleIdleLandedHours ||
         target.settings.sidebarAutoSettleOnMerge !== patch.sidebarAutoSettleOnMerge ||
         target.settings.sidebarAutoSettleScheduledThreads !==
           patch.sidebarAutoSettleScheduledThreads),

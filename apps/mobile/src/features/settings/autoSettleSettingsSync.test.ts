@@ -35,6 +35,7 @@ describe("auto-settle settings sync", () => {
     expect(plan.mismatches).toEqual([]);
     expect(plan.patch).toEqual({
       sidebarAutoSettleAfterDays: 7,
+      sidebarAutoSettleIdleLandedHours: 3,
       sidebarAutoSettleOnMerge: true,
       sidebarAutoSettleScheduledThreads: true,
     });
@@ -47,6 +48,7 @@ describe("auto-settle settings sync", () => {
       settings: {
         ...reference.settings,
         sidebarAutoSettleAfterDays: null,
+        sidebarAutoSettleIdleLandedHours: null,
         sidebarAutoSettleOnMerge: false,
         sidebarAutoSettleScheduledThreads: false,
         newWorktreesStartFromOrigin: true,
@@ -63,6 +65,7 @@ describe("auto-settle settings sync", () => {
 
     expect(plan.mismatches).toEqual([target]);
     expect(updated.sidebarAutoSettleAfterDays).toBe(7);
+    expect(updated.sidebarAutoSettleIdleLandedHours).toBe(3);
     expect(updated.sidebarAutoSettleOnMerge).toBe(true);
     expect(updated.sidebarAutoSettleScheduledThreads).toBe(true);
     expect(updated.newWorktreesStartFromOrigin).toBe(true);

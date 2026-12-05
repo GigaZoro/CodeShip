@@ -133,6 +133,7 @@ const PAGE_PROJECT_KEYS: Record<SettingsPage, readonly ProjectScopedServerSettin
     "sidebarAutoSettleScheduledThreads",
     "sidebarAutoSettleOnMerge",
     "sidebarAutoSettleAfterDays",
+    "sidebarAutoSettleIdleLandedHours",
     "continueThreadsAfterServerUpdate",
   ],
   "source-control": ["defaultAutoPull", "removeAgentCreditsOnMerge"],

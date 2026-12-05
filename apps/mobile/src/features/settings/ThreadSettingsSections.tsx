@@ -62,6 +62,8 @@ const recoveryLabels = {
   custom: msg("Custom"),
 };
 
+const AUTO_SETTLE_IDLE_LANDED_DEFAULT_HOURS =
+  DEFAULT_SERVER_SETTINGS.sidebarAutoSettleIdleLandedHours ?? 3;
 const AUTO_SETTLE_DEFAULT_DAYS = DEFAULT_SERVER_SETTINGS.sidebarAutoSettleAfterDays ?? 7;
 const STALLED_THREAD_DEFAULT_MINUTES = DEFAULT_SERVER_SETTINGS.stalledThreadAfterMinutes ?? 10;
 
@@ -275,6 +277,19 @@ export function AutoSettleSettingsRows(props: {
           value={referenceSettings.sidebarAutoSettleOnMerge}
           disabled={disabledFor("sidebarAutoSettleOnMerge")}
           onValueChange={(value) => writeToAll({ sidebarAutoSettleOnMerge: value })}
+        />
+        <SettingsSwitchRow
+          icon="checkmark.circle"
+          label={t("Auto-settle finished threads whose work landed")}
+          value={referenceSettings.sidebarAutoSettleIdleLandedHours !== null}
+          disabled={disabledFor("sidebarAutoSettleIdleLandedHours")}
+          onValueChange={(value) =>
+            writeToAll({
+              sidebarAutoSettleIdleLandedHours: value
+                ? AUTO_SETTLE_IDLE_LANDED_DEFAULT_HOURS
+                : null,
+            })
+          }
         />
         <SettingsSwitchRow
           icon="clock"
