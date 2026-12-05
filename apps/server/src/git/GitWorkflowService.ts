@@ -1,4 +1,5 @@
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -51,6 +52,12 @@ import {
 } from "../workspace/worktreeRelease.ts";
 import { isWorkspaceLeasePathError, withWorkspaceLease } from "../workspace/workspaceLease.ts";
 
+/** What a folder's Git history shows about commits made in it since a moment. */
+export type CommitsMadeSince =
+  | { readonly kind: "missing" }
+  | { readonly kind: "outside_git" }
+  | { readonly kind: "git"; readonly commits: number };
+
 export interface ReleasedBranch {
   readonly previousHead: string;
   readonly recordedBase?: NonNullable<ReleaseRequest["branchBase"]> & {
@@ -91,6 +98,10 @@ export class GitWorkflowService extends Context.Service<
         readonly remoteDefault?: { readonly mergedPullRequestRepositoryKey?: string };
       },
     ) => Effect.Effect<VcsUnmergedWorkResult, GitManagerServiceError>;
+    readonly commitsMadeSince: (input: {
+      readonly cwd: string;
+      readonly since: DateTime.Utc;
+    }) => Effect.Effect<CommitsMadeSince, GitManagerServiceError>;
     readonly upstreamDivergence: (cwd: string) => Effect.Effect<
       {
         readonly refName: string;
@@ -241,6 +252,14 @@ function nonRepositoryListRefs(): VcsListRefsResult {
 
 // Settling waits on this fetch, so an unreachable remote must not hold it for long.
 const UNMERGED_WORK_FETCH_TIMEOUT = Duration.seconds(10);
+
+// Each linked worktree keeps its own HEAD reflog, so these entries are the commits made in that folder.
+// Pulls, merges, checkouts and resets only bring in or move to commits made elsewhere.
+const MADE_COMMIT_REFLOG =
+  /^(?:commit\b|cherry-pick\b|revert\b|am\b|rebase(?: -i| -m)? \((?:pick|reword|edit|squash|fixup)\))/;
+const REFLOG_LINE = /^HEAD@\{(\d+)\}\t(.*)$/;
+const REFLOG_ENTRIES_READ = 500;
+const REFLOG_READ_TIMEOUT_MS = 10_000;
 
 /** @public */
 // Detection fails for a timeout, a Git exit or a missing repository; the person reading the chat needs which.
@@ -652,6 +671,63 @@ export const make = Effect.gen(function* () {
         }
       }
       return work;
+    }),
+    commitsMadeSince: Effect.fn("GitWorkflowService.commitsMadeSince")(function* (input) {
+      const operation = "GitWorkflowService.commitsMadeSince";
+      const unreadable = (detail: string, cause?: unknown) =>
+        new GitManagerError({
+          operation,
+          cwd: input.cwd,
+          detail,
+          ...(cause === undefined ? {} : { cause }),
+        });
+      const exists = yield* fileSystem
+        .exists(input.cwd)
+        .pipe(Effect.mapError((cause) => unreadable("Could not check the folder exists.", cause)));
+      if (!exists) return { kind: "missing" } as const;
+      if (!(yield* detectGitRepositoryForStatus(operation, input.cwd))) {
+        const rejected = yield* fileSystem
+          .exists(path.join(input.cwd, ".git"))
+          .pipe(Effect.orElseSucceed(() => true));
+        if (rejected) return yield* unreadable("Git does not recognize this folder's .git.");
+        return { kind: "outside_git" } as const;
+      }
+      const log = yield* git
+        .execute({
+          operation,
+          cwd: input.cwd,
+          args: [
+            "reflog",
+            "show",
+            "--date=unix",
+            "--format=%gd%x09%gs",
+            `-n${REFLOG_ENTRIES_READ}`,
+            "HEAD",
+            "--",
+          ],
+          timeoutMs: REFLOG_READ_TIMEOUT_MS,
+        })
+        .pipe(Effect.mapError((cause) => unreadable("Could not read the HEAD reflog.", cause)));
+      const entries = log.stdout.split("\n").filter((line) => line.length > 0);
+      if (entries.length === 0) {
+        return yield* unreadable(
+          "The HEAD reflog is empty, so nothing records the commits made here.",
+        );
+      }
+      const sinceSeconds = Math.floor(DateTime.toEpochMillis(input.since) / 1000);
+      let commits = 0;
+      for (const entry of entries) {
+        const match = REFLOG_LINE.exec(entry);
+        if (match === null) return yield* unreadable(`Unexpected reflog line: ${entry}`);
+        if (Number(match[1]) < sinceSeconds) return { kind: "git", commits } as const;
+        if (MADE_COMMIT_REFLOG.test(match[2] ?? "")) commits += 1;
+      }
+      if (commits === 0 && entries.length >= REFLOG_ENTRIES_READ) {
+        return yield* unreadable(
+          `More than ${REFLOG_ENTRIES_READ} reflog entries are newer than the start, and none of them made a commit.`,
+        );
+      }
+      return { kind: "git", commits } as const;
     }),
     upstreamDivergence: Effect.fn("GitWorkflowService.upstreamDivergence")(function* (cwd) {
       const details = yield* git.statusDetailsRemote(cwd, { refreshUpstream: false });

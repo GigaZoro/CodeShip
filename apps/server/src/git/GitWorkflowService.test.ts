@@ -2,6 +2,7 @@ import { assert, it } from "@effect/vitest";
 import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { GitCommandError, VcsCheckoutBusyError } from "@t3tools/contracts/git";
 import { VcsProcessTimeoutError } from "@t3tools/contracts/vcs";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -85,6 +86,11 @@ const unmergedWorkRepo = Effect.gen(function* () {
   yield* git(cwd, [...commit, "--allow-empty", "-m", "init"]);
   return { root, cwd, git, change, driver, workflow };
 });
+
+// Reflog entries take Git's committer date, so these land after a start that the setup precedes.
+const started = DateTime.makeUnsafe("2100-01-01T00:00:00Z");
+const afterStart = { GIT_COMMITTER_DATE: "@4102444860 +0000" };
+const commitArgs = ["-c", "user.email=t@t", "-c", "user.name=t", "commit"];
 
 it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("GitWorkflowService", (it) => {
   it.effect(
@@ -723,6 +729,89 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("GitWorkflowServi
     );
   });
 
+  it.effect(
+    "commitsMadeSince: counts the commits made in a worktree since its thread started",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const { root, cwd, git, change, driver, workflow } = yield* unmergedWorkRepo;
+        const worktree = `${root}/feature`;
+        yield* git(cwd, ["worktree", "add", "-b", "feature", worktree]);
+        const later = (dir: string, args: ReadonlyArray<string>) =>
+          driver.execute({ operation: "test.later", cwd: dir, args: [...args], env: afterStart });
+        yield* fileSystem.writeFileString(`${worktree}/a.txt`, "a");
+        yield* later(worktree, ["add", "a.txt"]);
+        yield* later(worktree, [...commitArgs, "-m", "a"]);
+        yield* later(worktree, [...commitArgs, "--amend", "-m", "a2"]);
+        yield* later(worktree, ["switch", "--detach", "main"]);
+        yield* change("main-only");
+
+        assert.deepStrictEqual(
+          yield* workflow.commitsMadeSince({ cwd: worktree, since: started }),
+          { kind: "git", commits: 2 },
+        );
+      }).pipe(Effect.provide(layerUnmergedWork()), Effect.scoped),
+  );
+
+  it.effect(
+    "commitsMadeSince: finds no commit in a worktree that only moved to commits made elsewhere",
+    () =>
+      Effect.gen(function* () {
+        const { root, cwd, git, change, driver, workflow } = yield* unmergedWorkRepo;
+        const worktree = `${root}/feature`;
+        yield* git(cwd, ["worktree", "add", "-b", "feature", worktree]);
+        yield* git(worktree, [...commitArgs, "--allow-empty", "-m", "before the thread"]);
+        yield* change("upstream");
+        const later = (args: ReadonlyArray<string>) =>
+          driver.execute({
+            operation: "test.later",
+            cwd: worktree,
+            args: [...args],
+            env: afterStart,
+          });
+        yield* later(["switch", "--detach", "main"]);
+        yield* later(["switch", "feature"]);
+
+        assert.deepStrictEqual(
+          yield* workflow.commitsMadeSince({ cwd: worktree, since: started }),
+          { kind: "git", commits: 0 },
+        );
+      }).pipe(Effect.provide(layerUnmergedWork()), Effect.scoped),
+  );
+
+  it.effect("commitsMadeSince: tells a folder outside Git from a folder that is gone", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const workflow = yield* GitWorkflowService.GitWorkflowService;
+      const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-scratch-" });
+      yield* fileSystem.writeFileString(`${root}/plan.json`, "{}");
+
+      assert.deepStrictEqual(yield* workflow.commitsMadeSince({ cwd: root, since: started }), {
+        kind: "outside_git",
+      });
+      assert.deepStrictEqual(
+        yield* workflow.commitsMadeSince({ cwd: `${root}/removed`, since: started }),
+        { kind: "missing" },
+      );
+    }).pipe(Effect.provide(layerUnmergedWork()), Effect.scoped),
+  );
+
+  it.effect("commitsMadeSince: fails when the checkout keeps no HEAD reflog to read", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const workflow = yield* GitWorkflowService.GitWorkflowService;
+      const cwd = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-no-reflog-" });
+      const git = (args: ReadonlyArray<string>) =>
+        driver.execute({ operation: "test.setupRepo", cwd, args: [...args] });
+      yield* git(["init", "-b", "main"]);
+      yield* git(["config", "core.logAllRefUpdates", "false"]);
+      yield* git([...commitArgs, "--allow-empty", "-m", "init"]);
+
+      const failure = yield* Effect.flip(workflow.commitsMadeSince({ cwd, since: started }));
+      assert.include(failure.message, "The HEAD reflog is empty");
+    }).pipe(Effect.provide(layerUnmergedWork()), Effect.scoped),
+  );
   it.effect("reads no HEAD path from a removed worktree without spawning Git", () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;

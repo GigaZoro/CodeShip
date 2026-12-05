@@ -1242,6 +1242,7 @@ const settleThreadLayer = (dispatched: Array<unknown>) =>
 
 const settleFacts = (facts: {
   readonly unmerged: number;
+  readonly commits?: number;
   readonly receipts: ReadonlyArray<{ command: string; exitCode: number }>;
 }) =>
   Layer.mergeAll(
@@ -1252,6 +1253,7 @@ const settleFacts = (facts: {
           changedFileCount: 0,
           unmergedCommitCount: facts.unmerged,
         } as never),
+      commitsMadeSince: () => Effect.succeed({ kind: "git", commits: facts.commits ?? 1 }),
     }),
     Layer.mock(CommandRunner.CommandRunner)({
       receipts: () =>
@@ -1294,6 +1296,11 @@ it.effect.each([
     false,
   ],
   ["no check receipt", { unmerged: 0, receipts: [] }, false],
+  [
+    "no check receipt after a run that made no commit",
+    { unmerged: 0, receipts: [], commits: 0 },
+    true,
+  ],
   [
     "landed work with a passing check",
     { unmerged: 0, receipts: [{ command: "vp run check:changed", exitCode: 0 }] },

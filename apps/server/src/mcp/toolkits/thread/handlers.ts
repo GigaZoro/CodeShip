@@ -45,7 +45,11 @@ import { ThreadToolkit } from "./tools.ts";
 import { SettlementRequests } from "../../../peer/SettlementRequests.ts";
 import * as CommandRunner from "../../../commandRunner/CommandRunner.ts";
 import * as GitWorkflowService from "../../../git/GitWorkflowService.ts";
-import { settleRefusals, type SettleGateUnmergedWork } from "../../settleGate.ts";
+import {
+  settleRefusals,
+  type SettleGateCommits,
+  type SettleGateUnmergedWork,
+} from "../../settleGate.ts";
 
 function queueEntry(
   projection: Pick<OrchestrationV2ThreadProjection, "runs" | "messages">,
@@ -235,12 +239,22 @@ const refuseUnverifiedSettle = Effect.fn("mcp.refuseUnverifiedSettle")(function*
             Effect.succeed({ checkFailed: error instanceof Error ? error.message : String(error) }),
           ),
         );
+  const passive = isNonImplementationThread(thread);
+  const commits: SettleGateCommits | null =
+    thread.worktreePath === null || passive
+      ? null
+      : yield* gitWorkflow
+          .commitsMadeSince({ cwd: thread.worktreePath, since: thread.createdAt })
+          .pipe(
+            Effect.catch((error) =>
+              Effect.succeed({
+                kind: "unreadable" as const,
+                detail: error instanceof Error ? error.message : String(error),
+              }),
+            ),
+          );
   const receipts = yield* runner.receipts(thread.id, 100);
-  const reasons = settleRefusals({
-    codeOutcome: thread.worktreePath !== null && !isNonImplementationThread(thread),
-    unmergedWork,
-    receipts,
-  });
+  const reasons = settleRefusals({ passive, unmergedWork, commits, receipts });
   if (reasons.length > 0)
     return yield* new OrchestratorMcpFailure({
       code: "invalid_request",
