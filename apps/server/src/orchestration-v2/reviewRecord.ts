@@ -2,6 +2,8 @@ import type {
   OrchestrationV2ConversationMessage,
   OrchestrationV2ReviewOutcome,
   OrchestrationV2Run,
+  OrchestrationV2RunAttempt,
+  OrchestrationV2RuntimeRequest,
   OrchestrationV2Subagent,
 } from "@t3tools/contracts/orchestrationV2";
 import type { OrchestratorMcpReviewRecord } from "@t3tools/contracts/orchestratorMcp";
@@ -21,52 +23,49 @@ export const REVIEW_VERDICT_SCHEMA = {
 
 const decodeSubmission = Schema.decodeUnknownOption(
   Schema.Struct({ verdict: Schema.Literals(SUBMITTED_VERDICTS) }),
+  { onExcessProperty: "error" },
 );
 
-type ThreadMessage = Pick<
-  OrchestrationV2ConversationMessage,
-  | "id"
-  | "runId"
-  | "createdBy"
-  | "creationSource"
-  | "scheduledTaskId"
-  | "automaticResume"
-  | "notification"
-  | "text"
-  | "attachments"
-  | "context"
->;
-
-/** A turn the server or provider opened itself, such as a resume or a wake: it asks nothing new. */
-export function isServerPrompt(
-  message: Pick<
-    ThreadMessage,
-    "createdBy" | "creationSource" | "scheduledTaskId" | "automaticResume" | "notification"
-  >,
-): boolean {
-  if (message.createdBy === "system" || message.automaticResume === true) return true;
-  if (message.createdBy !== "agent") return false;
-  // A buffered wake is the provider's own turn. A person's answer is relayed by the server too,
-  // and a scheduled prompt is someone's words.
-  return (
-    (message.creationSource === "provider" && message.notification !== undefined) ||
-    (message.creationSource === "server" && message.scheduledTaskId === undefined)
-  );
-}
-
-/** How a completed reviewer answered: what its thread was told, and what the result run submitted. */
+/** How a completed reviewer answered: everything its thread holds, and what its run submitted. */
 export interface ReviewAnswer {
-  readonly messages: ReadonlyArray<ThreadMessage>;
-  readonly runs: ReadonlyArray<Pick<OrchestrationV2Run, "id" | "status" | "startedAt">>;
+  /** Every message in the reviewer's thread that the reviewer did not write. */
+  readonly messages: ReadonlyArray<
+    Pick<OrchestrationV2ConversationMessage, "text" | "attachments" | "context">
+  >;
+  readonly runs: ReadonlyArray<Pick<OrchestrationV2Run, "id">>;
+  readonly attempts: ReadonlyArray<Pick<OrchestrationV2RunAttempt, "id">>;
+  readonly runtimeRequests: ReadonlyArray<
+    Pick<OrchestrationV2RuntimeRequest, "answers" | "feedback">
+  >;
   /** The value the run gave `t3_submit_output`, absent when it gave none. */
   readonly submitted: unknown;
   readonly reviewer: OrchestrationV2ReviewOutcome["reviewer"];
 }
 
 /**
+ * The reviewer's first turn is the only thing that happened in its thread: one run, one attempt,
+ * the task's unedited instruction and nothing anyone added to it. A verdict from any later turn
+ * could be about another request or an unverified checkout, so which turns are harmless is never
+ * judged.
+ */
+function answeredInOneTurn(task: OrchestrationV2Subagent, answer: ReviewAnswer): boolean {
+  const [instruction, ...others] = answer.messages;
+  return (
+    new Set(answer.runs.map((run) => run.id)).size === 1 &&
+    new Set(answer.attempts.map((attempt) => attempt.id)).size === 1 &&
+    others.length === 0 &&
+    instruction?.text === task.prompt &&
+    instruction.attachments.length === 0 &&
+    instruction.context === undefined &&
+    answer.runtimeRequests.every(
+      (request) => request.answers === undefined && request.feedback === undefined,
+    )
+  );
+}
+
+/**
  * A review task with its answer judged, in the write that ends it. A verdict is recorded only for a
- * pinned commit, from a thread that was given nothing but the task's own unedited instruction; a
- * task that ends any other way drops an earlier one.
+ * pinned commit that was reviewed in one turn; a task that ends any other way drops an earlier one.
  */
 export function withReviewOutcome(
   task: OrchestrationV2Subagent,
@@ -74,25 +73,11 @@ export function withReviewOutcome(
 ): OrchestrationV2Subagent {
   if (task.review === undefined) return task;
   const { outcome: _outcome, ...review } = task.review;
-  // A queued message cancelled before its run started never reached the reviewer.
-  const undelivered = new Set(
-    answer?.runs
-      .filter((run) => run.status === "cancelled" && run.startedAt === null)
-      .map((run) => run.id),
-  );
-  const asked = answer?.messages.filter(
-    (message) =>
-      !isServerPrompt(message) && (message.runId === null || !undelivered.has(message.runId)),
-  );
-  const instruction = asked?.length === 1 ? asked[0] : undefined;
   if (
     task.status !== "completed" ||
     review.subject === undefined ||
     answer === undefined ||
-    instruction === undefined ||
-    instruction.text !== task.prompt ||
-    instruction.attachments.length > 0 ||
-    instruction.context !== undefined
+    !answeredInOneTurn(task, answer)
   ) {
     return { ...task, review };
   }

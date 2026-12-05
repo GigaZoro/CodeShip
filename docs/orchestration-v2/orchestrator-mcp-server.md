@@ -91,11 +91,16 @@ The server creates that checkout at the asking thread's HEAD (commits only, so u
 not covered), and every provider turn that owes the verdict starts only while the reviewer's own
 checkout is at that commit, however it was prepared, released or recreated. The check is made as
 the turn starts: it does not hold HEAD still while the turn runs, where the reviewer or a setup
-script still running can move it. The reviewer's thread
-must have been told nothing but the task, unedited; the server's wakes and automatic resumes, the
-provider's own wakes, and a queued message cancelled before delivery, tell it nothing. A shared, assignment-isolated,
-linked-environment or foreign-project review, an edited, follow-up or steering message, and a failed
-or cancelled run record nothing. The record keeps HEAD, where it left the default branch, its tree,
+script still running can move it. A verdict is recorded
+only when the reviewer's first turn is all that happened in its thread: one run with one attempt,
+the task as its only instruction, unedited, and no question answered or approval commented on. So a
+wake (from the server or the provider), a resume, a restarted turn, a follow-up or steering message,
+even one cancelled before delivery, records nothing: which later turns are harmless is never judged,
+because each could carry a verdict about another request or an unverified checkout. The reviewer is
+told to finish in that turn, and a review that did not has to be asked again. A shared,
+assignment-isolated, linked-environment or foreign-project review, and a failed or cancelled run,
+record nothing either. A submission with any field besides the verdict reads as `unstated`.
+The record keeps HEAD, where it left the default branch, its tree,
 the branch and the account and model that ran, written in the event that completes the task. Only
 the delegation tool can pin that commit: a client's command cannot.
 

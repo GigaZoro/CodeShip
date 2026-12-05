@@ -218,7 +218,6 @@ import {
   restartRetryNotices,
   runOutcome,
   supersededRun,
-  cancelledBeforeStart,
 } from "./RestartBackgroundNote.ts";
 import {
   isBufferedProviderNotification,
@@ -274,7 +273,7 @@ import {
   type OlderSettledThreadsQuery,
   type ShellSnapshotOptions,
 } from "./ProjectionStore.ts";
-import { isServerPrompt, REVIEW_VERDICT_SCHEMA, withReviewOutcome } from "./reviewRecord.ts";
+import { REVIEW_VERDICT_SCHEMA, withReviewOutcome } from "./reviewRecord.ts";
 import { ProviderAdapterRegistryV2 } from "./ProviderAdapterRegistry.ts";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
@@ -1171,15 +1170,6 @@ function metadataUpdateContinuation(
         createdBy: "agent",
         creationSource: "mcp",
       };
-}
-
-/** Marks the message a recovery worker resumes a failed run with: nobody asked anything new. */
-function automaticResumeMark(
-  command: Extract<OrchestrationV2ServerCommand, { readonly type: "message.dispatch" }>,
-) {
-  return command.automaticContinuationOfRunId !== undefined && command.creationSource === "server"
-    ? { automaticResume: true as const }
-    : {};
 }
 
 // A later command for the first message would leave the new thread committed with no run,
@@ -8517,7 +8507,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ...(input.senderThreadId === undefined ? {} : { senderThreadId: input.senderThreadId }),
           ...(input.linkedSender === undefined ? {} : { linkedSender: input.linkedSender }),
           ...(input.idleCompaction === undefined ? {} : { idleCompaction: input.idleCompaction }),
-          ...(input.command.type === "message.dispatch" ? automaticResumeMark(input.command) : {}),
           id: input.messageId,
           threadId: input.command.threadId,
           runId: messageInput.runId,
@@ -10076,18 +10065,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     const freshContext = command.freshContext === true;
     // A result is asked of one whole turn, so a send that declares one never joins a running turn.
-    // A run that continues one cut short still owes that run's result, and so does a wake of a
-    // delegated task, whose result is read from its last run.
-    const owingRun =
-      continuedRunId !== undefined
-        ? projection.runs.find((run) => run.id === continuedRunId)
-        : projection.thread.lineage.relationshipToParent === "subagent" &&
-            isServerPrompt({ ...command, createdBy: command.createdBy ?? "user" })
-          ? projection.runs
-              .filter((run) => run.outputSchema !== undefined && !cancelledBeforeStart(run))
-              .toSorted((a, b) => b.ordinal - a.ordinal)[0]
-          : undefined;
-    const outputSchema = command.outputSchema ?? owingRun?.outputSchema;
+    // A run that continues one cut short still owes that run's result.
+    const outputSchema =
+      command.outputSchema ??
+      (continuedRunId === undefined
+        ? undefined
+        : projection.runs.find((run) => run.id === continuedRunId)?.outputSchema);
     const schemaProblem =
       command.outputSchema === undefined
         ? null
@@ -10858,7 +10841,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(command.linkedSender === undefined ? {} : { linkedSender: command.linkedSender }),
         ...(command.idleCompaction === undefined ? {} : { idleCompaction: command.idleCompaction }),
         ...(followsThreadSelection ? { followsThreadSelection: true as const } : {}),
-        ...automaticResumeMark(command),
         id: command.messageId,
         threadId: command.threadId,
         runId,
@@ -11313,7 +11295,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(command.linkedSender === undefined ? {} : { linkedSender: command.linkedSender }),
         ...(command.idleCompaction === undefined ? {} : { idleCompaction: command.idleCompaction }),
         ...(followsThreadSelection ? { followsThreadSelection: true as const } : {}),
-        ...automaticResumeMark(command),
         id: command.messageId,
         threadId: command.threadId,
         runId,
@@ -12138,7 +12119,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ...(command.senderThreadId === undefined ? {} : { senderThreadId: command.senderThreadId }),
       ...(command.linkedSender === undefined ? {} : { linkedSender: command.linkedSender }),
       ...(command.idleCompaction === undefined ? {} : { idleCompaction: command.idleCompaction }),
-      ...automaticResumeMark(command),
       id: command.messageId,
       threadId: command.threadId,
       runId,
@@ -15890,9 +15870,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       command.attachments === undefined ? {} : { attachments: command.attachments };
     const { followsThreadSelection: _followsThreadSelection, ...pinnedMessage } = queuedMessage;
     const editor = command.editedBy ?? {};
-    // An edited resume is someone's words.
-    const { automaticResume: _automaticResume, ...edited } =
-      command.modelSelection === undefined ? queuedMessage : pinnedMessage;
     yield* emitEvent({
       type: "message.updated",
       threadId: command.threadId,
@@ -15901,7 +15878,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       providerInstanceId: queuedRun.providerInstanceId,
       occurredAt: now,
       payload: withoutGuestAttribution({
-        ...edited,
+        ...(command.modelSelection === undefined ? queuedMessage : pinnedMessage),
         text: command.text,
         ...editedAttachments,
         ...(command.context ? { context: command.context } : {}),
@@ -19445,16 +19422,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             }
           : {}),
       };
-      const told =
+      const thread =
         task.review?.subject === undefined
-          ? { messages: [], runs: [] }
-          : yield* projectionStore.getThreadRecords(childThreadId, ["messages", "runs"], {
-              messageRoles: ["user"],
-            });
+          ? { messages: [], runs: [], attempts: [], runtimeRequests: [] }
+          : yield* projectionStore.getThreadRecords(
+              childThreadId,
+              ["messages", "runs", "attempts", "runtimeRequests"],
+              { messageRoles: ["user", "system"] },
+            );
       const updatedTask = withReviewOutcome(ended, {
-        messages: told.messages,
+        ...thread,
         // This command's own run changes are not stored yet.
-        runs: [...told.runs, ...childProjection.runs],
+        runs: [...thread.runs, ...childControls.runs, childRun],
         submitted: childRun.output?.value,
         // The run that answered, which a failover can move off the account the task asked for.
         reviewer: {
