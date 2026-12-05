@@ -126,10 +126,12 @@ derive settlement from their own clocks or PR caches.
 
 A park decides from the file system and then commits, so whatever uses a checkout takes part in the
 decision through one guard in [workspaceLease](../../apps/server/src/workspace/workspaceLease.ts):
-process, terminal input, publish and unarchive paths admit their directory, and parking and storage
-cleanup observe it from their first read until they commit. A use before the commit holds the
-operation back, a use during it waits. A new way to run something in a checkout must admit it. What
-lives only in the database is instead rechecked inside the settle's commit, scoped to that checkout.
-A parked settle closes no terminal and runs no settle action.
+process, terminal input, branch-moving git, checkpoint restore, worktree removal and unarchive paths
+admit their directory, and parking and storage cleanup observe it from their first read until they
+commit. A use before the commit holds the operation back, a use during it waits, and an operation
+that registers while a conflicting one commits is held. A new way to run something in a checkout must
+admit it; the cleanup that removes one must not, or it waits on itself. What lives only in the
+database is instead rechecked inside the settle's commit, scoped to that checkout. A parked settle
+closes no terminals and runs no settle action.
 
 See [CodeShip orchestrator tools](../orchestration-v2/orchestrator-mcp-server.md).

@@ -2076,11 +2076,11 @@ describe("ThreadSettlementServiceV2 worker", () => {
   );
 
   // Whatever uses a checkout passes the same guard a park observes, so each kind of user is
-  // interleaved with a park here: before its commit the chat stays open, during it the user waits.
+  // interleaved with a park here; each production entry point has its own admission test.
   const use = withWorkspaceProcessStart(Effect.void, [parkWorktree]);
 
   it.effect.each([
-    "a terminal, turn, bind, unarchive or publish during the handoff",
+    "a use of the checkout during the handoff",
     "one after the last terminal inspection",
     "storage cleanup removing the checkout",
   ] as const)("leaves a chat open for %s", (user) =>
@@ -2096,7 +2096,7 @@ describe("ThreadSettlementServiceV2 worker", () => {
           }
           return yield* sweepOnce(idleThread("park-guarded"), {
             park: () =>
-              (user.startsWith("a terminal") ? use : Effect.void).pipe(
+              (user === "a use of the checkout during the handoff" ? use : Effect.void).pipe(
                 Effect.andThen(Effect.sync(() => (parked = true))),
                 Effect.as(parkedResult),
               ),

@@ -20960,12 +20960,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       command.worktreePath
     )
       return yield* withWorkspaceProcessStart(dispatch, [command.worktreePath]);
-    // Unarchiving puts a chat back into its checkout, as binding one does.
-    if (command.type === "thread.unarchive") {
-      const unarchived = yield* findThread(command.threadId);
-      if (unarchived?.worktreePath)
-        return yield* withWorkspaceProcessStart(dispatch, [unarchived.worktreePath]);
-    }
     // A fork holds its source's lock, so a source deletion and its fork never interleave. It takes
     // both locks at once: either thread can be created or deleted before it gets them, so no
     // earlier read decides which it needs, and no lock order between them holds.
@@ -20997,9 +20991,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ),
         ),
       );
-      return yield* command.type === "thread.delete"
-        ? threadDispatch.withDeletionLock(cascade)
-        : cascade;
+      if (command.type === "thread.delete") return yield* threadDispatch.withDeletionLock(cascade);
+      // Unarchiving puts a chat back into its checkout, as binding one does. Admitted outside the
+      // thread locks, which a park committing on that checkout needs.
+      if (command.type === "thread.unarchive") {
+        const unarchived = yield* findThread(command.threadId);
+        if (unarchived?.worktreePath)
+          return yield* withWorkspaceProcessStart(cascade, [unarchived.worktreePath]);
+      }
+      return yield* cascade;
     }
     // Taken before the lineage read, so a message whose read yields keeps its
     // place ahead of later messages to the same thread.

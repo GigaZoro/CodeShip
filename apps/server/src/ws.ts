@@ -250,6 +250,7 @@ import * as DatabaseStorage from "./persistence/DatabaseStorage.ts";
 import * as StorageCleanup from "./storageCleanup.ts";
 import * as TerminalManager from "./terminal/Manager.ts";
 import { makePrepareTerminalLaunch } from "./workspace/restoreMissingWorktree.ts";
+import { withWorkspaceProcessStart } from "./workspace/workspaceLease.ts";
 import { terminalOutputStream, withOutputWindow } from "./terminal/OutputProtocol.ts";
 import { withSocketHeartbeat } from "./socketHeartbeat.ts";
 import * as ServerBrowser from "./preview/ServerBrowser.ts";
@@ -3661,6 +3662,7 @@ export const layerWsRpc = (
           ),
         [WS_METHODS.vcsRemoveWorktree]: (input) =>
           // A thread's worktree may be a task folder: its repositories' worktrees go with it.
+          // Admitted as a checkout use, so no park settles a chat across the removal.
           taskFolders
             .removeIfTaskFolder({ path: input.path, force: input.force === true, projectCommands })
             .pipe(
@@ -3676,6 +3678,7 @@ export const layerWsRpc = (
               Effect.flatMap((removed) =>
                 removed ? Effect.void : gitWorkflow.removeWorktree(input),
               ),
+              (removal) => withWorkspaceProcessStart(removal, [input.path]),
               // No project-root refresh here: the client awaits vcs.refreshStatus right after, and a
               // second refresh would queue behind this one and reread an unchanged repository.
               // Subscribers of the removed checkout learn it is no longer a repository.

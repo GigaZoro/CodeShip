@@ -215,7 +215,7 @@ launched chat that is still active are never parked. An open command counts even
 to stop when the chat settles. Neither are chats that share a worktree with another active chat, or
 with a side chat or subagent that is still working or running a command there. A chat stays active
 when the pointer cannot be saved or the handoff command fails, or when something else uses the
-worktree while parking is under way, such as terminal input or a turn. Parking leaves the chat's idle
+worktree while parking is under way, such as terminal input, a branch switch or a turn. Parking leaves the chat's idle
 terminals open. Chats that span several repositories are not parked yet. Change the delay, or turn
 parking off, under **Settings → Threads → Auto-settle**.
 

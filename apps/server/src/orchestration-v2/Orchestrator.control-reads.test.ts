@@ -52,6 +52,7 @@ import * as UnattendedApprovalReactor from "./UnattendedApprovalReactor.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
+import { observeWorkspaceStarts } from "../workspace/workspaceLease.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
@@ -3553,6 +3554,59 @@ it.effect("a parked settlement rejects once another chat is unarchived into its 
       .pipe(Effect.flip);
     assert.instanceOf(rejected, Orchestrator.OrchestratorDispatchError);
     assert.isNull((yield* projections.getThread(idle)).settledOverride);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("unarchiving a worktree chat restores its side chat as a use of the checkout", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const [parent, side] = ["parent", "side"].map((name) =>
+      ThreadId.make(`thread:unarchive-cascade:${name}`),
+    ) as [ThreadId, ThreadId];
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("unarchive-cascade:create"),
+      threadId: parent,
+      projectId: ProjectId.make("project:unarchive-cascade"),
+      title: "Parent",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: "feature/parked",
+      worktreePath: process.cwd(),
+      createdBy: "user",
+      creationSource: "web",
+    });
+    yield* orchestrator.dispatch({
+      type: "thread.fork",
+      commandId: CommandId.make("unarchive-cascade:fork"),
+      sourceThreadId: parent,
+      targetThreadId: side,
+      sourcePoint: { type: "latest_stable" },
+      sideChat: true,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    yield* orchestrator.dispatch({
+      type: "thread.archive",
+      commandId: CommandId.make("unarchive-cascade:archive"),
+      threadId: parent,
+    });
+    assert.isNotNull((yield* projections.getThread(side)).archivedAt);
+    const hold = yield* Effect.scoped(
+      Effect.gen(function* () {
+        const park = yield* observeWorkspaceStarts(process.cwd(), { operation: "park" });
+        yield* orchestrator.dispatch({
+          type: "thread.unarchive",
+          commandId: CommandId.make("unarchive-cascade:unarchive"),
+          threadId: parent,
+        });
+        return yield* park;
+      }),
+    );
+    assert.strictEqual(hold, "a workspace process started during inspection");
+    assert.isNull((yield* projections.getThread(side)).archivedAt);
   }).pipe(Effect.provide(layerTest)),
 );
 

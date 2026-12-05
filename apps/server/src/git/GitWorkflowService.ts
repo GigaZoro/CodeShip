@@ -49,7 +49,11 @@ import {
   readReleasedBranchBase,
   recoverInterruptedWorktree,
 } from "../workspace/worktreeRelease.ts";
-import { isWorkspaceLeasePathError, withWorkspaceLease } from "../workspace/workspaceLease.ts";
+import {
+  isWorkspaceLeasePathError,
+  withWorkspaceLease,
+  withWorkspaceProcessStart,
+} from "../workspace/workspaceLease.ts";
 
 export interface ReleasedBranch {
   readonly previousHead: string;
@@ -341,9 +345,13 @@ export const make = Effect.gen(function* () {
   ) =>
     realPath(rootPath).pipe(
       Effect.flatMap((checkoutRoot) =>
-        withCheckoutLease(
-          checkoutRoot,
-          ensureCheckoutIdle(operation, cwd, checkoutRoot).pipe(Effect.andThen(effect)),
+        // Admitted as a use of the checkout, so parking or removing it never runs across this.
+        withWorkspaceProcessStart(
+          withCheckoutLease(
+            checkoutRoot,
+            ensureCheckoutIdle(operation, cwd, checkoutRoot).pipe(Effect.andThen(effect)),
+          ),
+          [checkoutRoot],
         ),
       ),
     );
@@ -697,15 +705,18 @@ export const make = Effect.gen(function* () {
     }),
     pullCurrentBranch: Effect.fn("GitWorkflowService.pullCurrentBranch")(function (cwd) {
       return ensureGitCommand("GitWorkflowService.pullCurrentBranch", cwd).pipe(
-        Effect.andThen(git.pullCurrentBranch(cwd)),
+        Effect.andThen(withWorkspaceProcessStart(git.pullCurrentBranch(cwd), [cwd])),
       );
     }),
     runStackedAction: Effect.fn("GitWorkflowService.runStackedAction")(function (input, options) {
       return ensureGit("GitWorkflowService.runStackedAction", input.cwd).pipe(
         Effect.flatMap((handle) =>
-          withCheckoutLease(
-            handle.repository.rootPath,
-            gitManager.runStackedAction(input, options),
+          withWorkspaceProcessStart(
+            withCheckoutLease(
+              handle.repository.rootPath,
+              gitManager.runStackedAction(input, options),
+            ),
+            [handle.repository.rootPath],
           ),
         ),
       );
@@ -1082,7 +1093,7 @@ export const make = Effect.gen(function* () {
     }),
     renameBranch: Effect.fn("GitWorkflowService.renameBranch")(function (input) {
       return ensureGit("GitWorkflowService.renameBranch", input.cwd).pipe(
-        Effect.andThen(git.renameBranch(input)),
+        Effect.andThen(withWorkspaceProcessStart(git.renameBranch(input), [input.cwd])),
       );
     }),
   });

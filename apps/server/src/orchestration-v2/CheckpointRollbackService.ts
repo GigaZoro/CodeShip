@@ -39,6 +39,7 @@ import {
 import {
   withCheckpointRestoreReservation,
   withWorkspaceLease,
+  withWorkspaceProcessStart,
 } from "../workspace/workspaceLease.ts";
 import {
   isCheckpointRestoreIsolated,
@@ -845,7 +846,10 @@ export const layer: Layer.Layer<
           // slow provider rollback for nothing.
           yield* input.restoreFiles === false
             ? rollback
-            : withCheckpointRestoreReservation(fileSystem, path, worktreePath, rollback);
+            : withWorkspaceProcessStart(
+                withCheckpointRestoreReservation(fileSystem, path, worktreePath, rollback),
+                [worktreePath],
+              );
         },
         (effect, input) =>
           effect.pipe(

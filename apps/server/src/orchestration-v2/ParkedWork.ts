@@ -127,7 +127,7 @@ const make = Effect.gen(function* () {
   const pinTip = Effect.fnUntraced(function* (input: ParkInput) {
     const cwd = input.worktreePath;
     const sha = yield* git(cwd, ["rev-parse", "--verify", "HEAD^{commit}"]);
-    const ref = `${REF_PREFIX}/${safeName(input.threadId)}/${sha.slice(0, 12)}`;
+    const ref = `${REF_PREFIX}/${safeName(input.threadId)}/${sha}`;
     // A symbolic ref at this name would otherwise move the branch it points to.
     yield* git(cwd, ["update-ref", "--no-deref", ref, sha]);
     const written = yield* git(cwd, ["rev-parse", "--verify", `${ref}^{commit}`]);

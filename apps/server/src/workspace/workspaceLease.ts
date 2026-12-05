@@ -302,13 +302,15 @@ export const withWorkspaceProcessStart = <A, E, R>(
   paths: StartPaths,
 ) => Effect.scoped(admitWorkspaceProcess(paths).pipe(Effect.andThen(effect)));
 
+const rootsOverlap = (left: CheckoutObserver, right: CheckoutObserver, isWindows: boolean) =>
+  overlapsRoot(left.root, [right.root], isWindows) ||
+  overlapsRoot(right.root, [left.root], isWindows);
+
 /** The commit of an operation: null once starts wait for it, or why it must not act. */
 const commitCheckout = (observer: CheckoutObserver, isWindows: boolean) => () => {
   if (observer.hold !== null) return observer.hold;
   const others = [...observers].filter((other) => other !== observer);
-  const overlaps = (other: CheckoutObserver) =>
-    overlapsRoot(observer.root, [other.root], isWindows) ||
-    overlapsRoot(other.root, [observer.root], isWindows);
+  const overlaps = (other: CheckoutObserver) => rootsOverlap(observer, other, isWindows);
   if (observer.operation === "removal") {
     if (others.some((other) => other.operation === "park" && overlaps(other)))
       observer.hold = "parking is using this checkout";
@@ -347,6 +349,16 @@ export const observeWorkspaceStarts = Effect.fn("WorkspaceLease.observeStarts")(
   };
   const existing = yield* Effect.acquireRelease(
     Effect.sync(() => {
+      // A commit under way never saw this operation, and may end before this one commits. A park
+      // also changes what other checkouts' removal rules read.
+      const unordered = [...observers].some(
+        (other) =>
+          other.committing &&
+          (operation === "park"
+            ? rootsOverlap(observer, other, isWindows)
+            : other.operation === "park"),
+      );
+      if (unordered) observer.hold = "a checkout operation is already committing";
       observers.add(observer);
       return [...starts];
     }),

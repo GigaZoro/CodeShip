@@ -1,12 +1,16 @@
 import { assert, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as Scope from "effect/Scope";
 
 import { observeWorkspaceStarts, withWorkspaceProcessStart } from "./workspaceLease.ts";
 import { letAdmissionsRun } from "./workspaceLease.testkit.ts";
 
-const checkout = process.cwd();
+// Real folders wherever the tests run from: the guard resolves each path it is given.
+const nested = import.meta.dirname;
+const checkout = nested.replace(/[\\/]workspace$/, "");
 
 it.effect("makes a use of the checkout wait for a committing operation", () =>
   Effect.gen(function* () {
@@ -47,7 +51,7 @@ it.effect(
       Effect.gen(function* () {
         // A removal registered first, so only the park's presence can hold it.
         const removeParked = yield* observeWorkspaceStarts(checkout);
-        const removeElsewhere = yield* observeWorkspaceStarts(`${checkout}/src`);
+        const removeElsewhere = yield* observeWorkspaceStarts(nested);
         yield* Effect.scoped(
           Effect.gen(function* () {
             yield* observeWorkspaceStarts(checkout, { operation: "park" }).pipe(Effect.asVoid);
@@ -57,7 +61,7 @@ it.effect(
         const removeOther = yield* observeWorkspaceStarts("/");
         yield* Effect.scoped(
           Effect.gen(function* () {
-            const commit = yield* observeWorkspaceStarts(`${checkout}/src`, { operation: "park" });
+            const commit = yield* observeWorkspaceStarts(nested, { operation: "park" });
             assert.isNull(yield* commit);
           }),
         );
@@ -76,4 +80,32 @@ it.effect("holds a park while a removal of its checkout is committing", () =>
       assert.strictEqual(yield* park, "a checkout operation is already committing");
     }),
   ),
+);
+
+it.effect("holds an operation that registers during a commit it cannot be ordered after", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const park = yield* observeWorkspaceStarts(nested, { operation: "park" });
+      assert.isNull(yield* park);
+      // Any removal: a park changes what other checkouts' removal rules read.
+      const remove = yield* observeWorkspaceStarts("/");
+      assert.strictEqual(yield* remove, "a checkout operation is already committing");
+    }),
+  ),
+);
+
+it.effect("holds a park whose checkout a removal finishes deleting before the park commits", () =>
+  Effect.gen(function* () {
+    const hold = yield* Effect.scoped(
+      Effect.gen(function* () {
+        const removal = yield* Scope.make();
+        const remove = yield* observeWorkspaceStarts(checkout).pipe(Scope.provide(removal));
+        assert.isNull(yield* remove);
+        const park = yield* observeWorkspaceStarts(checkout, { operation: "park" });
+        yield* Scope.close(removal, Exit.void);
+        return yield* park;
+      }),
+    );
+    assert.strictEqual(hold, "a checkout operation is already committing");
+  }),
 );

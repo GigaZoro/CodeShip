@@ -180,6 +180,8 @@ export function redactServerSettingsForClient(
       );
   return {
     ...shaped,
+    // A command can hold a token and no client shows or edits it, so it never leaves the server.
+    sidebarAutoParkHandoffCommand: null,
     secretProviders: withoutUnknownSecretProviderConfigs(shaped),
     // Older clients decode only "cliproxy" sources and reject the whole settings payload otherwise.
     usageLimitSources: client.httpUsageLimitSources

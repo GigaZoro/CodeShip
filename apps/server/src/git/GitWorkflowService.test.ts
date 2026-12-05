@@ -14,6 +14,7 @@ import * as ServerConfig from "../config.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
+import { observeWorkspaceStarts } from "../workspace/workspaceLease.ts";
 import * as GitManager from "./GitManager.ts";
 import * as GitWorkflowService from "./GitWorkflowService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
@@ -698,6 +699,12 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("GitWorkflowServi
       assert.deepEqual(yield* workflow.createRef({ cwd, refName: "feature" }), {
         refName: "feature",
       });
+
+      // A park observing the checkout sees a command that moves it.
+      active = [];
+      const park = yield* observeWorkspaceStarts(cwd, { operation: "park" });
+      yield* workflow.switchRef({ cwd, refName: "main" });
+      assert.equal(yield* park, "a workspace process started during inspection");
     }).pipe(
       Effect.provide(
         GitWorkflowService.layer.pipe(

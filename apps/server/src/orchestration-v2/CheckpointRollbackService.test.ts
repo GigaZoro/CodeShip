@@ -38,7 +38,11 @@ import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as GitWorkflow from "../git/GitWorkflowService.ts";
 import { encodeRequest, releaseFile } from "../workspace/worktreeReleaseReceipt.ts";
-import { withTurnStartReservation, withWorkspaceLease } from "../workspace/workspaceLease.ts";
+import {
+  observeWorkspaceStarts,
+  withTurnStartReservation,
+  withWorkspaceLease,
+} from "../workspace/workspaceLease.ts";
 import { ProviderWorkspaceMissingError } from "../provider/Errors.ts";
 import { resolveCodexRollbackTurnCount } from "./Adapters/CodexAdapterV2.ts";
 import * as CheckpointService from "./CheckpointService.ts";
@@ -648,6 +652,7 @@ it.effect.each([
       );
       yield* Effect.gen(function* () {
         const service = yield* CheckpointRollbackService.CheckpointRollbackServiceV2;
+        const park = yield* observeWorkspaceStarts(worktreePath, { operation: "park" });
         const rollback = yield* service
           .execute({ threadId, providerThreadId, checkpointId, scopeId, restoreFiles })
           .pipe(Effect.forkChild({ startImmediately: true }));
@@ -682,7 +687,12 @@ it.effect.each([
           calls,
           restoreFiles ? ["files", "turn start", "turn start"] : ["turn start"],
         );
-      }).pipe(Effect.provide(testLayer));
+        // Restoring files is a use of the checkout that a park observing it must see.
+        assert.equal(
+          yield* park,
+          restoreFiles ? "a workspace process started during inspection" : null,
+        );
+      }).pipe(Effect.scoped, Effect.provide(testLayer));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 

@@ -68,13 +68,10 @@ it.layer(layer)("ParkedWork", (it) => {
         assert.deepEqual(result, {
           status: "parked",
           sha: head,
-          ref: `refs/t3/parked/thread-one/${head.slice(0, 12)}`,
+          ref: `refs/t3/parked/thread-one/${head}`,
           handoff: "not-configured",
         });
-        assert.equal(
-          yield* git(["rev-parse", `refs/t3/parked/thread-one/${head.slice(0, 12)}`]),
-          head,
-        );
+        assert.equal(yield* git(["rev-parse", `refs/t3/parked/thread-one/${head}`]), head);
         assert.equal(yield* git(["status", "--porcelain=v1"]), before);
       }),
     ),
@@ -198,7 +195,7 @@ it.layer(layer)("ParkedWork", (it) => {
         yield* git(["branch", "other"]);
         yield* commit("b");
         const head = yield* git(["rev-parse", "HEAD"]);
-        const ref = `refs/t3/parked/thread-symbolic/${head.slice(0, 12)}`;
+        const ref = `refs/t3/parked/thread-symbolic/${head}`;
         yield* git(["symbolic-ref", ref, "refs/heads/other"]);
         const result = yield* parked.park(input("thread:symbolic"));
         assert.equal(result.status, "parked");

@@ -408,6 +408,18 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
     }).pipe(Effect.provide(layerServerSettings())),
   );
 
+  it.effect("never sends a client the parked-work handoff command", () =>
+    Effect.gen(function* () {
+      const settings = yield* decodeServerSettings({
+        sidebarAutoParkHandoffCommand: "tracker --token inline-secret",
+      });
+      assert.isNull(
+        ServerSettingsModule.redactServerSettingsForClient(settings, { secretReferences: true })
+          .sidebarAutoParkHandoffCommand,
+      );
+    }),
+  );
+
   it.effect("sends clients a known secret provider's config but never an unknown kind's", () =>
     Effect.gen(function* () {
       const settings = yield* decodeServerSettings({
