@@ -940,7 +940,8 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
                   NodeChildProcess.execFileSync("mkfifo", [releasePath]);
                   const args = [...input.args];
                   args[wrapperAt - 1] =
-                    'printf "ready\\n" > "${3%/*}/paused"; IFS= read -r go < "${3%/*}/release"\n' +
+                    // A reader is open before `paused` appears, so the release never finds the pipe unread.
+                    'exec 9<> "${3%/*}/release"; printf "ready\\n" > "${3%/*}/paused"; IFS= read -r go <&9; exec 9<&-\n' +
                     args[wrapperAt - 1];
                   return yield* agentScope.wrap({ ...input, args });
                 }),
