@@ -14,6 +14,7 @@ import {
   OrchestrationV2Command,
   type OrchestrationV2DelegatedReviewRequest,
   type OrchestrationV2ReviewSubject,
+  type OrchestrationV2Subagent,
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -34,7 +35,7 @@ import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
-import { REVIEW_VERDICT_SCHEMA, reviewRecordOf } from "./reviewRecord.ts";
+import { REVIEW_VERDICT_SCHEMA, reviewRecordOf, withReviewOutcome } from "./reviewRecord.ts";
 import { seedLiveParent as seedLiveParentThread } from "./testkit/LiveParentThread.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 
@@ -123,7 +124,7 @@ const endReviewerRun = (
   parent: Parent,
   key: string,
   ordinal: number,
-  status: "completed" | "failed" | "rolled_back",
+  status: "running" | "completed" | "failed" | "rolled_back",
 ) =>
   Effect.gen(function* () {
     const threadId = (yield* taskFor(parent, key)).childThreadId!;
@@ -150,7 +151,12 @@ const endReviewerRun = (
             runId: run.id,
             providerInstanceId: run.providerInstanceId,
             occurredAt: now,
-            payload: { ...run, status, completedAt: now },
+            payload: {
+              ...run,
+              status,
+              startedAt: run.startedAt ?? now,
+              completedAt: status === "running" ? null : now,
+            },
           },
         ],
       }),
@@ -301,7 +307,7 @@ const reviewerSays = (
   });
 
 /** What a local reviewer's `t3_submit_output` call leaves on its first run. */
-const submitVerdict = (parent: Parent, key: string, verdict: string) =>
+const submitVerdict = (parent: Parent, key: string, verdict: string, ordinal = 1) =>
   Effect.gen(function* () {
     const threadId = (yield* taskFor(parent, key)).childThreadId!;
     yield* Orchestrator.OrchestratorV2.use((orchestrator) =>
@@ -311,7 +317,7 @@ const submitVerdict = (parent: Parent, key: string, verdict: string) =>
           type: "run.output.submit",
           commandId: CommandId.make(`command:submit-verdict:${key}`),
           threadId,
-          runId: runs[0]!.id,
+          runId: runs.find((run) => run.ordinal === ordinal)!.id,
           value: { verdict },
         });
       }),
@@ -358,6 +364,35 @@ const editInstruction = (parent: Parent, key: string) =>
             },
           },
         ],
+      }),
+    );
+  });
+
+/** One more message sent to a local reviewer's thread, by the server or by a person. */
+const messageReviewer = (
+  parent: Parent,
+  key: string,
+  from: "server" | "person",
+  dispatchMode: "start_immediately" | "queue_after_active",
+) =>
+  Effect.gen(function* () {
+    const threadId = (yield* taskFor(parent, key)).childThreadId!;
+    return yield* Orchestrator.OrchestratorV2.use((orchestrator) =>
+      Effect.gen(function* () {
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          ...(from === "server"
+            ? { createdBy: "agent" as const, creationSource: "server" as const }
+            : { createdBy: "user" as const, creationSource: "web" as const }),
+          commandId: CommandId.make(`command:message-reviewer:${key}`),
+          threadId,
+          messageId: MessageId.make(`message:message-reviewer:${key}`),
+          text: "A command you left running has finished.",
+          attachments: [],
+          dispatchMode: { type: dispatchMode },
+        });
+        const { runs } = yield* orchestrator.getThreadProjection(threadId);
+        return { threadId, run: runs.toSorted((a, b) => b.ordinal - a.ordinal)[0]! };
       }),
     );
   });
@@ -412,6 +447,72 @@ it.layer(layerFor(SqlitePersistence.layerMemory))("delegated review rounds", (it
       ]);
       assert.deepEqual(yield* recordsFor(parent, { branch: "cs/another" }), []);
       assert.deepEqual(yield* recordsFor(parent, { head: "d".repeat(40) }), []);
+    }),
+  );
+
+  it.effect("ask a woken reviewer for the verdict again, and record what it submits", () =>
+    Effect.gen(function* () {
+      const parent = yield* seedLiveParent("review-record-woken");
+      const head = "8".repeat(40);
+      yield* requestLocalReview(parent, "woken", { head });
+      yield* reviewerSays(parent, "woken", "Waiting for the tests.");
+
+      const { run } = yield* messageReviewer(parent, "woken", "server", "queue_after_active");
+      assert.equal(run.ordinal, 2);
+      assert.deepEqual(run.outputSchema, REVIEW_VERDICT_SCHEMA);
+
+      yield* endReviewerRun(parent, "woken", 1, "completed");
+      yield* endReviewerRun(parent, "woken", 2, "running");
+      yield* submitVerdict(parent, "woken", "approved", 2);
+      yield* endReviewerRun(parent, "woken", 2, "completed");
+      yield* Orchestrator.OrchestratorV2.use((orchestrator) => orchestrator.recoverDelegatedTasks);
+
+      assert.deepEqual(
+        (yield* recordsFor(parent, { head })).map((record) => record.verdict),
+        ["approved"],
+      );
+    }),
+  );
+
+  it.effect("record the verdict when a message queued for the reviewer never reached it", () =>
+    Effect.gen(function* () {
+      const parent = yield* seedLiveParent("review-record-unsent");
+      const head = "7".repeat(40);
+      yield* requestLocalReview(parent, "unsent", { head });
+      const { threadId, run } = yield* messageReviewer(
+        parent,
+        "unsent",
+        "person",
+        "queue_after_active",
+      );
+      yield* Orchestrator.OrchestratorV2.use((orchestrator) =>
+        orchestrator.dispatch({
+          type: "queued-run.cancel",
+          commandId: CommandId.make("command:cancel-unsent"),
+          threadId,
+          runId: run.id,
+        }),
+      );
+      const reviewerRuns = yield* Orchestrator.OrchestratorV2.use((orchestrator) =>
+        orchestrator.getThreadProjection(threadId),
+      );
+      assert.deepInclude(
+        reviewerRuns.runs.find((candidate) => candidate.id === run.id)!,
+        {
+          status: "cancelled",
+          startedAt: null,
+        },
+      );
+
+      yield* reviewerSays(parent, "unsent", "Reviewed.");
+      yield* submitVerdict(parent, "unsent", "approved");
+      yield* endReviewerRun(parent, "unsent", 1, "completed");
+      yield* Orchestrator.OrchestratorV2.use((orchestrator) => orchestrator.recoverDelegatedTasks);
+
+      assert.deepEqual(
+        (yield* recordsFor(parent, { head })).map((record) => record.verdict),
+        ["approved"],
+      );
     }),
   );
 
@@ -561,6 +662,55 @@ it.layer(layerFor(SqlitePersistence.layerMemory))("delegated review rounds", (it
     }),
   );
 });
+
+it.effect("keeps a verdict when the server itself resumed the reviewer's failed run", () =>
+  Effect.gen(function* () {
+    const completedAt = yield* DateTime.now;
+    const message = (
+      id: string,
+      createdBy: "agent" | "user",
+      creationSource: "mcp" | "server",
+      text: string,
+    ) => ({
+      id: MessageId.make(id),
+      runId: RunId.make(`run:${id}`),
+      createdBy,
+      creationSource,
+      text,
+      attachments: [],
+    });
+    const outcomeWhen = (automatic: boolean) =>
+      withReviewOutcome(
+        {
+          prompt: "Review the diff.",
+          status: "completed",
+          completedAt,
+          review: { part: 1, round: 1, subject: { head: HEAD } },
+        } as unknown as OrchestrationV2Subagent,
+        {
+          messages: [
+            message("task", "agent", "mcp", "Review the diff."),
+            // As the network recovery worker signs its resume.
+            message("resume", "user", "server", "Continue where you left off."),
+          ],
+          runs: [
+            {
+              id: RunId.make("run:resume"),
+              status: "completed",
+              startedAt: completedAt,
+              userMessageId: MessageId.make("resume"),
+              ...(automatic ? { automaticContinuationOfRunId: RunId.make("run:task") } : {}),
+            },
+          ],
+          submitted: { verdict: "approved" },
+          reviewer: { driver, providerInstanceId: instanceId, model: "gpt-5.4" },
+        },
+      ).review?.outcome?.verdict;
+
+    assert.equal(outcomeWhen(true), "approved");
+    assert.isUndefined(outcomeWhen(false));
+  }),
+);
 
 it.effect("keeps the review count of a parent thread across a server restart", () =>
   Effect.gen(function* () {

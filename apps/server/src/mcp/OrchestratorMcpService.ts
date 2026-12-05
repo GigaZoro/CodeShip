@@ -4813,6 +4813,7 @@ const make = Effect.gen(function* () {
     }),
     admitDelegation: Effect.fn("OrchestratorMcpService.admitDelegation")(
       function* (callerScope, input) {
+        const review = yield* reviewRequest(input);
         yield* requireCapability(callerScope);
         const scope = yield* requireThreadScope(callerScope, "delegate_task");
         // Refuse before receipt reuse or peer forwarding can turn a restricted request into ordinary work.
@@ -4849,18 +4850,6 @@ const make = Effect.gen(function* () {
             subagentIds: declaredBy ? [...taskIds, declaredBy] : taskIds,
           })
           .pipe(Effect.mapError(threadManagementFailure));
-        // A workflow participant's role comes from its declaration; every review check reads it.
-        if (input.role === undefined && input.workflowParticipation) {
-          const declaration =
-            input.workflowParticipation.rounds ??
-            parent.subagents.find((task) => task.id === declaredBy)?.workflowParticipation?.rounds;
-          const role =
-            parent.subagents.find((task) => taskIds.includes(task.id))?.workflowRole ??
-            (declaration &&
-              workflowParticipant(declaration, input.workflowParticipation.participant)?.role);
-          if (role !== undefined) input = { ...input, role };
-        }
-        const review = yield* reviewRequest(input);
         if (
           input.role === "review" &&
           parent.thread.lineage?.relationshipToParent === "subagent" &&
@@ -5081,6 +5070,16 @@ const make = Effect.gen(function* () {
               deltaNote = reviewDeltaNote(previous.decision, previous.reviewed, checkout.head);
             }
           }
+        }
+        if (input.role === undefined && input.workflowParticipation) {
+          const declaration =
+            input.workflowParticipation.rounds ??
+            parent.subagents.find((task) => task.id === declaredBy)?.workflowParticipation?.rounds;
+          const role =
+            original?.workflowRole ??
+            (declaration &&
+              workflowParticipant(declaration, input.workflowParticipation.participant)?.role);
+          if (role !== undefined) input = { ...input, role };
         }
         const delegateToEnvironment = (environmentId: EnvironmentId) =>
           remoteDelegation
@@ -5666,7 +5665,7 @@ const make = Effect.gen(function* () {
                   // A branch can move before the checkout is made; the reviewed commit cannot.
                   ...(subject === undefined
                     ? { baseRef: siblingBaseRef }
-                    : { baseRef: subject.head, siblingBaseRef, requireHeadAtBase: true }),
+                    : { baseRef: subject.head, siblingBaseRef }),
                   startFromOrigin: false,
                 };
               }

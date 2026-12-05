@@ -691,6 +691,8 @@ function makeLocalCommandHarness(input: {
   readonly limitsReadFailure?: boolean;
   /** The thread is a delegated task's child. */
   readonly delegatedChild?: boolean;
+  /** The thread is a delegated review pinned to this commit, and the run owes its verdict. */
+  readonly pinnedReviewHead?: string;
   /** The thread is an assignment-isolated review. */
   readonly reviewAssignment?: boolean;
   /** A restart cut this run before its provider turn was recorded, and it starts again. */
@@ -716,8 +718,10 @@ function makeLocalCommandHarness(input: {
   const newInstanceId = ProviderInstanceId.make("codex-personal");
   const checkpointScopeId = CheckpointScopeId.make("scope-native-account-command");
   const messageId = MessageId.make("message-native-account-command");
+  const reviewTaskId = NodeId.make("review-task");
   const run: OrchestrationV2ThreadProjection["runs"][number] = {
     ...(input.manualContinuation ? { manualContinuationOfRunId: RunId.make("stopped-run") } : {}),
+    ...(input.pinnedReviewHead === undefined ? {} : { outputSchema: { type: "object" } }),
     id: runId,
     threadId,
     ordinal: 2,
@@ -790,6 +794,9 @@ function makeLocalCommandHarness(input: {
           }
         : { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
       ...(input.reviewAssignment ? { reviewAssignment: { handle: "assignment-1" } } : {}),
+      ...(input.pinnedReviewHead === undefined
+        ? {}
+        : { forkedFrom: { type: "node", nodeId: reviewTaskId } }),
     } as OrchestrationV2ThreadProjection["thread"],
     runs: [
       ...(input.previousNativeSession
@@ -1574,7 +1581,18 @@ function makeLocalCommandHarness(input: {
     Effect.succeed({} as never),
   );
   const getThreadRecords = vi.fn<ProjectionStore.ProjectionStoreV2Shape["getThreadRecords"]>((id) =>
-    Effect.succeed(id === parentThreadId ? parentRecords : projection),
+    Effect.succeed(
+      input.pinnedReviewHead !== undefined && id === ThreadId.make("thread-parent")
+        ? ({
+            ...parentRecords,
+            subagents: [
+              { id: reviewTaskId, review: { subject: { head: input.pinnedReviewHead } } },
+            ],
+          } as never)
+        : id === parentThreadId
+          ? parentRecords
+          : projection,
+    ),
   );
   const prepareProviderHandoff = vi.fn<
     ContextHandoffService.ContextHandoffServiceV2["Service"]["prepareProviderHandoff"]
@@ -8488,4 +8506,53 @@ effectIt.effect(
       expect(harness.openedInstances).toEqual([accountA]);
       expect(harness.startedTurns).toEqual([]);
     }),
+);
+
+const pinnedHead = "a".repeat(40);
+
+effectIt.effect.each([
+  { label: "a checkout at another commit", worktreePath: "/tmp/review", head: "b".repeat(40) },
+  { label: "no checkout of its own", worktreePath: undefined, head: pinnedHead },
+] as const)("never starts a pinned reviewer with $label", ({ worktreePath, head }) =>
+  Effect.gen(function* () {
+    const harness = makeLocalCommandHarness({
+      text: "Review the commit",
+      nativeTurn: true,
+      delegatedChild: true,
+      pinnedReviewHead: pinnedHead,
+      ...(worktreePath === undefined ? {} : { worktreePath }),
+      gitWorkflowMock: {
+        currentBranch: () => Effect.succeed("feature/restore"),
+        resolveCommit: () => Effect.succeed({ commitSha: head }),
+      },
+    });
+
+    yield* harness.start;
+
+    expect(harness.open).not.toHaveBeenCalled();
+    expect(harness.startRootRun).not.toHaveBeenCalled();
+    expect(harness.settledRuns).toEqual(["failed"]);
+  }),
+);
+
+effectIt.effect("starts a pinned reviewer whose checkout is at the commit", () =>
+  Effect.gen(function* () {
+    const resolveCommit = vi.fn(() => Effect.succeed({ commitSha: pinnedHead }));
+    const harness = makeLocalCommandHarness({
+      text: "Review the commit",
+      nativeTurn: true,
+      delegatedChild: true,
+      pinnedReviewHead: pinnedHead,
+      worktreePath: "/tmp/review",
+      gitWorkflowMock: {
+        currentBranch: () => Effect.succeed("feature/restore"),
+        resolveCommit,
+      },
+    });
+
+    yield* harness.start;
+
+    expect(resolveCommit).toHaveBeenCalledWith({ cwd: "/tmp/review", revision: "HEAD" });
+    expect(harness.startRootRun).toHaveBeenCalledTimes(1);
+  }),
 );

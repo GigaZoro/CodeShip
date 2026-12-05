@@ -273,7 +273,7 @@ import {
   type OlderSettledThreadsQuery,
   type ShellSnapshotOptions,
 } from "./ProjectionStore.ts";
-import { REVIEW_VERDICT_SCHEMA, withReviewOutcome } from "./reviewRecord.ts";
+import { isServerPrompt, REVIEW_VERDICT_SCHEMA, withReviewOutcome } from "./reviewRecord.ts";
 import { ProviderAdapterRegistryV2 } from "./ProviderAdapterRegistry.ts";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
@@ -10065,12 +10065,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     const freshContext = command.freshContext === true;
     // A result is asked of one whole turn, so a send that declares one never joins a running turn.
-    // A run that continues one cut short still owes that run's result.
-    const outputSchema =
-      command.outputSchema ??
-      (continuedRunId === undefined
-        ? undefined
-        : projection.runs.find((run) => run.id === continuedRunId)?.outputSchema);
+    // A run that continues one cut short still owes that run's result, and so does a wake of a
+    // delegated task, whose result is read from its last run.
+    const owingRun =
+      continuedRunId !== undefined
+        ? projection.runs.find((run) => run.id === continuedRunId)
+        : projection.thread.lineage.relationshipToParent === "subagent" &&
+            isServerPrompt({ ...command, createdBy: command.createdBy ?? "user" })
+          ? projection.runs.toSorted((a, b) => b.ordinal - a.ordinal)[0]
+          : undefined;
+    const outputSchema = command.outputSchema ?? owingRun?.outputSchema;
     const schemaProblem =
       command.outputSchema === undefined
         ? null
@@ -12627,7 +12631,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         });
       }
       const placed = yield* reviewRound(command);
-      const review = placed === undefined ? undefined : { ...placed, ...command.reviewEvidence };
+      // Only a pinned reviewer's verdict is recorded, and a provider command takes no request.
+      const asksVerdict =
+        command.reviewEvidence?.subject !== undefined &&
+        outputRequestProblem(REVIEW_VERDICT_SCHEMA, { text: command.task }) === null;
+      const review =
+        placed === undefined || command.reviewEvidence === undefined
+          ? placed
+          : {
+              ...placed,
+              serverNote: command.reviewEvidence.serverNote,
+              ...(asksVerdict ? { subject: command.reviewEvidence.subject } : {}),
+            };
 
       const targetAdapter = yield* providerAdapters.get(command.modelSelection.instanceId).pipe(
         Effect.mapError(
@@ -12825,11 +12840,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           command.workspaceStrategy === undefined
             ? { type: "start_immediately" }
             : { type: "defer_start", workspaceStrategy: command.workspaceStrategy },
-        // Only a pinned reviewer's verdict is recorded. A provider command takes no request.
-        ...(command.reviewEvidence?.subject === undefined ||
-        outputRequestProblem(REVIEW_VERDICT_SCHEMA, { text: command.task }) !== null
-          ? {}
-          : { outputSchema: REVIEW_VERDICT_SCHEMA }),
+        ...(asksVerdict ? { outputSchema: REVIEW_VERDICT_SCHEMA } : {}),
       } satisfies Extract<OrchestrationV2ServerCommand, { readonly type: "message.dispatch" }>;
       // `mode: "wait"` children (`completionWake: "settled_only"`) block an already-running parent
       // turn, so they must run even while draining. `mode: "async"` children queue until drain clears.
@@ -19415,15 +19426,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             }
           : {}),
       };
-      const instructions =
+      const told =
         task.review?.subject === undefined
-          ? []
-          : (yield* projectionStore.getThreadRecords(childThreadId, ["messages"], {
+          ? { messages: [], runs: [] }
+          : yield* projectionStore.getThreadRecords(childThreadId, ["messages", "runs"], {
               messageRoles: ["user"],
-            })).messages;
+            });
       const updatedTask = withReviewOutcome(ended, {
-        instructions,
-        instructionId: childRun.userMessageId,
+        messages: told.messages,
+        // This command's own run changes are not stored yet.
+        runs: [...told.runs, ...childProjection.runs],
         submitted: childRun.output?.value,
         // The run that answered, which a failover can move off the account the task asked for.
         reviewer: {

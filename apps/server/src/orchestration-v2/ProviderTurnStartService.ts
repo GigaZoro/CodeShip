@@ -215,6 +215,16 @@ class WorktreeRecreateNoBaseError extends Schema.TaggedError<WorktreeRecreateNoB
   }
 }
 
+class ReviewCheckoutError extends Schema.TaggedError<ReviewCheckoutError>()("ReviewCheckoutError", {
+  required: Schema.String,
+  found: Schema.NullOr(Schema.String),
+}) {
+  override get message(): string {
+    const found = this.found === null ? "has no checkout of its own" : `is at ${this.found}`;
+    return `This review is pinned to commit ${this.required}, but the reviewer ${found}.`;
+  }
+}
+
 class ReadOnlyWorktreeRecoveryError extends Schema.TaggedError<ReadOnlyWorktreeRecoveryError>()(
   "ReadOnlyWorktreeRecoveryError",
   {},
@@ -2171,6 +2181,44 @@ export const layer: Layer.Layer<
       if (recreated !== undefined) {
         // Opening the setup terminal takes its own workspace lease.
         return runPlainWorktreeSetup(recreated);
+      }
+      // Every start passes here, whatever prepared, released or recreated the checkout.
+      const { lineage, forkedFrom } = projection.thread;
+      if (
+        run.outputSchema !== undefined &&
+        lineage.relationshipToParent === "subagent" &&
+        lineage.parentThreadId !== null &&
+        forkedFrom?.type === "node"
+      ) {
+        const verified = yield* Effect.result(
+          Effect.gen(function* () {
+            const taskId = run.delegatedTaskId ?? forkedFrom.nodeId;
+            const parent = yield* projectionStore.getThreadRecords(
+              lineage.parentThreadId!,
+              ["subagents"],
+              { subagentIds: [taskId] },
+            );
+            const required = parent.subagents.find((task) => task.id === taskId)?.review?.subject
+              ?.head;
+            if (required === undefined) return;
+            const cwd = projection.thread.worktreePath;
+            const found =
+              cwd === null
+                ? null
+                : (yield* gitWorkflow.resolveCommit({ cwd, revision: "HEAD" })).commitSha;
+            if (found !== required) return yield* new ReviewCheckoutError({ required, found });
+          }),
+        );
+        if (verified._tag === "Failure") {
+          if (retriesLater(verified.failure)) return yield* verified.failure;
+          yield* settleStartFailure({
+            signal: "review-checkout-mismatch",
+            title: "Review checkout is not at the pinned commit",
+            error: verified.failure,
+            message: verified.failure.message,
+          });
+          return;
+        }
       }
       const selectInheritedBackgroundItems = (
         current: ProjectionStore.ProjectionRuntimeRecoveryState,

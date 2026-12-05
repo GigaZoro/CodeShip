@@ -992,8 +992,6 @@ export const OrchestrationV2ThreadLaunchWorkspaceStrategy = Schema.Union([
     baseRef: GitRefName,
     /** The branch a project's other repositories start from, when `baseRef` is a commit. */
     siblingBaseRef: Schema.optional(GitRefName),
-    /** `baseRef` is a commit: preparation fails unless the checkout the agent gets is at it. */
-    requireHeadAtBase: Schema.optional(Schema.Boolean),
     branch: Schema.optional(GitRefName),
     startFromOrigin: Schema.optional(Schema.Boolean),
     repositories: Schema.optional(

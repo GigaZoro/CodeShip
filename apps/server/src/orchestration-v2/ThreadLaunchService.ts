@@ -163,11 +163,7 @@ type PreparationInput = Pick<
   ThreadLaunchInput,
   "commandId" | "projectId" | "workspaceStrategy" | "initialMessage" | "linkOrigin"
 > & {
-  readonly reusedWorktree?: {
-    readonly baseRef: string;
-    /** The commit the checkout must still be at, from the strategy that made it. */
-    readonly requiredHead?: string | undefined;
-  };
+  readonly reusedWorktree?: { readonly baseRef: string };
   /** Set when an agent asked for this run, with the thread it asked from if it has one. */
   readonly askedByAgent?: { readonly threadId: ThreadId | undefined };
 };
@@ -1332,25 +1328,6 @@ const make = Effect.gen(function* () {
       }
       // The agent must start on the branch name the thread will show.
       if (branchRename !== null) yield* Fiber.join(branchRename);
-      // Checked on the checkout itself: a fallback base or a project's layout command picks its own.
-      const requiredHead =
-        input.workspaceStrategy.type === "worktree"
-          ? input.workspaceStrategy.requireHeadAtBase === true
-            ? input.workspaceStrategy.baseRef
-            : undefined
-          : reused?.requiredHead;
-      if (requiredHead !== undefined && worktreePath !== null) {
-        const { commitSha } = yield* git
-          .resolveCommit({ cwd: worktreePath, revision: "HEAD" })
-          .pipe(Effect.mapError(mapError(input, "provision-worktree", threadId)));
-        if (commitSha !== requiredHead) {
-          return yield* mapError(
-            input,
-            "provision-worktree",
-            threadId,
-          )(`The checkout is at ${commitSha}, not the required commit ${requiredHead}.`);
-        }
-      }
       yield* setupTracker.markUncancellable(threadId);
       yield* setupTracker.stageStatus(threadId, "agent", "running");
       yield* Effect.gen(function* () {
@@ -2069,12 +2046,7 @@ const make = Effect.gen(function* () {
               worktreePath: thread.worktreePath,
               branch: thread.branch,
             },
-            reusedWorktree: {
-              baseRef: workspacePreparation.baseRef,
-              ...(workspacePreparation.requireHeadAtBase === true
-                ? { requiredHead: workspacePreparation.baseRef }
-                : {}),
-            },
+            reusedWorktree: { baseRef: workspacePreparation.baseRef },
           }
         : null;
     return yield* schedulePreparation(

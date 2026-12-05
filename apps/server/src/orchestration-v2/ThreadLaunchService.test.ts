@@ -2445,7 +2445,6 @@ const withRealGitRepo = <A, E, R>(
         ...options,
         git: {
           resolveWorktreeBaseRemote: (input) => git.resolveWorktreeBaseRemote({ ...input, cwd }),
-          resolveCommit: git.resolveCommit,
           resolvePrimaryRemoteName: () => git.resolvePrimaryRemoteName(cwd),
           resolveDefaultBranchName: (_cwd, remoteName) =>
             git.resolveDefaultBranchName(cwd, remoteName),
@@ -2499,29 +2498,6 @@ it.effect("re-bases a stored base that no longer exists on the remote default br
       // Tasks saved before the base followed the default branch still record "main".
       yield* launchFromBase(harness(), "main");
       assert.equal((yield* command(worktreePath, ["rev-parse", "HEAD"])).stdout.trim(), remoteHead);
-    }),
-  ),
-);
-
-it.effect("starts no agent on a fallback base when the launch requires its commit", () =>
-  withRealGitRepo(({ cwd, command, harness }) =>
-    Effect.gen(function* () {
-      yield* command(cwd, ["commit", "--allow-empty", "-m", "initial"]);
-      const gone = "f".repeat(40);
-      const { layer } = harness();
-      yield* Effect.gen(function* () {
-        const launches = yield* ThreadLaunch.ThreadLaunchService;
-        const launched = yield* launches.launch(
-          launchInput({
-            command: "command:launch:pinned-base",
-            thread: "thread:launch:pinned-base",
-            message: "Review the commit",
-            workspace: { type: "worktree", baseRef: gone, requireHeadAtBase: true },
-          }),
-        );
-        const projection = yield* preparationSettled(launched.threadId);
-        assert.equal(projection.runs[0]?.status, "failed");
-      }).pipe(Effect.provide(layer));
     }),
   ),
 );
@@ -4193,14 +4169,8 @@ it.effect("cancels tracked setup before provider work is released", () =>
 const withLayoutProject = <A, E>(
   test: (context: {
     readonly ran: Effect.Effect<string>;
-    /** The project's repository. */
-    readonly shop: string;
     readonly harness: ReturnType<typeof makeHarness>;
-  }) => Effect.Effect<
-    A,
-    E,
-    Layer.Success<ReturnType<typeof makeHarness>["layer"]> | GitVcsDriver.GitVcsDriver
-  >,
+  }) => Effect.Effect<A, E, Layer.Success<ReturnType<typeof makeHarness>["layer"]>>,
   options: Omit<HarnessOptions, "taskFolders"> = {},
 ) => {
   const state: TaskFoldersTestState = { workspaceRoot: "/unset", trackedFolders: [], thread: null };
@@ -4245,7 +4215,6 @@ const withLayoutProject = <A, E>(
       // The one service the approval was recorded with, not a second one with its own records.
       const harness = makeHarness({
         ...options,
-        git: { resolveCommit: git.resolveCommit, ...options.git },
         taskFolders: Layer.succeed(TaskFolders.TaskFolders, yield* TaskFolders.TaskFolders),
       });
       return yield* test({
@@ -4253,47 +4222,11 @@ const withLayoutProject = <A, E>(
           Effect.map((content) => content.replaceAll("\r\n", "\n")),
           Effect.orElseSucceed(() => ""),
         ),
-        shop,
         harness,
       }).pipe(Effect.provide(harness.layer));
     }).pipe(Effect.provide(layerTaskFolders));
   }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, layerGit)), Effect.scoped);
 };
-
-it.live("starts no agent on a layout command's checkout of another commit", () =>
-  withLayoutProject(({ shop }) =>
-    Effect.gen(function* () {
-      const launches = yield* ThreadLaunch.ThreadLaunchService;
-      const git = yield* GitVcsDriver.GitVcsDriver;
-      const { commitSha } = yield* git.resolveCommit({ cwd: shop, revision: "HEAD" });
-      const launch = Effect.fnUntraced(function* (name: string) {
-        const launched = yield* launches.launch(
-          launchInput({
-            command: `launch:${name}`,
-            thread: `thread:${name}`,
-            message: "Review the commit",
-            workspace: {
-              type: "worktree",
-              baseRef: commitSha,
-              requireHeadAtBase: true,
-              branch: `feature/${name}`,
-            },
-          }),
-        );
-        return yield* preparationSettled(launched.threadId);
-      });
-
-      assert.equal((yield* launch("pinned")).runs[0]?.status, "starting");
-      // The project moved on after the commit was read, and its command follows the project.
-      yield* git.execute({
-        operation: "launch-test",
-        cwd: shop,
-        args: ["commit", "--allow-empty", "-m", "moved on"],
-      });
-      assert.equal((yield* launch("moved")).runs[0]?.status, "failed");
-    }),
-  ),
-);
 
 it.live(
   "a thread started through a link below full access gets no worktree from a project's layout command",

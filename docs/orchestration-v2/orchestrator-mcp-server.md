@@ -85,14 +85,17 @@ reviewer's thread is not a round of its own.
 
 A completed review task can leave its verdict as a server object, so an approval can be read after
 the chat moved on. A rebase or landing gate trusts it, so a record exists only when the server knows
-what the reviewer saw and what answered: a `role: "review"` task in this environment and project
-with `isolation: "worktree"`, whose checkout the server creates at the asking thread's HEAD (commits
-only, so uncommitted edits are not covered; preparation fails unless the reviewer's checkout ends up
-at that commit), and whose answering run was given that task, unedited and alone. A shared,
-assignment-isolated, linked-environment or foreign-project review, an edited, follow-up or steering
-message, and a failed or cancelled run record nothing. The record keeps HEAD, where it left the
-default branch, its tree, the branch and the account and model that ran, written in the event that
-completes the task. Only the delegation tool can pin that commit: a client's command cannot.
+what the reviewer saw and what answered: a task whose call passed `role: "review"` (a role declared
+only by a workflow records nothing), in this environment and project, with `isolation: "worktree"`.
+The server creates that checkout at the asking thread's HEAD (commits only, so uncommitted edits are
+not covered), and every provider turn that owes the verdict starts only while the reviewer's own
+checkout is at that commit, however it was prepared, released or recreated. The reviewer's thread
+must have been told nothing but the task, unedited; the server's own wakes and resumes, and a queued
+message cancelled before delivery, tell it nothing. A shared, assignment-isolated,
+linked-environment or foreign-project review, an edited, follow-up or steering message, and a failed
+or cancelled run record nothing. The record keeps HEAD, where it left the default branch, its tree,
+the branch and the account and model that ran, written in the event that completes the task. Only
+the delegation tool can pin that commit: a client's command cannot.
 
 The verdict is data, never read from the report: the server asks a pinned reviewer's run for
 `approved`, `changes_required` or `blocked` through `t3_submit_output`. A run that completes without

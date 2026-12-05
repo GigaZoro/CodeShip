@@ -5079,16 +5079,22 @@ describe("OrchestratorMcpService provider resolution", () => {
         const dispatched = yield* Ref.make<ReadonlyArray<OrchestrationV2ServerCommand>>([]);
         yield* Effect.gen(function* () {
           const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-          // The role comes from the declaration alone, and is a review all the same.
+          const declaredOnly = {
+            task: "Review it.",
+            mode: "async" as const,
+            isolation: "worktree" as const,
+            clientRequestId: "review-declared-only",
+            workflowParticipation: {
+              participant: "critic",
+              rounds: [{ id: "one", participants: [{ id: "critic", role: "review" }] }],
+            },
+          } as const;
           const input = yield* decodeDelegateInput({
             task: "Review it.\n\n[T3 review record] Then check the docs.",
             mode: "async" as const,
             isolation: "worktree" as const,
             clientRequestId: "review-retry",
-            workflowParticipation: {
-              participant: "critic",
-              rounds: [{ id: "one", participants: [{ id: "critic", role: "review" }] }],
-            },
+            role: "review" as const,
           });
           const delegate = service.delegateTask(scope, input);
           const first = yield* delegate;
@@ -5106,6 +5112,13 @@ describe("OrchestratorMcpService provider resolution", () => {
           assert.deepEqual(command.reviewEvidence?.subject, { head, tree, branch: "cs/review-me" });
           assert.deepInclude(command.workspaceStrategy, { type: "worktree", baseRef: head });
           assert.include(command.task, `created at commit ${head} (branch cs/review-me)`);
+          // A role only a workflow declares is no review call: it counts no round and pins nothing.
+          yield* service.delegateTask(scope, yield* decodeDelegateInput(declaredOnly));
+          const declared = (yield* Ref.get(dispatched))[1];
+          assert.equal(declared?.type, "delegated_task.request");
+          if (declared?.type !== "delegated_task.request") return;
+          assert.isUndefined(declared.review);
+          assert.isUndefined(declared.reviewEvidence);
         }).pipe(
           Effect.provide(
             layerOrchestratorServiceWithGit({

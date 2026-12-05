@@ -1,6 +1,7 @@
 import type {
   OrchestrationV2ConversationMessage,
   OrchestrationV2ReviewOutcome,
+  OrchestrationV2Run,
   OrchestrationV2Subagent,
 } from "@t3tools/contracts/orchestrationV2";
 import type { OrchestratorMcpReviewRecord } from "@t3tools/contracts/orchestratorMcp";
@@ -22,15 +23,40 @@ const decodeSubmission = Schema.decodeUnknownOption(
   Schema.Struct({ verdict: Schema.Literals(SUBMITTED_VERDICTS) }),
 );
 
-/** How a completed reviewer answered: what it was told, and what the answering run submitted. */
+type ThreadMessage = Pick<
+  OrchestrationV2ConversationMessage,
+  | "id"
+  | "runId"
+  | "createdBy"
+  | "creationSource"
+  | "scheduledTaskId"
+  | "text"
+  | "attachments"
+  | "context"
+>;
+
+/** A prompt the server wrote itself, such as a restart continuation or a wake: it asks nothing new. */
+export function isServerPrompt(
+  message: Pick<ThreadMessage, "createdBy" | "creationSource" | "scheduledTaskId">,
+): boolean {
+  if (message.createdBy === "system") return true;
+  // A person's answer is relayed by the server too, and a scheduled prompt is someone's words.
+  return (
+    message.createdBy === "agent" &&
+    message.creationSource === "server" &&
+    message.scheduledTaskId === undefined
+  );
+}
+
+/** How a completed reviewer answered: what its thread was told, and what the result run submitted. */
 export interface ReviewAnswer {
-  readonly instructions: ReadonlyArray<
+  readonly messages: ReadonlyArray<ThreadMessage>;
+  readonly runs: ReadonlyArray<
     Pick<
-      OrchestrationV2ConversationMessage,
-      "id" | "createdBy" | "text" | "attachments" | "context"
+      OrchestrationV2Run,
+      "id" | "status" | "startedAt" | "userMessageId" | "automaticContinuationOfRunId"
     >
   >;
-  readonly instructionId: OrchestrationV2ConversationMessage["id"];
   /** The value the run gave `t3_submit_output`, absent when it gave none. */
   readonly submitted: unknown;
   readonly reviewer: OrchestrationV2ReviewOutcome["reviewer"];
@@ -38,8 +64,8 @@ export interface ReviewAnswer {
 
 /**
  * A review task with its answer judged, in the write that ends it. A verdict is recorded only for a
- * pinned commit, from the run that answered the task's own unedited instruction; a task that ends
- * any other way drops an earlier one.
+ * pinned commit, from a thread that was given nothing but the task's own unedited instruction; a
+ * task that ends any other way drops an earlier one.
  */
 export function withReviewOutcome(
   task: OrchestrationV2Subagent,
@@ -47,14 +73,30 @@ export function withReviewOutcome(
 ): OrchestrationV2Subagent {
   if (task.review === undefined) return task;
   const { outcome: _outcome, ...review } = task.review;
-  const asked = answer?.instructions.filter((message) => message.createdBy !== "system");
+  // A queued message cancelled before its run started never reached the reviewer.
+  const undelivered = new Set(
+    answer?.runs
+      .filter((run) => run.status === "cancelled" && run.startedAt === null)
+      .map((run) => run.id),
+  );
+  // The server's own resume of a failed run is signed like a person's message.
+  const resumes = new Set(
+    answer?.runs
+      .filter((run) => run.automaticContinuationOfRunId !== undefined)
+      .map((run) => run.userMessageId),
+  );
+  const asked = answer?.messages.filter(
+    (message) =>
+      !isServerPrompt(message) &&
+      !resumes.has(message.id) &&
+      (message.runId === null || !undelivered.has(message.runId)),
+  );
   const instruction = asked?.length === 1 ? asked[0] : undefined;
   if (
     task.status !== "completed" ||
     review.subject === undefined ||
     answer === undefined ||
     instruction === undefined ||
-    instruction.id !== answer.instructionId ||
     instruction.text !== task.prompt ||
     instruction.attachments.length > 0 ||
     instruction.context !== undefined
