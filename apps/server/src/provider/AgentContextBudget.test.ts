@@ -1,3 +1,5 @@
+import * as NodeFS from "node:fs";
+
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -244,6 +246,8 @@ it.effect("agent context on every platform matches the committed budget", () =>
       "macOS registers Linux's tools; give it its own budget value if that changes.",
     ).toBe(linux);
     const measured = {
+      agentsMdBytes: NodeFS.readFileSync(new URL("../../../../AGENTS.md", import.meta.url))
+        .byteLength,
       claudeSystemAppendBytes: utf8Bytes(claudeSystemAppend()),
       codexAdditionalContextBytes: utf8Bytes(codexAdditionalContext()),
       mcpToolListJsonBytes: utf8Bytes(linux),
