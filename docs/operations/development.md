@@ -144,6 +144,8 @@ on Windows for every push to `main`, because the push gate runs it only on the m
 `check:changed` runs only the tests a change selects, so
 [windows-suite-fork.yml](../../.github/workflows/windows-suite-fork.yml) also runs every package's
 tests on Windows after each push to `main`, which catches a test that a landing left red there.
+A red run of either on `main` starts a fix chat: Machine health on the release host reports it as
+`windows_check` (the `windows-check` command of the machine-health skill in `agent-config`).
 After landing, the ship skill and the upstream sync run
 `node .github/scripts/windows-check.cjs <commit>`, which waits for that commit's windows-check-fork.yml
 run and exits 3 with its failures when it does not pass. Without a token GitHub shows no runs of a private fork, so
