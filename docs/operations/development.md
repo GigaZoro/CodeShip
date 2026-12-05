@@ -147,6 +147,13 @@ on Windows for every push to `main`, because the push gate runs it only on the m
 `check:changed` runs only the tests a change selects, so
 [windows-suite-fork.yml](../../.github/workflows/windows-suite-fork.yml) also runs every package's
 tests on Windows after each push to `main`, which catches a test that a landing left red there.
+For a change to desktop packaging, the same run also calls
+[desktop-package-fork.yml](../../.github/workflows/desktop-package-fork.yml), which stages, packages
+and verifies the unsigned Linux (AppImage and deb) and Windows (nsis) apps as a release builds them,
+so a file a package target adds to the app fails the landing instead of the release.
+[desktop-package-changes.cjs](../../.github/scripts/desktop-package-changes.cjs) lists what counts as
+packaging; a Windows host dispatches the pre-push run only for those changes. The workflow also runs
+by itself on other branch pushes and on pull requests from forks.
 After landing, the ship skill and the upstream sync run
 `node .github/scripts/windows-check.cjs <commit>`, which waits for that commit's windows-check-fork.yml
 run and exits 3 with its failures when it does not pass. Without a token GitHub shows no runs of a private fork, so

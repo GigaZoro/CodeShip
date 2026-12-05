@@ -28,6 +28,18 @@ permissions:
   contents: read
 
 jobs:
+  # The unsigned Linux and Windows desktop package run, for a change to desktop packaging. It is a job of this run so
+  # that the landing waits for it too.
+  desktop_package:
+    name: Desktop package
+    uses: ./.github/workflows/desktop-package-fork.yml
+    permissions:
+      actions: read
+      contents: read
+    with:
+      ref: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.sha }}
+      base: ${{ github.event_name == 'workflow_dispatch' && inputs.base || github.event.before }}
+
   check:
     name: Windows ${{ matrix.part }}
     strategy:

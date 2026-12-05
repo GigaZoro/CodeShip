@@ -1,0 +1,130 @@
+name: Desktop package check (fork)
+
+# Runs the release's split desktop build (stage -> package -> verifySignedAppAgainstManifest) unsigned on a real
+# electron-builder layout, before main. What a package target adds to the unpacked app (Windows' elevate.exe, the
+# deb's package-type) shows only there, and a release was the first to run it. The desktop jobs are release-fork.yml's
+# own calls without `secrets`; scripts/desktop-package-workflow.test.ts keeps them that way.
+#
+# windows-check-fork.yml calls it, so the landing waits for it and every push to main runs it again. Other branch
+# pushes and pull requests from forks run it directly. desktop-package-changes.cjs decides whether anything builds.
+# GitHub-hosted runners cost nothing for a public repository.
+
+on:
+  push:
+    branches-ignore: [main, "landing-win-check/**"]
+  pull_request:
+  workflow_call:
+    inputs:
+      ref:
+        description: Commit to build
+        required: true
+        type: string
+      base:
+        description: Commit the changes are compared against
+        required: true
+        type: string
+
+permissions:
+  # The Windows build reads this run's artifact list to wait for the Linux CLI archive.
+  actions: read
+  contents: read
+
+jobs:
+  changes:
+    name: Desktop packaging changes
+    # A pull request from a branch of this repository was checked by that branch's push.
+    if: >-
+      github.repository != 'pingdotgg/t3code' &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      run: ${{ steps.changes.outputs.run }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          fetch-depth: 0
+          sparse-checkout: /.github/scripts/
+          sparse-checkout-cone-mode: false
+
+      - id: changes
+        name: Compare desktop packaging paths
+        env:
+          BASE: ${{ inputs.base || github.event.pull_request.base.sha || format('origin/{0}', github.event.repository.default_branch) }}
+        run: node .github/scripts/desktop-package-changes.cjs "$BASE"
+
+  bundle:
+    name: Build JS bundle
+    needs: [changes]
+    if: needs.changes.outputs.run == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          sparse-checkout: |
+            /*
+            !/.repos/
+          sparse-checkout-cone-mode: false
+
+      - uses: ./.github/actions/build-js-bundle
+        with:
+          version: "2000.101.1"
+          retention-days: "1"
+
+  # The Windows job waits for a job named "Build Linux x64" and embeds its CLI archive as the WSL runtime.
+  desktop_linux_x64:
+    name: Desktop Linux x64
+    needs: [bundle]
+    uses: ./.github/workflows/release-desktop.yml
+    with:
+      version: "2000.101.1"
+      ref: ${{ inputs.ref || github.sha }}
+      release_channel: stable
+      relay_client_tracing: false
+      clerk_publishable_key: ""
+      clerk_jwt_template: ""
+      clerk_cli_oauth_client_id: ""
+      relay_url: ""
+      save_pnpm_store: false
+      save_staged_cache: false
+      retention_days: 1
+      label: Linux x64
+      runner: ubuntu-24.04
+      platform: linux
+      target: AppImage
+      arch: x64
+      rust_target: x86_64-unknown-linux-gnu
+      resource_key: linux-x64
+      cli_archive: true
+      timeout_minutes: 60
+
+  desktop_win_x64:
+    name: Desktop Windows x64
+    needs: [bundle]
+    uses: ./.github/workflows/release-desktop.yml
+    with:
+      version: "2000.101.1"
+      ref: ${{ inputs.ref || github.sha }}
+      release_channel: stable
+      relay_client_tracing: false
+      clerk_publishable_key: ""
+      clerk_jwt_template: ""
+      clerk_cli_oauth_client_id: ""
+      relay_url: ""
+      save_pnpm_store: false
+      save_staged_cache: false
+      retention_days: 1
+      label: Windows x64
+      runner: ubuntu-24.04
+      verify_runner: windows-2025
+      platform: win
+      target: nsis
+      arch: x64
+      rust_target: x86_64-pc-windows-msvc
+      resource_key: win32-x64
+      timeout_minutes: 100

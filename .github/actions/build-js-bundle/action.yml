@@ -1,0 +1,65 @@
+name: Build desktop JS bundle
+description: >-
+  Build the server bundle, web client, and Electron main that release-desktop.yml packages, and upload them as
+  the `js-bundle` artifact. Releases and the desktop package check share it. The job needs a checkout and the
+  T3CODE_CLERK_* and T3CODE_RELAY_URL environment it builds with.
+inputs:
+  version:
+    description: Version the packages are aligned to
+    required: true
+  retention-days:
+    description: Days GitHub keeps the bundle
+    required: false
+    default: "3"
+runs:
+  using: composite
+  steps:
+    - name: Setup dependencies
+      uses: ./.github/actions/setup-ci-deps
+      with:
+        install-args: --filter=t3... --filter=@t3tools/web... --filter=@t3tools/desktop... --filter=@t3tools/scripts...
+
+    # The desktop jobs download this so pnpm skips re-verifying the lockfile, as release.yml's preflight shares it.
+    - name: Upload dependency verification
+      continue-on-error: true
+      uses: actions/upload-artifact@v7
+      with:
+        name: release-dependency-verification
+        path: ${{ runner.temp }}/pnpm-metadata/lockfile-verified.jsonl
+
+    - name: Align package versions to release version
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+      run: node scripts/update-release-package-versions.ts "$VERSION"
+
+    - uses: ./.github/actions/setup-apt-mirrors
+
+    - name: Install browser secret helper build libraries
+      shell: bash
+      run: sudo apt-get update && sudo apt-get install -y libsecret-1-dev pkg-config
+
+    - name: Build JS bundle
+      shell: bash
+      run: vp run build:desktop
+
+    # Upload only the expected hidden file, without opting all build outputs into hidden uploads.
+    - name: Stage web asset manifest
+      shell: bash
+      run: |
+        manifest=apps/server/dist/client/.vite/manifest.json
+        if [[ -f "$manifest" ]]; then
+          cp "$manifest" apps/server/dist/client/vite-manifest.release.json
+        fi
+
+    # release-fork-macos.yml packages a release's bundle too, once GitHub has a macOS
+    # runner for it, which can take hours.
+    - name: Upload JS bundle
+      uses: actions/upload-artifact@v7
+      with:
+        name: js-bundle
+        path: |
+          apps/server/dist
+          apps/desktop/dist-electron
+        if-no-files-found: error
+        retention-days: ${{ inputs.retention-days }}

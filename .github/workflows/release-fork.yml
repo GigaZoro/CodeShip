@@ -139,50 +139,9 @@ jobs:
             !/.repos/
           sparse-checkout-cone-mode: false
 
-      - name: Setup dependencies
-        uses: ./.github/actions/setup-ci-deps
+      - uses: ./.github/actions/build-js-bundle
         with:
-          install-args: --filter=t3... --filter=@t3tools/web... --filter=@t3tools/desktop... --filter=@t3tools/scripts...
-
-      # The desktop jobs download this so pnpm skips re-verifying the lockfile, as release.yml's preflight shares it.
-      - name: Upload dependency verification
-        continue-on-error: true
-        uses: actions/upload-artifact@v7
-        with:
-          name: release-dependency-verification
-          path: ${{ runner.temp }}/pnpm-metadata/lockfile-verified.jsonl
-
-      - name: Align package versions to release version
-        run: node scripts/update-release-package-versions.ts "${{ needs.preflight.outputs.version }}"
-
-      - uses: ./.github/actions/setup-apt-mirrors
-
-      - name: Install browser secret helper build libraries
-        run: sudo apt-get update && sudo apt-get install -y libsecret-1-dev pkg-config
-
-      - name: Build JS bundle
-        run: vp run build:desktop
-
-      # Upload only the expected hidden file, without opting all build outputs into hidden uploads.
-      - name: Stage web asset manifest
-        shell: bash
-        run: |
-          manifest=apps/server/dist/client/.vite/manifest.json
-          if [[ -f "$manifest" ]]; then
-            cp "$manifest" apps/server/dist/client/vite-manifest.release.json
-          fi
-
-      # release-fork-macos.yml packages this bundle too, once GitHub has a macOS
-      # runner for it, which can take hours.
-      - name: Upload JS bundle
-        uses: actions/upload-artifact@v7
-        with:
-          name: js-bundle
-          path: |
-            apps/server/dist
-            apps/desktop/dist-electron
-          if-no-files-found: error
-          retention-days: 3
+          version: ${{ needs.preflight.outputs.version }}
 
   metadata_linux:
     needs: preflight

@@ -1,6 +1,8 @@
 // Dispatches and checks .github/workflows/windows-check-fork.yml (Windows check:changed).
 // landing-turn.cjs runs this before pushing to main; CLI mode `windows-check.cjs <commit>` waits for a landed run (exit 0 pass/none, 3 otherwise).
 const { spawnSync } = require("node:child_process");
+const os = require("node:os");
+const { desktopPackagingChange } = require("./desktop-package-changes.cjs");
 const { GIT_CALL_LIMITS, GIT_OUTPUT_MAX_BYTES, REAL_HISTORY_ENV } = require("./git-history.cjs");
 
 const WORKFLOW = "windows-check-fork.yml";
@@ -477,7 +479,8 @@ function resolveGitHubRemote(cwd, remote, { allowDirectUrl = false } = {}) {
 
 /**
  * Decides whether a pre-push landing from `cwd` to `remote` must dispatch `windows-check-fork.yml` for `commit`
- * against `base`. Local Windows hosts already execute `check:changed` on Windows; non-GitHub remotes and default
+ * against `base`. Local Windows hosts already execute `check:changed` on Windows, so they dispatch only for a desktop
+ * packaging change; non-GitHub remotes and default
  * branches that do not yet register `workflow_dispatch` return `{ run: false, result: { status: "none", ... } }`.
  */
 function prePushWindowsCheckPlan({
@@ -487,7 +490,8 @@ function prePushWindowsCheckPlan({
   base,
   platform = os.platform(),
 }) {
-  if (platform === "win32") {
+  // A Windows host checks everything but the Linux and Windows desktop package run, which only GitHub has.
+  if (platform === "win32" && !desktopPackagingChange({ cwd, base, commit }).run) {
     return {
       run: false,
       result: { status: "none", url: null, reason: "Local check:changed already runs on Windows." },

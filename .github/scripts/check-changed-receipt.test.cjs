@@ -60,6 +60,7 @@ const fixture = (root) => {
     ".github/scripts/landing-record.cjs",
     ".github/scripts/check-test-failures.cjs",
     ".github/scripts/windows-check.cjs",
+    ".github/scripts/desktop-package-changes.cjs",
     ".github/scripts/lease-queue.cjs",
     ".github/scripts/bounded-git.cjs",
     ".github/scripts/process-tree.cjs",

@@ -97,6 +97,17 @@ on:
         required: false
         default: true
         type: boolean
+      # Whether the build job saves the staged install cache. A run whose ref no
+      # later run reads from would only push release caches out of the quota.
+      save_staged_cache:
+        required: false
+        default: true
+        type: boolean
+      # Days GitHub keeps the installers and the CLI archive; 0 keeps the repository's default.
+      retention_days:
+        required: false
+        default: 0
+        type: number
       version:
         required: true
         type: string
@@ -520,6 +531,7 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: cli-linux-${{ inputs.arch }}
+          retention-days: ${{ inputs.retention_days }}
           path: release-cli/*
           if-no-files-found: error
 
@@ -649,7 +661,7 @@ jobs:
           echo "changed=$([[ "$new" -gt 0 ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
 
       - name: Save staged install cache
-        if: steps.stage_pnpm_changed.outputs.changed == 'true'
+        if: inputs.save_staged_cache && steps.stage_pnpm_changed.outputs.changed == 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.stage_pnpm.outputs.dir }}
@@ -727,6 +739,7 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: resource-monitor-${{ inputs.resource_key }}
+          retention-days: ${{ inputs.retention_days }}
           path: resource-monitor-publish/${{ inputs.resource_key }}/*
           if-no-files-found: error
 
@@ -892,6 +905,7 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: cli-${{ inputs.platform }}-${{ inputs.arch }}
+          retention-days: ${{ inputs.retention_days }}
           path: release-cli/*
           if-no-files-found: error
           # The archive is already gzip or zip; deflating it again saves under 2%.
@@ -1069,6 +1083,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cli-${{ inputs.platform }}-${{ inputs.arch }}
+          retention-days: ${{ inputs.retention_days }}
           path: release-cli/*
           if-no-files-found: error
           # The archive is already gzip or zip; deflating it again saves under 2%.
@@ -1141,6 +1156,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: desktop-${{ inputs.platform }}-${{ inputs.arch }}
+          retention-days: ${{ inputs.retention_days }}
           path: release-publish/*
           if-no-files-found: error
           # Installers, zips and blockmaps are already compressed; deflating them again saves under 0.3%.

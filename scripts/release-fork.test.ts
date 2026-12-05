@@ -10,30 +10,23 @@ import { describe, expect, it } from "vite-plus/test";
 
 import { carryMacosFeed, publicConfig } from "../.github/scripts/fork-release.cjs";
 
+const Steps = Schema.Array(
+  Schema.Struct({
+    if: Schema.optional(Schema.String),
+    uses: Schema.optional(Schema.String),
+    run: Schema.optional(Schema.String),
+    with: Schema.optional(
+      Schema.Record(Schema.String, Schema.Union([Schema.String, Schema.Boolean, Schema.Number])),
+    ),
+    env: Schema.optional(
+      Schema.Record(Schema.String, Schema.Union([Schema.String, Schema.Number, Schema.Boolean])),
+    ),
+  }),
+);
 const WorkflowJob = Schema.Struct({
   if: Schema.optional(Schema.String),
   permissions: Schema.optional(Schema.Record(Schema.String, Schema.String)),
-  steps: Schema.optional(
-    Schema.Array(
-      Schema.Struct({
-        if: Schema.optional(Schema.String),
-        uses: Schema.optional(Schema.String),
-        run: Schema.optional(Schema.String),
-        with: Schema.optional(
-          Schema.Record(
-            Schema.String,
-            Schema.Union([Schema.String, Schema.Boolean, Schema.Number]),
-          ),
-        ),
-        env: Schema.optional(
-          Schema.Record(
-            Schema.String,
-            Schema.Union([Schema.String, Schema.Number, Schema.Boolean]),
-          ),
-        ),
-      }),
-    ),
-  ),
+  steps: Schema.optional(Steps),
   needs: Schema.optional(Schema.Union([Schema.String, Schema.Array(Schema.String)])),
   "runs-on": Schema.optional(Schema.String),
   uses: Schema.optional(Schema.String),
@@ -67,6 +60,9 @@ const Workflow = Schema.Struct({
   jobs: Schema.Record(Schema.String, WorkflowJob),
 });
 const decodeWorkflow = Schema.decodeUnknownSync(fromYaml(Workflow));
+const decodeAction = Schema.decodeUnknownSync(
+  fromYaml(Schema.Struct({ runs: Schema.Struct({ steps: Steps }) })),
+);
 const workflowSource = (file: string) =>
   NodeFS.readFileSync(new URL(`../.github/workflows/${file}`, import.meta.url), "utf8");
 const readWorkflow = (file: string) => decodeWorkflow(workflowSource(file));
@@ -369,7 +365,16 @@ describe("fork release", () => {
   });
 
   it("stages the hidden web asset manifest before uploading the JS bundle", () => {
-    const bundleSteps = readWorkflow("release-fork.yml").jobs.bundle?.steps ?? [];
+    const bundleUses = readWorkflow("release-fork.yml").jobs.bundle?.steps?.map(
+      (step) => step.uses,
+    );
+    expect(bundleUses).toContain("./.github/actions/build-js-bundle");
+    const bundleSteps = decodeAction(
+      NodeFS.readFileSync(
+        new URL("../.github/actions/build-js-bundle/action.yml", import.meta.url),
+        "utf8",
+      ),
+    ).runs.steps;
     const buildIndex = bundleSteps.findIndex((step) => step.run?.includes("vp run build:desktop"));
     const stageIndex = bundleSteps.findIndex(
       (step) =>

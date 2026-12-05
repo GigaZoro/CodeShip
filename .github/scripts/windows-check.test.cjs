@@ -738,6 +738,21 @@ test("prePushWindowsCheckPlan checks platform, GitHub remote, and base workflow_
       }),
       { run: true, repository: "example/app" },
     );
+    // Only GitHub packages the desktop app for Linux and Windows, so a Windows host dispatches for a packaging change.
+    fs.mkdirSync(path.join(root, "scripts"));
+    fs.writeFileSync(path.join(root, "scripts/build-desktop-artifact.ts"), "// packaging\n");
+    git("add", ".");
+    git("commit", "-m", "packaging");
+    assert.deepEqual(
+      prePushWindowsCheckPlan({
+        cwd: root,
+        remote: "origin",
+        commit: git("rev-parse", "HEAD"),
+        base: withDispatch,
+        platform: "win32",
+      }),
+      { run: true, repository: "example/app" },
+    );
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
