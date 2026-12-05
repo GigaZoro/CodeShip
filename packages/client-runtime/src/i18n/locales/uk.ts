@@ -2459,6 +2459,8 @@ const catalog: MessageCatalog = {
   "A thin colored line on sidebar rows and under the chat header that shows which project or machine a chat belongs to. The label or badge stays alongside it.":
     "Тонка кольорова лінія на рядках бічної панелі та під заголовком чату показує, до якого проєкту чи машини належить чат. Назва або значок залишаються поруч.",
   "a thread": "чат",
+  "A thread in a worktree that has sat idle with unlanded work is saved to a parked branch and settled, so it stops holding a repository slot. Unsettle it to continue.":
+    "Чат у worktree, який простоює з незлитою роботою, зберігається в запаркованій гілці й позначається завершеним, тож більше не займає слот репозиторію. Щоб продовжити, поверніть його з завершених.",
   "A token is saved.": "Токен збережено.",
   "A token saved here is used before {envVar} and the {cli} login, so {host} works without the {cliLabel}. Give it {access}.":
     "Збережений тут токен використовується раніше за {envVar} і вхід {cli}, тож {host} працює без {cliLabel}. Надайте йому {access}.",
@@ -8721,6 +8723,7 @@ const catalog: MessageCatalog = {
   },
   Hours: "Години",
   "Hours idle before auto-settle": "Годин простою до автозавершення",
+  "Hours idle before parking": "Годин простою до паркування",
   "Hours to wait for a plan reset": "Годин очікування скидання тарифу",
   "Hover in the preview browser": "Навести вказівник у браузері попереднього перегляду",
   "Hovered in the preview browser": "Наведено вказівник у браузері попереднього перегляду",
@@ -11999,6 +12002,9 @@ const catalog: MessageCatalog = {
   "Pairing...": "Сполучення...",
   "Parent folder": "Батьківська папка",
   "Parent thread": "Батьківський чат",
+  "Park idle threads with unlanded work": "Паркувати неактивні чати з незлитою роботою",
+  "Parked after going idle with unlanded work": "Запарковано після простою з незлитою роботою",
+  parking: "паркування",
   "Parse Errors": "Помилки розбору",
   "Part of {title}": "Частина «{title}»",
   "Partial diff": "Часткові зміни",
@@ -18210,6 +18216,8 @@ const catalog: MessageCatalog = {
   Threads: "Чати",
   "Threads allowed: {count}": "Дозволено чатів: {count}",
   "Threads needing you": "Чати, що потребують вас",
+  "Threads with a running turn, a queued start, an open command or a pending result never park.":
+    "Чати з активним ходом, запуском у черзі, відкритою командою або очікуваним результатом ніколи не паркуються.",
   "Threads you archive will appear here.": "Тут з’являться чати, які ви архівуєте.",
   "Threads you archived, with restore and delete.":
     "Заархівовані чати з можливістю відновлення та видалення.",

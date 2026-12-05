@@ -29,6 +29,7 @@ const SHARED_SERVER_SETTING_KEYS = [
   "continueThreadsAfterServerUpdate",
   "sidebarAutoSettleAfterDays",
   "sidebarAutoSettleIdleLandedHours",
+  "sidebarAutoParkIdleHours",
   "stalledThreadAfterMinutes",
   "sidebarAutoSettleScheduledThreads",
   "sidebarAutoSettleOnMerge",

@@ -38,6 +38,7 @@ import * as Stream from "effect/Stream";
 import * as GitManager from "../git/GitManager.ts";
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import { linkCreatedPullRequest } from "../git/linkCreatedPullRequest.ts";
+import * as ParkedWork from "./ParkedWork.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
@@ -78,6 +79,8 @@ const UNMERGED_WORK_RETRY_AFTER_FAILURE_MS = 6 * HOUR_MS;
 // Each git spawn blocks the server's main thread on Windows, so a sweep stays far below this.
 const SETTLEMENT_SWEEP_SPAWN_BUDGET = 150;
 const DECISION_LOG_LIMIT = 200;
+// A parking that failed ran git over the whole tree, so it is not repeated on every sweep.
+const PARK_RETRY_AFTER_MS = 15 * 60_000;
 
 interface SweepOutcome {
   readonly blocked: Array<{
@@ -92,8 +95,14 @@ export interface ThreadSettlementDecision {
   readonly at: string;
   readonly threadId: ThreadId;
   readonly outcome: "settled" | "held";
-  readonly reason: ThreadAutoSettledReason | "agent-started-blocked" | "unmerged-work";
+  readonly reason:
+    | ThreadAutoSettledReason
+    | "agent-started-blocked"
+    | "unmerged-work"
+    | `park-held-${ParkedWork.ParkHoldReason | "wake-raced"}`;
   readonly blockers: ReadonlyArray<AgentStartedSettlementBlocker>;
+  /** What parking reported, such as the failing git output's tail. Absent for other decisions. */
+  readonly detail?: string;
 }
 
 /**
@@ -483,6 +492,7 @@ export function autoSettlementSettingsKey(
     settings.sidebarAutoSettleOnMerge,
     settings.sidebarAutoSettleAfterDays,
     settings.sidebarAutoSettleIdleLandedHours,
+    settings.sidebarAutoParkIdleHours,
     settings.sidebarAutoSettleKeepPullRequests,
     settings.sidebarAutoSettleOpensPullRequests,
     Object.entries(settings.projectSettingsOverrides)
@@ -722,6 +732,127 @@ export const make = Effect.gen(function* () {
     }).pipe(Effect.ensuring(Effect.sync(() => worktreesBeingChecked.delete(cwd))));
   });
   const noPullRequestRechecks = makeNoPullRequestRechecks();
+  const parkedWork = Option.getOrUndefined(yield* Effect.serviceOption(ParkedWork.ParkedWork));
+  const parkRetryAtMs = new Map<ThreadId, number>();
+
+  /**
+   * Saves the unlanded work of threads idle past the parking threshold to the parked destination
+   * and settles them, which releases their repository slot. The settle command rejects a thread
+   * that changed since this sweep read it, so a wake that lands during the push leaves the chat
+   * running; the parked ref stays and is reused when the chat parks again at the same commit.
+   */
+  const parkIdleThreads = Effect.fnUntraced(function* (
+    threads: ReadonlyArray<ProjectionStore.ProjectionSettlementCandidate>,
+    parkAfterHours: number,
+    handoffCommand: string | null,
+    nowMs: number,
+  ) {
+    if (parkedWork === undefined) return;
+    dropExpiredHolds(parkRetryAtMs, nowMs);
+    const idleBeforeMs = nowMs - parkAfterHours * HOUR_MS;
+    const parkable = threads.filter(
+      (thread) =>
+        thread.worktreePath !== null &&
+        !isDelegatedAppThread(thread) &&
+        thread.lineage.relationshipToParent !== "subagent" &&
+        isAutoSettlementCandidate(thread, nowMs) &&
+        (parkRetryAtMs.get(thread.id) ?? 0) <= nowMs &&
+        threadActivityAtMs(thread) < idleBeforeMs,
+    );
+    // One at a time: each push copies objects and the fleet is stuck on slots, not on speed.
+    yield* Effect.forEach(
+      parkable,
+      Effect.fnUntraced(function* (thread) {
+        const worktreePath = thread.worktreePath;
+        if (worktreePath === null) return;
+        const held = (
+          reason: `park-held-${ParkedWork.ParkHoldReason | "wake-raced"}`,
+          detail: string,
+        ) =>
+          Effect.sync(() => parkRetryAtMs.set(thread.id, nowMs + PARK_RETRY_AFTER_MS)).pipe(
+            Effect.andThen(
+              Effect.logWarning("parking idle work held", { threadId: thread.id, reason, detail }),
+            ),
+            Effect.andThen(
+              recordDecision({
+                threadId: thread.id,
+                outcome: "held",
+                reason,
+                blockers: [],
+                detail,
+              }),
+            ),
+          );
+        yield* Effect.gen(function* () {
+          if (yield* terminals.hasActiveSubprocess({ threadId: thread.id })) return;
+          if (!(yield* fileSystem.exists(path.join(worktreePath, ".git")))) return;
+          const owned = yield* worktreeDecisions.withLock(
+            worktreePath,
+            projections.hasOtherLiveWorktreeOwner({ threadId: thread.id, worktreePath }),
+          );
+          if (owned) return;
+          const work = yield* gitWorkflow.unmergedWork({ cwd: worktreePath });
+          if (work.changedFileCount === 0 && work.unmergedCommitCount === 0) return;
+          const shell = yield* projections.getThread(thread.id);
+          const result = yield* parkedWork.park({
+            threadId: thread.id,
+            projectId: thread.projectId,
+            title: shell.title ?? thread.id,
+            worktreePath,
+            branch: thread.branch,
+            activityAtMs: threadActivityAtMs(thread),
+            handoffCommand,
+          });
+          if (result.status === "held")
+            return yield* held(`park-held-${result.reason}`, result.detail);
+          const uuid = yield* random.uuidV4();
+          const settled = yield* orchestrator
+            .dispatch({
+              type: "thread.auto-settle",
+              commandId: CommandId.make(`server:park-settle:${thread.id}:${uuid}`),
+              threadId: thread.id,
+              snapshotAt: thread.updatedAt,
+              settledReason: "parked",
+            })
+            .pipe(Effect.result);
+          if (settled._tag === "Failure") {
+            return yield* held(
+              "park-held-wake-raced",
+              `${result.ref} kept; thread changed or settle failed`,
+            );
+          }
+          parkRetryAtMs.delete(thread.id);
+          yield* Effect.logInfo("parked idle work", {
+            threadId: thread.id,
+            ref: result.ref,
+            sha: result.sha,
+            dirty: result.dirty,
+            handoff: result.handoff,
+          });
+          yield* recordDecision({
+            threadId: thread.id,
+            outcome: "settled",
+            reason: "parked",
+            blockers: [],
+          });
+        }).pipe(
+          Effect.catchCauseIf(
+            (cause) => !Cause.hasInterruptsOnly(cause),
+            (cause) =>
+              Effect.logWarning("parking idle work failed", {
+                threadId: thread.id,
+                cause: Cause.pretty(cause),
+              }).pipe(
+                Effect.andThen(
+                  Effect.sync(() => parkRetryAtMs.set(thread.id, nowMs + PARK_RETRY_AFTER_MS)),
+                ),
+              ),
+          ),
+        );
+      }),
+      { discard: true },
+    );
+  });
 
   const sweep = Effect.fn("ThreadSettlementServiceV2.sweep")(function* (
     mergedPullRequest: PullRequestService.PullRequestMergeEvent | null,
@@ -788,6 +919,14 @@ export const make = Effect.gen(function* () {
           outcome.blocked.push({ threadId: thread.id, blockers });
         }
       }
+    }
+    if (threadId === undefined && settings.sidebarAutoParkIdleHours !== null) {
+      yield* parkIdleThreads(
+        threads,
+        settings.sidebarAutoParkIdleHours,
+        settings.sidebarAutoParkHandoffCommand?.trim() || null,
+        nowMs,
+      );
     }
     // Merge events resweep all candidates because unlinked threads settle through branch lookup.
     const candidates = threads.filter(
