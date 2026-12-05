@@ -9,6 +9,7 @@ import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import type * as CodexSchema from "../../packages/effect-codex-app-server/src/_generated/schema.gen.ts";
 import { ProviderDriverKind } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { autoCoordinatorInstructions } from "@t3tools/provider-core/server/orchestrationInstructions";
 import { GIT_OUTPUT_MAX_BYTES } from "../../.github/scripts/git-history.cjs";
 import { parseCommandLine, positiveInteger } from "../../scripts/lib/command-line.ts";
@@ -24,7 +25,7 @@ import {
   type Tier,
   type TierTargets,
 } from "./escalation.ts";
-import { executeTrial, modelCatalog, nativeDialect, subscription } from "./native.ts";
+import { executable, executeTrial, modelCatalog, nativeDialect, subscription } from "./native.ts";
 
 type Case = (typeof cases)[number];
 type Target = { readonly model: string; readonly effort: string };
@@ -520,6 +521,34 @@ function writeSummary(directory: string) {
       2,
     ),
   );
+  const workerTrials = rows.filter(({ arm, trial }) => arm.policy === "fixed" && trial);
+  if (workerTrials.length > 0 && workerTrials.every(({ routeFailure }) => routeFailure)) {
+    throw new Error(
+      `None of the ${workerTrials.length} worker trials passed its route check, so this run measured no routing. First failure: ${workerTrials[0]!.routeFailure}`,
+    );
+  }
+}
+
+// Without a working sandbox every coding turn answers without running a command.
+function assertWorkspaceSandbox() {
+  const platform = { linux: "linux", darwin: "macos" }[
+    Effect.runSync(HostProcess.Platform) as string
+  ];
+  if (platform === undefined) return;
+  const probe = NodeChildProcess.spawnSync(executable, ["sandbox", platform, "--", "true"], {
+    encoding: "utf8",
+    timeout: 30_000,
+    windowsHide: true,
+  });
+  if (probe.status === 0) return;
+  const detail = (probe.error?.message ?? probe.stderr).trim().split("\n").at(-1);
+  throw new Error(
+    `Codex's workspace sandbox cannot start a command here (${detail}). ${
+      detail?.includes("RTM_NEWADDR")
+        ? "This host restricts unprivileged user namespaces: run `sudo t3 browser setup` (docs/operations/codex-metadata/README.md)."
+        : ""
+    }`.trim(),
+  );
 }
 
 const { positionals, values } = parseCommandLine({
@@ -566,6 +595,7 @@ async function invoke(entrypoint: string | undefined) {
     NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "worker-routing-")),
   );
   try {
+    if (entrypoint === "run") assertWorkspaceSandbox();
     controls(scratch, selected);
     if (entrypoint === "controls") {
       process.stdout.write(

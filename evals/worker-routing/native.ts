@@ -14,7 +14,7 @@ import { openAiConnection } from "../mcp-tool-use/providers.ts";
 import type { RequestAttempt } from "./accounting.ts";
 import { makeNativeAttempts, matchNativeBrief, userBriefFromItems } from "./nativeAttempts.ts";
 
-const executable = process.env.CODEX_BIN ?? "codex";
+export const executable = process.env.CODEX_BIN ?? "codex";
 const loginHome = process.env.CODEX_HOME ?? NodePath.join(NodeOS.homedir(), ".codex");
 export const nativeDialect = "multi_agent_v2";
 
