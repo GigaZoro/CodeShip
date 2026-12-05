@@ -306,13 +306,17 @@ it.effect("renews a link paired before v2026.1202.4 in place, as a current, revo
   }).pipe(Effect.provide(layerRenewal(() => Effect.void))),
 );
 
-it.effect(
-  "renews no older session of a link from before v2026.1202.4, before or after its revocation",
-  () =>
+it.effect.each([
+  { when: "an hour later", step: Duration.hours(1) },
+  { when: "at the same instant", step: Duration.zero },
+  { when: "after the clock stepped back", step: Duration.hours(-1) },
+])(
+  "renews no older session of a link from before v2026.1202.4, renewed $when, before or after its revocation",
+  ({ step }) =>
     Effect.gen(function* () {
       const { auth, pair, outdated, exchange } = yield* pairOutdatedLink;
       // Releases before v2026.1202.4 renewed a link into a new session and left the old one live.
-      yield* TestClock.adjust(Duration.hours(1));
+      yield* TestClock.setTime((yield* Clock.currentTimeMillis) + Duration.toMillis(step));
       const renewedThen = yield* pair(true);
 
       expect(yield* exchange(outdated).pipe(Effect.flip)).toMatchObject({

@@ -392,7 +392,10 @@ export const make = Effect.gen(function* () {
           ON later.subject = own.subject
           AND later.method = own.method
           AND later.client_label IS own.client_label
-          AND later.issued_at > own.issued_at
+          AND later.session_id <> own.session_id
+          -- Inserted after it, or not issued before it: a clock that stepped back or stood still
+          -- must not make a later session look older.
+          AND (later.rowid > own.rowid OR later.issued_at >= own.issued_at)
         WHERE own.session_id = ${sessionId}
         LIMIT 1
       `,
