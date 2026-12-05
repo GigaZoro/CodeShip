@@ -2374,7 +2374,7 @@ const make = Effect.gen(function* () {
                 side.branch !== thread.branch ||
                 side.lineage.sideChat !== true ||
                 side.lineage.relationshipToParent !== "fork" ||
-                side.lineage.rootThreadId !== thread.id
+                side.lineage.rootThreadId !== thread.lineage.rootThreadId
               )
                 return "checkout still has a deleted owner";
               closedSideChats.push(side);

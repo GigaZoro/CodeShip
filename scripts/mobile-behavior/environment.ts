@@ -262,12 +262,14 @@ export const startEnvironment = Effect.fn("environment.start")(function* (
     HttpClient.filterStatusOk,
   );
   // The port opens before startup finishes, and the server answers 503 until then.
-  const descriptor = yield* http
-    .get(`${origin}/.well-known/t3/environment`)
-    .pipe(
-      Effect.retry({ schedule: Schedule.spaced("500 millis"), times: 120 }),
-      Effect.flatMap(HttpClientResponse.schemaBodyJson(ExecutionEnvironmentDescriptor)),
-    );
+  const descriptor = yield* http.get(`${origin}/.well-known/t3/environment`).pipe(
+    Effect.retry({
+      while: (error) => error.response?.status === 503,
+      schedule: Schedule.spaced("500 millis"),
+      times: 120,
+    }),
+    Effect.flatMap(HttpClientResponse.schemaBodyJson(ExecutionEnvironmentDescriptor)),
+  );
   const shell = () =>
     http
       .get(`${origin}/api/orchestration/shell`)
