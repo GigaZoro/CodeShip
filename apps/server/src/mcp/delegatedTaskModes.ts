@@ -392,26 +392,22 @@ export function reviewDeltaNote(
   }
 }
 
-/** Starts what the server appends to a review task, so a retry can tell it from the caller's text. */
-const REVIEW_RECORD_MARKER = "\n\n[T3 review record]";
-
-/** What a reviewer is told so the server can record its answer against the commit it reviewed. */
-export function reviewRecordNote(checkout: {
+/** What a reviewer with a pinned checkout is told, so the server can record its answer. */
+export function reviewRecordNote(subject: {
   readonly head: string;
   readonly branch?: string | undefined;
 }): string {
-  const branch = checkout.branch === undefined ? "" : ` (branch ${checkout.branch})`;
-  return `${REVIEW_RECORD_MARKER} Your verdict is recorded for commit ${checkout.head}${branch}. End your answer with one line: \`Verdict: approved\`, \`Verdict: changes_required\` or \`Verdict: blocked\`. If you were asked to review a different commit, or could not review this one, answer blocked.`;
+  const branch = subject.branch === undefined ? "" : ` (branch ${subject.branch})`;
+  return `\n\n[T3 review record] Your checkout was created at commit ${subject.head}${branch}, and your verdict is recorded for it. End your answer with one line: \`Verdict: approved\`, \`Verdict: changes_required\` or \`Verdict: blocked\`. If you were asked to review a different commit, or could not review all of this change, answer blocked.`;
 }
 
-/** Whether a stored task prompt is this request's: a review's also holds the server's notes. */
+/** Whether a stored task prompt is this request's: a review's may also hold the server's notes. */
 export function isSameTaskPrompt(
-  stored: { readonly prompt: string; readonly review?: unknown },
+  stored: {
+    readonly prompt: string;
+    readonly review?: { readonly serverNote?: string | undefined } | undefined;
+  },
   input: OrchestratorMcpDelegateTaskInput,
 ): boolean {
-  const asked = taskPrompt(input);
-  return (
-    stored.prompt === asked ||
-    (stored.review !== undefined && stored.prompt.startsWith(asked + REVIEW_RECORD_MARKER))
-  );
+  return stored.prompt === taskPrompt(input) + (stored.review?.serverNote ?? "");
 }

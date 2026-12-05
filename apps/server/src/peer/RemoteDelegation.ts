@@ -18,7 +18,6 @@ import {
   repositoryMatchRank,
 } from "@t3tools/contracts/environment";
 import type {
-  OrchestrationV2DelegatedReviewRequest,
   OrchestrationV2RemoteTaskChild,
   OrchestrationV2Subagent,
   OrchestrationV2ThreadProjection,
@@ -146,11 +145,6 @@ export class RemoteDelegation extends Context.Service<
         };
       },
       request: { readonly key: string; readonly commandId: CommandId },
-      /** What a review task read of this thread's checkout, and what its reviewer is told of it. */
-      probed?: {
-        readonly request: OrchestrationV2DelegatedReviewRequest;
-        readonly note: string;
-      },
     ) => Effect.Effect<{ readonly taskId: NodeId }, OrchestratorMcpFailure>;
     /**
      * A `t3_thread_send` there that started or queued a run on the thread of
@@ -441,7 +435,7 @@ const make = Effect.gen(function* () {
     );
 
   const delegate: RemoteDelegation["Service"]["delegate"] = Effect.fn("RemoteDelegation.delegate")(
-    function* (scope, parent, input, { key, commandId }, probed) {
+    function* (scope, parent, input, { key, commandId }) {
       const taskId = derive.delegatedTaskNode({ commandId });
       const { target } = input;
       // The provider and model inherit as they do for a task here. Another
@@ -560,10 +554,9 @@ const make = Effect.gen(function* () {
       // One key for the launch there and the record here, so a retry finds both.
       // Both are scoped to the provider session, as every key a caller passes is:
       // the forwarder scopes the launch's, and the record's names it.
-      const task = taskPrompt(input) + (probed?.note ?? "");
+      const task = taskPrompt(input);
       const title = input.title ?? parent.thread.title;
-      const asked = yield* reviewRequest(input);
-      const review = probed?.request ?? asked;
+      const review = yield* reviewRequest(input);
       // The thread there is named here, from the same scope and key, so the task is recorded
       // before the launch: a crash or lost reply after the launch leaves a task whose follower
       // finds its thread, and one before it a task whose thread is gone, which the follower fails.

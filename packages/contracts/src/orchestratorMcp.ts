@@ -616,23 +616,18 @@ export type OrchestratorMcpCommandReceiptsResult = typeof OrchestratorMcpCommand
 export const OrchestratorMcpReviewRecord = Schema.Struct({
   taskId: NodeId,
   threadId: ThreadId.annotate({ description: "The thread that asked for the review." }),
-  reviewerThreadId: Schema.NullOr(ThreadId).annotate({
-    description: "Null when the reviewer ran in a linked environment.",
-  }),
+  reviewerThreadId: Schema.NullOr(ThreadId),
   head: Schema.String.annotate({
-    description: "The commit checked out in the asking thread's checkout when the review started.",
+    description: "The commit the server created the reviewer's own checkout at.",
   }),
   base: Schema.NullOr(Schema.String).annotate({
     description: "Where head left the default branch.",
   }),
   tree: Schema.NullOr(Schema.String),
   branch: Schema.NullOr(Schema.String),
-  uncommitted: Schema.Boolean.annotate({
-    description: "The checkout held changes head does not, which the record does not cover.",
-  }),
   verdict: OrchestrationV2ReviewVerdict.annotate({
     description:
-      "From the reviewer's own `Verdict:` line; `unstated` without one, which approves nothing.",
+      "From the reviewer's last line; `unstated` without a clear one, which approves nothing.",
   }),
   reviewer: OrchestrationV2ReviewOutcome.fields.reviewer,
   part: Schema.Int,

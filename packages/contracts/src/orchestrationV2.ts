@@ -990,6 +990,8 @@ export const OrchestrationV2ThreadLaunchWorkspaceStrategy = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("worktree"),
     baseRef: GitRefName,
+    /** The branch a project's other repositories start from, when `baseRef` is a commit. */
+    siblingBaseRef: Schema.optional(GitRefName),
     branch: Schema.optional(GitRefName),
     startFromOrigin: Schema.optional(Schema.Boolean),
     repositories: Schema.optional(
@@ -1400,27 +1402,25 @@ export const DelegatedReviewNewPartReason = TrimmedNonEmptyString.check(
 
 const GitCommitSha = Schema.String.check(Schema.isPattern(/^[0-9a-f]{40,64}$/));
 
-/** What the server read of the parent checkout when a review was requested. */
-const reviewedCheckoutFields = {
-  /** The commit the reviewer was asked to review, so a later round can tell what changed since. */
-  head: Schema.optional(GitCommitSha),
-  /** Where `head` left the default branch. */
-  base: Schema.optional(GitCommitSha),
-  /** The tree of `head`, which an amend or rebase that changes no file keeps. */
-  tree: Schema.optional(GitCommitSha),
-  /** Absent on a detached HEAD. */
-  branch: Schema.optional(Schema.String),
-  /** The checkout held changes `head` does not, or could not say. */
-  uncommitted: Schema.optional(Schema.Boolean),
-};
-
 /** What a `delegated_task.request` asks of the parent's review count. */
 export const OrchestrationV2DelegatedReviewRequest = Schema.Struct({
   newPartReason: Schema.optional(DelegatedReviewNewPartReason),
-  ...reviewedCheckoutFields,
+  /** The parent checkout's HEAD when the review was requested, recorded by the server. */
+  head: Schema.optional(GitCommitSha),
 });
 export type OrchestrationV2DelegatedReviewRequest =
   typeof OrchestrationV2DelegatedReviewRequest.Type;
+
+/** The commit the server created a reviewer's own checkout at, which its verdict is about. */
+export const OrchestrationV2ReviewSubject = Schema.Struct({
+  head: GitCommitSha,
+  /** Where `head` left the default branch. */
+  base: Schema.optional(GitCommitSha),
+  tree: Schema.optional(GitCommitSha),
+  /** The parent's branch; absent on a detached HEAD. */
+  branch: Schema.optional(Schema.String),
+});
+export type OrchestrationV2ReviewSubject = typeof OrchestrationV2ReviewSubject.Type;
 
 /** `unstated`: the reviewer finished without one clear verdict line, which approves nothing. */
 export const OrchestrationV2ReviewVerdict = Schema.Literals([
@@ -1451,8 +1451,12 @@ export const OrchestrationV2SubagentReview = Schema.Struct({
   round: PositiveInt,
   // Checked when asked for; a stored record keeps whatever was accepted.
   newPartReason: Schema.optional(Schema.String),
-  ...reviewedCheckoutFields,
-  /** Set while the task is completed and its reviewed commit is known. */
+  /** The commit the reviewer was asked to review, so a later round can tell what changed since. */
+  head: Schema.optional(GitCommitSha),
+  subject: Schema.optional(OrchestrationV2ReviewSubject),
+  /** What the server appended to the caller's task, so a retry of the same call still matches. */
+  serverNote: Schema.optional(Schema.String),
+  /** Set while the task is completed and its verdict is about `subject`. */
   outcome: Schema.optional(OrchestrationV2ReviewOutcome),
 });
 export type OrchestrationV2SubagentReview = typeof OrchestrationV2SubagentReview.Type;
@@ -5041,6 +5045,8 @@ export type OrchestrationV2ServerCommand =
       readonly requestedModelSelection?: ModelSelection;
       readonly autoRoute?: AutoRouteDecision;
       readonly launchAlreadyRouted?: true;
+      /** Server-only: only the delegate tool pins a reviewer's checkout, so no client can claim it. */
+      readonly reviewEvidence?: Pick<OrchestrationV2SubagentReview, "subject" | "serverNote">;
       /** Server-only: the delegate tool validated it, so a client cannot start a restricted child. */
       readonly reviewAssignment?: OrchestrationV2ReviewAssignment;
       /** Server-only: why the delegated task's admission let it past the repository cap. */

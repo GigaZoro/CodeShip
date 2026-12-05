@@ -83,18 +83,23 @@ reviewer's thread is not a round of its own.
 
 ## `t3_review_records`
 
-A completed review task keeps its verdict with the checkout it was asked about, so an approval can
-be read after the chat moved on. When the review is requested the server reads the asking thread's
-checkout: HEAD, where it left the default branch, its tree, the branch, and whether it held
-uncommitted changes. It tells the reviewer to end with a `Verdict:` line for that commit, and
-stores the verdict and the model that ran in the same write that completes the task, for reviewers
-here and in linked environments. The facts describe what was asked: nothing checks which commit the
-reviewer opened, and a report without one clear verdict line is `unstated`. A review that fails or
-is cancelled, a follow-up message to a reviewer, a checkout that cannot be read and a task for
-another project record nothing. `t3_review_records` lists a project's records, newest first, by
-`branch` and/or `head` (`projectId` defaults to the caller's, `limit` 1 to 100, default 20). A
-consumer that must not approve more than was reviewed also compares `base` or `tree` and refuses
-`uncommitted`.
+A completed review task can leave its verdict as a server object, so an approval can be read after
+the chat moved on. A rebase or landing gate trusts it, so a record exists only when the server knows
+what the reviewer saw and what answered: a `role: "review"` task in this environment and project
+with `isolation: "worktree"`, whose checkout the server creates at the asking thread's HEAD (commits
+only, so uncommitted edits are not covered), and whose reviewer received nothing but that task. A
+shared, assignment-isolated, linked-environment or foreign-project review, a follow-up or steering
+message, and a failed or cancelled run record nothing. The record keeps HEAD, where it left the
+default branch, its tree, the branch and the account and model that ran, written in the event that
+completes the task. Only the delegation tool can pin that commit: a client's command cannot.
+
+The verdict is the report's last line, `Verdict: approved|changes_required|blocked` (the synonyms
+review briefs use count). A quoted line, a line inside an unfinished code block, another verdict
+named anywhere in the report, or no such line is `unstated`, which approves nothing. The reviewer
+is told to answer `blocked` when it could not review the commit; the next round then does not treat
+it as covered. `t3_review_records` lists a project's records, newest first, by `branch` and/or
+`head` (`projectId` defaults to the caller's, `limit` 1 to 100, default 20). A consumer that must
+not approve more than was reviewed also compares `base` or `tree`.
 
 ## `t3_command_run`
 

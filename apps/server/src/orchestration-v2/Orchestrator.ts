@@ -12626,7 +12626,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause: `Parent node ${command.parentNodeId} is not part of active run ${parentRun.id}.`,
         });
       }
-      const review = yield* reviewRound(command);
+      const placed = yield* reviewRound(command);
+      const review = placed === undefined ? undefined : { ...placed, ...command.reviewEvidence };
 
       const targetAdapter = yield* providerAdapters.get(command.modelSelection.instanceId).pipe(
         Effect.mapError(
@@ -13392,23 +13393,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }) {
       const { command, events, parentProjection, task } = input;
       const now = yield* DateTime.now;
-      const updatedTask = withReviewOutcome(
-        {
-          ...input.updatedTask,
-          status: command.status,
-          result: command.result,
-          completedAt: now,
-          updatedAt: now,
-        },
-        {
-          driver: input.updatedTask.driver,
-          providerInstanceId: input.updatedTask.providerInstanceId,
-          model: input.updatedTask.model,
-          ...(input.updatedTask.executedModel === undefined
-            ? {}
-            : { executedModel: input.updatedTask.executedModel }),
-        },
-      );
+      const updatedTask: OrchestrationV2Subagent = {
+        ...input.updatedTask,
+        status: command.status,
+        result: command.result,
+        completedAt: now,
+        updatedAt: now,
+      };
       const parentRun =
         task.runId === null
           ? undefined
@@ -15965,8 +15956,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         rounds: latest.round,
       });
     }
-    const { newPartReason: _asked, ...checkout } = command.review;
-    return { ...checkout, ...place, ...(reason === undefined ? {} : { newPartReason: reason }) };
+    return {
+      ...place,
+      ...(reason === undefined ? {} : { newPartReason: reason }),
+      ...(command.review.head === undefined ? {} : { head: command.review.head }),
+    };
   });
 
   const loadProjectionForCommand = <K extends ProjectionRecordField>(
@@ -19415,8 +19409,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             }
           : {}),
       };
+      const instructions =
+        task.review?.subject === undefined
+          ? []
+          : (yield* projectionStore.getThreadRecords(childThreadId, ["messages"], {
+              messageRoles: ["user"],
+            })).messages;
       // The run that answered, which a failover can move off the account the task asked for.
-      const updatedTask = withReviewOutcome(ended, {
+      const updatedTask = withReviewOutcome(ended, instructions, {
         driver:
           childProjection.providerThreads.find((thread) => thread.id === childRun.providerThreadId)
             ?.driver ?? task.driver,

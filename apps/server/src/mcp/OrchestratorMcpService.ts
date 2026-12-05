@@ -23,6 +23,7 @@ import {
   isOrchestrationV2WorkActive,
   latestProviderTurnForAttempt,
   type OrchestrationV2ReviewAssignment,
+  type OrchestrationV2ReviewSubject,
   type OrchestrationV2Run,
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadLaunchWorkspaceStrategy,
@@ -4812,7 +4813,6 @@ const make = Effect.gen(function* () {
     }),
     admitDelegation: Effect.fn("OrchestratorMcpService.admitDelegation")(
       function* (callerScope, input) {
-        const review = yield* reviewRequest(input);
         yield* requireCapability(callerScope);
         const scope = yield* requireThreadScope(callerScope, "delegate_task");
         // Refuse before receipt reuse or peer forwarding can turn a restricted request into ordinary work.
@@ -4849,6 +4849,18 @@ const make = Effect.gen(function* () {
             subagentIds: declaredBy ? [...taskIds, declaredBy] : taskIds,
           })
           .pipe(Effect.mapError(threadManagementFailure));
+        // A workflow participant's role comes from its declaration; every review check reads it.
+        if (input.role === undefined && input.workflowParticipation) {
+          const declaration =
+            input.workflowParticipation.rounds ??
+            parent.subagents.find((task) => task.id === declaredBy)?.workflowParticipation?.rounds;
+          const role =
+            parent.subagents.find((task) => taskIds.includes(task.id))?.workflowRole ??
+            (declaration &&
+              workflowParticipant(declaration, input.workflowParticipation.participant)?.role);
+          if (role !== undefined) input = { ...input, role };
+        }
+        const review = yield* reviewRequest(input);
         if (
           input.role === "review" &&
           parent.thread.lineage?.relationshipToParent === "subagent" &&
@@ -4992,12 +5004,9 @@ const make = Effect.gen(function* () {
           }
         }
         let reviewForDispatch = review;
-        let reviewNote = "";
-        // Another project's task runs in a repository this checkout says nothing about.
-        const reviewsThisCheckout =
-          input.target?.projectId === undefined ||
-          input.target.projectId === parent.thread.projectId;
-        if (review !== undefined && original === undefined && reviewsThisCheckout) {
+        let deltaNote = "";
+        let reviewedCheckout: OrchestrationV2ReviewSubject | undefined;
+        if (review !== undefined && original === undefined) {
           // Best effort: a checkout that cannot be read reviews as it always did.
           const probed = yield* Effect.gen(function* () {
             const cwd =
@@ -5028,8 +5037,12 @@ const make = Effect.gen(function* () {
                 : (yield* threadManagement
                     .getThreadRecords(scope.thread.threadId, ["subagents"])
                     .pipe(Effect.mapError(threadManagementFailure))).subagents
+                    // A reviewer that answered blocked covered nothing.
                     .filter(
-                      (task) => task.review?.head !== undefined && task.status === "completed",
+                      (task) =>
+                        task.review?.head !== undefined &&
+                        task.review.outcome?.verdict !== "blocked" &&
+                        task.status === "completed",
                     )
                     .toSorted(
                       (a, b) =>
@@ -5053,7 +5066,8 @@ const make = Effect.gen(function* () {
           }).pipe(Effect.catchCause(() => Effect.undefined));
           if (probed !== undefined) {
             const { checkout, previous } = probed;
-            reviewForDispatch = { ...review, ...checkout };
+            reviewedCheckout = checkout;
+            reviewForDispatch = { ...review, head: checkout.head };
             if (previous?.decision.kind === "carry") {
               return yield* reviewUnchangedFailure({
                 round: previous.task.review?.round ?? 1,
@@ -5063,22 +5077,10 @@ const make = Effect.gen(function* () {
                 childThreadId: previous.task.childThreadId,
               });
             }
-            reviewNote =
-              reviewRecordNote(checkout) +
-              (previous === undefined
-                ? ""
-                : reviewDeltaNote(previous.decision, previous.reviewed, checkout.head));
+            if (previous !== undefined) {
+              deltaNote = reviewDeltaNote(previous.decision, previous.reviewed, checkout.head);
+            }
           }
-        }
-        if (input.role === undefined && input.workflowParticipation) {
-          const declaration =
-            input.workflowParticipation.rounds ??
-            parent.subagents.find((task) => task.id === declaredBy)?.workflowParticipation?.rounds;
-          const role =
-            original?.workflowRole ??
-            (declaration &&
-              workflowParticipant(declaration, input.workflowParticipation.participant)?.role);
-          if (role !== undefined) input = { ...input, role };
         }
         const delegateToEnvironment = (environmentId: EnvironmentId) =>
           remoteDelegation
@@ -5087,9 +5089,6 @@ const make = Effect.gen(function* () {
               { thread: parent.thread, runId: parentRun.id, nodeId: parentRootNodeId },
               { ...input, target: { ...input.target, environmentId } },
               { key, commandId },
-              reviewForDispatch === undefined
-                ? undefined
-                : { request: reviewForDispatch, note: reviewNote },
             )
             .pipe(Effect.map(({ taskId }) => taskId));
         const explicitEnvironmentId =
@@ -5605,6 +5604,9 @@ const make = Effect.gen(function* () {
                   )
                 : "default";
             let workspaceStrategy: OrchestrationV2ThreadLaunchWorkspaceStrategy | undefined;
+            // Set only when this server creates the reviewer's checkout at the commit it read:
+            // a shared, restricted or foreign one proves nothing about what the reviewer saw.
+            let subject: OrchestrationV2ReviewSubject | undefined;
             if (
               input.isolation === "worktree" &&
               !isRetryOfAcceptedDelegation &&
@@ -5657,14 +5659,20 @@ const make = Effect.gen(function* () {
                       Effect.map((resolved) => resolved.commitSha === base.commitSha),
                       Effect.orElseSucceed(() => false),
                     ));
+                const siblingBaseRef = branchAtBase ? branch : base.commitSha;
+                if (reviewedCheckout?.head === base.commitSha) subject = reviewedCheckout;
                 workspaceStrategy = {
                   type: "worktree",
-                  baseRef: branchAtBase ? branch : base.commitSha,
+                  // A branch can move before the checkout is made; the reviewed commit cannot.
+                  ...(subject === undefined
+                    ? { baseRef: siblingBaseRef }
+                    : { baseRef: subject.head, siblingBaseRef }),
                   startFromOrigin: false,
                 };
               }
             }
             const parentNodeId = parentRootNodeId;
+            const serverNote = (subject === undefined ? "" : reviewRecordNote(subject)) + deltaNote;
             // ThreadManagementService.dispatch is the chokepoint for this command
             // type's own enablement check, using the same command id and its
             // receipt-replay exemption, so no separate assert runs here.
@@ -5685,7 +5693,7 @@ const make = Effect.gen(function* () {
                 parentThreadId: scope.thread.threadId,
                 parentRunId: parentRun.id,
                 parentNodeId,
-                task: taskPrompt(input) + reviewNote,
+                task: taskPrompt(input) + serverNote,
                 ...(input.title === undefined ? {} : { title: input.title }),
                 modelSelection: target.modelSelection,
                 ...(crossProviderFailoverFrom === undefined
@@ -5711,6 +5719,9 @@ const make = Effect.gen(function* () {
                 // gives up the wait (timeout, cancelled call) and upgrades the wake.
                 completionWake: input.mode === "wait" ? "settled_only" : "always",
                 ...(reviewForDispatch === undefined ? {} : { review: reviewForDispatch }),
+                ...(serverNote === ""
+                  ? {}
+                  : { reviewEvidence: { ...(subject ? { subject } : {}), serverNote } }),
                 ...(reviewAssignment === undefined ? {} : { reviewAssignment }),
                 ...(nonImplementationRole === undefined ? {} : { tags: [nonImplementationRole] }),
                 ...(repoCapBypass === undefined ? {} : { repoCapBypass }),

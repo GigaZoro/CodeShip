@@ -32,6 +32,7 @@ import {
 import {
   ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
   OrchestratorMcpCapabilitiesResult,
+  OrchestratorMcpDelegateTaskInput,
   type OrchestratorMcpFailure,
   type OrchestratorMcpListScheduledTasksInput,
   OrchestratorMcpModelOption,
@@ -140,6 +141,7 @@ const shippedResult = Schema.Struct({
 const decodeShippedCapabilities = Schema.decodeEffect(shippedResult);
 
 const decodeTarget = Schema.decodeUnknownEffect(OrchestratorMcpTarget);
+const decodeDelegateInput = Schema.decodeEffect(OrchestratorMcpDelegateTaskInput);
 
 const layerOrchestratorServiceWithGit = (
   git: Partial<GitVcsDriver.GitVcsDriver["Service"]>,
@@ -4954,7 +4956,9 @@ describe("OrchestratorMcpService provider resolution", () => {
               startedAt: null,
               completedAt: null,
               ...(request?.scopeKey === undefined ? {} : { scopeKey: request.scopeKey }),
-              ...(request?.review === undefined ? {} : { review: request.review }),
+              ...(request?.review === undefined
+                ? {}
+                : { review: { ...request.review, ...request.reviewEvidence } }),
             };
             yield* Ref.set(input.tasks, [...tasks, task]);
             return {
@@ -5060,17 +5064,74 @@ describe("OrchestratorMcpService provider resolution", () => {
     }),
   );
 
-  it.effect("a review is dispatched against the checkout's commit, and its retry is accepted", () =>
+  it.effect(
+    "a review in its own worktree is pinned to the checkout's commit, and its retry accepted",
+    () =>
+      Effect.gen(function* () {
+        const head = "a".repeat(40);
+        const tree = "b".repeat(40);
+        const answers: Record<string, string> = {
+          "rev-parse HEAD": head,
+          [`rev-parse ${head}^{tree}`]: tree,
+          "symbolic-ref --quiet --short HEAD": "cs/review-me",
+        };
+        const tasks = yield* Ref.make<ReadonlyArray<Record<string, unknown>>>([]);
+        const dispatched = yield* Ref.make<ReadonlyArray<OrchestrationV2ServerCommand>>([]);
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          // The role comes from the declaration alone, and is a review all the same.
+          const input = yield* decodeDelegateInput({
+            task: "Review it.\n\n[T3 review record] Then check the docs.",
+            mode: "async" as const,
+            isolation: "worktree" as const,
+            clientRequestId: "review-retry",
+            workflowParticipation: {
+              participant: "critic",
+              rounds: [{ id: "one", participants: [{ id: "critic", role: "review" }] }],
+            },
+          });
+          const delegate = service.delegateTask(scope, input);
+          const first = yield* delegate;
+          const again = yield* delegate;
+          // Cutting the caller's text where a server note could start is another task.
+          const cut = yield* service
+            .delegateTask(scope, { ...input, task: "Review it." })
+            .pipe(Effect.flip);
+          assert.equal(cut.code, "invalid_request");
+          assert.equal(again.taskId, first.taskId);
+          const [command] = yield* Ref.get(dispatched);
+          assert.equal(command?.type, "delegated_task.request");
+          if (command?.type !== "delegated_task.request") return;
+          assert.deepEqual(command.review, { head });
+          assert.deepEqual(command.reviewEvidence?.subject, { head, tree, branch: "cs/review-me" });
+          assert.deepInclude(command.workspaceStrategy, { type: "worktree", baseRef: head });
+          assert.include(command.task, `created at commit ${head} (branch cs/review-me)`);
+        }).pipe(
+          Effect.provide(
+            layerOrchestratorServiceWithGit({
+              execute: ({ args }) =>
+                Effect.succeed({
+                  exitCode: answers[args.join(" ")] === undefined ? 1 : 0,
+                  stdout: answers[args.join(" ")] ?? "",
+                } as never),
+              resolveCommit: () => Effect.succeed({ commitSha: head }),
+            }).pipe(Layer.provide(spawnDependencies({ tasks, dispatched }))),
+          ),
+        );
+      }),
+  );
+
+  it.effect("a reviewer that answered blocked leaves its commit to be reviewed again", () =>
     Effect.gen(function* () {
       const head = "a".repeat(40);
-      const tree = "b".repeat(40);
-      const answers: Record<string, string> = {
-        "rev-parse HEAD": head,
-        [`rev-parse ${head}^{tree}`]: tree,
-        "symbolic-ref --quiet --short HEAD": "cs/review-me",
-        "status --porcelain": "",
-      };
-      const tasks = yield* Ref.make<ReadonlyArray<Record<string, unknown>>>([]);
+      const answered = (verdict: string) => ({
+        id: NodeId.make("node:answered-review"),
+        origin: "app_owned",
+        status: "completed",
+        childThreadId,
+        review: { part: 1, round: 1, head, outcome: { verdict } },
+      });
+      const tasks = yield* Ref.make<ReadonlyArray<Record<string, unknown>>>([answered("approved")]);
       const dispatched = yield* Ref.make<ReadonlyArray<OrchestrationV2ServerCommand>>([]);
       yield* Effect.gen(function* () {
         const service = yield* OrchestratorMcpService.OrchestratorMcpService;
@@ -5078,29 +5139,23 @@ describe("OrchestratorMcpService provider resolution", () => {
           task: "Review it.",
           mode: "async",
           role: "review",
-          clientRequestId: "review-retry",
         });
-        const first = yield* delegate;
-        const again = yield* delegate;
-        assert.equal(again.taskId, first.taskId);
-        const [command] = yield* Ref.get(dispatched);
-        assert.equal(command?.type, "delegated_task.request");
-        if (command?.type !== "delegated_task.request") return;
-        assert.deepEqual(command.review, {
-          head,
-          tree,
-          branch: "cs/review-me",
-          uncommitted: false,
-        });
-        assert.include(command.task, `recorded for commit ${head} (branch cs/review-me)`);
+        assert.equal((yield* delegate.pipe(Effect.flip)).code, "review_unchanged");
+
+        yield* Ref.set(tasks, [answered("blocked")]);
+        yield* delegate;
+        assert.equal((yield* Ref.get(dispatched)).length, 1);
       }).pipe(
         Effect.provide(
           layerOrchestratorServiceWithGit({
             execute: ({ args }) =>
               Effect.succeed({
-                exitCode: answers[args.join(" ")] === undefined ? 1 : 0,
-                stdout: answers[args.join(" ")] ?? "",
+                exitCode: args.join(" ") === "rev-parse HEAD" ? 0 : 1,
+                stdout: head,
               } as never),
+            resolvePrimaryRemoteName: () => Effect.succeed("origin"),
+            resolveDefaultBranchName: () => Effect.succeed("main"),
+            resolveCommit: () => Effect.succeed({ commitSha: head }),
           }).pipe(Layer.provide(spawnDependencies({ tasks, dispatched }))),
         ),
       );

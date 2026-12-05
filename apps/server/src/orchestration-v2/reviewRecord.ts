@@ -1,4 +1,5 @@
 import type {
+  OrchestrationV2ConversationMessage,
   OrchestrationV2ReviewOutcome,
   OrchestrationV2ReviewVerdict,
   OrchestrationV2Subagent,
@@ -16,69 +17,64 @@ const VERDICTS: Record<string, OrchestrationV2ReviewVerdict> = {
   blocked: "blocked",
 };
 
-// The whole line: "approved after fixes" is not an approval.
-const VERDICT_LINE = /^[\s>#*_`]*verdict[*_`]*\s*:[\s*_`]*([a-z_]+)[\s*_`.]*$/i;
+// The whole line, unquoted: "approved after fixes" and "> Verdict: approved" state nothing.
+const VERDICT_LINE = /^(?:#+ )?[*_`]*verdict[*_`]*\s*:[\s*_`]*([a-z_]+)[\s*_`.]*$/i;
+const VERDICT_MENTION = /verdict[*_`]*\s*:[\s*_`]*([a-z_]+)/gi;
 
-/** Prepended to a result whose provider ran another model than the one asked for. */
-const EXECUTED_MODEL_NOTE = /^Requested model [^\n]*\n\n/;
+const verdictNamed = (word: string | undefined) => {
+  const name = word?.toLowerCase();
+  return name !== undefined && Object.hasOwn(VERDICTS, name) ? VERDICTS[name] : undefined;
+};
 
 /**
- * The verdict a reviewer's report states on its last or first line. Anything else, two verdicts
- * that differ included, is `unstated`, so a quoted or hedged verdict never approves.
+ * The verdict a reviewer's report ends with. Anything else is `unstated`, as is a report that names
+ * another verdict anywhere or ends inside a code block, so a quoted or hedged one never approves.
  */
 export function reviewVerdict(report: string): OrchestrationV2ReviewVerdict {
-  const lines = report
-    .replace(EXECUTED_MODEL_NOTE, "")
-    .split("\n")
-    .filter((line) => line.trim() !== "");
-  const stated = new Set(
-    [lines[0], lines.at(-1)].flatMap((line) => {
-      const word = line?.match(VERDICT_LINE)?.[1]?.toLowerCase();
-      return word === undefined ? [] : [VERDICTS[word] ?? "unstated"];
-    }),
-  );
-  const [verdict] = stated;
-  return stated.size === 1 && verdict !== undefined ? verdict : "unstated";
+  const last = report.trimEnd().split("\n").at(-1)!;
+  const verdict = verdictNamed(last.match(VERDICT_LINE)?.[1]);
+  if (verdict === undefined || report.split("```").length % 2 === 0) return "unstated";
+  const disputed = Array.from(report.matchAll(VERDICT_MENTION), (match) =>
+    verdictNamed(match[1]),
+  ).some((named) => named !== undefined && named !== verdict);
+  return disputed ? "unstated" : verdict;
 }
 
 /**
  * A review task with its outcome recorded, in the write that ends it. Only a completed review of a
- * known commit has one, so a task that ends any other way also drops an earlier one.
+ * pinned commit has one, so a task that ends any other way also drops an earlier one. Nor does one
+ * whose reviewer was told more than its task: that answer may be about other work.
  */
 export function withReviewOutcome(
   task: OrchestrationV2Subagent,
+  instructions: ReadonlyArray<Pick<OrchestrationV2ConversationMessage, "createdBy">>,
   reviewer: OrchestrationV2ReviewOutcome["reviewer"],
 ): OrchestrationV2Subagent {
   if (task.review === undefined) return task;
   const { outcome: _earlier, ...review } = task.review;
-  if (task.status !== "completed" || task.result === null || review.head === undefined) {
+  const askedOnce = instructions.filter((message) => message.createdBy !== "system").length === 1;
+  if (task.status !== "completed" || task.result === null || !review.subject || !askedOnce) {
     return { ...task, review };
   }
   return {
     ...task,
-    review: {
-      ...review,
-      outcome: { verdict: reviewVerdict(task.result), reviewer },
-    },
+    review: { ...review, outcome: { verdict: reviewVerdict(task.result), reviewer } },
   };
 }
 
 /** A task with a recorded outcome as `t3_review_records` reports it; none for any other task. */
 export function reviewRecordOf(task: OrchestrationV2Subagent): OrchestratorMcpReviewRecord[] {
   const review = task.review;
-  if (review?.outcome === undefined || review.head === undefined || task.completedAt === null) {
-    return [];
-  }
+  if (!review?.outcome || !review.subject || task.completedAt === null) return [];
   return [
     {
       taskId: task.id,
       threadId: task.threadId,
       reviewerThreadId: task.childThreadId,
-      head: review.head,
-      base: review.base ?? null,
-      tree: review.tree ?? null,
-      branch: review.branch ?? null,
-      uncommitted: review.uncommitted ?? false,
+      head: review.subject.head,
+      base: review.subject.base ?? null,
+      tree: review.subject.tree ?? null,
+      branch: review.subject.branch ?? null,
       verdict: review.outcome.verdict,
       reviewer: review.outcome.reviewer,
       part: review.part,

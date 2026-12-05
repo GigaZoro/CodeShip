@@ -8564,7 +8564,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
     // Migration 68 indexes these guarded expressions, which the query repeats exactly.
     const reviewField = (field: "head" | "branch") =>
       sql.literal(
-        `CASE WHEN json_valid(task.payload_json) THEN json_extract(task.payload_json, '$.review.${field}') END`,
+        `CASE WHEN json_valid(task.payload_json) THEN json_extract(task.payload_json, '$.review.subject.${field}') END`,
       );
     const listReviewRecords: ProjectionStoreV2Shape["listReviewRecords"] = (input) =>
       sql<PayloadRow & { readonly thread_id: string }>`
@@ -8576,7 +8576,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           AND CASE WHEN json_valid(task.payload_json) THEN json_type(task.payload_json, '$.review.outcome') END = 'object'
           ${input.head === undefined ? sql`` : sql`AND ${reviewField("head")} = ${input.head}`}
           ${input.branch === undefined ? sql`` : sql`AND ${reviewField("branch")} = ${input.branch}`}
-        ORDER BY json_extract(task.payload_json, '$.completedAt') DESC, task.subagent_id
+        ORDER BY CASE WHEN json_valid(task.payload_json) THEN json_extract(task.payload_json, '$.completedAt') END DESC, task.subagent_id
         LIMIT ${input.limit}`.pipe(
         Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
         Effect.flatMap((rows) =>
