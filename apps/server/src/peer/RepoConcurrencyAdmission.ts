@@ -917,6 +917,11 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     const unitLocal = enforce || unitHead !== undefined ? yield* readLocal : undefined;
     // The unit's slot is already counted where its landing chat runs, so peers need no probe.
     if (unitHead !== undefined && unitLocal?.unitHasRoom === true) {
+      yield* journalDecision(unitLocal, {
+        requested: 0,
+        wouldAdmit: true,
+        sharesSlotOf: unitHead,
+      });
       return {
         allowed: true,
         activeCount: unitLocal.entry.count,
