@@ -58,6 +58,12 @@ export function parseMonitoringSearch(raw: Record<string, unknown>): MonitoringS
   };
 }
 
+/** The chat whose analysis is open on top of the overview. Naming one takes both ids. */
+export const openChatOf = ({ environment, thread }: MonitoringSearch) =>
+  environment === undefined || thread === undefined
+    ? null
+    : { environmentId: environment, threadId: thread };
+
 export const periodDaysOf = (search: MonitoringSearch): MonitoringPeriodDays =>
   search.days ?? DEFAULT_PERIOD_DAYS;
 

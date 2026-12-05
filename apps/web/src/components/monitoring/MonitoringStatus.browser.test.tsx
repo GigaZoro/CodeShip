@@ -51,7 +51,7 @@ function FixChatView({ target }: { readonly target: MonitoringFixChatTarget }) {
   );
 }
 
-it.each(["scope", "project", "route", "mount", "detail", "filter"] as const)(
+it.each(["scope", "project", "route", "mount", "detail", "filter", "period"] as const)(
   "ignores a delayed fix-chat reply after leaving the initiating %s",
   async (change) => {
     const target = {
@@ -70,6 +70,8 @@ it.each(["scope", "project", "route", "mount", "detail", "filter"] as const)(
       .spyOn(serverEnvironment.startMonitoringFixChat, "run")
       .mockReturnValue(reply.effect);
     const start = screen.getByRole("button", { name: "Start fix" });
+    // Half a chat address opens no chat, so the period still names the overview.
+    if (change === "period") await act(() => screen.router!.history.replace("/?thread=lonely"));
     await start.click();
     await expect.element(start).toBeDisabled();
     const original = run.mock.calls[0]![1];
@@ -77,6 +79,8 @@ it.each(["scope", "project", "route", "mount", "detail", "filter"] as const)(
     // The address changes before React unmounts the button, so the reply can land in between.
     if (change === "detail") {
       await act(() => screen.router!.history.push("/?environment=env-fix-chat&thread=inspected"));
+    } else if (change === "period") {
+      await act(() => screen.router!.history.replace("/?days=7&thread=lonely"));
     } else if (change === "filter") {
       await act(() => screen.router!.history.replace("/?kind=scheduled"));
     } else if (change === "route") {
@@ -108,7 +112,11 @@ it.each(["scope", "project", "route", "mount", "detail", "filter"] as const)(
 
 it.each([
   ["a weak point is chosen", "/", "/?finding=retries"],
-  ["the period changes under an open chat", "/?thread=open", "/?days=7&thread=open"],
+  [
+    "the period changes under an open chat",
+    "/?environment=env-fix-chat&thread=open",
+    "/?days=7&environment=env-fix-chat&thread=open",
+  ],
 ])("still opens the fix chat when %s while its reply is pending", async (change, from, to) => {
   const target = {
     origin: `fix-chat-view-kept: ${change}`,

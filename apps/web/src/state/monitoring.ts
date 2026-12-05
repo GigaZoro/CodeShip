@@ -27,6 +27,7 @@ import { monitoringFixChatFailureMessage } from "@t3tools/client-runtime/monitor
 import { isAtomCommandInterrupted } from "@t3tools/client-runtime/state/runtime";
 import { useContext, useLayoutEffect, useState } from "react";
 
+import { openChatOf, parseMonitoringSearch } from "../components/monitoring/monitoringSearch.logic";
 import { environmentCatalog } from "../connection/catalog";
 import { randomUUID } from "../lib/utils";
 import { appAtomRegistry } from "../rpc/atomRegistry";
@@ -167,7 +168,9 @@ export function useMonitoringFixChat(
     const viewAt = ({ pathname, search, hash }: typeof router.history.location) => {
       const params = new URLSearchParams(search);
       params.delete("finding");
-      if (params.has("thread")) params.delete("days");
+      if (openChatOf(parseMonitoringSearch(router.options.parseSearch(search))) !== null) {
+        params.delete("days");
+      }
       params.sort();
       return `${pathname}?${params.toString()}${hash}`;
     };

@@ -18,6 +18,8 @@ import { expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
 import { AppRoot } from "~/AppRoot";
+// The chat layout loads this lazily; its first transform would eat the first test's timeout.
+import "~/components/ChatView";
 import { __setClientSettingsForTests } from "~/hooks/useSettings";
 import { getRouter } from "~/router";
 import {
@@ -368,6 +370,26 @@ it("opens and closes a detail section the browser refuses to store", async () =>
   await userEvent.keyboard("{Enter}");
   await expect.element(steps).toHaveAttribute("aria-expanded", "true");
   await userEvent.keyboard("{Enter}");
+
+  await expect.element(steps).toHaveAttribute("aria-expanded", "false");
+});
+
+it("follows a detail section that another tab opens or closes", async () => {
+  localStorage.removeItem(OPEN_SECTIONS_KEY);
+  using _monitoring = seedMonitoring();
+  await using _app = await openApp("/monitoring");
+  const steps = page.getByRole("button", { name: "Steps", exact: true });
+  await expect.element(steps).toHaveAttribute("aria-expanded", "false");
+  // The browser reports another tab's write with this event.
+  const savedElsewhere = (ids: ReadonlyArray<string>) =>
+    act(() => {
+      localStorage.setItem(OPEN_SECTIONS_KEY, JSON.stringify(ids));
+      window.dispatchEvent(new StorageEvent("storage", { key: OPEN_SECTIONS_KEY }));
+    });
+
+  await savedElsewhere(["steps"]);
+  await expect.element(steps).toHaveAttribute("aria-expanded", "true");
+  await savedElsewhere([]);
 
   await expect.element(steps).toHaveAttribute("aria-expanded", "false");
 });

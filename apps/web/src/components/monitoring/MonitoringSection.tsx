@@ -2,7 +2,7 @@ import * as Schema from "effect/Schema";
 import { ChevronRightIcon } from "lucide-react";
 import { useState, type ReactNode } from "react";
 
-import { readLocalStorageValue, writeLocalStorageValue } from "../../hooks/useLocalStorage";
+import { useLocalStorage } from "../../hooks/useLocalStorage";
 import { cn } from "../../lib/utils";
 import { t, tn } from "~/i18n";
 import { Button } from "../ui/button";
@@ -54,27 +54,25 @@ export function CollapsibleMonitoringSection({
   readonly description?: string;
   readonly children: ReactNode;
 }) {
-  // Storage is only written through, so a section still opens when the browser refuses the write.
-  const [open, setOpen] = useState(() =>
-    readLocalStorageValue(OPEN_SECTIONS_STORAGE_KEY, NONE_OPEN, OpenSections).includes(id),
-  );
+  const [savedIds, saveIds] = useLocalStorage(OPEN_SECTIONS_STORAGE_KEY, NONE_OPEN, OpenSections);
+  const saved = savedIds.includes(id);
+  // The section keeps its own state so it still opens when the browser refuses the write, and
+  // takes the saved one whenever that changes, here or in another tab.
+  const [stored, setStored] = useState({ saved, open: saved });
+  const state = stored.saved === saved ? stored : { saved, open: saved };
+  if (state !== stored) setStored(state);
   const toggle = (next: boolean) => {
-    setOpen(next);
-    writeLocalStorageValue(
-      OPEN_SECTIONS_STORAGE_KEY,
-      (ids) => {
-        const others = ids.filter((other) => other !== id);
-        return next ? [...others, id] : others;
-      },
-      NONE_OPEN,
-      OpenSections,
-    );
+    setStored({ saved, open: next });
+    saveIds((ids) => {
+      const others = ids.filter((other) => other !== id);
+      return next ? [...others, id] : others;
+    });
   };
   return (
     <Collapsible
       render={<section />}
       className="flex min-w-0 flex-col"
-      open={open}
+      open={state.open}
       onOpenChange={toggle}
     >
       <h2 className="text-sm font-medium text-foreground">

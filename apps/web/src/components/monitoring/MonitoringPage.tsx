@@ -82,6 +82,7 @@ import {
   NO_FILTERS,
   filtersOf,
   hasActiveFilters,
+  openChatOf,
   openChatSearch,
   overviewSearchFor,
   periodDaysOf,
@@ -179,10 +180,7 @@ export function MonitoringPage() {
   const projectTitleOf = (chat: MonitoringChat) =>
     projectTitleOfKey(projectKey(chat.environmentId, chat.summary.projectId));
 
-  const deepDive =
-    search.environment && search.thread
-      ? { environmentId: search.environment, threadId: search.thread }
-      : null;
+  const deepDive = openChatOf(search);
 
   const refresh = () => {
     const refreshedAt = Date.now();
