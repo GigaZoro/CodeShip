@@ -186,9 +186,11 @@ function cleanupFailureReason(error: { readonly message: string }) {
 function sharedCheckoutHold(
   members: ReadonlyArray<Pick<OrchestrationV2ThreadShell, "id" | "title" | "lineage">>,
 ) {
-  const names = members.map(({ title, id }) => `${title} (${id})`).join(", ");
-  const instruction = worktreeOwner(members)
-    ? "Re-release from the owner thread with its family, or detach the other threads"
+  const label = ({ title, id }: (typeof members)[number]) => `${title} (${id})`;
+  const names = members.map(label).join(", ");
+  const owner = worktreeOwner(members);
+  const instruction = owner
+    ? `Re-release from the owner thread ${label(owner)} with its family, or detach the other threads`
     : "Detach the unrelated threads, then re-release from the remaining owner";
   return `checkout is shared by ${names}. ${instruction}`;
 }
@@ -2363,7 +2365,9 @@ const make = Effect.gen(function* () {
           );
         }
         if (members.length > 1 && worktreeOwner(members) === undefined)
-          return keep(`shared by ${members.length} threads`);
+          return keep(
+            release ? sharedCheckoutHold(members) : `shared by ${members.length} threads`,
+          );
         if (project === undefined) return keep("project is unavailable");
         if (release && !release.file.endsWith(".releasing")) {
           const approvals = release.request.family ?? [release.request];
@@ -2451,6 +2455,8 @@ const make = Effect.gen(function* () {
           });
           const latest = [];
           if (release) {
+            const joined = [];
+            let overlapped = false;
             for (const other of bindings) {
               const approved =
                 other.threadId === thread.id ||
@@ -2463,18 +2469,21 @@ const make = Effect.gen(function* () {
               }
               const otherCanonical = yield* observedCheckoutPath(path.resolve(other.worktreePath));
               if (otherCanonical === null) continue;
-              if (pathKey(otherCanonical) === pathKey(releaseRoot)) {
-                // A thread that joined after the request needs the same advice as one that blocks it up front.
-                const joined = yield* projections.getThreadShell(other.threadId);
-                if (joined === null) return "checkout is shared by another thread";
-                return sharedCheckoutHold(
-                  members.some((member) => member.id === joined.id)
-                    ? members
-                    : [...members, joined],
-                );
-              }
-              if (inside(releaseRoot, otherCanonical) || inside(otherCanonical, releaseRoot))
-                return "checkout is shared by another thread";
+              if (pathKey(otherCanonical) === pathKey(releaseRoot)) joined.push(other);
+              else if (inside(releaseRoot, otherCanonical) || inside(otherCanonical, releaseRoot))
+                overlapped = true;
+            }
+            // Judge every binding before advising, so the advice does not depend on their order.
+            // Re-releasing with a family cannot clear a nested or unreadable one.
+            if (overlapped) return "checkout is shared by another thread";
+            if (joined.length > 0) {
+              const shells = yield* Effect.forEach([...latest, ...joined], (entry) =>
+                projections.getThreadShell(entry.threadId),
+              );
+              const current = shells.filter((shell) => shell !== null);
+              return current.length === shells.length
+                ? sharedCheckoutHold(current)
+                : "checkout is shared by another thread";
             }
           } else {
             const bindingKeys = yield* Effect.forEach(bindings, (binding) =>

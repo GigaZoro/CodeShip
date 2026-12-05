@@ -6817,6 +6817,8 @@ it.live.each([
   "live missing project",
   "shared checkout",
   "family grew",
+  "unrelated joined",
+  "family and unrelated joined mid-sweep",
 ] as const)("reports an actionable worktree release hold (%s)", (scenario) =>
   runCleanupTest(
     Effect.gen(function* () {
@@ -6830,6 +6832,10 @@ it.live.each([
         worktreePath: fixture.worktree,
         latestRunId: runId,
         latestRunCompletedAt: at(-DAY_MS),
+        // Only a settled family gets as far as the recheck during removal.
+        ...(scenario === "family and unrelated joined mid-sweep"
+          ? { settledAt: at(-DAY_MS), settledOverride: "settled" as const }
+          : {}),
       });
       const child = {
         ...root,
@@ -6851,7 +6857,8 @@ it.live.each([
         durableRef: "refs/heads/main",
       });
       if (scenario === "shared checkout") fixture.setThreads([root, child]);
-      if (scenario === "family grew") {
+      const midSweep = scenario === "family and unrelated joined mid-sweep";
+      if (scenario === "family grew" || scenario === "unrelated joined" || midSweep) {
         const reviewer = (id: string, title: string) => ({
           ...root,
           id: ThreadId.make(id),
@@ -6872,7 +6879,24 @@ it.live.each([
           lineage: member.lineage,
         }));
         yield* fixture.fs.writeFileString(file, JSON.stringify(request));
-        fixture.setThreads([root, first, reviewer("second-reviewer", "Second reviewer")]);
+        const second = reviewer("second-reviewer", "Second reviewer");
+        const unrelated = shell({
+          id: ThreadId.make("unrelated"),
+          title: "Unrelated",
+          branch: root.branch,
+          worktreePath: fixture.worktree,
+        });
+        if (scenario === "family grew") fixture.setThreads([root, first, second]);
+        else if (!midSweep) fixture.setThreads([root, first, unrelated]);
+        else {
+          // The related newcomer is listed first, so advice taken from one binding would be wrong.
+          fixture.setThreads([root, first]);
+          fixture.setOpenSessionCwd(fixture.worktree);
+          fixture.setSessionLive(false);
+          fixture.setOnLiveCheck(
+            Effect.sync(() => fixture.setThreads([root, first, second, unrelated])),
+          );
+        }
       }
       if (scenario.startsWith("unmatched"))
         fixture.setThreads([{ ...owner, worktreePath: fixture.worktree + "-replacement" }]);
@@ -6889,10 +6913,15 @@ it.live.each([
         "live missing project": "Project is unavailable",
         "shared checkout": "Root owner (thread-1), Child owner (child-release)",
         "family grew": "Second reviewer (second-reviewer)",
+        "unrelated joined": "Unrelated (unrelated). Detach the unrelated threads",
+        "family and unrelated joined mid-sweep":
+          "Second reviewer (second-reviewer), Unrelated (unrelated). Detach the unrelated threads",
       }[scenario];
       expect(pending?.reason).toContain(expected);
       if (scenario === "shared checkout" || scenario === "family grew")
-        expect(pending?.reason).toContain("Re-release from the owner thread with its family");
+        expect(pending?.reason).toContain(
+          "Re-release from the owner thread Root owner (thread-1) with its family",
+        );
       expect(yield* fixture.fs.exists(file)).toBe(true);
     }),
   ),
