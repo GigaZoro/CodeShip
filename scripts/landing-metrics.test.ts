@@ -1,3 +1,10 @@
+// @effect-diagnostics nodeBuiltinImport:off preferSchemaOverJson:off - runs the report script on temporary files.
+import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import * as NodeSqlite from "node:sqlite";
+import * as NodeURL from "node:url";
 import { aggregateLandings } from "@t3tools/shared/landingMetrics";
 import { describe, expect, it } from "vite-plus/test";
 
@@ -67,9 +74,56 @@ describe("parseLandingMetricsArguments", () => {
       days: 7,
       file: "x.jsonl",
     });
+    expect(parseLandingMetricsArguments(["--approvals", "copy.sqlite"])).toMatchObject({
+      approvals: "copy.sqlite",
+    });
     expect(() => parseLandingMetricsArguments(["--days", "0"])).toThrow("--days");
     expect(() => parseLandingMetricsArguments(["--help", "--json"])).toThrow(
       "--help must be used alone.",
     );
+  });
+});
+
+describe("landing-metrics --approvals", () => {
+  it("adds the approval counts of a database copy to the JSON report", () => {
+    const folder = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "landing-approvals-"));
+    try {
+      const landings = NodePath.join(folder, "landings.jsonl");
+      NodeFS.writeFileSync(landings, "");
+      const database = NodePath.join(folder, "copy.sqlite");
+      const db = new NodeSqlite.DatabaseSync(database);
+      db.exec(`CREATE TABLE orchestration_v2_projection_runtime_requests (
+        kind TEXT, status TEXT, created_at TEXT, resolved_at TEXT, payload_json TEXT)`);
+      const answeredAt = "2026-12-04T12:00:00.000Z";
+      db.prepare(
+        "INSERT INTO orchestration_v2_projection_runtime_requests VALUES ('command', 'resolved', ?, ?, ?)",
+      ).run(
+        answeredAt,
+        answeredAt,
+        JSON.stringify({ answeredVia: { client: "mobile", awayFromDesk: true } }),
+      );
+      db.close();
+      const output = NodeChildProcess.execFileSync(
+        process.execPath,
+        [
+          NodeURL.fileURLToPath(new URL("./landing-metrics.ts", import.meta.url)),
+          "--json",
+          "--file",
+          landings,
+          "--approvals",
+          database,
+          // Wide enough that the fixed date above never leaves the window.
+          "--days",
+          "100000",
+        ],
+        { encoding: "utf8" },
+      );
+      expect(JSON.parse(output).approvals).toMatchObject({
+        requests: 1,
+        byClient: { mobile: { answered: 1, awayFromDesk: 1 } },
+      });
+    } finally {
+      NodeFS.rmSync(folder, { recursive: true, force: true });
+    }
   });
 });

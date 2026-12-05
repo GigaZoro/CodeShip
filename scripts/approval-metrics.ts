@@ -109,6 +109,12 @@ export function renderApprovalMetrics(metrics: ApprovalMetrics): string {
   return lines.join("\n");
 }
 
+export function reportApprovals(database: string, days = 14): ApprovalMetrics {
+  using db = new NodeSqlite.DatabaseSync(database, { readOnly: true });
+  const since = new Date(Date.now() - days * 86_400_000).toISOString();
+  return aggregateApprovals(readRequestRows(db, since));
+}
+
 export function parseApprovalMetricsArguments(argv: ReadonlyArray<string>) {
   const { values, positionals } = parseCommandLine({
     args: [...argv],
@@ -130,7 +136,7 @@ export function parseApprovalMetricsArguments(argv: ReadonlyArray<string>) {
   return {
     command: "report",
     json: values.json,
-    days: values.days === undefined ? 14 : positiveInteger(values.days, "--days"),
+    days: values.days === undefined ? undefined : positiveInteger(values.days, "--days"),
     database: nonBlankPath(database, "database"),
   } as const;
 }
@@ -140,9 +146,7 @@ if (import.meta.main) {
   if (options.command === "help") {
     console.log(HELP);
   } else {
-    using db = new NodeSqlite.DatabaseSync(options.database, { readOnly: true });
-    const since = new Date(Date.now() - options.days * 86_400_000).toISOString();
-    const metrics = aggregateApprovals(readRequestRows(db, since));
+    const metrics = reportApprovals(options.database, options.days);
     console.log(options.json ? JSON.stringify(metrics, null, 2) : renderApprovalMetrics(metrics));
   }
 }
