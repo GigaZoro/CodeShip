@@ -1409,6 +1409,8 @@ export const OrchestrationV2DelegatedReviewRequest = Schema.Struct({
   newPartReason: Schema.optional(DelegatedReviewNewPartReason),
   /** The parent checkout's HEAD when the review was requested, recorded by the server. */
   head: Schema.optional(GitCommitSha),
+  /** Set by the server on a brief narrowed to an earlier round: that round's part. */
+  comparedPart: Schema.optional(PositiveInt),
 });
 export type OrchestrationV2DelegatedReviewRequest =
   typeof OrchestrationV2DelegatedReviewRequest.Type;

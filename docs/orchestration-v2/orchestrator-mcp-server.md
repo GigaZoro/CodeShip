@@ -74,7 +74,9 @@ of the same part compares it with the last answered round: when HEAD is unchange
 or is a rebase whose commits all have patch-equivalent twins (`git cherry`) and no file
 main changed meanwhile is touched, imported or imported by the change, the call is
 refused with `review_unchanged` and starts no reviewer or round. When only part of the
-change is new, the reviewer's brief names the delta since the reviewed commit. The check
+change is new, the reviewer's brief names the delta since the reviewed commit. Such a brief
+stays in the part it compared within: if another call opens a new part before the task starts,
+the call fails and starts nothing, and delegating again compares afresh. The check
 does not prove CI is green on the commit. A review run in its own worktree here, which can
 [leave a record](#t3_review_records), compares only with rounds whose record says `approved`
 or `changes_required`. A round that recorded nothing, `blocked` or `unstated` is passed over:

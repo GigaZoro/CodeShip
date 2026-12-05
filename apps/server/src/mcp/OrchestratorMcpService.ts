@@ -5077,6 +5077,12 @@ const make = Effect.gen(function* () {
             }
             if (previous !== undefined) {
               deltaNote = reviewDeltaNote(previous.decision, previous.reviewed, checkout.head);
+              if (deltaNote !== "") {
+                reviewForDispatch = {
+                  ...reviewForDispatch,
+                  comparedPart: previous.task.review?.part,
+                };
+              }
             }
           }
         }

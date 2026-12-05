@@ -482,6 +482,15 @@ export class OrchestratorReviewRoundLimitError extends Schema.TaggedError<Orches
   }
 }
 
+export class OrchestratorReviewPartMovedError extends Schema.TaggedError<OrchestratorReviewPartMovedError>()(
+  "OrchestratorReviewPartMovedError",
+  { commandId: CommandId, threadId: ThreadId, comparedPart: Schema.Number, part: Schema.Number },
+) {
+  override get message(): string {
+    return `Thread ${this.threadId} opened part ${this.part} of its change while this review was prepared against part ${this.comparedPart}. Delegate it again.`;
+  }
+}
+
 export class OrchestratorRepoCapAdmissionRequiredError extends Schema.TaggedError<OrchestratorRepoCapAdmissionRequiredError>()(
   "OrchestratorRepoCapAdmissionRequiredError",
   { commandId: CommandId, threadId: ThreadId },
@@ -615,6 +624,7 @@ export const OrchestratorV2Error = Schema.Union([
   OrchestratorRuntimeModeAboveCeilingError,
   OrchestratorContinuationSnoozedError,
   OrchestratorReviewRoundLimitError,
+  OrchestratorReviewPartMovedError,
   OrchestratorRepoCapAdmissionRequiredError,
   OrchestratorRepoCapQueueHeldError,
 ]);
@@ -15969,6 +15979,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         rounds: latest.round,
       });
     }
+    // The brief was prepared before this lock: narrowed to another part's round, it would be
+    // filed where nobody reviewed the whole change.
+    const { comparedPart } = command.review;
+    if (comparedPart !== undefined && comparedPart !== place.part) {
+      return yield* new OrchestratorReviewPartMovedError({
+        commandId: command.commandId,
+        threadId,
+        comparedPart,
+        part: place.part,
+      });
+    }
     return {
       ...place,
       ...(reason === undefined ? {} : { newPartReason: reason }),
@@ -20633,6 +20654,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             cause._tag === "OrchestratorRuntimeModeAboveCeilingError" ||
             cause._tag === "OrchestratorContinuationSnoozedError" ||
             cause._tag === "OrchestratorReviewRoundLimitError" ||
+            cause._tag === "OrchestratorReviewPartMovedError" ||
             cause._tag === "OrchestratorRepoCapAdmissionRequiredError" ||
             cause._tag === "OrchestratorRepoCapQueueHeldError" ||
             (command.type === "message.dispatch" &&

@@ -5203,6 +5203,8 @@ describe("OrchestratorMcpService provider resolution", () => {
           assert.equal(command?.type, "delegated_task.request");
           if (command?.type !== "delegated_task.request") return;
           assert.equal(command.task.includes("Review only the delta"), answers);
+          // A narrowed brief names the part it compared within, for the orchestrator to hold it to.
+          assert.equal(command.review?.comparedPart, answers ? part : undefined);
         }).pipe(
           Effect.provide(
             layerOrchestratorServiceWithGit({

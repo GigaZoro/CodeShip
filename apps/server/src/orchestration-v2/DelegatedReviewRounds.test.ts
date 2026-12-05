@@ -875,6 +875,22 @@ it.layer(layerFor(SqlitePersistence.layerMemory))("delegated review rounds", (it
     }),
   );
 
+  it.effect("refuse a narrowed review once the part it compared within is no longer its part", () =>
+    Effect.gen(function* () {
+      const parent = yield* seedLiveParent("part-moved-before-dispatch");
+      yield* requestReview(parent, "moved-whole-change");
+      yield* requestReview(parent, "moved-split", { newPartReason: "Split the cache migration." });
+      // Its brief was prepared against part 1, before the split opened part 2.
+      const refused = yield* requestReview(parent, "moved-stale", { comparedPart: 1 }).pipe(
+        Effect.flip,
+      );
+      assert.equal(refused._tag, "OrchestratorReviewPartMovedError");
+      assert.isUndefined(yield* taskFor(parent, "moved-stale"));
+      yield* requestReview(parent, "moved-current", { comparedPart: 2 });
+      assert.deepInclude((yield* taskFor(parent, "moved-current")).review, { part: 2, round: 1 });
+    }),
+  );
+
   it.effect("start a part split off while a round is open, shared by its reviewers", () =>
     Effect.gen(function* () {
       const parent = yield* seedLiveParent("split-in-round-one");
