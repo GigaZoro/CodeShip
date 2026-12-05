@@ -112,6 +112,7 @@ import {
   reconcileReleaseSuffix,
   releaseDigest,
   releaseStages,
+  withdrawReleaseSuffix,
 } from "./workspace/worktreeReleaseReceipt.ts";
 import {
   existingWorkspacePath,
@@ -1523,23 +1524,46 @@ const make = Effect.gen(function* () {
       retry.directoryIdentity === undefined ||
       completed.directoryIdentity === retry.directoryIdentity) &&
     Equal.equals(releaseFamilyOwners(completed.family), releaseFamilyOwners(retry.family));
-  const withdrawRelease = Effect.fnUntraced(function* (
-    release: { file: string; contents: string; request: ReleaseRequest },
-    queuedHold: string,
-  ) {
-    // The CLI can replace the pending filename from another process (AB#10303).
-    if (release.file.endsWith(".json")) return queuedHold;
+  const archiveRelease = Effect.fnUntraced(function* (file: string, request: ReleaseRequest) {
+    yield* rememberWorktreeBackup(fs, releaseDirectory, request);
+    const id = yield* randomUuidV4;
+    const retired = releaseBase(file) + `.releasing.${id}.withdrawn`;
+    return (yield* allowMissingRequest(fs.rename(file, retired))) === null ? withdrawn : null;
+  });
+  const isIncompletePendingCopy = (pending: string, claim: string) =>
+    pending.length < claim.length && claim.startsWith(pending);
+  const newerPublicationHold = Effect.fnUntraced(function* (release: {
+    file: string;
+    contents: string;
+  }) {
+    if (!release.file.endsWith(withdrawReleaseSuffix)) return null;
+    const pending = yield* allowMissingRequest(fs.readFileString(releaseBase(release.file)));
+    if (pending !== null && !isIncompletePendingCopy(pending, release.contents))
+      return "a newer queued receipt takes precedence";
+    return null;
+  });
+  const withdrawRelease = Effect.fnUntraced(function* (release: {
+    file: string;
+    contents: string;
+    request: ReleaseRequest;
+  }) {
     if (
       (yield* readReleaseFile(release.file, release.request.worktreePath))?.contents !==
       release.contents
     )
       return withdrawn;
-    yield* rememberWorktreeBackup(fs, releaseDirectory, release.request);
-    const id = yield* randomUuidV4;
-    const retired = releaseBase(release.file) + `.releasing.${id}.withdrawn`;
-    return (yield* allowMissingRequest(fs.rename(release.file, retired))) === null
-      ? withdrawn
-      : null;
+    if (!release.file.endsWith(".json"))
+      return yield* archiveRelease(release.file, release.request);
+    // The state directory's cleanup worker owns this claim slot. The CLI only writes the bare name.
+    const claim = release.file + withdrawReleaseSuffix;
+    if (yield* directoryEntryExists(claim)) return "an earlier withdrawal claim is recovering";
+    if ((yield* allowMissingRequest(fs.rename(release.file, claim))) === null) return withdrawn;
+    const captured = yield* readReleaseFile(claim, release.request.worktreePath);
+    // Republishing identical bytes repeats the same approval. Supersession was rechecked under
+    // the owner lock, and publishing a new copy does not change that approval or the run state.
+    if (captured?.contents === release.contents)
+      return yield* archiveRelease(claim, captured.request);
+    return withdrawn;
   });
 
   const finishedSupersedingRun = (
@@ -1812,6 +1836,7 @@ const make = Effect.gen(function* () {
   ) {
     const releases = new Map<string, { file: string; contents: string; request: ReleaseRequest }>();
     const removalClaims = new Map<string, NonNullable<ReturnType<typeof releases.get>>>();
+    const withdrawalClaims = new Map<string, NonNullable<ReturnType<typeof releases.get>>>();
     const invalidRequests = new Set<string>();
     const releaseHolds = new Map<string, ReleaseQueueHold>();
     const matchedReleaseFiles = new Set<string>();
@@ -1820,13 +1845,12 @@ const make = Effect.gen(function* () {
       if (current) releaseHolds.set(name, { ...current, reason: sentence(reason), worktreePath });
     };
     // A queued request supersedes a claim. A removal already in progress precedes reconciliation.
+    const priority = (name: string) =>
+      name.endsWith(withdrawReleaseSuffix) ? 0 : name.endsWith(reconcileReleaseSuffix) ? 1 : 2;
     const requestFiles = (yield* pendingRequestFiles)
       .toSorted()
       .reverse()
-      .sort(
-        (a, b) =>
-          Number(b.endsWith(reconcileReleaseSuffix)) - Number(a.endsWith(reconcileReleaseSuffix)),
-      );
+      .sort((a, b) => priority(a) - priority(b));
     for (const name of requestFiles) {
       const key = pendingReleaseKey(name);
       const file = path.join(releaseDirectory, name);
@@ -1850,6 +1874,15 @@ const make = Effect.gen(function* () {
         if (!stat.isFile() || stat.size > 1024 * 1024) return null;
         const contents = yield* allowMissingRequest(fs.readFileString(file));
         if (contents === null) return undefined;
+        const withdrawal = withdrawalClaims.get(key);
+        if (name === key && withdrawal && isIncompletePendingCopy(contents, withdrawal.contents)) {
+          noteReleaseHold(
+            name,
+            "incomplete pending copy was preserved while its intact claim is processed",
+            withdrawal.request.worktreePath,
+          );
+          return undefined;
+        }
         const request = yield* decodeReleaseRequest(contents);
         return worktreeReleaseName(request.worktreePath) === key
           ? { file, contents, request }
@@ -1861,6 +1894,18 @@ const make = Effect.gen(function* () {
       if (loaded === undefined) continue;
       if (loaded === null) invalidRequests.add(key);
       else {
+        if (name.endsWith(withdrawReleaseSuffix)) withdrawalClaims.set(key, loaded);
+        const withdrawal = withdrawalClaims.get(key);
+        if (name === key && withdrawal) {
+          const hold = yield* withdrawRelease(withdrawal).pipe(
+            Effect.catch((error) => Effect.succeed(cleanupFailureReason(error))),
+          );
+          noteReleaseHold(
+            path.basename(withdrawal.file),
+            hold ?? "a newer queued receipt takes precedence",
+            withdrawal.request.worktreePath,
+          );
+        }
         if (name.endsWith(".releasing")) removalClaims.set(key, loaded);
         const displaced = releases.get(key);
         if (displaced)
@@ -2306,20 +2351,14 @@ const make = Effect.gen(function* () {
                     return { hold: "checkout path reappeared during removal" };
                   if (deleted)
                     return {
-                      hold: yield* withdrawRelease(
-                        release,
-                        "checkout path is gone and the requesting thread was deleted",
-                      ),
+                      hold: yield* withdrawRelease(release),
                     };
                   const earlier = yield* readReleaseFile(completed, releaseRoot);
                   if (!earlier) return null;
                   if (!sameRemovedCheckout(earlier.request, release.request))
                     return { hold: "existing release receipt describes a different checkout" };
                   return {
-                    hold: yield* withdrawRelease(
-                      release,
-                      "checkout release already recorded; queued retry awaits safe withdrawal",
-                    ),
+                    hold: yield* withdrawRelease(release),
                   };
                 }),
               ),
@@ -2370,7 +2409,24 @@ const make = Effect.gen(function* () {
           for (const approved of approvals) {
             const shell = threadsById.get(approved.threadId);
             const supersedingRun = shell && finishedSupersedingRun(shell, approved.runId);
-            if (supersedingRun) return keep(`superseded by finished run ${supersedingRun}`);
+            if (!supersedingRun) continue;
+            const hold = yield* withWorkspaceLease(
+              worktreePath,
+              threadCommands.withLock(
+                approved.threadId,
+                Effect.gen(function* () {
+                  const current = yield* projections.getThreadShell(approved.threadId);
+                  const newer = current && finishedSupersedingRun(current, approved.runId);
+                  if (!newer) return "run activity changed during inspection";
+                  const hold = yield* withdrawRelease(release);
+                  if (hold !== null) return hold;
+                  const reason = `withdrew release request superseded by finished run ${newer}`;
+                  yield* Effect.logInfo(sentence(reason), { threadId: release.request.threadId });
+                  return reason;
+                }),
+              ),
+            );
+            return keep(hold);
           }
         }
         if (!group.every((member) => storageCleanupThreadIdle(member, now, serverSettings)))
@@ -2691,6 +2747,8 @@ const make = Effect.gen(function* () {
                 if (missingHold !== null) return missingHold;
                 const admissionHold = yield* beginReconciliation;
                 if (admissionHold !== null) return admissionHold;
+                const publicationHold = yield* newerPublicationHold(release);
+                if (publicationHold !== null) return publicationHold;
                 if (release.file !== claimed) {
                   yield* withdrawEarlierReconciliation(base);
                   if ((yield* allowMissingRequest(fs.rename(release.file, claimed))) === null)
@@ -3092,7 +3150,9 @@ const make = Effect.gen(function* () {
                 if (Result.isFailure(prepared)) return yield* prepared.failure;
                 const admissionHold = yield* beginRemoval;
                 if (admissionHold !== null) return admissionHold;
-                const base = release.file.replace(/\.releasing$/, "");
+                const publicationHold = yield* newerPublicationHold(release);
+                if (publicationHold !== null) return publicationHold;
+                const base = releaseBase(release.file);
                 const claimed = base + ".releasing";
                 if (release.file !== claimed) yield* withdrawEarlierReconciliation(base);
                 const won =
@@ -3182,7 +3242,7 @@ const make = Effect.gen(function* () {
                 if (yield* directoryEntryExists(stage)) return "staged checkout requires its owner";
             if (yield* directoryEntryExists(target))
               return "checkout path reappeared during removal";
-            return yield* withdrawRelease(release, "checkout path is gone and no thread owns it");
+            return yield* withdrawRelease(release);
           }),
         ),
       ).pipe(Effect.catch((error) => Effect.succeed(cleanupFailureReason(error))));

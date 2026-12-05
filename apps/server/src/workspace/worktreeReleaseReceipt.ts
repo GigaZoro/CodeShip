@@ -152,8 +152,15 @@ export const releaseReceiptPath = (cwd: string) =>
 
 export const releaseStages = [".restoring", ".releasing", ".released", ".setup"] as const;
 export const reconcileReleaseSuffix = ".reconciling";
-const releaseReservationStages = ["", ...releaseStages, reconcileReleaseSuffix] as const;
-export const pendingReleaseKey = (name: string) => name.replace(/\.(releasing|reconciling)$/, "");
+export const withdrawReleaseSuffix = ".withdrawing";
+const releaseReservationStages = [
+  "",
+  ...releaseStages,
+  reconcileReleaseSuffix,
+  withdrawReleaseSuffix,
+] as const;
+export const pendingReleaseKey = (name: string) =>
+  name.replace(/\.(releasing|reconciling|withdrawing)$/, "");
 
 // A dangling symlink still occupies a candidate directory or receipt name.
 export const directoryEntryExists = (target: string) =>

@@ -44,6 +44,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { SCAN_CACHE_DIRECTORY_NAME } from "./usage/usageScanCache.ts";
@@ -3784,10 +3785,11 @@ it.live("releases the bound family only after every member settles and delivers"
       fixture.setThreads([owner, { ...child, latestRunId: RunId.make("another-run") }]);
       expect((yield* fixture.service.runNow).entries[0]).toMatchObject({
         outcome: "kept",
-        reason: "Superseded by finished run another-run",
+        reason: "Withdrew release request superseded by finished run another-run",
       });
-      expect(yield* fixture.fs.exists(file)).toBe(true);
+      expect(yield* fixture.fs.exists(file)).toBe(false);
       expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
+      yield* fixture.fs.writeFileString(file, JSON.stringify(request));
       fixture.setThreads([
         owner,
         child,
@@ -6488,13 +6490,7 @@ it.live.each([
         expect(taskFolderRemovals).toBe(0);
         expect(yield* fixture.fs.exists(sibling)).toBe(true);
       }
-      const awaitingWithdrawal = [
-        "duplicate next to claim",
-        "duplicate next to receipt",
-        "later run retry with saved ignored files",
-        "deleted owner",
-      ].includes(stage);
-      expect(yield* fixture.fs.exists(file), report.entries[0]?.reason).toBe(awaitingWithdrawal);
+      expect(yield* fixture.fs.exists(file), report.entries[0]?.reason).toBe(false);
       if (stage === "rebound owner")
         expect(report.entries).toContainEqual(
           expect.objectContaining({
@@ -6515,6 +6511,220 @@ it.live.each([
       if (savedFile) expect(yield* fixture.fs.readFileString(savedFile)).toBe("keep");
     }),
   ),
+);
+
+it.live.each([
+  "publisher replaces receipt",
+  "publisher replaces receipt twice",
+  "interrupted claim",
+  "interrupted claim without hard links",
+  "interrupted claim with newer receipt and without hard links",
+  "publisher repeats the exact receipt",
+] as const)("keeps the newest release request actionable (%s)", (scenario) =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      let pending: string | undefined;
+      let next: string | undefined;
+      let successor: string | undefined;
+      let published = false;
+      const fixture = yield* cleanupFixture(undefined, true).pipe(
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fs,
+          link: (from, to) =>
+            scenario.endsWith("without hard links") && from.endsWith(".withdrawing")
+              ? Effect.fail(
+                  PlatformError.systemError({
+                    _tag: "PermissionDenied",
+                    module: "FileSystem",
+                    method: "link",
+                    pathOrDescriptor: from,
+                    cause: Object.assign(new Error("hard links are unavailable"), {
+                      code: "EPERM",
+                    }),
+                  }),
+                )
+              : fs.link(from, to),
+          rename: (from, to) =>
+            Effect.suspend(() => {
+              if (from !== pending || next === undefined || published) return fs.rename(from, to);
+              published = true;
+              const staged = from + ".publisher";
+              const latest = successor;
+              return fs
+                .writeFileString(staged, next)
+                .pipe(
+                  Effect.andThen(fs.rename(staged, from)),
+                  Effect.andThen(fs.rename(from, to)),
+                  Effect.andThen(
+                    latest === undefined
+                      ? Effect.void
+                      : fs
+                          .writeFileString(staged, latest)
+                          .pipe(Effect.andThen(fs.rename(staged, from))),
+                  ),
+                );
+            }),
+        }),
+      );
+      fixture.disable();
+      const runId = RunId.make("finished");
+      const owner = shell({
+        branch: "feature",
+        worktreePath: fixture.worktree,
+        status: "completed",
+        latestRunId: runId,
+        latestRunCompletedAt: at(-DAY_MS),
+      });
+      fixture.setThreads([owner]);
+      const { file } = yield* queueWorktreeRelease({
+        stateDir: fixture.config.stateDir,
+        threadId: owner.id,
+        runId,
+        worktreePath: fixture.worktree,
+        durableRef: "refs/heads/main",
+      });
+      const first = yield* fixture.fs.readFileString(file);
+      const request = yield* decodeReleaseRequest(first);
+      yield* fixture.command(fixture.repo, ["worktree", "remove", "--", fixture.worktree]);
+      yield* fixture.fs.link(file, file + ".released");
+      next = yield* encodeRequest({
+        ...request,
+        runId: RunId.make("newer-run"),
+        identity: "replacement checkout",
+      });
+      if (scenario === "publisher replaces receipt twice")
+        successor = yield* encodeRequest({
+          ...request,
+          runId: RunId.make("newest-run"),
+          identity: "next checkout",
+        });
+      if (scenario === "publisher repeats the exact receipt") next = first;
+      if (scenario.startsWith("interrupted claim")) {
+        yield* fixture.fs.writeFileString(file + ".withdrawing", next);
+        if (scenario === "interrupted claim with newer receipt and without hard links") {
+          successor = yield* encodeRequest({
+            ...request,
+            runId: RunId.make("newest-run"),
+            identity: "next checkout",
+          });
+          const staged = file + ".publisher";
+          yield* fixture.fs.writeFileString(staged, successor);
+          yield* fixture.fs.rename(staged, file);
+        } else yield* fixture.fs.remove(file);
+      } else pending = file;
+      const raced = yield* fixture.service.runNow;
+      if (scenario === "publisher repeats the exact receipt") {
+        expect(published).toBe(true);
+        expect(yield* readWorktreeReleaseQueueHealth(fixture.config.stateDir)).toEqual([]);
+        const directory = NodePath.dirname(file);
+        const archived = (yield* fixture.fs.readDirectory(directory)).filter((name) =>
+          name.endsWith(".withdrawn"),
+        );
+        expect(archived).toHaveLength(1);
+        expect(yield* fixture.fs.readFileString(NodePath.join(directory, archived[0]!))).toBe(
+          first,
+        );
+        expect(yield* fixture.fs.readFileString(file + ".released")).toBe(first);
+        return;
+      }
+      if (!scenario.startsWith("interrupted claim")) {
+        expect(published).toBe(true);
+        expect(raced.entries[0]?.reason).toBe("Owner withdrew or replaced the release request");
+      }
+      expect(yield* fixture.fs.readFileString(file + ".released")).toBe(first);
+      yield* fixture.service.runNow;
+      const actionable = successor === undefined ? file + ".withdrawing" : file;
+      expect(yield* fixture.fs.readFileString(actionable)).toBe(successor ?? next);
+      if (successor !== undefined)
+        expect(yield* fixture.fs.exists(file + ".withdrawing")).toBe(false);
+      expect(yield* readWorktreeReleaseQueueHealth(fixture.config.stateDir)).toMatchObject([
+        { reason: "Existing release receipt describes a different checkout" },
+      ]);
+    }),
+  ),
+);
+
+it.live.each([false, true])(
+  "recovers an interrupted pending copy with a valid claim (concurrent publisher: %s)",
+  (concurrentPublisher) =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        let pending: string | undefined;
+        let publish: Effect.Effect<void, PlatformError.PlatformError> = Effect.void;
+        let published = false;
+        const fixture = yield* cleanupFixture(undefined, true).pipe(
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fs,
+            readFileString: (file, encoding) =>
+              fs.readFileString(file, encoding).pipe(
+                Effect.tap(() => {
+                  if (file !== pending || published || !concurrentPublisher) return Effect.void;
+                  published = true;
+                  return publish;
+                }),
+              ),
+          }),
+        );
+        fixture.disable();
+        const runId = RunId.make("finished");
+        const owner = shell({
+          branch: "feature",
+          worktreePath: fixture.worktree,
+          status: "completed",
+          latestRunId: runId,
+          latestRunCompletedAt: at(-DAY_MS),
+        });
+        fixture.setThreads([owner]);
+        const { file } = yield* queueWorktreeRelease({
+          stateDir: fixture.config.stateDir,
+          threadId: owner.id,
+          runId,
+          worktreePath: fixture.worktree,
+          durableRef: "refs/heads/main",
+        });
+        const original = yield* fixture.fs.readFileString(file);
+        const request = yield* decodeReleaseRequest(original);
+        const nextRunId = RunId.make("next-run");
+        const replacement = yield* encodeRequest({ ...request, runId: nextRunId });
+        yield* fixture.command(fixture.repo, ["worktree", "remove", "--", fixture.worktree]);
+        yield* fixture.fs.rename(file, file + ".withdrawing");
+        const partial = concurrentPublisher ? "" : original.slice(0, 25);
+        yield* fixture.fs.writeFileString(file, partial);
+        pending = file;
+        const staged = file + ".publisher";
+        publish = fs.writeFileString(staged, replacement).pipe(
+          Effect.andThen(fs.rename(staged, file)),
+          Effect.andThen(
+            Effect.sync(() =>
+              fixture.setThreads([
+                {
+                  ...owner,
+                  status: "running",
+                  latestRunId: nextRunId,
+                  latestRunCompletedAt: null,
+                },
+              ]),
+            ),
+          ),
+        );
+        const report = yield* fixture.service.runNow;
+        if (concurrentPublisher) {
+          expect(published).toBe(true);
+          expect(yield* fixture.fs.exists(file + ".released")).toBe(false);
+          yield* fixture.service.runNow;
+          expect(yield* fixture.fs.readFileString(file)).toBe(replacement);
+        } else {
+          expect(yield* fixture.fs.exists(file + ".released"), report.entries[0]?.reason).toBe(
+            true,
+          );
+          expect(yield* fixture.fs.readFileString(file + ".released")).toBe(original);
+          expect(yield* fixture.fs.readFileString(file)).toBe(partial);
+        }
+        expect(yield* fixture.fs.exists(file + ".withdrawing")).toBe(false);
+      }),
+    ),
 );
 
 it.live("records the durable ref hold and stale age for a missing checkout", () =>
@@ -6650,9 +6860,9 @@ it.live.each([
       if (scenario === "run superseded") {
         expect(report.entries[0]).toMatchObject({
           outcome: "kept",
-          reason: "Superseded by finished run later-run",
+          reason: "Withdrew release request superseded by finished run later-run",
         });
-        expect(yield* fixture.fs.exists(file)).toBe(true);
+        expect(yield* fixture.fs.exists(file)).toBe(false);
         expect(yield* fixture.fs.exists(completed)).toBe(false);
         return;
       }

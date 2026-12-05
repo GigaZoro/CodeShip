@@ -125,7 +125,7 @@ export interface CheckoutRecoveryOptions {
 const encodeCheckoutPaths = Schema.encodeEffect(Schema.fromJsonString(Schema.Array(Schema.String)));
 const backupName = /^saved-[a-zA-Z0-9_-]+$/;
 const releaseName =
-  /^[a-f0-9]{64}\.json(?:\.(?:setup|restoring|releasing|released|reconciling)|\.releasing\.[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.withdrawn)?$/;
+  /^[a-f0-9]{64}\.json(?:\.(?:setup|restoring|releasing|released|reconciling|withdrawing)|\.releasing\.[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.withdrawn)?$/;
 
 const readBackupRequest = (file: string) =>
   readReleaseFile(file).pipe(
