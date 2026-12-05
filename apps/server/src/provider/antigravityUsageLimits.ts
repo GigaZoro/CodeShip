@@ -33,7 +33,7 @@ import {
 
 import {
   antigravityAuthUsesBrowser,
-  antigravityTokenFileName,
+  antigravityTokenFileNames,
   antigravityUsageEnvironment,
   resolveAntigravityCaBundle,
 } from "./antigravityAuthSupport.ts";
@@ -80,6 +80,13 @@ const WINDOWS: Record<
 };
 
 const MANUAL_REDIRECT: RequestInit = { redirect: "manual" };
+// A runtime access token this close to expiry may lapse before Google sees it.
+const ACCESS_TOKEN_EXPIRY_MARGIN_MS = 60_000;
+// Only a runtime access token has a `validUntil`; one from a refresh is used at once.
+interface OwnerAccessToken {
+  readonly accessToken: string;
+  readonly validUntil?: number;
+}
 const decodeTokenFile = Schema.decodeEffect(
   Schema.fromJsonString(
     Schema.Struct({
@@ -87,6 +94,13 @@ const decodeTokenFile = Schema.decodeEffect(
       client_secret: Schema.optional(Schema.NonEmptyString),
       refresh_token: Schema.optional(Schema.NonEmptyString),
       project_id: Schema.optional(Schema.String),
+      token: Schema.optional(
+        Schema.Struct({
+          access_token: Schema.optional(Schema.String),
+          refresh_token: Schema.optional(Schema.NonEmptyString),
+          expiry: Schema.optional(Schema.String),
+        }),
+      ),
     }),
   ),
 );
@@ -212,8 +226,8 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
     | undefined;
   // The CLI caches the account's project beside its token, so another account starts afresh.
   let usageHomeCredential: string | undefined;
-  const tokenFile = antigravityAuthUsesBrowser(input.authMethod)
-    ? antigravityTokenFileName(input.authMethod)
+  const tokenFiles = antigravityAuthUsesBrowser(input.authMethod)
+    ? antigravityTokenFileNames(input.authMethod)
     : undefined;
   const usageTokenPath = path.join(
     input.usageHome,
@@ -226,17 +240,23 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
     digester.digest(Digest.sha256, new TextEncoder().encode(text)).pipe(Effect.map(Hex.encode));
   const readCredential = Effect.fn("AntigravityUsageProbe.readCredential")(
     function* () {
-      if (!tokenFile) return undefined;
+      if (!tokenFiles) return undefined;
       const profileDirectory = input.profileDirectory;
       const startedGeneration = generation;
-      const contents = yield* fs.readFileString(
-        path.join(profileDirectory, "antigravity-acp", tokenFile),
-      );
+      let contents = "";
+      for (const tokenFile of tokenFiles) {
+        contents = yield* fs
+          .readFileString(path.join(profileDirectory, "antigravity-acp", tokenFile))
+          .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed("")));
+        if (contents.trim()) break;
+      }
       if (!contents.trim()) return undefined;
       const token = yield* decodeTokenFile(contents).pipe(Effect.orElseSucceed(() => undefined));
+      // The access token in a 1.5.25 token rotates, so only the refresh token identifies it.
+      const refreshToken = token?.refresh_token ?? token?.token?.refresh_token;
       const fingerprint = yield* hash(
-        token?.refresh_token !== undefined
-          ? `${token.client_id ?? ""}\0${token.refresh_token}\0${token.project_id ?? ""}`
+        refreshToken !== undefined
+          ? `${token?.client_id ?? ""}\0${refreshToken}\0${token?.project_id ?? ""}`
           : `native-credential\0${contents}`,
       );
       return {
@@ -257,63 +277,6 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
       Effect.provideService(FetchHttpClient.RequestInit, MANUAL_REDIRECT),
       Effect.flatMap((response) => response.json),
     );
-  // "identity" (quota display and dedupe) keeps a resolved Google account until the credential
-  // changes; "confirm" (Auto routing) re-checks that the credential still refreshes.
-  const readOwner = Effect.fn("AntigravityUsageProbe.readOwner")(function* (
-    { key, token }: Credential,
-    purpose: "identity" | "confirm",
-  ) {
-    if (!token?.client_id || !token.client_secret || !token.refresh_token)
-      return { account: key.fingerprint, confirmed: false };
-    const now = yield* Clock.currentTimeMillis;
-    const previous = Equal.equals(cachedOwner?.key, key) ? cachedOwner : undefined;
-    if (previous && (previous.refreshAt > now || (purpose === "identity" && previous.resolved)))
-      return previous;
-    const fallback = previous?.account ?? key.fingerprint;
-    // `agy usage` omits the owner. The Google subject lets Auto recognize the same allowance on
-    // different machines.
-    const owner = yield* request(
-      HttpClientRequest.post("https://oauth2.googleapis.com/token").pipe(
-        HttpClientRequest.bodyUrlParams({
-          client_id: token.client_id,
-          client_secret: token.client_secret,
-          refresh_token: token.refresh_token,
-          grant_type: "refresh_token",
-        }),
-      ),
-    ).pipe(
-      Effect.flatMap(decodeTokenResponse),
-      Effect.flatMap(({ access_token }) =>
-        request(
-          HttpClientRequest.get("https://www.googleapis.com/oauth2/v2/userinfo").pipe(
-            HttpClientRequest.setHeaders({ Authorization: `Bearer ${access_token}` }),
-          ),
-        ).pipe(
-          Effect.flatMap(decodeUserInfo),
-          Effect.flatMap(({ id }) => hash(`google-account\0${id}`)),
-          Effect.timeout("2 seconds"),
-          Effect.map((account) => ({ account, resolved: true })),
-          Effect.orElseSucceed(() => ({
-            account: fallback,
-            resolved: previous?.resolved === true,
-          })),
-        ),
-      ),
-      Effect.timeout("5 seconds"),
-      Effect.map((owner) => ({ ...owner, confirmed: true })),
-      Effect.orElseSucceed(() => ({
-        account: fallback,
-        confirmed: false,
-        resolved: previous?.resolved === true,
-      })),
-    );
-    const settled = owner.confirmed && owner.resolved;
-    const reading = { ...owner, key, refreshAt: now + (settled ? 5 * 60_000 : 15_000) };
-    if (isActiveProfile(key)) {
-      cachedOwner = reading;
-    }
-    return reading;
-  }, ownerLock.withPermits(1));
   const unavailable = (reason: "unsupported" | "probeFailed", message?: string) =>
     DateTime.now.pipe(
       Effect.map((now) => unavailableAntigravityLimits(DateTime.formatIso(now), reason, message)),
@@ -413,6 +376,114 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
         Exit.isSuccess(exit) && exit.value.unavailable?.reason !== "probeFailed" ? "5 minutes" : 0,
     },
   );
+  // A 1.5.25 sign-in carries no OAuth client to refresh with, so its owner is read with an access
+  // token the runtime refreshed: the usage read's copy, or the profile's own.
+  const refreshedAccessToken = Effect.fn("AntigravityUsageProbe.refreshedAccessToken")(function* (
+    { key, contents }: Credential,
+    refreshToken: string,
+  ) {
+    if (input.authMethod !== "oauth-business") yield* Cache.get(quotas, key);
+    const usageCopy = yield* fs.readFileString(usageTokenPath).pipe(Effect.orElseSucceed(() => ""));
+    const now = yield* Clock.currentTimeMillis;
+    for (const candidate of [usageCopy, contents]) {
+      const stored = yield* decodeTokenFile(candidate).pipe(Effect.orElseSucceed(() => undefined));
+      const token = stored?.token;
+      const validUntil = Date.parse(token?.expiry ?? "") - ACCESS_TOKEN_EXPIRY_MARGIN_MS;
+      if (token?.refresh_token === refreshToken && token.access_token && validUntil > now) {
+        return Option.some<OwnerAccessToken>({ accessToken: token.access_token, validUntil });
+      }
+    }
+    return Option.none<OwnerAccessToken>();
+  });
+  // "identity" (quota display and dedupe) keeps a resolved Google account until the credential
+  // changes; "confirm" (Auto routing) re-checks that the credential still refreshes.
+  const readOwner = Effect.fn("AntigravityUsageProbe.readOwner")(function* (
+    credential: Credential,
+    purpose: "identity" | "confirm",
+  ) {
+    const { key, token } = credential;
+    const client =
+      token?.client_id && token.client_secret && token.refresh_token
+        ? {
+            client_id: token.client_id,
+            client_secret: token.client_secret,
+            refresh_token: token.refresh_token,
+          }
+        : undefined;
+    const runtimeRefreshToken = token?.token?.refresh_token;
+    const accessToken: Effect.Effect<Option.Option<OwnerAccessToken>> | undefined = client
+      ? request(
+          HttpClientRequest.post("https://oauth2.googleapis.com/token").pipe(
+            HttpClientRequest.bodyUrlParams({ ...client, grant_type: "refresh_token" }),
+          ),
+        ).pipe(
+          Effect.flatMap(decodeTokenResponse),
+          Effect.map(({ access_token }): OwnerAccessToken => ({ accessToken: access_token })),
+          Effect.timeout("5 seconds"),
+          Effect.option,
+        )
+      : runtimeRefreshToken
+        ? refreshedAccessToken(credential, runtimeRefreshToken)
+        : undefined;
+    if (!accessToken) return { account: key.fingerprint, confirmed: false };
+    const now = yield* Clock.currentTimeMillis;
+    const previous = Equal.equals(cachedOwner?.key, key) ? cachedOwner : undefined;
+    if (previous && (previous.refreshAt > now || (purpose === "identity" && previous.resolved)))
+      return previous;
+    const fallback = previous?.account ?? key.fingerprint;
+    // `agy usage` omits the owner. The Google subject lets Auto recognize the same allowance on
+    // different machines.
+    const owner: {
+      readonly account: string;
+      readonly resolved: boolean;
+      readonly confirmed: boolean;
+      readonly validUntil?: number | undefined;
+    } = yield* accessToken.pipe(
+      Effect.flatMap(Effect.fromOption),
+      Effect.flatMap(({ accessToken, validUntil }) =>
+        request(
+          HttpClientRequest.get("https://www.googleapis.com/oauth2/v2/userinfo").pipe(
+            HttpClientRequest.setHeaders({ Authorization: `Bearer ${accessToken}` }),
+          ),
+        ).pipe(
+          Effect.flatMap(decodeUserInfo),
+          Effect.flatMap(({ id }) => hash(`google-account\0${id}`)),
+          Effect.timeout("2 seconds"),
+          Effect.map((account) => ({ account, resolved: true, confirmed: true, validUntil })),
+          // A refresh that succeeded confirms the credential on its own; a runtime access token is
+          // confirmed only by Google accepting it, since it may outlive a revoked sign-in.
+          Effect.orElseSucceed(() => ({
+            account: fallback,
+            resolved: previous?.resolved === true,
+            confirmed: validUntil === undefined,
+            validUntil,
+          })),
+        ),
+      ),
+      Effect.orElseSucceed(() => ({
+        account: fallback,
+        confirmed: false,
+        resolved: previous?.resolved === true,
+      })),
+    );
+    const settled = owner.confirmed && owner.resolved;
+    // A confirmation by a runtime access token lasts no longer than that token.
+    const refreshAt = Math.min(
+      now + (settled ? 5 * 60_000 : 15_000),
+      owner.validUntil ?? Number.POSITIVE_INFINITY,
+    );
+    const reading = {
+      account: owner.account,
+      confirmed: owner.confirmed,
+      resolved: owner.resolved,
+      key,
+      refreshAt,
+    };
+    if (isActiveProfile(key)) {
+      cachedOwner = reading;
+    }
+    return reading;
+  }, ownerLock.withPermits(1));
   const readCurrent = Effect.gen(function* () {
     const credential = yield* readCredential();
     if (!credential) return yield* unavailable("unsupported", SIGN_IN_MESSAGE);
@@ -429,7 +500,7 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
   return {
     probe: Effect.gen(function* () {
       // API-key and Agent Platform sign-ins have no account quota.
-      if (!tokenFile) return yield* unavailable("unsupported");
+      if (!tokenFiles) return yield* unavailable("unsupported");
       // A sign-in that changes during the read is read again, so no account shows another's limits.
       for (let attempt = 0; attempt < 2; attempt++) {
         const reading = yield* readCurrent;

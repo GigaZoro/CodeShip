@@ -13,6 +13,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -27,7 +28,7 @@ import {
   ANTIGRAVITY_SIGN_IN_REQUIRED_MESSAGE,
   type AntigravityAuthConfig,
   type AntigravityProfile,
-  antigravityTokenFileName,
+  antigravityTokenFileNames,
   buildAntigravityAcpSpawnInput,
   isAntigravitySignInRequiredError,
   makeAntigravityStderrHandler,
@@ -54,7 +55,6 @@ describe("Antigravity process environment", () => {
     platform: "linux",
     geminiHome: "/t3/userdata/providers/antigravity/profile",
     acpDirectory: "/t3/userdata/providers/antigravity/profile/antigravity-acp",
-    tokenPath: "/t3/userdata/providers/antigravity/profile/antigravity-acp/acp_token.json",
     tempDirectory: "/t3/userdata/providers/antigravity/profile/antigravity-acp/tmp",
     browserCommand: "managed-browser-helper",
   };
@@ -166,7 +166,6 @@ describe("Antigravity process environment", () => {
       platform: "win32",
       geminiHome: "C:\\state\\providers\\antigravity\\profile",
       acpDirectory: "C:\\state\\providers\\antigravity\\profile\\antigravity-acp",
-      tokenPath: "C:\\state\\providers\\antigravity\\profile\\antigravity-acp\\acp_token.json",
       tempDirectory: "C:\\state\\providers\\antigravity\\profile\\antigravity-acp\\tmp",
       browserCommand: "managed-browser-helper",
     };
@@ -219,12 +218,63 @@ describe("Antigravity process environment", () => {
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
+  it.effect.each(["oauth-personal", "oauth-business"] as const)(
+    "saves a %s sign-in the 1.5.25 runtime stores in its unified token file",
+    (authMethod) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = path.join(yield* fs.makeTempDirectoryScoped(), "profile");
+        const legacyName = antigravityTokenFileNames(authMethod)[1];
+        // A stored credential settles the sign-in before the file the runtime no longer writes.
+        const legacyFaults = FileSystem.FileSystem.of({
+          ...fs,
+          stat: (file) =>
+            path.basename(file) === legacyName
+              ? Effect.fail(
+                  PlatformError.systemError({
+                    _tag: "PermissionDenied",
+                    module: "FileSystem",
+                    method: "stat",
+                    pathOrDescriptor: file,
+                  }),
+                )
+              : fs.stat(file),
+        });
+        const profiles = yield* makeAntigravityLoginProfiles(
+          root,
+          ProviderInstanceId.make("unified-test"),
+          authMethod,
+        ).pipe(Effect.provideService(FileSystem.FileSystem, legacyFaults));
+        const unified = (home: string) =>
+          path.join(home, "antigravity-acp", "antigravity-oauth-token");
+        const legacy = path.join(root, "antigravity-acp", legacyName);
+        yield* fs.makeDirectory(path.join(root, "antigravity-acp"), { recursive: true });
+        yield* fs.writeFileString(legacy, "old-legacy");
+        yield* fs.writeFileString(unified(root), "old-unified");
+        const staged = yield* profiles.stage("00000000-0000-4000-8000-000000000004");
+        yield* fs.writeFileString(unified(staged.home), "new");
+        yield* staged.persist;
+        yield* staged.activate(true);
+        expect(profiles.active).toBe(staged.home);
+        expect(yield* fs.readFileString(unified(profiles.active))).toBe("new");
+        expect(yield* fs.exists(unified(root))).toBe(false);
+        expect(yield* fs.exists(legacy)).toBe(false);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
   it.effect(
-    "uses acp_business_token.json for Gemini Enterprise login profiles and prepared profiles",
+    "uses acp_business_token.json for Gemini Enterprise login profiles before runtime 1.5.25",
     () =>
       Effect.gen(function* () {
-        expect(antigravityTokenFileName("oauth-personal")).toBe("acp_token.json");
-        expect(antigravityTokenFileName("oauth-business")).toBe("acp_business_token.json");
+        expect(antigravityTokenFileNames("oauth-personal")).toEqual([
+          "antigravity-oauth-token",
+          "acp_token.json",
+        ]);
+        expect(antigravityTokenFileNames("oauth-business")).toEqual([
+          "antigravity-oauth-token",
+          "acp_business_token.json",
+        ]);
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const root = path.join(yield* fs.makeTempDirectoryScoped(), "enterprise-profile");
@@ -245,19 +295,6 @@ describe("Antigravity process environment", () => {
         yield* staged.activate(true);
         expect(yield* fs.readFileString(businessToken(profiles.active))).toBe("new-enterprise");
         expect(yield* fs.exists(businessToken(root))).toBe(false);
-
-        const prepared = yield* prepareAntigravityProfile({
-          profileDirectory: path.join(root, "prepared"),
-          auth: {
-            authMethod: "oauth-business",
-            apiKey: "",
-            gcpProject: "proj",
-            gcpLocation: "us-central1",
-          },
-        });
-        expect(prepared.tokenPath).toBe(
-          path.join(prepared.acpDirectory, "acp_business_token.json"),
-        );
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
@@ -702,15 +739,19 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
 
       expect(profile.geminiHome).toBe(path.join(temporaryDirectory, "profile"));
       expect(yield* fs.exists(profile.acpDirectory)).toBe(true);
-      expect(yield* fs.exists(profile.tokenPath)).toBe(false);
+      const tokenPath = path.join(
+        profile.acpDirectory,
+        antigravityTokenFileNames("oauth-personal")[0],
+      );
+      expect(yield* fs.exists(tokenPath)).toBe(false);
       if ((yield* HostProcess.Platform) !== "win32") {
         expect((yield* fs.stat(profile.geminiHome)).mode & 0o777).toBe(0o700);
         expect((yield* fs.stat(profile.acpDirectory)).mode & 0o777).toBe(0o700);
       }
 
-      yield* fs.writeFileString(profile.tokenPath, "synthetic-token-fixture");
+      yield* fs.writeFileString(tokenPath, "synthetic-token-fixture");
       yield* prepareAntigravityProfile({ profileDirectory: profile.geminiHome });
-      expect(yield* fs.readFileString(profile.tokenPath)).toBe("synthetic-token-fixture");
+      expect(yield* fs.readFileString(tokenPath)).toBe("synthetic-token-fixture");
     }),
   );
 

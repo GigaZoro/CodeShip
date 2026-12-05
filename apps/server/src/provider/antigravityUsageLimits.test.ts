@@ -93,6 +93,12 @@ if (!signedIn && respond.exitCode === 0) {
   process.stderr.write("Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.\n");
   process.exit(1);
 }
+// Like agy 1.5.25, a refresh writes the new access token back beside the refresh token.
+if (respond.refreshedExpiry) {
+  const stored = JSON.parse(fs.readFileSync(tokenPath, "utf8"));
+  stored.token = { ...stored.token, access_token: "access-token", expiry: respond.refreshedExpiry };
+  fs.writeFileSync(tokenPath, JSON.stringify(stored));
+}
 process.stdout.write(respond.stdout ?? "");
 process.stderr.write(respond.stderr ?? "");
 process.exit(respond.exitCode);
@@ -102,6 +108,7 @@ interface Respond {
   readonly stdout?: string;
   readonly stderr?: string;
   readonly exitCode: number;
+  readonly refreshedExpiry?: string;
 }
 const SUCCESS: Respond = { stdout: JSON.stringify(USAGE_OUTPUT), exitCode: 0 };
 const FAILED = "Could not read Antigravity limits. Refresh provider status to retry.";
@@ -111,6 +118,7 @@ const fixture = Effect.fn("AntigravityUsageTest.fixture")(function* (
     authMethod?: AntigravityAuthMethod;
     refreshToken?: string;
     userId?: string;
+    userInfoStatus?: number;
     respond?: Respond;
     version?: string | null;
     tokenStatus?: number;
@@ -145,7 +153,7 @@ const fixture = Effect.fn("AntigravityUsageTest.fixture")(function* (
   yield* respond(options.respond ?? SUCCESS);
   const writeTokenRecord = (record: object, file = "acp_token.json") =>
     fs.writeFileString(path.join(acpDirectory, file), JSON.stringify(record)).pipe(Effect.orDie);
-  // A fork sign-in stores only the ACP token, never the CLI's `antigravity-oauth-token`.
+  // Runtimes before 1.5.25 store only this ACP token, never `antigravity-oauth-token`.
   const writeToken = (refreshToken: string, file = "acp_token.json") =>
     writeTokenRecord(
       {
@@ -178,7 +186,7 @@ const fixture = Effect.fn("AntigravityUsageTest.fixture")(function* (
             request,
             options.userId
               ? Response.json({ id: options.userId })
-              : Response.json({}, { status: 503 }),
+              : Response.json({}, { status: options.userInfoStatus ?? 503 }),
           ),
         ),
       );
@@ -507,6 +515,96 @@ describe.skipIf(isWindowsHost)("Antigravity usage limits", () => {
       expect(reading.windows).toHaveLength(4);
       expect(yield* usage.confirmCredentialOwner(reading.credentialFingerprint!)).toBe(false);
       expect(usage.ownerRequests()).toBe(0);
+    }).pipe(Effect.scoped, Effect.provide(probeServices)),
+  );
+
+  it.effect("reads a 1.5.25 sign-in from its unified token across access-token refreshes", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const usage = yield* fixture({ refreshToken: "" });
+      const unified = (accessToken: string) => ({
+        token: { access_token: accessToken, token_type: "Bearer", refresh_token: "cli-login" },
+        auth_method: "consumer",
+      });
+      yield* usage.writeTokenRecord(unified("first-access"), "antigravity-oauth-token");
+      const first = yield* usage.probe;
+      expect(first.windows).toHaveLength(4);
+      expect(yield* fs.readFileString(usage.usageTokenPath)).toBe(
+        JSON.stringify(unified("first-access")),
+      );
+
+      yield* usage.writeTokenRecord(unified("second-access"), "antigravity-oauth-token");
+      expect((yield* usage.probe).credentialFingerprint).toBe(first.credentialFingerprint);
+    }).pipe(Effect.scoped, Effect.provide(probeServices)),
+  );
+
+  it.effect(
+    "confirms a 1.5.25 sign-in's Google owner with the access token the CLI refreshed",
+    () =>
+      Effect.gen(function* () {
+        const stale = {
+          token: {
+            access_token: "stale-access",
+            token_type: "Bearer",
+            refresh_token: "runtime-login",
+            expiry: "1970-01-01T00:00:30Z",
+          },
+          auth_method: "consumer",
+        };
+        const refreshed = yield* fixture({
+          refreshToken: "",
+          userId: "google-user",
+          respond: { ...SUCCESS, refreshedExpiry: "2999-01-01T00:00:00Z" },
+        });
+        yield* refreshed.writeTokenRecord(stale, "antigravity-oauth-token");
+        const legacy = yield* fixture({ userId: "google-user", refreshToken: "legacy-login" });
+        const owner = (yield* legacy.probe).credentialFingerprint!;
+
+        const reading = yield* refreshed.probe;
+        expect(reading.windows).toHaveLength(4);
+        expect(reading.credentialFingerprint).toBe(owner);
+        expect(yield* refreshed.confirmCredentialOwner(owner)).toBe(true);
+        expect(refreshed.ownerRequests()).toBe(0);
+
+        // Without a refresh the runtime's expired access token cannot confirm the owner.
+        const unrefreshed = yield* fixture({ refreshToken: "", userId: "google-user" });
+        yield* unrefreshed.writeTokenRecord(stale, "antigravity-oauth-token");
+        expect((yield* unrefreshed.probe).credentialFingerprint).not.toBe(owner);
+        expect(yield* unrefreshed.confirmCredentialOwner(owner)).toBe(false);
+
+        // Google rejecting the runtime's access token is the only sign of a revoked sign-in.
+        const revoked = yield* fixture({
+          refreshToken: "",
+          userInfoStatus: 401,
+          respond: { ...SUCCESS, refreshedExpiry: "2999-01-01T00:00:00Z" },
+        });
+        yield* revoked.writeTokenRecord(stale, "antigravity-oauth-token");
+        const fallback = (yield* revoked.probe).credentialFingerprint!;
+        expect(yield* revoked.confirmCredentialOwner(fallback)).toBe(false);
+      }).pipe(Effect.scoped, Effect.provide(probeServices)),
+  );
+
+  it.effect("keeps a 1.5.25 owner confirmation no longer than the access token behind it", () =>
+    Effect.gen(function* () {
+      const usage = yield* fixture({
+        refreshToken: "",
+        userId: "google-user",
+        respond: { ...SUCCESS, refreshedExpiry: "1970-01-01T00:03:00Z" },
+      });
+      yield* usage.writeTokenRecord(
+        {
+          token: { access_token: "", token_type: "Bearer", refresh_token: "runtime-login" },
+          auth_method: "consumer",
+        },
+        "antigravity-oauth-token",
+      );
+      const owner = (yield* usage.probe).credentialFingerprint!;
+      expect(yield* usage.confirmCredentialOwner(owner)).toBe(true);
+
+      // Within the five-minute reading, but past the refreshed token's expiry and its margin.
+      yield* TestClock.adjust("150 seconds");
+      expect(yield* usage.confirmCredentialOwner(owner)).toBe(false);
+      expect(yield* usage.spawns).toBe(1);
     }).pipe(Effect.scoped, Effect.provide(probeServices)),
   );
 });

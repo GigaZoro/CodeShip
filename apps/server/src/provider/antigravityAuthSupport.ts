@@ -89,7 +89,6 @@ export interface AntigravityProfile {
   readonly platform: NodeJS.Platform;
   readonly geminiHome: string;
   readonly acpDirectory: string;
-  readonly tokenPath: string;
   readonly tempDirectory: string;
   readonly browserCommand: string;
   readonly caBundlePath?: string;
@@ -113,8 +112,17 @@ export function antigravityAuthUsesBrowser(authMethod: AntigravityAuthMethod): b
   return authMethod === "oauth-personal" || authMethod === "oauth-business";
 }
 
-export function antigravityTokenFileName(authMethod: AntigravityAuthMethod): string {
-  return authMethod === "oauth-business" ? "acp_business_token.json" : "acp_token.json";
+/**
+ * Runtime 1.5.25 keeps every Google sign-in in `antigravity-oauth-token` and no longer reads the
+ * per-method ACP file that earlier supported runtimes still write. The current name comes first.
+ */
+export function antigravityTokenFileNames(
+  authMethod: AntigravityAuthMethod,
+): readonly [current: string, legacy: string] {
+  return [
+    "antigravity-oauth-token",
+    authMethod === "oauth-business" ? "acp_business_token.json" : "acp_token.json",
+  ];
 }
 
 export function antigravityAuthLabel(authMethod: AntigravityAuthMethod): string {
@@ -259,11 +267,18 @@ export const makeAntigravityLoginProfiles = Effect.fn("AntigravityAuth.makeLogin
             }
           }
         }
-        const tokenFile = (profile: string) =>
-          path.join(profile, acp, antigravityTokenFileName(authMethod));
-        const persist = fs.stat(tokenFile(home)).pipe(
+        const tokenFiles = (profile: string) =>
+          antigravityTokenFileNames(authMethod).map((name) => path.join(profile, acp, name));
+        // The first stored credential decides, so a fault on a file the runtime never writes cannot
+        // discard a completed sign-in.
+        const persist = Effect.findFirst(tokenFiles(home), (file) =>
+          fs.stat(file).pipe(
+            Effect.map((info) => info.type === "File" && info.size > 0n),
+            Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed(false)),
+          ),
+        ).pipe(
           Effect.filterOrFail(
-            (info) => info.type === "File" && info.size > 0n,
+            Option.isSome,
             () => new Error("Native sign-in did not store a credential"),
           ),
           Effect.andThen(
@@ -296,7 +311,11 @@ export const makeAntigravityLoginProfiles = Effect.fn("AntigravityAuth.makeLogin
             Effect.suspend(() => {
               active = home;
               return retired
-                ? fs.remove(tokenFile(previous), { force: true }).pipe(Effect.ignore({ log: true }))
+                ? Effect.forEach(
+                    tokenFiles(previous),
+                    (file) => fs.remove(file, { force: true }).pipe(Effect.ignore({ log: true })),
+                    { discard: true },
+                  )
                 : Effect.void;
             }),
         };
@@ -659,7 +678,6 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
     platform,
     geminiHome,
     acpDirectory,
-    tokenPath: path.join(acpDirectory, antigravityTokenFileName(auth.authMethod)),
     tempDirectory,
     browserCommand,
     ...(caBundlePath === undefined ? {} : { caBundlePath }),
