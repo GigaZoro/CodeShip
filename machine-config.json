@@ -85,6 +85,9 @@
       "group": "CodeShip maintenance",
       "prompt": "automations/ui-feedback-triage.md",
       "schedule": { "type": "fixed_time", "timeOfDay": "17:23", "weekdays": [5] },
+      "not_yet": {
+        "Zoro-PC": "gets its copy when MacBook-Pro-Andrii shares its task (https://thread.page/app/threads/b3a2954c-bb05-57e6-9283-436b23fc75cf); remove this entry then"
+      },
       "model": "default",
       "fallbackModelSelections": [
         {
