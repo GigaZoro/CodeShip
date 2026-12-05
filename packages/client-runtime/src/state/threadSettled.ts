@@ -542,6 +542,7 @@ const SETTLED_REASON_LABELS = {
   inactivity: msg("Settled after no activity"),
   pull_request: msg("Settled when its pull request closed"),
   idle_landed: msg("Settled after going idle with its work landed"),
+  parked: msg("Parked after going idle"),
   delivered: msg("Settled after handing back its result"),
   agent_started_complete: msg("Settled when its agent-started work finished"),
 } satisfies Record<ThreadSettledReason, Message>;

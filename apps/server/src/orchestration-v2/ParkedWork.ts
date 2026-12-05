@@ -1,0 +1,210 @@
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import { windowsSystem32Path } from "@t3tools/shared/windowsSystem";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
+
+import * as ServerConfig from "../config.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import * as VcsProcess from "../vcs/VcsProcess.ts";
+
+const GIT_TIMEOUT_MS = 60_000;
+const HANDOFF_TIMEOUT_MS = 60_000;
+const HANDOFF_OUTPUT_BYTES = 16 * 1024;
+const DETAIL_LIMIT = 400;
+const REF_PREFIX = "refs/t3/parked";
+/** What a handoff command inherits of the server's environment, which also holds its credentials. */
+const HANDOFF_ENVIRONMENT = new Set([
+  "PATH",
+  "PATHEXT",
+  "HOME",
+  "USERPROFILE",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "SYSTEMROOT",
+  "SYSTEMDRIVE",
+  "COMSPEC",
+  "TEMP",
+  "TMP",
+  "TMPDIR",
+  "LANG",
+]);
+
+/** Why a thread was not parked. Each is retried by a later sweep and appears in the decision log. */
+export type ParkHoldReason = "ref-failed" | "wake-raced" | "handoff-failed";
+
+export interface ParkInput {
+  readonly threadId: string;
+  readonly title: string;
+  readonly worktreePath: string;
+  readonly branch: string | null;
+  /** Tells a retry of one parking, which keeps its handoff, from the parking of a later idle spell. */
+  readonly activityAtMs: number;
+  /** Runs once the branch tip is pinned; null skips the tracker step. */
+  readonly handoffCommand: string | null;
+  /** False once the chat woke or parking was turned off; asked right before the handoff runs. */
+  readonly stillIdle: Effect.Effect<boolean>;
+}
+
+export type ParkResult =
+  | {
+      readonly status: "parked";
+      readonly sha: string;
+      readonly ref: string;
+      readonly handoff: "done" | "not-configured";
+    }
+  | { readonly status: "held"; readonly reason: ParkHoldReason; readonly detail: string };
+
+/** A git step or a handoff command that did not do its part; the detail is what it reported. */
+class ParkStepError extends Schema.TaggedError<ParkStepError>()("ParkStepError", {
+  detail: Schema.String,
+}) {
+  override get message() {
+    return this.detail;
+  }
+}
+
+/**
+ * Records an idle chat's branch tip under a private ref in its own repository and hands the work to
+ * the tracker. Nothing is copied, rewritten or published: the checkout stays where it is, and storage
+ * cleanup keeps it while the chat reads as parked, so uncommitted and ignored files stay in place.
+ */
+export class ParkedWork extends Context.Service<
+  ParkedWork,
+  { readonly park: (input: ParkInput) => Effect.Effect<ParkResult> }
+>()("t3/orchestration-v2/ParkedWork") {}
+
+// Also a ref component, so no dots; the end of a thread id is the part that tells threads apart.
+const safeName = (value: string) => value.replace(/[^A-Za-z0-9_-]/g, "-").slice(-120);
+const clip = (value: string) => value.trim().slice(-DETAIL_LIMIT);
+
+const make = Effect.gen(function* () {
+  const driver = yield* GitVcsDriver.GitVcsDriver;
+  const processes = yield* VcsProcess.VcsProcess;
+  const config = yield* ServerConfig.ServerConfig;
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const hostEnvironment = yield* HostProcess.Environment;
+  const onWindows = yield* HostProcess.isWindows;
+
+  const handoffsDir = path.join(config.stateDir, "parked-work");
+
+  // Parking runs unattended and outside the chat's access mode, so it runs only Git commands that
+  // read or write refs, which no filter or fsmonitor takes part in, and disables hooks.
+  const git = (cwd: string, args: ReadonlyArray<string>) =>
+    driver
+      .execute({
+        operation: "ParkedWork.git",
+        cwd,
+        args,
+        timeoutMs: GIT_TIMEOUT_MS,
+        // The driver's own failure message omits stderr, which an audit of a hold needs.
+        allowNonZeroExit: true,
+      })
+      .pipe(
+        Effect.provideService(GitVcsDriver.RepositoryHooks, { _tag: "none" }),
+        Effect.flatMap((result) =>
+          result.exitCode === 0
+            ? Effect.succeed(result.stdout.trim())
+            : Effect.fail(
+                new ParkStepError({
+                  detail: `git ${args[0]}: ${clip(result.stderr || result.stdout)}`,
+                }),
+              ),
+        ),
+      );
+
+  /** Pins the checkout's branch tip and reads the ref back. */
+  const pinTip = Effect.fnUntraced(function* (input: ParkInput) {
+    const cwd = input.worktreePath;
+    const sha = yield* git(cwd, ["rev-parse", "--verify", "HEAD^{commit}"]);
+    const ref = `${REF_PREFIX}/${safeName(input.threadId)}/${sha.slice(0, 12)}`;
+    yield* git(cwd, ["update-ref", ref, sha]);
+    const written = yield* git(cwd, ["rev-parse", "--verify", `${ref}^{commit}`]);
+    if (written !== sha) {
+      return yield* new ParkStepError({ detail: `${ref} reads ${written}` });
+    }
+    return { sha, ref };
+  });
+
+  const runHandoff = Effect.fnUntraced(function* (
+    input: ParkInput,
+    command: string,
+    facts: Readonly<Record<string, string>>,
+  ) {
+    // The process runner adds `env` to the server's own, so each other name is unset explicitly.
+    const env = {
+      ...Object.fromEntries(
+        Object.keys(hostEnvironment)
+          .filter((name) => !HANDOFF_ENVIRONMENT.has(name.toUpperCase()))
+          .map((name) => [name, undefined]),
+      ),
+      ...facts,
+    };
+    const output = yield* processes.run({
+      operation: "ParkedWork.handoff",
+      ...(onWindows
+        ? {
+            command: windowsSystem32Path(hostEnvironment, "cmd.exe"),
+            args: [],
+            shellCommand: command,
+          }
+        : { command: "sh", args: ["-c", command] }),
+      cwd: input.worktreePath,
+      env,
+      allowNonZeroExit: true,
+      timeoutMs: HANDOFF_TIMEOUT_MS,
+      maxOutputBytes: HANDOFF_OUTPUT_BYTES,
+    });
+    if (output.exitCode !== 0) {
+      return yield* new ParkStepError({ detail: clip(output.stderr || output.stdout) });
+    }
+  });
+
+  const park = Effect.fn("ParkedWork.park")(function* (input: ParkInput) {
+    const held = (reason: ParkHoldReason, detail: string): ParkResult => ({
+      status: "held",
+      reason,
+      detail: clip(detail),
+    });
+    const pinned = yield* pinTip(input).pipe(Effect.result);
+    if (pinned._tag === "Failure") return held("ref-failed", pinned.failure.message);
+    const { sha, ref } = pinned.success;
+    const command = input.handoffCommand;
+    if (command === null) {
+      return { status: "parked", sha, ref, handoff: "not-configured" } as const;
+    }
+
+    return yield* Effect.gen(function* () {
+      // Written after the command succeeded, so a restart before the settle does not run it again.
+      const doneFile = path.join(handoffsDir, safeName(input.threadId));
+      const episode = `${sha} ${input.activityAtMs}`;
+      const done = yield* fileSystem
+        .readFileString(doneFile)
+        .pipe(Effect.orElseSucceed(() => null));
+      if (done !== episode) {
+        if (!(yield* input.stillIdle)) {
+          return held("wake-raced", `${ref} kept; the chat changed before its handoff`);
+        }
+        yield* runHandoff(input, command, {
+          T3_PARK_THREAD_ID: input.threadId,
+          T3_PARK_TITLE: input.title,
+          T3_PARK_BRANCH: input.branch ?? "",
+          T3_PARK_SHA: sha,
+          T3_PARK_REF: ref,
+          T3_PARK_WORKTREE: input.worktreePath,
+        });
+        yield* fileSystem.makeDirectory(handoffsDir, { recursive: true });
+        yield* fileSystem.writeFileString(doneFile, episode);
+      }
+      return { status: "parked", sha, ref, handoff: "done" } as const;
+    }).pipe(Effect.catch((error) => Effect.succeed(held("handoff-failed", error.message))));
+  });
+
+  return ParkedWork.of({ park });
+});
+
+export const layer = Layer.effect(ParkedWork, make);

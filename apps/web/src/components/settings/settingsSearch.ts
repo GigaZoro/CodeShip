@@ -814,6 +814,21 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: ["stuck hung frozen quiet silent no events no progress working needs you"],
   },
   {
+    id: "park-idle-threads",
+    title: msg("Park idle worktree threads"),
+    to: "/settings/threads",
+    scope: "environment-defaults",
+    searchTerms: ["idle worktree repository slot capacity abandoned parked"],
+  },
+  {
+    id: "park-idle-thread-hours",
+    title: msg("Hours idle before parking"),
+    to: "/settings/threads",
+    targetId: "park-idle-threads",
+    scope: "environment-defaults",
+    searchTerms: ["idle worktree repository slot capacity abandoned parked hours"],
+  },
+  {
     id: "minutes-before-stalled",
     title: msg("Minutes without events before Stalled"),
     to: "/settings/threads",

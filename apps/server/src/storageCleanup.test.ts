@@ -58,7 +58,9 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as ServerConfig from "./config.ts";
 import * as SqlitePersistence from "./persistence/Sqlite.ts";
-import { withWorkspaceProcessStart } from "./workspace/workspaceLease.ts";
+import { withWorkspaceProcessStart, withPinnedWorkspace } from "./workspace/workspaceLease.ts";
+import * as ParkedWork from "./orchestration-v2/ParkedWork.ts";
+import * as VcsProcess from "./vcs/VcsProcess.ts";
 import { queueWorktreeRelease, recoverInterruptedWorktree } from "./workspace/worktreeRelease.ts";
 import {
   decodeReleaseRequest,
@@ -4792,6 +4794,8 @@ describe("subagent worktree ownership", () => {
     "fork",
     "missing-parent",
     "cycle",
+    "parked",
+    "parking",
   ] as const)("checks isolated subagent settlement (%s)", (scenario) =>
     Effect.gen(function* () {
       yield* TestClock.setTime(NOW_MS);
@@ -4809,6 +4813,7 @@ describe("subagent worktree ownership", () => {
                 ? at(-120_000)
                 : at(-20 * DAY_MS),
         settledOverride: scenario === "active-parent" ? null : "settled",
+        ...(scenario === "parked" ? { settledReason: "parked" as const } : {}),
         updatedAt: scenario === "settle-grace" ? at(-30_000) : at(-10 * DAY_MS),
       });
       const child = shell({
@@ -4846,7 +4851,9 @@ describe("subagent worktree ownership", () => {
         },
       });
       fixture.setThreads([child, middle, root]);
-      const report = yield* fixture.service.runNow;
+      const report = yield* scenario === "parking"
+        ? withPinnedWorkspace(fixture.worktree, fixture.service.runNow)
+        : fixture.service.runNow;
       const removed = ["child", "grandchild", "immediate"].includes(scenario);
       expect(yield* fixture.fs.exists(fixture.worktree)).toBe(!removed);
       expect(report.entries[0]).toMatchObject({
@@ -4856,17 +4863,92 @@ describe("subagent worktree ownership", () => {
           ? scenario === "immediate"
             ? "Settled for 0 days"
             : "Settled for 20 days"
-          : scenario === "settle-grace"
-            ? "Settled moments ago"
-            : scenario === "recent-settle"
-              ? "Settled for 0 of 8 days"
-              : scenario === "recent-child-activity"
-                ? "Settled for 2 of 8 days"
-                : scenario === "running-child" || scenario === "pending-child"
-                  ? "Thread is running or has pending work"
-                  : "Not settled",
+          : scenario === "parked"
+            ? "Work is parked"
+            : scenario === "parking"
+              ? "Parking is reading this checkout"
+              : scenario === "settle-grace"
+                ? "Settled moments ago"
+                : scenario === "recent-settle"
+                  ? "Settled for 0 of 8 days"
+                  : scenario === "recent-child-activity"
+                    ? "Settled for 2 of 8 days"
+                    : scenario === "running-child" || scenario === "pending-child"
+                      ? "Thread is running or has pending work"
+                      : "Not settled",
       });
     }).pipe(Effect.provide(cleanupTestLayer)),
+  );
+
+  it.effect(
+    "keeps a parked chat's untracked, ignored and staged files through cleanup and un-settle",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW_MS);
+        const fixture = yield* cleanupFixture({
+          ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+          worktreeSettledAfterDays: 0,
+          worktreeAfterDays: 8,
+        });
+        const { worktree, command, fs } = fixture;
+        yield* fs.writeFileString(`${worktree}/tracked.txt`, "staged\n");
+        yield* command(worktree, ["add", "tracked.txt"]);
+        yield* fs.writeFileString(`${worktree}/draft.txt`, "untracked\n");
+        const exclude = (yield* command(worktree, [
+          "rev-parse",
+          "--path-format=absolute",
+          "--git-path",
+          "info/exclude",
+        ])).stdout.trim();
+        yield* fs.makeDirectory(NodePath.dirname(exclude), { recursive: true });
+        yield* fs.writeFileString(exclude, "secret.env\n");
+        yield* fs.writeFileString(`${worktree}/secret.env`, "ignored\n");
+        const state = Effect.gen(function* () {
+          return {
+            status: (yield* command(worktree, ["status", "--porcelain=v1", "--ignored"])).stdout,
+            staged: (yield* command(worktree, ["show", ":tracked.txt"])).stdout,
+            untracked: yield* fs.readFileString(`${worktree}/draft.txt`),
+            ignored: yield* fs.readFileString(`${worktree}/secret.env`),
+          };
+        });
+        const before = yield* state;
+
+        const parked = yield* ParkedWork.ParkedWork.pipe(
+          Effect.provide(ParkedWork.layer.pipe(Layer.provide(VcsProcess.layer))),
+        );
+        const result = yield* parked.park({
+          threadId: "child",
+          title: "Parked",
+          worktreePath: worktree,
+          branch: "feature",
+          activityAtMs: NOW_MS,
+          handoffCommand: null,
+          stillIdle: Effect.succeed(true),
+        });
+        expect(result.status).toBe("parked");
+
+        const chat = (overrides: Parameters<typeof shell>[0]) =>
+          shell({
+            id: ThreadId.make("child"),
+            branch: "feature",
+            worktreePath: worktree,
+            updatedAt: at(-20 * DAY_MS),
+            ...overrides,
+          });
+        for (const thread of [
+          chat({
+            settledOverride: "settled",
+            settledReason: "parked",
+            settledAt: at(-20 * DAY_MS),
+          }),
+          // Un-settled: back under the rules for open chats, which keep unlanded work.
+          chat({ settledOverride: "active", settledAt: null }),
+        ]) {
+          fixture.setThreads([thread]);
+          yield* fixture.service.runNow;
+          expect(yield* state).toEqual(before);
+        }
+      }).pipe(Effect.provide(cleanupTestLayer)),
   );
 
   it.effect.each(["merge", "squash"] as const)(

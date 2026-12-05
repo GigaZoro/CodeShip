@@ -171,14 +171,18 @@ export const withCheckpointRestoreReservation = withReservation("restore");
 /** Waits out overlapping restores; turn startups never wait on each other. */
 export const withTurnStartReservation = withReservation("turn-start");
 
+const leaseKey = Effect.fnUntraced(function* (cwd: string) {
+  return foldedWorkspacePath(
+    pathKey(yield* resolveWorkspacePath(cwd), yield* HostProcess.isWindows),
+  );
+});
+
 export const withWorkspaceLease = Effect.fn("WorkspaceLease.withWorkspaceLease")(function* <
   A,
   E,
   R,
 >(cwd: string, effect: Effect.Effect<A, E, R>) {
-  const key = foldedWorkspacePath(
-    pathKey(yield* resolveWorkspacePath(cwd), yield* HostProcess.isWindows),
-  );
+  const key = yield* leaseKey(cwd);
   const lease = leases.get(key) ?? { semaphore: Semaphore.makeUnsafe(1), users: 0 };
   leases.set(key, lease);
   lease.users++;
@@ -191,6 +195,44 @@ export const withWorkspaceLease = Effect.fn("WorkspaceLease.withWorkspaceLease")
     ),
   );
 });
+
+const pinned = new Map<string, number>();
+
+/**
+ * Keeps a workspace from automatic removal while work too long to hold its lease reads it. The pin is
+ * taken under the lease, so a removal already running finishes first; a later one sees the pin, which
+ * it must ask for before it reads whatever state `effect` leaves behind.
+ */
+export const withPinnedWorkspace = <A, E, R>(
+  cwd: string,
+  effect: Effect.Effect<A, E, R>,
+): Effect.Effect<A, E | WorkspaceLeasePathError, R> =>
+  Effect.suspend(() => {
+    let held: string | undefined;
+    return leaseKey(cwd).pipe(
+      Effect.flatMap((key) =>
+        withWorkspaceLease(
+          cwd,
+          Effect.sync(() => {
+            pinned.set(key, (pinned.get(key) ?? 0) + 1);
+            held = key;
+          }),
+        ),
+      ),
+      Effect.andThen(effect),
+      Effect.ensuring(
+        Effect.sync(() => {
+          if (held === undefined) return;
+          const others = pinned.get(held)! - 1;
+          if (others === 0) pinned.delete(held);
+          else pinned.set(held, others);
+        }),
+      ),
+    );
+  });
+
+export const isWorkspacePinned = (cwd: string) =>
+  Effect.map(leaseKey(cwd), (key) => pinned.has(key));
 
 type StartPaths = ReadonlyArray<string | null>;
 interface RemovalObserver {

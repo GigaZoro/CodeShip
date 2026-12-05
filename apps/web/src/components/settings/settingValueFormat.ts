@@ -33,6 +33,7 @@ export function formatSettingValue(key: keyof ServerSettings, value: unknown): s
       ? t("Last selected")
       : key === "sidebarAutoSettleAfterDays" ||
           key === "sidebarAutoSettleIdleLandedHours" ||
+          key === "sidebarAutoParkIdleHours" ||
           key === "stalledThreadAfterMinutes"
         ? t("Never")
         : key === "defaultModelSelection"
@@ -49,7 +50,7 @@ export function formatSettingValue(key: keyof ServerSettings, value: unknown): s
   if (typeof value === "number") {
     return key === "sidebarAutoSettleAfterDays"
       ? tn(value, "{count} day", "{count} days")
-      : key === "sidebarAutoSettleIdleLandedHours"
+      : key === "sidebarAutoSettleIdleLandedHours" || key === "sidebarAutoParkIdleHours"
         ? tn(value, "{count} hour", "{count} hours")
         : key === "stalledThreadAfterMinutes"
           ? tn(value, "{count} minute", "{count} minutes")

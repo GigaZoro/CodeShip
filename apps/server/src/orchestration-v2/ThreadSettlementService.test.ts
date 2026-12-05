@@ -68,7 +68,9 @@ import * as TerminalManager from "../terminal/Manager.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import * as ParkedWork from "./ParkedWork.ts";
 import * as ThreadSettlementService from "./ThreadSettlementService.ts";
+import { isWorkspacePinned } from "../workspace/workspaceLease.ts";
 
 const NOW_MS = Date.parse("2026-06-10T12:00:00.000Z");
 const DAY_MS = 24 * 60 * 60 * 1_000;
@@ -884,6 +886,7 @@ interface HarnessOptions {
   readonly currentThreads?: ReadonlyArray<OrchestrationV2AppThread>;
   readonly projections?: ProjectionStore.ProjectionStoreV2Shape;
   readonly scheduledFollowUpThreadIds?: ReadonlyArray<ThreadId>;
+  readonly park?: ParkedWork.ParkedWork["Service"]["park"];
 }
 
 const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options: HarnessOptions) {
@@ -1149,6 +1152,9 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
       ),
       subscribeRefreshes: Stream.fromPubSub(pullRequestRefreshes),
     }),
+    options.park === undefined
+      ? Layer.empty
+      : Layer.succeed(ParkedWork.ParkedWork, ParkedWork.ParkedWork.of({ park: options.park })),
     Layer.succeed(ServerSettings.ServerSettingsService, serverSettings),
     Layer.succeed(ServerActivation.ServerActivation, Deferred.await(activation)),
     Layer.succeed(SecureRandom.SecureRandom, testCrypto),
@@ -1769,6 +1775,207 @@ describe("ThreadSettlementServiceV2 worker", () => {
           (yield* Ref.get(fixture.commands)).map((command) => command.threadId).toSorted(),
         ).toEqual([failed.id, merged.id, noPr.id]);
       }).pipe(Effect.provide(fixture.layer));
+    }),
+  );
+
+  const parkWorktree = "/worktrees/feature";
+  const parkedResult: ParkedWork.ParkResult = {
+    status: "parked",
+    sha: "abc",
+    ref: "refs/t3/parked/x/abc",
+    handoff: "not-configured",
+  };
+  const idleThread = (id: string, idleHours = 13, overrides: Partial<SettlementShell> = {}) => {
+    const activityAt = DateTime.makeUnsafe(Date.parse(NOW) - idleHours * 3_600_000);
+    return makeThread(id, {
+      branch: "feature",
+      worktreePath: parkWorktree,
+      updatedAt: activityAt,
+      latestUserMessageAt: activityAt,
+      ...overrides,
+    });
+  };
+  const parkHarness = (thread: SettlementShell, options: Partial<HarnessOptions>) =>
+    makeHarness({
+      snapshot: makeSnapshot([thread]),
+      settings: { ...DEFAULT_SERVER_SETTINGS, sidebarAutoParkIdleHours: 12 },
+      existingWorktreePaths: [parkWorktree, `${parkWorktree}/.git`],
+      unmergedWork: { refName: "feature", changedFileCount: 1, unmergedCommitCount: 2 },
+      currentThreads: [appThread(thread.id, null, parkWorktree)],
+      ...options,
+    });
+  /** Runs one startup sweep and reports what parking was asked, sent and logged. */
+  const sweepOnce = Effect.fnUntraced(function* (
+    thread: SettlementShell,
+    options: Partial<HarnessOptions> & { readonly result?: ParkedWork.ParkResult } = {},
+  ) {
+    const parks: ParkedWork.ParkInput[] = [];
+    const fixture = yield* parkHarness(thread, {
+      park: (input) =>
+        Effect.sync(() => {
+          parks.push(input);
+          return options.result ?? parkedResult;
+        }),
+      ...options,
+    });
+    return yield* Effect.gen(function* () {
+      const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+      yield* startHarness(service, fixture.activation, fixture.snapshotReads);
+      return {
+        parks: parks.length,
+        settled: (yield* Ref.get(fixture.commands)).map((command) => command.settledReason),
+        decisions: (yield* service.recentDecisions).map((decision) => decision.reason),
+      };
+    }).pipe(Effect.provide(fixture.layer));
+  });
+
+  it.effect("parks a worktree chat that stayed open past the idle threshold", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(NOW));
+      expect(yield* sweepOnce(idleThread("park-idle"))).toEqual({
+        parks: 1,
+        settled: ["parked"],
+        decisions: ["parked"],
+      });
+    }),
+  );
+
+  it.effect("leaves a held parking open and records why", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(NOW));
+      const outcome = yield* sweepOnce(idleThread("park-held"), {
+        result: { status: "held", reason: "handoff-failed", detail: "tracker down" },
+      });
+      expect(outcome).toEqual({ parks: 1, settled: [], decisions: ["park-held-handoff-failed"] });
+    }),
+  );
+
+  it.effect("holds a thread folder that is not a single checkout", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(NOW));
+      const outcome = yield* sweepOnce(idleThread("park-layout"), {
+        existingWorktreePaths: [parkWorktree],
+      });
+      expect(outcome).toEqual({
+        parks: 0,
+        settled: [],
+        decisions: ["park-held-unsupported-layout"],
+      });
+    }),
+  );
+
+  it.effect("does not park a chat that is recent, busy, owes work or shares its worktree", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(NOW));
+      const shared = idleThread("park-shared");
+      const cases = [
+        { name: "recent", thread: idleThread("park-recent", 1), options: {} },
+        {
+          name: "queued work",
+          thread: idleThread("park-queued", 13, { hasPendingScheduledWork: true }),
+          options: {},
+        },
+        {
+          name: "terminal command",
+          thread: idleThread("park-busy"),
+          options: { hasActiveSubprocess: () => Effect.succeed(true) },
+        },
+        {
+          name: "shared worktree",
+          thread: shared,
+          options: {
+            currentThreads: [
+              appThread(shared.id, null, parkWorktree),
+              appThread(ThreadId.make("park-other-owner"), null, parkWorktree),
+            ],
+          },
+        },
+      ];
+      for (const testCase of cases) {
+        const outcome = yield* sweepOnce(testCase.thread, testCase.options);
+        expect(outcome.parks, testCase.name).toBe(0);
+        expect(outcome.settled, testCase.name).toEqual([]);
+      }
+    }),
+  );
+
+  it.effect("does not park a chat the other rules settle", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(NOW));
+      const outcome = yield* sweepOnce(idleThread("park-landed", 48), {
+        settings: {
+          ...DEFAULT_SERVER_SETTINGS,
+          sidebarAutoParkIdleHours: 12,
+          sidebarAutoSettleAfterDays: 1,
+        },
+        unmergedWork: { refName: "feature", changedFileCount: 0, unmergedCommitCount: 0 },
+      });
+      expect(outcome.parks).toBe(0);
+      expect(outcome.settled).toHaveLength(1);
+      expect(outcome.settled).not.toContain("parked");
+    }),
+  );
+
+  it.effect("sees a chat that wakes while its terminals are inspected", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(NOW));
+      const thread = idleThread("park-woke-in-inspection");
+      let current = thread;
+      const outcome = yield* sweepOnce(thread, {
+        projections: {
+          getSettlementCandidates: () => Effect.sync(() => [current]),
+          getThread: () => Effect.succeed(appThread(thread.id, null, parkWorktree)),
+        } as unknown as ProjectionStore.ProjectionStoreV2Shape,
+        hasActiveSubprocess: () =>
+          Effect.sync(() => {
+            current = idleThread("park-woke-in-inspection", 0);
+            return false;
+          }),
+      });
+      expect(outcome.parks).toBe(0);
+      expect(outcome.settled).toEqual([]);
+    }),
+  );
+
+  it.effect("does not settle a chat that changed while it was being parked", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(NOW));
+      const thread = idleThread("park-woke-in-park");
+      let current = thread;
+      const stillIdle: boolean[] = [];
+      const outcome = yield* sweepOnce(thread, {
+        projections: {
+          getSettlementCandidates: () => Effect.sync(() => [current]),
+          getThread: () => Effect.succeed(appThread(thread.id, null, parkWorktree)),
+          hasOtherLiveWorktreeOwner: () => Effect.succeed(false),
+        } as unknown as ProjectionStore.ProjectionStoreV2Shape,
+        park: (input) =>
+          Effect.gen(function* () {
+            current = idleThread("park-woke-in-park", 0);
+            stillIdle.push(yield* input.stillIdle);
+            return parkedResult;
+          }),
+      });
+      expect(stillIdle).toEqual([false]);
+      expect(outcome.settled).toEqual([]);
+      expect(outcome.decisions).toEqual(["park-held-wake-raced"]);
+    }),
+  );
+
+  it.effect("pins the checkout until the chat reads as parked", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(NOW));
+      const pinned: boolean[] = [];
+      const notePinned = isWorkspacePinned(parkWorktree).pipe(
+        Effect.map((value) => pinned.push(value)),
+        Effect.orDie,
+      );
+      yield* sweepOnce(idleThread("park-pinned"), {
+        onDispatch: () => notePinned,
+        park: () => notePinned.pipe(Effect.as(parkedResult)),
+      });
+      expect(pinned).toEqual([true, true]);
+      expect(yield* isWorkspacePinned(parkWorktree)).toBe(false);
     }),
   );
 

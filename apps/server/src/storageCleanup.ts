@@ -101,6 +101,7 @@ import {
   existingWorkspacePath,
   isWorkspaceLeasePathError,
   observeWorkspaceStarts,
+  isWorkspacePinned,
   withWorkspaceLease,
   type WorkspaceLeasePathError,
 } from "./workspace/workspaceLease.ts";
@@ -2187,6 +2188,14 @@ const make = Effect.gen(function* () {
               : "checkout does not have the requested sole owner",
           );
         if (deleted && !settings.worktreeOnDelete) return keep("no rules apply");
+        // Parked work was never landed, and only this checkout holds its uncommitted and ignored files.
+        if (
+          !deleted &&
+          [...members, ...settlementChain].some(
+            (member) => member.settledOverride === "settled" && member.settledReason === "parked",
+          )
+        )
+          return keep("work is parked");
         if (members.length > 1 && worktreeOwner(members) === undefined)
           return keep(`shared by ${members.length} threads`);
         if (project === undefined) return keep("project is unavailable");
@@ -2254,6 +2263,9 @@ const make = Effect.gen(function* () {
         if (!eligible && !unchangedApplies && !settings.worktreeOnMerge) return keep(notDueReason);
         // Re-read this path's threads and sessions so new activity cancels removal; full per-worktree snapshots take seconds.
         const blockedSinceCheck = Effect.fnUntraced(function* () {
+          // Asked before any chat is read: a pin dropped after this has already settled its chat.
+          if (yield* isWorkspacePinned(worktreePath).pipe(Effect.orElseSucceed(() => true)))
+            return "parking is reading this checkout";
           const latestProjects = yield* projectStore.listShells();
           if (yield* containsProjectRoot(guardedPaths, [project, ...latestProjects]))
             return "contains a project checkout";
