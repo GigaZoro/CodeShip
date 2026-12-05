@@ -1,3 +1,4 @@
+import type { GitCommandError } from "@t3tools/contracts/git";
 import { VcsProcessExitError } from "@t3tools/contracts/vcs";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { windowsSystem32Path } from "@t3tools/shared/windowsSystem";
@@ -7,14 +8,18 @@ import * as FileSystem from "effect/FileSystem";
 import * as DateTime from "effect/DateTime";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import type * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 
 import * as ServerConfig from "../config.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
+import { makeMeasureWorktree } from "../workspace/measureWorktree.ts";
 
 const GIT_TIMEOUT_MS = 10 * 60_000;
+const GIT_OUTPUT_BYTES = 64 * 1024 * 1024;
+const NO_FSMONITOR = ["-c", "core.fsmonitor=false"];
 const HANDOFF_TIMEOUT_MS = 60_000;
 const HANDOFF_OUTPUT_BYTES = 16 * 1024;
 const DETAIL_LIMIT = 400;
@@ -95,6 +100,15 @@ export class ParkedWork extends Context.Service<
   ParkedWork,
   {
     readonly park: (input: ParkInput) => Effect.Effect<ParkResult>;
+    /** Runs `effect` so that no Git command in it starts anything `cwd`'s repository names. */
+    readonly unattended: <A, E, R>(
+      cwd: string,
+      effect: Effect.Effect<A, E, R>,
+    ) => Effect.Effect<
+      A,
+      E | GitCommandError | VcsProcessExitError | PlatformError.PlatformError,
+      R
+    >;
   }
 >()("t3/orchestration-v2/ParkedWork") {}
 
@@ -111,10 +125,8 @@ function unrepresentablePath(status: string): string | null {
     const unmerged = fields[0] === "u";
     // `S<commit><modified><untracked>`; a submodule's own content never enters this repository.
     const submodule = (fields[0] === "1" || fields[0] === "2") && fields[2]?.startsWith("S");
-    // Only another repository is listed as an untracked directory when every file is asked for.
-    const embedded = fields[0] === "?" && records[index]!.endsWith("/");
-    if (unmerged || submodule || embedded) {
-      return fields.slice(unmerged ? 10 : submodule ? (fields[0] === "2" ? 9 : 8) : 1).join(" ");
+    if (unmerged || submodule) {
+      return fields.slice(unmerged ? 10 : fields[0] === "2" ? 9 : 8).join(" ");
     }
   }
   return null;
@@ -122,6 +134,7 @@ function unrepresentablePath(status: string): string | null {
 
 const make = Effect.gen(function* () {
   const driver = yield* GitVcsDriver.GitVcsDriver;
+  const measureWorktree = yield* makeMeasureWorktree;
   const processes = yield* VcsProcess.VcsProcess;
   const config = yield* ServerConfig.ServerConfig;
   const fileSystem = yield* FileSystem.FileSystem;
@@ -134,32 +147,23 @@ const make = Effect.gen(function* () {
   const receiptsDir = path.join(root, "receipts");
 
   // The driver's own failure message omits stderr, which is what an audit of a hold needs.
-  // Parking runs unattended and outside the chat's access mode, so nothing the repository or its
-  // config names may execute: no hooks, no fsmonitor and (see `withoutFilters`) no content filters.
-  const run = (
-    cwd: string,
-    args: ReadonlyArray<string>,
-    env?: NodeJS.ProcessEnv,
-    config: ReadonlyArray<string> = [],
-  ) =>
-    driver
-      .execute({
-        operation: "ParkedWork.git",
-        cwd,
-        args: ["-c", "core.fsmonitor=false", ...config, ...args],
-        timeoutMs: GIT_TIMEOUT_MS,
-        allowNonZeroExit: true,
-        ...(env === undefined ? {} : { env }),
-      })
-      .pipe(Effect.provideService(GitVcsDriver.RepositoryHooks, { _tag: "none" }));
+  const run = (cwd: string, args: ReadonlyArray<string>, env?: NodeJS.ProcessEnv) =>
+    driver.execute({
+      operation: "ParkedWork.git",
+      cwd,
+      args,
+      timeoutMs: GIT_TIMEOUT_MS,
+      maxOutputBytes: GIT_OUTPUT_BYTES,
+      allowNonZeroExit: true,
+      ...(env === undefined ? {} : { env }),
+    });
 
   const git = Effect.fnUntraced(function* (
     cwd: string,
     args: ReadonlyArray<string>,
     env?: NodeJS.ProcessEnv,
-    config?: ReadonlyArray<string>,
   ) {
-    const result = yield* run(cwd, args, env, config);
+    const result = yield* run(cwd, args, env);
     if (result.exitCode !== 0) {
       return yield* new VcsProcessExitError({
         operation: "ParkedWork.git",
@@ -172,8 +176,13 @@ const make = Effect.gen(function* () {
     return result;
   });
 
-  /** Empties every configured content filter, so files are stored as they are on disk. */
-  const withoutFilters = Effect.fnUntraced(function* (cwd: string) {
+  /** The content filters configured for a checkout and for each populated submodule below it. */
+  const filterNames: (
+    cwd: string,
+  ) => Effect.Effect<
+    ReadonlyArray<string>,
+    GitCommandError | VcsProcessExitError | PlatformError.PlatformError
+  > = Effect.fnUntraced(function* (cwd: string) {
     const listed = yield* run(cwd, [
       "config",
       "-z",
@@ -191,19 +200,42 @@ const make = Effect.gen(function* () {
         detail: clip(listed.stderr),
       });
     }
-    const names = new Set(
-      listed.stdout
-        .split("\0")
-        .filter((key) => key !== "")
-        .map((key) => key.slice("filter.".length, key.lastIndexOf("."))),
-    );
-    return [...names].flatMap((name) =>
-      ["clean=", "smudge=", "process=", "required=false"].flatMap((setting) => [
-        "-c",
-        `filter.${name}.${setting}`,
-      ]),
-    );
+    const names = listed.stdout
+      .split("\0")
+      .filter((key) => key !== "")
+      .map((key) => key.slice("filter.".length, key.lastIndexOf(".")));
+    // Git status enters a submodule and reads it with that repository's own configuration.
+    for (const record of (yield* git(cwd, ["ls-files", "--stage", "-z"])).stdout.split("\0")) {
+      if (!record.startsWith("160000 ")) continue;
+      const submodule = path.join(cwd, record.slice(record.indexOf("\t") + 1));
+      if (yield* fileSystem.exists(path.join(submodule, ".git"))) {
+        names.push(...(yield* filterNames(submodule)));
+      }
+    }
+    return names;
   });
+
+  // Parking runs unattended and outside the chat's access mode, so nothing the repository or its
+  // config names may execute: no hooks, no fsmonitor and no content filters.
+  const unattended: ParkedWork["Service"]["unattended"] = (cwd, effect) =>
+    filterNames(cwd).pipe(
+      Effect.flatMap((names) =>
+        effect.pipe(
+          Effect.provideService(GitVcsDriver.CommandConfig, [
+            ...NO_FSMONITOR,
+            // An emptied filter stores files as they are on disk.
+            ...[...new Set(names)].flatMap((name) =>
+              ["clean=", "smudge=", "process=", "required=false"].flatMap((setting) => [
+                "-c",
+                `filter.${name}.${setting}`,
+              ]),
+            ),
+          ]),
+        ),
+      ),
+      Effect.provideService(GitVcsDriver.CommandConfig, NO_FSMONITOR),
+      Effect.provideService(GitVcsDriver.RepositoryHooks, { _tag: "none" }),
+    );
 
   // safe.bareRepository=explicit refuses a bare repository found by cwd, so it is named by git-dir.
   const inMirror = (mirror: string, args: ReadonlyArray<string>) =>
@@ -226,17 +258,25 @@ const make = Effect.gen(function* () {
   const snapshot = Effect.fnUntraced(function* (input: ParkInput) {
     const cwd = input.worktreePath;
     const headSha = (yield* git(cwd, ["rev-parse", "--verify", "HEAD^{commit}"])).stdout.trim();
-    const filters = yield* withoutFilters(cwd);
-    const status = yield* git(
-      cwd,
-      ["status", "--porcelain=v2", "-z", "--untracked-files=all", "--ignore-submodules=none"],
-      undefined,
-      filters,
-    );
+    // Git status leaves out an ignored repository, whose commits no copy would then hold.
+    const nested = (yield* measureWorktree(cwd, true, false)).reason;
+    if (nested !== null) return { unrepresentable: nested };
+    const status = yield* git(cwd, [
+      "status",
+      "--porcelain=v2",
+      "-z",
+      "--untracked-files=all",
+      "--ignore-submodules=none",
+    ]);
+    // Git exits 0 after skipping a directory it cannot read.
+    if (status.stderr.includes("could not open directory")) {
+      return { unrepresentable: clip(status.stderr) };
+    }
     const left = unrepresentablePath(status.stdout);
-    if (left !== null) return { unrepresentable: left };
+    if (left !== null) {
+      return { unrepresentable: `${left} is a conflict or submodule` };
+    }
     if (status.stdout.length === 0) return { headSha, sha: headSha, dirty: false };
-    // Even `write-tree` can reread a file through its clean filter, so each index command gets `filters`.
     // A scratch index keeps the worktree's own index, and so the user's staging, untouched.
     return yield* Effect.scoped(
       Effect.gen(function* () {
@@ -251,9 +291,9 @@ const make = Effect.gen(function* () {
           GIT_AUTHOR_DATE: date,
           GIT_COMMITTER_DATE: date,
         };
-        yield* git(cwd, ["read-tree", headSha], env, filters);
-        yield* git(cwd, ["add", "--all"], env, filters);
-        const tree = (yield* git(cwd, ["write-tree"], env, filters)).stdout.trim();
+        yield* git(cwd, ["read-tree", headSha], env);
+        yield* git(cwd, ["add", "--all"], env);
+        const tree = (yield* git(cwd, ["write-tree"], env)).stdout.trim();
         const message = `parked: ${input.title.split("\n")[0]?.slice(0, 100) ?? input.threadId}`;
         const sha = (yield* git(
           cwd,
@@ -316,13 +356,10 @@ const make = Effect.gen(function* () {
       Effect.succeed(held(reason, error.message));
 
     return yield* Effect.gen(function* () {
-      const saved = yield* snapshot(input).pipe(Effect.result);
+      const saved = yield* unattended(input.worktreePath, snapshot(input)).pipe(Effect.result);
       if (saved._tag === "Failure") return held("snapshot-failed", saved.failure.message);
       if ("unrepresentable" in saved.success) {
-        return held(
-          "unrepresentable-work",
-          `${saved.success.unrepresentable} cannot be copied: a conflict, submodule or nested repository`,
-        );
+        return held("unrepresentable-work", `cannot be copied: ${saved.success.unrepresentable}`);
       }
       const { headSha, sha, dirty } = saved.success;
 
@@ -358,7 +395,7 @@ const make = Effect.gen(function* () {
         ])).stdout.trim();
         yield* inMirror(mirror, ["cat-file", "-e", `${sha}^{tree}`]);
         return after;
-      }).pipe(Effect.result);
+      }).pipe((copy) => unattended(input.worktreePath, copy), Effect.result);
       if (verified._tag === "Failure") return held("push-failed", verified.failure.message);
       if (verified.success !== sha) {
         return held("mirror-mismatch", `${ref} reads ${verified.success}, expected ${sha}`);
@@ -408,7 +445,7 @@ const make = Effect.gen(function* () {
     );
   });
 
-  return ParkedWork.of({ park });
+  return ParkedWork.of({ park, unattended });
 });
 
 export const layer = Layer.effect(ParkedWork, make);

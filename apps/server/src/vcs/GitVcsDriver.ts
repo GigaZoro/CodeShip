@@ -439,6 +439,11 @@ export const RepositoryHooks = Context.Reference<RepositoryHooksPolicy>("t3/vcs/
   defaultValue: () => ({ _tag: "all" }),
 });
 
+/** `-c` settings every Git command of the fiber gets, ahead of its own arguments. */
+export const CommandConfig = Context.Reference<ReadonlyArray<string>>("t3/vcs/CommandConfig", {
+  defaultValue: () => [],
+});
+
 /** Set by background discovery so its Git commands run in their own small lane, not the user's. */
 export const BackgroundGitWork = Context.Reference<boolean>("t3/vcs/BackgroundGitWork", {
   defaultValue: () => false,

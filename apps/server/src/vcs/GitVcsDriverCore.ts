@@ -1830,10 +1830,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           Object.assign(env, gitConfigEnv(env, `hook.${name}.enabled`, "false", hostPlatform));
         }
         // On the command line, which every Git reads and which wins over all other configuration.
-        const spawnArgs =
-          limits === undefined
-            ? commandInput.args
-            : ["-c", `core.hooksPath=${limits.hooksPath}`, ...commandInput.args];
+        const spawnArgs = [
+          ...(limits === undefined ? [] : ["-c", `core.hooksPath=${limits.hooksPath}`]),
+          ...(yield* GitVcsDriver.CommandConfig),
+          ...commandInput.args,
+        ];
         const spawnEnv = { ...env, ...windowsLongPathConfigEnv(hostPlatform, env) };
         const resolved = yield* resolveSpawnCommand("git", [], {
           cwd: commandInput.cwd,

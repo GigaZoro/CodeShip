@@ -197,7 +197,8 @@ settle script does not run. Un-settle a parked chat to continue where it stopped
 
 Chats with a running turn, queued work, an open command or a pending result are never parked. A
 chat is not parked, and stays active, when the save fails or its worktree holds a merge conflict, a
-changed submodule or a nested repository. Chats that span several repositories are not parked yet.
+changed submodule, a nested repository or a folder that cannot be read. Chats that span several
+repositories are not parked yet.
 Change the delay, or turn parking off, under **Settings → Threads → Auto-settle**.
 
 The **Scheduled tasks** page lists tasks from every environment this app is connected to, and

@@ -206,9 +206,56 @@ it.layer(layer)("ParkedWork", (it) => {
         yield* git(["-C", "nested", ...identity, "commit", "--allow-empty", "-m", "n"]);
         const result = yield* parked.park(input());
         assert.equal(result.status === "held" ? result.reason : null, "unrepresentable-work");
-        if (result.status === "held") assert.include(result.detail, "nested/");
+        if (result.status === "held") assert.include(result.detail, "nested Git repository");
       }),
     ),
+  );
+
+  it.effect("holds a nested repository that Git status leaves out as ignored", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { git, parked, input, identity, cwd, fileSystem } = yield* repo;
+        yield* fileSystem.writeFileString(`${cwd}/.git/info/exclude`, "vendor/\n");
+        yield* git(["init", "vendor/lib"]);
+        yield* git(["-C", "vendor/lib", ...identity, "commit", "--allow-empty", "-m", "n"]);
+        const result = yield* parked.park(input());
+        assert.equal(result.status === "held" ? result.reason : null, "unrepresentable-work");
+        if (result.status === "held") assert.include(result.detail, "nested Git repository");
+      }),
+    ),
+  );
+
+  // POSIX shell fixtures.
+  it.effect.skipIf(isWindowsHost)(
+    "reads a checkout's status without running what it or a submodule configures",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { git, parked, cwd, fileSystem, stateDir, identity } = yield* repo;
+          const driver = yield* GitVcsDriver.GitVcsDriver;
+          const ran = `${stateDir}/preflight`;
+          yield* git(["init", "sub"]);
+          yield* fileSystem.writeFileString(`${cwd}/sub/s.txt`, "s");
+          yield* git(["-C", "sub", "add", "s.txt"]);
+          yield* git(["-C", "sub", ...identity, "commit", "-m", "s"]);
+          yield* git(["add", "sub"]);
+          for (const dir of [".", "sub"]) {
+            yield* git(["-C", dir, "config", "filter.spy.clean", `touch "${ran}-filter"; cat`]);
+          }
+          yield* git(["config", "core.fsmonitor", `touch "${ran}-fsmonitor"; false`]);
+          yield* fileSystem.writeFileString(`${cwd}/.gitattributes`, "*.txt filter=spy\n");
+          yield* fileSystem.writeFileString(`${cwd}/sub/.gitattributes`, "*.txt filter=spy\n");
+          // Same size, so Git reads the content to see whether it changed.
+          yield* fileSystem.writeFileString(`${cwd}/a.txt`, "b");
+          yield* fileSystem.writeFileString(`${cwd}/sub/s.txt`, "t");
+          yield* parked.unattended(
+            cwd,
+            driver.statusDetailsLocal(cwd, { includeDivergence: false, listAllChanges: true }),
+          );
+          assert.isFalse(yield* fileSystem.exists(`${ran}-filter`), "filter ran");
+          assert.isFalse(yield* fileSystem.exists(`${ran}-fsmonitor`), "fsmonitor ran");
+        }),
+      ),
   );
 
   it.effect("holds with the git failure when the worktree cannot be read", () =>

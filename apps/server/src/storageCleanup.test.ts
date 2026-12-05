@@ -58,7 +58,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as ServerConfig from "./config.ts";
 import * as SqlitePersistence from "./persistence/Sqlite.ts";
-import { withWorkspaceProcessStart } from "./workspace/workspaceLease.ts";
+import { withWorkspaceProcessStart, withPinnedWorkspace } from "./workspace/workspaceLease.ts";
 import { queueWorktreeRelease, recoverInterruptedWorktree } from "./workspace/worktreeRelease.ts";
 import {
   decodeReleaseRequest,
@@ -4793,6 +4793,7 @@ describe("subagent worktree ownership", () => {
     "missing-parent",
     "cycle",
     "parked",
+    "parking",
   ] as const)("checks isolated subagent settlement (%s)", (scenario) =>
     Effect.gen(function* () {
       yield* TestClock.setTime(NOW_MS);
@@ -4848,7 +4849,9 @@ describe("subagent worktree ownership", () => {
         },
       });
       fixture.setThreads([child, middle, root]);
-      const report = yield* fixture.service.runNow;
+      const report = yield* scenario === "parking"
+        ? withPinnedWorkspace(fixture.worktree, fixture.service.runNow)
+        : fixture.service.runNow;
       const removed = ["child", "grandchild", "immediate"].includes(scenario);
       expect(yield* fixture.fs.exists(fixture.worktree)).toBe(!removed);
       expect(report.entries[0]).toMatchObject({
@@ -4860,15 +4863,17 @@ describe("subagent worktree ownership", () => {
             : "Settled for 20 days"
           : scenario === "parked"
             ? "Work is parked"
-            : scenario === "settle-grace"
-              ? "Settled moments ago"
-              : scenario === "recent-settle"
-                ? "Settled for 0 of 8 days"
-                : scenario === "recent-child-activity"
-                  ? "Settled for 2 of 8 days"
-                  : scenario === "running-child" || scenario === "pending-child"
-                    ? "Thread is running or has pending work"
-                    : "Not settled",
+            : scenario === "parking"
+              ? "Parking is reading this checkout"
+              : scenario === "settle-grace"
+                ? "Settled moments ago"
+                : scenario === "recent-settle"
+                  ? "Settled for 0 of 8 days"
+                  : scenario === "recent-child-activity"
+                    ? "Settled for 2 of 8 days"
+                    : scenario === "running-child" || scenario === "pending-child"
+                      ? "Thread is running or has pending work"
+                      : "Not settled",
       });
     }).pipe(Effect.provide(cleanupTestLayer)),
   );

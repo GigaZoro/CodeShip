@@ -69,6 +69,7 @@ import * as ProjectStore from "./ProjectStore.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ParkedWork from "./ParkedWork.ts";
+import { isWorkspacePinned } from "../workspace/workspaceLease.ts";
 import * as ThreadSettlementService from "./ThreadSettlementService.ts";
 
 const NOW_MS = Date.parse("2026-06-10T12:00:00.000Z");
@@ -886,6 +887,7 @@ interface HarnessOptions {
   readonly projections?: ProjectionStore.ProjectionStoreV2Shape;
   readonly scheduledFollowUpThreadIds?: ReadonlyArray<ThreadId>;
   readonly park?: ParkedWork.ParkedWork["Service"]["park"];
+  readonly onUnattended?: (cwd: string) => void;
 }
 
 const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options: HarnessOptions) {
@@ -1153,7 +1155,17 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
     }),
     options.park === undefined
       ? Layer.empty
-      : Layer.succeed(ParkedWork.ParkedWork, ParkedWork.ParkedWork.of({ park: options.park })),
+      : Layer.succeed(
+          ParkedWork.ParkedWork,
+          ParkedWork.ParkedWork.of({
+            park: options.park,
+            unattended: (cwd, effect) =>
+              Effect.suspend(() => {
+                options.onUnattended?.(cwd);
+                return effect;
+              }),
+          }),
+        ),
     Layer.succeed(ServerSettings.ServerSettingsService, serverSettings),
     Layer.succeed(ServerActivation.ServerActivation, Deferred.await(activation)),
     Layer.succeed(SecureRandom.SecureRandom, testCrypto),
@@ -1230,6 +1242,14 @@ const settledEvent = (thread: OrchestrationV2AppThread): OrchestrationV2DomainEv
   threadId: thread.id,
   occurredAt: DateTime.makeUnsafe(NOW),
   payload: thread,
+});
+
+const runEnded = (threadId: ThreadId): OrchestrationV2DomainEvent => ({
+  type: "run.background-work-cancelled",
+  id: EventId.make(`event:run-ended:${threadId}`),
+  threadId,
+  occurredAt: DateTime.makeUnsafe(NOW),
+  payload: { runId: RunId.make(`run:${threadId}`), restartCancelledBackgroundWork: [] },
 });
 
 describe("ThreadSettlementServiceV2 worker", () => {
@@ -1385,14 +1405,6 @@ describe("ThreadSettlementServiceV2 worker", () => {
         latestUserMessageAt: null,
         ...overrides,
       });
-    const runEnded = (threadId: ThreadId): OrchestrationV2DomainEvent => ({
-      type: "run.background-work-cancelled",
-      id: EventId.make(`event:run-ended:${threadId}`),
-      threadId,
-      occurredAt: DateTime.makeUnsafe(NOW),
-      payload: { runId: RunId.make(`run:${threadId}`), restartCancelledBackgroundWork: [] },
-    });
-
     it.effect("settles a launcher from its launched child's settle, not the next full sweep", () =>
       Effect.scoped(
         Effect.gen(function* () {
@@ -1873,6 +1885,135 @@ describe("ThreadSettlementServiceV2 worker", () => {
       yield* Effect.gen(function* () {
         const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
         yield* startHarness(service, fixture.activation, fixture.snapshotReads);
+        expect(yield* Ref.get(fixture.commands)).toEqual([]);
+        expect(yield* Ref.get(fixture.stackedActions)).toEqual([]);
+      }).pipe(Effect.provide(fixture.layer));
+    }),
+  );
+
+  it.effect("reads the work unattended and pins the checkout until the chat reads as parked", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(NOW));
+      const thread = idleThread("park-pinned");
+      const unattended: string[] = [];
+      const pinned: boolean[] = [];
+      const notePinned = isWorkspacePinned("/worktrees/feature").pipe(
+        Effect.map((value) => pinned.push(value)),
+        Effect.orDie,
+      );
+      const fixture = yield* makeHarness({
+        snapshot: makeSnapshot([thread]),
+        settings: { ...DEFAULT_SERVER_SETTINGS, sidebarAutoParkIdleHours: 12 },
+        existingWorktreePaths: ["/worktrees/feature", "/worktrees/feature/.git"],
+        unmergedWork: { refName: "feature", changedFileCount: 1, unmergedCommitCount: 0 },
+        currentThreads: [appThread(thread.id, null, "/worktrees/feature")],
+        onUnattended: (cwd) => unattended.push(cwd),
+        onDispatch: () => notePinned,
+        park: () =>
+          notePinned.pipe(
+            Effect.as({
+              status: "parked",
+              sha: "abc",
+              headSha: "abc",
+              ref: "refs/heads/parked/x/abc",
+              dirty: true,
+              handoff: "not-configured",
+            } as const),
+          ),
+      });
+      yield* Effect.gen(function* () {
+        const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+        yield* startHarness(service, fixture.activation, fixture.snapshotReads);
+        expect(unattended).toEqual(["/worktrees/feature"]);
+        expect(pinned).toEqual([true, true]);
+        expect(yield* isWorkspacePinned("/worktrees/feature")).toBe(false);
+      }).pipe(Effect.provide(fixture.layer));
+    }),
+  );
+
+  it.effect("settles a chat with nothing to park while another chat's push is still running", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(NOW));
+      const slow = idleThread("park-slow");
+      // Its worktree is gone, so parking leaves it to the other rules.
+      const other = idleThread("park-not-applicable", { worktreePath: "/worktrees/gone" });
+      const otherSettled = yield* Deferred.make<void>();
+      const fixture = yield* makeHarness({
+        snapshot: makeSnapshot([slow, other]),
+        settings: {
+          ...DEFAULT_SERVER_SETTINGS,
+          sidebarAutoParkIdleHours: 12,
+          sidebarAutoSettleAfterDays: 1,
+        },
+        existingWorktreePaths: ["/worktrees/feature", "/worktrees/feature/.git"],
+        unmergedWork: { refName: "feature", changedFileCount: 0, unmergedCommitCount: 1 },
+        currentThreads: [
+          appThread(slow.id, null, "/worktrees/feature"),
+          appThread(other.id, null, "/worktrees/gone"),
+        ],
+        onDispatch: () => Deferred.succeed(otherSettled, undefined),
+        park: () =>
+          Deferred.await(otherSettled).pipe(
+            Effect.as({ status: "held", reason: "push-failed", detail: "slow" } as const),
+          ),
+      });
+      yield* Effect.gen(function* () {
+        const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+        yield* startHarness(service, fixture.activation, fixture.snapshotReads);
+        const commands = yield* Ref.get(fixture.commands);
+        expect(commands.map((command) => command.threadId)).toEqual([other.id]);
+      }).pipe(Effect.provide(fixture.layer));
+    }),
+  );
+
+  it.effect("publishes nothing from a sweep that was in flight when parking claimed the chat", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(NOW));
+      const thread = idleThread("park-claimed-in-flight", { hasPersonWrittenMessage: true });
+      const checking = yield* Deferred.make<void>();
+      const claimed = yield* Deferred.make<void>();
+      const finish = yield* Deferred.make<void>();
+      let checks = 0;
+      let inFlight = false;
+      const fixture = yield* makeHarness({
+        snapshot: makeSnapshot([thread]),
+        settings: {
+          ...DEFAULT_SERVER_SETTINGS,
+          sidebarAutoSettleAfterDays: 1,
+          sidebarAutoParkIdleHours: null,
+          sidebarAutoSettleOpensPullRequests: true,
+        },
+        existingWorktreePaths: ["/worktrees/feature", "/worktrees/feature/.git"],
+        unmergedWork: { refName: "feature", changedFileCount: 1, unmergedCommitCount: 2 },
+        currentThreads: [appThread(thread.id, null, "/worktrees/feature")],
+        // Only the first check, the ordinary sweep's, stays running.
+        beforeUnmergedWork: () =>
+          Effect.suspend(() => {
+            if (checks++ !== 0) return Effect.void;
+            inFlight = true;
+            return Deferred.succeed(checking, undefined).pipe(
+              Effect.andThen(Deferred.await(finish)),
+            );
+          }),
+        // Parking asks about terminals right after it claims, before it needs the checkout.
+        hasActiveSubprocess: () =>
+          inFlight
+            ? Deferred.succeed(claimed, undefined).pipe(Effect.as(false))
+            : Effect.succeed(false),
+        park: () =>
+          Effect.succeed({ status: "held", reason: "push-failed", detail: "remote down" }),
+      });
+      yield* Effect.gen(function* () {
+        const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+        yield* service.start();
+        yield* Deferred.succeed(fixture.activation, undefined);
+        yield* Deferred.await(checking);
+        yield* fixture.updateSettings({ sidebarAutoParkIdleHours: 12 });
+        yield* fixture.publishEvent(runEnded(thread.id));
+        yield* Deferred.await(claimed);
+        yield* Deferred.succeed(finish, undefined);
+        yield* service.drain;
+        expect(yield* Ref.get(fixture.stackedActions)).toEqual([]);
         expect(yield* Ref.get(fixture.commands)).toEqual([]);
       }).pipe(Effect.provide(fixture.layer));
     }),
