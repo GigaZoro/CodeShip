@@ -4090,9 +4090,12 @@ it.live("releases a settled family through ancestor aliases and rechecks new ali
   ),
 );
 
-it.live(
-  "rechecks deleted owners and ignores only a finished unused side chat from this checkout family",
-  () =>
+it.live.each([
+  { owner: "a root chat", forked: false },
+  { owner: "a fork working apart", forked: true },
+])(
+  "rechecks deleted owners and ignores only a finished unused side chat when $owner owns the checkout",
+  ({ forked }) =>
     runCleanupTest(
       Effect.gen(function* () {
         const fixture = yield* cleanupFixture(undefined, true);
@@ -4105,6 +4108,16 @@ it.live(
           latestRunCompletedAt: at(-2 * DAY_MS),
           settledAt: at(-DAY_MS),
           settledOverride: "settled",
+          // A fork keeps its source chat's lineage root, and so do its side chats.
+          ...(forked
+            ? {
+                lineage: {
+                  rootThreadId: ThreadId.make("fork-source"),
+                  parentThreadId: ThreadId.make("fork-source"),
+                  relationshipToParent: "fork" as const,
+                },
+              }
+            : {}),
         });
         const closed = shell({
           id: ThreadId.make("closed-side"),
@@ -4112,7 +4125,7 @@ it.live(
           worktreePath: root.worktreePath,
           deletedAt: at(-DAY_MS),
           lineage: {
-            rootThreadId: root.id,
+            rootThreadId: root.lineage.rootThreadId,
             parentThreadId: root.id,
             relationshipToParent: "fork",
             sideChat: true,
