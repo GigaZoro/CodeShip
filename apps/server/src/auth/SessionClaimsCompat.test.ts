@@ -14,7 +14,7 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as PayloadSigner from "./PayloadSigner.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
 import * as SessionStore from "./SessionStore.ts";
-import { base64UrlEncode } from "./utils.ts";
+import { base64UrlDecodeUtf8, base64UrlEncode } from "./utils.ts";
 
 /**
  * Every shape of session claims a released server signed, written out as it was signed. A client
@@ -139,8 +139,9 @@ const layerSessionStore = SessionStore.layer.pipe(
   Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
 );
 
-for (const released of RELEASED_CLAIMS) {
-  it.effect(`still admits a token a released server signed: ${released.name}`, () =>
+it.effect.each(RELEASED_CLAIMS)(
+  "still admits a token a released server signed: $name",
+  (released) =>
     Effect.gen(function* () {
       const sessions = yield* SessionStore.SessionStore;
       const secrets = yield* ServerSecretStore.ServerSecretStore;
@@ -160,17 +161,18 @@ for (const released of RELEASED_CLAIMS) {
       const token = `${payload}.${yield* signer.sign(payload)}`;
 
       const admitted = yield* sessions.verify(token).pipe(
-        Effect.catchTag("PeerLinkTokenOutdatedError", () =>
-          // Refused with a code, so it must have the upgrade its client asks for.
-          sessions.verify(token, { acceptLegacyPeerLink: true }).pipe(
-            Effect.flatMap((legacy) =>
-              SessionStore.isLegacyPeerLinkSession(legacy)
-                ? sessions.upgradeLegacyPeerLink(legacy, Duration.days(30))
-                : Effect.die("An outdated peer link verified as a current one."),
+        Effect.catchTags({
+          PeerLinkTokenOutdatedError: () =>
+            // Refused with a code, so it must have the upgrade its client asks for.
+            sessions.verify(token, { acceptLegacyPeerLink: true }).pipe(
+              Effect.flatMap((legacy) =>
+                SessionStore.isLegacyPeerLinkSession(legacy)
+                  ? sessions.upgradeLegacyPeerLink(legacy, Duration.days(30))
+                  : Effect.die("An outdated peer link verified as a current one."),
+              ),
+              Effect.flatMap((upgraded) => sessions.verify(upgraded.token)),
             ),
-            Effect.flatMap((upgraded) => sessions.verify(upgraded.token)),
-          ),
-        ),
+        }),
       );
 
       expect({
@@ -183,5 +185,25 @@ for (const released of RELEASED_CLAIMS) {
         scopes: released.claims.scopes,
       });
     }).pipe(Effect.provide(layerSessionStore)),
-  );
-}
+);
+
+/** The claims that decide which format a token is: changing one of them changes the format. */
+const formatOf = (claims: Record<string, unknown>) => ({
+  v: claims.v,
+  kind: claims.kind,
+  method: claims.method,
+  plk: claims.plk,
+  rnw: claims.rnw,
+});
+
+// A release that starts signing a new format must list it above, which keeps the old ones admitted.
+it.effect.each(RELEASED_CLAIMS)("signs only a released format today: $name", (released) =>
+  Effect.gen(function* () {
+    const sessions = yield* SessionStore.SessionStore;
+    const issued = yield* sessions.issue(released.session);
+    const [payload = ""] = issued.token.split(".");
+    const signed = JSON.parse(base64UrlDecodeUtf8(payload)) as Record<string, unknown>;
+
+    expect(RELEASED_CLAIMS.map(({ claims }) => formatOf(claims))).toContainEqual(formatOf(signed));
+  }).pipe(Effect.provide(layerSessionStore)),
+);
