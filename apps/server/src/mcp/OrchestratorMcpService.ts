@@ -5006,7 +5006,11 @@ const make = Effect.gen(function* () {
         let reviewForDispatch = review;
         let deltaNote = "";
         let reviewedCheckout: OrchestrationV2ReviewSubject | undefined;
-        if (review !== undefined && original === undefined) {
+        // Another project's task runs in a repository this checkout says nothing about.
+        const reviewsThisCheckout =
+          input.target?.projectId === undefined ||
+          input.target.projectId === parent.thread.projectId;
+        if (review !== undefined && original === undefined && reviewsThisCheckout) {
           // Best effort: a checkout that cannot be read reviews as it always did.
           const probed = yield* Effect.gen(function* () {
             const cwd =
@@ -5041,7 +5045,7 @@ const make = Effect.gen(function* () {
                     .filter(
                       (task) =>
                         task.review?.head !== undefined &&
-                        task.review.outcome?.verdict !== "blocked" &&
+                        task.review.blocked !== true &&
                         task.status === "completed",
                     )
                     .toSorted(
@@ -5666,7 +5670,7 @@ const make = Effect.gen(function* () {
                   // A branch can move before the checkout is made; the reviewed commit cannot.
                   ...(subject === undefined
                     ? { baseRef: siblingBaseRef }
-                    : { baseRef: subject.head, siblingBaseRef }),
+                    : { baseRef: subject.head, siblingBaseRef, requireBaseRef: true }),
                   startFromOrigin: false,
                 };
               }

@@ -289,6 +289,7 @@ import {
   makeSubagentChildThread,
   SUBAGENT_RESULT_TURN_ITEM_TYPES,
   subagentResultForRun,
+  subagentStopNotice,
   delegatedTaskProgress,
   delegatedTaskReportRuns,
   monitorUpdateRunIds,
@@ -13393,13 +13394,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }) {
       const { command, events, parentProjection, task } = input;
       const now = yield* DateTime.now;
-      const updatedTask: OrchestrationV2Subagent = {
+      // No run here to take a verdict from; a blocked answer still leaves the round unreviewed.
+      const updatedTask = withReviewOutcome({
         ...input.updatedTask,
         status: command.status,
         result: command.result,
         completedAt: now,
         updatedAt: now,
-      };
+      });
       const parentRun =
         task.runId === null
           ? undefined
@@ -19415,14 +19417,25 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           : (yield* projectionStore.getThreadRecords(childThreadId, ["messages"], {
               messageRoles: ["user"],
             })).messages;
-      // The run that answered, which a failover can move off the account the task asked for.
-      const updatedTask = withReviewOutcome(ended, instructions, {
-        driver:
-          childProjection.providerThreads.find((thread) => thread.id === childRun.providerThreadId)
-            ?.driver ?? task.driver,
-        providerInstanceId: childRun.providerInstanceId,
-        model: childRun.modelSelection.model,
-        ...(executedModel === undefined ? {} : { executedModel }),
+      const updatedTask = withReviewOutcome(ended, {
+        instructions,
+        instructionId: childRun.userMessageId,
+        message:
+          subagentStopNotice(childProjection, childRun) === undefined
+            ? childProjection.messages.find(
+                (message) => message.id === result.messageId && message.runId === childRun.id,
+              )?.text
+            : undefined,
+        // The run that answered, which a failover can move off the account the task asked for.
+        reviewer: {
+          driver:
+            childProjection.providerThreads.find(
+              (thread) => thread.id === childRun.providerThreadId,
+            )?.driver ?? task.driver,
+          providerInstanceId: childRun.providerInstanceId,
+          model: childRun.modelSelection.model,
+          ...(executedModel === undefined ? {} : { executedModel }),
+        },
       });
       const completionPlan = yield* planDelegatedCompletionDelivery({
         parentProjection,

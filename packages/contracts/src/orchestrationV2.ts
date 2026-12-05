@@ -992,6 +992,8 @@ export const OrchestrationV2ThreadLaunchWorkspaceStrategy = Schema.Union([
     baseRef: GitRefName,
     /** The branch a project's other repositories start from, when `baseRef` is a commit. */
     siblingBaseRef: Schema.optional(GitRefName),
+    /** Preparation fails when `baseRef` is gone, rather than starting from another commit. */
+    requireBaseRef: Schema.optional(Schema.Boolean),
     branch: Schema.optional(GitRefName),
     startFromOrigin: Schema.optional(Schema.Boolean),
     repositories: Schema.optional(
@@ -1458,6 +1460,8 @@ export const OrchestrationV2SubagentReview = Schema.Struct({
   serverNote: Schema.optional(Schema.String),
   /** Set while the task is completed and its verdict is about `subject`. */
   outcome: Schema.optional(OrchestrationV2ReviewOutcome),
+  /** The reviewer answered that it was blocked, so its round and commit stay unreviewed. */
+  blocked: Schema.optional(Schema.Boolean),
 });
 export type OrchestrationV2SubagentReview = typeof OrchestrationV2SubagentReview.Type;
 

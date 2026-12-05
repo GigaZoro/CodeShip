@@ -17,48 +17,97 @@ const VERDICTS: Record<string, OrchestrationV2ReviewVerdict> = {
   blocked: "blocked",
 };
 
-// The whole line, unquoted: "approved after fixes" and "> Verdict: approved" state nothing.
-const VERDICT_LINE = /^(?:#+ )?[*_`]*verdict[*_`]*\s*:[\s*_`]*([a-z_]+)[\s*_`.]*$/i;
+// The whole line, plain or bold: code, quoting and "approved after fixes" state nothing.
+const VERDICT_LINE =
+  /^(?:#+ )?(?:\*\*)?verdict(?:\*\*)?\s*:(?:\*\*)?\s*([a-z_]+)(?:\*\*)?\.?(?:\*\*)?$/i;
 const VERDICT_MENTION = /verdict[*_`]*\s*:[\s*_`]*([a-z_]+)/gi;
+const FENCE = /^(\s*)(?:(?:[-*+]|\d+[.)])\s+)?(`{3,}|~{3,})(.*)$/;
 
 const verdictNamed = (word: string | undefined) => {
   const name = word?.toLowerCase();
   return name !== undefined && Object.hasOwn(VERDICTS, name) ? VERDICTS[name] : undefined;
 };
 
+const endsInsideFence = (lines: ReadonlyArray<string>) => {
+  let open: { readonly indent: number; readonly marker: string } | undefined;
+  for (const line of lines) {
+    const [, indent = "", marker, rest = ""] = line.match(FENCE) ?? [];
+    if (marker === undefined) continue;
+    if (open === undefined) open = { indent: indent.length, marker };
+    else if (
+      marker.startsWith(open.marker) &&
+      rest.trim() === "" &&
+      indent.length <= open.indent + 3
+    )
+      open = undefined;
+  }
+  return open !== undefined;
+};
+
+/** Markdown continues a quotation over the following lines until a blank one. */
+const continuesQuote = (lines: ReadonlyArray<string>) =>
+  lines
+    .slice(lines.findLastIndex((line) => line.trim() === "") + 1)
+    .some((line) => line.trimStart().startsWith(">"));
+
 /**
  * The verdict a reviewer's report ends with. Anything else is `unstated`, as is a report that names
- * another verdict anywhere or ends inside a code block, so a quoted or hedged one never approves.
+ * another verdict anywhere or ends inside code or a quotation, so a repeated one never approves.
  */
 export function reviewVerdict(report: string): OrchestrationV2ReviewVerdict {
-  const last = report.trimEnd().split("\n").at(-1)!;
-  const verdict = verdictNamed(last.match(VERDICT_LINE)?.[1]);
-  if (verdict === undefined || report.split("```").length % 2 === 0) return "unstated";
+  const lines = report.trimEnd().split(/\r?\n/);
+  const verdict = verdictNamed(lines.at(-1)!.match(VERDICT_LINE)?.[1]);
+  const before = lines.slice(0, -1);
+  if (verdict === undefined || endsInsideFence(before) || continuesQuote(before)) return "unstated";
   const disputed = Array.from(report.matchAll(VERDICT_MENTION), (match) =>
     verdictNamed(match[1]),
   ).some((named) => named !== undefined && named !== verdict);
   return disputed ? "unstated" : verdict;
 }
 
+/** How a completed reviewer answered: what it was told, and the run whose message answered. */
+export interface ReviewAnswer {
+  readonly instructions: ReadonlyArray<
+    Pick<
+      OrchestrationV2ConversationMessage,
+      "id" | "createdBy" | "text" | "attachments" | "context"
+    >
+  >;
+  readonly instructionId: OrchestrationV2ConversationMessage["id"];
+  /** The run's own final assistant message; absent when it ended with a plan, a notice or nothing. */
+  readonly message: string | undefined;
+  readonly reviewer: OrchestrationV2ReviewOutcome["reviewer"];
+}
+
 /**
- * A review task with its outcome recorded, in the write that ends it. Only a completed review of a
- * pinned commit has one, so a task that ends any other way also drops an earlier one. Nor does one
- * whose reviewer was told more than its task: that answer may be about other work.
+ * A review task with its answer judged, in the write that ends it. A verdict is recorded only for a
+ * pinned commit, from the final message of the run that answered the task's own unedited
+ * instruction; a task that ends any other way drops an earlier one. Any completed reviewer that
+ * answered blocked is marked, so its round and commit stay unreviewed.
  */
 export function withReviewOutcome(
   task: OrchestrationV2Subagent,
-  instructions: ReadonlyArray<Pick<OrchestrationV2ConversationMessage, "createdBy">>,
-  reviewer: OrchestrationV2ReviewOutcome["reviewer"],
+  answer?: ReviewAnswer,
 ): OrchestrationV2Subagent {
   if (task.review === undefined) return task;
-  const { outcome: _earlier, ...review } = task.review;
-  const askedOnce = instructions.filter((message) => message.createdBy !== "system").length === 1;
-  if (task.status !== "completed" || task.result === null || !review.subject || !askedOnce) {
-    return { ...task, review };
-  }
+  const { outcome: _outcome, blocked: _blocked, ...review } = task.review;
+  if (task.status !== "completed" || task.result === null) return { ...task, review };
+  const blocked = reviewVerdict(answer?.message ?? task.result) === "blocked";
+  const asked = answer?.instructions.filter((message) => message.createdBy !== "system");
+  const instruction = asked?.length === 1 ? asked[0] : undefined;
+  const outcome =
+    review.subject &&
+    answer?.message !== undefined &&
+    instruction !== undefined &&
+    instruction.id === answer.instructionId &&
+    instruction.text === task.prompt &&
+    instruction.attachments.length === 0 &&
+    instruction.context === undefined
+      ? { verdict: reviewVerdict(answer.message), reviewer: answer.reviewer }
+      : undefined;
   return {
     ...task,
-    review: { ...review, outcome: { verdict: reviewVerdict(task.result), reviewer } },
+    review: { ...review, ...(blocked ? { blocked } : {}), ...(outcome ? { outcome } : {}) },
   };
 }
 

@@ -5129,7 +5129,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         origin: "app_owned",
         status: "completed",
         childThreadId,
-        review: { part: 1, round: 1, head, outcome: { verdict } },
+        review: { part: 1, round: 1, head, ...(verdict === "blocked" ? { blocked: true } : {}) },
       });
       const tasks = yield* Ref.make<ReadonlyArray<Record<string, unknown>>>([answered("approved")]);
       const dispatched = yield* Ref.make<ReadonlyArray<OrchestrationV2ServerCommand>>([]);
@@ -5141,6 +5141,15 @@ describe("OrchestratorMcpService provider resolution", () => {
           role: "review",
         });
         assert.equal((yield* delegate.pipe(Effect.flip)).code, "review_unchanged");
+        // This checkout's history says nothing about a review in another project's repository.
+        yield* service.delegateTask(scope, {
+          task: "Review it.",
+          mode: "async",
+          role: "review",
+          isolation: "worktree",
+          target: { projectId: ProjectId.make("project:elsewhere") },
+        });
+        yield* Ref.set(dispatched, []);
 
         yield* Ref.set(tasks, [answered("blocked")]);
         yield* delegate;

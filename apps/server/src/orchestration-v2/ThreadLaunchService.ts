@@ -957,6 +957,22 @@ const make = Effect.gen(function* () {
               refName: startRef === "-" ? "@{-1}" : startRef,
             })
             .pipe(Effect.mapError(mapError(input, "provision-worktree", threadId))));
+        if (!recordedBaseResolves && input.workspaceStrategy.requireBaseRef === true) {
+          return yield* mapError(
+            input,
+            "provision-worktree",
+            threadId,
+          )(
+            new ThreadLaunchBaseRefError({
+              projectId: project.id,
+              projectTitle: project.title,
+              workspaceRoot: project.workspaceRoot,
+              baseRef: input.workspaceStrategy.baseRef,
+              lookup: "checkout",
+              remoteNames: [],
+            }),
+          );
+        }
         if (!recordedBaseResolves) {
           const remoteName =
             remote?.remoteName ??

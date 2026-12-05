@@ -77,9 +77,9 @@ refused with `review_unchanged` and starts no reviewer or round. When only part 
 change is new, the reviewer's brief names the delta since the reviewed commit. The check
 does not prove CI is green on the commit.
 A round is
-answered once a run in one of its reviewers' threads completes; a failed or
-cancelled reviewer leaves it open for a retry, and follow-up work in a
-reviewer's thread is not a round of its own.
+answered once a run in one of its reviewers' threads completes; a failed,
+cancelled or `blocked` reviewer leaves it open for a retry, and follow-up work in
+a reviewer's thread is not a round of its own.
 
 ## `t3_review_records`
 
@@ -87,17 +87,20 @@ A completed review task can leave its verdict as a server object, so an approval
 the chat moved on. A rebase or landing gate trusts it, so a record exists only when the server knows
 what the reviewer saw and what answered: a `role: "review"` task in this environment and project
 with `isolation: "worktree"`, whose checkout the server creates at the asking thread's HEAD (commits
-only, so uncommitted edits are not covered), and whose reviewer received nothing but that task. A
-shared, assignment-isolated, linked-environment or foreign-project review, a follow-up or steering
-message, and a failed or cancelled run record nothing. The record keeps HEAD, where it left the
-default branch, its tree, the branch and the account and model that ran, written in the event that
-completes the task. Only the delegation tool can pin that commit: a client's command cannot.
+only, so uncommitted edits are not covered; preparation fails if that commit is gone), and whose
+answer is the final message of the run given that task, unedited and alone. A shared,
+assignment-isolated, linked-environment or foreign-project review, an edited, follow-up or steering
+message, an answer that is only a plan, and a failed or cancelled run record nothing. The record
+keeps HEAD, where it left the default branch, its tree, the branch and the account and model that
+ran, written in the event that completes the task. Only the delegation tool can pin that commit: a
+client's command cannot.
 
-The verdict is the report's last line, `Verdict: approved|changes_required|blocked` (the synonyms
-review briefs use count). A quoted line, a line inside an unfinished code block, another verdict
-named anywhere in the report, or no such line is `unstated`, which approves nothing. The reviewer
-is told to answer `blocked` when it could not review the commit; the next round then does not treat
-it as covered. `t3_review_records` lists a project's records, newest first, by `branch` and/or
+The verdict is the message's last line, `Verdict: approved|changes_required|blocked` (the synonyms
+review briefs use count), plain or bold. A line in code or a quotation, another verdict named
+anywhere in the message, or no such line is `unstated`, which approves nothing. The reviewer is told
+to answer `blocked` when it could not review the commit. Any reviewer that ends with that verdict,
+recorded or not, leaves its round unanswered and its commit unreviewed, so a replacement starts in
+the same round. `t3_review_records` lists a project's records, newest first, by `branch` and/or
 `head` (`projectId` defaults to the caller's, `limit` 1 to 100, default 20). A consumer that must
 not approve more than was reviewed also compares `base` or `tree`.
 

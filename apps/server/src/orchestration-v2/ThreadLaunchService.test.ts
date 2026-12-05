@@ -2502,6 +2502,29 @@ it.effect("re-bases a stored base that no longer exists on the remote default br
   ),
 );
 
+it.effect("fails instead of re-basing when the launch requires its base", () =>
+  withRealGitRepo(({ cwd, command, harness }) =>
+    Effect.gen(function* () {
+      yield* command(cwd, ["commit", "--allow-empty", "-m", "initial"]);
+      const gone = "f".repeat(40);
+      const { layer } = harness();
+      yield* Effect.gen(function* () {
+        const launches = yield* ThreadLaunch.ThreadLaunchService;
+        const launched = yield* launches.launch(
+          launchInput({
+            command: "command:launch:pinned-base",
+            thread: "thread:launch:pinned-base",
+            message: "Review the commit",
+            workspace: { type: "worktree", baseRef: gone, requireBaseRef: true },
+          }),
+        );
+        const projection = yield* preparationSettled(launched.threadId);
+        assert.equal(projection.runs[0]?.status, "failed");
+      }).pipe(Effect.provide(layer));
+    }),
+  ),
+);
+
 it.effect("keeps a `:/` commit-search base instead of re-basing", () =>
   withRealGitRepo(({ cwd, worktreePath, command, harness }) =>
     Effect.gen(function* () {
