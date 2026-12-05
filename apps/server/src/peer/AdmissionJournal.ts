@@ -1,22 +1,27 @@
 import { makeAsyncRotatingFileSink } from "@t3tools/shared/logging";
+import type * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 
 import * as ServerConfig from "../config.ts";
 
 export const JOURNAL_FILE = "repo-admission-decisions.ndjson";
-// A busy server writes about 4 MB a day, so this keeps over two weeks. The shadow comparison
-// needs seven days, which the span trace (hours) and the server log (days, undated) drop.
+// A busy server writes about 4 MB a day. The shadow comparison needs seven days, which the span
+// trace (hours) and the server log (days, undated) drop; this keeps them at three times that rate.
 const JOURNAL_MAX_BYTES = 8 * 1024 * 1024;
-const JOURNAL_MAX_FILES = 8;
+const JOURNAL_MAX_FILES = 16;
+// Lines waiting for a slow disk; later ones are dropped rather than held in memory.
+const JOURNAL_QUEUE_LINES = 1024;
 
 const encodeLine = Schema.encodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
 
-/** One dated line per implementation admission decision. Writing never fails an admission. */
+/** One dated line per implementation admission decision. Writing never fails or delays an admission. */
 export class AdmissionJournal extends Context.Reference<{
   readonly record: (decision: object) => Effect.Effect<void>;
 }>("t3/peer/AdmissionJournal", {
@@ -39,6 +44,22 @@ export const layer = Layer.unwrap(
         ),
       ),
     );
+    // Admission records under its locks, so a separate fiber does the writing.
+    const queue = yield* Queue.make<string, Cause.Done>({
+      capacity: JOURNAL_QUEUE_LINES,
+      strategy: "dropping",
+    });
+    const writeFailed = (error: unknown) =>
+      Effect.logWarning("repository admission journal write failed", { filePath, error });
+    if (sink !== undefined) {
+      const writer = yield* Queue.take(queue).pipe(
+        Effect.flatMap((line) => sink.write(line).pipe(Effect.catch(writeFailed))),
+        Effect.forever,
+        Effect.forkScoped,
+      );
+      // Runs before the writer's interruption, so queued lines reach the disk on shutdown.
+      yield* Effect.addFinalizer(() => Queue.end(queue).pipe(Effect.andThen(Fiber.await(writer))));
+    }
     return Layer.succeed(
       AdmissionJournal,
       AdmissionJournal.of({
@@ -46,10 +67,9 @@ export const layer = Layer.unwrap(
           if (sink === undefined) return;
           const now = yield* DateTime.now;
           yield* encodeLine({ time: DateTime.formatIso(now), ...decision }).pipe(
-            Effect.flatMap((line) => sink.write(`${line}\n`)),
-            Effect.catch((error) =>
-              Effect.logWarning("repository admission journal write failed", { filePath, error }),
-            ),
+            Effect.flatMap((line) => Queue.offer(queue, `${line}\n`)),
+            Effect.flatMap((queued) => (queued ? Effect.void : writeFailed("queue full"))),
+            Effect.catch(writeFailed),
           );
         }),
       }),

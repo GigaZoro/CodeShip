@@ -246,9 +246,13 @@ export const makeAsyncRotatingFileSink = Effect.fnUntraced(function* (
           const buffer = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
           if (buffer.length === 0) return;
           if (currentSize > 0 && currentSize + buffer.length > options.maxBytes) yield* rotate;
-          yield* fs
-            .writeFile(options.filePath, buffer, { flag: "a" })
-            .pipe(Effect.mapError(failure("write")));
+          yield* fs.writeFile(options.filePath, buffer, { flag: "a" }).pipe(
+            // A full disk can leave part of the chunk, which would join the next line.
+            Effect.tapError(() =>
+              fs.truncate(options.filePath, currentSize).pipe(Effect.ignore({ log: "Warn" })),
+            ),
+            Effect.mapError(failure("write")),
+          );
           currentSize += buffer.length;
         }).pipe(
           Effect.tapError(() =>
