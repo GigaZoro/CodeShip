@@ -1,0 +1,40 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { assert, describe, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
+
+import * as ServerConfig from "../config.ts";
+import * as AdmissionJournal from "./AdmissionJournal.ts";
+
+const decodeLine = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
+
+describe("AdmissionJournal", () => {
+  it.effect("appends one dated line per decision next to the server trace", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { serverTracePath } = yield* ServerConfig.ServerConfig;
+      yield* Effect.gen(function* () {
+        const journal = yield* AdmissionJournal.AdmissionJournal;
+        yield* journal.record({ mode: "shadow", occupied: 3 });
+        yield* journal.record({ mode: "shadow", occupied: 4 });
+      }).pipe(Effect.provide(AdmissionJournal.layer));
+      const filePath = path.join(path.dirname(serverTracePath), AdmissionJournal.JOURNAL_FILE);
+      const text = yield* fs.readFileString(filePath);
+      const lines = yield* Effect.forEach(text.trim().split("\n"), (line) => decodeLine(line));
+      assert.deepEqual(lines, [
+        { time: "1970-01-01T00:00:00.000Z", mode: "shadow", occupied: 3 },
+        { time: "1970-01-01T00:00:00.000Z", mode: "shadow", occupied: 4 },
+      ]);
+    }).pipe(
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), { prefix: "admission-journal-test-" }).pipe(
+          Layer.provideMerge(NodeServices.layer),
+        ),
+      ),
+    ),
+  );
+});

@@ -270,6 +270,7 @@ import * as CpuAdmission from "./resourceTelemetry/CpuAdmission.ts";
 import * as MemoryAdmission from "./resourceTelemetry/MemoryAdmission.ts";
 import * as RepoCapTuner from "./peer/RepoCapTuner.ts";
 import * as RepoConcurrencyAdmission from "./peer/RepoConcurrencyAdmission.ts";
+import * as AdmissionJournal from "./peer/AdmissionJournal.ts";
 import * as RepoWorktreeCapacity from "./peer/RepoWorktreeCapacity.ts";
 import * as ProcessResourceMonitor from "./diagnostics/ProcessResourceMonitor.ts";
 import * as TraceDiagnostics from "./diagnostics/TraceDiagnostics.ts";
@@ -792,6 +793,7 @@ const layerRepoConcurrencyAdmission = RepoConcurrencyAdmission.layer.pipe(
   Layer.provide(RuntimeLayer.layerProjectService),
   Layer.provide(ProjectionStoreV2.layer),
   Layer.provide(layerPeerMcpClient),
+  Layer.provide(AdmissionJournal.layer),
 );
 
 const layerOrchestrationV2Runtime = RuntimeLayer.layerProduction.pipe(
