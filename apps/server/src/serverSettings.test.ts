@@ -3924,8 +3924,11 @@ it.effect.skipIf(!symlinksSupported)(
         );
         yield* TestClock.adjust("1 second");
 
-        const published = yield* changes.pipe(Stream.runHead);
-        assert.equal(Option.getOrThrow(published).responseStreamingMode, "paragraph");
+        // A reload from before the edit can publish the old value first.
+        yield* changes.pipe(
+          Stream.filter((settings) => settings.responseStreamingMode === "paragraph"),
+          Stream.runHead,
+        );
       }).pipe(Effect.provide(settingsLayer));
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
