@@ -98,7 +98,7 @@ const RENEW_ON_CONTACT_RETRY = Duration.minutes(1);
 
 /** The peer refused to renew a link it asked to renew: its token predates v2026.1202.4. */
 export const outdatedLinkRefusedMessage = (label: string) =>
-  `${label} answered ${PEER_LINK_FORMAT_OUTDATED}: this link was made before T3.CodeShip v2026.1202.4 and ${label} would not renew it. Link it again with a new pairing code from ${label}.`;
+  `${label} answered ${PEER_LINK_FORMAT_OUTDATED}: this link was made before T3.CodeShip v2026.1202.4 and ${label} would not renew it, so link it again with a new pairing code from ${label}.`;
 
 /** Why a link the peer turned away cannot be used. */
 const rejectedLinkMessage = (link: PeerLink) =>

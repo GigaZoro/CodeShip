@@ -8,13 +8,13 @@ import {
 } from "@t3tools/contracts/peerLink";
 import type { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import * as Context from "effect/Context";
-import * as Data from "effect/Data";
 import type * as Cause from "effect/Cause";
 import * as Duration from "effect/Duration";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Redacted from "effect/Redacted";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
@@ -169,7 +169,9 @@ const linkedEnvironmentsOffThere = new OrchestratorMcpFailure({
 });
 
 /** The peer asked to renew `token`, a link token from before v2026.1202.4, before calling. */
-class OutdatedLinkToken extends Data.TaggedError("OutdatedLinkToken")<{ readonly token: string }> {}
+class OutdatedLinkToken extends Schema.TaggedError<OutdatedLinkToken>()("OutdatedLinkToken", {
+  token: Schema.Redacted(Schema.String),
+}) {}
 
 const decodeRefusal = Schema.decodeUnknownOption(
   Schema.fromJsonString(Schema.Struct({ error: Schema.String })),
@@ -184,7 +186,7 @@ const refusedLink = (
   body: string,
 ) =>
   Option.getOrUndefined(decodeRefusal(body))?.error === PEER_LINK_FORMAT_OUTDATED
-    ? Effect.fail(new OutdatedLinkToken({ token: peer.token }))
+    ? Effect.fail(new OutdatedLinkToken({ token: Redacted.make(peer.token) }))
     : links.recordRejected(peer.link.environmentId).pipe(
         Effect.andThen(
           Effect.fail(
@@ -349,7 +351,8 @@ const make = Effect.gen(function* () {
       );
       const sessionId = initialized.headers["mcp-session-id"];
       if (initialized.status === 403) return yield* linkedEnvironmentsOffThere;
-      if (initialized.status === 401) return yield* refusedLink(links, { link, token }, initialized.body);
+      if (initialized.status === 401)
+        return yield* refusedLink(links, { link, token }, initialized.body);
       if (initialized.status !== 200 || sessionId === undefined) {
         return yield* new OrchestratorMcpFailure({
           code: "orchestration_error",
@@ -535,25 +538,25 @@ const make = Effect.gen(function* () {
    */
   const request = (input: PeerCallInput<Schema.Decoder<unknown>>) =>
     requestOnce(input).pipe(
-      Effect.catchTag("OutdatedLinkToken", ({ token }) =>
-        links.renewOutdated(input.environmentId, token).pipe(
-          Effect.mapError(fromLinkError),
-          Effect.andThen(requestOnce(input)),
-          Effect.catchTag("OutdatedLinkToken", () =>
-            Effect.fail(
-              new OrchestratorMcpFailure({
-                code: "capability_denied",
-                message: `The linked environment still answered ${PEER_LINK_FORMAT_OUTDATED} after renewing this link. Link it again with a new pairing code.`,
-              }),
-            ),
+      Effect.catchTags({
+        OutdatedLinkToken: ({ token }) =>
+          links.renewOutdated(input.environmentId, Redacted.value(token)).pipe(
+            Effect.mapError(fromLinkError),
+            Effect.andThen(requestOnce(input)),
+            Effect.catchTags({
+              OutdatedLinkToken: () =>
+                Effect.fail(
+                  new OrchestratorMcpFailure({
+                    code: "capability_denied",
+                    message: `The linked environment still answered ${PEER_LINK_FORMAT_OUTDATED} after renewing this link. Link it again with a new pairing code.`,
+                  }),
+                ),
+            }),
           ),
-        ),
-      ),
+      }),
     );
 
-  const requestOnce = Effect.fnUntraced(function* (
-    input: PeerCallInput<Schema.Decoder<unknown>>,
-  ) {
+  const requestOnce = Effect.fnUntraced(function* (input: PeerCallInput<Schema.Decoder<unknown>>) {
     const resolved = yield* links.resolve(input.environmentId).pipe(Effect.mapError(fromLinkError));
     const peer: Peer = {
       link: resolved.link,

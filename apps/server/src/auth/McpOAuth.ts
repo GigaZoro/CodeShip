@@ -729,7 +729,7 @@ export const layerMcpClientAuthenticator = Layer.effect(
             ),
             Effect.catch((error) =>
               EnvironmentAuth.isOutdatedPeerLinkCredential(error)
-                ? Effect.succeed(PEER_LINK_FORMAT_OUTDATED)
+                ? Effect.succeed<typeof PEER_LINK_FORMAT_OUTDATED>(PEER_LINK_FORMAT_OUTDATED)
                 : (EnvironmentAuth.isServerAuthCredentialError(error)
                     ? Effect.void
                     : Effect.logWarning("MCP client authentication failed.", { cause: error })

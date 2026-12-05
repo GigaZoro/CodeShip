@@ -138,7 +138,7 @@ const make = Effect.gen(function* () {
     route: string,
     params: Record<string, string>,
     /** Set on the one retry after renewing a link the peer called outdated. */
-    renewed = false,
+    afterRenewal = false,
   ): Effect.fn.Return<
     {
       readonly label: string;
@@ -205,7 +205,7 @@ const make = Effect.gen(function* () {
         Effect.orElseSucceed(() => Option.none()),
       );
       const code = Option.getOrUndefined(refusal)?.error;
-      if (response.status === 401 && code === PEER_LINK_FORMAT_OUTDATED && !renewed) {
+      if (response.status === 401 && code === PEER_LINK_FORMAT_OUTDATED && !afterRenewal) {
         yield* links
           .renewOutdated(input.environmentId, resolved.token)
           .pipe(Effect.mapError((error) => fromLinkError(error, label)));
