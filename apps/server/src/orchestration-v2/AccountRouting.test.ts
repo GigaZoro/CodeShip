@@ -2100,6 +2100,69 @@ describe("a thread whose provider has no account with room", () => {
       );
     });
 
+    it("moves a started Auto thread off a provider whose every account is signed out", () => {
+      const base = input([]);
+      const signedOut = base.providers.map((account) =>
+        account.driver === codex
+          ? { ...account, status: "error" as const, auth: { status: "unauthenticated" as const } }
+          : account,
+      );
+      const routed = autoRoute({ ...base, providers: signedOut });
+      assert.deepEqual(
+        {
+          instanceId: routed.selection.instanceId,
+          autoAccount: routed.selection.autoAccount,
+          move: routed.move,
+        },
+        {
+          instanceId: primary,
+          autoAccount: true,
+          move: {
+            from: codexMain,
+            until: null,
+            notice:
+              "No Codex account can run right now (signed out, disabled or unavailable). Continued on Claude account akucheri (claude-opus-5-5).",
+          },
+        },
+      );
+    });
+
+    it("keeps a started Auto thread on its provider while its accounts await their first check", () => {
+      const base = input([]);
+      const pending = base.providers.map((account) =>
+        account.driver === codex
+          ? {
+              ...account,
+              installed: false,
+              status: "warning" as const,
+              auth: { status: "unknown" as const },
+            }
+          : account,
+      );
+      const routed = autoRoute({ ...base, providers: pending });
+      assert.deepEqual(
+        {
+          driver: pending.find((p) => p.instanceId === routed.selection.instanceId)?.driver,
+          move: routed.move,
+        },
+        { driver: codex, move: null },
+      );
+    });
+
+    it("keeps a started Auto thread on its provider while another account of it can run", () => {
+      const base = input([]);
+      const mainSignedOut = base.providers.map((account) =>
+        account.instanceId === codexMain
+          ? { ...account, status: "error" as const, auth: { status: "unauthenticated" as const } }
+          : account,
+      );
+      const routed = autoRoute({ ...base, providers: mainSignedOut });
+      assert.deepEqual(
+        { instanceId: routed.selection.instanceId, move: routed.move },
+        { instanceId: codexSpare, move: null },
+      );
+    });
+
     it("does not move back once the old provider has room again", () => {
       const moved = autoRoute(input(codexOut)).selection;
       const later = autoRoute(input([], { selection: moved, currentInstanceId: primary }));

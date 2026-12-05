@@ -869,7 +869,9 @@ first. A thread whose account signed out moves the same way on its next message.
 a finished background command starts stays on the account that ran the command, because
 only that session has its result; if that account is out of usage, the thread moves on at
 that limit as described above. A thread that already ran stays with its provider and runs
-that provider's coordinator. Changing a coordinator model moves Auto threads to it on
+that provider's coordinator. When no account of that provider can run (every one is signed
+out, disabled or unavailable), the thread continues on another provider on its next message
+and says so in the thread. Changing a coordinator model moves Auto threads to it on
 their next message. Picking a model in the picker turns Auto off for that thread.
 
 On Claude and Codex in earlier Auto mode, the coordinator does small requests itself. For
