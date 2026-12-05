@@ -23,11 +23,13 @@ import {
   scheduledWorkflowParticipants,
   type ProviderWorkflowParticipant,
 } from "@t3tools/contracts/providerWorkflow";
+import { isProviderAvailable } from "@t3tools/contracts/provider";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import {
   type AutoModeModel,
   CodexSettings,
   isProviderInstanceBackgroundAllowed,
+  resolveProjectProviderInstanceEnabled,
   type ServerSettingsError,
   type ServerSettings as ServerSettingsValue,
 } from "@t3tools/contracts/settings";
@@ -1115,7 +1117,10 @@ export function autoRoute(input: AutoRouteInput, crossProvider = true): AutoRout
     input.started &&
     input.settings.failoverLimitedThreads &&
     input.selection.autoAccount === true;
-  const rescued = crossProviderAuto ? unavailableProviderMove(input, selection) : null;
+  const rescued =
+    crossProviderAuto && activeAutoModeProvider(input.settings) !== null
+      ? unavailableProviderMove(input, selection)
+      : null;
   if (rescued !== null) {
     return {
       selection: rescued.selection,
@@ -1896,18 +1901,26 @@ function planFirstMove(
   return picked === null ? null : { ...picked, until: planWait.end };
 }
 
-/** An enabled account whose provider check has not reported yet, as every one is while the server starts. */
-const awaitingFirstCheck = (provider: ServerProvider) =>
-  provider.enabled &&
-  !provider.installed &&
-  provider.status !== "error" &&
-  provider.auth.status === "unknown";
+/**
+ * Whether an account may still take an interactive turn. Only a sign-out, an unavailable provider
+ * or a disabled account rule it out: a pending first check (as the server starts) or one failed
+ * health check may clear on its own, and the move these feed is sticky.
+ */
+const mayStillRun = (
+  provider: ServerProvider,
+  input: Pick<AccountRoutingContext, "settings"> & { readonly projectId: ProjectId },
+) =>
+  canAccountRun(provider, input.settings, input.projectId) ||
+  (provider.enabled &&
+    resolveProjectProviderInstanceEnabled(input.settings, input.projectId, provider.instanceId) &&
+    provider.auth.status !== "unauthenticated" &&
+    isProviderAvailable(provider));
 
 /**
  * Where a started Auto thread goes when no account of its provider can run at all (signed out,
  * disabled or unavailable): no plan window will bring it back, so without this the thread stays
- * stuck on a provider that refuses every turn. Null while any account of the provider can run or
- * has not been checked yet, so a server that just started does not move threads it cannot judge.
+ * stuck on a provider that refuses every turn. Judged as an interactive turn, since a background
+ * turn refused by interactive-only accounts must not move the whole thread.
  */
 function unavailableProviderMove(
   input: AccountRoutingContext & McpSignIns & LaunchInput,
@@ -1915,12 +1928,8 @@ function unavailableProviderMove(
 ): ReturnType<typeof pickCrossProviderRoute> {
   const own = input.providers.find((provider) => provider.instanceId === selection.instanceId);
   if (own === undefined) return null;
-  const background = isBackgroundContext(input);
   const ownDriverMayRun = input.providers.some(
-    (provider) =>
-      provider.driver === own.driver &&
-      (canAccountRun(provider, input.settings, input.projectId, { background }) ||
-        awaitingFirstCheck(provider)),
+    (provider) => provider.driver === own.driver && mayStillRun(provider, input),
   );
   if (ownDriverMayRun) return null;
   return pickCrossProviderRoute(input, crossProviderRoutes(input, own.driver), true);

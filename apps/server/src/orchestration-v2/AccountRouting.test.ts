@@ -2163,6 +2163,70 @@ describe("a thread whose provider has no account with room", () => {
       );
     });
 
+    const codexWith = (change: (account: ServerProvider) => ServerProvider) => {
+      const base = input([]);
+      return {
+        ...base,
+        providers: base.providers.map((account) =>
+          account.driver === codex ? change(account) : account,
+        ),
+      };
+    };
+    const movedFrom = (routed: ReturnType<typeof autoRoute>) => routed.move?.from ?? null;
+
+    it("keeps a started Auto thread on its provider when a health check failed but no account is signed out", () => {
+      const routed = autoRoute(codexWith((account) => ({ ...account, status: "error" })));
+      assert.equal(movedFrom(routed), null);
+    });
+
+    it("keeps a started Auto thread on its provider when only background turns are barred from it", () => {
+      const base = codexWith((account) => account);
+      const routed = autoRoute({
+        ...base,
+        background: true,
+        settings: {
+          ...base.settings,
+          providerInstances: {
+            ...base.settings.providerInstances,
+            [codexMain]: { driver: codex, enabled: true, allowBackground: false },
+            [codexSpare]: { driver: codex, enabled: true, allowBackground: false },
+          },
+        },
+      });
+      assert.equal(movedFrom(routed), null);
+    });
+
+    it("keeps a started thread on its signed-out provider while Auto mode is off", () => {
+      const base = codexWith((account) => ({
+        ...account,
+        auth: { status: "unauthenticated" },
+      }));
+      const routed = autoRoute({
+        ...base,
+        settings: { ...base.settings, autoModeProvider: null },
+      });
+      assert.equal(movedFrom(routed), null);
+    });
+
+    it("moves a started Auto thread off a provider disabled for its project", () => {
+      const base = codexWith((account) => account);
+      const routed = autoRoute({
+        ...base,
+        settings: {
+          ...base.settings,
+          projectSettingsOverrides: {
+            [projectId]: {
+              providerInstances: {
+                [codexMain]: { enabled: false },
+                [codexSpare]: { enabled: false },
+              },
+            },
+          },
+        },
+      });
+      assert.equal(movedFrom(routed), codexMain);
+    });
+
     it("does not move back once the old provider has room again", () => {
       const moved = autoRoute(input(codexOut)).selection;
       const later = autoRoute(input([], { selection: moved, currentInstanceId: primary }));
