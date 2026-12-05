@@ -756,10 +756,20 @@ describe("RunLoopGuard", () => {
       assert.notInclude(JSON.stringify(trip), "canary");
     });
 
+    it("keeps only the category of a check script, never its free-text suffix", () => {
+      const state = makeRunLoopGuardState({ role: "delegated" });
+      const canary = "npm run test:canary-5f3a9";
+      assert.equal(step(state, failing("a", canary)), null);
+      const trip = step(state, failing("b", canary));
+      assert.deepEqual(trip, { check: "npm run test", failureCount: 2 });
+      assert.notInclude(JSON.stringify(trip), "canary");
+    });
+
     it.each([
       ["cd apps/server && vp test run src/a.test.ts", "vp test"],
+      ["git stash list; npm test", "npm test"],
       ["node ~/.agents/tools/test-slots.mjs run -- vp test run a.test.ts", "vp test"],
-      ["vp run check:changed", "vp run check:changed"],
+      ["vp run check:changed", "vp run check"],
       ["pnpm run typecheck", "pnpm run typecheck"],
       ["python -m pytest tests/", "pytest"],
       ["npx vitest run", "vitest"],
@@ -775,7 +785,20 @@ describe("RunLoopGuard", () => {
       "grep -rn vitest package.json",
       "git log --grep 'cargo test'",
       "npm install",
+      "rg 'unused; pytest' README.md",
+      'rg "a && vitest" src',
     ])("ignores %s, which runs no check", (command) => {
+      const state = makeRunLoopGuardState({ role: "delegated" });
+      assert.equal(step(state, failing("a", command)), null);
+      assert.equal(step(state, failing("b", command)), null);
+    });
+
+    it.each([
+      "git pull && npm test",
+      "npm test; git status",
+      "npm test || true",
+      "vp test run 2>&1 | tail -20",
+    ])("ignores %s, whose exit status may not be the check's", (command) => {
       const state = makeRunLoopGuardState({ role: "delegated" });
       assert.equal(step(state, failing("a", command)), null);
       assert.equal(step(state, failing("b", command)), null);

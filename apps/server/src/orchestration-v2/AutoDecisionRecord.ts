@@ -114,12 +114,12 @@ export function routingDecisionEvents(input: {
     complexity: input.complexity,
     constraints: input.requested,
   });
-  const effectiveTier =
-    run.autoRoute?.capabilityTier ??
-    resolveEffectiveCapabilityTier({
-      complexity: input.complexity,
-      constraints: input.effective,
-    });
+  // Both sides from constraints alone: the applied tier also carries role defaults (a review
+  // starts deep), which are not the risk floor.
+  const flooredTier = resolveEffectiveCapabilityTier({
+    complexity: input.complexity,
+    constraints: input.effective,
+  });
   const events: AutoDecisionEvent[] = [];
   if (input.effective?.escalateFrom !== undefined) {
     events.push({
@@ -127,13 +127,13 @@ export function routingDecisionEvents(input: {
       kind: "escalation",
       detail: {
         from: input.effective.escalateFrom,
-        to: effectiveTier,
+        to: run.autoRoute?.capabilityTier ?? flooredTier,
         reason: input.effective.escalationReason ?? null,
         minTier: input.effective.minTier ?? null,
       },
     });
   }
-  if (effectiveTier !== requestedTier) {
+  if (flooredTier !== requestedTier) {
     events.push({
       ...identity,
       kind: "risk_floor",

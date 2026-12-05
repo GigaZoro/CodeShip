@@ -2205,6 +2205,7 @@ it.effect.each([false, true])(
           options: [{ id: "effort", value: "high" }],
         });
         let previews = 0;
+        const routed: Array<unknown> = [];
         const legacyRegistration = McpHttpServer.toolkitRegistration(
           Toolkit.make(
             ...Object.values({
@@ -2241,6 +2242,7 @@ it.effect.each([false, true])(
               const seat = req.linkedSeat!;
               // The launch confirms the accepted profile on its own pinned seat.
               const accepted = seat.participant.id === "accepted";
+              if (!accepted) routed.push(req.routingConstraints);
               const selected = accepted
                 ? seat.participant.targets![0]!.driverKind!
                 : previews++
@@ -2280,8 +2282,9 @@ it.effect.each([false, true])(
           quotaAwareAuto: true,
         });
         const first = yield* a.call("delegate_task", {
-          task: "First contribution",
+          task: "Retry failed bank transfers",
           target: { environmentId: box.environmentId },
+          routing: { capabilityTier: "fast" },
           mode: "async",
           clientRequestId: "linked-auto-first",
           workflowParticipation: {
@@ -2333,6 +2336,8 @@ it.effect.each([false, true])(
         expect(second.isError, JSON.stringify(second.content)).toBe(false);
         expect((yield* a.call("delegate_task", ask)).isError).toBe(false);
         expect(previews).toBe(2);
+        // The money task keeps its risk floor on the destination, as a local launch would.
+        expect(routed).toEqual([{ capabilityTier: "fast", minTier: "deep" }, undefined]);
         expect(
           [...b.launches.values()].map((row) => row.input.modelSelection.quotaBinding?.driver),
         ).toEqual([firstDriver, secondDriver]);

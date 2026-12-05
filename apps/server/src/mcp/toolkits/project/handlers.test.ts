@@ -793,6 +793,43 @@ it.effect("a linked route preview runs in the mode the confirmed thread starts i
   }),
 );
 
+it.effect("a linked route preview routes with the delegation's risk floor and escalation", () =>
+  Effect.gen(function* () {
+    const previewed: Array<unknown> = [];
+    const { projectId, dependencies } = clientLaunchHarness({
+      runtimeModeCeiling: "full-access",
+      client: { linked: true },
+      launched: [],
+      previewQuotaRoute: (request) =>
+        Effect.sync(() => {
+          previewed.push(request.routingConstraints);
+          return { kind: "unknown" as const };
+        }),
+    });
+    const toolkit = yield* ProjectToolkit.pipe(
+      Effect.provide(
+        McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(Layer.provide(dependencies)),
+      ),
+    );
+    const routing = { minTier: "deep", escalateFrom: "deep", escalationReason: "checks_failed" };
+    yield* toolkit
+      .handle("t3_thread_launch", {
+        title: "Fix",
+        projectId,
+        launchId: `remote-delegate:${"b".repeat(64)}`,
+        delegatedFrom: laptopParent,
+        auto: JSON.stringify({ quotaAware: "preview", routing }),
+      })
+      .pipe(
+        Stream.unwrap,
+        Stream.runCollect,
+        Effect.provide(dependencies),
+        Effect.provideService(HostProcess.Environment, { T3CODE_QUOTA_AWARE_AUTO: "canary" }),
+      );
+    expect(previewed).toEqual([routing]);
+  }),
+);
+
 it.effect(
   "a linked environment's delegated task drops inherited options the model does not offer, also on a retry",
   () =>

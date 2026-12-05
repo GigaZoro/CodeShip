@@ -134,14 +134,29 @@ interface TaskOutcome {
   readonly escalated: boolean;
 }
 
+/**
+ * A chain is an outcome only once it ended: it passed, or the escalation ran out of tiers. A run
+ * stopped between attempts leaves its task out, so coverage counts it missing instead of failed.
+ */
+function chainEnded(ordered: readonly AttemptRecord[]): boolean {
+  const last = ordered.at(-1)!;
+  if (!ordered.every(({ step }, index) => step === index + 1)) return false;
+  if (last.verified || last.tier === null) return true;
+  const attempts = ordered.flatMap(({ tier, verified }) =>
+    tier === null ? [] : [{ tier, passed: verified }],
+  );
+  return attempts.length === ordered.length && nextAction(last.category, attempts).done;
+}
+
 function tasksOf(records: readonly AttemptRecord[]): TaskOutcome[] {
   const byTask = new Map<string, AttemptRecord[]>();
   for (const record of records) {
     const key = `${record.caseId}/${record.sample}`;
     byTask.set(key, [...(byTask.get(key) ?? []), record]);
   }
-  return [...byTask].map(([key, chain]) => {
+  return [...byTask].flatMap(([key, chain]) => {
     const ordered = [...chain].sort((left, right) => left.step - right.step);
+    if (!chainEnded(ordered)) return [];
     const first = ordered[0]!;
     return {
       key,

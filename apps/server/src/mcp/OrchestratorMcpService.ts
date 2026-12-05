@@ -5072,12 +5072,18 @@ const make = Effect.gen(function* () {
               workflowParticipant(declaration, input.workflowParticipation.participant)?.role);
           if (role !== undefined) input = { ...input, role };
         }
+        const routing = withRiskFloor(input.routing, input.task);
+        // The destination routes with the same floor and escalation as a local launch would.
         const delegateToEnvironment = (environmentId: EnvironmentId) =>
           remoteDelegation
             .delegate(
               scope,
               { thread: parent.thread, runId: parentRun.id, nodeId: parentRootNodeId },
-              { ...input, target: { ...input.target, environmentId } },
+              {
+                ...input,
+                ...(routing === undefined ? {} : { routing }),
+                target: { ...input.target, environmentId },
+              },
               { key, commandId },
             )
             .pipe(Effect.map(({ taskId }) => taskId));
@@ -5113,7 +5119,6 @@ const make = Effect.gen(function* () {
           reviewAssignment === undefined &&
           nonImplementationRole === undefined &&
           !isPlanInteractionMode;
-        const routing = withRiskFloor(input.routing, input.task);
         const dispatchDelegation = Effect.fn("OrchestratorMcpService.dispatchDelegation")(
           function* (repoCapBypass: RepoCapBypass | undefined, sharesParentSlot = false) {
             if (explicitEnvironmentId !== undefined) {

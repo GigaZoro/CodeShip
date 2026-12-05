@@ -241,6 +241,23 @@ describe("acceptance", () => {
     expect(moreSamples.acceptance).toMatchObject({ missingTasks: 3, passed: false });
   });
 
+  it("counts a chain stopped before its retry as missing, not as an outcome", () => {
+    const stopped = candidate.map((row) =>
+      row.caseId === "o2" ? { ...row, verified: false } : row,
+    );
+    expect(routingReport(stopped, baseline, expected).acceptance).toMatchObject({
+      missingTasks: 1,
+      passed: false,
+    });
+    const exhausted = [
+      ...candidate.filter((row) => row.caseId !== "o2"),
+      ...(["standard", "standard", "deep", "deep", "frontier", "frontier"] as const).map(
+        (tier, index) => record("o2", "ordinary", false, 10, { step: index + 1, tier }),
+      ),
+    ];
+    expect(routingReport(exhausted, baseline, expected).acceptance.missingTasks).toBe(0);
+  });
+
   it("is not passed without any risk-floor case to compare", () => {
     const ordinaryOnly = { cases: ["o1", "o2"], samples: 1 };
     expect(routingReport(candidate, baseline, ordinaryOnly).acceptance).toMatchObject({

@@ -342,38 +342,95 @@ const SUBCOMMAND_CHECKS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   ["vpr", new Set(["test", "check", "lint", "build", "typecheck"])],
 ]);
 const SCRIPT_RUNNERS = new Set(["npm", "pnpm", "yarn", "bun", "vp", "vpr"]);
-const CHECK_SCRIPT = /^(?:test|typecheck|lint|build|check)(?:[:._-][a-z0-9:._-]{1,30})?$/;
+// Only the category is kept: a script's suffix is free text a command can carry anything in.
+const CHECK_SCRIPT = /^(test|typecheck|lint|build|check)(?:[:._-][a-z0-9:._-]{1,30})?$/;
 const ENV_ASSIGNMENT = /^[a-z_][a-z0-9_]*=/i;
 const COMMAND_PREFIXES = new Set(["env", "npx", "bunx", "exec", "time", "nice"]);
+const SETUP_COMMANDS = new Set(["cd", "pushd", "export"]);
 
-/** The first segment's executable (and subcommand) when it runs a known check; never free command text. */
-function checkName(command: string): string | undefined {
-  for (const segment of command.split(/&&|\|\||[;|\n]/)) {
-    let words = segment
-      .trim()
-      .split(/\s+/)
-      .map((word) => word.replace(/^["']|["']$/g, "").toLowerCase());
-    for (;;) {
-      const [first = "", second = ""] = words;
-      if (ENV_ASSIGNMENT.test(first) || COMMAND_PREFIXES.has(first)) words = words.slice(1);
-      else if (/^(?:p?npm|yarn)$/.test(first) && (second === "exec" || second === "dlx"))
-        words = words.slice(2);
-      else if (/^python3?$/.test(first) && second === "-m") words = words.slice(2);
-      else if (first === "timeout" && /^\d/.test(second)) words = words.slice(2);
-      else if (first === "node" && second.endsWith("/test-slots.mjs"))
-        words = words.slice(words.indexOf("--") + 1 || words.length);
-      else break;
-    }
-    const executable = (words[0] ?? "").split("/").pop() ?? "";
-    const [sub = "", script = ""] = words.slice(1);
-    if (SINGLE_WORD_CHECKS.has(executable)) return executable;
-    if (SUBCOMMAND_CHECKS.get(executable)?.has(sub)) return `${executable} ${sub}`;
-    if (!SCRIPT_RUNNERS.has(executable)) continue;
-    if (sub === "run" && CHECK_SCRIPT.test(script)) return `${executable} run ${script}`;
-    if (executable !== "vp" && executable !== "vpr" && CHECK_SCRIPT.test(sub))
-      return `${executable} ${sub}`;
+interface ShellSegment {
+  readonly words: ReadonlyArray<string>;
+  /** The operator after this segment; undefined for the last one. */
+  readonly next: "&&" | "||" | "|" | ";" | undefined;
+}
+
+/** Splits a command line at its top-level operators, keeping quoted text whole. */
+function shellSegments(command: string): ReadonlyArray<ShellSegment> {
+  const segments: ShellSegment[] = [];
+  let words: string[] = [];
+  let word = "";
+  let quote: string | undefined;
+  const endWord = () => {
+    if (word !== "") words.push(word.toLowerCase());
+    word = "";
+  };
+  const endSegment = (next: ShellSegment["next"]) => {
+    endWord();
+    if (words.length > 0) segments.push({ words, next });
+    words = [];
+  };
+  for (let index = 0; index < command.length; index++) {
+    const char = command[index]!;
+    const pair = command.slice(index, index + 2);
+    if (quote !== undefined) {
+      if (char === quote) quote = undefined;
+      else word += char;
+    } else if (char === "'" || char === '"') quote = char;
+    else if (pair === "&&" || pair === "||") {
+      endSegment(pair);
+      index++;
+    } else if (char === "|" || char === ";" || char === "\n") {
+      endSegment(char === "|" ? "|" : ";");
+    } else if (/\s/.test(char)) endWord();
+    else word += char;
   }
+  endSegment(undefined);
+  return segments;
+}
+
+function segmentCheckName(segmentWords: ReadonlyArray<string>): string | undefined {
+  let words = segmentWords;
+  for (;;) {
+    const [first = "", second = ""] = words;
+    if (ENV_ASSIGNMENT.test(first) || COMMAND_PREFIXES.has(first)) words = words.slice(1);
+    else if (/^(?:p?npm|yarn)$/.test(first) && (second === "exec" || second === "dlx"))
+      words = words.slice(2);
+    else if (/^python3?$/.test(first) && second === "-m") words = words.slice(2);
+    else if (first === "timeout" && /^\d/.test(second)) words = words.slice(2);
+    else if (first === "node" && second.endsWith("/test-slots.mjs"))
+      words = words.slice(words.indexOf("--") + 1 || words.length);
+    else break;
+  }
+  const executable = (words[0] ?? "").split("/").pop() ?? "";
+  const [sub = "", script = ""] = words.slice(1);
+  if (SINGLE_WORD_CHECKS.has(executable)) return executable;
+  if (SUBCOMMAND_CHECKS.get(executable)?.has(sub)) return `${executable} ${sub}`;
+  if (!SCRIPT_RUNNERS.has(executable)) return undefined;
+  const runCategory = sub === "run" ? CHECK_SCRIPT.exec(script)?.[1] : undefined;
+  if (runCategory !== undefined) return `${executable} run ${runCategory}`;
+  const category = CHECK_SCRIPT.exec(sub)?.[1];
+  if (executable !== "vp" && executable !== "vpr" && category !== undefined)
+    return `${executable} ${category}`;
   return undefined;
+}
+
+/**
+ * The known check whose exit status is the command's, as a fixed name (never free command text).
+ * Only the last segment sets the status; a pipe or `||` hides it, and an earlier `&&` segment
+ * other than setup (`cd`, `export`) could be the one that failed.
+ */
+function checkName(command: string): string | undefined {
+  const segments = shellSegments(command);
+  const last = segments.at(-1);
+  if (last === undefined) return undefined;
+  for (const segment of segments.slice(0, -1)) {
+    if (segment.next === "|" || segment.next === "||") return undefined;
+    const setup =
+      SETUP_COMMANDS.has(segment.words[0] ?? "") ||
+      segment.words.every((word) => ENV_ASSIGNMENT.test(word));
+    if (segment.next === "&&" && !setup) return undefined;
+  }
+  return segmentCheckName(last.words);
 }
 
 /**

@@ -11,7 +11,8 @@ import {
 } from "./AutoDecisionRecord.ts";
 import { withRiskFloor } from "./AutoComplexityRouting.ts";
 import { ThreadId, RunId } from "@t3tools/contracts/baseSchemas";
-import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { AutoRouteDecision } from "@t3tools/contracts/orchestrationV2";
 
 const identity = {
   id: RunId.make("run:record"),
@@ -26,6 +27,22 @@ const autoRun = {
     model: "claude-opus-5-5",
     autoAccount: true,
   },
+};
+
+const reviewRoute: AutoRouteDecision = {
+  version: 1,
+  driver: ProviderDriverKind.make("claudeAgent"),
+  selection: autoRun.modelSelection,
+  entitlement: null,
+  decidedAt: "2026-12-06T00:00:00.000Z",
+  workClass: "delegated",
+  role: "review",
+  capabilityTier: "deep",
+  reason: "independent_review",
+  alternative: null,
+  resetsAt: null,
+  observedAt: null,
+  inventory: "unknown",
 };
 
 describe("routingDecisionEvents", () => {
@@ -62,11 +79,23 @@ describe("routingDecisionEvents", () => {
     );
   });
 
-  it("records nothing for a pinned launch Auto did not route", () => {
-    const requested = { capabilityTier: "fast", escalateFrom: "standard" } as const;
+  it("records no risk floor when only the role's default raised the tier", () => {
     assert.deepEqual(
       routingDecisionEvents({
-        run: { ...autoRun, modelSelection: { ...autoRun.modelSelection, autoAccount: undefined } },
+        run: { ...autoRun, autoRoute: reviewRoute },
+        requested: undefined,
+        effective: withRiskFloor(undefined, "Fix the typo in the README"),
+      }),
+      [],
+    );
+  });
+
+  it("records nothing for a pinned launch Auto did not route", () => {
+    const requested = { capabilityTier: "fast", escalateFrom: "standard" } as const;
+    const { autoAccount: _auto, ...pinnedSelection } = autoRun.modelSelection;
+    assert.deepEqual(
+      routingDecisionEvents({
+        run: { ...autoRun, modelSelection: pinnedSelection },
         requested,
         effective: withRiskFloor(requested, "Patch the security hole in the login handler"),
       }),
