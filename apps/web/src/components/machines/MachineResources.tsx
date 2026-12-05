@@ -7,7 +7,6 @@ import {
   presentHostResources,
   resourceTone,
   type HostResourcesView,
-  type ResourceTone,
 } from "@t3tools/client-runtime/host-resources";
 import type { EnvironmentId } from "@t3tools/contracts";
 import { formatPercent } from "@t3tools/shared/usageFormat";
@@ -21,20 +20,9 @@ import type { SidebarMachine } from "../sidebar/SidebarFolderHeader";
 import { machineStateLabel } from "../sidebar/SidebarMachineStrip";
 import { useSidebarMachines } from "../sidebar/useSidebarMachines";
 import { Button } from "../ui/button";
+import { MeterCell } from "../ui/meter-cell";
 import { Skeleton } from "../ui/skeleton";
 import { t } from "~/i18n";
-
-const FILL_CLASS_NAME: Record<ResourceTone, string> = {
-  default: "bg-foreground/72",
-  warning: "bg-warning",
-  error: "bg-error",
-};
-
-const TEXT_CLASS_NAME: Record<ResourceTone, string> = {
-  default: "text-foreground",
-  warning: "text-warning-foreground",
-  error: "text-destructive-foreground",
-};
 
 /** Polls the machine every few seconds while mounted; null until the first answer. */
 function useLiveHostResources(environmentId: EnvironmentId) {
@@ -51,32 +39,15 @@ function MeterRow(props: {
   readonly value: string;
   readonly detail?: ReactNode;
 }) {
-  const tone = resourceTone(props.fraction);
-  const percent = props.fraction === null ? null : Math.min(100, props.fraction * 100);
   return (
     <>
-      <span className="text-muted-foreground">{props.label}</span>
-      {percent === null ? (
-        <span className="h-1.5 rounded-full bg-muted" aria-hidden />
-      ) : (
-        <span
-          role="meter"
-          aria-label={props.label}
-          aria-valuemin={0}
-          aria-valuemax={100}
-          aria-valuenow={Math.round(percent)}
-          aria-valuetext={props.value}
-          className="h-1.5 overflow-hidden rounded-full bg-muted"
-        >
-          <span
-            className={cn("block h-full rounded-full", FILL_CLASS_NAME[tone])}
-            style={{ width: `${percent}%` }}
-          />
-        </span>
-      )}
-      <span className={cn("text-end whitespace-nowrap tabular-nums", TEXT_CLASS_NAME[tone])}>
-        {props.value}
-      </span>
+      <MeterCell
+        label={props.label}
+        value={props.fraction === null ? null : props.fraction * 100}
+        valueText={props.value}
+        tone={resourceTone(props.fraction)}
+        layout="subgrid"
+      />
       {props.detail ? (
         <span className="col-span-2 col-start-2 -mt-1.5 text-muted-foreground tabular-nums">
           {props.detail}
@@ -156,12 +127,12 @@ function machineAnswersLoad(machine: Pick<SidebarMachine, "availability">): bool
 function GlanceValue(props: { readonly label: string; readonly fraction: number | null }) {
   if (props.fraction === null) return null;
   return (
-    <span>
-      {props.label}{" "}
-      <span className={cn("tabular-nums", TEXT_CLASS_NAME[resourceTone(props.fraction)])}>
-        {formatPercent(props.fraction, 0)}
-      </span>
-    </span>
+    <MeterCell
+      label={props.label}
+      value={props.fraction * 100}
+      tone={resourceTone(props.fraction)}
+      layout="compact"
+    />
   );
 }
 

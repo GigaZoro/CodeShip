@@ -1,0 +1,91 @@
+import { formatPercent } from "@t3tools/shared/usageFormat";
+import { OctagonAlertIcon, TriangleAlertIcon } from "lucide-react";
+import { useId } from "react";
+
+import { cn } from "~/lib/utils";
+import { t } from "~/i18n";
+
+const tones = {
+  default: { fillClassName: "bg-foreground/72", Icon: null },
+  warning: { fillClassName: "bg-warning", Icon: TriangleAlertIcon },
+  error: { fillClassName: "bg-error", Icon: OctagonAlertIcon },
+};
+
+const layoutClassName = {
+  default: "inline-grid grid-cols-[auto_minmax(2rem,1fr)_auto] gap-x-2",
+  subgrid: "col-span-full grid grid-cols-subgrid",
+  compact: "inline-grid grid-cols-[auto_1rem_auto] gap-x-1",
+};
+
+function boundedPercent(value: number | null): number | undefined {
+  return value !== null && Number.isFinite(value) ? Math.max(0, Math.min(100, value)) : undefined;
+}
+
+export function MeterCell({
+  label,
+  value,
+  tone = "default",
+  tick,
+  valueText,
+  layout = "default",
+  className,
+}: {
+  readonly label: string;
+  /** Percentage from 0 to 100, or null for an unavailable reading. */
+  readonly value: number | null;
+  readonly tone?: keyof typeof tones;
+  /** Optional marker position on the same percentage scale as value. */
+  readonly tick?: number;
+  readonly valueText?: string;
+  readonly layout?: keyof typeof layoutClassName;
+  readonly className?: string;
+}) {
+  const nameId = useId();
+  const percent = boundedPercent(value);
+  const tickPercent = boundedPercent(tick ?? null);
+  const text =
+    valueText ?? (percent === undefined ? t("Not reported") : formatPercent(percent / 100, 0));
+  const { Icon, fillClassName } = tones[tone];
+  const severity =
+    tone === "warning" ? t("warning") : tone === "error" ? t("critical level") : null;
+  return (
+    <span
+      role={percent === undefined ? undefined : "meter"}
+      aria-label={percent !== undefined && severity === null ? label : undefined}
+      aria-labelledby={percent !== undefined && severity !== null ? nameId : undefined}
+      aria-valuemin={percent === undefined ? undefined : 0}
+      aria-valuemax={percent === undefined ? undefined : 100}
+      aria-valuenow={percent}
+      aria-valuetext={percent === undefined ? undefined : text}
+      className={cn("items-center", layoutClassName[layout], className)}
+    >
+      <span className="text-muted-foreground">{label}</span>
+      <span aria-hidden className="relative h-1.5 min-w-0 overflow-hidden rounded-full bg-muted">
+        {percent !== undefined ? (
+          <span
+            className={cn("block h-full rounded-full", fillClassName)}
+            style={{ width: `${percent}%` }}
+          />
+        ) : null}
+        {tickPercent !== undefined && percent !== undefined ? (
+          <span
+            data-slot="meter-tick"
+            className="absolute inset-y-0 w-px bg-foreground"
+            style={{ left: `clamp(0px, ${tickPercent}%, calc(100% - 1px))` }}
+          />
+        ) : null}
+      </span>
+      <span className="inline-flex items-center justify-end gap-1 whitespace-nowrap text-foreground tabular-nums">
+        {Icon ? <Icon aria-hidden className="size-3 shrink-0" /> : null}
+        {text}
+        {severity === null ? null : (
+          <span id={nameId} className="sr-only">
+            {percent === undefined
+              ? severity
+              : t("{label} {value}, {severity}", { label, value: text, severity })}
+          </span>
+        )}
+      </span>
+    </span>
+  );
+}
