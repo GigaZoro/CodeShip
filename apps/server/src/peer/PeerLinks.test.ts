@@ -1109,9 +1109,10 @@ it.effect("says to link again, with the code, when the peer will not renew an ou
 it.effect("lifts the latch an earlier version put on a link made before v2026.1202.4", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const { a, b } = yield* linkMadeBeforeV2026_1202_4;
+      const { a, b, outdated } = yield* linkMadeBeforeV2026_1202_4;
+      const [session] = yield* linkedSessions(b);
       // Earlier versions took the peer's refusal of the outdated token for a revoked link.
-      yield* a.links.recordRejected(box.environmentId);
+      expect(yield* a.links.recordRejected(box.environmentId, outdated)).toBe(true);
       expect((yield* a.links.list).map((link) => link.status)).toEqual(["rejected"]);
 
       yield* a.links.renew(box.environmentId);
@@ -1119,7 +1120,22 @@ it.effect("lifts the latch an earlier version put on a link made before v2026.12
       const [link] = yield* a.links.list;
       expect(link).toMatchObject({ status: "reachable", lastError: null });
       yield* probe(a);
-      expect(yield* linkedSessions(b)).toHaveLength(1);
+      // Still the session the threads its link started name.
+      expect(yield* linkedSessions(b)).toEqual([session]);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("leaves a renewed link usable when a refusal of its replaced token arrives late", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { a, outdated } = yield* linkMadeBeforeV2026_1202_4;
+      yield* a.links.renewOutdated(box.environmentId, outdated);
+
+      expect(yield* a.links.recordRejected(box.environmentId, outdated)).toBe(false);
+
+      expect((yield* a.links.list).map((link) => link.status)).toEqual(["reachable"]);
+      yield* probe(a);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

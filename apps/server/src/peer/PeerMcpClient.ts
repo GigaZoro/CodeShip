@@ -184,15 +184,19 @@ const refusedLink = (
 ) =>
   Option.getOrUndefined(decodeRefusal(body))?.error === PEER_LINK_FORMAT_OUTDATED
     ? Effect.fail(new OutdatedLinkToken({ token: Redacted.make(peer.token) }))
-    : links.recordRejected(peer.link.environmentId).pipe(
-        Effect.andThen(
-          Effect.fail(
-            new OrchestratorMcpFailure({
-              code: "capability_denied",
-              message:
-                "The linked environment no longer accepts this link. It may have been revoked there; link it again.",
-            }),
-          ),
+    : links.recordRejected(peer.link.environmentId, peer.token).pipe(
+        Effect.flatMap(
+          (rejected): Effect.Effect<never, OrchestratorMcpFailure | OutdatedLinkToken> =>
+            rejected
+              ? Effect.fail(
+                  new OrchestratorMcpFailure({
+                    code: "capability_denied",
+                    message:
+                      "The linked environment no longer accepts this link. It may have been revoked there; link it again.",
+                  }),
+                )
+              : // The link renewed while this call was on its way: ask once more with the new token.
+                Effect.fail(new OutdatedLinkToken({ token: Redacted.make(peer.token) })),
         ),
       );
 

@@ -223,8 +223,14 @@ export class PeerLinks extends Context.Service<
       environmentId: EnvironmentId,
       serverVersion: string,
     ) => Effect.Effect<void>;
-    /** Records that the peer answered 401: it no longer accepts this link's token. */
-    readonly recordRejected: (environmentId: EnvironmentId) => Effect.Effect<void>;
+    /**
+     * Records that the peer answered 401 to `token`: it no longer accepts this link. False, and
+     * nothing recorded, when the link has renewed past `token` since, so the caller asks again.
+     */
+    readonly recordRejected: (
+      environmentId: EnvironmentId,
+      token: string,
+    ) => Effect.Effect<boolean>;
     /** Records a later end the peer gives the link's session: using a link renews it there. */
     readonly recordExpiry: (
       environmentId: EnvironmentId,
@@ -998,20 +1004,6 @@ const make = Effect.gen(function* () {
       Effect.ignoreCause({ log: true }),
     );
 
-  const recordRejected: PeerLinks["Service"]["recordRejected"] = (environmentId) =>
-    DateTime.now.pipe(
-      Effect.flatMap(
-        (now) => sql`
-          UPDATE peer_environment_links
-          SET rejected_at = ${DateTime.formatIso(now)},
-              last_error = ${"The linked environment no longer accepts this link. Link it again with a new pairing code."}
-          WHERE environment_id = ${environmentId}
-        `,
-      ),
-      Effect.asVoid,
-      Effect.ignoreCause({ log: true }),
-    );
-
   // The `PeerLinks.renew` span below covers this; it holds the link's lock.
   const renewLocked = Effect.fnUntraced(function* (
     environmentId: EnvironmentId,
@@ -1133,6 +1125,35 @@ const make = Effect.gen(function* () {
       const created = Semaphore.makeUnsafe(1);
       return [created, new Map(current).set(environmentId, created)];
     });
+  // Under the renewal lock, so a refusal of the token a renewal is replacing cannot latch the link.
+  const recordRejected: PeerLinks["Service"]["recordRejected"] = Effect.fn(
+    "PeerLinks.recordRejected",
+  )(
+    function* (environmentId, token) {
+      const lock = yield* renewLockFor(environmentId);
+      return yield* lock.withPermit(
+        Effect.gen(function* () {
+          const row = yield* readRow(environmentId);
+          if (Option.isNone(row)) return true;
+          const stored = yield* secrets.get(row.value.secret_name).pipe(Effect.catch(failStorage));
+          if (Option.isSome(stored) && new TextDecoder().decode(stored.value) !== token) {
+            return false;
+          }
+          const now = yield* DateTime.now;
+          yield* sql`
+            UPDATE peer_environment_links
+            SET rejected_at = ${DateTime.formatIso(now)},
+                last_error = ${"The linked environment no longer accepts this link. Link it again with a new pairing code."}
+            WHERE environment_id = ${environmentId}
+          `;
+          return true;
+        }),
+      );
+    },
+    Effect.catchCause((cause) =>
+      Effect.logWarning("Could not record a refused peer link", cause).pipe(Effect.as(true)),
+    ),
+  );
   const renew: PeerLinks["Service"]["renew"] = Effect.fn("PeerLinks.renew")(
     function* (environmentId) {
       const lock = yield* renewLockFor(environmentId);

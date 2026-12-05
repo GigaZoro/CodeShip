@@ -60,8 +60,6 @@ export const CreateReplacingActiveAuthSessionInput = Schema.Struct({
   session: CreateAuthSessionInput,
   revokedAt: Schema.DateTimeUtcFromString,
   replaceSessionId: Schema.optionalKey(AuthSessionId),
-  /** Creates the session only when it revoked one, so of two racing replacements one wins. */
-  onlyIfReplaced: Schema.optionalKey(Schema.Boolean),
 });
 export type CreateReplacingActiveAuthSessionInput =
   typeof CreateReplacingActiveAuthSessionInput.Type;
@@ -144,6 +142,10 @@ export class AuthSessionRepository extends Context.Service<
     readonly getProofKeyThumbprint: (
       input: GetAuthSessionByIdInput,
     ) => Effect.Effect<Option.Option<string>, AuthSessionRepositoryError>;
+    /** Whether a session for the same subject, method and client label, issued after this one, was revoked. */
+    readonly hasLaterRevokedForClient: (
+      input: GetAuthSessionByIdInput,
+    ) => Effect.Effect<boolean, AuthSessionRepositoryError>;
     readonly revokeByProofKey: (
       input: RevokeAuthSessionsByProofKeyInput,
     ) => Effect.Effect<ReadonlyArray<AuthSessionId>, AuthSessionRepositoryError>;
@@ -379,6 +381,24 @@ export const make = Effect.gen(function* () {
       `,
   });
 
+  const laterRevokedForClientRows = SqlSchema.findAll({
+    Request: GetAuthSessionByIdInput,
+    Result: Schema.Struct({ sessionId: AuthSessionId }),
+    execute: ({ sessionId }) =>
+      sql`
+        SELECT later.session_id AS "sessionId"
+        FROM auth_sessions AS own
+        JOIN auth_sessions AS later
+          ON later.subject = own.subject
+          AND later.method = own.method
+          AND later.client_label IS own.client_label
+          AND later.issued_at > own.issued_at
+          AND later.revoked_at IS NOT NULL
+        WHERE own.session_id = ${sessionId}
+        LIMIT 1
+      `,
+  });
+
   const proofKeyThumbprintRows = SqlSchema.findAll({
     Request: GetAuthSessionByIdInput,
     Result: Schema.Struct({ proofKeyThumbprint: Schema.String }),
@@ -435,11 +455,9 @@ export const make = Effect.gen(function* () {
       .withTransaction(
         revokeActiveSessionsForReplacement(input).pipe(
           Effect.flatMap((revokedRows) =>
-            input.onlyIfReplaced === true && revokedRows.length === 0
-              ? Effect.succeed([])
-              : createSessionRow(input.session).pipe(
-                  Effect.as(revokedRows.map((row) => row.sessionId)),
-                ),
+            createSessionRow(input.session).pipe(
+              Effect.as(revokedRows.map((row) => row.sessionId)),
+            ),
           ),
         ),
       )
@@ -541,6 +559,21 @@ export const make = Effect.gen(function* () {
       Effect.map((rows) => rows.length > 0),
     );
 
+  const hasLaterRevokedForClient: AuthSessionRepository["Service"]["hasLaterRevokedForClient"] = (
+    input,
+  ) =>
+    laterRevokedForClientRows(input).pipe(
+      NodeSqliteClient.readOnly,
+      Effect.mapError(
+        toPersistenceSqlOrDecodeError(
+          "AuthSessionRepository.hasLaterRevokedForClient:query",
+          "AuthSessionRepository.hasLaterRevokedForClient:decodeRows",
+          { sessionId: input.sessionId },
+        ),
+      ),
+      Effect.map((rows) => rows.length > 0),
+    );
+
   const revokeAllExcept: AuthSessionRepository["Service"]["revokeAllExcept"] = (input) =>
     revokeOtherSessionRows(input).pipe(
       Effect.mapError(
@@ -601,6 +634,7 @@ export const make = Effect.gen(function* () {
     revokeAllExcept,
     setLastConnectedAt,
     getProofKeyThumbprint,
+    hasLaterRevokedForClient,
     revokeByProofKey,
   } satisfies AuthSessionRepository["Service"];
 });

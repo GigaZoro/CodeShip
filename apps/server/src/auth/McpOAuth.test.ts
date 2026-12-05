@@ -258,7 +258,7 @@ const pairOutdatedLink = Effect.gen(function* () {
   };
 });
 
-it.effect("renews a link paired before v2026.1202.4 onto one current, revocable session", () =>
+it.effect("renews a link paired before v2026.1202.4 in place, as a current, revocable token", () =>
   Effect.gen(function* () {
     const { auth, pair, link, outdated, authenticate, exchange } = yield* pairOutdatedLink;
     const independent = yield* pair(true);
@@ -281,29 +281,42 @@ it.effect("renews a link paired before v2026.1202.4 onto one current, revocable 
       peerLink: true,
       peerEnvironmentId: "environment-laptop",
     });
-    // The outdated session ended in the same step, so the link still holds one session.
-    const after = yield* auth.listSessions();
-    expect(after.map((session) => session.sessionId).toSorted()).toEqual(
-      [
-        ...before
-          .map((session) => session.sessionId)
-          .filter((sessionId) => sessionId !== link.sessionId),
-        current.sessionId,
-      ].toSorted(),
+    // Renewed in place: threads the link started and its idempotency keys stay with its session.
+    expect(current.sessionId).toBe(link.sessionId);
+    expect((yield* auth.listSessions()).map((session) => session.sessionId).toSorted()).toEqual(
+      before.map((session) => session.sessionId).toSorted(),
     );
-    expect(yield* exchange(outdated).pipe(Effect.flip)).toMatchObject({ error: "invalid_grant" });
-    expect(yield* authenticate(link.token).pipe(Effect.flip)).toMatchObject({
+    // A renewal whose answer was lost can be asked again.
+    expect((yield* exchange(outdated)).scope).toBe(renewed.scope);
+    expect(yield* authenticate(outdated).pipe(Effect.flip)).toMatchObject({
       _tag: "ServerAuthInvalidCredentialError",
     });
     expect((yield* authenticate(independent.token)).sessionId).toBe(independent.sessionId);
     expect((yield* authenticate(ordinary.token)).sessionId).toBe(ordinary.sessionId);
-    // The renewed link renews and revokes as any current link does.
+    // Revoking the link ends the outdated token with it.
     expect((yield* exchange(renewed.access_token)).scope).toBe(renewed.scope);
     expect(yield* auth.revokeMcpClientToken(renewed.access_token)).toBe(true);
     expect(yield* authenticate(renewed.access_token).pipe(Effect.flip)).toMatchObject({
       _tag: "ServerAuthInvalidCredentialError",
     });
+    expect(yield* exchange(outdated).pipe(Effect.flip)).toMatchObject({ error: "invalid_grant" });
   }).pipe(Effect.provide(layerRenewal(() => Effect.void))),
+);
+
+it.effect(
+  "keeps a link revoked when an older session of it, from before v2026.1202.4, asks to renew",
+  () =>
+    Effect.gen(function* () {
+      const { auth, pair, outdated, exchange } = yield* pairOutdatedLink;
+      // Releases before v2026.1202.4 renewed a link into a new session and left the old one live.
+      yield* TestClock.adjust(Duration.hours(1));
+      const renewedThen = yield* pair(true);
+      yield* auth.revokeSession(renewedThen.sessionId);
+
+      const refused = yield* exchange(outdated).pipe(Effect.flip);
+
+      expect(refused).toMatchObject({ error: "invalid_grant" });
+    }).pipe(Effect.provide(layerRenewal(() => Effect.void))),
 );
 
 it.effect("refuses a link paired before v2026.1202.4 outside its renewal, with a code", () =>

@@ -1756,15 +1756,17 @@ export const make = Effect.gen(function* () {
         ? {}
         : { peerEnvironmentId: session.peerEnvironmentId }),
     });
-    if (SessionStore.isLegacyPeerLinkSession(session)) {
-      const upgraded = yield* sessions
-        .upgradeLegacyPeerLink(session, MCP_CLIENT_SESSION_TTL)
-        .pipe(mapSessionVerificationErrors);
-      yield* Effect.logInfo("Upgraded a linked environment's session from before v2026.1202.4.", {
-        sessionId: upgraded.sessionId,
-        revokedSessionId: session.sessionId,
+    // A legacy token renews in place, so threads its link started and a renewal whose answer was
+    // lost keep working; a session older releases left behind a revoked one stays ended.
+    if (
+      SessionStore.isLegacyPeerLinkSession(session) &&
+      (yield* sessions
+        .laterSessionRevoked(session.sessionId)
+        .pipe(Effect.mapError((cause) => new ServerAuthSessionTokenIssueError({ cause }))))
+    ) {
+      return yield* new ServerAuthInvalidCredentialError({
+        diagnostic: "This linked environment's link was revoked after this session.",
       });
-      return renewedAs(upgraded);
     }
     const expiresAt = yield* renewPeerLinkSession(session.sessionId, session.expiresAt);
     const renewedToken = yield* sessions
