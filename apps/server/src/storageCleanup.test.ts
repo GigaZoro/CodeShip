@@ -28,6 +28,7 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Link identity requires native lstat, including dangling links.
 import * as NodeFSP from "node:fs/promises";
+import * as NodeSqlite from "node:sqlite";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Fixture paths must match the host-normalized ones the service reports, outside any Effect layer.
 import * as NodePath from "node:path";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -2879,25 +2880,31 @@ const seedDelegateResult = (
     readonly childRunId: RunId;
     readonly parentId: ThreadId;
     readonly observerRunId: RunId;
+    /** Tells apart the rows of a second delegation in the same database. */
+    readonly key?: string;
+    readonly childOrdinal?: number;
+    /** Stamps the publication times a result needs once its child thread has other runs. */
+    readonly published?: boolean;
   },
 ) =>
   Effect.gen(function* () {
-    const { childId, childRunId, parentId, observerRunId } = input;
-    const taskId = NodeId.make("node:delegated-task:release-result");
+    const { childId, childRunId, parentId, observerRunId, key = "", childOrdinal = 1 } = input;
+    const taskId = NodeId.make("node:delegated-task:release-result" + key);
+    const spawner = "spawner" + key;
     const spawnedAt = DateTime.formatIso(at(-3 * DAY_MS));
     const reportedAt = DateTime.formatIso(at(-2 * DAY_MS));
     const observedAt = DateTime.formatIso(at(-DAY_MS));
     yield* sql`INSERT INTO orchestration_v2_projection_runs
       (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
       VALUES
-        ('spawner', ${parentId}, 1, 'codex', 'completed', ${spawnedAt}, ${spawnedAt}, '{}'),
-        (${childRunId}, ${childId}, 1, 'codex', 'completed', ${spawnedAt}, ${reportedAt},
+        (${spawner}, ${parentId}, 1, 'codex', 'completed', ${spawnedAt}, ${spawnedAt}, '{}'),
+        (${childRunId}, ${childId}, ${childOrdinal}, 'codex', 'completed', ${spawnedAt}, ${reportedAt},
           ${JSON.stringify({ delegatedTaskId: taskId })}),
         (${observerRunId}, ${parentId}, 2, 'codex', 'completed', ${reportedAt}, ${observedAt}, '{}')`;
     yield* sql`INSERT INTO orchestration_v2_projection_subagents
       (subagent_id, thread_id, run_id, parent_node_id, provider, child_thread_id, origin,
        status, completed_at, updated_at, payload_json, completion_delivery_state)
-      VALUES (${taskId}, ${parentId}, 'spawner', 'root', 'codex', ${childId}, 'app_owned',
+      VALUES (${taskId}, ${parentId}, ${spawner}, 'root', 'codex', ${childId}, 'app_owned',
         'completed', ${reportedAt}, ${reportedAt},
         ${JSON.stringify({
           result: "Finished delegated work",
@@ -2906,8 +2913,11 @@ const seedDelegateResult = (
     yield* sql`INSERT INTO orchestration_v2_projection_context_transfers
       (context_transfer_id, source_thread_id, target_thread_id, target_run_id, type, status,
        updated_at, payload_json)
-      VALUES ('transfer', ${childId}, ${parentId}, 'spawner', 'subagent_result', 'consumed',
-        ${reportedAt}, ${JSON.stringify({ sourcePoint: { runId: childRunId } })})`;
+      VALUES (${"transfer" + key}, ${childId}, ${parentId}, ${spawner}, 'subagent_result', 'consumed',
+        ${reportedAt}, ${JSON.stringify({
+          sourcePoint: { threadId: childId, runId: childRunId },
+          ...(input.published ? { createdAt: reportedAt, consumedAt: reportedAt } : {}),
+        })})`;
     return sql`UPDATE orchestration_v2_projection_subagents
       SET payload_json = json_set(payload_json, '$.completionDelivery.observedByRunId', ${observerRunId},
         '$.completionDelivery.observedAt', ${observedAt}, '$.completionDelivery.resultFingerprint', ${resultFingerprint("Finished delegated work")}),
@@ -3840,6 +3850,111 @@ it.live("releases the bound family only after every member settles and delivers"
       expect(
         (yield* fixture.command(fixture.repo, ["worktree", "list", "--porcelain"])).stdout,
       ).not.toContain(fixture.worktree);
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+  ),
+);
+
+it.live("releases an isolated delegate's checkout that its own reviewer shares", () =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const fixture = yield* cleanupFixture(undefined, true, sql);
+      fixture.disable();
+      const parent = shell({ id: ThreadId.make("parent") });
+      const delegate = shell({
+        id: ThreadId.make("delegate"),
+        branch: "feature",
+        worktreePath: fixture.worktree,
+        status: "completed",
+        latestRunId: RunId.make("delegate-run"),
+        latestRunCompletedAt: at(-2 * DAY_MS),
+        settledAt: at(-DAY_MS),
+        settledOverride: "settled",
+        lineage: {
+          rootThreadId: parent.id,
+          parentThreadId: parent.id,
+          relationshipToParent: "subagent",
+        },
+      });
+      const reviewer = {
+        ...delegate,
+        id: ThreadId.make("reviewer"),
+        latestRunId: RunId.make("reviewer-run"),
+        lineage: { ...delegate.lineage, parentThreadId: delegate.id },
+      };
+      fixture.setThreads([parent, delegate, reviewer]);
+      yield* seedDelegateResult(sql, {
+        childId: reviewer.id,
+        childRunId: reviewer.latestRunId!,
+        parentId: delegate.id,
+        observerRunId: RunId.make("delegate-read"),
+        key: "-reviewer",
+      }).pipe(Effect.flatten);
+      const recordParentRead = yield* seedDelegateResult(sql, {
+        childId: delegate.id,
+        childRunId: delegate.latestRunId!,
+        parentId: parent.id,
+        observerRunId: RunId.make("parent-read"),
+        childOrdinal: 3,
+        published: true,
+      });
+
+      // The command reads the server's database file to bind the checkout's owners.
+      const dbPath = NodePath.join(fixture.config.stateDir, "release-owners.sqlite");
+      yield* fixture.fs.makeDirectory(fixture.config.stateDir, { recursive: true });
+      const db = yield* Effect.acquireRelease(
+        Effect.sync(() => new NodeSqlite.DatabaseSync(dbPath)),
+        (database) => Effect.sync(() => database.close()),
+      );
+      db.exec(`
+        CREATE TABLE orchestration_v2_projection_threads (
+          thread_id TEXT PRIMARY KEY, project_id TEXT, payload_json TEXT, deleted_at TEXT);
+        CREATE TABLE orchestration_v2_projection_runs (
+          thread_id TEXT, run_id TEXT, ordinal INTEGER);
+      `);
+      for (const member of [delegate, reviewer]) {
+        db.prepare("INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?, NULL)").run(
+          member.id,
+          member.projectId,
+          JSON.stringify({
+            worktreePath: fixture.worktree,
+            branch: member.branch,
+            lineage: member.lineage,
+          }),
+        );
+        db.prepare("INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, 1)").run(
+          member.id,
+          member.latestRunId,
+        );
+      }
+      const queue = queueWorktreeRelease({
+        stateDir: fixture.config.stateDir,
+        dbPath,
+        threadId: delegate.id,
+        runId: delegate.latestRunId!,
+        worktreePath: fixture.worktree,
+        durableRef: "refs/heads/main",
+      });
+
+      // Queued by the delegate during its own run.
+      fixture.setThreads([parent, { ...delegate, status: "running" }, reviewer]);
+      const { file } = yield* queue;
+      expect((yield* fixture.service.runNow).entries[0]?.outcome).toBe("kept");
+      yield* fixture.fs.remove(file);
+
+      // Queued by the parent for the completed delegate.
+      fixture.setThreads([parent, delegate, reviewer]);
+      yield* queue;
+      expect((yield* fixture.service.runNow).entries[0]?.reason).toBe(
+        "Parent has not received this delegate's result",
+      );
+      yield* recordParentRead;
+      const entry = (yield* fixture.service.runNow).entries.find(
+        (item) => item.threadId === delegate.id,
+      );
+      expect(entry?.outcome, entry?.reason).toBe("removed");
+      expect(yield* fixture.fs.exists(file + ".released")).toBe(true);
+      expect(yield* fixture.fs.exists(fixture.worktree)).toBe(false);
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
   ),
 );

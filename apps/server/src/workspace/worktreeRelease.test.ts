@@ -80,6 +80,47 @@ const releaseReceipt = (worktreePath: string) => ({
   ],
 });
 
+it.effect("restores a delegate-headed family for a descendant added after its release", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const root = yield* fs.realPath(
+      yield* fs.makeTempDirectoryScoped({ prefix: "t3-receipt-delegate-" }),
+    );
+    const checkout = path.join(root, "checkout");
+    // The delegating chat is the lineage root but never worked in this checkout.
+    const lineage = {
+      rootThreadId: ThreadId.make("delegating-root"),
+      parentThreadId: ThreadId.make("delegating-root"),
+      relationshipToParent: "subagent" as const,
+    };
+    const request = releaseReceipt(checkout);
+    yield* fs.writeFileString(
+      path.join(root, worktreeReleaseName(checkout) + ".released"),
+      JSON.stringify({
+        ...request,
+        family: [{ ...request.family[0]!, lineage }],
+      }),
+    );
+    const found = yield* releasedWorktree(
+      fs,
+      root,
+      checkout,
+      {
+        id: ThreadId.make("late-fork"),
+        projectId: receiptProject,
+        lineage: { ...lineage, parentThreadId: receiptOwner, relationshipToParent: "fork" },
+        branch: "feature",
+        worktreePath: checkout,
+      },
+      () => Effect.die("the parent is a recorded member"),
+      false,
+      () => Effect.die("nothing replaced the checkout"),
+    );
+    expect(found?.request.threadId).toBe(receiptOwner);
+  }).pipe(Effect.provide(layerRealGit), Effect.scoped),
+);
+
 it.effect("holds a valid case-variant receipt without spreading damage to other paths", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
