@@ -31,6 +31,7 @@ import * as NodeWS from "@effect/platform-node/NodeWS";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
 import { RpcClient, type RpcClientError, type RpcGroup, RpcSerialization } from "effect/rpc";
@@ -260,9 +261,13 @@ export const startEnvironment = Effect.fn("environment.start")(function* (
     ),
     HttpClient.filterStatusOk,
   );
+  // The port opens before startup finishes, and the server answers 503 until then.
   const descriptor = yield* http
     .get(`${origin}/.well-known/t3/environment`)
-    .pipe(Effect.flatMap(HttpClientResponse.schemaBodyJson(ExecutionEnvironmentDescriptor)));
+    .pipe(
+      Effect.retry({ schedule: Schedule.spaced("500 millis"), times: 120 }),
+      Effect.flatMap(HttpClientResponse.schemaBodyJson(ExecutionEnvironmentDescriptor)),
+    );
   const shell = () =>
     http
       .get(`${origin}/api/orchestration/shell`)

@@ -246,9 +246,12 @@ const fixturePath = await Effect.runPromise(
             yield* env.release("child-result");
             parent = yield* env.until("a separate terminal parent wake run", root, (p) => {
               const latest = p.runs.at(-1);
+              // The wake run can end before the server records its delivery.
               return latest &&
                 latest.id !== run.id &&
-                ["completed", "failed", "cancelled", "interrupted"].includes(latest.status)
+                ["completed", "failed", "cancelled", "interrupted"].includes(latest.status) &&
+                p.subagents.find((entry) => entry.childThreadId === child)?.completionDelivery
+                  ?.state !== "claimed"
                 ? p
                 : undefined;
             });
@@ -314,7 +317,7 @@ const fixturePath = await Effect.runPromise(
           );
           if (scenario === "parent")
             yield* Effect.promise((signal) =>
-              NodeAssert.rejects(issue(member, signal), { stdout: /Only the root/ }),
+              NodeAssert.rejects(issue(member, signal), { stdout: /Only the owner/ }),
             );
           if (scenario === "undelivered") {
             const task = (yield* env.projection(root)).subagents.find(
