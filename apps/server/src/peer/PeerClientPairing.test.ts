@@ -11,6 +11,7 @@ import {
   AuthTerminalOperateScope,
 } from "@t3tools/contracts/auth";
 import { ThreadId } from "@t3tools/contracts/baseSchemas";
+import { PEER_LINK_FORMAT_OUTDATED } from "@t3tools/contracts/peerLink";
 import type { ExecutionEnvironmentDescriptor } from "@t3tools/contracts/environment";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { expect, it } from "@effect/vitest";
@@ -18,6 +19,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpBody from "effect/http/HttpBody";
 import * as HttpClient from "effect/http/HttpClient";
@@ -26,6 +28,7 @@ import * as TestClock from "effect/testing/TestClock";
 import { Toolkit } from "effect/ai";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
@@ -38,6 +41,7 @@ import {
   layerEnvironmentAuth,
   layerLinkingEnvironment,
   linkTo,
+  outdateStoredLinkToken,
   type ServedPeer,
   servePeer,
 } from "./PeerLinks.testkit.ts";
@@ -69,6 +73,8 @@ const makeLaptop = Effect.gen(function* () {
   return {
     links: Context.get(linking, PeerLinks.PeerLinks),
     settings: Context.get(linking, ServerSettings.ServerSettingsService),
+    sql: Context.get(linking, SqlClient.SqlClient),
+    secrets: Context.get(linking, ServerSecretStore.ServerSecretStore),
     pairing: Context.get(pairing, PeerClientPairing.PeerClientPairing),
     /** A client paired with the laptop, such as a phone. */
     client: (scopes: ReadonlyArray<AuthEnvironmentScope>) =>
@@ -295,6 +301,43 @@ it.effect("a linked environment from before client pairing is never asked", () =
         urls: [b.url],
       });
       expect(yield* Ref.get(b.bearers)).toEqual([]);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("a link made before v2026.1202.4 renews when the box asks, then pairs the client", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const b = yield* serveBox();
+      const a = yield* makeLaptop;
+      yield* linkTo(a.links, b, "full-access");
+      const outdated = yield* outdateStoredLinkToken(a, b, box.environmentId);
+      const phone = yield* a.client([AuthOrchestrationReadScope]);
+
+      const result = yield* a.pairing.request({ environmentId: box.environmentId }, phone);
+
+      expect(result.type).toBe("credential");
+      expect(yield* linkTokenOf(a)).not.toBe(outdated);
+      expect(yield* b.linkedSessions).toHaveLength(1);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("a link made before v2026.1202.4 that the box will not renew says why", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const b = yield* serveBox();
+      const a = yield* makeLaptop;
+      yield* linkTo(a.links, b, "full-access");
+      yield* outdateStoredLinkToken(a, b, box.environmentId);
+      yield* Ref.set(b.renewalError, "invalid_grant");
+      const phone = yield* a.client([AuthOrchestrationReadScope]);
+
+      const refused = yield* a.pairing
+        .request({ environmentId: box.environmentId }, phone)
+        .pipe(Effect.flip);
+
+      expect(refused.message).toContain(PEER_LINK_FORMAT_OUTDATED);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

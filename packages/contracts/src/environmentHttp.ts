@@ -327,6 +327,8 @@ export class EnvironmentHttpUnauthorizedError extends Schema.TaggedError<Environ
   "EnvironmentHttpUnauthorizedError",
   {
     message: Schema.String,
+    /** Set when the caller can act on the refusal, as `peer_link_format_outdated` asks a link to renew. */
+    code: Schema.optionalKey(Schema.String),
   },
   { httpApiStatus: 401 },
 ) {

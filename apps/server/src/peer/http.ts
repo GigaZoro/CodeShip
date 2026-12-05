@@ -4,6 +4,7 @@ import {
   EnvironmentHttpInternalServerError,
   EnvironmentHttpUnauthorizedError,
 } from "@t3tools/contracts/environmentHttp";
+import { PEER_LINK_FORMAT_OUTDATED } from "@t3tools/contracts/peerLink";
 import * as Effect from "effect/Effect";
 import { HttpServerRequest, HttpServerResponse } from "effect/http";
 import * as HttpEffect from "effect/http/HttpEffect";
@@ -42,11 +43,17 @@ export const layer = HttpApiBuilder.group(
         }
         const caller = yield* auth.authenticateMcpClient(request).pipe(
           Effect.mapError((error) =>
-            EnvironmentAuth.isServerAuthCredentialError(error)
+            EnvironmentAuth.isOutdatedPeerLinkCredential(error)
               ? new EnvironmentHttpUnauthorizedError({
-                  message: "Only a linked environment's session is accepted here.",
+                  message:
+                    "This link was made before T3.CodeShip v2026.1202.4. Renew it with the token exchange, then ask again.",
+                  code: PEER_LINK_FORMAT_OUTDATED,
                 })
-              : new EnvironmentHttpInternalServerError({
+              : EnvironmentAuth.isServerAuthCredentialError(error)
+                ? new EnvironmentHttpUnauthorizedError({
+                    message: "Only a linked environment's session is accepted here.",
+                  })
+                : new EnvironmentHttpInternalServerError({
                   message: "The session could not be checked.",
                 }),
           ),
