@@ -12,6 +12,7 @@ const PACKAGING_FILES = [
   ".github/workflows/desktop-package-fork.yml",
   ".github/workflows/release-desktop.yml",
   "apps/desktop/package.json",
+  "scripts/build-cli-archive.ts",
   "scripts/build-desktop-artifact.ts",
   "scripts/electron-after-extract.cjs",
   "scripts/lib/desktop-external-packages.ts",
@@ -19,6 +20,8 @@ const PACKAGING_FILES = [
   "scripts/lib/windows-jsign.ts",
   "scripts/linux-after-pack.ts",
   "scripts/prepare-server-compile-cache.cjs",
+  "scripts/smoke-cli-archive.ts",
+  "scripts/verify-windows-desktop-artifact.ts",
 ];
 const PACKAGING_PREFIXES = [
   "apps/desktop/resources/",

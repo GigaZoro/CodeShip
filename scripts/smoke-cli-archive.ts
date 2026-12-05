@@ -255,7 +255,7 @@ const command = Command.make(
   {
     archive: Flag.String("archive"),
     expectVersion: Flag.String("expect-version"),
-    expectCodexMetadata: Flag.Boolean("expect-codex-metadata"),
+    expectCodexMetadata: Flag.Boolean("expect-codex-metadata").pipe(Flag.withDefault(false)),
   },
   (input) => smokeCliArchive(input).pipe(Effect.scoped),
 ).pipe(Command.withDescription("Extract a CLI archive and run its executable."));
