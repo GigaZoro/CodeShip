@@ -10867,6 +10867,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 WHERE active.thread_id = t.thread_id
                   AND active.status IN ('preparing', 'starting', 'running', 'waiting')
               )
+              -- A message the repository cap or an update drain holds starts by itself; settling cancels it.
+              AND NOT EXISTS (
+                SELECT 1 FROM orchestration_v2_projection_runs held
+                WHERE held.thread_id = t.thread_id AND held.status = 'queued'
+                  AND (
+                    json_extract(held.payload_json, '$.queueHeldByRepoCap') IS 1
+                    OR json_extract(held.payload_json, '$.queueHeldByUpdateDrain') IS 1
+                  )
+              )
               -- A provider-native subagent works on its parent's run, so only its task shows it working.
               AND NOT coalesce(
                 task.origin = 'provider_native' AND task.status IN ('pending', 'running', 'waiting'),

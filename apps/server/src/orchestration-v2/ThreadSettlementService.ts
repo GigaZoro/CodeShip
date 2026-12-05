@@ -104,7 +104,7 @@ type UnmergedWorkAction =
   | "open-pull-request"
   | "keep-worktree-active"
   | "keep-thread-active"
-  // A delivered subagent's work lands as its delegating agent decides: no pull request lookup or action.
+  // A delegated task's work lands as its delegator decides: no pull request lookup or action.
   | "keep-for-delegator";
 
 function toMillis(value: DateTime.Utc | null | undefined): number | null {
@@ -685,7 +685,7 @@ export const make = Effect.gen(function* () {
   const releasesUnmergedWork = Effect.fnUntraced(function* (
     thread: ProjectionStore.ProjectionSettlementCandidate,
     opensPullRequests: boolean,
-    deliveredToParent: boolean,
+    handedBack: boolean,
     nowMs: number,
   ) {
     const cwd = thread.worktreePath;
@@ -695,7 +695,7 @@ export const make = Effect.gen(function* () {
     return yield* Effect.gen(function* () {
       // Only a thread the user wrote in is theirs to publish; agents and scheduled tasks decide how
       // the work of the threads they started lands.
-      const action: UnmergedWorkAction = deliveredToParent
+      const action: UnmergedWorkAction = handedBack
         ? "keep-for-delegator"
         : !opensPullRequests
           ? "keep-worktree-active"
@@ -856,16 +856,15 @@ export const make = Effect.gen(function* () {
             blockers: [],
           });
         });
-        if (settlesWithParent) {
-          yield* dispatchSettle();
-          return null;
-        }
+        // Either way a delegator, not this chat, decides how its work lands. A done or remote
+        // delegator may never do so, so unlanded work still keeps the chat in view.
+        const handedBack = settlesWithParent || deliveredAt !== null;
         // thread.auto-settle does not recheck settings, so read them per decision; reads are cached.
         const currentSettings = resolveProjectSettings(
           yield* settingsService.getSettings,
           thread.projectId,
         ).settings;
-        if (deliveredAt === null) {
+        if (!handedBack) {
           const settlement = resolveAutoSettlement({
             thread,
             pullRequest,
@@ -900,7 +899,7 @@ export const make = Effect.gen(function* () {
           thread,
           // An hours-idle chat is not abandoned, so it never gets a pull request opened for it.
           currentSettings.sidebarAutoSettleOpensPullRequests && settledReason !== "idle_landed",
-          deliveredAt !== null,
+          handedBack,
           decisionNowMs,
         );
         if (thread.worktreePath === null) {
@@ -913,7 +912,7 @@ export const make = Effect.gen(function* () {
         const sharedWorktree = {
           worktreePath,
           requiresPersonWritten:
-            deliveredAt === null &&
+            !handedBack &&
             currentSettings.sidebarAutoSettleOpensPullRequests &&
             settledReason !== "idle_landed" &&
             thread.hasPersonWrittenMessage,

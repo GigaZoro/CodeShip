@@ -1574,9 +1574,10 @@ describe("ThreadSettlementServiceV2 worker", () => {
           },
           { name: "setting off", work: unmerged, pr: null, settles: false, opensPr: false },
           { name: "no remote", work: unmerged, pr: null, settles: false, opensPr: false },
-          // A subagent whose parent is done settles with the parent and never publishes the work
-          // agents wrote.
-          { name: "subagent", work: unmerged, pr: null, settles: true, opensPr: false },
+          // A done parent no longer lands the work, so its unlanded child stays in view.
+          { name: "subagent", work: unmerged, pr: null, settles: false, opensPr: false },
+          { name: "linked delegate", work: unmerged, pr: null, settles: false, opensPr: false },
+          { name: "landed subagent", work: undefined, pr: null, settles: true, opensPr: false },
           // Before that, agents wrote its prompts, so the agent that started it decides how its
           // own worktree's work lands.
           { name: "delivered subagent", work: unmerged, pr: null, settles: false, opensPr: false },
@@ -1585,12 +1586,21 @@ describe("ThreadSettlementServiceV2 worker", () => {
         ] as const;
         for (const testCase of cases) {
           const threadId = ThreadId.make(`worktree-${testCase.name}`);
-          const subagent = testCase.name === "subagent" || testCase.name === "delivered subagent";
+          const subagent = testCase.name.endsWith("subagent");
           const thread = makeThread(threadId, {
             branch: "feature",
             worktreePath: "/worktrees/feature",
-            ...(testCase.name === "nobody wrote" || subagent
+            ...(testCase.name === "nobody wrote" || testCase.name === "linked delegate" || subagent
               ? { hasPersonWrittenMessage: false }
+              : {}),
+            ...(testCase.name === "linked delegate"
+              ? {
+                  delegatedFrom: {
+                    environmentId: EnvironmentId.make("remote"),
+                    threadId: ThreadId.make("remote-parent"),
+                    title: "Remote parent",
+                  },
+                }
               : {}),
             ...(subagent
               ? {
@@ -1599,7 +1609,7 @@ describe("ThreadSettlementServiceV2 worker", () => {
                     relationshipToParent: "subagent",
                     rootThreadId: ThreadId.make("parent"),
                   },
-                  ...(testCase.name === "subagent"
+                  ...(testCase.name !== "delivered subagent"
                     ? { parentDone: true }
                     : { parentResultAt: at(-DAY_MS) }),
                 }
@@ -2160,13 +2170,44 @@ describe("ThreadSettlementServiceV2 worker", () => {
           },
         };
         const ordinary = { ...appThread("ordinary", null), branch: "feature" };
-        for (const thread of [delegated, ordinary]) {
+        const waiting = (["queueHeldByRepoCap", "queueHeldByUpdateDrain"] as const).map((hold) => ({
+          hold,
+          thread: { ...delegated, id: ThreadId.make(hold) },
+        }));
+        for (const thread of [delegated, ordinary, ...waiting.map((entry) => entry.thread)]) {
           yield* store.apply({
             type: "thread.created",
             id: EventId.make(`created:${thread.id}`),
             threadId: thread.id,
             occurredAt: thread.createdAt,
             payload: thread,
+          });
+        }
+        for (const { hold, thread } of waiting) {
+          yield* store.apply({
+            type: "run.created",
+            id: EventId.make(`queued:${thread.id}`),
+            threadId: thread.id,
+            occurredAt: thread.createdAt,
+            payload: {
+              id: RunId.make(`run:${thread.id}`),
+              threadId: thread.id,
+              ordinal: 1,
+              providerInstanceId: thread.providerInstanceId,
+              modelSelection: thread.modelSelection,
+              providerThreadId: null,
+              userMessageId: MessageId.make(`message:${thread.id}`),
+              rootNodeId: null,
+              activeAttemptId: null,
+              status: "queued",
+              queueHeld: true,
+              [hold]: true,
+              requestedAt: thread.createdAt,
+              startedAt: null,
+              completedAt: null,
+              checkpointId: null,
+              contextHandoffId: null,
+            },
           });
         }
         const fixture = yield* makeHarness({
@@ -3477,7 +3518,7 @@ describe("ThreadSettlementServiceV2 worker", () => {
     });
     // Its parent is done too, so it settles with the parent, lookup-free, but on its result. The
     // recheck then needs the parent still done, so a reopened parent keeps it.
-    const parentDone = child("parent-done", { parentDone: true, worktreePath: "/worktrees/own" });
+    const parentDone = child("parent-done", { parentDone: true });
     // The parent's latest task on these has no result, or the child ran again after it.
     const keptActive = [
       child("failed", { status: "failed", parentResultAt: null, parentResultKey: null }),
