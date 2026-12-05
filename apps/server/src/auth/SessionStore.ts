@@ -479,13 +479,13 @@ export class SessionStore extends Context.Service<
       options?: { readonly acceptLegacyPeerLink?: boolean },
     ) => Effect.Effect<VerifiedSession, SessionCredentialError>;
     /**
-     * Trades a legacy peer link's session for a current one that holds its deadline, revoking the
-     * legacy session in the same transaction. Fails when that session was already revoked or expired.
+     * Whether a session for the same client, issued after this one, was revoked. Releases before
+     * v2026.1202.4 renewed a link into a new session and left the old one live, so revoking the
+     * link revoked only its latest session: an older one must not outlive that revocation.
      */
-    readonly upgradeLegacyPeerLink: (
-      session: LegacyPeerLinkSession,
-      ttl: Duration.Duration,
-    ) => Effect.Effect<IssuedSession, SessionCredentialError>;
+    readonly laterSessionRevoked: (
+      sessionId: AuthSessionId,
+    ) => Effect.Effect<boolean, SessionCredentialInternalError>;
     /**
      * Moves a live session's expiry to `expiresAt` unless it is already within `step` of it, and
      * returns the expiry it now has. None when it is revoked, expired or missing.
@@ -539,8 +539,6 @@ export class SessionStore extends Context.Service<
     readonly markDisconnected: (sessionId: AuthSessionId) => Effect.Effect<void, never>;
   }
 >()("t3/auth/SessionStore") {}
-
-type IssueInput = NonNullable<Parameters<SessionStore["Service"]["issue"]>[0]>;
 
 const SIGNING_SECRET_NAME = "server-signing-key";
 const DEFAULT_SESSION_TTL = Duration.days(30);
@@ -813,116 +811,105 @@ const make = Effect.gen(function* () {
       exp: expiresAt.epochMilliseconds,
     });
   });
-  /** None only for `onlyIfReplaced`, when `replaceSessionId` was no longer live to revoke. */
-  const issueSession = Effect.fnUntraced(function* (
-    input: IssueInput & { readonly onlyIfReplaced?: true },
-  ) {
-    const sessionId = AuthSessionId.make(
-      yield* random
-        .uuidV4()
-        .pipe(Effect.mapError((cause) => new SessionCredentialIssueError({ cause }))),
-    );
-    const issuedAt = yield* DateTime.now;
-    const expiresAt = DateTime.add(issuedAt, {
-      milliseconds: Duration.toMillis(input.ttl ?? DEFAULT_SESSION_TTL),
-    });
-    const sessionExpiresAt = input.renewalWindow
-      ? DateTime.add(issuedAt, { milliseconds: Duration.toMillis(input.renewalWindow) })
-      : expiresAt;
-    const claims: SessionClaims = {
-      v: 1,
-      kind: "session",
-      sid: sessionId,
-      sub: input.subject ?? "browser",
-      scopes: input.scopes ?? AuthStandardClientScopes,
-      method: input.method ?? "browser-session-cookie",
-      ...(input.proofKeyThumbprint ? { jkt: input.proofKeyThumbprint } : {}),
-      ...(input.runtimeModeCeiling ? { rtc: input.runtimeModeCeiling } : {}),
-      ...(input.peerLink === true ? { plk: PEER_LINK_CLAIM_VERSION } : {}),
-      ...(input.peerLink === true && input.peerEnvironmentId !== undefined
-        ? { ple: input.peerEnvironmentId }
-        : {}),
-      ...(input.renewalWindow ? { rnw: 1 as const } : {}),
-      iat: issuedAt.epochMilliseconds,
-      exp: expiresAt.epochMilliseconds,
-    };
+  const issue: SessionStore["Service"]["issue"] = Effect.fn("SessionStore.issue")(
+    function* (input) {
+      const sessionId = AuthSessionId.make(
+        yield* random
+          .uuidV4()
+          .pipe(Effect.mapError((cause) => new SessionCredentialIssueError({ cause }))),
+      );
+      const issuedAt = yield* DateTime.now;
+      const expiresAt = DateTime.add(issuedAt, {
+        milliseconds: Duration.toMillis(input?.ttl ?? DEFAULT_SESSION_TTL),
+      });
+      const sessionExpiresAt = input?.renewalWindow
+        ? DateTime.add(issuedAt, { milliseconds: Duration.toMillis(input.renewalWindow) })
+        : expiresAt;
+      const claims: SessionClaims = {
+        v: 1,
+        kind: "session",
+        sid: sessionId,
+        sub: input?.subject ?? "browser",
+        scopes: input?.scopes ?? AuthStandardClientScopes,
+        method: input?.method ?? "browser-session-cookie",
+        ...(input?.proofKeyThumbprint ? { jkt: input.proofKeyThumbprint } : {}),
+        ...(input?.runtimeModeCeiling ? { rtc: input.runtimeModeCeiling } : {}),
+        ...(input?.peerLink === true ? { plk: PEER_LINK_CLAIM_VERSION } : {}),
+        ...(input?.peerLink === true && input.peerEnvironmentId !== undefined
+          ? { ple: input.peerEnvironmentId }
+          : {}),
+        ...(input?.renewalWindow ? { rnw: 1 as const } : {}),
+        iat: issuedAt.epochMilliseconds,
+        exp: expiresAt.epochMilliseconds,
+      };
 
-    const token = yield* signClaims(claims);
-    const client = input.client ?? createDefaultClientMetadata();
-    const sessionRecord = {
-      sessionId,
-      subject: claims.sub,
-      scopes: claims.scopes,
-      method: claims.method,
-      client: {
-        label: client.label ?? null,
-        ipAddress: client.ipAddress ?? null,
-        userAgent: client.userAgent ?? null,
-        deviceType: client.deviceType,
-        os: client.os ?? null,
-        browser: client.browser ?? null,
-      },
-      issuedAt,
-      expiresAt: sessionExpiresAt,
-      ...(claims.jkt ? { proofKeyThumbprint: claims.jkt } : {}),
-    } satisfies AuthSessions.CreateAuthSessionInput;
-    const replacedSessionIds = yield* (
-      input.replaceSessionId !== undefined || input.replaceActiveForSubjectAndMethod
-        ? authSessions.createReplacingActive({
-            session: sessionRecord,
-            revokedAt: issuedAt,
-            ...(input.replaceSessionId !== undefined
-              ? { replaceSessionId: input.replaceSessionId }
-              : {}),
-            ...(input.onlyIfReplaced ? { onlyIfReplaced: true } : {}),
-          })
-        : authSessions.create(sessionRecord).pipe(Effect.as([] as ReadonlyArray<AuthSessionId>))
-    ).pipe(Effect.mapError((cause) => new SessionCredentialIssueError({ sessionId, cause })));
-    if (input.onlyIfReplaced && replacedSessionIds.length === 0) {
-      return Option.none<IssuedSession>();
-    }
-    if (claims.jkt) latestSessionByProofKey.set(claims.jkt, sessionId);
-    if (replacedSessionIds.length > 0) {
-      yield* Ref.update(connectedSessionsRef, (current) => {
-        const next = new Map(current);
-        for (const replacedSessionId of replacedSessionIds) {
-          next.delete(replacedSessionId);
-        }
-        return next;
-      });
-      yield* Effect.forEach(replacedSessionIds, emitRemoved, {
-        concurrency: "unbounded",
-        discard: true,
-      });
-    }
-    yield* emitUpsert(
-      toAuthClientSession({
+      const token = yield* signClaims(claims);
+      const client = input?.client ?? createDefaultClientMetadata();
+      const sessionRecord = {
         sessionId,
         subject: claims.sub,
         scopes: claims.scopes,
         method: claims.method,
-        client,
+        client: {
+          label: client.label ?? null,
+          ipAddress: client.ipAddress ?? null,
+          userAgent: client.userAgent ?? null,
+          deviceType: client.deviceType,
+          os: client.os ?? null,
+          browser: client.browser ?? null,
+        },
         issuedAt,
         expiresAt: sessionExpiresAt,
-        lastConnectedAt: null,
-        connected: false,
-      }),
-    );
+        ...(claims.jkt ? { proofKeyThumbprint: claims.jkt } : {}),
+      } satisfies AuthSessions.CreateAuthSessionInput;
+      const replacedSessionIds = yield* (
+        input?.replaceSessionId !== undefined || input?.replaceActiveForSubjectAndMethod
+          ? authSessions.createReplacingActive({
+              session: sessionRecord,
+              revokedAt: issuedAt,
+              ...(input.replaceSessionId !== undefined
+                ? { replaceSessionId: input.replaceSessionId }
+                : {}),
+            })
+          : authSessions.create(sessionRecord).pipe(Effect.as([] as ReadonlyArray<AuthSessionId>))
+      ).pipe(Effect.mapError((cause) => new SessionCredentialIssueError({ sessionId, cause })));
+      if (claims.jkt) latestSessionByProofKey.set(claims.jkt, sessionId);
+      if (replacedSessionIds.length > 0) {
+        yield* Ref.update(connectedSessionsRef, (current) => {
+          const next = new Map(current);
+          for (const replacedSessionId of replacedSessionIds) {
+            next.delete(replacedSessionId);
+          }
+          return next;
+        });
+        yield* Effect.forEach(replacedSessionIds, emitRemoved, {
+          concurrency: "unbounded",
+          discard: true,
+        });
+      }
+      yield* emitUpsert(
+        toAuthClientSession({
+          sessionId,
+          subject: claims.sub,
+          scopes: claims.scopes,
+          method: claims.method,
+          client,
+          issuedAt,
+          expiresAt: sessionExpiresAt,
+          lastConnectedAt: null,
+          connected: false,
+        }),
+      );
 
-    return Option.some<IssuedSession>({
-      sessionId,
-      token,
-      method: claims.method,
-      client,
-      expiresAt: expiresAt,
-      scopes: claims.scopes,
-      ...(claims.jkt ? { proofKeyThumbprint: claims.jkt } : {}),
-    });
-  });
-  const issue: SessionStore["Service"]["issue"] = Effect.fn("SessionStore.issue")(
-    function* (input) {
-      // Without `onlyIfReplaced` the session is always created.
-      return Option.getOrThrow(yield* issueSession(input ?? {}));
+      return {
+        sessionId,
+        token,
+        method: claims.method,
+        client,
+        expiresAt: expiresAt,
+        scopes: claims.scopes,
+        ...(claims.jkt ? { proofKeyThumbprint: claims.jkt } : {}),
+      } satisfies IssuedSession;
     },
   );
 
@@ -1047,34 +1034,11 @@ const make = Effect.gen(function* () {
     },
   );
 
-  const upgradeLegacyPeerLink: SessionStore["Service"]["upgradeLegacyPeerLink"] = Effect.fn(
-    "SessionStore.upgradeLegacyPeerLink",
-  )(function* (session, ttl) {
-    const upgraded = yield* issueSession({
-      ttl,
-      subject: session.subject,
-      method: session.method,
-      scopes: session.scopes,
-      client: session.client,
-      ...(session.proofKeyThumbprint === undefined
-        ? {}
-        : { proofKeyThumbprint: session.proofKeyThumbprint }),
-      ...(session.runtimeModeCeiling === undefined
-        ? {}
-        : { runtimeModeCeiling: session.runtimeModeCeiling }),
-      peerLink: true,
-      ...(session.peerEnvironmentId === undefined
-        ? {}
-        : { peerEnvironmentId: session.peerEnvironmentId }),
-      replaceSessionId: session.sessionId,
-      // Two exchanges of one legacy token must not both leave a live session behind.
-      onlyIfReplaced: true,
-    });
-    if (Option.isNone(upgraded)) {
-      return yield* new UnknownSessionTokenError({ sessionId: session.sessionId });
-    }
-    return upgraded.value;
-  });
+  const laterSessionRevoked: SessionStore["Service"]["laterSessionRevoked"] = (sessionId) =>
+    authSessions.hasLaterRevokedForClient({ sessionId }).pipe(
+      Effect.mapError((cause) => new SessionCredentialVerificationError({ sessionId, cause })),
+      Effect.withSpan("SessionStore.laterSessionRevoked"),
+    );
 
   const extend: SessionStore["Service"]["extend"] = Effect.fn("SessionStore.extend")(
     function* (sessionId, expiresAt, step) {
@@ -1534,7 +1498,7 @@ const make = Effect.gen(function* () {
     legacyCookieName,
     issue,
     reissuePeerLinkToken,
-    upgradeLegacyPeerLink,
+    laterSessionRevoked,
     renew,
     extend,
     verify,

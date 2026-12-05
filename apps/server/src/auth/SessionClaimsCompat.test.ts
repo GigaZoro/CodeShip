@@ -24,11 +24,14 @@ import { base64UrlDecodeUtf8, base64UrlEncode } from "./utils.ts";
 const RELEASED_CLAIMS: ReadonlyArray<{
   readonly name: string;
   readonly claims: Record<string, unknown>;
+  /** Admitted as it is, or refused everywhere but the renewal that reissues it as current. */
+  readonly outcome: "admitted" | "renews";
   /** What the row it was issued with holds. */
   readonly session: Parameters<SessionStore.SessionStore["Service"]["issue"]>[0];
 }> = [
   {
     name: "browser session, claims v2 from older releases",
+    outcome: "admitted",
     claims: {
       v: 2,
       kind: "session",
@@ -40,6 +43,7 @@ const RELEASED_CLAIMS: ReadonlyArray<{
   },
   {
     name: "browser session",
+    outcome: "admitted",
     claims: {
       v: 1,
       kind: "session",
@@ -51,6 +55,7 @@ const RELEASED_CLAIMS: ReadonlyArray<{
   },
   {
     name: "renewable DPoP session",
+    outcome: "admitted",
     claims: {
       v: 1,
       kind: "session",
@@ -70,6 +75,7 @@ const RELEASED_CLAIMS: ReadonlyArray<{
   },
   {
     name: "MCP client with a mode ceiling",
+    outcome: "admitted",
     claims: {
       v: 1,
       kind: "session",
@@ -87,6 +93,7 @@ const RELEASED_CLAIMS: ReadonlyArray<{
   },
   {
     name: "peer link, plk 1 (before v2026.1202.4)",
+    outcome: "renews",
     claims: {
       v: 1,
       kind: "session",
@@ -108,6 +115,7 @@ const RELEASED_CLAIMS: ReadonlyArray<{
   },
   {
     name: "peer link, plk 2",
+    outcome: "admitted",
     claims: {
       v: 1,
       kind: "session",
@@ -160,29 +168,37 @@ it.effect.each(RELEASED_CLAIMS)(
       );
       const token = `${payload}.${yield* signer.sign(payload)}`;
 
-      const admitted = yield* sessions.verify(token).pipe(
-        Effect.catchTags({
-          PeerLinkTokenOutdatedError: () =>
-            // Refused with a code, so it must have the upgrade its client asks for.
-            sessions.verify(token, { acceptLegacyPeerLink: true }).pipe(
-              Effect.flatMap((legacy) =>
-                SessionStore.isLegacyPeerLinkSession(legacy)
-                  ? sessions.upgradeLegacyPeerLink(legacy, Duration.days(30))
-                  : Effect.die("An outdated peer link verified as a current one."),
-              ),
-              Effect.flatMap((upgraded) => sessions.verify(upgraded.token)),
-            ),
-        }),
-      );
+      const admitted =
+        released.outcome === "admitted"
+          ? yield* sessions.verify(token)
+          : yield* Effect.gen(function* () {
+              const refused = yield* sessions.verify(token).pipe(Effect.flip);
+              expect(refused._tag).toBe("PeerLinkTokenOutdatedError");
+              const legacy = yield* sessions.verify(token, { acceptLegacyPeerLink: true });
+              if (!SessionStore.isLegacyPeerLinkSession(legacy)) {
+                return yield* Effect.die("An outdated peer link verified as a current one.");
+              }
+              const renewed = yield* sessions.reissuePeerLinkToken(
+                legacy,
+                DateTime.add(now, { days: 2 }),
+              );
+              return yield* sessions.verify(renewed);
+            });
 
       expect({
+        sessionId: admitted.sessionId,
         subject: admitted.subject,
         method: admitted.method,
         scopes: admitted.scopes as ReadonlyArray<AuthEnvironmentScope>,
+        runtimeModeCeiling: admitted.runtimeModeCeiling,
+        peerEnvironmentId: admitted.peerEnvironmentId,
       }).toEqual({
+        sessionId: issued.sessionId,
         subject: released.claims.sub,
         method: released.claims.method,
         scopes: released.claims.scopes,
+        runtimeModeCeiling: released.claims.rtc,
+        peerEnvironmentId: released.claims.ple,
       });
     }).pipe(Effect.provide(layerSessionStore)),
 );
