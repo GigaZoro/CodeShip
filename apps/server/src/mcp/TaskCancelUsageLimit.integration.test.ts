@@ -54,15 +54,16 @@ const driver = ProviderDriverKind.make("claudeAgent");
 const instanceId = ProviderInstanceId.make("claudeAgent");
 const modelSelection = { instanceId, model: "claude-test" };
 
-// A delegated child that fails on a usage limit is armed to continue at the reset.
-// Once its parent cancels the task, nothing is waiting for that continuation.
+// A delegated child that fails on a usage limit is armed to continue at the reset. Its parent
+// already has that failure as the task's result, or cancelled the task, so nothing waits for it:
+// a resume would redo work the parent may have handed to another delegate.
 it.effect.each([
-  { cancel: "after its limit", cancelStatus: "failed", resumed: false },
-  { cancel: "as its limit lands", cancelStatus: "cancel_requested", resumed: false },
-  { cancel: "never", cancelStatus: null, resumed: true },
+  { cancel: "after its limit", cancelStatus: "failed" },
+  { cancel: "as its limit lands", cancelStatus: "cancel_requested" },
+  { cancel: "never", cancelStatus: null },
 ] as const)(
-  "a delegated child whose task is cancelled $cancel resumes at the reset: $resumed",
-  ({ cancel, cancelStatus, resumed }) =>
+  "a delegated child whose task is cancelled $cancel does not resume at the reset",
+  ({ cancel, cancelStatus }) =>
     Effect.gen(function* () {
       const cwd = yield* checkpointWorkspace("task-cancel-usage-limit");
       // Set while the provider's usage-limit result is already on its way.
@@ -361,7 +362,7 @@ it.effect.each([
         const childAfter = yield* orchestrator.getThreadProjection(childThreadId);
         assert.deepEqual(
           childAfter.messages.flatMap((message) => (message.role === "user" ? [message.text] : [])),
-          resumed ? ["Review the change", "Continue where you left off."] : ["Review the change"],
+          ["Review the change"],
         );
       }).pipe(Effect.provide(layerTest));
     }),

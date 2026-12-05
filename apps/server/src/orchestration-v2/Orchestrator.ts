@@ -26,6 +26,7 @@ import {
   isAppOwnedTaskWork,
   isCompactionCommandMessage,
   isDeliveredProviderTurn,
+  isDelegatedAppThread,
   isOrchestrationV2TerminalRunStatus,
   isOrchestrationV2WorkActive,
   isProviderNativeSubagentThread,
@@ -1434,8 +1435,7 @@ function worktreeSetupPending(
   );
 }
 
-const scheduledRecoverySkipItemId = (runId: RunId) =>
-  TurnItemId.make(`scheduled-recovery-skip:${runId}`);
+const skippedRecoveryItemId = (runId: RunId) => TurnItemId.make(`scheduled-recovery-skip:${runId}`);
 
 const usageLimitMoveItemId = (messageId: MessageId) =>
   TurnItemId.make(`usage-limit-move:${messageId}`);
@@ -9129,204 +9129,280 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     ]);
   });
 
-  const skipStaleScheduledRecovery = Effect.fn("Orchestrator.skipStaleScheduledRecovery")(
-    function* (
-      command: Extract<
-        OrchestrationV2Command,
-        { readonly type: "message.dispatch" | "prepared-run.retry" }
-      >,
-      sourceRunId: RunId,
-      projection: Pick<
-        OrchestrationV2ThreadProjection,
-        "thread" | "runs" | "messages" | "turnItems"
-      >,
-      events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
-      effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
-    ) {
-      const candidate = projection.runs.find((run) => run.id === sourceRunId);
-      if (
-        candidate === undefined ||
-        projection.runs.some(
-          (run) => run.id !== sourceRunId && run.status !== "queued" && runRanAfter(run, candidate),
-        )
+  /** The message that started the work `run` continues, with that work's first run. */
+  const continuationOrigin = Effect.fnUntraced(function* (
+    threadId: ThreadId,
+    run: OrchestrationV2Run,
+    projection: Pick<OrchestrationV2ThreadProjection, "runs" | "messages">,
+    events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+  ) {
+    const find = (from: Pick<OrchestrationV2ThreadProjection, "runs" | "messages">) => {
+      const source = continuationSource(run, from);
+      const message = from.messages.find((item) => item.id === source.userMessageId);
+      return { source, message };
+    };
+    const found = find(projection);
+    // A compacted read keeps only recent runs' messages; the continuations can start earlier.
+    return found.message === undefined
+      ? find(yield* getProjectionWithPendingEvents(threadId, events))
+      : found;
+  });
+
+  /**
+   * Why a delegate's parent no longer waits on `run`'s work: it holds that work's result or
+   * cancelled it, so resuming the run would redo work the parent has moved past or replaced.
+   * Null while the parent still waits, and always for work a person started.
+   * `waitedThrough` marks a restart's continuation, which the parent waits for.
+   */
+  const abandonedDelegateNotice = Effect.fnUntraced(function* (
+    threadId: ThreadId,
+    run: OrchestrationV2Run,
+    waitedThrough: boolean,
+    projection: Pick<OrchestrationV2ThreadProjection, "thread" | "runs" | "messages">,
+    origin: Effect.Success<ReturnType<typeof continuationOrigin>>,
+  ) {
+    const { lineage, forkedFrom } = projection.thread;
+    const local = lineage.relationshipToParent === "subagent" && lineage.parentThreadId !== null;
+    if (
+      !local &&
+      (lineage.relationshipToParent === "subagent" || !isDelegatedAppThread(projection.thread))
+    )
+      return null;
+    const startedBy = origin.message?.creationSource;
+    if (startedBy === "web" || startedBy === "mobile") return null;
+    if (!local) {
+      // The other machine's follower takes a stopped run as the task's result at once.
+      return waitedThrough || !isOrchestrationV2TerminalRunStatus(run.status)
+        ? null
+        : "Not resumed: the chat that delegated this work has its result.";
+    }
+    // A chat that took follow-ups has a task per run; its first run's task is the one it forked from.
+    const firstRun = projection.runs.every((other) => other.ordinal >= origin.source.ordinal);
+    const taskId =
+      run.delegatedTaskId ??
+      origin.source.delegatedTaskId ??
+      (firstRun && forkedFrom?.type === "node" ? forkedFrom.nodeId : undefined);
+    if (taskId === undefined || lineage.parentThreadId === null) return null;
+    const parent = yield* projectionStore
+      .getThreadRecords(lineage.parentThreadId, ["subagents"], { subagentIds: [taskId] })
+      .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
+    const task = parent.subagents.find((candidate) => candidate.id === taskId);
+    if (task === undefined) return null;
+    if (task.cancelledRunId !== undefined)
+      return "Not resumed: the chat that delegated this work cancelled it.";
+    return task.result === null
+      ? null
+      : "Not resumed: the chat that delegated this work has its result.";
+  });
+
+  /** Why a scheduled chat's recovery is stale: its task is gone, replaced, or past its window. */
+  const staleScheduledNotice = Effect.fnUntraced(function* (
+    command: Extract<
+      OrchestrationV2Command,
+      { readonly type: "message.dispatch" | "prepared-run.retry" }
+    >,
+    candidate: OrchestrationV2Run,
+    projection: Pick<OrchestrationV2ThreadProjection, "thread" | "runs" | "messages" | "turnItems">,
+    { source, message }: Effect.Success<ReturnType<typeof continuationOrigin>>,
+  ) {
+    const scheduledTaskId = message?.scheduledTaskId;
+    if (scheduledTaskId === undefined) return null;
+    const task = yield* projectionStore
+      .getScheduledTaskRecoveryState(scheduledTaskId, source.requestedAt)
+      .pipe(
+        Effect.mapError(
+          (cause) => new OrchestratorProjectionError({ threadId: command.threadId, cause }),
+        ),
+      );
+    const now = yield* DateTime.now;
+    // Runs of one task overlap, so only what happened while this one was stopped makes it stale.
+    // Command projections omit system notices; the background-work-stopped one is on the run.
+    const stopNotices =
+      candidate.completedAt !== null && candidate.restartCancelledBackgroundWork?.length
+        ? yield* projectionStore
+            .getThreadRecords(command.threadId, ["turnItems"], {
+              turnItemRunIds: [candidate.id],
+              turnItemTypes: ["system_notice"],
+            })
+            .pipe(
+              Effect.map((records) => records.turnItems),
+              Effect.mapError(
+                (cause) => new OrchestratorProjectionError({ threadId: command.threadId, cause }),
+              ),
+            )
+        : [];
+    const stoppedMs = DateTime.toEpochMillis(
+      runStoppedAt(candidate, [...projection.turnItems, ...stopNotices]),
+    );
+    let notice: string | undefined;
+    if (task === null) notice = "Skipped: the scheduled task no longer exists.";
+    else if (task.lastRunAt !== null && Date.parse(task.lastRunAt) > stoppedMs) {
+      notice = `Skipped: a newer run of ${task.title} replaced this one.`;
+    } else {
+      let following = nextScheduledRunAt(
+        task.schedule,
+        DateTime.makeZonedUnsafe(task.scheduledFor ?? source.requestedAt, {
+          timeZone: DateTime.zoneMakeLocal(),
+        }),
+      );
+      while (following !== null && DateTime.toEpochMillis(following) <= stoppedMs)
+        following = nextScheduledRunAt(task.schedule, following);
+      if (following !== null && DateTime.toEpochMillis(now) >= DateTime.toEpochMillis(following))
+        notice = `Skipped: the run window for ${task.title} has ended.`;
+    }
+    // Only a scheduled chat's recovery is skipped here, so it settles as a finished agent-started chat.
+    return notice === undefined
+      ? null
+      : { notice, settledReason: "agent_started_complete" as const };
+  });
+
+  const skipStaleRecovery = Effect.fn("Orchestrator.skipStaleRecovery")(function* (
+    command: Extract<
+      OrchestrationV2Command,
+      { readonly type: "message.dispatch" | "prepared-run.retry" }
+    >,
+    sourceRunId: RunId,
+    projection: Pick<OrchestrationV2ThreadProjection, "thread" | "runs" | "messages" | "turnItems">,
+    events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+    effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
+  ) {
+    const candidate = projection.runs.find((run) => run.id === sourceRunId);
+    if (
+      candidate === undefined ||
+      projection.runs.some(
+        (run) => run.id !== sourceRunId && run.status !== "queued" && runRanAfter(run, candidate),
       )
-        return null;
-      if (
-        projection.thread.archivedAt !== null ||
-        projection.thread.deletedAt !== null ||
-        projection.thread.settledOverride === "settled"
-      ) {
-        yield* emit(
-          events,
-          command,
-        )({
-          type: "thread.metadata-updated",
-          threadId: command.threadId,
-          occurredAt: yield* DateTime.now,
-          payload: projection.thread,
-        });
-        return { cancelUnsettledEffects: undefined };
-      }
-      const scheduledSource = (
-        from: Pick<OrchestrationV2ThreadProjection, "runs" | "messages">,
-      ) => {
-        const source = continuationSource(candidate, from);
-        const message = from.messages.find((item) => item.id === source.userMessageId);
-        return message === undefined ? undefined : { source, message };
-      };
-      // A compacted read keeps only recent runs' messages; the continuations can start earlier.
-      const found =
-        scheduledSource(projection) ??
-        scheduledSource(yield* getProjectionWithPendingEvents(command.threadId, events));
-      if (found === undefined) return null;
-      const {
-        source,
-        message: { scheduledTaskId },
-      } = found;
-      if (scheduledTaskId === undefined) return null;
-      const task = yield* projectionStore
-        .getScheduledTaskRecoveryState(scheduledTaskId, source.requestedAt)
-        .pipe(
-          Effect.mapError(
-            (cause) => new OrchestratorProjectionError({ threadId: command.threadId, cause }),
-          ),
-        );
-      const now = yield* DateTime.now;
-      // Runs of one task overlap, so only what happened while this one was stopped makes it stale.
-      // Command projections omit system notices; the background-work-stopped one is on the run.
-      const stopNotices =
-        candidate.completedAt !== null && candidate.restartCancelledBackgroundWork?.length
-          ? yield* projectionStore
-              .getThreadRecords(command.threadId, ["turnItems"], {
-                turnItemRunIds: [candidate.id],
-                turnItemTypes: ["system_notice"],
-              })
-              .pipe(
-                Effect.map((records) => records.turnItems),
-                Effect.mapError(
-                  (cause) => new OrchestratorProjectionError({ threadId: command.threadId, cause }),
-                ),
-              )
-          : [];
-      const stoppedMs = DateTime.toEpochMillis(
-        runStoppedAt(candidate, [...projection.turnItems, ...stopNotices]),
-      );
-      let notice: string | undefined;
-      if (task === null) notice = "Skipped: the scheduled task no longer exists.";
-      else if (task.lastRunAt !== null && Date.parse(task.lastRunAt) > stoppedMs) {
-        notice = `Skipped: a newer run of ${task.title} replaced this one.`;
-      } else {
-        let following = nextScheduledRunAt(
-          task.schedule,
-          DateTime.makeZonedUnsafe(task.scheduledFor ?? source.requestedAt, {
-            timeZone: DateTime.zoneMakeLocal(),
-          }),
-        );
-        while (following !== null && DateTime.toEpochMillis(following) <= stoppedMs)
-          following = nextScheduledRunAt(task.schedule, following);
-        if (following !== null && DateTime.toEpochMillis(now) >= DateTime.toEpochMillis(following))
-          notice = `Skipped: the run window for ${task.title} has ended.`;
-      }
-      if (notice === undefined) return null;
-      const cancelUnsettledEffects = yield* dispatchThreadStop(
-        {
-          type: "thread.stop",
-          commandId: command.commandId,
-          threadId: command.threadId,
-          reason: notice,
-        },
-        events,
-        effects,
-      );
-      const queued = projection.runs.filter((run) => run.status === "queued");
-      if (queued.length > 0) {
-        // A bound task's next occurrence shares this chat; retire only the obsolete run.
-        if (candidate.status === "failed" || candidate.status === "interrupted") {
-          yield* emit(
-            events,
-            command,
-          )({
-            type: "run.updated",
-            threadId: command.threadId,
-            runId: candidate.id,
-            occurredAt: now,
-            payload: { ...candidate, status: "cancelled", completedAt: now },
-          });
-        }
-        for (const run of queued) {
-          const unattended = projection.messages.some(
-            (item) =>
-              item.id === run.userMessageId &&
-              (item.scheduledTaskId !== undefined || item.createdBy !== "user"),
-          );
-          yield* emit(
-            events,
-            command,
-          )({
-            type: "run.updated",
-            threadId: command.threadId,
-            runId: run.id,
-            occurredAt: now,
-            // The skip's Stop is not the user's: their messages keep the hold they had.
-            payload:
-              unattended && run.queueHeldByRepoCap !== true ? withQueueHold(run, false) : run,
-          });
-        }
-      }
-      const updated = yield* getProjectionWithPendingEvents(command.threadId, events);
-      yield* emit(
-        events,
-        command,
-      )({
-        type: "turn-item.updated",
-        threadId: command.threadId,
-        runId: sourceRunId,
-        occurredAt: now,
-        payload: {
-          id: scheduledRecoverySkipItemId(sourceRunId),
-          type: "system_notice",
-          threadId: command.threadId,
-          runId: sourceRunId,
-          nodeId: null,
-          providerThreadId: null,
-          providerTurnId: null,
-          nativeItemRef: null,
-          parentItemId: null,
-          ordinal: yield* nextTurnItemOrdinal(updated),
-          status: "completed",
-          title: notice,
-          message: notice,
-          startedAt: now,
-          completedAt: now,
-          updatedAt: now,
-        },
-      });
+    )
+      return null;
+    if (
+      projection.thread.archivedAt !== null ||
+      projection.thread.deletedAt !== null ||
+      projection.thread.settledOverride === "settled"
+    ) {
       yield* emit(
         events,
         command,
       )({
         type: "thread.metadata-updated",
         threadId: command.threadId,
-        occurredAt: now,
-        payload: {
-          ...updated.thread,
-          settledOverride: queued.length === 0 ? "settled" : null,
-          settledAt: queued.length === 0 ? now : null,
-          // Only a scheduled chat's recovery is skipped, so it settles as a finished agent-started chat.
-          settledReason: queued.length === 0 ? "agent_started_complete" : null,
-          unsettledAt: null,
-          pinnedAt: null,
-          pinOrderKey: null,
-          activeOrderKey: null,
-          snoozedUntil: null,
-          snoozedAt: null,
-          limitRecovery: null,
-          updatedAt: now,
-        },
+        occurredAt: yield* DateTime.now,
+        payload: projection.thread,
       });
-      return { cancelUnsettledEffects };
-    },
-  );
+      return { cancelUnsettledEffects: undefined };
+    }
+    const origin = yield* continuationOrigin(command.threadId, candidate, projection, events);
+    const delegateNotice = yield* abandonedDelegateNotice(
+      command.threadId,
+      candidate,
+      command.type === "message.dispatch" && command.restartContinuationOfRunId !== undefined,
+      projection,
+      origin,
+    );
+    const skip =
+      delegateNotice === null
+        ? yield* staleScheduledNotice(command, candidate, projection, origin)
+        : // A child whose parent moved on settles as one that handed its work back.
+          { notice: delegateNotice, settledReason: "delivered" as const };
+    if (skip === null) return null;
+    const { notice, settledReason } = skip;
+    const now = yield* DateTime.now;
+    const cancelUnsettledEffects = yield* dispatchThreadStop(
+      {
+        type: "thread.stop",
+        commandId: command.commandId,
+        threadId: command.threadId,
+        reason: notice,
+      },
+      events,
+      effects,
+    );
+    const queued = projection.runs.filter((run) => run.status === "queued");
+    if (queued.length > 0) {
+      // A bound task's next occurrence shares this chat; retire only the obsolete run.
+      if (candidate.status === "failed" || candidate.status === "interrupted") {
+        yield* emit(
+          events,
+          command,
+        )({
+          type: "run.updated",
+          threadId: command.threadId,
+          runId: candidate.id,
+          occurredAt: now,
+          payload: { ...candidate, status: "cancelled", completedAt: now },
+        });
+      }
+      for (const run of queued) {
+        const unattended = projection.messages.some(
+          (item) =>
+            item.id === run.userMessageId &&
+            (item.scheduledTaskId !== undefined || item.createdBy !== "user"),
+        );
+        yield* emit(
+          events,
+          command,
+        )({
+          type: "run.updated",
+          threadId: command.threadId,
+          runId: run.id,
+          occurredAt: now,
+          // The skip's Stop is not the user's: their messages keep the hold they had.
+          payload: unattended && run.queueHeldByRepoCap !== true ? withQueueHold(run, false) : run,
+        });
+      }
+    }
+    const updated = yield* getProjectionWithPendingEvents(command.threadId, events);
+    yield* emit(
+      events,
+      command,
+    )({
+      type: "turn-item.updated",
+      threadId: command.threadId,
+      runId: sourceRunId,
+      occurredAt: now,
+      payload: {
+        id: skippedRecoveryItemId(sourceRunId),
+        type: "system_notice",
+        threadId: command.threadId,
+        runId: sourceRunId,
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: yield* nextTurnItemOrdinal(updated),
+        status: "completed",
+        title: notice,
+        message: notice,
+        startedAt: now,
+        completedAt: now,
+        updatedAt: now,
+      },
+    });
+    yield* emit(
+      events,
+      command,
+    )({
+      type: "thread.metadata-updated",
+      threadId: command.threadId,
+      occurredAt: now,
+      payload: {
+        ...updated.thread,
+        settledOverride: queued.length === 0 ? "settled" : null,
+        settledAt: queued.length === 0 ? now : null,
+        settledReason: queued.length === 0 ? settledReason : null,
+        unsettledAt: null,
+        pinnedAt: null,
+        pinOrderKey: null,
+        activeOrderKey: null,
+        snoozedUntil: null,
+        snoozedAt: null,
+        limitRecovery: null,
+        updatedAt: now,
+      },
+    });
+    return { cancelUnsettledEffects };
+  });
+
   // Providers own native subagent conversations; messages cannot target them, and adapters ask questions on the parent.
   const refuseNativeSubagentMessage = Effect.fnUntraced(function* (
     command: Pick<OrchestrationV2Command, "commandId"> & {
@@ -9476,7 +9552,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       command.restartContinuationOfRunId;
     const continuationSourceRunId = command.manualContinuationOfRunId ?? automaticSourceRunId;
     if (automaticSourceRunId !== undefined) {
-      const skipped = yield* skipStaleScheduledRecovery(
+      const skipped = yield* skipStaleRecovery(
         command,
         automaticSourceRunId,
         projection,
@@ -9501,12 +9577,30 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       command.dispatchMode.targetRunId === command.manualContinuationOfRunId;
     if (command.manualContinuationOfRunId !== undefined) {
       const source = projection.runs.find((run) => run.id === command.manualContinuationOfRunId);
+      // Another agent, such as a recovery sweep, must not redo work the delegate's parent moved past.
+      const resumesForOtherAgent =
+        automaticSourceRunId === undefined &&
+        isDelegatedAppThread(projection.thread) &&
+        command.createdBy !== "user" &&
+        command.senderThreadId !== undefined &&
+        command.senderThreadId !== projection.thread.lineage.parentThreadId;
+      const abandoned =
+        resumesForOtherAgent && source !== undefined
+          ? yield* abandonedDelegateNotice(
+              command.threadId,
+              source,
+              false,
+              projection,
+              yield* continuationOrigin(command.threadId, source, projection, events),
+            )
+          : null;
       const stopped = latestRootProviderFailure(source ?? null, projection.turnItems);
       const resumesStoppedRun =
         command.dispatchMode.type === "start_immediately" &&
         (source?.status === "interrupted" || isContinuableFailure(stopped));
       if (
         source === undefined ||
+        abandoned !== null ||
         !(resumesStoppedRun || (recoversRunningRun && source.status === "running")) ||
         (recoversRunningRun && command.guestMessageId !== undefined) ||
         latestExecutedRun(projection.runs)?.id !== source.id ||
@@ -16476,7 +16570,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       !cutByRestart(run, runItems) ||
       runItems.some(
         (item) =>
-          item.type === "run_interrupt_request" || item.id === scheduledRecoverySkipItemId(run.id),
+          item.type === "run_interrupt_request" || item.id === skippedRecoveryItemId(run.id),
       ) ||
       !canRerunUndelivered(projection, run) ||
       (!prepare && rootNode.checkpointScopeId === null)
@@ -20030,7 +20124,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ["runs", "messages", "turnItems"],
             { turnItemRunIds: [command.runId], turnItemTypes: ["error"] },
           );
-          const skipped = yield* skipStaleScheduledRecovery(
+          const skipped = yield* skipStaleRecovery(
             command,
             command.runId,
             projection,
