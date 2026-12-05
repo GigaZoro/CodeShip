@@ -153,7 +153,7 @@ and verifies the unsigned Linux (AppImage and deb) and Windows (nsis) apps as a 
 so a file a package target adds to the app fails the landing instead of the release.
 [desktop-package-changes.cjs](../../.github/scripts/desktop-package-changes.cjs) lists what counts as
 packaging; a Windows host dispatches the pre-push run only for those changes. The workflow also runs
-by itself on other branch pushes and on pull requests from forks.
+by itself on other branch pushes, apart from the landing's own refs, and on pull requests from forks.
 After landing, the ship skill and the upstream sync run
 `node .github/scripts/windows-check.cjs <commit>`, which waits for that commit's windows-check-fork.yml
 run and exits 3 with its failures when it does not pass. Without a token GitHub shows no runs of a private fork, so

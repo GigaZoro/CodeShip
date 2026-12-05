@@ -4,6 +4,9 @@ export function pushChecked(options: {
   head: string;
 }): Promise<boolean>;
 export function macAwakeMs(): number;
+export const CANDIDATE_REF: string;
+export const STAGING_REF_PREFIX: string;
+export const WIN_CHECK_REF_PREFIX: string;
 export const SYNC_LEASE_REF: string;
 export const SYNC_LEASE_TTL_MS: number;
 export function claimSyncLease(options: {

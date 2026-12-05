@@ -6,12 +6,13 @@ name: Desktop package check (fork)
 # own calls without `secrets`; scripts/desktop-package-workflow.test.ts keeps them that way.
 #
 # windows-check-fork.yml calls it, so the landing waits for it and every push to main runs it again. Other branch
-# pushes and pull requests from forks run it directly. desktop-package-changes.cjs decides whether anything builds.
+# pushes and pull requests from forks run it directly, but not the landing's own refs, which that call covers.
+# desktop-package-changes.cjs decides whether anything builds.
 # GitHub-hosted runners cost nothing for a public repository.
 
 on:
   push:
-    branches-ignore: [main, "landing-win-check/**"]
+    branches-ignore: [main, "landing-*/**"]
   pull_request:
   workflow_call:
     inputs:
