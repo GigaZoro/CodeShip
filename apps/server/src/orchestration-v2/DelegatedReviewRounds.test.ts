@@ -27,7 +27,6 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import type * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
-import * as TestClock from "effect/testing/TestClock";
 import type * as SqlClient from "effect/sql/SqlClient";
 import type { MigrationError } from "effect/sql/Migrator";
 import type { SqlError } from "effect/sql/SqlError";
@@ -127,7 +126,6 @@ const endReviewerRun = (
   key: string,
   ordinal: number,
   status: "running" | "completed" | "failed" | "interrupted" | "rolled_back",
-  completedAt?: DateTime.Utc,
 ) =>
   Effect.gen(function* () {
     const threadId = (yield* taskFor(parent, key)).childThreadId!;
@@ -158,7 +156,7 @@ const endReviewerRun = (
               ...run,
               status,
               startedAt: run.startedAt ?? now,
-              completedAt: status === "running" ? null : (completedAt ?? now),
+              completedAt: status === "running" ? null : now,
             },
           },
         ],
@@ -328,6 +326,42 @@ const submitOutput = (
           runId: runs.find((run) => run.ordinal === ordinal)!.id,
           value,
         });
+      }),
+    );
+  });
+
+/** A local reviewer's first run ends, then takes a result, before the parent reads either. */
+const completeThenSubmit = (parent: Parent, key: string, value: Readonly<Record<string, string>>) =>
+  Effect.gen(function* () {
+    const threadId = (yield* taskFor(parent, key)).childThreadId!;
+    const { runs } = yield* Orchestrator.OrchestratorV2.use((orchestrator) =>
+      orchestrator.getThreadProjection(threadId),
+    );
+    const run = runs[0]!;
+    const now = yield* DateTime.now;
+    const place = {
+      threadId,
+      runId: run.id,
+      providerInstanceId: run.providerInstanceId,
+      occurredAt: now,
+    };
+    yield* EventSink.EventSinkV2.use((sink) =>
+      sink.write({
+        commandId: CommandId.make(`command:complete-then-submit:${key}`),
+        events: [
+          {
+            ...place,
+            id: EventId.make(`event:complete-then-submit:${key}`),
+            type: "run.updated",
+            payload: { ...run, status: "completed", startedAt: now, completedAt: now },
+          },
+          {
+            ...place,
+            id: EventId.make(`event:submit-after-complete:${key}`),
+            type: "run.output-submitted",
+            payload: { runId: run.id, output: { value, submittedAt: DateTime.formatIso(now) } },
+          },
+        ],
       }),
     );
   });
@@ -626,11 +660,9 @@ it.layer(layerFor(SqlitePersistence.layerMemory))("delegated review rounds", (it
       const parent = yield* seedLiveParent("review-record-late");
       const head = "2".repeat(40);
       yield* requestLocalReview(parent, "late", { head });
-      const completedAt = yield* DateTime.now;
-      yield* TestClock.adjust("1 second");
-      // The run ended before the submission was handled, and the parent had not recorded it yet.
-      yield* submitOutput(parent, "late", { verdict: "approved" });
-      yield* endReviewerRun(parent, "late", 1, "completed", completedAt);
+      // Committed together at one instant: only their order says the run had already ended, and
+      // the parent reads after both.
+      yield* completeThenSubmit(parent, "late", { verdict: "approved" });
       yield* Orchestrator.OrchestratorV2.use((orchestrator) => orchestrator.recoverDelegatedTasks);
 
       assert.deepEqual(

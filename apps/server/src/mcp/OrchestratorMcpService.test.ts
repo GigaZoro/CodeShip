@@ -5140,26 +5140,38 @@ describe("OrchestratorMcpService provider resolution", () => {
     { before: "submitted no verdict", verdict: "unstated" as const, answers: false },
     { before: "recorded an approval", verdict: "approved" as const, answers: true },
     { before: "recorded changes", verdict: "changes_required" as const, answers: true },
+    // A re-planned part starts fresh: an approval of the part before it answers nothing in it.
+    { before: "left no record in a re-planned part", verdict: undefined, answers: false, part: 2 },
+    { before: "failed in a re-planned part", status: "failed", answers: false, part: 2 },
   ])(
     "a review that can be recorded builds only on a recorded round: one that $before",
-    ({ verdict, answers }) =>
+    ({ verdict, answers, part = 1, status = "completed" }) =>
       Effect.gen(function* () {
         const head = "a".repeat(40);
         const earlier = "e".repeat(40);
         const base = "b".repeat(40);
-        const reviewedAt = (commit: string) => ({
-          id: NodeId.make("node:earlier-review"),
+        const round = (
+          inPart: number,
+          ended: string,
+          commit: string,
+          recorded: typeof verdict,
+        ) => ({
+          id: NodeId.make(`node:earlier-review:${inPart}`),
           origin: "app_owned",
-          status: "completed",
+          status: ended,
           childThreadId,
           review: {
-            part: 1,
+            part: inPart,
             round: 1,
             head: commit,
             subject: { head: commit },
-            ...(verdict === undefined ? {} : { outcome: { verdict } }),
+            ...(recorded === undefined ? {} : { outcome: { verdict: recorded } }),
           },
         });
+        const reviewedAt = (commit: string) => [
+          ...(part === 1 ? [] : [round(1, "completed", commit, "approved")]),
+          round(part, status, commit, verdict),
+        ];
         const answered: Record<string, string> = {
           "rev-parse HEAD": head,
           [`merge-base ${earlier} ${head}`]: earlier,
@@ -5167,7 +5179,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           [`cherry ${head} ${earlier} ${earlier}`]: "",
           [`cherry ${earlier} ${head} ${base}`]: `+ ${head}`,
         };
-        const tasks = yield* Ref.make<ReadonlyArray<Record<string, unknown>>>([reviewedAt(head)]);
+        const tasks = yield* Ref.make<ReadonlyArray<Record<string, unknown>>>(reviewedAt(head));
         const dispatched = yield* Ref.make<ReadonlyArray<OrchestrationV2ServerCommand>>([]);
         yield* Effect.gen(function* () {
           const service = yield* OrchestratorMcpService.OrchestratorMcpService;
@@ -5185,7 +5197,7 @@ describe("OrchestratorMcpService provider resolution", () => {
             Effect.catch((error) => Effect.succeed(error.code)),
           );
           assert.equal(same, answers ? "review_unchanged" : "started");
-          yield* Ref.set(tasks, [reviewedAt(earlier)]);
+          yield* Ref.set(tasks, reviewedAt(earlier));
           yield* review("next-commit");
           const command = (yield* Ref.get(dispatched)).at(-1);
           assert.equal(command?.type, "delegated_task.request");

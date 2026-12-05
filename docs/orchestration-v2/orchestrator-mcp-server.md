@@ -77,8 +77,9 @@ refused with `review_unchanged` and starts no reviewer or round. When only part 
 change is new, the reviewer's brief names the delta since the reviewed commit. The check
 does not prove CI is green on the commit. A review run in its own worktree here, which can
 [leave a record](#t3_review_records), compares only with rounds whose record says `approved`
-or `changes_required`: after a round that recorded nothing, `blocked` or `unstated`, it may
-review the same commit again and is asked for the whole change.
+or `changes_required`. A round that recorded nothing, `blocked` or `unstated` is passed over:
+the comparison is with the latest recorded round of the same part, and with none the whole
+change is reviewed, the same commit included.
 A round is
 answered once a run in one of its reviewers' threads completes; a failed or
 cancelled reviewer leaves it open for a retry, and follow-up work in a
@@ -109,8 +110,8 @@ the delegation tool can pin that commit: a client's command cannot.
 
 The verdict is data, never read from the report: the server asks a pinned reviewer's run for
 `approved`, `changes_required` or `blocked` through `t3_submit_output`. A run that completes without
-submitting is recorded as `unstated`, which approves nothing, and a submission made after it
-completed does not count. Review rounds do not read the verdict yet: a `blocked` reviewer still answers its round.
+submitting is recorded as `unstated`, which approves nothing, and a submission that reaches
+the completed run does not count. Review rounds do not read the verdict yet: a `blocked` reviewer still answers its round.
 `t3_review_records` lists a project's records, newest first, by `branch` and/or `head` (`projectId`
 defaults to the caller's, `limit` 1 to 100, default 20). A consumer that must not approve more than
 was reviewed also compares `base` or `tree`.

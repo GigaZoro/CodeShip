@@ -1028,6 +1028,8 @@ export const OrchestrationV2RunOutput = Schema.Struct({
   value: Schema.Json,
   // A string, not a DateTime: the run's JSON form only converts its own top-level dates.
   submittedAt: IsoDateTime,
+  /** Set by the server's projection when the run had already completed: event order, not clocks. */
+  afterRunEnded: Schema.optional(Schema.Boolean),
 });
 export type OrchestrationV2RunOutput = typeof OrchestrationV2RunOutput.Type;
 

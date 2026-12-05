@@ -58,6 +58,7 @@ import {
   type OrchestrationV2ProviderTurn,
   OrchestrationV2ProviderTurnJson as OrchestrationV2ProviderTurnJsonSchema,
   type OrchestrationV2Run,
+  type OrchestrationV2RunOutput,
   OrchestrationV2RunAttemptJson as OrchestrationV2RunAttemptJsonSchema,
   OrchestrationV2RunJson as OrchestrationV2RunJsonSchema,
   type OrchestrationV2RuntimeRequest,
@@ -1406,6 +1407,14 @@ function upsertProviderTurn(
   });
 }
 
+/** A result as the run holds it: marked when it reached a run that had already completed. */
+function runOutputAfter(
+  status: OrchestrationV2Run["status"],
+  output: OrchestrationV2RunOutput,
+): OrchestrationV2RunOutput {
+  return status === "completed" ? { ...output, afterRunEnded: true } : output;
+}
+
 function preserveRunRecordedFields(
   current: OrchestrationV2Run | undefined,
   next: OrchestrationV2Run,
@@ -1582,7 +1591,9 @@ export function applyToProjection(
       return {
         ...base,
         runs: base.runs.map((run) =>
-          run.id === event.payload.runId ? { ...run, output: event.payload.output } : run,
+          run.id === event.payload.runId
+            ? { ...run, output: runOutputAfter(run.status, event.payload.output) }
+            : run,
         ),
       };
     case "run-attempt.created":
@@ -3351,10 +3362,20 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             }
             case "run.output-submitted": {
               // Only this field changes, so a concurrent lifecycle write is never regressed.
-              const outputJson = yield* encodeRunOutput(event.payload.output);
+              const outputJson = yield* encodeRunOutput(
+                runOutputAfter("running", event.payload.output),
+              );
+              const lateJson = yield* encodeRunOutput(
+                runOutputAfter("completed", event.payload.output),
+              );
               yield* sql`
               UPDATE orchestration_v2_projection_runs
-              SET payload_json = json_set(payload_json, '$.output', json(${outputJson}))
+              SET payload_json = json_set(
+                payload_json,
+                '$.output',
+                json(CASE json_extract(payload_json, '$.status')
+                  WHEN 'completed' THEN ${lateJson} ELSE ${outputJson} END)
+              )
               WHERE run_id = ${event.payload.runId} AND thread_id = ${event.threadId}
             `;
               break;

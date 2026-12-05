@@ -19434,7 +19434,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...thread,
         // This command's own run changes are not stored yet.
         runs: [...thread.runs, ...childControls.runs, childRun],
-        answeringRun: childRun,
+        submitted: childRun.output,
         // The run that answered, which a failover can move off the account the task asked for.
         reviewer: {
           driver:

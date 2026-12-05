@@ -37,8 +37,8 @@ export interface ReviewAnswer {
   readonly runtimeRequests: ReadonlyArray<
     Pick<OrchestrationV2RuntimeRequest, "answers" | "feedback">
   >;
-  /** The run the task ends on, with what it gave `t3_submit_output`. */
-  readonly answeringRun: Pick<OrchestrationV2Run, "output" | "completedAt">;
+  /** What the run the task ends on gave `t3_submit_output`. */
+  readonly submitted: OrchestrationV2Run["output"];
   readonly reviewer: OrchestrationV2ReviewOutcome["reviewer"];
 }
 
@@ -61,17 +61,6 @@ function answeredInOneTurn(task: OrchestrationV2Subagent, answer: ReviewAnswer):
       (request) => request.answers === undefined && request.feedback === undefined,
     )
   );
-}
-
-/**
- * What the run submitted while it was running. A submission still on its way when the run ends is
- * accepted by the run, but whether the parent sees it depends on timing, so it is never a verdict.
- */
-function submittedInTime({ output, completedAt }: ReviewAnswer["answeringRun"]): unknown {
-  if (output === undefined || completedAt === null) return undefined;
-  return Date.parse(output.submittedAt) <= DateTime.toEpochMillis(completedAt)
-    ? output.value
-    : undefined;
 }
 
 /**
@@ -101,7 +90,10 @@ export function withReviewOutcome(
   ) {
     return { ...task, review };
   }
-  const verdict = Option.match(decodeSubmission(submittedInTime(answer.answeringRun)), {
+  // A result that reached the completed run may or may not be there when the parent reads it.
+  const { submitted } = answer;
+  const inTime = submitted?.afterRunEnded === true ? undefined : submitted?.value;
+  const verdict = Option.match(decodeSubmission(inTime), {
     onNone: () => "unstated" as const,
     onSome: (submission) => submission.verdict,
   });

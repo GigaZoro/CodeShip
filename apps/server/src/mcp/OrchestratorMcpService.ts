@@ -5030,23 +5030,23 @@ const make = Effect.gen(function* () {
             if (checkout === undefined) return undefined;
             const { head } = checkout;
             // A review of a new part starts fresh, so only a later round of the same part compares.
-            const previous =
+            const tasks =
               review.newPartReason !== undefined
-                ? undefined
+                ? []
                 : (yield* threadManagement
                     .getThreadRecords(scope.thread.threadId, ["subagents"])
-                    .pipe(Effect.mapError(threadManagementFailure))).subagents
-                    .filter(
-                      (task) =>
-                        task.review?.head !== undefined &&
-                        task.status === "completed" &&
-                        (!canBeRecorded || hasRecordedVerdict(task)),
-                    )
-                    .toSorted(
-                      (a, b) =>
-                        (b.review?.part ?? 0) - (a.review?.part ?? 0) ||
-                        (b.review?.round ?? 0) - (a.review?.round ?? 0),
-                    )[0];
+                    .pipe(Effect.mapError(threadManagementFailure))).subagents;
+            // The current part counts every review, so one with nothing to compare stays fresh.
+            const part = Math.max(0, ...tasks.map((task) => task.review?.part ?? 0));
+            const previous = tasks
+              .filter(
+                (task) =>
+                  task.review?.part === part &&
+                  task.review.head !== undefined &&
+                  task.status === "completed" &&
+                  (!canBeRecorded || hasRecordedVerdict(task)),
+              )
+              .toSorted((a, b) => (b.review?.round ?? 0) - (a.review?.round ?? 0))[0];
             if (previous?.review?.head === undefined) return { checkout, previous: undefined };
             const decision =
               baseRef === undefined
