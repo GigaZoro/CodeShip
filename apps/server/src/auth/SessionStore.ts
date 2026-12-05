@@ -67,7 +67,19 @@ export interface VerifiedSession {
   readonly peerLink?: true;
   /** The environment that peer link declared it signs in from. */
   readonly peerEnvironmentId?: EnvironmentId;
+  /** A peer link token a release before v2026.1202.4 signed; good only for its upgrade. */
+  readonly legacyPeerLink?: true;
 }
+
+export type LegacyPeerLinkSession = VerifiedSession & {
+  readonly peerLink: true;
+  readonly legacyPeerLink: true;
+};
+
+export const isLegacyPeerLinkSession = (
+  session: VerifiedSession,
+): session is LegacyPeerLinkSession =>
+  session.peerLink === true && session.legacyPeerLink === true;
 
 export interface VerifiedWebSocketTicket extends VerifiedSession {
   readonly audience?: AuthWebSocketTicketUse;
@@ -156,6 +168,17 @@ export class SessionTokenRevokedError extends Schema.TaggedError<SessionTokenRev
 ) {
   override get message(): string {
     return "Session token revoked.";
+  }
+}
+
+export class PeerLinkTokenOutdatedError extends Schema.TaggedError<PeerLinkTokenOutdatedError>()(
+  "PeerLinkTokenOutdatedError",
+  {
+    sessionId: AuthSessionId,
+  },
+) {
+  override get message(): string {
+    return "Peer link token predates the current format; it is accepted only to renew it.";
   }
 }
 
@@ -257,6 +280,7 @@ export const SessionCredentialInvalidError = Schema.Union([
   UnknownSessionTokenError,
   SessionTokenRevokedError,
   SessionTokenNotRenewableError,
+  PeerLinkTokenOutdatedError,
   InvalidSessionExpirationClaimError,
   MalformedWebSocketTokenError,
   InvalidWebSocketTokenSignatureError,
@@ -447,7 +471,22 @@ export class SessionStore extends Context.Service<
       session: VerifiedSession & { readonly peerLink: true },
       expiresAt: DateTime.Utc,
     ) => Effect.Effect<string, SessionCredentialInternalError>;
-    readonly verify: (token: string) => Effect.Effect<VerifiedSession, SessionCredentialError>;
+    /**
+     * Refuses a peer link token a release before v2026.1202.4 signed with
+     * `PeerLinkTokenOutdatedError`, unless `acceptLegacyPeerLink` admits it for its upgrade.
+     */
+    readonly verify: (
+      token: string,
+      options?: { readonly acceptLegacyPeerLink?: boolean },
+    ) => Effect.Effect<VerifiedSession, SessionCredentialError>;
+    /**
+     * Trades a legacy peer link's session for a current one that holds its deadline, revoking the
+     * legacy session in the same transaction. Fails when that session was already revoked or expired.
+     */
+    readonly upgradeLegacyPeerLink: (
+      session: LegacyPeerLinkSession,
+      ttl: Duration.Duration,
+    ) => Effect.Effect<IssuedSession, SessionCredentialError>;
     /**
      * Moves a live session's expiry to `expiresAt` unless it is already within `step` of it, and
      * returns the expiry it now has. None when it is revoked, expired or missing.
@@ -502,6 +541,8 @@ export class SessionStore extends Context.Service<
   }
 >()("t3/auth/SessionStore") {}
 
+type IssueInput = NonNullable<Parameters<SessionStore["Service"]["issue"]>[0]>;
+
 const SIGNING_SECRET_NAME = "server-signing-key";
 const DEFAULT_SESSION_TTL = Duration.days(30);
 const DEFAULT_WEBSOCKET_TOKEN_TTL = Duration.minutes(5);
@@ -509,6 +550,8 @@ const DEFAULT_WEBSOCKET_TOKEN_TTL = Duration.minutes(5);
 // Older peer exchanges created unrelated session IDs and left the previous sessions live.
 // The new format identifies grants whose bearers all share one revocable session.
 const PEER_LINK_CLAIM_VERSION = 2;
+// Releases before v2026.1202.4 signed it; such a token only upgrades to the current format.
+const LEGACY_PEER_LINK_CLAIM_VERSION = 1;
 const SessionClaims = Schema.Struct({
   v: Schema.Literals([1, 2]),
   kind: Schema.Literal("session"),
@@ -519,7 +562,9 @@ const SessionClaims = Schema.Struct({
   jkt: Schema.optionalKey(Schema.String),
   rtc: Schema.optionalKey(RuntimeMode),
   /** Signed, so a client cannot shed its peer link's limits. */
-  plk: Schema.optionalKey(Schema.Literal(PEER_LINK_CLAIM_VERSION)),
+  plk: Schema.optionalKey(
+    Schema.Literals([LEGACY_PEER_LINK_CLAIM_VERSION, PEER_LINK_CLAIM_VERSION]),
+  ),
   /** Signed with the rest, so a link cannot change which environment it signed in from. */
   ple: Schema.optionalKey(EnvironmentId),
   /** Signed, so only sessions issued as renewable can renew. */
@@ -769,8 +814,10 @@ const make = Effect.gen(function* () {
       exp: expiresAt.epochMilliseconds,
     });
   });
-  const issue: SessionStore["Service"]["issue"] = Effect.fn("SessionStore.issue")(
-    function* (input) {
+  /** None only for `onlyIfReplaced`, when `replaceSessionId` was no longer live to revoke. */
+  const issueSession = Effect.fnUntraced(function* (
+    input: IssueInput & { readonly onlyIfReplaced?: true },
+  ) {
       const sessionId = AuthSessionId.make(
         yield* random
           .uuidV4()
@@ -778,31 +825,31 @@ const make = Effect.gen(function* () {
       );
       const issuedAt = yield* DateTime.now;
       const expiresAt = DateTime.add(issuedAt, {
-        milliseconds: Duration.toMillis(input?.ttl ?? DEFAULT_SESSION_TTL),
+        milliseconds: Duration.toMillis(input.ttl ?? DEFAULT_SESSION_TTL),
       });
-      const sessionExpiresAt = input?.renewalWindow
+      const sessionExpiresAt = input.renewalWindow
         ? DateTime.add(issuedAt, { milliseconds: Duration.toMillis(input.renewalWindow) })
         : expiresAt;
       const claims: SessionClaims = {
         v: 1,
         kind: "session",
         sid: sessionId,
-        sub: input?.subject ?? "browser",
-        scopes: input?.scopes ?? AuthStandardClientScopes,
-        method: input?.method ?? "browser-session-cookie",
-        ...(input?.proofKeyThumbprint ? { jkt: input.proofKeyThumbprint } : {}),
-        ...(input?.runtimeModeCeiling ? { rtc: input.runtimeModeCeiling } : {}),
-        ...(input?.peerLink === true ? { plk: PEER_LINK_CLAIM_VERSION } : {}),
-        ...(input?.peerLink === true && input.peerEnvironmentId !== undefined
+        sub: input.subject ?? "browser",
+        scopes: input.scopes ?? AuthStandardClientScopes,
+        method: input.method ?? "browser-session-cookie",
+        ...(input.proofKeyThumbprint ? { jkt: input.proofKeyThumbprint } : {}),
+        ...(input.runtimeModeCeiling ? { rtc: input.runtimeModeCeiling } : {}),
+        ...(input.peerLink === true ? { plk: PEER_LINK_CLAIM_VERSION } : {}),
+        ...(input.peerLink === true && input.peerEnvironmentId !== undefined
           ? { ple: input.peerEnvironmentId }
           : {}),
-        ...(input?.renewalWindow ? { rnw: 1 as const } : {}),
+        ...(input.renewalWindow ? { rnw: 1 as const } : {}),
         iat: issuedAt.epochMilliseconds,
         exp: expiresAt.epochMilliseconds,
       };
 
       const token = yield* signClaims(claims);
-      const client = input?.client ?? createDefaultClientMetadata();
+      const client = input.client ?? createDefaultClientMetadata();
       const sessionRecord = {
         sessionId,
         subject: claims.sub,
@@ -821,16 +868,20 @@ const make = Effect.gen(function* () {
         ...(claims.jkt ? { proofKeyThumbprint: claims.jkt } : {}),
       } satisfies AuthSessions.CreateAuthSessionInput;
       const replacedSessionIds = yield* (
-        input?.replaceSessionId !== undefined || input?.replaceActiveForSubjectAndMethod
+        input.replaceSessionId !== undefined || input.replaceActiveForSubjectAndMethod
           ? authSessions.createReplacingActive({
               session: sessionRecord,
               revokedAt: issuedAt,
               ...(input.replaceSessionId !== undefined
                 ? { replaceSessionId: input.replaceSessionId }
                 : {}),
+              ...(input.onlyIfReplaced ? { onlyIfReplaced: true } : {}),
             })
           : authSessions.create(sessionRecord).pipe(Effect.as([] as ReadonlyArray<AuthSessionId>))
       ).pipe(Effect.mapError((cause) => new SessionCredentialIssueError({ sessionId, cause })));
+      if (input.onlyIfReplaced && replacedSessionIds.length === 0) {
+        return Option.none<IssuedSession>();
+      }
       if (claims.jkt) latestSessionByProofKey.set(claims.jkt, sessionId);
       if (replacedSessionIds.length > 0) {
         yield* Ref.update(connectedSessionsRef, (current) => {
@@ -859,7 +910,7 @@ const make = Effect.gen(function* () {
         }),
       );
 
-      return {
+      return Option.some<IssuedSession>({
         sessionId,
         token,
         method: claims.method,
@@ -867,12 +918,17 @@ const make = Effect.gen(function* () {
         expiresAt: expiresAt,
         scopes: claims.scopes,
         ...(claims.jkt ? { proofKeyThumbprint: claims.jkt } : {}),
-      } satisfies IssuedSession;
+      });
+  });
+  const issue: SessionStore["Service"]["issue"] = Effect.fn("SessionStore.issue")(
+    function* (input) {
+      // Without `onlyIfReplaced` the session is always created.
+      return Option.getOrThrow(yield* issueSession(input ?? {}));
     },
   );
 
   const verify: SessionStore["Service"]["verify"] = Effect.fn("SessionStore.verify")(
-    function* (token) {
+    function* (token, options) {
       if (devAuth?.matches(token)) {
         const row = yield* authSessions
           .getById({ sessionId: devAuth.sessionId })
@@ -967,6 +1023,11 @@ const make = Effect.gen(function* () {
           observedAt,
         });
       }
+      // Checked only once the token is otherwise good, so only a live link hears it should renew.
+      const legacyPeerLink = claims.plk === LEGACY_PEER_LINK_CLAIM_VERSION;
+      if (legacyPeerLink && options?.acceptLegacyPeerLink !== true) {
+        return yield* new PeerLinkTokenOutdatedError({ sessionId: claims.sid });
+      }
 
       return {
         sessionId: claims.sid,
@@ -978,13 +1039,43 @@ const make = Effect.gen(function* () {
         scopes: row.value.scopes,
         ...(claims.jkt ? { proofKeyThumbprint: claims.jkt } : {}),
         ...(claims.rtc ? { runtimeModeCeiling: claims.rtc } : {}),
-        ...(claims.plk === PEER_LINK_CLAIM_VERSION ? { peerLink: true as const } : {}),
-        ...(claims.plk === PEER_LINK_CLAIM_VERSION && claims.ple !== undefined
+        ...(claims.plk === undefined ? {} : { peerLink: true as const }),
+        ...(legacyPeerLink ? { legacyPeerLink: true as const } : {}),
+        ...(claims.plk !== undefined && claims.ple !== undefined
           ? { peerEnvironmentId: claims.ple }
           : {}),
       } satisfies VerifiedSession;
     },
   );
+
+  const upgradeLegacyPeerLink: SessionStore["Service"]["upgradeLegacyPeerLink"] = Effect.fn(
+    "SessionStore.upgradeLegacyPeerLink",
+  )(function* (session, ttl) {
+    const upgraded = yield* issueSession({
+      ttl,
+      subject: session.subject,
+      method: session.method,
+      scopes: session.scopes,
+      client: session.client,
+      ...(session.proofKeyThumbprint === undefined
+        ? {}
+        : { proofKeyThumbprint: session.proofKeyThumbprint }),
+      ...(session.runtimeModeCeiling === undefined
+        ? {}
+        : { runtimeModeCeiling: session.runtimeModeCeiling }),
+      peerLink: true,
+      ...(session.peerEnvironmentId === undefined
+        ? {}
+        : { peerEnvironmentId: session.peerEnvironmentId }),
+      replaceSessionId: session.sessionId,
+      // Two exchanges of one legacy token must not both leave a live session behind.
+      onlyIfReplaced: true,
+    });
+    if (Option.isNone(upgraded)) {
+      return yield* new UnknownSessionTokenError({ sessionId: session.sessionId });
+    }
+    return upgraded.value;
+  });
 
   const extend: SessionStore["Service"]["extend"] = Effect.fn("SessionStore.extend")(
     function* (sessionId, expiresAt, step) {
@@ -1444,6 +1535,7 @@ const make = Effect.gen(function* () {
     legacyCookieName,
     issue,
     reissuePeerLinkToken,
+    upgradeLegacyPeerLink,
     renew,
     extend,
     verify,

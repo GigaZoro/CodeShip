@@ -2,7 +2,10 @@ import { AuthSessionId, type RunId, ThreadId } from "@t3tools/contracts/baseSche
 import { DeviceToolError } from "@t3tools/contracts/device";
 import { OrchestrationV2LinkedSender } from "@t3tools/contracts/orchestrationV2";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
-import { LINKED_ENVIRONMENTS_SETTINGS_PATH } from "@t3tools/contracts/peerLink";
+import {
+  LINKED_ENVIRONMENTS_SETTINGS_PATH,
+  PEER_LINK_FORMAT_OUTDATED,
+} from "@t3tools/contracts/peerLink";
 import { PreviewAutomationError } from "@t3tools/contracts/previewAutomation";
 import { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import * as Cache from "effect/Cache";
@@ -131,6 +134,7 @@ const unauthorized = (input: {
   readonly request: HttpServerRequest.HttpServerRequest;
   readonly presentedToken: boolean;
   readonly offerOAuth: boolean;
+  readonly outdatedPeerLink?: boolean;
 }) => {
   const metadataUrl = input.offerOAuth
     ? Option.getOrUndefined(mcpResourceMetadataUrl(input.request))
@@ -145,10 +149,16 @@ const unauthorized = (input: {
     .filter((part) => part.length > 0)
     .join(" ");
   return HttpServerResponse.jsonUnsafe(
-    {
-      error: "invalid_mcp_credential",
-      message: "A valid T3.CodeShip MCP credential is required.",
-    },
+    input.outdatedPeerLink === true
+      ? {
+          error: PEER_LINK_FORMAT_OUTDATED,
+          message:
+            "This link was made before T3.CodeShip v2026.1202.4. Renew it with the token exchange, then call again.",
+        }
+      : {
+          error: "invalid_mcp_credential",
+          message: "A valid T3.CodeShip MCP credential is required.",
+        },
     {
       status: 401,
       headers: {
@@ -162,9 +172,12 @@ const unauthorized = (input: {
 export class McpClientAuthenticator extends Context.Service<
   McpClientAuthenticator,
   {
+    /** Undefined for an unusable credential; the code for a peer link that must renew first. */
     readonly authenticate: (
       request: HttpServerRequest.HttpServerRequest,
-    ) => Effect.Effect<McpInvocationContext.McpInvocationScope | undefined>;
+    ) => Effect.Effect<
+      McpInvocationContext.McpInvocationScope | typeof PEER_LINK_FORMAT_OUTDATED | undefined
+    >;
   }
 >()("t3/mcp/McpHttpServer/McpClientAuthenticator") {}
 
@@ -367,6 +380,10 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
       (Option.isSome(clients) && token.length > 0
         ? yield* clients.value.authenticate(request)
         : undefined);
+    if (invocation === PEER_LINK_FORMAT_OUTDATED) {
+      yield* Effect.logInfo("asked a linked environment to renew its link before calling");
+      return unauthorized({ request, presentedToken: true, offerOAuth: false, outdatedPeerLink: true });
+    }
     // A restricted reviewer's credential works only on its own endpoint, never here.
     if (!invocation || invocation.capabilities.has("review-assignment")) {
       yield* Effect.logWarning("rejected MCP request with an unusable credential", {

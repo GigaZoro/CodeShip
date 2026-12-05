@@ -11,6 +11,7 @@ import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
@@ -25,6 +26,8 @@ import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as AuthHttp from "../auth/http.ts";
 import * as McpOAuth from "../auth/McpOAuth.ts";
 import * as McpOAuthHttp from "../auth/mcpOAuthHttp.ts";
+import * as PayloadSigner from "../auth/PayloadSigner.ts";
+import { base64UrlDecodeUtf8, base64UrlEncode } from "../auth/utils.ts";
 import type * as SqlClient from "effect/sql/SqlClient";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as CloudLink from "../cloud/CloudLink.ts";
@@ -207,6 +210,18 @@ export const servePeer = <E, R, E2 = never, R2 = never>(
     return {
       url,
       auth,
+      /** `token` as a release before v2026.1202.4 signed it: the same session, marked `plk: 1`. */
+      legacyLinkToken: (token: string) =>
+        Effect.gen(function* () {
+          const secrets = Context.get(authContext, ServerSecretStore.ServerSecretStore);
+          const signer = yield* PayloadSigner.fromSecret(
+            yield* secrets.getOrCreateRandom("server-signing-key", 32),
+          );
+          const payload = base64UrlEncode(
+            base64UrlDecodeUtf8(token.split(".")[0]!).replace(/"plk":\d+/, '"plk":1'),
+          );
+          return `${payload}.${yield* signer.sign(payload)}`;
+        }).pipe(Effect.provideContext(authContext)),
       /** Its settings, as for turning its Linked environments beta off. */
       settings: Context.get(authContext, ServerSettings.ServerSettingsService),
       descriptor,
@@ -277,6 +292,27 @@ export const linkTo = (
         links.link({ url: peer.url, pairingCode: pairing.credential, access }),
       ),
     );
+
+/**
+ * Swaps the token the linking environment holds for its link to `peer` for the form a release
+ * before v2026.1202.4 signed, as a link made then still holds, and returns that form.
+ */
+export const outdateStoredLinkToken = Effect.fn("outdateStoredLinkToken")(function* (
+  linking: {
+    readonly sql: SqlClient.SqlClient;
+    readonly secrets: ServerSecretStore.ServerSecretStore["Service"];
+  },
+  peer: ServedPeer,
+  environmentId: EnvironmentId,
+) {
+  const [row] = yield* linking.sql<{ readonly secret_name: string }>`
+    SELECT secret_name FROM peer_environment_links WHERE environment_id = ${environmentId}
+  `;
+  const stored = Option.getOrThrow(yield* linking.secrets.get(row!.secret_name));
+  const legacy = yield* peer.legacyLinkToken(new TextDecoder().decode(stored));
+  yield* linking.secrets.set(row!.secret_name, new TextEncoder().encode(legacy));
+  return legacy;
+});
 
 /**
  * Runs `effect` with a failed probe retrying at once: the retry waits from when the

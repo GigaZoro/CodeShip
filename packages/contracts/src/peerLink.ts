@@ -58,6 +58,12 @@ export const LINKED_ENVIRONMENTS_SETTINGS_PATH =
  */
 export const PEER_LINK_AGENTS_ONLY_NOTE = `Linked for agents only: this does not add the machine to the app's machine list (bottom-left of the sidebar). To see it there, open ${LINKED_ENVIRONMENTS_SETTINGS_PATH} and choose Add to this app, or use Add environment.`;
 
+/**
+ * What a peer answers, in a 401's `error`, to a link token a release before v2026.1202.4 issued.
+ * The token is still good for one thing: the renewal that trades it for a current one.
+ */
+export const PEER_LINK_FORMAT_OUTDATED = "peer_link_format_outdated";
+
 /** Whether a link can be used now, as worked out when it is listed. */
 export const PeerLinkStatus = Schema.Literals(["reachable", "unreachable", "expired", "rejected"]);
 export type PeerLinkStatus = typeof PeerLinkStatus.Type;

@@ -7,6 +7,7 @@ import * as NodeFS from "node:fs";
 import * as NodeHttps from "node:https";
 import { NodeHttpServer } from "@effect/platform-node";
 import type { ExecutionEnvironmentDescriptor } from "@t3tools/contracts/environment";
+import { PEER_LINK_FORMAT_OUTDATED } from "@t3tools/contracts/peerLink";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import { expect, it } from "@effect/vitest";
 import * as Context from "effect/Context";
@@ -27,6 +28,7 @@ import * as TestClock from "effect/testing/TestClock";
 import { Tool, Toolkit } from "effect/ai";
 import {
   FetchHttpClient,
+  HttpBody,
   HttpClient,
   HttpServer,
   HttpServerRequest,
@@ -44,6 +46,7 @@ import {
   descriptorOf,
   layerLinkingEnvironment,
   linkTo,
+  outdateStoredLinkToken,
   retryProbesAtOnce,
   servePeer,
   type ServedPeer,
@@ -1035,6 +1038,88 @@ it.effect("lists a link the peer rejected as rejected and relinks it from a new 
       expect(relinked.alreadyLinked).toBe(false);
       expect((yield* a.links.list).map((link) => link.status)).toEqual(["reachable"]);
       yield* probe(a);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+/** B and A, linked, with A holding the token a release before v2026.1202.4 issued for it. */
+const linkMadeBeforeV2026_1202_4 = Effect.gen(function* () {
+  const b = yield* serveB(box);
+  const a = yield* makeA(laptop);
+  yield* a.links.link({
+    url: b.url,
+    pairingCode: (yield* b.auth.issuePairingCredential()).credential,
+    access: "auto",
+  });
+  return { a, b, outdated: yield* outdateStoredLinkToken(a, b, box.environmentId) };
+});
+
+it.effect("renews a link made before v2026.1202.4 when the peer asks, then makes the call", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { a, b, outdated } = yield* linkMadeBeforeV2026_1202_4;
+      const answered = yield* HttpClient.post(`${b.url}/mcp`, {
+        headers: {
+          authorization: `Bearer ${outdated}`,
+          accept: "application/json, text/event-stream",
+        },
+        body: HttpBody.text(
+          JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+          "application/json",
+        ),
+      }).pipe(
+        Effect.flatMap((response) =>
+          response.json.pipe(Effect.map((body) => ({ status: response.status, body }))),
+        ),
+        Effect.provide(FetchHttpClient.layer),
+      );
+      expect(answered).toMatchObject({ status: 401, body: { error: PEER_LINK_FORMAT_OUTDATED } });
+
+      yield* probe(a);
+
+      expect(yield* linkedSessions(b)).toHaveLength(1);
+      const [link] = yield* a.links.list;
+      expect(link).toMatchObject({ status: "reachable", lastError: null });
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("says to link again, with the code, when the peer will not renew an outdated link", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { a, b } = yield* linkMadeBeforeV2026_1202_4;
+      yield* Ref.set(b.renewalError, "invalid_grant");
+
+      const refused = yield* probe(a).pipe(Effect.flip);
+
+      expect(refused.code).toBe("capability_denied");
+      expect(refused.message).toContain(PEER_LINK_FORMAT_OUTDATED);
+      expect(refused.message).toContain("link it again");
+      expect(refused.message).not.toContain("revoked");
+      const [link] = yield* a.links.list;
+      expect(link?.status).toBe("rejected");
+      expect(link?.lastError).toContain(PEER_LINK_FORMAT_OUTDATED);
+      expect((yield* a.links.resolve(box.environmentId).pipe(Effect.flip)).message).toContain(
+        PEER_LINK_FORMAT_OUTDATED,
+      );
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("lifts the latch an earlier version put on a link made before v2026.1202.4", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { a, b } = yield* linkMadeBeforeV2026_1202_4;
+      // Earlier versions took the peer's refusal of the outdated token for a revoked link.
+      yield* a.links.recordRejected(box.environmentId);
+      expect((yield* a.links.list).map((link) => link.status)).toEqual(["rejected"]);
+
+      yield* a.links.renew(box.environmentId);
+
+      const [link] = yield* a.links.list;
+      expect(link).toMatchObject({ status: "reachable", lastError: null });
+      yield* probe(a);
+      expect(yield* linkedSessions(b)).toHaveLength(1);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

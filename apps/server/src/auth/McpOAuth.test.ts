@@ -112,7 +112,7 @@ const layerRenewal = (renewOnContact: PeerLinks.PeerLinks["Service"]["renewOnCon
     Layer.provide(Layer.mock(PeerLinks.PeerLinks)({ renewOnContact })),
     Layer.provideMerge(layerEnvironmentAuth),
     Layer.provideMerge(ServerSettings.layerTest({ linkedEnvironmentsEnabled: true })),
-    Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+    Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
   );
 
 it.effect("renews peer sessions without changing their access, metadata or old token", () =>
@@ -204,65 +204,159 @@ it.effect("renews peer sessions without changing their access, metadata or old t
   }),
 );
 
-it.effect(
-  "requires new pairing for legacy peer bearers and preserves independently paired clients",
-  () =>
+const claimsOf = (token: string): Record<string, unknown> =>
+  JSON.parse(base64UrlDecodeUtf8(token.split(".")[0]!));
+
+/**
+ * A peer link a release before v2026.1202.4 paired: a current pairing whose bearer is signed as
+ * those releases signed it, `plk: 1`, plus the services that read and exchange it.
+ */
+const pairOutdatedLink = Effect.gen(function* () {
+  const auth = yield* EnvironmentAuth.EnvironmentAuth;
+  const oauth = yield* McpOAuth.McpOAuth;
+  const secrets = yield* ServerSecretStore.ServerSecretStore;
+  const signer = yield* PayloadSigner.fromSecret(
+    yield* secrets.getOrCreateRandom("server-signing-key", 32),
+  );
+  const resign = (token: string, edit: (claims: string) => string, by = signer) =>
     Effect.gen(function* () {
-      const auth = yield* EnvironmentAuth.EnvironmentAuth;
-      const secrets = yield* ServerSecretStore.ServerSecretStore;
-      const signer = yield* PayloadSigner.fromSecret(
-        yield* secrets.getOrCreateRandom("server-signing-key", 32),
-      );
-      const pair = (peerLink: boolean) =>
-        auth.issueMcpClientSession({
-          label: "Shared label",
-          access: "auto",
-          peerLink,
-          peerEnvironmentId: EnvironmentId.make("environment-laptop"),
-          client: { deviceType: "bot" },
-        });
-      const authenticate = (token: string) =>
-        auth.authenticateMcpClient(
-          HttpServerRequest.fromWeb(
-            new Request(`${ORIGIN}/mcp`, { headers: { authorization: `Bearer ${token}` } }),
-          ),
-        );
-      // Older scheduled exchanges copied all peer metadata onto an independent session.
-      // The server cannot tell which of these otherwise identical rows was retained by the peer.
-      const legacy = yield* Effect.forEach([0, 1], () =>
-        Effect.gen(function* () {
-          const issued = yield* pair(true);
-          const claims = base64UrlDecodeUtf8(issued.token.split(".")[0]!);
-          const payload = base64UrlEncode(claims.replace(/"plk":\d+/, '"plk":1'));
-          return {
-            sessionId: issued.sessionId,
-            token: `${payload}.${yield* signer.sign(payload)}`,
-          };
-        }),
-      );
-      const current = yield* pair(true);
-      const independent = yield* pair(true);
-      const ordinary = yield* pair(false);
-      yield* auth.revokeSession(legacy[1]!.sessionId);
-      for (const { token } of legacy) {
-        expect(yield* authenticate(token).pipe(Effect.flip)).toMatchObject({
-          _tag: "ServerAuthInvalidCredentialError",
-        });
-        expect(yield* auth.renewMcpClientSession(token).pipe(Effect.flip)).toMatchObject({
-          _tag: "ServerAuthInvalidCredentialError",
-        });
-      }
-      expect(yield* auth.revokeMcpClientToken(current.token)).toBe(true);
-      expect((yield* authenticate(independent.token)).sessionId).toBe(independent.sessionId);
-      expect((yield* authenticate(ordinary.token)).sessionId).toBe(ordinary.sessionId);
-    }).pipe(
-      Effect.provide(
-        Layer.merge(
-          layerRenewal(() => Effect.void),
-          NodeCrypto.layer,
+      const payload = base64UrlEncode(edit(base64UrlDecodeUtf8(token.split(".")[0]!)));
+      return `${payload}.${yield* by.sign(payload)}`;
+    });
+  const pair = (peerLink: boolean) =>
+    auth.issueMcpClientSession({
+      label: "T3.CodeShip · Laptop",
+      access: "auto",
+      peerLink,
+      peerEnvironmentId: EnvironmentId.make("environment-laptop"),
+      client: { deviceType: "bot" },
+    });
+  const link = yield* pair(true);
+  return {
+    auth,
+    pair,
+    resign,
+    link,
+    outdated: yield* resign(link.token, (claims) => claims.replace(/"plk":\d+/, '"plk":1')),
+    authenticate: (token: string) =>
+      auth.authenticateMcpClient(
+        HttpServerRequest.fromWeb(
+          new Request(`${ORIGIN}/mcp`, { headers: { authorization: `Bearer ${token}` } }),
         ),
       ),
-    ),
+    exchange: (token: string) =>
+      oauth.exchangeCode({
+        request: HttpServerRequest.fromWeb(new Request(`${ORIGIN}/oauth/mcp/token`)),
+        urls: { issuer: ORIGIN, resource: `${ORIGIN}/mcp` },
+        token: {
+          grant_type: "urn:ietf:params:oauth:grant-type:token-exchange",
+          subject_token: Redacted.make(token),
+          subject_token_type: "urn:ietf:params:oauth:token-type:access_token",
+          resource: `${ORIGIN}/mcp`,
+        },
+      }),
+  };
+});
+
+it.effect("renews a link paired before v2026.1202.4 onto one current, revocable session", () =>
+  Effect.gen(function* () {
+    const { auth, pair, link, outdated, authenticate, exchange } = yield* pairOutdatedLink;
+    const independent = yield* pair(true);
+    const ordinary = yield* pair(false);
+    const before = yield* auth.listSessions();
+
+    const renewed = yield* exchange(outdated);
+
+    expect(claimsOf(renewed.access_token)).toMatchObject({
+      plk: 2,
+      ple: "environment-laptop",
+      rtc: "auto",
+    });
+    expect(renewed.scope.split(" ")).toEqual([...mcpClientScopes("auto")]);
+    expect(renewed.expires_in).toBe(30 * 24 * 60 * 60);
+    const current = yield* authenticate(renewed.access_token);
+    expect(current).toMatchObject({
+      label: "T3.CodeShip · Laptop",
+      access: "auto",
+      peerLink: true,
+      peerEnvironmentId: "environment-laptop",
+    });
+    // The outdated session ended in the same step, so the link still holds one session.
+    const after = yield* auth.listSessions();
+    expect(after.map((session) => session.sessionId).toSorted()).toEqual(
+      [
+        ...before
+          .map((session) => session.sessionId)
+          .filter((sessionId) => sessionId !== link.sessionId),
+        current.sessionId,
+      ].toSorted(),
+    );
+    expect(yield* exchange(outdated).pipe(Effect.flip)).toMatchObject({ error: "invalid_grant" });
+    expect(yield* authenticate(link.token).pipe(Effect.flip)).toMatchObject({
+      _tag: "ServerAuthInvalidCredentialError",
+    });
+    expect((yield* authenticate(independent.token)).sessionId).toBe(independent.sessionId);
+    expect((yield* authenticate(ordinary.token)).sessionId).toBe(ordinary.sessionId);
+    // The renewed link renews and revokes as any current link does.
+    expect((yield* exchange(renewed.access_token)).scope).toBe(renewed.scope);
+    expect(yield* auth.revokeMcpClientToken(renewed.access_token)).toBe(true);
+    expect(yield* authenticate(renewed.access_token).pipe(Effect.flip)).toMatchObject({
+      _tag: "ServerAuthInvalidCredentialError",
+    });
+  }).pipe(Effect.provide(layerRenewal(() => Effect.void))),
+);
+
+it.effect("refuses a link paired before v2026.1202.4 outside its renewal, with a code", () =>
+  Effect.gen(function* () {
+    const { auth, link, outdated, authenticate } = yield* pairOutdatedLink;
+
+    const refused = yield* authenticate(outdated).pipe(Effect.flip);
+
+    expect(EnvironmentAuth.isOutdatedPeerLinkCredential(refused)).toBe(true);
+    // An unlink still ends it, as it ends any link.
+    expect(yield* auth.revokeMcpClientToken(outdated)).toBe(true);
+    const revoked = yield* authenticate(outdated).pipe(Effect.flip);
+    expect(EnvironmentAuth.isOutdatedPeerLinkCredential(revoked)).toBe(false);
+    expect(yield* authenticate(link.token).pipe(Effect.flip)).toMatchObject({
+      _tag: "ServerAuthInvalidCredentialError",
+    });
+  }).pipe(Effect.provide(layerRenewal(() => Effect.void))),
+);
+
+it.effect("still refuses an outdated link token that is altered, foreign, revoked or expired", () =>
+  Effect.gen(function* () {
+    const { auth, pair, resign, outdated, authenticate, exchange } = yield* pairOutdatedLink;
+    const [, signature] = outdated.split(".");
+    const foreign = yield* PayloadSigner.fromSecret(new Uint8Array(32).fill(7));
+    const refusals = [
+      // Escalated to full access without signing it again.
+      `${base64UrlEncode(base64UrlDecodeUtf8(outdated.split(".")[0]!).replace('"rtc":"auto"', '"rtc":"full-access"'))}.${signature}`,
+      yield* resign(outdated, (claims) => claims, foreign),
+    ];
+    const revoked = yield* pair(true).pipe(
+      Effect.flatMap((issued) =>
+        auth
+          .revokeSession(issued.sessionId)
+          .pipe(
+            Effect.andThen(
+              resign(issued.token, (claims) => claims.replace(/"plk":\d+/, '"plk":1')),
+            ),
+          ),
+      ),
+    );
+    refusals.push(revoked);
+
+    for (const token of refusals) {
+      expect(yield* exchange(token).pipe(Effect.flip)).toMatchObject({ error: "invalid_grant" });
+      const refused = yield* authenticate(token).pipe(Effect.flip);
+      expect(EnvironmentAuth.isOutdatedPeerLinkCredential(refused)).toBe(false);
+    }
+    // Before v2026.1202.4 the signed `exp` was the deadline, and no use moved it.
+    yield* TestClock.adjust(Duration.days(30));
+    expect(yield* exchange(outdated).pipe(Effect.flip)).toMatchObject({ error: "invalid_grant" });
+    const expired = yield* authenticate(outdated).pipe(Effect.flip);
+    expect(EnvironmentAuth.isOutdatedPeerLinkCredential(expired)).toBe(false);
+  }).pipe(Effect.provide(layerRenewal(() => Effect.void))),
 );
 
 it.effect("refuses expired, revoked, non-peer, wrong-resource and disabled peer renewal", () =>

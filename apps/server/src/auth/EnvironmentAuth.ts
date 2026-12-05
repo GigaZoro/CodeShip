@@ -433,6 +433,11 @@ export const ServerAuthCredentialError = Schema.Union([
 ]);
 export type ServerAuthCredentialError = typeof ServerAuthCredentialError.Type;
 export const isServerAuthCredentialError = Schema.is(ServerAuthCredentialError);
+/** A peer link token from before v2026.1202.4, refused outside its renewal; its client renews it. */
+export const isOutdatedPeerLinkCredential = (error: unknown): boolean =>
+  error instanceof ServerAuthInvalidCredentialError &&
+  error.cause instanceof SessionStore.PeerLinkTokenOutdatedError;
+
 export const serverAuthCredentialReason = (
   error: ServerAuthCredentialError,
 ): "missing_credential" | "invalid_credential" =>
@@ -1718,7 +1723,10 @@ export const make = Effect.gen(function* () {
   const renewMcpClientSession: EnvironmentAuth["Service"]["renewMcpClientSession"] = Effect.fn(
     "EnvironmentAuth.renewMcpClientSession",
   )(function* (token) {
-    const session = yield* sessions.verify(token).pipe(mapSessionVerificationErrors);
+    // The one use a link token from before v2026.1202.4 still has: trading it for a current one.
+    const session = yield* sessions
+      .verify(token, { acceptLegacyPeerLink: true })
+      .pipe(mapSessionVerificationErrors);
     if (
       session.subject !== MCP_CLIENT_SUBJECT ||
       session.method !== "bearer-access-token" ||
@@ -1729,33 +1737,52 @@ export const make = Effect.gen(function* () {
         diagnostic: "Only linked environment sessions may be renewed.",
       });
     }
+    const renewedAs = (
+      renewed: Pick<SessionStore.IssuedSession, "sessionId" | "scopes" | "expiresAt" | "token">,
+    ) => ({
+      sessionId: renewed.sessionId,
+      method: session.method,
+      client: session.client,
+      scopes: renewed.scopes,
+      ...(session.proofKeyThumbprint === undefined
+        ? {}
+        : { proofKeyThumbprint: session.proofKeyThumbprint }),
+      expiresAt: renewed.expiresAt,
+      token: renewed.token,
+      access: session.scopes.includes(AuthOrchestrationOperateScope)
+        ? (session.runtimeModeCeiling ?? "approval-required")
+        : ("read-only" as const),
+      ...(session.peerEnvironmentId === undefined
+        ? {}
+        : { peerEnvironmentId: session.peerEnvironmentId }),
+    });
+    if (SessionStore.isLegacyPeerLinkSession(session)) {
+      const upgraded = yield* sessions
+        .upgradeLegacyPeerLink(session, MCP_CLIENT_SESSION_TTL)
+        .pipe(mapSessionVerificationErrors);
+      yield* Effect.logInfo("Upgraded a linked environment's session from before v2026.1202.4.", {
+        sessionId: upgraded.sessionId,
+        revokedSessionId: session.sessionId,
+      });
+      return renewedAs(upgraded);
+    }
     const expiresAt = yield* renewPeerLinkSession(session.sessionId, session.expiresAt);
     const renewedToken = yield* sessions
       .reissuePeerLinkToken({ ...session, peerLink: true }, expiresAt)
       .pipe(Effect.mapError((cause) => new ServerAuthSessionTokenIssueError({ cause })));
-    return {
+    return renewedAs({
       sessionId: session.sessionId,
-      method: session.method,
-      client: session.client,
       scopes: session.scopes,
-      ...(session.proofKeyThumbprint === undefined
-        ? {}
-        : { proofKeyThumbprint: session.proofKeyThumbprint }),
       expiresAt,
       token: renewedToken,
-      access: session.scopes.includes(AuthOrchestrationOperateScope)
-        ? (session.runtimeModeCeiling ?? "approval-required")
-        : "read-only",
-      ...(session.peerEnvironmentId === undefined
-        ? {}
-        : { peerEnvironmentId: session.peerEnvironmentId }),
-    };
+    });
   });
 
   const revokeMcpClientToken: EnvironmentAuth["Service"]["revokeMcpClientToken"] = Effect.fn(
     "EnvironmentAuth.revokeMcpClientToken",
   )(function* (token) {
-    const session = yield* sessions.verify(token).pipe(
+    // An unlink still ends a link that has not renewed since before v2026.1202.4.
+    const session = yield* sessions.verify(token, { acceptLegacyPeerLink: true }).pipe(
       Effect.asSome,
       Effect.catchIf(SessionStore.isSessionCredentialInvalidError, () => Effect.succeedNone),
       Effect.mapError((cause) => new ServerAuthSessionCredentialValidationError({ cause })),
