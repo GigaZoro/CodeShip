@@ -71,6 +71,25 @@ it.effect(
     ),
 );
 
+it.effect("holds a park for a use that changes everything beneath its path", () =>
+  Effect.gen(function* () {
+    const during = (options?: { readonly subtree: boolean }) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const park = yield* observeWorkspaceStarts(nested, { operation: "park" });
+          yield* withWorkspaceProcessStart(Effect.void, [checkout], options);
+          return yield* park;
+        }),
+      );
+    // A process started above a checkout leaves it alone; a removal there takes it with it.
+    assert.isNull(yield* during());
+    assert.strictEqual(
+      yield* during({ subtree: true }),
+      "a workspace process started during inspection",
+    );
+  }),
+);
+
 it.effect("holds a park while a removal of its checkout is committing", () =>
   Effect.scoped(
     Effect.gen(function* () {

@@ -705,6 +705,12 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("GitWorkflowServi
       const park = yield* observeWorkspaceStarts(cwd, { operation: "park" });
       yield* workflow.switchRef({ cwd, refName: "main" });
       assert.equal(yield* park, "a workspace process started during inspection");
+      // So does a publish.
+      const publishing = yield* observeWorkspaceStarts(cwd, { operation: "park" });
+      yield* workflow
+        .runStackedAction({ actionId: "publish", cwd, action: "commit_push" })
+        .pipe(Effect.exit);
+      assert.equal(yield* publishing, "a workspace process started during inspection");
     }).pipe(
       Effect.provide(
         GitWorkflowService.layer.pipe(
@@ -715,7 +721,11 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("GitWorkflowServi
             ),
           ),
           Layer.provide(VcsDriverRegistry.layer),
-          Layer.provide(Layer.mock(GitManager.GitManager)({})),
+          Layer.provide(
+            Layer.mock(GitManager.GitManager)({
+              runStackedAction: () => Effect.die("not published in this test"),
+            }),
+          ),
           Layer.provideMerge(GitVcsDriver.layer),
           Layer.provideMerge(VcsProcess.layer),
           Layer.provideMerge(

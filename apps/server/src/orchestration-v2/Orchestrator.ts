@@ -20980,26 +20980,51 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       command.type === "thread.archive" ||
       command.type === "thread.unarchive"
     ) {
-      const cascade = threadDispatch.withLock(
-        command.threadId,
-        liveSideChatIds(command.threadId).pipe(
-          Effect.flatMap((sideChatIds) =>
-            sideChatIds.reduce(
-              (locked, sideChatId) => threadDispatch.withLock(sideChatId, locked),
-              dispatchWithReceiptEffect(command, sideChatIds),
+      const underCascadeLocks = <A, E, R>(
+        run: (sideChatIds: ReadonlyArray<ThreadId>) => Effect.Effect<A, E, R>,
+      ) =>
+        threadDispatch.withLock(
+          command.threadId,
+          liveSideChatIds(command.threadId).pipe(
+            Effect.flatMap((sideChatIds) =>
+              sideChatIds.reduce(
+                (locked, sideChatId) => threadDispatch.withLock(sideChatId, locked),
+                run(sideChatIds),
+              ),
             ),
           ),
-        ),
+        );
+      const cascade = underCascadeLocks((sideChatIds) =>
+        dispatchWithReceiptEffect(command, sideChatIds),
       );
       if (command.type === "thread.delete") return yield* threadDispatch.withDeletionLock(cascade);
-      // Unarchiving puts a chat back into its checkout, as binding one does. Admitted outside the
-      // thread locks, which a park committing on that checkout needs.
-      if (command.type === "thread.unarchive") {
-        const unarchived = yield* findThread(command.threadId);
-        if (unarchived?.worktreePath)
-          return yield* withWorkspaceProcessStart(cascade, [unarchived.worktreePath]);
+      if (command.type === "thread.archive") return yield* cascade;
+      // Unarchiving puts every chat it restores back into its checkout, as binding one does. Those
+      // checkouts are admitted outside the thread locks, which a park committing there needs, so
+      // they are read again under the locks and admitted anew when a chat has moved meanwhile.
+      const checkoutsOf = (sideChatIds: ReadonlyArray<ThreadId>) =>
+        Effect.forEach([command.threadId, ...sideChatIds], findThread).pipe(
+          Effect.map((threads) =>
+            threads.flatMap((thread) => (thread?.worktreePath ? [thread.worktreePath] : [])),
+          ),
+        );
+      for (;;) {
+        const admitted = yield* checkoutsOf(yield* liveSideChatIds(command.threadId));
+        const attempt = underCascadeLocks((sideChatIds) =>
+          checkoutsOf(sideChatIds).pipe(
+            Effect.flatMap((checkouts) =>
+              checkouts.every((checkout) => admitted.includes(checkout))
+                ? dispatchWithReceiptEffect(command, sideChatIds).pipe(Effect.asSome)
+                : Effect.succeedNone,
+            ),
+          ),
+        );
+        // No paths would admit a use of every checkout.
+        const dispatched = yield* admitted.length === 0
+          ? attempt
+          : withWorkspaceProcessStart(attempt, admitted);
+        if (Option.isSome(dispatched)) return dispatched.value;
       }
-      return yield* cascade;
     }
     // Taken before the lineage read, so a message whose read yields keeps its
     // place ahead of later messages to the same thread.

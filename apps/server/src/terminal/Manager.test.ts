@@ -851,6 +851,20 @@ it.layer(
     }),
   );
 
+  it.effect("shows a park the terminal spawned while it inspects the checkout", () =>
+    Effect.gen(function* () {
+      const { manager } = yield* createManager();
+      const hold = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const park = yield* observeWorkspaceStarts(openInput().cwd, { operation: "park" });
+          yield* manager.open(openInput());
+          return yield* park;
+        }),
+      );
+      expect(hold).toBe("a workspace process started during inspection");
+    }),
+  );
+
   it.effect("holds terminal input until an operation committing on its checkout ends", () =>
     Effect.gen(function* () {
       const { manager, ptyAdapter } = yield* createManager();

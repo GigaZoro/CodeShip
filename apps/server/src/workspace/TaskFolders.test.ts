@@ -22,6 +22,7 @@ import { makeFixtureDirectory, removeFixtureDirectory } from "../testUtils/fixtu
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as TaskFolders from "./TaskFolders.ts";
 import * as TaskFolderStore from "./TaskFolderStore.ts";
+import { observeWorkspaceStarts } from "./workspaceLease.ts";
 import {
   approveLayoutCommands,
   layerTaskFoldersWithGit,
@@ -1021,6 +1022,52 @@ it.live("selects every tracked repository up to eight and none beyond", () =>
           .pipe(Effect.flip);
         assert.include(error.detail, detail);
       }
+    }),
+  ),
+);
+
+it.live("shows a park every change to a task folder's checkouts", () =>
+  withState((state) =>
+    Effect.gen(function* () {
+      const { path, tmp, repository } = yield* fixture;
+      const taskFolders = yield* TaskFolders.TaskFolders;
+      const api = yield* repository("shop/api");
+      const web = yield* repository("shop/web");
+      state.workspaceRoot = path.join(tmp, "shop");
+      const { taskFolder } = yield* create("feature", [{ path: api }]);
+      const root = taskFolder.root;
+      state.thread = { worktreePath: root, branch: "feature" };
+      // The park observes one checkout of the folder while the whole folder changes.
+      const during = <A, E, R>(change: Effect.Effect<A, E, R>) =>
+        Effect.scoped(
+          Effect.gen(function* () {
+            const park = yield* observeWorkspaceStarts(path.join(root, "api"), {
+              operation: "park",
+            });
+            yield* change;
+            return yield* park;
+          }),
+        );
+      const holds = [
+        yield* during(taskFolders.addRepository({ threadId, repositoryPath: web })),
+        yield* during(
+          taskFolders.restore({
+            taskFolder: (yield* taskFolders.find(root))!,
+            branch: "feature",
+            projectCommands: "permitted",
+            recreate: () => Effect.void,
+          }),
+        ),
+        yield* during(
+          taskFolders.removeIfTaskFolder({
+            path: root,
+            force: false,
+            projectCommands: "permitted",
+          }),
+        ),
+      ];
+      const held = "a workspace process started during inspection";
+      assert.deepEqual(holds, [held, held, held]);
     }),
   ),
 );

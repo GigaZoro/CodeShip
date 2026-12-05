@@ -842,14 +842,15 @@ export const layer: Layer.Layer<
           const worktreePath = path.resolve(thread.worktreePath);
           const rollback = withWorkspaceLease(worktreePath, execute(input));
           // Shared-workspace restores are rejected and conversation-only rewinds
-          // touch no files; reserving for them would stall turn starts on the
-          // slow provider rollback for nothing.
-          yield* input.restoreFiles === false
-            ? rollback
-            : withWorkspaceProcessStart(
-                withCheckpointRestoreReservation(fileSystem, path, worktreePath, rollback),
-                [worktreePath],
-              );
+          // restore no files; reserving for them would stall turn starts on the
+          // slow provider rollback for nothing. Either may recreate a missing
+          // checkout or run its layout command, so both are admitted.
+          yield* withWorkspaceProcessStart(
+            input.restoreFiles === false
+              ? rollback
+              : withCheckpointRestoreReservation(fileSystem, path, worktreePath, rollback),
+            [worktreePath],
+          );
         },
         (effect, input) =>
           effect.pipe(

@@ -3588,6 +3588,14 @@ it.effect("unarchiving a worktree chat restores its side chat as a use of the ch
       createdBy: "user",
       creationSource: "web",
     });
+    // The side chat works in a checkout of its own, which unarchiving its parent restores too.
+    const sideCheckout = import.meta.dirname;
+    yield* orchestrator.dispatch({
+      type: "thread.metadata.update",
+      commandId: CommandId.make("unarchive-cascade:move-side"),
+      threadId: side,
+      worktreePath: sideCheckout,
+    });
     yield* orchestrator.dispatch({
       type: "thread.archive",
       commandId: CommandId.make("unarchive-cascade:archive"),
@@ -3596,7 +3604,7 @@ it.effect("unarchiving a worktree chat restores its side chat as a use of the ch
     assert.isNotNull((yield* projections.getThread(side)).archivedAt);
     const hold = yield* Effect.scoped(
       Effect.gen(function* () {
-        const park = yield* observeWorkspaceStarts(process.cwd(), { operation: "park" });
+        const park = yield* observeWorkspaceStarts(sideCheckout, { operation: "park" });
         yield* orchestrator.dispatch({
           type: "thread.unarchive",
           commandId: CommandId.make("unarchive-cascade:unarchive"),
@@ -3607,6 +3615,48 @@ it.effect("unarchiving a worktree chat restores its side chat as a use of the ch
     );
     assert.strictEqual(hold, "a workspace process started during inspection");
     assert.isNull((yield* projections.getThread(side)).archivedAt);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("binding a chat to a checkout is a use of it that a park sees", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const threadId = ThreadId.make("thread:bind-guard");
+    const checkout = import.meta.dirname;
+    const during = <A, E, R>(bind: Effect.Effect<A, E, R>) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const park = yield* observeWorkspaceStarts(checkout, { operation: "park" });
+          yield* bind;
+          return yield* park;
+        }),
+      );
+    const created = yield* during(
+      orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("bind-guard:create"),
+        threadId,
+        projectId: ProjectId.make("project:bind-guard"),
+        title: "Bound",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: "feature/bound",
+        worktreePath: checkout,
+        createdBy: "user",
+        creationSource: "web",
+      }),
+    );
+    const rebound = yield* during(
+      orchestrator.dispatch({
+        type: "thread.metadata.update",
+        commandId: CommandId.make("bind-guard:update"),
+        threadId,
+        worktreePath: checkout,
+      }),
+    );
+    const held = "a workspace process started during inspection";
+    assert.deepEqual([created, rebound], [held, held]);
   }).pipe(Effect.provide(layerTest)),
 );
 

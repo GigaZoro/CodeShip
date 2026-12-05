@@ -4421,6 +4421,47 @@ it.live("keeps an ignored repository inside a registered submodule", () =>
   ),
 );
 
+it.live("keeps a task folder while a process is starting in a checkout beside its project", () =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      const { service, fs, repo, command, setTaskFolders, setThreads } = yield* cleanupFixture();
+      const web = NodePath.join(repo, "..", `${NodePath.basename(repo)}-web`);
+      yield* fs.makeDirectory(web, { recursive: true });
+      yield* command(web, ["init", "-b", "main"]);
+      yield* command(web, ["config", "user.email", "cleanup@example.test"]);
+      yield* command(web, ["config", "user.name", "Cleanup test"]);
+      yield* fs.writeFileString(NodePath.join(web, "tracked.txt"), "original\n");
+      yield* command(web, ["add", "."]);
+      yield* command(web, ["commit", "-m", "initial"]);
+      const context = yield* Layer.build(
+        layerTaskFoldersWithGit({
+          workspaceRoot: repo,
+          trackedFolders: [{ name: "web", path: web }],
+          thread: null,
+        }).pipe(Layer.provide(NodeCrypto.layer)),
+      );
+      const taskFolders = Context.get(context, TaskFolders.TaskFolders);
+      const plan = yield* taskFolders.plan({ projectId: ProjectId.make("project-1") });
+      const { taskFolder } = yield* taskFolders.create({
+        plan: plan!,
+        branch: "task",
+        projectStart: { refName: "main", baseRefName: "main" },
+        startFromOrigin: false,
+        projectCommands: "permitted",
+      });
+      const sibling = taskFolder.repositories[0]!.worktreePath;
+      expect(sibling.startsWith(`${taskFolder.projectPath}${NodePath.sep}`)).toBe(false);
+      setTaskFolders(taskFolders);
+      setThreads([shell({ branch: "task", worktreePath: taskFolder.projectPath })]);
+
+      yield* withWorkspaceProcessStart(service.runNow, [sibling]);
+
+      expect(yield* fs.exists(sibling)).toBe(true);
+      expect(yield* fs.exists(taskFolder.projectPath)).toBe(true);
+    }),
+  ),
+);
+
 it.live("removes a task folder's clean worktrees and keeps the one with uncommitted work", () =>
   runCleanupTest(
     Effect.gen(function* () {

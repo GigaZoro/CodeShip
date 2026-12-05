@@ -223,6 +223,7 @@ import * as SqlitePersistence from "./persistence/Sqlite.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
 import * as ProjectEnrichment from "./project/ProjectEnrichmentService.ts";
 import * as ProjectService from "./project/ProjectService.ts";
+import { observeWorkspaceStarts } from "./workspace/workspaceLease.ts";
 import {
   layerWsRpc,
   resolveOpenDiscoveryForConfig,
@@ -2123,6 +2124,8 @@ it.effect(
           headers: Headers.empty,
         });
         assert.equal(yield* Queue.take(exits), "Success");
+        // A removal is a use of the checkout that a park observing it must see.
+        const park = yield* observeWorkspaceStarts(process.cwd(), { operation: "park" });
         yield* server.write(0, {
           _tag: "Request",
           id: RpcMessage.RequestId("remove"),
@@ -2131,6 +2134,7 @@ it.effect(
           headers: Headers.empty,
         });
         assert.equal(yield* Queue.take(exits), "Success");
+        assert.equal(yield* park, "a workspace process started during inspection");
         return seen;
       }, Effect.scoped);
 

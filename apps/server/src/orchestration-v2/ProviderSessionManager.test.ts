@@ -70,6 +70,7 @@ import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
+import { observeWorkspaceStarts } from "../workspace/workspaceLease.ts";
 import { backgroundWorkStoppedNoticeId } from "./RestartBackgroundNote.ts";
 import * as CommandOutputHub from "./CommandOutputHub.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -1301,9 +1302,12 @@ it.effect("ProviderSessionManagerV2 opens provider sessions inside the installat
         ],
       });
 
+      const park = yield* observeWorkspaceStarts(runtimePolicy.cwd, { operation: "park" });
       yield* manager.open({ threadId, providerSessionId, modelSelection, runtimePolicy });
 
       assert.deepStrictEqual(log, [`enter ${modelSelection.instanceId}`, "openSession", "exit"]);
+      // A turn start opens its session in the checkout, which a park observing it must see.
+      assert.strictEqual(yield* park, "a workspace process started during inspection");
     });
 
     yield* effect.pipe(

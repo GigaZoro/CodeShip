@@ -687,11 +687,9 @@ it.effect.each([
           calls,
           restoreFiles ? ["files", "turn start", "turn start"] : ["turn start"],
         );
-        // Restoring files is a use of the checkout that a park observing it must see.
-        assert.equal(
-          yield* park,
-          restoreFiles ? "a workspace process started during inspection" : null,
-        );
+        // Either rewind is a use of the checkout that a park observing it must see: without a
+        // file restore it can still recreate a missing checkout or run its layout command.
+        assert.equal(yield* park, "a workspace process started during inspection");
       }).pipe(Effect.scoped, Effect.provide(testLayer));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

@@ -2830,8 +2830,11 @@ const make = Effect.gen(function* () {
           );
         });
         // Registered before the checks below, so a use or a park of the checkout during them holds
-        // removal back, and one that comes after the commit waits for the removal.
-        const beginRemoval = yield* observeWorkspaceStarts(release ? releaseRoot : worktreePath);
+        // removal back, and one that comes after the commit waits for the removal. A task folder
+        // is removed with every checkout beside its project folder, so all of it is observed.
+        const beginRemoval = yield* observeWorkspaceStarts(
+          release ? releaseRoot : (taskFolder?.root ?? worktreePath),
+        );
         if (scratch) {
           const threadIds = group.map((member) => member.id);
           const blocked =

@@ -205,7 +205,14 @@ interface CheckoutObserver {
   hold: string | null;
   committing: boolean;
 }
-const starts = new Set<{ paths: StartPaths }>();
+/** `subtree`: the use also changes whatever lies beneath its paths, as a removal does. */
+export interface WorkspaceStartOptions {
+  readonly subtree?: boolean;
+}
+interface Start extends WorkspaceStartOptions {
+  readonly paths: StartPaths;
+}
+const starts = new Set<Start>();
 const observers = new Set<CheckoutObserver>();
 const canonicalPaths = Effect.fn("WorkspaceLease.canonicalPaths")(function* (paths: StartPaths) {
   const isWindows = yield* HostProcess.isWindows;
@@ -234,6 +241,11 @@ const overlapsRoot = (root: string, paths: StartPaths, isWindows: boolean) => {
     paths.some((cwd) => cwd === null || cwd === root || cwd.startsWith(prefix))
   );
 };
+
+const touchesRoot = (root: string, start: Start, isWindows: boolean) =>
+  overlapsRoot(root, start.paths, isWindows) ||
+  (start.subtree === true &&
+    start.paths.some((path) => path !== null && overlapsRoot(path, [root], isWindows)));
 
 export const workspacePathOverlaps = Effect.fn("WorkspaceLease.pathOverlaps")(function* (
   root: string,
@@ -270,8 +282,9 @@ export const workspacePathOverlaps = Effect.fn("WorkspaceLease.pathOverlaps")(fu
 
 export const admitWorkspaceProcess = Effect.fn("WorkspaceLease.admitProcess")(function* (
   paths: StartPaths,
+  options?: WorkspaceStartOptions,
 ) {
-  const start = { paths };
+  const start: Start = { paths, ...options };
   // Install cleanup before publishing admission; cancellation while waiting has nothing to undo.
   yield* Effect.addFinalizer(() =>
     Effect.sync(() => {
@@ -280,9 +293,9 @@ export const admitWorkspaceProcess = Effect.fn("WorkspaceLease.admitProcess")(fu
   );
   const isWindows = yield* HostProcess.isWindows;
   while (observers.size) {
-    const resolved = yield* canonicalPaths(paths);
+    const resolved = { ...start, paths: yield* canonicalPaths(paths) };
     const overlapping = [...observers].filter((observer) =>
-      overlapsRoot(observer.root, resolved, isWindows),
+      touchesRoot(observer.root, resolved, isWindows),
     );
     const committing = overlapping.find((observer) => observer.committing);
     if (committing) {
@@ -300,7 +313,8 @@ export const admitWorkspaceProcess = Effect.fn("WorkspaceLease.admitProcess")(fu
 export const withWorkspaceProcessStart = <A, E, R>(
   effect: Effect.Effect<A, E, R>,
   paths: StartPaths,
-) => Effect.scoped(admitWorkspaceProcess(paths).pipe(Effect.andThen(effect)));
+  options?: WorkspaceStartOptions,
+) => Effect.scoped(admitWorkspaceProcess(paths, options).pipe(Effect.andThen(effect)));
 
 const rootsOverlap = (left: CheckoutObserver, right: CheckoutObserver, isWindows: boolean) =>
   overlapsRoot(left.root, [right.root], isWindows) ||
@@ -369,7 +383,8 @@ export const observeWorkspaceStarts = Effect.fn("WorkspaceLease.observeStarts")(
       }),
   );
   for (const start of existing) {
-    if (overlapsRoot(observer.root, yield* canonicalPaths(start.paths), isWindows)) {
+    const resolved = { ...start, paths: yield* canonicalPaths(start.paths) };
+    if (touchesRoot(observer.root, resolved, isWindows)) {
       observer.hold = "a workspace process is starting";
       break;
     }
