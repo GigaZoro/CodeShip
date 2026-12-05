@@ -2352,9 +2352,15 @@ effectIt.live(
       const worktreePath = path.join(worktreesDir, "project", "restore");
       yield* fileSystem.makeDirectory(workspaceRoot);
       const git = (cwd: string, args: ReadonlyArray<string>) =>
-        driver
-          .execute({ operation: "test.worktreeRecovery", cwd, args })
-          .pipe(Effect.map((result) => result.stdout.trim()));
+        // A recreated checkout's background index refresh briefly holds index.lock, which fails
+        // a Git command here that writes the index.
+        (cwd === worktreePath
+          ? driver.awaitWorktreeIndexRefresh(path.join(workspaceRoot, ".git"))
+          : Effect.void
+        ).pipe(
+          Effect.andThen(driver.execute({ operation: "test.worktreeRecovery", cwd, args })),
+          Effect.map((result) => result.stdout.trim()),
+        );
       const branchConfig = (key: string) =>
         git(workspaceRoot, ["config", "--get", `branch.feature/restore.${key}`]).pipe(
           Effect.orElseSucceed(() => ""),
