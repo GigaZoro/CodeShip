@@ -398,7 +398,7 @@ export function reviewRecordNote(subject: {
   readonly branch?: string | undefined;
 }): string {
   const branch = subject.branch === undefined ? "" : ` (branch ${subject.branch})`;
-  return `\n\n[T3 review record] Your checkout was created at commit ${subject.head}${branch}, and your verdict is recorded for it. End your answer with one line, as plain text outside code and quotations: \`Verdict: approved\`, \`Verdict: changes_required\` or \`Verdict: blocked\`. If you were asked to review a different commit, or could not review all of this change, answer blocked.`;
+  return `\n\n[T3 review record] Your checkout was created at commit ${subject.head}${branch}, and your verdict is recorded for it. Report your findings in your final message and submit the verdict with \`t3_submit_output\`: one written only in the report records nothing. Submit \`blocked\` if you were asked to review a different commit or could not review all of this change.`;
 }
 
 /** Whether a stored task prompt is this request's: a review's may also hold the server's notes. */

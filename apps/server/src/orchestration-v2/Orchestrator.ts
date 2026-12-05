@@ -273,7 +273,7 @@ import {
   type OlderSettledThreadsQuery,
   type ShellSnapshotOptions,
 } from "./ProjectionStore.ts";
-import { withReviewOutcome } from "./reviewRecord.ts";
+import { REVIEW_VERDICT_SCHEMA, withReviewOutcome } from "./reviewRecord.ts";
 import { ProviderAdapterRegistryV2 } from "./ProviderAdapterRegistry.ts";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
@@ -289,7 +289,6 @@ import {
   makeSubagentChildThread,
   SUBAGENT_RESULT_TURN_ITEM_TYPES,
   subagentResultForRun,
-  subagentStopNotice,
   delegatedTaskProgress,
   delegatedTaskReportRuns,
   monitorUpdateRunIds,
@@ -12826,6 +12825,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           command.workspaceStrategy === undefined
             ? { type: "start_immediately" }
             : { type: "defer_start", workspaceStrategy: command.workspaceStrategy },
+        // Only a pinned reviewer's verdict is recorded. A provider command takes no request.
+        ...(command.reviewEvidence?.subject === undefined ||
+        outputRequestProblem(REVIEW_VERDICT_SCHEMA, { text: command.task }) !== null
+          ? {}
+          : { outputSchema: REVIEW_VERDICT_SCHEMA }),
       } satisfies Extract<OrchestrationV2ServerCommand, { readonly type: "message.dispatch" }>;
       // `mode: "wait"` children (`completionWake: "settled_only"`) block an already-running parent
       // turn, so they must run even while draining. `mode: "async"` children queue until drain clears.
@@ -13394,7 +13398,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }) {
       const { command, events, parentProjection, task } = input;
       const now = yield* DateTime.now;
-      // No run here to take a verdict from; a blocked answer still leaves the round unreviewed.
+      // No run here submitted a verdict, so an earlier one is dropped.
       const updatedTask = withReviewOutcome({
         ...input.updatedTask,
         status: command.status,
@@ -19420,12 +19424,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const updatedTask = withReviewOutcome(ended, {
         instructions,
         instructionId: childRun.userMessageId,
-        message:
-          subagentStopNotice(childProjection, childRun) === undefined
-            ? childProjection.messages.find(
-                (message) => message.id === result.messageId && message.runId === childRun.id,
-              )?.text
-            : undefined,
+        submitted: childRun.output?.value,
         // The run that answered, which a failover can move off the account the task asked for.
         reviewer: {
           driver:

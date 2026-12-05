@@ -5041,12 +5041,8 @@ const make = Effect.gen(function* () {
                 : (yield* threadManagement
                     .getThreadRecords(scope.thread.threadId, ["subagents"])
                     .pipe(Effect.mapError(threadManagementFailure))).subagents
-                    // A reviewer that answered blocked covered nothing.
                     .filter(
-                      (task) =>
-                        task.review?.head !== undefined &&
-                        task.review.blocked !== true &&
-                        task.status === "completed",
+                      (task) => task.review?.head !== undefined && task.status === "completed",
                     )
                     .toSorted(
                       (a, b) =>
@@ -5670,7 +5666,7 @@ const make = Effect.gen(function* () {
                   // A branch can move before the checkout is made; the reviewed commit cannot.
                   ...(subject === undefined
                     ? { baseRef: siblingBaseRef }
-                    : { baseRef: subject.head, siblingBaseRef, requireBaseRef: true }),
+                    : { baseRef: subject.head, siblingBaseRef, requireHeadAtBase: true }),
                   startFromOrigin: false,
                 };
               }

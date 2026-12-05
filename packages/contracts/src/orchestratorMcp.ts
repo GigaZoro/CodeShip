@@ -627,7 +627,7 @@ export const OrchestratorMcpReviewRecord = Schema.Struct({
   branch: Schema.NullOr(Schema.String),
   verdict: OrchestrationV2ReviewVerdict.annotate({
     description:
-      "From the reviewer's last line; `unstated` without a clear one, which approves nothing.",
+      "What the reviewer submitted; `unstated` if it submitted nothing, which approves nothing.",
   }),
   reviewer: OrchestrationV2ReviewOutcome.fields.reviewer,
   part: Schema.Int,

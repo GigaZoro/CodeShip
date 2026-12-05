@@ -5121,38 +5121,32 @@ describe("OrchestratorMcpService provider resolution", () => {
       }),
   );
 
-  it.effect("a reviewer that answered blocked leaves its commit to be reviewed again", () =>
+  it.effect("an unchanged commit is not compared with a review in another project", () =>
     Effect.gen(function* () {
       const head = "a".repeat(40);
-      const answered = (verdict: string) => ({
-        id: NodeId.make("node:answered-review"),
-        origin: "app_owned",
-        status: "completed",
-        childThreadId,
-        review: { part: 1, round: 1, head, ...(verdict === "blocked" ? { blocked: true } : {}) },
-      });
-      const tasks = yield* Ref.make<ReadonlyArray<Record<string, unknown>>>([answered("approved")]);
+      const tasks = yield* Ref.make<ReadonlyArray<Record<string, unknown>>>([
+        {
+          id: NodeId.make("node:answered-review"),
+          origin: "app_owned",
+          status: "completed",
+          childThreadId,
+          review: { part: 1, round: 1, head },
+        },
+      ]);
       const dispatched = yield* Ref.make<ReadonlyArray<OrchestrationV2ServerCommand>>([]);
       yield* Effect.gen(function* () {
         const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-        const delegate = service.delegateTask(scope, {
-          task: "Review it.",
-          mode: "async",
-          role: "review",
-        });
-        assert.equal((yield* delegate.pipe(Effect.flip)).code, "review_unchanged");
+        const review = { task: "Review it.", mode: "async" as const, role: "review" as const };
+        assert.equal(
+          (yield* service.delegateTask(scope, review).pipe(Effect.flip)).code,
+          "review_unchanged",
+        );
         // This checkout's history says nothing about a review in another project's repository.
         yield* service.delegateTask(scope, {
-          task: "Review it.",
-          mode: "async",
-          role: "review",
+          ...review,
           isolation: "worktree",
           target: { projectId: ProjectId.make("project:elsewhere") },
         });
-        yield* Ref.set(dispatched, []);
-
-        yield* Ref.set(tasks, [answered("blocked")]);
-        yield* delegate;
         assert.equal((yield* Ref.get(dispatched)).length, 1);
       }).pipe(
         Effect.provide(

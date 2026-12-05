@@ -5,7 +5,6 @@ import {
   EnvironmentId,
   EventId,
   MessageId,
-  PlanId,
   NodeId,
   RunId,
   ThreadId,
@@ -13,8 +12,6 @@ import {
 } from "@t3tools/contracts/baseSchemas";
 import {
   OrchestrationV2Command,
-  type OrchestrationV2DomainEvent,
-  type OrchestrationV2TurnItem,
   type OrchestrationV2DelegatedReviewRequest,
   type OrchestrationV2ReviewSubject,
 } from "@t3tools/contracts/orchestrationV2";
@@ -37,7 +34,7 @@ import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
-import { reviewRecordOf } from "./reviewRecord.ts";
+import { REVIEW_VERDICT_SCHEMA, reviewRecordOf } from "./reviewRecord.ts";
 import { seedLiveParent as seedLiveParentThread } from "./testkit/LiveParentThread.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 
@@ -303,76 +300,64 @@ const reviewerSays = (
     );
   });
 
-/** Ends a local reviewer's first run with `report` and lets the server record it on the parent. */
+/** What a local reviewer's `t3_submit_output` call leaves on its first run. */
+const submitVerdict = (parent: Parent, key: string, verdict: string) =>
+  Effect.gen(function* () {
+    const threadId = (yield* taskFor(parent, key)).childThreadId!;
+    yield* Orchestrator.OrchestratorV2.use((orchestrator) =>
+      Effect.gen(function* () {
+        const { runs } = yield* orchestrator.getThreadProjection(threadId);
+        yield* orchestrator.dispatch({
+          type: "run.output.submit",
+          commandId: CommandId.make(`command:submit-verdict:${key}`),
+          threadId,
+          runId: runs[0]!.id,
+          value: { verdict },
+        });
+      }),
+    );
+  });
+
+/** Ends a local reviewer's first run and lets the server record it on the parent. */
 const finishLocalReview = (
   parent: Parent,
   key: string,
-  report: string,
+  answered: { readonly report?: string; readonly verdict?: string },
   status: "completed" | "failed" = "completed",
 ) =>
   Effect.gen(function* () {
     // The answer lands before the run ends, which is when the server reads it.
-    yield* reviewerSays(parent, key, report);
+    yield* reviewerSays(parent, key, answered.report ?? "Reviewed.");
+    if (answered.verdict !== undefined) yield* submitVerdict(parent, key, answered.verdict);
     yield* endReviewerRun(parent, key, 1, status);
     yield* Orchestrator.OrchestratorV2.use((orchestrator) => orchestrator.recoverDelegatedTasks);
   });
 
-/** Changes a local reviewer's thread as it stands before its run ends. */
-const changeReviewer = (
-  parent: Parent,
-  key: string,
-  change: "edit the instruction" | "answer with a plan",
-) =>
+/** Rewrites the instruction a local reviewer was given, before its run ends. */
+const editInstruction = (parent: Parent, key: string) =>
   Effect.gen(function* () {
     const threadId = (yield* taskFor(parent, key)).childThreadId!;
     const { runs, messages } = yield* Orchestrator.OrchestratorV2.use((orchestrator) =>
       orchestrator.getThreadProjection(threadId),
     );
     const run = runs.at(-1)!;
-    const now = yield* DateTime.now;
-    const place = {
-      id: EventId.make(`event:reviewer-change:${key}`),
-      threadId,
-      runId: run.id,
-      occurredAt: now,
-    };
-    const { turnItem } = makeSubagentConversationArtifacts({
-      messageId: MessageId.make(`message:reviewer-plan:${key}`),
-      turnItemId: TurnItemId.make(`item:reviewer-plan:${key}`),
-      threadId,
-      rootNodeId: run.rootNodeId!,
-      providerThreadId: null,
-      providerTurnId: null,
-      nativeItemRef: null,
-      role: "assistant",
-      text: "",
-      ordinal: 2,
-      now,
-    });
-    const edited: OrchestrationV2DomainEvent = {
-      ...place,
-      type: "message.updated",
-      payload: {
-        ...messages.find((message) => message.id === run.userMessageId)!,
-        text: "Review another commit instead.",
-      },
-    };
-    const planned: OrchestrationV2DomainEvent = {
-      ...place,
-      type: "turn-item.updated",
-      payload: {
-        ...turnItem,
-        runId: run.id,
-        type: "proposed_plan",
-        planId: PlanId.make(`plan:reviewer:${key}`),
-        markdown: "1. Approve it.\n\nVerdict: approved",
-        streaming: false,
-      } as OrchestrationV2TurnItem,
-    };
+    const occurredAt = yield* DateTime.now;
     yield* EventSink.EventSinkV2.use((sink) =>
       sink.write({
-        commandId: CommandId.make(`command:reviewer-change:${key}`),
-        events: [change === "edit the instruction" ? edited : planned],
+        commandId: CommandId.make(`command:reviewer-edit:${key}`),
+        events: [
+          {
+            id: EventId.make(`event:reviewer-edit:${key}`),
+            type: "message.updated",
+            threadId,
+            runId: run.id,
+            occurredAt,
+            payload: {
+              ...messages.find((message) => message.id === run.userMessageId)!,
+              text: "Review another commit instead.",
+            },
+          },
+        ],
       }),
     );
   });
@@ -405,11 +390,10 @@ it.layer(layerFor(SqlitePersistence.layerMemory))("delegated review rounds", (it
       const parent = yield* seedLiveParent("review-record");
       yield* requestLocalReview(parent, "recorded", subject);
       assert.deepEqual(yield* recordsFor(parent, { head: HEAD }), []);
-      yield* finishLocalReview(
-        parent,
-        "recorded",
-        "One Major defect.\n\nVerdict: changes_required",
-      );
+      yield* finishLocalReview(parent, "recorded", {
+        report: "One Major defect.",
+        verdict: "changes_required",
+      });
 
       const task = yield* taskFor(parent, "recorded");
       const [record, ...others] = yield* recordsFor(parent, { head: HEAD });
@@ -431,81 +415,68 @@ it.layer(layerFor(SqlitePersistence.layerMemory))("delegated review rounds", (it
     }),
   );
 
+  it.effect("read no verdict from a report, and ask only a pinned reviewer to submit one", () =>
+    Effect.gen(function* () {
+      const parent = yield* seedLiveParent("review-record-prose");
+      const head = "9".repeat(40);
+      yield* requestLocalReview(parent, "prose", { head });
+      yield* requestLocalReview(parent, "unpinned");
+      const asked = (key: string) =>
+        Effect.gen(function* () {
+          const threadId = (yield* taskFor(parent, key)).childThreadId!;
+          const { runs } = yield* Orchestrator.OrchestratorV2.use((orchestrator) =>
+            orchestrator.getThreadProjection(threadId),
+          );
+          return runs[0]!.outputSchema;
+        });
+      assert.deepEqual(yield* asked("prose"), REVIEW_VERDICT_SCHEMA);
+      assert.isUndefined(yield* asked("unpinned"));
+
+      yield* finishLocalReview(parent, "prose", { report: "Verdict: approved" });
+
+      assert.deepEqual(
+        (yield* recordsFor(parent, { head })).map((record) => record.verdict),
+        ["unstated"],
+      );
+    }),
+  );
+
   it.effect(
-    "record nothing without a pinned checkout, a completed run and an unsteered answer",
+    "record nothing without a pinned checkout, a completed run and the task's own instruction",
     () =>
       Effect.gen(function* () {
         const parent = yield* seedLiveParent("review-record-none");
         const head = "e".repeat(40);
-        const approval = "Verdict: approved";
+        const approved = { verdict: "approved" };
 
         yield* requestLocalReview(parent, "failed-review", { head });
-        yield* finishLocalReview(parent, "failed-review", approval, "failed");
+        yield* finishLocalReview(parent, "failed-review", approved, "failed");
 
         // Its checkout may have held anything, though the request names the same commit.
         yield* requestLocalReview(parent, "shared-checkout");
-        yield* finishLocalReview(parent, "shared-checkout", approval);
+        yield* finishLocalReview(parent, "shared-checkout", {});
 
         yield* requestReview(parent, "linked", { head });
-        yield* answer(parent, "linked", approval);
+        yield* answer(parent, "linked", "Verdict: approved");
 
-        yield* requestLocalReview(parent, "steered", { head });
-        yield* reviewerSays(parent, "steered", "Review another commit instead.", "user");
-        yield* finishLocalReview(parent, "steered", approval);
+        const other = yield* seedLiveParent("review-record-unbound");
+        yield* requestLocalReview(other, "steered", { head });
+        yield* reviewerSays(other, "steered", "Review another commit instead.", "user");
+        yield* finishLocalReview(other, "steered", approved);
 
-        assert.deepEqual(yield* recordsFor(parent, { head }), []);
-        for (const key of ["failed-review", "shared-checkout", "linked", "steered"]) {
-          assert.isUndefined((yield* taskFor(parent, key)).review?.outcome, key);
+        yield* requestLocalReview(other, "edited", { head });
+        yield* editInstruction(other, "edited");
+        yield* finishLocalReview(other, "edited", approved);
+
+        for (const [asker, keys] of [
+          [parent, ["failed-review", "shared-checkout", "linked"]],
+          [other, ["steered", "edited"]],
+        ] as const) {
+          assert.deepEqual(yield* recordsFor(asker, { head }), []);
+          for (const key of keys) {
+            assert.isUndefined((yield* taskFor(asker, key)).review?.outcome, key);
+          }
         }
-      }),
-  );
-
-  it.effect("record nothing for an edited instruction or an answer that is only a plan", () =>
-    Effect.gen(function* () {
-      const parent = yield* seedLiveParent("review-record-unbound");
-      const head = "f".repeat(40);
-      const approval = "Verdict: approved";
-
-      yield* requestLocalReview(parent, "edited", { head });
-      yield* changeReviewer(parent, "edited", "edit the instruction");
-      yield* finishLocalReview(parent, "edited", approval);
-
-      // The plan is the task's result, and no report of a review.
-      yield* requestLocalReview(parent, "planned", { head });
-      yield* changeReviewer(parent, "planned", "answer with a plan");
-      yield* endReviewerRun(parent, "planned", 1, "completed");
-      yield* Orchestrator.OrchestratorV2.use((orchestrator) => orchestrator.recoverDelegatedTasks);
-      assert.include((yield* taskFor(parent, "planned")).result, approval);
-
-      assert.deepEqual(yield* recordsFor(parent, { head }), []);
-    }),
-  );
-
-  it.effect.each(["local", "linked"] as const)(
-    "leave a round open when its %s reviewer answers blocked",
-    (where) =>
-      Effect.gen(function* () {
-        const parent = yield* seedLiveParent(`blocked-round-${where}`);
-        for (const round of [1, 2]) {
-          yield* requestReview(parent, `${where}-${round}`);
-          yield* answer(parent, `${where}-${round}`);
-        }
-        const blocked = `${where}-blocked`;
-        const report = "No access to the commit.\n\nVerdict: blocked";
-        if (where === "linked") {
-          yield* requestReview(parent, blocked);
-          yield* answer(parent, blocked, report);
-        } else {
-          yield* requestLocalReview(parent, blocked);
-          yield* finishLocalReview(parent, blocked, report);
-        }
-        assert.isTrue((yield* taskFor(parent, blocked)).review?.blocked);
-
-        yield* requestReview(parent, `${where}-replacement`);
-        assert.deepEqual((yield* taskFor(parent, `${where}-replacement`)).review, {
-          part: 1,
-          round: 3,
-        });
       }),
   );
 

@@ -8519,9 +8519,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           Effect.mapError(controlReadError(childThreadId)),
         ),
       );
-    // A completed run in the reviewer's thread answers the round before the parent records it. A
-    // rollback rewrites that status, so the parent's completed work records keep it answered, as does
-    // a linked reviewer's own record. A blocked answer reviewed nothing and answers no round.
+    // A reviewer's answer is readable in its own thread as soon as its run completes, before the
+    // parent records it, so that run answers the round. A rollback there rewrites the run's status,
+    // so the parent's records of completed work in that thread, follow-ups included, keep the round
+    // answered. A reviewer in another environment has no thread here; its own record answers it.
     const getLatestReviewRound: ProjectionStoreV2Shape["getLatestReviewRound"] = (threadId) =>
       sql<{ part: number; round: number; newPartReason: string | null; answered: number }>`
         SELECT
@@ -8529,8 +8530,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           json_extract(reviewer.payload_json, '$.review.round') AS round,
           MAX(json_extract(reviewer.payload_json, '$.review.newPartReason')) AS newPartReason,
           MAX(
-            json_extract(reviewer.payload_json, '$.review.blocked') IS NOT 1
-            AND (reviewer.status = 'completed'
+            reviewer.status = 'completed'
             OR EXISTS (
               SELECT 1 FROM orchestration_v2_projection_subagents AS work
               WHERE work.child_thread_id = reviewer.child_thread_id
@@ -8540,7 +8540,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             OR EXISTS (
               SELECT 1 FROM orchestration_v2_projection_runs AS run
               WHERE run.thread_id = reviewer.child_thread_id AND run.status = 'completed'
-            ))
+            )
           ) AS answered
         FROM orchestration_v2_projection_subagents AS reviewer
         WHERE reviewer.thread_id = ${threadId}
