@@ -1033,6 +1033,9 @@ describe("chat list across environments", () => {
       monitoringChatsInput("env-a", { ...request, filters }, 4);
     const asked = { ...request.window, sort: "costUsd", direction: "desc", limit: 2, offset: 4 };
     expect(input({ projectKey: "env-b:p1" })).toBeNull();
+    // A key cut short in an address names no project.
+    expect(input({ projectKey: "env-a:" })).toBeNull();
+    expect(input({ projectKey: "env-a:  " })).toBeNull();
     expect(input({ projectKey: "env-a:p:1", model: "" })).toEqual({
       ...asked,
       projectId: "p:1",

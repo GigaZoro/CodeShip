@@ -1,4 +1,9 @@
-import { MonitoringFindingCode, MonitoringThreadKind } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  MonitoringFindingCode,
+  MonitoringThreadKind,
+  ThreadId,
+} from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 
 /** What narrows the Monitoring overview. Null leaves that side open. */
@@ -24,8 +29,8 @@ const DEFAULT_PERIOD_DAYS = 30;
  * so every way back returns to the same triage view.
  */
 export interface MonitoringSearch {
-  readonly environment?: string;
-  readonly thread?: string;
+  readonly environment?: EnvironmentId;
+  readonly thread?: ThreadId;
   /** Left out for the default period. */
   readonly days?: Exclude<MonitoringPeriodDays, typeof DEFAULT_PERIOD_DAYS>;
   readonly project?: string;
@@ -34,25 +39,22 @@ export interface MonitoringSearch {
   readonly finding?: MonitoringFindingCode;
 }
 
+const isEnvironmentId = Schema.is(EnvironmentId);
+const isThreadId = Schema.is(ThreadId);
 const isThreadKind = Schema.is(MonitoringThreadKind);
 const isFindingCode = Schema.is(MonitoringFindingCode);
 
-const text = (value: unknown, maxLength: number) =>
-  typeof value === "string" && value !== "" ? value.slice(0, maxLength) : undefined;
-
+/** Keeps each name whole, since a shortened one would select something else. */
 export function parseMonitoringSearch(raw: Record<string, unknown>): MonitoringSearch {
-  const environment = text(raw.environment, 200);
-  const thread = text(raw.thread, 200);
-  // A project key joins an environment id and a project id.
-  const project = text(raw.project, 500);
+  const { environment, thread, days, project, kind, model, finding } = raw;
   return {
-    ...(environment === undefined ? {} : { environment }),
-    ...(thread === undefined ? {} : { thread }),
-    ...(raw.days === 7 || raw.days === 90 ? { days: raw.days } : {}),
-    ...(project === undefined ? {} : { project }),
-    ...(isThreadKind(raw.kind) ? { kind: raw.kind } : {}),
-    ...(typeof raw.model === "string" ? { model: raw.model.slice(0, 200) } : {}),
-    ...(isFindingCode(raw.finding) ? { finding: raw.finding } : {}),
+    ...(isEnvironmentId(environment) ? { environment } : {}),
+    ...(isThreadId(thread) ? { thread } : {}),
+    ...(days === 7 || days === 90 ? { days } : {}),
+    ...(typeof project === "string" && project !== "" ? { project } : {}),
+    ...(isThreadKind(kind) ? { kind } : {}),
+    ...(typeof model === "string" ? { model } : {}),
+    ...(isFindingCode(finding) ? { finding } : {}),
   };
 }
 
@@ -66,11 +68,14 @@ export const filtersOf = (search: MonitoringSearch): TriageFilters => ({
   finding: search.finding ?? null,
 });
 
-/** The overview's address for a period and filters. */
+/** The address for a period and filters; a chat open on top of the overview stays open. */
 export const overviewSearchFor = (
+  { environment, thread }: MonitoringSearch,
   days: MonitoringPeriodDays,
   { project, kind, model, finding }: TriageFilters,
 ): MonitoringSearch => ({
+  ...(environment === undefined ? {} : { environment }),
+  ...(thread === undefined ? {} : { thread }),
   ...(days === DEFAULT_PERIOD_DAYS ? {} : { days }),
   ...(project === null ? {} : { project }),
   ...(kind === null ? {} : { kind }),
@@ -83,11 +88,8 @@ export const overviewSearchFor = (
 /** Opens one chat's analysis on top of the current overview. */
 export const openChatSearch =
   (environment: string, thread: string) =>
-  (search: Record<string, unknown>): MonitoringSearch => ({
-    ...parseMonitoringSearch(search),
-    environment,
-    thread,
-  });
+  (search: Record<string, unknown>): MonitoringSearch =>
+    parseMonitoringSearch({ ...search, environment, thread });
 
 /** Back from a chat's analysis to the overview it was opened from. */
 export const closeChatSearch = (search: Record<string, unknown>): MonitoringSearch => {

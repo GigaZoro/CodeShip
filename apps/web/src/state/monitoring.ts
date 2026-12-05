@@ -161,14 +161,21 @@ export function useMonitoringFixChat(
   useLayoutEffect(() => view.cancelReply, [view]);
   const start = () => {
     if (target === null || !available) return;
-    // Search params are left out: choosing a weak point writes one without leaving the view,
-    // and a change that does leave it renames `key` or unmounts the button.
-    const pageOf = ({ pathname, hash }: typeof router.history.location) => `${pathname}${hash}`;
-    const startedOn = pageOf(router.history.location);
+    // The address changes before React renames `key` or unmounts the button, so the reply reads
+    // it. Choosing a weak point writes `finding` without leaving the view, and another period
+    // leaves an open chat's analysis as it was.
+    const viewAt = ({ pathname, search, hash }: typeof router.history.location) => {
+      const params = new URLSearchParams(search);
+      params.delete("finding");
+      if (params.has("thread")) params.delete("days");
+      params.sort();
+      return `${pathname}?${params.toString()}${hash}`;
+    };
+    const startedOn = viewAt(router.history.location);
     const reply = view.watchReply(
       (leave) =>
         router.history.subscribe(({ location }) => {
-          if (pageOf(location) !== startedOn) leave();
+          if (viewAt(location) !== startedOn) leave();
         }),
       () => setStored({ ...state, pending: false, failure: null }),
     );

@@ -316,8 +316,64 @@ it("keeps the period and weak point on the way to a chat and back", async () => 
   expect(searchOf(app.router)).toEqual(triage);
 });
 
+it("changes the period under an open chat without closing it", async () => {
+  using _monitoring = seedMonitoring();
+  await using app = await openApp("/monitoring?finding=retries");
+  const back = page.getByRole("link", { name: "All chats" }).first();
+  await userEvent.click(page.getByRole("link", { name: "Chat with retries" }).first());
+  await expect.element(back).toBeVisible();
+  const open = searchOf(app.router);
+
+  await userEvent.click(page.getByRole("button", { name: "7 days" }));
+
+  await expect
+    .element(page.getByRole("button", { name: "7 days" }))
+    .toHaveAttribute("aria-pressed", "true");
+  expect(searchOf(app.router)).toEqual({ ...open, days: 7 });
+  await userEvent.click(back);
+  await expect.element(weakPoint(/^Runs retried/)).toHaveAttribute("aria-pressed", "true");
+  expect(searchOf(app.router)).toEqual({ days: 7, finding: "retries" });
+});
+
+it("refreshes, and clears, a project filter that names no project", async () => {
+  using _monitoring = seedMonitoring();
+  const search = new URLSearchParams({ project: `${ENVIRONMENT_ID}:` });
+  await using _app = await openApp(`/monitoring?${search.toString()}`);
+
+  await userEvent.click(page.getByRole("button", { name: "Refresh monitoring" }));
+  await userEvent.click(clearFilters());
+
+  await expect.element(chatRow("retries")).toBeVisible();
+});
+
+const OPEN_SECTIONS_KEY = "t3code:monitoring-open-sections:v1";
+
+it("opens and closes a detail section the browser refuses to store", async () => {
+  localStorage.removeItem(OPEN_SECTIONS_KEY);
+  const setItem = Storage.prototype.setItem;
+  using _full = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (
+    this: Storage,
+    key,
+    value,
+  ) {
+    if (key === OPEN_SECTIONS_KEY) throw new DOMException("Full", "QuotaExceededError");
+    setItem.call(this, key, value);
+  });
+  using _monitoring = seedMonitoring();
+  await using _app = await openApp("/monitoring");
+  const steps = page.getByRole("button", { name: "Steps", exact: true });
+  await expect.element(steps).toHaveAttribute("aria-expanded", "false");
+
+  steps.element().focus();
+  await userEvent.keyboard("{Enter}");
+  await expect.element(steps).toHaveAttribute("aria-expanded", "true");
+  await userEvent.keyboard("{Enter}");
+
+  await expect.element(steps).toHaveAttribute("aria-expanded", "false");
+});
+
 it("starts the detail sections closed and remembers the ones opened", async () => {
-  localStorage.removeItem("t3code:monitoring-open-sections:v1");
+  localStorage.removeItem(OPEN_SECTIONS_KEY);
   using _monitoring = seedMonitoring();
   const steps = page.getByRole("button", { name: "Steps", exact: true });
   const trend = page.getByRole("button", { name: "Daily trend", exact: true });

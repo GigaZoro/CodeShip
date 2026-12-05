@@ -51,7 +51,7 @@ function FixChatView({ target }: { readonly target: MonitoringFixChatTarget }) {
   );
 }
 
-it.each(["scope", "project", "route", "mount"] as const)(
+it.each(["scope", "project", "route", "mount", "detail", "filter"] as const)(
   "ignores a delayed fix-chat reply after leaving the initiating %s",
   async (change) => {
     const target = {
@@ -74,7 +74,12 @@ it.each(["scope", "project", "route", "mount"] as const)(
     await expect.element(start).toBeDisabled();
     const original = run.mock.calls[0]![1];
 
-    if (change === "route") {
+    // The address changes before React unmounts the button, so the reply can land in between.
+    if (change === "detail") {
+      await act(() => screen.router!.history.push("/?environment=env-fix-chat&thread=inspected"));
+    } else if (change === "filter") {
+      await act(() => screen.router!.history.replace("/?kind=scheduled"));
+    } else if (change === "route") {
       await act(() => screen.router!.history.push("/#away"));
       await act(() => screen.router!.history.back());
     } else {
@@ -101,9 +106,12 @@ it.each(["scope", "project", "route", "mount"] as const)(
   },
 );
 
-it("still opens the fix chat when a weak point is chosen while its reply is pending", async () => {
+it.each([
+  ["a weak point is chosen", "/", "/?finding=retries"],
+  ["the period changes under an open chat", "/?thread=open", "/?days=7&thread=open"],
+])("still opens the fix chat when %s while its reply is pending", async (change, from, to) => {
   const target = {
-    origin: "fix-chat-view-search",
+    origin: `fix-chat-view-kept: ${change}`,
     environmentId: EnvironmentId.make("env-fix-chat"),
     projectId: ProjectId.make("project-fix-chat"),
     source: { threadIds: [ThreadId.make("example")] },
@@ -112,6 +120,7 @@ it("still opens the fix chat when a weak point is chosen while its reply is pend
     .spyOn(serverEnvironment, "monitoringFixChatsAvailable")
     .mockReturnValue(Atom.make(true));
   await using screen = await render(<FixChatView target={target} />);
+  await act(() => screen.router!.history.replace(from));
   using navigate = vi.spyOn(screen.router!, "navigate").mockResolvedValue();
   const reply = pendingFixChatReply();
   using _run = vi
@@ -121,8 +130,8 @@ it("still opens the fix chat when a weak point is chosen while its reply is pend
   await start.click();
   await expect.element(start).toBeDisabled();
 
-  await act(() => screen.router!.history.replace("/?finding=retries"));
-  const threadId = ThreadId.make("fix-after-filtering");
+  await act(() => screen.router!.history.replace(to));
+  const threadId = ThreadId.make("fix-after-the-change");
   await act(() => reply.resolve({ threadId }));
 
   await expect.element(screen.getByText(threadId)).toBeVisible();

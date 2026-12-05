@@ -1034,9 +1034,11 @@ export interface MonitoringChatsRequest {
   readonly pageSize: number;
 }
 
+const isProjectId = Schema.is(ProjectId);
+
 /**
  * The query for one environment's page that starts at `offset`, or null when the project filter
- * names another environment's project, so none of its chats can match.
+ * names no project of this environment, so none of its chats can match.
  */
 export function monitoringChatsInput(
   environmentId: string,
@@ -1046,8 +1048,10 @@ export function monitoringChatsInput(
   let projectId: ProjectId | undefined;
   if (filters.projectKey) {
     const prefix = `${environmentId}:`;
-    if (!filters.projectKey.startsWith(prefix)) return null;
-    projectId = ProjectId.make(filters.projectKey.slice(prefix.length));
+    const id = filters.projectKey.slice(prefix.length);
+    // A key read from an address can be cut short.
+    if (!filters.projectKey.startsWith(prefix) || !isProjectId(id)) return null;
+    projectId = id;
   }
   return {
     since: window.since,

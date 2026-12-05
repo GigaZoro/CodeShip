@@ -3,12 +3,7 @@ import {
   monitoringRefreshTimedOut,
 } from "@t3tools/client-runtime/monitoring/atoms";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
-import {
-  EnvironmentId,
-  ThreadId,
-  type MonitoringDay,
-  type MonitoringThreadKind,
-} from "@t3tools/contracts";
+import { type MonitoringDay, type MonitoringThreadKind } from "@t3tools/contracts";
 import {
   NO_MODEL,
   breakdownByKind,
@@ -186,10 +181,7 @@ export function MonitoringPage() {
 
   const deepDive =
     search.environment && search.thread
-      ? {
-          environmentId: EnvironmentId.make(search.environment),
-          threadId: ThreadId.make(search.thread),
-        }
+      ? { environmentId: search.environment, threadId: search.thread }
       : null;
 
   const refresh = () => {
@@ -228,7 +220,7 @@ export function MonitoringPage() {
     setListOrder({ ...listOrder, limit: MONITORING_PAGE_SIZE });
     void navigate({
       to: "/monitoring",
-      search: overviewSearchFor(nextDays, nextFilters),
+      search: overviewSearchFor(search, nextDays, nextFilters),
       replace: true,
       resetScroll: false,
     });
