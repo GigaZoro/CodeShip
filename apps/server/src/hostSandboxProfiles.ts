@@ -55,9 +55,17 @@ export const CODEX_METADATA_PROFILE = userNamespaceProfile({
     "lets the bundled bubblewrap of T3.CodeShip's Codex metadata runtime create its sandbox.",
 });
 
+const CODEX_CLI_PROFILE = userNamespaceProfile({
+  name: "t3-codex-cli-bwrap",
+  attachment: "/**/@openai/codex-linux-*/vendor/*/codex-resources/bwrap",
+  subject: "the Codex CLI",
+  purpose: "lets the bundled bubblewrap of the npm Codex CLI create its workspace sandbox.",
+});
+
 export const PROFILES: ReadonlyArray<UserNamespaceProfile> = [
   BROWSER_PROFILE,
   CODEX_METADATA_PROFILE,
+  CODEX_CLI_PROFILE,
 ];
 
 export const usernsRestricted = Effect.gen(function* () {

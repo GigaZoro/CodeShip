@@ -106,13 +106,13 @@ const FONT_PACKAGES = ["fontconfig", "fonts-liberation"];
 
 const browserSetupCommand = Command.make("setup", { baseDir: baseDirFlag }).pipe(
   Command.withDescription(
-    "Set up this Linux host for T3.CodeShip's browser and Codex metadata requests: allow their sandboxes and install the browser's libraries and fonts.",
+    "Set up this Linux host for T3.CodeShip's browser, Codex metadata requests and the Codex CLI: allow their sandboxes and install the browser's libraries and fonts.",
   ),
   Command.withHandler(({ baseDir }) =>
     Effect.gen(function* () {
       if ((yield* HostProcess.Platform) !== "linux") {
         return yield* Console.log(
-          "Nothing to set up: T3.CodeShip's browser and Codex metadata requests run as is on this system.",
+          "Nothing to set up: T3.CodeShip's browser, Codex metadata requests and the Codex CLI run as is on this system.",
         );
       }
       const fs = yield* FileSystem.FileSystem;

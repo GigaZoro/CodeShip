@@ -28,7 +28,10 @@ const notFound = (method: string, path: string) =>
   });
 
 /** An Ubuntu host with the userns restriction on, the browser installed, and a system font. */
-const runSetupAsRoot = (input: { readonly profile: string | undefined }) => {
+const runSetupAsRoot = (input: {
+  readonly profile: string | undefined;
+  readonly installed?: ReadonlyArray<HostSandboxProfiles.UserNamespaceProfile>;
+}) => {
   const files = new Map([
     [USERNS_RESTRICTION, "1\n"],
     [BROWSER, ""],
@@ -36,6 +39,7 @@ const runSetupAsRoot = (input: { readonly profile: string | undefined }) => {
   if (input.profile !== undefined) {
     files.set(HostSandboxProfiles.BROWSER_PROFILE.path, input.profile);
   }
+  for (const profile of input.installed ?? []) files.set(profile.path, profile.text);
   const directories = new Map([
     [BROWSER_ROOT, ["linux64"]],
     [`${BROWSER_ROOT}/linux64`, ["154"]],
@@ -90,6 +94,7 @@ const runSetupAsRoot = (input: { readonly profile: string | undefined }) => {
     return {
       output: (yield* TestConsole.logLines).join("\n"),
       profile: files.get(HostSandboxProfiles.BROWSER_PROFILE.path),
+      codexCliProfile: files.get(CODEX_CLI_PROFILE_PATH),
       loads: commands.filter((command) => command.startsWith("apparmor_parser")),
     };
   }).pipe(
@@ -101,6 +106,8 @@ const runSetupAsRoot = (input: { readonly profile: string | undefined }) => {
     Effect.provide(Layer.mergeAll(NodeServices.layer, Layer.fresh(TestConsole.layer))),
   );
 };
+
+const CODEX_CLI_PROFILE_PATH = "/etc/apparmor.d/t3-codex-cli-bwrap";
 
 const LOAD = `apparmor_parser -r ${HostSandboxProfiles.BROWSER_PROFILE.path}`;
 
@@ -134,9 +141,27 @@ it.effect.each([
     expect(result.loads).toEqual([
       LOAD,
       `apparmor_parser -r ${HostSandboxProfiles.CODEX_METADATA_PROFILE.path}`,
+      `apparmor_parser -r ${CODEX_CLI_PROFILE_PATH}`,
     ]);
     expect(result.profile).toBe(input.written);
     expect(result.output).toContain(input.said);
     expect(result.output).toContain("This host is ready for T3.CodeShip's browser.");
   }),
+);
+
+it.effect(
+  "t3 browser setup as root adds the Codex CLI profile to a host that has the other two",
+  () =>
+    Effect.gen(function* () {
+      const result = yield* runSetupAsRoot({
+        profile: HostSandboxProfiles.BROWSER_PROFILE.text,
+        installed: [HostSandboxProfiles.CODEX_METADATA_PROFILE],
+      });
+      expect(result.codexCliProfile).toContain(
+        "profile t3-codex-cli-bwrap /**/@openai/codex-linux-*/vendor/*/codex-resources/bwrap flags=(unconfined) {\n  userns,\n",
+      );
+      expect(result.output).toContain(
+        `Wrote and loaded the AppArmor profile at ${CODEX_CLI_PROFILE_PATH} for the Codex CLI.`,
+      );
+    }),
 );
