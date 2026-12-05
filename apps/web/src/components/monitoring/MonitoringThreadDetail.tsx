@@ -26,6 +26,7 @@ import { RetryButton } from "./MonitoringChatList";
 import { MonitoringFixChatButton, MonitoringFixChatStatus } from "./MonitoringFixChat";
 import { MonitoringGantt } from "./MonitoringGantt";
 import { MonitoringKpi, MonitoringSection, MonitoringTruncated } from "./MonitoringSection";
+import { closeChatSearch } from "./monitoringSearch.logic";
 import { MonitoringTimeBar } from "./MonitoringTimeBar";
 import {
   FINDING_DETAIL_LABELED,
@@ -64,7 +65,7 @@ export function MonitoringThreadDeepDive({
   return (
     <div className="flex flex-col gap-6">
       <Button
-        render={<Link to="/monitoring" search={{}} />}
+        render={<Link to="/monitoring" search={closeChatSearch} />}
         variant="ghost"
         size="sm"
         className="self-start"

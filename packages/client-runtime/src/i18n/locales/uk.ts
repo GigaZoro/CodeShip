@@ -11944,6 +11944,7 @@ const catalog: MessageCatalog = {
   "Out of date": "Застаріло",
   outdated: "застаріле",
   Outdated: "Застаріле",
+  Outliers: "Крайні випадки",
   "Outline of {turns}, {text}": "Огляд: {turns}, {text}",
   "Outline of {turns}, {text}, shortened to fit":
     "Огляд: {turns}, {text}, скорочено до допустимого розміру",

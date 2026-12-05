@@ -67,13 +67,13 @@ function FindingRankRow({
   const target = scope === null ? null : fixChatTarget(groups, rank.code, scope);
   const fixChat = useMonitoringFixChat(target, rank.code);
   return (
-    <li className={cn("flex flex-col", active ? "bg-accent" : "hover:bg-accent/50")}>
-      <div className="flex flex-col sm:flex-row sm:items-start">
+    <li className={cn("@container flex flex-col", active ? "bg-accent" : "hover:bg-accent/50")}>
+      <div className="flex flex-col @lg:flex-row @lg:items-start">
         <button
           type="button"
           aria-pressed={active}
           onClick={() => onSelect(active ? null : rank.code)}
-          className="flex w-full min-w-0 flex-1 flex-col gap-1 px-3 py-2.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset sm:flex-row sm:items-start sm:gap-4"
+          className="flex w-full min-w-0 flex-1 flex-col gap-1 px-3 py-2.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset @lg:flex-row @lg:items-start @lg:gap-4"
         >
           <span className="flex min-w-0 flex-1 flex-col gap-0.5">
             <span className="flex items-center gap-2">
@@ -87,7 +87,7 @@ function FindingRankRow({
             </span>
             {text.advice ? <span className="text-xs text-foreground">{t(text.advice)}</span> : null}
           </span>
-          <span className="flex shrink-0 gap-4 text-xs tabular-nums text-muted-foreground sm:flex-col sm:items-end sm:gap-0.5">
+          <span className="flex shrink-0 gap-4 text-xs tabular-nums text-muted-foreground @lg:flex-col @lg:items-end @lg:gap-0.5">
             <span>{tn(rank.chats, "{count} chat", "{count} chats")}</span>
             <span>
               {rank.wastedMs > 0
@@ -97,7 +97,7 @@ function FindingRankRow({
           </span>
         </button>
         {fixChat.available ? (
-          <div className="shrink-0 px-3 pb-2.5 sm:py-2.5 sm:pl-0">
+          <div className="shrink-0 px-3 pb-2.5 @lg:py-2.5 @lg:pl-0">
             <MonitoringFixChatButton fixChat={fixChat} />
           </div>
         ) : null}

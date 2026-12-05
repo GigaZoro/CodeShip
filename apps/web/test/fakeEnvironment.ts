@@ -111,12 +111,12 @@ export const CLAUDE_PROVIDER = {
 const decodeServerConfig = Schema.decodeUnknownSync(ServerConfig);
 const makeServerConfig = (
   providers: ReadonlyArray<unknown>,
-  supportsIssues = false,
+  capabilities: { readonly issues?: boolean; readonly monitoringPages?: boolean } = {},
 ): ServerConfig => ({
   ...decodeServerConfig({
     environment: {
       ...descriptor,
-      capabilities: { ...descriptor.capabilities, issues: supportsIssues },
+      capabilities: { ...descriptor.capabilities, issues: false, ...capabilities },
     },
     auth,
     cwd: "/workspace/render",
@@ -638,14 +638,16 @@ export function installFakeEnvironment(
     /** Commands left unanswered even when accepting, until `rejectPendingCommand`. */
     readonly holdCommand?: (command: OrchestrationV2Command) => boolean;
     readonly providers?: ReadonlyArray<unknown>;
+    /** Advertises Monitoring; a test answers its RPCs with `answerRpc`. */
+    readonly monitoring?: boolean;
   },
 ): Disposable {
   threads = fixtures;
   baseServerConfig = {
-    ...makeServerConfig(
-      options?.providers ?? [CODEX_PROVIDER],
-      fixtures.some((thread) => (thread.issues?.length ?? 0) > 0),
-    ),
+    ...makeServerConfig(options?.providers ?? [CODEX_PROVIDER], {
+      issues: fixtures.some((thread) => (thread.issues?.length ?? 0) > 0),
+      monitoringPages: options?.monitoring === true,
+    }),
     keybindings: options?.keybindings ?? DEFAULT_RESOLVED_KEYBINDINGS,
   };
   pushServerConfigSnapshot();

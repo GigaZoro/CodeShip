@@ -161,11 +161,14 @@ export function useMonitoringFixChat(
   useLayoutEffect(() => view.cancelReply, [view]);
   const start = () => {
     if (target === null || !available) return;
-    const startedAt = router.history.location.href;
+    // Search params are left out: choosing a weak point writes one without leaving the view,
+    // and a change that does leave it renames `key` or unmounts the button.
+    const pageOf = ({ pathname, hash }: typeof router.history.location) => `${pathname}${hash}`;
+    const startedOn = pageOf(router.history.location);
     const reply = view.watchReply(
       (leave) =>
         router.history.subscribe(({ location }) => {
-          if (location.href !== startedAt) leave();
+          if (pageOf(location) !== startedOn) leave();
         }),
       () => setStored({ ...state, pending: false, failure: null }),
     );

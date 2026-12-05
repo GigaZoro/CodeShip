@@ -101,6 +101,34 @@ it.each(["scope", "project", "route", "mount"] as const)(
   },
 );
 
+it("still opens the fix chat when a weak point is chosen while its reply is pending", async () => {
+  const target = {
+    origin: "fix-chat-view-search",
+    environmentId: EnvironmentId.make("env-fix-chat"),
+    projectId: ProjectId.make("project-fix-chat"),
+    source: { threadIds: [ThreadId.make("example")] },
+  } satisfies MonitoringFixChatTarget;
+  using _available = vi
+    .spyOn(serverEnvironment, "monitoringFixChatsAvailable")
+    .mockReturnValue(Atom.make(true));
+  await using screen = await render(<FixChatView target={target} />);
+  using navigate = vi.spyOn(screen.router!, "navigate").mockResolvedValue();
+  const reply = pendingFixChatReply();
+  using _run = vi
+    .spyOn(serverEnvironment.startMonitoringFixChat, "run")
+    .mockReturnValue(reply.effect);
+  const start = screen.getByRole("button", { name: "Start fix" });
+  await start.click();
+  await expect.element(start).toBeDisabled();
+
+  await act(() => screen.router!.history.replace("/?finding=retries"));
+  const threadId = ThreadId.make("fix-after-filtering");
+  await act(() => reply.resolve({ threadId }));
+
+  await expect.element(screen.getByText(threadId)).toBeVisible();
+  expect(navigate).toHaveBeenCalledOnce();
+});
+
 it("starts a separate fix chat for a new destination while the original reply is pending", async () => {
   const firstTarget = {
     origin: "same-overview-window-and-filters",

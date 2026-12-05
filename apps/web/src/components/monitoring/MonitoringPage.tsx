@@ -2,12 +2,11 @@ import {
   monitoringOperationRetry,
   monitoringRefreshTimedOut,
 } from "@t3tools/client-runtime/monitoring/atoms";
-import { Link, useSearch } from "@tanstack/react-router";
+import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import {
   EnvironmentId,
   ThreadId,
   type MonitoringDay,
-  type MonitoringFindingCode,
   type MonitoringThreadKind,
 } from "@t3tools/contracts";
 import {
@@ -42,9 +41,10 @@ import {
 import { formatDuration } from "@t3tools/shared/orchestrationTiming";
 import { formatPercent, formatUsd } from "@t3tools/shared/usageFormat";
 import { CircleAlertIcon, XIcon } from "lucide-react";
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 
 import { isElectron } from "../../env";
+import { cn } from "../../lib/utils";
 import { workspaceAreaProps } from "../../lib/workspaceFocus";
 import { useProjects } from "../../state/entities";
 import {
@@ -73,6 +73,7 @@ import {
 } from "./MonitoringChatList";
 import { MonitoringFindingRanking } from "./MonitoringFindings";
 import {
+  CollapsibleMonitoringSection,
   MonitoringKpi,
   MonitoringOverviewNotices,
   MonitoringRefreshButton,
@@ -82,6 +83,16 @@ import { MonitoringBreakdownTable, MonitoringPhaseTable } from "./MonitoringTabl
 import { MonitoringThreadDeepDive } from "./MonitoringThreadDetail";
 import { MonitoringTimeBar } from "./MonitoringTimeBar";
 import { MonitoringTrendChart } from "./MonitoringTrendChart";
+import {
+  NO_FILTERS,
+  filtersOf,
+  hasActiveFilters,
+  openChatSearch,
+  overviewSearchFor,
+  periodDaysOf,
+  type MonitoringPeriodDays,
+  type TriageFilters,
+} from "./monitoringSearch.logic";
 import { KIND_LABEL } from "@t3tools/client-runtime/monitoring-text";
 import { msg, t, tn } from "~/i18n";
 
@@ -93,16 +104,6 @@ const WINDOW_OPTIONS = [
 
 const ALL = "all";
 const MODEL_PREFIX = "model:";
-
-interface Filters {
-  readonly project: string | null;
-  readonly kind: MonitoringThreadKind | null;
-  /** A model name; {@link NO_MODEL} is chats that ran none. */
-  readonly model: string | null;
-  readonly finding: MonitoringFindingCode | null;
-}
-
-const NO_FILTERS: Filters = { project: null, kind: null, model: null, finding: null };
 
 const FIRST_PAGE: MonitoringChatOrder = {
   sort: "settledAt",
@@ -133,7 +134,11 @@ const OUTLIERS = [
 const OUTLIER_COUNT = 3;
 
 /** The chat lists the overview shows: the paged list and the three outlier lists. */
-function chatRequests(period: MonitoringWindow, filters: Filters, listOrder: MonitoringChatOrder) {
+function chatRequests(
+  period: MonitoringWindow,
+  filters: TriageFilters,
+  listOrder: MonitoringChatOrder,
+) {
   const scope = {
     window: { since: period.since, until: period.until },
     filters: {
@@ -160,11 +165,13 @@ function chatRequests(period: MonitoringWindow, filters: Filters, listOrder: Mon
 
 export function MonitoringPage() {
   const search = useSearch({ from: "/_chat/monitoring" });
+  const navigate = useNavigate();
+  const days = periodDaysOf(search);
+  const filters = filtersOf(search);
   // The clock is read once per choice: a new value on every render would change the query key.
-  const [windowChoice, setWindowChoice] = useState(() => ({ days: 30, now: Date.now() }));
-  const [filters, setFilters] = useState<Filters>(NO_FILTERS);
+  const [now, setNow] = useState(() => Date.now());
   const [listOrder, setListOrder] = useState(FIRST_PAGE);
-  const period = monitoringWindow(windowChoice.days, windowChoice.now);
+  const period = monitoringWindow(days, now);
   const overviewInput = { days: period.days, until: period.until };
   const { view: overview, days: overviewDays, retained } = useMonitoringOverview(overviewInput);
   const requests = chatRequests(period, filters, listOrder);
@@ -186,8 +193,8 @@ export function MonitoringPage() {
       : null;
 
   const refresh = () => {
-    const now = Date.now();
-    const today = monitoringWindow(windowChoice.days, now);
+    const refreshedAt = Date.now();
+    const today = monitoringWindow(days, refreshedAt);
     if (today.until === period.until) {
       return refreshMonitoring({
         overview: overviewInput,
@@ -196,7 +203,7 @@ export function MonitoringPage() {
     }
     // A period left open past midnight moves to today. Its queries are new and load on their own,
     // so the refresh only reconnects environments that are down.
-    setWindowChoice({ days: windowChoice.days, now });
+    setNow(refreshedAt);
     return refreshMonitoring({
       overview: { days: today.days, until: today.until },
       chats: [],
@@ -215,10 +222,16 @@ export function MonitoringPage() {
       );
     }
   };
-  // A new period or scope starts the list from its first page again.
-  const changeFilters = (next: Filters) => {
-    setFilters(next);
+  // A new period or scope starts the list from its first page again. It replaces the history
+  // entry, so Back leaves Monitoring instead of undoing filters one at a time.
+  const showOverview = (nextDays: MonitoringPeriodDays, nextFilters: TriageFilters) => {
     setListOrder({ ...listOrder, limit: MONITORING_PAGE_SIZE });
+    void navigate({
+      to: "/monitoring",
+      search: overviewSearchFor(nextDays, nextFilters),
+      replace: true,
+      resetScroll: false,
+    });
   };
 
   return (
@@ -237,12 +250,12 @@ export function MonitoringPage() {
           <ToggleGroup
             aria-label={t("Monitoring period")}
             variant="segmented"
-            value={[String(windowChoice.days)]}
+            value={[String(days)]}
             onValueChange={(next) => {
               const option = WINDOW_OPTIONS.find((entry) => String(entry.days) === next[0]);
               if (option) {
-                setWindowChoice({ days: option.days, now: Date.now() });
-                setListOrder({ ...listOrder, limit: MONITORING_PAGE_SIZE });
+                setNow(Date.now());
+                showOverview(option.days, filters);
               }
             }}
           >
@@ -275,7 +288,7 @@ export function MonitoringPage() {
               days={overviewDays}
               retained={retained}
               filters={filters}
-              onFiltersChange={changeFilters}
+              onFiltersChange={(next) => showOverview(days, next)}
               requests={requests}
               onListOrderChange={setListOrder}
               projectTitleOfKey={projectTitleOfKey}
@@ -308,8 +321,8 @@ function MonitoringOverview({
   readonly overview: MonitoringOverviewView;
   readonly days: ReadonlyArray<MonitoringDay>;
   readonly retained: boolean;
-  readonly filters: Filters;
-  readonly onFiltersChange: (filters: Filters) => void;
+  readonly filters: TriageFilters;
+  readonly onFiltersChange: (filters: TriageFilters) => void;
   readonly requests: ReturnType<typeof chatRequests>;
   readonly onListOrderChange: (order: MonitoringChatOrder) => void;
   readonly projectTitleOfKey: (key: string) => string;
@@ -445,91 +458,101 @@ function MonitoringOverview({
             />
           </dl>
 
-          <MonitoringSection
-            title={t("Where the time goes")}
-            description={t(
-              "Every chat's lifetime, from creation to settling, split by what it waited on.",
-            )}
-          >
-            <MonitoringTimeBar buckets={buckets} />
-          </MonitoringSection>
-
-          <MonitoringSection
-            title={t("Weak points")}
-            description={t("Choose one to list only the chats it hit.")}
-          >
-            <MonitoringFindingRanking
-              ranks={ranks}
-              groups={scoped}
-              scope={retained ? null : requests.scope}
-              activeCode={filters.finding}
-              onSelect={(finding) => onFiltersChange({ ...filters, finding })}
-            />
-          </MonitoringSection>
-
-          <MonitoringSection
-            title={t("Steps")}
-            description={t("Shell commands by what they were for.")}
-          >
-            <MonitoringPhaseTable phases={phases} />
-          </MonitoringSection>
-
-          <MonitoringSection title={t("Daily trend")}>
-            <MonitoringTrendChart points={trend} />
-          </MonitoringSection>
-
-          <MonitoringSection title={t("Breakdowns")}>
-            <div className="flex flex-col gap-6">
-              <MonitoringBreakdownTable
-                caption={t("By project")}
-                dimension={t("Project")}
-                rows={breakdownByProject(scoped)}
-                labelOf={projectTitleOfKey}
+          <div className="grid gap-8 xl:grid-cols-[minmax(0,2fr)_minmax(0,3fr)] xl:items-start xl:gap-6">
+            <MonitoringSection
+              title={t("Weak points")}
+              description={t("Choose one to list only the chats it hit.")}
+            >
+              <MonitoringFindingRanking
+                ranks={ranks}
+                groups={scoped}
+                scope={retained ? null : requests.scope}
+                activeCode={filters.finding}
+                onSelect={(finding) => onFiltersChange({ ...filters, finding })}
               />
-              <MonitoringBreakdownTable
-                caption={t("By kind")}
-                dimension={t("Kind")}
-                rows={breakdownByKind(scoped)}
-                labelOf={(key) => t(KIND_LABEL[key as MonitoringThreadKind])}
-              />
-              <MonitoringBreakdownTable
-                caption={t("By model")}
-                dimension={t("Model")}
-                rows={breakdownByModel(scoped)}
-                labelOf={(key) => (key === NO_MODEL ? t("No model") : key)}
-              />
-            </div>
-          </MonitoringSection>
+            </MonitoringSection>
 
-          <MonitoringSection
-            title={t("Chats")}
-            aside={
-              filters.finding !== null ? (
-                <Button
-                  size="xs"
-                  variant="outline"
-                  onClick={() => onFiltersChange({ ...filters, finding: null })}
-                >
-                  <XIcon aria-hidden />
-                  {t("Clear weak point filter")}
-                </Button>
-              ) : undefined
-            }
-          >
+            <MonitoringSection
+              title={t("Chats")}
+              // The pull keeps the button from pushing this heading below its neighbor's.
+              aside={
+                <ReservedControl className="-my-1" shown={filters.finding !== null}>
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    onClick={() => onFiltersChange({ ...filters, finding: null })}
+                  >
+                    <XIcon aria-hidden />
+                    {t("Clear weak point filter")}
+                  </Button>
+                </ReservedControl>
+              }
+            >
+              <MonitoringChatListQuery
+                request={requests.list}
+                onOrderChange={onListOrderChange}
+                onRetry={onRetry}
+                refreshing={refreshing}
+                projectTitleOf={projectTitleOf}
+              />
+            </MonitoringSection>
+          </div>
+
+          <MonitoringSection title={t("Outliers")}>
             <MonitoringOutliers
               requests={requests.outliers}
               onRetry={onRetry}
               refreshing={refreshing}
               projectTitleOf={projectTitleOf}
             />
-            <MonitoringChatListQuery
-              request={requests.list}
-              onOrderChange={onListOrderChange}
-              onRetry={onRetry}
-              refreshing={refreshing}
-              projectTitleOf={projectTitleOf}
-            />
           </MonitoringSection>
+
+          <div className="flex flex-col gap-4">
+            <CollapsibleMonitoringSection
+              id="time"
+              title={t("Where the time goes")}
+              description={t(
+                "Every chat's lifetime, from creation to settling, split by what it waited on.",
+              )}
+            >
+              <MonitoringTimeBar buckets={buckets} />
+            </CollapsibleMonitoringSection>
+
+            <CollapsibleMonitoringSection
+              id="steps"
+              title={t("Steps")}
+              description={t("Shell commands by what they were for.")}
+            >
+              <MonitoringPhaseTable phases={phases} />
+            </CollapsibleMonitoringSection>
+
+            <CollapsibleMonitoringSection id="trend" title={t("Daily trend")}>
+              <MonitoringTrendChart points={trend} />
+            </CollapsibleMonitoringSection>
+
+            <CollapsibleMonitoringSection id="breakdowns" title={t("Breakdowns")}>
+              <div className="flex flex-col gap-6">
+                <MonitoringBreakdownTable
+                  caption={t("By project")}
+                  dimension={t("Project")}
+                  rows={breakdownByProject(scoped)}
+                  labelOf={projectTitleOfKey}
+                />
+                <MonitoringBreakdownTable
+                  caption={t("By kind")}
+                  dimension={t("Kind")}
+                  rows={breakdownByKind(scoped)}
+                  labelOf={(key) => t(KIND_LABEL[key as MonitoringThreadKind])}
+                />
+                <MonitoringBreakdownTable
+                  caption={t("By model")}
+                  dimension={t("Model")}
+                  rows={breakdownByModel(scoped)}
+                  labelOf={(key) => (key === NO_MODEL ? t("No model") : key)}
+                />
+              </div>
+            </CollapsibleMonitoringSection>
+          </div>
         </>
       )}
     </div>
@@ -651,7 +674,7 @@ function OutlierGroup({
           <li key={monitoringChatKey(chat)}>
             <Link
               to="/monitoring"
-              search={{ environment: chat.environmentId, thread: chat.summary.threadId }}
+              search={openChatSearch(chat.environmentId, chat.summary.threadId)}
               className="flex min-w-0 items-baseline justify-between gap-3 px-3 py-2 text-sm hover:bg-accent/50"
             >
               <span className="min-w-0">
@@ -724,6 +747,22 @@ function FilterSelect({
   );
 }
 
+const including = <A,>(options: ReadonlyArray<A>, selected: A | null) =>
+  selected === null || options.includes(selected) ? options : [...options, selected];
+
+/** Keeps a control's room while it does not apply, so choosing a filter moves nothing below. */
+function ReservedControl({
+  shown,
+  className,
+  children,
+}: {
+  readonly shown: boolean;
+  readonly className?: string;
+  readonly children: ReactNode;
+}) {
+  return <div className={cn("flex", !shown && "invisible", className)}>{children}</div>;
+}
+
 function MonitoringFilters({
   overview,
   filters,
@@ -731,14 +770,17 @@ function MonitoringFilters({
   projectTitleOfKey,
 }: {
   readonly overview: MonitoringOverviewView;
-  readonly filters: Filters;
-  readonly onChange: (filters: Filters) => void;
+  readonly filters: TriageFilters;
+  readonly onChange: (filters: TriageFilters) => void;
   readonly projectTitleOfKey: (key: string) => string;
 }) {
-  const { projectKeys, kinds, models } = monitoringFacets(overview);
+  const facets = monitoringFacets(overview);
+  // A filter from the address stays listed when this period has no chat for it.
+  const projectKeys = including(facets.projectKeys, filters.project);
+  const kinds = including(facets.kinds, filters.kind);
+  const models = including(facets.models, filters.model);
   // The model filter is keyed by a prefixed value because the no-model bucket is the empty string.
   const modelValue = filters.model === null ? null : `${MODEL_PREFIX}${filters.model}`;
-  const active = filters.project !== null || filters.kind !== null || filters.model !== null;
   return (
     <div className="flex flex-wrap items-center gap-2">
       <FilterSelect
@@ -771,12 +813,12 @@ function MonitoringFilters({
           onChange({ ...filters, model: next === null ? null : next.slice(MODEL_PREFIX.length) })
         }
       />
-      {active ? (
+      <ReservedControl shown={hasActiveFilters(filters)}>
         <Button size="xs" variant="ghost" onClick={() => onChange(NO_FILTERS)}>
           <XIcon aria-hidden />
           {t("Clear filters")}
         </Button>
-      ) : null}
+      </ReservedControl>
     </div>
   );
 }

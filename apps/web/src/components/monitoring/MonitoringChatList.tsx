@@ -22,6 +22,7 @@ import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { Skeleton } from "../ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../ui/table";
+import { openChatSearch } from "./monitoringSearch.logic";
 import { KIND_LABEL } from "@t3tools/client-runtime/monitoring-text";
 import { msg, t, tn } from "~/i18n";
 
@@ -215,7 +216,7 @@ export function MonitoringChatList({
                   <TableCell className="max-w-80">
                     <Link
                       to="/monitoring"
-                      search={{ environment: chat.environmentId, thread: summary.threadId }}
+                      search={openChatSearch(chat.environmentId, summary.threadId)}
                       className="block truncate font-medium text-foreground underline-offset-2 hover:underline focus-visible:underline"
                     >
                       {summary.title || t("Untitled chat")}

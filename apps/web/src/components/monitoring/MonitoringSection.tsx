@@ -1,8 +1,12 @@
+import * as Schema from "effect/Schema";
+import { ChevronRightIcon } from "lucide-react";
 import type { ReactNode } from "react";
 
+import { useLocalStorage } from "../../hooks/useLocalStorage";
 import { cn } from "../../lib/utils";
 import { t, tn } from "~/i18n";
 import { Button } from "../ui/button";
+import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible";
 import { RefreshIcon } from "../ui/refresh-icon";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 
@@ -30,6 +34,55 @@ export function MonitoringSection({
       </div>
       {children}
     </section>
+  );
+}
+
+const OPEN_SECTIONS_STORAGE_KEY = "t3code:monitoring-open-sections:v1";
+const OpenSections = Schema.Array(Schema.String);
+const NONE_OPEN: typeof OpenSections.Type = [];
+
+/** A section for detail beyond triage: closed until opened, and then open until closed again. */
+export function CollapsibleMonitoringSection({
+  id,
+  title,
+  description,
+  children,
+}: {
+  /** Names the section in storage, so it must not change with the title or its translation. */
+  readonly id: string;
+  readonly title: string;
+  readonly description?: string;
+  readonly children: ReactNode;
+}) {
+  const [openIds, setOpenIds] = useLocalStorage(OPEN_SECTIONS_STORAGE_KEY, NONE_OPEN, OpenSections);
+  return (
+    <Collapsible
+      render={<section />}
+      className="flex min-w-0 flex-col"
+      open={openIds.includes(id)}
+      onOpenChange={(open) =>
+        setOpenIds((ids) => {
+          const others = ids.filter((other) => other !== id);
+          return open ? [...others, id] : others;
+        })
+      }
+    >
+      <h2 className="text-sm font-medium text-foreground">
+        <CollapsibleTrigger className="group flex min-h-8 w-full items-center gap-1.5 rounded-md text-left outline-none hover:bg-accent/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset">
+          <ChevronRightIcon
+            aria-hidden
+            className="size-4 shrink-0 text-muted-foreground group-data-panel-open:rotate-90"
+          />
+          {title}
+        </CollapsibleTrigger>
+      </h2>
+      <CollapsiblePanel animate={false}>
+        <div className="flex flex-col gap-3 pt-2 pb-4">
+          {description ? <p className="text-xs text-muted-foreground">{description}</p> : null}
+          {children}
+        </div>
+      </CollapsiblePanel>
+    </Collapsible>
   );
 }
 

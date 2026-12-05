@@ -22,9 +22,8 @@ chats are missing from the sums: those still answering, and those that cannot be
 reason. When one of those can be asked again, **Retry** does that, and reconnects one that is
 offline. An environment that runs an older T3.CodeShip server is named too until you update it.
 
-- **Where the time goes** splits each chat's lifetime, from creation to settling, into what it
-  waited on: the model, commands, tools, approvals, the queue, usage limits, helpers, you, and
-  the time before settling.
+Below the totals, on the web:
+
 - **Weak points** ranks findings such as repeated or slow commands, failed runs and low cache
   reuse. A run that a usage limit stopped counts under usage limits, not as a failed run. Select
   one to list only the chats it hit. **Fix root cause** starts a chat that reads
@@ -33,10 +32,23 @@ offline. An environment that runs an older T3.CodeShip server is named too until
   the way a new chat there would, in a worktree when the project uses them. The button shows
   only when that machine runs a version that can start these chats and your connection may start
   chats there.
-- **Steps** groups shell commands by what they were for.
-- **Daily trend**, the **breakdowns** and the **chat list** compare days, projects, kinds and
-  models. On the web, select a column heading to sort the list; mobile lists the newest settled
-  chats first. **Show more** reaches every chat of the period. Select a chat to open its deep dive.
+- **Chats** sits beside the weak points on a wide window, and below them otherwise. Select a
+  column heading to sort the list. **Show more** reaches every chat of the period. Select a chat
+  to open its deep dive.
+- **Outliers** names the slowest and most expensive chats and those with the most failures.
+- **Where the time goes** splits each chat's lifetime, from creation to settling, into what it
+  waited on: the model, commands, tools, approvals, the queue, usage limits, helpers, you, and
+  the time before settling. **Steps** groups shell commands by what they were for. **Daily
+  trend** and **Breakdowns** compare days, projects, kinds and models. These four start closed;
+  select a title to open it, and it stays open on this device until you close it.
+
+**Clear filters** removes the project, kind, model and weak point filters together. The period and
+filters are part of the page's address, so **Back** from a chat, or **All chats** in a deep dive,
+returns to the same view. Opening Monitoring from the sidebar, command palette or shortcut starts
+fresh.
+
+On mobile, the list shows the newest settled chats first. Select a weak point again to stop
+filtering by it.
 
 ## A single chat
 
