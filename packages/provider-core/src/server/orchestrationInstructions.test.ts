@@ -174,6 +174,19 @@ describe("autoCoordinatorInstructions", () => {
     );
     expect(autoCoordinatorInstructions(input)).not.toContain("delegate_task");
   });
+  it("starts workers at the standard tier and escalates one tier only after objective failures", () => {
+    for (const workerPolicy of ["established", "task-aware"] as const) {
+      const brief = autoCoordinatorInstructions({ ...input, workerPolicy })!;
+      expect(brief).toContain("Start workers at standard tier");
+      expect(brief).toContain(
+        "money, security, concurrency, migration and architecture start deep",
+      );
+      expect(brief).toContain(
+        "Escalate one tier (`routing.escalateFrom`) only after checks fail twice",
+      );
+      expect(brief).toContain("not its transcript");
+    }
+  });
   it("uses each model's effort descriptors and points to omitted models", () => {
     const model = (slug: string, id?: string, values: string[] = []) => ({
       slug,
@@ -323,7 +336,7 @@ it.each([3, 8])("bounds the brief with four Claude and %s Codex models", (count)
       },
     ],
   })!;
-  expect(brief.length).toBeLessThan(count === 3 ? 1800 : 2100);
+  expect(brief.length).toBeLessThan(count === 3 ? 1900 : 2100);
   expect(brief).toContain("opus (`opus`)");
   expect(brief).not.toContain("claude-opus-5-5");
   expect(brief).not.toContain("Unsupported");

@@ -41,11 +41,26 @@ export type AutoComplexityModelOption = SelectableModelOption & {
   readonly isCustom?: boolean | undefined;
 };
 
-const DEEP_CUE_PATTERNS: ReadonlyArray<RegExp> = [
+const DEEP_RISK_PATTERNS: ReadonlyArray<RegExp> = [
   /\b(?:architect(?:ure|ural|ing)?|redesign(?:ed|ing)?|system design)\b/i,
   /\b(?:distributed|concurrency|concurrent|race condition|deadlock|livelock)\b/i,
   /\b(?:security audit|vulnerabilit(?:y|ies)|threat model)\b/i,
   /\b(?:data loss|data corruption|schema migration|database migration|migration)\b/i,
+];
+
+// Floor-only cues: broad enough that the classifier would over-escalate interactive turns on them.
+const RISK_FLOOR_ONLY_PATTERNS: ReadonlyArray<RegExp> = [
+  /\b(?:security|authentication|authorization|secrets?|credentials?|encrypt\w*)\b/i,
+  /\b(?:payments?|billing|invoices?|refunds?|funds|wallets?|transfers?|balances?|ledgers?|real[- ]money|live (?:trading|orders?)|prices?|fees?)\b/i,
+];
+
+const RISK_FLOOR_PATTERNS: ReadonlyArray<RegExp> = [
+  ...DEEP_RISK_PATTERNS,
+  ...RISK_FLOOR_ONLY_PATTERNS,
+];
+
+const DEEP_CUE_PATTERNS: ReadonlyArray<RegExp> = [
+  ...DEEP_RISK_PATTERNS,
   /\b(?:root[- ]cause|investigate why)\b/i,
   /\b(?:performance profil\w*|memory leak|cpu profil\w*)\b/i,
   /\b(?:multi[- ]repo|cross[- ]repo)\b/i,
@@ -468,13 +483,44 @@ function capabilityTierForComplexity(complexity: AutoRequestComplexity): AutoCap
   }
 }
 
+function nextCapabilityTier(tier: AutoCapabilityTier): AutoCapabilityTier {
+  switch (tier) {
+    case "fast":
+      return "standard";
+    case "standard":
+      return "deep";
+    case "deep":
+    case "frontier":
+      return "frontier";
+  }
+}
+
+export function autoRiskFloor(text: string): AutoCapabilityTier | undefined {
+  return RISK_FLOOR_PATTERNS.some((pattern) => pattern.test(text)) ? "deep" : undefined;
+}
+
+export function withRiskFloor(
+  constraints: AutoRoutingConstraints | undefined,
+  text: string,
+): AutoRoutingConstraints | undefined {
+  const floor = autoRiskFloor(text);
+  if (floor === undefined) return constraints;
+  const minTier =
+    constraints?.minTier !== undefined ? maxCapabilityTier(constraints.minTier, floor) : floor;
+  return minTier === constraints?.minTier ? constraints : { ...constraints, minTier };
+}
+
 export function resolveEffectiveCapabilityTier(input: {
   readonly complexity?: AutoRequestComplexity | undefined;
   readonly constraints?: AutoRoutingConstraints | undefined;
 }): AutoCapabilityTier {
   const requested =
-    input.constraints?.capabilityTier ??
-    (input.complexity !== undefined ? capabilityTierForComplexity(input.complexity) : "standard");
+    input.constraints?.escalateFrom !== undefined
+      ? nextCapabilityTier(input.constraints.escalateFrom)
+      : (input.constraints?.capabilityTier ??
+        (input.complexity !== undefined
+          ? capabilityTierForComplexity(input.complexity)
+          : "standard"));
   return input.constraints?.minTier !== undefined
     ? maxCapabilityTier(requested, input.constraints.minTier)
     : requested;
@@ -711,6 +757,14 @@ function preferredEffortOrderForTier(
  * selection. Preserves `applyAutoComplexityToSelection` behavior when no tier constraints are set
  * and leaves concrete (non-Auto) selections untouched.
  */
+export function hasTierConstraints(constraints: AutoRoutingConstraints | undefined): boolean {
+  return (
+    constraints?.capabilityTier !== undefined ||
+    constraints?.minTier !== undefined ||
+    constraints?.escalateFrom !== undefined
+  );
+}
+
 export function applyAutoRoutingConstraints(input: {
   readonly selection: ModelSelection;
   readonly constraints?: AutoRoutingConstraints | undefined;
@@ -728,8 +782,7 @@ export function applyAutoRoutingConstraints(input: {
   if (input.selection.autoAccount !== true || input.selection.quotaAwareAuto === true) {
     return input.selection;
   }
-  const hasTierConstraint =
-    input.constraints?.capabilityTier !== undefined || input.constraints?.minTier !== undefined;
+  const hasTierConstraint = hasTierConstraints(input.constraints);
   if (!hasTierConstraint) {
     if (input.complexity === undefined) return input.selection;
     return applyAutoComplexityToSelection({

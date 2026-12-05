@@ -3,9 +3,10 @@ import {
   DEFAULT_MODEL_BY_PROVIDER,
   DEFAULT_TEXT_GENERATION_MODEL,
   DEFAULT_TEXT_GENERATION_MODEL_BY_PROVIDER,
+  REASONING_EFFORT_OPTION_IDS,
   type ModelCapabilities,
 } from "@t3tools/contracts/model";
-import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { AutoCapabilityTier, ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   isProviderAvailable,
   isProviderTextGenerationCapable,
@@ -248,8 +249,14 @@ export function autoModeModelFor(
 }
 
 // Both `claude-opus-5-5` and the older `claude-4.6-opus` naming.
-const CLAUDE_OPUS_FAMILY =
-  /^(?:claude[ -])?(?:(\d+(?:[.-]\d+)*)[ -])?opus\b(?:[ .-]+(\d+(?:[.-]\d+)*))?/i;
+const claudeFamily = (name: string) =>
+  new RegExp(
+    `^(?:claude[ -])?(?:(\\d+(?:[.-]\\d+)*)[ -])?${name}\\b(?:[ .-]+(\\d+(?:[.-]\\d+)*))?`,
+    "i",
+  );
+const CLAUDE_OPUS_FAMILY = claudeFamily("opus");
+const codexFamily = (name: string) =>
+  new RegExp(`^(?:openai\\.)?gpt[ -](\\d+(?:\\.\\d+)*)[ -]${name}\\b`, "i");
 
 interface NativeAutoProfile {
   readonly family: RegExp;
@@ -277,13 +284,50 @@ const NATIVE_AUTO_PROFILES = new Map<string, ReadonlyArray<NativeAutoProfile>>([
     "codex",
     [
       {
-        family: /^(?:openai\.)?gpt[ -](\d+(?:\.\d+)*)[ -]astra\b/i,
+        family: codexFamily("astra"),
         optionId: "reasoningEffort",
         xhigh: "required",
       },
     ],
   ],
 ]);
+
+/** The cheaper families a driver offers below its Auto profile; drivers without one run the top profile. */
+const NATIVE_TIER_FAMILIES = new Map<
+  string,
+  Readonly<Record<"standard" | "fast", NativeAutoProfile>>
+>([
+  [
+    "claudeAgent",
+    {
+      standard: { family: claudeFamily("sonnet"), optionId: "effort", xhigh: "offered" },
+      fast: { family: claudeFamily("haiku"), optionId: "effort", xhigh: "offered" },
+    },
+  ],
+  [
+    "codex",
+    {
+      standard: {
+        family: codexFamily("sol"),
+        optionId: "reasoningEffort",
+        xhigh: "offered",
+      },
+      fast: {
+        family: codexFamily("luna"),
+        optionId: "reasoningEffort",
+        xhigh: "offered",
+      },
+    },
+  ],
+]);
+
+const TIER_EFFORT_CHOICES: Readonly<
+  Record<"fast" | "standard" | "frontier", ReadonlyArray<string>>
+> = {
+  fast: ["low", "medium"],
+  standard: ["medium", "high"],
+  frontier: ["ultra", "max", "xhigh"],
+};
 
 type AutoProfileModel = Pick<ServerProviderModel, "slug"> & {
   readonly nativeModelFamily?: ServerProviderModel["nativeModelFamily"] | undefined;
@@ -317,18 +361,54 @@ export function supportsNativeAutoOptions(
   });
 }
 
+/** The first of `choices` the select option `optionId` offers on `model`, never a prompt-injected one. */
+function offeredChoice(
+  model: AutoProfileModel,
+  optionId: string,
+  choices: ReadonlyArray<string>,
+): string | undefined {
+  const option = model.capabilities?.optionDescriptors?.find((entry) => entry.id === optionId);
+  if (option?.type !== "select") return undefined;
+  return choices.find(
+    (choice) =>
+      option.options.some((offered) => offered.id === choice) &&
+      !option.promptInjectedValues?.includes(choice),
+  );
+}
+
 function fallbackAutoProfiles(
   account: AutoProfileAccount,
   acceptsModel: (slug: string) => boolean,
   required: NonNullable<ModelSelection["options"]> = [],
+  effortChoices?: ReadonlyArray<string>,
 ): ModelSelection[] {
   const preference = (model: AutoProfileModel) => (model.isDefault ? 0 : model.isLegacy ? 2 : 1);
   return account.models
     .filter((m) => acceptsModel(m.slug) && supportsNativeAutoOptions(m, required))
     .sort((a, b) => preference(a) - preference(b))
-    .map((m) =>
-      createModelSelection(account.instanceId, m.slug, required.length > 0 ? required : undefined),
-    );
+    .map((m) => {
+      const effortOption =
+        effortChoices === undefined
+          ? undefined
+          : m.capabilities?.optionDescriptors?.find(
+              (d) =>
+                d.type === "select" &&
+                (d.role === "reasoning" || REASONING_EFFORT_OPTION_IDS.includes(d.id)),
+            );
+      const effort =
+        effortOption === undefined ||
+        effortChoices === undefined ||
+        required.some((option) => option.id === effortOption.id)
+          ? undefined
+          : offeredChoice(m, effortOption.id, effortChoices);
+      const options =
+        effortOption !== undefined && effort !== undefined
+          ? [{ id: effortOption.id, value: effort }, ...required]
+          : required.length > 0
+            ? required
+            : undefined;
+      return createModelSelection(account.instanceId, m.slug, options);
+    });
 }
 
 /** A driver without a native profile: its default, else a current model, else a legacy one. */
@@ -346,6 +426,7 @@ function nativeAutoProfile(
   profile: NativeAutoProfile,
   acceptsModel: (slug: string) => boolean,
   required: NonNullable<ModelSelection["options"]> = [],
+  effortChoices?: ReadonlyArray<string>,
 ): ModelSelection | null {
   const requested = required.find((o) => o.id === profile.optionId);
   if (requested !== undefined && typeof requested.value !== "string") return null;
@@ -377,11 +458,17 @@ function nativeAutoProfile(
       Number(right.model.isDefault === true) - Number(left.model.isDefault === true),
   );
   if (preferred === undefined) return null;
+  const effort =
+    effortChoices === undefined
+      ? preferred.xhigh
+        ? "xhigh"
+        : undefined
+      : offeredChoice(preferred.model, profile.optionId, effortChoices);
   const options =
     requested !== undefined
       ? required
-      : preferred.xhigh
-        ? [{ id: profile.optionId, value: "xhigh" }, ...required]
+      : effort !== undefined
+        ? [{ id: profile.optionId, value: effort }, ...required]
         : required.length > 0
           ? required
           : undefined;
@@ -472,17 +559,47 @@ export function effectiveAutoModeModelFor(
     : { model: pick.model, ...(pick.options?.length ? { options: pick.options } : {}) };
 }
 
+/**
+ * Each profile `account` offers for fresh work at `tier`, best first. `deep` is the driver's Auto
+ * profile at xhigh. `frontier` is the same at the highest effort offered. `standard` and `fast` run
+ * the driver's cheaper family at a lower effort, or its top profile at a lower effort when it has
+ * none, and climb to the next tier up when the account offers no model of that family.
+ */
 export function resolveQuotaAwareAutoProfiles(
   account: AutoProfileAccount,
   acceptsModel: (slug: string) => boolean = () => true,
   required: NonNullable<ModelSelection["options"]> = [],
+  tier: AutoCapabilityTier = "deep",
 ): ModelSelection[] {
   const native = NATIVE_AUTO_PROFILES.get(account.driver);
-  if (native === undefined) return fallbackAutoProfiles(account, acceptsModel, required);
-  return native.flatMap((profile) => {
-    const selection = nativeAutoProfile(account, profile, acceptsModel, required);
-    return selection === null ? [] : [selection];
-  });
+  const topProfiles = (effortChoices?: ReadonlyArray<string>) =>
+    native === undefined
+      ? fallbackAutoProfiles(account, acceptsModel, required, effortChoices)
+      : native.flatMap((profile) => {
+          const selection = nativeAutoProfile(
+            account,
+            profile,
+            acceptsModel,
+            required,
+            effortChoices,
+          );
+          return selection === null ? [] : [selection];
+        });
+  if (tier === "deep") return topProfiles();
+  if (tier === "frontier") return topProfiles(TIER_EFFORT_CHOICES.frontier);
+  const families = NATIVE_TIER_FAMILIES.get(account.driver);
+  if (families === undefined) return topProfiles(TIER_EFFORT_CHOICES.standard);
+  for (const step of tier === "fast" ? (["fast", "standard"] as const) : (["standard"] as const)) {
+    const selection = nativeAutoProfile(
+      account,
+      families[step],
+      acceptsModel,
+      required,
+      TIER_EFFORT_CHOICES[step],
+    );
+    if (selection !== null) return [selection];
+  }
+  return topProfiles();
 }
 
 export function resolveQuotaAwareAutoProfile(

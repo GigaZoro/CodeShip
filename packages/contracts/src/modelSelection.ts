@@ -111,6 +111,14 @@ export const AutoRoutingConstraints = Schema.Struct({
     description:
       "Minimum capability tier floor for Auto routing. Auto will not downgrade below this tier.",
   }),
+  escalateFrom: Schema.optional(AutoCapabilityTier).annotate({
+    description: "Tier of an attempt whose checks failed; Auto routes one tier higher.",
+  }),
+  escalationReason: Schema.optional(
+    Schema.Literals(["checks_failed", "loop_guard", "review_blocker"]),
+  ).annotate({
+    description: "Why the attempt escalates.",
+  }),
   excludeVendorFamily: Schema.optional(
     Schema.Union([TrimmedNonEmptyString, Schema.Array(TrimmedNonEmptyString)]).annotate({
       description:

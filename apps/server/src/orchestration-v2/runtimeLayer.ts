@@ -42,6 +42,7 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as LegacyV1ThreadImporter from "./legacy/LegacyV1ThreadImporter.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as AccountRouting from "./AccountRouting.ts";
+import * as AutoDecisionRecord from "./AutoDecisionRecord.ts";
 import * as AutoQuotaRouting from "./AutoQuotaRouting.ts";
 import * as ResetCreditRedemption from "./ResetCreditRedemption.ts";
 import * as UsageResetRedeemer from "../usage/UsageResetRedeemer.ts";
@@ -187,6 +188,7 @@ const layerProviderAuthServiceProvided = ProviderAuthService.layer.pipe(
 const layerRunExecutionServiceProvided = RunExecutionService.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
+      AutoDecisionRecord.layer,
       McpAppModelContext.layer,
       PreviewAgentActivity.layer,
       ThreadCommandExecutor.layer,

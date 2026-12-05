@@ -5,11 +5,13 @@ import type { AutoModeModel } from "@t3tools/contracts/settings";
 import {
   applyAutoComplexityToSelection,
   applyAutoRoutingConstraints,
+  autoRiskFloor,
   classifyAutoRequestComplexity,
   filterEligibleAutoProviders,
   preserveAutoSelectionOnAccount,
   resolveEffectiveCapabilityTier,
   vendorFamilyOfDriver,
+  withRiskFloor,
   type AutoComplexityModelOption,
 } from "./AutoComplexityRouting.ts";
 
@@ -581,5 +583,63 @@ describe("Auto capability tiers and vendor-family dissimilarity constraints", ()
       }),
       concretePin,
     );
+  });
+  describe("risk floor and escalation", () => {
+    it.each([
+      ["money", "Fix the refund rounding in the billing ledger"],
+      ["security", "Patch the vulnerability in the login handler"],
+      ["concurrency", "Resolve the race condition in the worker queue"],
+      ["migration", "Write the schema migration for the new column"],
+      ["architecture", "Redesign the architecture of the sync layer"],
+    ])("floors %s work at deep", (_label, text) => {
+      assert.equal(autoRiskFloor(text), "deep");
+    });
+
+    it.each([
+      "Fix a typo in README",
+      "Rename the helper in utils.ts",
+      "Add a unit test for the parser",
+    ])("leaves %s without a floor", (text) => {
+      assert.equal(autoRiskFloor(text), undefined);
+    });
+
+    it("raises minTier to the risk floor even when the coordinator asked for fast", () => {
+      const constraints = withRiskFloor({ capabilityTier: "fast" }, "Handle wallet transfers");
+      assert.equal(constraints?.minTier, "deep");
+      assert.equal(resolveEffectiveCapabilityTier({ constraints }), "deep");
+    });
+
+    it("keeps a higher existing minTier and leaves constraints alone without a risk cue", () => {
+      assert.equal(
+        withRiskFloor({ minTier: "frontier" }, "Fix the payments bug")?.minTier,
+        "frontier",
+      );
+      const plain = { capabilityTier: "fast" } as const;
+      assert.equal(withRiskFloor(plain, "Fix a typo in README"), plain);
+    });
+
+    it.each([
+      ["fast", "standard"],
+      ["standard", "deep"],
+      ["deep", "frontier"],
+      ["frontier", "frontier"],
+    ] as const)("escalates %s to %s and no further", (from, expected) => {
+      assert.equal(
+        resolveEffectiveCapabilityTier({
+          complexity: "deep",
+          constraints: { escalateFrom: from, capabilityTier: "fast" },
+        }),
+        expected,
+      );
+    });
+
+    it("never escalates below the floor", () => {
+      assert.equal(
+        resolveEffectiveCapabilityTier({
+          constraints: { escalateFrom: "fast", minTier: "deep" },
+        }),
+        "deep",
+      );
+    });
   });
 });

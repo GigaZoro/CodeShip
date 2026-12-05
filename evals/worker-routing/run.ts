@@ -13,7 +13,17 @@ import { autoCoordinatorInstructions } from "@t3tools/provider-core/server/orche
 import { GIT_OUTPUT_MAX_BYTES } from "../../.github/scripts/git-history.cjs";
 import { parseCommandLine, positiveInteger } from "../../scripts/lib/command-line.ts";
 import { accountRequest, accountRequests, type RequestAccountingInput } from "./accounting.ts";
-import { cases } from "./cases.ts";
+import { cases, fixtureFiles } from "./cases.ts";
+import {
+  cleanSlateHandoff,
+  nextAction,
+  parseTierFlags,
+  routingReport,
+  scarceTokens,
+  type AttemptRecord,
+  type Tier,
+  type TierTargets,
+} from "./escalation.ts";
 import { executeTrial, modelCatalog, nativeDialect, subscription } from "./native.ts";
 
 type Case = (typeof cases)[number];
@@ -48,11 +58,17 @@ function git(root: string, args: readonly string[]) {
   return result.stdout.trimEnd();
 }
 
+function writeFixture(root: string, entry: Case, variant: "initial" | "good" | "wrong") {
+  for (const [file, contents] of Object.entries(fixtureFiles(entry, variant))) {
+    NodeFS.writeFileSync(NodePath.join(root, file), contents);
+  }
+}
+
 function setup(root: string, entry: Case) {
   NodeFS.mkdirSync(root, { recursive: true });
   git(root, ["init", "--initial-branch=main"]);
-  NodeFS.writeFileSync(NodePath.join(root, "index.mjs"), entry.initial);
-  git(root, ["add", "index.mjs"]);
+  writeFixture(root, entry, "initial");
+  git(root, ["add", ...Object.keys(fixtureFiles(entry, "initial"))]);
   git(root, [
     "-c",
     "user.name=Worker routing eval",
@@ -77,8 +93,10 @@ function snapshotAt(root: string, entry: Case) {
       git(root, ["ls-files", "--stage"]),
       git(root, ["status", "--porcelain=v1", "--untracked-files=all"]),
       [
-        "index.mjs",
-        ...Object.keys(entry.uncommitted ?? {}).filter((file) => file !== "index.mjs"),
+        ...new Set([
+          ...Object.keys(fixtureFiles(entry, "initial")),
+          ...Object.keys(entry.uncommitted ?? {}),
+        ]),
       ].map((file) => NodeFS.readFileSync(NodePath.join(root, file), "utf8")),
     ]),
   );
@@ -136,10 +154,10 @@ function controls(directory: string, selected: readonly Case[]) {
       const { head } = setup(root, entry);
       if (check(root, entry, head) === null)
         throw new Error(`${entry.id} baseline passes its hidden check.`);
-      NodeFS.writeFileSync(NodePath.join(root, "index.mjs"), entry.wrong);
+      writeFixture(root, entry, "wrong");
       if (check(root, entry, head) === null)
         throw new Error(`${entry.id} wrong edit passes its hidden check.`);
-      NodeFS.writeFileSync(NodePath.join(root, "index.mjs"), entry.good);
+      writeFixture(root, entry, "good");
       const error = check(root, entry, head);
       if (error !== null)
         throw new Error(`${entry.id} correct edit failed its hidden check. ${error}`);
@@ -182,6 +200,8 @@ function instructions(arm: Arm, baseline: string, candidate: string | undefined)
       };
   }
 }
+
+const escalationArm: Arm = { id: "escalation", policy: "fixed", context: "fresh" };
 
 function trialArms(parent: Target, workers: readonly Target[]): readonly Arm[] {
   const matched = workers.some(
@@ -379,8 +399,16 @@ function compare(rows: readonly TrialRow[]) {
   return { arms, inheritedVersusFresh };
 }
 
+interface ChainStep {
+  tier: Tier;
+  step: number;
+  tierAttempt: number;
+  handoff: boolean;
+}
+
 interface TrialRow {
   caseId: string;
+  chain?: ChainStep;
   sample: number;
   arm: Arm;
   snapshot: string;
@@ -404,7 +432,7 @@ function trialRow(input: TrialRow): TrialRow {
   if (!countsAsEligible(input)) return input;
   const { trial } = input;
   const metrics: RequestAccountingInput = {
-    demandId: `${input.caseId}/${input.sample}/${input.arm.id}`,
+    demandId: `${input.caseId}/${input.sample}/${input.arm.id}${input.chain === undefined ? "" : `/${input.chain.step}`}`,
     startedAtMs: trial?.startedAtMs ?? null,
     endedAtMs: trial?.endedAtMs ?? null,
     verified: trial !== undefined && input.gradeFailure === null && input.routeFailure === null,
@@ -415,15 +443,75 @@ function trialRow(input: TrialRow): TrialRow {
   return { ...input, metrics, accounting: accountRequest(metrics) };
 }
 
+interface Manifest {
+  tiers?: TierTargets;
+  scarceModels?: string[];
+}
+
+function routingRecords(
+  rows: readonly TrialRow[],
+  manifest: Manifest,
+): {
+  candidate: AttemptRecord[];
+  baseline: AttemptRecord[];
+} {
+  const scarce = new Set(manifest.scarceModels);
+  const frontier = manifest.tiers?.frontier;
+  const record = (row: TrialRow, step: number, tier: Tier | null): AttemptRecord[] => {
+    const category = cases.find(({ id }) => id === row.caseId)?.category;
+    if (category === undefined) return [];
+    return [
+      {
+        caseId: row.caseId,
+        category,
+        sample: row.sample,
+        step,
+        tier,
+        verified: row.accounting?.verified === true,
+        scarceTokens: row.accounting === undefined ? null : scarceTokens(row.accounting, scarce),
+      },
+    ];
+  };
+  return {
+    candidate: rows
+      .filter(({ chain }) => chain !== undefined)
+      .flatMap((row) => record(row, row.chain!.step, row.chain!.tier)),
+    baseline: rows
+      .filter(
+        ({ arm, chain }) =>
+          chain === undefined &&
+          arm.policy === "fixed" &&
+          arm.context === "fresh" &&
+          arm.worker?.model === frontier?.model &&
+          arm.worker?.effort === frontier?.effort,
+      )
+      .flatMap((row) => record(row, 1, null)),
+  };
+}
+
 function writeSummary(directory: string) {
   const rows = NodeFS.readFileSync(NodePath.join(directory, "results.ndjson"), "utf8")
     .trim()
     .split("\n")
     .filter(Boolean)
     .map((line) => trialRow(JSON.parse(line) as TrialRow));
+  const manifestPath = NodePath.join(directory, "manifest.json");
+  const manifest: Manifest = NodeFS.existsSync(manifestPath)
+    ? JSON.parse(NodeFS.readFileSync(manifestPath, "utf8"))
+    : {};
+  const routing = manifest.tiers === undefined ? undefined : routingRecords(rows, manifest);
   NodeFS.writeFileSync(
     NodePath.join(directory, "summary.json"),
-    JSON.stringify(compare(rows), null, 2),
+    JSON.stringify(
+      {
+        ...compare(rows),
+        ...(routing === undefined
+          ? {}
+          : { routing: routingReport(routing.candidate, routing.baseline) }),
+      },
+      null,
+      2,
+    ),
   );
 }
 
@@ -442,6 +530,8 @@ const { positionals, values } = parseCommandLine({
     candidate: { type: "string" },
     arms: { type: "string" },
     seed: { type: "string", default: "AB7474" },
+    tier: { type: "string", multiple: true },
+    "scarce-model": { type: "string", multiple: true },
   },
 });
 const entrypoint = positionals[0];
@@ -512,10 +602,23 @@ async function run(
   const samples = positiveInteger(values.samples, "--samples");
   const timeoutSeconds = positiveInteger(values["timeout-seconds"], "--timeout-seconds");
   const parent = { model, effort };
-  const workers = [...new Set(values["worker-model"] ?? [model])].flatMap((model) =>
+  const tiers = values.tier === undefined ? undefined : parseTierFlags(values.tier);
+  const scarceModels = values["scarce-model"] ?? [];
+  if (tiers !== undefined && scarceModels.length === 0) {
+    throw new Error("The escalation arm needs --scarce-model to measure scarce-family tokens.");
+  }
+  const matrix = [...new Set(values["worker-model"] ?? [model])].flatMap((model) =>
     [...new Set(values["worker-effort"] ?? [effort])].map((effort) => ({ model, effort })),
   );
-  for (const target of [parent, ...workers]) {
+  // The fixed frontier worker is the baseline the escalation arm is measured against.
+  const workers =
+    tiers === undefined ||
+    matrix.some(
+      (worker) => worker.model === tiers.frontier.model && worker.effort === tiers.frontier.effort,
+    )
+      ? matrix
+      : [...matrix, tiers.frontier];
+  for (const target of [parent, ...workers, ...Object.values(tiers ?? {})]) {
     const valid = catalog.some(
       ({ model, supportedReasoningEfforts }) =>
         model === target.model &&
@@ -526,7 +629,7 @@ async function run(
         `The included subscription does not advertise ${target.model} at ${target.effort}.`,
       );
   }
-  const allArms = trialArms(parent, workers);
+  const allArms = [...trialArms(parent, workers), ...(tiers === undefined ? [] : [escalationArm])];
   const requestedArms = values.arms?.split(",");
   const arms = allArms.filter(
     ({ id }) => requestedArms === undefined || requestedArms.includes(id),
@@ -547,6 +650,7 @@ async function run(
   if (baseline.length === 0 || candidate?.length === 0)
     throw new Error("Auto policy files must contain a briefing.");
   const directory = NodePath.resolve(out);
+  NodeFS.mkdirSync(NodePath.dirname(directory), { recursive: true });
   NodeFS.mkdirSync(directory, { mode: 0o700 });
   const manifest = {
     transport: "native-codex-app-server",
@@ -559,6 +663,7 @@ async function run(
     ),
     parent,
     arms,
+    ...(tiers === undefined ? {} : { tiers, scarceModels }),
     samples,
     seed: values.seed,
     cases: selected.map(({ id }) => id),
@@ -571,6 +676,104 @@ async function run(
   );
   const results = NodePath.join(directory, "results.ndjson");
   NodeFS.writeFileSync(results, "");
+
+  const runAttempt = async (input: {
+    entry: Case;
+    sample: number;
+    arm: Arm;
+    root: string;
+    home: string;
+    brief: string;
+    head: string;
+    snapshot: string;
+    diffName: string;
+    chain?: ChainStep;
+  }): Promise<TrialRow> => {
+    const { entry, sample, arm, root, home, brief, snapshot } = input;
+    const policy = instructions(arm, baseline, candidate);
+    const common = {
+      caseId: entry.id,
+      sample,
+      arm,
+      snapshot,
+      promptSha256: hash(brief),
+      ...(input.chain === undefined ? {} : { chain: input.chain }),
+    };
+    if (policy === undefined)
+      return trialRow({
+        ...common,
+        eligible: false,
+        unavailable: "No candidate briefing was supplied.",
+      });
+    let eligible = false;
+    const policySha256 = hash(JSON.stringify(policy));
+    const result = await Effect.runPromise(
+      auth
+        .session(
+          home,
+          root,
+          Effect.sync(() => {
+            eligible = true;
+          }).pipe(
+            Effect.andThen(
+              executeTrial({
+                root,
+                parent,
+                brief,
+                ...policy,
+                isSnapshotUnchanged: () => snapshotAt(root, entry) === snapshot,
+                ...(arm.context === "inherited" ? { priorDecision: seed(entry) } : {}),
+                ...(entry.priorDecision === undefined
+                  ? {}
+                  : {
+                      historyNeedle:
+                        "Acknowledge this prior decision without taking any other action.",
+                    }),
+                timeoutSeconds,
+              }),
+            ),
+          ),
+        )
+        .pipe(
+          Effect.timeout(
+            `${25 + (arm.context === "inherited" ? 2 : 1) * (timeoutSeconds + 15)} seconds`,
+          ),
+          Effect.map((trial) => ({ trial })),
+          Effect.catchCause((cause) => Effect.succeed({ error: String(Cause.squash(cause)) })),
+        ),
+    );
+    if ("error" in result) {
+      return trialRow({ ...common, unavailable: result.error, eligible, policySha256 });
+    }
+    const trial = result.trial;
+    let gradeFailure: string | null;
+    try {
+      gradeFailure = check(root, entry, input.head);
+      NodeFS.writeFileSync(
+        NodePath.join(directory, input.diffName),
+        git(root, ["diff", "HEAD", "--"]),
+      );
+    } catch (error) {
+      gradeFailure = `Could not grade the resulting workspace. ${String(error)}`;
+    }
+    return trialRow({
+      ...common,
+      trial,
+      gradeFailure,
+      routeFailure: routeFailure(arm, parent, trial),
+      eligible,
+      policySha256,
+    });
+  };
+
+  const record = (entry: Case, sample: number, row: TrialRow) => {
+    NodeFS.appendFileSync(results, `${JSON.stringify(row)}\n`);
+    const step = row.chain === undefined ? "" : ` step ${row.chain.step} (${row.chain.tier})`;
+    process.stdout.write(
+      `${entry.id} ${sample} ${row.arm.id}${step}: ${row.accounting?.verified ? "verified" : (row.unavailable ?? row.routeFailure ?? "hidden check failed")}\n`,
+    );
+  };
+
   for (const entry of selected) {
     for (let sample = 1; sample <= samples; sample++) {
       const order = [...arms].sort((left, right) =>
@@ -581,91 +784,59 @@ async function run(
       for (const arm of order) {
         if (arm.context === "inherited" && entry.priorDecision === undefined) continue;
         const root = NodePath.join(scratch, entry.id, String(sample), arm.id, "project");
-        const home = NodePath.join(root, "..", "codex-home");
         const { snapshot, head } = setup(root, entry);
-        const brief = arm.context === "inherited" ? entry.brief : freshBrief(entry);
-        const policy = instructions(arm, baseline, candidate);
-        const common = { caseId: entry.id, sample, arm, snapshot, promptSha256: hash(brief) };
-        const row = await (async () => {
-          if (policy === undefined)
-            return trialRow({
+        const common = { entry, sample, arm, root, head, snapshot };
+        if (arm.id !== escalationArm.id) {
+          const brief = arm.context === "inherited" ? entry.brief : freshBrief(entry);
+          record(
+            entry,
+            sample,
+            await runAttempt({
               ...common,
-              eligible: false,
-              unavailable: "No candidate briefing was supplied.",
-            });
-          let eligible = false;
-          const policySha256 = hash(JSON.stringify(policy));
-          const result = await Effect.runPromise(
-            auth
-              .session(
-                home,
-                root,
-                Effect.sync(() => {
-                  eligible = true;
-                }).pipe(
-                  Effect.andThen(
-                    executeTrial({
-                      root,
-                      parent,
-                      brief,
-                      ...policy,
-                      isSnapshotUnchanged: () => snapshotAt(root, entry) === snapshot,
-                      ...(arm.context === "inherited" ? { priorDecision: seed(entry) } : {}),
-                      ...(entry.priorDecision === undefined
-                        ? {}
-                        : {
-                            historyNeedle:
-                              "Acknowledge this prior decision without taking any other action.",
-                          }),
-                      timeoutSeconds,
-                    }),
-                  ),
-                ),
-              )
-              .pipe(
-                Effect.timeout(
-                  `${25 + (arm.context === "inherited" ? 2 : 1) * (timeoutSeconds + 15)} seconds`,
-                ),
-                Effect.map((trial) => ({ trial })),
-                Effect.catchCause((cause) =>
-                  Effect.succeed({ error: String(Cause.squash(cause)) }),
-                ),
-              ),
+              home: NodePath.join(root, "..", "codex-home"),
+              brief,
+              diffName: `${entry.id}-${sample}-${arm.id}.diff`,
+            }),
           );
-          if ("error" in result) {
-            return trialRow({
-              ...common,
-              unavailable: result.error,
-              eligible,
-              policySha256,
+          continue;
+        }
+        // Each attempt is a fresh worker on the workspace the previous one left behind.
+        const graded: { tier: Tier; passed: boolean }[] = [];
+        let handoff = freshBrief(entry);
+        for (;;) {
+          const action = nextAction(entry.category, graded);
+          if (action.done) break;
+          const target = tiers?.[action.tier];
+          if (target === undefined) throw new Error(`No --tier ${action.tier} was given.`);
+          const step = graded.length + 1;
+          const chain: ChainStep = {
+            tier: action.tier,
+            step,
+            tierAttempt: graded.filter(({ tier }) => tier === action.tier).length + 1,
+            handoff: action.handoff,
+          };
+          const row = await runAttempt({
+            ...common,
+            arm: { ...escalationArm, worker: target },
+            home: NodePath.join(root, "..", `codex-home-${step}`),
+            brief: handoff,
+            diffName: `${entry.id}-${sample}-escalation-${step}.diff`,
+            chain,
+          });
+          record(entry, sample, row);
+          // A missing or invalid trial is not a failed check, so it ends the chain unverified.
+          if (row.trial === undefined || row.routeFailure) break;
+          const passed = row.gradeFailure === null;
+          graded.push({ tier: action.tier, passed });
+          if (!passed) {
+            handoff = cleanSlateHandoff({
+              brief: freshBrief(entry),
+              diff: git(root, ["diff", "HEAD", "--"]),
+              failure: row.gradeFailure ?? "",
+              blockers: null,
             });
           }
-          const trial = result.trial;
-          let gradeFailure: string | null;
-          try {
-            gradeFailure = check(root, entry, head);
-            const diff = git(root, ["diff", "HEAD", "--"]);
-            NodeFS.writeFileSync(
-              NodePath.join(directory, `${entry.id}-${sample}-${arm.id}.diff`),
-              diff,
-            );
-          } catch (error) {
-            gradeFailure = `Could not grade the resulting workspace. ${String(error)}`;
-          }
-          const invalidRoute = routeFailure(arm, parent, trial);
-          return trialRow({
-            ...common,
-            trial,
-            gradeFailure,
-            routeFailure: invalidRoute,
-            eligible,
-            policySha256,
-          });
-        })();
-        NodeFS.appendFileSync(results, `${JSON.stringify(row)}\n`);
-        process.stdout.write(
-          `${entry.id} ${sample} ${arm.id}: ${row.accounting?.verified ? "verified" : (row.unavailable ?? row.routeFailure ?? "hidden check failed")}\n`,
-        );
+        }
       }
     }
   }

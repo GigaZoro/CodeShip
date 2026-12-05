@@ -68,9 +68,11 @@ import {
 } from "@t3tools/provider-core/server/failure";
 import { makeInterruptResultTurnItem } from "./runInterruptResult.ts";
 import * as RunFinalizationService from "./RunFinalizationService.ts";
+import { autoDecisionRecorder, failedCheckEvent, loopGuardEvent } from "./AutoDecisionRecord.ts";
 import {
   makeRunLoopGuardState,
   resolveRunLoopRole,
+  stepFailedCheckDetector,
   stepRunLoopGuard,
   type RunLoopAbortDecision,
 } from "./RunLoopGuard.ts";
@@ -815,6 +817,7 @@ export const layer: Layer.Layer<
     const turnAnalytics = yield* ProviderUsageAnalytics.ProviderTurnAnalytics;
     const pendingRootTerminals = new Map<RunAttemptId, Deferred.Deferred<void>>();
     const threadCommands = yield* ThreadCommandExecutor.ThreadCommandExecutor;
+    const recordAutoDecision = yield* autoDecisionRecorder;
 
     const commitFinalRunEvents = Effect.fn("RunExecutionService.commitFinalRunEvents")(
       function* (input: {
@@ -1750,6 +1753,7 @@ export const layer: Layer.Layer<
                 : { errorSignature: decision.errorSignature }),
               reason: decision.reason,
             });
+            yield* recordAutoDecision(loopGuardEvent(input.run, decision));
             const alreadyRequested =
               input.hasUnpairedRunInterruptRequest === undefined
                 ? false
@@ -2329,6 +2333,18 @@ export const layer: Layer.Layer<
             yield* Ref.update(latestTurnItemOrdinal, (current) =>
               Math.max(current, event.turnItem.ordinal),
             );
+          }
+          const failedCheck = stepFailedCheckDetector(runLoopGuardState, {
+            event,
+            rootThreadId: input.run.threadId,
+          });
+          if (failedCheck !== null) {
+            yield* Effect.logInfo("orchestration-v2.auto-decision.checks-failed-twice", {
+              runId: input.run.id,
+              threadId: input.run.threadId,
+              command: failedCheck.command,
+            });
+            yield* recordAutoDecision(failedCheckEvent(input.run, failedCheck));
           }
           const guardDecision = stepRunLoopGuard(runLoopGuardState, {
             event,

@@ -47,6 +47,13 @@ export interface RunLoopGuardState {
   lastCountedErrorStepId: string | null;
   consecutiveErrorCount: number;
   abortedDecision: RunLoopAbortDecision | null;
+  readonly failedCheckCounts: Map<string, number>;
+  readonly countedCheckCallIds: Set<TurnItemId>;
+}
+
+export interface FailedCheckTrip {
+  readonly command: string;
+  readonly failureCount: number;
 }
 
 const COUNTED_TOOL_CALL_TYPES: ReadonlySet<OrchestrationV2TurnItem["type"]> = new Set([
@@ -138,6 +145,8 @@ export function makeRunLoopGuardState(input: {
     lastCountedErrorStepId: null,
     consecutiveErrorCount: 0,
     abortedDecision: null,
+    failedCheckCounts: new Map(),
+    countedCheckCallIds: new Set(),
   };
 }
 
@@ -229,18 +238,25 @@ function collectDynamicToolErrorText(
   return tag;
 }
 
+type CommandExecutionItem = Extract<OrchestrationV2TurnItem, { type: "command_execution" }>;
+
+function commandExecutionFailed(item: CommandExecutionItem): boolean {
+  const outputHead = item.output?.slice(0, MAX_OUTPUT_SCAN_CHARS);
+  return (
+    item.status === "failed" ||
+    item.outputIndicatesFailure === true ||
+    (item.exitCode !== undefined && item.exitCode !== 0) ||
+    (item.exitCode === undefined &&
+      outputHead !== undefined &&
+      toolOutputIndicatesFailure(outputHead))
+  );
+}
+
 export function extractToolItemErrorSignature(item: OrchestrationV2TurnItem): string | undefined {
   switch (item.type) {
     case "command_execution": {
       const outputHead = item.output?.slice(0, MAX_OUTPUT_SCAN_CHARS);
-      const failed =
-        item.status === "failed" ||
-        item.outputIndicatesFailure === true ||
-        (item.exitCode !== undefined && item.exitCode !== 0) ||
-        (item.exitCode === undefined &&
-          outputHead !== undefined &&
-          toolOutputIndicatesFailure(outputHead));
-      if (!failed) return undefined;
+      if (!commandExecutionFailed(item)) return undefined;
       const prefix =
         item.exitCode !== undefined && item.exitCode !== 0
           ? `command_execution(exit=${item.exitCode})`
@@ -300,6 +316,55 @@ export function extractToolItemErrorSignature(item: OrchestrationV2TurnItem): st
     default:
       return undefined;
   }
+}
+
+const OBJECTIVE_CHECK_PATTERNS: ReadonlyArray<RegExp> = [
+  /\b(?:vitest|jest|pytest|mocha|karma|tsc|tsgo|eslint|oxlint|mypy|ruff)\b/i,
+  /\bplaywright\s+test\b/i,
+  /\bgo\s+(?:test|vet|build)\b/i,
+  /\bcargo\s+(?:test|clippy|check|build)\b/i,
+  /\bdotnet\s+(?:test|build)\b/i,
+  /\bvpr?\s+(?:test|check|lint|build|typecheck)\b/i,
+  /\bvpr?\s+run\s+(?:test|check|lint|build|typecheck)\b/i,
+  /\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:test|typecheck|lint|build|check)\b/i,
+  /\bmake\s+(?:test|check|lint|build)\b/i,
+];
+
+function normalizedCheckCommand(command: string): string | undefined {
+  const normalized = command.replace(/\s+/g, " ").trim().toLowerCase();
+  return OBJECTIVE_CHECK_PATTERNS.some((pattern) => pattern.test(normalized))
+    ? normalized.slice(0, MAX_SIGNATURE_DETAIL_CHARS)
+    : undefined;
+}
+
+/**
+ * Log-only: reports the second failure of the same objective check in a delegated run, once per
+ * command. It never aborts the run; the record is evidence for escalating to a higher tier.
+ */
+export function stepFailedCheckDetector(
+  state: RunLoopGuardState,
+  input: {
+    readonly event: ProviderAdapter.ProviderAdapterV2Event;
+    readonly rootThreadId: ThreadId;
+  },
+): FailedCheckTrip | null {
+  const { event } = input;
+  if (state.role !== "delegated" || event.type !== "turn_item.updated") return null;
+  const item = event.turnItem;
+  if (
+    item.type !== "command_execution" ||
+    item.threadId !== input.rootThreadId ||
+    (item.status !== "completed" && item.status !== "failed") ||
+    state.countedCheckCallIds.has(item.id)
+  ) {
+    return null;
+  }
+  state.countedCheckCallIds.add(item.id);
+  const command = normalizedCheckCommand(item.input);
+  if (command === undefined || !commandExecutionFailed(item)) return null;
+  const failureCount = (state.failedCheckCounts.get(command) ?? 0) + 1;
+  state.failedCheckCounts.set(command, failureCount);
+  return failureCount === 2 ? { command, failureCount } : null;
 }
 
 function recordAbort(

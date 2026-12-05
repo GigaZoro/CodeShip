@@ -10095,7 +10095,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           const service = yield* OrchestratorMcpService.OrchestratorMcpService;
 
           const fastRes = yield* service.delegateTask(scope, {
-            task: "Investigate why this concurrency race condition happens.",
+            task: "Summarize the changelog entries.",
             auto: true,
             routing: { capabilityTier: "fast" },
             mode: "async",
@@ -10113,6 +10113,24 @@ describe("OrchestratorMcpService provider resolution", () => {
             clientRequestId: "routing-min-tier",
           });
           assert.equal(flooredRes.model, "claude-opus-5-5");
+
+          const riskFlooredRes = yield* service.delegateTask(scope, {
+            task: "Fix the refund ledger rounding.",
+            auto: true,
+            routing: { capabilityTier: "fast" },
+            mode: "async",
+            clientRequestId: "routing-risk-floor",
+          });
+          assert.equal(riskFlooredRes.model, "claude-opus-5-5");
+
+          const escalatedRes = yield* service.delegateTask(scope, {
+            task: "git status",
+            auto: true,
+            routing: { escalateFrom: "standard", escalationReason: "checks_failed" },
+            mode: "async",
+            clientRequestId: "routing-escalate",
+          });
+          assert.equal(escalatedRes.model, "claude-opus-5-5");
 
           const dissimilarRes = yield* service.delegateTask(scope, {
             task: "Review the authentication change.",
@@ -10150,7 +10168,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           assert.equal(pinnedRes.providerInstanceId, claudeInstanceId);
           assert.equal(pinnedRes.model, "claude-opus-5-5");
           assert.equal(pinnedRes.degradedReason, undefined);
-          assert.deepEqual(commands[4]?.modelSelection, {
+          assert.deepEqual(commands[6]?.modelSelection, {
             instanceId: claudeInstanceId,
             model: "claude-opus-5-5",
             options: [{ id: "effort", value: "medium" }],
@@ -10171,7 +10189,7 @@ describe("OrchestratorMcpService provider resolution", () => {
             (quotaAware?.modelSelection as ModelSelection | undefined)?.quotaAwareAuto,
             true,
           );
-          assert.deepEqual(quotaAware?.routingConstraints, routing);
+          assert.deepEqual(quotaAware?.routingConstraints, { ...routing, minTier: "deep" });
         }).pipe(
           Effect.provide(layerOrchestratorService.pipe(Layer.provideMerge(dependencies))),
           Effect.provideService(HostProcess.Environment, { T3CODE_QUOTA_AWARE_AUTO: "canary" }),

@@ -171,7 +171,12 @@ import {
   excludedVendorFamilies,
   filterEligibleAutoProviders,
   vendorFamilyOfDriver,
+  withRiskFloor,
 } from "../orchestration-v2/AutoComplexityRouting.ts";
+import {
+  autoDecisionRecorder,
+  routingDecisionEvents,
+} from "../orchestration-v2/AutoDecisionRecord.ts";
 import * as ApiCreditUsage from "../provider/ApiCreditUsage.ts";
 import * as UsageResetRedeemer from "../usage/UsageResetRedeemer.ts";
 import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
@@ -2091,6 +2096,7 @@ const make = Effect.gen(function* () {
   const quotaAwareAuto = (yield* autoQuotaRollout) === "canary";
   // Optional so test runtimes without provider state refuse no launch on a usage limit.
   const accountRouting = yield* Effect.serviceOption(AccountRouting.AccountRouting);
+  const recordAutoDecision = yield* autoDecisionRecorder;
   const apiCreditUsage = yield* Effect.serviceOption(ApiCreditUsage.ApiCreditUsage);
   const usageResetRedeemer = yield* Effect.serviceOption(UsageResetRedeemer.UsageResetRedeemer);
   const memoryAdmission = yield* MemoryAdmission.MemoryAdmission;
@@ -5107,6 +5113,7 @@ const make = Effect.gen(function* () {
           reviewAssignment === undefined &&
           nonImplementationRole === undefined &&
           !isPlanInteractionMode;
+        const routing = withRiskFloor(input.routing, input.task);
         const dispatchDelegation = Effect.fn("OrchestratorMcpService.dispatchDelegation")(
           function* (repoCapBypass: RepoCapBypass | undefined, sharesParentSlot = false) {
             if (explicitEnvironmentId !== undefined) {
@@ -5240,7 +5247,7 @@ const make = Effect.gen(function* () {
               !isRetryOfAcceptedDelegation &&
               committedThread === null &&
               reviewAssignment === undefined &&
-              input.routing !== undefined &&
+              routing !== undefined &&
               input.auto !== false &&
               !targetPinsModel &&
               // Quota-aware Auto applies the constraints when ThreadManagementService routes the task.
@@ -5259,7 +5266,7 @@ const make = Effect.gen(function* () {
                     : undefined))
                 : undefined;
             const constrainedRoute =
-              autoRoutingBase !== undefined && input.routing !== undefined
+              autoRoutingBase !== undefined && routing !== undefined
                 ? Option.isSome(accountRouting)
                   ? yield* Effect.gen(function* () {
                       const launch = yield* accountRouting.value.failoverLaunch({
@@ -5269,7 +5276,7 @@ const make = Effect.gen(function* () {
                         discoverMcpSignIns: false,
                         requesterThreadId: parent.thread.id,
                         requestPrompt: { text: input.task },
-                        routingConstraints: input.routing,
+                        routingConstraints: routing,
                       });
                       if (launch.failover?.reason === "usageLimit") {
                         return {
@@ -5286,7 +5293,7 @@ const make = Effect.gen(function* () {
                         background: true,
                         requesterThreadId: parent.thread.id,
                         requestPrompt: { text: input.task },
-                        routingConstraints: input.routing,
+                        routingConstraints: routing,
                       };
                       const routed =
                         accountRouting.value.routeWithDetails !== undefined
@@ -5305,7 +5312,7 @@ const make = Effect.gen(function* () {
                         providers,
                         projectId,
                         taskText: input.task,
-                        routing: input.routing,
+                        routing: routing,
                         nowMs: yield* Clock.currentTimeMillis,
                       }),
                       crossProviderFailoverFrom: undefined,
@@ -5432,7 +5439,7 @@ const make = Effect.gen(function* () {
                   requesterThreadId: parent.thread.id,
                   runtimeMode: RESTRICTED_REVIEW_RUNTIME_MODE,
                   ...(requiredOptions === undefined ? {} : { requiredOptions }),
-                  ...(input.routing === undefined ? {} : { routingConstraints: input.routing }),
+                  ...(routing === undefined ? {} : { routingConstraints: routing }),
                   accepts: (provider) =>
                     RESTRICTED_REVIEW_DRIVERS.has(provider.driver) &&
                     (!provider.supportedRuntimeModes?.length ||
@@ -5570,7 +5577,7 @@ const make = Effect.gen(function* () {
                   projectId,
                   background: true,
                   requesterThreadId: parent.thread.id,
-                  ...(input.routing === undefined ? {} : { routingConstraints: input.routing }),
+                  ...(routing === undefined ? {} : { routingConstraints: routing }),
                 },
                 accountRouting,
               );
@@ -5680,10 +5687,10 @@ const make = Effect.gen(function* () {
                         : {}),
                     }),
                 ...(degradedReason === undefined ? {} : { degradedReason }),
-                ...(input.routing !== undefined &&
+                ...(routing !== undefined &&
                 (target.modelSelection.autoAccount === true ||
                   target.modelSelection.quotaAwareAuto === true)
-                  ? { routingConstraints: input.routing }
+                  ? { routingConstraints: routing }
                   : {}),
                 ...(foreignProjectId === undefined ? {} : { projectId: foreignProjectId }),
                 runtimeMode,
@@ -5742,6 +5749,23 @@ const make = Effect.gen(function* () {
                     runId: childRunEvent.event.payload.id,
                   })
                 : undefined;
+            if (
+              !isRetryOfAcceptedDelegation &&
+              childThreadId !== null &&
+              childRunEvent?.event.type === "run.created"
+            ) {
+              yield* Effect.forEach(
+                routingDecisionEvents({
+                  threadId: childThreadId,
+                  runId: childRunEvent.event.payload.id,
+                  demandId: childRunEvent.event.payload.demandId,
+                  requested: input.routing,
+                  effective: routing,
+                }),
+                recordAutoDecision,
+                { discard: true },
+              );
+            }
             return { taskId, prepareChildRun };
           },
         );

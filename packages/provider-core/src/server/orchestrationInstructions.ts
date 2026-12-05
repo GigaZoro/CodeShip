@@ -112,6 +112,10 @@ const MAX_AUTO_COORDINATOR_MODELS = 8;
 const MAX_OTHER_PROVIDER_MODELS = 16;
 // Codex truncates an entry over 4,000 bytes; this leaves room for the `t3_auto_mode` tags around the brief.
 const MAX_AUTO_BRIEF_BYTES = 3_900;
+const AUTO_TIER_START =
+  "Start workers at standard tier; money, security, concurrency, migration and architecture start deep.";
+const AUTO_TIER_ESCALATION =
+  "Escalate one tier (`routing.escalateFrom`) only after checks fail twice, a loop guard stop or a review blocker; once the writer stops, pass goal, diff, failing output and blockers, not its transcript.";
 const AUTO_MODEL_HINTS = [
   ["opus", "hardest design, subtle bugs, reviews"],
   ["fable", "frontier: the hardest problems"],
@@ -454,8 +458,8 @@ export function autoCoordinatorInstructions(input: {
     : "";
   const recovery =
     input.workerPolicy === "task-aware"
-      ? "On failure, correct context, raise effort for reasoning, change model for capability, or retry infrastructure. Hand off the diff and failing check after the writer stops."
-      : "Verify the result. If a worker needs help, pass its diff and failing check after it stops.";
+      ? `${AUTO_TIER_START} On failure, correct context, raise effort for reasoning, or retry infrastructure. ${AUTO_TIER_ESCALATION}`
+      : `Verify the result. ${AUTO_TIER_START} ${AUTO_TIER_ESCALATION}`;
   const render = (
     kept: ReadonlyArray<{ readonly driver: ProviderDriverKind; readonly text: string }>,
     cut: boolean,

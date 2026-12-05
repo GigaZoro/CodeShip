@@ -1,7 +1,11 @@
 import type { NodeId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { DelegatedTaskRole } from "@t3tools/contracts/delegatedTaskRole";
 import { REASONING_EFFORT_OPTION_IDS } from "@t3tools/contracts/model";
-import { ModelSelection, type AutoRoutingConstraints } from "@t3tools/contracts/modelSelection";
+import {
+  ModelSelection,
+  type AutoCapabilityTier,
+  type AutoRoutingConstraints,
+} from "@t3tools/contracts/modelSelection";
 import type { AutoRouteDecision } from "@t3tools/contracts/orchestrationV2";
 import {
   type ProviderWorkflowParticipation,
@@ -22,7 +26,11 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type { AutoQuotaCandidateContext } from "./AccountRouting.ts";
-import { excludedVendorFamilies, vendorFamilyOfDriver } from "./AutoComplexityRouting.ts";
+import {
+  excludedVendorFamilies,
+  resolveEffectiveCapabilityTier,
+  vendorFamilyOfDriver,
+} from "./AutoComplexityRouting.ts";
 import {
   autoQuotaAccountBinding,
   autoQuotaCapacities,
@@ -195,6 +203,7 @@ function selectionsForSeat(
   context: AutoQuotaCandidateContext,
   seat?: ProviderWorkflowParticipant,
   required: NonNullable<ModelSelection["options"]> = [],
+  tier?: AutoCapabilityTier,
 ) {
   const selections: ModelSelection[] = [];
   if (new Set(required.map((option) => option.id)).size !== required.length) return selections;
@@ -227,7 +236,7 @@ function selectionsForSeat(
       const options = [...requested.values()];
       if (target.model === undefined) {
         if (!base && !options.length) continue;
-        for (const profile of resolveQuotaAwareAutoProfiles(account, funded, options))
+        for (const profile of resolveQuotaAwareAutoProfiles(account, funded, options, tier))
           append(profile);
         continue;
       }
@@ -372,7 +381,18 @@ export const chooseQuotaDestination = Effect.fn("AutoQuota.chooseDestination")(f
   workClass: AutoRouteDecision["workClass"],
   options: DestinationOptions = {},
 ) {
-  const { routingConstraints, ...unconstrained } = options;
+  const { routingConstraints, ...rest } = options;
+  const unconstrained = {
+    ...rest,
+    ...(workClass === "delegated"
+      ? {
+          capabilityTier: resolveEffectiveCapabilityTier({
+            complexity: options.role === "review" ? "deep" : undefined,
+            constraints: routingConstraints,
+          }),
+        }
+      : {}),
+  };
   if (excludedVendorFamilies(routingConstraints).size > 0) {
     const dissimilar = yield* chooseRoute(context, workClass, {
       ...unconstrained,
@@ -388,7 +408,9 @@ export const chooseQuotaDestination = Effect.fn("AutoQuota.chooseDestination")(f
 const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
   context: AutoQuotaCandidateContext,
   workClass: AutoRouteDecision["workClass"],
-  options: Omit<DestinationOptions, "routingConstraints">,
+  options: Omit<DestinationOptions, "routingConstraints"> & {
+    readonly capabilityTier?: AutoCapabilityTier;
+  },
 ) {
   const demand = yield* acceptedDemand(context.projectId, options);
   const unavailable = {
@@ -429,12 +451,15 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
   const futureSeats = futurePlans
     .flatMap((p) => p.rounds.flatMap((r) => r.participants.filter((s) => !p.assignments.has(s.id))))
     .slice(0, 128);
-  const currentSelections = selectionsForSeat(context, seat, options.requiredOptions).filter(
-    (s) => {
-      const provider = context.providers.find((p) => p.instanceId === s.instanceId)!;
-      return !options.accepts || options.accepts(provider, s);
-    },
-  );
+  const currentSelections = selectionsForSeat(
+    context,
+    seat,
+    options.requiredOptions,
+    options.capabilityTier,
+  ).filter((s) => {
+    const provider = context.providers.find((p) => p.instanceId === s.instanceId)!;
+    return !options.accepts || options.accepts(provider, s);
+  });
   const future: readonly ProviderWorkflowParticipant[] = futureSeats.length
     ? futureSeats
     : [{ id: "prospective" }];
@@ -709,6 +734,7 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
     accountBinding: autoQuotaAccountBinding(winnerProvider!, context.settings),
     decidedAt: DateTime.formatIso(DateTime.makeUnsafe(now)),
     workClass,
+    ...(options.capabilityTier === undefined ? {} : { capabilityTier: options.capabilityTier }),
     onCredits: winner.route.onCredits,
     ...(effort && effort.length <= 64 ? { effort } : {}),
     ...(poolScope ? { poolScope } : {}),

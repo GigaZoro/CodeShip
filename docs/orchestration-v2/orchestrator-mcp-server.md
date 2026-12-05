@@ -81,6 +81,14 @@ answered once a run in one of its reviewers' threads completes; a failed or
 cancelled reviewer leaves it open for a retry, and follow-up work in a
 reviewer's thread is not a round of its own.
 
+Auto starts delegated workers at the standard tier. A task naming security, payments,
+migrations, concurrency or architecture is raised to at least deep before routing, for
+classic and quota-aware Auto alike. After failed objective checks, a delegation sets
+`routing.escalateFrom` to the failed worker's tier (with `escalationReason`) and
+starts a clean-slate worker one tier higher, capped at frontier and never below the
+risk floor. Escalations, risk floors, loop-guard aborts and a check that failed twice
+are recorded in `auto_decision_events`, which keeps the newest 16384 rows.
+
 ## `t3_command_run`
 
 Runs a shell command that ends (tests, a build, an install, a push, a deploy, a long script) as an app-owned task of

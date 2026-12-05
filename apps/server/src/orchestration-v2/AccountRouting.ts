@@ -100,6 +100,7 @@ import {
   classifyAutoRequestComplexity,
   excludedVendorFamilies,
   filterEligibleAutoProviders,
+  hasTierConstraints,
   preserveAutoSelectionOnAccount,
   vendorFamilyOfDriver,
   type AutoRequestPrompt,
@@ -959,9 +960,7 @@ function applyRequestComplexity(input: {
       modelHasRoom,
     });
   }
-  const hasTierConstraint =
-    input.routingConstraints?.capabilityTier !== undefined ||
-    input.routingConstraints?.minTier !== undefined;
+  const hasTierConstraint = hasTierConstraints(input.routingConstraints);
   if (input.requestPrompt === undefined && !hasTierConstraint) {
     return input.selection;
   }
@@ -3567,8 +3566,7 @@ export const layer = Layer.effect(
             auto &&
             input.routingConstraints !== undefined &&
             (excludedVendorFamilies(input.routingConstraints).size > 0 ||
-              input.routingConstraints.capabilityTier !== undefined ||
-              input.routingConstraints.minTier !== undefined);
+              hasTierConstraints(input.routingConstraints));
           if (
             !hasExclusions &&
             !settings.failoverLimitedThreads &&
