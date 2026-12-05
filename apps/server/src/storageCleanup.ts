@@ -183,6 +183,16 @@ function cleanupFailureReason(error: { readonly message: string }) {
     : (error.message.split(/\r?\n/)[0] ?? error.message);
 }
 
+function sharedCheckoutHold(
+  members: ReadonlyArray<Pick<OrchestrationV2ThreadShell, "id" | "title" | "lineage">>,
+) {
+  const names = members.map(({ title, id }) => `${title} (${id})`).join(", ");
+  const instruction = worktreeOwner(members)
+    ? "Re-release from the owner thread with its family, or detach the other threads"
+    : "Detach the unrelated threads, then re-release from the remaining owner";
+  return `checkout is shared by ${names}. ${instruction}`;
+}
+
 const worktreeCleanupEnabled = (rules: WorktreeCleanupRules) =>
   rules.worktreeAfterDays !== null ||
   rules.worktreeSettledAfterDays !== null ||
@@ -2345,13 +2355,7 @@ const make = Effect.gen(function* () {
             release.request.threadId !== thread.id ||
             release.request.branch !== thread.branch)
         ) {
-          if (members.length > 1) {
-            const names = members.map(({ title, id }) => `${title} (${id})`).join(", ");
-            const instruction = worktreeOwner(members)
-              ? "Re-release from the owner thread with its family, or detach the other threads"
-              : "Detach the unrelated threads, then re-release from the remaining owner";
-            return keep(`checkout is shared by ${names}. ${instruction}`);
-          }
+          if (members.length > 1) return keep(sharedCheckoutHold(members));
           return keep(
             release.request.family
               ? "checkout does not have the requested family owner"
@@ -2459,11 +2463,17 @@ const make = Effect.gen(function* () {
               }
               const otherCanonical = yield* observedCheckoutPath(path.resolve(other.worktreePath));
               if (otherCanonical === null) continue;
-              if (
-                pathKey(otherCanonical) === pathKey(releaseRoot) ||
-                inside(releaseRoot, otherCanonical) ||
-                inside(otherCanonical, releaseRoot)
-              )
+              if (pathKey(otherCanonical) === pathKey(releaseRoot)) {
+                // A thread that joined after the request needs the same advice as one that blocks it up front.
+                const joined = yield* projections.getThreadShell(other.threadId);
+                if (joined === null) return "checkout is shared by another thread";
+                return sharedCheckoutHold(
+                  members.some((member) => member.id === joined.id)
+                    ? members
+                    : [...members, joined],
+                );
+              }
+              if (inside(releaseRoot, otherCanonical) || inside(otherCanonical, releaseRoot))
                 return "checkout is shared by another thread";
             }
           } else {

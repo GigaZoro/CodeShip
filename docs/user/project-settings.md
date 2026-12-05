@@ -706,8 +706,9 @@ known hold reasons. Requests pending for at least 24 hours are marked stale. Use
 for scripting.
 
 When several chats share the exact checkout and branch, pass the owner's IDs. The owner is
-the one chat whose parent does not use that checkout: a root chat, or a subagent that works
-apart from its parent. Its subagents and side chats that share the checkout are not owners.
+the one chat whose parent does not use that checkout: a root chat, or a subagent or fork that
+works apart from the chat it came from. Its subagents, forks and side chats that share the
+checkout are not owners.
 The command records each member and its current run. The owner must
 settle after the work finishes. A parent must receive each delegate's result in a
 completed run. An unfinished run or an outstanding delivery keeps the checkout.

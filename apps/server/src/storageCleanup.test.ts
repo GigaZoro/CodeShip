@@ -4056,8 +4056,8 @@ it.live("releases a settled family through ancestor aliases and rechecks new ali
       fixture.setOpenSessionCwd(fixture.worktree);
       fixture.setSessionLive(false);
       fixture.setOnLiveCheck(Effect.sync(() => fixture.setThreads([root, side, unrelated])));
-      expect((yield* fixture.service.runNow).entries[0]?.reason).toBe(
-        "Checkout is shared by another thread",
+      expect((yield* fixture.service.runNow).entries[0]?.reason).toContain(
+        "(unrelated-alias). Detach the unrelated threads",
       );
       expect(yield* fixture.fs.exists(file)).toBe(true);
       fixture.setOnLiveCheck(Effect.void);
@@ -6816,6 +6816,7 @@ it.live.each([
   "unmatched missing project",
   "live missing project",
   "shared checkout",
+  "family grew",
 ] as const)("reports an actionable worktree release hold (%s)", (scenario) =>
   runCleanupTest(
     Effect.gen(function* () {
@@ -6850,6 +6851,29 @@ it.live.each([
         durableRef: "refs/heads/main",
       });
       if (scenario === "shared checkout") fixture.setThreads([root, child]);
+      if (scenario === "family grew") {
+        const reviewer = (id: string, title: string) => ({
+          ...root,
+          id: ThreadId.make(id),
+          title,
+          lineage: {
+            rootThreadId: root.id,
+            parentThreadId: root.id,
+            relationshipToParent: "fork" as const,
+            sideChat: true,
+          },
+        });
+        const first = reviewer("first-reviewer", "First reviewer");
+        const request = JSON.parse(yield* fixture.fs.readFileString(file));
+        request.family = [root, first].map((member) => ({
+          threadId: member.id,
+          projectId: member.projectId,
+          runId: member.latestRunId,
+          lineage: member.lineage,
+        }));
+        yield* fixture.fs.writeFileString(file, JSON.stringify(request));
+        fixture.setThreads([root, first, reviewer("second-reviewer", "Second reviewer")]);
+      }
       if (scenario.startsWith("unmatched"))
         fixture.setThreads([{ ...owner, worktreePath: fixture.worktree + "-replacement" }]);
       if (scenario.endsWith("missing project")) {
@@ -6864,9 +6888,10 @@ it.live.each([
           "Cannot verify Git registration because the project is unavailable",
         "live missing project": "Project is unavailable",
         "shared checkout": "Root owner (thread-1), Child owner (child-release)",
+        "family grew": "Second reviewer (second-reviewer)",
       }[scenario];
       expect(pending?.reason).toContain(expected);
-      if (scenario === "shared checkout")
+      if (scenario === "shared checkout" || scenario === "family grew")
         expect(pending?.reason).toContain("Re-release from the owner thread with its family");
       expect(yield* fixture.fs.exists(file)).toBe(true);
     }),
