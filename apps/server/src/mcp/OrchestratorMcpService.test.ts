@@ -12922,30 +12922,40 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
           }>;
           readonly existingReceiptIndices?: ReadonlyArray<number>;
           readonly capExemption?: "broken_main" | "incident";
+          readonly intent?: "review";
         }) =>
           Effect.gen(function* () {
             const dispatched = yield* Ref.make(0);
             const requestedCounts: Array<number> = [];
+            const exemptCounts: Array<number | undefined> = [];
             let receiptIndex = 0;
             const dependencies = Layer.mergeAll(
               NodeServices.layer,
               ServerSettings.layerTest(),
-              RepoConcurrencyAdmission.layerTest(({ requestedCount }) =>
-                Effect.sync(() => {
-                  const req = requestedCount ?? 1;
-                  requestedCounts.push(req);
-                  return {
-                    allowed: input.activeCount + req <= 4,
-                    activeCount: input.activeCount,
-                    requestedCount: req,
-                    limit: 4,
-                    repoKey: "github.com/pingdotgg/t3code",
-                    breakdown: [
-                      { environmentId: "local" as const, label: "local", count: input.activeCount },
-                    ],
-                  };
-                }),
-              ),
+              RepoConcurrencyAdmission.layerTest({
+                withReservation: (reservation, use) =>
+                  Effect.gen(function* () {
+                    const req = reservation.requestedCount ?? 1;
+                    if (reservation.exempt === true) exemptCounts.push(req);
+                    else requestedCounts.push(req);
+                    const decision = {
+                      allowed: reservation.exempt === true || input.activeCount + req <= 4,
+                      activeCount: input.activeCount,
+                      requestedCount: req,
+                      limit: 4,
+                      repoKey: "github.com/pingdotgg/t3code",
+                      breakdown: [
+                        {
+                          environmentId: "local" as const,
+                          label: "local",
+                          count: input.activeCount,
+                        },
+                      ],
+                    };
+                    if (!decision.allowed) return { admitted: false as const, decision };
+                    return { admitted: true as const, decision, value: yield* use(decision) };
+                  }),
+              }),
               Layer.mock(ProviderRegistry.ProviderRegistry)({
                 getProviders: Effect.succeed([codexProvider]),
               }),
@@ -12993,12 +13003,20 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
               const service = yield* OrchestratorMcpService.OrchestratorMcpService;
               return yield* service
                 .createThreads(scope, {
-                  threads: input.threads,
+                  threads:
+                    input.intent === undefined
+                      ? input.threads
+                      : input.threads.map((thread) => ({ ...thread, intent: input.intent })),
                   ...(input.capExemption === undefined ? {} : { capExemption: input.capExemption }),
                 })
                 .pipe(Effect.result);
             }).pipe(Effect.provide(layer));
-            return { outcome, dispatched: yield* Ref.get(dispatched), requestedCounts };
+            return {
+              outcome,
+              dispatched: yield* Ref.get(dispatched),
+              requestedCounts,
+              exemptCounts,
+            };
           });
 
         // 2/4 active + requesting 3 implementation threads -> rejected upfront with 0 dispatched.
@@ -13052,6 +13070,27 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
           threads: [{ title: "Hotfix", prompt: "Mitigate incident" }],
         });
         assert.isTrue(incidentBatch.dispatched > 0);
+        assert.deepEqual(incidentBatch.exemptCounts, [1]);
+
+        // An urgent batch is never refused, but every implementation member takes a seat to start.
+        const brokenMainBatch = yield* runCreateThreads({
+          activeCount: 4,
+          capExemption: "broken_main",
+          threads: [
+            { title: "Fix", prompt: "Repair main" },
+            { title: "Guard", prompt: "Add the check" },
+          ],
+        });
+        assert.isTrue(brokenMainBatch.dispatched > 0);
+        assert.deepEqual(brokenMainBatch.exemptCounts, [2]);
+
+        const reviewBatch = yield* runCreateThreads({
+          activeCount: 4,
+          intent: "review",
+          threads: [{ title: "Review", prompt: "Check the change" }],
+        });
+        assert.isTrue(reviewBatch.dispatched > 0);
+        assert.deepEqual([reviewBatch.requestedCounts, reviewBatch.exemptCounts], [[], []]);
 
         // saveScheduledTask forwards capExemption and routingConstraints and listScheduledTasks exposes them.
         const savedCapExemptions: Array<string | null | undefined> = [];

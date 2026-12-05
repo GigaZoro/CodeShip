@@ -1033,8 +1033,8 @@ export interface ProjectionStoreV2Shape {
     ProjectionStoreSetupError
   >;
   /**
-   * Whether any of these threads exists to move finished changes on: a reviewer, or a run of a
-   * schedule exempt as `drain`.
+   * Whether any of these threads exists to move finished changes on: a reviewer, or one whose
+   * latest prompt from a person or a schedule came from a schedule exempt as `drain`.
    */
   readonly hasDrainSender: (
     threadIds: ReadonlyArray<ThreadId>,
@@ -11102,12 +11102,21 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   SELECT 1 FROM json_each(t.payload_json, '$.tags') AS tag
                   WHERE lower(trim(tag.value)) = 'review'
                 )
-                OR EXISTS (
-                  SELECT 1 FROM orchestration_v2_projection_messages AS message
-                  JOIN scheduled_task_cap_exemption AS exemption
-                    ON exemption.task_id = json_extract(message.payload_json, '$.scheduledTaskId')
-                  WHERE message.thread_id = t.thread_id AND exemption.exemption = 'drain'
-                )
+                OR (
+                  -- What the chat works on now: its latest prompt from a person or a schedule.
+                  SELECT exemption.exemption FROM scheduled_task_cap_exemption AS exemption
+                  WHERE exemption.task_id = (
+                    SELECT json_extract(message.payload_json, '$.scheduledTaskId')
+                    FROM orchestration_v2_projection_messages AS message
+                    WHERE message.thread_id = t.thread_id AND message.role = 'user'
+                      AND (
+                        json_extract(message.payload_json, '$.createdBy') = 'user'
+                        OR json_extract(message.payload_json, '$.scheduledTaskId') IS NOT NULL
+                      )
+                    ORDER BY message.created_at DESC, message.message_id DESC
+                    LIMIT 1
+                  )
+                ) = 'drain'
               )
             LIMIT 1
           `.pipe(

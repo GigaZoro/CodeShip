@@ -20676,6 +20676,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             startNextQueuedRun(command.threadId, {
               userStarted: false,
               admitRepoCapRun: true,
+              queuedRunId: command.runId,
               onUpdateDrainRefused: () => {
                 deferredByUpdateDrain = true;
               },

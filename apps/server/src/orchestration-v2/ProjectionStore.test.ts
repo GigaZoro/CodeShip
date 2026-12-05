@@ -2749,6 +2749,30 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
     yield* store.hasDrainSender([ThreadId.make("sender:plain"), ThreadId.make("sender:review")]),
   );
   assert.isFalse(yield* store.hasDrainSender([]));
+
+  // A person who takes the schedule's chat over ends its drain exemption.
+  const takenOver = ThreadId.make("sender:drain");
+  yield* store.apply({
+    id: EventId.make("event:sender:drain:person"),
+    type: "message.updated",
+    threadId: takenOver,
+    occurredAt: now,
+    payload: {
+      id: MessageId.make("message:sender:drain:person"),
+      threadId: takenOver,
+      runId: null,
+      nodeId: null,
+      role: "user",
+      text: "Build something else",
+      attachments: [],
+      streaming: false,
+      createdBy: "user",
+      creationSource: "web",
+      createdAt: DateTime.add(now, { minutes: 1 }),
+      updatedAt: DateTime.add(now, { minutes: 1 }),
+    },
+  });
+  assert.isFalse(yield* store.hasDrainSender([takenOver]));
 });
 
 const commandReadsSkipSettledLeafNodes = Effect.gen(function* () {

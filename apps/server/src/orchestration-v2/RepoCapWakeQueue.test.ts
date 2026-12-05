@@ -337,11 +337,83 @@ it.effect("a reviewer's held send passes one that a repository gate holds ahead 
 
     assert.deepEqual(attempts, [
       { thread: blocked, senders: [plain] },
+      { thread: alsoBlocked, senders: [plain] },
       { thread: rework, senders: [reviewer] },
     ]);
     assert.notEqual((yield* runsOf(rework)).find((run) => run.id === held?.id)?.status, "queued");
     assert.equal((yield* runsOf(blocked))[0]?.status, "queued");
     assert.isTrue(yield* queue.isWaiting);
+  }).pipe(Effect.provide(Layer.merge(layerTest, admission)));
+});
+
+it.effect("a refusal for lack of a seat does not hold back a later send that needs none", () => {
+  let owner: ThreadId | undefined;
+  const admission = RepoConcurrencyAdmission.layerTest({
+    withReservation: (input, use) =>
+      Effect.gen(function* () {
+        const holdsSeat = input.wakeThreadId === owner;
+        const decision = {
+          allowed: holdsSeat,
+          activeCount: 1,
+          requestedCount: holdsSeat ? 0 : 1,
+          limit: 1,
+          repoKey: "github.com/gigazoro/codeship",
+          breakdown: [],
+          ...(holdsSeat ? {} : { gateFailure: "machine_full" as const }),
+        };
+        if (!holdsSeat) return { admitted: false as const, decision };
+        return { admitted: true as const, decision, value: yield* use(decision) };
+      }),
+  });
+  return Effect.gen(function* () {
+    const other = yield* createIdleThread("seat-other");
+    owner = yield* createIdleThread("seat-owner");
+    yield* agentSend(other, "seat-other", true);
+    yield* TestClock.adjust("1 second");
+    const [continuation] = yield* agentSend(owner, "seat-owner", true);
+    const queue = yield* RepoCapWakeQueue.make;
+    yield* queue.queueChanged;
+
+    const started = (yield* runsOf(owner)).find((run) => run.id === continuation?.id);
+    assert.notEqual(started?.status, "queued");
+    assert.equal((yield* runsOf(other))[0]?.status, "queued");
+  }).pipe(Effect.provide(Layer.merge(layerTest, admission)));
+});
+
+it.effect("a reviewer's send starts alone, not an older message waiting on the same thread", () => {
+  let reviewer: ThreadId | undefined;
+  const admission = RepoConcurrencyAdmission.layerTest({
+    withReservation: (input, use) =>
+      Effect.gen(function* () {
+        const drains = reviewer !== undefined && input.senderThreadIds?.[0] === reviewer;
+        const decision = {
+          allowed: drains,
+          activeCount: 0,
+          requestedCount: 1,
+          limit: 4,
+          repoKey: "github.com/gigazoro/codeship",
+          breakdown: [],
+          ...(drains ? {} : { gateFailure: "landing_buffer_full" as const }),
+        };
+        if (!drains) return { admitted: false as const, decision };
+        return { admitted: true as const, decision, value: yield* use(decision) };
+      }),
+  });
+  return Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`CREATE TABLE IF NOT EXISTS scheduled_task_cap_exemption (task_id TEXT PRIMARY KEY, exemption TEXT NOT NULL)`;
+    const plain = yield* createIdleThread("mixed-plain-sender");
+    reviewer = yield* createIdleThread("mixed-reviewer", null, projectId, ["review"]);
+    const target = yield* createIdleThread("mixed-target");
+    const [ordinary] = yield* agentSend(target, "mixed-ordinary", true, plain);
+    yield* TestClock.adjust("1 second");
+    const [rework] = yield* agentSend(target, "mixed-rework", true, reviewer);
+    const queue = yield* RepoCapWakeQueue.make;
+    yield* queue.queueChanged;
+
+    const runs = yield* runsOf(target);
+    assert.notEqual(runs.find((run) => run.id === rework?.id)?.status, "queued");
+    assert.equal(runs.find((run) => run.id === ordinary?.id)?.status, "queued");
   }).pipe(Effect.provide(Layer.merge(layerTest, admission)));
 });
 

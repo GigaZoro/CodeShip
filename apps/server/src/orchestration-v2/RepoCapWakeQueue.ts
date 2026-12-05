@@ -1,10 +1,12 @@
 import {
   CommandId,
+  type MessageId,
   type ProjectId,
   type RunId,
   type ThreadId,
 } from "@t3tools/contracts/baseSchemas";
 import type {
+  OrchestrationV2ConversationMessage,
   OrchestrationV2DomainEvent,
   OrchestrationV2Run,
 } from "@t3tools/contracts/orchestrationV2";
@@ -25,6 +27,7 @@ import { forkParked } from "../serverActivation.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import { queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
 import { isActiveRun } from "./ThreadManagementService.ts";
 
 /**
@@ -52,6 +55,8 @@ const unfinishedStatuses: ReadonlySet<OrchestrationV2Run["status"]> = new Set([
 ]);
 
 const isHeldByRepoCap = (run: OrchestrationV2Run) => run.queueHeldByRepoCap === true;
+
+type HeldMessages = ReadonlyMap<MessageId, OrchestrationV2ConversationMessage>;
 
 // A change to the held line, or one that can free a slot while the line is waiting.
 const affectsQueue = (event: OrchestrationV2DomainEvent, waiting: boolean) => {
@@ -134,17 +139,24 @@ export const make = Effect.gen(function* () {
     );
   });
 
-  // The held sends start together, so any one of them can be the rework that drains the buffer.
-  const heldSenders = Effect.fn("RepoCapWakeQueue.heldSenders")(function* (threadId: ThreadId) {
-    const messageIds = (yield* threadRuns(threadId))
-      .filter(isHeldByRepoCap)
-      .map((run) => run.userMessageId);
-    const messages = yield* projections
-      .getMessagesById(threadId, messageIds)
-      .pipe(NodeSqliteClient.inBackground);
-    return [...messages.values()].flatMap((message) =>
-      message.senderThreadId === undefined ? [] : [message.senderThreadId],
-    );
+  /** The thread that sent a held run's message, which the gates judge that run by. */
+  const sendersOf = (messages: HeldMessages, run: OrchestrationV2Run) => {
+    const senderThreadId = messages.get(run.userMessageId)?.senderThreadId;
+    return senderThreadId === undefined ? [] : [senderThreadId];
+  };
+
+  const firstFromDrainSender = Effect.fn("RepoCapWakeQueue.firstFromDrainSender")(function* (
+    messages: HeldMessages,
+    runs: ReadonlyArray<OrchestrationV2Run>,
+  ) {
+    for (const run of runs) {
+      const drains = yield* projections.hasDrainSender(sendersOf(messages, run)).pipe(
+        Effect.orElseSucceed(() => false),
+        NodeSqliteClient.inBackground,
+      );
+      if (drains) return run;
+    }
+    return undefined;
   });
 
   const projectOf = (threadId: ThreadId) =>
@@ -172,10 +184,9 @@ export const make = Effect.gen(function* () {
       yield* due.record(readVersion, Infinity, nowMs);
       return;
     }
-    // Once a repository refuses its oldest send, later ones for it wait behind that one.
+    // Once a repository at its cap refuses its oldest send, later ones for it wait behind that one.
+    // A gate refusal holds back only that send: a later one may need no new seat, or clear the gate.
     const refused = new Set<ProjectId>();
-    // A repository gate is the exception: the rework that clears it may be further back in line.
-    const gated = new Set<ProjectId>();
     // Once a thread's oldest held send is seen in this sweep, later sends on it wait behind it.
     const seenThreads = new Set<ThreadId>();
     const seenHeldIds = new Set<RunId>();
@@ -197,40 +208,55 @@ export const make = Effect.gen(function* () {
           continue;
         }
         seenThreads.add(run.threadId);
-        if ((blockedUntilMs.get(run.id) ?? 0) > nowMs) {
+        const runs = yield* threadRuns(run.threadId);
+        // A thread that is busy again takes nothing new; its run ending wakes the queue.
+        if (runs.some(isActiveRun)) {
           stillWaiting = true;
           continue;
         }
-        // A thread that is busy again takes nothing new; its run ending wakes the queue.
-        if ((yield* threadRuns(run.threadId)).some(isActiveRun)) {
+        const messages = yield* projections
+          .getMessagesById(
+            run.threadId,
+            runs.filter((candidate) => candidate.status === "queued").map((r) => r.userMessageId),
+          )
+          .pipe(NodeSqliteClient.inBackground);
+        // The order the thread starts them in, so the run judged is the run started.
+        const held = queuedRunsInDeliveryOrder({ runs, messages: [...messages.values()] }).filter(
+          isHeldByRepoCap,
+        );
+        const isBackingOff = (candidate: OrchestrationV2Run) =>
+          (blockedUntilMs.get(candidate.id) ?? 0) > nowMs;
+        const head = held[0];
+        if (head === undefined || isBackingOff(head)) {
           stillWaiting = true;
           continue;
         }
         if (Option.isNone(admission)) {
-          const admitted = yield* admit(run, nowMs);
+          const admitted = yield* admit(head, nowMs);
           if (!admitted.lifted || admitted.threadStillHasHeld) stillWaiting = true;
           continue;
         }
-        const senderThreadIds = yield* heldSenders(run.threadId);
-        if (
-          gated.has(projectId) &&
-          !(yield* projections.hasDrainSender(senderThreadIds).pipe(
-            Effect.orElseSucceed(() => false),
-            NodeSqliteClient.inBackground,
-          ))
-        ) {
-          stillWaiting = true;
-          continue;
+        const reserve = (target: OrchestrationV2Run) =>
+          admission.value.withReservation(
+            {
+              projectId,
+              wakeThreadId: target.threadId,
+              senderThreadIds: sendersOf(messages, target),
+            },
+            () => admit(target, nowMs),
+          );
+        let result = yield* reserve(head);
+        const gate = result.admitted ? undefined : result.decision.gateFailure;
+        if (gate === "landing_buffer_full" || gate === "main_red") {
+          // Rework waiting behind other messages on this thread still gets to clear the gate.
+          const rework = yield* firstFromDrainSender(
+            messages,
+            held.slice(1).filter((candidate) => !isBackingOff(candidate)),
+          );
+          if (rework !== undefined) result = yield* reserve(rework);
         }
-        const result = yield* admission.value.withReservation(
-          { projectId, wakeThreadId: run.threadId, senderThreadIds },
-          () => admit(run, nowMs),
-        );
         if (!result.admitted) {
-          const { gateFailure } = result.decision;
-          if (gateFailure === "landing_buffer_full" || gateFailure === "main_red") {
-            gated.add(projectId);
-          } else refused.add(projectId);
+          if (result.decision.gateFailure === undefined) refused.add(projectId);
           stillWaiting = true;
         } else if (!result.value.lifted || result.value.threadStillHasHeld) {
           stillWaiting = true;
