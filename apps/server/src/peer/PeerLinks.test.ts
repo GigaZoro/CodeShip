@@ -1126,6 +1126,49 @@ it.effect("lifts the latch an earlier version put on a link made before v2026.12
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
+it.effect(
+  "gives the code, not a revocation, when the peer will not renew a latched outdated link",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { a, b, outdated } = yield* linkMadeBeforeV2026_1202_4;
+        yield* a.links.recordRejected(box.environmentId, outdated);
+        yield* Ref.set(b.renewalError, "invalid_grant");
+
+        yield* a.links.renew(box.environmentId);
+
+        const [link] = yield* a.links.list;
+        expect(link?.status).toBe("rejected");
+        expect(link?.lastError).toContain(PEER_LINK_FORMAT_OUTDATED);
+        const refused = yield* a.links.resolve(box.environmentId).pipe(Effect.flip);
+        expect(refused.message).toContain(PEER_LINK_FORMAT_OUTDATED);
+        expect(refused.message).not.toContain("revoked");
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("still calls a current link the peer turned away and will not renew revoked", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const b = yield* serveB(box);
+      const a = yield* makeA(laptop);
+      yield* linkTo(a.links, b);
+      const [row] = yield* a.sql<{ readonly secret_name: string }>`
+        SELECT secret_name FROM peer_environment_links WHERE environment_id = ${box.environmentId}
+      `;
+      const stored = Option.getOrThrow(yield* a.secrets.get(row!.secret_name));
+      yield* a.links.recordRejected(box.environmentId, new TextDecoder().decode(stored));
+      yield* Ref.set(b.renewalError, "invalid_grant");
+
+      yield* a.links.renew(box.environmentId);
+
+      const refused = yield* a.links.resolve(box.environmentId).pipe(Effect.flip);
+      expect(refused.message).toContain("revoked");
+      expect(refused.message).not.toContain(PEER_LINK_FORMAT_OUTDATED);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
 it.effect("leaves a renewed link usable when a refusal of its replaced token arrives late", () =>
   Effect.scoped(
     Effect.gen(function* () {

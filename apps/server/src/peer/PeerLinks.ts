@@ -99,6 +99,20 @@ const RENEW_ON_CONTACT_RETRY = Duration.minutes(1);
 const outdatedLinkRefusedMessage = (label: string) =>
   `${label} answered ${PEER_LINK_FORMAT_OUTDATED}: this link was made before T3.CodeShip v2026.1202.4 and ${label} would not renew it, so link it again with a new pairing code from ${label}.`;
 
+const decodeLegacyLinkClaims = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Struct({ plk: Schema.Literal(1) })),
+);
+
+/**
+ * Whether the peer signed this token before v2026.1202.4. Read unverified, only to say why a
+ * link was turned away; the peer alone decides what the token admits.
+ */
+const signedBeforeV2026_1202_4 = (token: string) =>
+  Result.match(Base64Url.decodeString(token.split(".")[0] ?? ""), {
+    onFailure: () => false,
+    onSuccess: (payload) => Option.isSome(decodeLegacyLinkClaims(payload)),
+  });
+
 /** Why a link the peer turned away cannot be used. */
 const rejectedLinkMessage = (link: PeerLink) =>
   link.lastError?.includes(PEER_LINK_FORMAT_OUTDATED) === true
@@ -1056,7 +1070,7 @@ const make = Effect.gen(function* () {
             SET last_error = ${`Update ${link.label} so this link can renew itself.`}
             WHERE environment_id = ${environmentId} AND secret_name = ${row.value.secret_name}
           `.pipe(Effect.catch(failStorage));
-            } else if (outdatedToken !== undefined) {
+            } else if (outdatedToken !== undefined || signedBeforeV2026_1202_4(storedToken)) {
               const latched = yield* sql`
             UPDATE peer_environment_links
             SET rejected_at = ${DateTime.formatIso(now)},
