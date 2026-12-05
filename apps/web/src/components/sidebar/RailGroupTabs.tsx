@@ -60,7 +60,7 @@ export function useNavigateToRailPage() {
  * it is empty on every other page. Clicks count under the nav rail so usage counters keep covering
  * these destinations.
  */
-export function RailGroupTabs() {
+export function RailGroupTabs({ className }: { readonly className?: string }) {
   const group = useLocation({ select: (location) => railGroupOfPath(location.pathname) });
   const current = useLocation({
     select: (location) => {
@@ -75,7 +75,7 @@ export function RailGroupTabs() {
     <nav
       aria-label={t("{group} pages", { group: railGroupLabel(group) })}
       data-ui-usage-area="nav-rail"
-      className="ml-auto flex min-w-0 shrink items-center gap-0.5 overflow-x-auto"
+      className={cn("ml-auto flex min-w-0 shrink items-center gap-0.5 overflow-x-auto", className)}
     >
       {pages.map((page) => (
         <button
@@ -83,7 +83,10 @@ export function RailGroupTabs() {
           type="button"
           data-ui-usage={page}
           aria-current={page === current ? "page" : undefined}
-          onClick={() => void navigateToPage(page)}
+          onClick={() => {
+            // The current page keeps its own search, such as Extensions' tab.
+            if (page !== current) void navigateToPage(page);
+          }}
           className={cn(
             "shrink-0 rounded-md px-2 py-1 text-xs whitespace-nowrap outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
             page === current

@@ -14,6 +14,7 @@ import {
   WorkspaceBreadcrumbSeparator,
 } from "../WorkspaceBreadcrumb";
 import { WorkspacePageContainer } from "../WorkspacePageContainer";
+import { RailGroupTabs } from "../sidebar/RailGroupTabs";
 import { WorkspacePageHeader } from "../WorkspacePageHeader";
 import { workspaceAreaProps } from "../../lib/workspaceFocus";
 import { PullRequestCompactFilterMenu } from "./PullRequestCompactFilterMenu";
@@ -191,6 +192,7 @@ export function PullRequestsColumn({
       <WorkspacePageHeader
         electron={isElectron}
         reserveNativeControls={!rightPanelOpen}
+        railGroupTabs={false}
         className="relative bg-background"
       >
         {titlebarControls}
@@ -248,6 +250,9 @@ export function PullRequestsColumn({
         ) : null}
         {rightPanelControl}
       </WorkspacePageHeader>
+      <div className="flex shrink-0 border-b px-3 py-1">
+        <RailGroupTabs />
+      </div>
 
       <div
         ref={scrollRef}

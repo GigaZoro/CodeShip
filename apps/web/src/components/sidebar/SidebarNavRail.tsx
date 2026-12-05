@@ -160,13 +160,10 @@ function SidebarNavRailFleetItem({
       icon={<ActivityIcon />}
       label={t("Fleet")}
       tooltip={
-        machines.length > 0 ? (
-          <MachinesGlance machines={machines} />
-        ) : shortcut ? (
-          t("Fleet ({shortcut})", { shortcut })
-        ) : (
-          t("Fleet")
-        )
+        <div className="flex flex-col gap-1">
+          <span>{shortcut ? t("Fleet ({shortcut})", { shortcut }) : t("Fleet")}</span>
+          {machines.length > 0 ? <MachinesGlance machines={machines} /> : null}
+        </div>
       }
       isActive={isActive}
       onClick={onClick}

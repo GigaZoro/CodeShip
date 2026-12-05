@@ -7,12 +7,15 @@ import { COLLAPSED_SIDEBAR_TITLEBAR_INSET_CLASS } from "../workspaceTitlebar";
 export function WorkspacePageHeader({
   electron = false,
   reserveNativeControls = electron,
+  railGroupTabs = true,
   className,
   children,
   ...props
 }: ComponentPropsWithoutRef<"header"> & {
   readonly electron?: boolean;
   readonly reserveNativeControls?: boolean;
+  /** A page whose header is crowded by panel controls renders RailGroupTabs on a row of its own. */
+  readonly railGroupTabs?: boolean;
 }) {
   return (
     <header
@@ -26,7 +29,7 @@ export function WorkspacePageHeader({
       {...props}
     >
       {children}
-      <RailGroupTabs />
+      {railGroupTabs ? <RailGroupTabs /> : null}
     </header>
   );
 }
