@@ -319,11 +319,13 @@ const submitOutput = (
     yield* Orchestrator.OrchestratorV2.use((orchestrator) =>
       Effect.gen(function* () {
         const { runs } = yield* orchestrator.getThreadProjection(threadId);
+        const run = runs.find((candidate) => candidate.ordinal === ordinal)!;
         yield* orchestrator.dispatch({
           type: "run.output.submit",
           commandId: CommandId.make(`command:submit-output:${key}`),
           threadId,
-          runId: runs.find((run) => run.ordinal === ordinal)!.id,
+          runId: run.id,
+          attemptId: run.activeAttemptId,
           value,
         });
       }),
@@ -698,6 +700,29 @@ it.layer(layerFor(SqlitePersistence.layerMemory))("delegated review rounds", (it
       yield* endReviewerRun(parent, "restarted", 1, "completed");
 
       yield* assertNoRecord(parent, "restarted", head);
+    }),
+  );
+
+  it.effect("refuse a result checked against an attempt the run has since left", () =>
+    Effect.gen(function* () {
+      const parent = yield* seedLiveParent("review-output-restarted");
+      yield* requestLocalReview(parent, "crossing", { head: "2".repeat(40) });
+      const threadId = (yield* taskFor(parent, "crossing")).childThreadId!;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const [observed] = (yield* orchestrator.getThreadProjection(threadId)).runs;
+      yield* restartAttempt(parent, "crossing");
+      yield* orchestrator
+        .dispatch({
+          type: "run.output.submit",
+          commandId: CommandId.make("command:submit-output:crossing"),
+          threadId,
+          runId: observed!.id,
+          attemptId: observed!.activeAttemptId,
+          value: { verdict: "approved" },
+        })
+        .pipe(Effect.flip);
+
+      assert.isUndefined((yield* orchestrator.getThreadProjection(threadId)).runs[0]?.output);
     }),
   );
 

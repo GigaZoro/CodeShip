@@ -5627,16 +5627,23 @@ const make = Effect.gen(function* () {
                   project.workspaceRoot,
                 );
               } else {
-                const base = yield* gitDriver
-                  .resolveCommit({
-                    cwd: parent.thread.worktreePath ?? project.workspaceRoot,
-                    revision: "HEAD",
-                  })
-                  .pipe(
-                    Effect.mapError(() =>
-                      failure("invalid_request", "Unable to resolve the parent checkout commit."),
-                    ),
-                  );
+                // A review keeps the commit it was read at, however the parent moves meanwhile.
+                const base =
+                  reviewedCheckout === undefined
+                    ? yield* gitDriver
+                        .resolveCommit({
+                          cwd: parent.thread.worktreePath ?? project.workspaceRoot,
+                          revision: "HEAD",
+                        })
+                        .pipe(
+                          Effect.mapError(() =>
+                            failure(
+                              "invalid_request",
+                              "Unable to resolve the parent checkout commit.",
+                            ),
+                          ),
+                        )
+                    : { commitSha: reviewedCheckout.head };
                 // Launch preparation creates the worktree from the project root, so a
                 // parent checkout in another repository (such as a Git folder inside
                 // Scratch) would hand it a commit it cannot find.
@@ -5664,7 +5671,7 @@ const make = Effect.gen(function* () {
                       Effect.orElseSucceed(() => false),
                     ));
                 const siblingBaseRef = branchAtBase ? branch : base.commitSha;
-                if (reviewedCheckout?.head === base.commitSha) subject = reviewedCheckout;
+                subject = reviewedCheckout;
                 workspaceStrategy = {
                   type: "worktree",
                   // A branch can move before the checkout is made; the reviewed commit cannot.

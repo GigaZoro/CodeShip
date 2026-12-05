@@ -15744,6 +15744,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: `Run ${command.runId} was stopped and takes no result.`,
       });
     }
+    if (run.activeAttemptId !== command.attemptId) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: `Run ${command.runId} restarted while its result was checked. Submit it again.`,
+      });
+    }
     const now = yield* DateTime.now;
     yield* emit(
       events,
@@ -15757,7 +15764,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       occurredAt: now,
       payload: {
         runId: run.id,
-        output: { value: command.value, submittedAt: DateTime.formatIso(now) },
+        output: {
+          value: command.value,
+          submittedAt: DateTime.formatIso(now),
+          ...(run.activeAttemptId === null ? {} : { attemptId: run.activeAttemptId }),
+        },
       },
     });
   });

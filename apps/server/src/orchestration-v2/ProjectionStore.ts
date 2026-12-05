@@ -1407,6 +1407,11 @@ function upsertProviderTurn(
   });
 }
 
+/** Whether a submitted result is for the run's current attempt; older events name none. */
+function isForActiveAttempt(run: OrchestrationV2Run, output: OrchestrationV2RunOutput): boolean {
+  return output.attemptId === undefined || output.attemptId === run.activeAttemptId;
+}
+
 /** A result as the run holds it: marked when it reached a run that had already completed. */
 function runOutputAfter(
   status: OrchestrationV2Run["status"],
@@ -1595,7 +1600,7 @@ export function applyToProjection(
       return {
         ...base,
         runs: base.runs.map((run) =>
-          run.id === event.payload.runId
+          run.id === event.payload.runId && isForActiveAttempt(run, event.payload.output)
             ? { ...run, output: runOutputAfter(run.status, event.payload.output) }
             : run,
         ),
@@ -3394,6 +3399,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   WHEN 'completed' THEN ${lateJson} ELSE ${outputJson} END)
               )
               WHERE run_id = ${event.payload.runId} AND thread_id = ${event.threadId}
+                AND (
+                  ${event.payload.output.attemptId ?? null} IS NULL
+                  OR payload_json ->> '$.activeAttemptId' = ${event.payload.output.attemptId ?? null}
+                )
             `;
               break;
             }

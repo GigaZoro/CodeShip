@@ -1368,7 +1368,7 @@ it.effect(
       const run = (id: RunId, ordinal: number, fields: object) =>
         ({ id, ordinal, ...fields }) as unknown as OrchestrationV2Run;
       // The agent ended its turn to wait for something, without the result it was asked for.
-      let runs = [run(runId, 1, { status: "completed", outputSchema })];
+      let runs = [run(runId, 1, { status: "completed", outputSchema, activeAttemptId: "owing" })];
       const submitted: Array<unknown> = [];
       const stored = (sequence: number, event: object) =>
         ({ sequence, event: { threadId, ...event } }) as unknown as OrchestrationV2StoredEvent;
@@ -1439,7 +1439,7 @@ it.effect(
       });
       expect(accepted.runId).toBe(runId);
       expect(submitted).toMatchObject([
-        { type: "run.output.submit", runId, value: { head: "abc" } },
+        { type: "run.output.submit", runId, attemptId: "owing", value: { head: "abc" } },
       ]);
       const output = { value: { head: "abc" }, submittedAt: "2026-01-01T00:00:00.000Z" };
       runs = [run(runId, 1, { status: "completed", outputSchema, output }), runs[1]!, runs[2]!];

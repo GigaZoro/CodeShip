@@ -239,6 +239,21 @@ describe("applyOrchestrationV2ProjectionEvent", () => {
     expect(updated(attempt("second"))).toBeUndefined();
     // A writer that read the run before the attempt changed copies the earlier result along.
     expect(updated({ ...attempt("second"), output })).toBeUndefined();
+
+    const submitted = (attemptId: string) =>
+      applyOrchestrationV2ProjectionEvent(
+        { ...projection, runs: [attempt("second")] } as unknown as OrchestrationV2ThreadProjection,
+        {
+          id: "event-run-output",
+          type: "run.output-submitted",
+          threadId,
+          runId,
+          occurredAt: now,
+          payload: { runId, output: { ...output, attemptId } },
+        } as unknown as OrchestrationV2DomainEvent,
+      )?.runs[0]?.output;
+    expect(submitted("first")).toBeUndefined();
+    expect(submitted("second")).toEqual({ ...output, attemptId: "second" });
   });
 
   it("preserves visible row identity when run updates do not change membership", () => {

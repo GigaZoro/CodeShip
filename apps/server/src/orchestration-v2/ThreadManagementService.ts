@@ -1944,6 +1944,7 @@ const make = Effect.gen(function* () {
         commandId: input.commandId,
         threadId: input.threadId,
         runId: anyRun.id,
+        attemptId: null,
         value: null,
       });
       const runId = replayed.storedEvents.find(({ event }) => event.type === "run.output-submitted")
@@ -1990,6 +1991,7 @@ const make = Effect.gen(function* () {
       commandId: input.commandId,
       threadId: input.threadId,
       runId: run.id,
+      attemptId: run.activeAttemptId,
       value: checked.success,
     });
     return { runId: run.id };

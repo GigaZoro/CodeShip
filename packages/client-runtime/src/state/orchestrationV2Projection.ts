@@ -394,7 +394,11 @@ export function applyOrchestrationV2ProjectionEvent(
       return {
         ...base,
         runs: base.runs.map((run) =>
-          run.id === event.payload.runId ? { ...run, output: event.payload.output } : run,
+          run.id === event.payload.runId &&
+          (event.payload.output.attemptId === undefined ||
+            event.payload.output.attemptId === run.activeAttemptId)
+            ? { ...run, output: event.payload.output }
+            : run,
         ),
       };
     case "run-attempt.created":

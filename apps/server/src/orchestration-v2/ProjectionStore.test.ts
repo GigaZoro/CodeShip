@@ -9176,6 +9176,29 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         yield* projectionStore.apply(restarted);
         assert.isUndefined((yield* projectionStore.getThreadProjection(threadId)).runs[0]?.output);
       }
+
+      // A result already on its way when the attempt changed belongs to the attempt it was read on.
+      for (const [from, kept] of [
+        [RunAttemptId.make("attempt:projection-delegated-completion:first"), false],
+        [attemptId, true],
+      ] as const) {
+        const submitted = {
+          id: EventId.make(`event:projection-delegated-completion:output-from:${from}`),
+          type: "run.output-submitted" as const,
+          threadId,
+          runId,
+          nodeId: rootNodeId,
+          providerInstanceId,
+          occurredAt: later,
+          payload: { runId, output: { ...output, attemptId: from } },
+        };
+        const current = yield* projectionStore.getThreadProjection(threadId);
+        const memory = ProjectionStore.applyToProjection(current, submitted).runs[0]?.output;
+        yield* projectionStore.apply(submitted);
+        const stored = (yield* projectionStore.getThreadProjection(threadId)).runs[0]?.output;
+        assert.equal(memory !== undefined, kept);
+        assert.equal(stored !== undefined, kept);
+      }
     }),
   );
 

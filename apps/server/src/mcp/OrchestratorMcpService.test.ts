@@ -5134,6 +5134,43 @@ describe("OrchestratorMcpService provider resolution", () => {
       }),
   );
 
+  it.effect("a review keeps the commit it read when the parent moves before it starts", () =>
+    Effect.gen(function* () {
+      const head = "a".repeat(40);
+      const moved = "c".repeat(40);
+      const tasks = yield* Ref.make<ReadonlyArray<Record<string, unknown>>>([]);
+      const dispatched = yield* Ref.make<ReadonlyArray<OrchestrationV2ServerCommand>>([]);
+      yield* Effect.gen(function* () {
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        yield* service.delegateTask(scope, {
+          task: "Review it.",
+          mode: "async",
+          role: "review",
+          isolation: "worktree",
+          clientRequestId: "review-moved-parent",
+        });
+        const [command] = yield* Ref.get(dispatched);
+        assert.equal(command?.type, "delegated_task.request");
+        if (command?.type !== "delegated_task.request") return;
+        assert.deepEqual(command.review, { head });
+        assert.deepEqual(command.reviewEvidence?.subject, { head });
+        assert.deepInclude(command.workspaceStrategy, { type: "worktree", baseRef: head });
+      }).pipe(
+        Effect.provide(
+          layerOrchestratorServiceWithGit({
+            execute: ({ args }) =>
+              Effect.succeed({
+                exitCode: args.join(" ") === "rev-parse HEAD" ? 0 : 1,
+                stdout: args.join(" ") === "rev-parse HEAD" ? head : "",
+              } as never),
+            // The parent committed again after the probe read its checkout.
+            resolveCommit: () => Effect.succeed({ commitSha: moved }),
+          }).pipe(Layer.provide(spawnDependencies({ tasks, dispatched }))),
+        ),
+      );
+    }),
+  );
+
   it.effect.each([
     { before: "recorded an approval", verdict: "approved" as const },
     { before: "recorded changes", verdict: "changes_required" as const },

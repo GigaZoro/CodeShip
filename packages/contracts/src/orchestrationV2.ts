@@ -1028,6 +1028,8 @@ export const OrchestrationV2RunOutput = Schema.Struct({
   value: Schema.Json,
   // A string, not a DateTime: the run's JSON form only converts its own top-level dates.
   submittedAt: IsoDateTime,
+  /** The attempt the value was checked against; a projection gives it to no other. */
+  attemptId: Schema.optional(RunAttemptId),
   /** Set by the server's projection when the run had already completed: event order, not clocks. */
   afterRunEnded: Schema.optional(Schema.Boolean),
 });
@@ -4600,6 +4602,7 @@ const OrchestrationV2InternalCommand = Schema.Union([
     commandId: CommandId,
     threadId: ThreadId,
     runId: RunId,
+    attemptId: Schema.NullOr(RunAttemptId),
     value: Schema.Json,
   }),
   Schema.Struct({
