@@ -171,14 +171,15 @@ function group(tasks: readonly TaskOutcome[]) {
 }
 
 /** A case passes when fewer than half of its samples fail, the repo's rule for model variance. */
-function riskFloorCasesPassed(tasks: readonly TaskOutcome[]) {
+function riskFloorCasesPassed(tasks: readonly TaskOutcome[]): string[] {
   const cases = new Map<string, TaskOutcome[]>();
   for (const task of tasks.filter(({ category }) => category === "risk-floor")) {
     cases.set(task.caseId, [...(cases.get(task.caseId) ?? []), task]);
   }
-  return [...cases.values()].filter(
-    (samples) => samples.filter(({ passed }) => !passed).length * 2 < samples.length,
-  ).length;
+  return [...cases]
+    .filter(([, samples]) => samples.filter(({ passed }) => !passed).length * 2 < samples.length)
+    .map(([caseId]) => caseId)
+    .toSorted();
 }
 
 export function summarizeArmTasks(records: readonly AttemptRecord[]) {
@@ -198,25 +199,49 @@ export function summarizeArmTasks(records: readonly AttemptRecord[]) {
 
 type ArmSummary = ReturnType<typeof summarizeArmTasks>;
 
-/** Both arms are compared on the tasks they share, so an unfinished arm cannot flatter the result. */
+/** The run's selected cases and samples, from its manifest. */
+export interface ExpectedTasks {
+  readonly cases: readonly string[];
+  readonly samples: number;
+}
+
+/**
+ * Both arms are compared on the expected tasks only. A task either arm lacks is counted in
+ * `missingTasks`, and any missing task fails acceptance, so an unfinished run never passes.
+ */
 export function routingReport(
   candidate: readonly AttemptRecord[],
   baseline: readonly AttemptRecord[],
+  expected: ExpectedTasks,
 ) {
-  const shared = new Set(tasksOf(candidate).map(({ key }) => key));
-  const common = new Set(
-    tasksOf(baseline)
-      .filter(({ key }) => shared.has(key))
-      .map(({ key }) => key),
+  const expectedKeys = new Set(
+    expected.cases.flatMap((caseId) =>
+      Array.from({ length: expected.samples }, (_, index) => `${caseId}/${index + 1}`),
+    ),
   );
+  const keysOf = (records: readonly AttemptRecord[]) =>
+    new Set(tasksOf(records).map(({ key }) => key));
+  const candidateKeys = keysOf(candidate);
+  const baselineKeys = keysOf(baseline);
+  const missingTasks = [...expectedKeys].filter(
+    (key) => !candidateKeys.has(key) || !baselineKeys.has(key),
+  ).length;
   const only = (records: readonly AttemptRecord[]) =>
-    records.filter(({ caseId, sample }) => common.has(`${caseId}/${sample}`));
+    records.filter(({ caseId, sample }) => expectedKeys.has(`${caseId}/${sample}`));
   const escalation = summarizeArmTasks(only(candidate));
   const fixedFrontier = summarizeArmTasks(only(baseline));
-  return { escalation, fixedFrontier, acceptance: acceptance(escalation, fixedFrontier) };
+  return {
+    escalation,
+    fixedFrontier,
+    acceptance: acceptance(escalation, fixedFrontier, { missingTasks }),
+  };
 }
 
-export function acceptance(candidate: ArmSummary, baseline: ArmSummary) {
+export function acceptance(
+  candidate: ArmSummary,
+  baseline: ArmSummary,
+  coverage: { readonly missingTasks: number },
+) {
   const candidateTokens = candidate.overall.scarceTokensPerPassed;
   const baselineTokens = baseline.overall.scarceTokensPerPassed;
   const reductionPct =
@@ -225,14 +250,18 @@ export function acceptance(candidate: ArmSummary, baseline: ArmSummary) {
       : 1 - candidateTokens / baselineTokens;
   const escalationRate = candidate.overall.escalationRate;
   const reductionOk = reductionPct !== null && reductionPct >= MIN_REDUCTION;
+  const complete = coverage.missingTasks === 0;
+  const candidatePassed = new Set(candidate.riskFloorCasesPassed);
   const riskFloorNoRegression =
-    candidate.overall.tasks > 0 && candidate.riskFloorCasesPassed >= baseline.riskFloorCasesPassed;
+    candidate.byCategory["risk-floor"].tasks > 0 &&
+    baseline.riskFloorCasesPassed.every((caseId) => candidatePassed.has(caseId));
   const escalationRateOk = escalationRate !== null && escalationRate <= MAX_ESCALATION_RATE;
   return {
+    missingTasks: coverage.missingTasks,
     reductionPct,
     reductionOk,
     riskFloorNoRegression,
     escalationRateOk,
-    passed: reductionOk && riskFloorNoRegression && escalationRateOk,
+    passed: complete && reductionOk && riskFloorNoRegression && escalationRateOk,
   };
 }

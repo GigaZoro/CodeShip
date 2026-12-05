@@ -587,6 +587,8 @@ describe("Auto capability tiers and vendor-family dissimilarity constraints", ()
   describe("risk floor and escalation", () => {
     it.each([
       ["money", "Fix the refund rounding in the billing ledger"],
+      ["money", "Fix rounding when converting money between currencies"],
+      ["money", "Retry failed bank transfers after a timeout"],
       ["security", "Patch the vulnerability in the login handler"],
       ["concurrency", "Resolve the race condition in the worker queue"],
       ["migration", "Write the schema migration for the new column"],
@@ -599,6 +601,8 @@ describe("Auto capability tiers and vendor-family dissimilarity constraints", ()
       "Fix a typo in README",
       "Rename the helper in utils.ts",
       "Add a unit test for the parser",
+      "Transfer the build artifacts to the server",
+      "Show transfer progress for large file uploads",
     ])("leaves %s without a floor", (text) => {
       assert.equal(autoRiskFloor(text), undefined);
     });

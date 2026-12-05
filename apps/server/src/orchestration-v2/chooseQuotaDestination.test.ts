@@ -828,7 +828,7 @@ it.effect(
         },
       };
       const route = (
-        workClass: "delegated" | "interactive",
+        workClass: "delegated" | "interactive" | "scheduled",
         routingConstraints?: AutoRoutingConstraints,
       ) =>
         chooseQuotaDestination(
@@ -867,10 +867,12 @@ it.effect(
         effort: "max",
         tier: "frontier",
       });
-      expect(yield* route("interactive")).toEqual({
-        model: "claude-opus-5-5",
-        effort: "xhigh",
-        tier: undefined,
-      });
+      for (const undelegated of ["interactive", "scheduled"] as const) {
+        expect(yield* route(undelegated)).toEqual({
+          model: "claude-opus-5-5",
+          effort: "xhigh",
+          tier: undefined,
+        });
+      }
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );

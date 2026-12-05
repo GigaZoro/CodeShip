@@ -79,7 +79,6 @@ export const loopGuardEvent = (
     code: decision.code,
     observedCount: decision.observedCount,
     limit: decision.limit,
-    ...(decision.errorSignature === undefined ? {} : { errorSignature: decision.errorSignature }),
   },
 });
 
@@ -88,27 +87,39 @@ export const failedCheckEvent = (run: RunIdentity, trip: FailedCheckTrip): AutoD
   threadId: run.threadId,
   runId: run.id,
   demandId: run.demandId,
-  detail: { command: trip.command, failureCount: trip.failureCount },
+  detail: { check: trip.check, failureCount: trip.failureCount },
 });
 
-/** What a delegated launch's routing constraints did: an escalation, and a risk floor that raised the tier. */
+/**
+ * What a delegated launch's routing constraints did to its first run: an escalation, and a risk
+ * floor that raised the tier. A run Auto did not route (a pinned target) records nothing.
+ */
 export function routingDecisionEvents(input: {
-  readonly threadId: string;
-  readonly runId?: string | null | undefined;
-  readonly demandId?: string | null | undefined;
+  readonly run: Pick<
+    OrchestrationV2Run,
+    "id" | "threadId" | "demandId" | "modelSelection" | "autoRoute"
+  >;
   readonly requested: AutoRoutingConstraints | undefined;
   readonly effective: AutoRoutingConstraints | undefined;
   readonly complexity?: AutoRequestComplexity | undefined;
 }): ReadonlyArray<AutoDecisionEvent> {
-  const identity = { threadId: input.threadId, runId: input.runId, demandId: input.demandId };
+  const { run } = input;
+  const autoRouted =
+    run.autoRoute !== undefined ||
+    run.modelSelection.autoAccount === true ||
+    run.modelSelection.quotaAwareAuto === true;
+  if (!autoRouted) return [];
+  const identity = { threadId: run.threadId, runId: run.id, demandId: run.demandId };
   const requestedTier = resolveEffectiveCapabilityTier({
     complexity: input.complexity,
     constraints: input.requested,
   });
-  const effectiveTier = resolveEffectiveCapabilityTier({
-    complexity: input.complexity,
-    constraints: input.effective,
-  });
+  const effectiveTier =
+    run.autoRoute?.capabilityTier ??
+    resolveEffectiveCapabilityTier({
+      complexity: input.complexity,
+      constraints: input.effective,
+    });
   const events: AutoDecisionEvent[] = [];
   if (input.effective?.escalateFrom !== undefined) {
     events.push({

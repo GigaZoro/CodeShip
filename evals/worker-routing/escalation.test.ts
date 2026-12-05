@@ -164,8 +164,10 @@ describe("acceptance", () => {
     record("r1", "risk-floor", true, 600, { tier: "deep" }),
   ];
 
+  const expected = { cases: ["o1", "o2", "r1"], samples: 1 };
+
   it("passes when scarce tokens per pass drop enough without regressions", () => {
-    const report = routingReport(candidate, baseline);
+    const report = routingReport(candidate, baseline, expected);
     expect(report.acceptance.reductionPct).toBeCloseTo(1 - 1400 / 3 / 1000);
     expect(report.acceptance).toMatchObject({
       reductionOk: true,
@@ -179,16 +181,16 @@ describe("acceptance", () => {
     const lostFloor = candidate.map((row) =>
       row.caseId === "r1" ? { ...row, verified: false } : row,
     );
-    expect(routingReport(lostFloor, baseline).acceptance).toMatchObject({
+    expect(routingReport(lostFloor, baseline, expected).acceptance).toMatchObject({
       riskFloorNoRegression: false,
       passed: false,
     });
     const escalated = candidate.flatMap((row) =>
       row.caseId === "o1" ? [row, { ...row, step: 2, tier: "deep" as const }] : [row],
     );
-    expect(routingReport(escalated, baseline).acceptance.escalationRateOk).toBe(false);
+    expect(routingReport(escalated, baseline, expected).acceptance.escalationRateOk).toBe(false);
     const costly = candidate.map((row) => ({ ...row, scarceTokens: 900 }));
-    expect(routingReport(costly, baseline).acceptance).toMatchObject({
+    expect(routingReport(costly, baseline, expected).acceptance).toMatchObject({
       reductionOk: false,
       passed: false,
     });
@@ -198,13 +200,13 @@ describe("acceptance", () => {
     const unknown = candidate.map((row) =>
       row.caseId === "o2" ? { ...row, scarceTokens: null } : row,
     );
-    expect(routingReport(unknown, baseline).acceptance).toMatchObject({
+    expect(routingReport(unknown, baseline, expected).acceptance).toMatchObject({
       reductionPct: null,
       reductionOk: false,
       passed: false,
     });
     const unknownBaseline = baseline.map((row) => ({ ...row, scarceTokens: null }));
-    expect(routingReport(candidate, unknownBaseline).acceptance.passed).toBe(false);
+    expect(routingReport(candidate, unknownBaseline, expected).acceptance.passed).toBe(false);
   });
 
   it("charges every chain attempt to its task and judges risk-floor cases by sample majority", () => {
@@ -222,10 +224,43 @@ describe("acceptance", () => {
     const samples = [1, 2, 3].map((sample) =>
       record("r1", "risk-floor", sample !== 1, 1, { sample }),
     );
-    expect(summarizeArmTasks(samples).riskFloorCasesPassed).toBe(1);
+    expect(summarizeArmTasks(samples).riskFloorCasesPassed).toEqual(["r1"]);
     expect(
-      acceptance(summarizeArmTasks(samples), summarizeArmTasks(samples)).riskFloorNoRegression,
+      acceptance(summarizeArmTasks(samples), summarizeArmTasks(samples), { missingTasks: 0 })
+        .riskFloorNoRegression,
     ).toBe(true);
+  });
+
+  it("is not passed while an expected task is missing from either arm", () => {
+    const partial = candidate.filter((row) => row.caseId !== "o2");
+    expect(routingReport(partial, baseline, expected).acceptance).toMatchObject({
+      missingTasks: 1,
+      passed: false,
+    });
+    const moreSamples = routingReport(candidate, baseline, { ...expected, samples: 2 });
+    expect(moreSamples.acceptance).toMatchObject({ missingTasks: 3, passed: false });
+  });
+
+  it("is not passed without any risk-floor case to compare", () => {
+    const ordinaryOnly = { cases: ["o1", "o2"], samples: 1 };
+    expect(routingReport(candidate, baseline, ordinaryOnly).acceptance).toMatchObject({
+      riskFloorNoRegression: false,
+      passed: false,
+    });
+  });
+
+  it("compares risk-floor cases one by one, so a new pass cannot hide a new failure", () => {
+    const twoFloors = { cases: ["o1", "o2", "r1", "r2"], samples: 1 };
+    const floorBaseline = [...baseline, record("r2", "risk-floor", false, 1000)];
+    const swapped = [
+      ...candidate.filter((row) => row.caseId !== "r1"),
+      record("r1", "risk-floor", false, 600, { tier: "deep" }),
+      record("r2", "risk-floor", true, 600, { tier: "deep" }),
+    ];
+    expect(routingReport(swapped, floorBaseline, twoFloors).acceptance).toMatchObject({
+      riskFloorNoRegression: false,
+      passed: false,
+    });
   });
 });
 

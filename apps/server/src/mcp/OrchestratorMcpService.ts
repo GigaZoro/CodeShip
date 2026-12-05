@@ -5756,9 +5756,7 @@ const make = Effect.gen(function* () {
             ) {
               yield* Effect.forEach(
                 routingDecisionEvents({
-                  threadId: childThreadId,
-                  runId: childRunEvent.event.payload.id,
-                  demandId: childRunEvent.event.payload.demandId,
+                  run: childRunEvent.event.payload,
                   requested: input.routing,
                   effective: routing,
                 }),

@@ -52,7 +52,8 @@ export interface RunLoopGuardState {
 }
 
 export interface FailedCheckTrip {
-  readonly command: string;
+  /** A canonical check name such as `vp test`, built from known words only. */
+  readonly check: string;
   readonly failureCount: number;
 }
 
@@ -318,23 +319,61 @@ export function extractToolItemErrorSignature(item: OrchestrationV2TurnItem): st
   }
 }
 
-const OBJECTIVE_CHECK_PATTERNS: ReadonlyArray<RegExp> = [
-  /\b(?:vitest|jest|pytest|mocha|karma|tsc|tsgo|eslint|oxlint|mypy|ruff)\b/i,
-  /\bplaywright\s+test\b/i,
-  /\bgo\s+(?:test|vet|build)\b/i,
-  /\bcargo\s+(?:test|clippy|check|build)\b/i,
-  /\bdotnet\s+(?:test|build)\b/i,
-  /\bvpr?\s+(?:test|check|lint|build|typecheck)\b/i,
-  /\bvpr?\s+run\s+(?:test|check|lint|build|typecheck)\b/i,
-  /\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:test|typecheck|lint|build|check)\b/i,
-  /\bmake\s+(?:test|check|lint|build)\b/i,
-];
+const SINGLE_WORD_CHECKS = new Set([
+  "vitest",
+  "jest",
+  "pytest",
+  "mocha",
+  "karma",
+  "tsc",
+  "tsgo",
+  "eslint",
+  "oxlint",
+  "mypy",
+  "ruff",
+]);
+const SUBCOMMAND_CHECKS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  ["playwright", new Set(["test"])],
+  ["go", new Set(["test", "vet", "build"])],
+  ["cargo", new Set(["test", "clippy", "check", "build"])],
+  ["dotnet", new Set(["test", "build"])],
+  ["make", new Set(["test", "check", "lint", "build"])],
+  ["vp", new Set(["test", "check", "lint", "build", "typecheck"])],
+  ["vpr", new Set(["test", "check", "lint", "build", "typecheck"])],
+]);
+const SCRIPT_RUNNERS = new Set(["npm", "pnpm", "yarn", "bun", "vp", "vpr"]);
+const CHECK_SCRIPT = /^(?:test|typecheck|lint|build|check)(?:[:._-][a-z0-9:._-]{1,30})?$/;
+const ENV_ASSIGNMENT = /^[a-z_][a-z0-9_]*=/i;
+const COMMAND_PREFIXES = new Set(["env", "npx", "bunx", "exec", "time", "nice"]);
 
-function normalizedCheckCommand(command: string): string | undefined {
-  const normalized = command.replace(/\s+/g, " ").trim().toLowerCase();
-  return OBJECTIVE_CHECK_PATTERNS.some((pattern) => pattern.test(normalized))
-    ? normalized.slice(0, MAX_SIGNATURE_DETAIL_CHARS)
-    : undefined;
+/** The first segment's executable (and subcommand) when it runs a known check; never free command text. */
+function checkName(command: string): string | undefined {
+  for (const segment of command.split(/&&|\|\||[;|\n]/)) {
+    let words = segment
+      .trim()
+      .split(/\s+/)
+      .map((word) => word.replace(/^["']|["']$/g, "").toLowerCase());
+    for (;;) {
+      const [first = "", second = ""] = words;
+      if (ENV_ASSIGNMENT.test(first) || COMMAND_PREFIXES.has(first)) words = words.slice(1);
+      else if (/^(?:p?npm|yarn)$/.test(first) && (second === "exec" || second === "dlx"))
+        words = words.slice(2);
+      else if (/^python3?$/.test(first) && second === "-m") words = words.slice(2);
+      else if (first === "timeout" && /^\d/.test(second)) words = words.slice(2);
+      else if (first === "node" && second.endsWith("/test-slots.mjs"))
+        words = words.slice(words.indexOf("--") + 1 || words.length);
+      else break;
+    }
+    const executable = (words[0] ?? "").split("/").pop() ?? "";
+    const [sub = "", script = ""] = words.slice(1);
+    if (SINGLE_WORD_CHECKS.has(executable)) return executable;
+    if (SUBCOMMAND_CHECKS.get(executable)?.has(sub)) return `${executable} ${sub}`;
+    if (!SCRIPT_RUNNERS.has(executable)) continue;
+    if (sub === "run" && CHECK_SCRIPT.test(script)) return `${executable} run ${script}`;
+    if (executable !== "vp" && executable !== "vpr" && CHECK_SCRIPT.test(sub))
+      return `${executable} ${sub}`;
+  }
+  return undefined;
 }
 
 /**
@@ -360,11 +399,11 @@ export function stepFailedCheckDetector(
     return null;
   }
   state.countedCheckCallIds.add(item.id);
-  const command = normalizedCheckCommand(item.input);
-  if (command === undefined || !commandExecutionFailed(item)) return null;
-  const failureCount = (state.failedCheckCounts.get(command) ?? 0) + 1;
-  state.failedCheckCounts.set(command, failureCount);
-  return failureCount === 2 ? { command, failureCount } : null;
+  const check = checkName(item.input);
+  if (check === undefined || !commandExecutionFailed(item)) return null;
+  const failureCount = (state.failedCheckCounts.get(check) ?? 0) + 1;
+  state.failedCheckCounts.set(check, failureCount);
+  return failureCount === 2 ? { check, failureCount } : null;
 }
 
 function recordAbort(

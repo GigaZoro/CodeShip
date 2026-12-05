@@ -446,6 +446,8 @@ function trialRow(input: TrialRow): TrialRow {
 interface Manifest {
   tiers?: TierTargets;
   scarceModels?: string[];
+  cases?: string[];
+  samples?: number;
 }
 
 function routingRecords(
@@ -507,7 +509,12 @@ function writeSummary(directory: string) {
         ...compare(rows),
         ...(routing === undefined
           ? {}
-          : { routing: routingReport(routing.candidate, routing.baseline) }),
+          : {
+              routing: routingReport(routing.candidate, routing.baseline, {
+                cases: manifest.cases ?? [],
+                samples: manifest.samples ?? 0,
+              }),
+            }),
       },
       null,
       2,

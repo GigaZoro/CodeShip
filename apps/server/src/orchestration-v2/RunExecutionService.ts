@@ -2342,7 +2342,7 @@ export const layer: Layer.Layer<
             yield* Effect.logInfo("orchestration-v2.auto-decision.checks-failed-twice", {
               runId: input.run.id,
               threadId: input.run.threadId,
-              command: failedCheck.command,
+              check: failedCheck.check,
             });
             yield* recordAutoDecision(failedCheckEvent(input.run, failedCheck));
           }

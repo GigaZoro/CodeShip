@@ -51,7 +51,7 @@ const DEEP_RISK_PATTERNS: ReadonlyArray<RegExp> = [
 // Floor-only cues: broad enough that the classifier would over-escalate interactive turns on them.
 const RISK_FLOOR_ONLY_PATTERNS: ReadonlyArray<RegExp> = [
   /\b(?:security|authentication|authorization|secrets?|credentials?|encrypt\w*)\b/i,
-  /\b(?:payments?|billing|invoices?|refunds?|funds|wallets?|transfers?|balances?|ledgers?|real[- ]money|live (?:trading|orders?)|prices?|fees?)\b/i,
+  /\b(?:money|currenc(?:y|ies)|payments?|payouts?|billing|invoices?|refunds?|funds|wallets?|(?:bank|wire|fund|money|payment)\s+transfers?|balances?|ledgers?|trading|live orders?|prices?|fees?)\b/i,
 ];
 
 const RISK_FLOOR_PATTERNS: ReadonlyArray<RegExp> = [

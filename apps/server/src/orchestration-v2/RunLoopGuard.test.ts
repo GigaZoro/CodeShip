@@ -716,8 +716,8 @@ describe("RunLoopGuard", () => {
     it("trips once on the second failure of the same check without aborting the run", () => {
       const state = makeRunLoopGuardState({ role: "delegated" });
       assert.equal(step(state, failing("a", "vp test run src/a.test.ts")), null);
-      assert.deepEqual(step(state, failing("b", "vp   test run src/a.test.ts")), {
-        command: "vp test run src/a.test.ts",
+      assert.deepEqual(step(state, failing("b", "vp   test run src/b.test.ts")), {
+        check: "vp test",
         failureCount: 2,
       });
       assert.equal(step(state, failing("c", "vp test run src/a.test.ts")), null);
@@ -745,6 +745,40 @@ describe("RunLoopGuard", () => {
         step(state, makeCommandItem({ id: "f", command: "vitest", status: "running" })),
         null,
       );
+    });
+
+    it("names a check by its executable, never by the command's other text", () => {
+      const state = makeRunLoopGuardState({ role: "delegated" });
+      const canary = "API_TOKEN=canary-5f3a9 npm test -- --reporter=dot";
+      assert.equal(step(state, failing("a", canary)), null);
+      const trip = step(state, failing("b", canary));
+      assert.deepEqual(trip, { check: "npm test", failureCount: 2 });
+      assert.notInclude(JSON.stringify(trip), "canary");
+    });
+
+    it.each([
+      ["cd apps/server && vp test run src/a.test.ts", "vp test"],
+      ["node ~/.agents/tools/test-slots.mjs run -- vp test run a.test.ts", "vp test"],
+      ["vp run check:changed", "vp run check:changed"],
+      ["pnpm run typecheck", "pnpm run typecheck"],
+      ["python -m pytest tests/", "pytest"],
+      ["npx vitest run", "vitest"],
+      ["./node_modules/.bin/tsc --noEmit", "tsc"],
+    ])("recognizes %s as %s", (command, check) => {
+      const state = makeRunLoopGuardState({ role: "delegated" });
+      step(state, failing("a", command));
+      assert.deepEqual(step(state, failing("b", command)), { check, failureCount: 2 });
+    });
+
+    it.each([
+      "rg 'pytest' README.md",
+      "grep -rn vitest package.json",
+      "git log --grep 'cargo test'",
+      "npm install",
+    ])("ignores %s, which runs no check", (command) => {
+      const state = makeRunLoopGuardState({ role: "delegated" });
+      assert.equal(step(state, failing("a", command)), null);
+      assert.equal(step(state, failing("b", command)), null);
     });
 
     it("counts a repeated update of one tool call once", () => {
