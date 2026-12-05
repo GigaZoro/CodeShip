@@ -124,4 +124,12 @@ another run leaves the chat's own `updatedAt` untouched, so the activity guard a
 sorting and detaches idle provider sessions. Clients render the persisted result; they do not
 derive settlement from their own clocks or PR caches.
 
+A park decides from the file system and then commits, so whatever uses a checkout takes part in the
+decision through one guard in [workspaceLease](../../apps/server/src/workspace/workspaceLease.ts):
+process, terminal input, publish and unarchive paths admit their directory, and parking and storage
+cleanup observe it from their first read until they commit. A use before the commit holds the
+operation back, a use during it waits. A new way to run something in a checkout must admit it. What
+lives only in the database is instead rechecked inside the settle's commit, scoped to that checkout.
+A parked settle closes no terminal and runs no settle action.
+
 See [CodeShip orchestrator tools](../orchestration-v2/orchestrator-mcp-server.md).

@@ -1012,6 +1012,13 @@ export interface ProjectionStoreV2Shape {
     ReadonlyArray<{ readonly threadId: ThreadId; readonly worktreePath: string }>,
     ProjectionStoreV2Error
   >;
+  /** Every thread bound to one checkout, archived ones too, and whether it has a turn underway. */
+  readonly getCheckoutThreads: (
+    worktreePath: string,
+  ) => Effect.Effect<
+    ReadonlyArray<{ readonly threadId: ThreadId; readonly turnActive: boolean }>,
+    ProjectionStoreV2Error
+  >;
   /** Threads with a turn underway. */
   readonly getActiveTurnWorkspaces: () => Effect.Effect<
     ReadonlyArray<ActiveTurnWorkspace>,
@@ -11365,6 +11372,26 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
       );
 
+    const getCheckoutThreads: ProjectionStoreV2Shape["getCheckoutThreads"] = (worktreePath) =>
+      sql<{ readonly thread_id: string; readonly turn_active: number }>`
+        SELECT t.thread_id, EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_runs r
+          WHERE r.thread_id = t.thread_id
+            AND r.status IN ('preparing', 'starting', 'running', 'waiting')
+        ) AS turn_active
+        FROM orchestration_v2_projection_threads t
+        WHERE t.deleted_at IS NULL
+          AND ${threadPayloadField("t", "$.worktreePath")} = ${worktreePath}
+      `.pipe(
+        Effect.map((rows) =>
+          rows.map((row) => ({
+            threadId: ThreadId.make(row.thread_id),
+            turnActive: row.turn_active === 1,
+          })),
+        ),
+        Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
+      );
+
     const getRepoCapacityWorktrees: ProjectionStoreV2Shape["getRepoCapacityWorktrees"] = () =>
       sql<{
         readonly thread_id: string;
@@ -12417,6 +12444,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getThreadLinkMetadata: readOnReader(getThreadLinkMetadata),
       hasOtherLiveWorktreeOwner: readOnReader(hasOtherLiveWorktreeOwner),
       getThreadWorktreePaths: readOnReader(getThreadWorktreePaths),
+      getCheckoutThreads: readOnReader(getCheckoutThreads),
       getActiveTurnWorkspaces: readOnReader(getActiveTurnWorkspaces),
       getRepoCapacityWorktrees: readOnReader(getRepoCapacityWorktrees),
       getOpenRemoteDelegatedTasks: getOpenRemoteDelegatedTasks.pipe(NodeSqliteClient.readOnly),

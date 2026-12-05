@@ -24,6 +24,7 @@ import {
   idleCompactionPatch,
   PROJECT_SCOPED_SERVER_SETTING_KEYS,
   requiredScopesForProjectMutation,
+  requiredScopesForServerSettingsPatch,
   resolveIdleCompaction,
   isProviderInstanceBackgroundAllowed,
   resolveProviderInstanceAllowBackground,
@@ -769,6 +770,17 @@ describe("requiredScopesForProjectMutation", () => {
         scripts: [],
       }),
     ).toEqual(["orchestration:operate", "settings:write"]);
+  });
+});
+
+describe("requiredScopesForServerSettingsPatch", () => {
+  it("needs host execution authority to set the parking handoff command, not to clear it", () => {
+    expect(
+      requiredScopesForServerSettingsPatch({ sidebarAutoParkHandoffCommand: "./handoff.sh" }),
+    ).toEqual(["settings:write", "orchestration:operate"]);
+    expect(requiredScopesForServerSettingsPatch({ sidebarAutoParkHandoffCommand: null })).toEqual([
+      "settings:write",
+    ]);
   });
 });
 

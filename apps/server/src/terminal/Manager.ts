@@ -5,7 +5,11 @@ import * as NodeChildProcess from "node:child_process";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Shell paths use the target platform's syntax.
 import * as NodePath from "node:path";
 
-import { withWorkspaceLease, withWorkspaceProcessStart } from "../workspace/workspaceLease.ts";
+import {
+  admitWorkspaceProcess,
+  withWorkspaceLease,
+  withWorkspaceProcessStart,
+} from "../workspace/workspaceLease.ts";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ResourceMonitorProcessTableEntry } from "@t3tools/contracts/resourceTelemetry";
 import { ClaudeSettings, CodexSettings } from "@t3tools/contracts/settings";
@@ -72,6 +76,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as SynchronizedRef from "effect/SynchronizedRef";
@@ -259,7 +264,10 @@ export class TerminalManager extends Context.Service<
       readonly terminalId?: string;
     }) => Effect.Effect<void>;
 
-    readonly hasActiveSubprocess: (input: { readonly threadId: string }) => Effect.Effect<boolean>;
+    readonly hasActiveSubprocess: (input: {
+      readonly threadId: string;
+      readonly includeStopOnSettle?: boolean;
+    }) => Effect.Effect<boolean>;
 
     readonly subscribe: (
       listener: (event: TerminalEvent) => Effect.Effect<void>,
@@ -4122,7 +4130,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     );
   };
 
-  const write: TerminalManager["Service"]["write"] = Effect.fn("terminal.write")(function* (
+  const writeAdmitted: TerminalManager["Service"]["write"] = Effect.fnUntraced(function* (
     input,
     viewerId,
     from = "user",
@@ -4273,6 +4281,27 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       }),
     );
   });
+
+  // Input is a use of the checkout, so removal and parking see it. A query reply is not: the
+  // emulator sends it by itself to answer the program. Admission can wait and resolves paths on
+  // disk, and a client does not await one keystroke before the next, so each session admits in turn.
+  const inputAdmissions = new WeakMap<object, Semaphore.Semaphore>();
+  const write: TerminalManager["Service"]["write"] = Effect.fn("terminal.write")(
+    function* (input, viewerId, from) {
+      const admitted = writeAdmitted(input, viewerId, from);
+      const found = yield* getSession(input.threadId, input.terminalId);
+      if (input.reply || Option.isNone(found)) return yield* admitted;
+      const session = found.value;
+      const order = inputAdmissions.get(session) ?? Semaphore.makeUnsafe(1);
+      inputAdmissions.set(session, order);
+      const { cwd, worktreePath } = session;
+      return yield* Effect.scoped(
+        order
+          .withPermit(admitWorkspaceProcess([cwd, worktreePath ?? cwd]))
+          .pipe(Effect.andThen(admitted)),
+      );
+    },
+  );
 
   const resizeLocked = Effect.fn("terminal.resize")(function* (
     input: TerminalResizeInput,
@@ -4454,11 +4483,15 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
 
   const hasActiveSubprocess = Effect.fn("terminal.hasActiveSubprocess")(function* (input: {
     readonly threadId: string;
+    readonly includeStopOnSettle?: boolean;
   }) {
-    // Settling closes stopOnSettle sessions, so their work must not hold settlement back.
+    // Settling closes stopOnSettle sessions, so their work must not hold settlement back. Parking
+    // counts them too: it never stops a command that is still running.
     const running = (yield* sessionsForThread(input.threadId)).filter(
       (session): session is TerminalSessionState & { pid: number } =>
-        session.status === "running" && Number.isInteger(session.pid) && !session.stopOnSettle,
+        session.status === "running" &&
+        Number.isInteger(session.pid) &&
+        (input.includeStopOnSettle === true || !session.stopOnSettle),
     );
     if (running.length === 0) return false;
     const { inspector } = yield* acquireSubprocessInspector(

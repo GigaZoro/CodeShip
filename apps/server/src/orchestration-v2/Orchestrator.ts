@@ -20779,6 +20779,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                     ...(command.settledReason === "agent_started_complete"
                       ? { agentStarted: true as const }
                       : {}),
+                    ...(command.settledReason === "parked" ? { parked: true as const } : {}),
                     ...(command.sharedWorktree === undefined
                       ? {}
                       : { sharedWorktree: command.sharedWorktree }),
@@ -20959,6 +20960,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       command.worktreePath
     )
       return yield* withWorkspaceProcessStart(dispatch, [command.worktreePath]);
+    // Unarchiving puts a chat back into its checkout, as binding one does.
+    if (command.type === "thread.unarchive") {
+      const unarchived = yield* findThread(command.threadId);
+      if (unarchived?.worktreePath)
+        return yield* withWorkspaceProcessStart(dispatch, [unarchived.worktreePath]);
+    }
     // A fork holds its source's lock, so a source deletion and its fork never interleave. It takes
     // both locks at once: either thread can be created or deleted before it gets them, so no
     // earlier read decides which it needs, and no lock order between them holds.

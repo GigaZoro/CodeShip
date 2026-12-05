@@ -192,15 +192,21 @@ export const withWorkspaceLease = Effect.fn("WorkspaceLease.withWorkspaceLease")
   );
 });
 
+// The checkout guard. Whatever uses a checkout is admitted as a start. Removing a checkout and
+// parking the work in it observe those starts from their first read to their commit: a start before
+// the commit holds the operation back, and one during the commit waits for it to end. So neither
+// operation can act on a read that a later use made stale.
 type StartPaths = ReadonlyArray<string | null>;
-interface RemovalObserver {
+export type CheckoutOperation = "removal" | "park";
+interface CheckoutObserver {
   readonly root: string;
+  readonly operation: CheckoutOperation;
   readonly done: Deferred.Deferred<void>;
   hold: string | null;
-  removing: boolean;
+  committing: boolean;
 }
 const starts = new Set<{ paths: StartPaths }>();
-const observers = new Set<RemovalObserver>();
+const observers = new Set<CheckoutObserver>();
 const canonicalPaths = Effect.fn("WorkspaceLease.canonicalPaths")(function* (paths: StartPaths) {
   const isWindows = yield* HostProcess.isWindows;
   return yield* Effect.promise(() =>
@@ -278,9 +284,9 @@ export const admitWorkspaceProcess = Effect.fn("WorkspaceLease.admitProcess")(fu
     const overlapping = [...observers].filter((observer) =>
       overlapsRoot(observer.root, resolved, isWindows),
     );
-    const removing = overlapping.find((observer) => observer.removing);
-    if (removing) {
-      yield* Deferred.await(removing.done);
+    const committing = overlapping.find((observer) => observer.committing);
+    if (committing) {
+      yield* Deferred.await(committing.done);
       continue;
     }
     for (const observer of overlapping)
@@ -296,9 +302,31 @@ export const withWorkspaceProcessStart = <A, E, R>(
   paths: StartPaths,
 ) => Effect.scoped(admitWorkspaceProcess(paths).pipe(Effect.andThen(effect)));
 
+/** The commit of an operation: null once starts wait for it, or why it must not act. */
+const commitCheckout = (observer: CheckoutObserver, isWindows: boolean) => () => {
+  if (observer.hold !== null) return observer.hold;
+  const others = [...observers].filter((other) => other !== observer);
+  const overlaps = (other: CheckoutObserver) =>
+    overlapsRoot(observer.root, [other.root], isWindows) ||
+    overlapsRoot(other.root, [observer.root], isWindows);
+  if (observer.operation === "removal") {
+    if (others.some((other) => other.operation === "park" && overlaps(other)))
+      observer.hold = "parking is using this checkout";
+  } else if (others.some((other) => other.committing && overlaps(other))) {
+    observer.hold = "a checkout operation is already committing";
+  } else {
+    // Parking settles a chat, which other checkouts' removal rules read through its subagents.
+    for (const other of others)
+      if (other.operation === "removal" && !other.committing)
+        other.hold = "a thread was parked during inspection";
+  }
+  if (observer.hold === null) observer.committing = true;
+  return observer.hold;
+};
+
 export const observeWorkspaceStarts = Effect.fn("WorkspaceLease.observeStarts")(function* (
   canonicalRoot: string,
-  options?: { readonly allowMissing?: boolean },
+  options?: { readonly operation?: CheckoutOperation; readonly allowMissing?: boolean },
 ) {
   const isWindows = yield* HostProcess.isWindows;
   const root = options?.allowMissing
@@ -309,10 +337,12 @@ export const observeWorkspaceStarts = Effect.fn("WorkspaceLease.observeStarts")(
       )
     : (yield* canonicalPaths([canonicalRoot]))[0];
   if (!root) return Effect.succeed("cannot resolve checkout for process admission");
-  const observer: RemovalObserver = {
+  const operation = options?.operation ?? "removal";
+  const observer: CheckoutObserver = {
     root,
+    operation,
     done: Deferred.makeUnsafe<void>(),
-    removing: false,
+    committing: false,
     hold: null,
   };
   const existing = yield* Effect.acquireRelease(
@@ -332,8 +362,5 @@ export const observeWorkspaceStarts = Effect.fn("WorkspaceLease.observeStarts")(
       break;
     }
   }
-  return Effect.sync(() => {
-    if (observer.hold === null) observer.removing = true;
-    return observer.hold;
-  });
+  return Effect.sync(commitCheckout(observer, isWindows));
 });

@@ -295,6 +295,32 @@ export function storageCleanupActivityAt(thread: OrchestrationV2ThreadShell): nu
   );
 }
 
+/** Why a checkout whose work never landed stays: only it holds the uncommitted and ignored files. */
+function unlandedWorkHold(
+  group: ReadonlyArray<OrchestrationV2ThreadShell>,
+  ancestors: ReadonlyArray<OrchestrationV2ThreadShell>,
+) {
+  if (
+    [...group, ...ancestors].some(
+      (member) => member.settledOverride === "settled" && member.settledReason === "parked",
+    )
+  )
+    return "work is parked";
+  // Un-settling drops the parked reason and the activity dates stay old, so until the chat runs
+  // again the same files have nothing else keeping them.
+  if (
+    group.some(
+      (member) =>
+        member.settledOverride === "active" &&
+        member.unsettledAt != null &&
+        (member.latestRunRequestedAt == null ||
+          DateTime.isLessThan(member.latestRunRequestedAt, member.unsettledAt)),
+    )
+  )
+    return "reopened and not run since";
+  return null;
+}
+
 function familyMemberSettled(
   member: OrchestrationV2ThreadShell,
   owner: Pick<OrchestrationV2ThreadShell, "id" | "settledAt" | "settledOverride">,
@@ -2400,6 +2426,24 @@ const make = Effect.gen(function* () {
               : "checkout does not have the requested sole owner",
           );
         }
+        // Parking a parent keeps its subagents' checkouts too, wherever the settlement chain stops.
+        const subagentAncestors = Effect.fnUntraced(function* (
+          members: ReadonlyArray<OrchestrationV2ThreadShell>,
+        ) {
+          const lineage = [...members];
+          const seen = new Set(members.map((member) => member.id));
+          for (const member of lineage) {
+            const parentId = member.lineage.parentThreadId;
+            if (member.lineage.relationshipToParent !== "subagent" || parentId === null) continue;
+            if (seen.has(parentId)) continue;
+            seen.add(parentId);
+            const parent = yield* projections.getThreadShell(parentId);
+            if (parent !== null) lineage.push(parent);
+          }
+          return lineage.slice(members.length);
+        });
+        const unlanded = deleted ? null : unlandedWorkHold(group, yield* subagentAncestors(group));
+        if (unlanded !== null) return keep(unlanded);
         if (members.length > 1 && worktreeOwner(members) === undefined)
           return keep(`shared by ${members.length} threads`);
         if (project === undefined) return keep("project is unavailable");
@@ -2554,6 +2598,12 @@ const make = Effect.gen(function* () {
             projections.getThreadShell(entry.threadId),
           );
           const latestGroup = latestShells.filter((shell) => shell !== null);
+          // A park and un-settle between the two reads can leave every compared date unchanged, and a
+          // parent can park whether or not it was part of the first settlement chain.
+          const latestUnlanded = deleted
+            ? null
+            : unlandedWorkHold(latestGroup, yield* subagentAncestors(latestGroup));
+          if (latestUnlanded !== null) return latestUnlanded;
           if (release) {
             for (const shell of latestGroup)
               if (shell.worktreePath === null || !(yield* boundToCheckout(shell.worktreePath)))
@@ -2779,6 +2829,9 @@ const make = Effect.gen(function* () {
             )
           );
         });
+        // Registered before the checks below, so a use or a park of the checkout during them holds
+        // removal back, and one that comes after the commit waits for the removal.
+        const beginRemoval = yield* observeWorkspaceStarts(release ? releaseRoot : worktreePath);
         if (scratch) {
           const threadIds = group.map((member) => member.id);
           const blocked =
@@ -2799,6 +2852,8 @@ const make = Effect.gen(function* () {
                 (yield* blockedSinceCheck());
               if (blockedWhileMeasuring !== null) return keep(blockedWhileMeasuring);
               if (yield* settingsChangedSinceCheck) return keep("settings changed since check");
+              const admissionHold = yield* beginRemoval;
+              if (admissionHold !== null) return keep(admissionHold);
               yield* fs.remove(worktreePath, { recursive: true });
               entries.push({
                 ...entry,
@@ -2825,6 +2880,8 @@ const make = Effect.gen(function* () {
               const blockedSinceLease = yield* blockedSinceCheck();
               if (blockedSinceLease !== null) return keep(blockedSinceLease);
               if (yield* settingsChangedSinceCheck) return keep("settings changed since check");
+              const admissionHold = yield* beginRemoval;
+              if (admissionHold !== null) return keep(admissionHold);
               const checkoutBytes = new Map<string, number | null>();
               const adminDirs = new Map<string, string>();
               // Each checkout passes the checks a single worktree does, or it stays.
@@ -3052,10 +3109,6 @@ const make = Effect.gen(function* () {
             return keep(integrated ? notDueReason : "has commits beyond the project branch");
         }
         if (!eligible) return keep(notDueReason);
-        // Registered before the first check so a process that starts meanwhile holds removal back.
-        const beginRemoval = release
-          ? yield* observeWorkspaceStarts(releaseRoot)
-          : Effect.succeed(null);
         // A full status walks the whole checkout, so only a removable worktree pays for it.
         const changes = release ? null : yield* localChangesReason(worktreePath, settings);
         if (changes !== null) return keep(changes);
@@ -3106,6 +3159,8 @@ const make = Effect.gen(function* () {
                 });
                 if (hold !== null) return keep(cwd === worktreePath ? hold : `submodule ${hold}`);
               }
+              const admissionHold = yield* beginRemoval;
+              if (admissionHold !== null) return keep(admissionHold);
               if (!submodules.force && settings.worktreeKeepWhen === "tracked-changes") {
                 yield* cleanupGit(worktreePath, ["clean", "-ffdx"], "git clean");
                 const hold = yield* trackedPosixMetadataHold(worktreePath, undefined, {

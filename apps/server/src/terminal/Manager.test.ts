@@ -55,7 +55,8 @@ import * as TerminalManager from "./Manager.ts";
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import { makePrepareTerminalLaunch } from "../workspace/restoreMissingWorktree.ts";
 import { layerNoTaskFolders } from "../orchestration-v2/ProviderTurnStartService.testkit.ts";
-import { withWorkspaceLease } from "../workspace/workspaceLease.ts";
+import { observeWorkspaceStarts, withWorkspaceLease } from "../workspace/workspaceLease.ts";
+import { letAdmissionsRun } from "../workspace/workspaceLease.testkit.ts";
 import { terminalOutputStream } from "./OutputProtocol.ts";
 import * as PtyAdapter from "@t3tools/shared/PtyAdapter";
 import packageJson from "../../package.json" with { type: "json" };
@@ -850,6 +851,33 @@ it.layer(
     }),
   );
 
+  it.effect("holds terminal input until an operation committing on its checkout ends", () =>
+    Effect.gen(function* () {
+      const { manager, ptyAdapter } = yield* createManager();
+      yield* manager.open(openInput());
+      const target = { threadId: "thread-1", terminalId: DEFAULT_TERMINAL_ID };
+      const process_ = ptyAdapter.processes[0]!;
+      const pending = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const commit = yield* observeWorkspaceStarts(openInput().cwd, { operation: "park" });
+          expect(yield* commit).toBeNull();
+          const fiber = yield* Effect.forEach(
+            ["run", "\r"],
+            (data) => manager.write({ ...target, data }, "typing"),
+            { concurrency: "unbounded", discard: true },
+          ).pipe(Effect.forkDetach({ startImmediately: true }));
+          yield* letAdmissionsRun;
+          // A terminal's own query answers start nothing, so they do not wait.
+          yield* manager.write({ ...target, data: "\x1b[?12;2$y", reply: true }, "viewer");
+          expect(process_.writes).not.toContain("run");
+          return fiber;
+        }),
+      );
+      yield* Fiber.join(pending);
+      expect(process_.writes.slice(-2)).toEqual(["run", "\r"]);
+    }),
+  );
+
   // Every attached renderer answers the same query; a second DECRQM answer breaks Vim's input.
   it.effect("lets one attached viewer answer terminal queries on a shared PTY", () =>
     Effect.gen(function* () {
@@ -1315,6 +1343,12 @@ it.layer(
 
       expect(yield* manager.hasActiveSubprocess({ threadId: "thread-none" })).toBe(false);
       expect(yield* manager.hasActiveSubprocess({ threadId: "thread-managed" })).toBe(false);
+      expect(
+        yield* manager.hasActiveSubprocess({
+          threadId: "thread-managed",
+          includeStopOnSettle: true,
+        }),
+      ).toBe(true);
       expect(yield* manager.hasActiveSubprocess({ threadId: "thread-idle" })).toBe(false);
       expect(yield* manager.hasActiveSubprocess({ threadId: "thread-active" })).toBe(true);
     }),

@@ -3456,6 +3456,106 @@ it.effect(
     }).pipe(Effect.provide(layerTest)),
 );
 
+it.effect("a parked settlement rejects once another chat in its worktree has a turn", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const threadIds = ["idle", "side"].map((name) => ThreadId.make(`thread:parked-guard:${name}`));
+    for (const threadId of threadIds) {
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make(`create:${threadId}`),
+        threadId,
+        projectId: ProjectId.make("project:parked-guard"),
+        title: threadId,
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: "feature/parked",
+        worktreePath: "/worktrees/parked-guard",
+        createdBy: "user",
+        creationSource: "web",
+      });
+    }
+    const [idle, side] = threadIds as [ThreadId, ThreadId];
+    const snapshotAt = (yield* projections.getThread(idle)).updatedAt;
+    yield* orchestrator.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("parked-guard:turn"),
+      threadId: side,
+      messageId: MessageId.make("parked-guard:turn"),
+      text: "Keep working",
+      attachments: [],
+      dispatchMode: { type: "defer_start" },
+      createdBy: "user",
+      creationSource: "web",
+    });
+    const rejected = yield* orchestrator
+      .dispatch({
+        type: "thread.auto-settle",
+        commandId: CommandId.make("parked-guard:settle"),
+        threadId: idle,
+        snapshotAt,
+        settledAt: snapshotAt,
+        settledReason: "parked",
+      })
+      .pipe(Effect.flip);
+    assert.instanceOf(rejected, Orchestrator.OrchestratorDispatchError);
+    assert.isNull((yield* projections.getThread(idle)).settledOverride);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("a parked settlement rejects once another chat is unarchived into its worktree", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const create = (threadId: ThreadId) =>
+      orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make(`create:${threadId}`),
+        threadId,
+        projectId: ProjectId.make("project:parked-unarchive"),
+        title: threadId,
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: "feature/parked",
+        worktreePath: "/worktrees/parked-unarchive",
+        createdBy: "user",
+        creationSource: "web",
+      });
+    const [idle, side] = ["idle", "side"].map((name) =>
+      ThreadId.make(`thread:parked-unarchive:${name}`),
+    ) as [ThreadId, ThreadId];
+    yield* create(idle);
+    yield* create(side);
+    yield* orchestrator.dispatch({
+      type: "thread.archive",
+      commandId: CommandId.make("parked-unarchive:archive"),
+      threadId: side,
+    });
+    // The park decided here saw one owner; the unarchive lands before it commits.
+    const snapshotAt = (yield* projections.getThread(idle)).updatedAt;
+    yield* orchestrator.dispatch({
+      type: "thread.unarchive",
+      commandId: CommandId.make("parked-unarchive:unarchive"),
+      threadId: side,
+    });
+    const rejected = yield* orchestrator
+      .dispatch({
+        type: "thread.auto-settle",
+        commandId: CommandId.make("parked-unarchive:settle"),
+        threadId: idle,
+        snapshotAt,
+        settledAt: snapshotAt,
+        settledReason: "parked",
+      })
+      .pipe(Effect.flip);
+    assert.instanceOf(rejected, Orchestrator.OrchestratorDispatchError);
+    assert.isNull((yield* projections.getThread(idle)).settledOverride);
+  }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect("thread.create keeps launchedFrom only for an agent's own launch", () =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;

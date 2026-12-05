@@ -134,6 +134,22 @@ export const SidebarAutoSettleIdleLandedHours = Schema.Int.check(
 );
 export type SidebarAutoSettleIdleLandedHours = typeof SidebarAutoSettleIdleLandedHours.Type;
 const DEFAULT_SIDEBAR_AUTO_SETTLE_IDLE_LANDED_HOURS: SidebarAutoSettleIdleLandedHours = 3;
+export const MIN_SIDEBAR_AUTO_PARK_IDLE_HOURS = 1;
+export const MAX_SIDEBAR_AUTO_PARK_IDLE_HOURS = 720;
+/** Hours a worktree chat left open sits idle before the server parks it. */
+export const SidebarAutoParkIdleHours = Schema.Int.check(
+  Schema.isBetween({
+    minimum: MIN_SIDEBAR_AUTO_PARK_IDLE_HOURS,
+    maximum: MAX_SIDEBAR_AUTO_PARK_IDLE_HOURS,
+  }),
+);
+export type SidebarAutoParkIdleHours = typeof SidebarAutoParkIdleHours.Type;
+const DEFAULT_SIDEBAR_AUTO_PARK_IDLE_HOURS: SidebarAutoParkIdleHours = 12;
+/** The shell command a parking runs to record the parked branch on its tracker; its text is trimmed. */
+export const SidebarAutoParkHandoffCommand = Schema.String.check(
+  Schema.isMinLength(1),
+  Schema.isMaxLength(1000),
+);
 
 // Clients read a streaming thread's last event to the minute, so a 1-minute limit would flash Stalled.
 export const MIN_STALLED_THREAD_AFTER_MINUTES = 2;
@@ -1932,6 +1948,14 @@ export const ServerSettings = Schema.Struct({
   sidebarAutoSettleIdleLandedHours: Schema.NullOr(SidebarAutoSettleIdleLandedHours).pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_SIDEBAR_AUTO_SETTLE_IDLE_LANDED_HOURS)),
   ),
+  /** Null turns parking idle worktree chats off. */
+  sidebarAutoParkIdleHours: Schema.NullOr(SidebarAutoParkIdleHours).pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_SIDEBAR_AUTO_PARK_IDLE_HOURS)),
+  ),
+  /** Null parks without a tracker step. */
+  sidebarAutoParkHandoffCommand: Schema.NullOr(SidebarAutoParkHandoffCommand).pipe(
+    Schema.withDecodingDefault(Effect.succeed(null)),
+  ),
   /** Null turns the Stalled state off. */
   stalledThreadAfterMinutes: Schema.NullOr(StalledThreadAfterMinutes).pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_STALLED_THREAD_AFTER_MINUTES)),
@@ -2510,6 +2534,8 @@ export const ServerSettingsPatch = Schema.Struct({
   sidebarAutoSettleIdleLandedHours: Schema.optionalKey(
     Schema.NullOr(SidebarAutoSettleIdleLandedHours),
   ),
+  sidebarAutoParkIdleHours: Schema.optionalKey(Schema.NullOr(SidebarAutoParkIdleHours)),
+  sidebarAutoParkHandoffCommand: Schema.optionalKey(Schema.NullOr(SidebarAutoParkHandoffCommand)),
   stalledThreadAfterMinutes: Schema.optionalKey(Schema.NullOr(StalledThreadAfterMinutes)),
   compactIdleThreads: Schema.optionalKey(LegacyCompactIdleThreads),
   scheduledTaskDefaultPlacement: Schema.optionalKey(ScheduledTaskPlacement),
@@ -2711,7 +2737,9 @@ export function requiredScopesForServerSettingsPatch(
     ...(changesProviders ? [AuthProvidersManageScope] : []),
     ...(changesAccess ? [AuthAccessWriteScope] : []),
     // Saving a script is choosing a command for the host to run, wherever the patch carries it.
-    ...(carriesProjectScripts(patch) ? [AuthOrchestrationOperateScope] : []),
+    ...(carriesProjectScripts(patch) || typeof patch.sidebarAutoParkHandoffCommand === "string"
+      ? [AuthOrchestrationOperateScope]
+      : []),
   ];
 }
 
