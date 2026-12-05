@@ -2665,23 +2665,54 @@ export const layer = Layer.effect(
     );
 
     // Settings decide the launch model, and a limited account can hand the launch to another.
+    // The launched thread skips its own first-turn routing, so an Auto task routes here as a new
+    // thread's first turn would: the saved account must not take the send while it is out of usage.
+    const routeLaunch = Effect.fn("ScheduledTaskService.routeLaunch")(function* (
+      routing: AccountRouting.AccountRouting["Service"],
+      task: ScheduledTask,
+      own: ModelSelection,
+    ) {
+      const routingConstraints =
+        task.routingConstraints == null ? {} : { routingConstraints: task.routingConstraints };
+      const launch = yield* routing.failoverLaunch({
+        selection: own,
+        projectId: task.projectId,
+        scheduled: true,
+        ...(task.fallbackModelSelections === undefined
+          ? {}
+          : { fallbackModelSelections: task.fallbackModelSelections }),
+        ...routingConstraints,
+      });
+      // `failoverLaunch` hands an Auto selection back untouched when it leaves the pick to routing;
+      // anything else (a failover, a constrained Auto pick, a degraded stay) is a routing decision.
+      if (
+        own.autoAccount !== true ||
+        launch.selection !== own ||
+        launch.degradedReason !== undefined
+      )
+        return launch;
+      const routed = yield* routing.route({
+        selection: own,
+        projectId: task.projectId,
+        currentInstanceId: null,
+        started: false,
+        scheduled: true,
+        ...routingConstraints,
+      });
+      return {
+        selection: routed.selection,
+        failover: null,
+        ...(routed.degradedReason === undefined ? {} : { degradedReason: routed.degradedReason }),
+      } satisfies AccountRouting.LaunchRoute;
+    });
+
     const launchSelectionFor = Effect.fn("ScheduledTaskService.launchSelectionFor")(function* (
       task: ScheduledTask,
     ) {
       const own: ModelSelection = launchModelSelection(yield* readSettings, task);
       const route: AccountRouting.LaunchRoute = Option.isNone(accountRouting)
         ? { selection: own, failover: null }
-        : yield* accountRouting.value.failoverLaunch({
-            selection: own,
-            projectId: task.projectId,
-            scheduled: true,
-            ...(task.fallbackModelSelections === undefined
-              ? {}
-              : { fallbackModelSelections: task.fallbackModelSelections }),
-            ...(task.routingConstraints == null
-              ? {}
-              : { routingConstraints: task.routingConstraints }),
-          });
+        : yield* routeLaunch(accountRouting.value, task, own);
       return {
         selection: route.selection,
         requestedModelSelection: route.failover && own.autoAccount === true ? own : undefined,

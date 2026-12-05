@@ -1003,6 +1003,146 @@ it.effect.each([
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
+// The launch skips the thread's own Auto routing, so the task routes Auto itself: a saved account
+// that is out of usage must not take the first send while another account has room.
+it.effect("starts an Auto task on the account Auto routing picks, not its saved one", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse("2026-11-10T12:00:00.000Z"));
+    const launchedOn = yield* Ref.make<ReadonlyArray<string>>([]);
+    const routed = yield* Ref.make<
+      ReadonlyArray<Parameters<AccountRouting.AccountRouting["Service"]["route"]>[0]>
+    >([]);
+    const withRoom = ProviderInstanceId.make("claude_with_room");
+    const layer = runHistoryLayer(
+      (input) =>
+        Ref.update(launchedOn, (ids) => [...ids, input.modelSelection.instanceId]).pipe(
+          Effect.as({ threadId: ThreadId.make("thread-auto"), resumed: false } as never),
+        ),
+      Layer.mock(AccountRouting.AccountRouting)({
+        scheduledRunBlock: () => Effect.succeed(null),
+        failoverLaunch: (input) => Effect.succeed({ selection: input.selection, failover: null }),
+        route: (input) =>
+          Ref.update(routed, (inputs) => [...inputs, input]).pipe(
+            Effect.as({ selection: { ...input.selection, instanceId: withRoom }, move: null }),
+          ),
+      }),
+    );
+    yield* Effect.gen(function* () {
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      const { task } = yield* service.upsert(
+        yield* historyTask("Auto", {
+          modelSelection: {
+            instanceId: "claude_primary",
+            model: "claude-opus-5-5",
+            autoAccount: true,
+          },
+        }),
+        ScheduledTaskService.CHANGED_IN_APP,
+      );
+      yield* service.runNow({ id: task.id });
+      expect(yield* Ref.get(launchedOn)).toEqual([withRoom]);
+      expect(yield* Ref.get(routed)).toMatchObject([
+        { currentInstanceId: null, started: false, scheduled: true },
+      ]);
+      expect((yield* service.listRuns({ id: task.id })).runs).toMatchObject([
+        { outcome: "succeeded", failover: null },
+      ]);
+    }).pipe(Effect.provide(layer));
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect("keeps the account a constrained Auto launch already routed to", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse("2026-11-10T12:00:00.000Z"));
+    const launchedOn = yield* Ref.make<ReadonlyArray<string>>([]);
+    const routeCalls = yield* Ref.make(0);
+    const allowedVendor = ProviderInstanceId.make("codex_allowed");
+    const layer = runHistoryLayer(
+      (input) =>
+        Ref.update(launchedOn, (ids) => [...ids, input.modelSelection.instanceId]).pipe(
+          Effect.as({ threadId: ThreadId.make("thread-auto"), resumed: false } as never),
+        ),
+      Layer.mock(AccountRouting.AccountRouting)({
+        scheduledRunBlock: () => Effect.succeed(null),
+        failoverLaunch: (input) =>
+          Effect.succeed({
+            selection: { ...input.selection, instanceId: allowedVendor },
+            failover: null,
+          }),
+        // A failed lookup falls back to the saved selection, which the constraint excludes.
+        route: (input) =>
+          Ref.update(routeCalls, (count) => count + 1).pipe(
+            Effect.as({ selection: input.selection, move: null }),
+          ),
+      }),
+    );
+    yield* Effect.gen(function* () {
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      const { task } = yield* service.upsert(
+        yield* historyTask("Auto constrained", {
+          modelSelection: {
+            instanceId: "claude_primary",
+            model: "claude-opus-5-5",
+            autoAccount: true,
+          },
+          routingConstraints: { excludeVendorFamily: ["anthropic"] },
+        }),
+        ScheduledTaskService.CHANGED_IN_APP,
+      );
+      yield* service.runNow({ id: task.id });
+      expect(yield* Ref.get(launchedOn)).toEqual([allowedVendor]);
+      expect(yield* Ref.get(routeCalls)).toBe(0);
+    }).pipe(Effect.provide(layer));
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect("keeps a constrained Auto launch that stayed on its saved account as degraded", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse("2026-11-10T12:00:00.000Z"));
+    const launchedOn = yield* Ref.make<ReadonlyArray<string>>([]);
+    const routeCalls = yield* Ref.make(0);
+    const layer = runHistoryLayer(
+      (input) =>
+        Ref.update(launchedOn, (ids) => [...ids, input.modelSelection.instanceId]).pipe(
+          Effect.as({ threadId: ThreadId.make("thread-auto"), resumed: false } as never),
+        ),
+      Layer.mock(AccountRouting.AccountRouting)({
+        scheduledRunBlock: () => Effect.succeed(null),
+        failoverLaunch: (input) =>
+          Effect.succeed({
+            selection: input.selection,
+            failover: null,
+            degradedReason: "no-dissimilar-provider-available" as const,
+          }),
+        route: (input) =>
+          Ref.update(routeCalls, (count) => count + 1).pipe(
+            Effect.as({
+              selection: { ...input.selection, instanceId: ProviderInstanceId.make("other") },
+              move: null,
+            }),
+          ),
+      }),
+    );
+    yield* Effect.gen(function* () {
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      const { task } = yield* service.upsert(
+        yield* historyTask("Auto degraded", {
+          modelSelection: {
+            instanceId: "claude_primary",
+            model: "claude-opus-5-5",
+            autoAccount: true,
+          },
+          routingConstraints: { excludeVendorFamily: ["anthropic"] },
+        }),
+        ScheduledTaskService.CHANGED_IN_APP,
+      );
+      yield* service.runNow({ id: task.id });
+      expect(yield* Ref.get(launchedOn)).toEqual(["claude_primary"]);
+      expect(yield* Ref.get(routeCalls)).toBe(0);
+    }).pipe(Effect.provide(layer));
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
 it.effect(
   "skips a scheduled run while every account it needs is out of usage, and runs the next once one has room",
   () =>
