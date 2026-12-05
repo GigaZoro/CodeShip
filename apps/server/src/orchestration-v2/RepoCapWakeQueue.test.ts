@@ -375,7 +375,7 @@ it.effect("a refusal for lack of a seat does not hold back a later send that nee
     yield* queue.queueChanged;
 
     const started = (yield* runsOf(owner)).find((run) => run.id === continuation?.id);
-    assert.notEqual(started?.status, "queued");
+    assert.equal(started?.status, "starting");
     assert.equal((yield* runsOf(other))[0]?.status, "queued");
   }).pipe(Effect.provide(Layer.merge(layerTest, admission)));
 });
@@ -412,8 +412,8 @@ it.effect("a reviewer's send starts alone, not an older message waiting on the s
     yield* queue.queueChanged;
 
     const runs = yield* runsOf(target);
-    assert.notEqual(runs.find((run) => run.id === rework?.id)?.status, "queued");
-    assert.equal(runs.find((run) => run.id === ordinary?.id)?.status, "queued");
+    assert.equal(runs.find((run) => run.id === rework?.id)?.status, "starting");
+    assert.isTrue(runs.find((run) => run.id === ordinary?.id)?.queueHeldByRepoCap);
   }).pipe(Effect.provide(Layer.merge(layerTest, admission)));
 });
 

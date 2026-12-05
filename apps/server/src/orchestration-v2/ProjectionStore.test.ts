@@ -2750,8 +2750,52 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
   );
   assert.isFalse(yield* store.hasDrainSender([]));
 
-  // A person who takes the schedule's chat over ends its drain exemption.
+  // A person's follow-up that is queued, then removed, leaves the schedule's turn exempt.
   const takenOver = ThreadId.make("sender:drain");
+  const queuedRun = {
+    ...(yield* addRolledBackRecoveryCandidate("drain-follow-up").pipe(
+      Effect.flatMap((threadId) => store.getThreadProjection(threadId)),
+    )).runs[0]!,
+    id: RunId.make("run:sender:drain:follow-up"),
+    threadId: takenOver,
+    ordinal: 1,
+    userMessageId: MessageId.make("message:sender:drain:removed"),
+    status: "cancelled" as const,
+    startedAt: null,
+  };
+  yield* store.apply({
+    id: EventId.make("event:sender:drain:removed-run"),
+    type: "run.created",
+    threadId: takenOver,
+    runId: queuedRun.id,
+    driver,
+    providerInstanceId,
+    occurredAt: now,
+    payload: queuedRun,
+  });
+  yield* store.apply({
+    id: EventId.make("event:sender:drain:removed"),
+    type: "message.updated",
+    threadId: takenOver,
+    occurredAt: now,
+    payload: {
+      id: queuedRun.userMessageId,
+      threadId: takenOver,
+      runId: queuedRun.id,
+      nodeId: null,
+      role: "user",
+      text: "Never mind",
+      attachments: [],
+      streaming: false,
+      createdBy: "user",
+      creationSource: "web",
+      createdAt: DateTime.add(now, { seconds: 30 }),
+      updatedAt: DateTime.add(now, { seconds: 30 }),
+    },
+  });
+  assert.isTrue(yield* store.hasDrainSender([takenOver]));
+
+  // A person who takes the schedule's chat over ends its drain exemption.
   yield* store.apply({
     id: EventId.make("event:sender:drain:person"),
     type: "message.updated",

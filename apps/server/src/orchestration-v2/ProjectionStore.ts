@@ -1034,7 +1034,7 @@ export interface ProjectionStoreV2Shape {
   >;
   /**
    * Whether any of these threads exists to move finished changes on: a reviewer, or one whose
-   * latest prompt from a person or a schedule came from a schedule exempt as `drain`.
+   * latest started prompt from a person or a schedule came from a schedule exempt as `drain`.
    */
   readonly hasDrainSender: (
     threadIds: ReadonlyArray<ThreadId>,
@@ -11103,7 +11103,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   WHERE lower(trim(tag.value)) = 'review'
                 )
                 OR (
-                  -- What the chat works on now: its latest prompt from a person or a schedule.
+                  -- What the chat works on: its latest prompt from a person or a schedule that
+                  -- reached a turn. One still queued, or removed from the queue, changes nothing.
                   SELECT exemption.exemption FROM scheduled_task_cap_exemption AS exemption
                   WHERE exemption.task_id = (
                     SELECT json_extract(message.payload_json, '$.scheduledTaskId')
@@ -11112,6 +11113,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                       AND (
                         json_extract(message.payload_json, '$.createdBy') = 'user'
                         OR json_extract(message.payload_json, '$.scheduledTaskId') IS NOT NULL
+                      )
+                      AND NOT EXISTS (
+                        SELECT 1 FROM orchestration_v2_projection_runs AS unstarted
+                        WHERE unstarted.run_id = json_extract(message.payload_json, '$.runId')
+                          AND json_extract(unstarted.payload_json, '$.startedAt') IS NULL
                       )
                     ORDER BY message.created_at DESC, message.message_id DESC
                     LIMIT 1

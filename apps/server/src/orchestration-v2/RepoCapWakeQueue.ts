@@ -149,8 +149,13 @@ export const make = Effect.gen(function* () {
     messages: HeldMessages,
     runs: ReadonlyArray<OrchestrationV2Run>,
   ) {
+    // One lookup per sender, however many sends it has waiting.
+    const checked = new Set<ThreadId>();
     for (const run of runs) {
-      const drains = yield* projections.hasDrainSender(sendersOf(messages, run)).pipe(
+      const [senderThreadId] = sendersOf(messages, run);
+      if (senderThreadId === undefined || checked.has(senderThreadId)) continue;
+      checked.add(senderThreadId);
+      const drains = yield* projections.hasDrainSender([senderThreadId]).pipe(
         Effect.orElseSucceed(() => false),
         NodeSqliteClient.inBackground,
       );
