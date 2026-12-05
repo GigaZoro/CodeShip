@@ -28,10 +28,10 @@ import {
   serviceStateActiveVersion,
 } from "./cloud/serviceProtocol.ts";
 import {
-  LEGACY_OWNER_START_TIME_TIMEOUT_MS,
-  legacyOwnerStartedBeforeRecord,
-  legacyOwnerStartTimeCommand,
-} from "./legacyServerOwner.ts";
+  PROCESS_START_TIME_TIMEOUT_MS,
+  processStartedBeforeRecord,
+  processStartTimeCommand,
+} from "@t3tools/shared/processStartTime";
 import * as ProcessRunner from "./processRunner.ts";
 import { isProcessAlive } from "@t3tools/shared/processProbe";
 import {
@@ -89,12 +89,12 @@ const legacyOwnerIsLive = Effect.fn("legacyOwnerIsLive")(function* (
   const runner = yield* ProcessRunner.ProcessRunner;
   const result = yield* runner
     .run({
-      ...legacyOwnerStartTimeCommand(state.pid, platform, yield* HostProcess.Environment),
-      timeout: Duration.millis(LEGACY_OWNER_START_TIME_TIMEOUT_MS),
+      ...processStartTimeCommand(state.pid, platform, yield* HostProcess.Environment),
+      timeout: Duration.millis(PROCESS_START_TIME_TIMEOUT_MS),
       maxOutputBytes: 16_384,
     })
     .pipe(Effect.option);
-  return legacyOwnerStartedBeforeRecord(
+  return processStartedBeforeRecord(
     Option.isSome(result) && result.value.code === 0 ? result.value.stdout : undefined,
     recordedAt,
     platform,

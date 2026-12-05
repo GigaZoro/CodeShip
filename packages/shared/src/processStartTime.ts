@@ -1,11 +1,12 @@
-// Effect-free so the service launcher shares the pre-lock owner identity check with server startup.
-import { windowsPowerShellPath } from "@t3tools/shared/windowsSystem";
+// Effect-free with relative imports: the service launcher and the pre-install worktree setup use it.
+// A live pid is a record's owner only if it started before the record was written.
+import { windowsPowerShellPath } from "./windowsSystem.ts";
 
 // PowerShell's cold start alone can take several seconds on a busy Windows host; a probe that
 // times out reads as a live owner, so the limit is sized for that start, not for the query.
-export const LEGACY_OWNER_START_TIME_TIMEOUT_MS = 30_000;
+export const PROCESS_START_TIME_TIMEOUT_MS = 30_000;
 
-export const legacyOwnerStartTimeCommand = (
+export const processStartTimeCommand = (
   pid: number,
   platform: NodeJS.Platform,
   hostEnv: NodeJS.ProcessEnv,
@@ -26,7 +27,7 @@ export const legacyOwnerStartTimeCommand = (
 };
 
 // ps reports whole seconds. Unknown identity (no output) stays conservative.
-export const legacyOwnerStartedBeforeRecord = (
+export const processStartedBeforeRecord = (
   output: string | undefined,
   recordedAt: number,
   platform: NodeJS.Platform,

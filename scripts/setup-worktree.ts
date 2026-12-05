@@ -6,6 +6,11 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import { isProcessAlive } from "../packages/shared/src/processProbe.ts";
 import {
+  PROCESS_START_TIME_TIMEOUT_MS,
+  processStartedBeforeRecord,
+  processStartTimeCommand,
+} from "../packages/shared/src/processStartTime.ts";
+import {
   hasSetupEntry,
   installWorktreeDependencies,
   inspectWindowsInPlaceModules,
@@ -45,9 +50,27 @@ const claimName = `setup-owner-${process.pid}`;
 const claim = NodePath.join(markerDir, claimName);
 const staging = NodePath.join(markerDir, setupStageName);
 
-const alive = (pid: number) => {
+// A killed setup leaves its records behind and the OS reuses its pid, so a live pid alone proves nothing.
+const ownerAlive = (pid: number, record: string) => {
   if ((pid | 0) !== pid || pid <= 0) throw new Error("Unrecognized setup process");
-  return isProcessAlive(pid);
+  if (!isProcessAlive(pid)) return false;
+  const recordedAt = NodeFS.lstatSync(record, { throwIfNoEntry: false })?.mtimeMs;
+  if (recordedAt === undefined) return false;
+  const platform = isWindows ? "win32" : "linux";
+  const { command, args, env } = processStartTimeCommand(pid, platform, process.env);
+  let started: string | undefined;
+  try {
+    started = NodeChildProcess.execFileSync(command, args, {
+      env: { ...process.env, ...env },
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: PROCESS_START_TIME_TIMEOUT_MS,
+      windowsHide: true,
+    });
+  } catch {
+    // An unreadable start time leaves the owner standing.
+  }
+  return processStartedBeforeRecord(started, recordedAt, platform);
 };
 
 const readMarker = (file: string, limit: number, allowHardlink = false) => {
@@ -262,7 +285,7 @@ const setup = async () => {
       const owner = /^setup-owner-([1-9]\d*)$/.exec(name);
       if (!owner) continue;
       const directory = NodePath.join(markerDir, name);
-      if (alive(Number(owner[1])))
+      if (ownerAlive(Number(owner[1]), directory))
         throw new Error(`Another worktree setup is running. Check ${directory}.`);
       if (isWindows) {
         const reason = await clearEmptyWindowsClaim(directory);
@@ -271,7 +294,10 @@ const setup = async () => {
     }
     if (preservedClaim) process.stderr.write(preservedClaim + "\n");
     const previous = readMarker(runningMarker, 32);
-    if (previous !== undefined && (!/^[1-9]\d*\n$/.test(previous) || alive(Number(previous))))
+    if (
+      previous !== undefined &&
+      (!/^[1-9]\d*\n$/.test(previous) || ownerAlive(Number(previous), runningMarker))
+    )
       throw new Error(`Another worktree setup may still be running. Check ${runningMarker}.`);
     if (await hasSetupEntry(inPlaceMarker))
       throw new Error(

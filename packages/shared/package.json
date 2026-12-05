@@ -440,6 +440,10 @@
       "types": "./src/processGroup.ts",
       "import": "./src/processGroup.ts"
     },
+    "./processStartTime": {
+      "types": "./src/processStartTime.ts",
+      "import": "./src/processStartTime.ts"
+    },
     "./processProbe": {
       "types": "./src/processProbe.ts",
       "import": "./src/processProbe.ts"

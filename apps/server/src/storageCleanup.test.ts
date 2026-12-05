@@ -1819,6 +1819,7 @@ describe("owned setup output", () => {
     "a dependency added during setup",
     "a dirty install input",
     "a dead setup owner",
+    "a reused setup owner pid",
     "an unpublished success marker",
     "a prior proof without dependencies",
     "an unknown proof directory with saved ignored files",
@@ -1868,6 +1869,7 @@ describe("owned setup output", () => {
       "an edited dependency file",
       "a dirty install input",
       "a build cache added after setup",
+      "a reused setup owner pid",
     ];
     describe.skipIf(isWindowsHost)("POSIX", () => {
       it.live.each(scenarios.filter((name) => !windowsOnly.includes(name)))(title, run);
@@ -1937,6 +1939,8 @@ describe("owned setup output", () => {
             "scripts/lib/posix-worktree-metadata.ts",
             "scripts/lib/windows-worktree-files.ts",
             "packages/shared/src/processProbe.ts",
+            "packages/shared/src/processStartTime.ts",
+            "packages/shared/src/windowsSystem.ts",
           ]) {
             yield* fs.copyFile(
               NodePath.resolve(import.meta.dirname, "../../../", file),
@@ -2140,6 +2144,19 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
             expect(yield* fs.readFileString(proof)).toBe("pending publication");
             expect(yield* fs.readFileString(unknown)).toBe("keep");
             yield* fs.remove(unknown);
+          }
+          if (scenario === "a reused setup owner pid") {
+            // This live process stands for one that took the pid after the dead owner wrote.
+            const claim = NodePath.join(worktree, ".t3", `setup-owner-${process.pid}`);
+            const running = NodePath.join(worktree, ".t3/setup-running");
+            yield* fs.makeDirectory(claim, { recursive: true });
+            yield* fs.chmod(claim, 0o700);
+            yield* fs.writeFileString(running, `${process.pid}\n`);
+            const written = 946_684_800; // 2000-01-01, before this process started
+            yield* Effect.promise(async () => {
+              await NodeFSP.utimes(claim, written, written);
+              await NodeFSP.utimes(running, written, written);
+            });
           }
           const done = NodePath.join(worktree, ".t3/setup-done");
           const failed = NodePath.join(worktree, ".t3/setup-failed");
@@ -2481,6 +2498,7 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
           const released =
             scenario === "standard setup only" ||
             scenario === "a dead setup owner" ||
+            scenario === "a reused setup owner pid" ||
             scenario === "a build cache added after setup" ||
             scenario === "an unpublished success marker" ||
             scenario === "a prior proof without dependencies";

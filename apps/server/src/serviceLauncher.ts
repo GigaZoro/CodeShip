@@ -46,10 +46,10 @@ import {
   systemdUnitDirectoryOf,
 } from "./cloud/serviceProtocol.ts";
 import {
-  legacyOwnerStartedBeforeRecord,
-  LEGACY_OWNER_START_TIME_TIMEOUT_MS,
-  legacyOwnerStartTimeCommand,
-} from "./legacyServerOwner.ts";
+  processStartedBeforeRecord,
+  PROCESS_START_TIME_TIMEOUT_MS,
+  processStartTimeCommand,
+} from "@t3tools/shared/processStartTime";
 
 const HANDOFF_DELAY_MS = 2_000;
 /**
@@ -1021,21 +1021,21 @@ export async function stateDirOwned(baseDir: string, signal?: AbortSignal): Prom
   if (!Number.isFinite(recordedAt)) return true;
   // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone launcher has no Effect runtime.
   const platform = process.platform;
-  const { command, args, env } = legacyOwnerStartTimeCommand(pid, platform, process.env);
+  const { command, args, env } = processStartTimeCommand(pid, platform, process.env);
   const output = await new Promise<string | undefined>((resolve) =>
     NodeChildProcess.execFile(
       command,
       args,
       {
         env: { ...process.env, ...env },
-        timeout: LEGACY_OWNER_START_TIME_TIMEOUT_MS,
+        timeout: PROCESS_START_TIME_TIMEOUT_MS,
         maxBuffer: 16_384,
         signal,
       },
       (error, stdout) => resolve(error === null ? stdout : undefined),
     ),
   );
-  return legacyOwnerStartedBeforeRecord(output, recordedAt, platform);
+  return processStartedBeforeRecord(output, recordedAt, platform);
 }
 
 const stopMarkerPath = (baseDir: string) =>
