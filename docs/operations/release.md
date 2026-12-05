@@ -167,7 +167,7 @@ The server tunes the per-repository implementation cap from yesterday's `waitFor
 
 The tuner makes one decision per completed UTC day and keeps the automatic cap between 3 and 8. An estimated fleet median wait (the landing-count-weighted median of each machine's p50) under 2 minutes, with at least 4 free check slots at every sample that day, raises the cap by two. A wait under 10 minutes with at least 2 free slots at every sample raises it by one when the two-slot criteria are unmet. An estimated median wait over 60 minutes lowers the cap by two, and a wait over 30 minutes through 60 minutes lowers it by one.
 
-After seven days of shadow data, compare refusals with the actual review and landing queue. Set `T3CODE_IMPLEMENTATION_ADMISSION=enforce` on the server first. Observe it for 48 hours for OOMs, gate p95 within 15% of baseline, and any increase in conflict retries before enabling workstations. Unset the switch and restart to resume shadow mode.
+After installing a release with implementation admission, confirm that it writes shadow decisions and record the first-entry timestamp. Run a 24-hour shadow smoke check. Replay the preceding seven days of history using [Repository capacity replay](#repository-capacity-replay) and the landing journal. Compare legacy refusals with the new gates, review the historical memory pressure, and verify that gate reviews and continuations can drain a full buffer before enforcing. Set `T3CODE_IMPLEMENTATION_ADMISSION=enforce` on the server first. Observe it for 48 hours for OOMs, gate p95 within 15% of baseline, and any increase in conflict retries before enabling workstations. Unset the switch and restart to resume shadow mode.
 
 ## Repository capacity replay
 
