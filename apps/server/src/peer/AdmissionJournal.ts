@@ -51,9 +51,21 @@ export const layer = Layer.unwrap(
     });
     const writeFailed = (error: unknown) =>
       Effect.logWarning("repository admission journal write failed", { filePath, error });
+    // Counted by the caller and logged by the writer: logging can wait on the disk too.
+    let dropped = 0;
+    const reportDropped = Effect.suspend(() => {
+      if (dropped === 0) return Effect.void;
+      const count = dropped;
+      dropped = 0;
+      return Effect.logWarning("repository admission journal dropped decisions", {
+        filePath,
+        count,
+      });
+    });
     if (sink !== undefined) {
       const writer = yield* Queue.take(queue).pipe(
         Effect.flatMap((line) => sink.write(line).pipe(Effect.catch(writeFailed))),
+        Effect.andThen(reportDropped),
         Effect.forever,
         Effect.forkScoped,
       );
@@ -68,8 +80,10 @@ export const layer = Layer.unwrap(
           const now = yield* DateTime.now;
           yield* encodeLine({ time: DateTime.formatIso(now), ...decision }).pipe(
             Effect.flatMap((line) => Queue.offer(queue, `${line}\n`)),
-            Effect.flatMap((queued) => (queued ? Effect.void : writeFailed("queue full"))),
-            Effect.catch(writeFailed),
+            Effect.orElseSucceed(() => false),
+            Effect.map((queued) => {
+              if (!queued) dropped++;
+            }),
           );
         }),
       }),

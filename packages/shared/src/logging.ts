@@ -239,31 +239,48 @@ export const makeAsyncRotatingFileSink = Effect.fnUntraced(function* (
       yield* fs.rename(options.filePath, `${options.filePath}.1`);
     currentSize = 0;
   }).pipe(Effect.mapError(failure("rotate")));
+  // A full disk can leave part of a chunk, which would join the next line. Until it is cut
+  // back to the last whole chunk, nothing more is appended.
+  let torn = false;
+  const repair = Effect.suspend(() => fs.truncate(options.filePath, currentSize)).pipe(
+    Effect.catch((cause) =>
+      cause.reason._tag === "NotFound" ? Effect.void : Effect.fail(failure("write")(cause)),
+    ),
+    Effect.tap(() =>
+      Effect.sync(() => {
+        torn = false;
+      }),
+    ),
+  );
   const write = (chunk: string | Buffer) =>
     semaphore
       .withPermits(1)(
         Effect.gen(function* () {
           const buffer = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
           if (buffer.length === 0) return;
+          if (torn) yield* repair;
           if (currentSize > 0 && currentSize + buffer.length > options.maxBytes) yield* rotate;
           yield* fs.writeFile(options.filePath, buffer, { flag: "a" }).pipe(
-            // A full disk can leave part of the chunk, which would join the next line.
-            Effect.tapError(() =>
-              fs.truncate(options.filePath, currentSize).pipe(Effect.ignore({ log: "Warn" })),
-            ),
             Effect.mapError(failure("write")),
+            Effect.tapError(() => {
+              torn = true;
+              return repair.pipe(Effect.ignore({ log: "Warn" }));
+            }),
           );
           currentSize += buffer.length;
         }).pipe(
           Effect.tapError(() =>
-            readSize.pipe(
-              Effect.tap((size) =>
-                Effect.sync(() => {
-                  currentSize = size;
-                }),
-              ),
-              Effect.ignore,
-            ),
+            // A torn file keeps its last whole size, where the repair cuts it.
+            torn
+              ? Effect.void
+              : readSize.pipe(
+                  Effect.tap((size) =>
+                    Effect.sync(() => {
+                      currentSize = size;
+                    }),
+                  ),
+                  Effect.ignore,
+                ),
           ),
         ),
       )
