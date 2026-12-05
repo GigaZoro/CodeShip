@@ -473,6 +473,18 @@ export class ThreadManagementDurableRunProjectionError extends Schema.TaggedErro
   }
 }
 
+export class ThreadManagementRunNotResumedError extends Schema.TaggedError<ThreadManagementRunNotResumedError>()(
+  "ThreadManagementRunNotResumedError",
+  {
+    threadId: ThreadId,
+    runId: RunId,
+  },
+) {
+  override get message(): string {
+    return `Thread ${this.threadId} was not resumed from run ${this.runId}: it is settled, or the chat that delegated it already has its result or cancelled it.`;
+  }
+}
+
 export class ThreadManagementWorktreeRestoreError extends Schema.TaggedError<ThreadManagementWorktreeRestoreError>()(
   "ThreadManagementWorktreeRestoreError",
   {
@@ -533,6 +545,7 @@ export const ThreadManagementError = Schema.Union([
   ThreadManagementProjectionLoadError,
   ThreadManagementProjectThreadsListError,
   ThreadManagementDurableRunProjectionError,
+  ThreadManagementRunNotResumedError,
   ThreadManagementProviderInstanceDisabledError,
   ThreadManagementWorktreeRestoreError,
 ]);
@@ -1856,6 +1869,13 @@ const make = Effect.gen(function* () {
         ? (acceptedMessage.payload.runId ?? acceptedMessage.runId)
         : undefined;
     const run = projection.runs.find((candidate) => candidate.id === runId);
+    // A resume the orchestrator skipped records its notice instead of the message.
+    if (acceptedMessage === undefined && input.manualContinuationOfRunId !== undefined) {
+      return yield* new ThreadManagementRunNotResumedError({
+        threadId: input.threadId,
+        runId: input.manualContinuationOfRunId,
+      });
+    }
     const turnItem =
       projection.turnItems.find(
         (

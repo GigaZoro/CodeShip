@@ -18760,6 +18760,96 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
       }
     }),
   );
+  it.effect(
+    "tells an agent its resume of a settled chat another machine delegated did not run",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const events = yield* EventSink.EventSinkV2;
+        const threadId = ThreadId.make("recovery:settled-delegate");
+        const projectId = ProjectId.make("recovery:project:settled-delegate");
+        yield* seedProject({
+          projectId,
+          title: "Recovery project",
+          workspaceRoot: process.cwd(),
+          defaultModelSelection: modelSelection,
+          createdAt: DateTime.formatIso(yield* DateTime.now),
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("recovery:create:settled-delegate"),
+          threadId,
+          projectId,
+          title: "Delegated thread",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          linkOrigin: { sessionId: "mcp-session:upstream", label: "Upstream" },
+          delegatedFrom: {
+            environmentId: EnvironmentId.make("environment:upstream"),
+            threadId: ThreadId.make("thread:upstream"),
+            title: "upstream",
+          },
+          createdBy: "agent",
+          creationSource: "mcp",
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("recovery:message:settled-delegate"),
+          threadId,
+          messageId: MessageId.make("recovery:message:settled-delegate"),
+          text: "Work on this.",
+          attachments: [],
+          dispatchMode: { type: "defer_start" },
+          createdBy: "agent",
+          creationSource: "mcp",
+        });
+        const run = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+        const now = yield* DateTime.now;
+        yield* events.write({
+          commandId: CommandId.make("recovery:failure:settled-delegate"),
+          events: [
+            {
+              id: EventId.make("recovery:run:settled-delegate"),
+              type: "run.updated",
+              threadId,
+              occurredAt: now,
+              payload: { ...run, status: "interrupted", completedAt: now },
+            },
+          ],
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.settle",
+          commandId: CommandId.make("recovery:settle:settled-delegate"),
+          threadId,
+        });
+
+        const threadManagement = yield* ThreadManagementService.ThreadManagementService;
+        const refused = yield* threadManagement
+          .sendToThread({
+            projectId,
+            commandId: CommandId.make("recovery:doctor:settled-delegate"),
+            threadId,
+            messageId: MessageId.make("recovery:doctor:settled-delegate"),
+            text: "Continue where you left off.",
+            attachments: [],
+            mode: "auto",
+            manualContinuationOfRunId: run.id,
+            createdBy: "agent",
+            creationSource: "mcp",
+          })
+          .pipe(Effect.flip);
+
+        assert.equal(refused._tag, "ThreadManagementRunNotResumedError");
+        const after = yield* orchestrator.getThreadProjection(threadId);
+        assert.deepEqual(
+          { runs: after.runs.length, settled: after.thread.settledOverride },
+          { runs: 1, settled: "settled" },
+        );
+      }),
+  );
 });
 
 const queueResumeDisabledInstanceProjectId = ProjectId.make(

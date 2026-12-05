@@ -26,6 +26,7 @@ import {
   isAppOwnedTaskWork,
   isCompactionCommandMessage,
   isDeliveredProviderTurn,
+  isDelegatedAppThread,
   isOrchestrationV2TerminalRunStatus,
   isOrchestrationV2WorkActive,
   isProviderNativeSubagentThread,
@@ -9578,24 +9579,31 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       command.dispatchMode.targetRunId === command.manualContinuationOfRunId;
     if (command.manualContinuationOfRunId !== undefined) {
       const source = projection.runs.find((run) => run.id === command.manualContinuationOfRunId);
+      const { lineage, delegatedFrom } = projection.thread;
+      const sentByDelegator =
+        (lineage.parentThreadId !== null && command.senderThreadId === lineage.parentThreadId) ||
+        (delegatedFrom != null &&
+          command.linkedSender?.environmentId === delegatedFrom.environmentId &&
+          command.linkedSender.threadId === delegatedFrom.threadId);
       // Another agent, such as a recovery sweep or a linked machine, must not redo work the
-      // subagent's parent moved past.
-      const resumesForOtherAgent =
+      // delegating chat moved past; the skip leaves its notice and settles the chat.
+      if (
         automaticSourceRunId === undefined &&
-        projection.thread.lineage.relationshipToParent === "subagent" &&
+        isDelegatedAppThread(projection.thread) &&
         command.createdBy !== "user" &&
-        command.senderThreadId !== projection.thread.lineage.parentThreadId;
-      const abandoned =
-        resumesForOtherAgent && source !== undefined
-          ? yield* abandonedDelegateNotice(command.threadId, source, projection, events)
-          : null;
+        !sentByDelegator &&
+        source !== undefined &&
+        latestExecutedRun(projection.runs)?.id === source.id
+      ) {
+        const skipped = yield* skipStaleRecovery(command, source.id, projection, events, effects);
+        if (skipped !== null) return skipped.cancelUnsettledEffects;
+      }
       const stopped = latestRootProviderFailure(source ?? null, projection.turnItems);
       const resumesStoppedRun =
         command.dispatchMode.type === "start_immediately" &&
         (source?.status === "interrupted" || isContinuableFailure(stopped));
       if (
         source === undefined ||
-        abandoned !== null ||
         !(resumesStoppedRun || (recoversRunningRun && source.status === "running")) ||
         (recoversRunningRun && command.guestMessageId !== undefined) ||
         latestExecutedRun(projection.runs)?.id !== source.id ||

@@ -448,6 +448,7 @@ export function threadManagementFailure(error: unknown): OrchestratorMcpFailure 
       return failure("run_not_found", error.message);
     case "ThreadManagementThreadArchivedError":
     case "ThreadManagementWorktreeRestoreError":
+    case "ThreadManagementRunNotResumedError":
       return failure("thread_not_sendable", error.message);
     case "ThreadManagementNoSteerableRunError":
       return failure(
