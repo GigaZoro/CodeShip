@@ -1,3 +1,7 @@
+import {
+  isOrchestrationV2WorkActive,
+  type OrchestrationV2Subagent,
+} from "@t3tools/contracts/orchestrationV2";
 import { Effect } from "effect";
 
 /** Runs git in the reviewed checkout; null when git fails, which is never read as "unchanged". */
@@ -92,3 +96,32 @@ export const decideReviewCarry = (
 ): Effect.Effect<ReviewCarryDecision> => decide(input);
 
 const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+interface ReviewTask {
+  readonly id: string;
+  readonly origin: "provider_native" | "app_owned";
+  readonly status: OrchestrationV2Subagent["status"];
+  readonly review?: { readonly part: number; readonly head?: string | undefined } | undefined;
+}
+
+/**
+ * The reviews of the same part still running on an older HEAD once `fresh` reviews a newer one:
+ * their verdict is for a commit nobody lands, and each holds a reviewer meanwhile. Another part's
+ * reviews, and reviews whose HEAD was never read, are left alone.
+ */
+export function supersededReviews<Task extends ReviewTask>(
+  tasks: ReadonlyArray<Task>,
+  fresh: ReviewTask,
+): ReadonlyArray<Task & { readonly review: { readonly head: string } }> {
+  const head = fresh.review?.head;
+  if (head === undefined) return [];
+  return tasks.filter(
+    (task): task is Task & { readonly review: { readonly head: string } } =>
+      task.id !== fresh.id &&
+      task.origin === "app_owned" &&
+      isOrchestrationV2WorkActive(task.status) &&
+      task.review?.part === fresh.review?.part &&
+      task.review?.head !== undefined &&
+      task.review.head !== head,
+  );
+}

@@ -240,7 +240,8 @@ import {
   parseLaunchRefusal,
 } from "./delegatedLaunchRefusal.ts";
 import { probeReviewedCheckout } from "./reviewProbe.ts";
-import { decideReviewCarry } from "./reviewCarryForward.ts";
+import { decideReviewCarry, supersededReviews } from "./reviewCarryForward.ts";
+import { supersededHeadReason } from "../git/supersededHead.ts";
 import { assertTargetWithinLimits, isLiveCallerShell, threadNotFound } from "./threadAccess.ts";
 import {
   providerUsageFields,
@@ -6613,6 +6614,45 @@ const make = Effect.gen(function* () {
   // holds the gate: a wait inside it would stall the second call until the first task ended.
   const scopedDelegationGate = makeKeyedGate();
   const { admitDelegation, ...methods } = service;
+
+  /** A review of a newer HEAD stops the same part's reviews still running on an older one. */
+  const cancelSupersededReviews = Effect.fn("OrchestratorMcpService.cancelSupersededReviews")(
+    function* (scope: McpThreadInvocationScope, taskId: NodeId) {
+      const { subagents } = yield* threadManagement
+        .getThreadRecords(scope.thread.threadId, ["subagents"], {
+          omitSettledSubagents: { except: [taskId] },
+        })
+        .pipe(Effect.mapError(threadManagementFailure));
+      const fresh = subagents.find((task) => task.id === taskId);
+      if (fresh?.review?.head === undefined) return;
+      const newHead = fresh.review.head;
+      yield* Effect.forEach(
+        supersededReviews(subagents, fresh),
+        (stale) =>
+          Effect.logInfo("orchestrator-mcp.superseded-review-cancelled", {
+            taskId: stale.id,
+            supersededBy: taskId,
+            oldHead: stale.review.head,
+            newHead,
+          }).pipe(
+            Effect.andThen(
+              methods.cancelTask(scope, {
+                taskId: stale.id,
+                reason: supersededHeadReason({
+                  kind: "review",
+                  oldHead: stale.review.head,
+                  newHead,
+                  supersededBy: taskId,
+                }),
+              }),
+            ),
+            Effect.ignore({ log: true }),
+          ),
+        { discard: true },
+      );
+    },
+  );
+
   return OrchestratorMcpService.of({
     ...methods,
     delegateTask: Effect.fn("OrchestratorMcpService.delegateTask")(function* (callerScope, input) {
@@ -6636,6 +6676,11 @@ const make = Effect.gen(function* () {
                 admission,
                 restore,
               );
+          if (!admitted.existingForScopeKey && input.role === "review") {
+            yield* cancelSupersededReviews(admitted.scope, admitted.taskId).pipe(
+              Effect.ignore({ log: true }),
+            );
+          }
           // A blocking wait registers its wake upgrade only inside awaitTask, so it must not be
           // interrupted by an earlier wait; its refusal is read from the settled result.
           if (input.mode !== "wait") {

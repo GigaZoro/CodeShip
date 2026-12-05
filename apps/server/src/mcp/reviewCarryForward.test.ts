@@ -7,7 +7,7 @@ import * as NodePath from "node:path";
 import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 
-import { decideReviewCarry, type ReviewGit } from "./reviewCarryForward.ts";
+import { decideReviewCarry, type ReviewGit, supersededReviews } from "./reviewCarryForward.ts";
 
 const makeRepo = () => {
   const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "review-carry-"));
@@ -147,4 +147,44 @@ describe("decideReviewCarry", () => {
       assert.equal(decision.kind, "full");
     }),
   );
+});
+
+describe("supersededReviews", () => {
+  const oldHead = "a".repeat(40);
+  const newHead = "b".repeat(40);
+  const review = (
+    id: string,
+    head: string | undefined,
+    overrides: { readonly part?: number; readonly status?: "running" | "completed" } = {},
+  ) => ({
+    id,
+    origin: "app_owned" as const,
+    status: overrides.status ?? ("running" as const),
+    review: { part: overrides.part ?? 1, round: 1, ...(head === undefined ? {} : { head }) },
+  });
+
+  it("picks the same part's running reviews of an older HEAD once a newer HEAD is reviewed", () => {
+    const fresh = review("fresh", newHead);
+    const stale = review("stale", oldHead);
+    const tasks = [
+      stale,
+      fresh,
+      review("same-head", newHead),
+      review("finished", oldHead, { status: "completed" }),
+      review("other-part", oldHead, { part: 2 }),
+      review("head-unread", undefined),
+      { id: "not-a-review", origin: "app_owned" as const, status: "running" as const },
+    ];
+
+    assert.deepStrictEqual(
+      supersededReviews(tasks, fresh).map((task) => task.id),
+      ["stale"],
+    );
+  });
+
+  it("picks nothing when the new review's HEAD was never read", () => {
+    const tasks = [review("stale", oldHead), review("fresh", undefined)];
+
+    assert.deepStrictEqual(supersededReviews(tasks, tasks[1]!), []);
+  });
 });

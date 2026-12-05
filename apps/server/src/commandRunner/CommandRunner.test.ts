@@ -1087,6 +1087,46 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
   );
 
   it.effect.skipIf(isWindowsHost)(
+    "cancels a check still running on an older HEAD once the same check starts on a newer one",
+    () =>
+      Effect.gen(function* () {
+        const chat = yield* liveChat("command-superseded-head");
+        const git = (...args: ReadonlyArray<string>) =>
+          NodeChildProcess.execFileSync(
+            "git",
+            ["-c", "user.name=Test", "-c", "user.email=test@example.test", ...args],
+            { cwd: chat.workspace, encoding: "utf8" },
+          ).trim();
+        git("init", "-q");
+        git("commit", "-q", "--allow-empty", "-m", "first");
+        const oldHead = git("rev-parse", "HEAD");
+        const check = `${WAIT_FOR_GO} || vp test`;
+        const otherCheck = `${WAIT_FOR_GO} || vp run typecheck`;
+        yield* withServer((runner) =>
+          Effect.gen(function* () {
+            const stale = yield* runner.run(callerOf(chat.threadId), keyed({ command: check }));
+            const unrelated = yield* runner.run(
+              callerOf(chat.threadId),
+              keyed({ command: otherCheck }),
+            );
+            git("commit", "-q", "--allow-empty", "-m", "second");
+            const newHead = git("rev-parse", "HEAD");
+            const fresh = yield* runner.run(callerOf(chat.threadId), keyed({ command: check }));
+            yield* nextWake(chat.threadId);
+            const cancelled = yield* taskOf(chat.threadId, stale.taskId);
+            assert.equal(cancelled?.status, "cancelled");
+            assert.include(
+              cancelled?.result ?? "",
+              `Reason: Superseded: HEAD moved from ${oldHead.slice(0, 12)} to ${newHead.slice(0, 12)}, and task ${fresh.taskId} runs this check on the new HEAD.`,
+            );
+            assert.equal((yield* taskOf(chat.threadId, unrelated.taskId))?.status, "running");
+            assert.equal((yield* taskOf(chat.threadId, fresh.taskId))?.status, "running");
+          }),
+        );
+      }),
+  );
+
+  it.effect.skipIf(isWindowsHost)(
     "delivers an end that came while no server was running and bounds a pre-upgrade log",
     () =>
       Effect.gen(function* () {

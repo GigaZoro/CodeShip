@@ -11103,6 +11103,120 @@ describe("OrchestratorMcpService provider resolution", () => {
       }),
   );
 
+  it.effect(
+    "a review of a newer HEAD stops the same part's review still running on an older one",
+    () =>
+      Effect.gen(function* () {
+        const oldHead = "a".repeat(40);
+        const newHead = "b".repeat(40);
+        const staleId = NodeId.make("node:mcp-superseded-review");
+        const staleChildId = ThreadId.make("thread:mcp-superseded-review-child");
+        const commands: Array<OrchestrationV2ServerCommand> = [];
+        const reviewTask = (id: NodeId, child: ThreadId, head: string) => ({
+          id,
+          threadId: parentThreadId,
+          origin: "app_owned",
+          childThreadId: child,
+          providerInstanceId: codexInstanceId,
+          model: "gpt-5.4",
+          status: "running",
+          result: null,
+          completionDelivery: { state: "pending" },
+          review: { part: 1, round: 1, head },
+        });
+        const stale = reviewTask(staleId, staleChildId, oldHead);
+        const fresh = reviewTask(taskId, childThreadId, newHead);
+        const parent = () =>
+          parentProjection(
+            commands.some((command) => command.type === "delegated_task.request")
+              ? [stale, fresh]
+              : [stale],
+          );
+        const staleChild = {
+          ...childProjection,
+          thread: { id: staleChildId, title: "Old review" },
+          runs: [{ id: RunId.make("run:mcp-superseded-review"), ordinal: 1, status: "running" }],
+        } as unknown as OrchestrationV2ThreadProjection;
+        const dependencies = Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            getThreadEventSequence: () => Effect.succeed(0),
+            hasReceipt: () => Effect.succeed(false),
+            assertProviderInstanceEnabled: () => Effect.void,
+            isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+            getThreadRecords: (threadId) =>
+              Effect.succeed(
+                threadId === parentThreadId
+                  ? parent()
+                  : threadId === staleChildId
+                    ? staleChild
+                    : childProjection,
+              ),
+            getThreadShell: (threadId) => Effect.succeed(liveThreadShell(threadId)),
+            listAppOwnedChildThreadIds: () => Effect.succeed([]),
+            delegatedTaskResultPending: () => Effect.succeed(false),
+            stopDelegatedTasks: () => Effect.void,
+            cancelDelegatedTask: ({ command }) => Effect.sync(() => void commands.push(command)),
+            dispatch: (command) =>
+              Effect.sync(() => {
+                commands.push(command);
+                return {
+                  sequence: 1,
+                  storedEvents:
+                    command.type === "delegated_task.request"
+                      ? [{ event: { type: "subagent.updated", payload: fresh } }]
+                      : [],
+                } as never;
+              }),
+          }),
+          ServerSettings.layerTest(),
+          providerRegistryLayer([
+            providerSnapshot({
+              instanceId: codexInstanceId,
+              driver: ProviderDriverKind.make("codex"),
+            }),
+          ]),
+          adapterRegistryLayer([codexInstanceId]),
+          Layer.mock(ProjectService.ProjectService)({
+            getById: () => Effect.succeedSome({ id: projectId, workspaceRoot: "/work" } as never),
+          }),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+          Layer.mock(CommandRunner.CommandRunner)({}),
+          Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+        );
+        const layer = layerOrchestratorServiceWithGit({
+          execute: ({ args }) =>
+            args.join(" ") === "rev-parse HEAD"
+              ? Effect.succeed({ exitCode: 0, stdout: `${newHead}\n`, stderr: "" } as never)
+              : Effect.die(`Unexpected git args: ${args.join(" ")}`),
+        }).pipe(Layer.provide(dependencies));
+
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          yield* service.delegateTask(scope, {
+            task: "Review the diff.",
+            role: "review",
+            mode: "async",
+            clientRequestId: "review-new-head",
+          });
+        }).pipe(Effect.provide(layer));
+
+        const stops = commands.flatMap((command) =>
+          command.type === "thread.stop"
+            ? [{ threadId: command.threadId, reason: command.reason }]
+            : [],
+        );
+        assert.deepStrictEqual(stops, [
+          {
+            threadId: staleChildId,
+            reason: `Stopped by an agent: Superseded: HEAD moved from ${oldHead.slice(0, 12)} to ${newHead.slice(0, 12)}, and task ${taskId} runs this review on the new HEAD.`,
+          },
+        ]);
+      }),
+  );
+
   describe("resolveRuntimeMode", () => {
     const muse = {
       modelSelection: { instanceId: ProviderInstanceId.make("muse"), model: "muse-model" },

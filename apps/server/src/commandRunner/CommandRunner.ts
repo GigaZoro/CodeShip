@@ -62,6 +62,7 @@ import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ServerConfig from "../config.ts";
+import { supersededHeadReason } from "../git/supersededHead.ts";
 import type * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
@@ -2743,6 +2744,57 @@ const make = Effect.gen(function* () {
     fs.makeDirectory(path.join(directory, LAUNCH_PENDING), { recursive: true });
 
   /**
+   * A check rerun on a newer HEAD of its checkout ends the same check its thread still runs on an
+   * older one: that result answers for a commit nobody lands, and it holds a check slot meanwhile.
+   * Landings and other commands are left alone, since stopping one midway can leave half its work.
+   */
+  const cancelSupersededChecks = Effect.fn("CommandRunner.cancelSupersededChecks")(function* (
+    row: CommandRunRow,
+  ) {
+    const head = row.head_commit;
+    if (row.worktree === null || head === null || !isCheckOrTestCommand(row.command)) return;
+    const stale = [...watched.values()].filter(
+      (other) =>
+        other.task_id !== row.task_id &&
+        other.thread_id === row.thread_id &&
+        other.status === "running" &&
+        other.reported_at === null &&
+        other.worktree === row.worktree &&
+        other.cwd === row.cwd &&
+        other.command === row.command &&
+        other.head_commit !== null &&
+        other.head_commit !== head,
+    );
+    yield* Effect.forEach(
+      stale,
+      (other) =>
+        Effect.logInfo("command-runner.superseded-check-cancelled", {
+          taskId: other.task_id,
+          supersededBy: row.task_id,
+          oldHead: other.head_commit,
+          newHead: head,
+        }).pipe(
+          Effect.andThen(
+            cancel({
+              parentThreadId: ThreadId.make(other.thread_id),
+              taskId: NodeId.make(other.task_id),
+              reason: supersededHeadReason({
+                kind: "check",
+                oldHead: other.head_commit!,
+                newHead: head,
+                supersededBy: row.task_id,
+              }),
+            }),
+          ),
+          Effect.ignore({ log: true }),
+          // The cancel waits for the stop's report; the new check does not wait for it.
+          (cancelling) => Effect.forkIn(cancelling, serviceScope, { startImmediately: true }),
+        ),
+      { discard: true },
+    );
+  });
+
+  /**
    * Launches a command recorded and watched as running behind its open gate, outside the lock so
    * a cancel can close the gate meanwhile, then records what the launch gave. A launch that fails
    * or was stopped is checked at once, which reports it.
@@ -2771,6 +2823,7 @@ const make = Effect.gen(function* () {
             Effect.logWarning("command-runner.checkout-save-failed", { taskId, cause }),
           ),
         );
+      yield* cancelSupersededChecks({ ...row, ...checkout });
       const launched = yield* launch(row, commandEnv).pipe(
         Effect.catchCause((cause) => {
           const error = Cause.squash(cause);
