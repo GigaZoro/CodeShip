@@ -2977,7 +2977,7 @@ effectIt.live.each([
         // Both refs exist. An old projection cannot authorize the differently named checkout.
         const hold = yield* Effect.flip(queueRelease);
         expect(hold).toMatchObject({
-          detail: "Only the root of the exact checkout family can release its current run.",
+          detail: "Only the owner of the exact checkout family can release its current run.",
         });
         expect(yield* fs.exists(file)).toBe(false);
         const update = yield* decodeCommand({

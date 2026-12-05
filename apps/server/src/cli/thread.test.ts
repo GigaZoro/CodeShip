@@ -320,9 +320,15 @@ const releaseCliFixture = Effect.gen(function* () {
     CREATE TABLE orchestration_v2_projection_runs (
       thread_id TEXT, run_id TEXT, ordinal INTEGER);
   `);
-  const bind = (id: string, spelling: string, parentId: string | null = null, archived = false) => {
+  const bind = (
+    id: string,
+    spelling: string,
+    parentId: string | null = null,
+    archived = false,
+    rootId = parentId ?? id,
+  ) => {
     const lineage = {
-      rootThreadId: parentId ?? id,
+      rootThreadId: rootId,
       parentThreadId: parentId,
       relationshipToParent: parentId === null ? null : "subagent",
     };
@@ -414,6 +420,27 @@ it.live("release-worktree binds every owner across aliased checkout parents", ()
     assert.deepStrictEqual(yield* request, approved);
     yield* issue("root", ownerCheckout);
     assert.isUndefined((yield* request).family);
+  }).pipe(Effect.provide(releaseCliLayer), Effect.scoped),
+);
+
+it.live("release-worktree lets an isolated delegate release the checkout its reviewers share", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const { checkout, bind, release, requestFile, request } = yield* releaseCliFixture;
+    // The delegating chat works in another checkout, so the delegate heads this one.
+    bind("delegate", checkout, "root");
+    bind("reviewer", checkout, "delegate", false, "root");
+
+    assert.instanceOf(yield* Effect.flip(release("reviewer", checkout)), GitCommandError);
+    assert.isFalse(yield* fs.exists(requestFile));
+    yield* release("delegate", checkout, "--no-save-ignored");
+    const queued = yield* request;
+    assert.strictEqual(queued.threadId, "delegate");
+    assert.strictEqual(queued.runId, "delegate-run");
+    assert.deepStrictEqual(
+      queued.family?.map((member) => member.threadId),
+      ["delegate", "reviewer"],
+    );
   }).pipe(Effect.provide(releaseCliLayer), Effect.scoped),
 );
 
