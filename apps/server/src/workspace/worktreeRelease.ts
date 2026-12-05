@@ -280,6 +280,7 @@ export const releasedWorktree = Effect.fn("WorktreeRelease.readReceipt")(functio
       } else {
         // Forks copy the source checkout. Roots, paths or branches alone can also belong to strangers.
         const members = new Map(request.family.map((member) => [member.threadId, member]));
+        const familyRoot = members.get(request.threadId)?.lineage.rootThreadId;
         const seen = new Set<ThreadId>();
         let current: RestoreThread | null = thread;
         while (current && !seen.has(current.id) && current.projectId === thread.projectId) {
@@ -290,7 +291,7 @@ export const releasedWorktree = Effect.fn("WorktreeRelease.readReceipt")(functio
           if (
             parentThreadId === null ||
             (relationshipToParent !== "fork" && relationshipToParent !== "subagent") ||
-            rootThreadId !== request.threadId ||
+            rootThreadId !== familyRoot ||
             current.branch !== request.branch ||
             current.worktreePath === null ||
             (yield* releaseReceiptPath(current.worktreePath)) !== canonical
@@ -1098,16 +1099,15 @@ const observeFamily = Effect.fn("WorktreeRelease.observeFamily")(function* (
     return yield* hold("A thread sharing this checkout has no run to release.");
   const family = yield* Effect.forEach(rows, (row) => decodeReleaseMemberRow(row));
   const owner = worktreeOwner(family.map((member) => ({ ...member, id: member.threadId })));
+  // An isolated delegate heads its own checkout: its parent is outside the family.
   if (
     !owner ||
     owner.id !== threadId ||
-    owner.lineage.parentThreadId !== null ||
-    owner.lineage.rootThreadId !== owner.id ||
     owner.runId !== runId ||
     family.some((member) => member.projectId !== owner.projectId) ||
     rows.some((row) => row.branch !== branch)
   ) {
-    return yield* hold("Only the root of the exact checkout family can release its current run.");
+    return yield* hold("Only the owner of the exact checkout family can release its current run.");
   }
   return family;
 });

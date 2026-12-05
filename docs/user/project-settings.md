@@ -701,8 +701,9 @@ the delivered commits.
 t3 thread release-worktree "$thread_id" --run "$run_id" --worktree "$checkout" --durable-ref refs/remotes/origin/main
 ```
 
-When a root chat shares the exact checkout and branch with its subagents or side chats, pass
-the root chat's IDs. The command records each member and its current run. The root must
+When a chat shares the exact checkout and branch with its subagents or side chats, pass
+that chat's IDs. It owns the checkout even if it is itself a subagent that works apart from
+its parent. The command records each member and its current run. The owner must
 settle after the work finishes. A parent must receive each delegate's result in a
 completed run. An unfinished run or an outstanding delivery keeps the checkout.
 For an older acknowledgement, CodeShip can verify the full result in the original
@@ -725,7 +726,7 @@ CodeShip recorded that metadata. Add `--save-ignored` to preserve every ignored 
 
 Backups require hard-link support and a T3 home on the checkout's filesystem. Run
 `t3 thread backups <thread-id>` on the server machine to find the original paths and
-retained file allocation for each release. For a shared checkout, use the root thread ID that
+retained file allocation for each release. For a shared checkout, use the owner's thread ID that
 queued the release. Use `--json` for scripting or omit the thread ID to list all backups,
 including older folders whose release receipt is missing.
 Retained allocation measures file data in the backup. It does not measure disk space freed.
