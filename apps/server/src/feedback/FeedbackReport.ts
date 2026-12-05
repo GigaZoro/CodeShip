@@ -159,6 +159,7 @@ export const T3_CLI_COMMANDS: ReadonlyArray<string> = [
   "t3 thread send",
   "t3 thread show",
   "t3 thread release-worktree",
+  "t3 thread release-queue",
   "t3 thread backups",
   "t3 feedback",
   "t3 feedback list",

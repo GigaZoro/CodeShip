@@ -4,6 +4,7 @@ import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import { Command, Flag, GlobalFlag, Prompt } from "effect/cli";
 
 import { isProcessAlive } from "@t3tools/shared/processProbe";
@@ -11,6 +12,10 @@ import * as BootService from "../cloud/bootService.ts";
 import * as DatabaseMaintenance from "../persistence/DatabaseMaintenance.ts";
 import * as ServerOwnership from "../serverOwnership.ts";
 import { readPersistedServerRuntimeState } from "../serverRuntimeState.ts";
+import {
+  readWorktreeReleaseQueueHealth,
+  summarizeWorktreeReleaseQueue,
+} from "../workspace/worktreeRelease.ts";
 import { projectLocationFlags, resolveCliAuthConfig } from "./config.ts";
 import * as CliService from "./service.ts";
 
@@ -77,6 +82,21 @@ export const runDoctor = Effect.fn("runDoctor")(function* (
   const status = yield* maintenance.inspect(paths.dbPath);
   yield* Console.log(
     `Database: ${formatBytes(status.databaseBytes)}, ${formatBytes(status.reclaimableBytes)} free, about ${formatBytes(status.fragmentedBytes)} fragmented.`,
+  );
+  const path = yield* Path.Path;
+  yield* readWorktreeReleaseQueueHealth(path.dirname(paths.dbPath)).pipe(
+    Effect.map(summarizeWorktreeReleaseQueue),
+    Effect.flatMap(({ pendingCount, staleCount, oldestPendingAgeMs }) => {
+      const age =
+        oldestPendingAgeMs === null
+          ? "none"
+          : `${Math.floor(oldestPendingAgeMs / 3_600_000)} hours`;
+      const summary = `Worktree releases: ${pendingCount} pending, ${staleCount} stale, oldest pending ${age}.`;
+      return staleCount > 0
+        ? Console.warn(summary + " Run `t3 thread release-queue` to see each hold and its reason.")
+        : Console.log(summary);
+    }),
+    Effect.catch((error) => Console.warn("Could not inspect the worktree release queue.", error)),
   );
   const legacyRecords = status.legacyOnlyRecords;
   if (status.legacyDatabaseBytes !== null) {

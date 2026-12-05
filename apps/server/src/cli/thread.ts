@@ -33,7 +33,11 @@ import { Argument, Command, Flag, GlobalFlag } from "effect/cli";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
-import { listWorktreeBackups, queueWorktreeRelease } from "../workspace/worktreeRelease.ts";
+import {
+  listWorktreeBackups,
+  queueWorktreeRelease,
+  readWorktreeReleaseQueueHealth,
+} from "../workspace/worktreeRelease.ts";
 import * as ServerConfig from "../config.ts";
 import { mcpToolSession, type McpToolSession } from "../mcp/AcpMcpStdioBridge.ts";
 import { expandHomePath } from "../os-jank.ts";
@@ -1161,6 +1165,29 @@ const releaseWorktreeCommand = Command.make("release-worktree", {
   ),
 );
 
+const worktreeReleaseStatusCommand = Command.make("release-queue", {
+  ...projectLocationFlags,
+  json: jsonFlag,
+}).pipe(
+  Command.withDescription("Show pending worktree releases, hold reasons, and stale requests."),
+  Command.withHandler(
+    Effect.fn("cli.thread.releaseQueue")(function* (flags) {
+      const config = yield* resolveCliAuthConfig(flags, yield* GlobalFlag.LogLevel, {
+        quietLogs: flags.json,
+      });
+      const pending = yield* readWorktreeReleaseQueueHealth(config.stateDir);
+      if (flags.json) return yield* printJson(pending);
+      if (pending.length === 0) return yield* Console.log("No pending worktree releases.");
+      for (const entry of pending) {
+        yield* Console.log(
+          `${entry.stale ? "[stale] " : ""}Queued at ${entry.queuedAt}  ${entry.worktreePath ?? entry.file}`,
+        );
+        yield* Console.log(`  ${entry.reason}`);
+      }
+    }),
+  ),
+);
+
 const worktreeBackupsCommand = Command.make("backups", {
   ...projectLocationFlags,
   thread: threadArgument.pipe(Argument.optional),
@@ -1201,6 +1228,7 @@ export const threadCommand = Command.make("thread").pipe(
     threadSendCommand,
     threadShowCommand,
     releaseWorktreeCommand,
+    worktreeReleaseStatusCommand,
     worktreeBackupsCommand,
   ]),
 );

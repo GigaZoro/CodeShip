@@ -59,7 +59,11 @@ import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as ServerConfig from "./config.ts";
 import * as SqlitePersistence from "./persistence/Sqlite.ts";
 import { withWorkspaceProcessStart } from "./workspace/workspaceLease.ts";
-import { queueWorktreeRelease, recoverInterruptedWorktree } from "./workspace/worktreeRelease.ts";
+import {
+  queueWorktreeRelease,
+  readWorktreeReleaseQueueHealth,
+  recoverInterruptedWorktree,
+} from "./workspace/worktreeRelease.ts";
 import {
   decodeReleaseRequest,
   encodeRequest,
@@ -3771,12 +3775,19 @@ it.live("releases the bound family only after every member settles and delivers"
       yield* recordParentRead;
       for (const changed of [
         { ...child, status: "failed" as const },
-        { ...child, latestRunId: RunId.make("another-run") },
+        { ...child, latestRunId: RunId.make("another-run"), latestUserMessageAt: at(0) },
         { ...child, settledAt: null },
       ]) {
         fixture.setThreads([owner, changed]);
         expect((yield* fixture.service.runNow).entries[0]?.outcome).toBe("kept");
       }
+      fixture.setThreads([owner, { ...child, latestRunId: RunId.make("another-run") }]);
+      expect((yield* fixture.service.runNow).entries[0]).toMatchObject({
+        outcome: "kept",
+        reason: "Superseded by finished run another-run",
+      });
+      expect(yield* fixture.fs.exists(file)).toBe(true);
+      expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
       fixture.setThreads([
         owner,
         child,
@@ -4146,9 +4157,16 @@ it.live("retains worktree-only history and rejects a release overtaken by a foll
         durableRef: "refs/heads/main",
         alsoDurable: [archive],
       });
-      fixture.setThreads([{ ...owner, latestRunId: RunId.make("follow-up") }]);
+      fixture.setThreads([
+        {
+          ...owner,
+          latestRunId: RunId.make("follow-up"),
+          status: "running",
+          latestRunCompletedAt: null,
+        },
+      ]);
       expect((yield* fixture.service.runNow).entries[0]?.reason).toBe(
-        "Requested run has unfinished work or was superseded",
+        "Thread is running or has pending work",
       );
       fixture.setThreads([owner]);
       const privateRef = "refs/worktree/review";
@@ -6357,6 +6375,383 @@ it.live.each(["new receipt", "legacy receipt"] as const)(
         expect(yield* fixture.fs.exists(fixture.worktree)).toBe(false);
       }),
     ),
+);
+
+it.live.each([
+  "queued",
+  "claimed",
+  "published",
+  "duplicate next to claim",
+  "duplicate next to receipt",
+  "later run retry with saved ignored files",
+  "deleted owner",
+  "rebound owner",
+  "recreated from claim",
+  "missing claim inside a task folder",
+  "missing request beside a sibling checkout",
+] as const)("records a queued release when Git already removed the checkout (%s)", (stage) =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      const fixture = yield* cleanupFixture(undefined, true);
+      fixture.disable();
+      const runId = RunId.make("finished");
+      const owner = shell({
+        branch: "feature",
+        worktreePath: fixture.worktree,
+        status: "completed",
+        latestRunId: runId,
+        latestRunCompletedAt: at(-DAY_MS),
+      });
+      fixture.setThreads([owner]);
+      const { file } = yield* queueWorktreeRelease({
+        stateDir: fixture.config.stateDir,
+        threadId: owner.id,
+        runId,
+        worktreePath: fixture.worktree,
+        durableRef: "refs/heads/main",
+      });
+      const contents = yield* fixture.fs.readFileString(file);
+      let taskFolderRemovals = 0;
+      const sibling = NodePath.join(NodePath.dirname(fixture.worktree), "sibling");
+      let savedFile: string | undefined;
+      if (stage === "later run retry with saved ignored files") {
+        yield* fixture.fs.link(file, file + ".released");
+        const laterRunId = RunId.make("later-run");
+        fixture.setThreads([{ ...owner, latestRunId: laterRunId }]);
+        const ignored = NodePath.join(fixture.worktree, "node_modules");
+        yield* fixture.fs.makeDirectory(ignored);
+        yield* fixture.fs.writeFileString(NodePath.join(ignored, "retained.txt"), "keep");
+        const retry = yield* queueWorktreeRelease({
+          stateDir: fixture.config.stateDir,
+          threadId: owner.id,
+          runId: laterRunId,
+          worktreePath: fixture.worktree,
+          durableRef: "refs/heads/main",
+          saveIgnored: true,
+        });
+        savedFile = NodePath.join(retry.savedFiles!, "node_modules", "retained.txt");
+        expect(yield* fixture.fs.readFileString(file)).not.toBe(contents);
+      }
+      yield* fixture.command(fixture.repo, [
+        "worktree",
+        "remove",
+        ...(savedFile ? ["--force"] : []),
+        "--",
+        fixture.worktree,
+      ]);
+      if (
+        [
+          "claimed",
+          "published",
+          "recreated from claim",
+          "rebound owner",
+          "missing claim inside a task folder",
+        ].includes(stage)
+      )
+        yield* fixture.fs.rename(file, file + ".reconciling");
+      if (stage === "missing request beside a sibling checkout")
+        yield* fixture.command(fixture.repo, ["worktree", "add", "-b", "sibling", sibling]);
+      if (
+        stage === "missing claim inside a task folder" ||
+        stage === "missing request beside a sibling checkout"
+      )
+        fixture.setTaskFolders({
+          find: () =>
+            Effect.succeed({
+              root: NodePath.dirname(fixture.worktree),
+              projectId: ProjectId.make("project-1"),
+              projectRoot: fixture.repo,
+              anchor: fixture.repo,
+              projectPath: fixture.worktree,
+              projectIsWorktree: true,
+              repositories: [],
+            }),
+          remove: () =>
+            Effect.sync(() => {
+              taskFolderRemovals++;
+              return { removed: [], kept: [] };
+            }),
+        });
+      if (stage === "published") yield* fixture.fs.link(file + ".reconciling", file + ".released");
+      if (stage === "duplicate next to claim") yield* fixture.fs.link(file, file + ".releasing");
+      if (stage === "duplicate next to receipt") yield* fixture.fs.link(file, file + ".released");
+      if (stage === "deleted owner") {
+        fixture.setDeletedThreads([{ ...owner, deletedAt: at(0) }]);
+        fixture.setThreads([]);
+      }
+      if (stage === "rebound owner")
+        fixture.setThreads([{ ...owner, worktreePath: fixture.worktree + "-replacement" }]);
+      if (stage === "recreated from claim") yield* fixture.fs.makeDirectory(fixture.worktree);
+      if (stage === "duplicate next to claim") yield* fixture.service.runNow;
+      const report = yield* fixture.service.runNow;
+      if (stage === "missing request beside a sibling checkout") {
+        expect(taskFolderRemovals).toBe(0);
+        expect(yield* fixture.fs.exists(sibling)).toBe(true);
+      }
+      const awaitingWithdrawal = [
+        "duplicate next to claim",
+        "duplicate next to receipt",
+        "later run retry with saved ignored files",
+        "deleted owner",
+      ].includes(stage);
+      expect(yield* fixture.fs.exists(file), report.entries[0]?.reason).toBe(awaitingWithdrawal);
+      if (stage === "rebound owner")
+        expect(report.entries).toContainEqual(
+          expect.objectContaining({
+            outcome: "kept",
+            reason:
+              "Withdrew release request because the checkout path is gone and no thread owns it",
+          }),
+        );
+      expect(yield* fixture.fs.exists(file + ".reconciling"), report.entries[0]?.reason).toBe(
+        stage === "recreated from claim",
+      );
+      expect(yield* fixture.fs.exists(file + ".releasing"), report.entries[0]?.reason).toBe(false);
+      if (stage === "recreated from claim")
+        expect(yield* fixture.fs.readFileString(file + ".reconciling")).toBe(contents);
+      if (["deleted owner", "rebound owner", "recreated from claim"].includes(stage))
+        expect(yield* fixture.fs.exists(file + ".released")).toBe(false);
+      else expect(yield* fixture.fs.readFileString(file + ".released")).toBe(contents);
+      if (savedFile) expect(yield* fixture.fs.readFileString(savedFile)).toBe("keep");
+    }),
+  ),
+);
+
+it.live("records the durable ref hold and stale age for a missing checkout", () =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      const fixture = yield* cleanupFixture(undefined, true);
+      fixture.disable();
+      const runId = RunId.make("finished");
+      const owner = shell({
+        branch: "feature",
+        worktreePath: fixture.worktree,
+        status: "completed",
+        latestRunId: runId,
+        latestRunCompletedAt: at(-DAY_MS),
+      });
+      fixture.setThreads([owner]);
+      const ref = "refs/remotes/review/feature";
+      yield* fixture.command(fixture.repo, ["update-ref", ref, "feature"]);
+      const { file } = yield* queueWorktreeRelease({
+        stateDir: fixture.config.stateDir,
+        threadId: owner.id,
+        runId,
+        worktreePath: fixture.worktree,
+        durableRef: ref,
+      });
+      const old = DateTime.toEpochMillis(at(-2 * DAY_MS)) / 1000;
+      yield* Effect.promise(() => NodeFSP.utimes(file, old, old));
+      yield* fixture.command(fixture.repo, ["worktree", "remove", "--", fixture.worktree]);
+      yield* fixture.command(fixture.repo, ["update-ref", "-d", ref]);
+      const held = yield* fixture.service.runNow;
+      expect(yield* fixture.fs.exists(file)).toBe(true);
+      expect(yield* fixture.fs.exists(file + ".released")).toBe(false);
+      expect(yield* readWorktreeReleaseQueueHealth(fixture.config.stateDir)).toMatchObject([
+        { worktreePath: fixture.worktree, reason: "Durable ref is unavailable", stale: true },
+      ]);
+      expect(held.worktreeReleaseQueue).toMatchObject({ pendingCount: 1, staleCount: 1 });
+      expect(held.worktreeReleaseQueue?.oldestPendingAgeMs).toBeGreaterThanOrEqual(DAY_MS);
+      yield* fixture.command(fixture.repo, ["update-ref", ref, "feature"]);
+      const recovered = yield* fixture.service.runNow;
+      expect(yield* fixture.fs.exists(file + ".released"), recovered.entries[0]?.reason).toBe(true);
+      expect(yield* readWorktreeReleaseQueueHealth(fixture.config.stateDir)).toEqual([]);
+    }),
+  ),
+);
+
+it.live.each([
+  "branch changed",
+  "run superseded",
+  "checkout recreated",
+  "replacement published during claim",
+  "receipt exists",
+  "deletion cleanup disabled",
+] as const)("holds a missing checkout release when its %s", (scenario) =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      let pending: string | undefined;
+      let checkout: string | undefined;
+      let replacement: string | undefined;
+      const fixture = yield* cleanupFixture(undefined, true).pipe(
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fs,
+          rename: (from, to) => {
+            const cwd = checkout;
+            const contents = replacement;
+            if (from === pending && cwd && contents !== undefined) {
+              const staged = from + ".publisher";
+              return fs
+                .makeDirectory(cwd)
+                .pipe(
+                  Effect.andThen(fs.writeFileString(staged, contents)),
+                  Effect.andThen(fs.rename(staged, from)),
+                  Effect.andThen(fs.rename(from, to)),
+                );
+            }
+            return scenario === "checkout recreated" && from === pending && cwd
+              ? fs.makeDirectory(cwd).pipe(Effect.andThen(fs.rename(from, to)))
+              : fs.rename(from, to);
+          },
+        }),
+      );
+      fixture.disable();
+      const runId = RunId.make("finished");
+      const owner = shell({
+        status: "completed",
+        branch: "feature",
+        worktreePath: fixture.worktree,
+        latestRunId: runId,
+        latestRunCompletedAt: at(-DAY_MS),
+      });
+      fixture.setThreads([owner]);
+      const { file } = yield* queueWorktreeRelease({
+        stateDir: fixture.config.stateDir,
+        threadId: owner.id,
+        runId,
+        worktreePath: fixture.worktree,
+        durableRef: "refs/heads/main",
+      });
+      if (scenario === "deletion cleanup disabled") {
+        fixture.setDeletedThreads([{ ...owner, deletedAt: at(0) }]);
+        fixture.setThreads([]);
+      } else {
+        yield* fixture.command(fixture.repo, ["worktree", "remove", "--", fixture.worktree]);
+      }
+      pending = file;
+      checkout = fixture.worktree;
+      const completed = file + ".released";
+      const current = yield* decodeReleaseRequest(yield* fixture.fs.readFileString(file));
+      if (scenario === "replacement published during claim")
+        replacement = yield* encodeRequest({ ...current, runId: RunId.make("publisher-retry") });
+      const olderReceipt = yield* encodeRequest({
+        ...current,
+        identity: "other checkout identity",
+      });
+      if (scenario === "receipt exists") yield* fixture.fs.writeFileString(completed, olderReceipt);
+      if (scenario === "branch changed") fixture.setThreads([{ ...owner, branch: "renamed" }]);
+      if (scenario === "run superseded")
+        fixture.setThreads([{ ...owner, latestRunId: RunId.make("later-run") }]);
+      const report = yield* fixture.service.runNow;
+      if (scenario === "replacement published during claim") {
+        expect(report.entries[0]?.reason).toBe("Owner withdrew or replaced the release request");
+        yield* fixture.service.runNow;
+        expect(yield* fixture.fs.readFileString(file + ".reconciling")).toBe(replacement);
+        expect(yield* readWorktreeReleaseQueueHealth(fixture.config.stateDir)).toMatchObject([
+          {
+            reason:
+              "Checkout exists; re-release from its owner to replace the unverified reconciliation claim",
+          },
+        ]);
+        expect(yield* fixture.fs.exists(completed)).toBe(false);
+        return;
+      }
+      if (scenario === "run superseded") {
+        expect(report.entries[0]).toMatchObject({
+          outcome: "kept",
+          reason: "Superseded by finished run later-run",
+        });
+        expect(yield* fixture.fs.exists(file)).toBe(true);
+        expect(yield* fixture.fs.exists(completed)).toBe(false);
+        return;
+      }
+      if (scenario === "receipt exists")
+        expect(yield* fixture.fs.readFileString(completed)).toBe(olderReceipt);
+      else expect(yield* fixture.fs.exists(completed)).toBe(false);
+      const reason = {
+        "branch changed": "Checkout does not have the requested sole owner",
+        "run superseded": "Requested run has unfinished work or was superseded",
+        "checkout recreated": "Checkout path reappeared during removal",
+        "receipt exists": "Existing release receipt describes a different checkout",
+        "deletion cleanup disabled": "Worktree cleanup on thread deletion is disabled",
+      }[scenario];
+      expect(yield* readWorktreeReleaseQueueHealth(fixture.config.stateDir)).toMatchObject([
+        { reason },
+      ]);
+    }),
+  ),
+);
+
+it.live.each([
+  "unmatched present",
+  "unmatched missing project",
+  "live missing project",
+  "shared checkout",
+] as const)("reports an actionable worktree release hold (%s)", (scenario) =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      const fixture = yield* cleanupFixture(undefined, true);
+      fixture.disable();
+      const runId = RunId.make("finished");
+      const root = shell({
+        title: "Root owner",
+        status: "completed",
+        branch: "feature",
+        worktreePath: fixture.worktree,
+        latestRunId: runId,
+        latestRunCompletedAt: at(-DAY_MS),
+      });
+      const child = {
+        ...root,
+        id: ThreadId.make("child-release"),
+        title: "Child owner",
+        lineage: {
+          ...root.lineage,
+          parentThreadId: root.id,
+          relationshipToParent: "subagent" as const,
+        },
+      };
+      const owner = scenario === "shared checkout" ? child : root;
+      fixture.setThreads([owner]);
+      const { file } = yield* queueWorktreeRelease({
+        stateDir: fixture.config.stateDir,
+        threadId: owner.id,
+        runId,
+        worktreePath: fixture.worktree,
+        durableRef: "refs/heads/main",
+      });
+      if (scenario === "shared checkout") fixture.setThreads([root, child]);
+      if (scenario.startsWith("unmatched"))
+        fixture.setThreads([{ ...owner, worktreePath: fixture.worktree + "-replacement" }]);
+      if (scenario.endsWith("missing project")) {
+        yield* fixture.command(fixture.repo, ["worktree", "remove", "--", fixture.worktree]);
+        fixture.setProjectRoots([]);
+      }
+      yield* fixture.service.runNow;
+      const [pending] = yield* readWorktreeReleaseQueueHealth(fixture.config.stateDir);
+      const expected = {
+        "unmatched present": "Checkout still exists without a matching owner",
+        "unmatched missing project":
+          "Cannot verify Git registration because the project is unavailable",
+        "live missing project": "Project is unavailable",
+        "shared checkout": "Root owner (thread-1), Child owner (child-release)",
+      }[scenario];
+      expect(pending?.reason).toContain(expected);
+      if (scenario === "shared checkout")
+        expect(pending?.reason).toContain("Re-release from the root thread with its family");
+      expect(yield* fixture.fs.exists(file)).toBe(true);
+    }),
+  ),
+);
+
+it.live("reports pending releases before the first cleanup sweep", () =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const config = yield* ServerConfig.ServerConfig;
+      const queue = NodePath.join(config.stateDir, ServerConfig.WORKTREE_RELEASE_DIRECTORY);
+      yield* fs.makeDirectory(queue, { recursive: true });
+      const receipt = NodePath.join(queue, "0".repeat(64) + ".json");
+      yield* fs.writeFileString(receipt, "{}");
+      yield* fs.utimes(receipt, 1, 1);
+      const fixture = yield* cleanupFixture();
+      expect(yield* fixture.service.latestReport).toMatchObject({
+        queueOnly: true,
+        worktreeReleaseQueue: { pendingCount: 1, staleCount: 1 },
+      });
+    }),
+  ),
 );
 
 it.live("releases a legacy receipt when no pull request base exists", () =>

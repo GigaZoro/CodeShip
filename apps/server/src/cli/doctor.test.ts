@@ -94,6 +94,23 @@ const doctor = (input: {
   );
 
 it.layer(layerHost)("t3 doctor", (it) => {
+  it.effect("warns about stale worktree releases", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const baseDir = yield* fs.makeTempDirectoryScoped();
+      const queue = path.join(baseDir, "userdata", "worktree-releases");
+      yield* fs.makeDirectory(queue, { recursive: true });
+      const receipt = path.join(queue, "0".repeat(64) + ".json");
+      yield* fs.writeFileString(receipt, "{}");
+      yield* fs.utimes(receipt, 0, 0);
+      yield* TestClock.adjust("48 hours");
+      yield* doctor({ baseDir, dryRun: true, calls: [], restart: Effect.void });
+      expect(yield* TestConsole.warnLines).toContain(
+        "Worktree releases: 1 pending, 1 stale, oldest pending 48 hours. Run `t3 thread release-queue` to see each hold and its reason.",
+      );
+    }).pipe(Effect.provide(TestConsole.layer)),
+  );
   it.effect(
     "--fix reclaims space with the service paused and keeps the V1 database, and --dry-run changes nothing",
     () =>

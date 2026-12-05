@@ -11,6 +11,7 @@ import { ThreadId } from "@t3tools/contracts/baseSchemas";
 import { GitCommandError } from "@t3tools/contracts/git";
 import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -25,6 +26,7 @@ import {
   findCaseVariantReleaseReceipt,
   gitObjectIdPattern as oid,
   readReleaseFile,
+  pendingReleaseKey,
   releaseDigest,
   releaseFile,
   releaseReceiptPath,
@@ -123,7 +125,7 @@ export interface CheckoutRecoveryOptions {
 const encodeCheckoutPaths = Schema.encodeEffect(Schema.fromJsonString(Schema.Array(Schema.String)));
 const backupName = /^saved-[a-zA-Z0-9_-]+$/;
 const releaseName =
-  /^[a-f0-9]{64}\.json(?:\.(?:setup|restoring|releasing|released)|\.releasing\.[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.withdrawn)?$/;
+  /^[a-f0-9]{64}\.json(?:\.(?:setup|restoring|releasing|released|reconciling)|\.releasing\.[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.withdrawn)?$/;
 
 const readBackupRequest = (file: string) =>
   readReleaseFile(file).pipe(
@@ -235,6 +237,84 @@ export const releasePath = (cwd: string) =>
 
 export const hasNonDirectoryParent = (error: { readonly cause?: unknown }) =>
   error.cause instanceof Error && "code" in error.cause && error.cause.code === "ENOTDIR";
+
+export const releaseQueueStatusName = "queue-status.json";
+const staleReleaseAgeMs = 24 * 60 * 60 * 1000;
+const releaseQueueHold = Schema.Struct({
+  file: Schema.String,
+  modifiedAt: Schema.Finite,
+  worktreePath: Schema.NullOr(Schema.String),
+  reason: Schema.String,
+});
+export type ReleaseQueueHold = typeof releaseQueueHold.Type;
+const releaseQueueStatus = Schema.fromJsonString(Schema.Array(releaseQueueHold));
+const decodeReleaseQueueStatus = Schema.decodeUnknownEffect(releaseQueueStatus);
+export const encodeReleaseQueueStatus = Schema.encodeEffect(releaseQueueStatus);
+
+export const pendingWorktreeReleaseNames = Effect.fnUntraced(function* (directory: string) {
+  const fs = yield* FileSystem.FileSystem;
+  const names = yield* fs
+    .readDirectory(directory)
+    .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed([])));
+  return names.filter((name) => /^[a-f0-9]{64}\.json$/.test(pendingReleaseKey(name)));
+});
+
+export const readWorktreeReleaseQueueHealth = Effect.fn("WorktreeRelease.queueHealth")(function* (
+  stateDir: string,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const directory = NodePath.join(stateDir, WORKTREE_RELEASE_DIRECTORY);
+  const now = yield* Clock.currentTimeMillis;
+  const names = yield* pendingWorktreeReleaseNames(directory);
+  if (!names.length) return [];
+  const saved = yield* fs.readFileString(NodePath.join(directory, releaseQueueStatusName)).pipe(
+    Effect.flatMap(decodeReleaseQueueStatus),
+    Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed([])),
+    Effect.catch((error) =>
+      Effect.logWarning("Could not read worktree release hold reasons", { error }).pipe(
+        Effect.as([]),
+      ),
+    ),
+  );
+  const holds = new Map(saved.map((hold) => [hold.file, hold]));
+  const pending = yield* Effect.forEach(
+    names,
+    (file) =>
+      lstatReleaseEntry(NodePath.join(directory, file)).pipe(
+        Effect.map(({ mtimeMs }) => {
+          const hold = holds.get(file);
+          const current = hold?.modifiedAt === mtimeMs ? hold : undefined;
+          const ageMs = Math.max(0, now - mtimeMs);
+          return {
+            file,
+            queuedAt: DateTime.formatIso(DateTime.makeUnsafe(mtimeMs)),
+            ageMs,
+            stale: ageMs >= staleReleaseAgeMs,
+            worktreePath: current?.worktreePath ?? null,
+            reason: current?.reason ?? "Awaiting inspection",
+          };
+        }),
+        Effect.catchIf(
+          (error) =>
+            error.cause instanceof Error && "code" in error.cause && error.cause.code === "ENOENT",
+          () => Effect.succeed(null),
+        ),
+      ),
+    { concurrency: 8 },
+  );
+  return pending.filter((entry) => entry !== null);
+});
+
+export const summarizeWorktreeReleaseQueue = (
+  pending: Effect.Success<ReturnType<typeof readWorktreeReleaseQueueHealth>>,
+) => ({
+  pendingCount: pending.length,
+  staleCount: pending.filter((entry) => entry.stale).length,
+  oldestPendingAgeMs:
+    pending.length === 0
+      ? null
+      : pending.reduce((oldest, entry) => Math.max(oldest, entry.ageMs), 0),
+});
 
 // Historical bindings below a regular file cannot identify a checkout. Other inspection failures must hold a release.
 export const observedCheckoutPath = (cwd: string) =>
@@ -665,8 +745,7 @@ export const restoreStagedWindowsCheckout = Effect.fn(
   return typeof (yield* registeredReleaseCheckout(request, projectRoot)) !== "string";
 });
 
-// An interrupted Git removal is complete only when both the checkout and its registration are gone.
-export const finishInterruptedRemoval = Effect.fn("WorktreeRelease.finishInterruptedRemoval")(
+export const missingReleaseRegistrationHold = Effect.fn("WorktreeRelease.missingRegistrationHold")(
   function* (projectRoot: string, request: ReleaseRequest) {
     const cwd = request.worktreePath;
     const resolved = yield* releasePath(cwd);
@@ -686,15 +765,47 @@ export const finishInterruptedRemoval = Effect.fn("WorktreeRelease.finishInterru
     }
     if (branchRegistered)
       return "Git lists the requested branch under a different path spelling. Check git worktree list --porcelain for a moved checkout or path alias";
+    return null;
+  },
+);
+
+// An interrupted Git removal is complete only when both the checkout and its registration are gone.
+export const finishInterruptedRemoval = Effect.fn("WorktreeRelease.finishInterruptedRemoval")(
+  function* (projectRoot: string, request: ReleaseRequest, claimed = true) {
+    const registration = yield* missingReleaseRegistrationHold(projectRoot, request);
+    if (registration !== null) return registration;
+    if (!claimed) {
+      if (request.requiresSetupProof || request.savedSetupExtras)
+        return "missing checkout has setup output that could not be verified";
+      const common = gitOutputLine(
+        yield* readGit(projectRoot, ["rev-parse", "--path-format=absolute", "--git-common-dir"]),
+      );
+      const repositoryHold = yield* releaseRepositoryHold(request, projectRoot, common);
+      if (repositoryHold) return repositoryHold;
+      const anchors = yield* releaseAnchors(request, (args) => readGit(projectRoot, args));
+      if (typeof anchors === "string") return anchors;
+      if (
+        (yield* readGit(projectRoot, [
+          "rev-list",
+          "--max-count=1",
+          request.head,
+          "--not",
+          ...anchors,
+        ])).trim()
+      )
+        return "requested commit is outside the durable ref";
+    }
     if (yield* HostProcess.isWindows) {
-      for (const stage of windowsRemovalStages(cwd, request.identity)) {
+      const fs = yield* FileSystem.FileSystem;
+      for (const stage of windowsRemovalStages(request.worktreePath, request.identity)) {
         if (
           (yield* fs.exists(stage)) &&
-          !(yield* removeEmptyWindowsRemovalStage(
-            stage,
-            request.identity,
-            request.directoryIdentity,
-          ))
+          (!claimed ||
+            !(yield* removeEmptyWindowsRemovalStage(
+              stage,
+              request.identity,
+              request.directoryIdentity,
+            )))
         )
           return "staged checkout has remaining files that require its owner";
       }
@@ -1658,6 +1769,52 @@ const registeredReleaseCheckout = Effect.fn("WorktreeRelease.registeredCheckout"
   return (yield* worktreeRegistration(cwd, projectRoot)) ?? "checkout registration changed";
 });
 
+const releaseAnchors = Effect.fnUntraced(function* (
+  request: ReleaseRequest,
+  read: (args: string[]) => ReturnType<typeof readGit>,
+) {
+  const anchors: string[] = [];
+  for (const ref of new Set([request.durableRef, ...(request.alsoDurable ?? [])])) {
+    yield* read(["check-ref-format", ref]);
+    const anchor = gitOutputLine(
+      yield* read(["for-each-ref", "--format=%(refname)%00%(objectname)%00%(symref)", ref]),
+    ).split("\0");
+    if (
+      anchor.length !== 3 ||
+      anchor[0] !== ref ||
+      !oid.test(anchor[1]!) ||
+      anchor[2] !== "" ||
+      ref === "refs/heads/" + request.branch
+    )
+      return "durable ref is unavailable";
+    anchors.push(anchor[1]!);
+  }
+  return anchors;
+});
+
+const releaseRepositoryHold = Effect.fnUntraced(function* (
+  request: ReleaseRequest,
+  cwd: string,
+  common: string,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  if (yield* fs.exists(path.join(common, "info", "grafts"))) return "repository uses grafts";
+  const current = yield* readReleasedBranchBase(cwd, request.branch);
+  const recorded = request.branchBase;
+  // A receipt queued before bases were recorded vouches only for a branch without one.
+  if (recorded === undefined) {
+    if (current.name !== null || current.ref !== null || current.legacyName !== undefined)
+      return "the release receipt predates base recording; queue the release again";
+  } else if (
+    current.name !== recorded.name ||
+    current.ref !== recorded.ref ||
+    current.legacyName !== recorded.legacyName
+  )
+    return "the recorded pull request base changed";
+  return null;
+});
+
 // An interrupted removal lasts longer than the approval that first checked these refs.
 const releaseHistory = Effect.fn("WorktreeRelease.inspectHistory")(function* (input: {
   request: ReleaseRequest;
@@ -1672,41 +1829,10 @@ const releaseHistory = Effect.fn("WorktreeRelease.inspectHistory")(function* (in
   const path = yield* Path.Path;
   const readHistoryGit = (args: string[]) =>
     readGit(cwd, staged ? ["--git-dir", admin, "--work-tree", cwd, ...args] : args);
-  if (yield* fs.exists(path.join(common, "info", "grafts"))) return "repository uses grafts";
-  {
-    const current = yield* readReleasedBranchBase(staged ? projectRoot : cwd, request.branch);
-    const recorded = request.branchBase;
-    // A receipt queued before bases were recorded vouches only for a branch without one.
-    if (recorded === undefined) {
-      if (current.name !== null || current.ref !== null || current.legacyName !== undefined)
-        return "the release receipt predates base recording; queue the release again";
-    } else if (
-      current.name !== recorded.name ||
-      current.ref !== recorded.ref ||
-      current.legacyName !== recorded.legacyName
-    )
-      return "the recorded pull request base changed";
-  }
-  const anchors: string[] = [];
-  for (const ref of new Set([request.durableRef, ...(request.alsoDurable ?? [])])) {
-    yield* readHistoryGit(["check-ref-format", ref]);
-    const anchor = gitOutputLine(
-      yield* readHistoryGit([
-        "for-each-ref",
-        "--format=%(refname)%00%(objectname)%00%(symref)",
-        ref,
-      ]),
-    ).split("\0");
-    if (
-      anchor.length !== 3 ||
-      anchor[0] !== ref ||
-      !oid.test(anchor[1]!) ||
-      anchor[2] !== "" ||
-      ref === "refs/heads/" + request.branch
-    )
-      return "durable ref is unavailable";
-    anchors.push(anchor[1]!);
-  }
+  const repositoryHold = yield* releaseRepositoryHold(request, staged ? projectRoot : cwd, common);
+  if (repositoryHold) return repositoryHold;
+  const anchors = yield* releaseAnchors(request, readHistoryGit);
+  if (typeof anchors === "string") return anchors;
   const holdsOnlyFolders = Effect.fnUntraced(function* (directory: string) {
     if (!(yield* lstatReleaseEntry(directory)).isDirectory()) return false;
     const entries = yield* fs.readDirectory(directory, { recursive: true });

@@ -701,6 +701,10 @@ the delivered commits.
 t3 thread release-worktree "$thread_id" --run "$run_id" --worktree "$checkout" --durable-ref refs/remotes/origin/main
 ```
 
+Run `t3 thread release-queue` on the server machine to see pending requests and their last
+known hold reasons. Requests pending for at least 24 hours are marked stale. Use `--json`
+for scripting.
+
 When a root chat shares the exact checkout and branch with its subagents or side chats, pass
 the root chat's IDs. The command records each member and its current run. The root must
 settle after the work finishes. A parent must receive each delegate's result in a

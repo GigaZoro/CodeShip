@@ -151,6 +151,9 @@ export const releaseReceiptPath = (cwd: string) =>
   );
 
 export const releaseStages = [".restoring", ".releasing", ".released", ".setup"] as const;
+export const reconcileReleaseSuffix = ".reconciling";
+const releaseReservationStages = ["", ...releaseStages, reconcileReleaseSuffix] as const;
+export const pendingReleaseKey = (name: string) => name.replace(/\.(releasing|reconciling)$/, "");
 
 // A dangling symlink still occupies a candidate directory or receipt name.
 export const directoryEntryExists = (target: string) =>
@@ -170,7 +173,7 @@ export const directoryEntryExists = (target: string) =>
 type Spelling = { path: string; folded: string };
 let lastSpellings: { directory: string; byDigest: Map<string, Spelling> } | undefined;
 
-const stageNames: ReadonlySet<string> = new Set(["", ...releaseStages]);
+const stageNames: ReadonlySet<string> = new Set(releaseReservationStages);
 const markerBase = (name: string) => /^[a-f0-9]{64}\.json/.exec(name)?.[0];
 const markerNames = (fs: FileSystem.FileSystem, directory: string) =>
   fs.readDirectory(directory).pipe(
@@ -306,7 +309,7 @@ export const releaseReservesWorktree = Effect.fn("WorktreeRelease.releaseReserve
     if (!(yield* fs.exists(directory))) return false;
     const canonical = yield* releaseReceiptPath(cwd);
     const base = releaseFile(yield* existingWorkspacePath(directory), canonical);
-    for (const stage of ["", ...releaseStages]) {
+    for (const stage of releaseReservationStages) {
       const file = base + stage;
       if (
         yield* readReleaseFile(file, canonical).pipe(
@@ -317,7 +320,7 @@ export const releaseReservesWorktree = Effect.fn("WorktreeRelease.releaseReserve
         return true;
     }
     return (
-      (yield* findCaseVariantReleaseReceipt(fs, directory, canonical, ["", ...releaseStages])) !==
+      (yield* findCaseVariantReleaseReceipt(fs, directory, canonical, releaseReservationStages)) !==
       null
     );
   },

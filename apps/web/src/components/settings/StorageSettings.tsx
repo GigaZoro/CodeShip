@@ -445,10 +445,11 @@ function CleanupSection() {
     return anotherMachine ? <UnavailableSettingRow setting="storage-delete-now" /> : null;
   const summaries = supported.map((environment) => {
     const query = state.find((entry) => entry.environmentId === environment.environmentId);
-    const report = query?.report ?? null;
+    const report = query?.report?.queueOnly ? null : (query?.report ?? null);
     return {
       environment,
       report,
+      queue: query?.report?.worktreeReleaseQueue,
       label: settingsScopeEnvironmentLabel(environment, connectedEnvironments),
       counts: report
         ? report.counts.failed > 0
@@ -530,6 +531,29 @@ function CleanupSection() {
                       {description}
                     </span>
                   ))}
+              {summaries.map(
+                ({ environment, label, queue }) =>
+                  queue && (
+                    <span key={environment.environmentId} className="block">
+                      {supported.length > 1 ? `${label}: ` : ""}
+                      {t(
+                        "Worktree releases: {pending} pending, {stale} stale, oldest pending {age}.",
+                        {
+                          pending: queue.pendingCount.toLocaleString(getFormattingLocale()),
+                          stale: queue.staleCount.toLocaleString(getFormattingLocale()),
+                          age:
+                            queue.oldestPendingAgeMs === null
+                              ? "–"
+                              : tn(
+                                  Math.floor(queue.oldestPendingAgeMs / 3_600_000),
+                                  "{count} hour",
+                                  "{count} hours",
+                                ),
+                        },
+                      )}
+                    </span>
+                  ),
+              )}
             </span>
           }
           control={

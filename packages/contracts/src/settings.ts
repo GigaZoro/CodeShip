@@ -1684,6 +1684,14 @@ export const StorageCleanupReport = Schema.Struct({
   finishedAt: Schema.String,
   entries: Schema.Array(StorageCleanupReportEntry),
   counts: Schema.Struct({ removed: Schema.Number, kept: Schema.Number, failed: Schema.Number }),
+  queueOnly: Schema.optionalKey(Schema.Literal(true)),
+  worktreeReleaseQueue: Schema.optionalKey(
+    Schema.Struct({
+      pendingCount: Schema.Number,
+      staleCount: Schema.Number,
+      oldestPendingAgeMs: Schema.NullOr(Schema.Number),
+    }),
+  ),
   omittedCount: Schema.Number,
   bytesFreed: Schema.Number.pipe(Schema.withDecodingDefault(Effect.succeed(0))),
 });

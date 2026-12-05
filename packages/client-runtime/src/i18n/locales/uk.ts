@@ -20472,6 +20472,8 @@ const catalog: MessageCatalog = {
   "Worktree ready": "Worktree готовий",
   "Worktree ready, setup script failed":
     "Worktree готовий, скрипт налаштування завершився помилкою",
+  "Worktree releases: {pending} pending, {stale} stale, oldest pending {age}.":
+    "Звільнення робочих дерев: у черзі {pending}, прострочено {stale}, найдовше очікування {age}.",
   "Worktree setup": "Налаштування worktree",
   "Worktree setup cancelled": "Налаштування worktree скасовано",
   "Worktree setup details": "Відомості про налаштування worktree",

@@ -298,8 +298,16 @@ export const withWorkspaceProcessStart = <A, E, R>(
 
 export const observeWorkspaceStarts = Effect.fn("WorkspaceLease.observeStarts")(function* (
   canonicalRoot: string,
+  options?: { readonly allowMissing?: boolean },
 ) {
-  const [root] = yield* canonicalPaths([canonicalRoot]);
+  const isWindows = yield* HostProcess.isWindows;
+  const root = options?.allowMissing
+    ? yield* resolveWorkspacePath(canonicalRoot).pipe(
+        Effect.map((resolved) => pathKey(resolved, isWindows)),
+        Effect.timeout("5 seconds"),
+        Effect.orElseSucceed(() => null),
+      )
+    : (yield* canonicalPaths([canonicalRoot]))[0];
   if (!root) return Effect.succeed("cannot resolve checkout for process admission");
   const observer: RemovalObserver = {
     root,
@@ -318,7 +326,6 @@ export const observeWorkspaceStarts = Effect.fn("WorkspaceLease.observeStarts")(
         Deferred.doneUnsafe(observer.done, Effect.void);
       }),
   );
-  const isWindows = yield* HostProcess.isWindows;
   for (const start of existing) {
     if (overlapsRoot(observer.root, yield* canonicalPaths(start.paths), isWindows)) {
       observer.hold = "a workspace process is starting";

@@ -194,6 +194,31 @@ it("keeps cleanup disabled when settled retention and all other rules are off", 
   expect(state.run).not.toHaveBeenCalled();
 });
 
+it("shows worktree release age and counts before cleanup has run", async () => {
+  setup();
+  state.targets = state.targets.slice(0, 1);
+  state.report = {
+    trigger: "automatic",
+    startedAt: "2026-12-05T00:00:00Z",
+    finishedAt: "2026-12-05T00:00:00Z",
+    entries: [],
+    counts: { removed: 0, kept: 0, failed: 0 },
+    bytesFreed: 0,
+    omittedCount: 0,
+    queueOnly: true,
+    worktreeReleaseQueue: {
+      pendingCount: 7,
+      staleCount: 4,
+      oldestPendingAgeMs: 48 * 60 * 60 * 1000,
+    },
+  };
+  await using screen = await render(panel());
+  await expect
+    .element(screen.getByText("Worktree releases: 7 pending, 4 stale, oldest pending 48 hours."))
+    .toBeVisible();
+  await expect.element(screen.getByRole("button", { name: /^Last run/ })).not.toBeInTheDocument();
+});
+
 const rule = "Delete old browser artifacts";
 const ruleSwitch = (screen: Screen) => screen.getByRole("switch", { name: rule });
 const daysInput = (screen: Screen) => screen.getByLabelText(`${rule} in days`);

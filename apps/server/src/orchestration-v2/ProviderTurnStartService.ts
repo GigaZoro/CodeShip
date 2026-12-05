@@ -92,6 +92,7 @@ import {
 } from "../workspace/worktreeRelease.ts";
 import {
   readReleaseFile,
+  reconcileReleaseSuffix,
   WorktreeReleaseReceiptError,
   releaseDigest,
 } from "../workspace/worktreeReleaseReceipt.ts";
@@ -1251,6 +1252,16 @@ export const layer: Layer.Layer<
         if (released) {
           const base = yield* resolveRecreateBase(cwd, yield* primaryRemoteName);
           if (!base) return yield* new WorktreeRecreateNoBaseError({ worktreePath, branch });
+          if (released.receipt.endsWith(".released")) {
+            const claim = released.receipt.replace(/\.released$/, reconcileReleaseSuffix);
+            const contents = released.contents;
+            yield* readReleaseFile(claim, canonical).pipe(
+              Effect.flatMap((pending) =>
+                pending?.contents === contents ? fileSystem.remove(claim) : Effect.void,
+              ),
+              Effect.ignore({ log: true }),
+            );
+          }
           // The family stage verifies Git registration and files before its setup receipt is published.
           // A singleton may already owe setup if Git added its checkout just before interruption.
           if (released.request.family) {
