@@ -2851,7 +2851,8 @@ function checkLocalWorktree(cwd) {
   return null;
 }
 
-const FORMAT_CHECK_TIMEOUT_MS = 5 * 60 * 1000;
+// `spawnSync` holds back a stop signal this long at most: a batch that is killed ends the check.
+const FORMAT_CHECK_TIMEOUT_MS = 60 * 1000;
 // Windows caps a command line at 32,767 characters.
 const FORMAT_BATCH_FILES = 100;
 
@@ -2872,11 +2873,14 @@ function formatFailure(cwd, base, head, report) {
   }
   const changed = git(
     cwd,
-    ["diff", "--no-relative", "--name-only", "--diff-filter=ACMR", "-z", `${base}...HEAD`],
+    ["diff", "--no-relative", "--name-only", "--diff-filter=ACMRT", "-z", `${base}...HEAD`],
     { trimOutput: false },
   )
     .stdout.split("\0")
-    .filter(Boolean);
+    // Not a link or a submodule, whose own content the formatter does not read.
+    .filter(
+      (file) => file && fs.lstatSync(path.join(cwd, file), { throwIfNoEntry: false })?.isFile(),
+    );
   const bin = path.join(cwd, "node_modules", "vite-plus", "bin", "vp");
   const files = [];
   for (let at = 0; at < changed.length; at += FORMAT_BATCH_FILES) {
@@ -2893,11 +2897,14 @@ function formatFailure(cwd, base, head, report) {
     const named = batch.filter((file) => listed.has(file));
     // A formatter that failed without naming a file says nothing about these: check:changed decides.
     if (named.length === 0) {
+      const cause = run.error?.message ?? (run.signal || `exit code ${run.status}`);
+      const output = (run.stderr ?? "").trim().slice(-500);
       report(
-        `landing: the early format check did not run on ${batch.length} files (${run.error?.message ?? (run.stderr ?? "").trim().slice(-500)})`,
+        `landing: the early format check did not run on ${batch.length} files (${cause}${output && `: ${output}`})`,
       );
     }
     files.push(...named);
+    if (run.error || run.signal) break;
   }
   if (files.length === 0) return null;
   report(
@@ -5380,14 +5387,12 @@ async function landRemote({
         );
         return { status: "remote-unavailable", reason };
       }
-      // Empty when this clone has never fetched the branch.
-      let localBase = "";
       try {
-        ({ stdout: localBase } = git(
+        const { stdout: localBase } = git(
           cwd,
           ["rev-parse", "--verify", `refs/remotes/${remote}/${branch}^{commit}`],
           { allowFailure: true },
-        ));
+        );
         if (localBase) {
           const overlap = formatOverlaps(overlappingWorktrees({ cwd, base: localBase }));
           if (overlap) process.stderr.write(`${overlap}\n`);
@@ -5491,13 +5496,6 @@ async function landRemote({
       for (const stopSignal of STOP_SIGNALS) process.on(stopSignal, onStop);
 
       try {
-        const unformatted =
-          localBase &&
-          formatFailure(cwd, localBase, tip, (line) => process.stderr.write(`${line}\n`));
-        if (unformatted) {
-          status = unformatted.status;
-          return unformatted;
-        }
         stagingPushedOrStarted = true;
         await record.time("stagingPush", () =>
           gitAsync(cwd, ["push", "--quiet", remote, `${tip}:${stagingRef}`], {

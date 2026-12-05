@@ -3,12 +3,13 @@ const { test } = require("node:test");
 const fs = require("node:fs");
 const path = require("node:path");
 
-const { land } = require("./landing-turn.cjs");
+const { land, landRemote } = require("./landing-turn.cjs");
+const { POSIX_ONLY } = require("./landing-turn.env.testkit.cjs");
 const { setup } = require("./landing-turn.repo.testkit.cjs");
 const { readLandings } = require("./landing-turn.records.testkit.cjs");
 
 // Stands in for the worktree's `vp fmt --list-different`: a file that holds "unformatted" is not formatted, and a
-// "broken" file in the worktree makes the formatter fail without naming one.
+// "broken" file in the worktree makes the formatter fail without naming one, and "hung up" content kills it.
 function installFormatter(dir) {
   const install = path.join(dir, "node_modules", "vite-plus");
   fs.mkdirSync(path.join(install, "bin"), { recursive: true });
@@ -17,9 +18,11 @@ function installFormatter(dir) {
     path.join(install, "bin", "vp"),
     [
       'const fs = require("node:fs");',
-      'if (fs.existsSync("broken")) process.exit(1);',
+      'if (fs.existsSync("broken")) process.exit(3);',
       "const files = process.argv.slice(2).filter((arg) => !arg.startsWith('--') && arg !== 'fmt');",
-      'if (files.some((file) => fs.readFileSync(file, "utf8").includes("syntax error"))) process.exit(2);',
+      'const holds = (text) => files.some((file) => fs.readFileSync(file, "utf8").includes(text));',
+      'if (holds("hung up")) process.kill(process.pid, "SIGKILL");',
+      'if (holds("syntax error")) process.exit(2);',
       'const bad = files.filter((file) => fs.readFileSync(file, "utf8").includes("unformatted"));',
       "for (const file of bad) console.log(file);",
       "process.exit(bad.length > 0 ? 1 : 0);",
@@ -96,9 +99,87 @@ test("a formatter that fails without naming a file leaves the landing to check:c
     commit(dir, "change.txt");
     fs.writeFileSync(path.join(dir, "broken"), "");
 
+    const reports = [];
+    const report = (line) => reports.push(line);
+    const landed = await land({ cwd: dir, remote: origin, check: () => true, report });
+
+    assert.equal(landed.status, "landed");
+    assert.match(reports.join("\n"), /did not run on 1 files \(exit code 3\)/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a formatter that is killed runs no further batch", POSIX_ONLY, async () => {
+  const { root, origin, git, clone } = setup();
+  try {
+    const dir = clone("lander");
+    installFormatter(dir);
+    fs.writeFileSync(path.join(dir, "a-hung.ts"), "hung up\n");
+    for (let i = 0; i < 100; i++) fs.writeFileSync(path.join(dir, `b-${100 + i}.ts`), "fine\n");
+    fs.writeFileSync(path.join(dir, "z-resolved.ts"), "unformatted\n");
+    git(dir, "add", ".");
+    git(dir, "commit", "-qm", "resolved");
+
     const landed = await land({ cwd: dir, remote: origin, check: () => true });
 
     assert.equal(landed.status, "landed");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a symlink replaced by an unformatted file is checked", POSIX_ONLY, async () => {
+  const { root, origin, git, clone, commit } = setup();
+  try {
+    const dir = clone("lander");
+    commit(dir, "target.ts");
+    fs.symlinkSync("target.ts", path.join(dir, "linked.ts"));
+    git(dir, "add", ".");
+    git(dir, "commit", "-qm", "link");
+    git(dir, "push", "-q", "origin", "HEAD:main");
+    git(dir, "fetch", "-q", "origin");
+    installFormatter(dir);
+    fs.rmSync(path.join(dir, "linked.ts"));
+    fs.writeFileSync(path.join(dir, "linked.ts"), "unformatted\n");
+    git(dir, "add", ".");
+    git(dir, "commit", "-qm", "unlinked");
+
+    const refused = await land({
+      cwd: dir,
+      remote: origin,
+      check: () => assert.fail("checked an unformatted tree"),
+    });
+
+    assert.equal(refused.status, "format-failed");
+    assert.deepEqual(refused.files, ["linked.ts"]);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("an offloaded landing leaves the format to the host, which checks after it rebases", async () => {
+  const { root, git, clone, commit } = setup();
+  try {
+    const dir = clone("lander");
+    git(dir, "switch", "-q", "-c", "cs/offloaded");
+    installFormatter(dir);
+    commit(dir, "change.txt");
+    fs.writeFileSync(path.join(dir, "resolved.ts"), "unformatted\n");
+    git(dir, "add", ".");
+    git(dir, "commit", "-qm", "resolved");
+
+    let ran = false;
+    await landRemote({
+      cwd: dir,
+      hosts: "vps-box",
+      remoteDir: "/opt/CodeShip",
+      localHostname: "lander-host",
+      probeHost: async ({ host, remoteDir: found }) => ({ host, dir: found, ok: true }),
+      runRemote: async () => ((ran = true), { code: 0, result: { status: "check-failed" } }),
+    });
+
+    assert.equal(ran, true);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

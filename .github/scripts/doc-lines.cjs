@@ -6,12 +6,17 @@ const path = require("node:path");
 const MAX_LINE_LENGTH = 240;
 const SHORT_LINE_DOCS = ["docs/operations/development.md"];
 
+// The row under a table's header, such as `| --- | :-: |` or `:-- | --`.
+const DELIMITER_ROW = /^\s*(?=.*\|)\|?(\s*:?-+:?\s*\|)*(\s*:?-+:?\s*)?$/;
+
 /** The lines of `markdown` over the limit, as `{ line, length }`. Code blocks and tables cannot wrap. */
 function longLines(markdown) {
   // The open code block's delimiter and indent: only the same character, at least as long, alone and indented less
   // than four spaces past it closes it.
   let fence = null;
-  return markdown.split(/\r?\n/).flatMap((text, index) => {
+  // A table runs from its header to the first line without a pipe.
+  let table = false;
+  return markdown.split(/\r?\n/).flatMap((text, index, lines) => {
     // A backtick fence's info string holds no backtick: such a line is inline code.
     const [, indent, mark, info] = /^(\s*)(`{3,}(?![^`]*`)|~{3,})(.*)$/.exec(text) ?? [];
     if (fence) {
@@ -20,7 +25,8 @@ function longLines(markdown) {
       return [];
     }
     if (mark) fence = { mark, indent: indent.length };
-    if (mark || text.startsWith("|") || text.length <= MAX_LINE_LENGTH) return [];
+    table = !mark && text.includes("|") && (table || DELIMITER_ROW.test(lines[index + 1] ?? ""));
+    if (mark || table || text.length <= MAX_LINE_LENGTH) return [];
     return [{ line: index + 1, length: text.length }];
   });
 }

@@ -3,14 +3,24 @@ const { test } = require("node:test");
 
 const { MAX_LINE_LENGTH, longLines, main } = require("./doc-lines.cjs");
 
-test("a prose line over the limit is reported with its number, and code blocks and tables are not", () => {
+test("a prose line over the limit is reported with its number, and code blocks are not", () => {
   const long = "x".repeat(MAX_LINE_LENGTH + 1);
-  const markdown = ["# Title", long, "```sh", long, "```", `| ${long} |`, `  ${long}`].join("\n");
+  const markdown = ["# Title", long, "```sh", long, "```", `  ${long}`].join("\n");
 
   assert.deepEqual(
     longLines(markdown).map(({ line }) => line),
-    [2, 7],
+    [2, 6],
   );
+});
+
+test("a table is known by its delimiter row, with or without leading pipes", () => {
+  const long = "x".repeat(MAX_LINE_LENGTH + 1);
+  const overLimit = (lines) => longLines(lines.join("\n")).map(({ line }) => line);
+
+  assert.deepEqual(overLimit([`| ${long} |`, "| --- |", `| ${long} |`, "", long]), [5]);
+  assert.deepEqual(overLimit([`Name | ${long}`, ":-- | --:", `a | ${long}`, "", long]), [5]);
+  // A pipe opens no table by itself, and a rule under prose is no delimiter row.
+  assert.deepEqual(overLimit([`| ${long}`, "", `${long} | b`, "---"]), [1, 3]);
 });
 
 test("only the delimiter that opened a code block closes it", () => {
