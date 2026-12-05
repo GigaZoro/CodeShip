@@ -636,3 +636,40 @@ it("traces a subagent's completion wake to the run that started it, past a later
     { continuation: followUp.id, delegatedWork: original.id, followUp: followUp.id },
   );
 });
+
+it("traces an older recovery run without a continuation link to the run it recovered", () => {
+  const original = run(1, claudeThread);
+  const recovery = run(2, claudeThread);
+  const projection = {
+    runs: [original, recovery],
+    messages: [
+      { id: original.userMessageId, creationSource: "mcp" },
+      { id: recovery.userMessageId, creationSource: "server" },
+    ],
+  } as unknown as Parameters<typeof continuationSource>[1];
+
+  assert.equal(delegatedWorkSource(recovery, projection).id, original.id);
+});
+
+it("traces recoveries that inherit a follow-up's task to the message that started it", () => {
+  const task = NodeId.make("node:follow-up");
+  const followUp = run(1, claudeThread, { delegatedTaskId: task });
+  const firstRecovery = run(2, claudeThread, {
+    delegatedTaskId: task,
+    restartContinuationOfRunId: followUp.id,
+  });
+  const secondRecovery = run(3, claudeThread, {
+    delegatedTaskId: task,
+    restartContinuationOfRunId: firstRecovery.id,
+  });
+  const projection = {
+    runs: [followUp, firstRecovery, secondRecovery],
+    messages: [
+      { id: followUp.userMessageId, creationSource: "web" },
+      { id: firstRecovery.userMessageId, creationSource: "server" },
+      { id: secondRecovery.userMessageId, creationSource: "server" },
+    ],
+  } as unknown as Parameters<typeof continuationSource>[1];
+
+  assert.equal(delegatedWorkSource(secondRecovery, projection).id, followUp.id);
+});

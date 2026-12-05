@@ -658,6 +658,24 @@ export function cutAfterTurnFinished(
   );
 }
 
+// Older recovery runs predate the continuation link; only server continuations inherit earlier work.
+function legacyRecoveredRun(
+  run: OrchestrationV2Run,
+  projection: {
+    readonly runs: ReadonlyArray<OrchestrationV2Run>;
+    readonly messages: ReadonlyArray<
+      Pick<OrchestrationV2ConversationMessage, "id" | "creationSource" | "scheduledTaskId">
+    >;
+  },
+): OrchestrationV2Run | undefined {
+  const message = projection.messages.find((item) => item.id === run.userMessageId);
+  return message?.creationSource === "server" && message.scheduledTaskId === undefined
+    ? projection.runs.findLast(
+        (candidate) => candidate.ordinal < run.ordinal && candidate.status !== "queued",
+      )
+    : undefined;
+}
+
 /** The run whose message started the work `run` continues, through any server continuations. */
 export function continuationSource(
   run: OrchestrationV2Run,
@@ -671,16 +689,10 @@ export function continuationSource(
   while (!visited.has(source.id)) {
     visited.add(source.id);
     const previousId = source.automaticContinuationOfRunId ?? source.restartContinuationOfRunId;
-    const sourceMessage = projection.messages.find((item) => item.id === source.userMessageId);
-    // Older recovery runs predate the link; only server continuations inherit earlier work.
     const previous =
       previousId !== undefined
         ? projection.runs.find((candidate) => candidate.id === previousId)
-        : sourceMessage?.creationSource === "server" && sourceMessage.scheduledTaskId === undefined
-          ? projection.runs.findLast(
-              (candidate) => candidate.ordinal < source.ordinal && candidate.status !== "queued",
-            )
-          : undefined;
+        : legacyRecoveredRun(source, projection);
     if (previous === undefined) break;
     source = previous;
   }
@@ -690,29 +702,34 @@ export function continuationSource(
 /**
  * The run that started the delegated work `run` carries: back through continuations and
  * through a subagent's completion wake to the run that started that subagent, stopping at a
- * run a follow-up task tags. `delegatedTaskRuns` attributes wakes the same way.
+ * run a follow-up task tags. A continuation inherits its source's tag, so tracing passes it.
+ * `delegatedTaskRuns` attributes wakes the same way.
  */
 export function delegatedWorkSource(
   run: OrchestrationV2Run,
   projection: {
     readonly runs: ReadonlyArray<OrchestrationV2Run>;
     readonly messages: ReadonlyArray<
-      Pick<OrchestrationV2ConversationMessage, "id" | "delegatedCompletion">
+      Pick<
+        OrchestrationV2ConversationMessage,
+        "id" | "creationSource" | "scheduledTaskId" | "delegatedCompletion"
+      >
     >;
   },
 ): OrchestrationV2Run {
   let source = run;
   const visited = new Set<RunId>();
-  while (source.delegatedTaskId === undefined && !visited.has(source.id)) {
+  while (!visited.has(source.id)) {
     visited.add(source.id);
+    const continued = source.automaticContinuationOfRunId ?? source.restartContinuationOfRunId;
+    if (continued === undefined && source.delegatedTaskId !== undefined) break;
     const previousId =
-      source.automaticContinuationOfRunId ??
-      source.restartContinuationOfRunId ??
+      continued ??
       projection.messages.find((item) => item.id === source.userMessageId)?.delegatedCompletion
         ?.parentRunId;
     const previous =
       previousId === undefined
-        ? undefined
+        ? legacyRecoveredRun(source, projection)
         : projection.runs.find((candidate) => candidate.id === previousId);
     if (previous === undefined) break;
     source = previous;
