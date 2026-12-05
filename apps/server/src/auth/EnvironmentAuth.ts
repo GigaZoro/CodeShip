@@ -434,9 +434,10 @@ export const ServerAuthCredentialError = Schema.Union([
 export type ServerAuthCredentialError = typeof ServerAuthCredentialError.Type;
 export const isServerAuthCredentialError = Schema.is(ServerAuthCredentialError);
 /** A peer link token from before v2026.1202.4, refused outside its renewal; its client renews it. */
+const isInvalidCredential = Schema.is(ServerAuthInvalidCredentialError);
+const isPeerLinkTokenOutdated = Schema.is(SessionStore.PeerLinkTokenOutdatedError);
 export const isOutdatedPeerLinkCredential = (error: unknown): boolean =>
-  error instanceof ServerAuthInvalidCredentialError &&
-  error.cause instanceof SessionStore.PeerLinkTokenOutdatedError;
+  isInvalidCredential(error) && isPeerLinkTokenOutdated(error.cause);
 
 export const serverAuthCredentialReason = (
   error: ServerAuthCredentialError,
