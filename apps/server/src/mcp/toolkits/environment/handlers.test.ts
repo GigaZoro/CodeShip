@@ -654,6 +654,8 @@ const SHARED_SETTING_EXCLUSIONS = {
   sidebarAutoSettleAfterDays: "The user decides how long idle threads remain in the sidebar.",
   sidebarAutoSettleIdleLandedHours:
     "The user decides how long a finished thread with landed work idles before it settles.",
+  sidebarAutoParkIdleHours:
+    "The user decides how long idle unlanded work waits before the server parks it.",
   stalledThreadAfterMinutes:
     "The user decides how long a quiet running thread takes to appear as Stalled.",
   sidebarAutoSettleOnMerge: "The user decides whether a merge automatically settles a thread.",

@@ -38,6 +38,7 @@ import * as Stream from "effect/Stream";
 import * as GitManager from "../git/GitManager.ts";
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import { linkCreatedPullRequest } from "../git/linkCreatedPullRequest.ts";
+import * as ParkedWork from "./ParkedWork.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
@@ -78,6 +79,9 @@ const UNMERGED_WORK_RETRY_AFTER_FAILURE_MS = 6 * HOUR_MS;
 // Each git spawn blocks the server's main thread on Windows, so a sweep stays far below this.
 const SETTLEMENT_SWEEP_SPAWN_BUDGET = 150;
 const DECISION_LOG_LIMIT = 200;
+// A parking that failed ran git over the whole tree, so it is not repeated on every sweep.
+const PARK_CLEAN_RECHECK_MS = 60 * 60_000;
+const PARK_RETRY_AFTER_MS = 15 * 60_000;
 
 interface SweepOutcome {
   readonly blocked: Array<{
@@ -92,8 +96,14 @@ export interface ThreadSettlementDecision {
   readonly at: string;
   readonly threadId: ThreadId;
   readonly outcome: "settled" | "held";
-  readonly reason: ThreadAutoSettledReason | "agent-started-blocked" | "unmerged-work";
+  readonly reason:
+    | ThreadAutoSettledReason
+    | "agent-started-blocked"
+    | "unmerged-work"
+    | `park-held-${ParkedWork.ParkHoldReason | "unsupported-layout"}`;
   readonly blockers: ReadonlyArray<AgentStartedSettlementBlocker>;
+  /** What parking reported, such as the failing git output's tail. Absent for other decisions. */
+  readonly detail?: string;
 }
 
 /**
@@ -483,6 +493,7 @@ export function autoSettlementSettingsKey(
     settings.sidebarAutoSettleOnMerge,
     settings.sidebarAutoSettleAfterDays,
     settings.sidebarAutoSettleIdleLandedHours,
+    settings.sidebarAutoParkIdleHours,
     settings.sidebarAutoSettleKeepPullRequests,
     settings.sidebarAutoSettleOpensPullRequests,
     Object.entries(settings.projectSettingsOverrides)
@@ -722,6 +733,194 @@ export const make = Effect.gen(function* () {
     }).pipe(Effect.ensuring(Effect.sync(() => worktreesBeingChecked.delete(cwd))));
   });
   const noPullRequestRechecks = makeNoPullRequestRechecks();
+  const parkedWork = Option.getOrUndefined(yield* Effect.serviceOption(ParkedWork.ParkedWork));
+  // Both are dated by the chat's last activity, so a wake drops them without anyone clearing them.
+  // A claim keeps the other settle rules off a chat whose parking is pending or held.
+  const parkClaims = new Map<ThreadId, number>();
+  const parkSkips = new Map<
+    ThreadId,
+    { readonly activityAtMs: number; readonly untilMs: number }
+  >();
+  const parkQueued = new Set<ThreadId>();
+  // Assigned below: a thread sweep reaches back to the park queue, which TypeScript cannot infer.
+  let sweepAfterPark: (threadId: ThreadId) => Effect.Effect<void> = () => Effect.void;
+
+  const isParkable = (
+    thread: ProjectionStore.ProjectionSettlementCandidate,
+    parkAfterHours: number,
+    nowMs: number,
+  ) =>
+    thread.worktreePath !== null &&
+    !isDelegatedAppThread(thread) &&
+    thread.lineage.relationshipToParent !== "subagent" &&
+    // A queued or held follow-up is work the chat still owes, however long it has waited.
+    !thread.hasPendingScheduledWork &&
+    isAutoSettlementCandidate(thread, nowMs) &&
+    threadActivityAtMs(thread) < nowMs - parkAfterHours * HOUR_MS;
+
+  /** The thread as it reads now, while it is still the idle chat that was claimed. */
+  const readParkable = Effect.fnUntraced(function* (threadId: ThreadId) {
+    const settings = yield* settingsService.getSettings;
+    const hours = settings.sidebarAutoParkIdleHours;
+    if (hours === null) return null;
+    const [thread] = yield* projections.getSettlementCandidates(threadId);
+    const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+    if (thread === undefined || !isParkable(thread, hours, nowMs)) return null;
+    if (yield* terminals.hasActiveSubprocess({ threadId })) return null;
+    return { thread, handoffCommand: settings.sidebarAutoParkHandoffCommand?.trim() || null };
+  });
+
+  /**
+   * Copies one idle chat's unlanded work to the parked destination and settles it, which releases
+   * its repository slot. The chat is read again before the handoff and before the settle, and the
+   * settle command rejects a thread that changed since, so a wake leaves the chat running.
+   */
+  const parkThread = Effect.fnUntraced(function* (
+    parked: ParkedWork.ParkedWork["Service"],
+    threadId: ThreadId,
+  ) {
+    const found = yield* readParkable(threadId);
+    if (found === null) {
+      parkClaims.delete(threadId);
+      return;
+    }
+    const { thread, handoffCommand } = found;
+    const worktreePath = thread.worktreePath!;
+    const activityAtMs = threadActivityAtMs(thread);
+    // Dated when the attempt ends, so a slow push does not use up its own backoff.
+    const skipFor = (durationMs: number) =>
+      Effect.map(DateTime.now, (now) => {
+        parkSkips.set(threadId, {
+          activityAtMs,
+          untilMs: DateTime.toEpochMillis(now) + durationMs,
+        });
+      });
+    /** Parking does not apply here, so the other settle rules decide. */
+    const leave = (durationMs: number) =>
+      skipFor(durationMs).pipe(
+        Effect.andThen(Effect.sync(() => parkClaims.delete(threadId))),
+        Effect.andThen(Effect.suspend(() => sweepAfterPark(threadId))),
+      );
+    const held = (
+      reason: `park-held-${ParkedWork.ParkHoldReason | "unsupported-layout"}`,
+      detail: string,
+    ) =>
+      Effect.logWarning("parking idle work held", { threadId, reason, detail }).pipe(
+        Effect.andThen(recordDecision({ threadId, outcome: "held", reason, blockers: [], detail })),
+        Effect.andThen(skipFor(PARK_RETRY_AFTER_MS)),
+      );
+
+    // A multi-repository thread folder holds its checkouts beneath it, which parking cannot copy.
+    if (!(yield* fileSystem.exists(path.join(worktreePath, ".git")))) {
+      if (yield* fileSystem.exists(worktreePath)) {
+        yield* held("park-held-unsupported-layout", `${worktreePath} is not a single checkout`);
+      }
+      return yield* leave(PARK_RETRY_AFTER_MS);
+    }
+    const sharedWithLiveThread = worktreeDecisions.withLock(
+      worktreePath,
+      projections.hasOtherLiveWorktreeOwner({ threadId, worktreePath }),
+    );
+    if (yield* sharedWithLiveThread) return yield* leave(PARK_RETRY_AFTER_MS);
+    const work = yield* gitWorkflow.unmergedWork({ cwd: worktreePath });
+    if (work.changedFileCount === 0 && work.unmergedCommitCount === 0) {
+      return yield* leave(PARK_CLEAN_RECHECK_MS);
+    }
+    const stillIdle = Effect.gen(function* () {
+      const current = yield* readParkable(threadId);
+      return (
+        current !== null &&
+        current.handoffCommand === handoffCommand &&
+        DateTime.toEpochMillis(current.thread.updatedAt) ===
+          DateTime.toEpochMillis(thread.updatedAt) &&
+        !(yield* sharedWithLiveThread)
+      );
+    }).pipe(Effect.orElseSucceed(() => false));
+    const shell = yield* projections.getThread(threadId);
+    const result = yield* parked.park({
+      threadId,
+      projectId: thread.projectId,
+      title: shell.title ?? threadId,
+      worktreePath,
+      branch: thread.branch,
+      activityAtMs,
+      handoffCommand,
+      stillIdle,
+    });
+    if (result.status === "held") return yield* held(`park-held-${result.reason}`, result.detail);
+    if (!(yield* stillIdle)) {
+      return yield* held("park-held-wake-raced", `${result.ref} kept; the chat changed`);
+    }
+    const uuid = yield* random.uuidV4();
+    const settled = yield* orchestrator
+      .dispatch({
+        type: "thread.auto-settle",
+        commandId: CommandId.make(`server:park-settle:${threadId}:${uuid}`),
+        threadId,
+        snapshotAt: thread.updatedAt,
+        settledReason: "parked",
+      })
+      .pipe(Effect.result);
+    if (settled._tag === "Failure") {
+      return yield* held("park-held-wake-raced", `${result.ref} kept; the settle was refused`);
+    }
+    parkClaims.delete(threadId);
+    yield* Effect.logInfo("parked idle work", {
+      threadId,
+      ref: result.ref,
+      sha: result.sha,
+      dirty: result.dirty,
+      handoff: result.handoff,
+    });
+    yield* recordDecision({ threadId, outcome: "settled", reason: "parked", blockers: [] });
+  });
+
+  // Its own queue: a slow push or handoff must not delay settlement. One at a time, so a chat is
+  // never parked twice at once and its handoff cannot run twice.
+  const parkWorker = yield* makeDrainableWorker((threadId: ThreadId) =>
+    (parkedWork === undefined ? Effect.void : parkThread(parkedWork, threadId)).pipe(
+      Effect.catchCauseIf(
+        (cause) => !Cause.hasInterruptsOnly(cause),
+        (cause) =>
+          Effect.gen(function* () {
+            yield* Effect.logWarning("parking idle work failed", {
+              threadId,
+              cause: Cause.pretty(cause),
+            });
+            const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+            const activityAtMs = parkClaims.get(threadId);
+            if (activityAtMs !== undefined) {
+              parkSkips.set(threadId, { activityAtMs, untilMs: nowMs + PARK_RETRY_AFTER_MS });
+            }
+          }),
+      ),
+      Effect.ensuring(Effect.sync(() => parkQueued.delete(threadId))),
+    ),
+  );
+
+  /** Claims every idle chat due a parking check and queues it. */
+  const claimParkable = Effect.fnUntraced(function* (
+    threads: ReadonlyArray<ProjectionStore.ProjectionSettlementCandidate>,
+    parkAfterHours: number | null,
+    nowMs: number,
+  ) {
+    if (parkedWork === undefined) return;
+    for (const thread of threads) {
+      if (parkAfterHours === null || !isParkable(thread, parkAfterHours, nowMs)) {
+        parkClaims.delete(thread.id);
+        continue;
+      }
+      const activityAtMs = threadActivityAtMs(thread);
+      const skip = parkSkips.get(thread.id);
+      if (skip !== undefined && skip.activityAtMs === activityAtMs && skip.untilMs > nowMs) {
+        continue;
+      }
+      parkClaims.set(thread.id, activityAtMs);
+      if (parkQueued.has(thread.id)) continue;
+      parkQueued.add(thread.id);
+      yield* parkWorker.enqueue(thread.id);
+    }
+  });
 
   const sweep = Effect.fn("ThreadSettlementServiceV2.sweep")(function* (
     mergedPullRequest: PullRequestService.PullRequestMergeEvent | null,
@@ -789,6 +988,7 @@ export const make = Effect.gen(function* () {
         }
       }
     }
+    yield* claimParkable(threads, settings.sidebarAutoParkIdleHours, nowMs);
     // Merge events resweep all candidates because unlinked threads settle through branch lookup.
     const candidates = threads.filter(
       (thread) =>
@@ -797,7 +997,8 @@ export const make = Effect.gen(function* () {
           (agentStartedSettlementBlockers(thread).length === 0 &&
             resolveProjectSettings(settings, thread.projectId).settings
               .sidebarAutoSettleScheduledThreads)) &&
-        isAutoSettlementCandidate(thread, nowMs),
+        isAutoSettlementCandidate(thread, nowMs) &&
+        parkClaims.get(thread.id) !== threadActivityAtMs(thread),
     );
 
     // Runs per candidate thread, thousands per sweep on busy servers; the sweep owns the span.
@@ -1332,6 +1533,7 @@ export const make = Effect.gen(function* () {
       threadSweepStates.set(threadId, "queued");
       return sweepThread(threadId).pipe(FiberSet.run(threadSweeps), Effect.asVoid);
     });
+  sweepAfterPark = enqueueThread;
 
   // Skip settle scripts in shared checkouts where other threads may still work.
   const cleanUpSettledThread = Effect.fn("ThreadSettlementServiceV2.cleanUpSettledThread")(
@@ -1339,6 +1541,8 @@ export const make = Effect.gen(function* () {
       const settled = yield* projections.getThread(threadId);
       if (settled.deletedAt !== null || settled.settledOverride !== "settled") return;
       yield* terminals.closeOnSettle({ threadId });
+      // A settle script may tear down what parked work still needs in its checkout.
+      if (settled.settledReason === "parked") return;
       const worktreePath = settled.worktreePath;
       if (worktreePath === null) return;
       const parentThreadId = settled.lineage.parentThreadId;
@@ -1525,7 +1729,10 @@ export const make = Effect.gen(function* () {
 
   return {
     start,
-    drain: Effect.andThen(fullSweeps.drain, FiberSet.awaitEmpty(threadSweeps)),
+    drain: fullSweeps.drain.pipe(
+      Effect.andThen(parkWorker.drain),
+      Effect.andThen(FiberSet.awaitEmpty(threadSweeps)),
+    ),
     recentDecisions: Effect.sync(() => [...decisions]),
   } satisfies ThreadSettlementServiceV2["Service"];
 });

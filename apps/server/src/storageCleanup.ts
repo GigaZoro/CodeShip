@@ -2187,6 +2187,14 @@ const make = Effect.gen(function* () {
               : "checkout does not have the requested sole owner",
           );
         if (deleted && !settings.worktreeOnDelete) return keep("no rules apply");
+        // Parked work was never landed, and only this checkout holds its ignored files and staging.
+        if (
+          !deleted &&
+          [...members, ...settlementChain].some(
+            (member) => member.settledOverride === "settled" && member.settledReason === "parked",
+          )
+        )
+          return keep("work is parked");
         if (members.length > 1 && worktreeOwner(members) === undefined)
           return keep(`shared by ${members.length} threads`);
         if (project === undefined) return keep("project is unavailable");
