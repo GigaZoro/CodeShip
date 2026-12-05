@@ -5,6 +5,7 @@ import {
   OrchestrationV2ThreadStreamItem,
 } from "@t3tools/contracts/orchestrationV2";
 import {
+  PEER_LINK_FORMAT_OUTDATED,
   PEER_LINK_THREAD_HISTORY_ROUTE,
   PEER_LINK_THREAD_ITEM_ROUTE,
   PEER_LINK_THREAD_STREAM_ROUTE,
@@ -13,6 +14,7 @@ import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Result from "effect/Result";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -53,10 +55,17 @@ const admitLink = Effect.gen(function* () {
     Effect.orElseSucceed(() => false),
   );
   // Verifying renews the link's session, as each `/mcp` call does.
-  const verify = auth.authenticateMcpClient(request).pipe(Effect.option);
+  const verify = auth.authenticateMcpClient(request).pipe(Effect.result);
   const client = yield* verify;
-  if (client._tag === "None") return refusal(401, "unauthorized");
-  if (!client.value.peerLink) return refusal(403, "not_a_link_session");
+  if (Result.isFailure(client)) {
+    return refusal(
+      401,
+      EnvironmentAuth.isOutdatedPeerLinkCredential(client.failure)
+        ? PEER_LINK_FORMAT_OUTDATED
+        : "unauthorized",
+    );
+  }
+  if (!client.success.peerLink) return refusal(403, "not_a_link_session");
   if (!(yield* linksEnabled)) return refusal(403, "linked_environments_off");
   const params = new URLSearchParams(request.url.split("?", 2)[1] ?? "");
   const threadId = params.get("thread");
@@ -70,12 +79,12 @@ const admitLink = Effect.gen(function* () {
   return {
     threadId: shell.value.id,
     params,
-    linkExpiresAt: client.value.linkExpiresAt,
+    linkExpiresAt: client.success.linkExpiresAt,
     /** Completes once the link's session or the beta no longer admits it. */
     revoked: Effect.all([verify, linksEnabled]).pipe(
       Effect.repeat({
         schedule: Schedule.spaced(ACCESS_RECHECK_INTERVAL),
-        until: ([current, enabled]) => current._tag === "None" || !enabled,
+        until: ([current, enabled]) => Result.isFailure(current) || !enabled,
       }),
     ),
   };

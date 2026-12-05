@@ -60,6 +60,8 @@ export const CreateReplacingActiveAuthSessionInput = Schema.Struct({
   session: CreateAuthSessionInput,
   revokedAt: Schema.DateTimeUtcFromString,
   replaceSessionId: Schema.optionalKey(AuthSessionId),
+  /** Creates the session only when it revoked one, so of two racing replacements one wins. */
+  onlyIfReplaced: Schema.optionalKey(Schema.Boolean),
 });
 export type CreateReplacingActiveAuthSessionInput =
   typeof CreateReplacingActiveAuthSessionInput.Type;
@@ -433,9 +435,11 @@ export const make = Effect.gen(function* () {
       .withTransaction(
         revokeActiveSessionsForReplacement(input).pipe(
           Effect.flatMap((revokedRows) =>
-            createSessionRow(input.session).pipe(
-              Effect.as(revokedRows.map((row) => row.sessionId)),
-            ),
+            input.onlyIfReplaced === true && revokedRows.length === 0
+              ? Effect.succeed([])
+              : createSessionRow(input.session).pipe(
+                  Effect.as(revokedRows.map((row) => row.sessionId)),
+                ),
           ),
         ),
       )

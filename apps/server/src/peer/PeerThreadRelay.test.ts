@@ -5,6 +5,7 @@ import {
   OrchestrationV2ThreadStreamItem,
 } from "@t3tools/contracts/orchestrationV2";
 import {
+  PEER_LINK_FORMAT_OUTDATED,
   PEER_LINK_THREAD_HISTORY_ROUTE,
   PEER_LINK_THREAD_ITEM_ROUTE,
   PEER_LINK_THREAD_STREAM_ROUTE,
@@ -23,19 +24,27 @@ import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as SqlClient from "effect/sql/SqlClient";
 import { HttpRouter, HttpServerResponse } from "effect/http";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import { TestClock } from "effect/testing";
 
+import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import { idleThreadProjection, liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
 import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as LinkThreadHttp from "./linkThreadHttp.ts";
 import * as PeerLinks from "./PeerLinks.ts";
-import { descriptorOf, layerLinkingEnvironment, linkTo, servePeer } from "./PeerLinks.testkit.ts";
+import {
+  descriptorOf,
+  layerLinkingEnvironment,
+  linkTo,
+  outdateStoredLinkToken,
+  servePeer,
+} from "./PeerLinks.testkit.ts";
 import * as PeerThreadRelay from "./PeerThreadRelay.ts";
 
 const laptop = descriptorOf("environment-laptop", "Laptop");
@@ -105,6 +114,8 @@ const makeLaptop = Effect.gen(function* () {
   return {
     links: Context.get(linking, PeerLinks.PeerLinks),
     settings: Context.get(linking, ServerSettings.ServerSettingsService),
+    sql: Context.get(linking, SqlClient.SqlClient),
+    secrets: Context.get(linking, ServerSecretStore.ServerSecretStore),
     relay: Context.get(relay, PeerThreadRelay.PeerThreadRelay),
     /** The status of each answer the relay got, once its headers arrived. */
     answered,
@@ -242,6 +253,43 @@ it.effect("tells a client why a linked environment's thread cannot be read", () 
       yield* TestClock.adjust(Duration.days(31));
       expect(yield* reasonOf()).toEqual({ reason: "expired", label: "Box" });
       expect(yield* Ref.get(b.bearers)).toEqual([]);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("renews a link made before v2026.1202.4 when the linked environment asks, then reads", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const b = yield* serveBox;
+      const a = yield* makeLaptop;
+      yield* linkTo(a.links, b);
+      yield* outdateStoredLinkToken(a, b, box.environmentId);
+
+      const page = yield* a.relay.historyPage({ ...input, cursor: "cursor-1" });
+
+      expect(page).toMatchObject({ nextCursor: "cursor-1" });
+      expect(yield* b.linkedSessions).toHaveLength(1);
+      expect((yield* a.links.list)[0]).toMatchObject({ status: "reachable", lastError: null });
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("tells a client to link again, with the code, when an outdated link cannot renew", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const b = yield* serveBox;
+      const a = yield* makeLaptop;
+      yield* linkTo(a.links, b);
+      yield* outdateStoredLinkToken(a, b, box.environmentId);
+      yield* Ref.set(b.renewalError, "invalid_grant");
+
+      const refused = yield* a.relay
+        .historyPage({ ...input, cursor: "cursor-1" })
+        .pipe(Effect.flip);
+
+      expect(refused.reason).toBe("expired");
+      expect(refused.message).toContain(PEER_LINK_FORMAT_OUTDATED);
+      expect(refused.message).not.toContain("revoked");
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

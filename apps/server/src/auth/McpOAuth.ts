@@ -18,6 +18,7 @@ import {
   parseMcpApprovalCode,
 } from "@t3tools/contracts/auth";
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { PEER_LINK_FORMAT_OUTDATED } from "@t3tools/contracts/peerLink";
 import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import { DEFAULT_HOSTED_APP_URL } from "@t3tools/shared/connectAuth";
 import { encodeOAuthScope } from "@t3tools/shared/oauthScope";
@@ -725,10 +726,12 @@ export const layerMcpClientAuthenticator = Layer.effect(
               ),
             ),
             Effect.catch((error) =>
-              (EnvironmentAuth.isServerAuthCredentialError(error)
-                ? Effect.void
-                : Effect.logWarning("MCP client authentication failed.", { cause: error })
-              ).pipe(Effect.as(undefined)),
+              EnvironmentAuth.isOutdatedPeerLinkCredential(error)
+                ? Effect.succeed(PEER_LINK_FORMAT_OUTDATED)
+                : (EnvironmentAuth.isServerAuthCredentialError(error)
+                    ? Effect.void
+                    : Effect.logWarning("MCP client authentication failed.", { cause: error })
+                  ).pipe(Effect.as(undefined)),
             ),
           );
         },
