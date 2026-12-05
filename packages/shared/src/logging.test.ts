@@ -141,6 +141,35 @@ effectIt.layer(NodeServices.layer)("rotating file sinks", (it) => {
       expect(NodeFS.readFileSync(filePath, "utf8")).toBe("old\nnext\n");
     }),
   );
+
+  it.effect("appends nothing until it can remove a fragment it failed to remove", () =>
+    Effect.gen(function* () {
+      const directory = makeTempDirectory();
+      const filePath = NodePath.join(directory, "torn.ndjson");
+      NodeFS.writeFileSync(filePath, "old\n");
+      const fs = yield* FileSystem.FileSystem;
+      let appends = 0;
+      let truncates = 0;
+      const sink = yield* makeAsyncRotatingFileSink({ filePath, maxBytes: 64, maxFiles: 1 }).pipe(
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fs,
+          writeFile: (path, bytes, options) =>
+            ++appends === 1
+              ? fs
+                  .writeFile(path, bytes.slice(0, 2), options)
+                  .pipe(Effect.andThen(fs.writeFile(directory, bytes, options)))
+              : fs.writeFile(path, bytes, options),
+          // The first two repairs fail too: right after the append and before the next one.
+          truncate: (path, length) =>
+            ++truncates <= 2 ? fs.truncate(directory, length) : fs.truncate(path, length),
+        }),
+      );
+      expect((yield* sink.write("lost\n").pipe(Effect.result))._tag).toBe("Failure");
+      expect((yield* sink.write("held\n").pipe(Effect.result))._tag).toBe("Failure");
+      yield* sink.write("next\n");
+      expect(NodeFS.readFileSync(filePath, "utf8")).toBe("old\nnext\n");
+    }),
+  );
 });
 
 describe("RotatingFileSink", () => {

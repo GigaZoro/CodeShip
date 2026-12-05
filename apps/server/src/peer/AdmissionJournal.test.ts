@@ -4,6 +4,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
@@ -57,6 +58,31 @@ describe("AdmissionJournal", () => {
       );
       const filePath = path.join(path.dirname(serverTracePath), AdmissionJournal.JOURNAL_FILE);
       assert.include(yield* fs.readFileString(filePath), '"occupied":3');
+    }).pipe(Effect.provide(testServices)),
+  );
+
+  it.effect("drops lines past the queue without logging under the caller, and reports them", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const disk = yield* Deferred.make<void>();
+      const logged: Array<string> = [];
+      let loggedWhileRecording = 0;
+      yield* Effect.gen(function* () {
+        const journal = yield* AdmissionJournal.AdmissionJournal;
+        for (let index = 0; index < 1100; index++) yield* journal.record({ occupied: index });
+        loggedWhileRecording = logged.length;
+        yield* Deferred.succeed(disk, undefined);
+      }).pipe(
+        Effect.provide(AdmissionJournal.layer),
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fs,
+          writeFile: (target, bytes, options) =>
+            Deferred.await(disk).pipe(Effect.andThen(fs.writeFile(target, bytes, options))),
+        }),
+        Effect.provide(Logger.layer([Logger.make(({ message }) => logged.push(String(message)))])),
+      );
+      assert.equal(loggedWhileRecording, 0);
+      assert.include(logged.join("\n"), "repository admission journal dropped decisions");
     }).pipe(Effect.provide(testServices)),
   );
 });
