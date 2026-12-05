@@ -6,7 +6,7 @@ const path = require("node:path");
 const {
   testing: { withPrivateCheckout },
 } = require("./landing-turn.cjs");
-const { checkoutFixture } = require("./landing-turn.testkit.repo.cjs");
+const { checkoutFixture } = require("./landing-turn.repo.testkit.cjs");
 
 test("a second check reuses the kept checkout's node_modules, even under a non-English locale, and nothing else", async () => {
   const { root, git, dir, first, second } = checkoutFixture();

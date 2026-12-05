@@ -4,7 +4,7 @@ const { spawn, spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const net = require("node:net");
 const path = require("node:path");
-require("./landing-turn.testkit.env.cjs");
+require("./landing-turn.env.testkit.cjs");
 
 /**
  * A local socket the fixture's git hooks and wrappers report to. `command(name)` is a shell command that says `name`

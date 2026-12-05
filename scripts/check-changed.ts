@@ -1238,7 +1238,7 @@ const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&
 const SUPPORT_DIR =
   /^(?:testkit|testing|test|tests|__tests__|fixtures|testUtils|testFixtures|[\w.-]+-testing)$/;
 const SUPPORT_FILE = /(?:^|\.)(?:testkit|testing|fixture)\.[cm]?[jt]sx?$/;
-const isTestSupport = (file: string) => {
+export const isTestSupport = (file: string) => {
   const parts = file.split("/");
   return (
     CODE.test(file) &&

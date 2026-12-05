@@ -12,10 +12,10 @@ const {
   testing: { acquire, release, tryAcquire },
 } = require("./landing-turn.cjs");
 const { QUEUE_STALE_MS } = require("./lease-queue.cjs");
-const { QUEUE_PREFIX, ZERO } = require("./landing-turn.testkit.env.cjs");
-const { setup } = require("./landing-turn.testkit.repo.cjs");
-const { loseNextAnswer } = require("./landing-turn.testkit.records.cjs");
-const { running } = require("./landing-turn.testkit.signals.cjs");
+const { QUEUE_PREFIX, ZERO } = require("./landing-turn.env.testkit.cjs");
+const { setup } = require("./landing-turn.repo.testkit.cjs");
+const { loseNextAnswer } = require("./landing-turn.records.testkit.cjs");
+const { running } = require("./landing-turn.signals.testkit.cjs");
 
 test("a Mac's awake clock is read again when the Mac slept through a read, and a reader that fails again throws", () => {
   const timedOut = {

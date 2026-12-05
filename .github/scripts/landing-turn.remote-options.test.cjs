@@ -23,10 +23,10 @@ const {
     validateRemoteHost,
   },
 } = require("./landing-turn.cjs");
-const { setup } = require("./landing-turn.testkit.repo.cjs");
-const { runShell } = require("./landing-turn.testkit.signals.cjs");
-const { POSIX_ONLY } = require("./landing-turn.testkit.env.cjs");
-const { recordsOf } = require("./landing-turn.testkit.records.cjs");
+const { setup } = require("./landing-turn.repo.testkit.cjs");
+const { runShell } = require("./landing-turn.signals.testkit.cjs");
+const { POSIX_ONLY } = require("./landing-turn.env.testkit.cjs");
+const { recordsOf } = require("./landing-turn.records.testkit.cjs");
 
 test("AB#7668: CLI flag parsing, input validation, SSH option safety, and quoting", async (t) => {
   assert.deepEqual(parseLandArgs("land", []), {

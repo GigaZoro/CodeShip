@@ -18,10 +18,10 @@ const {
 } = require("./landing-turn.cjs");
 const { dirtyMarkerHost, readProcessStarted } = require("./worktree-lock.cjs");
 const { endGroup } = require("./process-tree.cjs");
-const { checkoutFixture, EXTRA_BASENAME } = require("./landing-turn.testkit.repo.cjs");
-const { running, holdInChild } = require("./landing-turn.testkit.signals.cjs");
-const { recordsOf } = require("./landing-turn.testkit.records.cjs");
-const { POSIX_ONLY } = require("./landing-turn.testkit.env.cjs");
+const { checkoutFixture, EXTRA_BASENAME } = require("./landing-turn.repo.testkit.cjs");
+const { running, holdInChild } = require("./landing-turn.signals.testkit.cjs");
+const { recordsOf } = require("./landing-turn.records.testkit.cjs");
+const { POSIX_ONLY } = require("./landing-turn.env.testkit.cjs");
 
 // Holds an extra checkout while running a tracked child process inside it, printing directory and child pid.
 const EXTRA_WITH_CHILD = `

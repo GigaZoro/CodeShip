@@ -3,7 +3,7 @@ const { test } = require("node:test");
 const fs = require("node:fs");
 const path = require("node:path");
 const { land } = require("./landing-turn.cjs");
-const { setup } = require("./landing-turn.testkit.repo.cjs");
+const { setup } = require("./landing-turn.repo.testkit.cjs");
 
 const MIGRATIONS_FILE = "apps/server/src/persistence/Migrations.ts";
 

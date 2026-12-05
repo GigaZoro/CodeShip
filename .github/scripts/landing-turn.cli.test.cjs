@@ -11,8 +11,8 @@ const {
   pushChecked,
   testing: { rebaseOnto, withPrivateCheckout },
 } = require("./landing-turn.cjs");
-const { setup } = require("./landing-turn.testkit.repo.cjs");
-const { watchPushRecord } = require("./landing-turn.testkit.records.cjs");
+const { setup } = require("./landing-turn.repo.testkit.cjs");
+const { watchPushRecord } = require("./landing-turn.records.testkit.cjs");
 
 test("a push of a commit checked elsewhere lands that commit while its record shows the push, and stops when its checkout left it", async (t) => {
   const { root, origin, git, clone, commit } = setup();

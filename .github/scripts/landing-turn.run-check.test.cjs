@@ -7,7 +7,7 @@ const {
   CHECK_METRICS_FILE_ENV,
   testing: { runCheck, withPrivateCheckout },
 } = require("./landing-turn.cjs");
-const { checkoutFixture } = require("./landing-turn.testkit.repo.cjs");
+const { checkoutFixture } = require("./landing-turn.repo.testkit.cjs");
 
 test("runCheck rebuilds and retries install once when install fails in a reused warm checkout", async () => {
   const { root, dir, second } = checkoutFixture();

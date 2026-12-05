@@ -8,7 +8,7 @@ const {
   testing: { checkoutsFolder },
 } = require("./landing-turn.cjs");
 const { ACTIVE_TOKEN_ENV } = require("./worktree-lock.cjs");
-const { EMPTY_TREE, QUEUE_PREFIX } = require("./landing-turn.testkit.env.cjs");
+const { EMPTY_TREE, QUEUE_PREFIX } = require("./landing-turn.env.testkit.cjs");
 
 /** Git as anyone but the lander runs it: without a landing's token. */
 function foreignGit(cwd, args, extraEnv = {}) {

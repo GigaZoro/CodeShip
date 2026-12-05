@@ -8,10 +8,16 @@ const SHORT_LINE_DOCS = ["docs/operations/development.md"];
 
 /** The lines of `markdown` over the limit, as `{ line, length }`. Code blocks and tables cannot wrap. */
 function longLines(markdown) {
-  let fenced = false;
+  // The delimiter of the open code block: only the same character, at least as long and alone, closes it.
+  let fence = null;
   return markdown.split(/\r?\n/).flatMap((text, index) => {
-    if (text.trimStart().startsWith("```")) fenced = !fenced;
-    if (fenced || text.startsWith("|") || text.length <= MAX_LINE_LENGTH) return [];
+    const [, mark, info] = /^\s*(`{3,}|~{3,})(.*)$/.exec(text) ?? [];
+    if (fence) {
+      if (mark?.startsWith(fence) && info.trim() === "") fence = null;
+      return [];
+    }
+    if (mark) fence = mark;
+    if (mark || text.startsWith("|") || text.length <= MAX_LINE_LENGTH) return [];
     return [{ line: index + 1, length: text.length }];
   });
 }

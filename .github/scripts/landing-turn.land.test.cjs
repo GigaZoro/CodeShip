@@ -15,14 +15,14 @@ const {
   testing: { acquire, acquireCheckoutSlot, refreshRebasedDependencies, release, tryAcquire },
   verifyPush,
 } = require("./landing-turn.cjs");
-const { ELSEWHERE, ZERO } = require("./landing-turn.testkit.env.cjs");
-const { copyLanderScripts, setup } = require("./landing-turn.testkit.repo.cjs");
+const { ELSEWHERE, ZERO } = require("./landing-turn.env.testkit.cjs");
+const { copyLanderScripts, setup } = require("./landing-turn.repo.testkit.cjs");
 const {
   LANDING_UPDATES,
   logTransactions,
   watchPushRecord,
-} = require("./landing-turn.testkit.records.cjs");
-const { signalServer } = require("./landing-turn.testkit.signals.cjs");
+} = require("./landing-turn.records.testkit.cjs");
+const { signalServer } = require("./landing-turn.signals.testkit.cjs");
 
 test("a second lander cannot push to main while the first holds the turn, and the first checks under it only against a main that moved during its wait", async () => {
   const { root, origin, git, clone, commit } = setup();

@@ -3,7 +3,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { LEASE_REF } = require("./landing-turn.cjs");
-const { ZERO } = require("./landing-turn.testkit.env.cjs");
+const { ZERO } = require("./landing-turn.env.testkit.cjs");
 
 const LANDING_UPDATES = [
   { localSha: "1".repeat(40), remoteRef: "refs/heads/main" },

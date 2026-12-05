@@ -7,8 +7,8 @@ const {
   land,
   testing: { acquireCheckoutSlot, runManagedWindowsCheck },
 } = require("./landing-turn.cjs");
-const { ZERO } = require("./landing-turn.testkit.env.cjs");
-const { setup } = require("./landing-turn.testkit.repo.cjs");
+const { ZERO } = require("./landing-turn.env.testkit.cjs");
+const { setup } = require("./landing-turn.repo.testkit.cjs");
 
 test("land pushes to a temporary ref, runs Windows check alongside local check, refuses push on failure, and deletes the temporary ref", async () => {
   const { root, origin, git, clone, commit } = setup();

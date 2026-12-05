@@ -13,10 +13,10 @@ const {
     syncLocalAfterRemoteLand,
   },
 } = require("./landing-turn.cjs");
-const { setup } = require("./landing-turn.testkit.repo.cjs");
-const { runShell, running } = require("./landing-turn.testkit.signals.cjs");
-const { POSIX_ONLY } = require("./landing-turn.testkit.env.cjs");
-const { recordsOf } = require("./landing-turn.testkit.records.cjs");
+const { setup } = require("./landing-turn.repo.testkit.cjs");
+const { runShell, running } = require("./landing-turn.signals.testkit.cjs");
+const { POSIX_ONLY } = require("./landing-turn.env.testkit.cjs");
+const { recordsOf } = require("./landing-turn.records.testkit.cjs");
 
 test("AB#7668: syncLocalAfterRemoteLand fails closed on broken index and untracked files, preserves FETCH_HEAD, and uses reset --keep when clean", async (t) => {
   const { root, origin, git, clone, commit } = setup();

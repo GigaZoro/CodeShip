@@ -12,8 +12,8 @@ const {
   testing: { acquire, release, tryAcquire },
 } = require("./landing-turn.cjs");
 const { QUEUE_STALE_MS } = require("./lease-queue.cjs");
-const { QUEUE_PREFIX, ELSEWHERE } = require("./landing-turn.testkit.env.cjs");
-const { setup } = require("./landing-turn.testkit.repo.cjs");
+const { QUEUE_PREFIX, ELSEWHERE } = require("./landing-turn.env.testkit.cjs");
+const { setup } = require("./landing-turn.repo.testkit.cjs");
 
 const QUEUE_FETCH_MAX = 100;
 // One lease or queue call's limit in landing-turn.cjs.

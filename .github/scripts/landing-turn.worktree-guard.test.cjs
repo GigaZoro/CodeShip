@@ -17,14 +17,14 @@ const {
   worktreeLockPath,
 } = require("./worktree-lock.cjs");
 const { recordPass } = require("./check-changed-receipt.cjs");
-const { QUEUE_PREFIX } = require("./landing-turn.testkit.env.cjs");
+const { QUEUE_PREFIX } = require("./landing-turn.env.testkit.cjs");
 const {
   foreignGit,
   gitReportsSymrefUpdates,
   setup,
   setupGatedRepo,
-} = require("./landing-turn.testkit.repo.cjs");
-const { readLandings } = require("./landing-turn.testkit.records.cjs");
+} = require("./landing-turn.repo.testkit.cjs");
+const { readLandings } = require("./landing-turn.records.testkit.cjs");
 
 // oxlint-disable-next-line t3code/no-global-process-runtime -- a plain node test, with no Effect runtime
 const WINDOWS_ONLY = { skip: process.platform !== "win32" };

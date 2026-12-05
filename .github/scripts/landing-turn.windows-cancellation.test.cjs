@@ -6,7 +6,7 @@ const {
   land,
   testing: { acquireCheckoutSlot },
 } = require("./landing-turn.cjs");
-const { setup } = require("./landing-turn.testkit.repo.cjs");
+const { setup } = require("./landing-turn.repo.testkit.cjs");
 
 test("a failed or rejected pre-turn Windows check stops the local check before releasing its checkout", async () => {
   const { root, origin, git, clone, commit } = setup();

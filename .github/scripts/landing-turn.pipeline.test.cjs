@@ -13,10 +13,10 @@ const {
   testing: { release, runCheck, tryAcquire },
 } = require("./landing-turn.cjs");
 const { recordPass, requirePass } = require("./check-changed-receipt.cjs");
-const { ELSEWHERE } = require("./landing-turn.testkit.env.cjs");
-const { setup } = require("./landing-turn.testkit.repo.cjs");
-const { readLandings } = require("./landing-turn.testkit.records.cjs");
-const { signalServer } = require("./landing-turn.testkit.signals.cjs");
+const { ELSEWHERE } = require("./landing-turn.env.testkit.cjs");
+const { setup } = require("./landing-turn.repo.testkit.cjs");
+const { readLandings } = require("./landing-turn.records.testkit.cjs");
+const { signalServer } = require("./landing-turn.signals.testkit.cjs");
 
 const NO_RENEWAL = () => () => {};
 const NOW = 1_800_000_000_000;

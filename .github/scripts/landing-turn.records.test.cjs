@@ -13,9 +13,9 @@ const {
 } = require("./landing-turn.cjs");
 const { startLandingRecord } = require("./landing-record.cjs");
 const { parseTestFailures } = require("./check-test-failures.cjs");
-const { copyLanderScripts, setup } = require("./landing-turn.testkit.repo.cjs");
-const { POSIX_ONLY } = require("./landing-turn.testkit.env.cjs");
-const { recordsOf } = require("./landing-turn.testkit.records.cjs");
+const { copyLanderScripts, setup } = require("./landing-turn.repo.testkit.cjs");
+const { POSIX_ONLY } = require("./landing-turn.env.testkit.cjs");
+const { recordsOf } = require("./landing-turn.records.testkit.cjs");
 
 test("a landing records one line with its status, commits and the time each phase took", async () => {
   const { root, origin, git, clone, commit } = setup();

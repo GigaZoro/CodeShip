@@ -9,9 +9,9 @@ const {
   testing: { acquire, release, tryAcquire },
 } = require("./landing-turn.cjs");
 const { QUEUE_STALE_MS, createQueueWaiter } = require("./lease-queue.cjs");
-const { QUEUE_PREFIX, ELSEWHERE } = require("./landing-turn.testkit.env.cjs");
-const { setup } = require("./landing-turn.testkit.repo.cjs");
-const { stderrOf } = require("./landing-turn.testkit.signals.cjs");
+const { QUEUE_PREFIX, ELSEWHERE } = require("./landing-turn.env.testkit.cjs");
+const { setup } = require("./landing-turn.repo.testkit.cjs");
+const { stderrOf } = require("./landing-turn.signals.testkit.cjs");
 
 const QUEUE_REFRESH_MS = 60_000;
 const QUEUE_FETCH_MAX = 100;

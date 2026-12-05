@@ -24,9 +24,9 @@ const {
   landingCheckSlots,
   readMachineCheckPolicy,
 } = require("../../packages/shared/src/machineCheckPolicy.ts");
-const { checkoutFixture, EXTRA_BASENAME } = require("./landing-turn.testkit.repo.cjs");
-const { holdInChild } = require("./landing-turn.testkit.signals.cjs");
-const { recordsOf } = require("./landing-turn.testkit.records.cjs");
+const { checkoutFixture, EXTRA_BASENAME } = require("./landing-turn.repo.testkit.cjs");
+const { holdInChild } = require("./landing-turn.signals.testkit.cjs");
+const { recordsOf } = require("./landing-turn.records.testkit.cjs");
 
 // Enters the local pre-turn FIFO queue in a child process and prints QUEUED once its ticket is held.
 const QUEUED_WAITER = `

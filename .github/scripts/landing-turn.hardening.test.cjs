@@ -12,7 +12,7 @@ const {
   testing: { runCheck, runFinalize, withoutManagedCheckEnv },
 } = require("./landing-turn.cjs");
 const { ACTIVE_TOKEN_ENV } = require("./worktree-lock.cjs");
-const { setup } = require("./landing-turn.testkit.repo.cjs");
+const { setup } = require("./landing-turn.repo.testkit.cjs");
 
 test("AB#7672: resolveTestStepMaxSeconds scales pre-turn budget to TURN_MAX_MS, honors caller overrides, and caps under-turn checks to lease budget", () => {
   assert.equal(PRE_TURN_TEST_STEP_MAX_SECONDS, Math.floor(TURN_MAX_MS / 1000));

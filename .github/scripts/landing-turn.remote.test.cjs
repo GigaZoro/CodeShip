@@ -12,10 +12,10 @@ const {
   main,
   testing: { buildRemoteProbeCommand, normalizedLoad, selectRemoteHost, shellQuote },
 } = require("./landing-turn.cjs");
-const { copyLanderScripts, setup } = require("./landing-turn.testkit.repo.cjs");
-const { runShell } = require("./landing-turn.testkit.signals.cjs");
-const { POSIX_ONLY } = require("./landing-turn.testkit.env.cjs");
-const { recordsOf } = require("./landing-turn.testkit.records.cjs");
+const { copyLanderScripts, setup } = require("./landing-turn.repo.testkit.cjs");
+const { runShell } = require("./landing-turn.signals.testkit.cjs");
+const { POSIX_ONLY } = require("./landing-turn.env.testkit.cjs");
+const { recordsOf } = require("./landing-turn.records.testkit.cjs");
 
 // Like runShell, but streams through the callbacks a real SSH session gets. `dropOnOutput` ends the session the way
 // a dropped connection does: after the first chunk of output the remote side is killed and SSH reports exit 255.

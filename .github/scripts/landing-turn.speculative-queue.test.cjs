@@ -8,7 +8,7 @@ const {
   withTurn,
   testing: { acquireCheckoutSlot, checkoutsFolder },
 } = require("./landing-turn.cjs");
-const { setup } = require("./landing-turn.testkit.repo.cjs");
+const { setup } = require("./landing-turn.repo.testkit.cjs");
 
 const NO_RENEWAL = () => () => {};
 const NOW = 1_800_000_000_000;

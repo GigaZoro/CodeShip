@@ -67,6 +67,7 @@ import {
   testStepTimeoutSeconds,
   type Step,
   invalidUncachedTests,
+  isTestSupport,
   parseTreeEntries,
   testsReaching,
   uncachedTests,
@@ -173,6 +174,19 @@ describe("check:changed", () => {
       );
     expect(tests).toContain("apps/server/src/project/ProjectSetupScriptRunner.test.ts");
     expect(tests.filter((file) => !uncachedTests.includes(file))).toEqual([]);
+  });
+
+  // A testkit the selector does not recognize silently drops the tests behind its importers.
+  it("selects through every testkit by its name", () => {
+    const testkits = NodeChildProcess.execFileSync(
+      "git",
+      ["ls-files", "-z", "--", ":(icase)*testkit*", ":(exclude).repos"],
+      { cwd: NodePath.join(import.meta.dirname, ".."), encoding: "utf8" },
+    )
+      .split("\0")
+      .filter((file) => /testkit[^/]*\.[cm]?[jt]sx?$/i.test(file) && !/\.test\./.test(file));
+    expect(testkits).toContain(".github/scripts/landing-turn.repo.testkit.cjs");
+    expect(testkits.filter((file) => !isTestSupport(file))).toEqual([]);
   });
 
   it("parses git ls-tree modes and rejects symlinks, gitlinks, missing paths, and non-regular files in uncached lists", () => {

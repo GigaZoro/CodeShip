@@ -5,8 +5,8 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 const { CHECK_METRICS_FILE_ENV, land, main } = require("./landing-turn.cjs");
-const { QUEUE_PREFIX } = require("./landing-turn.testkit.env.cjs");
-const { setupGatedRepo } = require("./landing-turn.testkit.repo.cjs");
+const { QUEUE_PREFIX } = require("./landing-turn.env.testkit.cjs");
+const { setupGatedRepo } = require("./landing-turn.repo.testkit.cjs");
 
 test("AB#7486: queued second candidate establishes final SHA after integrating main move before approval, build, checks, and real pre-push", async () => {
   const { recordPass, requirePass } = require("./check-changed-receipt.cjs");

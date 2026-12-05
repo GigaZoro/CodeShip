@@ -13,6 +13,16 @@ test("a prose line over the limit is reported with its number, and code blocks a
   );
 });
 
+test("only the delimiter that opened a code block closes it", () => {
+  const long = "x".repeat(MAX_LINE_LENGTH + 1);
+  const markdown = ["````md", "```", long, "````", long, "~~~", long, "```", long, "~~~", long];
+
+  assert.deepEqual(
+    longLines(markdown.join("\n")).map(({ line }) => line),
+    [5, 11],
+  );
+});
+
 test("the docs that landing changes edit keep short lines", () => {
   assert.equal(main(), 0);
 });
