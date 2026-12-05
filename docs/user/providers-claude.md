@@ -151,6 +151,12 @@ a limit does, it starts a fresh Claude session there with a text summary of the
 conversation. So an Auto thread with saved thinking stays on its account while
 that account has plan usage left.
 
+When Claude refuses the account itself (a payment past due, an account on hold or one
+waiting for verification), the turn stops with Claude's message and the account is held
+like a usage limit for an hour. Account switching moves the chat and new work to another
+account. After the hour, the next turn on the account tries it again; once you have paid,
+**Try again** lifts the hold sooner.
+
 ## Steering
 
 A steer waits until Claude finishes the tool calls it is running, then Claude reads it

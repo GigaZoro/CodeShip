@@ -126,6 +126,7 @@ import {
   type SpawnOptions as ClaudeSpawnOptions,
   type SpawnedProcess as ClaudeSpawnedProcess,
   type SDKAssistantMessage,
+  type SDKAssistantMessageError,
   type SDKAPIRetryMessage,
   type SDKMessage,
   type SDKRateLimitInfo,
@@ -3999,6 +4000,29 @@ function nextClaudeGoal(
   };
 }
 
+const CLAUDE_ACCOUNT_REFUSALS: ReadonlySet<SDKAssistantMessageError> = new Set([
+  "oauth_org_not_allowed",
+  "account_on_hold",
+  "verification_required",
+  "billing_error",
+]);
+
+/** Nothing says when a refused account is paid or verified again, so one turn an hour tries it. */
+const CLAUDE_ACCOUNT_REFUSAL_RETRY_MS = 60 * 60_000;
+
+/**
+ * The CLI's notice that the account itself is refused, such as a payment past due. Signing in again
+ * does not clear it, so the account is held like a usage limit and its work fails over.
+ */
+function claudeAccountRefusalText(message: SDKMessage): string | undefined {
+  return message.type === "assistant" &&
+    message.parent_tool_use_id === null &&
+    message.error !== undefined &&
+    CLAUDE_ACCOUNT_REFUSALS.has(message.error)
+    ? textFromClaudeContent(message.message.content).trim()
+    : undefined;
+}
+
 /** The CLI confirms a goal change as a synthetic reply; the goal row shows that change instead. */
 function isClaudeGoalAcknowledgement(message: SDKMessage): boolean {
   if (
@@ -6812,6 +6836,7 @@ interface ActiveClaudeTurnContext {
   };
   readonly announcedUsageLimits: Set<string>;
   authenticationFailureMessage: string | undefined;
+  accountRefusalMessage: string | undefined;
   readonly rejectedRateLimitTypes: Set<string>;
   readonly rateLimitResetTimes: Map<string, string | null>;
   latestAssistantRateLimit: {
@@ -14042,6 +14067,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               if (isClaudeLoginRejection(message)) {
                 context.authenticationFailureMessage = signedOutMessage(context);
               }
+              context.accountRefusalMessage ??= claudeAccountRefusalText(message);
             }
           }
 
@@ -14904,7 +14930,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             });
             return;
           }
-          if (isClaudeGoalAcknowledgement(message) || isClaudeLoginRejection(message)) {
+          if (
+            isClaudeGoalAcknowledgement(message) ||
+            isClaudeLoginRejection(message) ||
+            claudeAccountRefusalText(message) !== undefined
+          ) {
             // The CLI repeats a local command's output as the turn's result text.
             if (assistantText !== null) {
               context.assistant.noticeTexts.add(normalizeClaudeResultText(assistantText.text));
@@ -15111,25 +15141,42 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     message: creditBalance.reason ?? "API credit is exhausted.",
                   })
                 : null;
+            const accountRefusal =
+              context.accountRefusalMessage !== undefined &&
+              (message.subtype !== "success" || message.is_error)
+                ? makeProviderFailure({
+                    class: "usage_limit",
+                    code: "claude_account_refused",
+                    message: context.accountRefusalMessage,
+                    resetAt: DateTime.formatIso(
+                      DateTime.add(bufferedResultArrivals.get(message) ?? completedAt, {
+                        milliseconds: CLAUDE_ACCOUNT_REFUSAL_RETRY_MS,
+                      }),
+                    ),
+                  })
+                : null;
             const resultFailure =
               creditFailure ??
               (interrupted
                 ? null
-                : limitedCompaction !== null
-                  ? makeProviderFailure({
-                      class: "usage_limit",
-                      message: limitedCompaction.message ?? failureHint,
-                      code: "compaction_failed",
-                    })
-                  : providerFailureFromResult(
-                      message,
-                      bufferedResultArrivals.get(message) ?? completedAt,
-                      failureHint,
-                      usageLimited,
-                      signedOut,
-                    ));
+                : (accountRefusal ??
+                  (limitedCompaction !== null
+                    ? makeProviderFailure({
+                        class: "usage_limit",
+                        message: limitedCompaction.message ?? failureHint,
+                        code: "compaction_failed",
+                      })
+                    : providerFailureFromResult(
+                        message,
+                        bufferedResultArrivals.get(message) ?? completedAt,
+                        failureHint,
+                        usageLimited,
+                        signedOut,
+                      ))));
             const terminalFailure =
-              creditFailure === null && resultFailure?.class === "usage_limit"
+              creditFailure === null &&
+              resultFailure !== accountRefusal &&
+              resultFailure?.class === "usage_limit"
                 ? {
                     ...resultFailure,
                     resetAt: blockedUsageLimitResetAt(context, resultFailure.resetAt),
@@ -15141,7 +15188,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 ? "failed"
                 : interrupted
                   ? "interrupted"
-                  : limitedCompaction !== null
+                  : accountRefusal !== null || limitedCompaction !== null
                     ? "failed"
                     : terminalStatusFromResult(message, failureHint);
             const echoed = claudeEchoedPromptUuids(message);
@@ -17825,6 +17872,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               },
               announcedUsageLimits: new Set(),
               authenticationFailureMessage: undefined,
+              accountRefusalMessage: undefined,
               rejectedRateLimitTypes: new Set(),
               rateLimitResetTimes: new Map(),
               latestAssistantRateLimit: null,

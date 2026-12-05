@@ -20,6 +20,7 @@ import {
 } from "@t3tools/shared/serverSettings";
 import * as EffectAcpErrors from "effect-acp/errors";
 import * as CodexErrors from "effect-codex-app-server/errors";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -326,6 +327,68 @@ describe("rejected login failover", () => {
           [run.id],
         );
         assert.isFalse(candidates[0]?.workDone, "the rejected run counted as work");
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+});
+
+const REFUSED_TEXT =
+  "Claude Code can't use your Claude subscription, usually because a payment is past due · Pay or renew at https://claude.ai/settings/billing (if you just paid, try again shortly), or use an Anthropic API key instead";
+const HOUR_MS = 60 * 60 * 1000;
+
+describe("refused account failover", () => {
+  it.effect(
+    "holds an account whose subscription Claude refuses, then lets a turn try it again",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-refused-account-" });
+        const databaseLayer = SqlitePersistence.layerFromPath(
+          path.join(directory, "state.sqlite"),
+        ).pipe(Layer.provide(NodeServices.layer));
+
+        const result = yield* runReplayFixture({
+          fixtureName: FIXTURE_NAME,
+          buildInput: () => ({ steps: [{ type: "message", text: CLAUDE_RESULT_IS_ERROR_PROMPT }] }),
+          driver: {
+            driver: ProviderDriverKind.make("claudeAgent"),
+            transcriptFile: new URL(
+              "./fixtures/rejected_login/claude_refused_account_transcript.ndjson",
+              import.meta.url,
+            ),
+            modelSelection: CLAUDE_MODEL_SELECTION,
+            assertOutput: () => {},
+          },
+          harness: makeClaudeOrchestratorReplayHarness(),
+          databaseLayer,
+        });
+
+        const projection = projectionFor(result, FIXTURE_NAME);
+        const [run] = projection.runs;
+        assert.equal(run?.status, "failed");
+        const items = projection.turnItems.filter((item) => item.runId === run?.id);
+        // A reply would count as work failover must not repeat.
+        assert.isEmpty(items.filter((item) => item.type === "assistant_message"));
+        const error = items.find((item) => item.type === "error");
+        assert(error?.type === "error", "the refusal left no error on the run");
+        assert.equal(error.failure.class, "usage_limit");
+        assert.equal(error.failure.code, "claude_account_refused");
+        assert.equal(error.failure.message, REFUSED_TEXT);
+        const resetAt = error.failure.resetAt;
+        assert(resetAt != null, "the refusal says nothing about when to try again");
+
+        const limitedAt = (now: DateTime.Utc) =>
+          ProjectionStore.ProjectionStoreV2.pipe(
+            Effect.flatMap((store) => store.getUsageLimitedProviderInstances(now, () => false)),
+            Effect.map((limited) => [...limited.keys()]),
+            Effect.provide(ProjectionStore.layer.pipe(Layer.provide(databaseLayer))),
+          );
+        const retryAt = DateTime.makeUnsafe(resetAt);
+        assert.deepEqual(
+          yield* limitedAt(DateTime.subtract(retryAt, { milliseconds: HOUR_MS / 2 })),
+          [CLAUDE_MODEL_SELECTION.instanceId],
+        );
+        assert.deepEqual(yield* limitedAt(DateTime.add(retryAt, { milliseconds: 1 })), []);
       }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
   );
 });
