@@ -1400,14 +1400,50 @@ export const DelegatedReviewNewPartReason = TrimmedNonEmptyString.check(
 
 const GitCommitSha = Schema.String.check(Schema.isPattern(/^[0-9a-f]{40,64}$/));
 
+/** What the server read of the parent checkout when a review was requested. */
+const reviewedCheckoutFields = {
+  /** The commit the reviewer was asked to review, so a later round can tell what changed since. */
+  head: Schema.optional(GitCommitSha),
+  /** Where `head` left the default branch. */
+  base: Schema.optional(GitCommitSha),
+  /** The tree of `head`, which an amend or rebase that changes no file keeps. */
+  tree: Schema.optional(GitCommitSha),
+  /** Absent on a detached HEAD. */
+  branch: Schema.optional(Schema.String),
+  /** The checkout held changes `head` does not, or could not say. */
+  uncommitted: Schema.optional(Schema.Boolean),
+};
+
 /** What a `delegated_task.request` asks of the parent's review count. */
 export const OrchestrationV2DelegatedReviewRequest = Schema.Struct({
   newPartReason: Schema.optional(DelegatedReviewNewPartReason),
-  /** The parent checkout's HEAD when the review was requested, recorded by the server. */
-  head: Schema.optional(GitCommitSha),
+  ...reviewedCheckoutFields,
 });
 export type OrchestrationV2DelegatedReviewRequest =
   typeof OrchestrationV2DelegatedReviewRequest.Type;
+
+/** `unstated`: the reviewer finished without one clear verdict line, which approves nothing. */
+export const OrchestrationV2ReviewVerdict = Schema.Literals([
+  "approved",
+  "changes_required",
+  "blocked",
+  "unstated",
+]);
+export type OrchestrationV2ReviewVerdict = typeof OrchestrationV2ReviewVerdict.Type;
+
+/** What the server recorded when a review task completed. */
+export const OrchestrationV2ReviewOutcome = Schema.Struct({
+  verdict: OrchestrationV2ReviewVerdict,
+  reviewer: Schema.Struct({
+    driver: ProviderDriverKind,
+    providerInstanceId: ProviderInstanceId,
+    /** The model asked for. */
+    model: Schema.NullOr(Schema.String),
+    /** The model the provider reported running, when it reported one. */
+    executedModel: Schema.optional(Schema.String),
+  }),
+});
+export type OrchestrationV2ReviewOutcome = typeof OrchestrationV2ReviewOutcome.Type;
 
 /** A review task's place in its parent's count. Reviewers started before a round answers share it. */
 export const OrchestrationV2SubagentReview = Schema.Struct({
@@ -1415,8 +1451,9 @@ export const OrchestrationV2SubagentReview = Schema.Struct({
   round: PositiveInt,
   // Checked when asked for; a stored record keeps whatever was accepted.
   newPartReason: Schema.optional(Schema.String),
-  /** The commit the reviewer was asked to review, so a later round can tell what changed since. */
-  head: Schema.optional(GitCommitSha),
+  ...reviewedCheckoutFields,
+  /** Set while the task is completed and its reviewed commit is known. */
+  outcome: Schema.optional(OrchestrationV2ReviewOutcome),
 });
 export type OrchestrationV2SubagentReview = typeof OrchestrationV2SubagentReview.Type;
 

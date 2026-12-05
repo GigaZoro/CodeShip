@@ -561,6 +561,7 @@ const openRestrictedClaudeReview = Effect.fn("openRestrictedClaudeReview")(funct
     runReview,
     registerFile,
     revoke: (handle: string) => reviewAssignment({ action: "revoke", handle }),
+    invoke,
   };
 });
 
@@ -1589,6 +1590,11 @@ describe("orchestrator MCP toolkit", () => {
             record: async (receipt) => void recorded.push(receipt),
           })
           .pipe(Effect.orDie);
+
+        // Review records are asked for by what was reviewed, never as a project's whole history.
+        expect((yield* review.invoke("t3_review_records", {})).isError).toBe(true);
+        const records = yield* review.invoke("t3_review_records", { branch: "cs/unreviewed" });
+        expect(records.structuredContent).toEqual({ records: [] });
 
         const status = yield* review.runReview(handle, "delegate-restricted-review-1");
         expect(status).toMatchObject({

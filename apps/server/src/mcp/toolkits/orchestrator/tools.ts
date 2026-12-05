@@ -28,6 +28,8 @@ import {
   OrchestratorMcpRunCommandResult,
   OrchestratorMcpCommandReceiptsInput,
   OrchestratorMcpCommandReceiptsResult,
+  OrchestratorMcpReviewRecordsInput,
+  OrchestratorMcpReviewRecordsResult,
   OrchestratorMcpReviewAssignmentInput,
   OrchestratorMcpReviewAssignmentResult,
   OrchestratorMcpFailure,
@@ -201,6 +203,20 @@ const CommandReceiptsTool = Tool.make("t3_command_receipts", {
   dependencies: [...dependencies, CommandRunner.CommandRunner],
 })
   .annotate(Tool.Title, "List command receipts")
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true);
+
+const ReviewRecordsTool = Tool.make("t3_review_records", {
+  description:
+    "List a project's completed `role:\"review\"` tasks, newest first, by `branch` and/or `head`: the commit, base and tree reviewed, the reviewer's model and its verdict, as T3.CodeShip recorded them.",
+  parameters: OrchestratorMcpReviewRecordsInput,
+  success: OrchestratorMcpReviewRecordsResult,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies,
+})
+  .annotate(Tool.Title, "List review records")
   .annotate(Tool.Readonly, true)
   .annotate(Tool.Destructive, false)
   .annotate(Tool.Idempotent, true);
@@ -546,6 +562,7 @@ export const OrchestratorToolkit = Toolkit.make(
   WorkflowStopTool,
   CommandRunTool,
   CommandReceiptsTool,
+  ReviewRecordsTool,
   ReviewAssignmentTool,
   ScheduleTaskTool,
   ListScheduledTasksTool,

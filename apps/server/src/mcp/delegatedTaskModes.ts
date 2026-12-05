@@ -391,3 +391,27 @@ export function reviewDeltaNote(
       return "";
   }
 }
+
+/** Starts what the server appends to a review task, so a retry can tell it from the caller's text. */
+const REVIEW_RECORD_MARKER = "\n\n[T3 review record]";
+
+/** What a reviewer is told so the server can record its answer against the commit it reviewed. */
+export function reviewRecordNote(checkout: {
+  readonly head: string;
+  readonly branch?: string | undefined;
+}): string {
+  const branch = checkout.branch === undefined ? "" : ` (branch ${checkout.branch})`;
+  return `${REVIEW_RECORD_MARKER} Your verdict is recorded for commit ${checkout.head}${branch}. End your answer with one line: \`Verdict: approved\`, \`Verdict: changes_required\` or \`Verdict: blocked\`. If you were asked to review a different commit, or could not review this one, answer blocked.`;
+}
+
+/** Whether a stored task prompt is this request's: a review's also holds the server's notes. */
+export function isSameTaskPrompt(
+  stored: { readonly prompt: string; readonly review?: unknown },
+  input: OrchestratorMcpDelegateTaskInput,
+): boolean {
+  const asked = taskPrompt(input);
+  return (
+    stored.prompt === asked ||
+    (stored.review !== undefined && stored.prompt.startsWith(asked + REVIEW_RECORD_MARKER))
+  );
+}

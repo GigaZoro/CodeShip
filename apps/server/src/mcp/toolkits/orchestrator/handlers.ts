@@ -1,6 +1,7 @@
 import {
   OrchestratorMcpFailure,
   type OrchestratorMcpReviewAssignmentInput,
+  type OrchestratorMcpReviewRecordsInput,
 } from "@t3tools/contracts/orchestratorMcp";
 import { OrchestratorToolkit } from "./tools.ts";
 import * as Effect from "effect/Effect";
@@ -13,7 +14,14 @@ import * as PeerLinks from "../../../peer/PeerLinks.ts";
 import * as FleetPause from "../../../scheduledTasks/FleetPause.ts";
 import * as ScheduledTaskService from "../../../scheduledTasks/ScheduledTaskService.ts";
 import * as SharedSettings from "../../../sharedSettings/SharedSettings.ts";
-import { assertFullAccess, readableThread, readCaller } from "../../threadAccess.ts";
+import {
+  assertFullAccess,
+  readableThread,
+  readCaller,
+  resolveProjectId,
+  unavailable,
+} from "../../threadAccess.ts";
+import { reviewRecordOf } from "../../../orchestration-v2/reviewRecord.ts";
 import * as RemoteDelegation from "../../../peer/RemoteDelegation.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
@@ -25,6 +33,26 @@ const reviewAssignment = Effect.fnUntraced(function* (input: OrchestratorMcpRevi
   const scope = yield* McpInvocationContext.McpInvocationContext;
   const service = yield* OrchestratorMcpService.OrchestratorMcpService;
   return yield* service.reviewAssignment(scope, input);
+});
+
+const reviewRecords = Effect.fnUntraced(function* (input: OrchestratorMcpReviewRecordsInput) {
+  if (input.branch === undefined && input.head === undefined) {
+    return yield* new OrchestratorMcpFailure({
+      code: "invalid_request",
+      message: "Pass branch, head, or both.",
+    });
+  }
+  const context = yield* readCaller();
+  const projectId = yield* resolveProjectId(context, input.projectId);
+  const tasks = yield* context.threads
+    .listReviewRecords({
+      projectId,
+      branch: input.branch,
+      head: input.head,
+      limit: input.limit ?? 20,
+    })
+    .pipe(Effect.mapError(unavailable));
+  return { records: tasks.flatMap(reviewRecordOf) };
 });
 
 // Optional so a runtime without peer links answers the tool with a refusal instead of failing to start.
@@ -113,6 +141,7 @@ const handlers = {
       return { receipts: yield* runner.receipts(targetId, input.limit ?? 20) };
     }),
   ),
+  t3_review_records: McpToolAccess.reads(reviewRecords),
   t3_review_assignment: McpToolAccess.either(
     (input) => input.action === "register",
     McpToolAccess.actsAsCaller(reviewAssignment, {

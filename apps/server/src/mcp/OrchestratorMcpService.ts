@@ -239,6 +239,8 @@ import {
   resolveInteractionMode,
   resolveRuntimeMode,
   reviewDeltaNote,
+  isSameTaskPrompt,
+  reviewRecordNote,
   reviewRequest,
   reviewRoundLimitFailure,
   reviewUnchangedFailure,
@@ -253,6 +255,7 @@ import {
   launchRefusalFailure,
   parseLaunchRefusal,
 } from "./delegatedLaunchRefusal.ts";
+import { probeReviewedCheckout } from "./reviewProbe.ts";
 import { decideReviewCarry } from "./reviewCarryForward.ts";
 import { assertTargetWithinLimits, isLiveCallerShell, threadNotFound } from "./threadAccess.ts";
 import {
@@ -4924,7 +4927,7 @@ const make = Effect.gen(function* () {
             requested: reviewAssignment,
           });
           // A task on a linked environment holds the prompt that box resolved, with its own role.
-          if (original.remoteChild === undefined && original.prompt !== taskPrompt(input))
+          if (original.remoteChild === undefined && !isSameTaskPrompt(original, input))
             return yield* failure(
               "invalid_request",
               clientRequestIdReusedMessage(input.clientRequestId ?? key, {
@@ -4990,7 +4993,11 @@ const make = Effect.gen(function* () {
         }
         let reviewForDispatch = review;
         let reviewNote = "";
-        if (review !== undefined && original === undefined) {
+        // Another project's task runs in a repository this checkout says nothing about.
+        const reviewsThisCheckout =
+          input.target?.projectId === undefined ||
+          input.target.projectId === parent.thread.projectId;
+        if (review !== undefined && original === undefined && reviewsThisCheckout) {
           // Best effort: a checkout that cannot be read reviews as it always did.
           const probed = yield* Effect.gen(function* () {
             const cwd =
@@ -5008,8 +5015,12 @@ const make = Effect.gen(function* () {
                   Effect.map((result) => (result.exitCode === 0 ? result.stdout : null)),
                   Effect.orElseSucceed(() => null),
                 );
-            const head = (yield* git(["rev-parse", "HEAD"]))?.trim();
-            if (head === undefined || !/^[0-9a-f]{40,64}$/.test(head)) return undefined;
+            const baseRef = (yield* defaultWorktreeStrategy(gitDriver, cwd).pipe(
+              Effect.catchCause(() => Effect.undefined),
+            ))?.baseRef;
+            const checkout = yield* probeReviewedCheckout(git, baseRef);
+            if (checkout === undefined) return undefined;
+            const { head } = checkout;
             // A review of a new part starts fresh, so only a later round of the same part compares.
             const previous =
               review.newPartReason !== undefined
@@ -5025,10 +5036,7 @@ const make = Effect.gen(function* () {
                         (b.review?.part ?? 0) - (a.review?.part ?? 0) ||
                         (b.review?.round ?? 0) - (a.review?.round ?? 0),
                     )[0];
-            if (previous?.review?.head === undefined) return { head, previous: undefined };
-            const baseRef = (yield* defaultWorktreeStrategy(gitDriver, cwd).pipe(
-              Effect.orElseSucceed(() => undefined),
-            ))?.baseRef;
+            if (previous?.review?.head === undefined) return { checkout, previous: undefined };
             const decision =
               baseRef === undefined
                 ? ({ kind: "full" } as const)
@@ -5038,23 +5046,28 @@ const make = Effect.gen(function* () {
                     head,
                     baseRef,
                   });
-            return { head, previous: { task: previous, reviewed: previous.review.head, decision } };
+            return {
+              checkout,
+              previous: { task: previous, reviewed: previous.review.head, decision },
+            };
           }).pipe(Effect.catchCause(() => Effect.undefined));
           if (probed !== undefined) {
-            reviewForDispatch = { ...review, head: probed.head };
-            const { previous } = probed;
+            const { checkout, previous } = probed;
+            reviewForDispatch = { ...review, ...checkout };
             if (previous?.decision.kind === "carry") {
               return yield* reviewUnchangedFailure({
                 round: previous.task.review?.round ?? 1,
                 reviewed: previous.reviewed,
-                head: probed.head,
+                head: checkout.head,
                 rebased: previous.decision.rebased,
                 childThreadId: previous.task.childThreadId,
               });
             }
-            if (previous !== undefined) {
-              reviewNote = reviewDeltaNote(previous.decision, previous.reviewed, probed.head);
-            }
+            reviewNote =
+              reviewRecordNote(checkout) +
+              (previous === undefined
+                ? ""
+                : reviewDeltaNote(previous.decision, previous.reviewed, checkout.head));
           }
         }
         if (input.role === undefined && input.workflowParticipation) {
@@ -5074,6 +5087,9 @@ const make = Effect.gen(function* () {
               { thread: parent.thread, runId: parentRun.id, nodeId: parentRootNodeId },
               { ...input, target: { ...input.target, environmentId } },
               { key, commandId },
+              reviewForDispatch === undefined
+                ? undefined
+                : { request: reviewForDispatch, note: reviewNote },
             )
             .pipe(Effect.map(({ taskId }) => taskId));
         const explicitEnvironmentId =

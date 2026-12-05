@@ -214,6 +214,7 @@ const makeTestRelay = Effect.fnUntraced(function* (
     getThreadShell: unused,
     awaitBackgroundTasks: unused,
     getShellSnapshot: unused,
+    listReviewRecords: unused,
     getAgentAwarenessSnapshot: (threadId) =>
       threadId === undefined
         ? Effect.sync(() => {

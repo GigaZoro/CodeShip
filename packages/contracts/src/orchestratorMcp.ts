@@ -72,6 +72,8 @@ import {
   OrchestrationV2CreationSource,
   OrchestrationV2DelegatedFrom,
   OrchestrationV2LaunchedFrom,
+  OrchestrationV2ReviewOutcome,
+  OrchestrationV2ReviewVerdict,
   SpawnScopeKey,
   ThreadSettledReason,
   OrchestrationV2RunStatus,
@@ -609,6 +611,51 @@ export const OrchestratorMcpCommandReceiptsResult = Schema.Struct({
   receipts: Schema.Array(OrchestratorMcpCommandReceipt),
 });
 export type OrchestratorMcpCommandReceiptsResult = typeof OrchestratorMcpCommandReceiptsResult.Type;
+
+/** One completed review task, as the server recorded it. */
+export const OrchestratorMcpReviewRecord = Schema.Struct({
+  taskId: NodeId,
+  threadId: ThreadId.annotate({ description: "The thread that asked for the review." }),
+  reviewerThreadId: Schema.NullOr(ThreadId).annotate({
+    description: "Null when the reviewer ran in a linked environment.",
+  }),
+  head: Schema.String.annotate({
+    description: "The commit checked out in the asking thread's checkout when the review started.",
+  }),
+  base: Schema.NullOr(Schema.String).annotate({
+    description: "Where head left the default branch.",
+  }),
+  tree: Schema.NullOr(Schema.String),
+  branch: Schema.NullOr(Schema.String),
+  uncommitted: Schema.Boolean.annotate({
+    description: "The checkout held changes head does not, which the record does not cover.",
+  }),
+  verdict: OrchestrationV2ReviewVerdict.annotate({
+    description:
+      "From the reviewer's own `Verdict:` line; `unstated` without one, which approves nothing.",
+  }),
+  reviewer: OrchestrationV2ReviewOutcome.fields.reviewer,
+  part: Schema.Int,
+  round: Schema.Int,
+  completedAt: IsoDateTime,
+});
+export type OrchestratorMcpReviewRecord = typeof OrchestratorMcpReviewRecord.Type;
+
+export const OrchestratorMcpReviewRecordsInput = Schema.Struct({
+  environmentId: OrchestratorMcpEnvironmentTarget,
+  projectId: Schema.optional(ProjectId).annotate({ description: "Default: this project." }),
+  branch: Schema.optional(TrimmedNonEmptyString),
+  head: Schema.optional(TrimmedNonEmptyString).annotate({ description: "Full commit SHA." }),
+  limit: Schema.optional(clampedPositiveInt(100)).annotate({
+    description: "Newest first, 1 to 100. Default 20.",
+  }),
+});
+export type OrchestratorMcpReviewRecordsInput = typeof OrchestratorMcpReviewRecordsInput.Type;
+
+export const OrchestratorMcpReviewRecordsResult = Schema.Struct({
+  records: Schema.Array(OrchestratorMcpReviewRecord),
+});
+export type OrchestratorMcpReviewRecordsResult = typeof OrchestratorMcpReviewRecordsResult.Type;
 
 export const OrchestratorMcpThreadIntent = ThreadIntent.annotate({
   description:

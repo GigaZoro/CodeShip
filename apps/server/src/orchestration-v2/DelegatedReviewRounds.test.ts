@@ -8,10 +8,12 @@ import {
   NodeId,
   RunId,
   ThreadId,
+  TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2DelegatedReviewRequest } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import { makeSubagentConversationArtifacts } from "@t3tools/provider-core/server/subagentProjection";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -27,6 +29,7 @@ import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import { reviewRecordOf } from "./reviewRecord.ts";
 import { seedLiveParent as seedLiveParentThread } from "./testkit/LiveParentThread.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 
@@ -86,7 +89,11 @@ const requestReview = (
   );
 
 /** A reviewer in this environment, with a thread of its own. */
-const requestLocalReview = (parent: Parent, key: string) =>
+const requestLocalReview = (
+  parent: Parent,
+  key: string,
+  review: OrchestrationV2DelegatedReviewRequest = {},
+) =>
   Orchestrator.OrchestratorV2.use((orchestrator) =>
     orchestrator.dispatch({
       type: "delegated_task.request",
@@ -100,7 +107,7 @@ const requestLocalReview = (parent: Parent, key: string) =>
       modelSelection,
       runtimeMode: "full-access",
       interactionMode: "default",
-      review: {},
+      review,
     }),
   );
 
@@ -215,6 +222,93 @@ const reviewThreeRounds = (parent: Parent) =>
     }
   });
 
+const HEAD = "a".repeat(40);
+const checkout = {
+  head: HEAD,
+  base: "b".repeat(40),
+  tree: "c".repeat(40),
+  branch: "cs/reviewed",
+  uncommitted: false,
+};
+
+const recordsFor = (parent: Parent, query: { branch?: string; head?: string }) =>
+  Orchestrator.OrchestratorV2.use((orchestrator) =>
+    Effect.gen(function* () {
+      const shell = yield* orchestrator.getThreadShell(parent.threadId);
+      const tasks = yield* orchestrator.listReviewRecords({
+        projectId: shell!.projectId,
+        limit: 20,
+        ...query,
+      });
+      return tasks.flatMap(reviewRecordOf);
+    }),
+  );
+
+const complete = (
+  parent: Parent,
+  key: string,
+  result: string,
+  status: "completed" | "failed" = "completed",
+) =>
+  Effect.gen(function* () {
+    const task = yield* taskFor(parent, key);
+    yield* Orchestrator.OrchestratorV2.use((orchestrator) =>
+      orchestrator.dispatch({
+        type: "delegated_task.remote.complete",
+        commandId: CommandId.make(`command:review-result:${key}`),
+        parentThreadId: parent.threadId,
+        taskId: task.id,
+        status,
+        result,
+        executedModel: "gpt-5.4-ran",
+      }),
+    );
+  });
+
+/** The reviewer's last message in the run at `ordinal` of its local thread. */
+const reviewerSays = (parent: Parent, key: string, text: string) =>
+  Effect.gen(function* () {
+    const threadId = (yield* taskFor(parent, key)).childThreadId!;
+    const { runs } = yield* Orchestrator.OrchestratorV2.use((orchestrator) =>
+      orchestrator.getThreadProjection(threadId),
+    );
+    const run = runs.at(-1)!;
+    const now = yield* DateTime.now;
+    const { message, turnItem } = makeSubagentConversationArtifacts({
+      messageId: MessageId.make(`message:reviewer-says:${key}`),
+      turnItemId: TurnItemId.make(`item:reviewer-says:${key}`),
+      threadId,
+      rootNodeId: run.rootNodeId!,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      role: "assistant",
+      text,
+      ordinal: 1,
+      now,
+    });
+    const place = { threadId, runId: run.id, occurredAt: now };
+    yield* EventSink.EventSinkV2.use((sink) =>
+      sink.write({
+        commandId: CommandId.make(`command:reviewer-says:${key}`),
+        events: [
+          {
+            ...place,
+            id: EventId.make(`event:reviewer-says:${key}`),
+            type: "message.updated",
+            payload: { ...message, runId: run.id },
+          },
+          {
+            ...place,
+            id: EventId.make(`event:reviewer-item:${key}`),
+            type: "turn-item.updated",
+            payload: { ...turnItem, runId: run.id },
+          },
+        ],
+      }),
+    );
+  });
+
 const seedLiveParent = (name: string) => seedLiveParentThread({ name, driver, modelSelection });
 
 it.layer(layerFor(SqlitePersistence.layerMemory))("delegated review rounds", (it) => {
@@ -234,6 +328,73 @@ it.layer(layerFor(SqlitePersistence.layerMemory))("delegated review rounds", (it
         part: 2,
         round: 1,
         newPartReason,
+      });
+    }),
+  );
+
+  it.effect("record a linked reviewer's verdict, found by branch and by commit", () =>
+    Effect.gen(function* () {
+      const parent = yield* seedLiveParent("review-record-remote");
+      yield* requestReview(parent, "recorded", checkout);
+      assert.deepEqual(yield* recordsFor(parent, { head: HEAD }), []);
+      yield* complete(parent, "recorded", "No blocking defect.\n\n**Verdict:** approved");
+
+      const task = yield* taskFor(parent, "recorded");
+      const [record, ...others] = yield* recordsFor(parent, { head: HEAD });
+      assert.deepEqual(others, []);
+      assert.deepInclude(record, {
+        ...checkout,
+        taskId: task.id,
+        threadId: parent.threadId,
+        reviewerThreadId: null,
+        verdict: "approved",
+        reviewer: {
+          driver: ProviderDriverKind.make("remote"),
+          providerInstanceId: instanceId,
+          model: "gpt-5.4",
+          executedModel: "gpt-5.4-ran",
+        },
+      });
+      assert.deepEqual(yield* recordsFor(parent, { branch: checkout.branch }), [record!]);
+      assert.deepEqual(yield* recordsFor(parent, { branch: checkout.branch, head: HEAD }), [
+        record!,
+      ]);
+      assert.deepEqual(yield* recordsFor(parent, { branch: "cs/another" }), []);
+      assert.deepEqual(yield* recordsFor(parent, { head: "d".repeat(40) }), []);
+    }),
+  );
+
+  it.effect("record nothing for a failed review or one of an unknown commit", () =>
+    Effect.gen(function* () {
+      const parent = yield* seedLiveParent("review-record-none");
+      const head = "e".repeat(40);
+      yield* requestReview(parent, "failed-review", { head });
+      yield* complete(parent, "failed-review", "Verdict: approved", "failed");
+      yield* requestReview(parent, "unknown-commit");
+      yield* complete(parent, "unknown-commit", "Verdict: approved");
+
+      assert.deepEqual(yield* recordsFor(parent, { head }), []);
+      assert.isUndefined((yield* taskFor(parent, "unknown-commit")).review?.outcome);
+    }),
+  );
+
+  it.effect("record a local reviewer's verdict when the server records its answer", () =>
+    Effect.gen(function* () {
+      const parent = yield* seedLiveParent("review-record-local");
+      const head = "f".repeat(40);
+      yield* requestLocalReview(parent, "local-record", { head, branch: "cs/local" });
+      // The answer lands before the run ends, which is when the server reads it.
+      yield* reviewerSays(parent, "local-record", "One Major defect.\n\nVerdict: changes_required");
+      yield* endReviewerRun(parent, "local-record", 1, "completed");
+      yield* Orchestrator.OrchestratorV2.use((orchestrator) => orchestrator.recoverDelegatedTasks);
+
+      const task = yield* taskFor(parent, "local-record");
+      const [record] = yield* recordsFor(parent, { branch: "cs/local" });
+      assert.deepInclude(record, {
+        head,
+        reviewerThreadId: task.childThreadId,
+        verdict: "changes_required",
+        reviewer: { driver, providerInstanceId: instanceId, model: "gpt-5.4" },
       });
     }),
   );

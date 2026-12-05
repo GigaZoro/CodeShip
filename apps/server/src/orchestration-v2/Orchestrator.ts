@@ -260,6 +260,7 @@ import {
   emptyProjection,
   threadShellFromProjection,
   ProjectionStoreV2,
+  type ProjectionStoreV2Shape,
   type ProjectionRecordField,
   type ProjectionTimelinePage,
   type ProjectionTimelinePageOptions,
@@ -272,6 +273,7 @@ import {
   type OlderSettledThreadsQuery,
   type ShellSnapshotOptions,
 } from "./ProjectionStore.ts";
+import { withReviewOutcome } from "./reviewRecord.ts";
 import { ProviderAdapterRegistryV2 } from "./ProviderAdapterRegistry.ts";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
@@ -702,6 +704,9 @@ export interface OrchestratorV2Shape {
   readonly listAppOwnedChildThreadIds: (
     threadId: ThreadId,
   ) => Effect.Effect<ReadonlyArray<ThreadId>, OrchestratorV2Error>;
+  readonly listReviewRecords: (
+    input: Parameters<ProjectionStoreV2Shape["listReviewRecords"]>[0],
+  ) => Effect.Effect<ReadonlyArray<OrchestrationV2Subagent>, OrchestratorV2Error>;
   readonly getThreadProjection: (
     threadId: ThreadId,
   ) => Effect.Effect<OrchestrationV2ThreadProjection, OrchestratorV2Error>;
@@ -13387,13 +13392,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }) {
       const { command, events, parentProjection, task } = input;
       const now = yield* DateTime.now;
-      const updatedTask: OrchestrationV2Subagent = {
-        ...input.updatedTask,
-        status: command.status,
-        result: command.result,
-        completedAt: now,
-        updatedAt: now,
-      };
+      const updatedTask = withReviewOutcome(
+        {
+          ...input.updatedTask,
+          status: command.status,
+          result: command.result,
+          completedAt: now,
+          updatedAt: now,
+        },
+        {
+          driver: input.updatedTask.driver,
+          providerInstanceId: input.updatedTask.providerInstanceId,
+          model: input.updatedTask.model,
+          ...(input.updatedTask.executedModel === undefined
+            ? {}
+            : { executedModel: input.updatedTask.executedModel }),
+        },
+      );
       const parentRun =
         task.runId === null
           ? undefined
@@ -15950,11 +15965,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         rounds: latest.round,
       });
     }
-    return {
-      ...place,
-      ...(reason === undefined ? {} : { newPartReason: reason }),
-      ...(command.review.head === undefined ? {} : { head: command.review.head }),
-    };
+    const { newPartReason: _asked, ...checkout } = command.review;
+    return { ...checkout, ...place, ...(reason === undefined ? {} : { newPartReason: reason }) };
   });
 
   const loadProjectionForCommand = <K extends ProjectionRecordField>(
@@ -19378,7 +19390,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const parentTurnItem = parentTask.turnItems.find(
         (candidate) => candidate.type === "subagent" && candidate.subagentId === task.id,
       );
-      const updatedTask: OrchestrationV2Subagent = {
+      const executedModel = latestProviderTurnForAttempt(
+        childProjection.providerTurns,
+        childRun.activeAttemptId,
+      )?.model;
+      const ended: OrchestrationV2Subagent = {
         ...task,
         providerThreadId: childRun.providerThreadId,
         status: terminalStatus,
@@ -19399,6 +19415,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             }
           : {}),
       };
+      // The run that answered, which a failover can move off the account the task asked for.
+      const updatedTask = withReviewOutcome(ended, {
+        driver:
+          childProjection.providerThreads.find((thread) => thread.id === childRun.providerThreadId)
+            ?.driver ?? task.driver,
+        providerInstanceId: childRun.providerInstanceId,
+        model: childRun.modelSelection.model,
+        ...(executedModel === undefined ? {} : { executedModel }),
+      });
       const completionPlan = yield* planDelegatedCompletionDelivery({
         parentProjection,
         parentRun,
@@ -21666,6 +21691,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
       },
     ),
+    listReviewRecords: Effect.fn("OrchestratorV2.listReviewRecords")(function (input) {
+      return projectionStore.listReviewRecords(input).pipe(Effect.mapError(shellProjectionError));
+    }),
     getThreadProjection: Effect.fn("OrchestratorV2.getThreadProjection")(function (threadId) {
       return projectionStore
         .getThreadProjection(threadId)

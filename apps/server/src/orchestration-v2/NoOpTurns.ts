@@ -35,6 +35,7 @@ const POLLING_TOOLS: ReadonlySet<string> = new Set([
   "t3_worktree_status",
   "t3_worktree_list",
   "t3_command_receipts",
+  "t3_review_records",
   "list_thread_pull_requests",
   "list_scheduled_tasks",
   "t3_preview_list",

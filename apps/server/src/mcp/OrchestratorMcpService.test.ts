@@ -4930,8 +4930,12 @@ describe("OrchestratorMcpService provider resolution", () => {
             }
             if (input.dispatchDelay !== undefined) yield* Effect.sleep(input.dispatchDelay);
             const tasks = yield* Ref.get(input.tasks);
+            const request = command.type === "delegated_task.request" ? command : undefined;
             const task = {
-              id: NodeId.make(`node:mcp-scope-task-${tasks.length}`),
+              id:
+                request === undefined
+                  ? NodeId.make(`node:mcp-scope-task-${tasks.length}`)
+                  : derive.delegatedTaskNode({ commandId: request.commandId }),
               threadId: parentThreadId,
               runId: parentRunId,
               parentNodeId,
@@ -4942,16 +4946,15 @@ describe("OrchestratorMcpService provider resolution", () => {
               providerThreadId: null,
               childThreadId,
               nativeTaskRef: null,
-              prompt: "Fix it.",
+              prompt: request?.task ?? "Fix it.",
               title: null,
               model: "gpt-5.4",
               status: "running",
               result: null,
               startedAt: null,
               completedAt: null,
-              ...(command.type === "delegated_task.request" && command.scopeKey !== undefined
-                ? { scopeKey: command.scopeKey }
-                : {}),
+              ...(request?.scopeKey === undefined ? {} : { scopeKey: request.scopeKey }),
+              ...(request?.review === undefined ? {} : { review: request.review }),
             };
             yield* Ref.set(input.tasks, [...tasks, task]);
             return {
@@ -5052,6 +5055,53 @@ describe("OrchestratorMcpService provider resolution", () => {
           layerOrchestratorService.pipe(
             Layer.provide(spawnDependencies({ tasks, dispatched, dispatchDelay: "1 second" })),
           ),
+        ),
+      );
+    }),
+  );
+
+  it.effect("a review is dispatched against the checkout's commit, and its retry is accepted", () =>
+    Effect.gen(function* () {
+      const head = "a".repeat(40);
+      const tree = "b".repeat(40);
+      const answers: Record<string, string> = {
+        "rev-parse HEAD": head,
+        [`rev-parse ${head}^{tree}`]: tree,
+        "symbolic-ref --quiet --short HEAD": "cs/review-me",
+        "status --porcelain": "",
+      };
+      const tasks = yield* Ref.make<ReadonlyArray<Record<string, unknown>>>([]);
+      const dispatched = yield* Ref.make<ReadonlyArray<OrchestrationV2ServerCommand>>([]);
+      yield* Effect.gen(function* () {
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const delegate = service.delegateTask(scope, {
+          task: "Review it.",
+          mode: "async",
+          role: "review",
+          clientRequestId: "review-retry",
+        });
+        const first = yield* delegate;
+        const again = yield* delegate;
+        assert.equal(again.taskId, first.taskId);
+        const [command] = yield* Ref.get(dispatched);
+        assert.equal(command?.type, "delegated_task.request");
+        if (command?.type !== "delegated_task.request") return;
+        assert.deepEqual(command.review, {
+          head,
+          tree,
+          branch: "cs/review-me",
+          uncommitted: false,
+        });
+        assert.include(command.task, `recorded for commit ${head} (branch cs/review-me)`);
+      }).pipe(
+        Effect.provide(
+          layerOrchestratorServiceWithGit({
+            execute: ({ args }) =>
+              Effect.succeed({
+                exitCode: answers[args.join(" ")] === undefined ? 1 : 0,
+                stdout: answers[args.join(" ")] ?? "",
+              } as never),
+          }).pipe(Layer.provide(spawnDependencies({ tasks, dispatched }))),
         ),
       );
     }),

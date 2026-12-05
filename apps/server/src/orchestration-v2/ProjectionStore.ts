@@ -774,6 +774,13 @@ export interface ProjectionStoreV2Shape {
   readonly hasPendingDelegatedCompletion: (
     childThreadId: ThreadId,
   ) => Effect.Effect<boolean, ProjectionStoreV2Error>;
+  /** A project's completed review tasks that recorded a verdict, newest first. */
+  readonly listReviewRecords: (input: {
+    readonly projectId: ProjectId;
+    readonly branch?: string | undefined;
+    readonly head?: string | undefined;
+    readonly limit: number;
+  }) => Effect.Effect<ReadonlyArray<OrchestrationV2Subagent>, ProjectionStoreV2Error>;
   /** The thread's latest review round, and whether a reviewer in it has answered. */
   readonly getLatestReviewRound: (
     threadId: ThreadId,
@@ -8554,6 +8561,35 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         }),
         Effect.mapError(controlReadError(threadId)),
       );
+    // Migration 68 indexes these guarded expressions, which the query repeats exactly.
+    const reviewField = (field: "head" | "branch") =>
+      sql.literal(
+        `CASE WHEN json_valid(task.payload_json) THEN json_extract(task.payload_json, '$.review.${field}') END`,
+      );
+    const listReviewRecords: ProjectionStoreV2Shape["listReviewRecords"] = (input) =>
+      sql<PayloadRow & { readonly thread_id: string }>`
+        SELECT task.payload_json, task.thread_id
+        FROM orchestration_v2_projection_subagents AS task
+        CROSS JOIN orchestration_v2_projection_threads AS parent
+          ON parent.thread_id = task.thread_id
+        WHERE parent.project_id = ${input.projectId} AND parent.deleted_at IS NULL
+          AND CASE WHEN json_valid(task.payload_json) THEN json_type(task.payload_json, '$.review.outcome') END = 'object'
+          ${input.head === undefined ? sql`` : sql`AND ${reviewField("head")} = ${input.head}`}
+          ${input.branch === undefined ? sql`` : sql`AND ${reviewField("branch")} = ${input.branch}`}
+        ORDER BY json_extract(task.payload_json, '$.completedAt') DESC, task.subagent_id
+        LIMIT ${input.limit}`.pipe(
+        Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
+        Effect.flatMap((rows) =>
+          Effect.forEach(rows, (row) =>
+            decodeSubagentPayload(row.payload_json).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new ProjectionStoreReadError({ threadId: ThreadId.make(row.thread_id), cause }),
+              ),
+            ),
+          ),
+        ),
+      );
     const getNextTurnItemOrdinal: ProjectionStoreV2Shape["getNextTurnItemOrdinal"] = (threadId) =>
       sql<{ ordinal: number | null }>`SELECT MAX(ordinal) AS ordinal
         FROM orchestration_v2_projection_turn_items WHERE thread_id = ${threadId}`.pipe(
@@ -12379,6 +12415,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       listAppOwnedChildThreadIds: readOnReader(listAppOwnedChildThreadIds),
       hasPendingDelegatedCompletion: readOnReader(hasPendingDelegatedCompletion),
       getLatestReviewRound: readOnReader(getLatestReviewRound),
+      listReviewRecords: readOnReader(listReviewRecords),
       firstProvenTaskResultRead: readOnReader(firstProvenTaskResultRead),
       listActiveCommandCwds: readOnReader(listActiveCommandCwds),
       getNextTurnItemOrdinal: readOnReader(getNextTurnItemOrdinal),

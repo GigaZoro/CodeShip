@@ -81,6 +81,21 @@ answered once a run in one of its reviewers' threads completes; a failed or
 cancelled reviewer leaves it open for a retry, and follow-up work in a
 reviewer's thread is not a round of its own.
 
+## `t3_review_records`
+
+A completed review task keeps its verdict with the checkout it was asked about, so an approval can
+be read after the chat moved on. When the review is requested the server reads the asking thread's
+checkout: HEAD, where it left the default branch, its tree, the branch, and whether it held
+uncommitted changes. It tells the reviewer to end with a `Verdict:` line for that commit, and
+stores the verdict and the model that ran in the same write that completes the task, for reviewers
+here and in linked environments. The facts describe what was asked: nothing checks which commit the
+reviewer opened, and a report without one clear verdict line is `unstated`. A review that fails or
+is cancelled, a follow-up message to a reviewer, a checkout that cannot be read and a task for
+another project record nothing. `t3_review_records` lists a project's records, newest first, by
+`branch` and/or `head` (`projectId` defaults to the caller's, `limit` 1 to 100, default 20). A
+consumer that must not approve more than was reviewed also compares `base` or `tree` and refuses
+`uncommitted`.
+
 ## `t3_command_run`
 
 Runs a shell command that ends (tests, a build, an install, a push, a deploy, a long script) as an app-owned task of
