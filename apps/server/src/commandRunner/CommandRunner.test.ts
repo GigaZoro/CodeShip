@@ -601,6 +601,28 @@ const taskOf = (threadId: ThreadId, taskId: string) =>
     Effect.map((projection) => projection.subagents.find((task) => task.id === taskId)),
   );
 
+/** Linux process ownership comes from the unique fixture workspace or its recorded command unit. */
+const assertNoLinuxCommandProcesses = (workspace: string, units: ReadonlySet<string>) => {
+  const survivors: string[] = [];
+  for (const pid of NodeFS.readdirSync("/proc").filter((entry) => /^\d+$/.test(entry))) {
+    try {
+      const cwd = NodeFS.readlinkSync(`/proc/${pid}/cwd`);
+      if (cwd === workspace || cwd.startsWith(workspace + NodePath.sep)) {
+        survivors.push(pid);
+      } else if (units.size > 0) {
+        const cgroup = NodeFS.readFileSync(`/proc/${pid}/cgroup`, "utf8");
+        if (cgroup.split(/[\n/]/).some((part) => units.has(part))) survivors.push(pid);
+      }
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ESRCH" && code !== "EACCES" && code !== "EPERM") {
+        throw error;
+      }
+    }
+  }
+  assert.deepStrictEqual(survivors, [], `Command processes left running in ${workspace}`);
+};
+
 /** A chat whose run is live, in its own folder, whose commands are stopped when the test ends. */
 const liveChat = (name: string) =>
   Effect.gen(function* () {
@@ -610,15 +632,19 @@ const liveChat = (name: string) =>
     const parent = yield* seedLiveParent({ name, driver, modelSelection, worktreePath: workspace });
     const sql = yield* SqlClient.SqlClient;
     const processRunner = yield* ProcessRunner.ProcessRunner;
+    const agentScope = yield* AgentScope;
+    const commandUnits = new Set<string>();
     yield* Effect.addFinalizer(() =>
       sql<{
         readonly pid: number | null;
         readonly directory: string;
+        readonly unit: string | null;
       }>`
-        SELECT pid, directory FROM command_runs WHERE thread_id = ${parent.threadId}
+        SELECT pid, directory, unit FROM command_runs WHERE thread_id = ${parent.threadId}
       `.pipe(
         Effect.flatMap((rows) =>
           Effect.forEach(rows, (row) => {
+            if (row.unit !== null) commandUnits.add(row.unit);
             if (isWindowsHost) {
               return Effect.gen(function* () {
                 const identity = yield* Effect.try({
@@ -642,6 +668,7 @@ const liveChat = (name: string) =>
             }
             const holder = NodePath.join(row.directory, "group-holder");
             return Effect.gen(function* () {
+              if (row.unit !== null && (yield* agentScope.stopCommand(row.unit))) return;
               if (!isFifoHolderHeld(holder)) return;
               const pid =
                 row.pid ??
@@ -675,6 +702,14 @@ const liveChat = (name: string) =>
         ),
         Effect.ignore,
         Effect.andThen(
+          isLinuxHost
+            ? Effect.promise(() =>
+                // A delivered signal can precede the kernel removing the process's cwd.
+                vi.waitFor(() => assertNoLinuxCommandProcesses(workspace, commandUnits)),
+              )
+            : Effect.void,
+        ),
+        Effect.ensuring(
           Effect.sync(() => NodeFS.rmSync(workspace, { recursive: true, force: true })),
         ),
       ),
@@ -928,13 +963,16 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
     () =>
       Effect.gen(function* () {
         const chat = yield* liveChat("command-survives");
-        // The child's stdout stays open until liveChat stops the group after delivery.
-        NodeChildProcess.execFileSync("mkfifo", [NodePath.join(chat.workspace, "child-input")]);
+        // Exercise an inherited stdout that stays open after the command exits, when the runner
+        // can prove it still owns the group.
+        if (holdsGroups) {
+          NodeChildProcess.execFileSync("mkfifo", [NodePath.join(chat.workspace, "child-input")]);
+        }
         const started = yield* withServer((runner) =>
           runner.run(
             callerOf(chat.threadId),
             keyed({
-              command: `cat child-input & ${WAIT_FOR_GO}; echo checked; exit 3`,
+              command: `${holdsGroups ? "cat child-input & " : ""}${WAIT_FOR_GO}; echo checked; exit 3`,
               label: "Checks",
             }),
           ),
@@ -2160,13 +2198,16 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
           // A group leader that took the pid the wrapper's file names after the file was written.
           const decoy = NodeChildProcess.spawn(
             "sh",
-            [
-              "-c",
-              `trap "echo > decoy-stopped; exit 0" TERM; echo > decoy-ready; while [ -e decoy-ready ]; do sleep 1; done`,
-            ],
-            { cwd: chat.workspace, detached: true, stdio: "ignore" },
+            ["-c", `trap "echo > decoy-stopped; exit 0" TERM; echo > decoy-ready; read -r line`],
+            { cwd: chat.workspace, detached: true, stdio: ["pipe", "ignore", "ignore"] },
           );
-          yield* Effect.addFinalizer(() => Effect.sync(() => decoy.kill("SIGKILL")));
+          const decoyClosed = new Promise<void>((resolve) => decoy.once("close", () => resolve()));
+          yield* Effect.addFinalizer(() =>
+            Effect.promise(async () => {
+              decoy.kill("SIGKILL");
+              await decoyClosed;
+            }),
+          );
           yield* decoyReady;
           const pidFile = NodePath.join(run.directory, "pid");
           const named = NodeFS.readFileSync(pidFile, "utf8");

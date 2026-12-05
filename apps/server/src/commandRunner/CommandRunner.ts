@@ -2081,7 +2081,7 @@ const make = Effect.gen(function* () {
         next.status === "timed_out" ||
         next.status === "lost" ||
         (next.status === "unstarted" && next.pid !== null) ||
-        (next.status === "exited" && holdsOwnedUnit(next))
+        (next.status === "exited" && (holdsOwnedUnit(next) || (!windows && (yield* isHeld(next)))))
       ) {
         const killed = yield* killTree(next).pipe(Effect.result);
         if (killed._tag === "Failure" || killed.success !== true) {
