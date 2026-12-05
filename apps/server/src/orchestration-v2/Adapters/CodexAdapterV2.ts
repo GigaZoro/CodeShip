@@ -1043,6 +1043,8 @@ const CODEX_VALID_REASONING_EFFORTS = new Set([
   "medium",
   "high",
   "xhigh",
+  "max",
+  "ultra",
 ]);
 
 export const verifyCodexModelSelection = Effect.fn("CodexAdapterV2.verifyCodexModelSelection")(

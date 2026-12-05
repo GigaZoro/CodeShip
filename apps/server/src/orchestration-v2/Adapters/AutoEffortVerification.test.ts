@@ -602,6 +602,15 @@ describe("AB#7416 pre-send model and effort verification", () => {
           options: [{ id: "reasoningEffort", value: "xhigh" }],
         } as const;
         assert.equal(yield* verifyCodexModelSelection(selection), "xhigh");
+        for (const effort of ["max", "ultra"]) {
+          assert.equal(
+            yield* verifyCodexModelSelection({
+              ...selection,
+              options: [{ id: "reasoningEffort", value: effort }],
+            }),
+            effort,
+          );
+        }
 
         const turnParams = yield* buildCodexTurnStartParams({
           nativeThreadId: "codex-thread-1",
