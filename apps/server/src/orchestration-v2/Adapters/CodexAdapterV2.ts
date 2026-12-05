@@ -9759,16 +9759,24 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             function* (unloadInput) {
               const nativeThreadId = yield* getNativeThreadId(unloadInput.providerThread);
               sessionApprovals.delete(nativeThreadId);
+              let release: Effect.Effect<void> = Effect.void;
               // Archive also unloads, inline and without thread/closed; resumeNativeThread
               // unarchives it on the next turn.
               if (unloadInput.archive === true) {
                 yield* client.request("thread/archive", { threadId: nativeThreadId });
               } else {
                 // A resume may already wait on the pending entry; replacing it would strand that wait.
-                if (!threadClosings.has(nativeThreadId)) {
-                  threadClosings.set(nativeThreadId, yield* Deferred.make<void>());
+                const closing =
+                  threadClosings.get(nativeThreadId) ?? (yield* Deferred.make<void>());
+                threadClosings.set(nativeThreadId, closing);
+                const { status } = yield* client.request("thread/unsubscribe", {
+                  threadId: nativeThreadId,
+                });
+                // Codex holds the thread's writer lock until thread/closed; the other
+                // answers mean this process had nothing to close.
+                if (unloadInput.awaitRelease === true && status === "unsubscribed") {
+                  release = Deferred.await(closing);
                 }
-                yield* client.request("thread/unsubscribe", { threadId: nativeThreadId });
               }
               // No turn/completed arrives for an unloaded thread, so a Stop Codex never
               // confirmed would otherwise keep its turn open for the life of the session.
@@ -9787,6 +9795,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   completedAt,
                 });
               }
+              yield* release;
             },
             (effect, unloadInput) =>
               effect.pipe(

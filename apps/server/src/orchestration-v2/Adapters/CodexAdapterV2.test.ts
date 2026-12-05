@@ -6840,6 +6840,59 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     ),
   );
 
+  // Another account's process cannot resume the thread while this one still holds it.
+  it.effect("an unload that awaits the release completes only after thread/closed", () =>
+    Effect.gen(function* () {
+      const nativeThreadId = "released-thread";
+      const harness = yield* makeCodexReplayHarness(
+        makeCodexReplayTranscript({
+          scenario: "unload-awaits-release",
+          entries: [
+            ...codexReplayPreamble({
+              nativeThreadId,
+              nativeTurnId: "unused-turn",
+              prompt: "unused-prompt",
+            }).slice(0, 5),
+            {
+              type: "expect_outbound",
+              label: "unsubscribe",
+              frame: { id: 3, method: "thread/unsubscribe", params: { threadId: nativeThreadId } },
+            },
+            {
+              type: "emit_inbound",
+              label: "unsubscribe result",
+              frame: { id: 3, result: { status: "unsubscribed" } },
+            },
+            {
+              type: "emit_inbound",
+              label: "thread closed",
+              afterMs: 2_000,
+              frame: { method: "thread/closed", params: { threadId: nativeThreadId } },
+            },
+          ],
+        }),
+      );
+      const unload = yield* harness.runtime.unloadThread!({
+        providerThread: harness.providerThread,
+        awaitRelease: true,
+      }).pipe(Effect.forkScoped);
+      yield* TestClock.adjust("1 second");
+      assert.isUndefined(unload.pollUnsafe());
+      yield* TestClock.adjust("1 second");
+      yield* Fiber.join(unload);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+
   it.effect.each([
     "recover",
     "completion-only",

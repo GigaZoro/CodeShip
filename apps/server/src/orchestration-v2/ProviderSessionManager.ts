@@ -4682,7 +4682,7 @@ export const layerWithOptions = (
                 return [
                   Option.none<{
                     readonly entry: LiveSessionEntry;
-                    readonly idleUnloadFibers: ReadonlyArray<Fiber.Fiber<void, never>>;
+                    readonly idleUnloads: ReadonlyArray<IdleThreadUnload>;
                   }>(),
                   current,
                 ] as const;
@@ -4704,11 +4704,11 @@ export const layerWithOptions = (
                     })()
                   : entry.mcpCredentialIdByThread;
               const idleThreadUnloads = new Map(entry.idleThreadUnloads);
-              const idleUnloadFibers: Array<Fiber.Fiber<void, never>> = [];
+              const idleUnloads: Array<IdleThreadUnload> = [];
               for (const [providerThreadId, pending] of entry.idleThreadUnloads) {
                 if (pending.threadId !== input.threadId) continue;
                 idleThreadUnloads.delete(providerThreadId);
-                if (pending.fiber !== null) idleUnloadFibers.push(pending.fiber);
+                idleUnloads.push(pending);
               }
               const updatedEntry = {
                 ...entry,
@@ -4723,15 +4723,27 @@ export const layerWithOptions = (
               return [
                 Option.some({
                   entry: updatedEntry,
-                  idleUnloadFibers,
+                  idleUnloads,
                 }),
                 updated,
               ] as const;
             });
             if (Option.isSome(detachResult)) {
-              yield* Effect.forEach(detachResult.value.idleUnloadFibers, cancelIdleFiber, {
+              const { idleUnloads } = detachResult.value;
+              yield* Effect.forEach(idleUnloads, ({ fiber }) => cancelIdleFiber(fiber), {
                 discard: true,
               });
+              // An account switch moves a provider thread to its new session before this
+              // detach runs, so also unload what this session recorded holding loaded.
+              // A thread left loaded keeps Codex's writer lock against the new account.
+              detachedProviderThreads = [
+                ...new Map(
+                  [
+                    ...detachedProviderThreads,
+                    ...idleUnloads.map(({ providerThread }) => providerThread),
+                  ].map((providerThread) => [providerThread.id, providerThread] as const),
+                ).values(),
+              ];
             }
             const detached = Option.map(detachResult, (result) => result.entry);
             // Plain detaches preserve credentials held by live shared providers across workspace handoffs.
@@ -4773,7 +4785,8 @@ export const layerWithOptions = (
                     ) {
                       return;
                     }
-                    yield* unloadThread({ providerThread }).pipe(
+                    // The thread's next turn may start on another process once this returns.
+                    yield* unloadThread({ providerThread, awaitRelease: true }).pipe(
                       Effect.timeout(UNLOAD_THREAD_TIMEOUT_MS),
                       Effect.catchCause((cause) =>
                         Effect.logWarning("orchestration-v2.driver-session.detach-unload-failed", {

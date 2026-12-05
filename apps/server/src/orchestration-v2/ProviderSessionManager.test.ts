@@ -235,6 +235,7 @@ interface TestProviderRuntimeState {
   readonly interruptCount: number;
   readonly resumeCount: number;
   readonly unloadedNativeThreadIds: ReadonlyArray<string>;
+  readonly releaseAwaitedNativeThreadIds: ReadonlyArray<string>;
   readonly eventQueues: ReadonlyMap<
     string,
     Queue.Queue<ProviderAdapter.ProviderAdapterV2Event, Cause.Done>
@@ -247,6 +248,7 @@ const emptyState: TestProviderRuntimeState = {
   interruptCount: 0,
   resumeCount: 0,
   unloadedNativeThreadIds: [],
+  releaseAwaitedNativeThreadIds: [],
   eventQueues: new Map(),
 };
 
@@ -650,7 +652,7 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
               ...current,
               interruptCount: current.interruptCount + 1,
             })).pipe(Effect.andThen(options.interruptTurn ?? Effect.void)),
-          unloadThread: ({ providerThread, archive }) =>
+          unloadThread: ({ providerThread, archive, awaitRelease }) =>
             (options.beforeUnload ?? Effect.void).pipe(
               Effect.andThen(
                 Ref.update(state, (current) => ({
@@ -659,6 +661,13 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
                     ...current.unloadedNativeThreadIds,
                     providerThread.nativeThreadRef?.nativeId ?? "",
                   ],
+                  releaseAwaitedNativeThreadIds:
+                    awaitRelease === true
+                      ? [
+                          ...current.releaseAwaitedNativeThreadIds,
+                          providerThread.nativeThreadRef?.nativeId ?? "",
+                        ]
+                      : current.releaseAwaitedNativeThreadIds,
                 })),
               ),
               Effect.andThen(
@@ -6482,7 +6491,11 @@ it.effect.each([
         yield* resumeSecondThread;
         assert.equal((yield* Ref.get(state)).resumeCount, ++resumeCount);
 
-        assert.deepEqual((yield* Ref.get(state)).unloadedNativeThreadIds, ["native-thread"]);
+        // The detach above unloaded the thread the session held, though no stored row names it.
+        assert.deepEqual((yield* Ref.get(state)).unloadedNativeThreadIds, [
+          "native-thread",
+          "native-thread",
+        ]);
 
         const reloadCases = [
           {
@@ -6522,6 +6535,7 @@ it.effect.each([
         assert.equal((yield* Ref.get(state)).closeCount, 0);
         assert.equal((yield* Ref.get(state)).interruptCount, 1);
         assert.deepEqual((yield* Ref.get(state)).unloadedNativeThreadIds, [
+          "native-thread",
           "native-thread",
           "native-thread",
         ]);
@@ -6846,6 +6860,74 @@ it.effect(
         yield* manager.detach(parent);
 
         assert.deepEqual((yield* Ref.get(state)).unloadedNativeThreadIds, ["native-child-thread"]);
+      }).pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 1000 })), Effect.scoped);
+    }),
+);
+
+// An account switch moves the provider thread to the new session in the same
+// command that asks the old session to detach, so the stored row no longer names it.
+it.effect(
+  "ProviderSessionManagerV2 unloads a loaded thread whose provider thread moved to another session",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      yield* Effect.gen(function* () {
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("switched-account");
+        const providerSessionId = idAllocator.derive.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+        });
+        const providerThread = makeProviderThread({
+          idAllocator,
+          threadId,
+          providerSessionId,
+          nativeThreadId: "native-switched",
+          now,
+        });
+        yield* eventSink.write({
+          events: [
+            yield* makeThreadCreatedEvent({ idAllocator, threadId, now }),
+            {
+              id: yield* idAllocator.allocate.event(),
+              type: "provider-thread.updated",
+              threadId,
+              occurredAt: now,
+              payload: providerThread,
+            },
+          ],
+        });
+        const runtime = yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        yield* runtime.resumeThread({ providerThread, threadId, modelSelection, runtimePolicy });
+        yield* eventSink.write({
+          events: [
+            {
+              id: yield* idAllocator.allocate.event(),
+              type: "provider-thread.updated",
+              threadId,
+              occurredAt: now,
+              payload: {
+                ...providerThread,
+                providerSessionId: idAllocator.derive.providerSession({
+                  providerInstanceId: ProviderInstanceId.make("codex-other-account"),
+                }),
+              },
+            },
+          ],
+        });
+
+        yield* manager.detach({ providerSessionId, threadId });
+
+        const { unloadedNativeThreadIds, releaseAwaitedNativeThreadIds } = yield* Ref.get(state);
+        assert.deepEqual(unloadedNativeThreadIds, ["native-switched"]);
+        assert.deepEqual(releaseAwaitedNativeThreadIds, ["native-switched"]);
       }).pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 1000 })), Effect.scoped);
     }),
 );
