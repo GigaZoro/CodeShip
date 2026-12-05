@@ -701,9 +701,10 @@ the delivered commits.
 t3 thread release-worktree "$thread_id" --run "$run_id" --worktree "$checkout" --durable-ref refs/remotes/origin/main
 ```
 
-When a chat shares the exact checkout and branch with its subagents or side chats, pass
-that chat's IDs. It owns the checkout even if it is itself a subagent that works apart from
-its parent. The command records each member and its current run. The owner must
+When several chats share the exact checkout and branch, pass the owner's IDs. The owner is
+the one chat whose parent does not use that checkout: a root chat, or a subagent that works
+apart from its parent. Its subagents and side chats that share the checkout are not owners.
+The command records each member and its current run. The owner must
 settle after the work finishes. A parent must receive each delegate's result in a
 completed run. An unfinished run or an outstanding delivery keeps the checkout.
 For an older acknowledgement, CodeShip can verify the full result in the original
