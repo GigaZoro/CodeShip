@@ -119,19 +119,24 @@ import {
 const GiB = 1024 ** 3;
 // The test step's limit grows by this much per selected file: each server chain runs its test files one at a time.
 const TEST_FILE_SECONDS = 120;
-// Without an explicit timeout, a test step stops growing here, so a run selecting thousands of files ends.
-// A landing raises it to what its lease has left (CHECK_CHANGED_TEST_STEP_MAX).
+// Without an explicit timeout or a caller's budget, a test step stops growing here, so a run selecting thousands
+// of files ends.
 const TEST_STEP_MAX_SECONDS = 3600;
 
+// A landing budgets its test steps (CHECK_CHANGED_TEST_STEP_MAX) before and under its turn, and they get all of it:
+// on a loaded machine a few heavy files outlast any per-file allowance, and a timeout fails the landing with no
+// failing test.
 export const testStepTimeoutSeconds = (
   files: number,
   timeoutSeconds: number,
   explicit: boolean,
-  maxSeconds = TEST_STEP_MAX_SECONDS,
+  budgetSeconds: Option.Option<number> = Option.none(),
 ) =>
   explicit
     ? timeoutSeconds
-    : Math.min(Math.max(timeoutSeconds, TEST_FILE_SECONDS * files), maxSeconds);
+    : Option.getOrElse(budgetSeconds, () =>
+        Math.min(Math.max(timeoutSeconds, TEST_FILE_SECONDS * files), TEST_STEP_MAX_SECONDS),
+      );
 
 export const argumentBatches = (
   items: ReadonlyArray<string>,
@@ -2251,10 +2256,12 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
   const timeoutOverride = yield* override("timeout", input.timeout, "CHECK_CHANGED_TIMEOUT");
   const explicitTimeout = Option.isSome(timeoutOverride);
   const timeoutSeconds = Option.getOrElse(timeoutOverride, () => 900);
-  const testStepMaxSeconds = Option.getOrElse(
-    yield* override("test-step-max", Option.none(), "CHECK_CHANGED_TEST_STEP_MAX"),
-    () => TEST_STEP_MAX_SECONDS,
+  const testStepBudget = yield* override(
+    "test-step-max",
+    Option.none(),
+    "CHECK_CHANGED_TEST_STEP_MAX",
   );
+  const testStepMaxSeconds = Option.getOrElse(testStepBudget, () => TEST_STEP_MAX_SECONDS);
 
   if (input.suites.length > 0) {
     for (const directory of input.suites) {
@@ -2284,7 +2291,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
       {
         concurrency,
         ...workerOptions,
-        timeoutSeconds: explicitTimeout ? timeoutSeconds : TEST_STEP_MAX_SECONDS,
+        timeoutSeconds: explicitTimeout ? timeoutSeconds : testStepMaxSeconds,
         slotDirectory: yield* hostBudgetDirectory(),
         landing,
         onSlotWaitMs: metrics.onSlotWaitMs,
@@ -2842,6 +2849,8 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
 
   const cacheDirectory = yield* budgetDirectory(root);
   const slotDirectory = yield* hostBudgetDirectory();
+  const testStepLimit = (files: number) =>
+    testStepTimeoutSeconds(files, timeoutSeconds, explicitTimeout, testStepBudget);
   const testStep: Step<never> = {
     name: `test (${vitestTests.length} files)`,
     run: (slots, collect) =>
@@ -2932,12 +2941,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     workers: testWorkers,
     serial: true,
     slowTest: true,
-    timeoutSeconds: testStepTimeoutSeconds(
-      vitestTests.length,
-      timeoutSeconds,
-      explicitTimeout,
-      testStepMaxSeconds,
-    ),
+    timeoutSeconds: testStepLimit(vitestTests.length),
   };
 
   const steps: Array<Step<never>> = [
@@ -2991,6 +2995,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
       name: `node --test (${batch.length} files)${part}`,
       workers: batch.length,
       slowTest: true,
+      timeoutSeconds: testStepLimit(batch.length),
       run: (slots: number, collect: (chunk: string) => void) =>
         spawnVpIsolated(
           fs,
@@ -3026,6 +3031,8 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
         ]),
         serial: true,
         slowTest: true,
+        // One Vitest process for every compiler file: no per-file growth, the landing's budget when it gives one.
+        timeoutSeconds: testStepLimit(0),
       }),
     ),
   ];
