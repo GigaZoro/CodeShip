@@ -78,7 +78,7 @@ it.each([
     act(() => root.render(<MachinesRouteScreen />));
     const meter = container.querySelector(`[role="progressbar"][aria-label="${label}"]`);
     expect(meter?.getAttribute("aria-valuenow")).toBe(String(value));
-    expect.soft(meter?.parentElement?.textContent).toContain(cue);
+    expect.soft(meter?.parentElement?.textContent).toContain(`${value}% · ${cue}`);
     expect.soft(meter?.getAttribute("aria-valuetext")).toBe(`${value}%, ${severity}`);
   } finally {
     act(() => root.unmount());
