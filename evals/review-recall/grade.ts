@@ -36,6 +36,9 @@ export interface ReviewRow {
 
 export const LINE_SLACK = 5;
 
+/** The severities the review prompt offers; a reply that names another one is not a finding. */
+export const SEVERITIES = ["critical", "major", "minor", "nit"] as const;
+
 export const isBlocking = (finding: Finding) => finding.severity !== "nit";
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -43,19 +46,26 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 
 const text = (value: unknown) => (typeof value === "string" ? value : "");
 
-/** A well-formed finding, or undefined: a member that is no finding makes the reply unreadable. */
+/**
+ * A well-formed finding, or undefined: a member that is no finding makes the reply unreadable. The
+ * prompt asks for every field, so a missing or blank file or summary and an absent or unknown
+ * severity are not findings, and no default stands in for them.
+ */
 function readFinding(value: unknown): Finding | undefined {
   if (!isRecord(value)) return undefined;
   const file = value.file ?? value.path;
   const summary = value.summary ?? value.description ?? value.message;
   if (typeof file !== "string" || typeof summary !== "string") return undefined;
+  if (file.trim() === "" || summary.trim() === "") return undefined;
+  const severity = text(value.severity).trim().toLowerCase();
+  if (!(SEVERITIES as ReadonlyArray<string>).includes(severity)) return undefined;
   const rawLine = value.line ?? value.startLine ?? value.start_line ?? value.lines;
   const first = Array.isArray(rawLine) ? rawLine[0] : rawLine;
   const line = Number(/\d+/.exec(String(first ?? ""))?.[0] ?? 0);
   return {
     file,
     line,
-    severity: text(value.severity).trim().toLowerCase() || "major",
+    severity,
     summary,
   };
 }
@@ -121,36 +131,6 @@ export function parseFindings(reply: string): ReadonlyArray<Finding> | null {
 
 const normalizePath = (path: string) => path.replaceAll("\\", "/").replace(/^(?:\.\/|[ab]\/)/, "");
 
-const STOP_WORDS = new Set(
-  (
-    "the and for that this with from are was were when while not but can may will only instead which its " +
-    "has have had does did than then into onto over also any all out use used uses via per each both " +
-    "other another still even just more most such there their they them these those should would could " +
-    "line lines code file"
-  ).split(" "),
-);
-
-function stem(token: string) {
-  const bare = token.replace(/(?:ing|ed|es|s|ly)$/, "").replace(/e$/, "");
-  return bare.replace(/([^aeiou])\1$/, "$1");
-}
-
-/** The words of a text that carry meaning, lightly stemmed so "drops" and "dropped" agree. */
-function terms(source: string) {
-  return new Set(
-    source
-      .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
-      .toLowerCase()
-      .split(/[^a-z0-9]+/)
-      .filter((token) => token.length >= 3 && !STOP_WORDS.has(token))
-      .map(stem),
-  );
-}
-
-/** Words a finding must share with the defect's recorded description, by how close it stands. */
-const TERMS_NEAR = 2;
-const TERMS_FAR = 3;
-
 const inFile = (finding: Finding, defect: Defect) => {
   const named = normalizePath(finding.file);
   return named !== "" && (named === defect.file || defect.file.endsWith(`/${named}`));
@@ -168,16 +148,78 @@ export function isNear(finding: Finding, defect: Defect) {
 }
 
 /**
- * The finding identifies the recorded defect. Its file shortlists it and its summary decides: it
- * must share words with the defect's description, and a few more when it names a line elsewhere or
- * none. A remark at the right lines that names something else is noise, and the right diagnosis a
- * few lines off is a find.
+ * Whether a finding is put to the judge: it names the defect's file. Its line only helps the judge,
+ * since the right diagnosis a few lines off, or at the call site elsewhere in the file, is a find.
  */
-export function hits(finding: Finding, defect: Defect) {
-  if (!inFile(finding, defect)) return false;
-  const wanted = terms(defect.description);
-  const shared = [...terms(finding.summary)].filter((word) => wanted.has(word)).length;
-  return shared >= Math.min(isNear(finding, defect) ? TERMS_NEAR : TERMS_FAR, wanted.size);
+export const shortlisted = (finding: Finding, defect: Defect) => inFile(finding, defect);
+
+/** What the judge is asked about one shortlisted finding. */
+export interface JudgeQuestion {
+  readonly caseId: string;
+  /** Hash of the case's inputs: a verdict only stands for the case as the reviewers saw it. */
+  readonly caseInput: string;
+  readonly defect: Defect;
+  readonly finding: Finding;
+}
+
+export interface JudgeVerdict {
+  /** True when the finding's summary identifies the defect's recorded failure. */
+  readonly hit: boolean;
+  readonly reason: string;
+}
+
+export type Judge = (question: JudgeQuestion) => Promise<JudgeVerdict>;
+
+/** Verdicts by `verdictKey`. */
+export type Verdicts = ReadonlyMap<string, boolean>;
+
+export const verdictKey = (caseInput: string, finding: Finding) =>
+  JSON.stringify([caseInput, finding.file, finding.line, finding.summary]);
+
+/**
+ * Puts every shortlisted finding of a bug case to the judge once. A finding of another file is a
+ * miss without a call, and a judge that fails fails the grading: a guessed verdict would be recall
+ * nobody measured.
+ */
+export async function judgeFindings(input: {
+  readonly cases: ReadonlyArray<ReviewCase>;
+  readonly rows: ReadonlyArray<ReviewRow>;
+  readonly caseInputs: Readonly<Record<string, string>>;
+  readonly judge: Judge;
+  readonly concurrency?: number;
+}): Promise<Verdicts> {
+  const entries = new Map(input.cases.map((entry) => [entry.id, entry]));
+  const questions = new Map<string, JudgeQuestion>();
+  for (const row of input.rows) {
+    const entry = entries.get(row.caseId);
+    if (row.status !== "ok" || entry === undefined || entry.kind === "control") continue;
+    for (const finding of row.findings) {
+      if (!shortlisted(finding, entry.defect)) continue;
+      const caseInput = input.caseInputs[row.caseId];
+      if (caseInput === undefined) throw new Error(`Case ${row.caseId} recorded no input hash.`);
+      questions.set(verdictKey(caseInput, finding), {
+        caseId: row.caseId,
+        caseInput,
+        defect: entry.defect,
+        finding,
+      });
+    }
+  }
+  const verdicts = new Map<string, boolean>();
+  const pending = [...questions];
+  let failed = false;
+  const worker = async () => {
+    for (let next = pending.shift(); next !== undefined && !failed; next = pending.shift()) {
+      try {
+        verdicts.set(next[0], (await input.judge(next[1])).hit);
+      } catch (cause) {
+        failed = true;
+        throw cause;
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: input.concurrency ?? 3 }, worker));
+  return verdicts;
 }
 
 /** 95% Wilson score interval of a proportion, or null without a trial. */
@@ -241,11 +283,24 @@ function recall(found: number, total: number) {
   return { found, total, rate: total === 0 ? null : found / total, interval: wilson(found, total) };
 }
 
+/** Whether a finding identifies the case's defect, as the judge ruled. */
+type HitOf = (caseId: string, finding: Finding, defect: Defect) => boolean;
+
+function hitOf(verdicts: Verdicts, caseInputs: Readonly<Record<string, string>>): HitOf {
+  return (caseId, finding, defect) => {
+    if (!shortlisted(finding, defect)) return false;
+    const verdict = verdicts.get(verdictKey(caseInputs[caseId] ?? "", finding));
+    if (verdict === undefined) throw new Error(`No verdict for a finding on ${caseId}.`);
+    return verdict;
+  };
+}
+
 function scoreRoute(
   cases: ReadonlyArray<ReviewCase>,
   rows: ReadonlyArray<ReviewRow>,
   reviewerIds: ReadonlyArray<string>,
   samples: number,
+  hits: HitOf,
 ) {
   const scored = cases.flatMap((entry) => {
     const answered = unionSamples(rows, reviewerIds, entry.id);
@@ -258,7 +313,10 @@ function scoreRoute(
         findings.map((sample) =>
           sample
             .flat()
-            .some((finding) => (!blockingOnly || isBlocking(finding)) && hits(finding, defect)),
+            .some(
+              (finding) =>
+                (!blockingOnly || isBlocking(finding)) && hits(entry.id, finding, defect),
+            ),
         ),
       );
     return [
@@ -272,7 +330,9 @@ function scoreRoute(
           defect !== undefined &&
           majority(
             findings.map((sample) =>
-              sample.flat().some((finding) => isNear(finding, defect) && !hits(finding, defect)),
+              sample
+                .flat()
+                .some((finding) => isNear(finding, defect) && !hits(entry.id, finding, defect)),
             ),
           ),
         noise: mean(
@@ -280,7 +340,7 @@ function scoreRoute(
             distinctCount(
               sample.map((list) =>
                 list.filter((finding) =>
-                  defect === undefined ? isBlocking(finding) : !hits(finding, defect),
+                  defect === undefined ? isBlocking(finding) : !hits(entry.id, finding, defect),
                 ),
               ),
             ),
@@ -309,6 +369,8 @@ function scoreRoute(
   return {
     complete:
       scored.length === cases.length && scored.every((result) => result.samples === samples),
+    // Scored, but over fewer valid samples than were requested: a majority of few is weak evidence.
+    undersampled: ids(scored.filter((result) => result.samples < samples)),
     recall: recallOf(),
     seeded: recallOf("seeded"),
     escaped: recallOf("escaped"),
@@ -327,6 +389,7 @@ function scoreRoute(
           foundBlocking: result.foundBlocking,
           blocked: result.blocked,
           noise: result.noise,
+          samples: result.samples,
         },
       ]),
     ),
@@ -355,8 +418,9 @@ function overlap(
   rows: ReadonlyArray<ReviewRow>,
   pair: readonly [string, string],
   samples: number,
+  hits: HitOf,
 ) {
-  const [first, second] = pair.map((id) => scoreRoute(cases, rows, [id], samples)) as [
+  const [first, second] = pair.map((id) => scoreRoute(cases, rows, [id], samples, hits)) as [
     Score,
     Score,
   ];
@@ -387,8 +451,13 @@ export function summarize(input: {
   readonly skipped: Readonly<Record<string, string>>;
   /** Per case, the hash of what a reviewer saw: runs compare only cases whose hash is the same. */
   readonly caseInputs: Readonly<Record<string, string>>;
+  /** The judge's ruling on each shortlisted finding. */
+  readonly verdicts: Verdicts;
+  /** Names the judge model, so a run says what graded it. */
+  readonly judge: string;
 }) {
   const { cases, rows, samples, skipped, caseInputs } = input;
+  const hits = hitOf(input.verdicts, caseInputs);
   const routes: RouteSummary[] = input.routes.map((route) => {
     const reason = route.reviewers.map((id) => skipped[id]).find((value) => value !== undefined);
     return reason === undefined
@@ -396,7 +465,7 @@ export function summarize(input: {
           id: route.id,
           reviewers: route.reviewers,
           status: "run",
-          ...scoreRoute(cases, rows, route.reviewers, samples),
+          ...scoreRoute(cases, rows, route.reviewers, samples, hits),
         }
       : { id: route.id, reviewers: route.reviewers, status: "not-run", reason };
   });
@@ -408,13 +477,14 @@ export function summarize(input: {
     },
     samples,
     caseInputs,
+    judge: input.judge,
     routes,
     overlap: routes.flatMap((route) =>
       route.status === "run" && route.reviewers.length === 2
         ? [
             {
               route: route.id,
-              ...overlap(cases, rows, route.reviewers as [string, string], samples),
+              ...overlap(cases, rows, route.reviewers as [string, string], samples, hits),
             },
           ]
         : [],
