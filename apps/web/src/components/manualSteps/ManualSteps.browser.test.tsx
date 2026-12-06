@@ -30,39 +30,77 @@ vi.mock(
   },
 );
 
-const detected = (machine: string) => ({
+const detected = (machine: string, provider = "codex") => ({
   environmentId: EnvironmentId.make(machine.toLowerCase()),
   step: {
-    id: `${machine}-codex`,
+    id: `${machine}-${provider}`,
     kind: "signed-out" as const,
     machine,
-    instanceId: ProviderInstanceId.make("codex"),
-    driver: ProviderDriverKind.make("codex"),
+    instanceId: ProviderInstanceId.make(provider),
+    driver: ProviderDriverKind.make(provider),
   },
 });
 
-vi.mock("../../state/manualSteps", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../../state/manualSteps")>()),
-  useManualSteps: () => ({
-    state: {
-      refreshing: false,
-      view: {
-        status: "listed",
-        count: 2,
-        classes: [],
-        reviewEnvironmentId: null,
-        chatHosts: [],
-        groups: [
-          { machine: "Desk", steps: [], detected: [detected("Desk")] },
-          { machine: "Laptop", steps: [], detected: [detected("Laptop")] },
-        ],
-      },
+// The mocked hook reads this store so a test can drop a sign-in and re-render.
+const manualStepsStore = vi.hoisted(() => {
+  const listeners = new Set<() => void>();
+  return {
+    detected: [] as Array<unknown>,
+    listeners,
+    set(next: Array<unknown>) {
+      this.detected = next;
+      for (const listener of listeners) listener();
     },
-    refresh: () => {},
-  }),
-}));
+  };
+});
+
+vi.mock("../../state/manualSteps", async (importOriginal) => {
+  const { useSyncExternalStore } = await import("react");
+  return {
+    ...(await importOriginal<typeof import("../../state/manualSteps")>()),
+    useManualSteps: () => {
+      const entries = useSyncExternalStore(
+        (listener) => {
+          manualStepsStore.listeners.add(listener);
+          return () => manualStepsStore.listeners.delete(listener);
+        },
+        () => manualStepsStore.detected,
+      );
+      return {
+        state: {
+          refreshing: false,
+          view: {
+            status: "listed",
+            count: entries.length,
+            classes: [],
+            reviewEnvironmentId: null,
+            chatHosts: [],
+            groups: [
+              {
+                machine: "Desk",
+                steps: [],
+                detected: entries.filter(
+                  (entry) => (entry as ReturnType<typeof detected>).step.machine === "Desk",
+                ),
+              },
+              {
+                machine: "Laptop",
+                steps: [],
+                detected: entries.filter(
+                  (entry) => (entry as ReturnType<typeof detected>).step.machine === "Laptop",
+                ),
+              },
+            ],
+          },
+        },
+        refresh: () => {},
+      };
+    },
+  };
+});
 
 async function openManualSteps() {
+  manualStepsStore.set([detected("Desk"), detected("Laptop")]);
   await page.viewport(1280, 800);
   const environment = installFakeEnvironment([]);
   __setClientSettingsForTests({
@@ -113,4 +151,37 @@ it("gives each sign-in one tab stop, the Sign in button, and Enter on it opens t
   await userEvent.keyboard("{Enter}");
   await vi.waitFor(() => expect(app.router.state.location.pathname).toBe("/settings/providers"));
   expect(app.router.history.length).toBe(before + 1);
+});
+
+it("moves focus between sign-in buttons with the arrow, Home and End keys and recovers it when one goes", async () => {
+  await using _app = await openManualSteps();
+  manualStepsStore.set([
+    detected("Desk", "codex"),
+    detected("Desk", "claudeAgent"),
+    detected("Desk", "cursor"),
+  ]);
+  const buttons = () => [
+    ...document.querySelectorAll<HTMLElement>('main ul[aria-label^="Sign-ins on Desk"] button'),
+  ];
+  await vi.waitFor(() => expect(buttons()).toHaveLength(4));
+  // The bulk "Sign in to all" button comes first, then one per sign-in.
+  const [all, first, second, third] = buttons() as [
+    HTMLElement,
+    HTMLElement,
+    ...Array<HTMLElement>,
+  ];
+  first.focus();
+  await userEvent.keyboard("{ArrowDown}");
+  expect(document.activeElement).toBe(second);
+  await userEvent.keyboard("{ArrowUp}");
+  expect(document.activeElement).toBe(first);
+  await userEvent.keyboard("{End}");
+  expect(document.activeElement).toBe(third);
+  await userEvent.keyboard("{Home}");
+  expect(document.activeElement).toBe(all);
+
+  second!.focus();
+  manualStepsStore.set([detected("Desk", "codex"), detected("Desk", "cursor")]);
+  await vi.waitFor(() => expect(buttons()).toHaveLength(3));
+  await vi.waitFor(() => expect(buttons()).toContain(document.activeElement as HTMLElement));
 });

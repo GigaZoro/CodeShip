@@ -16,6 +16,7 @@ import { Link, useSearch } from "@tanstack/react-router";
 import { ChevronRightIcon, CircleDollarSignIcon, KeyRoundIcon, LayersIcon } from "lucide-react";
 import { lazy, Suspense, useId, useState, type MouseEvent } from "react";
 
+import { attachSidebarTree } from "../../lib/sidebarTree";
 import { cn } from "../../lib/utils";
 import { useManualSteps } from "../../state/manualSteps";
 import { searchableSetting } from "../settings/settingsSearch";
@@ -87,6 +88,7 @@ function DetectedStepRow(props: {
             <Button
               size="xs"
               variant="outline"
+              data-sidebar-row={`detected-step:${detectedManualStepKey(entry)}`}
               aria-describedby={`${detailId}-step ${detailId}`}
               onClick={() => props.onOpen(entry)}
             >
@@ -127,7 +129,12 @@ function SignInAllRow(props: {
         className="flex min-h-8 cursor-pointer items-center gap-1.5 rounded-md px-2 py-1 select-none hover:bg-sidebar-row-hover"
       >
         <span onClick={stopRowActivation}>
-          <Button size="xs" variant="outline" onClick={start}>
+          <Button
+            size="xs"
+            variant="outline"
+            data-sidebar-row={`sign-in-all:${props.entries[0]?.environmentId ?? ""}:${props.entries[0]?.step.machine ?? ""}`}
+            onClick={start}
+          >
             <KeyRoundIcon aria-hidden />
             {label}
           </Button>
@@ -214,6 +221,7 @@ function ManualStepsMachineSection(props: {
       <SectionHeader id={headingId} title={group.machine} className="mb-2" />
       {group.detected.length > 0 ? (
         <ul
+          ref={attachSidebarTree}
           aria-label={t("Sign-ins on {machine}", { machine: group.machine })}
           className="mb-3 flex flex-col gap-px rounded-2xl border border-border/70 bg-sidebar p-1.5 text-sidebar-foreground"
         >

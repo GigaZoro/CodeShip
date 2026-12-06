@@ -1,5 +1,5 @@
 import { expect, it } from "vite-plus/test";
-import { page, userEvent } from "vite-plus/test/browser";
+import { cdp, userEvent } from "vite-plus/test/browser";
 
 import "../../index.css";
 import { render } from "../../../test/render";
@@ -67,24 +67,46 @@ it("does not give a hovered unselected option the selected option's text color",
   expect(getComputedStyle(week.element()).color).not.toBe(selected.color);
 });
 
-it("marks the selected option with system colors when forced colors drop fills", async () => {
-  await using _screen = await render(view);
-  const rules: string[] = [];
-  const collect = (list: CSSRuleList) => {
-    for (const rule of list) {
-      if (rule instanceof CSSMediaRule && rule.conditionText.includes("forced-colors")) {
-        rules.push(rule.cssText);
-      } else if ("cssRules" in rule) {
-        // Utilities sit inside a cascade layer.
-        collect(rule.cssRules as CSSRuleList);
-      }
-    }
-  };
-  for (const sheet of document.styleSheets) collect(sheet.cssRules);
-  expect(
-    rules.filter((rule) => rule.includes("pressed") && rule.includes("Highlight")),
-  ).not.toEqual([]);
-  expect(page.getByRole("button", { name: "Day" }).element().getAttribute("aria-pressed")).toBe(
-    "true",
-  );
+it("marks the selected option with system colors under forced-colors: active and moves the cue with the selection", async () => {
+  const session = cdp();
+  await session.send("Emulation.setEmulatedMedia", {
+    features: [{ name: "forced-colors", value: "active" }],
+  });
+  try {
+    expect(window.matchMedia("(forced-colors: active)").matches).toBe(true);
+    const group = (value: string) => (
+      <main className="bg-background p-4">
+        <ToggleGroup aria-label="Period" value={[value]}>
+          <Toggle value="day">Day</Toggle>
+          <Toggle value="week">Week</Toggle>
+        </ToggleGroup>
+      </main>
+    );
+    await using screen = await render(group("day"));
+    const look = (name: string) => {
+      const style = getComputedStyle(screen.getByRole("button", { name }).element());
+      return `${style.backgroundColor}|${style.color}`;
+    };
+    const settle = () => expect.poll(() => document.getAnimations().length).toBe(0);
+    await settle();
+    const [dayOn, weekOff] = [look("Day"), look("Week")];
+    expect(dayOn).not.toBe(weekOff);
+    // Pin the cue to the system pair, so a plain Canvas fill cannot satisfy the comparison.
+    const probe = document.createElement("div");
+    probe.style.cssText = "background-color: Highlight; color: HighlightText";
+    document.body.append(probe);
+    const system = getComputedStyle(probe);
+    const highlight = `${system.backgroundColor}|${system.color}`;
+    probe.remove();
+    expect(dayOn).toBe(highlight);
+
+    await screen.rerender(group("week"));
+    await settle();
+    expect(look("Week")).toBe(dayOn);
+    expect(look("Day")).toBe(weekOff);
+  } finally {
+    await session.send("Emulation.setEmulatedMedia", {
+      features: [{ name: "forced-colors", value: "none" }],
+    });
+  }
 });
