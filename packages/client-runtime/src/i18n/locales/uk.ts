@@ -6268,6 +6268,7 @@ const catalog: MessageCatalog = {
   "Couldn’t list microphones. The system default still works.":
     "Не вдалося отримати список мікрофонів. Системний мікрофон за замовчуванням усе одно працює.",
   "Couldn't load {name} models": "Не вдалося завантажити моделі {name}",
+  "Couldn't load artifacts.": "Не вдалося завантажити артефакти.",
   "Couldn't load artifacts from {labels}.": "Не вдалося завантажити артефакти з {labels}.",
   "Couldn't load diff: {error}": "Не вдалося завантажити зміни: {error}",
   "Couldn't load issues": "Не вдалося завантажити задачі",
@@ -11552,6 +11553,7 @@ const catalog: MessageCatalog = {
   "Open approval": "Відкрити схвалення",
   "Open approval from {title}": "Відкрити схвалення з {title}",
   "Open archived threads": "Відкрити архівовані чати",
+  "Open artifact": "Відкрити артефакт",
   "Open artifacts": "Відкрити артефакти",
   "Open as a full thread": "Відкрити як повноцінний чат",
   "Open at login": "Відкривати під час входу",
@@ -17312,6 +17314,9 @@ const catalog: MessageCatalog = {
     "У цих worktree можуть бути ще не злиті зміни:",
   Thinking: "Міркує",
   "Third-party notices": "Повідомлення про сторонні компоненти",
+  "This artifact is outside the latest pages.":
+    "Цей артефакт не входить до списку найновіших сторінок.",
+  "This artifact isn't in the gallery.": "Цього артефакту немає в галереї.",
   "This {build} build can't update from the {saved} track on its own. Switch the update track back to {build}, or use Review beside Update track to retry the switch to {saved}.":
     "Ця збірка {build} не може самостійно оновлюватися з каналу {saved}. Поверніть канал оновлень на {build} або натисніть «Переглянути» біля параметра «Канал оновлень», щоб повторити перехід на {saved}.",
   "This {build} build ignores {track} releases. Review the update track in Settings to finish the switch.":

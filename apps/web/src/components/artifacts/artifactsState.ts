@@ -3,8 +3,9 @@ import {
   ORCHESTRATION_V2_HTML_RENDER_LIST_MAX,
   type EnvironmentId,
   type OrchestrationV2HtmlRenderListItem,
+  type ThreadId,
 } from "@t3tools/contracts";
-import { AsyncResult } from "effect/reactivity";
+import { AsyncResult, Atom } from "effect/reactivity";
 
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { environmentAtomList, environmentIdsKey } from "~/state/environmentAtomList";
@@ -24,28 +25,38 @@ export const artifactRouteOptions = (
   search: { environmentId: artifact.environmentId, page: artifact.attachmentId },
 });
 
-const rendersAtom = (environmentId: EnvironmentId) =>
+const rendersAtom = (environmentId: EnvironmentId, threadId?: ThreadId) =>
   orchestrationEnvironment.htmlRenders({
     environmentId,
-    input: { limit: ORCHESTRATION_V2_HTML_RENDER_LIST_MAX },
+    input: {
+      limit: ORCHESTRATION_V2_HTML_RENDER_LIST_MAX,
+      ...(threadId === undefined ? {} : { threadId }),
+    },
   });
 
 const rendersByEnvironmentAtom = environmentAtomList("web:artifacts", rendersAtom);
+const rendersByThreadAtom = Atom.family((threadId: ThreadId) =>
+  environmentAtomList(`web:artifacts:${threadId}`, (environmentId) =>
+    rendersAtom(environmentId, threadId),
+  ),
+);
 
-/** Every connected environment's pages, newest first. */
-export function useArtifacts(environmentIds: ReadonlyArray<EnvironmentId>) {
-  const results = useAtomValue(rendersByEnvironmentAtom(environmentIdsKey(environmentIds)));
+/** Published pages, newest first, optionally scoped to a thread. */
+export function useArtifacts(environmentIds: ReadonlyArray<EnvironmentId>, threadId?: ThreadId) {
+  const selectRenders =
+    threadId === undefined ? rendersByEnvironmentAtom : rendersByThreadAtom(threadId);
+  const results = useAtomValue(selectRenders(environmentIdsKey(environmentIds)));
   const artifacts: Array<Artifact> = [];
   const failedEnvironmentIds: Array<EnvironmentId> = [];
-  let isLoading = false;
-  let truncated = false;
+  const loadingEnvironmentIds: Array<EnvironmentId> = [];
+  const truncatedEnvironmentIds: Array<EnvironmentId> = [];
   for (const [index, result] of results.entries()) {
     const environmentId = environmentIds[index]!;
-    if (result.waiting) isLoading = true;
+    if (result.waiting || result._tag === "Initial") loadingEnvironmentIds.push(environmentId);
     if (result._tag === "Failure") failedEnvironmentIds.push(environmentId);
     const list = AsyncResult.getOrElse(result, () => null);
     if (list === null) continue;
-    if (list.truncated) truncated = true;
+    if (list.truncated) truncatedEnvironmentIds.push(environmentId);
     for (const render of list.renders) artifacts.push({ ...render, environmentId });
   }
   artifacts.sort(
@@ -56,11 +67,13 @@ export function useArtifacts(environmentIds: ReadonlyArray<EnvironmentId>) {
   return {
     artifacts,
     failedEnvironmentIds,
-    isLoading,
-    truncated,
+    loadingEnvironmentIds,
+    truncatedEnvironmentIds,
+    isLoading: loadingEnvironmentIds.length > 0,
+    truncated: truncatedEnvironmentIds.length > 0,
     refresh: () => {
       for (const environmentId of environmentIds)
-        appAtomRegistry.refresh(rendersAtom(environmentId));
+        appAtomRegistry.refresh(rendersAtom(environmentId, threadId));
     },
   };
 }

@@ -1532,6 +1532,52 @@ describe("environment query lifecycle", () => {
     }),
   );
 
+  it.effect.each([true, false])("scopes artifact queries with server support %s", (supported) =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("old-thread");
+      const artifact = {
+        attachmentId: "old-page",
+        title: "Old chart",
+        threadId,
+        threadTitle: "Charts",
+        projectId: ProjectId.make("project"),
+        projectTitle: null,
+        providerInstanceId: null,
+        publishedAt: "2026-01-01",
+        height: 300,
+        versions: 1,
+        archived: false,
+      };
+      const unrelatedArtifact = { ...artifact, threadId: ThreadId.make("newer-thread") };
+      const listHtmlRenders = vi.fn((input: { limit: number; threadId?: ThreadId }) =>
+        Effect.succeed({
+          renders: input.threadId === undefined ? [unrelatedArtifact, artifact] : [artifact],
+          truncated: false,
+        }),
+      );
+      const harness = yield* makeEnvironmentQueryHarness(Effect.void, {
+        rpcSession: {
+          initialConfig: Effect.succeed(supported ? { htmlRenderThreadFilter: true } : {}),
+          client: { [ORCHESTRATION_V2_WS_METHODS.listHtmlRenders]: listHtmlRenders },
+        } as unknown as RpcSession.RpcSession,
+      });
+      const runtime = harness.runtime as unknown as Atom.AtomRuntime<
+        EnvironmentRegistry.EnvironmentRegistry | HttpClient.HttpClient
+      >;
+      const { htmlRenders } = createOrchestrationEnvironmentAtoms(runtime);
+      const environmentId = QUERY_ENVIRONMENT.environmentId;
+      const input = { limit: 10, threadId };
+      const atom = htmlRenders({ environmentId, input });
+      expect(atom).not.toBe(htmlRenders({ environmentId, input: { limit: 10 } }));
+      const registry = yield* mountEnvironmentQuery(atom);
+      expect(yield* readEnvironmentQuery(registry, atom)).toEqual({
+        renders: [artifact],
+        truncated: false,
+      });
+      expect(listHtmlRenders).toHaveBeenCalledExactlyOnceWith(supported ? input : { limit: 10 });
+    }),
+  );
+
   it.effect("re-checks thread titles when one of their threads leaves the shell", () =>
     Effect.gen(function* () {
       const requests = yield* Queue.unbounded<Deferred.Deferred<Record<string, string>>>();

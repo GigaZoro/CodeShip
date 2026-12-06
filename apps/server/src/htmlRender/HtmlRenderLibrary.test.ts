@@ -17,7 +17,7 @@ const testLayer = HtmlRenderLibrary.layer.pipe(
 const pageId = (threadId: string, n: number) =>
   `${threadId}-00000000-0000-4000-8000-${String(n).padStart(12, "0")}-html`;
 
-const seed = Effect.gen(function* () {
+const seed = Effect.fn("seedHtmlRenderLibrary")(function* (newerPages = 0) {
   yield* runMigrations();
   const sql = yield* SqlClient.SqlClient;
   yield* sql`
@@ -116,11 +116,19 @@ const seed = Effect.gen(function* () {
     completedAt: "2026-01-08",
     htmlRender: render("thread-a", 4, "Not a page"),
   });
+  for (let index = 0; index < newerPages; index++) {
+    yield* item({
+      itemId: `new-${index}`,
+      threadId: "thread-b",
+      completedAt: "2026-01-10",
+      htmlRender: render("thread-b", index + 2, "Newer page"),
+    });
+  }
 });
 
 const listAfterSeed = (limit: number) =>
   Effect.gen(function* () {
-    yield* seed;
+    yield* seed();
     const library = yield* HtmlRenderLibrary.HtmlRenderLibrary;
     return yield* library.list({ limit });
   }).pipe(Effect.provide(testLayer));
@@ -173,9 +181,23 @@ it.effect("marks the list truncated when more pages exist than the limit", () =>
   }),
 );
 
+it.effect("filters by thread before applying the page limit and scan cap", () =>
+  Effect.gen(function* () {
+    yield* seed(1_000);
+    const library = yield* HtmlRenderLibrary.HtmlRenderLibrary;
+    const input = { limit: 1, threadId: ThreadId.make("thread-a") };
+    const result = yield* library.list(input);
+    assert.deepStrictEqual(
+      result.renders.map((page) => page.attachmentId),
+      [pageId("thread-a", 2)],
+    );
+    assert.isFalse(result.truncated);
+  }).pipe(Effect.provide(testLayer)),
+);
+
 it.effect("leaves out pages their thread hid from the gallery", () =>
   Effect.gen(function* () {
-    yield* seed;
+    yield* seed();
     const sql = yield* SqlClient.SqlClient;
     yield* sql`
       UPDATE orchestration_v2_projection_threads
@@ -209,7 +231,7 @@ const hideInThreadA = (ids: ReadonlyArray<string>) =>
 
 it.effect("keeps a hidden page hidden when a later revision builds on it", () =>
   Effect.gen(function* () {
-    yield* seed;
+    yield* seed();
     const sql = yield* SqlClient.SqlClient;
     yield* hideInThreadA([pageId("thread-a", 2)]);
     yield* sql`
@@ -243,7 +265,7 @@ it.effect("keeps a hidden page hidden when a later revision builds on it", () =>
 
 it.effect("keeps a hidden page hidden when a rollback makes an older version the newest", () =>
   Effect.gen(function* () {
-    yield* seed;
+    yield* seed();
     const sql = yield* SqlClient.SqlClient;
     yield* sql`
       INSERT INTO orchestration_v2_projection_runs
@@ -266,7 +288,7 @@ it.effect("keeps a hidden page hidden when a rollback makes an older version the
 
 it.effect("hides both sibling revisions of a page when one of them is hidden", () =>
   Effect.gen(function* () {
-    yield* seed;
+    yield* seed();
     const sql = yield* SqlClient.SqlClient;
     // Hiding is by shared ancestry, so a sibling that revises the same page goes with it.
     yield* sql`

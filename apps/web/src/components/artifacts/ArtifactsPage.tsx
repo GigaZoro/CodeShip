@@ -12,7 +12,9 @@ import {
   ShapesIcon,
   Trash2Icon,
 } from "lucide-react";
-import { useRef, useState } from "react";
+import { useId, useRef, useState } from "react";
+
+import { useLongLivedAssetUrl } from "~/assets/longLivedAssetUrls";
 
 import { isElectron } from "../../env";
 import { useProviderEntryByEnvironmentAndInstanceId } from "../../hooks/useEnvironmentProviderEntries";
@@ -247,6 +249,67 @@ function ArtifactPreview(props: {
   );
 }
 
+function UnlistedArtifact(props: {
+  readonly selection: ArtifactSelection;
+  readonly connected: boolean;
+  readonly waitingForList: boolean;
+  readonly truncated: boolean;
+  readonly onBack: () => void;
+}) {
+  const { selection, connected, waitingForList, truncated, onBack } = props;
+  const url = useLongLivedAssetUrl(connected && !waitingForList ? selection.environmentId : null, {
+    _tag: "attachment",
+    attachmentId: selection.attachmentId,
+    fileName: "artifact.html",
+    mimeType: "text/html",
+    disposition: "inline",
+  });
+  const loading = connected && (waitingForList || url._tag === "Loading");
+  return (
+    <div className="flex min-w-0 flex-1 flex-col items-center justify-center gap-3 p-4 text-center">
+      <p role="status" className="text-sm text-muted-foreground">
+        {loading
+          ? t("Loading artifacts...")
+          : url._tag !== "Success"
+            ? t("Page unavailable")
+            : truncated
+              ? t("This artifact is outside the latest pages.")
+              : t("This artifact isn't in the gallery.")}
+      </p>
+      {url._tag === "Success" && !loading && connected ? (
+        <Button
+          render={<a href={url.url} target="_blank" rel="noreferrer" />}
+          variant="outline"
+          size="sm"
+        >
+          {t("Open artifact")}
+        </Button>
+      ) : null}
+      <Button variant="ghost" size="sm" onClick={onBack}>
+        {t("Back to artifacts")}
+      </Button>
+    </div>
+  );
+}
+
+interface ArtifactGroup {
+  title: string;
+  readonly artifacts: Artifact[];
+}
+
+function qualifyDuplicateTitles(
+  groups: ReadonlyArray<ArtifactGroup>,
+  qualifier: (artifact: Artifact) => string | undefined,
+) {
+  const counts = new Map<string, number>();
+  for (const { title } of groups) counts.set(title, (counts.get(title) ?? 0) + 1);
+  for (const group of groups) {
+    if (counts.get(group.title) === 1) continue;
+    const suffix = qualifier(group.artifacts[0]!);
+    if (suffix) group.title = `${group.title} · ${suffix}`;
+  }
+}
+
 function ArtifactListSkeleton() {
   return (
     <div aria-hidden className="flex flex-col gap-3 p-3">
@@ -266,8 +329,15 @@ export function ArtifactsPage(props: {
 }) {
   const environmentIds = useConnectedEnvironmentIds();
   const { environments } = useEnvironments();
-  const { artifacts, failedEnvironmentIds, isLoading, truncated, refresh } =
-    useArtifacts(environmentIds);
+  const {
+    artifacts,
+    failedEnvironmentIds,
+    loadingEnvironmentIds,
+    truncatedEnvironmentIds,
+    isLoading,
+    truncated,
+    refresh,
+  } = useArtifacts(environmentIds);
   // Agents publish while the page is open, so returning to it reads the list again.
   useLiveRefresh(refresh, { key: "artifacts", enabled: environmentIds.length > 0 });
   const { copyLink, deleteArtifact } = useArtifactActions({
@@ -284,6 +354,7 @@ export function ArtifactsPage(props: {
   const [sort, setSort] = useState<ArtifactSort>("newest");
   const [project, setProject] = useState(ALL_PROJECTS);
   const listRef = useRef<HTMLUListElement>(null);
+  const headingPrefix = useId();
   const narrow = useMediaQuery("max-lg");
   const providerEntries = useProviderEntryByEnvironmentAndInstanceId();
   const foldedQuery = query.trim().toLocaleLowerCase();
@@ -300,14 +371,14 @@ export function ArtifactsPage(props: {
     ),
     sort,
   );
-  const byThread = new Map<string, { title: string; artifacts: Artifact[] }>();
+  const byThread = new Map<string, ArtifactGroup>();
   for (const artifact of shown) {
     const key = scopedThreadKey(scopeThreadRef(artifact.environmentId, artifact.threadId));
     const group = byThread.get(key);
     if (group) group.artifacts.push(artifact);
     else
       byThread.set(key, {
-        title: artifact.threadTitle || t("Untitled thread"),
+        title: artifact.threadTitle.trim() || t("Untitled thread"),
         artifacts: [artifact],
       });
   }
@@ -317,16 +388,37 @@ export function ArtifactsPage(props: {
     const environment = environments.find((candidate) => candidate.environmentId === environmentId);
     return environment ? settingsScopeEnvironmentLabel(environment, environments) : undefined;
   };
+  const groups = [...byThread.values()];
+  qualifyDuplicateTitles(
+    groups,
+    (artifact) => artifact.projectTitle?.trim() || t("Untitled project"),
+  );
+  qualifyDuplicateTitles(groups, (artifact) => labelFor(artifact.environmentId));
+  qualifyDuplicateTitles(groups, (artifact) => artifact.threadId.slice(0, 8));
+  qualifyDuplicateTitles(groups, (artifact) =>
+    scopedThreadKey(scopeThreadRef(artifact.environmentId, artifact.threadId)),
+  );
+
+  const selection = props.selection;
   const picked =
-    props.selection === null
+    selection === null
       ? undefined
       : artifacts.find(
           (artifact) =>
-            artifact.environmentId === props.selection?.environmentId &&
-            artifact.attachmentId === props.selection.attachmentId,
+            artifact.environmentId === selection.environmentId &&
+            artifact.attachmentId === selection.attachmentId,
         );
-  // Wide screens always show a page; narrow ones show the list until one is picked.
-  const selected = picked ?? (narrow ? undefined : shown[0]);
+  const selected = selection === null && !narrow ? shown[0] : picked;
+  const unlisted =
+    selection !== null && picked === undefined ? (
+      <UnlistedArtifact
+        selection={selection}
+        connected={environmentIds.includes(selection.environmentId)}
+        waitingForList={loadingEnvironmentIds.includes(selection.environmentId)}
+        truncated={truncatedEnvironmentIds.includes(selection.environmentId)}
+        onBack={() => props.onSelectionChange(null)}
+      />
+    ) : null;
   const failedLabels = failedEnvironmentIds.map(
     (environmentId) => labelFor(environmentId) ?? t("this machine"),
   );
@@ -433,12 +525,15 @@ export function ArtifactsPage(props: {
               buttons[event.key === "ArrowDown" ? index + 1 : index - 1]?.focus();
             }}
           >
-            {[...byThread].map(([key, group]) => (
+            {[...byThread].map(([key, group], index) => (
               <li key={key}>
-                <h2 className="truncate px-2.5 pt-3 pb-1 text-xs font-medium text-muted-foreground">
+                <h2
+                  id={`${headingPrefix}-${index}`}
+                  className="px-2.5 pt-3 pb-1 text-xs font-medium text-muted-foreground [overflow-wrap:anywhere]"
+                >
                   {group.title}
                 </h2>
-                <ul aria-label={group.title} className="flex flex-col gap-0.5">
+                <ul aria-labelledby={`${headingPrefix}-${index}`} className="flex flex-col gap-0.5">
                   {group.artifacts.map((artifact) => (
                     <ArtifactRow
                       key={artifactKey(artifact)}
@@ -478,7 +573,8 @@ export function ArtifactsPage(props: {
     </div>
   );
 
-  const empty = artifacts.length === 0 && !isLoading && failedLabels.length === 0;
+  const empty =
+    selection === null && artifacts.length === 0 && !isLoading && failedLabels.length === 0;
 
   return (
     <SidebarInset
@@ -525,6 +621,8 @@ export function ArtifactsPage(props: {
               </EmptyDescription>
             </EmptyHeader>
           </Empty>
+        ) : narrow && unlisted !== null ? (
+          unlisted
         ) : narrow && selected !== undefined ? (
           <ArtifactPreview
             artifact={selected}
@@ -545,11 +643,13 @@ export function ArtifactsPage(props: {
                 onDelete={() => void deleteArtifact(selected)}
               />
             ) : (
-              <div className="flex flex-1 items-center justify-center text-muted-foreground text-sm">
-                {isLoading || artifacts.length === 0
-                  ? null
-                  : t("Select an artifact to preview it.")}
-              </div>
+              (unlisted ?? (
+                <div className="flex flex-1 items-center justify-center text-muted-foreground text-sm">
+                  {isLoading || artifacts.length === 0
+                    ? null
+                    : t("Select an artifact to preview it.")}
+                </div>
+              ))
             )}
           </div>
         )}
