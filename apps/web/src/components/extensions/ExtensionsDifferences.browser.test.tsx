@@ -228,6 +228,7 @@ function setMachines(input: {
   for (const label of labels) state[input.kind].set(label.toLowerCase(), input.machines[label]!);
   state.machines = labels.map((label) => ({
     environmentId: EnvironmentId.make(label.toLowerCase()),
+    name: label,
     label,
     machineKind: "server",
     disconnected: false,

@@ -79,6 +79,7 @@ function seed(options: { readonly emptyAgentOn?: string } = {}) {
   state.search = {};
   state.machines = MACHINES.map((label) => ({
     environmentId: EnvironmentId.make(label.toLowerCase()),
+    name: label,
     label,
     machineKind: "server",
     disconnected: false,
