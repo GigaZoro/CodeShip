@@ -11095,6 +11095,8 @@ const catalog: MessageCatalog = {
   "No saved remote environments": "Немає збережених віддалених середовищ",
   "No scheduled task runs in this period.":
     "У цьому періоді не було запусків запланованих завдань.",
+  "Skipped with an error": "Пропущено через помилку",
+  "No failing scheduled tasks": "Немає запланованих завдань зі збоєм",
   "No scheduled tasks": "Немає запланованих завдань",
   "No scheduled tasks found": "Запланованих завдань не знайдено",
   "No scheduled tasks on {name}": "Немає запланованих завдань на {name}",
@@ -14385,6 +14387,8 @@ const catalog: MessageCatalog = {
   "Scheduled task": "Заплановане завдання",
   "Scheduled task groups": "Групи запланованих завдань",
   "Scheduled task is incomplete": "Заплановане завдання неповне",
+  "Failing ({count})": "Зі збоєм ({count})",
+  "Last 7 days: {failed}/{total} failed": "За останні 7 днів: збої у {failed} з {total}",
   "Scheduled tasks": "Заплановані завдання",
   "Scheduled tasks breadcrumb": "Навігаційний ланцюжок запланованих завдань",
   "scheduled tasks model": "модель запланованих завдань",

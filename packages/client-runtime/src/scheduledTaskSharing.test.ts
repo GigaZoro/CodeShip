@@ -11,7 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 
 import {
   createSharedScheduledTaskSync,
-  groupSharedScheduledTasks,
+  groupSharedTasksAcrossMachines,
   mergeScheduledTaskRuns,
   planSharedScheduledTaskSync,
   sharedProjectReference,
@@ -629,10 +629,24 @@ describe("one-machine link warnings", () => {
   });
 });
 
-describe("groupSharedScheduledTasks", () => {
+describe("groupSharedTasksAcrossMachines", () => {
+  it.each([
+    { order: [A, B], expected: [A, B] },
+    { order: [B, A], expected: [B, A] },
+  ])("keeps copy order and selects the newest revision from $order", ({ order, expected }) => {
+    const { shared: groups } = groupSharedTasksAcrossMachines(
+      order.map((environmentId) => ({
+        environmentId,
+        tasks: [shared(environmentId === B ? "2" : "1", { by: environmentId })],
+      })),
+    );
+    expect(groups[0]?.copies.map((copy) => copy.environmentId)).toEqual(expected);
+    expect(groups[0]?.primary.environmentId).toBe(B);
+  });
+
   it("lists a shared task once with every copy, led by the newest, and keeps local tasks", () => {
     const onlyA = { id: ScheduledTaskId.make("only-a"), shared: null } as unknown as ScheduledTask;
-    const { shared: groups, local: lists } = groupSharedScheduledTasks([
+    const { shared: groups, local: lists } = groupSharedTasksAcrossMachines([
       { environmentId: A, tasks: [shared("1"), onlyA] },
       { environmentId: B, tasks: [shared("2", { title: "new", by: B })] },
       { environmentId: C, tasks: [local()] },

@@ -771,6 +771,10 @@
       "types": "./src/threadFolders.ts",
       "default": "./src/threadFolders.ts"
     },
+    "./scheduled-task-attention": {
+      "types": "./src/scheduledTaskAttention.ts",
+      "default": "./src/scheduledTaskAttention.ts"
+    },
     "./scheduled-task-sharing": {
       "types": "./src/scheduledTaskSharing.ts",
       "default": "./src/scheduledTaskSharing.ts"

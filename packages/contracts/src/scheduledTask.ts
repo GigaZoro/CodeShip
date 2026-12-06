@@ -752,6 +752,10 @@ export const ScheduledTask = Schema.Struct({
   lastRunAt: Schema.NullOr(IsoDateTime),
   lastRunStatus: ScheduledTaskRunStatus,
   lastRunError: Schema.NullOr(Schema.String),
+  /** True when the newest occurrence skipped with an error on this machine. */
+  lastOccurrenceSkippedWithError: Schema.optional(Schema.Boolean),
+  /** Seven days of outcomes on this machine. Absent from older scheduled-task streams. */
+  recentRunCounts: Schema.optional(ScheduledTaskRunCounts),
   runCount: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   webhook: Schema.optional(ScheduledTaskWebhookEndpoint),
   /** Where the task shows in thread lists. Absent from servers that predate placement. */

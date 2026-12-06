@@ -7,6 +7,7 @@ import {
 } from "@t3tools/contracts";
 
 import { getFormattingLocale, msg, t, type Message } from "@t3tools/shared/i18n";
+import { sortTasksForAttention } from "./scheduledTaskAttention.ts";
 import { noWorkSkipText, shownNoWorkSkip } from "./scheduledTaskRunCondition.ts";
 import { planPinnedReorder } from "./state/threadSort.ts";
 import {
@@ -424,8 +425,8 @@ function earliestPinnedAt(group: PinnedTaskGroup): string {
 }
 
 /**
- * One row per logical task. Rows moved by hand come first, in their order, then the rest
- * oldest pin first, so pinning another task does not move the ones already there.
+ * One row per logical task. Explicit pin order comes first, then attention order.
+ * Among equally urgent tasks, the oldest pin comes first.
  */
 export function groupPinnedTasks(entries: ReadonlyArray<PinnedTaskEntry>): PinnedTaskGroup[] {
   const copiesByKey = new Map<string, PinnedTaskEntry[]>();
@@ -435,7 +436,7 @@ export function groupPinnedTasks(entries: ReadonlyArray<PinnedTaskEntry>): Pinne
     if (copies === undefined) copiesByKey.set(key, [entry]);
     else copies.push(entry);
   }
-  return [...copiesByKey]
+  const ordered = [...copiesByKey]
     .map(([key, copies]) => {
       const group = { key, copies };
       return { group, orderKey: pinnedTaskGroupOrderKey(group), pinnedAt: earliestPinnedAt(group) };
@@ -449,8 +450,13 @@ export function groupPinnedTasks(entries: ReadonlyArray<PinnedTaskEntry>): Pinne
       return (
         left.pinnedAt.localeCompare(right.pinnedAt) || left.group.key.localeCompare(right.group.key)
       );
-    })
-    .map(({ group }) => group);
+    });
+  const manual = ordered.filter(({ orderKey }) => orderKey !== null).map(({ group }) => group);
+  const automatic = ordered.filter(({ orderKey }) => orderKey === null).map(({ group }) => group);
+  return [
+    ...manual,
+    ...sortTasksForAttention(automatic, (group) => group.copies.map(({ task }) => task)),
+  ];
 }
 
 export interface PinnedTaskOrderAssignment {

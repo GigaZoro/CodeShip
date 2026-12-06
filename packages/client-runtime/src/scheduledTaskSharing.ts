@@ -671,7 +671,7 @@ export interface SharedScheduledTaskGroup {
  * A shared task keeps its id on every machine, so it is listed once with each machine's copy.
  * Each machine keeps its other tasks, including one that only shares a shared task's id.
  */
-export function groupSharedScheduledTasks(
+export function groupSharedTasksAcrossMachines(
   lists: ReadonlyArray<{
     readonly environmentId: EnvironmentId;
     readonly tasks: ReadonlyArray<ScheduledTask>;
@@ -714,6 +714,8 @@ export function groupSharedScheduledTasks(
     local,
   };
 }
+
+export const groupSharedScheduledTasks = groupSharedTasksAcrossMachines;
 
 export interface ScheduledTaskRunOnMachine {
   readonly environmentId: EnvironmentId;

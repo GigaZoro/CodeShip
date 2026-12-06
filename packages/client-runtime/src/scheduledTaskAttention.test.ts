@@ -1,0 +1,46 @@
+import type { ScheduledTask } from "@t3tools/contracts";
+import { describe, expect, it } from "vite-plus/test";
+
+import { sortTasksForAttention } from "./scheduledTaskAttention.ts";
+
+type AttentionTask = Pick<
+  ScheduledTask,
+  "enabled" | "lastRunStatus" | "lastOccurrenceSkippedWithError" | "nextRunAt"
+>;
+const healthy: AttentionTask = {
+  enabled: true,
+  lastRunStatus: "succeeded",
+  nextRunAt: null,
+};
+const soon = { ...healthy, nextRunAt: "2026-12-06T09:00:00Z" };
+const later = { ...healthy, nextRunAt: "2026-12-06T10:00:00Z" };
+const failed = { ...healthy, lastRunStatus: "failed" } as const;
+
+describe("sortTasksForAttention", () => {
+  it.each<[string, AttentionTask[], AttentionTask[]]>([
+    [
+      "failure before an error skip",
+      [failed],
+      [{ ...healthy, lastOccurrenceSkippedWithError: true }],
+    ],
+    [
+      "an error skip before running",
+      [{ ...healthy, lastOccurrenceSkippedWithError: true }],
+      [{ ...healthy, lastRunStatus: "running" }],
+    ],
+    ["running before upcoming", [{ ...healthy, lastRunStatus: "running" }], [soon]],
+    ["the next run soonest", [soon], [later]],
+    ["actual upcoming work before a routine skip without a next time", [later], [healthy]],
+    ["enabled before paused", [healthy], [{ ...soon, enabled: false }]],
+    ["failure on any shared copy before a healthy row", [healthy, healthy, failed], [soon]],
+  ])("orders %s", (_label, first, second) => {
+    const rows = [second, first];
+    expect(sortTasksForAttention(rows, (row) => row)).toEqual([first, second]);
+    expect(rows).toEqual([second, first]);
+  });
+
+  it("keeps input order for equal ranks without a next run", () => {
+    const rows = [{ ...healthy }, { ...healthy }];
+    expect(sortTasksForAttention(rows, (row) => [row])[0]).toBe(rows[0]);
+  });
+});

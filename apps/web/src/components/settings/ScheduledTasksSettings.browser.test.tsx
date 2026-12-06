@@ -76,6 +76,8 @@ const state = vi.hoisted(() => ({
   describes: false,
   tasks: [] as ScheduledTask[],
   secondary: false,
+  third: false,
+  runs: vi.fn(),
   providers: null as unknown as Atom.Writable<ReadonlyArray<ServerProvider>>,
   settings: null as unknown as UnifiedSettings,
   upsert: vi.fn(),
@@ -100,6 +102,7 @@ const connection = vi.hoisted(() => {
 });
 const useConnected = () => useSyncExternalStore(connection.subscribe, () => state.connected);
 const secondaryId = EnvironmentId.make("secondary");
+const thirdId = EnvironmentId.make("third");
 const permissions = new Map<string, Atom.Writable<boolean>>();
 const savedFolders = Atom.family((_id: EnvironmentId) => Atom.make<ReadonlyArray<string>>([]));
 type TaskList = { readonly tasks: ReadonlyArray<ScheduledTask>; readonly timeZone: string };
@@ -119,6 +122,8 @@ function setup() {
   state.remove.mockReset().mockReturnValue(Effect.succeed({ id: task.id }));
   state.tasks = [task];
   state.secondary = false;
+  state.third = false;
+  state.runs.mockClear();
   state.checked = false;
   state.describes = false;
   state.providers = Atom.make<ReadonlyArray<ServerProvider>>([]);
@@ -128,6 +133,7 @@ function setup() {
   taskLists.clear();
   permissions.set(environmentId, Atom.make(true));
   permissions.set(secondaryId, Atom.make(true));
+  permissions.set(thirdId, Atom.make(true));
   permissions.set("", Atom.make(false));
 }
 
@@ -166,14 +172,18 @@ vi.mock(import("./SettingsScopeContext"), async (original) => {
   const scope = () => {
     useConnected();
     const entry = environment();
+    const environments = [entry];
+    if (state.secondary) environments.push(secondaryEnvironment());
+    if (state.third) environments.push({ ...entry, environmentId: thirdId, label: "Third" });
     return {
-      scope: { kind: "all", label: "All", members: [], environmentIds: [environmentId] },
-      environments: state.secondary ? [entry, secondaryEnvironment()] : [entry],
-      connectedEnvironments: state.connected
-        ? state.secondary
-          ? [entry, secondaryEnvironment()]
-          : [entry]
-        : [],
+      scope: {
+        kind: "all",
+        label: "All",
+        members: [],
+        environmentIds: environments.map((entry) => entry.environmentId),
+      },
+      environments,
+      connectedEnvironments: state.connected ? environments : [],
       environment: entry,
       groups: [],
       target: null,
@@ -197,6 +207,7 @@ vi.mock(import("../../state/server"), async (original) => {
         run: state.remove,
       },
       providersValueAtom: (() => state.providers) as never,
+      scheduledTaskRuns: state.runs as never,
       scheduledTasksLive: (({ environmentId }: { environmentId: string }) =>
         taskList(environmentId)) as never,
       upsertScheduledTask: {
@@ -438,6 +449,47 @@ describe("ScheduledTasksSettings", () => {
     await expect.element(create).toBeEnabled();
     await create.click();
     await expect.element(page.getByLabelText("Runs on")).toHaveTextContent("Secondary");
+  });
+
+  it("puts a failing task from the third machine first without fetching run history", async () => {
+    setup();
+    state.secondary = true;
+    state.third = true;
+    const registry = AtomRegistry.make();
+    using _registry = { [Symbol.dispose]: () => registry.dispose() };
+    const failed: ScheduledTask = {
+      ...task,
+      title: "Repair backups",
+      lastRunStatus: "failed",
+      recentRunCounts: { outcomes: { succeeded: 3, failed: 1 }, skipReasons: {} },
+    };
+    for (const [id, tasks] of [
+      [environmentId, [task]],
+      [secondaryId, [{ ...task, title: "Check updates" }]],
+      [thirdId, [failed]],
+    ] as const) {
+      registry.set(taskList(id), AsyncResult.success({ tasks, timeZone: "UTC" }));
+    }
+    await using screen = await render(
+      <RegistryContext.Provider value={registry}>
+        <ScheduledTasksSettings />
+      </RegistryContext.Provider>,
+    );
+
+    await expect
+      .element(screen.getByRole("button", { name: /^Actions for / }).first())
+      .toHaveAccessibleName("Actions for Repair backups");
+    await expect.element(screen.getByText("Last 7 days: 1/4 failed")).toBeVisible();
+
+    const preset = screen.getByRole("button", { name: "Failing (1)" });
+    (preset.element() as HTMLButtonElement).focus();
+    await userEvent.keyboard("{Enter}");
+    await expect.element(preset).toHaveAttribute("aria-pressed", "true");
+    await expect.element(screen.getByText("Review issues")).not.toBeInTheDocument();
+    await expect.element(screen.getByText("Repair backups")).toBeVisible();
+    await userEvent.keyboard(" ");
+    await expect.element(screen.getByText("Review issues")).toBeVisible();
+    expect(state.runs).not.toHaveBeenCalled();
   });
 
   it("waits for every machine before saying there are no tasks", async () => {

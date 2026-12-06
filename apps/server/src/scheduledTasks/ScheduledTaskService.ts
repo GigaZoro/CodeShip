@@ -2506,6 +2506,7 @@ export const layer = Layer.effect(
       readonly startedAt: string;
       readonly completedAt: string | null;
       readonly outcome: "running" | "skipped";
+      readonly error?: string;
       readonly skipReason?: ScheduledTaskRunSkipReason | "previous occurrence still queued";
       readonly ranOn?: EnvironmentId;
       readonly failover: ScheduledTaskRunFailover | null;
@@ -2516,12 +2517,12 @@ export const layer = Layer.effect(
       sql`
         INSERT INTO scheduled_task_runs (
           run_id, task_id, trigger, scheduled_for, started_at, completed_at, outcome,
-          skip_reason, ran_on, failover_from, failover_to, failover_reason, failover_mcp_servers_json,
+          error, skip_reason, ran_on, failover_from, failover_to, failover_reason, failover_mcp_servers_json,
           check_json, usage_limit_json, memory_json
         )
         SELECT ${record.id}, ${record.taskId}, ${record.trigger}, ${record.scheduledFor},
           ${record.startedAt}, ${record.completedAt}, ${record.outcome},
-          ${record.skipReason ?? null}, ${record.ranOn ?? null},
+          ${record.error ?? null}, ${record.skipReason ?? null}, ${record.ranOn ?? null},
           ${record.failover?.from ?? null}, ${record.failover?.to ?? null},
           ${record.failover?.reason ?? null},
           ${record.failover?.mcpServers === undefined ? null : encodeMcpServersJson(record.failover.mcpServers)},
@@ -3636,6 +3637,7 @@ export const layer = Layer.effect(
               completedAt: iso(now),
               outcome: "skipped",
               skipReason: reason,
+              ...(runError === undefined ? {} : { error: runError }),
               failover: null,
             });
             return true;
@@ -5769,18 +5771,6 @@ export const layer = Layer.effect(
       return [...new Set(known)].filter((id) => id !== hereEnvironmentId);
     });
 
-    const subscribeList: ScheduledTaskService["Service"]["subscribeList"] = () =>
-      Stream.unwrap(
-        Effect.gen(function* () {
-          // Subscribe before reading to buffer concurrent changes.
-          const subscription = yield* PubSub.subscribe(changesPubSub);
-          return Stream.concat(
-            Stream.fromEffect(list()),
-            Stream.fromSubscription(subscription).pipe(Stream.mapEffect(() => list())),
-          );
-        }),
-      );
-
     // Null for No project. Resolved fresh: a project's own identity is a cache that reads blank when
     // cold.
     const sharedRepositoryOf = Effect.fn("ScheduledTaskService.sharedRepositoryOf")(function* (
@@ -7301,6 +7291,52 @@ export const layer = Layer.effect(
       }
       return counts;
     });
+
+    const listWithRecentRunCounts = Effect.gen(function* () {
+      const result = yield* list();
+      const counts = yield* recentRunCounts();
+      // The task row tracks actual runs. Quiet skips live in the occurrence history instead.
+      const errorSkips = yield* sql<{ readonly task_id: ScheduledTaskId }>`
+        SELECT task_id FROM scheduled_tasks AS task
+        WHERE (
+          SELECT outcome = 'skipped' AND (
+            NULLIF(trim(error), '') IS NOT NULL OR json_extract(check_json, '$.outcome') = 'failed'
+          )
+          FROM scheduled_task_runs
+          WHERE task_id = task.task_id
+          ORDER BY started_at DESC, run_id DESC
+          LIMIT 1
+        )
+      `.pipe(
+        NodeSqliteClient.readOnly,
+        Effect.mapError((cause) =>
+          taskError("Could not read the latest scheduled task outcomes.", { cause }),
+        ),
+      );
+      const skippedWithError = new Set(errorSkips.map(({ task_id }) => task_id));
+      return {
+        ...result,
+        tasks: result.tasks.map((task) => ({
+          ...task,
+          ...(skippedWithError.has(task.id) ? { lastOccurrenceSkippedWithError: true } : {}),
+          recentRunCounts: counts.get(task.id)?.last7Days ?? { outcomes: {}, skipReasons: {} },
+        })),
+      };
+    });
+
+    const subscribeList: ScheduledTaskService["Service"]["subscribeList"] = () =>
+      Stream.unwrap(
+        Effect.gen(function* () {
+          // Subscribe before reading to buffer concurrent changes.
+          const subscription = yield* PubSub.subscribe(changesPubSub);
+          return Stream.concat(
+            Stream.fromEffect(listWithRecentRunCounts),
+            Stream.fromSubscription(subscription).pipe(
+              Stream.mapEffect(() => listWithRecentRunCounts),
+            ),
+          );
+        }),
+      );
 
     const listRuns: ScheduledTaskService["Service"]["listRuns"] = (input) =>
       sql<RunRecordRow>`

@@ -3215,6 +3215,22 @@ it.effect(
               skipReasons: { no_work: 63, usage_limited: 62 },
             },
           });
+          const snapshot = yield* service.subscribeList().pipe(Stream.runHead);
+          assert.deepEqual(Option.getOrThrow(snapshot).tasks[0]?.recentRunCounts, {
+            outcomes: { succeeded: 1, skipped: 122 },
+            skipReasons: { no_work: 61, usage_limited: 61 },
+          });
+          const errorSkipAt = DateTime.formatIso(DateTime.makeUnsafe(now + 1_000));
+          yield* sql`
+            INSERT INTO scheduled_task_runs (run_id, task_id, trigger, started_at,
+              completed_at, outcome, error)
+            VALUES ('skipped-with-error', ${task.id}, 'scheduled', ${errorSkipAt}, ${errorSkipAt},
+              'skipped', 'The previous occurrence was still queued')
+          `;
+          const skippedSnapshot = yield* service.subscribeList().pipe(Stream.runHead);
+          assert.isTrue(
+            Option.getOrThrow(skippedSnapshot).tasks[0]?.lastOccurrenceSkippedWithError,
+          );
           yield* service.delete({ id: task.id });
           assert.lengthOf(yield* days, 0);
         }),

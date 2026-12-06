@@ -14,6 +14,7 @@ import {
   type ScheduledTaskGroupHealth,
   type ScheduledTaskListItem,
 } from "@t3tools/client-runtime/scheduled-task-groups";
+import { sortTasksForAttention } from "@t3tools/client-runtime/scheduled-task-attention";
 import type { ScheduledTaskCopy } from "@t3tools/client-runtime/scheduled-task-sharing";
 import {
   isAtomCommandInterrupted,
@@ -222,8 +223,7 @@ function ScheduledTaskGroupHeader({
 }
 
 /**
- * Tasks under collapsible group headers, in label order, with the tasks without a group last.
- * Shared tasks come before each machine's own, in the order of `items`.
+ * Collapsible groups ordered by their most urgent task. Tasks keep the order of `items`.
  */
 export function ScheduledTaskGroupSections({
   items,
@@ -234,10 +234,14 @@ export function ScheduledTaskGroupSections({
   readonly savedFolders: ReadonlyArray<string>;
   readonly renderItem: (item: ScheduledTaskListItem) => ReactNode;
 }) {
-  const sections = groupScheduledTaskItems(
-    items,
-    (item) => scheduledTaskListItemGroupCopy(item).task.group,
-    savedFolders,
+  const sections = sortTasksForAttention(
+    groupScheduledTaskItems(
+      items,
+      (item) => scheduledTaskListItemGroupCopy(item).task.group,
+      savedFolders,
+    ),
+    (section) =>
+      section.items.flatMap((item) => scheduledTaskListItemCopies(item).map(({ task }) => task)),
   );
   const { environments } = useEnvironments();
   const nowMinute = useNowMinute();

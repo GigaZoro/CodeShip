@@ -455,6 +455,18 @@ the next time after a run finishes starts as usual.
 - Agents set it with `schedule_task` (`maxLiveRuns`), and `list_scheduled_tasks`
   shows how many runs are working.
 
+## Finding failing scheduled tasks
+
+On web and desktop, the **Scheduled tasks** page brings failed runs, skips with
+errors, and running tasks forward. Upcoming tasks are ordered by their next run
+within each machine or folder. Pinned tasks in the sidebar also use this order
+until you move them by hand.
+
+Select **Failing (N)** to see tasks whose latest run failed on a connected machine
+in the current scope. A shared task counts once if any of its visible copies
+failed. Select **Failing (N)** again to restore the full list. Where seven days of
+run counts are available, each row shows how many recorded occurrences failed.
+
 ## Shared scheduled tasks
 
 A task's **Runs** choice keeps a copy of it on each of your machines:
