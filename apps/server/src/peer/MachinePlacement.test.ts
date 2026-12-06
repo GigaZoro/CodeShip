@@ -987,30 +987,62 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
         relationshipToParent: input.parent === undefined ? null : "subagent",
       },
     }) as unknown as MachinePlacement.SlotThread;
-  const moveOf = (thread: MachinePlacement.SlotThread, command: string, cwd: string) =>
+  const moveOf = (
+    thread: MachinePlacement.SlotThread,
+    cwd: string,
+    open: ReadonlyArray<{ readonly command: string; readonly cwd: string }> = [],
+  ) =>
     MachinePlacement.commandSlotMove(
       thread,
-      { command, cwd },
-      MachinePlacement.commandSlotRepositories(slotDeps, [], {
-        parentThreadId: thread.id,
-        command,
-        cwd,
-      }),
+      cwd,
+      MachinePlacement.commandSlotRepositories(
+        slotDeps,
+        open.map((command) => ({
+          ...command,
+          parentThreadId: thread.id,
+          threadClosed: null,
+          processFinished: false,
+        })),
+        { threadId: thread.id, cwd },
+      ),
     );
 
   it.effect("moves only a root chat's slot, and only into another repository it works in", () =>
     Effect.gen(function* () {
       const root = slotThread("root");
       const inWorktree = slotThread("in-worktree", { worktreePath: "/wt/codeship-w" });
-      const land = "node tools/land-main.mjs";
-      assert.equal(yield* moveOf(root, land, "/checkouts/agent-config"), "/checkouts/agent-config");
-      assert.isUndefined(yield* moveOf(root, land, `/workspace/${PARENT_PROJECT_ID}`));
+      assert.equal(yield* moveOf(root, "/checkouts/agent-config"), "/checkouts/agent-config");
+      assert.isUndefined(yield* moveOf(root, `/workspace/${PARENT_PROJECT_ID}`));
+      assert.isUndefined(yield* moveOf(inWorktree, "/checkouts/agent-config"));
+    }),
+  );
+
+  it.effect("needs room in a second repository a root chat works in while it lands another", () =>
+    Effect.gen(function* () {
+      const root = slotThread("root-lands-two");
+      const landingAgentConfig = [{ command: LAND, cwd: "/checkouts/agent-config" }];
       assert.equal(
-        yield* moveOf(root, "npm install", "/checkouts/agent-config"),
-        "/checkouts/agent-config",
+        yield* moveOf(root, "/checkouts/forecasting-research", landingAgentConfig),
+        "/checkouts/forecasting-research",
       );
-      assert.isUndefined(yield* moveOf(root, "npm install", `/workspace/${PARENT_PROJECT_ID}`));
-      assert.isUndefined(yield* moveOf(inWorktree, land, "/checkouts/agent-config"));
+      assert.isUndefined(yield* moveOf(root, "/checkouts/agent-config/tools", landingAgentConfig));
+    }),
+  );
+
+  it.effect("needs room under each key a root chat is not yet counted under", () =>
+    Effect.gen(function* () {
+      const root = slotThread("root-fork-only");
+      assert.equal(
+        yield* moveOf(root, "/wt/codeship-upstream", [
+          { command: "npm test", cwd: "/checkouts/codeship-fork-only" },
+        ]),
+        "/wt/codeship-upstream",
+      );
+      assert.isUndefined(
+        yield* moveOf(root, "/checkouts/codeship-fork-only", [
+          { command: "npm test", cwd: "/wt/codeship-upstream" },
+        ]),
+      );
     }),
   );
 
@@ -1025,11 +1057,8 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
           child,
           LAND,
           getThread,
-          MachinePlacement.commandSlotRepositories(slotDeps, [], {
-            parentThreadId: child.id,
-            command: LAND,
-            cwd,
-          }).withCommand,
+          MachinePlacement.commandSlotRepositories(slotDeps, [], { threadId: child.id, cwd })
+            .atCommand,
         );
       assert.isUndefined(yield* refusalIn("/checkouts/agent-config"));
       assert.isString(yield* refusalIn(`/workspace/${PARENT_PROJECT_ID}`));

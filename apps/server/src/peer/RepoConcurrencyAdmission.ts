@@ -317,8 +317,10 @@ export class RepoConcurrencyAdmission extends Context.Service<
     readonly lastObservedFleetSeats?: Effect.Effect<number | undefined>;
     readonly check: (input: RepoConcurrencyCheckInput) => Effect.Effect<RepoConcurrencyDecision>;
     /**
-     * The repository a request is checked against, as one key: requests with the same key wait
-     * on the same slots. A project without a repository is its own.
+     * The repository a request is checked against, as one key: requests with the same key are
+     * checked against the same counts. Checkouts of one repository that answer to different keys
+     * (a fork's clone with and without its upstream remote) get different ones. A project without
+     * a repository is its own.
      */
     readonly repositoryOf: (
       input: Pick<RepoConcurrencyCheckInput, "projectId" | "wakeThreadId" | "checkoutPath">,
@@ -1277,8 +1279,8 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
   const repositoryOf = Effect.fn("RepoConcurrencyAdmission.repositoryOf")(function* (
     input: Pick<RepoConcurrencyCheckInput, "projectId" | "wakeThreadId" | "checkoutPath">,
   ) {
-    const { group } = yield* resolveTarget(input);
-    return group ?? projectRepositoryKey(input.projectId);
+    const { keys } = yield* resolveTarget(input);
+    return keys.length === 0 ? projectRepositoryKey(input.projectId) : keys.join("\n");
   });
 
   return RepoConcurrencyAdmission.of({

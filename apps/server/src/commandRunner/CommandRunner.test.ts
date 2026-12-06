@@ -1667,6 +1667,67 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
     }),
   );
 
+  it.effect("gives a retry its recorded command back once that repository is full", () =>
+    Effect.gen(function* () {
+      const chat = yield* seedLiveParent({
+        name: "command-root-retries-other",
+        driver,
+        modelSelection,
+      });
+      const otherCheckout = NodeFS.realpathSync(
+        NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-other-checkout-")),
+      );
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => NodeFS.rmSync(otherCheckout, { recursive: true, force: true })),
+      );
+      let full = false;
+      const otherRepository = Layer.mergeAll(
+        RepoConcurrencyAdmission.layerTest(() =>
+          Effect.sync(() => ({
+            allowed: !full,
+            activeCount: full ? 1 : 0,
+            requestedCount: 1,
+            limit: 1,
+            repoKey: "github.com/acme/other",
+            breakdown: [],
+          })),
+        ),
+        Layer.mock(ProjectEnrichmentService.ProjectEnrichmentService)({
+          readRepositoryIdentity: (path) =>
+            Effect.succeed(
+              path === otherCheckout
+                ? {
+                    canonicalKey: "github.com/acme/other",
+                    locator: {
+                      source: "git-remote" as const,
+                      remoteName: "origin",
+                      remoteUrl: "https://github.com/acme/other.git",
+                    },
+                  }
+                : null,
+            ),
+        }),
+      );
+      const request = {
+        command: "echo other",
+        cwd: otherCheckout,
+        clientRequestId: "command-root-retries-other",
+      };
+      const first = yield* withServer((runner) =>
+        runner
+          .run(callerOf(chat.threadId), request)
+          .pipe(Effect.tap(() => nextWake(chat.threadId))),
+      ).pipe(Effect.provide(otherRepository));
+
+      full = true;
+      const retried = yield* withServer((runner) =>
+        runner.run(callerOf(chat.threadId), request),
+      ).pipe(Effect.provide(otherRepository));
+
+      assert.equal(retried.taskId, first.taskId);
+    }),
+  );
+
   describe.skipIf(isWindowsHost)("POSIX shell and process groups", () => {
     it.effect("starts heavy checks at the machine policy's lower priority", () =>
       Effect.gen(function* () {

@@ -3833,6 +3833,9 @@ export const layer = Layer.effect(
         ...(task.threadId === null || scheduledTaskThreadMode(task) === "new_thread"
           ? {}
           : { wakeThreadId: task.threadId }),
+        ...(task.workspaceStrategy.type === "existing_worktree"
+          ? { checkoutPath: task.workspaceStrategy.worktreePath }
+          : {}),
       } satisfies RepoConcurrencyAdmission.RepoConcurrencyCheckInput;
     });
 

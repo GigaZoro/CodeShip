@@ -195,8 +195,8 @@ export const make = Effect.gen(function* () {
     }
     // Once a repository at its cap refuses its oldest send, later ones for it wait behind that one.
     // A gate refusal holds back only that send: a later one may need no new seat, or clear the gate.
-    // Keyed by the repository the thread works in, which another project's repository can share
-    // and a worktree of another repository does not.
+    // Keyed by the repository keys the thread works under, which another project's checkout can
+    // share and a worktree of another repository does not.
     const refused = new Set<string>();
     // Once a thread's oldest held send is seen in this sweep, later sends on it wait behind it.
     const seenThreads = new Set<ThreadId>();
