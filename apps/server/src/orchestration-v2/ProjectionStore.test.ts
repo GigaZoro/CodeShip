@@ -2580,6 +2580,12 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
   );
   assert.equal(finishedCommand?.processFinished, true);
   assert.equal(finishedCommand?.cwd, "/worktrees/commands");
+  const commandsOf = (id: string) =>
+    store
+      .getThreadOpenCommandTasks(ThreadId.make(id))
+      .pipe(Effect.map((tasks) => tasks.map((task) => task.taskId)));
+  assert.deepEqual(yield* commandsOf("wake:command"), ["node:wake:command:task"]);
+  assert.deepEqual(yield* commandsOf("wake:task-open"), []);
 
   const addProviderThread = (id: string, providerThreadId: ProviderThreadId, working: boolean) =>
     store.apply({

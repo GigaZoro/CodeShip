@@ -1728,6 +1728,89 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
     }),
   );
 
+  it.effect("gives simultaneous requests for a repository's last slot one task", () =>
+    Effect.gen(function* () {
+      const chat = yield* seedLiveParent({
+        name: "command-root-races-other",
+        driver,
+        modelSelection,
+      });
+      const otherCheckout = NodeFS.realpathSync(
+        NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-other-checkout-")),
+      );
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => NodeFS.rmSync(otherCheckout, { recursive: true, force: true })),
+      );
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const secondRead = yield* Deferred.make<void>();
+      let reads = 0;
+      let checks = 0;
+      const lastSlot = Layer.mergeAll(
+        RepoConcurrencyAdmission.layerTest(() =>
+          Effect.gen(function* () {
+            checks += 1;
+            const allowed = checks === 1;
+            // The first holds the last slot until the second has read the chat's tasks.
+            if (allowed) yield* Deferred.await(secondRead);
+            return {
+              allowed,
+              activeCount: allowed ? 0 : 1,
+              requestedCount: 1,
+              limit: 1,
+              repoKey: "github.com/acme/other",
+              breakdown: [],
+            };
+          }),
+        ),
+        Layer.mock(ProjectEnrichmentService.ProjectEnrichmentService)({
+          readRepositoryIdentity: (path) =>
+            Effect.succeed(
+              path === otherCheckout
+                ? {
+                    canonicalKey: "github.com/acme/other",
+                    locator: {
+                      source: "git-remote" as const,
+                      remoteName: "origin",
+                      remoteUrl: "https://github.com/acme/other.git",
+                    },
+                  }
+                : null,
+            ),
+        }),
+      );
+      const request = {
+        command: "echo other",
+        cwd: otherCheckout,
+        clientRequestId: "command-root-races-other",
+      };
+      const [first, second] = yield* withServer((runner) =>
+        Effect.all(
+          [
+            runner.run(callerOf(chat.threadId), request),
+            runner.run(callerOf(chat.threadId), request),
+          ],
+          { concurrency: "unbounded" },
+        ).pipe(Effect.tap(() => nextWake(chat.threadId))),
+      ).pipe(
+        Effect.provide(lastSlot),
+        Effect.provideService(ThreadManagement.ThreadManagementService, {
+          ...threads,
+          getThreadRecords: (threadId, fields, filter) =>
+            threads.getThreadRecords(threadId, fields, filter).pipe(
+              Effect.tap(() => {
+                if (threadId !== chat.threadId || !fields.some((field) => field === "runs"))
+                  return Effect.void;
+                reads += 1;
+                return reads === 2 ? Deferred.succeed(secondRead, undefined) : Effect.void;
+              }),
+            ),
+        }),
+      );
+
+      assert.equal(second.taskId, first.taskId);
+    }),
+  );
+
   describe.skipIf(isWindowsHost)("POSIX shell and process groups", () => {
     it.effect("starts heavy checks at the machine policy's lower priority", () =>
       Effect.gen(function* () {
@@ -2065,7 +2148,7 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
         cwd: chat.workspace,
         clientRequestId: "concurrent-retry",
       };
-      const baseFs = yield* FileSystem.FileSystem;
+      const threads = yield* ThreadManagement.ThreadManagementService;
       const bothRead = yield* Deferred.make<void>();
       let arrivals = 0;
       const [first, second] = yield* withServer((runner) =>
@@ -2077,19 +2160,25 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
           { concurrency: "unbounded" },
         ).pipe(Effect.tap(() => nextWake(chat.threadId))),
       ).pipe(
-        Effect.provideService(FileSystem.FileSystem, {
-          ...baseFs,
-          stat: (target) =>
-            Effect.gen(function* () {
-              // Hold both callers after getThreadRecords and before admission so both
-              // observe an empty parent.subagents snapshot before either records the task.
-              if (target === chat.workspace && arrivals < 2) {
-                arrivals += 1;
-                if (arrivals === 2) yield* Deferred.succeed(bothRead, undefined);
-                else yield* Deferred.await(bothRead);
-              }
-              return yield* baseFs.stat(target);
-            }),
+        Effect.provideService(ThreadManagement.ThreadManagementService, {
+          ...threads,
+          getThreadRecords: (threadId, fields, filter) =>
+            threads.getThreadRecords(threadId, fields, filter).pipe(
+              Effect.tap(() =>
+                Effect.gen(function* () {
+                  // Both callers read the chat's tasks before either records one.
+                  if (
+                    threadId !== chat.threadId ||
+                    !fields.some((field) => field === "runs") ||
+                    arrivals >= 2
+                  )
+                    return;
+                  arrivals += 1;
+                  if (arrivals === 2) yield* Deferred.succeed(bothRead, undefined);
+                  else yield* Deferred.await(bothRead);
+                }),
+              ),
+            ),
         }),
       );
       assert.equal(second.taskId, first.taskId);

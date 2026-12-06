@@ -683,6 +683,15 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
       remoteUrl: "https://github.com/gigazoro/codeship.git",
     },
   };
+  // A clone of upstream with no fork remote answers only to upstream's key.
+  const UPSTREAM_ONLY_IDENTITY: RepositoryIdentity = {
+    canonicalKey: "github.com/pingdotgg/t3code",
+    locator: {
+      source: "git-remote",
+      remoteName: "origin",
+      remoteUrl: "https://github.com/pingdotgg/t3code.git",
+    },
+  };
   const PROJECT_IDENTITIES = new Map<ProjectId, RepositoryIdentity>([
     [PARENT_PROJECT_ID, REPO_IDENTITY],
     [POLYBOT_PROJECT_ID, POLYBOT_IDENTITY],
@@ -695,6 +704,7 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
     ["/checkouts/forecasting-research", FORECASTING_IDENTITY],
     ["/checkouts/broken", "fail"],
     ["/checkouts/codeship-fork-only", FORK_ONLY_IDENTITY],
+    ["/checkouts/t3code-upstream-only", UPSTREAM_ONLY_IDENTITY],
     [`/workspace/${PARENT_PROJECT_ID}`, REPO_IDENTITY],
     [`/workspace/${POLYBOT_PROJECT_ID}`, POLYBOT_IDENTITY],
   ];
@@ -730,6 +740,8 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
     readonly threads: ReadonlyArray<FixtureThread>;
     readonly awaitingLanding?: ReadonlyArray<string>;
     readonly wake?: string;
+    readonly wakeCheckout?: string;
+    readonly target?: ReadonlyArray<string>;
   }) => {
     const idOf = (name: string) => ThreadId.make(`thread:${name}`);
     const threads = new Map(
@@ -788,8 +800,18 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
       }),
       ...slotDeps,
       ...(input.wake === undefined ? {} : { wakeThreadId: idOf(input.wake) }),
+      ...(input.wakeCheckout === undefined ? {} : { wakeCheckoutPath: input.wakeCheckout }),
+      ...(input.target === undefined ? {} : { targetRepoKeys: input.target }),
     }).pipe(withIsolatedMachineChecks);
   };
+
+  const unitSummary = (units: ReadonlyMap<ThreadId, MachinePlacement.CountedUnit>) =>
+    Object.fromEntries(
+      [...units].map(([head, unit]) => [
+        head,
+        { children: unit.children, keys: [...unit.keys].toSorted() },
+      ]),
+    );
 
   const holderNames = (
     capacity: OrchestratorMcpMachineCapacity,
@@ -875,7 +897,7 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
 
   it.effect("makes a child in another repository head its own unit there", () =>
     Effect.gen(function* () {
-      const { capacity, unitChildrenByHead } = yield* read({
+      const { capacity, unitsByHead } = yield* read({
         threads: [
           { name: "head", worktreePath: "/wt/codeship-head" },
           { name: "same-repo-child", parent: "head", worktreePath: "/wt/codeship-head" },
@@ -886,15 +908,65 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
         ...Object.fromEntries(CODESHIP_KEYS.map((key) => [key, 1])),
         "github.com/gigazoro/other-repo": 1,
       });
-      assert.deepEqual(
-        Object.fromEntries(unitChildrenByHead),
-        Object.fromEntries([
-          [ThreadId.make("thread:head"), 1],
-          [ThreadId.make("thread:other-repo-child"), 0],
-        ]),
-      );
+      assert.deepEqual(unitSummary(unitsByHead), {
+        "thread:head": { children: 1, keys: CODESHIP_KEYS },
+        "thread:other-repo-child": { children: 0, keys: ["github.com/gigazoro/other-repo"] },
+      });
       assert.equal(capacity.occupiedImplementationSeats, 2);
     }),
+  );
+
+  it.effect("keeps a child in its landing chat's unit while it works in a narrower checkout", () =>
+    Effect.gen(function* () {
+      const { capacity, unitsByHead } = yield* read({
+        threads: [
+          { name: "lander" },
+          {
+            name: "narrow-child",
+            parent: "lander",
+            commands: [{ command: "npm test", cwd: "/checkouts/codeship-fork-only" }],
+          },
+        ],
+      });
+      assert.deepEqual(unitSummary(unitsByHead), {
+        "thread:lander": { children: 1, keys: CODESHIP_KEYS },
+      });
+      assert.equal(capacity.occupiedImplementationSeats, 1);
+    }),
+  );
+
+  it.effect("charges a child moving into a new repository that repository's slot, not a seat", () =>
+    Effect.gen(function* () {
+      const { wakeSlots, wakeTargetSlots, unitsByHead } = yield* read({
+        threads: [{ name: "lander" }, { name: "moving-child", parent: "lander", turning: false }],
+        wake: "moving-child",
+        wakeCheckout: "/checkouts/agent-config",
+        target: ["dev.azure.com/acme/agent-config"],
+      });
+      assert.deepEqual({ wakeSlots, wakeTargetSlots }, { wakeSlots: 0, wakeTargetSlots: 1 });
+      assert.deepEqual(unitSummary(unitsByHead), {
+        "thread:lander": { children: 0, keys: CODESHIP_KEYS },
+      });
+    }),
+  );
+
+  it.effect(
+    "counts holders of one repository under different keys apart for a target with both",
+    () =>
+      Effect.gen(function* () {
+        const { capacity, targetSlots } = yield* read({
+          threads: [
+            { name: "fork-only-holder", worktreePath: "/checkouts/codeship-fork-only/a" },
+            { name: "upstream-only-holder", worktreePath: "/checkouts/t3code-upstream-only/b" },
+          ],
+          target: CODESHIP_KEYS,
+        });
+        assert.deepEqual(
+          capacity.activeImplementationThreadsByRepo,
+          Object.fromEntries(CODESHIP_KEYS.map((key) => [key, 1])),
+        );
+        assert.equal(targetSlots, 2);
+      }),
   );
 
   it.effect("takes no slot for an explicit general or test delegate", () =>
@@ -950,7 +1022,7 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
     }),
   );
 
-  it.effect("counts a root chat under the repository it lands, not the one it checks", () =>
+  it.effect("counts a root chat under every repository it works in", () =>
     Effect.gen(function* () {
       const { capacity } = yield* read({
         threads: [
@@ -965,7 +1037,9 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
       });
       assert.deepEqual(capacity.activeImplementationThreadsByRepo, {
         "dev.azure.com/acme/agent-config": 1,
+        "github.com/gigazoro/other-repo": 1,
       });
+      assert.equal(capacity.occupiedImplementationSeats, 1);
     }),
   );
 
@@ -995,7 +1069,7 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
     MachinePlacement.commandSlotMove(
       thread,
       cwd,
-      MachinePlacement.commandSlotRepositories(
+      MachinePlacement.makeSlotRepositoryResolver(
         slotDeps,
         open.map((command) => ({
           ...command,
@@ -1003,7 +1077,6 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
           threadClosed: null,
           processFinished: false,
         })),
-        { threadId: thread.id, cwd },
       ),
     );
 
@@ -1046,6 +1119,18 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
     }),
   );
 
+  it.effect("needs room for a child only when it starts work in a repository it is not under", () =>
+    Effect.gen(function* () {
+      const child = slotThread("root-child", { parent: "landing-parent" });
+      const narrower = [{ command: "npm test", cwd: "/checkouts/codeship-fork-only" }];
+      assert.isUndefined(yield* moveOf(child, "/checkouts/codeship-fork-only", narrower));
+      assert.equal(
+        yield* moveOf(child, "/checkouts/agent-config", narrower),
+        "/checkouts/agent-config",
+      );
+    }),
+  );
+
   it.effect("lets a child land another repository than its landing chat's", () =>
     Effect.gen(function* () {
       const parent = slotThread("landing-parent");
@@ -1056,9 +1141,9 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
         MachinePlacement.landingTurnRefusal(
           child,
           LAND,
+          cwd,
           getThread,
-          MachinePlacement.commandSlotRepositories(slotDeps, [], { threadId: child.id, cwd })
-            .atCommand,
+          MachinePlacement.makeSlotRepositoryResolver(slotDeps, []),
         );
       assert.isUndefined(yield* refusalIn("/checkouts/agent-config"));
       assert.isString(yield* refusalIn(`/workspace/${PARENT_PROJECT_ID}`));

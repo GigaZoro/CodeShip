@@ -45,6 +45,7 @@ import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -52,7 +53,7 @@ import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
-import type * as Scope from "effect/Scope";
+import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -796,6 +797,33 @@ const make = Effect.gen(function* () {
           if (entry.refs === 0) logLocks.delete(taskId);
         }),
     );
+  /**
+   * One start of each request at a time until it has recorded its task: a concurrent retry then
+   * finds that task and gets it back, instead of asking again for the repository slot the first
+   * start took. Only a retry of the same request waits on it, and not through the launch, so a
+   * retry can still find and cancel a command whose launch is held. Gives back its early release.
+   */
+  const requestLocks = new Map<string, { readonly lock: Semaphore.Semaphore; refs: number }>();
+  const holdRequestLock = Effect.fnUntraced(function* (key: string) {
+    const held = yield* Scope.fork(yield* Scope.Scope);
+    yield* Effect.acquireRelease(
+      Effect.sync(() => {
+        const entry = requestLocks.get(key) ?? { lock: Semaphore.makeUnsafe(1), refs: 0 };
+        entry.refs += 1;
+        requestLocks.set(key, entry);
+        return entry;
+      }),
+      (entry) =>
+        Effect.sync(() => {
+          entry.refs -= 1;
+          if (entry.refs === 0) requestLocks.delete(key);
+        }),
+    ).pipe(
+      Effect.flatMap((entry) => Semaphore.takeScoped(entry.lock, 1)),
+      Scope.provide(held),
+    );
+    return Scope.close(held, Exit.void);
+  });
   /**
    * Held from a start's memory and CPU reading until its command is recorded as running or queued,
    * so none overtakes a command queued meanwhile and each reading counts the commands started
@@ -2955,7 +2983,15 @@ const make = Effect.gen(function* () {
           }),
         );
       };
-      const recordedTask = parent.subagents.find((task) => task.command?.logPath === logPath);
+      const releaseRequest = yield* holdRequestLock(logPath);
+      const recordedTask =
+        parent.subagents.find((task) => task.command?.logPath === logPath) ??
+        // Read again: a concurrent first start may have recorded it while this one waited.
+        (yield* threads
+          .getThreadRecords(scope.thread.threadId, ["subagents"])
+          .pipe(Effect.orElseSucceed(() => undefined)))?.subagents.find(
+          (task) => task.command?.logPath === logPath,
+        );
       yield* requireSameRequest(recordedTask);
       // A retry of a recorded request gets its task back, which its slot was checked for once.
       const slotMove =
@@ -3190,6 +3226,7 @@ const make = Effect.gen(function* () {
               return { taskId, prepared, startEnv };
             }),
           );
+          yield* releaseRequest;
           if (admitted.prepared !== undefined && admitted.startEnv !== undefined) {
             yield* launchWatched(admitted.prepared, admitted.startEnv);
           }
@@ -3215,9 +3252,9 @@ const make = Effect.gen(function* () {
   );
 
   /**
-   * Refuses a landing that belongs to the unit of another chat working in the same repository.
-   * Returns the checkout a chat at its project's root moves its repository slot to, when this
-   * command runs in another repository than the one it counts under.
+   * Refuses a landing that belongs to the unit of another chat living in the same repository.
+   * Returns the checkout a chat at its project's root needs room in, when this command runs in a
+   * repository it is not counted under yet.
    */
   const commandSlot = Effect.fn("CommandRunner.commandSlot")(function* (
     thread: MachinePlacement.SlotThread,
@@ -3232,20 +3269,21 @@ const make = Effect.gen(function* () {
       (thread.worktreePath != null && !isLandingOrCheckCommand(command))
     )
       return undefined;
-    const repositories = MachinePlacement.commandSlotRepositories(
+    // Only this chat's own commands say where it works; units follow where chats live.
+    const repositories = MachinePlacement.makeSlotRepositoryResolver(
       slotRepositoryDeps,
-      yield* projections.getOpenCommandTasks.pipe(Effect.orElseSucceed(() => [])),
-      { threadId, cwd },
+      yield* projections.getThreadOpenCommandTasks(threadId).pipe(Effect.orElseSucceed(() => [])),
     );
     const refusal = yield* MachinePlacement.landingTurnRefusal(
       thread,
       command,
+      cwd,
       (parentId) =>
         threads.getThreadRecords(parentId, []).pipe(
           Effect.map((projection) => projection.thread),
           Effect.orElseSucceed(() => null),
         ),
-      repositories.atCommand,
+      repositories,
     );
     if (refusal !== undefined) return yield* failure("landing_not_allowed", refusal);
     return yield* MachinePlacement.commandSlotMove(thread, cwd, repositories);

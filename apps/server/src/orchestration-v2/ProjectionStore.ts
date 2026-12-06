@@ -1053,6 +1053,10 @@ export interface ProjectionStoreV2Shape {
     ReadonlyArray<ProjectionOpenCommandTask>,
     ProjectionStoreV2Error
   >;
+  /** {@link getOpenCommandTasks} of one thread, read by its index rather than every command. */
+  readonly getThreadOpenCommandTasks: (
+    threadId: ThreadId,
+  ) => Effect.Effect<ReadonlyArray<ProjectionOpenCommandTask>, ProjectionStoreV2Error>;
   readonly getTurnStartContext: (
     threadId: ThreadId,
     runId: RunId,
@@ -11214,17 +11218,18 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             Effect.map((rows) => rows.length > 0),
             Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
           );
-    const getOpenCommandTasks: ProjectionStoreV2Shape["getOpenCommandTasks"] = sql<{
-      readonly thread_id: string;
-      readonly subagent_id: string;
-      readonly label: string | null;
-      readonly command: string;
-      readonly cwd: string;
-      readonly process_finished: 0 | 1;
-      readonly thread_title: string | null;
-      readonly archived_at: string | null;
-      readonly deleted_at: string | null;
-    }>`
+    const readOpenCommandTasks = (threadId: ThreadId | undefined) =>
+      sql<{
+        readonly thread_id: string;
+        readonly subagent_id: string;
+        readonly label: string | null;
+        readonly command: string;
+        readonly cwd: string;
+        readonly process_finished: 0 | 1;
+        readonly thread_title: string | null;
+        readonly archived_at: string | null;
+        readonly deleted_at: string | null;
+      }>`
       SELECT task.thread_id, task.subagent_id,
         json_extract(task.payload_json, '$.title') AS label,
         json_extract(task.payload_json, '$.command.command') AS command,
@@ -11240,28 +11245,29 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         AND task.child_thread_id IS NULL
         AND json_type(task.payload_json, '$.command') = 'object'
         AND json_type(task.payload_json, '$.result') = 'null'
+        ${threadId === undefined ? sql`` : sql`AND task.thread_id = ${threadId}`}
       ORDER BY task.thread_id, task.subagent_id
     `.pipe(
-      Effect.map((rows) =>
-        rows.map((row): ProjectionOpenCommandTask => ({
-          parentThreadId: ThreadId.make(row.thread_id),
-          taskId: NodeId.make(row.subagent_id),
-          threadTitle: row.thread_title ?? "",
-          // Without a thread row there is no title, and nothing to keep running for.
-          threadClosed:
-            row.thread_title === null || row.deleted_at !== null
-              ? "deleted"
-              : row.archived_at !== null
-                ? "archived"
-                : null,
-          label: row.label,
-          command: row.command,
-          cwd: row.cwd,
-          processFinished: row.process_finished === 1,
-        })),
-      ),
-      Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
-    );
+        Effect.map((rows) =>
+          rows.map((row): ProjectionOpenCommandTask => ({
+            parentThreadId: ThreadId.make(row.thread_id),
+            taskId: NodeId.make(row.subagent_id),
+            threadTitle: row.thread_title ?? "",
+            // Without a thread row there is no title, and nothing to keep running for.
+            threadClosed:
+              row.thread_title === null || row.deleted_at !== null
+                ? "deleted"
+                : row.archived_at !== null
+                  ? "archived"
+                  : null,
+            label: row.label,
+            command: row.command,
+            cwd: row.cwd,
+            processFinished: row.process_finished === 1,
+          })),
+        ),
+        Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
+      );
 
     const getThreadsWithPullRequests: ProjectionStoreV2Shape["getThreadsWithPullRequests"] =
       Effect.fn("ProjectionStore.getThreadsWithPullRequests")(
@@ -12427,7 +12433,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getOpenRemoteDelegatedTasks: getOpenRemoteDelegatedTasks.pipe(NodeSqliteClient.readOnly),
       getThreadsAwaitingLanding: getThreadsAwaitingLanding.pipe(NodeSqliteClient.readOnly),
       hasDrainSender: (threadIds) => hasDrainSender(threadIds).pipe(NodeSqliteClient.readOnly),
-      getOpenCommandTasks: getOpenCommandTasks.pipe(NodeSqliteClient.readOnly),
+      getOpenCommandTasks: readOpenCommandTasks(undefined).pipe(NodeSqliteClient.readOnly),
+      getThreadOpenCommandTasks: (threadId) =>
+        readOpenCommandTasks(threadId).pipe(NodeSqliteClient.readOnly),
       getThreadProjection: readOnReader(getThreadProjection),
       getTurnStartContext: readOnReader(getTurnStartContext),
       getTurnStartHistory: readOnReader(getTurnStartHistory),

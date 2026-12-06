@@ -2396,9 +2396,17 @@ it.effect("admits a run bound to a thread as a wake of that thread", () =>
         }),
         ScheduledTaskService.CHANGED_IN_APP,
       );
+      const { task: boundInWorktree } = yield* service.upsert(
+        yield* historyTask("Bound in worktree", {
+          schedule: runAt,
+          threadId: "thread:bound-in-worktree",
+          workspaceStrategy: { type: "existing_worktree", worktreePath: "/wt/elsewhere" },
+        }),
+        ScheduledTaskService.CHANGED_IN_APP,
+      );
       const deferred = yield* service.subscribeList().pipe(
         Stream.filter(({ tasks }) =>
-          [bound, fresh, inWorktree].every(
+          [bound, fresh, inWorktree, boundInWorktree].every(
             (task) => tasks.find((entry) => entry.id === task.id)?.nextRunAt !== task.nextRunAt,
           ),
         ),
@@ -2408,14 +2416,21 @@ it.effect("admits a run bound to a thread as a wake of that thread", () =>
       yield* TestClock.adjust("35 seconds");
       yield* Fiber.join(deferred);
 
-      // The bound run wakes its thread; a run that starts a new one has none to wake, and one in
-      // an existing worktree is checked against that worktree's repository.
+      // A bound run wakes its thread where it already works, whatever worktree the task names; a
+      // run that starts a new thread has none to wake, and one in an existing worktree is checked
+      // against that worktree's repository.
       const inputs = yield* Ref.get(checked);
-      expect(new Set(inputs.map((input) => input.wakeThreadId))).toEqual(
-        new Set(["thread:bound", undefined]),
-      );
-      expect(new Set(inputs.map((input) => input.checkoutPath))).toEqual(
-        new Set([undefined, "/wt/existing"]),
+      expect(
+        new Set(
+          inputs.map((input) => `${input.wakeThreadId ?? "-"} in ${input.checkoutPath ?? "-"}`),
+        ),
+      ).toEqual(
+        new Set([
+          "thread:bound in -",
+          "thread:bound-in-worktree in -",
+          "- in -",
+          "- in /wt/existing",
+        ]),
       );
     }).pipe(Effect.provide(layer));
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),

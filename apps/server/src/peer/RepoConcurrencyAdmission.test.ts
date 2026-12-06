@@ -1942,6 +1942,7 @@ describe("RepoConcurrencyAdmission.withReservation", () => {
 });
 
 /** Every thread works in its project's repository, as without checkout identities. */
+const TARGET_ROOT = "/workspace/target";
 const projectSlotRepositories = MachinePlacement.makeSlotRepositoryResolver(
   {
     projects: {
@@ -2071,6 +2072,7 @@ describe("RepoConcurrencyAdmission landing units", () => {
             yield* MachinePlacement.landingTurnRefusal(
               fixture.threads.get(childOfAChild)!,
               LAND,
+              TARGET_ROOT,
               fixture.getThread,
               projectSlotRepositories,
             ),
@@ -2079,6 +2081,7 @@ describe("RepoConcurrencyAdmission landing units", () => {
             yield* MachinePlacement.landingTurnRefusal(
               fixture.threads.get(childOfAChild)!,
               `node .github/scripts/landing-turn.cjs push ${"f".repeat(40)}`,
+              TARGET_ROOT,
               fixture.getThread,
               projectSlotRepositories,
             ),
@@ -2087,6 +2090,7 @@ describe("RepoConcurrencyAdmission landing units", () => {
             yield* MachinePlacement.landingTurnRefusal(
               fixture.threads.get(childOfAChild)!,
               `node ".github/scripts/landing-turn.cjs" "land-rebased" --base ${"a".repeat(40)} --head ${"b".repeat(40)}`,
+              TARGET_ROOT,
               fixture.getThread,
               projectSlotRepositories,
             ),
@@ -2095,6 +2099,7 @@ describe("RepoConcurrencyAdmission landing units", () => {
             yield* MachinePlacement.landingTurnRefusal(
               fixture.threads.get(childOfAChild)!,
               `${LAND}&&echo landed`,
+              TARGET_ROOT,
               fixture.getThread,
               projectSlotRepositories,
             ),
@@ -2108,6 +2113,7 @@ describe("RepoConcurrencyAdmission landing units", () => {
               yield* MachinePlacement.landingTurnRefusal(
                 fixture.threads.get(childOfAChild)!,
                 split,
+                TARGET_ROOT,
                 fixture.getThread,
                 projectSlotRepositories,
               ),
@@ -2117,6 +2123,7 @@ describe("RepoConcurrencyAdmission landing units", () => {
             yield* MachinePlacement.landingTurnRefusal(
               fixture.threads.get(a)!,
               LAND,
+              TARGET_ROOT,
               fixture.getThread,
               projectSlotRepositories,
             ),
@@ -2125,6 +2132,7 @@ describe("RepoConcurrencyAdmission landing units", () => {
             yield* MachinePlacement.landingTurnRefusal(
               fixture.threads.get(childOfAChild)!,
               "git commit -m done",
+              TARGET_ROOT,
               fixture.getThread,
               projectSlotRepositories,
             ),
@@ -2134,6 +2142,7 @@ describe("RepoConcurrencyAdmission landing units", () => {
             yield* MachinePlacement.landingTurnRefusal(
               fixture.threads.get(fork)!,
               LAND,
+              TARGET_ROOT,
               fixture.getThread,
               projectSlotRepositories,
             ),
@@ -2441,6 +2450,7 @@ describe("RepoConcurrencyAdmission landing units", () => {
           yield* MachinePlacement.landingTurnRefusal(
             fixture.threads.get(orphan)!,
             LAND,
+            TARGET_ROOT,
             fixture.getThread,
             projectSlotRepositories,
           ),
@@ -2565,41 +2575,84 @@ describe("RepoConcurrencyAdmission checks the repository the work runs in", () =
     }),
   );
 
-  it.effect("shares a parent's slot only when the child works in the parent's repository", () =>
-    Effect.gen(function* () {
-      const parent = thread("project-root-landing-other");
-      const [parentId] = parent;
-      const layer = makeAdmissionLayer({
-        threads: new Map([parent]),
-        activeWorkspaces: turning([parent]),
-        openCommands: [
-          {
-            parentThreadId: parentId,
-            taskId: NodeId.make("cmd:other-land"),
-            threadTitle: "lands other",
-            threadClosed: null,
-            label: null,
-            command: "node tools/land-main.mjs",
-            cwd: "/wt/other-checkout",
-          },
-        ],
-      });
-      const decisions = yield* Effect.gen(function* () {
-        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
-        return {
-          projectRoot: yield* admission.check({
-            projectId: TARGET_PROJECT_ID,
-            delegatingThreadId: parentId,
-          }),
-          otherCheckout: yield* admission.check({
-            projectId: TARGET_PROJECT_ID,
-            delegatingThreadId: parentId,
-            checkoutPath: "/wt/other-checkout",
-          }),
+  it.effect(
+    "shares a parent's slot only when the child lives in the parent's repository and the parent works there",
+    () =>
+      Effect.gen(function* () {
+        const parent = thread("project-root-parent");
+        const [parentId] = parent;
+        const landsOther = {
+          parentThreadId: parentId,
+          taskId: NodeId.make("cmd:other-land"),
+          threadTitle: "lands other",
+          threadClosed: null,
+          label: null,
+          command: "node tools/land-main.mjs",
+          cwd: "/wt/other-checkout",
         };
-      }).pipe(Effect.provide(layer));
-      assert.isUndefined(decisions.projectRoot.sharesSlotOf);
-      assert.equal(decisions.otherCheckout.sharesSlotOf, parentId);
-    }),
+        const sharedSlots = (openCommands: ReadonlyArray<ProjectionOpenCommandTask>) =>
+          Effect.gen(function* () {
+            const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+            const shared = (checkoutPath?: string) =>
+              admission
+                .check({
+                  projectId: TARGET_PROJECT_ID,
+                  delegatingThreadId: parentId,
+                  ...(checkoutPath === undefined ? {} : { checkoutPath }),
+                })
+                .pipe(Effect.map((decision) => decision.sharesSlotOf));
+            return {
+              projectRoot: yield* shared(),
+              otherCheckout: yield* shared("/wt/other-checkout"),
+            };
+          }).pipe(
+            Effect.provide(
+              makeAdmissionLayer({
+                threads: new Map([parent]),
+                activeWorkspaces: turning([parent]),
+                openCommands,
+              }),
+            ),
+          );
+        assert.deepEqual(yield* sharedSlots([]), {
+          projectRoot: parentId,
+          otherCheckout: undefined,
+        });
+        // Working only in another repository, the parent holds no slot of its own repository to share.
+        assert.deepEqual(yield* sharedSlots([landsOther]), {
+          projectRoot: undefined,
+          otherCheckout: undefined,
+        });
+      }),
   );
+});
+
+describe("RepoConcurrencyAdmission.peerSlotsForKeys", () => {
+  const KEYS = ["github.com/gigazoro/codeship", "github.com/pingdotgg/t3code"];
+  const holder = (name: string) => ({
+    threadId: ThreadId.make(`thread:${name}`),
+    title: name,
+    worktreePath: null,
+    createdAt: "",
+    reason: "active turn",
+  });
+
+  it("counts a peer's holders under different keys of one repository apart", () => {
+    const slots = RepoConcurrencyAdmission.peerSlotsForKeys(
+      { [KEYS[0]!]: 1, [KEYS[1]!]: 1 },
+      { [KEYS[0]!]: [holder("fork-only")], [KEYS[1]!]: [holder("upstream-only")] },
+      KEYS,
+    );
+    assert.equal(slots, 2);
+  });
+
+  it("counts a peer's holder under both keys of one repository once", () => {
+    const both = holder("both-keys");
+    const slots = RepoConcurrencyAdmission.peerSlotsForKeys(
+      { [KEYS[0]!]: 1, [KEYS[1]!]: 1 },
+      { [KEYS[0]!]: [both], [KEYS[1]!]: [both] },
+      KEYS,
+    );
+    assert.equal(slots, 1);
+  });
 });
