@@ -1,3 +1,4 @@
+import { resourceSeverityLabel } from "@t3tools/client-runtime/host-resources";
 import { formatPercent } from "@t3tools/shared/usageFormat";
 import { OctagonAlertIcon, TriangleAlertIcon } from "lucide-react";
 import { useId } from "react";
@@ -53,8 +54,7 @@ export function MeterCell({
   const text =
     valueText ?? (percent === undefined ? t("Not reported") : formatPercent(percent / 100, 0));
   const { Icon, fillClassName } = tones[tone];
-  const severity =
-    tone === "warning" ? t("warning") : tone === "error" ? t("critical level") : null;
+  const severity = resourceSeverityLabel(tone);
   return (
     <span
       role={percent === undefined ? undefined : "meter"}

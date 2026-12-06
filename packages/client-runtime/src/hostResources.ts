@@ -25,6 +25,10 @@ export function resourceTone(
   return fraction >= thresholds.warning ? "warning" : "default";
 }
 
+export function resourceSeverityLabel(tone: ResourceTone): string | null {
+  return tone === "warning" ? t("warning") : tone === "error" ? t("critical level") : null;
+}
+
 export interface ResourceMeter {
   readonly fraction: number;
   readonly usedBytes: number;

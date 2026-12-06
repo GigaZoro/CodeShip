@@ -7,6 +7,7 @@ import {
   describeUptime,
   describeUsedSpace,
   presentHostResources,
+  resourceSeverityLabel,
   resourceTone,
   type HostResourcesView,
   type ResourceMeter,
@@ -166,22 +167,15 @@ function MachineResources(props: { readonly environmentId: EnvironmentId }) {
 
 function ResourceRows(props: { readonly view: HostResourcesView }) {
   const { view } = props;
-  const cpuTone = resourceTone(view.cpuFraction);
   return (
     <View className="gap-4">
-      <ResourceRow
-        label={t("CPU")}
-        value={view.cpuFraction === null ? null : formatPercent(view.cpuFraction, 0)}
-        fraction={view.cpuFraction}
-        tone={cpuTone}
-        detail={describeCpu(view)}
-      />
+      <ResourceRow label={t("CPU")} fraction={view.cpuFraction} detail={describeCpu(view)} />
       {view.memory ? (
         <MeterRow label={t("Memory")} meter={view.memory} detail={describeUsedSpace(view.memory)} />
       ) : null}
       {view.swap ? (
         view.swap.totalBytes === 0 ? (
-          <ResourceRow label={t("Swap")} value={null} fraction={null} detail={t("None in use")} />
+          <ResourceRow label={t("Swap")} fraction={null} detail={t("None in use")} />
         ) : (
           <MeterRow label={t("Swap")} meter={view.swap} detail={describeUsedSpace(view.swap)} />
         )
@@ -203,43 +197,46 @@ function MeterRow(props: {
   readonly meter: ResourceMeter;
   readonly detail: string;
 }) {
-  return (
-    <ResourceRow
-      label={props.label}
-      value={formatPercent(props.meter.fraction, 0)}
-      fraction={props.meter.fraction}
-      tone={resourceTone(props.meter.fraction)}
-      detail={props.detail}
-    />
-  );
+  return <ResourceRow label={props.label} fraction={props.meter.fraction} detail={props.detail} />;
 }
 
 function ResourceRow(props: {
   readonly label: string;
-  readonly value: string | null;
   readonly fraction: number | null;
-  readonly tone?: ResourceTone;
   readonly detail: string;
 }) {
+  const tone = resourceTone(props.fraction);
+  const severity = resourceSeverityLabel(tone);
+  const severityLabel = tone === "warning" ? t("Warning") : tone === "error" ? t("Critical") : null;
+  const value = props.fraction === null ? null : formatPercent(props.fraction, 0);
   const fraction = props.fraction === null ? null : Math.max(0, Math.min(1, props.fraction));
   return (
     <View className="gap-1.5">
-      <View className="flex-row items-baseline justify-between gap-3">
+      <View className="flex-row flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
         <Text className="text-sm font-t3-medium text-foreground">{props.label}</Text>
-        {props.value === null ? null : (
-          <Text className="text-sm tabular-nums text-foreground">{props.value}</Text>
+        {value === null ? null : (
+          <Text className="text-sm tabular-nums text-foreground">
+            {severityLabel === null
+              ? value
+              : t("{value} · {severity}", { value, severity: severityLabel })}
+          </Text>
         )}
       </View>
-      {fraction === null ? null : (
+      {fraction === null || value === null ? null : (
         <View
           accessible
           accessibilityRole="progressbar"
           accessibilityLabel={props.label}
-          accessibilityValue={{ min: 0, max: 100, now: Math.round(fraction * 100) }}
+          accessibilityValue={{
+            min: 0,
+            max: 100,
+            now: Math.round(fraction * 100),
+            text: severity === null ? value : t("{value}, {severity}", { value, severity }),
+          }}
           className="h-1.5 overflow-hidden rounded-full bg-subtle"
         >
           <View
-            className={cn("h-full rounded-full", BAR_FILL_CLASS[props.tone ?? "default"])}
+            className={cn("h-full rounded-full", BAR_FILL_CLASS[tone])}
             style={{ width: `${fraction * 100}%` }}
           />
         </View>
