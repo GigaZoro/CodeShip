@@ -14,6 +14,7 @@ export function RetryAccountButton({
   resumes = false,
   apiCredit = false,
   accountName,
+  describedBy,
 }: {
   readonly onRetry: () => Promise<ProviderRetryUsageLimitResult>;
   readonly formatTime: (isoDate: string) => string;
@@ -23,6 +24,8 @@ export function RetryAccountButton({
   readonly apiCredit?: boolean;
   /** Names the account in the button's label when several share one list. */
   readonly accountName?: string;
+  /** The id of the text that says what the click costs. */
+  readonly describedBy?: string;
 }) {
   const [pending, setPending] = useState(false);
   return (
@@ -30,6 +33,7 @@ export function RetryAccountButton({
       size="xs"
       variant={variant}
       disabled={pending}
+      {...(describedBy === undefined ? {} : { "aria-describedby": describedBy })}
       {...(accountName === undefined
         ? {}
         : {

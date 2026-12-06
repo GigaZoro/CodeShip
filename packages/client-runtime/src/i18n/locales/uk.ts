@@ -3085,12 +3085,6 @@ const catalog: MessageCatalog = {
   analysis: "аналіз",
   and: "і",
   "and {count} more": "і ще {count}",
-  "and {count} more, open Manual steps": {
-    one: "і ще {count}, відкрити Ручні кроки",
-    few: "і ще {count}, відкрити Ручні кроки",
-    many: "і ще {count}, відкрити Ручні кроки",
-    other: "і ще {count}, відкрити Ручні кроки",
-  },
   Android: "Android",
   "Android device": "Пристрій Android",
   "Android Devices": "Пристрої Android",
@@ -16275,7 +16269,7 @@ const catalog: MessageCatalog = {
   "Syncing messages...": "Синхронізація повідомлень…",
   "Syncing messages…": "Синхронізація повідомлень…",
   "Syncing threads...": "Синхронізація чатів...",
-  System: "Система",
+  System: "Системна",
   "System alerts": "Системні сповіщення",
   "System alerts when a thread finishes, fails, or needs input or approval. Applies to this device while T3.CodeShip is open.":
     "Системні сповіщення, коли чат завершується, зазнає помилки або потребує введення чи схвалення. Діє на цьому пристрої, поки T3.CodeShip відкрито.",
@@ -16284,6 +16278,7 @@ const catalog: MessageCatalog = {
     "Значення «Як у системі» відповідає налаштуванню годинника вашого браузера або ОС.",
   "System default follows your browser or OS language. Changing it reloads the app.":
     "«Як у системі» відповідає мові вашого браузера або ОС. Зміна перезавантажує застосунок.",
+  "System items": "Системні елементи",
   "System monospace": "Системний моноширинний",
   "System Skill": "Системна навичка",
   "T3 Account": "Обліковий запис T3",

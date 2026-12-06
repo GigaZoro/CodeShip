@@ -28,6 +28,7 @@ import { CircleAlertIcon, CircleCheckIcon, CircleMinusIcon } from "lucide-react"
 import { useEffect, useState, type ReactNode } from "react";
 
 import { useStableCallback } from "../../hooks/useStableCallback";
+import { useManualSteps } from "../../state/manualSteps";
 import { McpSignInFlow } from "../mcp/McpSignInFlow";
 import { ProviderAuthenticationSection } from "../settings/ProviderAuthenticationSection";
 import { SettingsGroup } from "../settings/SettingsGroup";
@@ -78,6 +79,14 @@ function StepFrame(props: {
 }) {
   const text = detectedStepText(props.entry);
   const { outcome } = props;
+  // The detected list is only polled, so a sign-in that worked would stay listed as a blocker
+  // until the next poll; read it again the moment the step reports success.
+  const { refresh } = useManualSteps();
+  const signedIn = outcome?.status === "signed-in";
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tells the server-backed list a sign-in just finished
+  useEffect(() => {
+    if (signedIn) refresh();
+  }, [signedIn, refresh]);
   return (
     <>
       <DialogHeader>

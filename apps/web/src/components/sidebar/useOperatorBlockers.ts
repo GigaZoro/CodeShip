@@ -49,10 +49,32 @@ const usageHoldsAtom = Atom.family((environmentIdsKey: string) =>
   }).pipe(Atom.withLabel(`web:sidebar-needs-you:usage-holds:${environmentIdsKey}`)),
 );
 
+/**
+ * The machines the user may release holds on: the same permission as each row's own button. A
+ * string, so the atom hands back the same value while the answer holds.
+ */
+const retryableEnvironmentsAtom = Atom.family((environmentIdsKey: string) =>
+  Atom.make((get) =>
+    JSON.stringify(
+      (JSON.parse(environmentIdsKey) as ReadonlyArray<EnvironmentId>).filter((environmentId) =>
+        get(serverEnvironment.retryUsageLimit.permissionAtom(environmentId)),
+      ),
+    ),
+  ).pipe(Atom.withLabel(`web:sidebar-needs-you:retryable-environments:${environmentIdsKey}`)),
+);
+
 /** What stops agents until the user acts, ranked under the threads that wait on them. */
 export function useOperatorBlockers<Thread>(threads: ReadonlyArray<Thread>) {
   const serverConfigs = useServerConfigs();
-  const usageHolds = useAtomValue(usageHoldsAtom(JSON.stringify([...serverConfigs.keys()])));
+  const environmentIdsKey = JSON.stringify([...serverConfigs.keys()]);
+  const usageHolds = useAtomValue(usageHoldsAtom(environmentIdsKey));
+  const retryable = useAtomValue(retryableEnvironmentsAtom(environmentIdsKey));
   const manualSteps = useManualSteps().state?.view ?? null;
-  return selectOperatorBlockers({ threads, manualSteps, usageHolds });
+  return selectOperatorBlockers({
+    threads,
+    manualSteps,
+    usageHolds,
+    canRetryHold: (hold) =>
+      (JSON.parse(retryable) as ReadonlyArray<string>).includes(hold.environmentId),
+  });
 }

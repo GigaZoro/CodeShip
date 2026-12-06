@@ -32,6 +32,7 @@ import { type EnvironmentServerConfig } from "@t3tools/client-runtime/connection
 import { SidebarNeedsYouPanel } from "./sidebar/SidebarNeedsYouPanel";
 import { SidebarNeedsYouSystemGroup } from "./sidebar/SidebarNeedsYouSystemGroup";
 import { useOperatorBlockers } from "./sidebar/useOperatorBlockers";
+import { useNeedsYouFocusFallback } from "./sidebar/useNeedsYouFocusFallback";
 import { FinishedNotSeenRow, NeedsYouBoxRow } from "./sidebar/NeedsYouBoxRow";
 import { markCaughtUp, useAway } from "./sidebar/whileAwayPresence";
 import {
@@ -2240,6 +2241,11 @@ export default function Sidebar({
     finishedNotSeenThreads.length > 0 ||
     operatorBlockers.blockers.length > 0 ||
     whileAway !== null;
+  const needsYouFocusFallbackRef = useRef<HTMLDivElement>(null);
+  const needsYouFocusProps = useNeedsYouFocusFallback(
+    needsYouBoxShown && needsYouPanelTarget !== null,
+    needsYouFocusFallbackRef,
+  );
 
   // Siblings share a parent: the list's top level, or one machine folder.
   const projectFolderSiblings = (folderKey: string): SidebarProjectFolder[] => {
@@ -4546,7 +4552,7 @@ export default function Sidebar({
         ref={sidebarContentRef}
         className="min-h-full"
         fixedHeader={
-          <SidebarGroup className="z-[1]">
+          <SidebarGroup ref={needsYouFocusFallbackRef} tabIndex={-1} className="z-[1]">
             <SidebarThreadHeader
               hasProjects={projectGroups.length > 0}
               projectScope={
@@ -5471,6 +5477,7 @@ export default function Sidebar({
                             onSettleAllFinished={settleAllFinished}
                             whileAway={whileAway}
                             onCaughtUp={markCaughtUp}
+                            focusProps={needsYouFocusProps}
                           />,
                           needsYouPanelTarget,
                           "details-column-foot",

@@ -57,24 +57,35 @@ const listed = (input: {
   chatHosts: [],
 });
 
-const hold = (instanceId: string): OperatorUsageHold => ({
-  environmentId,
+const hold = (
+  instanceId: string,
+  options: { readonly apiCredit?: boolean; readonly environmentId?: EnvironmentId } = {},
+): OperatorUsageHold => ({
+  environmentId: options.environmentId ?? environmentId,
   machine: "Mac",
   instanceId: instanceId as ProviderInstanceId,
   accountName: instanceId,
-  hold: { instanceId: instanceId as ProviderInstanceId },
+  hold: {
+    instanceId: instanceId as ProviderInstanceId,
+    ...(options.apiCredit === true ? { apiCredit: true } : {}),
+  },
 });
 
 const select = (input: {
   threads?: ReadonlyArray<string>;
   manualSteps?: ManualStepsView | null;
   usageHolds?: ReadonlyArray<OperatorUsageHold>;
+  canRetryHold?: (hold: OperatorUsageHold) => boolean;
 }) =>
   selectOperatorBlockers({
     threads: input.threads ?? [],
     manualSteps: input.manualSteps ?? null,
     usageHolds: input.usageHolds ?? [],
+    canRetryHold: input.canRetryHold ?? (() => true),
   });
+
+const batchKinds = (selection: ReturnType<typeof select>) =>
+  selection.batches.map((batch) => batch.kind);
 
 describe("selectOperatorBlockers", () => {
   it("pins the kinds that may join the group", () => {
@@ -216,8 +227,41 @@ describe("selectOperatorBlockers", () => {
       }),
       usageHolds: [hold("codex"), hold("claude")],
     });
-    expect(selection.batchKinds).toEqual(["provider-sign-in", "usage-hold"]);
-    expect(select({ usageHolds: [hold("codex")] }).batchKinds).toEqual([]);
+    expect(batchKinds(selection)).toEqual(["provider-sign-in", "usage-hold"]);
+    expect(batchKinds(select({ usageHolds: [hold("codex")] }))).toEqual([]);
+  });
+
+  it("keeps API-credit checks out of every batch, since a check can issue a billable request", () => {
+    const onlyCredit = select({
+      usageHolds: [hold("a", { apiCredit: true }), hold("b", { apiCredit: true })],
+    });
+    expect(batchKinds(onlyCredit)).toEqual([]);
+    expect(onlyCredit.blockers).toHaveLength(2);
+    const mixed = select({
+      usageHolds: [hold("a", { apiCredit: true }), hold("b"), hold("c")],
+    });
+    expect(mixed.batches).toHaveLength(1);
+    expect(mixed.batches[0]?.members.map((member) => member.key)).toEqual([
+      `usage-hold:${environmentId}:b`,
+      `usage-hold:${environmentId}:c`,
+    ]);
+    const oneHoldPlusCredit = select({ usageHolds: [hold("a", { apiCredit: true }), hold("b")] });
+    expect(batchKinds(oneHoldPlusCredit)).toEqual([]);
+  });
+
+  it("counts only holds the user may retry on their machine", () => {
+    const other = "environment-vps" as EnvironmentId;
+    const holds = [hold("a"), hold("b"), hold("c", { environmentId: other })];
+    const canRetryHold = (candidate: OperatorUsageHold) => candidate.environmentId !== other;
+    const refused = select({ usageHolds: holds, canRetryHold });
+    expect(refused.batches).toHaveLength(1);
+    expect(refused.batches[0]?.members).toHaveLength(2);
+    expect(refused.blockers).toHaveLength(3);
+    expect(
+      batchKinds(
+        select({ usageHolds: [hold("a"), hold("c", { environmentId: other })], canRetryHold }),
+      ),
+    ).toEqual([]);
   });
 
   it("is empty while ThreadPage is not listed and nothing is held", () => {

@@ -169,11 +169,12 @@ machine badges at the bottom of the sidebar.
 On web and desktop the rail's **Threads** count also includes money decisions waiting in
 **Manual steps**.
 
-Things that stop agents until you act appear in a **System** group at the bottom of **Needs you**,
+Things that stop agents until you act appear in a **System items** group at the bottom of **Needs you**,
 below the approvals: an expired provider sign-in, an MCP server that needs sign-in, an account on a
-usage hold, and Manual steps. It shows three rows and an **and N more** link to the Manual steps page.
+usage hold, and Manual steps. It shows three rows; **and N more** lists the rest in place.
 Each row resolves in place with **Sign in** or **Try again**, and two or more of one kind offer a
-single action for all of them.
+single action for all of them, except accounts whose **Check API credit** can bill: those always
+need their own click, and say so beside the button.
 
 ## Choose where scheduled tasks show
 

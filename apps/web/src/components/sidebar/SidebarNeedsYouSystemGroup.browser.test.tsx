@@ -26,7 +26,9 @@ const environmentId = "environment-mac" as EnvironmentId;
 
 const state = vi.hoisted(() => ({
   retried: [] as string[],
-  signInEntries: [] as ReadonlyArray<{ readonly step: { readonly id: string } }>,
+  refreshed: 0,
+  /** The sign-ins the server lists as done once it is asked again. */
+  signedIn: [] as string[],
   /** What the server does once an action succeeds: the blocker leaves its list. */
   lift: (_ids: ReadonlyArray<string>) => {},
 }));
@@ -55,26 +57,24 @@ vi.mock("../../state/server", async (importOriginal) => {
   };
 });
 
-vi.mock("../manualSteps/SignInAllDialog", () => ({
-  default: (props: {
-    entries: ReadonlyArray<{ readonly step: { readonly id: string } }>;
-    onClose: () => void;
-  }) => {
-    state.signInEntries = props.entries;
-    return (
-      <div role="dialog" aria-label="Sign in walk">
-        <button
-          type="button"
-          onClick={() => {
-            state.lift(props.entries.map((entry) => entry.step.id));
-            props.onClose();
-          }}
-        >
-          Finish walk
-        </button>
-      </div>
-    );
-  },
+// The walk itself is real. Its MCP step reads the server's answer, which here says it worked.
+vi.mock("../../state/query", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../state/query")>()),
+  useEnvironmentQuery: () => ({ data: { phase: "succeeded" }, error: null }),
+}));
+
+vi.mock("../mcp/McpSignInFlow", () => ({ McpSignInFlow: () => null }));
+
+// Asking the list again is how the server's new answer reaches the sidebar.
+vi.mock("../../state/manualSteps", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../state/manualSteps")>()),
+  useManualSteps: () => ({
+    state: null,
+    refresh: () => {
+      state.refreshed += 1;
+      state.lift(state.signedIn);
+    },
+  }),
 }));
 
 const detected = (
@@ -95,22 +95,12 @@ const detected = (
     },
   }) as DetectedManualStepEntry;
 
-const hold = (instanceId: string): OperatorUsageHold => ({
+const hold = (instanceId: string, apiCredit = false): OperatorUsageHold => ({
   environmentId,
   machine: "Mac",
   instanceId: instanceId as ProviderInstanceId,
   accountName: instanceId,
-  hold: { instanceId: instanceId as ProviderInstanceId },
-});
-
-const manualStep = (threadId: string): ManualStep => ({
-  threadId,
-  title: `Step ${threadId}`,
-  step: "Do it",
-  kind: "hands-on",
-  machine: "Mac",
-  updatedAt: "2026-12-06T10:00:00.000Z",
-  url: `https://thread.page/${threadId}`,
+  hold: { instanceId: instanceId as ProviderInstanceId, ...(apiCredit ? { apiCredit } : {}) },
 });
 
 const view = (
@@ -129,17 +119,19 @@ const view = (
 function Harness(props: {
   readonly detected?: ReadonlyArray<DetectedManualStepEntry>;
   readonly holds?: ReadonlyArray<OperatorUsageHold>;
-  readonly steps?: ReadonlyArray<ManualStep>;
 }) {
   const [holds, setHolds] = useState(props.holds ?? []);
   const [signIns, setSignIns] = useState(props.detected ?? []);
   const selection = selectOperatorBlockers({
     threads: [],
-    manualSteps: view(signIns, props.steps ?? []),
+    manualSteps: view(signIns, []),
     usageHolds: holds,
+    canRetryHold: () => true,
   });
   useEffect(() => {
     state.retried.length = 0;
+    state.refreshed = 0;
+    state.signedIn = [];
     state.lift = (ids) => {
       setHolds((current) => current.filter((entry) => !ids.includes(entry.instanceId)));
       setSignIns((current) => current.filter((entry) => !ids.includes(entry.step.id)));
@@ -156,9 +148,9 @@ it("Retry lifts a held account in place and keeps focus in the group", async () 
   await using screen = await render(<Harness holds={[hold("codex"), hold("claude")]} />, {
     router: "/",
   });
-  const group = screen.getByRole("group", { name: "System" });
+  const group = screen.getByRole("group", { name: "System items" });
   await expect
-    .element(group.getByRole("button", { name: /^System/ }))
+    .element(group.getByRole("button", { name: /^System items/ }))
     .toHaveAttribute("aria-expanded", "true");
   const retry = screen.getByRole("button", { name: "Try again: claude (Mac)" });
   await expect.element(retry).toBeVisible();
@@ -174,53 +166,76 @@ it("Retry lifts a held account in place and keeps focus in the group", async () 
     .toHaveFocus();
 });
 
-it("Sign in opens the sign-in walk for the row and the row leaves once it is signed in", async () => {
+it("a sign-in that worked leaves its row at once, without waiting for the next poll", async () => {
   await using screen = await render(
     <Harness
       detected={[
-        detected("login-expired", "claude"),
         detected("mcp-needs-auth", "codex", "linear"),
+        detected("mcp-needs-auth", "claude", "notion"),
       ]}
     />,
     { router: "/" },
   );
+  state.signedIn = ["mcp-needs-auth:codex"];
   const rows = screen.getByRole("list", { name: "Blocked by the system" });
-  const signIn = rows.getByRole("button", { name: /^Sign in to Claude/ });
-  await signIn.click();
-  await expect.element(page.getByRole("dialog", { name: "Sign in walk" })).toBeVisible();
-  expect(state.signInEntries.map((entry) => entry.step.id)).toEqual(["login-expired:claude"]);
-  await page.getByRole("button", { name: "Finish walk" }).click();
-  await expect
-    .element(rows.getByRole("button", { name: /^Sign in to Claude/ }))
-    .not.toBeInTheDocument();
-  await expect.element(rows.getByRole("button", { name: /^Sign in to linear/ })).toBeVisible();
+  await rows.getByRole("button", { name: /^Sign in to linear/ }).click();
+  await expect.element(page.getByRole("dialog")).toBeVisible();
+  // The walk is modal, so the rows behind it are read from the page, not through roles.
+  const signInButtons = () =>
+    [...document.querySelectorAll("[data-system-row] button")].map((button) =>
+      button.getAttribute("aria-label"),
+    );
+  await expect.poll(signInButtons).toHaveLength(1);
+  expect(signInButtons()[0]).toMatch(/^Sign in to notion/);
+  expect(state.refreshed).toBeGreaterThan(0);
 });
 
 it("two sign-ins offer one batch action named for its target", async () => {
   await using screen = await render(
-    <Harness detected={[detected("login-expired", "a"), detected("login-expired", "b")]} />,
+    <Harness
+      detected={[
+        detected("mcp-needs-auth", "a", "linear"),
+        detected("mcp-needs-auth", "b", "notion"),
+      ]}
+    />,
     { router: "/" },
   );
-  await screen.getByRole("button", { name: "Sign in to all 2 expired provider sign-ins" }).click();
-  await expect.element(page.getByRole("dialog", { name: "Sign in walk" })).toBeVisible();
-  expect(state.signInEntries.map((entry) => entry.step.id)).toEqual([
-    "login-expired:a",
-    "login-expired:b",
-  ]);
+  await screen.getByRole("button", { name: "Sign in to all 2 MCP server sign-ins" }).click();
+  await expect.element(page.getByRole("dialog")).toBeVisible();
+  await expect.element(page.getByText(/1 of 2/)).toBeVisible();
 });
 
-it("collapses to three rows with a link for the rest, and the group folds with its button", async () => {
-  await using screen = await render(<Harness steps={["a", "b", "c", "d", "e"].map(manualStep)} />, {
-    router: "/",
-  });
+it("an API-credit hold says a check can bill before the click and never joins Retry all", async () => {
+  await using screen = await render(
+    <Harness holds={[hold("a", true), hold("b", true), hold("c"), hold("d")]} />,
+    { router: "/" },
+  );
+  const credit = screen.getByRole("button", { name: "Check API credit: a (Mac)" });
+  await expect.element(credit).toHaveAccessibleDescription(/billable/);
+  await screen.getByRole("button", { name: "Retry all 2 held accounts" }).click();
+  await expect.poll(() => state.retried.toSorted()).toEqual(["c", "d"]);
+});
+
+it("collapses to three rows, and and-more lists the rest in place with their actions", async () => {
+  await using screen = await render(
+    <Harness holds={["a", "b", "c", "d"].map((id) => hold(id))} />,
+    { router: "/" },
+  );
   const rows = screen.getByRole("list", { name: "Blocked by the system" });
   expect(rows.getByRole("listitem").elements()).toHaveLength(3);
-  const more = screen.getByRole("link", { name: "and 2 more, open Manual steps" });
-  await expect.element(more).toHaveAttribute("href", "/manual-steps");
-  const toggle = screen.getByRole("button", { name: /^System/ });
+  expect(screen.getByRole("button", { name: "Try again: d (Mac)" }).elements()).toHaveLength(0);
+  const more = screen.getByRole("button", { name: /^(and 1 more|Show fewer)$/ });
+  await expect.element(more).toHaveTextContent("and 1 more");
+  await expect.element(more).toHaveAttribute("aria-expanded", "false");
+  await more.click();
+  await expect.element(more).toHaveAttribute("aria-expanded", "true");
+  await expect.element(more).toHaveTextContent("Show fewer");
+  await screen.getByRole("button", { name: "Try again: d (Mac)" }).click();
+  expect(state.retried).toEqual(["d"]);
+  const toggle = screen.getByRole("button", { name: /^System items/ });
   await toggle.click();
   await expect.element(toggle).toHaveAttribute("aria-expanded", "false");
-  await expect.element(screen.getByText("Step a")).not.toBeVisible();
+  await expect.element(screen.getByText("a is on hold")).not.toBeVisible();
 });
 
 it("sits below the approval rows in the Needs you box", async () => {
@@ -228,6 +243,7 @@ it("sits below the approval rows in the Needs you box", async () => {
     threads: ["approval"],
     manualSteps: view([detected("login-expired", "claude")], []),
     usageHolds: [],
+    canRetryHold: () => true,
   });
   await using screen = await render(
     <SidebarNeedsYouPanel
@@ -249,6 +265,6 @@ it("sits below the approval rows in the Needs you box", async () => {
     { router: "/" },
   );
   const approval = screen.getByText("Approve the command").element();
-  const system = screen.getByRole("group", { name: "System" }).element();
+  const system = screen.getByRole("group", { name: "System items" }).element();
   expect(approval.compareDocumentPosition(system) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 });

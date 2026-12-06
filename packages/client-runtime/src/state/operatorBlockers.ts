@@ -63,14 +63,29 @@ export type NeedsYouEntry<Thread> =
   | { readonly type: "thread"; readonly thread: Thread }
   | { readonly type: "blocker"; readonly blocker: OperatorBlocker };
 
+type SignInBlocker = Extract<OperatorBlocker, { kind: "provider-sign-in" | "mcp-sign-in" }>;
+type UsageHoldBlocker = Extract<OperatorBlocker, { kind: "usage-hold" }>;
+
+/** One action that resolves every member together; a member is one the user may act on. */
+type OperatorBatch =
+  | {
+      readonly kind: "provider-sign-in" | "mcp-sign-in";
+      readonly members: ReadonlyArray<SignInBlocker>;
+    }
+  | { readonly kind: "usage-hold"; readonly members: ReadonlyArray<UsageHoldBlocker> };
+
 export interface OperatorBlockerSelection<Thread> {
   /** Threads first, whatever blocks: an approval waits on the user's answer, a blocker on a fix. */
   readonly entries: ReadonlyArray<NeedsYouEntry<Thread>>;
   readonly blockers: ReadonlyArray<OperatorBlocker>;
   readonly visible: ReadonlyArray<OperatorBlocker>;
   readonly hidden: number;
-  /** Kinds with two or more blockers that one action can resolve together. */
-  readonly batchKinds: ReadonlyArray<Exclude<OperatorBlockerKind, "manual-step">>;
+  /**
+   * Kinds with two or more blockers that one action can resolve together. An API-credit check can
+   * issue a billable request, so it is never part of a batch; a hold the user may not retry is not
+   * either, so a batch never offers what its members' own buttons would refuse.
+   */
+  readonly batches: ReadonlyArray<OperatorBatch>;
 }
 
 type ManualStepBlocker = Extract<OperatorBlocker, { kind: "manual-step" }>;
@@ -80,6 +95,11 @@ const byManualUrgency = (left: ManualStepBlocker, right: ManualStepBlocker) =>
   Number(right.moneyDecision) - Number(left.moneyDecision) ||
   (right.steps[0]?.updatedAt ?? "").localeCompare(left.steps[0]?.updatedAt ?? "") ||
   left.key.localeCompare(right.key);
+
+const isSignIn =
+  (kind: SignInBlocker["kind"]) =>
+  (blocker: OperatorBlocker): blocker is SignInBlocker =>
+    blocker.kind === kind;
 
 function detectedBlockers(view: Extract<ManualStepsView, { status: "listed" }>) {
   const entries = view.groups.flatMap((group) => group.detected).sort(byDetectedUrgency);
@@ -128,6 +148,8 @@ export function selectOperatorBlockers<Thread>(input: {
   readonly threads: ReadonlyArray<Thread>;
   readonly manualSteps: ManualStepsView | null;
   readonly usageHolds: ReadonlyArray<OperatorUsageHold>;
+  /** The check behind a hold's own retry button, whose permission is per machine. */
+  readonly canRetryHold: (hold: OperatorUsageHold) => boolean;
 }): OperatorBlockerSelection<Thread> {
   const listed = input.manualSteps?.status === "listed" ? input.manualSteps : null;
   const detected = listed === null ? [] : detectedBlockers(listed);
@@ -149,9 +171,19 @@ export function selectOperatorBlockers<Thread>(input: {
     ...holds,
     ...(listed === null ? [] : manualStepBlockers(listed)),
   ];
-  const batchKinds = (["provider-sign-in", "mcp-sign-in", "usage-hold"] as const).filter(
-    (kind) => blockers.filter((blocker) => blocker.kind === kind).length >= 2,
-  );
+  const batches = [
+    { kind: "provider-sign-in", members: blockers.filter(isSignIn("provider-sign-in")) },
+    { kind: "mcp-sign-in", members: blockers.filter(isSignIn("mcp-sign-in")) },
+    {
+      kind: "usage-hold",
+      members: blockers.filter(
+        (blocker): blocker is UsageHoldBlocker =>
+          blocker.kind === "usage-hold" &&
+          blocker.hold.hold.apiCredit !== true &&
+          input.canRetryHold(blocker.hold),
+      ),
+    },
+  ].filter((batch) => batch.members.length >= 2) as OperatorBatch[];
   return {
     entries: [
       ...input.threads.map((thread): NeedsYouEntry<Thread> => ({ type: "thread", thread })),
@@ -160,6 +192,6 @@ export function selectOperatorBlockers<Thread>(input: {
     blockers,
     visible: blockers.slice(0, MAX_VISIBLE_OPERATOR_BLOCKERS),
     hidden: Math.max(0, blockers.length - MAX_VISIBLE_OPERATOR_BLOCKERS),
-    batchKinds,
+    batches,
   };
 }

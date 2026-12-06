@@ -7,7 +7,7 @@ import type {
 } from "@t3tools/client-runtime/state/operator-blockers";
 import { signInWalkEntries } from "@t3tools/client-runtime/state/manualStepsSignIn.logic";
 import type { DetectedManualStepEntry } from "@t3tools/client-runtime/state/manualSteps";
-import { describeUsageHold } from "@t3tools/client-runtime/usage-holds";
+import { apiCreditCheckDescription, describeUsageHold } from "@t3tools/client-runtime/usage-holds";
 import { Link } from "@tanstack/react-router";
 import {
   ChevronRightIcon,
@@ -33,10 +33,6 @@ import { t, tn } from "~/i18n";
 const SignInAllDialog = lazy(() => import("../manualSteps/SignInAllDialog"));
 
 type UsageHoldBlocker = Extract<OperatorBlocker, { kind: "usage-hold" }>;
-type SignInBlocker = Extract<OperatorBlocker, { kind: "provider-sign-in" | "mcp-sign-in" }>;
-
-const isSignIn = (blocker: OperatorBlocker): blocker is SignInBlocker =>
-  blocker.kind === "provider-sign-in" || blocker.kind === "mcp-sign-in";
 
 /** Releases an account's hold, so its next turn tries it again. */
 function useRetryUsageHold() {
@@ -53,7 +49,11 @@ function useRetryUsageHold() {
   };
 }
 
-function HoldRetryButton(props: { readonly blocker: UsageHoldBlocker }) {
+function HoldRetryButton(props: {
+  readonly blocker: UsageHoldBlocker;
+  /** The cost note an API-credit check carries, as the Usage page shows beside its button. */
+  readonly describedBy?: string;
+}) {
   const { hold } = props.blocker;
   const retry = useRetryUsageHold();
   const canRetry = useAtomValue(
@@ -66,6 +66,7 @@ function HoldRetryButton(props: { readonly blocker: UsageHoldBlocker }) {
       apiCredit={hold.hold.apiCredit === true}
       variant="outline"
       accountName={`${hold.accountName} (${hold.machine})`}
+      {...(props.describedBy === undefined ? {} : { describedBy: props.describedBy })}
       formatTime={(isoDate) => formatUpcomingTimestamp(isoDate, timestampFormat)}
       onRetry={() => retry(props.blocker)}
     />
@@ -79,6 +80,8 @@ function BlockerRow(props: {
 }) {
   const { blocker } = props;
   const timestampFormat = usePrimarySettings((settings) => settings.timestampFormat);
+  const noteId = useId();
+  let note: string | null = null;
   let icon = <HandIcon aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />;
   let title: string;
   let detail: string;
@@ -108,7 +111,11 @@ function BlockerRow(props: {
       detail = `${blocker.hold.machine}: ${describeUsageHold(blocker.hold.hold, (isoDate) =>
         formatUpcomingTimestamp(isoDate, timestampFormat),
       )}`;
-      action = <HoldRetryButton blocker={blocker} />;
+      // Checking API credit can issue a billable request, so the row says so before the click.
+      note = blocker.hold.hold.apiCredit === true ? apiCreditCheckDescription() : null;
+      action = (
+        <HoldRetryButton blocker={blocker} {...(note === null ? {} : { describedBy: noteId })} />
+      );
       break;
     case "manual-step": {
       const first = blocker.steps[0];
@@ -143,6 +150,11 @@ function BlockerRow(props: {
       <span className="min-w-0 flex-1">
         <span className="block truncate text-sm">{title}</span>
         <span className="block truncate text-xs text-muted-foreground">{detail}</span>
+        {note === null ? null : (
+          <span id={noteId} className="block text-xs text-muted-foreground">
+            {note}
+          </span>
+        )}
       </span>
       <span className="shrink-0">{action}</span>
     </li>
@@ -177,24 +189,26 @@ const BATCH_LABELS: Record<
 
 /**
  * Things that stop agents until the user acts: expired sign-ins, MCP sign-ins, held accounts and
- * manual steps. It sits under the threads that wait on an answer, collapses to three rows and
- * links the rest to Manual steps.
+ * manual steps. It sits under the threads that wait on an answer and collapses to three rows;
+ * "and N more" lists the rest in place, each with its own action.
  */
 export function SidebarNeedsYouSystemGroup(props: {
   readonly selection: Pick<
     OperatorBlockerSelection<unknown>,
-    "blockers" | "visible" | "hidden" | "batchKinds"
+    "blockers" | "visible" | "hidden" | "batches"
   >;
 }) {
-  const { blockers, visible, hidden, batchKinds } = props.selection;
+  const { blockers, visible, hidden, batches } = props.selection;
   const [open, setOpen] = useState(true);
+  const [showAll, setShowAll] = useState(false);
+  const shown = showAll ? blockers : visible;
   const [signInWalk, setSignInWalk] = useState<ReadonlyArray<DetectedManualStepEntry> | null>(null);
   const [retryingAll, setRetryingAll] = useState(false);
   const retry = useRetryUsageHold();
   const listId = useId();
   const rootRef = useRef<HTMLDivElement>(null);
   const focusedRow = useRef<number | null>(null);
-  const rowKeys = visible.map((blocker) => blocker.key).join("\n");
+  const rowKeys = shown.map((blocker) => blocker.key).join("\n");
 
   // A resolved row leaves the list and takes focus with it; the next row, or the group's own
   // button when none is left, keeps the keyboard where the user was working.
@@ -219,8 +233,7 @@ export function SidebarNeedsYouSystemGroup(props: {
   // Stays mounted while empty, so the effect above can still move focus when the last row goes.
   if (blockers.length === 0) return <div ref={rootRef} />;
 
-  const retryAll = async () => {
-    const holds = blockers.filter((blocker) => blocker.kind === "usage-hold");
+  const retryAll = async (holds: ReadonlyArray<UsageHoldBlocker>) => {
     setRetryingAll(true);
     const results = await Promise.allSettled(holds.map((blocker) => retry(blocker)));
     setRetryingAll(false);
@@ -242,23 +255,19 @@ export function SidebarNeedsYouSystemGroup(props: {
       data: { source: "user-action" },
     });
   };
-  const batchAction = (kind: Exclude<OperatorBlockerKind, "manual-step">) => {
-    const members = blockers.filter((blocker) => blocker.kind === kind);
-    const label = BATCH_LABELS[kind](members.length);
+  const batchAction = (batch: (typeof batches)[number]) => {
+    const label = BATCH_LABELS[batch.kind](batch.members.length);
     const run =
-      kind === "usage-hold"
-        ? () => void retryAll()
-        : () =>
-            setSignInWalk(
-              signInWalkEntries(members.filter(isSignIn).map((blocker) => blocker.entry)),
-            );
+      batch.kind === "usage-hold"
+        ? () => void retryAll(batch.members)
+        : () => setSignInWalk(signInWalkEntries(batch.members.map((blocker) => blocker.entry)));
     return (
       <Button
-        key={kind}
+        key={batch.kind}
         size="xs"
         variant="outline"
         aria-label={label.name}
-        disabled={kind === "usage-hold" && retryingAll}
+        disabled={batch.kind === "usage-hold" && retryingAll}
         onClick={run}
       >
         {label.text}
@@ -270,7 +279,7 @@ export function SidebarNeedsYouSystemGroup(props: {
     <div
       ref={rootRef}
       role="group"
-      aria-label={t("System")}
+      aria-label={t("System items")}
       data-testid="sidebar-needs-you-system"
       className="mt-1 shrink-0 border-t border-border/60 pt-1"
       onFocus={(event) => {
@@ -287,15 +296,18 @@ export function SidebarNeedsYouSystemGroup(props: {
         className="flex h-7 w-full cursor-pointer items-center gap-1.5 rounded-md px-2 text-xs text-muted-foreground outline-none select-none hover:bg-sidebar-row-hover hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
       >
         <ChevronRightIcon aria-hidden className={cn("size-3.5 shrink-0", open && "rotate-90")} />
-        <span className="min-w-0 flex-1 truncate text-left">{t("System")}</span>
+        <span className="min-w-0 flex-1 truncate text-left">{t("System items")}</span>
         <span className="tabular-nums">{blockers.length}</span>
       </button>
       <div id={listId} hidden={!open}>
-        {batchKinds.length > 0 ? (
-          <div className="flex flex-wrap gap-1.5 px-2 pb-1">{batchKinds.map(batchAction)}</div>
+        {batches.length > 0 ? (
+          <div className="flex flex-wrap gap-1.5 px-2 pb-1">{batches.map(batchAction)}</div>
         ) : null}
-        <ul aria-label={t("Blocked by the system")} className="flex flex-col gap-px">
-          {visible.map((blocker, index) => (
+        <ul
+          aria-label={t("Blocked by the system")}
+          className="flex max-h-72 flex-col gap-px overflow-y-auto"
+        >
+          {shown.map((blocker, index) => (
             <BlockerRow
               key={blocker.key}
               blocker={blocker}
@@ -308,14 +320,10 @@ export function SidebarNeedsYouSystemGroup(props: {
           <InlineButton
             tone="muted"
             className="ms-2 mt-0.5"
-            render={<Link to="/manual-steps" />}
-            aria-label={tn(
-              hidden,
-              "and {count} more, open Manual steps",
-              "and {count} more, open Manual steps",
-            )}
+            aria-expanded={showAll}
+            onClick={() => setShowAll((current) => !current)}
           >
-            {tn(hidden, "and {count} more", "and {count} more")}
+            {showAll ? t("Show fewer") : tn(hidden, "and {count} more", "and {count} more")}
           </InlineButton>
         ) : null}
       </div>

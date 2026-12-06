@@ -14,6 +14,11 @@ describe("loadLanguage", () => {
     expect(activation.catalog["Settings"]).toBe("Налаштування");
   });
 
+  it("keeps the theme option's wording for System, which other labels must not reuse", async () => {
+    const { activation } = await loadLanguage("uk", { languages: [], locale: "uk-UA" });
+    expect(activation.catalog["System"]).toBe("Системна");
+  });
+
   it("leaves English when the catalog fails to load", async () => {
     const failure = new Error("chunk failed");
     const { activation, error } = await loadLanguage("uk", { languages: [], locale: "en-US" }, () =>

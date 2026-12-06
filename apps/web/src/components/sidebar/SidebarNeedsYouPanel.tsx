@@ -1,6 +1,6 @@
 import type { WhileAwaySummary } from "@t3tools/client-runtime/state/needs-you-triage";
 import { BellDotIcon, CircleCheckIcon, ChevronRightIcon, RotateCcwIcon } from "lucide-react";
-import { useState, type KeyboardEvent, type ReactNode } from "react";
+import { useState, type HTMLAttributes, type KeyboardEvent, type ReactNode } from "react";
 
 import { attachTriageTree } from "../../lib/sidebarTree";
 import { workspaceAreaProps } from "../../lib/workspaceFocus";
@@ -30,6 +30,8 @@ export function SidebarNeedsYouPanel(props: {
   onSettleAllFinished: () => void;
   whileAway: WhileAwaySummary | null;
   onCaughtUp: () => void;
+  /** Lets the sidebar know whether focus sits in the box, for when the box goes away. */
+  focusProps?: Pick<HTMLAttributes<HTMLElement>, "onFocus" | "onBlur">;
 }) {
   const [laterOpen, setLaterOpen] = useState(false);
   const [finishedOpen, setFinishedOpen] = useState(true);
@@ -39,6 +41,7 @@ export function SidebarNeedsYouPanel(props: {
     <section
       {...workspaceAreaProps("needs-you", 6, t("Needs you"))}
       {...{ [OWNS_LETTER_KEYS_ATTRIBUTE]: "" }}
+      {...props.focusProps}
       className={cn(
         "group/needs-you flex min-h-0 flex-col rounded-2xl border bg-sidebar p-1.5 text-sidebar-foreground shadow-sm",
         needsYou ? "border-warning/40" : "border-border",
