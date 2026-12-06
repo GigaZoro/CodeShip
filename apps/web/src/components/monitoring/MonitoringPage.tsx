@@ -70,7 +70,8 @@ import { MonitoringFindingRanking } from "./MonitoringFindings";
 import {
   CollapsibleMonitoringSection,
   MonitoringKpi,
-  MonitoringOverviewNotices,
+  MonitoringAnalysisNotes,
+  MonitoringEnvironmentNotices,
   MonitoringRefreshButton,
   MonitoringSection,
 } from "./MonitoringSection";
@@ -365,9 +366,7 @@ function MonitoringOverview({
   if (overview.isLoading) {
     return (
       <div className="flex flex-col gap-4">
-        <MonitoringOverviewNotices stale={false} pending={0} failed={0}>
-          {missingNotices}
-        </MonitoringOverviewNotices>
+        <MonitoringEnvironmentNotices>{missingNotices}</MonitoringEnvironmentNotices>
         <div className="flex flex-col gap-4" aria-busy>
           <Skeleton className="h-20 w-full" />
           <Skeleton className="h-32 w-full" />
@@ -388,16 +387,18 @@ function MonitoringOverview({
 
   return (
     <div className="flex flex-col gap-8">
-      <MonitoringOverviewNotices stale={overview.stale ?? false} {...unanalyzed}>
-        {missingNotices}
-      </MonitoringOverviewNotices>
-
-      <MonitoringFilters
-        overview={overview}
-        filters={filters}
-        onChange={onFiltersChange}
-        projectTitleOfKey={projectTitleOfKey}
-      />
+      <div className="flex flex-col">
+        <MonitoringEnvironmentNotices>{missingNotices}</MonitoringEnvironmentNotices>
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+          <MonitoringFilters
+            overview={overview}
+            filters={filters}
+            onChange={onFiltersChange}
+            projectTitleOfKey={projectTitleOfKey}
+          />
+          <MonitoringAnalysisNotes stale={overview.stale ?? false} {...unanalyzed} />
+        </div>
+      </div>
 
       {scoped.length === 0 && overview.complete ? (
         <Empty>

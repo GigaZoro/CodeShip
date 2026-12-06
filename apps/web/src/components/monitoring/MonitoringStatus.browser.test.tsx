@@ -28,7 +28,11 @@ import "../../index.css";
 import { useMonitoringFixChat, useMonitoringRefresh } from "../../state/monitoring";
 import { serverEnvironment } from "../../state/server";
 import { MissingEnvironmentNotes, MonitoringChatList, RetryButton } from "./MonitoringChatList";
-import { MonitoringOverviewNotices, MonitoringRefreshButton } from "./MonitoringSection";
+import {
+  MonitoringAnalysisNotes,
+  MonitoringEnvironmentNotices,
+  MonitoringRefreshButton,
+} from "./MonitoringSection";
 
 function pendingFixChatReply() {
   type Reply = { readonly threadId: ThreadId };
@@ -191,13 +195,16 @@ it("starts a separate fix chat for a new destination while the original reply is
 
 it("announces overview environment notices politely while leaving analysis counts outside live regions", async () => {
   const screenWith = (pending: number, failed: number, unreadable = "") => (
-    <MonitoringOverviewNotices stale={false} pending={pending} failed={failed}>
-      <MissingEnvironmentNotes
-        missing={{ waiting: unreadable ? "Workstation" : "", unreadable }}
-        retry="available"
-        onRetry={() => {}}
-      />
-    </MonitoringOverviewNotices>
+    <>
+      <MonitoringEnvironmentNotices>
+        <MissingEnvironmentNotes
+          missing={{ waiting: unreadable ? "Workstation" : "", unreadable }}
+          retry="available"
+          onRetry={() => {}}
+        />
+      </MonitoringEnvironmentNotices>
+      <MonitoringAnalysisNotes stale={false} pending={pending} failed={failed} />
+    </>
   );
   // These notices and the refresh control need no routes.
   await using screen = await render(screenWith(1, 0), { router: false });

@@ -135,42 +135,51 @@ export function MonitoringTruncated({
   );
 }
 
-export function MonitoringOverviewNotices({
+/**
+ * Environment notices above the filters. The live region stays mounted so screen readers hear
+ * notices that arrive later, and takes no room while it is empty.
+ */
+export function MonitoringEnvironmentNotices({ children }: { readonly children?: ReactNode }) {
+  return (
+    <div role="status" className="flex flex-col gap-2 text-sm not-empty:mb-4">
+      {children}
+    </div>
+  );
+}
+
+/**
+ * Analysis progress beside the filters: these counts change while chats settle, so they sit at
+ * the end of the filter row instead of pushing the overview down.
+ */
+export function MonitoringAnalysisNotes({
   stale,
   pending,
   failed,
-  children,
 }: {
   readonly stale: boolean;
   readonly pending: number;
   readonly failed: number;
-  readonly children?: ReactNode;
 }) {
+  const notes = [
+    stale ? t("Showing previous monitoring results.") : null,
+    pending > 0
+      ? tn(
+          pending,
+          "{count} settled chat is still being analyzed.",
+          "{count} settled chats are still being analyzed.",
+        )
+      : null,
+    failed > 0
+      ? tn(failed, "{count} chat could not be analyzed.", "{count} chats could not be analyzed.")
+      : null,
+  ].filter((note) => note !== null);
+  if (notes.length === 0) return null;
   return (
-    <div className="flex h-24 flex-col gap-2 overflow-y-auto text-sm text-muted-foreground">
-      {stale ? <p>{t("Showing previous monitoring results.")}</p> : null}
-      <div role="status" className="flex flex-col gap-2">
-        {children}
-      </div>
-      {pending > 0 ? (
-        <p>
-          {tn(
-            pending,
-            "{count} settled chat is still being analyzed.",
-            "{count} settled chats are still being analyzed.",
-          )}
-        </p>
-      ) : null}
-      {failed > 0 ? (
-        <p>
-          {tn(
-            failed,
-            "{count} chat could not be analyzed.",
-            "{count} chats could not be analyzed.",
-          )}
-        </p>
-      ) : null}
-    </div>
+    <ul className="ms-auto flex flex-wrap gap-x-3 text-xs text-muted-foreground">
+      {notes.map((note) => (
+        <li key={note}>{note}</li>
+      ))}
+    </ul>
   );
 }
 

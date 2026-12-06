@@ -10,6 +10,7 @@ import {
   type MonitoringGroup,
   type MonitoringOverviewResult,
   type MonitoringThreadSummary,
+  type MonitoringUnanalyzed,
 } from "@t3tools/contracts";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import type * as Context from "effect/Context";
@@ -129,7 +130,9 @@ function seededChat(code: MonitoringFindingCode, index: number): MonitoringThrea
   };
 }
 
-function seededOverview(): MonitoringOverviewResult {
+function seededOverview(
+  unanalyzed: ReadonlyArray<MonitoringUnanalyzed> = [],
+): MonitoringOverviewResult {
   const today = monitoringWindow(1, NOW).days[0].day;
   const chats = SEEDED_FINDINGS.map(seededChat);
   const group: MonitoringGroup = {
@@ -156,17 +159,19 @@ function seededOverview(): MonitoringOverviewResult {
     })),
     phases: [{ phase: "test", count: 18, failed: 6, durationMs: 360_000 }],
   };
-  return { groups: [group], unanalyzed: [] };
+  return { groups: [group], unanalyzed };
 }
 
 /** An environment whose Monitoring has one settled chat for each seeded weak point. */
-function seedMonitoring() {
+function seedMonitoring(unanalyzed: () => ReadonlyArray<MonitoringUnanalyzed> = () => []) {
   vi.setSystemTime(NOW);
   const environment = installFakeEnvironment(
     [{ id: ThreadId.make("monitored-retries"), title: "Chat with retries", runs: [], items: [] }],
     { monitoring: true },
   );
-  const overview = answerRpc(WS_METHODS.monitoringOverview, () => Effect.succeed(seededOverview()));
+  const overview = answerRpc(WS_METHODS.monitoringOverview, () =>
+    Effect.succeed(seededOverview(unanalyzed())),
+  );
   const chats = answerRpc(WS_METHODS.monitoringChats, (input: MonitoringChatsInput) => {
     const matching = SEEDED_FINDINGS.map(seededChat)
       .filter(
@@ -288,6 +293,28 @@ it.each([390, 1280])(
     expect(chats.element().getBoundingClientRect().top).toBe(before);
   },
 );
+
+it("starts the filters under the header and keeps the overview still as analysis notes appear", async () => {
+  await page.viewport(1280, 800);
+  let unanalyzed: ReadonlyArray<MonitoringUnanalyzed> = [];
+  using _monitoring = seedMonitoring(() => unanalyzed);
+  await using _app = await openApp("/monitoring");
+  const kpis = page.getByText("Chats settled");
+  await expect.element(kpis).toBeVisible();
+  const header = page.getByRole("heading", { name: "Monitoring", level: 1 }).element();
+  const headerBottom = header.closest(".border-b")!.getBoundingClientRect().bottom;
+  const filter = page.getByRole("combobox", { name: "Project" }).element();
+  // Only the page's own top padding, no band reserved for notices that are not there.
+  expect(filter.getBoundingClientRect().top - headerBottom).toBeLessThanOrEqual(32);
+  const kpisTop = kpis.element().getBoundingClientRect().top;
+
+  unanalyzed = [{ projectId: PROJECT_ID, pending: 2, failed: 1 }];
+  await userEvent.click(page.getByRole("button", { name: "Refresh monitoring" }));
+
+  await expect.element(page.getByText("2 settled chats are still being analyzed.")).toBeVisible();
+  await expect.element(page.getByText("1 chat could not be analyzed.")).toBeVisible();
+  expect(kpis.element().getBoundingClientRect().top).toBe(kpisTop);
+});
 
 it("keeps the period and weak point on the way to a chat and back", async () => {
   using _monitoring = seedMonitoring();

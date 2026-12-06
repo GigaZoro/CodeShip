@@ -6,9 +6,9 @@
 
 A chat appears once it has settled and been analyzed. The page updates by itself when a chat
 settles. A period ends with today, so after midnight press **Refresh**, or pull down on mobile, to
-move it to the new day. A note at the top says how many settled chats are still being analyzed,
-and how many could not be analyzed, in the chosen project when you narrow by one. A chat you
-rename or move shows its new name and project at once.
+move it to the new day. A note at the end of the filter row says how many settled chats are still
+being analyzed, and how many could not be analyzed, in the chosen project when you narrow by one. A
+chat you rename or move shows its new name and project at once.
 
 Totals, the trend and the breakdowns count every analyzed chat that settled in the period,
 however many there are; a chat still being analyzed joins them once its analysis is done. Days
