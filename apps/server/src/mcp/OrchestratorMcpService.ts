@@ -5759,15 +5759,15 @@ const make = Effect.gen(function* () {
               childThreadId !== null &&
               childRunEvent?.event.type === "run.created"
             ) {
-              yield* Effect.forEach(
-                routingDecisionEvents({
-                  run: childRunEvent.event.payload,
-                  requested: input.routing,
-                  effective: routing,
-                }),
-                recordAutoDecision,
-                { discard: true },
-              );
+              const run = childRunEvent.event.payload;
+              // The run has committed: a record that cannot be built must not strand its child.
+              yield* Effect.suspend(() =>
+                Effect.forEach(
+                  routingDecisionEvents({ run, requested: input.routing, effective: routing }),
+                  recordAutoDecision,
+                  { discard: true },
+                ),
+              ).pipe(Effect.ignoreCause({ log: true }));
             }
             return { taskId, prepareChildRun };
           },

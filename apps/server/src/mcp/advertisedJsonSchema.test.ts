@@ -12,6 +12,10 @@ import { ProjectToolkit } from "./toolkits/project/tools.ts";
 import { advertisedJsonSchema, unknownArguments } from "./advertisedJsonSchema.ts";
 import { MCP_TOOLKITS } from "./toolkits.testkit.ts";
 
+// The advertiser drops an `anyOf` union's JSON-string branch, such as a linked peer's Auto phase.
+const isJsonStringMember = (ast: SchemaAST.AST) =>
+  Schema.toJsonSchemaDocument(Schema.make(ast)).schema.contentMediaType === "application/json";
+
 /** Each description written on a decoded schema, one of its checks or a key, at any depth. */
 const writtenDescriptions = (root: SchemaAST.AST): ReadonlySet<string> => {
   const found = new Set<string>();
@@ -32,7 +36,8 @@ const writtenDescriptions = (root: SchemaAST.AST): ReadonlySet<string> => {
     } else if (SchemaAST.isArrays(ast)) {
       for (const element of [...ast.elements, ...ast.rest]) visit(element);
     } else if (SchemaAST.isUnion(ast)) {
-      for (const member of ast.types) visit(member);
+      for (const member of ast.types)
+        if (ast.options?.mode === "oneOf" || !isJsonStringMember(member)) visit(member);
     } else if (SchemaAST.isSuspend(ast)) {
       visit(ast.thunk());
     }
@@ -65,6 +70,26 @@ it("advertises every description written on a served tool's input", () => {
   });
   expect(lost).toEqual([]);
 });
+
+const peerPhase = Schema.fromJsonString(
+  Schema.Struct({ phase: Schema.String.annotate({ description: "Peer." }) }),
+);
+
+it.each([
+  { mode: "anyOf", expected: ["Count."] },
+  { mode: "oneOf", expected: ["Count.", "Peer."] },
+] as const)(
+  "checks a string-encoded field's description and an $mode JSON-string branch's only if advertised",
+  ({ mode, expected }) => {
+    const written = writtenDescriptions(
+      Schema.Struct({
+        count: Schema.NumberFromString.annotate({ description: "Count." }),
+        auto: Schema.Union([Schema.Boolean, peerPhase], { mode }),
+      }).ast,
+    );
+    expect([...written]).toEqual(expected);
+  },
+);
 
 it("drops JSON noise, merges tagged unions, and keeps null and per-tag requirements", () => {
   const Every = Schema.Struct({ ms: Schema.Int });
