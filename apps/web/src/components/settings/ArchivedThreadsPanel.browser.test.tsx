@@ -408,3 +408,82 @@ it("moves focus to the empty state when the list empties through a loading refre
 
   await expect.poll(() => document.activeElement?.textContent).toBe("No archived threads");
 });
+
+it("keeps the selection locked when a stale menu choice resolves during a batch", async () => {
+  await using screen = await renderPanel();
+  const release = holdNextUnarchive();
+  const choices: Array<(choice: string) => void> = [];
+  state.menuShow.mockImplementation(() => new Promise<string>((resolve) => choices.push(resolve)));
+
+  await act(async () => openContextMenu("Beta"));
+  await vi.waitFor(() => expect(choices).toHaveLength(1));
+  await screen.getByRole("checkbox", { name: "Select Alpha" }).click();
+  await screen.getByRole("button", { name: "Restore 1" }).click();
+  await act(async () => {
+    state.hidden = new Set(["beta"]);
+    notify();
+  });
+  await act(async () => choices[0]!("delete"));
+
+  expect(state.confirmAndDelete).not.toHaveBeenCalled();
+  await expect
+    .element(screen.getByRole("status").first())
+    .toHaveTextContent(
+      "Restoring 1 thread… That thread changed while the menu was open, so nothing was done.",
+    );
+  await expect.element(screen.getByRole("checkbox", { name: "Select Gamma" })).toBeDisabled();
+  await expect
+    .element(screen.getByRole("checkbox", { name: "Select all archived threads" }))
+    .toBeDisabled();
+  await expect.element(screen.getByRole("button", { name: /Restore/ })).toBeDisabled();
+  await act(async () => release());
+});
+
+it("keeps keyboard focus inside the panel when Restore disables itself for a batch", async () => {
+  await using screen = await renderPanel();
+  const release = holdNextUnarchive();
+
+  await screen.getByRole("checkbox", { name: "Select Alpha" }).click();
+  screen.getByRole("button", { name: "Restore 1" }).element().focus();
+  await userEvent.keyboard("{Enter}");
+
+  await expect.element(screen.getByRole("button", { name: /Restore/ })).toBeDisabled();
+  await expect
+    .poll(() => document.activeElement?.closest("[role=status], [data-archived-panel]") ?? null)
+    .not.toBeNull();
+  await act(async () => release());
+});
+
+it("keeps keyboard focus inside the panel when a revoked grant disables the focused checkbox", async () => {
+  await using screen = await renderPanel();
+
+  screen.getByRole("checkbox", { name: "Select Beta" }).element().focus();
+  await act(async () => {
+    state.granted = false;
+    for (const listener of state.grantListeners) listener();
+  });
+
+  await expect.element(screen.getByRole("checkbox", { name: "Select Beta" })).toBeDisabled();
+  await expect
+    .poll(() => document.activeElement?.closest("[role=status], [data-archived-panel]") ?? null)
+    .not.toBeNull();
+});
+
+it("selects all visible threads without dropping a selection a refresh is hiding", async () => {
+  await using screen = await renderPanel();
+
+  await screen.getByRole("checkbox", { name: "Select Alpha" }).click();
+  await act(async () => {
+    state.loading = true;
+    state.hidden = new Set(["alpha"]);
+    notify();
+  });
+  await screen.getByRole("checkbox", { name: "Select all archived threads" }).click();
+  await act(async () => {
+    state.loading = false;
+    state.hidden = new Set();
+    notify();
+  });
+
+  await expect.element(screen.getByRole("button", { name: "Restore 3" })).toBeEnabled();
+});

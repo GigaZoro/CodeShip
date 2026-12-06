@@ -24,7 +24,7 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import { Link, useNavigate } from "@tanstack/react-router";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useSettingsScope } from "./SettingsScopeContext";
 import { useThreadActions } from "../../hooks/useThreadActions";
 import { readLocalApi } from "../../localApi";
@@ -50,9 +50,11 @@ const rowKey = (row: ArchivedRow) => `${row.thread.environmentId}:${row.thread.i
 type RestoreStatus =
   | { readonly kind: "idle" }
   | { readonly kind: "running"; readonly total: number }
-  | { readonly kind: "done"; readonly restored: number; readonly failed: number }
-  /** A menu choice was dropped because its thread was no longer available for that action. */
-  | { readonly kind: "stale" };
+  | { readonly kind: "done"; readonly restored: number; readonly failed: number };
+
+const DISABLED_SELECTOR = ":disabled, [aria-disabled='true'], [data-disabled]";
+const PANEL_SELECTOR = "[data-archived-panel]";
+const isDisabledControl = (element: Element) => element.matches(DISABLED_SELECTOR);
 
 function projectIdsByEnvironment(
   members: ReadonlyArray<{ readonly environmentId: string; readonly id: ProjectId }>,
@@ -243,6 +245,11 @@ export function ArchivedThreadsPanel() {
   const emptyHeadingRef = useRef<HTMLSpanElement>(null);
   const hadRowsRef = useRef(false);
   const [restoreStatus, setRestoreStatus] = useState<RestoreStatus>({ kind: "idle" });
+  // A dropped menu choice is announced beside the batch status, never in place of it: the batch
+  // lock derives from the status, so overwriting a running batch would unlock the selection.
+  const [staleNotice, setStaleNotice] = useState(false);
+  const statusRef = useRef<HTMLParagraphElement>(null);
+  const lastPanelFocusRef = useRef<Element | null>(null);
   const [query, setQuery] = useState("");
   const searchedQuery = useDebouncedValue(query.trim(), SEARCH_DEBOUNCE_MS);
   const scopedToProjects = scope.kind === "project" || scope.kind === "checkout";
@@ -304,12 +311,18 @@ export function ArchivedThreadsPanel() {
   };
   // Read by menu choices that resolve later, so they judge the thread by what is shown now.
   const actionableKeysRef = useRef<ReadonlySet<string>>(selectableKeys);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- publishes the latest eligible keys to menu choices that resolve after this render
-  useEffect(() => {
+  // A layout effect publishes before any promise that resolved after this commit can run; the
+  // cleanup keeps an unmounted panel from vouching for threads it no longer shows.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- publishes the latest eligible keys to menu choices that resolve after this commit
+  useLayoutEffect(() => {
     actionableKeysRef.current = selectableKeys;
+    return () => {
+      actionableKeysRef.current = new Set();
+    };
   });
   const setRowSelected = (key: string, selected: boolean) => {
     setRestoreStatus({ kind: "idle" });
+    setStaleNotice(false);
     // Built on the previous keys: a selected row hidden by a partial refresh stays selected.
     setSelectedKeys((previous) => {
       const next = new Set(previous);
@@ -323,6 +336,7 @@ export function ArchivedThreadsPanel() {
     // A row action already running owns its thread; the batch leaves it out.
     const batch = selectedRows.filter((row) => claimed.has(rowKey(row)));
     if (batch.length === 0) return;
+    setStaleNotice(false);
     setRestoreStatus({ kind: "running", total: batch.length });
     try {
       const outcomes = await Promise.all(
@@ -361,7 +375,7 @@ export function ArchivedThreadsPanel() {
       release([...claimed]);
     }
   };
-  const restoreStatusText =
+  const batchStatusText =
     restoreStatus.kind === "running"
       ? tn(restoreStatus.total, "Restoring {count} thread…", "Restoring {count} threads…")
       : restoreStatus.kind === "done"
@@ -379,11 +393,15 @@ export function ArchivedThreadsPanel() {
           ]
             .filter((part) => part !== null)
             .join(" ")
-        : restoreStatus.kind === "stale"
-          ? t("That thread changed while the menu was open, so nothing was done.")
-          : selectedRows.length > 0
-            ? tn(selectedRows.length, "{count} thread selected", "{count} threads selected")
-            : "";
+        : selectedRows.length > 0
+          ? tn(selectedRows.length, "{count} thread selected", "{count} threads selected")
+          : "";
+  const restoreStatusText = [
+    batchStatusText,
+    staleNotice ? t("That thread changed while the menu was open, so nothing was done.") : "",
+  ]
+    .filter((part) => part !== "")
+    .join(" ");
   const showEnvironment = new Set(rows.map((row) => row.thread.environmentId)).size > 1;
   const searching = searchedQuery.length > 0;
   const initialLoad = archive.isLoading && rows.length === 0;
@@ -402,6 +420,38 @@ export function ArchivedThreadsPanel() {
     if (hadRowsRef.current && !initialLoad && focusLost) emptyHeadingRef.current?.focus();
     hadRowsRef.current = false;
   }, [rows.length, initialLoad]);
+
+  // A control that disables itself (Restore when a batch starts, a checkbox when a grant changes)
+  // drops keyboard focus to the body while rows remain; keep it in the panel on the status region.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- moves DOM focus after the focused control became disabled or unmounted
+  useLayoutEffect(() => {
+    const onFocusIn = (event: FocusEvent) => {
+      const target = event.target instanceof Element ? event.target : null;
+      lastPanelFocusRef.current = target?.closest(PANEL_SELECTOR) ? target : null;
+    };
+    document.addEventListener("focusin", onFocusIn);
+    return () => document.removeEventListener("focusin", onFocusIn);
+  }, []);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- moves DOM focus after the focused control became disabled or unmounted
+  useLayoutEffect(() => {
+    // An emptied list has its own focus hand-off above.
+    if (rows.length === 0) {
+      lastPanelFocusRef.current = null;
+      return;
+    }
+    const active = document.activeElement;
+    const last = lastPanelFocusRef.current;
+    const onDisabledControl =
+      active !== null && active.closest(PANEL_SELECTOR) !== null && isDisabledControl(active);
+    const fellToBody =
+      (active === null || active === document.body) &&
+      last !== null &&
+      (!last.isConnected || isDisabledControl(last));
+    if (onDisabledControl || fellToBody) {
+      lastPanelFocusRef.current = null;
+      statusRef.current?.focus();
+    }
+  });
 
   const searchField = (
     <InputGroup className="w-44 sm:w-56">
@@ -427,10 +477,11 @@ export function ArchivedThreadsPanel() {
   return (
     <SettingsPageContainer scopeLead={t("Showing archived threads for")}>
       {/* Mounted for the whole page: emptying the list must not drop the announcement with it. */}
-      <p role="status" className="sr-only">
+      <p ref={statusRef} role="status" tabIndex={-1} className="sr-only outline-none">
         {restoreStatusText}
       </p>
       <SettingsSection
+        data-archived-panel=""
         id={initialLoad ? undefined : archiveSetting.id}
         title={archiveSetting.title}
         headerAction={searchField}
@@ -474,7 +525,16 @@ export function ArchivedThreadsPanel() {
                 disabled={selectableRows.length === 0 || restoring}
                 onCheckedChange={(checked) => {
                   setRestoreStatus({ kind: "idle" });
-                  setSelectedKeys(new Set(checked ? selectableRows.map(rowKey) : []));
+                  setStaleNotice(false);
+                  // Toggle only what is visible: a selection a partial refresh is hiding stays.
+                  setSelectedKeys((previous) => {
+                    const next = new Set(previous);
+                    for (const key of selectableKeys) {
+                      if (checked) next.add(key);
+                      else next.delete(key);
+                    }
+                    return next;
+                  });
                 }}
               />
               {/* The bar is always laid out, so selecting never moves the rows below it. */}
@@ -512,7 +572,7 @@ export function ArchivedThreadsPanel() {
                   actionableKeysRef.current.has(rowKey(row)) &&
                   !inFlightRef.current.has(rowKey(row))
                 }
-                onStaleAction={() => setRestoreStatus({ kind: "stale" })}
+                onStaleAction={() => setStaleNotice(true)}
                 isBusy={() => inFlightRef.current.has(rowKey(row))}
                 claim={() => claim([rowKey(row)]).length > 0}
                 release={() => release([rowKey(row)])}
