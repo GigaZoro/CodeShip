@@ -198,6 +198,7 @@ import {
   visibleDeltaRunOrdinals,
 } from "./ContextHandoffService.ts";
 import { continuesAfterRestart } from "./RestartContinuation.ts";
+import { runningTaskForScopeKey, tasksReplacedBy } from "./DelegatedWorkKey.ts";
 import { commonSource, notificationTurnItem } from "@t3tools/provider-core/server/notification";
 import {
   backgroundWorkStoppedNoticeId,
@@ -9088,10 +9089,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   });
 
   /**
-   * Why a subagent's parent no longer waits on `run`'s work: it holds that work's result or
-   * cancelled it, so resuming the run would redo work the parent has moved past or replaced.
-   * Null while the parent still waits, and always for work a person started. Only the delegating
-   * machine knows whether it still waits on a chat it delegated here.
+   * Why a subagent's parent no longer waits on `run`'s work: it has the result, cancelled it or
+   * started a newer task for its `scopeKey`. Null while the parent still waits, and always for
+   * work a person started. Only the delegating machine knows whether it still waits on a chat it
+   * delegated here.
    */
   const abandonedDelegateNotice = Effect.fnUntraced(function* (
     threadId: ThreadId,
@@ -9122,6 +9123,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (task === undefined) return null;
     if (task.cancelledRunId !== undefined)
       return "Not resumed: the chat that delegated this work cancelled it.";
+    if (task.replacedByTaskId !== undefined)
+      return "Not resumed: the chat that delegated this work started a newer task for it.";
     return task.result === null
       ? null
       : "Not resumed: the chat that delegated this work has its result.";
@@ -12489,6 +12492,52 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ),
     );
 
+  /**
+   * Fences a new task's work key in the commit that creates it: refuses the task while an
+   * earlier one for its `scopeKey` still runs, and marks the stopped ones replaced.
+   */
+  const replaceScopeKeyTasks = Effect.fnUntraced(function* (
+    command: Extract<
+      OrchestrationV2ServerCommand,
+      { readonly type: "delegated_task.request" | "delegated_task.remote.request" }
+    >,
+    taskId: NodeId,
+    now: DateTime.Utc,
+    events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+  ) {
+    if (command.scopeKey === undefined) return;
+    const { subagents } = yield* projectionStore
+      .getThreadRecords(command.parentThreadId, ["subagents"], {
+        subagentScopeKey: command.scopeKey,
+      })
+      .pipe(
+        Effect.mapError(
+          (cause) => new OrchestratorProjectionError({ threadId: command.parentThreadId, cause }),
+        ),
+      );
+    const running = runningTaskForScopeKey(subagents, command.scopeKey);
+    if (running !== undefined && running.id !== taskId) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: `Task ${running.id} is still running for scopeKey "${command.scopeKey}".`,
+      });
+    }
+    const emitEvent = emit(events, command);
+    for (const task of tasksReplacedBy(subagents, command.scopeKey, taskId)) {
+      yield* emitEvent({
+        type: "subagent.updated",
+        threadId: command.parentThreadId,
+        ...(task.runId === null ? {} : { runId: task.runId }),
+        nodeId: task.id,
+        driver: task.driver,
+        providerInstanceId: task.providerInstanceId,
+        occurredAt: now,
+        payload: { ...task, replacedByTaskId: taskId, updatedAt: now },
+      });
+    }
+  });
+
   const dispatchDelegatedTaskRequest = Effect.fn("orchestrationV2.dispatch.delegatedTaskRequest")(
     function* (
       command: Extract<OrchestrationV2ServerCommand, { readonly type: "delegated_task.request" }>,
@@ -12565,6 +12614,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const taskNodeId = idAllocator.derive.delegatedTaskNode({
         commandId: command.commandId,
       });
+      yield* replaceScopeKeyTasks(command, taskNodeId, now, events);
       const childThreadId = idAllocator.derive.delegatedTaskThread({
         commandId: command.commandId,
       });
@@ -13082,6 +13132,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const review = yield* reviewRound(command);
     const now = yield* DateTime.now;
     const taskNodeId = idAllocator.derive.delegatedTaskNode({ commandId: command.commandId });
+    yield* replaceScopeKeyTasks(command, taskNodeId, now, events);
     const taskTurnItemId = idAllocator.derive.delegatedTaskTurnItem({
       commandId: command.commandId,
     });

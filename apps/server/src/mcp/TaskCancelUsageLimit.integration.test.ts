@@ -54,6 +54,156 @@ const driver = ProviderDriverKind.make("claudeAgent");
 const instanceId = ProviderInstanceId.make("claudeAgent");
 const modelSelection = { instanceId, model: "claude-test" };
 
+// A parent and its delegated children on one adapter whose turns the test ends by hand, with the
+// usage-limit recovery sweep run on demand.
+const usageLimitHarness = (name: string) =>
+  Effect.gen(function* () {
+    const cwd = yield* checkpointWorkspace(name);
+    // Set while the provider's usage-limit result is already on its way.
+    const control: { limitInFlight: Effect.Effect<void> } = { limitInFlight: Effect.void };
+    const turns: Array<{
+      readonly turn: ProviderAdapter.ProviderAdapterV2TurnInput;
+      readonly events: Queue.Queue<ProviderAdapter.ProviderAdapterV2Event>;
+    }> = [];
+    const adapter: ProviderAdapter.ProviderAdapterV2["Service"] = {
+      instanceId,
+      driver,
+      getCapabilities: () => Effect.succeed(ClaudeProviderCapabilitiesV2),
+      planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
+      openSession: (input) =>
+        Effect.gen(function* () {
+          const now = yield* DateTime.now;
+          const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+          return {
+            instanceId,
+            driver,
+            providerSessionId: input.providerSessionId,
+            providerSession: {
+              id: input.providerSessionId,
+              driver,
+              providerInstanceId: instanceId,
+              status: "ready",
+              cwd,
+              model: modelSelection.model,
+              capabilities: ClaudeProviderCapabilitiesV2,
+              createdAt: now,
+              updatedAt: now,
+              lastError: null,
+            },
+            events: Stream.fromQueue(events),
+            ensureThread: ({ threadId }) =>
+              Effect.succeed({
+                id: ProviderThreadId.make(`provider-thread:${threadId}`),
+                driver,
+                providerInstanceId: instanceId,
+                providerSessionId: input.providerSessionId,
+                appThreadId: threadId,
+                ownerNodeId: null,
+                nativeThreadRef: { driver, nativeId: `native:${threadId}`, strength: "strong" },
+                nativeConversationHeadRef: null,
+                status: "idle",
+                firstRunOrdinal: null,
+                lastRunOrdinal: null,
+                handoffIds: [],
+                forkedFrom: null,
+                createdAt: now,
+                updatedAt: now,
+              }),
+            resumeThread: ({ providerThread }) => Effect.succeed(providerThread),
+            startTurn: (turn) =>
+              Effect.gen(function* () {
+                turns.push({ turn, events });
+                yield* Queue.offer(events, {
+                  type: "provider_turn.updated",
+                  driver,
+                  providerTurn: {
+                    id: ProviderTurnId.make(`provider-turn:${turn.attemptId}`),
+                    providerThreadId: turn.providerThread.id,
+                    nodeId: turn.rootNodeId,
+                    runAttemptId: turn.attemptId,
+                    nativeTurnRef: null,
+                    ordinal: turn.providerTurnOrdinal,
+                    status: "running",
+                    startedAt: now,
+                    completedAt: null,
+                  },
+                });
+              }),
+            steerTurn: () => Effect.die("unused"),
+            interruptTurn: () => Effect.suspend(() => control.limitInFlight),
+            respondToRuntimeRequest: () => Effect.die("unused"),
+            readThreadSnapshot: () => Effect.die("unused"),
+            rollbackThread: () => Effect.die("unused"),
+            forkThread: () => Effect.die("unused"),
+          };
+        }),
+    };
+    const layerAdapters = ProviderAdapterRegistry.layerSingle(adapter);
+    const layerOrchestrator = ProviderReplayHarness.layerWithRegistry({ name }, layerAdapters, {
+      runEffectWorker: false,
+    });
+    const layerOrchestration = Layer.merge(
+      layerOrchestrator,
+      ThreadManagementService.layer.pipe(
+        Layer.provide(layerOrchestrator),
+        Layer.provide(ServerSettings.layerTest()),
+        Layer.provide(CommandReceiptStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory))),
+      ),
+    );
+    const sweeps = new Map<string, Effect.Effect<void>>();
+    const layerRecovery = UsageLimitRecoveryWorker.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          SqlitePersistence.layerMemory,
+          Layer.succeed(Scheduler.Scheduler, {
+            register: <E, R>(name: string, work: Effect.Effect<void, E, R>) =>
+              Effect.gen(function* () {
+                const context = yield* Effect.context<R>();
+                sweeps.set(name, work.pipe(Effect.provideContext(context), Effect.orDie));
+              }),
+          }),
+          ProjectionStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
+          ServerSettings.layerTest({ autoResumeLimitedThreads: true }),
+          Layer.mock(AccountRouting.AccountRouting)({
+            releaseAllowedHolds: Effect.succeed(false),
+            creditAccess: () => Effect.succeed({ spent: new Map(), requesters: [] }),
+          }),
+          Layer.mock(ResetCreditRedemption.ResetCreditRedemption)({}),
+        ),
+      ),
+    );
+    const layerTest = Layer.merge(
+      OrchestratorMcpService.layer.pipe(
+        Layer.provide(Layer.mock(ThreadLaunchService.ThreadLaunchService)({})),
+        Layer.provide(Layer.mock(GitVcsDriver.GitVcsDriver)({})),
+        Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
+        Layer.provide(MemoryAdmission.layerTest()),
+      ),
+      layerRecovery,
+    ).pipe(
+      Layer.provideMerge(layerOrchestration),
+      Layer.provide(
+        Layer.mergeAll(
+          layerAdapters,
+          Layer.mock(ProviderMcp.ProviderMcp)({}),
+          Layer.mock(ProviderRegistry.ProviderRegistry)({
+            getProviders: Effect.succeed([]),
+            streamChanges: Stream.never,
+          }),
+          Layer.mock(ProjectService.ProjectService)({}),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+          Layer.mock(CommandRunner.CommandRunner)({}),
+          ServerSettings.layerTest(),
+          Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    );
+    return { cwd, control, turns, sweeps, layerTest };
+  });
+
 // A delegated child that fails on a usage limit is armed to continue at the reset. Its parent
 // already has that failure as the task's result, or cancelled the task, so nothing waits for it:
 // a resume would redo work the parent may have handed to another delegate.
@@ -65,153 +215,8 @@ it.effect.each([
   "a delegated child whose task is cancelled $cancel does not resume at the reset",
   ({ cancel, cancelStatus }) =>
     Effect.gen(function* () {
-      const cwd = yield* checkpointWorkspace("task-cancel-usage-limit");
-      // Set while the provider's usage-limit result is already on its way.
-      let limitInFlight: Effect.Effect<void> = Effect.void;
-      const turns: Array<{
-        readonly turn: ProviderAdapter.ProviderAdapterV2TurnInput;
-        readonly events: Queue.Queue<ProviderAdapter.ProviderAdapterV2Event>;
-      }> = [];
-      const adapter: ProviderAdapter.ProviderAdapterV2["Service"] = {
-        instanceId,
-        driver,
-        getCapabilities: () => Effect.succeed(ClaudeProviderCapabilitiesV2),
-        planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
-        openSession: (input) =>
-          Effect.gen(function* () {
-            const now = yield* DateTime.now;
-            const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
-            return {
-              instanceId,
-              driver,
-              providerSessionId: input.providerSessionId,
-              providerSession: {
-                id: input.providerSessionId,
-                driver,
-                providerInstanceId: instanceId,
-                status: "ready",
-                cwd,
-                model: modelSelection.model,
-                capabilities: ClaudeProviderCapabilitiesV2,
-                createdAt: now,
-                updatedAt: now,
-                lastError: null,
-              },
-              events: Stream.fromQueue(events),
-              ensureThread: ({ threadId }) =>
-                Effect.succeed({
-                  id: ProviderThreadId.make(`provider-thread:${threadId}`),
-                  driver,
-                  providerInstanceId: instanceId,
-                  providerSessionId: input.providerSessionId,
-                  appThreadId: threadId,
-                  ownerNodeId: null,
-                  nativeThreadRef: { driver, nativeId: `native:${threadId}`, strength: "strong" },
-                  nativeConversationHeadRef: null,
-                  status: "idle",
-                  firstRunOrdinal: null,
-                  lastRunOrdinal: null,
-                  handoffIds: [],
-                  forkedFrom: null,
-                  createdAt: now,
-                  updatedAt: now,
-                }),
-              resumeThread: ({ providerThread }) => Effect.succeed(providerThread),
-              startTurn: (turn) =>
-                Effect.gen(function* () {
-                  turns.push({ turn, events });
-                  yield* Queue.offer(events, {
-                    type: "provider_turn.updated",
-                    driver,
-                    providerTurn: {
-                      id: ProviderTurnId.make(`provider-turn:${turn.attemptId}`),
-                      providerThreadId: turn.providerThread.id,
-                      nodeId: turn.rootNodeId,
-                      runAttemptId: turn.attemptId,
-                      nativeTurnRef: null,
-                      ordinal: turn.providerTurnOrdinal,
-                      status: "running",
-                      startedAt: now,
-                      completedAt: null,
-                    },
-                  });
-                }),
-              steerTurn: () => Effect.die("unused"),
-              interruptTurn: () => Effect.suspend(() => limitInFlight),
-              respondToRuntimeRequest: () => Effect.die("unused"),
-              readThreadSnapshot: () => Effect.die("unused"),
-              rollbackThread: () => Effect.die("unused"),
-              forkThread: () => Effect.die("unused"),
-            };
-          }),
-      };
-      const layerAdapters = ProviderAdapterRegistry.layerSingle(adapter);
-      const layerOrchestrator = ProviderReplayHarness.layerWithRegistry(
-        { name: "task-cancel-usage-limit" },
-        layerAdapters,
-        { runEffectWorker: false },
-      );
-      const layerOrchestration = Layer.merge(
-        layerOrchestrator,
-        ThreadManagementService.layer.pipe(
-          Layer.provide(layerOrchestrator),
-          Layer.provide(ServerSettings.layerTest()),
-          Layer.provide(
-            CommandReceiptStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
-          ),
-        ),
-      );
-      const sweeps = new Map<string, Effect.Effect<void>>();
-      const layerRecovery = UsageLimitRecoveryWorker.layer.pipe(
-        Layer.provide(
-          Layer.mergeAll(
-            SqlitePersistence.layerMemory,
-            Layer.succeed(Scheduler.Scheduler, {
-              register: <E, R>(name: string, work: Effect.Effect<void, E, R>) =>
-                Effect.gen(function* () {
-                  const context = yield* Effect.context<R>();
-                  sweeps.set(name, work.pipe(Effect.provideContext(context), Effect.orDie));
-                }),
-            }),
-            ProjectionStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
-            ServerSettings.layerTest({ autoResumeLimitedThreads: true }),
-            Layer.mock(AccountRouting.AccountRouting)({
-              releaseAllowedHolds: Effect.succeed(false),
-              creditAccess: () => Effect.succeed({ spent: new Map(), requesters: [] }),
-            }),
-            Layer.mock(ResetCreditRedemption.ResetCreditRedemption)({}),
-          ),
-        ),
-      );
-      const layerTest = Layer.merge(
-        OrchestratorMcpService.layer.pipe(
-          Layer.provide(Layer.mock(ThreadLaunchService.ThreadLaunchService)({})),
-          Layer.provide(Layer.mock(GitVcsDriver.GitVcsDriver)({})),
-          Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
-          Layer.provide(MemoryAdmission.layerTest()),
-        ),
-        layerRecovery,
-      ).pipe(
-        Layer.provideMerge(layerOrchestration),
-        Layer.provide(
-          Layer.mergeAll(
-            layerAdapters,
-            Layer.mock(ProviderMcp.ProviderMcp)({}),
-            Layer.mock(ProviderRegistry.ProviderRegistry)({
-              getProviders: Effect.succeed([]),
-              streamChanges: Stream.never,
-            }),
-            Layer.mock(ProjectService.ProjectService)({}),
-            Layer.mock(SecretRequests.SecretRequests)({}),
-            Layer.mock(RemoteDelegation.RemoteDelegation)({}),
-            Layer.mock(CommandRunner.CommandRunner)({}),
-            ServerSettings.layerTest(),
-            Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
-            NodeServices.layer,
-            NodeCrypto.layer,
-          ),
-        ),
-      );
+      const { cwd, control, turns, sweeps, layerTest } =
+        yield* usageLimitHarness("task-cancel-usage-limit");
 
       yield* Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -344,7 +349,7 @@ it.effect.each([
         );
         let cancelled: string | null = null;
         if (cancel === "as its limit lands") {
-          limitInFlight = hitLimit;
+          control.limitInFlight = hitLimit;
           cancelled = yield* cancelTask;
         } else {
           yield* hitLimit;
@@ -366,4 +371,180 @@ it.effect.each([
         );
       }).pipe(Effect.provide(layerTest));
     }),
+);
+
+// AB#7834: a delegate stopped on a usage limit, its parent did the work again, and a repair job
+// later resumed the stopped delegate on another provider and redid an hour of work.
+it.effect("a task its parent delegated again stays stopped whoever resumes it", () =>
+  Effect.gen(function* () {
+    const { cwd, turns, sweeps, layerTest } = yield* usageLimitHarness("delegated-work-key");
+
+    yield* Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const sweep = Effect.andThen(
+        Effect.suspend(() => sweeps.get("usage-limit-recovery")!),
+        worker.drain(),
+      );
+      const projectId = ProjectId.make("project:work-key");
+      const parentThreadId = ThreadId.make("thread:work-key-parent");
+      const scopeKey = "implement:auto-roster";
+      const watch = (predicate: (event: OrchestrationV2DomainEvent) => boolean) =>
+        orchestrator.streamDomainEvents.pipe(
+          Stream.filter(predicate),
+          Stream.take(1),
+          Stream.runDrain,
+          Effect.forkScoped,
+        );
+      const turnRunning = () =>
+        watch(
+          (event) => event.type === "provider-turn.updated" && event.payload.status === "running",
+        );
+      const parent = orchestrator.getThreadProjection(parentThreadId);
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create-parent"),
+        threadId: parentThreadId,
+        projectId,
+        title: "Parent",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: cwd,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const parentRunning = yield* turnRunning();
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("start-parent"),
+        threadId: parentThreadId,
+        messageId: MessageId.make("message:start-parent"),
+        text: "Land the roster change",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* worker.drain();
+      yield* Fiber.join(parentRunning);
+      const parentRun = (yield* parent).runs[0]!;
+      const delegate = (name: string) =>
+        orchestrator.dispatch({
+          type: "delegated_task.request",
+          commandId: CommandId.make(name),
+          parentThreadId,
+          parentRunId: parentRun.id,
+          parentNodeId: parentRun.rootNodeId!,
+          task: "Implement the roster change",
+          scopeKey,
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          completionWake: "always",
+          createdBy: "agent",
+          creationSource: "mcp",
+        });
+
+      const childRunning = yield* turnRunning();
+      yield* delegate("delegate");
+      yield* worker.drain();
+      yield* Fiber.join(childRunning);
+      const stalled = (yield* parent).subagents[0]!;
+      const childThreadId = stalled.childThreadId!;
+      const child = turns.find((entry) => entry.turn.threadId === childThreadId)!;
+      // The server holds one live task per work key, whichever caller delegates it.
+      const twice = yield* delegate("delegate-twice").pipe(Effect.flip);
+      assert.include(String(twice.cause), "still running");
+      assert.lengthOf((yield* parent).subagents, 1);
+
+      const childTurn = (yield* orchestrator.getThreadProjection(childThreadId)).providerTurns[0]!;
+      const now = yield* DateTime.now;
+      const childFailed = yield* watch(
+        (event) =>
+          event.type === "run.updated" &&
+          event.payload.id === child.turn.runId &&
+          event.payload.status === "failed",
+      );
+      yield* Effect.forEach(
+        [
+          {
+            type: "provider_turn.updated",
+            driver,
+            providerTurn: { ...childTurn, status: "failed", completedAt: now },
+          },
+          {
+            type: "turn.terminal",
+            driver,
+            providerThreadId: childTurn.providerThreadId,
+            providerTurnId: childTurn.id,
+            runOrdinal: child.turn.runOrdinal,
+            failureItemOrdinal: 1,
+            status: "failed",
+            failure: {
+              class: "usage_limit",
+              message: "Claude usage limit reached.",
+              code: null,
+              retryable: null,
+              resetAt: DateTime.formatIso(DateTime.add(now, { minutes: 1 })),
+            },
+            threadDisposition: "reusable",
+          },
+        ] satisfies ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>,
+        (event) => Queue.offer(child.events, event),
+        { discard: true },
+      );
+      yield* Fiber.join(childFailed);
+      yield* worker.drain();
+      // The sweep arms the child to continue at the reset before the parent reacts.
+      yield* sweep;
+      yield* orchestrator.recoverDelegatedTasks;
+      assert.equal((yield* parent).subagents[0]?.status, "failed");
+
+      // The parent's agent does the work again under the same key.
+      yield* delegate("delegate-again");
+      yield* worker.drain();
+      const redo = (yield* parent).subagents.find((task) => task.id !== stalled.id)!;
+      assert.equal(
+        (yield* parent).subagents.find((task) => task.id === stalled.id)?.replacedByTaskId,
+        redo.id,
+      );
+
+      const childTurns = () => turns.filter((entry) => entry.turn.threadId === childThreadId);
+      const turnsBefore = childTurns().length;
+      // Chat Doctor's resume names the run it saw stop (t3_thread_send's continuationOfRunId).
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("doctor-resume"),
+        threadId: childThreadId,
+        messageId: MessageId.make("message:doctor-resume"),
+        senderThreadId: ThreadId.make("thread:chat-doctor"),
+        text: "Continue where you left off.",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        manualContinuationOfRunId: child.turn.runId,
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      yield* worker.drain();
+      yield* TestClock.adjust("1 minute");
+      yield* sweep;
+
+      const childAfter = yield* orchestrator.getThreadProjection(childThreadId);
+      assert.deepEqual(
+        {
+          providerTurns: childTurns().length - turnsBefore,
+          runs: childAfter.runs.map((run) => run.id),
+          notice: childAfter.turnItems.some(
+            (item) =>
+              item.type === "system_notice" &&
+              item.message ===
+                "Not resumed: the chat that delegated this work started a newer task for it.",
+          ),
+        },
+        { providerTurns: 0, runs: [child.turn.runId], notice: true },
+      );
+    }).pipe(Effect.provide(layerTest));
+  }),
 );

@@ -155,6 +155,7 @@ import * as Stream from "effect/Stream";
 
 import * as AccountRouting from "../orchestration-v2/AccountRouting.ts";
 import { acceptedLinkedSeat, linkedQuotaProof } from "../orchestration-v2/AutoQuotaRouting.ts";
+import { runningTaskForScopeKey } from "../orchestration-v2/DelegatedWorkKey.ts";
 import * as ApiCreditUsage from "../provider/ApiCreditUsage.ts";
 import * as UsageResetRedeemer from "../usage/UsageResetRedeemer.ts";
 import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
@@ -4747,12 +4748,7 @@ const make = Effect.gen(function* () {
           const { subagents } = yield* threadManagement
             .getThreadRecords(scope.thread.threadId, ["subagents"], { omitSettledSubagents: true })
             .pipe(Effect.mapError(threadManagementFailure));
-          const running = subagents.find(
-            (task) =>
-              task.origin === "app_owned" &&
-              task.scopeKey === input.scopeKey &&
-              isOrchestrationV2WorkActive(task.status),
-          );
+          const running = runningTaskForScopeKey(subagents, input.scopeKey);
           if (running !== undefined) {
             const runningAssignment =
               running.remoteChild !== undefined || running.childThreadId === null

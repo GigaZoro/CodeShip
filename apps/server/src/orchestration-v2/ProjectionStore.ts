@@ -564,6 +564,8 @@ export interface ProjectionRecordFilter {
   readonly workflowDeclarationId?: NodeId;
   readonly subagentRunIds?: ReadonlyArray<RunId>;
   readonly subagentChildThreadIds?: ReadonlyArray<ThreadId>;
+  /** Only the subagents its delegation named with this `scopeKey`. */
+  readonly subagentScopeKey?: string;
   readonly nodeIds?: ReadonlyArray<NodeId>;
   readonly turnItemRequestIds?: ReadonlyArray<RuntimeRequestId>;
   readonly turnItemTypes?: ReadonlyArray<OrchestrationV2TurnItem["type"]>;
@@ -5187,6 +5189,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               ${filter?.subagentChildThreadIds === undefined ? sql`` : sql`AND child_thread_id IN (SELECT value FROM json_each(${encodeIdList(filter.subagentChildThreadIds)}))`}
               ${filter?.workflowDeclarationId === undefined ? sql`` : sql`AND (subagent_id = ${filter.workflowDeclarationId} OR CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.workflowParticipation.declaredBy') END = ${filter.workflowDeclarationId})`}
               ${filter?.subagentRunIds === undefined ? sql`` : sql`AND run_id IN (SELECT value FROM json_each(${encodeIdList(filter.subagentRunIds)}))`}
+              ${filter?.subagentScopeKey === undefined ? sql`` : sql`AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.scopeKey') END = ${filter.subagentScopeKey}`}
               ${
                 filter?.omitSettledSubagents === true
                   ? sql`AND subagent.rowid IN (${unsettledSubagentRowids(threadId)})`

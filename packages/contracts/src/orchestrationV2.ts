@@ -1495,6 +1495,8 @@ export const OrchestrationV2Subagent = Schema.Struct({
   completionWake: Schema.optional(Schema.Literals(["always", "settled_only"])),
   /** The work its delegation named; set at creation, never changed. */
   scopeKey: Schema.optional(SpawnScopeKey),
+  /** The later task for the same `scopeKey` that took this one's place; nothing resumes it after. */
+  replacedByTaskId: Schema.optional(NodeId),
   completionDelivery: Schema.optional(OrchestrationV2DelegatedCompletionTaskDelivery),
   // The run whose unfinished task was cancelled, committed with its Stop.
   cancelledRunId: Schema.optional(RunId),
