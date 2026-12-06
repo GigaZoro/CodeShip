@@ -252,6 +252,7 @@ describe("runMigrations", () => {
           [70, "AutoDecisionEvents"],
           [71, "DemandBudget"],
           [72, "ClaudeLaunches"],
+          [73, "SupersededHeadWatch"],
         ]);
         assert.deepEqual(yield* runMigrations(), []);
       }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),

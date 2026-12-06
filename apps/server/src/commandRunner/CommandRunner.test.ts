@@ -265,6 +265,7 @@ const withServer = <A, E, R>(
     Effect.scoped,
     Effect.provide(Layer.fresh(CommandRunner.layer)),
     Effect.provideService(CommandRunner.WatchInterval, Duration.millis(50)),
+    Effect.provideService(CommandRunner.PushPollInterval, Duration.millis(100)),
     Effect.provideService(CommandRunner.ShortageRecheck, shortageRecheck),
   );
 
@@ -1083,6 +1084,61 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
           },
         ]);
         assert.isNotNull(receipts[0]!.endedAt);
+      }),
+  );
+
+  it.effect.skipIf(isWindowsHost)(
+    "cancels a check still running on a HEAD its branch was pushed past, and nothing else",
+    () =>
+      Effect.gen(function* () {
+        const chat = yield* liveChat("command-pushed-past");
+        const remote = `${chat.workspace}.git`;
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => NodeFS.rmSync(remote, { recursive: true, force: true })),
+        );
+        const git = (...args: ReadonlyArray<string>) =>
+          NodeChildProcess.execFileSync(
+            "git",
+            ["-c", "user.name=Test", "-c", "user.email=test@example.test", ...args],
+            { cwd: chat.workspace, encoding: "utf8" },
+          ).trim();
+        git("init", "-q", "--bare", remote);
+        git("init", "-q", "-b", "cs/work");
+        git("commit", "-q", "--allow-empty", "-m", "first");
+        git("remote", "add", "origin", remote);
+        git("push", "-q", "origin", "cs/work");
+        const oldHead = git("rev-parse", "HEAD");
+        yield* withServer((runner) =>
+          Effect.gen(function* () {
+            const stale = yield* runner.run(
+              callerOf(chat.threadId),
+              keyed({ command: `${WAIT_FOR_GO} || vp run check:changed` }),
+            );
+            const landing = yield* runner.run(
+              callerOf(chat.threadId),
+              keyed({ command: `${WAIT_FOR_GO} || node .github/scripts/landing-turn.cjs land` }),
+            );
+            const other = yield* runner.run(
+              callerOf(chat.threadId),
+              keyed({ command: `${WAIT_FOR_GO} || true` }),
+            );
+            // Made and pushed from a shell, as an agent does: no server call and no rerun.
+            git("commit", "-q", "--allow-empty", "-m", "second");
+            git("push", "-q", "origin", "cs/work");
+            const newHead = git("rev-parse", "HEAD");
+
+            yield* nextWake(chat.threadId);
+
+            const cancelled = yield* taskOf(chat.threadId, stale.taskId);
+            assert.equal(cancelled?.status, "cancelled");
+            assert.include(
+              cancelled?.result ?? "",
+              `Reason: Superseded: HEAD moved from ${oldHead.slice(0, 12)} to ${newHead.slice(0, 12)} when cs/work was pushed, so this check no longer answers for the branch.`,
+            );
+            assert.equal((yield* taskOf(chat.threadId, landing.taskId))?.status, "running");
+            assert.equal((yield* taskOf(chat.threadId, other.taskId))?.status, "running");
+          }),
+        );
       }),
   );
 

@@ -62,7 +62,12 @@ import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ServerConfig from "../config.ts";
-import { supersededHeadReason } from "../git/supersededHead.ts";
+import {
+  PUSH_POLL_INTERVAL,
+  pushedPast,
+  type SupersededHeadGit,
+  supersededHeadReason,
+} from "../git/supersededHead.ts";
 import type * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
@@ -101,6 +106,12 @@ import { isServerOnlyEnvKey } from "../terminal/userShellEnv.ts";
 export const WatchInterval = Context.Reference<Duration.Duration>(
   "t3/commandRunner/WatchInterval",
   { defaultValue: () => Duration.seconds(1) },
+);
+
+/** How often running checks' branches are read for a push past their HEAD; tests shorten it. */
+export const PushPollInterval = Context.Reference<Duration.Duration>(
+  "t3/commandRunner/PushPollInterval",
+  { defaultValue: () => PUSH_POLL_INTERVAL },
 );
 
 /** How long a shortage holds the queue before memory is read again; tests set their own. */
@@ -282,9 +293,10 @@ interface CommandRunRow {
    * lines name them. The next stop starts from them, since their parents may have ended.
    */
   readonly stop_leftovers: string | null;
-  /** The git checkout its folder was in as it started, and the commit checked out there. */
+  /** The git checkout its folder was in as it started, and the commit and branch checked out there. */
   readonly worktree: string | null;
   readonly head_commit: string | null;
+  readonly head_branch: string | null;
   /** SHA-256 of the output tail its end reported, set with `reported_at`. */
   readonly output_tail_sha256: string | null;
   /** CPU seconds its cgroup had used at the last sample: while it ran, or as it was stopped. */
@@ -724,6 +736,7 @@ const make = Effect.gen(function* () {
   const windows = platform === "win32";
   const hostEnv = yield* HostProcess.Environment;
   const watchInterval = yield* WatchInterval;
+  const pushPollInterval = yield* PushPollInterval;
   const retainedLogBytes = yield* RetainedLogBytes;
   const memoryAdmission = yield* MemoryAdmission.MemoryAdmission;
   const cpuAdmission = yield* CpuAdmission.CpuAdmission;
@@ -1344,7 +1357,8 @@ const make = Effect.gen(function* () {
         lost_output = ${row.lost_output}, launch_error = ${row.launch_error}, reported_at = ${row.reported_at},
         windows_created_at = ${row.windows_created_at}, exit_status_error = ${row.exit_status_error},
         stop_leftovers = ${row.stop_leftovers}, worktree = ${row.worktree},
-        head_commit = ${row.head_commit}, output_tail_sha256 = ${row.output_tail_sha256},
+        head_commit = ${row.head_commit}, head_branch = ${row.head_branch},
+        output_tail_sha256 = ${row.output_tail_sha256},
         cpu_seconds = ${row.cpu_seconds}
       WHERE task_id = ${row.task_id}
     `;
@@ -1370,21 +1384,23 @@ const make = Effect.gen(function* () {
     if (row.delivered_at !== null) yield* releaseHolder(row.directory);
   });
 
-  /** The git checkout `cwd` is in and its HEAD commit; nulls outside git or when git fails. */
+  // The checkout of the folder, not one the server inherited, and no config from a planted bare repo.
+  const checkoutGitEnv = {
+    ...explicitBareRepositoryEnv(hostEnv, platform),
+    GIT_DIR: undefined,
+    GIT_WORK_TREE: undefined,
+    GIT_COMMON_DIR: undefined,
+  };
+
+  /** The git checkout `cwd` is in, its HEAD commit and branch; nulls outside git or when git fails. */
   const checkoutOf = Effect.fn("CommandRunner.checkoutOf")(function* (cwd: string) {
-    const none = { worktree: null, head_commit: null };
+    const none = { worktree: null, head_commit: null, head_branch: null };
     const read = yield* processRunner
       .run({
         command: "git",
-        args: ["rev-parse", "--show-toplevel", "--verify", "HEAD"],
+        args: ["rev-parse", "--show-toplevel", "HEAD", "--symbolic-full-name", "HEAD"],
         cwd,
-        // The checkout of `cwd`, not one the server inherited, and no config from a planted bare repo.
-        env: {
-          ...explicitBareRepositoryEnv(hostEnv, platform),
-          GIT_DIR: undefined,
-          GIT_WORK_TREE: undefined,
-          GIT_COMMON_DIR: undefined,
-        },
+        env: checkoutGitEnv,
         timeout: CHECKOUT_READ_TIMEOUT,
         maxOutputBytes: 16_384,
         // Outside a repository git exits 128, and a group of its own would then be signalled freed.
@@ -1399,10 +1415,15 @@ const make = Effect.gen(function* () {
       );
     // Exit 128 outside a repository or before its first commit; that is a folder with no commit.
     if (read === undefined || read.code !== 0) return none;
-    const [worktree, head] = read.stdout.replace(/\r?\n$/, "").split(/\r?\n/);
+    const [worktree, head, ref] = read.stdout.replace(/\r?\n$/, "").split(/\r?\n/);
     return worktree === undefined || head === undefined || !GIT_OBJECT_ID.test(head)
       ? none
-      : { worktree: path.normalize(worktree), head_commit: head };
+      : {
+          worktree: path.normalize(worktree),
+          head_commit: head,
+          // A detached HEAD prints "HEAD": no branch a push could move.
+          head_branch: ref?.startsWith("refs/heads/") ? ref.slice("refs/heads/".length) : null,
+        };
   });
 
   const readTail = (row: CommandRunRow, maxChars: number = RESULT_FAILURE_TAIL_CHARS) =>
@@ -2794,6 +2815,90 @@ const make = Effect.gen(function* () {
     );
   });
 
+  const gitIn =
+    (worktree: string): SupersededHeadGit =>
+    (args) =>
+      processRunner
+        .run({
+          command: "git",
+          args,
+          cwd: worktree,
+          env: checkoutGitEnv,
+          timeout: CHECKOUT_READ_TIMEOUT,
+          maxOutputBytes: 65_536,
+          detached: false,
+        })
+        .pipe(
+          Effect.map((read) => (read.code === 0 ? read.stdout : null)),
+          Effect.catchCause((cause) =>
+            Effect.logWarning("command-runner.push-read-failed", { worktree, cause }).pipe(
+              Effect.as(null),
+            ),
+          ),
+        );
+
+  // Checks whose cancel for a push is under way, so a slow stop is not asked for again.
+  const pushCancelling = new Set<string>();
+
+  /**
+   * A running check whose branch was pushed past the HEAD it started on answers for a commit
+   * nobody lands, and holds a check slot meanwhile; it is cancelled even when nothing reruns it.
+   * Read from git, not from server calls, so a push from a shell or another machine's (once fetched)
+   * counts; each checkout and branch is read once per pass, and only while such a check runs.
+   */
+  const cancelPushedPastChecks = Effect.gen(function* () {
+    const groups = new Map<string, Array<CommandRunRow>>();
+    for (const row of watched.values()) {
+      if (
+        row.status !== "running" ||
+        row.reported_at !== null ||
+        row.worktree === null ||
+        row.head_commit === null ||
+        row.head_branch === null ||
+        pushCancelling.has(row.task_id) ||
+        !isCheckOrTestCommand(row.command)
+      )
+        continue;
+      const key = `${row.worktree}\0${row.head_branch}\0${row.head_commit}`;
+      groups.set(key, [...(groups.get(key) ?? []), row]);
+    }
+    yield* Effect.forEach(
+      groups.values(),
+      (rows) =>
+        Effect.gen(function* () {
+          const { worktree, head_branch: branch, head_commit: head } = rows[0]!;
+          const tip = yield* pushedPast(gitIn(worktree!), { branch: branch!, head: head! });
+          if (tip === undefined) return;
+          for (const row of rows) {
+            if (pushCancelling.has(row.task_id)) continue;
+            pushCancelling.add(row.task_id);
+            yield* Effect.logInfo("command-runner.pushed-past-check-cancelled", {
+              taskId: row.task_id,
+              branch,
+              oldHead: head,
+              newHead: tip,
+            });
+            yield* cancel({
+              parentThreadId: ThreadId.make(row.thread_id),
+              taskId: NodeId.make(row.task_id),
+              reason: supersededHeadReason({
+                kind: "check",
+                oldHead: head!,
+                newHead: tip,
+                pushedBranch: branch!,
+              }),
+            }).pipe(
+              Effect.ignore({ log: true }),
+              Effect.ensuring(Effect.sync(() => pushCancelling.delete(row.task_id))),
+              // The cancel waits for the stop's report; the next pass does not wait for it.
+              (cancelling) => Effect.forkIn(cancelling, serviceScope, { startImmediately: true }),
+            );
+          }
+        }),
+      { concurrency: 4, discard: true },
+    );
+  });
+
   /**
    * Launches a command recorded and watched as running behind its open gate, outside the lock so
    * a cancel can close the gate meanwhile, then records what the launch gave. A launch that fails
@@ -3208,6 +3313,7 @@ const make = Effect.gen(function* () {
                       stop_leftovers: null,
                       worktree: null,
                       head_commit: null,
+                      head_branch: null,
                       output_tail_sha256: null,
                       cpu_seconds: null,
                     };
@@ -3603,6 +3709,12 @@ const make = Effect.gen(function* () {
           startQueued().pipe(
             Effect.ignoreCause({ log: true }),
             Effect.repeat(Schedule.spaced(watchInterval)),
+          ),
+        );
+        yield* Effect.forkScoped(
+          cancelPushedPastChecks.pipe(
+            Effect.ignoreCause({ log: true }),
+            Effect.repeat(Schedule.spaced(pushPollInterval)),
           ),
         );
         yield* watchedOnce.pipe(Effect.repeat(Schedule.spaced(watchInterval)));

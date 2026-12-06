@@ -670,6 +670,14 @@ export interface ShellSnapshotOptions {
   readonly threadIds?: ReadonlyArray<ThreadId>;
 }
 
+/** A review task still at work, and the commit it was asked to review. */
+export interface ActiveReviewTask {
+  readonly parentThreadId: ThreadId;
+  readonly taskId: NodeId;
+  readonly childThreadId: ThreadId;
+  readonly head: string;
+}
+
 /** What a shell subscriber's trims read from an active thread, without building its shell. */
 export interface ActiveShellIndexEntry extends Pick<
   OrchestrationV2ThreadShell,
@@ -849,6 +857,11 @@ export interface ProjectionStoreV2Shape {
   ) => Effect.Effect<OrchestrationV2ThreadShellSnapshot, ProjectionStoreV2Error>;
   readonly listActiveSubagentThreadIds: () => Effect.Effect<
     ReadonlyArray<ThreadId>,
+    ProjectionStoreV2Error
+  >;
+  /** Active app-owned review tasks with a local child thread and the HEAD each was asked to review. */
+  readonly listActiveReviewTasks: () => Effect.Effect<
+    ReadonlyArray<ActiveReviewTask>,
     ProjectionStoreV2Error
   >;
   /** Threads, archived ones included, whose agent asked to settle or archive them when a run ends. */
@@ -12054,6 +12067,31 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       Effect.mapError(shellSnapshotReadError),
     );
 
+    const listActiveReviewTasks = Effect.fn("ProjectionStore.listActiveReviewTasks")(function* () {
+      const rows = yield* sql<{
+        readonly thread_id: string;
+        readonly subagent_id: string;
+        readonly child_thread_id: string;
+        readonly head: string;
+      }>`
+        SELECT thread_id, subagent_id, child_thread_id, json_extract(payload_json, '$.review.head') AS head
+        FROM orchestration_v2_projection_subagents
+          INDEXED BY orchestration_v2_projection_subagents_active_idx
+        WHERE status IN ('pending', 'running', 'waiting')
+          AND origin = 'app_owned'
+          AND child_thread_id IS NOT NULL
+          AND CASE WHEN json_valid(payload_json)
+            THEN json_extract(payload_json, '$.review.head')
+          END IS NOT NULL
+      `;
+      return rows.map((row) => ({
+        parentThreadId: ThreadId.make(row.thread_id),
+        taskId: NodeId.make(row.subagent_id),
+        childThreadId: ThreadId.make(row.child_thread_id),
+        head: row.head,
+      }));
+    }, Effect.mapError(shellSnapshotReadError));
+
     const listThreadsOrganizingAfterRun = Effect.fn(
       "ProjectionStore.listThreadsOrganizingAfterRun",
     )(function* () {
@@ -12541,6 +12579,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getShellSnapshot: readOnReader(getShellSnapshot),
       getPullRequestSnapshot: readOnReader(getPullRequestSnapshot),
       listActiveSubagentThreadIds: readOnReader(listActiveSubagentThreadIds),
+      listActiveReviewTasks: readOnReader(listActiveReviewTasks),
       listThreadsOrganizingAfterRun: readOnReader(listThreadsOrganizingAfterRun),
       listProjectNativeSessions: readOnReader(listProjectNativeSessions),
       countThreads: readOnReader(countThreads),

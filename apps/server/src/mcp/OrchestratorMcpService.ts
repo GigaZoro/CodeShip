@@ -241,7 +241,7 @@ import {
 } from "./delegatedLaunchRefusal.ts";
 import { probeReviewedCheckout } from "./reviewProbe.ts";
 import { decideReviewCarry, supersededReviews } from "./reviewCarryForward.ts";
-import { supersededHeadReason } from "../git/supersededHead.ts";
+import { PUSH_POLL_INTERVAL, pushedPast, supersededHeadReason } from "../git/supersededHead.ts";
 import { assertTargetWithinLimits, isLiveCallerShell, threadNotFound } from "./threadAccess.ts";
 import {
   providerUsageFields,
@@ -6651,6 +6651,133 @@ const make = Effect.gen(function* () {
         { discard: true },
       );
     },
+  );
+
+  // Reviews whose cancel for a push is under way, so a slow stop is not asked for again.
+  const pushCancelling = new Set<NodeId>();
+
+  /** Stops a review's child as its Stop does, and the queued turn that would start it later. */
+  const stopPushedPastReview = Effect.fn("OrchestratorMcpService.stopPushedPastReview")(function* (
+    task: ProjectionStore.ActiveReviewTask,
+    reason: string,
+  ) {
+    // One id per task, so a stop asked for again after a restart is recorded once.
+    const commandId = CommandId.make(`superseded-head:${task.taskId}`);
+    yield* threadManagement.cancelDelegatedTask({
+      parentThreadId: task.parentThreadId,
+      taskId: task.taskId,
+      command: {
+        type: "thread.stop",
+        commandId,
+        threadId: task.childThreadId,
+        stopDelegatedTasks: false,
+        reason,
+      },
+      stopDescendants: (remoteDispatch) =>
+        threadManagement.stopDelegatedTasks({
+          threadId: task.childThreadId,
+          commandId,
+          reason,
+          remoteDispatch,
+        }),
+    });
+    const { runs } = yield* threadManagement.getThreadRecords(task.childThreadId, ["runs"]);
+    yield* Effect.forEach(
+      runs.filter((run) => run.status === "queued" && run.delegatedTaskId === task.taskId),
+      (run) =>
+        threadManagement.dispatch({
+          type: "queued-run.cancel",
+          commandId: CommandId.make(`superseded-head:${task.taskId}:${run.id}`),
+          threadId: task.childThreadId,
+          runId: run.id,
+        }),
+      { discard: true },
+    );
+  });
+
+  /**
+   * A review still at work on a HEAD its parent's branch was pushed past judges a commit nobody
+   * lands, and holds a reviewer meanwhile; it is stopped even when no newer review starts. The
+   * branch is the parent thread's, read in the parent's checkout, so a push from a shell counts.
+   */
+  const cancelPushedPastReviews = Effect.gen(function* () {
+    const active = (yield* threadManagement.listActiveReviewTasks()).filter(
+      (task) => !pushCancelling.has(task.taskId),
+    );
+    const groups = new Map<
+      string,
+      { cwd: string; branch: string; head: string; tasks: Array<ProjectionStore.ActiveReviewTask> }
+    >();
+    for (const parentThreadId of new Set(active.map((task) => task.parentThreadId))) {
+      // One unreadable parent leaves the others' reviews watched.
+      const shell = yield* threadManagement
+        .getThreadShell(parentThreadId)
+        .pipe(Effect.orElseSucceed(() => null));
+      if (shell === null || shell.deletedAt !== null || shell.branch === null) continue;
+      const cwd =
+        shell.worktreePath ??
+        Option.getOrUndefined(
+          yield* projects.getById(shell.projectId).pipe(Effect.orElseSucceed(Option.none)),
+        )?.workspaceRoot;
+      if (cwd === undefined) continue;
+      for (const task of active) {
+        if (task.parentThreadId !== parentThreadId) continue;
+        const key = `${cwd}\0${shell.branch}\0${task.head}`;
+        const group = groups.get(key) ?? { cwd, branch: shell.branch, head: task.head, tasks: [] };
+        group.tasks.push(task);
+        groups.set(key, group);
+      }
+    }
+    yield* Effect.forEach(
+      groups.values(),
+      ({ cwd, branch, head, tasks }) =>
+        Effect.gen(function* () {
+          const git = (args: ReadonlyArray<string>) =>
+            gitDriver
+              .execute({
+                operation: "OrchestratorMcpService.pushedPastReview",
+                cwd,
+                args,
+                timeoutMs: 15_000,
+              })
+              .pipe(
+                Effect.map((result) => (result.exitCode === 0 ? result.stdout : null)),
+                Effect.orElseSucceed(() => null),
+              );
+          const tip = yield* pushedPast(git, { branch, head });
+          if (tip === undefined) return;
+          for (const task of tasks) {
+            if (pushCancelling.has(task.taskId)) continue;
+            pushCancelling.add(task.taskId);
+            yield* Effect.logInfo("orchestrator-mcp.pushed-past-review-cancelled", {
+              taskId: task.taskId,
+              branch,
+              oldHead: head,
+              newHead: tip,
+            });
+            yield* stopPushedPastReview(
+              task,
+              supersededHeadReason({
+                kind: "review",
+                oldHead: head,
+                newHead: tip,
+                pushedBranch: branch,
+              }),
+            ).pipe(
+              Effect.ignoreCause({ log: true }),
+              Effect.ensuring(Effect.sync(() => pushCancelling.delete(task.taskId))),
+            );
+          }
+        }),
+      { concurrency: 4, discard: true },
+    );
+  });
+  yield* Effect.forkScoped(
+    cancelPushedPastReviews.pipe(
+      Effect.ignoreCause({ log: true }),
+      Effect.delay(PUSH_POLL_INTERVAL),
+      Effect.forever,
+    ),
   );
 
   return OrchestratorMcpService.of({

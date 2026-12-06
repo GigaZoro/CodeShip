@@ -274,6 +274,7 @@ import {
   type ActiveThreadListEntry,
   type OlderSettledThreadsQuery,
   type ShellSnapshotOptions,
+  type ActiveReviewTask,
 } from "./ProjectionStore.ts";
 import { REVIEW_VERDICT_SCHEMA, withReviewOutcome } from "./reviewRecord.ts";
 import { ProviderAdapterRegistryV2 } from "./ProviderAdapterRegistry.ts";
@@ -751,6 +752,10 @@ export interface OrchestratorV2Shape {
   ) => Effect.Effect<OrchestrationV2ThreadShellSnapshot, OrchestratorV2Error>;
   readonly listActiveSubagentThreadIds: () => Effect.Effect<
     ReadonlyArray<ThreadId>,
+    OrchestratorV2Error
+  >;
+  readonly listActiveReviewTasks: () => Effect.Effect<
+    ReadonlyArray<ActiveReviewTask>,
     OrchestratorV2Error
   >;
   readonly listThreadsOrganizingAfterRun: () => Effect.Effect<
@@ -21897,6 +21902,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           .pipe(Effect.mapError(shellProjectionError));
       },
     ),
+    listActiveReviewTasks: Effect.fn("OrchestratorV2.listActiveReviewTasks")(function () {
+      return projectionStore.listActiveReviewTasks().pipe(Effect.mapError(shellProjectionError));
+    }),
     listThreadsOrganizingAfterRun: Effect.fn("OrchestratorV2.listThreadsOrganizingAfterRun")(
       function () {
         return projectionStore

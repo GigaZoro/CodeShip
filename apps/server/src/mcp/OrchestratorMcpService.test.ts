@@ -57,6 +57,13 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import { formatThreadLink, hostedThreadLink } from "@t3tools/shared/threadLinks";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- A real git remote is the push fixture.
+import * as NodeChildProcess from "node:child_process";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- The push fixture's temp folder.
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- The push fixture's temp folder.
+import * as NodePath from "node:path";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -104,6 +111,7 @@ import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as CommandRunner from "../commandRunner/CommandRunner.ts";
+import { PUSH_POLL_INTERVAL } from "../git/supersededHead.ts";
 import * as MachinePlacement from "../peer/MachinePlacement.ts";
 import { withIsolatedMachineChecks } from "../peer/MachinePlacement.testkit.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
@@ -11101,6 +11109,97 @@ describe("OrchestratorMcpService provider resolution", () => {
           `Unable to interrupt thread ${parentThreadId}: refused by the orchestrator`,
         );
       }),
+  );
+
+  it.effect("a push of its parent's branch past a review's HEAD stops that review alone", () =>
+    Effect.gen(function* () {
+      const root = NodeFS.realpathSync(
+        NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "mcp-pushed-past-")),
+      );
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => NodeFS.rmSync(root, { recursive: true, force: true })),
+      );
+      const work = NodePath.join(root, "work");
+      const run = (cwd: string, ...args: ReadonlyArray<string>) =>
+        NodeChildProcess.execFileSync(
+          "git",
+          ["-c", "user.name=Test", "-c", "user.email=test@example.test", ...args],
+          { cwd, encoding: "utf8" },
+        );
+      run(root, "init", "-q", "--bare", "remote.git");
+      run(root, "init", "-q", "-b", "cs/work", work);
+      run(work, "commit", "-q", "--allow-empty", "-m", "first");
+      run(work, "remote", "add", "origin", NodePath.join(root, "remote.git"));
+      run(work, "push", "-q", "origin", "cs/work");
+      const oldHead = run(work, "rev-parse", "HEAD").trim();
+      const otherParentId = ThreadId.make("thread:mcp-pushed-past-other-parent");
+      const review = (id: string, parent: ThreadId) => ({
+        parentThreadId: parent,
+        taskId: NodeId.make(`node:${id}`),
+        childThreadId: ThreadId.make(`thread:${id}`),
+        head: oldHead,
+      });
+      const stale = review("mcp-pushed-past", parentThreadId);
+      // Same commit, but its parent is on a branch nobody pushed.
+      const elsewhere = review("mcp-pushed-past-elsewhere", otherParentId);
+      const stops: Array<{ readonly taskId: NodeId; readonly reason: string | undefined }> = [];
+      const stopped = yield* Deferred.make<void>();
+      const dependencies = Layer.mergeAll(
+        NodeServices.layer,
+        NodeCrypto.layer,
+        Layer.mock(ThreadManagementService.ThreadManagementService)({
+          listActiveReviewTasks: () => Effect.succeed([stale, elsewhere]),
+          getThreadShell: (threadId) =>
+            Effect.succeed({
+              ...liveThreadShell(threadId),
+              branch: threadId === parentThreadId ? "cs/work" : "cs/other",
+              worktreePath: work,
+            }),
+          cancelDelegatedTask: ({ taskId, command }) =>
+            Effect.sync(() => void stops.push({ taskId, reason: command.reason })).pipe(
+              Effect.andThen(Deferred.succeed(stopped, undefined)),
+            ),
+          stopDelegatedTasks: () => Effect.void,
+          getThreadRecords: () =>
+            Effect.succeed({ runs: [] } as unknown as OrchestrationV2ThreadProjection),
+        }),
+        ServerSettings.layerTest(),
+        providerRegistryLayer([]),
+        adapterRegistryLayer([]),
+        Layer.mock(ProjectService.ProjectService)({}),
+        Layer.mock(SecretRequests.SecretRequests)({}),
+        Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+        Layer.mock(CommandRunner.CommandRunner)({}),
+        Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+      );
+      const layer = layerOrchestratorServiceWithGit({
+        execute: ({ cwd, args }) =>
+          Effect.sync(() => {
+            try {
+              return { exitCode: 0, stdout: run(cwd, ...args), stderr: "" } as never;
+            } catch {
+              return { exitCode: 1, stdout: "", stderr: "" } as never;
+            }
+          }),
+      }).pipe(Layer.provide(dependencies));
+
+      yield* Effect.gen(function* () {
+        yield* OrchestratorMcpService.OrchestratorMcpService;
+        // Made and pushed from a shell: no server call, no newer review, no client watching.
+        run(work, "commit", "-q", "--allow-empty", "-m", "second");
+        run(work, "push", "-q", "origin", "cs/work");
+        yield* TestClock.adjust(PUSH_POLL_INTERVAL);
+        yield* Deferred.await(stopped);
+      }).pipe(Effect.provide(layer));
+
+      const newHead = run(work, "rev-parse", "HEAD").trim();
+      assert.deepStrictEqual(stops, [
+        {
+          taskId: stale.taskId,
+          reason: `Superseded: HEAD moved from ${oldHead.slice(0, 12)} to ${newHead.slice(0, 12)} when cs/work was pushed, so this review no longer answers for the branch.`,
+        },
+      ]);
+    }),
   );
 
   it.effect(
