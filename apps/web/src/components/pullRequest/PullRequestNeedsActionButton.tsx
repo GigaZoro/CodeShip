@@ -2,7 +2,7 @@ import { t } from "~/i18n";
 import { MessageSquareIcon, WrenchIcon } from "lucide-react";
 
 import { Button } from "../ui/button";
-import type { PullRequestActionState } from "./pullRequestViews";
+import { threadOwnsPrimaryAction, type PullRequestActionState } from "./pullRequestViews";
 
 /**
  * The header's primary control for the two needs-action states the header had no control for.
@@ -24,7 +24,7 @@ export function PullRequestNeedsActionButton({
   onFix: () => void;
   onOpenLinkedThread: () => void;
 }) {
-  if (state !== "failing-checks" && state !== "changes-requested") return null;
+  if (!threadOwnsPrimaryAction(state)) return null;
   const preparing = handoff === "findings";
   if (state === "changes-requested" && linkedThreadCount > 0) {
     return (

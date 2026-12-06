@@ -206,6 +206,7 @@ export function PullRequestPrimaryAction({
   pendingAction,
   perform,
   resolveConflicts,
+  demoted = false,
 }: {
   pullRequestKey: string;
   primaryAction: ReturnType<typeof resolvePullRequestPrimaryControl> | null;
@@ -219,8 +220,11 @@ export function PullRequestPrimaryAction({
   pendingAction: PullRequestAction | null;
   perform: PerformPullRequestAction;
   resolveConflicts: ReactNode;
+  /** Another control is the state's primary action, so this one must not look like it. */
+  demoted?: boolean;
 }) {
   const inlineConfirm = useInlineActionConfirm(pullRequestKey);
+  const variant = demoted ? "outline" : "default";
   const actionPending = pendingAction !== null;
   return (
     <>
@@ -245,7 +249,7 @@ export function PullRequestPrimaryAction({
             <span className="inline-flex shrink-0">
               <Button
                 size="xs"
-                variant="default"
+                variant={variant}
                 disabled={actionPending}
                 onClick={() => void perform("ready")}
                 aria-label={t("Ready for review")}
@@ -263,7 +267,7 @@ export function PullRequestPrimaryAction({
             <span className="inline-flex shrink-0">
               <Button
                 size="xs"
-                variant="default"
+                variant={variant}
                 disabled={actionPending}
                 aria-disabled={mergeBlockedReason !== null || undefined}
                 aria-description={mergeBlockedReason ?? undefined}
@@ -330,7 +334,7 @@ export function PullRequestPrimaryAction({
             <span className="inline-flex shrink-0">
               <Button
                 size="xs"
-                variant="default"
+                variant={variant}
                 disabled={actionPending}
                 aria-disabled={mergeBlockedReason !== null || undefined}
                 aria-description={mergeBlockedReason ?? undefined}

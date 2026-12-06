@@ -111,7 +111,7 @@ import {
 } from "./PullRequestDetailActions";
 import { PullRequestBaseBranch } from "./PullRequestBaseBranch";
 import { PullRequestNeedsActionButton } from "./PullRequestNeedsActionButton";
-import { pullRequestActionState } from "./pullRequestViews";
+import { pullRequestActionState, threadOwnsPrimaryAction } from "./pullRequestViews";
 import { PullRequestDetailCrumbs } from "./PullRequestDetailCrumbs";
 import { PullRequestTitleEditor } from "./PullRequestTitleEditor";
 import { PullRequestActivityUnavailableState } from "./PullRequestActivityUnavailableState";
@@ -1664,6 +1664,7 @@ export function PullRequestDetailPanel({
                 pendingAction={pendingAction}
                 perform={perform}
                 resolveConflicts={resolveConflictsControl}
+                demoted={threadOwnsPrimaryAction(needsActionState)}
               />
               {checkoutControl}
               <PullRequestActionsMenu

@@ -51,6 +51,16 @@ export function pullRequestActionState(
 }
 
 /**
+ * States whose primary action is a thread, not the header's merge controls; those controls then
+ * step back so the header shows one primary action.
+ */
+export function threadOwnsPrimaryAction(
+  state: PullRequestActionState | null,
+): state is "failing-checks" | "changes-requested" {
+  return state === "failing-checks" || state === "changes-requested";
+}
+
+/**
  * Reviewing is the open pull requests the host asked the viewer to review. The list already
  * carries that as `viewerReviewRequested`, the same signal as the Reviewing involvement filter,
  * so the two agree; the view only adds that finished pull requests no longer wait on a review.

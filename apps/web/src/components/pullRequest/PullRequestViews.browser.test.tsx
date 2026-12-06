@@ -4,9 +4,12 @@ import { describe, expect, it, vi } from "vite-plus/test";
 
 import { render } from "../../../test/render";
 import { pullRequestFilterChips } from "./pullRequestFilterChips";
+import { PullRequestPrimaryAction } from "./PullRequestDetailActions";
 import { PullRequestNeedsActionButton } from "./PullRequestNeedsActionButton";
+import { Button } from "../ui/button";
 import { PullRequestFilterChips, PullRequestViewTabs } from "./PullRequestViewTabs";
 import {
+  threadOwnsPrimaryAction,
   countPullRequestViews,
   DEFAULT_PULL_REQUEST_VIEW,
   filterPullRequestGroupsByView,
@@ -196,6 +199,49 @@ describe("PullRequestNeedsActionButton", () => {
     await expect
       .element(screen.getByRole("button", { name: "Fix checks in a thread" }))
       .toBeDisabled();
+  });
+
+  it("steps the merge control back where a thread owns the primary action", async () => {
+    const merge = (demoted: boolean) => (
+      <PullRequestPrimaryAction
+        pullRequestKey="owner/repo/7"
+        primaryAction="merge"
+        mergeBlockedReason={null}
+        autoMergeArmed={false}
+        armedAutoMergeLabel="Auto-merge enabled"
+        pendingAutoMergeLabel="Auto-merge (squash)"
+        selectedMergeMethod="squash"
+        selectedMergeMethodLabel="Squash and merge"
+        statePresentation={null}
+        pendingAction={null}
+        perform={vi.fn(async () => true)}
+        resolveConflicts={null}
+        demoted={demoted}
+      />
+    );
+    expect(
+      (["failing-checks", "changes-requested", "conflicts", "ready", null] as const).map(
+        threadOwnsPrimaryAction,
+      ),
+    ).toEqual([true, true, false, false, false]);
+    await using screen = await render(
+      <>
+        <div data-testid="demoted">{merge(true)}</div>
+        <div data-testid="primary">{merge(false)}</div>
+        <Button size="xs" variant="outline">
+          outline
+        </Button>
+        <Button size="xs" variant="default">
+          default
+        </Button>
+      </>,
+    );
+    const className = (testId: string) =>
+      screen.getByTestId(testId).getByRole("button").element().className;
+    const reference = (name: string) =>
+      screen.getByRole("button", { name, exact: true }).element().className;
+    expect(className("demoted")).toBe(reference("outline"));
+    expect(className("primary")).toBe(reference("default"));
   });
 
   it("leaves conflicts and merging to the header's own controls", async () => {
