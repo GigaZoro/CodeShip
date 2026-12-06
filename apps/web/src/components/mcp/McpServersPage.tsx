@@ -38,7 +38,11 @@ import {
   useCompareMachines,
   useShowIdentical,
 } from "../extensions/DifferencesControls";
-import { differenceCounts, differencesOnlyActive } from "../extensions/compareItems";
+import {
+  differenceCounts,
+  differencesOnlyActive,
+  peerCopiesByKey,
+} from "../extensions/compareItems";
 import type { McpFocus } from "../extensions/extensionsSearch";
 import { peerTargets, type PeerTarget } from "../extensions/peerTargets";
 import { usePeerReads } from "../extensions/usePeerReads";
@@ -1054,9 +1058,14 @@ function ProviderMcpSection(props: {
   const result = servers.data;
   const matching = result?.servers.filter((server) => matchesFilter(server, needle)) ?? [];
   const comparison = result === null ? null : compareMcpServers(result.servers, peerServers);
-  // Counted over what the search leaves, so the count is what narrowing to differences shows.
+  // Counted over what the search leaves, so the count is what narrowing to differences shows. A
+  // peer-only server is listed when any machine's copy passes the filter its own servers pass.
+  const peerCopies = peerCopiesByKey(
+    peerServers.map((peer) => ({ label: peer.label, items: peer.servers })),
+    (server) => server.name,
+  );
   const elsewhere = (comparison?.onlyElsewhere ?? []).filter((entry) =>
-    entry.name.toLowerCase().includes(needle),
+    peerCopies.get(entry.name)?.some((copy) => matchesFilter(copy, needle)),
   );
   const { differing, identical } = differenceCounts({
     byKey: comparison?.byName ?? new Map(),

@@ -4,6 +4,7 @@ import {
   compareItems,
   differenceCounts,
   differencesOnlyActive,
+  peerCopiesByKey,
   tallyDifferences,
 } from "./compareItems";
 
@@ -123,5 +124,21 @@ describe("tallyDifferences", () => {
         identical: ["b", "c", "c"],
       }),
     ).toEqual({ differing: 2, identical: 1 });
+  });
+});
+
+describe("peerCopiesByKey", () => {
+  it("keeps every answered machine's copy of an item, in peer order", () => {
+    const copies = peerCopiesByKey(
+      [
+        { label: "Mac", items: [item("a", "1"), item("b")] },
+        { label: "Down", items: null },
+        { label: "PC", items: [item("a", "2")] },
+      ],
+      rule.key,
+    );
+    expect(copies.get("a")).toEqual([item("a", "1"), item("a", "2")]);
+    expect(copies.get("b")).toEqual([item("b")]);
+    expect(copies.size).toBe(2);
   });
 });

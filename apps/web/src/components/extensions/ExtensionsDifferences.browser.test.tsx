@@ -8,7 +8,8 @@ import {
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { Atom } from "effect/reactivity";
-import { useState } from "react";
+import { useState, useSyncExternalStore } from "react";
+import { revalidateOnMount } from "@t3tools/client-runtime/state/runtime";
 import { expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
 
@@ -24,6 +25,7 @@ import type { SidebarMachine } from "../sidebar/SidebarFolderHeader";
 type Inventory = ReadonlyArray<ProviderMcpServer> | ReadonlyArray<ProviderPlugin> | "fails";
 
 const LOCAL = "mac";
+const STALE_AFTER_MS = 60_000;
 
 class MachineUnreachable extends Schema.TaggedError<MachineUnreachable>()(
   "MachineUnreachable",
@@ -48,9 +50,21 @@ const state = vi.hoisted(() => ({
   /** Reads of other machines running right now, and the most there have been at once. */
   peerReadsInFlight: 0,
   peerReadsMax: 0,
+  /** What this machine's own whole-inventory read does: answer, wait forever, or fail. */
+  localInventory: "answers" as "answers" | "waits" | "fails",
+  listeners: new Set<() => void>(),
 }));
 
-vi.mock("../sidebar/useSidebarMachines", () => ({ useSidebarMachines: () => state.machines }));
+vi.mock("../sidebar/useSidebarMachines", () => ({
+  useSidebarMachines: () =>
+    useSyncExternalStore(
+      (listener) => {
+        state.listeners.add(listener);
+        return () => state.listeners.delete(listener);
+      },
+      () => state.machines,
+    ),
+}));
 vi.mock("../../hooks/useEnvironmentProviderEntries", () => ({
   useEnvironmentProviderEntries: () => state.entries,
 }));
@@ -74,15 +88,22 @@ vi.mock(import("../../state/server"), async (original) => {
       .every((term) => haystack.includes(term));
   };
   // One atom per request, as the real family keeps, so a render does not start a new read.
-  const answer = (kind: "mcp" | "plugins", environmentId: string, query: string) => {
+  const answer = (kind: "mcp" | "plugins", environmentId: string, query: string, limit: number) => {
     const key = `${kind}:${environmentId}:${query}`;
-    const known = state.atoms.get(key);
+    const atomKey = `${key}:${limit}`;
+    const known = state.atoms.get(atomKey);
     if (known) return known as never;
     const inventory = state[kind].get(environmentId);
     const isPeer = environmentId !== LOCAL;
-    const atom = Atom.make(
+    // The page reads its own whole inventory with `limit: 1`, apart from the list it shows.
+    const isLocalInventory = !isPeer && kind === "plugins" && limit === 1;
+    const base = Atom.make(
       Effect.gen(function* () {
         state.requested.push(key);
+        if (isLocalInventory && state.localInventory === "waits") return yield* Effect.never;
+        if (isLocalInventory && state.localInventory === "fails") {
+          return yield* new MachineUnreachable();
+        }
         if (isPeer) {
           state.peerReadsInFlight += 1;
           state.peerReadsMax = Math.max(state.peerReadsMax, state.peerReadsInFlight);
@@ -117,7 +138,9 @@ vi.mock(import("../../state/server"), async (original) => {
         } satisfies ProviderPluginsListResult;
       }),
     );
-    state.atoms.set(key, atom);
+    // Like the real family: the answer outlives its readers, and a stale one refreshes on mount.
+    const atom = base.pipe(Atom.keepAlive, revalidateOnMount(STALE_AFTER_MS));
+    state.atoms.set(atomKey, atom);
     return atom as never;
   };
   return {
@@ -125,9 +148,12 @@ vi.mock(import("../../state/server"), async (original) => {
     serverEnvironment: {
       ...actual.serverEnvironment,
       providerMcpServers: ((args: { environmentId: string }) =>
-        answer("mcp", args.environmentId, "")) as never,
-      providerPlugins: ((args: { environmentId: string; input: { query: string } }) =>
-        answer("plugins", args.environmentId, args.input.query)) as never,
+        answer("mcp", args.environmentId, "", 0)) as never,
+      providerPlugins: ((args: {
+        environmentId: string;
+        input: { query: string; limit?: number };
+      }) =>
+        answer("plugins", args.environmentId, args.input.query, args.input.limit ?? 0)) as never,
     },
   };
 });
@@ -176,17 +202,28 @@ async function freshProfile(input: {
   readonly machines: Readonly<Record<string, Inventory>>;
   /** Peer reads wait for `settlePeerReads` instead of answering at once. */
   readonly gated?: boolean;
+  /** What this machine's own whole-inventory read does; it answers by default. */
+  readonly localInventory?: typeof state.localInventory;
 }) {
   await page.viewport(1024, 768);
   localStorage.clear();
   state.requested = [];
   state.atoms = new Map();
-  state.mcp = new Map();
-  state.plugins = new Map();
   state.gated = input.gated ?? false;
+  state.localInventory = input.localInventory ?? "answers";
   state.pending = [];
   state.peerReadsInFlight = 0;
   state.peerReadsMax = 0;
+  setMachines(input);
+}
+
+/** Replaces the fleet, as a machine joining or leaving does, without touching what is running. */
+function setMachines(input: {
+  readonly kind: "mcp" | "plugins";
+  readonly machines: Readonly<Record<string, Inventory>>;
+}) {
+  state.mcp = new Map();
+  state.plugins = new Map();
   const labels = Object.keys(input.machines);
   for (const label of labels) state[input.kind].set(label.toLowerCase(), input.machines[label]!);
   state.machines = labels.map((label) => ({
@@ -202,6 +239,7 @@ async function freshProfile(input: {
     environmentId: EnvironmentId.make(label.toLowerCase()),
     entries: [entry],
   }));
+  for (const listener of state.listeners) listener();
 }
 
 /** Lets the oldest `count` waiting peer reads answer, once that many are waiting. */
@@ -389,4 +427,153 @@ it("Plugins keeps its Differences control while the other machines are still bei
   await expect
     .element(page.getByText("30 identical hidden. Same on all 7 machines."))
     .toBeVisible();
+});
+
+const peersNamed = (from: number, to: number, inventory: Inventory) =>
+  Object.fromEntries(
+    Array.from({ length: to - from + 1 }, (_, index) => [`Peer ${from + index}`, inventory]),
+  );
+
+it("MCP starts the next peer as soon as a read fails, never more than 4 at once", async () => {
+  const common = shared(server) as ProviderMcpServer[];
+  await freshProfile({
+    kind: "mcp",
+    gated: true,
+    machines: { Mac: common, ...peersNamed(1, 4, "fails"), ...peersNamed(5, 6, common) },
+  });
+  await using _screen = await render(<Harness tab="mcp" />);
+
+  await settlePeerReads(4);
+  // The four failures free their slots, so the fifth and sixth start.
+  await expect.poll(() => state.pending.length).toBe(2);
+  expect(state.peerReadsMax).toBe(4);
+  settleAllPeerReads();
+  await expect.element(page.getByRole("status")).toBeEmptyDOMElement();
+  expect(state.peerReadsMax).toBe(4);
+});
+
+it("MCP keeps a stale cached peer's refresh inside the 4 reads at once", async () => {
+  const common = shared(server) as ProviderMcpServer[];
+  await freshProfile({
+    kind: "mcp",
+    machines: { Mac: common, ...peersNamed(1, 10, common) },
+  });
+  const first = await render(<Harness tab="mcp" />);
+  await expect.poll(() => peerReads()).toHaveLength(10);
+  await expect.element(page.getByRole("status")).toBeEmptyDOMElement();
+  await first.unmount();
+  await first[Symbol.asyncDispose]();
+
+  // A minute later every peer's cached answer is stale and refreshes in the background.
+  const realNow = Date.now.bind(Date);
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => realNow() + 2 * STALE_AFTER_MS);
+  try {
+    state.gated = true;
+    state.peerReadsMax = 0;
+    await using _again = await render(<Harness tab="mcp" />);
+    await expect.poll(() => state.pending.length).toBe(4);
+    await settlePeerReads(1);
+    await expect.poll(() => state.pending.length).toBe(4);
+    expect(state.peerReadsMax).toBe(4);
+    settleAllPeerReads();
+    await expect.element(page.getByRole("status")).toBeEmptyDOMElement();
+    expect(state.peerReadsMax).toBe(4);
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+it("MCP counts reads still running from the old peer list when the peers change", async () => {
+  const common = shared(server) as ProviderMcpServer[];
+  await freshProfile({
+    kind: "mcp",
+    gated: true,
+    machines: { Mac: common, ...peersNamed(1, 10, common) },
+  });
+  await using _screen = await render(<Harness tab="mcp" />);
+  await expect.poll(() => state.pending.length).toBe(4);
+
+  setMachines({ kind: "mcp", machines: { Mac: common, ...peersNamed(11, 20, common) } });
+  // The four old reads still run, so no new peer starts until one of them settles.
+  await settlePeerReads(1);
+  await expect.poll(() => state.pending.length).toBe(4);
+  expect(state.peerReadsMax).toBe(4);
+  settleAllPeerReads();
+  await expect.element(page.getByRole("status")).toBeEmptyDOMElement();
+  expect(state.peerReadsMax).toBe(4);
+});
+
+it("Plugins claims no difference while this machine's own inventory is still being read", async () => {
+  const common = shared(plugin) as ProviderPlugin[];
+  await freshProfile({
+    kind: "plugins",
+    localInventory: "waits",
+    machines: { Mac: common, PC: [...common, plugin("beta-tools")] },
+  });
+  await using screen = await render(<Harness tab="plugins" />);
+
+  await expect
+    .element(page.getByRole("status"))
+    .toHaveTextContent("Compared with 0 of 1 machines…");
+  expect(peerReads()).toEqual(["plugins:pc:"]);
+  expect(screen.container.textContent).not.toContain("Missing here");
+  expect(screen.container.textContent).not.toContain("Differences only");
+});
+
+it("Plugins says it could not read this machine, and claims no difference, when its inventory fails", async () => {
+  const common = shared(plugin) as ProviderPlugin[];
+  await freshProfile({
+    kind: "plugins",
+    localInventory: "fails",
+    machines: { Mac: common, PC: [...common, plugin("beta-tools")] },
+  });
+  await using screen = await render(<Harness tab="plugins" />);
+
+  await expect.element(page.getByText("Could not read this machine to compare.")).toBeVisible();
+  expect(screen.container.textContent).not.toContain("Missing here");
+  expect(screen.container.textContent).not.toContain("Differences only");
+  await expect.element(page.getByRole("status")).toBeEmptyDOMElement();
+  expect(await axeViolations(screen.container)).toEqual([]);
+});
+
+it("Plugins matches a peer-only plugin against every peer's copy, whichever peer is listed last", async () => {
+  const common = shared(plugin) as ProviderPlugin[];
+  const beta = plugin("beta-tools");
+  const gamma = plugin("gamma-tools");
+  const delta = plugin("delta-tools");
+  const described = (item: ProviderPlugin) => ({ ...item, description: "Fast linting" });
+  // The two peers are each other's mirror: one has the description on beta, the other on gamma, so
+  // whichever peer is read last has a copy the search misses for one of them.
+  await freshProfile({
+    kind: "plugins",
+    machines: {
+      Mac: common,
+      Laptop: [...common, described(beta), gamma, delta],
+      PC: [...common, beta, described(gamma), delta],
+    },
+  });
+  await using screen = await render(<Harness tab="plugins" />);
+  await expect.element(page.getByText("Missing here:", { exact: false })).toBeVisible();
+
+  await page.getByRole("searchbox").fill("linting");
+  // Delta matches nowhere, so its line going away is what shows the search has been applied.
+  await expect.poll(() => screen.container.textContent).not.toContain("delta-tools");
+  expect(screen.container.textContent).toMatch(/beta-tools@market \(on (Laptop, PC|PC, Laptop)\)/);
+  expect(screen.container.textContent).toMatch(/gamma-tools@market \(on (Laptop, PC|PC, Laptop)\)/);
+});
+
+it("MCP finds a server only a peer has by its target, as it does for this machine's own servers", async () => {
+  const common = shared(server) as ProviderMcpServer[];
+  await freshProfile({
+    kind: "mcp",
+    machines: {
+      Mac: common,
+      PC: [...common, { ...server("beta-search"), target: "https://search.internal/mcp" }],
+    },
+  });
+  await using _screen = await render(<Harness tab="mcp" />);
+  await expect.element(page.getByText("Missing here: beta-search (on PC)")).toBeVisible();
+
+  await page.getByRole("searchbox").fill("search.internal");
+  await expect.element(page.getByText("Missing here: beta-search (on PC)")).toBeVisible();
 });

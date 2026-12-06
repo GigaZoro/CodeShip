@@ -643,6 +643,7 @@ const isStale = (result: AsyncResult.AsyncResult<unknown, unknown>, staleTimeMs:
  * Stale-while-revalidate on every mount. `Atom.swr` checks only when its node builds, which an idle
  * TTL skips on a remount; this layer has no TTL (a transform drops it) while `self` keeps the cache.
  * It reads `self` as a dependency, not a subscription, so `self` goes idle with its last reader.
+ * A stale answer is published as `waiting` from the start, because its refresh is already queued.
  */
 export const revalidateOnMount =
   (staleTimeMs: number) =>
@@ -653,7 +654,8 @@ export const revalidateOnMount =
       self,
       (get) => {
         const current = get(self);
-        if (Option.isNone(get.self()) && isStale(current, staleTimeMs)) {
+        const revalidating = Option.isNone(get.self()) && isStale(current, staleTimeMs);
+        if (revalidating) {
           let active = true;
           get.addFinalizer(() => {
             active = false;
@@ -664,7 +666,9 @@ export const revalidateOnMount =
             if (active && isStale(get.once(self), staleTimeMs)) get.refresh(self);
           }, 0);
         }
-        return current;
+        // A refresh is queued, so the cached answer is already "refreshing": a reader that waits for
+        // `waiting` to clear (the peer reads' slot count) never sees it as settled in between.
+        return revalidating ? AsyncResult.waiting(current) : current;
       },
       { initialValueTarget: self },
     );

@@ -5965,6 +5965,8 @@ const catalog: MessageCatalog = {
     "Не вдалося прочитати токен ThreadPage з провайдера секретів. Перевірте його в налаштуваннях.",
   "Could not read the workflow files": "Не вдалося прочитати файли робочих процесів",
   "Could not read this file.": "Не вдалося прочитати цей файл.",
+  "Could not read this machine to compare.":
+    "Не вдалося прочитати дані цього комп’ютера для порівняння.",
   "Could not read this thread through {via}": "Не вдалося прочитати цей чат через {via}",
   "Could not rebase the stack": "Не вдалося виконати rebase стека",
   "Could not receive ChatGPT sign-in on this computer. Try again or paste the redirect URL.":

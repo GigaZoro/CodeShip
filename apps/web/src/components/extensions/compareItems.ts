@@ -76,6 +76,24 @@ export function compareItems<Item>(
   };
 }
 
+/**
+ * Every answered machine's copy of each item, by key. A page's own filter matches against all of
+ * them, so whether a peer-only item is listed never depends on which machine is read last.
+ */
+export function peerCopiesByKey<Item>(
+  peers: ReadonlyArray<PeerItems<Item>>,
+  key: (item: Item) => string,
+): ReadonlyMap<string, ReadonlyArray<Item>> {
+  const copies = new Map<string, Array<Item>>();
+  for (const item of peers.flatMap((peer) => peer.items ?? [])) {
+    const itemKey = key(item);
+    const known = copies.get(itemKey);
+    if (known) known.push(item);
+    else copies.set(itemKey, [item]);
+  }
+  return copies;
+}
+
 export interface DifferenceCounts {
   /** Distinct keys that differ on some machine, counting items only another machine has. */
   readonly differing: number;

@@ -22,6 +22,7 @@ import {
   type ItemComparison,
   type ItemDifference,
   type PeerItems,
+  peerCopiesByKey,
 } from "../extensions/compareItems";
 import {
   CompareMachinesToggle,
@@ -339,19 +340,18 @@ function ProviderPluginsPanel(props: {
     };
   });
   const everyInstalled = result === null ? [] : uniquePluginsById(result.installed);
-  const comparison = comparePlugins(
-    inventory.data === null ? [] : inventory.data.installed,
-    peerPlugins,
-  );
+  // Nothing is compared until this machine's whole inventory has been read: an inventory still
+  // pending or failed is unknown, not empty, and would call every plugin here "missing".
+  const localInstalled = inventory.isSuccess ? (inventory.data?.installed ?? null) : null;
+  const comparablePeers = localInstalled === null ? [] : peerPlugins;
+  const comparison = comparePlugins(localInstalled ?? [], comparablePeers);
   // The search narrows what is listed, never what is compared: counts and the "Missing here"
-  // line cover the plugins the search leaves, as the rows do.
-  const peerPluginsById = new Map(
-    peerPlugins.flatMap((peer) => peer.items ?? []).map((plugin) => [plugin.id, plugin]),
+  // line cover the plugins the search leaves, as the rows do. A peer-only plugin is listed when
+  // any machine's copy matches.
+  const peerCopies = peerCopiesByKey(comparablePeers, (plugin) => plugin.id);
+  const elsewhere = comparison.onlyElsewhere.filter((entry) =>
+    peerCopies.get(entry.key)?.some((copy) => matchesPluginSearch(copy, query)),
   );
-  const elsewhere = comparison.onlyElsewhere.filter((entry) => {
-    const there = peerPluginsById.get(entry.key);
-    return there !== undefined && matchesPluginSearch(there, query);
-  });
   const { differing, identical } = differenceCounts({
     byKey: comparison.byKey,
     localKeys: everyInstalled.map((plugin) => plugin.id),
@@ -362,7 +362,12 @@ function ProviderPluginsPanel(props: {
     ? everyInstalled.filter((plugin) => comparison.byKey.has(plugin.id))
     : everyInstalled;
   const notCompared = peerPlugins.filter((peer) => peer.failed).map((peer) => peer.label);
-  const comparedMachines = peerPlugins.filter((peer) => peer.items !== null).length + 1;
+  const comparedMachines = comparablePeers.filter((peer) => peer.items !== null).length + 1;
+  const localUnreadable = inventory.error !== null && props.peers.length > 0;
+  // While this machine is unread nothing has been compared yet; once it has failed there is no
+  // comparison left to wait for, and the failure line says so.
+  const comparedSoFar =
+    localInstalled !== null ? peerReads.settled : localUnreadable ? peerReads.total : 0;
   const marketplaceLabels = new Map(
     (result?.marketplaces ?? []).map((marketplace) => [
       marketplace.name,
@@ -629,7 +634,7 @@ function ProviderPluginsPanel(props: {
                       })}
                 </span>
               </h2>
-              <PeerProgress settled={peerReads.settled} total={peerReads.total} />
+              <PeerProgress settled={comparedSoFar} total={peerReads.total} />
               {comparedMachines > 1 ? (
                 <span className="ml-auto">
                   <DifferencesOnlyToggle
@@ -681,6 +686,11 @@ function ProviderPluginsPanel(props: {
                     )
                     .join(", "),
                 })}
+              </p>
+            ) : null}
+            {localUnreadable ? (
+              <p className="text-muted-foreground text-xs">
+                {t("Could not read this machine to compare.")}
               </p>
             ) : null}
             {notCompared.length > 0 ? (

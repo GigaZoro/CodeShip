@@ -23,11 +23,64 @@ export interface PeerReads<A> {
 const isSettled = (read: PeerRead<unknown> | null) =>
   read !== null && read._tag !== "Initial" && !read.waiting;
 
+interface ReadSlot {
+  held: boolean;
+  unsubscribe: () => void;
+}
+
 /**
- * Reads every peer with at most MAX_PEER_READS_IN_FLIGHT in flight: the next peer's read starts
- * as an earlier one settles. `readFor` must be a stable function, and an atom is only subscribed
- * once its turn comes, which is what starts the read. Every read stays subscribed until the peers
- * change or the page unmounts, so answers stay on screen as later ones arrive.
+ * One in-flight count for the page's whole life: changing the peers must not start a fresh
+ * allowance while the old list's reads still run. Those linger, subscribed, until they settle.
+ */
+class ReadSlots {
+  private inFlight = 0;
+  private wake: () => void = () => {};
+  private readonly lingering = new Set<ReadSlot>();
+
+  hasRoom() {
+    return this.inFlight < MAX_PEER_READS_IN_FLIGHT;
+  }
+
+  /** The queue to start when a slot frees: the current peer list's. */
+  startQueueWith(wake: () => void) {
+    this.wake = wake;
+  }
+
+  acquire(): ReadSlot {
+    this.inFlight += 1;
+    return { held: true, unsubscribe: () => {} };
+  }
+
+  release(slot: ReadSlot, retired: boolean) {
+    if (!slot.held) return;
+    slot.held = false;
+    this.inFlight -= 1;
+    if (retired) {
+      this.lingering.delete(slot);
+      slot.unsubscribe();
+    }
+    this.wake();
+  }
+
+  /** A peer list ended: settled reads unsubscribe now, the others when they settle. */
+  retire(slots: ReadonlyArray<ReadSlot>) {
+    for (const slot of slots) {
+      if (slot.held) this.lingering.add(slot);
+      else slot.unsubscribe();
+    }
+  }
+
+  /** The page unmounted: every read still running is let go. */
+  dispose() {
+    this.wake = () => {};
+    for (const slot of this.lingering) this.release(slot, true);
+  }
+}
+
+/**
+ * Reads every peer with at most MAX_PEER_READS_IN_FLIGHT in flight; the next starts when one
+ * settles (an answer and no refresh running). `readFor` must be stable: subscribing starts a
+ * read. Answers stay subscribed until the peers change or the page unmounts.
  */
 export function usePeerReads<A>(
   peers: ReadonlyArray<PeerTarget>,
@@ -35,6 +88,7 @@ export function usePeerReads<A>(
 ): PeerReads<A> {
   const registry = useContext(RegistryContext);
   const key = encodePeerTargets(peers);
+  const [slots] = useState(() => new ReadSlots());
   const [state, setState] = useState<{
     readonly key: string;
     readonly reads: ReadonlyArray<PeerRead<A> | null>;
@@ -44,40 +98,37 @@ export function usePeerReads<A>(
   useEffect(() => {
     const targets = decodePeerTargets(key);
     const reads: Array<PeerRead<A> | null> = targets.map(() => null);
-    const unsubscribes: Array<() => void> = [];
+    const started: Array<ReadSlot> = [];
     let next = 0;
-    let inFlight = 0;
     let active = true;
     const startMore = () => {
       if (!active) return;
-      while (inFlight < MAX_PEER_READS_IN_FLIGHT && next < targets.length) {
+      while (slots.hasRoom() && next < targets.length) {
         const index = next++;
-        const target = targets[index]!;
-        inFlight += 1;
-        let finished = false;
-        unsubscribes.push(
-          registry.subscribe(
-            readFor(target),
-            (read) => {
-              reads[index] = read;
-              if (active) setState({ key, reads: [...reads] });
-              if (!finished && isSettled(read)) {
-                finished = true;
-                inFlight -= 1;
-                startMore();
-              }
-            },
-            { immediate: true },
-          ),
+        const slot = slots.acquire();
+        started.push(slot);
+        slot.unsubscribe = registry.subscribe(
+          readFor(targets[index]!),
+          (read) => {
+            reads[index] = read;
+            if (active) setState({ key, reads: [...reads] });
+            if (isSettled(read)) slots.release(slot, !active);
+          },
+          { immediate: true },
         );
       }
     };
+    slots.startQueueWith(startMore);
     startMore();
     return () => {
       active = false;
-      for (const unsubscribe of unsubscribes) unsubscribe();
+      slots.retire(started);
     };
-  }, [registry, key, readFor]);
+  }, [registry, slots, key, readFor]);
+
+  // After the reads' effect, so on unmount its cleanup has already handed over what still runs.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- releases the registry subscriptions of reads still running when the page unmounts
+  useEffect(() => () => slots.dispose(), [slots]);
 
   const reads = state.key === key ? state.reads : [];
   const padded = peers.map((_, index) => reads[index] ?? null);

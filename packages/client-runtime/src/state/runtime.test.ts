@@ -70,6 +70,7 @@ import {
   environmentSessionGenerationAtom,
   runAtomCommand,
   executeAtomQuery,
+  revalidateOnMount,
   type QueryAnswerHandler,
 } from "./runtime.ts";
 
@@ -698,6 +699,29 @@ describe("finite environment subscription lifecycle", () => {
 });
 
 describe("environment query lifecycle", () => {
+  it.effect(
+    "publishes a stale cached answer as waiting from the moment its refresh is queued",
+    () =>
+      Effect.gen(function* () {
+        let runs = 0;
+        const cache = Atom.make(Effect.sync(() => (runs += 1))).pipe(Atom.keepAlive);
+        const atom = revalidateOnMount(0)(cache);
+        const registry = AtomRegistry.make();
+        yield* Effect.addFinalizer(() => Effect.sync(() => registry.dispose()));
+        registry.mount(cache);
+        expect(registry.get(cache)).toMatchObject({ _tag: "Success", value: 1 });
+
+        const unmount = registry.mount(atom);
+        // The refresh runs from a scheduled task; until it starts the cached answer is not settled.
+        expect(registry.get(atom)).toMatchObject({ _tag: "Success", value: 1, waiting: true });
+        yield* Effect.callback<void>((resume) => {
+          registry.schedulerAsync.makeDispatcher().scheduleTask(() => resume(Effect.void), 0);
+        });
+        expect(registry.get(atom)).toMatchObject({ _tag: "Success", value: 2, waiting: false });
+        unmount();
+      }),
+  );
+
   it.effect("settles a timed out request and retains its previous answer", () =>
     Effect.scoped(
       Effect.gen(function* () {
