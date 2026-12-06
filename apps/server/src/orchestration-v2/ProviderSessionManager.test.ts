@@ -6937,6 +6937,75 @@ it.effect(
     }),
 );
 
+// A detach whose unload timed out leaves the previous account's process holding Codex's writer
+// lock, and the next account's resume is refused until that process lets go.
+it.effect(
+  "ProviderSessionManagerV2 releases a provider thread from other sessions that do not serve it",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      yield* Effect.gen(function* () {
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("release-elsewhere-target");
+        const otherThreadId = ThreadId.make("release-elsewhere-other");
+        const previousSessionId = yield* idAllocator.allocate.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+          threadId: otherThreadId,
+        });
+        const currentSessionId = yield* idAllocator.allocate.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+        });
+        yield* eventSink.write({
+          events: [
+            yield* makeThreadCreatedEvent({ idAllocator, threadId, now }),
+            yield* makeThreadCreatedEvent({ idAllocator, threadId: otherThreadId, now }),
+          ],
+        });
+        yield* manager.open({
+          threadId: otherThreadId,
+          providerSessionId: previousSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        yield* manager.open({
+          threadId,
+          providerSessionId: currentSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = makeProviderThread({
+          idAllocator,
+          threadId,
+          providerSessionId: currentSessionId,
+          nativeThreadId: "native-held",
+          now,
+        });
+
+        const released = yield* manager.releaseProviderThreadElsewhere({
+          providerSessionId: currentSessionId,
+          threadId,
+          providerThread,
+        });
+        // The previous session serves otherThreadId, so a thread it serves stays loaded there.
+        const servedElsewhere = yield* manager.releaseProviderThreadElsewhere({
+          providerSessionId: currentSessionId,
+          threadId: otherThreadId,
+          providerThread,
+        });
+
+        assert.isTrue(released);
+        assert.isFalse(servedElsewhere);
+        const { unloadedNativeThreadIds, releaseAwaitedNativeThreadIds } = yield* Ref.get(state);
+        assert.deepEqual(unloadedNativeThreadIds, ["native-held"]);
+        assert.deepEqual(releaseAwaitedNativeThreadIds, ["native-held"]);
+      }).pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 1000 })), Effect.scoped);
+    }),
+);
+
 it.effect.each([
   { keptOpen: true, archive: "succeeds" },
   { keptOpen: false, archive: "succeeds" },

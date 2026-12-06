@@ -4064,25 +4064,38 @@ export const layer: Layer.Layer<
                       item.failure.message.startsWith(RESUME_TIMEOUT_MESSAGE_PREFIX),
                   ).length;
                   const loadPerCpu = yield* yield* HostLoadPerCpu;
-                  return yield* session
-                    .resumeThread({
-                      ...expectedExecutionProfile,
-                      providerThread: activeProviderThread,
-                      threadId: projection.thread.id,
-                      modelSelection: activeRun.modelSelection,
-                      runtimePolicy: activeRuntimePolicy,
-                      importedNativeSession,
-                    })
-                    .pipe(
-                      withStartStepTimeout(
-                        RESUME_STEP,
-                        resumeTimeoutMinutes({
-                          transcriptBytes,
-                          priorTimeouts,
-                          loadPerCpu,
-                        }),
-                      ),
-                    );
+                  const resume = session.resumeThread({
+                    ...expectedExecutionProfile,
+                    providerThread: activeProviderThread,
+                    threadId: projection.thread.id,
+                    modelSelection: activeRun.modelSelection,
+                    runtimePolicy: activeRuntimePolicy,
+                    importedNativeSession,
+                  });
+                  // This server's session on another account can still hold the writer lock, as
+                  // after a usage-limit failover, so it is asked to let go before one retry.
+                  return yield* resume.pipe(
+                    Effect.catchTags({
+                      ProviderAdapterThreadInUseError: (inUse) =>
+                        providerSessions
+                          .releaseProviderThreadElsewhere({
+                            providerSessionId: session.providerSessionId,
+                            threadId: projection.thread.id,
+                            providerThread: activeProviderThread,
+                          })
+                          .pipe(
+                            Effect.flatMap((released) => (released ? resume : Effect.fail(inUse))),
+                          ),
+                    }),
+                    withStartStepTimeout(
+                      RESUME_STEP,
+                      resumeTimeoutMinutes({
+                        transcriptBytes,
+                        priorTimeouts,
+                        loadPerCpu,
+                      }),
+                    ),
+                  );
                 }),
           );
           if (resumed._tag === "Success") {

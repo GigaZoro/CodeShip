@@ -352,6 +352,17 @@ export interface ProviderSessionManagerV2Shape {
     readonly modelSelection: ModelSelection;
     readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
   }) => Effect.Effect<void>;
+  /**
+   * Unloads the provider thread from this server's other live sessions of its driver that serve
+   * no turn of the thread, waiting for each process to let go. Codex accounts share one sessions
+   * folder, so a process left holding the thread keeps its writer lock against every other
+   * account. Succeeds with whether any session finished the unload.
+   */
+  readonly releaseProviderThreadElsewhere: (input: {
+    readonly providerSessionId: ProviderSessionId;
+    readonly threadId: ThreadId;
+    readonly providerThread: OrchestrationV2ProviderThread;
+  }) => Effect.Effect<boolean>;
   /** The thread's latest predicted next prompt, then each replacement. */
   readonly subscribePromptSuggestion: (
     threadId: ThreadId,
@@ -753,6 +764,51 @@ export const layerWithOptions = (
         readonly providerSessionId: ProviderSessionId;
         readonly threadId: ThreadId;
       }) => `${input.providerSessionId}\u0000${input.threadId}`;
+      /**
+       * Unloads a thread the session no longer serves and waits for its process to let go, so the
+       * thread's next turn can start on another process. Under the owner's attachment lock, an
+       * attached turn keeps its thread loaded and a later attach waits. Succeeds with whether the
+       * unload finished.
+       */
+      const unloadUnservedThread = (input: {
+        readonly key: string;
+        readonly runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime;
+        readonly ownerThreadId: ThreadId;
+        readonly providerThread: OrchestrationV2ProviderThread;
+        readonly failureEvent: string;
+      }) =>
+        threadAttachment.withLock(
+          threadAttachmentKey({
+            providerSessionId: input.runtime.providerSessionId,
+            threadId: input.ownerThreadId,
+          }),
+          Effect.gen(function* () {
+            const entry = (yield* Ref.get(sessions)).get(input.key);
+            const unloadThread = entry?.exposedRuntime.unloadThread;
+            if (
+              entry?.runtime !== input.runtime ||
+              entry.attachedThreadIds.has(input.ownerThreadId) ||
+              unloadThread === undefined
+            ) {
+              return false;
+            }
+            return yield* unloadThread({
+              providerThread: input.providerThread,
+              awaitRelease: true,
+            }).pipe(
+              Effect.timeout(UNLOAD_THREAD_TIMEOUT_MS),
+              Effect.as(true),
+              Effect.catchCause((cause) =>
+                Effect.logWarning(input.failureEvent, {
+                  providerSessionId: input.runtime.providerSessionId,
+                  threadId: input.ownerThreadId,
+                  providerThreadId: input.providerThread.id,
+                  cause,
+                }).pipe(Effect.as(false)),
+              ),
+            );
+          }),
+        );
       const idleTimeoutFor = (runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime) =>
         Math.max(
           1,
@@ -4765,40 +4821,21 @@ export const layerWithOptions = (
               });
               return;
             }
-            const unloadThread = detached.value.exposedRuntime.unloadThread;
-            if (detached.value.supportsMultipleProviderThreads && unloadThread !== undefined) {
-              // The projection includes native children owned by other app threads;
-              // lock each owner so an attached child stays loaded and later attaches wait.
+            if (
+              detached.value.supportsMultipleProviderThreads &&
+              detached.value.exposedRuntime.unloadThread !== undefined
+            ) {
+              // The projection includes native children owned by other app threads; each is
+              // unloaded under its owner's lock so an attached child stays loaded.
               for (const providerThread of detachedProviderThreads) {
                 if (providerThread.nativeThreadRef === null) continue;
-                const ownerThreadId = providerThread.appThreadId ?? input.threadId;
-                yield* threadAttachment.withLock(
-                  threadAttachmentKey({
-                    providerSessionId: input.providerSessionId,
-                    threadId: ownerThreadId,
-                  }),
-                  Effect.gen(function* () {
-                    const entry = (yield* Ref.get(sessions)).get(key);
-                    if (
-                      entry?.runtime !== detached.value.runtime ||
-                      entry.attachedThreadIds.has(ownerThreadId)
-                    ) {
-                      return;
-                    }
-                    // The thread's next turn may start on another process once this returns.
-                    yield* unloadThread({ providerThread, awaitRelease: true }).pipe(
-                      Effect.timeout(UNLOAD_THREAD_TIMEOUT_MS),
-                      Effect.catchCause((cause) =>
-                        Effect.logWarning("orchestration-v2.driver-session.detach-unload-failed", {
-                          providerSessionId: input.providerSessionId,
-                          threadId: ownerThreadId,
-                          providerThreadId: providerThread.id,
-                          cause,
-                        }),
-                      ),
-                    );
-                  }),
-                );
+                yield* unloadUnservedThread({
+                  key,
+                  runtime: detached.value.runtime,
+                  ownerThreadId: providerThread.appThreadId ?? input.threadId,
+                  providerThread,
+                  failureEvent: "orchestration-v2.driver-session.detach-unload-failed",
+                });
               }
             }
             yield* scheduleIdleRelease(input.providerSessionId);
@@ -4832,6 +4869,31 @@ export const layerWithOptions = (
             loadedProviderThreadKeyByThread.delete(input.threadId);
             return new Map(current).set(key, { ...entry, loadedProviderThreadKeyByThread });
           }),
+        releaseProviderThreadElsewhere: Effect.fn(
+          "ProviderSessionManager.releaseProviderThreadElsewhere",
+        )(function* (input) {
+          const keep = sessionKey(input.providerSessionId);
+          const others = [...(yield* Ref.get(sessions)).entries()].filter(
+            ([key, entry]) =>
+              key !== keep &&
+              entry.runtime.driver === input.providerThread.driver &&
+              entry.exposedRuntime.unloadThread !== undefined &&
+              !entry.attachedThreadIds.has(input.threadId),
+          );
+          const released = yield* Effect.forEach(
+            others,
+            ([key, candidate]) =>
+              unloadUnservedThread({
+                key,
+                runtime: candidate.runtime,
+                ownerThreadId: input.threadId,
+                providerThread: input.providerThread,
+                failureEvent: "orchestration-v2.driver-session.release-elsewhere-failed",
+              }),
+            { concurrency: "unbounded" },
+          );
+          return released.some(Boolean);
+        }),
         // Stored suggestions can outlive a deleted thread, so check the thread before serving one.
         subscribePromptSuggestion: (threadId) =>
           SubscriptionRef.changes(promptSuggestionStore).pipe(

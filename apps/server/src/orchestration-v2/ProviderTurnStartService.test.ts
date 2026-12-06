@@ -643,9 +643,11 @@ function makeLocalCommandHarness(input: {
   readonly ensureThreadFailure?: unknown;
   readonly retryAuto?: AutoQuotaRouting["Service"]["select"];
   readonly historyReadFailureAfterFallback?: unknown;
-  readonly resumeThread?: () => Effect.Effect<never>;
+  readonly resumeThread?: ProviderAdapter.ProviderAdapterV2SessionRuntime["resumeThread"];
   readonly hostLoadPerCpu?: number;
   readonly resumeFailure?: ProviderAdapter.ProviderAdapterV2Error;
+  /** Whether another session of this server let go of the native thread when asked. */
+  readonly releaseProviderThreadElsewhere?: ProviderSessionManager.ProviderSessionManagerV2["Service"]["releaseProviderThreadElsewhere"];
   readonly interruptOpen?: boolean;
   readonly interruptRunBeforeOpenFailure?: boolean;
   readonly beforeOpenFailure?: () => void;
@@ -1816,6 +1818,8 @@ function makeLocalCommandHarness(input: {
           occupiedWorkspaces: Effect.succeed(input.occupiedWorkspaces ?? []),
           open,
           releaseIfSilent,
+          releaseProviderThreadElsewhere:
+            input.releaseProviderThreadElsewhere ?? (() => Effect.succeed(false)),
           isLive: () => Effect.succeed(input.sessionLive === true),
           get: () =>
             Effect.succeed(
@@ -6401,6 +6405,54 @@ effectIt.effect("fails the run instead of replacing a native thread another clie
         failure: { class: "provider_error", message: detail },
       },
     ]);
+  }),
+);
+
+effectIt.effect("resumes the native thread once another session of this server lets go of it", () =>
+  Effect.gen(function* () {
+    const inUse = new ProviderAdapter.ProviderAdapterThreadInUseError({
+      driver: ProviderDriverKind.make("codex"),
+      providerThreadId: ProviderThreadId.make("new-provider-thread"),
+      detail: "This conversation is open in another Codex client.",
+      cause: new Error("thread native-resume-thread already has an active writer"),
+    });
+    let held = true;
+    const releaseProviderThreadElsewhere = vi.fn(() =>
+      Effect.sync(() => {
+        held = false;
+        return true;
+      }),
+    );
+    let resumes = 0;
+    const resumeThread = vi.fn(
+      (
+        resumeInput: Parameters<ProviderAdapter.ProviderAdapterV2SessionRuntime["resumeThread"]>[0],
+      ) =>
+        Effect.suspend(() => {
+          resumes += 1;
+          return held ? Effect.fail(inUse) : Effect.succeed(resumeInput.providerThread);
+        }),
+    );
+    const harness = makeLocalCommandHarness({
+      text: "Continue",
+      resumeThread,
+      releaseProviderThreadElsewhere,
+    });
+
+    yield* harness.start;
+
+    expect(releaseProviderThreadElsewhere).toHaveBeenCalledWith(
+      expect.objectContaining({
+        threadId: harness.projection().thread.id,
+        providerThread: expect.objectContaining({
+          nativeThreadRef: expect.objectContaining({ nativeId: "native-resume-thread" }),
+        }),
+      }),
+    );
+    expect(resumes).toBe(2);
+    expect(harness.freshThread).not.toHaveBeenCalled();
+    expect(harness.startRootRun).toHaveBeenCalledTimes(1);
+    expect(harness.projection().turnItems.filter((item) => item.type === "error")).toEqual([]);
   }),
 );
 

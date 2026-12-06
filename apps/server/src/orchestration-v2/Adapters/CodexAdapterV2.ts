@@ -9808,15 +9808,19 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 yield* client.request("thread/archive", { threadId: nativeThreadId });
               } else {
                 // A resume may already wait on the pending entry; replacing it would strand that wait.
-                const closing =
-                  threadClosings.get(nativeThreadId) ?? (yield* Deferred.make<void>());
+                const pendingClose = threadClosings.get(nativeThreadId);
+                const closing = pendingClose ?? (yield* Deferred.make<void>());
                 threadClosings.set(nativeThreadId, closing);
                 const { status } = yield* client.request("thread/unsubscribe", {
                   threadId: nativeThreadId,
                 });
-                // Codex holds the thread's writer lock until thread/closed; the other
-                // answers mean this process had nothing to close.
-                if (unloadInput.awaitRelease === true && status === "unsubscribed") {
+                // Codex holds the thread's writer lock until thread/closed. Another answer means
+                // this request closed nothing, though an earlier unsubscribe may still be closing.
+                const closes = status === "unsubscribed" || pendingClose !== undefined;
+                if (!closes && threadClosings.get(nativeThreadId) === closing) {
+                  threadClosings.delete(nativeThreadId);
+                }
+                if (unloadInput.awaitRelease === true && closes) {
                   release = Deferred.await(closing);
                 }
               }
