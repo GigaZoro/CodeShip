@@ -25,7 +25,7 @@ import {
 } from "@t3tools/client-runtime/state/manualStepsSignIn.logic";
 import { AuthProvidersManageScope, type ProviderMcpServerName } from "@t3tools/contracts";
 import { CircleAlertIcon, CircleCheckIcon, CircleMinusIcon } from "lucide-react";
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { useManualSteps } from "../../state/manualSteps";
@@ -82,11 +82,15 @@ function StepFrame(props: {
   // The detected list is only polled, so a sign-in that worked would stay listed as a blocker
   // until the next poll; read it again the moment the step reports success.
   const { refresh } = useManualSteps();
-  const signedIn = outcome?.status === "signed-in";
+  const refreshedFor = useRef<SignInOutcome | null>(null);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tells the server-backed list a sign-in just finished
   useEffect(() => {
-    if (signedIn) refresh();
-  }, [signedIn, refresh]);
+    // Once per success: StrictMode runs the effect twice, and a refresh whose identity changes
+    // would run it again.
+    if (outcome?.status !== "signed-in" || refreshedFor.current === outcome) return;
+    refreshedFor.current = outcome;
+    refresh();
+  }, [outcome, refresh]);
   return (
     <>
       <DialogHeader>

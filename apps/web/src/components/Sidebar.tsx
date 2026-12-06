@@ -32,7 +32,11 @@ import { type EnvironmentServerConfig } from "@t3tools/client-runtime/connection
 import { SidebarNeedsYouPanel } from "./sidebar/SidebarNeedsYouPanel";
 import { SidebarNeedsYouSystemGroup } from "./sidebar/SidebarNeedsYouSystemGroup";
 import { useOperatorBlockers } from "./sidebar/useOperatorBlockers";
-import { useNeedsYouFocusFallback } from "./sidebar/useNeedsYouFocusFallback";
+import {
+  needsYouFocusTargetProps,
+  useNeedsYouFocusFallback,
+} from "./sidebar/useNeedsYouFocusFallback";
+import { useSignInWalk } from "./sidebar/useSignInWalk";
 import { FinishedNotSeenRow, NeedsYouBoxRow } from "./sidebar/NeedsYouBoxRow";
 import { markCaughtUp, useAway } from "./sidebar/whileAwayPresence";
 import {
@@ -2242,6 +2246,7 @@ export default function Sidebar({
     operatorBlockers.blockers.length > 0 ||
     whileAway !== null;
   const needsYouFocusFallbackRef = useRef<HTMLDivElement>(null);
+  const signInWalk = useSignInWalk();
   const needsYouFocusProps = useNeedsYouFocusFallback(
     needsYouBoxShown && needsYouPanelTarget !== null,
     needsYouFocusFallbackRef,
@@ -4552,7 +4557,11 @@ export default function Sidebar({
         ref={sidebarContentRef}
         className="min-h-full"
         fixedHeader={
-          <SidebarGroup ref={needsYouFocusFallbackRef} tabIndex={-1} className="z-[1]">
+          <SidebarGroup
+            ref={needsYouFocusFallbackRef}
+            {...needsYouFocusTargetProps()}
+            className="z-[1]"
+          >
             <SidebarThreadHeader
               hasProjects={projectGroups.length > 0}
               projectScope={
@@ -5030,6 +5039,7 @@ export default function Sidebar({
                 </Button>
               </div>
             ) : null}
+            {signInWalk.dialog}
           </SidebarGroup>
         }
       >
@@ -5471,7 +5481,12 @@ export default function Sidebar({
                             laterRows={needsYouLaterThreads.map((thread) =>
                               renderBoxRow(thread, "later"),
                             )}
-                            system={<SidebarNeedsYouSystemGroup selection={operatorBlockers} />}
+                            system={
+                              <SidebarNeedsYouSystemGroup
+                                selection={operatorBlockers}
+                                onSignIn={signInWalk.start}
+                              />
+                            }
                             systemCount={operatorBlockers.blockers.length}
                             finishedRows={finishedNotSeenThreads.map(renderFinishedRow)}
                             onSettleAllFinished={settleAllFinished}

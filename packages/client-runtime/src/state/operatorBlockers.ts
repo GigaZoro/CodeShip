@@ -171,7 +171,7 @@ export function selectOperatorBlockers<Thread>(input: {
     ...holds,
     ...(listed === null ? [] : manualStepBlockers(listed)),
   ];
-  const batches = [
+  const candidates = [
     { kind: "provider-sign-in", members: blockers.filter(isSignIn("provider-sign-in")) },
     { kind: "mcp-sign-in", members: blockers.filter(isSignIn("mcp-sign-in")) },
     {
@@ -183,7 +183,10 @@ export function selectOperatorBlockers<Thread>(input: {
           input.canRetryHold(blocker.hold),
       ),
     },
-  ].filter((batch) => batch.members.length >= 2) as OperatorBatch[];
+  ] satisfies ReadonlyArray<OperatorBatch>;
+  const batches: ReadonlyArray<OperatorBatch> = candidates.filter(
+    (batch) => batch.members.length >= 2,
+  );
   return {
     entries: [
       ...input.threads.map((thread): NeedsYouEntry<Thread> => ({ type: "thread", thread })),

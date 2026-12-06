@@ -8,7 +8,7 @@ import "~/index.css";
 import { render } from "../../../test/render";
 import { SidebarNeedsYouPanel } from "./SidebarNeedsYouPanel";
 import { SidebarNeedsYouSystemGroup } from "./SidebarNeedsYouSystemGroup";
-import { useNeedsYouFocusFallback } from "./useNeedsYouFocusFallback";
+import { needsYouFocusTargetProps, useNeedsYouFocusFallback } from "./useNeedsYouFocusFallback";
 
 const environmentId = "environment-mac" as EnvironmentId;
 
@@ -37,7 +37,8 @@ vi.mock("../../state/server", async (importOriginal) => {
 });
 
 /** The sidebar around the box: the box leaves with its last blocker, the sidebar stays. */
-function SidebarWithBox() {
+function SidebarWithBox(props: { readonly accounts?: ReadonlyArray<string> }) {
+  const accounts = props.accounts ?? ["codex"];
   const [held, setHeld] = useState(true);
   useEffect(() => {
     state.lift = () => setHeld(false);
@@ -46,15 +47,13 @@ function SidebarWithBox() {
     threads: [],
     manualSteps: null,
     usageHolds: held
-      ? [
-          {
-            environmentId,
-            machine: "Mac",
-            instanceId: "codex" as ProviderInstanceId,
-            accountName: "codex",
-            hold: { instanceId: "codex" as ProviderInstanceId },
-          },
-        ]
+      ? accounts.map((account) => ({
+          environmentId,
+          machine: "Mac",
+          instanceId: account as ProviderInstanceId,
+          accountName: account,
+          hold: { instanceId: account as ProviderInstanceId },
+        }))
       : [],
     canRetryHold: () => true,
   });
@@ -63,12 +62,12 @@ function SidebarWithBox() {
   const focusProps = useNeedsYouFocusFallback(shown, fallbackRef);
   return (
     <div>
-      <div ref={fallbackRef} tabIndex={-1} aria-label="Threads" role="region" />
+      <div ref={fallbackRef} {...needsYouFocusTargetProps()} />
       {shown ? (
         <SidebarNeedsYouPanel
           rows={[]}
           laterRows={[]}
-          system={<SidebarNeedsYouSystemGroup selection={selection} />}
+          system={<SidebarNeedsYouSystemGroup selection={selection} onSignIn={() => {}} />}
           systemCount={selection.blockers.length}
           finishedRows={[]}
           onSettleAllFinished={() => {}}
@@ -87,5 +86,22 @@ it("resolving the only Needs you item hands focus to the sidebar, not the page b
   (retry.element() as HTMLElement).focus();
   await userEvent.keyboard("{Enter}");
   await expect.element(screen.getByRole("group", { name: "System items" })).not.toBeInTheDocument();
-  await expect.element(screen.getByRole("region", { name: "Threads" })).toHaveFocus();
+  await expect.element(screen.getByRole("group", { name: "Threads" })).toHaveFocus();
+});
+
+it("moving focus between two controls of the box, then resolving the last item, still lands on the sidebar", async () => {
+  await using screen = await render(<SidebarWithBox accounts={["claude", "codex"]} />, {
+    router: "/",
+  });
+  (
+    screen.getByRole("button", { name: "Try again: claude (Mac)" }).element() as HTMLElement
+  ).focus();
+  // One task, as when the group moves focus itself: the first control's blur and the second
+  // control's focus are both handled before any queued work runs.
+  const second = screen.getByRole("button", { name: "Try again: codex (Mac)" });
+  (second.element() as HTMLElement).focus();
+  await expect.element(second).toHaveFocus();
+  await userEvent.keyboard("{Enter}");
+  await expect.element(screen.getByRole("group", { name: "System items" })).not.toBeInTheDocument();
+  await expect.element(screen.getByRole("group", { name: "Threads" })).toHaveFocus();
 });

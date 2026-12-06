@@ -16,7 +16,7 @@ import {
   KeyRoundIcon,
   PauseCircleIcon,
 } from "lucide-react";
-import { lazy, Suspense, useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 
 import { usePrimarySettings } from "../../hooks/useSettings";
 import { cn } from "~/lib/utils";
@@ -28,9 +28,6 @@ import { detectedStepText } from "../manualSteps/detectedManualStep";
 import { Button, InlineButton } from "../ui/button";
 import { toastManager } from "../ui/toast";
 import { t, tn } from "~/i18n";
-
-// The guided sign-in carries the provider and MCP sign-in flows, which most visits never open.
-const SignInAllDialog = lazy(() => import("../manualSteps/SignInAllDialog"));
 
 type UsageHoldBlocker = Extract<OperatorBlocker, { kind: "usage-hold" }>;
 
@@ -197,12 +194,13 @@ export function SidebarNeedsYouSystemGroup(props: {
     OperatorBlockerSelection<unknown>,
     "blockers" | "visible" | "hidden" | "batches"
   >;
+  /** Starts the guided sign-in walk, which the sidebar owns so it outlives this group. */
+  readonly onSignIn: (entries: ReadonlyArray<DetectedManualStepEntry>) => void;
 }) {
   const { blockers, visible, hidden, batches } = props.selection;
   const [open, setOpen] = useState(true);
   const [showAll, setShowAll] = useState(false);
   const shown = showAll ? blockers : visible;
-  const [signInWalk, setSignInWalk] = useState<ReadonlyArray<DetectedManualStepEntry> | null>(null);
   const [retryingAll, setRetryingAll] = useState(false);
   const retry = useRetryUsageHold();
   const listId = useId();
@@ -260,7 +258,7 @@ export function SidebarNeedsYouSystemGroup(props: {
     const run =
       batch.kind === "usage-hold"
         ? () => void retryAll(batch.members)
-        : () => setSignInWalk(signInWalkEntries(batch.members.map((blocker) => blocker.entry)));
+        : () => props.onSignIn(signInWalkEntries(batch.members.map((blocker) => blocker.entry)));
     return (
       <Button
         key={batch.kind}
@@ -312,7 +310,7 @@ export function SidebarNeedsYouSystemGroup(props: {
               key={blocker.key}
               blocker={blocker}
               index={index}
-              onSignIn={setSignInWalk}
+              onSignIn={props.onSignIn}
             />
           ))}
         </ul>
@@ -327,11 +325,6 @@ export function SidebarNeedsYouSystemGroup(props: {
           </InlineButton>
         ) : null}
       </div>
-      {signInWalk === null ? null : (
-        <Suspense fallback={null}>
-          <SignInAllDialog entries={signInWalk} onClose={() => setSignInWalk(null)} />
-        </Suspense>
-      )}
     </div>
   );
 }

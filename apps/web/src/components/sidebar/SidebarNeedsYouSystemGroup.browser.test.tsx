@@ -21,6 +21,7 @@ import { axeViolations } from "../../../test/axe";
 import { render } from "../../../test/render";
 import { SidebarNeedsYouPanel } from "./SidebarNeedsYouPanel";
 import { SidebarNeedsYouSystemGroup } from "./SidebarNeedsYouSystemGroup";
+import { useSignInWalk } from "./useSignInWalk";
 
 const environmentId = "environment-mac" as EnvironmentId;
 
@@ -31,6 +32,8 @@ const state = vi.hoisted(() => ({
   signedIn: [] as string[],
   /** What the server does once an action succeeds: the blocker leaves its list. */
   lift: (_ids: ReadonlyArray<string>) => {},
+  /** A blocker the server starts listing later. */
+  add: (_entry: DetectedManualStepEntry) => {},
 }));
 
 // The server answers each retry by lifting the hold, as it does for a real account.
@@ -136,10 +139,14 @@ function Harness(props: {
       setHolds((current) => current.filter((entry) => !ids.includes(entry.instanceId)));
       setSignIns((current) => current.filter((entry) => !ids.includes(entry.step.id)));
     };
+    state.add = (entry) => setSignIns((current) => [...current, entry]);
   }, []);
+  // The sidebar owns the walk, so it outlives the group when the last blocker leaves.
+  const walk = useSignInWalk();
   return (
     <>
-      <SidebarNeedsYouSystemGroup selection={selection} />
+      <SidebarNeedsYouSystemGroup selection={selection} onSignIn={walk.start} />
+      {walk.dialog}
     </>
   );
 }
@@ -188,6 +195,25 @@ it("a sign-in that worked leaves its row at once, without waiting for the next p
   await expect.poll(signInButtons).toHaveLength(1);
   expect(signInButtons()[0]).toMatch(/^Sign in to notion/);
   expect(state.refreshed).toBeGreaterThan(0);
+});
+
+it("a one-step walk outlives its last blocker through Finish and Done, and a later blocker does not reopen it", async () => {
+  await using screen = await render(
+    <Harness detected={[detected("mcp-needs-auth", "codex", "linear")]} />,
+    { router: "/" },
+  );
+  state.signedIn = ["mcp-needs-auth:codex"];
+  await screen.getByRole("button", { name: /^Sign in to linear/ }).click();
+  // The refresh took the only blocker, and the group with it; the walk goes on.
+  await expect.poll(() => document.querySelectorAll("[data-system-row]").length).toBe(0);
+  await expect.element(page.getByRole("button", { name: "Finish" })).toBeVisible();
+  await page.getByRole("button", { name: "Finish" }).click();
+  await expect.element(page.getByText("Sign-ins finished")).toBeVisible();
+  await page.getByRole("button", { name: "Done" }).click();
+  await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
+  state.add(detected("mcp-needs-auth", "claude", "notion"));
+  await expect.element(screen.getByRole("button", { name: /^Sign in to notion/ })).toBeVisible();
+  await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
 });
 
 it("two sign-ins offer one batch action named for its target", async () => {
@@ -255,7 +281,7 @@ it("sits below the approval rows in the Needs you box", async () => {
         </li>,
       ]}
       laterRows={[]}
-      system={<SidebarNeedsYouSystemGroup selection={selection} />}
+      system={<SidebarNeedsYouSystemGroup selection={selection} onSignIn={() => {}} />}
       systemCount={selection.blockers.length}
       finishedRows={[]}
       onSettleAllFinished={() => {}}
