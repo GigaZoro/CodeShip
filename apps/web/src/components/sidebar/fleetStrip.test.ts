@@ -36,6 +36,7 @@ function makeMachine(overrides: Partial<SidebarMachine> = {}): SidebarMachine {
   const environmentId = overrides.environmentId ?? DEFAULT_ENV_ID;
   return {
     environmentId,
+    name: "Local",
     label: "Local",
     machineKind: "desktop",
     disconnected: false,
