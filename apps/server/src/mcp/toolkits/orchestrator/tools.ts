@@ -209,7 +209,7 @@ const CommandReceiptsTool = Tool.make("t3_command_receipts", {
 
 const ReviewRecordsTool = Tool.make("t3_review_records", {
   description:
-    'List verdicts T3.CodeShip recorded for `role:"review"` tasks run with `isolation:"worktree"`, newest first, by `branch` and/or `head`: commit, base, tree, reviewer model and verdict.',
+    'List verdicts T3.CodeShip recorded for `delegate_task` with `role:"review"`, `isolation:"worktree"`; newest first, by `branch` and/or `head`: commit, base, tree, reviewer model and verdict.',
   parameters: OrchestratorMcpReviewRecordsInput,
   success: OrchestratorMcpReviewRecordsResult,
   failure: OrchestratorMcpFailure,
