@@ -359,6 +359,31 @@ describe("ScheduledTasksSettings", () => {
     );
   });
 
+  it.each([
+    [true, "Pause"],
+    [false, "Resume"],
+  ])(
+    "names the toggle of a shared task (enabled: %s) as acting on every machine on one machine's view",
+    async (enabled, verb) => {
+      setup();
+      state.tasks = [
+        {
+          ...task,
+          enabled,
+          shared: {
+            revision: { at: "2026-11-01T00:00:00.000Z", environmentId },
+            project: { type: "none" },
+            excludedEnvironmentIds: [],
+          },
+        } as unknown as ScheduledTask,
+      ];
+      await using screen = await render(<ScheduledTasksSettings />);
+      await expect
+        .element(screen.getByRole("button", { name: `${verb} ${task.title} on every machine` }))
+        .toBeVisible();
+    },
+  );
+
   it("creates a folder from the empty scheduled tasks list", async () => {
     setup();
     state.tasksLoaded = false;
@@ -565,6 +590,12 @@ describe("ScheduledTasksSettings", () => {
     const rows = table.getByRole("row");
     await expect.poll(() => rows.nth(1).element().textContent).toContain("Nightly backup check");
     await expect.poll(() => rows.nth(2).element().textContent).toContain("Repair backups");
+    // Both failures are on screen at once, without scrolling to the second one.
+    for (const index of [1, 2]) {
+      const rect = rows.nth(index).element().getBoundingClientRect();
+      expect(rect.top).toBeGreaterThanOrEqual(0);
+      expect(rect.bottom).toBeLessThanOrEqual(window.innerHeight);
+    }
     // One header row, then 18 single-machine tasks and the 2 shared ones, each listed once.
     expect(rows.elements()).toHaveLength(1 + 20);
     expect(screen.getByRole("table").elements()).toHaveLength(1);

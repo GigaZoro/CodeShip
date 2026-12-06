@@ -14151,6 +14151,7 @@ const catalog: MessageCatalog = {
   "Run now on {machine}": "Запустити зараз на {machine}",
   "Run on": "Запускати на",
   "Run on {machine}": "Запускати на {machine}",
+  "Run on {machine} (read-only)": "Запускати на {machine} (лише читання)",
   "Run on your computer:": "Виконайте на вашому комп’ютері:",
   "Run only the WSL backend?": "Запускати лише бекенд WSL?",
   "Run only the WSL backend. T3.CodeShip restarts when this changes.":

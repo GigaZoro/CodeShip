@@ -67,7 +67,7 @@ import {
   supportsSharedScheduledTasks,
   useSharedScheduledTaskFailures,
 } from "../../state/sharedScheduledTasks";
-import { environmentIdsKey } from "../../state/environmentAtomList";
+import { environmentAtomList, environmentIdsKey } from "../../state/environmentAtomList";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -627,7 +627,13 @@ interface RunTarget {
   readonly environmentId: EnvironmentId;
   readonly task: ScheduledTask;
   readonly label: string;
+  /** Running is permitted per machine: a read-only copy sits next to a runnable one. */
+  readonly canRun: boolean;
 }
+
+const runPermissionsAtom = environmentAtomList("web-scheduled-task-run-permissions", (id) =>
+  serverEnvironment.runScheduledTaskNow.permissionAtom(id),
+);
 
 /**
  * Run now, Pause or Resume and History are one click; everything else stays in the menu.
@@ -657,6 +663,8 @@ function TaskRowActions({
 }) {
   const [runsOpen, setRunsOpen] = useState(false);
   const disabled = commands.busy || !canOperate;
+  const runnable = runTargets.filter((target) => target.canRun);
+  const runDisabled = commands.busy || runnable.length === 0;
   const runLabel = t("Run {name} now", { name: task.title });
   const toggleLabel = task.enabled
     ? everyMachine
@@ -672,7 +680,7 @@ function TaskRowActions({
         <Button
           size="icon-sm"
           variant="ghost"
-          disabled={disabled}
+          disabled={runDisabled}
           aria-label={runLabel}
           title={runLabel}
           onClick={() => void commands.runNow(runTargets[0]!.environmentId, runTargets[0]!.task)}
@@ -686,7 +694,7 @@ function TaskRowActions({
               <Button
                 size="icon-sm"
                 variant="ghost"
-                disabled={disabled}
+                disabled={runDisabled}
                 aria-label={runLabel}
                 title={runLabel}
               />
@@ -698,9 +706,12 @@ function TaskRowActions({
             {runTargets.map((target) => (
               <MenuItem
                 key={target.environmentId}
+                disabled={!target.canRun}
                 onClick={() => void commands.runNow(target.environmentId, target.task)}
               >
-                {t("Run on {machine}", { machine: target.label })}
+                {target.canRun
+                  ? t("Run on {machine}", { machine: target.label })
+                  : t("Run on {machine} (read-only)", { machine: target.label })}
               </MenuItem>
             ))}
           </MenuPopup>
@@ -832,10 +843,14 @@ function LocalTaskRow({
         <TaskRowActions
           task={task}
           environmentId={environmentId}
-          everyMachine={false}
+          everyMachine={Boolean(task.shared)}
           canOperate={canOperate}
           commands={commands}
-          runTargets={isWebhook ? [] : [{ environmentId, task, label: labelOf(environmentId) }]}
+          runTargets={
+            isWebhook
+              ? []
+              : [{ environmentId, task, label: labelOf(environmentId), canRun: canOperate }]
+          }
           history={offersRunHistory ? {} : null}
           dialogs={
             deliveriesOpen ? (
@@ -933,6 +948,9 @@ function SharedTaskTableRow({
   const copies = view.oneMachine
     ? group.copies.toSorted((left, right) => rank(left.environmentId) - rank(right.environmentId))
     : group.copies;
+  const runPermissions = useAtomValue(
+    runPermissionsAtom(environmentIdsKey(copies.map((copy) => copy.environmentId))),
+  );
   const unsynced = view.sharingIds.filter(
     (id) => !view.excluded.includes(id) && !copies.some((copy) => copy.environmentId === id),
   );
@@ -1019,10 +1037,11 @@ function SharedTaskTableRow({
           everyMachine
           canOperate={canOperate}
           commands={commands}
-          runTargets={copies.map((copy) => ({
+          runTargets={copies.map((copy, index) => ({
             environmentId: copy.environmentId,
             task: copy.task,
             label: view.labelOf(copy.environmentId),
+            canRun: runPermissions[index] === true,
           }))}
           history={historyIds.length > 0 ? { environmentIds: historyIds } : null}
           menu={

@@ -3,6 +3,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   isFailingScheduledTask,
+  orderByMostUrgentTask,
   scheduledTaskAttentionRank,
   sortTasksForAttention,
 } from "./scheduledTaskAttention.ts";
@@ -80,5 +81,37 @@ describe("sortTasksForAttention", () => {
   it("keeps input order for equal ranks without a next run", () => {
     const rows = [{ ...healthy }, { ...healthy }];
     expect(sortTasksForAttention(rows, (row) => [row])[0]).toBe(rows[0]);
+  });
+});
+
+describe("orderByMostUrgentTask", () => {
+  const folder = (name: string, ...tasks: AttentionTask[]) => ({ name, tasks });
+  const order = (folders: ReturnType<typeof folder>[]) =>
+    orderByMostUrgentTask(folders, (entry) => entry.tasks).map((entry) => entry.name);
+
+  it("puts a folder with a failing task first, however many healthy tasks it holds", () => {
+    expect(
+      order([
+        folder("Alpha", soon, soon),
+        folder("Beta", later, failed),
+        folder("Gamma", failed),
+        folder("Delta", { ...healthy, enabled: false }),
+      ]),
+    ).toEqual(["Beta", "Gamma", "Alpha", "Delta"]);
+  });
+
+  it("keeps the folder order among equals, whatever their next runs are", () => {
+    expect(order([folder("Alpha", later), folder("Beta", soon), folder("Gamma", soon)])).toEqual([
+      "Alpha",
+      "Beta",
+      "Gamma",
+    ]);
+  });
+
+  it("puts an empty folder after folders that hold tasks of any rank", () => {
+    expect(order([folder("Empty"), folder("Paused", { ...healthy, enabled: false })])).toEqual([
+      "Paused",
+      "Empty",
+    ]);
   });
 });

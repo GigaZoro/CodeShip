@@ -8,7 +8,7 @@ import {
 } from "@t3tools/contracts";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { describe, expect, it, vi } from "vite-plus/test";
-import { page } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
 import { render } from "../../../test/render";
@@ -48,6 +48,8 @@ const task = (id: string, title: string, patch: Partial<ScheduledTask> = {}): Sc
 
 const lists = vi.hoisted(() => new Map<string, unknown>());
 const allowed = vi.hoisted(() => ({ atom: null as unknown }));
+// Per-machine permission to run a task; a machine not listed follows `allowed`.
+const runAllowed = vi.hoisted(() => new Map<string, unknown>());
 
 function environmentEntry(environmentId: EnvironmentId, label: string) {
   return {
@@ -105,6 +107,10 @@ vi.mock(import("../../state/server"), async (original) => {
         lists.set(environmentId, created);
         return created;
       }) as never,
+      runScheduledTaskNow: {
+        ...actual.serverEnvironment.runScheduledTaskNow,
+        permissionAtom: ((id: string) => runAllowed.get(id) ?? allowed.atom) as never,
+      },
       upsertScheduledTask: {
         ...actual.serverEnvironment.upsertScheduledTask,
         permissionAtom: (() => allowed.atom) as never,
@@ -139,6 +145,7 @@ function renderList(registry: AtomRegistry.AtomRegistry) {
 
 function setup() {
   lists.clear();
+  runAllowed.clear();
   allowed.atom = Atom.make(true);
   const registry = AtomRegistry.make();
   return { registry, [Symbol.dispose]: () => registry.dispose() };
@@ -209,5 +216,63 @@ describe("ScheduledTaskList", () => {
     const container = table.element().parentElement!;
     expect(container.scrollWidth).toBeGreaterThan(container.clientWidth);
     expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(window.innerWidth);
+  });
+
+  it("orders folders by their most urgent task, keeping the folder order among equals", async () => {
+    using ctx = setup();
+    await page.viewport(1280, 800);
+    seed(ctx.registry, laptop, [
+      task("a", "Healthy one", { group: "Alpha", nextRunAt: "2027-01-02T00:00:00.000Z" }),
+      task("d", "Healthy two", { group: "Delta", nextRunAt: "2027-01-01T00:00:00.000Z" }),
+      task("b", "Broken b", { group: "Beta", lastRunStatus: "failed" }),
+      task("c", "Broken c", { group: "Gamma", lastRunStatus: "failed" }),
+    ]);
+    seed(ctx.registry, desktop, []);
+    await using screen = await renderList(ctx.registry);
+    await expect.element(screen.getByRole("table", { name: "Alpha" })).toBeVisible();
+    const names = screen
+      .getByRole("table")
+      .elements()
+      .map((table) => table.getAttribute("aria-label"));
+    expect(names).toEqual(["Beta", "Gamma", "Alpha", "Delta"]);
+    const rows = screen.getByRole("table", { name: "Beta" }).getByRole("row");
+    expect(rows.elements()).toHaveLength(2);
+  });
+
+  it.each([
+    ["a read-only newest copy", laptop, desktop],
+    ["a read-only older copy", desktop, laptop],
+  ])(
+    "runs a shared task only where the machine allows it: %s",
+    async (_label, readOnly, runnable) => {
+      using ctx = setup();
+      runAllowed.set(readOnly, Atom.make(false));
+      runAllowed.set(runnable, Atom.make(true));
+      const copy = task("everywhere", "Everywhere", { shared: shared as never });
+      seed(ctx.registry, laptop, [copy]);
+      seed(ctx.registry, desktop, [copy]);
+      await using screen = await renderList(ctx.registry);
+      const run = screen.getByRole("button", { name: "Run Everywhere now" });
+      await expect.element(run).toBeEnabled();
+      await userEvent.click(run);
+      const name = (id: EnvironmentId) => (id === laptop ? "Laptop" : "Desktop");
+      await expect
+        .element(page.getByRole("menuitem", { name: `Run on ${name(readOnly)} (read-only)` }))
+        .toBeDisabled();
+      await expect
+        .element(page.getByRole("menuitem", { name: `Run on ${name(runnable)}`, exact: true }))
+        .toBeEnabled();
+    },
+  );
+
+  it("disables Run now for a shared task no machine lets this user run", async () => {
+    using ctx = setup();
+    runAllowed.set(laptop, Atom.make(false));
+    runAllowed.set(desktop, Atom.make(false));
+    const copy = task("everywhere", "Everywhere", { shared: shared as never });
+    seed(ctx.registry, laptop, [copy]);
+    seed(ctx.registry, desktop, [copy]);
+    await using screen = await renderList(ctx.registry);
+    await expect.element(screen.getByRole("button", { name: "Run Everywhere now" })).toBeDisabled();
   });
 });

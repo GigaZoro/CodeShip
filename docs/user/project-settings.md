@@ -461,6 +461,8 @@ On web and desktop, the **Scheduled tasks** page brings failed runs, skips with
 errors, and running tasks forward, then upcoming tasks by their next run, then
 paused ones. Without folders, one table covers every machine in this order, with
 no machine to switch to; with folders, each folder is its own table in this
+order, and the folders themselves are ordered by what needs attention: a folder
+with a failing task comes before one without, and folders that tie stay in name
 order. Pinned tasks in the sidebar also use this order until you move them by
 hand.
 

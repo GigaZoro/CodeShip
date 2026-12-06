@@ -48,3 +48,20 @@ export function sortTasksForAttention<T>(
     .sort((left, right) => left.rank - right.rank || left.nextRun - right.nextRun)
     .map(({ row }) => row);
 }
+
+/**
+ * Orders containers (folders) by their most urgent task only. Unlike a task row, a folder has no
+ * single next run, so equal ranks keep the input order and the folder order stays predictable.
+ */
+export function orderByMostUrgentTask<T>(
+  rows: ReadonlyArray<T>,
+  tasksOf: (row: T) => ReadonlyArray<TaskAttention>,
+): T[] {
+  return rows
+    .map((row) => ({
+      row,
+      rank: Math.min(Infinity, ...tasksOf(row).map(scheduledTaskAttentionRank)),
+    }))
+    .sort((left, right) => (left.rank === right.rank ? 0 : left.rank < right.rank ? -1 : 1))
+    .map(({ row }) => row);
+}

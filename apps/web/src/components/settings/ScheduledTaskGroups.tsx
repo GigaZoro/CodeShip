@@ -14,7 +14,7 @@ import {
   type ScheduledTaskGroupHealth,
   type ScheduledTaskListItem,
 } from "@t3tools/client-runtime/scheduled-task-groups";
-import { sortTasksForAttention } from "@t3tools/client-runtime/scheduled-task-attention";
+import { orderByMostUrgentTask } from "@t3tools/client-runtime/scheduled-task-attention";
 import type { ScheduledTaskCopy } from "@t3tools/client-runtime/scheduled-task-sharing";
 import {
   isAtomCommandInterrupted,
@@ -218,7 +218,7 @@ function ScheduledTaskGroupHeader({
 }
 
 /**
- * Collapsible groups ordered by their most urgent task. Tasks keep the order of `items`.
+ * Collapsible groups ordered by their most urgent task, then by name. Tasks keep the order of `items`.
  */
 export function ScheduledTaskGroupSections({
   items,
@@ -230,7 +230,7 @@ export function ScheduledTaskGroupSections({
   /** Draws one group's tasks; `label` is the group's name, for the table's accessible name. */
   readonly renderItems: (items: ReadonlyArray<ScheduledTaskListItem>, label: string) => ReactNode;
 }) {
-  const sections = sortTasksForAttention(
+  const sections = orderByMostUrgentTask(
     groupScheduledTaskItems(
       items,
       (item) => scheduledTaskListItemGroupCopy(item).task.group,
