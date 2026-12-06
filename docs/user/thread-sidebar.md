@@ -963,7 +963,7 @@ stopped, reverted or idle, how long the run has taken, the model
 it uses, and what it is doing now, with the full command it runs. Below it
 sit the context window, the agent's to-do list for the turn it is on, and lineage. Usage limits,
 side chats, **Your prompts**, **Machine load** (CPU, memory and disk of the machine the chat runs
-on), servers, automations, editor and script buttons are there to turn on. **Your prompts** lists the messages you sent, as far back as the conversation has loaded; the
+on), servers, automations, artifacts, editor and script buttons are there to turn on. **Artifacts** opens the thread’s [published pages](./html-renders.md). **Your prompts** lists the messages you sent, as far back as the conversation has loaded; the
 one on screen is marked, and selecting one scrolls back to it. A new thread shows only the controls
 for choosing where it runs: the environment and the branch.
 

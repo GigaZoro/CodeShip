@@ -2,19 +2,29 @@ import {
   DEFAULT_CLIENT_SETTINGS,
   EnvironmentId,
   ProjectId,
+  type OrchestrationV2HtmlRenderListItem,
   ThreadId,
   type ScopedThreadRef,
   type ThreadPullRequestLink,
 } from "@t3tools/contracts";
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  Outlet,
+  RouterProvider,
+} from "@tanstack/react-router";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
-import { page } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 
 const SCRATCH_ROOT = "/home/user/.t3/scratch";
 
 const state = vi.hoisted(() => ({
   workspaceRoot: "",
   folder: "",
+  renders: [] as OrchestrationV2HtmlRenderListItem[],
   pullRequests: [] as unknown[],
   configLoaded: true,
 }));
@@ -123,6 +133,38 @@ vi.mock(import("~/state/vcs"), async (importOriginal) => {
   };
 });
 
+vi.mock(import("~/state/orchestration"), async (importOriginal) => {
+  const actual = await importOriginal();
+  return {
+    ...actual,
+    orchestrationEnvironment: {
+      ...actual.orchestrationEnvironment,
+      htmlRenders: (() =>
+        Atom.make(
+          AsyncResult.success({
+            renders: state.renders,
+            truncated: false,
+          }),
+        )) as never,
+    },
+  };
+});
+
+vi.mock(import("~/state/environments"), async (importOriginal) => ({
+  ...(await importOriginal()),
+  useConnectedEnvironmentIds: () => [EnvironmentId.make("environment")],
+}));
+
+vi.mock(import("~/assets/longLivedAssetUrls"), async (importOriginal) => ({
+  ...(await importOriginal()),
+  useLongLivedAssetUrl: () => ({
+    _tag: "Success" as const,
+    url: "about:blank",
+    expiresAt: Number.MAX_SAFE_INTEGER,
+  }),
+}));
+
+import { Route as ArtifactsRoute } from "~/routes/_chat.artifacts";
 import { render } from "../../../test/render";
 import { DraftId } from "../../composerDraftStore";
 import { __setClientSettingsForTests } from "../../hooks/useSettings";
@@ -154,14 +196,16 @@ function setup(input: {
   folder: string;
   pullRequests?: ThreadPullRequestLink[];
   configLoaded?: boolean;
+  renders?: OrchestrationV2HtmlRenderListItem[];
 }) {
   state.configLoaded = input.configLoaded ?? true;
   state.workspaceRoot = input.workspaceRoot;
   state.folder = input.folder;
+  state.renders = input.renders ?? [];
   state.pullRequests = input.pullRequests ?? [];
   __setClientSettingsForTests({
     ...DEFAULT_CLIENT_SETTINGS,
-    threadDetailsItems: { gitActions: true, scripts: true },
+    threadDetailsItems: { gitActions: true, scripts: true, artifacts: input.renders !== undefined },
   });
   useRightPanelStore.setState({
     threadPanelInlineOpen: true,
@@ -339,4 +383,85 @@ it("lists the t3.json actions on disk when the actions menu opens again after th
 
   await chooser.click();
   await expect.element(page.getByRole("menuitem", { name: /Dev 4200/ })).toBeVisible();
+});
+
+it("opens each published artifact from its thread and groups the gallery by thread", async () => {
+  const renders = [
+    {
+      attachmentId: "chart",
+      title: "Sales chart",
+      threadId: threadRef.threadId,
+      threadTitle: "Sales",
+      publishedAt: "2026-12-06T12:00:00.000Z",
+    },
+    {
+      attachmentId: "diagram",
+      title: "Other diagram",
+      threadId: ThreadId.make("other"),
+      threadTitle: "Planning",
+      publishedAt: "2026-12-06T11:00:00.000Z",
+    },
+    {
+      attachmentId: "table",
+      title: "Sales table",
+      threadId: threadRef.threadId,
+      threadTitle: "Sales",
+      publishedAt: "2026-12-06T10:00:00.000Z",
+    },
+  ].map((artifact) => ({
+    ...artifact,
+    height: 300,
+    versions: 1,
+    archived: false,
+    projectId: ProjectId.make("project"),
+    projectTitle: "Reports",
+    providerInstanceId: null,
+  }));
+  using fixture = setup({ workspaceRoot: "/work/plain", folder: "/work/plain", renders });
+  const root = createRootRoute({ component: Outlet });
+  const chat = createRoute({ getParentRoute: () => root, id: "_chat", component: Outlet });
+  const thread = createRoute({
+    getParentRoute: () => chat,
+    path: "/",
+    component: () => <Panel fixture={fixture} />,
+  });
+  const artifacts = ArtifactsRoute.update({
+    id: "/artifacts",
+    path: "/artifacts",
+    getParentRoute: () => chat,
+  } as never);
+  const router = createRouter({
+    routeTree: root.addChildren([chat.addChildren([thread, artifacts])]),
+    history: createMemoryHistory({ initialEntries: ["/"] }),
+    disableGlobalCatchBoundary: true,
+  });
+  // This test uses both actual route locations to exercise link navigation.
+  await using _screen = await render(<RouterProvider router={router} />, { router: false });
+
+  const details = page.getByRole("region", { name: "Artifacts", exact: true });
+  await expect.element(details.getByRole("listitem")).toHaveLength(2);
+  for (const [index, title] of ["Sales chart", "Sales table"].entries()) {
+    const link = details.getByRole("link", { name: title, exact: true });
+    await expect.element(link).toBeVisible();
+    const target = link.element();
+    expect(target).toBeInstanceOf(HTMLAnchorElement);
+    (target as HTMLAnchorElement).focus();
+    await expect.element(link).toHaveFocus();
+    await userEvent.keyboard("{Enter}");
+    await expect.element(page.getByTitle(title)).toBeVisible();
+
+    if (index === 0) {
+      await router.navigate({ to: "/artifacts", search: {}, replace: true });
+      const gallery = page.getByRole("list", { name: "Artifacts", exact: true });
+      await expect.element(gallery).toBeVisible();
+      const titles = gallery.getByRole("heading", { level: 2 }).elements();
+      expect(titles.map((heading) => heading.textContent)).toEqual(["Sales", "Planning"]);
+      const sales = gallery.getByRole("list", { name: "Sales", exact: true });
+      const salesPages = sales.getByRole("button", { name: /^Sales (chart|table)/ });
+      await expect.element(salesPages).toHaveLength(2);
+      await expect.element(salesPages.nth(0)).toHaveAccessibleName(/^Sales chart/);
+      await expect.element(salesPages.nth(1)).toHaveAccessibleName(/^Sales table/);
+      router.history.back();
+    }
+  }
 });

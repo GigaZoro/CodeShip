@@ -12,7 +12,9 @@ Ask an agent for a visual (e.g. "show this as a chart" or "make a collage of the
 
 Ask for a change to a page ("sort the bars", "use a line chart instead") and the agent publishes a new version with its reply. The earlier version collapses to one line in the thread. Click it to show that version again, or on mobile, tap it to open it full screen.
 
-On web and desktop, **Work** → **Artifacts** in the sidebar rail lists the pages from all your threads on every connected machine, newest first. Only the newest version of each page is listed. Search by page, thread, or project title, and use **Open thread** to go back to the conversation. **Copy link** copies a link that opens the page in the app, and **Delete** removes it from the list; the thread keeps showing it. On mobile, **Artifacts** in the thread list's menu opens the same list.
+On web and desktop, right-click the thread details card and turn on **Artifacts** to open that thread’s published pages directly.
+
+**Work** → **Artifacts** in the sidebar rail lists published pages from every connected machine. Pages are grouped by thread, with the most recently published pages and their threads first by default. Only the newest version of each page is listed. Search by page, thread, or project title, and use **Open thread** to go back to the conversation. **Copy link** copies a link that opens the page in the app, and **Delete** removes it from the list; the thread keeps showing it. On mobile, **Artifacts** in the thread list's menu opens the gallery.
 
 ## MCP apps
 
