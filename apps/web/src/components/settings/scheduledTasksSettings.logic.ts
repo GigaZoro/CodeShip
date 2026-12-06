@@ -132,15 +132,71 @@ export function threadScheduledTasks(
   );
 }
 
-export function validateScheduledTasksSearch(raw: Record<string, unknown>) {
+/** What the side sheet shows besides a task's editor; no view means the task's editor. */
+const SCHEDULED_TASK_SHEET_VIEWS = ["new", "duplicate", "move", "deliveries"] as const;
+export type ScheduledTaskSheetView = (typeof SCHEDULED_TASK_SHEET_VIEWS)[number];
+
+/** Far above any real id, so a pasted link cannot fill the address bar or the router's state. */
+const MAX_SHEET_PARAM_LENGTH = 200;
+
+function boundedParam(value: unknown): string | undefined {
+  const trimmed = (
+    typeof value === "number" ? String(value) : typeof value === "string" ? value : ""
+  ).trim();
+  if (!trimmed) return undefined;
+  const cut = trimmed.slice(0, MAX_SHEET_PARAM_LENGTH);
+  // Never end on half a surrogate pair, which would make the id differ from what was linked.
+  return /[\ud800-\udbff]$/.test(cut) ? cut.slice(0, -1) : cut;
+}
+
+export type ScheduledTasksSearch = ReturnType<typeof validateSettingsRouteSearch> & {
+  readonly environmentId?: EnvironmentId | undefined;
+  readonly taskId?: ScheduledTaskId | undefined;
+  readonly view?: ScheduledTaskSheetView | undefined;
+};
+
+/**
+ * The open sheet lives in the URL: `taskId` (with `environmentId`) opens a task's editor,
+ * `view` picks another sheet. `view=new` needs no task; the others need the task they act on.
+ */
+export function validateScheduledTasksSearch(raw: Record<string, unknown>): ScheduledTasksSearch {
+  const environmentId = boundedParam(raw.environmentId);
+  const taskId = boundedParam(raw.taskId);
+  const view = SCHEDULED_TASK_SHEET_VIEWS.find((candidate) => candidate === raw.view);
+  const creating = view === "new";
+  const needsTask = view !== undefined && !creating;
+  // Each key is always an own key: the router lays this over the parent route's unvalidated
+  // search, where a key left out would keep its raw, unbounded value.
   return {
     ...validateSettingsRouteSearch(raw),
-    ...(typeof raw.environmentId === "string" && raw.environmentId.trim()
-      ? { environmentId: EnvironmentId.make(raw.environmentId) }
-      : {}),
-    ...(typeof raw.taskId === "string" && raw.taskId.trim()
-      ? { taskId: ScheduledTaskId.make(raw.taskId) }
-      : {}),
+    environmentId:
+      environmentId !== undefined && !creating ? EnvironmentId.make(environmentId) : undefined,
+    taskId: taskId !== undefined && !creating ? ScheduledTaskId.make(taskId) : undefined,
+    view: view !== undefined && (!needsTask || taskId !== undefined) ? view : undefined,
+  };
+}
+
+/** `search` with the sheet params replaced by those that open `target`, or none to close it. */
+export function withScheduledTaskSheet<
+  Search extends {
+    readonly environmentId?: EnvironmentId | undefined;
+    readonly taskId?: ScheduledTaskId | undefined;
+    readonly view?: ScheduledTaskSheetView | undefined;
+  },
+>(
+  search: Search,
+  target: {
+    readonly view?: ScheduledTaskSheetView;
+    readonly environmentId?: EnvironmentId;
+    readonly taskId?: ScheduledTaskId;
+  } | null,
+) {
+  const { environmentId: _environmentId, taskId: _taskId, view: _view, ...rest } = search;
+  return {
+    ...rest,
+    ...(target?.environmentId ? { environmentId: target.environmentId } : {}),
+    ...(target?.taskId ? { taskId: target.taskId } : {}),
+    ...(target?.view ? { view: target.view } : {}),
   };
 }
 

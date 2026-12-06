@@ -8,7 +8,7 @@ import { SidebarInset } from "../components/ui/sidebar";
 
 import { t } from "~/i18n";
 function ScheduledTasksRoute() {
-  const { environmentId, taskId, ...scopeSearch } = Route.useSearch();
+  const { environmentId, taskId, view, ...scopeSearch } = Route.useSearch();
   const navigate = Route.useNavigate();
   return (
     <SidebarInset
@@ -20,7 +20,7 @@ function ScheduledTasksRoute() {
         search={scopeSearch}
         viewFilter="project-and-machine"
         onChange={(next) => {
-          // Replacing the whole search also drops a task link's environmentId and taskId.
+          // Replacing the whole search also closes the sheet a link opened.
           void navigate({
             to: "/scheduled-tasks",
             search: () => ({
@@ -32,7 +32,7 @@ function ScheduledTasksRoute() {
           });
         }}
       >
-        <ScheduledTasksSettings environmentId={environmentId} taskId={taskId} />
+        <ScheduledTasksSettings environmentId={environmentId} taskId={taskId} view={view} />
       </SettingsScopeProvider>
     </SidebarInset>
   );

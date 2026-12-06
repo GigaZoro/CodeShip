@@ -212,6 +212,17 @@ Webhook tasks only run when their URL is called, so they can't be run
 immediately.
 Leaving an edited form asks before discarding unsaved changes.
 
+## Edit tasks in a side sheet
+
+On desktop and web, **New task**, **Edit**, **Duplicate**, **Move to another machine**
+and **Deliveries** open a sheet that slides in over the right edge of the
+**Scheduled tasks** page. The list stays where you left it, with its scroll
+position and filters, and returns to focus on the task's menu when you close the sheet
+with **Escape**, **Cancel** or the close button. The address bar
+names the open task, so you can copy the link to a task's editor; opening it loads the page
+with the sheet open, and **Back** closes the sheet. A link to a deleted task shows
+**Task unavailable** instead.
+
 ## Check before running
 
 A task that polls for work, such as "review open pull requests", starts a full
@@ -610,7 +621,7 @@ always replace the persisted payload. Coalesced updates count toward a separate
 60-per-minute validation limit; exceeding it receives HTTP 429.
 
 On desktop and web, pick **Deliveries** from a task's menu to see recent
-requests and the prompt each one produced.
+requests and the prompt each one produced. They open in a side sheet beside the list.
 
 If the environment is offline, the sender gets an error and nothing runs;
 redeliver from the sender, such as GitHub's **Recent Deliveries**, once it is

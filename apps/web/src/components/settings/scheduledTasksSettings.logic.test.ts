@@ -32,6 +32,8 @@ import {
   taskToDraft,
   threadScheduledTasks,
   unbindDraftFromThread,
+  validateScheduledTasksSearch,
+  withScheduledTaskSheet,
 } from "./scheduledTasksSettings.logic";
 
 const laptopId = EnvironmentId.make("laptop");
@@ -701,5 +703,38 @@ describe("pickedScheduledTaskModel", () => {
       instanceId,
       model: "gpt-5.5",
     });
+  });
+});
+
+describe("scheduled task sheet search", () => {
+  it("bounds ids and drops views that name no task", () => {
+    const long = "x".repeat(5000);
+    expect(validateScheduledTasksSearch({ taskId: long, environmentId: long }).taskId).toHaveLength(
+      200,
+    );
+    expect(validateScheduledTasksSearch({ taskId: "t", view: "bogus" }).view).toBeUndefined();
+    expect(validateScheduledTasksSearch({ view: "deliveries" }).view).toBeUndefined();
+    expect(validateScheduledTasksSearch({ taskId: "t", view: "deliveries" }).view).toBe(
+      "deliveries",
+    );
+  });
+
+  it("keeps new-task creation free of any task", () => {
+    const search = validateScheduledTasksSearch({ taskId: "t", environmentId: "e", view: "new" });
+    expect(search).toMatchObject({ view: "new", taskId: undefined, environmentId: undefined });
+  });
+
+  it("does not end an id on half a surrogate pair", () => {
+    const search = validateScheduledTasksSearch({ taskId: `${"x".repeat(199)}\u{1F600}` });
+    expect(search.taskId).toBe("x".repeat(199));
+  });
+
+  it("swaps the sheet params and leaves the scope alone", () => {
+    const open = withScheduledTaskSheet(
+      { machine: "laptop", taskId: ScheduledTaskId.make("old") },
+      { view: "new" },
+    );
+    expect(open).toEqual({ machine: "laptop", view: "new" });
+    expect(withScheduledTaskSheet(open, null)).toEqual({ machine: "laptop" });
   });
 });

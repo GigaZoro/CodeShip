@@ -164,8 +164,10 @@ import {
   unbindDraftFromThread,
   type DraftState,
   type ScheduleMode,
+  type ScheduledTaskSheetView,
   type WorkspaceMode,
   WEBHOOK_SIGNATURE_DEFAULTS,
+  withScheduledTaskSheet,
 } from "./scheduledTasksSettings.logic";
 import {
   effectivePromptSource,
@@ -207,15 +209,15 @@ import {
   ComboboxTrigger,
 } from "../ui/combobox";
 import {
-  Dialog,
-  DialogClose,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogPanel,
-  DialogPopup,
-  DialogTitle,
-} from "../ui/dialog";
+  Sheet,
+  SheetClose,
+  SheetDescription,
+  SheetFooter,
+  SheetHeader,
+  SheetPanel,
+  SheetPopup,
+  SheetTitle,
+} from "../ui/sheet";
 import { Input } from "../ui/input";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Switch } from "../ui/switch";
@@ -236,6 +238,7 @@ import {
   useLinkedMachineTasks,
 } from "./ScheduledTaskList";
 import { type EditorSource, type ScheduledTaskActions } from "./ScheduledTasksTable";
+import { WebhookDeliveries } from "./ScheduledTaskWebhookDeliveries";
 import {
   RunStatusBadge,
   ScheduledRelativeLabel,
@@ -354,7 +357,7 @@ function WebhookFiltersField({
         </Button>
       </div>
       {filters.map((filter, index) => (
-        // Always stacked: the dialog stays narrow on wide windows, so a single line
+        // Always stacked: the sheet stays narrow on wide windows, so a single line
         // would cut off typical paths and values. The grid wrappers size each control
         // without restyling it; a grid item stretches to its minmax(0, 1fr) track.
         <div key={filter.id} className="space-y-2 pt-1">
@@ -441,19 +444,52 @@ function Field({
   );
 }
 
+/** What the side sheet shows, taken from the URL once the task it names has loaded. */
+type SheetContent =
+  | {
+      readonly kind: "editor";
+      readonly environmentId: EnvironmentId;
+      readonly task: ScheduledTask | null;
+      readonly source?: EditorSource;
+    }
+  | {
+      readonly kind: "deliveries";
+      readonly environmentId: EnvironmentId;
+      readonly task: ScheduledTask;
+    };
+
+interface OpenSheet {
+  /** What the URL names; the same key means the same sheet. */
+  readonly key: string;
+  /** Distinct for every open, so a reopen within the exit animation starts a fresh form. */
+  readonly id: number;
+  readonly content: SheetContent;
+}
+
 export function ScheduledTasksSettings(target: {
   readonly environmentId?: EnvironmentId | undefined;
   readonly taskId?: ScheduledTaskId | undefined;
+  readonly view?: ScheduledTaskSheetView | undefined;
 }) {
   const { scope, environments, connectedEnvironments, environment } = useSettingsScope();
   const [failingOnly, setFailingOnly] = useState(false);
-  const [editor, setEditor] = useState<{
-    environmentId: EnvironmentId;
-    task: ScheduledTask | null;
-    source?: EditorSource;
-  } | null>(null);
-  const openForEdit = (environmentId: EnvironmentId, task: ScheduledTask) => {
-    setEditor({ environmentId, task });
+  const navigate = useNavigate({ from: "/scheduled-tasks" });
+  // Opening pushes a history entry so Back closes the sheet; closing replaces it, so Back after
+  // a close does not reopen it.
+  const openSheet = (next: Parameters<typeof withScheduledTaskSheet>[1]) => {
+    void navigate({
+      to: "/scheduled-tasks",
+      search: (previous) => withScheduledTaskSheet(previous, next),
+      resetScroll: false,
+    });
+  };
+  const closeSheet = () => {
+    void navigate({
+      to: "/scheduled-tasks",
+      search: (previous) => withScheduledTaskSheet(previous, null),
+      replace: true,
+      resetScroll: false,
+    });
   };
   const folderEnvironmentIds = connectedEnvironments
     .filter(supportsSavedScheduledTaskFolders)
@@ -486,27 +522,6 @@ export function ScheduledTasksSettings(target: {
       linkedEnvironmentId !== undefined &&
       matchesScheduledTaskScope(scope, linkedEnvironmentId, task.projectId),
   );
-  // A `taskId` link opens its editor once, the first time the task loads. The editor then owns
-  // the session until close, so a disconnect that disables the query cannot drop unsaved edits.
-  // An editor the user already opened wins: a late-loading link must not replace its draft.
-  const [openedLinkTaskId, setOpenedLinkTaskId] = useState<ScheduledTaskId | undefined>();
-  if (target.taskId === undefined && openedLinkTaskId !== undefined) {
-    setOpenedLinkTaskId(undefined);
-  }
-  if (linkedTask && linkedEnvironmentId !== undefined && openedLinkTaskId !== target.taskId) {
-    setOpenedLinkTaskId(target.taskId);
-    if (editor === null) setEditor({ environmentId: linkedEnvironmentId, task: linkedTask });
-  }
-  const navigate = useNavigate({ from: "/scheduled-tasks" });
-  const closeEditor = () => {
-    setEditor(null);
-    if (target.taskId === undefined) return;
-    void navigate({
-      to: "/scheduled-tasks",
-      search: ({ taskId: _closed, ...rest }) => rest,
-      replace: true,
-    });
-  };
   const createPermissions = useAtomValue(
     scheduledTaskCreatePermissionsAtom(
       environmentIdsKey(connectedEnvironments.map((entry) => entry.environmentId)),
@@ -519,33 +534,74 @@ export function ScheduledTasksSettings(target: {
     permittedEnvironments.find(
       (entry) => entry.environmentId === defaultEnvironment?.environmentId,
     ) ?? permittedEnvironments[0];
-  const startTask = creationEnvironment
-    ? () => setEditor({ environmentId: creationEnvironment.environmentId, task: null })
-    : undefined;
+  const startTask = creationEnvironment ? () => openSheet({ view: "new" }) : undefined;
   const moveTargetIds = permittedEnvironments.map((entry) => entry.environmentId);
+  const moveDestination = (sourceId: EnvironmentId) => moveTargetIds.find((id) => id !== sourceId);
+  const openTask =
+    (view: ScheduledTaskSheetView | undefined) =>
+    (environmentId: EnvironmentId, task: ScheduledTask) =>
+      openSheet({ environmentId, taskId: task.id, ...(view ? { view } : {}) });
   const actions: ScheduledTaskActions = {
-    onEdit: openForEdit,
-    onDuplicate: creationEnvironment
-      ? (environmentId, task) =>
-          setEditor({
-            environmentId: moveTargetIds.includes(environmentId)
-              ? environmentId
-              : creationEnvironment.environmentId,
-            task: null,
-            source: { kind: "duplicate", environmentId, task },
-          })
-      : undefined,
-    onMove: (environmentId, task) => {
-      const destination = moveTargetIds.find((id) => id !== environmentId);
-      if (destination === undefined) return;
-      setEditor({
-        environmentId: destination,
-        task: null,
-        source: { kind: "move", environmentId, task },
-      });
-    },
+    onEdit: openTask(undefined),
+    onDuplicate: creationEnvironment ? openTask("duplicate") : undefined,
+    onMove: openTask("move"),
+    onDeliveries: openTask("deliveries"),
     moveTargetIds,
   };
+
+  // The task the URL names, once it has loaded. A link to a task that is gone opens nothing; the
+  // list says so.
+  let candidate: SheetContent | null = null;
+  if (target.view === "new") {
+    if (creationEnvironment) {
+      candidate = { kind: "editor", environmentId: creationEnvironment.environmentId, task: null };
+    }
+  } else if (linkedTask && linkedEnvironmentId !== undefined) {
+    if (target.view === undefined) {
+      candidate = { kind: "editor", environmentId: linkedEnvironmentId, task: linkedTask };
+    } else if (target.view === "deliveries") {
+      if (linkedTask.schedule.type === "webhook") {
+        candidate = { kind: "deliveries", environmentId: linkedEnvironmentId, task: linkedTask };
+      }
+    } else if (target.view === "duplicate") {
+      if (creationEnvironment) {
+        candidate = {
+          kind: "editor",
+          environmentId: moveTargetIds.includes(linkedEnvironmentId)
+            ? linkedEnvironmentId
+            : creationEnvironment.environmentId,
+          task: null,
+          source: { kind: "duplicate", environmentId: linkedEnvironmentId, task: linkedTask },
+        };
+      }
+    } else {
+      const destination = moveDestination(linkedEnvironmentId);
+      if (destination !== undefined) {
+        candidate = {
+          kind: "editor",
+          environmentId: destination,
+          task: null,
+          source: { kind: "move", environmentId: linkedEnvironmentId, task: linkedTask },
+        };
+      }
+    }
+  }
+  // The sheet keeps what it opened with, so a disconnect or a refreshed list cannot drop unsaved
+  // edits; it closes when the URL stops naming it.
+  const sheetKey =
+    target.view === "new"
+      ? "new"
+      : target.taskId === undefined
+        ? null
+        : `${target.view ?? "edit"}:${linkedEnvironmentId}:${target.taskId}`;
+  const [sheet, setSheet] = useState<OpenSheet | null>(null);
+  const [opened, setOpened] = useState(0);
+  if (sheetKey === null) {
+    if (sheet !== null) setSheet(null);
+  } else if (sheet?.key !== sheetKey && (candidate !== null || sheet !== null)) {
+    setSheet(candidate === null ? null : { key: sheetKey, id: opened + 1, content: candidate });
+    if (candidate !== null) setOpened(opened + 1);
+  }
   return (
     <>
       <WorkspacePageHeader electron={isElectron} className="border-b">
@@ -613,15 +669,7 @@ export function ScheduledTasksSettings(target: {
         )}
         {!failingOnly ? <LinkedMachineTaskSections /> : null}
       </SettingsPageContainer>
-      {editor ? (
-        <ScheduledTaskEditorDialog
-          key={`${editor.environmentId}:${editor.task?.id ?? "new"}:${editor.source?.kind ?? ""}:${editor.source?.task.id ?? ""}`}
-          initialEnvironmentId={editor.environmentId}
-          task={editor.task}
-          source={editor.source}
-          onClose={closeEditor}
-        />
-      ) : null}
+      <ScheduledTaskSheet sheet={sheet} onClose={closeSheet} />
     </>
   );
 }
@@ -952,20 +1000,28 @@ function WebhookDeliveryMode({ environmentId }: { readonly environmentId: Enviro
   );
 }
 
-function ScheduledTaskEditorDialog({
-  initialEnvironmentId,
-  task,
-  source,
+function ScheduledTaskSheet({
+  sheet,
   onClose,
 }: {
-  readonly initialEnvironmentId: EnvironmentId;
-  readonly task: ScheduledTask | null;
-  readonly source: EditorSource | undefined;
+  readonly sheet: OpenSheet | null;
   readonly onClose: () => void;
 }) {
   const [saving, setSaving] = useState(false);
-  const [shown, setShown] = useState({ environmentId: initialEnvironmentId, task, created: false });
   const [edited, setEdited] = useState(false);
+  // A new webhook task's URL only exists once saved, so the form reopens on it.
+  const [created, setCreated] = useState<{
+    readonly environmentId: EnvironmentId;
+    readonly task: ScheduledTask;
+  } | null>(null);
+  const [openedId, setOpenedId] = useState<number | null>(null);
+  if (sheet !== null && sheet.id !== openedId) {
+    setOpenedId(sheet.id);
+    setSaving(false);
+    setEdited(false);
+    setCreated(null);
+  }
+  const content = sheet?.content;
   const requestClose = async () => {
     if (saving) return;
     const discard =
@@ -977,34 +1033,37 @@ function ScheduledTaskEditorDialog({
     if (discard) onClose();
   };
   return (
-    <Dialog
-      open
+    <Sheet
+      open={sheet !== null}
       // A stray click outside would drop a long prompt; Escape and Cancel ask first.
-      disablePointerDismissal
+      disablePointerDismissal={content?.kind === "editor"}
       onOpenChange={(open) => {
         if (!open) void requestClose();
       }}
     >
-      {/* The form owns the draft so a keystroke re-renders it, not the dialog chrome. */}
-      <DialogPopup className="max-w-xl">
-        <ScheduledTaskEditorForm
-          key={shown.task?.id ?? "new"}
-          initialEnvironmentId={shown.environmentId}
-          task={shown.task}
-          source={shown.task === null ? source : undefined}
-          justCreated={shown.created}
-          saving={saving}
-          onSavingChange={setSaving}
-          onEdited={() => setEdited(true)}
-          onClose={onClose}
-          // A new webhook task's URL only exists once saved, so the form reopens on it.
-          onCreatedWebhook={(environmentId, created) => {
-            setEdited(false);
-            setShown({ environmentId, task: created, created: true });
-          }}
-        />
-      </DialogPopup>
-    </Dialog>
+      {/* The form owns the draft so a keystroke re-renders it, not the sheet chrome. */}
+      <SheetPopup className="max-w-2xl">
+        {content?.kind === "editor" ? (
+          <ScheduledTaskEditorForm
+            key={`${sheet?.id}:${created?.task.id ?? ""}`}
+            initialEnvironmentId={created?.environmentId ?? content.environmentId}
+            task={created?.task ?? content.task}
+            source={created === null && content.task === null ? content.source : undefined}
+            justCreated={created !== null}
+            saving={saving}
+            onSavingChange={setSaving}
+            onEdited={() => setEdited(true)}
+            onClose={onClose}
+            onCreatedWebhook={(environmentId, task) => {
+              setEdited(false);
+              setCreated({ environmentId, task });
+            }}
+          />
+        ) : content?.kind === "deliveries" ? (
+          <WebhookDeliveries environmentId={content.environmentId} task={content.task} />
+        ) : null}
+      </SheetPopup>
+    </Sheet>
   );
 }
 
@@ -1754,8 +1813,8 @@ function ScheduledTaskEditorForm({
 
   return (
     <>
-      <DialogHeader>
-        <DialogTitle>
+      <SheetHeader>
+        <SheetTitle>
           {draft.editingId
             ? t("Edit task")
             : moving
@@ -1763,8 +1822,8 @@ function ScheduledTaskEditorForm({
               : source
                 ? t("Duplicate task")
                 : t("New task")}
-        </DialogTitle>
-        <DialogDescription>
+        </SheetTitle>
+        <SheetDescription>
           {moving
             ? t(
                 "Saves it on the machine you pick, then deletes it from {machine}. Its run history isn't moved.",
@@ -1773,11 +1832,11 @@ function ScheduledTaskEditorForm({
             : t(
                 "Run a prompt automatically on an interval, at a fixed time, once at a set date, or when a webhook is called.",
               )}
-        </DialogDescription>
-      </DialogHeader>
+        </SheetDescription>
+      </SheetHeader>
 
-      <DialogPanel>
-        {/* Fieldsets default to min-width: min-content, which lets one wide control widen the form past the dialog. */}
+      <SheetPanel>
+        {/* Fieldsets default to min-width: min-content, which lets one wide control widen the form past the sheet. */}
         <fieldset disabled={saving} className="min-w-0 space-y-5">
           {!connected ? (
             <p className="text-sm text-destructive-foreground">
@@ -2414,7 +2473,7 @@ function ScheduledTaskEditorForm({
             {/* Wraps the toggle below the label when both don't fit, as on phones. */}
             <div className="flex flex-wrap items-center justify-between gap-2">
               <Label>{t("Schedule")}</Label>
-              {/* Four options outgrow the narrowest phones, so they scroll instead of the dialog. */}
+              {/* Four options outgrow the narrowest phones, so they scroll instead of the sheet. */}
               <div className="max-w-full overflow-x-auto">
                 <ToggleGroup
                   aria-label={t("Schedule type")}
@@ -2956,12 +3015,12 @@ function ScheduledTaskEditorForm({
             />
           </div>
         </fieldset>
-      </DialogPanel>
+      </SheetPanel>
 
-      <DialogFooter>
-        <DialogClose render={<Button variant="outline" size="sm" disabled={saving} />}>
+      <SheetFooter>
+        <SheetClose render={<Button variant="outline" size="sm" disabled={saving} />}>
           {t("Cancel")}
-        </DialogClose>
+        </SheetClose>
         <Button
           size="sm"
           disabled={
@@ -2977,7 +3036,7 @@ function ScheduledTaskEditorForm({
         >
           {draft.editingId ? t("Save task") : moving ? t("Move task") : t("Create task")}
         </Button>
-      </DialogFooter>
+      </SheetFooter>
     </>
   );
 }

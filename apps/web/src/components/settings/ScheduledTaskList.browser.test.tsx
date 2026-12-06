@@ -143,7 +143,13 @@ function renderList(registry: AtomRegistry.AtomRegistry) {
       <ScheduledTaskList
         environmentId={undefined}
         taskId={undefined}
-        actions={{ onEdit: vi.fn(), onDuplicate: undefined, onMove: vi.fn(), moveTargetIds: [] }}
+        actions={{
+          onEdit: vi.fn(),
+          onDuplicate: undefined,
+          onMove: vi.fn(),
+          onDeliveries: vi.fn(),
+          moveTargetIds: [],
+        }}
         onCreate={undefined}
         savedFolders={[]}
         failingOnly={false}

@@ -14,7 +14,14 @@ import {
   ThreadId,
   type ScheduledTask,
 } from "@t3tools/contracts";
-import { useSyncExternalStore } from "react";
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  RouterProvider,
+} from "@tanstack/react-router";
+import { type ReactNode, useSyncExternalStore } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
@@ -23,6 +30,7 @@ import { createModelCapabilities } from "@t3tools/shared/model";
 import { act, render } from "../../../test/render";
 import { ThreadFolderNameDialogHost } from "../ThreadFolderNameDialog";
 import { ScheduledTasksSettings } from "./ScheduledTasksSettings";
+import { validateScheduledTasksSearch } from "./scheduledTasksSettings.logic";
 import { ConfirmDialogHost } from "../ConfirmDialogHost";
 
 const environmentId = EnvironmentId.make("laptop");
@@ -277,6 +285,63 @@ vi.mock(import("../../hooks/useSettings"), async (original) => ({
   useEnvironmentSettings: (() => state.settings) as never,
 }));
 
+// The page under the same route table and search validation the app uses, so a test drives the
+// sheet through the URL as a user does.
+const rootRoute = createRootRoute();
+const pageRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/scheduled-tasks",
+  validateSearch: validateScheduledTasksSearch,
+  component: function PageFromUrl() {
+    const { environmentId, taskId, view } = pageRoute.useSearch();
+    return <ScheduledTasksSettings environmentId={environmentId} taskId={taskId} view={view} />;
+  },
+});
+const routeTree = rootRoute.addChildren([pageRoute]);
+
+async function renderSettings({
+  url = "/scheduled-tasks",
+  taskId,
+  registry,
+  extra,
+  container,
+}: {
+  readonly url?: string;
+  readonly taskId?: ScheduledTaskId;
+  readonly registry?: AtomRegistry.AtomRegistry;
+  readonly extra?: ReactNode;
+  readonly container?: HTMLElement;
+} = {}) {
+  const router = createRouter({
+    routeTree,
+    history: createMemoryHistory({
+      initialEntries: [taskId ? `/scheduled-tasks?taskId=${taskId}` : url],
+    }),
+    disableGlobalCatchBoundary: true,
+  });
+  const page = (
+    <>
+      <RouterProvider router={router} />
+      {extra}
+    </>
+  );
+  const screen = await render(
+    registry ? <RegistryContext.Provider value={registry}>{page}</RegistryContext.Provider> : page,
+    { router: false, ...(container ? { container } : {}) },
+  );
+  return Object.assign(screen, { router });
+}
+type SettingsScreen = Awaited<ReturnType<typeof renderSettings>>;
+
+async function openTaskUrl(screen: SettingsScreen, taskId: ScheduledTaskId | undefined) {
+  await act(() =>
+    screen.router.navigate({
+      to: "/scheduled-tasks",
+      search: taskId === undefined ? {} : { taskId },
+    }),
+  );
+}
+
 function setupEffortTask() {
   setup();
   const selection = {
@@ -333,12 +398,7 @@ async function fillTitleAndPrompt() {
 describe("ScheduledTasksSettings", () => {
   it("only deletes a scheduled task after confirmation, including after cancelling", async () => {
     setup();
-    await using screen = await render(
-      <>
-        <ScheduledTasksSettings />
-        <ConfirmDialogHost />
-      </>,
-    );
+    await using screen = await renderSettings({ extra: <ConfirmDialogHost /> });
     await userEvent.click(screen.getByRole("button", { name: "Actions for Review issues" }));
     await userEvent.click(page.getByRole("menuitem", { name: "Delete", exact: true }));
     await expect.element(page.getByRole("alertdialog")).toBeVisible();
@@ -377,7 +437,7 @@ describe("ScheduledTasksSettings", () => {
           },
         } as unknown as ScheduledTask,
       ];
-      await using screen = await render(<ScheduledTasksSettings />);
+      await using screen = await renderSettings();
       await expect
         .element(screen.getByRole("button", { name: `${verb} ${task.title} on every machine` }))
         .toBeVisible();
@@ -389,12 +449,7 @@ describe("ScheduledTasksSettings", () => {
     state.tasksLoaded = false;
     const registry = AtomRegistry.make();
     using _registry = { [Symbol.dispose]: () => registry.dispose() };
-    await using screen = await render(
-      <RegistryContext.Provider value={registry}>
-        <ScheduledTasksSettings />
-        <ThreadFolderNameDialogHost />
-      </RegistryContext.Provider>,
-    );
+    await using screen = await renderSettings({ registry, extra: <ThreadFolderNameDialogHost /> });
 
     await screen.getByRole("button", { name: "New folder…" }).click();
     const dialog = page.getByRole("dialog", { name: "New folder" });
@@ -408,9 +463,7 @@ describe("ScheduledTasksSettings", () => {
     "keeps model options when the same model is reselected (existing task: %s)",
     async (editing) => {
       const selection = setupEffortTask();
-      await using screen = await render(
-        <ScheduledTasksSettings {...(editing ? { taskId: task.id } : {})} />,
-      );
+      await using screen = await renderSettings(editing ? { taskId: task.id } : {});
       if (!editing) {
         await screen.getByRole("button", { name: "New task" }).click();
         await page.getByRole("combobox", { name: "Workspace" }).click();
@@ -432,7 +485,7 @@ describe("ScheduledTasksSettings", () => {
 
   it("saves a changed effort and drops options when switching models", async () => {
     const selection = setupEffortTask();
-    await using screen = await render(<ScheduledTasksSettings taskId={task.id} />);
+    await using screen = await renderSettings({ taskId: task.id });
     await fillTitleAndPrompt();
     await page.getByRole("button", { name: "High", exact: true }).click();
     await page.getByRole("menuitemradio", { name: /^Low/ }).click();
@@ -450,8 +503,8 @@ describe("ScheduledTasksSettings", () => {
       }),
     );
 
-    await screen.rerender(<ScheduledTasksSettings />);
-    await screen.rerender(<ScheduledTasksSettings taskId={task.id} />);
+    await openTaskUrl(screen, undefined);
+    await openTaskUrl(screen, task.id);
     await page.getByRole("button", { name: "GPT-5.4", exact: true }).click();
     await page.getByRole("option", { name: /Plain model/ }).click();
     expect(page.getByRole("button", { name: "High", exact: true }).query()).toBeNull();
@@ -471,11 +524,7 @@ describe("ScheduledTasksSettings", () => {
     const registry = AtomRegistry.make();
     using _registry = { [Symbol.dispose]: () => registry.dispose() };
     registry.set(permissions.get(environmentId)!, false);
-    await using screen = await render(
-      <RegistryContext.Provider value={registry}>
-        <ScheduledTasksSettings />
-      </RegistryContext.Provider>,
-    );
+    await using screen = await renderSettings({ registry });
     const create = screen.getByRole("button", { name: "New task" });
     await expect.element(create).toBeEnabled();
     await act(() => registry.set(permissions.get(secondaryId)!, false));
@@ -505,11 +554,7 @@ describe("ScheduledTasksSettings", () => {
     ] as const) {
       registry.set(taskList(id), AsyncResult.success({ tasks, timeZone: "UTC" }));
     }
-    await using screen = await render(
-      <RegistryContext.Provider value={registry}>
-        <ScheduledTasksSettings />
-      </RegistryContext.Provider>,
-    );
+    await using screen = await renderSettings({ registry });
 
     await expect
       .element(screen.getByRole("button", { name: /^Actions for / }).first())
@@ -580,11 +625,7 @@ describe("ScheduledTasksSettings", () => {
         timeZone: "UTC",
       }),
     );
-    await using screen = await render(
-      <RegistryContext.Provider value={registry}>
-        <ScheduledTasksSettings />
-      </RegistryContext.Provider>,
-    );
+    await using screen = await renderSettings({ registry });
 
     const table = screen.getByRole("table", { name: "Scheduled tasks" });
     const rows = table.getByRole("row");
@@ -634,11 +675,7 @@ describe("ScheduledTasksSettings", () => {
     ] as const) {
       registry.set(taskList(id), AsyncResult.success({ tasks, timeZone: "UTC" }));
     }
-    await using screen = await render(
-      <RegistryContext.Provider value={registry}>
-        <ScheduledTasksSettings />
-      </RegistryContext.Provider>,
-    );
+    await using screen = await renderSettings({ registry });
 
     const titles = ["Due in a minute", "Due today", "Due tomorrow", "Paused everywhere"];
     await expect.element(screen.getByText("Paused everywhere")).toBeVisible();
@@ -668,11 +705,7 @@ describe("ScheduledTasksSettings", () => {
       taskList(environmentId),
       AsyncResult.success({ tasks: [skippedAfter(true)], timeZone: "UTC" }),
     );
-    await using screen = await render(
-      <RegistryContext.Provider value={registry}>
-        <ScheduledTasksSettings />
-      </RegistryContext.Provider>,
-    );
+    await using screen = await renderSettings({ registry });
     await expect.element(screen.getByRole("button", { name: "Failing (1)" })).toBeVisible();
 
     await act(() =>
@@ -707,11 +740,7 @@ describe("ScheduledTasksSettings", () => {
     using _registry = { [Symbol.dispose]: () => registry.dispose() };
     registry.set(taskList(environmentId), AsyncResult.success({ tasks: [task], timeZone: "UTC" }));
     registry.set(taskList(secondaryId), AsyncResult.failure(Cause.die(new Error("offline"))));
-    await using screen = await render(
-      <RegistryContext.Provider value={registry}>
-        <ScheduledTasksSettings />
-      </RegistryContext.Provider>,
-    );
+    await using screen = await renderSettings({ registry });
     await screen.getByRole("button", { name: "Failing (0)" }).click();
     await expect.element(screen.getByText(/Could not load scheduled tasks/)).toBeVisible();
     await expect.element(screen.getByText("No failing scheduled tasks")).not.toBeInTheDocument();
@@ -723,11 +752,7 @@ describe("ScheduledTasksSettings", () => {
     const registry = AtomRegistry.make();
     using _registry = { [Symbol.dispose]: () => registry.dispose() };
     registry.set(taskList(secondaryId), AsyncResult.success({ tasks: [], timeZone: "UTC" }));
-    await using screen = await render(
-      <RegistryContext.Provider value={registry}>
-        <ScheduledTasksSettings />
-      </RegistryContext.Provider>,
-    );
+    await using screen = await renderSettings({ registry });
     await expect
       .element(screen.getByRole("status", { name: "Loading scheduled tasks…" }))
       .toBeVisible();
@@ -749,7 +774,7 @@ describe("ScheduledTasksSettings", () => {
   it("keeps the permitted representative as the creation target", async () => {
     setup();
     state.secondary = true;
-    await using screen = await render(<ScheduledTasksSettings />);
+    await using screen = await renderSettings();
     await screen.getByRole("button", { name: "New task" }).click();
     await expect.element(page.getByLabelText("Runs on")).toHaveTextContent("Laptop");
   });
@@ -757,13 +782,13 @@ describe("ScheduledTasksSettings", () => {
   it("disables creation without a connected target", async () => {
     setup();
     state.connected = false;
-    await using screen = await render(<ScheduledTasksSettings />);
+    await using screen = await renderSettings();
     await expect.element(screen.getByRole("button", { name: "New task" })).toBeDisabled();
   });
 
   it("keeps a linked task's unsaved edits across a disconnect and reconnect", async () => {
     setup();
-    await using _screen = await render(<ScheduledTasksSettings taskId={task.id} />);
+    await using _screen = await renderSettings({ taskId: task.id });
     await expect.element(page.getByRole("dialog").getByText("Fix login bug")).toBeVisible();
     const name = page.getByRole("dialog").getByRole("textbox", { name: "Name" });
     await expect.element(name).toHaveValue("Review issues");
@@ -784,7 +809,7 @@ describe("ScheduledTasksSettings", () => {
   it("offers no model choice for a task bound to a thread, whose runs use the thread's model", async () => {
     setupEffortTask();
     state.tasks = [{ ...state.tasks[0]!, threadId: task.threadId }];
-    await using _screen = await render(<ScheduledTasksSettings taskId={task.id} />);
+    await using _screen = await renderSettings({ taskId: task.id });
     await expect.element(page.getByRole("dialog").getByText("Fix login bug")).toBeVisible();
     const enabledPicker = document.querySelector(
       '[role="dialog"] [data-chat-provider-model-picker]:not(:disabled)',
@@ -799,7 +824,7 @@ describe("ScheduledTasksSettings", () => {
   it("says a target is older only while its config is known", async () => {
     setup();
     state.checked = true;
-    await using _screen = await render(<ScheduledTasksSettings taskId={task.id} />);
+    await using _screen = await renderSettings({ taskId: task.id });
     const dialog = page.getByRole("dialog");
     await expect
       .element(dialog.getByText(/Laptop runs an older T3.CodeShip that cannot run checks/))
@@ -830,7 +855,7 @@ describe("ScheduledTasksSettings", () => {
   it("keeps an unsaved description without a verdict while the target is unknown", async () => {
     setup();
     state.describes = true;
-    await using _screen = await render(<ScheduledTasksSettings taskId={task.id} />);
+    await using _screen = await renderSettings({ taskId: task.id });
     const dialog = page.getByRole("dialog");
     const description = dialog.getByRole("textbox", { name: "Description (optional)" });
     await userEvent.fill(description, "Nightly review");
@@ -854,14 +879,14 @@ describe("ScheduledTasksSettings", () => {
   it("keeps an editor the user opened when the linked task loads later", async () => {
     setup();
     state.tasksLoaded = false;
-    await using screen = await render(<ScheduledTasksSettings taskId={task.id} />);
+    await using screen = await renderSettings({ taskId: task.id });
     await userEvent.click(page.getByRole("button", { name: "New task" }));
     const dialog = page.getByRole("dialog");
     const name = dialog.getByRole("textbox", { name: "Name" });
     await userEvent.fill(name, "My draft");
 
     state.tasksLoaded = true;
-    await screen.rerender(<ScheduledTasksSettings taskId={task.id} />);
+    await act(() => screen.router.invalidate());
 
     await expect.element(dialog.getByRole("heading", { name: "New task" })).toBeInTheDocument();
     await expect.element(name).toHaveValue("My draft");
@@ -869,7 +894,7 @@ describe("ScheduledTasksSettings", () => {
 
   it("keeps a new task's draft when the user clicks outside the editor", async () => {
     setup();
-    await using _screen = await render(<ScheduledTasksSettings />);
+    await using _screen = await renderSettings();
     await userEvent.click(page.getByRole("button", { name: "New task" }));
     const dialog = page.getByRole("dialog");
     const name = dialog.getByRole("textbox", { name: "Name" });
@@ -879,5 +904,140 @@ describe("ScheduledTasksSettings", () => {
 
     await expect.element(dialog).toHaveAttribute("data-open");
     await expect.element(name).toHaveValue("My draft");
+  });
+
+  describe("side sheet", () => {
+    const manyTasks = (count: number): ScheduledTask[] =>
+      Array.from({ length: count }, (_, index) => ({
+        ...task,
+        id: ScheduledTaskId.make(`task-${index}`),
+        title: `Task ${String(index).padStart(2, "0")}`,
+        threadId: null,
+        lastRunStatus: index % 4 === 3 ? ("succeeded" as const) : ("failed" as const),
+      }));
+    // The scope's own params (machine, project) share the URL; only the sheet's are asserted.
+    const search = (screen: SettingsScreen) => {
+      const { environmentId, taskId, view } = screen.router.state.matches.at(-1)!.search as {
+        environmentId?: string;
+        taskId?: string;
+        view?: string;
+      };
+      return { environmentId, taskId, view };
+    };
+    const tallPage = () => {
+      const container = document.createElement("div");
+      container.style.cssText = "display:flex;flex-direction:column;height:520px;width:900px";
+      return container;
+    };
+
+    it("keeps the table's scroll position and filter while the editor opens and closes", async () => {
+      setup();
+      state.tasks = manyTasks(40);
+      await using screen = await renderSettings({ container: tallPage() });
+      const failing = screen.getByRole("button", { name: "Failing (30)" });
+      await failing.click();
+      await expect.element(failing).toHaveAttribute("aria-pressed", "true");
+      const scroller = document.querySelector<HTMLElement>("[data-settings-page-scroll]")!;
+      scroller.scrollTop = 400;
+      await vi.waitFor(() => expect(scroller.scrollTop).toBeGreaterThan(300));
+      const before = scroller.scrollTop;
+
+      const trigger = screen.getByRole("button", { name: "Actions for Task 10" });
+      await trigger.click();
+      await page.getByRole("menuitem", { name: "Edit", exact: true }).click();
+      const sheet = page.getByRole("dialog", { name: "Edit task" });
+      await expect.element(sheet).toBeVisible();
+      expect(scroller.scrollTop).toBe(before);
+      await expect.element(failing).toHaveAttribute("aria-pressed", "true");
+      expect(sheet.element().contains(document.activeElement)).toBe(true);
+
+      await userEvent.keyboard("{Escape}");
+      await expect.element(sheet).not.toBeInTheDocument();
+      expect(scroller.scrollTop).toBe(before);
+      await expect.element(failing).toHaveAttribute("aria-pressed", "true");
+      await expect.element(trigger).toHaveFocus();
+      expect(search(screen)).toEqual({});
+    });
+
+    it("opens the editor from the URL and removes the param when it closes", async () => {
+      setup();
+      await using screen = await renderSettings({ taskId: task.id });
+      const sheet = page.getByRole("dialog", { name: "Edit task" });
+      await expect.element(sheet).toBeVisible();
+
+      await sheet.getByRole("button", { name: "Cancel" }).click();
+      await expect.element(sheet).not.toBeInTheDocument();
+      expect(search(screen)).toEqual({});
+    });
+
+    it("puts the open task in the URL and closes the sheet on Back", async () => {
+      setup();
+      await using screen = await renderSettings();
+      await screen.getByRole("button", { name: "Actions for Review issues" }).click();
+      await page.getByRole("menuitem", { name: "Edit", exact: true }).click();
+      const sheet = page.getByRole("dialog", { name: "Edit task" });
+      await expect.element(sheet).toBeVisible();
+      expect(search(screen)).toEqual({ environmentId, taskId: task.id });
+
+      await act(() => screen.router.history.back());
+      await expect.element(sheet).not.toBeInTheDocument();
+      expect(search(screen)).toEqual({});
+    });
+
+    it("fits a phone-width window without scrolling sideways", async () => {
+      setup();
+      await page.viewport(360, 700);
+      await using _screen = await renderSettings({ taskId: task.id });
+      const sheet = page.getByRole("dialog", { name: "Edit task" });
+      await expect.element(sheet).toBeVisible();
+      const popup = sheet.element() as HTMLElement;
+      await vi.waitFor(() => expect(popup.getBoundingClientRect().right).toBeLessThanOrEqual(360));
+      expect(popup.scrollWidth).toBeLessThanOrEqual(popup.clientWidth);
+      await expect.element(sheet.getByRole("button", { name: "Save task" })).toBeVisible();
+    });
+
+    it("opens new-task creation in the sheet and closes it on Back", async () => {
+      setup();
+      await using screen = await renderSettings();
+      await screen.getByRole("button", { name: "New task" }).click();
+      const sheet = page.getByRole("dialog", { name: "New task" });
+      await expect.element(sheet).toBeVisible();
+      expect(search(screen)).toEqual({ view: "new" });
+
+      await act(() => screen.router.history.back());
+      await expect.element(sheet).not.toBeInTheDocument();
+    });
+
+    it("shows a notice instead of a sheet for an unknown task id", async () => {
+      setup();
+      await using screen = await renderSettings({ url: "/scheduled-tasks?taskId=deleted" });
+      await expect.element(screen.getByText("Task unavailable")).toBeVisible();
+      expect(page.getByRole("dialog").query()).toBeNull();
+      await expect.element(screen.getByText("Review issues")).toBeVisible();
+    });
+
+    it("bounds the search params the URL can carry", async () => {
+      setup();
+      await using screen = await renderSettings({
+        url: `/scheduled-tasks?taskId=${"x".repeat(5000)}&view=bogus`,
+      });
+      const { taskId, view } = search(screen) as { taskId?: string; view?: string };
+      expect(taskId?.length).toBeLessThanOrEqual(200);
+      expect(view).toBeUndefined();
+    });
+
+    it("lists a webhook task's deliveries in the sheet", async () => {
+      setup();
+      state.tasks = [{ ...task, schedule: { type: "webhook" } as ScheduledTask["schedule"] }];
+      await using screen = await renderSettings();
+      await screen.getByRole("button", { name: "Actions for Review issues" }).click();
+      await page.getByRole("menuitem", { name: "Deliveries" }).click();
+      const sheet = page.getByRole("dialog", { name: /Deliveries · Review issues/ });
+      await expect.element(sheet).toBeVisible();
+      expect(search(screen)).toEqual({ environmentId, taskId: task.id, view: "deliveries" });
+
+      await act(() => screen.router.history.back());
+      await expect.element(sheet).not.toBeInTheDocument();
+    });
   });
 });
