@@ -371,6 +371,13 @@ export function useResetCredit(
   const busy = (activity?.busy ?? false) || (target !== null && inFlight.has(target));
   const status = activity?.status ?? null;
   const label = options.label;
+  const undelivered =
+    target !== null && activity !== undefined && !activity.busy && !activity.delivered;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- this mounted row now shows an outcome that arrived while it was gone, so the fallback must not announce it again
+  useLayoutEffect(() => {
+    if (target === null || !undelivered) return;
+    update(target, (current) => (current ? { ...current, delivered: true } : null));
+  }, [target, undelivered, update]);
 
   const redeem = async () => {
     setConfirming(false);

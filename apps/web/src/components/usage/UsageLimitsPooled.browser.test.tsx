@@ -15,7 +15,8 @@ import "~/index.css";
 
 import { axeViolations } from "../../../test/axe";
 import { act, fakeTimers, render } from "../../../test/render";
-import { ResetCredits } from "./UsageLimits";
+import { resetCreditChoices } from "@t3tools/shared/usageLimitsCopy";
+import { ResetCredits, useResetCredit } from "./UsageLimits";
 import { UsageLimitsPooled } from "./UsageLimitsPooled";
 import { AccountFailoverNotice } from "./UsageLimitsStatus";
 
@@ -738,6 +739,11 @@ describe("UsageLimitsPooled layout", () => {
       await expect.element(applied).toBeVisible();
       expect(applied.elements()).toHaveLength(1);
       expect(screen.getByText(/Reset applied\./).elements()).toHaveLength(1);
+
+      // Its row has now shown the outcome, so losing the row again must not announce it twice.
+      await screen.rerender(withProviders([failedProbe]));
+      await expect.element(screen.getByText(/Reset applied\./)).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Dismiss" }).elements()).toHaveLength(0);
       expect(consumeResetCredit).toHaveBeenCalledTimes(1);
     },
   );
@@ -813,6 +819,50 @@ describe("UsageLimitsPooled layout", () => {
     await vi.waitFor(() =>
       expect(composerActions.some((button) => !(button as HTMLButtonElement).disabled)).toBe(true),
     );
+    expect(consumeResetCredit).toHaveBeenCalledTimes(1);
+  });
+
+  it("spends a credit once when two views redeem it in the same event", async () => {
+    const pending = Promise.withResolvers<{ _tag: "Success"; value: { outcome: "reset" } }>();
+    consumeResetCredit.mockReset().mockImplementation(() => pending.promise);
+    const desk = EnvironmentId.make("desk");
+    const provider = matrixReadings().get(desk)!.serverConfig.providers[0]!;
+    const input = { instanceId: provider.instanceId };
+    const [choice] = resetCreditChoices(
+      provider.usageLimits!.resetCredits!,
+      input,
+      Date.parse(checkedAt),
+    );
+    function TwoViews() {
+      const first = useResetCredit(desk, input);
+      const second = useResetCredit(desk, input);
+      return (
+        <>
+          <button
+            type="button"
+            onClick={() => {
+              first.confirm(choice!);
+              second.confirm(choice!);
+            }}
+          >
+            Confirm both
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              void first.redeem();
+              void second.redeem();
+            }}
+          >
+            Redeem both
+          </button>
+        </>
+      );
+    }
+    await using screen = await render(<TwoViews />);
+    await screen.getByRole("button", { name: "Confirm both" }).click();
+    await screen.getByRole("button", { name: "Redeem both" }).click();
+    await act(() => pending.resolve({ _tag: "Success", value: { outcome: "reset" } }));
     expect(consumeResetCredit).toHaveBeenCalledTimes(1);
   });
 
