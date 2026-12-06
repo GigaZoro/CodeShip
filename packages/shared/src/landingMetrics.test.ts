@@ -13,6 +13,16 @@ const fixture = [
   '{"schema":1,"startedAt":"2026-11-28T04:00:00.000Z","branch":"t3/day-two-d","base":"cccc444","head":"dddd444","status":"conflict","stage":"before-wait","releaseConfirmed":null,"durationMs":100000,"phases":{"rebase":100000}}',
 ].join("\n");
 
+const noFailures = {
+  "check-code": { beforeWait: 0, afterWait: 0 },
+  "check-repeat": { beforeWait: 0, afterWait: 0 },
+  "check-infra": { beforeWait: 0, afterWait: 0 },
+  "windows-test": { beforeWait: 0, afterWait: 0 },
+  "windows-infra": { beforeWait: 0, afterWait: 0 },
+  conflict: { beforeWait: 0, afterWait: 0 },
+  other: { beforeWait: 0, afterWait: 0 },
+};
+
 const none = { count: 0, p50Ms: null, p90Ms: null };
 
 describe("aggregateLandings", () => {
@@ -28,6 +38,8 @@ describe("aggregateLandings", () => {
           landings: 1,
           attemptMinutes: 15,
           failedChecks: { attempts: 1, minutes: 5, share: 0.333 },
+          failures: { ...noFailures, "check-infra": { beforeWait: 1, afterWait: 0 } },
+          underTurnCheck: { ran: 1, failed: 0, rate: 0 },
           speculative: { ran: 0, reused: 0, rate: null },
           phases: {
             waitForTurn: { count: 1, p50Ms: 60000, p90Ms: 60000 },
@@ -50,6 +62,12 @@ describe("aggregateLandings", () => {
           landings: 2,
           attemptMinutes: 26.7,
           failedChecks: { attempts: 1, minutes: 10, share: 0.375 },
+          failures: {
+            ...noFailures,
+            "windows-infra": { beforeWait: 0, afterWait: 1 },
+            conflict: { beforeWait: 1, afterWait: 0 },
+          },
+          underTurnCheck: { ran: 1, failed: 0, rate: 0 },
           speculative: { ran: 2, reused: 1, rate: 0.5 },
           phases: {
             waitForTurn: { count: 3, p50Ms: 20000, p90Ms: 30000 },
@@ -88,5 +106,60 @@ describe("aggregateLandings", () => {
     const [day] = aggregateLandings([line]).days;
     expect(day?.phases.waitForTurn).toEqual(none);
     expect(day?.failedChecks.share).toBeNull();
+  });
+});
+
+describe("failure classes", () => {
+  const record = (extra: Record<string, unknown>) =>
+    JSON.stringify({
+      schema: 1,
+      startedAt: "2026-11-29T10:00:00.000Z",
+      stage: "before-wait",
+      durationMs: 1000,
+      phases: {},
+      ...extra,
+    });
+
+  it("separates code failures from repeats of the same tree, infra failures and Windows failures", () => {
+    const failed = [{ name: "lint", outcome: "FAIL" }];
+    const text = [
+      record({ status: "check-failed", tree: "t1", failedSteps: failed }),
+      record({ status: "check-failed", tree: "t1", failedSteps: failed }),
+      record({ status: "check-failed", tree: "t2", failedSteps: failed }),
+      record({ status: "check-failed", tree: "t3" }),
+      record({ status: "check-failed", tree: "t3", stage: "under-turn", failedSteps: failed }),
+      record({ status: "windows-check-failed", windowsFailures: ["a.test.ts: boom"] }),
+      record({ status: "windows-check-failed", stage: "under-turn" }),
+      record({ status: "error", stage: "waiting" }),
+      record({ status: "landed", stage: "under-turn", phases: { underTurnCheck: 5 } }),
+    ].join("\n");
+    const [day] = aggregateLandings([text]).days;
+    expect(day!.failures).toEqual({
+      "check-code": { beforeWait: 2, afterWait: 1 },
+      "check-repeat": { beforeWait: 1, afterWait: 0 },
+      "check-infra": { beforeWait: 1, afterWait: 0 },
+      "windows-test": { beforeWait: 1, afterWait: 0 },
+      "windows-infra": { beforeWait: 0, afterWait: 1 },
+      conflict: { beforeWait: 0, afterWait: 0 },
+      other: { beforeWait: 0, afterWait: 1 },
+    });
+  });
+
+  it("rates the under-turn check apart from conflicts", () => {
+    const text = [
+      record({ status: "landed", stage: "under-turn", phases: { underTurnCheck: 5 } }),
+      record({
+        status: "check-failed",
+        stage: "under-turn",
+        phases: { underTurnCheck: 5 },
+        failedSteps: [{ name: "test", outcome: "FAIL" }],
+      }),
+      record({ status: "conflict", stage: "under-turn" }),
+    ].join("\n");
+    expect(aggregateLandings([text]).days[0]!.underTurnCheck).toEqual({
+      ran: 2,
+      failed: 1,
+      rate: 0.5,
+    });
   });
 });

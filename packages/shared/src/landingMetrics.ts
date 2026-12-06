@@ -47,6 +47,27 @@ export const countWaitForTurn = (waitsMs: ReadonlyArray<number>): WaitForTurnCou
 // A check that failed before the wait or under the turn; the time spent on that attempt is lost.
 const FAILED_CHECK_STATUSES = new Set(["check-failed", "windows-check-failed"]);
 
+/**
+ * Why an attempt did not land, from its record alone. `check-repeat` is a tree that already failed a step;
+ * `*-infra` is a failure with no failed step or test line (timeout, install, lost runner).
+ */
+export const FAILURE_CLASSES = [
+  "check-code",
+  "check-repeat",
+  "check-infra",
+  "windows-test",
+  "windows-infra",
+  "conflict",
+  "other",
+] as const;
+export type FailureClass = (typeof FAILURE_CLASSES)[number];
+
+/** `beforeWait` failed before the attempt queued for the turn; `afterWait` while waiting or under the turn. */
+export interface FailureCounts {
+  readonly beforeWait: number;
+  readonly afterWait: number;
+}
+
 export interface PhaseStats {
   /** Attempts that ran the phase. p50Ms and p90Ms are null when none did. */
   readonly count: number;
@@ -65,6 +86,14 @@ export interface DayMetrics {
     readonly minutes: number;
     /** Failed-check time over all attempt time, from unrounded durations, 0 to 1; null when no attempt took time. */
     readonly share: number | null;
+  };
+  /** Attempts that did not land, by why and at which step. */
+  readonly failures: Readonly<Record<FailureClass, FailureCounts>>;
+  /** The Linux check on the composed tree under the turn: attempts that ran it, how many failed, failed / ran. */
+  readonly underTurnCheck: {
+    readonly ran: number;
+    readonly failed: number;
+    readonly rate: number | null;
   };
   readonly speculative: {
     /** Attempts that started a speculative pre-check. */
@@ -93,6 +122,10 @@ interface LandingRecord {
   readonly speculativeReused: boolean | undefined;
   readonly phases: Readonly<Record<string, number>>;
   readonly conflictFiles: ReadonlyArray<string>;
+  readonly stage: string | undefined;
+  readonly tree: string | undefined;
+  readonly failedStepCount: number;
+  readonly windowsFailureCount: number;
 }
 
 const isMs = (value: unknown): value is number =>
@@ -125,6 +158,14 @@ function parseRecord(line: string): LandingRecord | null {
     speculativeReused:
       typeof record.speculativeReused === "boolean" ? record.speculativeReused : undefined,
     phases,
+    stage: typeof record.stage === "string" ? record.stage : undefined,
+    tree: typeof record.tree === "string" ? record.tree : undefined,
+    failedStepCount: Array.isArray(record.failedSteps)
+      ? record.failedSteps.filter(
+          (step) => (step as { outcome?: unknown } | null)?.outcome === "FAIL",
+        ).length
+      : 0,
+    windowsFailureCount: Array.isArray(record.windowsFailures) ? record.windowsFailures.length : 0,
     conflictFiles:
       record.status === "conflict" && Array.isArray(record.conflictFiles)
         ? record.conflictFiles.filter(
@@ -144,10 +185,44 @@ export const roundMinutes = (ms: number) => Math.round((ms / 60_000) * 10) / 10;
 const ratio = (part: number, whole: number) =>
   whole > 0 ? Math.round((part / whole) * 1000) / 1000 : null;
 
-function summarizeDay(date: string, records: ReadonlyArray<LandingRecord>): DayMetrics {
+/** Classifies each non-landing attempt; `failedTrees` carries the trees that failed a check earlier, oldest record first. */
+function classifyFailures(records: ReadonlyArray<LandingRecord>, failedTrees: Set<string>) {
+  const classes = new Map<LandingRecord, FailureClass>();
+  for (const record of records) {
+    if (record.status === "landed") continue;
+    let failureClass: FailureClass = "other";
+    if (record.status === "conflict") failureClass = "conflict";
+    else if (record.status === "windows-check-failed") {
+      failureClass = record.windowsFailureCount > 0 ? "windows-test" : "windows-infra";
+    } else if (record.status === "check-failed") {
+      const { tree } = record;
+      if (record.failedStepCount === 0) failureClass = "check-infra";
+      else
+        failureClass = tree !== undefined && failedTrees.has(tree) ? "check-repeat" : "check-code";
+      if (tree !== undefined && record.failedStepCount > 0) failedTrees.add(tree);
+    }
+    classes.set(record, failureClass);
+  }
+  return classes;
+}
+
+function summarizeDay(
+  date: string,
+  records: ReadonlyArray<LandingRecord>,
+  classes: ReadonlyMap<LandingRecord, FailureClass>,
+): DayMetrics {
   const totalMs = records.reduce((sum, record) => sum + record.durationMs, 0);
   const failed = records.filter((record) => FAILED_CHECK_STATUSES.has(record.status));
   const failedMs = failed.reduce((sum, record) => sum + record.durationMs, 0);
+  const failures = Object.fromEntries(
+    FAILURE_CLASSES.map((name) => {
+      const mine = records.filter((record) => classes.get(record) === name);
+      const beforeWait = mine.filter((record) => record.stage === "before-wait").length;
+      return [name, { beforeWait, afterWait: mine.length - beforeWait }];
+    }),
+  ) as Record<FailureClass, FailureCounts>;
+  const underTurnRan = records.filter((record) => record.phases.underTurnCheck !== undefined);
+  const underTurnFailed = underTurnRan.filter((record) => record.status === "check-failed").length;
   const speculated = records.filter((record) => record.speculativeReused !== undefined);
   const reused = speculated.filter((record) => record.speculativeReused).length;
   const phases = Object.fromEntries(
@@ -172,6 +247,12 @@ function summarizeDay(date: string, records: ReadonlyArray<LandingRecord>): DayM
       minutes: roundMinutes(failedMs),
       share: ratio(failedMs, totalMs),
     },
+    failures,
+    underTurnCheck: {
+      ran: underTurnRan.length,
+      failed: underTurnFailed,
+      rate: ratio(underTurnFailed, underTurnRan.length),
+    },
     speculative: { ran: speculated.length, reused, rate: ratio(reused, speculated.length) },
     phases,
     waitForTurnCounts: countWaitForTurn(
@@ -188,6 +269,8 @@ export function aggregateLandings(
   { days }: { readonly days?: number } = {},
 ): LandingMetrics {
   const byDay = new Map<string, LandingRecord[]>();
+  const classes = new Map<LandingRecord, FailureClass>();
+  const failedTrees = new Set<string>();
   let skippedLines = 0;
   for (const line of texts.flatMap((text) => text.split("\n"))) {
     if (line.trim() === "") continue;
@@ -196,6 +279,9 @@ export function aggregateLandings(
       skippedLines += 1;
       continue;
     }
+    for (const [attempt, failureClass] of classifyFailures([record], failedTrees)) {
+      classes.set(attempt, failureClass);
+    }
     byDay.set(record.date, [...(byDay.get(record.date) ?? []), record]);
   }
   const dates = [...byDay.keys()].sort();
@@ -203,7 +289,7 @@ export function aggregateLandings(
   return {
     schema: METRICS_SCHEMA,
     skippedLines,
-    days: kept.map((date) => summarizeDay(date, byDay.get(date)!)),
+    days: kept.map((date) => summarizeDay(date, byDay.get(date)!, classes)),
   };
 }
 

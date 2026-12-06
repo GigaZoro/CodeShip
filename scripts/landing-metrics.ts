@@ -5,6 +5,7 @@ import * as NodePath from "node:path";
 import { GIT_OUTPUT_MAX_BYTES } from "../.github/scripts/git-history.cjs";
 import {
   aggregateLandings,
+  FAILURE_CLASSES,
   METRICS_SCHEMA,
   REPORTED_PHASES,
   roundMinutes,
@@ -21,7 +22,8 @@ Reads the landing records that .github/scripts/landing-record.cjs appends to
 <git-common-dir>/t3-landing/landings.jsonl (and the rotated landings.1.jsonl) and prints,
 per UTC day: attempts, landings, failed-check minutes and their share of all landing time,
 speculative pre-check reuse, and p50/p90 of waitForTurn, preWaitCheck, underTurnCheck,
-windowsCheck and leaseHold. The text report also ranks the most frequently conflicted paths.
+windowsCheck and leaseHold, and the failed attempts by class (code, repeat, infra, Windows,
+conflict) and step. The text report also ranks the most frequently conflicted paths.
 It never writes anything.
 
 --json   Prints the report as one JSON object (schema ${METRICS_SCHEMA}); it holds no branch, commit,
@@ -76,6 +78,28 @@ export function renderLandingMetrics(metrics: LandingMetrics): string {
   }
   if (skipped.length > 0) lines.push("", ...skipped);
   return lines.join("\n");
+}
+
+/** One row per day and failure class with its before-wait / after-wait counts; empty when nothing failed. */
+export function renderLandingFailures(metrics: LandingMetrics): string {
+  const rows = metrics.days.flatMap((day) => {
+    const cells = FAILURE_CLASSES.map((name) => {
+      const { beforeWait, afterWait } = day.failures[name];
+      return beforeWait + afterWait === 0 ? "-" : `${beforeWait}/${afterWait}`;
+    });
+    if (cells.every((cell) => cell === "-")) return [];
+    const check = day.underTurnCheck;
+    return [
+      `| ${day.date} | ${cells.join(" | ")} | ${check.failed}/${check.ran} (${percent(check.rate)}) |`,
+    ];
+  });
+  if (rows.length === 0) return "";
+  return [
+    "Failed attempts by class (before the wait / after it)",
+    `| day | ${FAILURE_CLASSES.join(" | ")} | under-turn check failed |`,
+    `| :-- | ${FAILURE_CLASSES.map(() => "--:").join(" | ")} | --: |`,
+    ...rows,
+  ].join("\n");
 }
 
 export function parseLandingMetricsArguments(argv: ReadonlyArray<string>) {
@@ -135,6 +159,7 @@ if (import.meta.main) {
     } else {
       const sections = [
         renderLandingMetrics(metrics),
+        renderLandingFailures(metrics),
         renderLandingConflicts(texts, metrics),
         approvals === undefined ? "" : renderApprovalMetrics(approvals),
       ];
