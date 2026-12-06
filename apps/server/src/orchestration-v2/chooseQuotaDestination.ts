@@ -664,7 +664,7 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
         })),
       ),
     };
-  const { winner, alternative, effectiveResetAtMs } = result;
+  const { winner, alternative, effectiveResetAtMs, alternativeResetAtMs } = result;
   const observed = winner.route.windows
     .flatMap((window) =>
       window.observedAt && Date.parse(window.observedAt) <= now ? [window.observedAt] : [],
@@ -722,6 +722,9 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
     ...(result.comparisonUnavailable ? { comparisonUnavailable: true } : {}),
     reason: result.reason,
     alternative: alternative?.entitlement.driver ?? null,
+    ...(alternativeResetAtMs === null
+      ? {}
+      : { alternativeResetsAt: DateTime.formatIso(DateTime.makeUnsafe(alternativeResetAtMs)) }),
     resetsAt:
       effectiveResetAtMs === null
         ? null

@@ -392,6 +392,7 @@ const autoRouteEvidenceFields = [
   "driver",
   "reason",
   "alternative",
+  "alternativeResetsAt",
   "decidedAt",
   "observedAt",
   "resetsAt",

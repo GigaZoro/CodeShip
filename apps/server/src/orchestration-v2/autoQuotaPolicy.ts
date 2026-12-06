@@ -336,6 +336,7 @@ export function chooseAutoQuotaRoute(
     alternative,
     comparisonUnavailable,
     effectiveResetAtMs: expiry.get(winner) ?? null,
+    alternativeResetAtMs: alternative ? (expiry.get(alternative) ?? null) : null,
   };
 }
 

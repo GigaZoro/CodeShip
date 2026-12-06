@@ -141,6 +141,7 @@ const autoDecision = {
   driver: codexDriver,
   reason: "upcoming_reset",
   alternative: ProviderDriverKind.make("another"),
+  alternativeResetsAt: DateTime.formatIso(DateTime.add(now, { hours: 2 })),
   selection: {
     instanceId: parentInstanceId,
     model: "gpt-5.4",
@@ -290,6 +291,7 @@ it("readThread preserves caller access errors and prefers activity-run status ov
       reason: "upcoming_reset",
       model: "gpt-5.4",
       alternative: "another",
+      alternativeResetsAt: DateTime.formatIso(DateTime.add(now, { hours: 2 })),
       poolScope: "account",
       poolMinutes: 300,
     });
