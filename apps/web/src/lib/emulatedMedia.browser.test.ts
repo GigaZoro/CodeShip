@@ -27,7 +27,9 @@ it("keeps the outer feature active after an inner scope ends", async () => {
       expect(reducedMotion()).toBe(true);
     }
     expect(forcedColors()).toBe(true);
-    expect(reducedMotion()).toBe(motionBefore);
   }
+  // Compared only once nothing is emulated: under forced colors, Chromium on Windows also reports
+  // reduced motion, so the host's motion value can differ while the outer scope is active.
   expect(forcedColors()).toBe(colorsBefore);
+  expect(reducedMotion()).toBe(motionBefore);
 });
