@@ -113,3 +113,45 @@ export function shouldRenderThreadScopedToast(
 
   return activeThreadRef?.threadId === toastThreadId;
 }
+
+export type ToastEdge = "top" | "bottom";
+
+export const TOAST_GAP_PX = 12;
+export const TOAST_PEEK_PX = 12;
+/** Past the stack's far edge, the hover bridge spans the gap and overlaps the next toast by 1px. */
+export const TOAST_HOVER_BRIDGE_PX = TOAST_GAP_PX + 1;
+
+type Box = Pick<DOMRectReadOnly, "top" | "bottom" | "left" | "right">;
+
+function boxesOverlap(a: Box, b: Box): boolean {
+  return a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+}
+
+/**
+ * The edge the toast stack sits on. It stays on `preferred` unless a control the user is on lies
+ * under the stack there and the other edge keeps every such control clear (WCAG 2.2 SC 2.4.11).
+ * `band` spans from the top placement's start to the bottom placement's end.
+ */
+export function chooseToastEdge({
+  preferred,
+  band,
+  stackHeight,
+  controls,
+}: {
+  preferred: ToastEdge;
+  band: Box;
+  stackHeight: number;
+  controls: readonly Box[];
+}): ToastEdge {
+  const stackAt = (edge: ToastEdge): Box => ({
+    left: band.left,
+    right: band.right,
+    top: edge === "top" ? band.top : band.bottom - stackHeight,
+    bottom: edge === "top" ? band.top + stackHeight : band.bottom,
+  });
+  const covers = (edge: ToastEdge) =>
+    controls.some((control) => boxesOverlap(stackAt(edge), control));
+  if (!covers(preferred)) return preferred;
+  const other = preferred === "top" ? "bottom" : "top";
+  return covers(other) ? preferred : other;
+}

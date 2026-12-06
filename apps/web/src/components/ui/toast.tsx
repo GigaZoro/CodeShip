@@ -5,7 +5,10 @@ import { Toast } from "@base-ui/react/toast";
 
 import {
   useEffect,
+  useLayoutEffect,
+  useRef,
   useState,
+  type RefObject,
   type CSSProperties,
   type ComponentPropsWithoutRef,
   type KeyboardEvent,
@@ -30,11 +33,17 @@ import { useComposerDraftStore } from "~/composerDraftStore";
 import { useCopyToClipboard } from "~/hooks/useCopyToClipboard";
 import {
   buildVisibleToastLayout,
+  chooseToastEdge,
+  TOAST_GAP_PX,
+  TOAST_HOVER_BRIDGE_PX,
+  TOAST_PEEK_PX,
+  type ToastEdge,
   hasVisibleToastAction,
   shouldHideCollapsedToastContent,
   shouldRenderThreadScopedToast,
 } from "./toast.logic";
 import { useThreadRouteTarget } from "~/hooks/useThreadRouteTarget";
+import { observeResize } from "~/lib/observeResize";
 import { SharedTooltipTrigger } from "./shared-tooltip";
 
 import { tn } from "~/i18n";
@@ -616,15 +625,142 @@ function ToastProvider({ children, position = "top-right", ...props }: ToastProv
   );
 }
 
-function Toasts({ position }: { position: ToastPosition }) {
+const PRESSABLE_CONTROL_SELECTOR =
+  "button, a[href], input, select, textarea, summary, [contenteditable=true], [role=button], [role=checkbox], [role=switch], [role=radio], [role=menuitem], [role=tab], [role=option], [role=link]";
+
+/**
+ * Moves the stack to the other edge while the control the user is on (focused, or last pressed)
+ * would sit under it, so a failure toast never hides the control that retries it.
+ */
+function useToastEdgeClearOfActiveControl(
+  viewportRef: RefObject<HTMLElement | null>,
+  preferred: ToastEdge,
+  hasToasts: boolean,
+): ToastEdge {
+  const [edge, setEdge] = useState(preferred);
+  const lastPressedRef = useRef<Element | null>(null);
+
+  // Always on: the press that leads to a toast (Restore, Retry) happens before the toast exists.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- records presses on the document, outside React
+  useEffect(() => {
+    const recordPress = (event: PointerEvent) => {
+      const target = event.target instanceof Element ? event.target : null;
+      if (!target || viewportRef.current?.contains(target)) return;
+      lastPressedRef.current = target.closest(PRESSABLE_CONTROL_SELECTOR);
+    };
+    // Programmatic focus recovery while a pressed button is disabled must preserve its retry target.
+    const recordKeyboardNavigation = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Tab") {
+        lastPressedRef.current = null;
+      }
+    };
+    document.addEventListener("keydown", recordKeyboardNavigation, true);
+    document.addEventListener("pointerdown", recordPress, true);
+    return () => {
+      document.removeEventListener("keydown", recordKeyboardNavigation, true);
+      document.removeEventListener("pointerdown", recordPress, true);
+    };
+  }, [viewportRef]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- follows focus, presses, scroll and toast sizes in the DOM, which React does not track
+  useLayoutEffect(() => {
+    const viewport = viewportRef.current;
+    if (!viewport || !hasToasts) return;
+    const place = () => {
+      // The stack must not jump away from the toast the user is working in (focus or hover expands it).
+      if (
+        viewport.contains(document.activeElement) ||
+        viewport.querySelector("[data-slot=toast-root][data-expanded]")
+      ) {
+        return;
+      }
+      const roots = [
+        ...viewport.querySelectorAll<HTMLElement>(
+          "[data-slot=toast-root]:not([data-limited]):not([data-ending-style])",
+        ),
+      ];
+      // Collapsed, the back toasts peek out past the front one, and a gap-high hover bridge past
+      // the far edge still takes pointers.
+      const stackHeight =
+        Math.max(0, ...roots.map((root) => root.offsetHeight)) +
+        TOAST_PEEK_PX * Math.max(0, roots.length - 1) +
+        TOAST_HOVER_BRIDGE_PX;
+      const controls = [document.activeElement, lastPressedRef.current]
+        .filter(
+          (element): element is Element =>
+            element instanceof Element && element !== document.body && element.isConnected,
+        )
+        .map((element) => element.getBoundingClientRect());
+      setEdge(
+        chooseToastEdge({
+          preferred,
+          band: viewport.getBoundingClientRect(),
+          stackHeight,
+          controls,
+        }),
+      );
+    };
+    let frame = 0;
+    const schedulePlace = () => {
+      if (frame !== 0) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        place();
+      });
+    };
+    place();
+    const sizeSubscriptions = new Map<Element, () => void>();
+    const observeRoots = () => {
+      for (const [root, stopObserving] of sizeSubscriptions) {
+        if (root.isConnected) continue;
+        stopObserving();
+        sizeSubscriptions.delete(root);
+      }
+      for (const root of viewport.querySelectorAll("[data-slot=toast-root]")) {
+        if (!sizeSubscriptions.has(root)) sizeSubscriptions.set(root, observeResize(root, place));
+      }
+    };
+    observeRoots();
+    const added = new MutationObserver(() => {
+      observeRoots();
+      schedulePlace();
+    });
+    added.observe(viewport, { childList: true, subtree: true });
+    document.addEventListener("focusin", schedulePlace);
+    document.addEventListener("pointerdown", schedulePlace, true);
+    document.addEventListener("scroll", schedulePlace, { capture: true, passive: true });
+    window.addEventListener("resize", schedulePlace);
+    return () => {
+      cancelAnimationFrame(frame);
+      for (const stopObserving of sizeSubscriptions.values()) stopObserving();
+      added.disconnect();
+      document.removeEventListener("focusin", schedulePlace);
+      document.removeEventListener("pointerdown", schedulePlace, true);
+      document.removeEventListener("scroll", schedulePlace, { capture: true });
+      window.removeEventListener("resize", schedulePlace);
+    };
+  }, [viewportRef, preferred, hasToasts]);
+
+  return hasToasts ? edge : preferred;
+}
+
+function Toasts({ position: preferredPosition }: { position: ToastPosition }) {
   const { toasts } = Toast.useToastManager<ThreadToastData>();
   const activeThreadRef = useActiveThreadRefFromRoute();
+  const viewportRef = useRef<HTMLDivElement>(null);
 
-  const isTop = position.startsWith("top");
   const visibleToasts = toasts.filter((toast) =>
     shouldRenderThreadScopedToast(toast.data, activeThreadRef),
   );
   const visibleToastLayout = buildVisibleToastLayout(visibleToasts);
+  const [preferredEdge, align] = preferredPosition.split("-") as [ToastEdge, string];
+  const edge = useToastEdgeClearOfActiveControl(
+    viewportRef,
+    preferredEdge,
+    visibleToasts.length > 0,
+  );
+  const isTop = edge === "top";
+  const position = `${edge}-${align}` as ToastPosition;
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- prunes the module-level remaining-time map of toasts the manager has dropped
   useEffect(() => {
@@ -641,15 +777,16 @@ function Toasts({ position }: { position: ToastPosition }) {
       <Toast.Viewport
         aria-label={t("Notifications")}
         className={cn(
-          "fixed z-100 mx-auto flex w-[calc(100%-var(--toast-inset)*2)] max-w-90 [--toast-header-offset:var(--workspace-topbar-height)] [--toast-inset:--spacing(4)] sm:[--toast-inset:--spacing(8)]",
-          "data-[position*=top]:top-[calc(var(--toast-inset)+var(--toast-header-offset))]",
-          "data-[position*=bottom]:bottom-(--toast-inset)",
+          // The viewport spans both placements so either edge can be measured; only toasts take pointers.
+          "pointer-events-none fixed z-100 mx-auto flex w-[calc(100%-var(--toast-inset)*2)] max-w-90 [--toast-header-offset:var(--workspace-topbar-height)] [--toast-inset:--spacing(4)] sm:[--toast-inset:--spacing(8)]",
+          "top-[calc(var(--toast-inset)+var(--toast-header-offset))] bottom-(--toast-inset)",
           "data-[position*=left]:left-(--toast-inset)",
           "data-[position*=right]:right-(--toast-inset)",
           "data-[position*=center]:-translate-x-1/2 data-[position*=center]:left-1/2",
         )}
         data-position={position}
         data-slot="toast-viewport"
+        ref={viewportRef}
         style={
           {
             "--toast-frontmost-height": `${visibleToastLayout.frontmostHeight}px`,
@@ -667,7 +804,7 @@ function Toasts({ position }: { position: ToastPosition }) {
           return (
             <Toast.Root
               className={cn(
-                "dropdown-glass absolute z-[calc(9999-var(--toast-index))] w-full overflow-visible select-none rounded-lg text-popover-foreground shadow-xl shadow-black/25 [transition:transform_.5s_cubic-bezier(.22,1,.36,1),opacity_.5s,height_.15s]",
+                "dropdown-glass pointer-events-auto absolute z-[calc(9999-var(--toast-index))] w-full overflow-visible select-none rounded-lg text-popover-foreground shadow-xl shadow-black/25 [transition:transform_.5s_cubic-bezier(.22,1,.36,1),opacity_.5s,height_.15s]",
                 "data-[position*=right]:right-0 data-[position*=right]:left-auto",
                 "data-[position*=left]:right-auto data-[position*=left]:left-0",
                 "data-[position*=center]:right-0 data-[position*=center]:left-0",
@@ -679,7 +816,7 @@ function Toasts({ position }: { position: ToastPosition }) {
                 visibleIndex > 0
                   ? "not-data-expanded:[--toast-calc-height:var(--toast-frontmost-height)] data-expanded:[--toast-calc-height:max(var(--toast-frontmost-height,var(--toast-height)),var(--toast-height))]"
                   : "[--toast-calc-height:max(var(--toast-frontmost-height,var(--toast-height)),var(--toast-height))]",
-                "[--toast-gap:--spacing(3)] [--toast-peek:--spacing(3)] [--toast-scale:calc(max(0,1-(var(--toast-index)*.1)))] [--toast-shrink:calc(1-var(--toast-scale))]",
+                "[--toast-scale:calc(max(0,1-(var(--toast-index)*.1)))] [--toast-shrink:calc(1-var(--toast-scale))]",
                 // Base UI measures with height:auto; --toast-height as min-height would prevent shrinking.
                 visibleIndex > 0
                   ? "not-data-expanded:h-(--toast-calc-height) data-expanded:h-auto"
@@ -706,6 +843,7 @@ function Toasts({ position }: { position: ToastPosition }) {
                 "data-expanded:data-ending-style:data-[swipe-direction=down]:transform-[translateY(calc(var(--toast-swipe-movement-y)+100%+var(--toast-inset)))]",
               )}
               data-position={position}
+              data-slot="toast-root"
               key={toast.id}
               onClickCapture={(event) => markToastClicked(event.target, toast.id)}
               {...markToastDismissGesture(toast.id)}
@@ -713,6 +851,8 @@ function Toasts({ position }: { position: ToastPosition }) {
                 {
                   "--toast-index": visibleIndex,
                   "--toast-offset-y": `${offsetY}px`,
+                  "--toast-gap": `${TOAST_GAP_PX}px`,
+                  "--toast-peek": `${TOAST_PEEK_PX}px`,
                 } as CSSProperties
               }
               swipeDirection={

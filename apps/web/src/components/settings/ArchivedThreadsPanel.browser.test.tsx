@@ -201,10 +201,75 @@ it("keeps the threads that failed selected and says how many failed", async () =
   await expect.element(screen.getByRole("button", { name: "Restore 1" })).toBeEnabled();
 
   state.failing = new Set();
-  // The toast sits over the bar (its placement is global), so a pointer user dismisses it first.
-  await page.getByRole("button", { name: "Dismiss notification" }).click();
   await screen.getByRole("button", { name: "Restore 1" }).click();
   await expect.element(screen.getByText("Beta", { exact: true })).not.toBeInTheDocument();
+});
+
+function overlaps(a: DOMRect, b: DOMRect) {
+  return a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+}
+
+/** The toasts' boxes once their enter transitions have finished. */
+async function settledToastRects() {
+  const roots = [...document.querySelectorAll("[data-slot=toast-viewport] [data-slot=toast-root]")];
+  await Promise.all(roots.flatMap((root) => root.getAnimations().map((motion) => motion.finished)));
+  return roots.map((root) => root.getBoundingClientRect());
+}
+
+// WCAG 2.2 SC 2.4.11: the failure toast must not cover the Restore that retries it.
+it.each([
+  { label: "phone", width: 360, height: 740 },
+  { label: "desktop", width: 1280, height: 800 },
+])("keeps the failure toast clear of the retry control at $label width", async (size) => {
+  const previousSize = { width: window.innerWidth, height: window.innerHeight };
+  await page.viewport(size.width, size.height);
+  await using _viewport = {
+    [Symbol.asyncDispose]: () => page.viewport(previousSize.width, previousSize.height),
+  };
+  // Laid out like the app: the page starts under the workspace top bar, where toasts also start.
+  const container = document.createElement("div");
+  container.style.paddingTop = "var(--workspace-topbar-height)";
+  resetFixtures();
+  const restoreFixture = state.unarchive.getMockImplementation()!;
+  // A server error runs to several lines, so the toast reaches down over the batch bar.
+  state.unarchive.mockImplementation(async (ref: { threadId: string }) =>
+    state.failing.has(ref.threadId)
+      ? AsyncResult.failure(
+          Cause.fail(
+            new Error(
+              `${ref.threadId} could not be restored because its environment is still applying an earlier change to this thread. Wait for that change to finish, then try again.`,
+            ),
+          ),
+        )
+      : restoreFixture(ref),
+  );
+  await using screen = await render(
+    <ToastProvider timeout={0}>
+      <ArchivedThreadsPanel />
+    </ToastProvider>,
+    { container },
+  );
+  state.failing = new Set(["beta"]);
+
+  await screen.getByRole("checkbox", { name: "Select all archived threads" }).click();
+  await screen.getByRole("button", { name: "Restore 3" }).click();
+  const toast = page.getByText("Failed to unarchive 1 thread");
+  await expect.element(toast).toBeVisible();
+  const retry = screen.getByRole("button", { name: "Restore 1" });
+  await expect.element(retry).toBeEnabled();
+
+  await act(() => retry.element().focus());
+  const toastRects = await settledToastRects();
+  expect(toastRects).not.toHaveLength(0);
+  expect(
+    toastRects.some((rect) => overlaps(rect, retry.element().getBoundingClientRect())),
+    "the toast covers the focused retry control",
+  ).toBe(false);
+
+  state.failing = new Set();
+  await retry.click();
+  await expect.element(screen.getByText("Beta", { exact: true })).not.toBeInTheDocument();
+  await expect.element(toast, { message: "retrying dismissed the toast" }).toBeVisible();
 });
 
 it("does not move the rows when a selection makes the batch action ready", async () => {
