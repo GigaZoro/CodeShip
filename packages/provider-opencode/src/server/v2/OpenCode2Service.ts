@@ -69,6 +69,8 @@ export const replaceOutdatedService = Effect.fn("OpenCode2Service.replaceOutdate
       command: executable,
       args: ["serve", "--service"],
       name: "opencode-service",
+      // One service serves every OpenCode session; a one-session cap would end them all.
+      memoryCap: "none",
       env: input.environment,
       shared: true,
       survivesRestart: true,

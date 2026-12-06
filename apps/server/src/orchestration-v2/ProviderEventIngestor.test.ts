@@ -41,6 +41,7 @@ import * as SqlError from "effect/sql/SqlError";
 import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
 
+import { AgentScope } from "@t3tools/shared/AgentScope";
 import { toolOutputImages } from "@t3tools/shared/toolOutput";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerConfig from "../config.ts";
@@ -355,6 +356,82 @@ it.effect("takes a hub's reset for an unreset usage_limit, then refreshes the sn
       }),
     );
   }),
+);
+
+it.effect(
+  "names a memory cap kill only on a dead agent's failure, reading it at every turn end",
+  () =>
+    Effect.gen(function* () {
+      const reads: string[] = [];
+      yield* Effect.gen(function* () {
+        const now = yield* DateTime.now;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const threadEvent = yield* threadCreatedEvent(now);
+        yield* eventSink.write({ events: [threadEvent] });
+        const input = {
+          providerSessionId: yield* idAllocator.allocate.providerSession({
+            providerInstanceId: modelSelection.instanceId,
+            threadId: threadEvent.threadId,
+          }),
+          providerInstanceId: modelSelection.instanceId,
+          threadId: threadEvent.threadId,
+        };
+        const terminal = (
+          nativeTurnId: string,
+          failureClass: "usage_limit" | "transport_error" | undefined,
+        ) =>
+          ingestor.normalize({
+            ...input,
+            event: {
+              type: "turn.terminal",
+              driver: CODEX_DRIVER,
+              providerThreadId: idAllocator.derive.providerThread({
+                driver: CODEX_DRIVER,
+                nativeThreadId: "capped",
+              }),
+              providerTurnId: idAllocator.derive.providerTurn({
+                driver: CODEX_DRIVER,
+                nativeTurnId,
+              }),
+              runOrdinal: 1,
+              threadDisposition: "reusable",
+              ...(failureClass === undefined
+                ? { status: "completed" as const, failure: null }
+                : {
+                    status: "failed" as const,
+                    failureItemOrdinal: 1,
+                    failure: makeProviderFailure({ class: failureClass, message: "Turn failed." }),
+                  }),
+            },
+          });
+        const failureOf = (events: ReadonlyArray<OrchestrationV2DomainEvent>) => {
+          const event = events.at(-1);
+          return event?.type === "turn-item.updated" && event.payload.type === "error"
+            ? event.payload.failure
+            : undefined;
+        };
+
+        // A turn that survives a cap kill in a shared scope still spends it.
+        assert.deepEqual(yield* terminal("survived", undefined), []);
+        assert.deepEqual(reads, [threadEvent.threadId]);
+        assert.equal(failureOf(yield* terminal("quota", "usage_limit"))?.class, "usage_limit");
+        const died = failureOf(yield* terminal("died", "transport_error"));
+        assert.equal(died?.code, "memory_cap_exceeded");
+        assert.equal(died?.retryable, false);
+      }).pipe(
+        Effect.provide(makeLayerTest(layerTestEventSink)),
+        Effect.provideService(AgentScope, {
+          ...(yield* AgentScope),
+          memoryKill: (threadId) =>
+            Effect.sync(() => {
+              reads.push(threadId);
+              return { scope: "codex", capBytes: 16 * 1024 ** 3, peakBytes: undefined };
+            }),
+        }),
+      );
+    }),
 );
 
 it.effect("records accepted billed turn usage once without billing the context window", () => {

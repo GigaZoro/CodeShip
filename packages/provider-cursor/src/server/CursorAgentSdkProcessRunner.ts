@@ -177,6 +177,8 @@ export const makeCursorAgentSdkProcessRunner = Effect.fn("makeCursorAgentSdkProc
           command: launch.command,
           args: launch.args,
           name: "cursor-sdk",
+          // One worker serves every Cursor session; a one-session cap would end them all.
+          memoryCap: "none",
           env,
           shared: true,
         });
