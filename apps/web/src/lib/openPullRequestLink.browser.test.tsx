@@ -34,6 +34,7 @@ import { ToastProvider } from "../components/ui/toast";
 import { AppAtomRegistryProvider } from "../rpc/atomRegistry";
 import {
   ISSUES_PANEL_REF,
+  PULL_REQUESTS_PANEL_REF,
   hostRightPanel,
   selectActiveRightPanel,
   useRightPanelStore,
@@ -79,6 +80,18 @@ function CommitLink({
 
 function IssuesPagePullRequestLink() {
   const open = useOpenChangeRequestLink(undefined, ISSUES_PANEL_REF);
+  return (
+    <a
+      href={pullRequestUrl}
+      onClick={(event) => open(event, pullRequestUrl, undefined, environmentId)}
+    >
+      Pull request
+    </a>
+  );
+}
+
+function PullRequestsPanelLink() {
+  const open = useOpenChangeRequestLink(undefined, PULL_REQUESTS_PANEL_REF);
   return (
     <a
       href={pullRequestUrl}
@@ -224,3 +237,34 @@ it("opens a pull request linked on the Issues page beside its issues", async () 
   ).toMatchObject({ isOpen: true, surfaces: [{ kind: "pull-request", number: 86 }] });
   expect(screen.router?.state.location.pathname).toBe("/issues");
 });
+
+it.each([
+  {
+    from: "Workflows",
+    path: "/workflows?view=runs&query=deploy",
+    kept: { involvement: "all", state: "all" },
+    dropped: ["view", "query"],
+  },
+  {
+    from: "Pull requests",
+    path: "/pull-requests?state=open&involvement=authored",
+    kept: { involvement: "authored", state: "open" },
+    dropped: [],
+  },
+])(
+  "keeps only the Pull requests page's own filters when a PR opens from $from",
+  async ({ path, kept, dropped }) => {
+    setup();
+    await using screen = await render(
+      <AppAtomRegistryProvider>
+        <PullRequestsPanelLink />
+      </AppAtomRegistryProvider>,
+      { router: path },
+    );
+    await screen.getByRole("link", { name: "Pull request" }).click();
+    await vi.waitFor(() => expect(screen.router?.state.location.pathname).toBe("/pull-requests"));
+    const search = screen.router?.state.location.search as Record<string, unknown>;
+    expect(search).toMatchObject({ ...kept, number: 86 });
+    for (const key of dropped) expect(search).not.toHaveProperty(key);
+  },
+);
