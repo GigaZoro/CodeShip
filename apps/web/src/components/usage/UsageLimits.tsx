@@ -11,7 +11,8 @@ import {
   ServerProviderUsageWindow,
   UsageProviderKind,
 } from "@t3tools/contracts";
-import { useAtomValue } from "@effect/atom-react";
+import { RegistryContext, useAtomValue } from "@effect/atom-react";
+import { Atom } from "effect/reactivity";
 import { normalizeProviderAccentColor } from "@t3tools/client-runtime/state/provider-instance-display";
 import {
   collectAccountFailover,
@@ -25,7 +26,7 @@ import {
 } from "@t3tools/shared/usageLimits";
 import { GaugeIcon, TrendingDownIcon, TrendingUpIcon } from "lucide-react";
 
-import { type ComponentProps, Fragment, useLayoutEffect, useState } from "react";
+import { type ComponentProps, Fragment, useContext, useLayoutEffect, useState } from "react";
 
 import { usePrimarySettings } from "../../hooks/useSettings";
 import { useStableCallback } from "../../hooks/useStableCallback";
@@ -290,7 +291,15 @@ type ResetCreditActivity = {
   readonly label: string | undefined;
   readonly busy: boolean;
   readonly status: string | null;
+  /** False when the outcome arrived after a refresh dropped its row, so only a fallback can show it. */
+  readonly delivered: boolean;
 };
+
+/** Credits being spent anywhere in the app; a second view must not start the same redemption. */
+const inFlightResetCreditsAtom = Atom.make<ReadonlyMap<string, true>>(new Map()).pipe(
+  Atom.keepAlive,
+  Atom.withLabel("reset-credits-in-flight"),
+);
 
 /** Redemption progress and outcomes by credit target, held by whichever view should keep them. */
 export type ResetCreditActivities = {
@@ -299,6 +308,8 @@ export type ResetCreditActivities = {
     target: string,
     change: (activity: ResetCreditActivity | undefined) => ResetCreditActivity | null,
   ) => void;
+  /** Whether a row shows this target now; views without a fallback always show their own. */
+  readonly isShown: (target: string) => boolean;
 };
 
 export function resetCreditTarget(
@@ -308,7 +319,9 @@ export function resetCreditTarget(
   return JSON.stringify([environmentId, input]);
 }
 
-export function useResetCreditActivities(): ResetCreditActivities {
+export function useResetCreditActivities(
+  isShown: (target: string) => boolean = () => true,
+): ResetCreditActivities {
   const [byTarget, setByTarget] = useState<ReadonlyMap<string, ResetCreditActivity>>(
     () => new Map(),
   );
@@ -326,7 +339,7 @@ export function useResetCreditActivities(): ResetCreditActivities {
         return next;
       }),
   );
-  return { byTarget, update };
+  return { byTarget, update, isShown };
 }
 
 /**
@@ -352,7 +365,10 @@ export function useResetCredit(
   const ownActivities = useResetCreditActivities();
   const { byTarget, update } = options.activities ?? ownActivities;
   const activity = target === null ? undefined : byTarget.get(target);
-  const busy = activity?.busy ?? false;
+  const registry = useContext(RegistryContext);
+  const inFlight = useAtomValue(inFlightResetCreditsAtom);
+  const activities = options.activities ?? ownActivities;
+  const busy = (activity?.busy ?? false) || (target !== null && inFlight.has(target));
   const status = activity?.status ?? null;
   const label = options.label;
 
@@ -365,15 +381,28 @@ export function useResetCredit(
       !readEnvironmentScope(environmentId, AuthProvidersManageScope)
     )
       return;
-    update(target, () => ({ label, busy: true, status: null }));
-    const result = await consume({ environmentId, input: choice.input });
+    const spending = registry.get(inFlightResetCreditsAtom);
+    if (spending.has(target)) return;
+    registry.set(inFlightResetCreditsAtom, new Map(spending).set(target, true));
+    update(target, () => ({ label, busy: true, status: null, delivered: true }));
+    const result = await consume({ environmentId, input: choice.input }).finally(() => {
+      const next = new Map(registry.get(inFlightResetCreditsAtom));
+      next.delete(target);
+      registry.set(inFlightResetCreditsAtom, next);
+    });
     const outcome =
       result._tag === "Success"
         ? (result.value.warning ?? t(OUTCOME_TEXT[result.value.outcome]))
         : "error" in result.cause && result.cause.error instanceof Error
           ? result.cause.error.message
           : t("Could not use the reset credit.");
-    update(target, (current) => ({ label: current?.label ?? label, busy: false, status: outcome }));
+    const delivered = activities.isShown(target);
+    update(target, (current) => ({
+      label: current?.label ?? label,
+      busy: false,
+      status: outcome,
+      delivered,
+    }));
   };
 
   const confirm = (next: ResetCreditChoice) => {

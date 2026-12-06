@@ -1144,7 +1144,10 @@ export function UsageLimitsPooled({
       setCompact(narrow);
     });
   });
-  const creditActivities = useResetCreditActivities();
+  const shownCreditTargetsRef = useRef<ReadonlySet<string>>(new Set());
+  const creditActivities = useResetCreditActivities((target) =>
+    shownCreditTargetsRef.current.has(target),
+  );
   const accounts = collectLimitAccounts(presentations, workspaces);
   const matrices = collectLimitPools(accounts, now).map(limitMatrix);
   const shownCreditTargets = new Set(
@@ -1156,8 +1159,14 @@ export function UsageLimitsPooled({
       ),
     ),
   );
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- a redemption finishing after an await reads which rows the committed tree shows
+  useLayoutEffect(() => {
+    shownCreditTargetsRef.current = shownCreditTargets;
+  });
+  // An outcome its row already showed stays delivered, even if a later refresh drops that row.
   const unshownCredits = [...creditActivities.byTarget].filter(
-    ([target]) => !shownCreditTargets.has(target),
+    ([target, activity]) =>
+      !shownCreditTargets.has(target) && (activity.busy || !activity.delivered),
   );
   const failover = getFailover?.(now) ?? [];
   const notices = collectLimitNotices(presentations);

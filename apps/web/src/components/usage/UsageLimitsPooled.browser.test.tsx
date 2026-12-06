@@ -15,6 +15,7 @@ import "~/index.css";
 
 import { axeViolations } from "../../../test/axe";
 import { act, fakeTimers, render } from "../../../test/render";
+import { ResetCredits } from "./UsageLimits";
 import { UsageLimitsPooled } from "./UsageLimitsPooled";
 import { AccountFailoverNotice } from "./UsageLimitsStatus";
 
@@ -688,9 +689,11 @@ describe("UsageLimitsPooled layout", () => {
       ]);
       const withProviders = (providers: ServerProvider[]) => (
         <>
-          <MatrixLimits
-            presentations={new Map([[desk, { ...readings, serverConfig: { providers } }]])}
-          />
+          <section aria-label="Desk limits">
+            <MatrixLimits
+              presentations={new Map([[desk, { ...readings, serverConfig: { providers } }]])}
+            />
+          </section>
           <MatrixLimits presentations={otherMachine} />
         </>
       );
@@ -710,19 +713,19 @@ describe("UsageLimitsPooled layout", () => {
         },
       };
       // The fallback's live region is exposed before its first message, so that message is announced.
-      const emptyLiveRegions = screen
+      const deskLiveRegion = screen
+        .getByRole("region", { name: "Desk limits" })
         .getByRole("status")
         .elements()
-        .filter(
-          (element) => element.textContent === "" && getComputedStyle(element).display !== "none",
-        );
-      expect(emptyLiveRegions.length).toBeGreaterThan(0);
+        .find((element) => element.textContent === "");
+      expect(deskLiveRegion).toBeDefined();
+      expect(getComputedStyle(deskLiveRegion!).display).not.toBe("none");
       await screen.rerender(withProviders([failedProbe]));
       const pendingStatus = screen
         .getByRole("status")
         .filter({ hasText: "Alpha codex: Using reset credit…" });
       await expect.element(pendingStatus).toBeVisible();
-      expect(pendingStatus.elements()).toHaveLength(1);
+      expect(pendingStatus.elements()).toEqual([deskLiveRegion]);
 
       await act(() => pending.resolve(outcome));
       const applied = screen.getByRole("status").filter({ hasText: "Reset applied." });
@@ -738,6 +741,80 @@ describe("UsageLimitsPooled layout", () => {
       expect(consumeResetCredit).toHaveBeenCalledTimes(1);
     },
   );
+
+  it("does not announce an outcome its row already showed when a later refresh drops the row", async () => {
+    await page.viewport(1280, 800);
+    consumeResetCredit
+      .mockReset()
+      .mockResolvedValue({ _tag: "Success", value: { outcome: "reset" } });
+    const desk = EnvironmentId.make("desk");
+    const readings = matrixReadings().get(desk)!;
+    const provider = readings.serverConfig.providers[0]!;
+    const withProviders = (providers: ServerProvider[]) => (
+      <MatrixLimits
+        presentations={new Map([[desk, { ...readings, serverConfig: { providers } }]])}
+      />
+    );
+    await using screen = await render(withProviders([provider]));
+    await screen.getByRole("button", { name: "Use: Alpha codex, Weekly reset" }).click();
+    await page.getByRole("alertdialog").getByRole("button", { name: "Use credit" }).click();
+    await expect.element(screen.getByText(/Reset applied\./)).toBeVisible();
+
+    await screen.rerender(
+      withProviders([
+        {
+          ...provider,
+          usageLimits: {
+            checkedAt,
+            windows: [],
+            unavailable: { reason: "probeFailed", message: "Probe failed." },
+          },
+        },
+      ]),
+    );
+    await expect.element(screen.getByText(/Reset applied\./)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Dismiss" }).elements()).toHaveLength(0);
+  });
+
+  it("keeps a second view from spending the credit another view is already spending", async () => {
+    await page.viewport(1280, 800);
+    const pending = Promise.withResolvers<{ _tag: "Success"; value: { outcome: "reset" } }>();
+    consumeResetCredit.mockReset().mockImplementation(() => pending.promise);
+    const desk = EnvironmentId.make("desk");
+    const readings = matrixReadings().get(desk)!;
+    const provider = readings.serverConfig.providers[0]!;
+    await using screen = await render(
+      <>
+        <MatrixLimits
+          presentations={
+            new Map([[desk, { ...readings, serverConfig: { providers: [provider] } }]])
+          }
+        />
+        <section aria-label="Composer">
+          <ResetCredits
+            environmentId={desk}
+            input={{ instanceId: provider.instanceId }}
+            credits={provider.usageLimits!.resetCredits!}
+            now={Date.parse(checkedAt)}
+          />
+        </section>
+      </>,
+    );
+    const composer = screen.getByRole("region", { name: "Composer" });
+    const composerActions = composer.getByRole("button").elements();
+    expect(composerActions.length).toBeGreaterThan(0);
+    await screen.getByRole("button", { name: "Use: Alpha codex, Weekly reset" }).click();
+    await page.getByRole("alertdialog").getByRole("button", { name: "Use credit" }).click();
+
+    await vi.waitFor(() =>
+      expect(composerActions.every((button) => (button as HTMLButtonElement).disabled)).toBe(true),
+    );
+    await act(() => pending.resolve({ _tag: "Success", value: { outcome: "reset" } }));
+    await vi.waitFor(() =>
+      expect(composerActions.some((button) => !(button as HTMLButtonElement).disabled)).toBe(true),
+    );
+    expect(consumeResetCredit).toHaveBeenCalledTimes(1);
+  });
 
   it("keeps a pending redemption and one outcome across layout changes", async () => {
     await page.viewport(1280, 800);
