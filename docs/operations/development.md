@@ -112,8 +112,13 @@ Editing a changed file during checks fails the run because tests keep the first 
 load. Editing and restoring a file during a run, or changing an installed package in place, can
 invalidate even an uncached verdict. A generated declaration that the checks themselves rewrite
 keeps the whole-run pass out of the cache, and fails a run that reused an earlier pass, because
-only its tests saw the new file. The test step's
-limit grows by two minutes per selected test file, because each server chain runs its test files one at a time.
+only its tests saw the new file. Each test step's limit (Vitest and `node --test`) grows by two minutes
+per selected test file, because each server chain runs its test files one at a time. A landing passes
+its own test-step budget instead (`CHECK_CHANGED_TEST_STEP_MAX`: the turn's maximum before it holds the
+turn, what the lease has left under it), and every test step gets all of it: a few heavy files on a
+loaded machine outlast any per-file allowance, and a timeout there fails the landing with no failing
+test. A hung `node --test` file, which has no per-test timeout, can use that whole budget; under the
+turn, a lost lease also stops it.
 
 The checks select their files from the tree a commit of the checkout would get under Git's own
 settings: tracked changes and untracked files that are not ignored. Each pass, a cached one
