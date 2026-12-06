@@ -1,4 +1,4 @@
-import { RAIL_PAGES, SIDEBAR_DESTINATIONS } from "@t3tools/shared/navigationDestinations";
+import { RAIL_PAGES } from "@t3tools/shared/navigationDestinations";
 import { msg, t, tx } from "~/i18n";
 
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
@@ -70,13 +70,11 @@ import { useLocation, useNavigate } from "@tanstack/react-router";
 import {
   ChevronsDownUpIcon,
   ChevronsUpDownIcon,
+  ActivityIcon,
   ArrowLeftIcon,
   BellDotIcon,
   BlocksIcon,
   BugIcon,
-  CalendarClockIcon,
-  ActivityIcon,
-  ChartNoAxesColumnIcon,
   CheckIcon,
   CircleAlertIcon,
   ChevronDownIcon,
@@ -87,8 +85,6 @@ import {
   FolderGit2Icon,
   FolderIcon,
   FolderPlusIcon,
-  GaugeIcon,
-  LayoutGridIcon,
   MessageSquareDashedIcon,
   LinkIcon,
   ListTreeIcon,
@@ -100,11 +96,8 @@ import {
   RotateCcwIcon,
   ServerIcon,
   SettingsIcon,
-  ShapesIcon,
   ScrollTextIcon,
   MonitorIcon,
-  NotebookPenIcon,
-  HandIcon,
   PinIcon,
   PinOffIcon,
   PlugIcon,
@@ -346,8 +339,9 @@ import {
   pickableProjectGroups,
 } from "@t3tools/client-runtime/state/project-grouping";
 import { buildSidebarProjectPickerEntries } from "../sidebarProjectGrouping";
+import { navigationActionItems } from "./CommandPaletteNavigationItems";
+import { useNavigationCapabilities } from "./sidebar/useNavigationAvailability";
 import { PullRequestGlyph } from "~/components/pullRequest/pullRequestIcons";
-import { readPullRequestListPreferences } from "~/components/pullRequest/pullRequestListPreferences";
 import { readIssueListPreferences } from "~/components/issue/issueListPreferences";
 import { IssueGlyph } from "~/components/issue/issuePresentation";
 import { useThreadRouteTarget } from "../hooks/useThreadRouteTarget";
@@ -525,6 +519,7 @@ function OpenCommandPaletteDialog(props: {
   readonly initialContext: CommandPaletteReturnContext | undefined;
 }) {
   const navigate = useNavigate();
+  const navigationCapabilities = useNavigationCapabilities();
   const reopenLastArchivedThread = useReopenLastArchivedThread();
   const openSetupWizard = useOpenSetupWizard();
   const pathname = useLocation({ select: (location) => location.pathname });
@@ -2034,36 +2029,7 @@ function OpenCommandPaletteDialog(props: {
 
   actionItems.push(themeEditorItem);
 
-  if (environments.some((environment) => environment.serverConfig !== null)) {
-    actionItems.push({
-      kind: "action",
-      value: "action:pull-requests",
-      searchTerms: [
-        ...new Set(
-          sourceControlClients.definitions.flatMap((definition) => {
-            const shortLabel = definition.changeRequest.shortLabel.toLowerCase();
-            return [
-              definition.changeRequest.plural,
-              `${shortLabel}s`,
-              shortLabel,
-              ...definition.label.toLowerCase().split(/[^a-z0-9]+/u),
-            ].filter(Boolean);
-          }),
-        ),
-        "review",
-        "merge",
-        "branch",
-      ],
-      title: t("Open pull requests"),
-      icon: <PullRequestGlyph.pullRequest className={ITEM_ICON_CLASS} />,
-      run: async () => {
-        await navigate({
-          to: RAIL_PAGES["pull-requests"].to,
-          search: readPullRequestListPreferences(),
-        });
-      },
-    });
-  }
+  actionItems.push(...navigationActionItems(navigationCapabilities, navigate));
 
   if (
     environments.some(
@@ -2081,39 +2047,6 @@ function OpenCommandPaletteDialog(props: {
       },
     });
   }
-
-  actionItems.push({
-    kind: "action",
-    value: "action:projects",
-    searchTerms: ["projects", "overview", "dashboard", "board", "all threads", "manage"],
-    title: t("Open projects"),
-    icon: <LayoutGridIcon className={ITEM_ICON_CLASS} />,
-    run: async () => {
-      await navigate({ to: SIDEBAR_DESTINATIONS.projects.to });
-    },
-  });
-
-  actionItems.push({
-    kind: "action",
-    value: "action:artifacts",
-    searchTerms: ["artifacts", "pages", "visual", "charts", "diagrams", "mockups", "renders"],
-    title: t("Open artifacts"),
-    icon: <ShapesIcon className={ITEM_ICON_CLASS} />,
-    run: async () => {
-      await navigate({ to: RAIL_PAGES["artifacts"].to });
-    },
-  });
-
-  actionItems.push({
-    kind: "action",
-    value: "action:extensions",
-    searchTerms: ["extensions", "add-ons", "skills", "plugins", "mcp", "connectors"],
-    title: t("Open extensions"),
-    icon: <BlocksIcon className={ITEM_ICON_CLASS} />,
-    run: async () => {
-      await navigate({ to: RAIL_PAGES["extensions"].to });
-    },
-  });
 
   actionItems.push({
     kind: "action",
@@ -2247,47 +2180,6 @@ function OpenCommandPaletteDialog(props: {
 
   actionItems.push({
     kind: "action",
-    value: "action:scheduled-tasks",
-    searchTerms: ["scheduled", "tasks", "automations", "recurring", "cron", "webhook"],
-    title: t("Open scheduled tasks"),
-    icon: <CalendarClockIcon className={ITEM_ICON_CLASS} />,
-    run: async () => {
-      await navigate({ to: RAIL_PAGES["scheduled-tasks"].to });
-    },
-  });
-
-  actionItems.push({
-    kind: "action",
-    value: "action:thread-page",
-    searchTerms: ["threadpage", "thread.page", "notes", "notebook", "work log", "decisions"],
-    title: t("Open ThreadPage"),
-    icon: <NotebookPenIcon className={ITEM_ICON_CLASS} />,
-    run: async () => {
-      await navigate({ to: RAIL_PAGES["thread-page"].to });
-    },
-  });
-
-  actionItems.push({
-    kind: "action",
-    value: "action:manual-steps",
-    searchTerms: [
-      "manual steps",
-      "hands-on",
-      "pending",
-      "todo",
-      "to do",
-      "machine inbox",
-      "waiting",
-    ],
-    title: t("Manual steps"),
-    icon: <HandIcon className={ITEM_ICON_CLASS} />,
-    run: async () => {
-      await navigate({ to: RAIL_PAGES["manual-steps"].to });
-    },
-  });
-
-  actionItems.push({
-    kind: "action",
     value: "action:use-in-another-app",
     searchTerms: [
       "mcp",
@@ -2327,51 +2219,6 @@ function OpenCommandPaletteDialog(props: {
     });
   }
 
-  actionItems.push({
-    kind: "action",
-    value: "action:usage",
-    searchTerms: ["usage", "use", "tokens", "cost", "spend", "limits", "stats", "analytics"],
-    title: t("Open usage"),
-    icon: <ChartNoAxesColumnIcon className={ITEM_ICON_CLASS} />,
-    shortcutCommand: SIDEBAR_DESTINATIONS.usage.shortcutCommand,
-    run: async () => {
-      await navigate({ to: SIDEBAR_DESTINATIONS.usage.to });
-    },
-  });
-
-  actionItems.push({
-    kind: "action",
-    value: "action:monitoring",
-    searchTerms: [
-      "monitoring",
-      "process",
-      "slow",
-      "weak points",
-      "time",
-      "where time goes",
-      "bottleneck",
-      "waste",
-      "chats",
-    ],
-    title: t("Open monitoring"),
-    icon: <ActivityIcon className={ITEM_ICON_CLASS} />,
-    shortcutCommand: RAIL_PAGES.monitoring.shortcutCommand,
-    run: async () => {
-      await navigate({ to: RAIL_PAGES["monitoring"].to });
-    },
-  });
-
-  actionItems.push({
-    kind: "action",
-    value: "action:machines",
-    searchTerms: ["machines", "resources", "cpu", "ram", "memory", "disk", "swap", "load"],
-    title: t("Open machines"),
-    icon: <GaugeIcon className={ITEM_ICON_CLASS} />,
-    run: async () => {
-      await navigate({ to: RAIL_PAGES["machines"].to });
-    },
-  });
-
   for (const direction of [1, -1] as const) {
     const title =
       direction === 1 ? t("Focus Next Workspace Area") : t("Focus Previous Workspace Area");
@@ -2387,17 +2234,6 @@ function OpenCommandPaletteDialog(props: {
       },
     });
   }
-
-  actionItems.push({
-    kind: "action",
-    value: "action:settings",
-    searchTerms: ["settings", "preferences", "configuration", "keybindings"],
-    title: t("Open settings"),
-    icon: <SettingsIcon className={ITEM_ICON_CLASS} />,
-    run: async () => {
-      await navigate({ to: SIDEBAR_DESTINATIONS.settings.to });
-    },
-  });
 
   // Every group, so an archived project's thread still opens its own settings.
   const currentProjectGroup =

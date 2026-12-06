@@ -1,4 +1,7 @@
-import { SIDEBAR_DESTINATIONS } from "@t3tools/shared/navigationDestinations";
+import {
+  SIDEBAR_DESTINATIONS,
+  type SidebarNavDestination,
+} from "@t3tools/shared/navigationDestinations";
 import { useAtomValue } from "@effect/atom-react";
 import {
   ActivityIcon,
@@ -29,11 +32,7 @@ import {
   UsageLimitsGlance,
   useLimitAccounts,
 } from "../usage/UsageLimitsGlance";
-import {
-  resolveRailDestination,
-  type SidebarNavDestination,
-  useNavigateToMainApp,
-} from "./mainAppLocation";
+import { resolveRailDestination, useNavigateToMainApp } from "./mainAppLocation";
 import { useNavigateToRailPage } from "./RailGroupTabs";
 import { SidebarMachinesLink } from "./SidebarMachinesLink";
 import { SidebarUpdatePill } from "./SidebarUpdatePill";

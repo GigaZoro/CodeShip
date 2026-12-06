@@ -1141,6 +1141,8 @@ export interface DesktopBridge {
   getClientPlatform: () => string;
   restartAudioService?: () => Promise<boolean>;
   setNotificationBadge: (badge: { count: number; image: string | null }) => Promise<void>;
+  /** Tells the desktop menu which Go destinations (ids from `@t3tools/shared/navigationDestinations`) this client cannot open, so it hides them. */
+  setNavigationAvailability?: (hidden: ReadonlyArray<string>) => Promise<void>;
   /** A window of the app gained focus, so notifications already shown are seen. */
   onWindowFocus: (listener: () => void) => () => void;
   onTrackpadScrollBegin: (listener: () => void) => () => void;

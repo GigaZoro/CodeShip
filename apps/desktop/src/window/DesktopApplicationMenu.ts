@@ -1,16 +1,15 @@
-import { DEFAULT_KEYBINDINGS, parseKeybindingShortcut } from "@t3tools/shared/keybindings";
 import {
+  GO_DESTINATION_IDS,
   NAVIGATION_DESTINATIONS,
-  NAVIGATION_DESTINATION_IDS,
   navigationMenuAction,
-  navigationShortcutCommand,
+  type GoDestinationId,
 } from "@t3tools/shared/navigationDestinations";
-import { toElectronAccelerator } from "../electron/accelerator.ts";
 import { t } from "@t3tools/shared/i18n";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 
 import type { DesktopUpdateChannel } from "@t3tools/contracts";
@@ -40,6 +39,8 @@ export class DesktopApplicationMenu extends Context.Service<
   DesktopApplicationMenu,
   {
     readonly configure: Effect.Effect<void>;
+    /** Pages the renderer cannot open right now; the Go menu hides them. */
+    readonly setHiddenDestinations: (hidden: ReadonlyArray<GoDestinationId>) => Effect.Effect<void>;
   }
 >()("@t3tools/desktop/window/DesktopApplicationMenu") {}
 
@@ -186,6 +187,7 @@ export const make = Effect.gen(function* () {
   const context = yield* Effect.context<DesktopApplicationMenuRuntimeServices>();
   const runPromise = Effect.runPromiseWith(context);
   const runSync = Effect.runSyncWith(context);
+  const hiddenDestinations = yield* Ref.make<ReadonlySet<GoDestinationId>>(new Set());
 
   const runMenuEffect = <E>(
     action: string,
@@ -204,6 +206,7 @@ export const make = Effect.gen(function* () {
   };
 
   const configure = Effect.gen(function* () {
+    const hidden = yield* Ref.get(hiddenDestinations);
     const checkForUpdatesClick = () => {
       runMenuEffect("check-for-updates", handleCheckForUpdatesMenuClick);
     };
@@ -256,6 +259,7 @@ export const make = Effect.gen(function* () {
           { type: "separator" },
           {
             label: t("Settings..."),
+            accelerator: "CmdOrCtrl+,",
             click: settingsClick,
           },
           { type: "separator" },
@@ -282,6 +286,7 @@ export const make = Effect.gen(function* () {
             : [
                 {
                   label: t("Settings..."),
+                  accelerator: "CmdOrCtrl+,",
                   click: settingsClick,
                 },
                 { type: "separator" as const },
@@ -394,20 +399,15 @@ export const make = Effect.gen(function* () {
       },
       {
         label: t("Go"),
-        submenu: NAVIGATION_DESTINATION_IDS.map((id) => {
-          const command = navigationShortcutCommand(id);
-          const binding = DEFAULT_KEYBINDINGS.find((rule) => rule.command === command);
-          const shortcut = binding ? parseKeybindingShortcut(binding.key) : null;
-          const accelerator =
-            id === "settings" ? "CmdOrCtrl+," : shortcut ? toElectronAccelerator(shortcut) : null;
+        // No accelerators: this process only knows the default keybindings, while the renderer
+        // owns remaps and focus conditions, and macOS captures a menu accelerator globally even
+        // with registerAccelerator off.
+        submenu: GO_DESTINATION_IDS.map((id) => {
           const action = navigationMenuAction(id);
           return {
             id: action,
             label: t(NAVIGATION_DESTINATIONS[id].label),
-            ...(accelerator ? { accelerator } : {}),
-            // Where Electron supports display-only shortcuts, leave configured keys and focus
-            // conditions to the renderer. The native Settings chord has no renderer binding.
-            ...(id !== "settings" ? { registerAccelerator: false } : {}),
+            visible: !hidden.has(id),
             click: () => runMenuEffect(action, dispatchMenuAction(action)),
           };
         }),
@@ -449,7 +449,16 @@ export const make = Effect.gen(function* () {
     yield* electronMenu.setApplicationMenu(template);
   }).pipe(Effect.withSpan("desktop.menu.configure"));
 
-  return DesktopApplicationMenu.of({ configure });
+  const setHiddenDestinations = Effect.fn("desktop.menu.setHiddenDestinations")(function* (
+    next: ReadonlyArray<GoDestinationId>,
+  ) {
+    const current = yield* Ref.get(hiddenDestinations);
+    if (next.length === current.size && next.every((id) => current.has(id))) return;
+    yield* Ref.set(hiddenDestinations, new Set(next));
+    yield* configure;
+  });
+
+  return DesktopApplicationMenu.of({ configure, setHiddenDestinations });
 });
 
 export const layer = Layer.effect(DesktopApplicationMenu, make);

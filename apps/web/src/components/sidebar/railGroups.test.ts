@@ -1,9 +1,10 @@
 import { describe, expect, it } from "vite-plus/test";
 
+import { SIDEBAR_NAV_DESTINATIONS } from "@t3tools/shared/navigationDestinations";
+
 import {
   RAIL_GROUP_PAGES,
   RAIL_GROUPS,
-  SIDEBAR_NAV_DESTINATIONS,
   railGroupOfPath,
   railGroupPages,
   resolveRailDestination,

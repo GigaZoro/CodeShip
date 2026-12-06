@@ -1,7 +1,4 @@
-import {
-  NAVIGATION_DESTINATION_IDS,
-  navigationMenuAction,
-} from "@t3tools/shared/navigationDestinations";
+import { GO_DESTINATION_IDS, navigationMenuAction } from "@t3tools/shared/navigationDestinations";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { assert, describe, it } from "@effect/vitest";
@@ -236,8 +233,14 @@ const pressPasteAsText = (
   };
 };
 
+const goMenuItems = (template: readonly Electron.MenuItemConstructorOptions[]) => {
+  const go = template.find((item) => item.label === "Go");
+  if (!Array.isArray(go?.submenu)) throw new Error("Expected the Go menu to be an array.");
+  return go.submenu;
+};
+
 describe("DesktopApplicationMenu", () => {
-  it.effect("lists the sidebar destinations in the Go menu with their shortcuts", () =>
+  it.effect("lists each page once in the Go menu without accelerators", () =>
     Effect.gen(function* () {
       const selectedAction = yield* Deferred.make<string>();
       const applicationMenuTemplate =
@@ -245,23 +248,91 @@ describe("DesktopApplicationMenu", () => {
       yield* configureMenu(selectedAction, applicationMenuTemplate);
 
       const template = yield* Deferred.await(applicationMenuTemplate);
-      const go = template.find((item) => item.label === "Go");
-      if (!Array.isArray(go?.submenu)) {
-        throw new Error("Expected the Go menu to list the sidebar destinations.");
-      }
+      const go = goMenuItems(template);
+      const ids = go.map((item) => item.id);
+      assert.deepEqual(ids, GO_DESTINATION_IDS.map(navigationMenuAction));
+      assert.equal(new Set(ids).size, ids.length);
+      assert.equal(new Set(go.map((item) => item.label)).size, go.length);
       assert.deepEqual(
-        go.submenu.map((item) => item.id),
-        NAVIGATION_DESTINATION_IDS.map(navigationMenuAction),
+        go.filter((item) => item.accelerator !== undefined),
+        [],
       );
-      assert.equal(
-        go.submenu.find((item) => item.label === "Settings")?.accelerator,
-        "CmdOrCtrl+,",
+      assert.isTrue(go.every((item) => item.visible === true));
+      go.find((item) => item.label === "Usage")?.click?.(
+        {} as Electron.MenuItem,
+        undefined,
+        {} as KeyboardEvent,
       );
-      const usage = go.submenu.find((item) => item.label === "Usage");
-      assert.equal(usage?.accelerator, "CommandOrControl+U");
-      usage?.click?.({} as Electron.MenuItem, undefined, {} as KeyboardEvent);
       assert.equal(yield* Deferred.await(selectedAction), navigationMenuAction("usage"));
     }),
+  );
+
+  it.effect.each(["linux", "darwin"] as const)(
+    "keeps the Settings accelerator on the %s app menu item",
+    (platform) =>
+      Effect.gen(function* () {
+        const applicationMenuTemplate =
+          yield* Deferred.make<readonly Electron.MenuItemConstructorOptions[]>();
+        yield* configureMenu(yield* Deferred.make<string>(), applicationMenuTemplate, {
+          platform,
+        });
+
+        const template = yield* Deferred.await(applicationMenuTemplate);
+        const holder = template.find((item) =>
+          platform === "darwin" ? item.label !== "File" : item.label === "File",
+        );
+        const submenu = Array.isArray(holder?.submenu) ? holder.submenu : [];
+        assert.equal(
+          submenu.find((item) => item.label === "Settings...")?.accelerator,
+          "CmdOrCtrl+,",
+        );
+      }),
+  );
+
+  it.effect(
+    "hides the destinations the renderer reports unavailable, rebuilding only on change",
+    () =>
+      Effect.gen(function* () {
+        const templates: Array<readonly Electron.MenuItemConstructorOptions[]> = [];
+        const layer = DesktopApplicationMenu.layer.pipe(
+          Layer.provideMerge(
+            Layer.effect(
+              ElectronMenu.ElectronMenu,
+              ElectronMenu.make.pipe(
+                Effect.map((menu) => ({
+                  ...menu,
+                  setApplicationMenu: (template: readonly Electron.MenuItemConstructorOptions[]) =>
+                    Effect.sync(() => void templates.push(template)),
+                })),
+              ),
+            ).pipe(Layer.provide(Layer.succeed(HostProcess.Platform, "linux"))),
+          ),
+          Layer.provideMerge(layerDesktopWindow(yield* Deferred.make<string>())),
+          Layer.provideMerge(layerDesktopUpdates({})),
+          Layer.provideMerge(layerElectronDialog({})),
+          Layer.provideMerge(layerElectronApp),
+          Layer.provideMerge(
+            DesktopEnvironment.layer(environmentInput).pipe(
+              Layer.provide(Layer.mergeAll(NodeServices.layer, DesktopConfig.layerTest({}))),
+            ),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const menu = yield* DesktopApplicationMenu.DesktopApplicationMenu;
+          yield* menu.configure;
+          yield* menu.setHiddenDestinations(["pull-requests"]);
+          yield* menu.setHiddenDestinations(["pull-requests"]);
+          assert.equal(templates.length, 2);
+          const hidden = goMenuItems(templates[1]!).filter((item) => item.visible === false);
+          assert.deepEqual(
+            hidden.map((item) => item.id),
+            [navigationMenuAction("pull-requests")],
+          );
+          yield* menu.setHiddenDestinations([]);
+          assert.equal(templates.length, 3);
+          assert.isTrue(goMenuItems(templates[2]!).every((item) => item.visible === true));
+        }).pipe(Effect.provide(layer));
+      }),
   );
 
   it.effect.each(["linux", "win32"] as const)(

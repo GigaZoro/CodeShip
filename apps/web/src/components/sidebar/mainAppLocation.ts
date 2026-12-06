@@ -12,9 +12,7 @@ import {
   type RailGroupPage,
   type SidebarNavDestination,
 } from "@t3tools/shared/navigationDestinations";
-
-export type { RailGroup, RailGroupPage, SidebarNavDestination };
-export { SIDEBAR_NAV_DESTINATIONS } from "@t3tools/shared/navigationDestinations";
+import { isNavigationAvailable, type NavigationCapabilities } from "./navigationAvailability";
 
 export const RAIL_GROUP_PAGES = {
   work: Object.keys(RAIL_GROUP_DESTINATIONS.work) as Array<
@@ -27,16 +25,12 @@ export const RAIL_GROUP_PAGES = {
 
 export const RAIL_GROUPS = Object.keys(RAIL_GROUP_PAGES) as ReadonlyArray<RailGroup>;
 
-/** Pages a group leaves out where they cannot work: pull requests need a forge, ThreadPage needs desktop. */
+/** Pages a group leaves out where they cannot work (`isNavigationAvailable`). */
 export function railGroupPages(
   group: RailGroup,
-  available: { readonly pullRequests: boolean; readonly threadPage: boolean },
+  capabilities: NavigationCapabilities,
 ): ReadonlyArray<RailGroupPage> {
-  return RAIL_GROUP_PAGES[group].filter(
-    (page) =>
-      (page !== "pull-requests" || available.pullRequests) &&
-      (page !== "thread-page" || available.threadPage),
-  );
+  return RAIL_GROUP_PAGES[group].filter((page) => isNavigationAvailable(page, capabilities));
 }
 
 export function railGroupOfPath(pathname: string): RailGroup | null {

@@ -12,6 +12,7 @@ import {
 } from "../commandPaletteStore";
 import { useThemeEditorStore } from "../components/settings/themeEditorStore";
 import { installCommandPaletteCommands } from "./commandPaletteCommands";
+import { recordNavigationAvailability } from "../components/sidebar/navigationAvailability";
 import { dispatchMenuAction } from "./dispatcher";
 
 const keybindings = compileResolvedKeybindingsConfig([
@@ -43,6 +44,22 @@ describe("command palette shortcuts", () => {
 
     expect(navigate).toHaveBeenCalledWith({ to: "/machines" });
     expect(useCommandPaletteStore.getState().open).toBe(false);
+  });
+
+  it("ignores a desktop menu action for a page this client cannot open", async () => {
+    setup();
+    await using screen = await render(<MountedPalette />, { router: "/" });
+    using commands = new DisposableStack();
+    commands.defer(installCommandPaletteCommands(screen.router!));
+    commands.defer(() => recordNavigationAvailability({ pullRequests: true, threadPage: true }));
+    using navigate = vi.spyOn(screen.router!, "navigate").mockResolvedValue(undefined);
+
+    recordNavigationAvailability({ pullRequests: false, threadPage: true });
+    dispatchMenuAction(navigationMenuAction("pull-requests"));
+    expect(navigate).not.toHaveBeenCalled();
+
+    dispatchMenuAction(navigationMenuAction("machines"));
+    expect(navigate).toHaveBeenCalledWith({ to: "/machines" });
   });
 
   it("stay inert on routes without the palette", async () => {

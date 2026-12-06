@@ -44,15 +44,24 @@ export type RailGroupPage = keyof typeof RAIL_PAGES;
 export const NAVIGATION_DESTINATIONS = { ...SIDEBAR_DESTINATIONS, ...RAIL_PAGES };
 export type NavigationDestinationId = keyof typeof NAVIGATION_DESTINATIONS;
 
-export const NAVIGATION_DESTINATION_IDS = Object.keys(
-  NAVIGATION_DESTINATIONS,
-) as NavigationDestinationId[];
+export type GoDestinationId = Exclude<NavigationDestinationId, RailGroup>;
 
-export function navigationShortcutCommand(id: NavigationDestinationId) {
+/**
+ * Every page once, in menu order: the rail's groups expand into their pages, since the
+ * group entries are only the rail's entry points into them.
+ */
+export const GO_DESTINATION_IDS: ReadonlyArray<GoDestinationId> = SIDEBAR_NAV_DESTINATIONS.flatMap(
+  (id): GoDestinationId[] =>
+    id === "work" || id === "fleet"
+      ? (Object.keys(RAIL_GROUP_DESTINATIONS[id]) as GoDestinationId[])
+      : [id],
+);
+
+export function navigationShortcutCommand(id: GoDestinationId) {
   const destination: NavigationDestination = NAVIGATION_DESTINATIONS[id];
   return destination.shortcutCommand;
 }
 
-export function navigationMenuAction(id: NavigationDestinationId) {
+export function navigationMenuAction(id: GoDestinationId) {
   return `go:${id}`;
 }

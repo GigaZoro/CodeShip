@@ -4,13 +4,14 @@ import { parseKeybindingShortcut } from "@t3tools/shared/keybindings";
 import * as Effect from "effect/Effect";
 import { describe, expect, it } from "vite-plus/test";
 
+import { toElectronAccelerator } from "../electron/accelerator.ts";
+
 import {
   accessibleWindowElementTree,
   accessibleWindowText,
   compactAccessibilityTree,
   findAccessibleWindow,
   isWaylandSession,
-  toElectronAccelerator,
 } from "./snapShot.ts";
 
 describe("accessibleWindowText", () => {

@@ -16,9 +16,10 @@ and leaves it hidden. The sidebar toggle and shortcut still keep it open.
 
 ## Navigate from the desktop menu
 
-Open **Go** in the desktop app to jump to a sidebar destination or a page under
-**Work** or **Fleet**. The menu shows the default shortcuts where available. Choose
-**Help → Keybindings** to see your configured shortcuts.
+Open **Go** in the desktop app to jump to any page, including those under **Work** or
+**Fleet**. Each page appears once. The menu shows no shortcuts; choose **Help → Keybindings**
+to see your configured ones. It hides pages this app can't open, such as **Pull requests**
+without a supported forge.
 
 ## Start a thread
 

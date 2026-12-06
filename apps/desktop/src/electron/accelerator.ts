@@ -1,5 +1,6 @@
 import type { KeybindingShortcut } from "@t3tools/contracts/keybindings";
 
+// Keyed by the lowercase tokens parseKeybindingShortcut stores; Electron has no `ArrowUp` token.
 const ELECTRON_KEY_NAMES: Readonly<Record<string, string>> = {
   " ": "Space",
   "+": "Plus",

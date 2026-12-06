@@ -1,8 +1,8 @@
+import { SIDEBAR_NAV_DESTINATIONS } from "@t3tools/shared/navigationDestinations";
 import { describe, expect, it } from "vite-plus/test";
 
 import { COMPOSER_RESTING_CONTROLS } from "./components/chat/composerRunChip";
 import { THREAD_DETAILS_ITEMS } from "./components/chat/threadDetailsItems";
-import { SIDEBAR_NAV_DESTINATIONS } from "./components/sidebar/mainAppLocation";
 
 // A new feature claims an existing slot or removes something (docs/internals/web-ui.md, "Claim a
 // slot or remove one"). Raising any limit here needs the user's agreement, quoted in the change

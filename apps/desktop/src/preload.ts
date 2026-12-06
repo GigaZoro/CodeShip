@@ -123,6 +123,8 @@ contextBridge.exposeInMainWorld("desktopBridge", {
   restartAudioService: () => ipcRenderer.invoke(IpcChannels.RESTART_AUDIO_SERVICE_CHANNEL),
   setNotificationBadge: (badge) =>
     ipcRenderer.invoke(IpcChannels.SET_NOTIFICATION_BADGE_CHANNEL, badge),
+  setNavigationAvailability: (hidden) =>
+    ipcRenderer.invoke(IpcChannels.SET_NAVIGATION_AVAILABILITY_CHANNEL, hidden),
   onWindowFocus: (listener) => {
     const handler = () => listener();
     ipcRenderer.on(IpcChannels.WINDOW_FOCUS_CHANNEL, handler);

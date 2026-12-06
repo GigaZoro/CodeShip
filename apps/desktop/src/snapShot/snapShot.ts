@@ -4,8 +4,6 @@ import { msg, t, type Message } from "@t3tools/shared/i18n";
 
 import { toElectronAccelerator } from "../electron/accelerator.ts";
 
-export { toElectronAccelerator };
-
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
@@ -554,7 +552,6 @@ function findBrowserTitleMatch<T extends { readonly name?: string | null }>(
   return browserMatches.length === 1 ? browserMatches[0] : undefined;
 }
 
-// Keyed by the lowercase tokens parseKeybindingShortcut stores; Electron has no `ArrowUp` token.
 export function sameSnapShotShortcut(left: SnapShotShortcut, right: SnapShotShortcut): boolean {
   if (isModifierPairShortcut(left) || isModifierPairShortcut(right)) {
     return (

@@ -48,6 +48,7 @@ import { SidebarNavRail } from "./sidebar/SidebarNavRail";
 import { CollapsedSidebarUndoToast } from "./sidebar/SidebarThreadUndoNotice";
 import { isSidebarSectionPage, readMainAppHref, useSidebarPanel } from "./sidebar/mainAppLocation";
 import { NeedsYouSlotContext } from "./sidebar/needsYouColumn";
+import { useSyncNavigationAvailability } from "./sidebar/useNavigationAvailability";
 import { SettingsSidebarNav } from "./settings/SettingsSidebarNav";
 import type { SidebarRouteReveal } from "./sidebar/routeReveal";
 import { useSidebarStageBackdropVariant } from "./SidebarStageBackdrop";
@@ -424,6 +425,7 @@ export function AppSidebarLayout({
   children: ReactNode;
   showSidebar?: boolean;
 }) {
+  useSyncNavigationAvailability();
   const sidebarPanel = useSidebarPanel();
   const railOnly = sidebarPanel === "none";
   const sidebarLabel =

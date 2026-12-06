@@ -1,24 +1,21 @@
-import { RAIL_PAGES, SIDEBAR_DESTINATIONS } from "@t3tools/shared/navigationDestinations";
-import { useLocation, useNavigate } from "@tanstack/react-router";
-
-import { isElectron } from "../../env";
-import { usePullRequestsSupported } from "../../state/environments";
-import { cn } from "../../lib/utils";
-import { readPullRequestListPreferences } from "../pullRequest/pullRequestListPreferences";
 import {
-  railGroupOfPath,
-  railGroupPageOfPath,
-  railGroupPages,
+  RAIL_PAGES,
+  SIDEBAR_DESTINATIONS,
   type RailGroup,
   type RailGroupPage,
-} from "./mainAppLocation";
+} from "@t3tools/shared/navigationDestinations";
+import { useLocation, useNavigate } from "@tanstack/react-router";
+
+import { cn } from "../../lib/utils";
+import { readPullRequestListPreferences } from "../pullRequest/pullRequestListPreferences";
+import { railGroupOfPath, railGroupPageOfPath, railGroupPages } from "./mainAppLocation";
+import { useNavigationCapabilities } from "./useNavigationAvailability";
 
 import { t } from "~/i18n";
 
 /** The pages a group offers on this client. */
 export function useRailGroupPages(group: RailGroup) {
-  const pullRequests = usePullRequestsSupported();
-  return railGroupPages(group, { pullRequests, threadPage: isElectron });
+  return railGroupPages(group, useNavigationCapabilities());
 }
 
 export function useNavigateToRailPage() {

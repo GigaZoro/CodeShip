@@ -104,6 +104,7 @@ import {
 } from "./methods/cliCommand.ts";
 import { captureUiFeedbackWindow, writeUiFeedbackExport } from "./methods/uiFeedback.ts";
 import { getLoginItemState, setLoginItemEnabled } from "./methods/loginItem.ts";
+import { setNavigationAvailability } from "./methods/navigationAvailability.ts";
 
 export const installDesktopIpcHandlers = Effect.fn("desktop.ipc.installHandlers")(function* () {
   const ipc = yield* DesktopIpc.DesktopIpc;
@@ -199,6 +200,7 @@ export const installDesktopIpcHandlers = Effect.fn("desktop.ipc.installHandlers"
   yield* ipc.handle(uninstallCliCommand);
   yield* ipc.handle(getLoginItemState);
   yield* ipc.handle(setLoginItemEnabled);
+  yield* ipc.handle(setNavigationAvailability);
   yield* ipc.handle(addCliCommandToPath);
   yield* ipc.handle(captureUiFeedbackWindow);
   yield* ipc.handle(writeUiFeedbackExport);
