@@ -8900,13 +8900,11 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             return undefined;
           },
         );
-        const unsubscribes = new Map<
-          string,
-          Fiber.Fiber<
-            Effect.Success<ReturnType<typeof unsubscribeNativeThread>>,
-            Effect.Error<ReturnType<typeof unsubscribeNativeThread>>
-          >
-        >();
+        type UnsubscribeAnswer = Deferred.Deferred<
+          Effect.Success<ReturnType<typeof unsubscribeNativeThread>>,
+          Effect.Error<ReturnType<typeof unsubscribeNativeThread>>
+        >;
+        const unsubscribes = new Map<string, UnsubscribeAnswer>();
 
         const startNativeTurn = Effect.fn("CodexAdapterV2.startNativeTurn")(
           function* (
@@ -9839,18 +9837,29 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 yield* client.request("thread/archive", { threadId: nativeThreadId });
               } else {
                 // Codex may close the thread after a caller stops waiting, so the request runs on
-                // and a later unload joins it instead of reading a notSubscribed as released.
-                // The fork starts after this fiber yields, so the entry is set before it can end.
-                const unsubscribe =
-                  unsubscribes.get(nativeThreadId) ??
-                  (yield* unsubscribeNativeThread(nativeThreadId).pipe(
-                    Effect.ensuring(Effect.sync(() => unsubscribes.delete(nativeThreadId))),
-                    Effect.forkIn(scope),
-                    Effect.tap((fiber) =>
-                      Effect.sync(() => unsubscribes.set(nativeThreadId, fiber)),
-                    ),
-                  ));
-                const closing = yield* Fiber.join(unsubscribe);
+                // and a later unload joins it instead of reading a notSubscribed as released. The
+                // lookup and the reservation share one synchronous step so no unload slips between.
+                const answer = yield* Effect.uninterruptible(
+                  Effect.suspend(() => {
+                    const inFlight = unsubscribes.get(nativeThreadId);
+                    if (inFlight !== undefined) return Effect.succeed(inFlight);
+                    const reserved: UnsubscribeAnswer = Deferred.makeUnsafe();
+                    unsubscribes.set(nativeThreadId, reserved);
+                    return unsubscribeNativeThread(nativeThreadId).pipe(
+                      Effect.interruptible,
+                      Effect.onExit((exit) =>
+                        Effect.sync(() => {
+                          if (unsubscribes.get(nativeThreadId) === reserved) {
+                            unsubscribes.delete(nativeThreadId);
+                          }
+                        }).pipe(Effect.andThen(Deferred.done(reserved, exit))),
+                      ),
+                      Effect.forkIn(scope),
+                      Effect.as(reserved),
+                    );
+                  }),
+                );
+                const closing = yield* Deferred.await(answer);
                 if (unloadInput.awaitRelease === true && closing !== undefined) {
                   release = Deferred.await(closing);
                 }

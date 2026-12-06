@@ -7048,6 +7048,23 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     }).pipe(Effect.scoped, Effect.provide(repeatUnloadLayer)),
   );
 
+  it.effect("unloads that yield at every step still send one unsubscribe", () =>
+    Effect.gen(function* () {
+      const harness = yield* repeatUnloadHarness(
+        "repeat-unload-yielding",
+        unsubscribe(3, "notSubscribed"),
+      );
+      const unload = harness.runtime.unloadThread!({
+        providerThread: harness.providerThread,
+        awaitRelease: true,
+      }).pipe(Effect.provideService(Scheduler.MaxOpsBeforeYield, 1), Effect.forkScoped);
+      const first = yield* unload;
+      const second = yield* unload;
+      yield* Fiber.join(first);
+      yield* Fiber.join(second);
+    }).pipe(Effect.scoped, Effect.provide(repeatUnloadLayer)),
+  );
+
   it.effect("an unload of a thread this process never held does not wait", () =>
     Effect.gen(function* () {
       const harness = yield* repeatUnloadHarness("repeat-unload-never-held", [
