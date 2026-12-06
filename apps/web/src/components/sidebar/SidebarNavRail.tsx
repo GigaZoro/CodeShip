@@ -34,6 +34,7 @@ import {
   useNavigateToMainApp,
 } from "./mainAppLocation";
 import { useNavigateToRailPage, useRailGroupPages } from "./RailGroupTabs";
+import { SidebarMachinesLink } from "./SidebarMachinesLink";
 import { SidebarUpdatePill } from "./SidebarUpdatePill";
 import { SidebarNavRailProblemsItem } from "./SidebarNavRailProblems";
 import { useSidebarMachines } from "./useSidebarMachines";
@@ -90,7 +91,7 @@ function SidebarNavRailGlanceItem({
   tooltip,
   isActive,
   title,
-  actions,
+  renderActions,
   children,
 }: {
   destination: SidebarNavDestination;
@@ -99,7 +100,7 @@ function SidebarNavRailGlanceItem({
   tooltip: string;
   isActive: boolean;
   title: string;
-  actions: ReadonlyArray<{ usage: string; label: string; onClick: () => void }>;
+  renderActions: (close: () => void) => ReactNode;
   children: ReactNode;
 }) {
   const [open, setOpen] = useState(false);
@@ -134,20 +135,7 @@ function SidebarNavRailGlanceItem({
               data-ui-usage-area="nav-rail"
               className="flex flex-wrap justify-end gap-2 border-t border-border/60 pt-3"
             >
-              {actions.map((action) => (
-                <Button
-                  key={action.usage}
-                  data-ui-usage={action.usage}
-                  size="xs"
-                  variant="outline"
-                  onClick={() => {
-                    setOpen(false);
-                    action.onClick();
-                  }}
-                >
-                  {action.label}
-                </Button>
-              ))}
+              {renderActions(() => setOpen(false))}
             </div>
           </div>
         </PopoverPopup>
@@ -197,7 +185,19 @@ export function SidebarNavRailUsageItem({
       tooltip={!tightest && shortcut ? t("Usage ({shortcut})", { shortcut }) : label}
       isActive={isActive}
       title={t("Usage limits")}
-      actions={[{ usage: "open-usage", label: t("Open Usage"), onClick: onOpenUsage }]}
+      renderActions={(close) => (
+        <Button
+          data-ui-usage="open-usage"
+          size="xs"
+          variant="outline"
+          onClick={() => {
+            close();
+            onOpenUsage();
+          }}
+        >
+          {t("Open Usage")}
+        </Button>
+      )}
     >
       <UsageLimitsGlance accounts={accounts} />
     </SidebarNavRailGlanceItem>
@@ -213,11 +213,12 @@ function FleetMachineRows() {
 /** Its glance reads each machine, and opens the group's pages. */
 export function SidebarNavRailFleetItem({
   isActive,
-  onOpenPage,
+  onOpenMonitoring,
 }: {
   isActive: boolean;
-  onOpenPage: (page: "monitoring" | "machines") => void;
+  onOpenMonitoring: () => void;
 }) {
+  const { isMobile, setOpenMobile } = useSidebar();
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
   const shortcut = shortcutLabelForCommand(keybindings, "monitoring.open");
   return (
@@ -228,18 +229,27 @@ export function SidebarNavRailFleetItem({
       tooltip={shortcut ? t("Fleet ({shortcut})", { shortcut }) : t("Fleet")}
       isActive={isActive}
       title={t("Machines")}
-      actions={[
-        {
-          usage: "open-monitoring",
-          label: t("Open Monitoring"),
-          onClick: () => onOpenPage("monitoring"),
-        },
-        {
-          usage: "open-machines",
-          label: t("Open machines"),
-          onClick: () => onOpenPage("machines"),
-        },
-      ]}
+      renderActions={(close) => (
+        <>
+          <Button
+            data-ui-usage="open-monitoring"
+            size="xs"
+            variant="outline"
+            onClick={() => {
+              close();
+              onOpenMonitoring();
+            }}
+          >
+            {t("Open Monitoring")}
+          </Button>
+          <SidebarMachinesLink
+            onFollow={() => {
+              close();
+              if (isMobile) setOpenMobile(false);
+            }}
+          />
+        </>
+      )}
     >
       <FleetMachineRows />
     </SidebarNavRailGlanceItem>
@@ -297,7 +307,7 @@ export const SidebarNavRail = memo(function SidebarNavRail() {
         <SidebarUpdatePill />
         <SidebarNavRailFleetItem
           isActive={active === "fleet"}
-          onOpenPage={(page) => go(() => navigateToRailPage(page))()}
+          onOpenMonitoring={go(() => navigateToRailPage("monitoring"))}
         />
         <SidebarNavRailUsageItem
           isActive={active === "usage"}

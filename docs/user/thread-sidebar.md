@@ -155,8 +155,9 @@ The rail keeps six places: **Threads**, **Projects**, **Work**, **Fleet**, **Usa
 Every page stays in the command palette, and links and keybindings such as `usage.open` and
 `monitoring.open` open it directly.
 On web and desktop, choosing **Fleet** or **Usage** in the rail first opens a summary of your
-[machines](./machines.md) or [usage limits](./usage.md#track-subscription-limits), with buttons
-that open the pages.
+[machines](./machines.md) or [usage limits](./usage.md#track-subscription-limits).
+**All machines and pairing** opens the **Machines** page from either the **Fleet** popover or the
+machine badges at the bottom of the sidebar.
 
 On web and desktop the rail's **Threads** count also includes money decisions waiting in
 **Manual steps**. Failures share one **Problems** icon, which appears at the bottom of the rail only

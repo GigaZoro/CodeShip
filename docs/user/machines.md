@@ -1,11 +1,12 @@
 # Machine resources
 
-Open **Fleet** from the bottom of the sidebar rail, then **Open machines**, or choose **Open
-machines** from the command palette. On mobile, open **Settings** and choose **Machines** at the
-top.
+On web and desktop, open **Fleet** in the sidebar rail or select the machine badges at the bottom
+of the sidebar. Both popovers show live machine load and end with **All machines and pairing**,
+which opens the **Machines** page. You can also choose **Open machines** from the command palette.
+On mobile, open **Settings** and choose **Machines** at the top.
 
-On web and desktop, **Fleet** in the rail and the machine badges at the bottom of the sidebar list
-every machine without leaving your thread, and the **Machines** page shows the same list. A healthy
+The popovers show every machine without leaving your thread, and the **Machines** page shows the
+same list. A healthy
 machine is one line with its CPU, memory and disk use and how many of its threads are working or
 need you, and the list starts with **All N normal** (**1 machine normal** with one machine). Only
 what is out of the ordinary gets more:

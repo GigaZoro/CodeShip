@@ -2929,6 +2929,7 @@ const catalog: MessageCatalog = {
   "All kinds": "Усі види",
   "All labels": "Усі мітки",
   "All languages": "Усі мови",
+  "All machines and pairing": "Усі комп’ютери та підключення",
   "All machines and projects": "Усі комп’ютери та проєкти",
   "All models": "Усі моделі",
   "All projects": "Усі проєкти",

@@ -9,18 +9,21 @@ import { page, userEvent } from "vite-plus/test/browser";
 import "~/index.css";
 import { axeViolations } from "../../../test/axe";
 import { codexLimitPresentations } from "../../../test/limitPresentations";
-import { render } from "../../../test/render";
+import { act, fakeTimers, render } from "../../../test/render";
 import type { SidebarMachine } from "../sidebar/SidebarFolderHeader";
 import { SidebarMachineStrip } from "../sidebar/SidebarMachineStrip";
 import { SidebarNavRailFleetItem } from "../sidebar/SidebarNavRail";
 import { SidebarMenu, SidebarProvider } from "../ui/sidebar";
 import { MachineRows } from "./MachineRows";
 
+const hostResourcePollInterval = 5_000;
+
 const state = vi.hoisted(() => ({
   machines: [] as readonly SidebarMachine[],
   machineListeners: new Set<() => void>(),
   snapshots: new Map<string, HostResourcesSnapshot>(),
   presentations: new Map() as LimitPresentations,
+  pollResources: vi.fn(),
   reconnect: vi.fn(async () => {}),
 }));
 
@@ -28,7 +31,11 @@ vi.mock("../../state/server", async (importOriginal) => {
   const { AsyncResult, Atom } = await import("effect/reactivity");
   const actual = await importOriginal<typeof import("../../state/server")>();
   const load = Atom.family((environmentId: string) =>
-    Atom.make(() => {
+    Atom.make((get) => {
+      const poll = () => state.pollResources(environmentId);
+      poll();
+      const timer = setInterval(poll, hostResourcePollInterval);
+      get.addFinalizer(() => clearInterval(timer));
       const snapshot = state.snapshots.get(environmentId);
       return snapshot ? AsyncResult.success(snapshot) : AsyncResult.initial();
     }),
@@ -96,6 +103,7 @@ function snapshot(diskUsed = 42): HostResourcesSnapshot {
 /** Call at the top of each test: seeds the machines and their readings. */
 function seed(machines: readonly SidebarMachine[], disks: Record<string, number> = {}) {
   state.reconnect.mockClear();
+  state.pollResources.mockClear();
   state.presentations = new Map();
   state.machines = machines;
   state.snapshots = new Map(
@@ -190,14 +198,14 @@ it("shows every reading behind Details on the page that offers them", async () =
 
 it("reaches Reconnect from the rail Machines item by keyboard alone", async () => {
   seed([machine("Desk"), machine("Server", offline)]);
-  const openPage = vi.fn();
+  const openMonitoring = vi.fn();
   using store = atoms();
   await using screen = await render(
     store.wrap(
       <SidebarProvider>
         <button type="button">Before the rail</button>
         <SidebarMenu>
-          <SidebarNavRailFleetItem isActive={false} onOpenPage={openPage} />
+          <SidebarNavRailFleetItem isActive={false} onOpenMonitoring={openMonitoring} />
         </SidebarMenu>
       </SidebarProvider>,
     ),
@@ -226,16 +234,18 @@ it("reaches Reconnect from the rail Machines item by keyboard alone", async () =
   await userEvent.keyboard("{Escape}");
   await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
   await expect.element(trigger).toHaveFocus();
-  expect(openPage).not.toHaveBeenCalled();
+  expect(openMonitoring).not.toHaveBeenCalled();
   await expect.poll(() => state.machineListeners.size).toBe(0);
 
   await userEvent.keyboard("{Enter}");
   await expect.element(reconnect).toHaveFocus();
   await userEvent.tab();
   await userEvent.tab();
-  await expect.element(popover.getByRole("button", { name: "Open machines" })).toHaveFocus();
+  const link = popover.getByRole("link", { name: "All machines and pairing" });
+  await expect.element(link).toHaveAttribute("href", "/machines");
+  await expect.element(link).toHaveFocus();
   await userEvent.keyboard("{Enter}");
-  expect(openPage).toHaveBeenCalledExactlyOnceWith("machines");
+  expect(screen.router?.state.location.pathname).toBe("/machines");
   await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
 });
 
@@ -246,7 +256,7 @@ it("keeps focus in the popover when a machine comes back and its Reconnect leave
     store.wrap(
       <SidebarProvider>
         <SidebarMenu>
-          <SidebarNavRailFleetItem isActive={false} onOpenPage={() => {}} />
+          <SidebarNavRailFleetItem isActive={false} onOpenMonitoring={() => {}} />
         </SidebarMenu>
       </SidebarProvider>,
     ),
@@ -279,4 +289,52 @@ it("opens the footer strip's machines in an accessible popover", async () => {
   await userEvent.keyboard("{Escape}");
   await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
   await expect.element(trigger).toHaveFocus();
+
+  await userEvent.keyboard("{Enter}");
+  await expect.element(popover.getByRole("button", { name: "Reconnect" })).toHaveFocus();
+  await userEvent.tab();
+  const link = popover.getByRole("link", { name: "All machines and pairing" });
+  await expect.element(link).toHaveAttribute("href", "/machines");
+  await expect.element(link).toHaveFocus();
+  await userEvent.keyboard("{Enter}");
+  expect(screen.router?.state.location.pathname).toBe("/machines");
+  await expect.element(popover).not.toBeInTheDocument();
+});
+
+it.each([
+  { name: "footer strip", ui: <SidebarMachineStrip />, trigger: /^Machines:/ },
+  {
+    name: "rail Machines popover",
+    ui: (
+      <SidebarProvider>
+        <SidebarMenu>
+          <SidebarNavRailFleetItem isActive={false} onOpenMonitoring={() => {}} />
+        </SidebarMenu>
+      </SidebarProvider>
+    ),
+    trigger: "Fleet",
+  },
+])("polls host resources only while the $name is open", async ({ ui, trigger }) => {
+  seed([machine("Desk"), machine("Server")]);
+  using _timers = fakeTimers();
+  using store = atoms();
+  await using screen = await render(store.wrap(ui));
+  const advancePoll = () => act(() => vi.advanceTimersByTimeAsync(hostResourcePollInterval + 1));
+
+  await advancePoll();
+  expect(state.pollResources).not.toHaveBeenCalled();
+
+  await screen.getByRole("button", { name: trigger }).click();
+  const popover = page.getByRole("dialog", { name: "Machines" });
+  await expect.element(popover.getByRole("status")).toHaveTextContent("All 2 normal");
+  const callsOnOpen = state.pollResources.mock.calls.length;
+  expect(callsOnOpen).toBeGreaterThan(0);
+  await advancePoll();
+  expect(state.pollResources.mock.calls.length).toBeGreaterThan(callsOnOpen);
+
+  await userEvent.keyboard("{Escape}");
+  await expect.element(popover).not.toBeInTheDocument();
+  const callsOnClose = state.pollResources.mock.calls.length;
+  await advancePoll();
+  expect(state.pollResources).toHaveBeenCalledTimes(callsOnClose);
 });

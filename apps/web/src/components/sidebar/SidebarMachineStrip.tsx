@@ -1,9 +1,10 @@
-import { memo } from "react";
+import { memo, useState } from "react";
 
 import { cn } from "../../lib/utils";
 import { MachineBadge } from "../MachineBadge";
 import { MachineRows, machineStateLabel } from "../machines/MachineRows";
 import { Popover, PopoverPopup, PopoverTitle, PopoverTrigger } from "../ui/popover";
+import { SidebarMachinesLink } from "./SidebarMachinesLink";
 import { useSidebarMachines } from "./useSidebarMachines";
 import { t, tn } from "~/i18n";
 
@@ -12,6 +13,7 @@ import { t, tn } from "~/i18n";
  * state; resources, thread counts and usage limits load while its popover is open.
  */
 export const SidebarMachineStrip = memo(function SidebarMachineStrip() {
+  const [open, setOpen] = useState(false);
   const machines = useSidebarMachines();
   if (machines.length < 2) return null;
   // A machine the user switched off is not a problem to report.
@@ -26,7 +28,7 @@ export const SidebarMachineStrip = memo(function SidebarMachineStrip() {
           })
         : tn(unreachable.length, "{count} unreachable", "{count} unreachable");
   return (
-    <Popover>
+    <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger
         render={
           <button
@@ -61,6 +63,9 @@ export const SidebarMachineStrip = memo(function SidebarMachineStrip() {
         <div className="flex flex-col gap-2 py-1">
           <PopoverTitle>{t("Machines")}</PopoverTitle>
           <MachineRows machines={machines} />
+          <div className="flex justify-end border-t border-border/60 pt-2">
+            <SidebarMachinesLink onFollow={() => setOpen(false)} />
+          </div>
         </div>
       </PopoverPopup>
     </Popover>
