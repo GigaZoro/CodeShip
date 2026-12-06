@@ -3,7 +3,7 @@ import { EnvironmentId, ProviderDriverKind, ProviderInstanceId } from "@t3tools/
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import type * as Context from "effect/Context";
 import { expect, it, vi } from "vite-plus/test";
-import { page } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 
 import { AppRoot } from "~/AppRoot";
 // The chat layout loads this lazily; its first transform would eat the first test's timeout.
@@ -62,21 +62,55 @@ vi.mock("../../state/manualSteps", async (importOriginal) => ({
   }),
 }));
 
-it("keeps a heading outline without skipped levels and no accessibility violations", async () => {
+async function openManualSteps() {
   await page.viewport(1280, 800);
-  using _environment = installFakeEnvironment([]);
+  const environment = installFakeEnvironment([]);
   __setClientSettingsForTests({
     ...DEFAULT_CLIENT_SETTINGS,
     onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
   });
   const router = getRouter(createMemoryHistory({ initialEntries: ["/manual-steps"] }));
   await router.load();
-  await using _screen = await render(<AppRoot router={router} />, {
+  const screen = await render(<AppRoot router={router} />, {
     // AppRoot brings its own router.
     router: false,
   });
+  return {
+    router,
+    async [Symbol.asyncDispose]() {
+      await screen[Symbol.asyncDispose]();
+      environment[Symbol.dispose]();
+    },
+  };
+}
+
+it("keeps a heading outline without skipped levels and no accessibility violations", async () => {
+  await using _app = await openManualSteps();
   await expect.element(page.getByRole("heading", { name: "Laptop", level: 2 })).toBeVisible();
   const main = page.getByRole("main").element();
   expect(headingOutlineProblems(main)).toEqual([]);
   expect(await axeViolations(main)).toEqual([]);
+});
+
+it("gives each sign-in one tab stop, the Sign in button, and Enter on it opens the account once", async () => {
+  await using app = await openManualSteps();
+  const rows = [...document.querySelectorAll("main ul li")].filter((row) =>
+    row.textContent?.includes("Sign in"),
+  );
+  expect(rows).toHaveLength(2);
+  const desk = rows[0]!;
+  const stops = (row: Element) =>
+    [...row.querySelectorAll<HTMLElement>("button, a[href], input, [tabindex]")].filter(
+      (element) => element.tabIndex >= 0,
+    );
+  expect(stops(desk).map((element) => element.tagName)).toEqual(["BUTTON"]);
+  expect(desk.querySelector('[role="button"]')).toBeNull();
+
+  const signIn = page.getByRole("button", { name: "Sign in" }).first();
+  await expect.element(signIn).toHaveAccessibleDescription(/Codex/);
+  (signIn.element() as HTMLElement).focus();
+  const before = app.router.history.length;
+  await userEvent.keyboard("{Enter}");
+  await vi.waitFor(() => expect(app.router.state.location.pathname).toBe("/settings/providers"));
+  expect(app.router.history.length).toBe(before + 1);
 });

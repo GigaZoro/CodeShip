@@ -55,6 +55,7 @@ import { formatDayAwareTimestamp, formatUpcomingTimestamp } from "../../timestam
 import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
 import { providerClients } from "../settings/providerDriverMeta";
 import { RedactedSensitiveText } from "../settings/RedactedSensitiveText";
+import { SectionHeader } from "../SectionHeader";
 import { Button } from "../ui/button";
 import { OpenAI } from "../Icons";
 import { Alert, AlertTitle } from "../ui/alert";
@@ -1061,30 +1062,34 @@ function ProviderSection({
   return (
     <section className="flex min-w-0 flex-col gap-1.5">
       <div className="flex flex-col gap-1">
-        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
-          <h2
-            id={headingId}
-            tabIndex={-1}
-            className="flex items-center gap-2 text-sm font-medium text-foreground"
-          >
-            <ProviderInstanceIcon
-              driverKind={driver}
-              displayName={label}
-              indicatorBackground="var(--background)"
-              className="size-5"
-              iconClassName="size-4 text-foreground/80"
-            />
-            {label}
-          </h2>
-          {matrix ? (
-            <div className="flex min-w-0 flex-wrap items-start gap-x-3">
-              <AccountShares matrix={matrix} />
-              <div className="py-1">
-                <LimitsFreshness now={now} freshness={limitsFreshness(matrix.pool.accounts)} />
+        <SectionHeader
+          id={headingId}
+          tabIndex={-1}
+          // Four providers share one screen, and a rule above each would not fit it.
+          className="border-t-0 pt-0"
+          title={
+            <span className="flex items-center gap-2">
+              <ProviderInstanceIcon
+                driverKind={driver}
+                displayName={label}
+                indicatorBackground="var(--background)"
+                className="size-5"
+                iconClassName="size-4 text-foreground/80"
+              />
+              {label}
+            </span>
+          }
+          aside={
+            matrix ? (
+              <div className="flex min-w-0 flex-wrap items-start gap-x-3">
+                <AccountShares matrix={matrix} />
+                <div className="py-1">
+                  <LimitsFreshness now={now} freshness={limitsFreshness(matrix.pool.accounts)} />
+                </div>
               </div>
-            </div>
-          ) : null}
-        </div>
+            ) : undefined
+          }
+        />
         <AccountFailoverNotice
           entries={failover.filter((entry) => entry.driver === driver)}
           now={now}
@@ -1198,7 +1203,8 @@ export function UsageLimitsPooled({
       ) : null}
       {quotaSources.map((source) => (
         <section key={source.key} className="space-y-3 rounded-xl border p-4">
-          <h2 className="text-sm font-medium">{source.label}</h2>
+          {/* The card's own border already rules it off. */}
+          <SectionHeader title={source.label} className="border-t-0 pt-0" />
           {source.quotaAccounts?.map((account) => (
             <div key={account.id} className="space-y-1">
               <h3 className="text-sm font-medium">{account.label}</h3>

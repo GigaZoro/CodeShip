@@ -15,6 +15,7 @@ export function SectionHeader({
   aside,
   level = 2,
   id,
+  tabIndex,
   className,
 }: {
   readonly title: ReactNode;
@@ -22,6 +23,8 @@ export function SectionHeader({
   readonly aside?: ReactNode;
   readonly level?: SectionHeaderLevel;
   readonly id?: string;
+  /** -1 lets a page move focus here after an update, such as a retry that clears an error. */
+  readonly tabIndex?: -1;
   readonly className?: string;
 }) {
   const Heading = `h${level}` as const;
@@ -33,7 +36,7 @@ export function SectionHeader({
       )}
     >
       <div className="min-w-0 grow">
-        <Heading id={id} className="text-sm font-semibold text-foreground">
+        <Heading id={id} tabIndex={tabIndex} className="text-sm font-semibold text-foreground">
           {title}
         </Heading>
         {meta ? <p className="text-xs text-muted-foreground">{meta}</p> : null}

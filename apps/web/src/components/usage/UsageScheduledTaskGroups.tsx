@@ -16,6 +16,7 @@ import { useContext, useState } from "react";
 
 import { t, tn } from "~/i18n";
 import { cn } from "../../lib/utils";
+import { SectionHeader } from "../SectionHeader";
 import { environmentIdsKey } from "../../state/environmentAtomList";
 import { useEnvironments } from "../../state/environments";
 import { supportsScheduledTaskGroups, useScheduledTaskStats } from "../../state/scheduledTaskStats";
@@ -136,14 +137,11 @@ export function UsageScheduledTaskGroups({
   const updatingResults = loadingStats || pendingGrants.size > 0 || checkingSupport.length > 0;
   return (
     <section className="flex flex-col gap-3">
-      <div className="flex flex-col gap-1">
-        <h2 tabIndex={-1} className="text-sm font-medium text-foreground">
-          {t("Scheduled task groups")}
-        </h2>
-        <p className="text-xs text-muted-foreground">
-          {t("Estimated API-equivalent cost of the turns scheduled task runs started.")}
-        </p>
-      </div>
+      <SectionHeader
+        tabIndex={-1}
+        title={t("Scheduled task groups")}
+        meta={t("Estimated API-equivalent cost of the turns scheduled task runs started.")}
+      />
 
       {checkingSupport.map((environment) => (
         <p key={environment.environmentId} role="status" className="text-xs text-muted-foreground">

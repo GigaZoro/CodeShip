@@ -14,9 +14,8 @@ import { signInWalkEntries } from "@t3tools/client-runtime/state/manualStepsSign
 import type { EnvironmentId } from "@t3tools/contracts";
 import { Link, useSearch } from "@tanstack/react-router";
 import { ChevronRightIcon, CircleDollarSignIcon, KeyRoundIcon, LayersIcon } from "lucide-react";
-import { lazy, Suspense, useId, useState, type KeyboardEvent, type MouseEvent } from "react";
+import { lazy, Suspense, useId, useState, type MouseEvent } from "react";
 
-import { attachSidebarTree } from "../../lib/sidebarTree";
 import { cn } from "../../lib/utils";
 import { useManualSteps } from "../../state/manualSteps";
 import { searchableSetting } from "../settings/settingsSearch";
@@ -58,23 +57,13 @@ function DetectedStepRow(props: {
   const { entry } = props;
   const text = detectedStepText(entry);
   const lapsed = entry.step.kind === "login-expired";
-  const handleKeyDown = (event: KeyboardEvent) => {
-    if (event.target !== event.currentTarget || (event.key !== "Enter" && event.key !== " ")) {
-      return;
-    }
-    event.preventDefault();
-    props.onOpen(entry);
-  };
+  const detailId = useId();
   return (
     <li className="list-none">
+      {/* Pointer users may click anywhere on the row; the button is its one keyboard stop. */}
       <div
-        role="group"
-        tabIndex={0}
-        data-sidebar-row={`detected-step:${detectedManualStepKey(entry)}`}
-        aria-label={[text.step, text.detail].join(", ")}
         onClick={() => props.onOpen(entry)}
-        onKeyDown={handleKeyDown}
-        className="cursor-pointer rounded-md px-2 py-1.5 text-left outline-none select-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+        className="cursor-pointer rounded-md px-2 py-1.5 text-left select-none hover:bg-sidebar-row-hover"
       >
         <div className="flex h-5 min-w-0 items-center gap-1.5">
           <KeyRoundIcon
@@ -86,18 +75,28 @@ function DetectedStepRow(props: {
           />
           <Tooltip>
             <TooltipTrigger
-              render={<span className="min-w-0 flex-1 truncate text-sm">{text.step}</span>}
+              render={
+                <span id={`${detailId}-step`} className="min-w-0 flex-1 truncate text-sm">
+                  {text.step}
+                </span>
+              }
             />
             <TooltipPopup side="top">{text.step}</TooltipPopup>
           </Tooltip>
           <span className="shrink-0" onClick={stopRowActivation}>
-            <Button size="xs" variant="outline" onClick={() => props.onOpen(entry)}>
+            <Button
+              size="xs"
+              variant="outline"
+              aria-describedby={`${detailId}-step ${detailId}`}
+              onClick={() => props.onOpen(entry)}
+            >
               {entry.step.kind === "connected-app-cap" ? t("Switch sign-in") : t("Sign in")}
             </Button>
           </span>
         </div>
         <div className="flex min-w-0 items-center gap-1.5 ps-5 text-xs text-muted-foreground">
           <span
+            id={detailId}
             className={cn(
               "min-w-0 flex-1 truncate",
               lapsed ? "font-medium text-destructive-foreground" : "",
@@ -120,23 +119,12 @@ function SignInAllRow(props: {
 }) {
   const label = t("Sign in to all ({count})", { count: props.entries.length });
   const start = () => props.onStart(props.entries);
-  const handleKeyDown = (event: KeyboardEvent) => {
-    if (event.target !== event.currentTarget || (event.key !== "Enter" && event.key !== " ")) {
-      return;
-    }
-    event.preventDefault();
-    start();
-  };
   return (
     <li className="list-none">
+      {/* Pointer users may click anywhere on the row; the button is its one keyboard stop. */}
       <div
-        role="group"
-        tabIndex={0}
-        data-sidebar-row={`sign-in-all:${props.entries[0]?.environmentId ?? ""}:${props.entries[0]?.step.machine ?? ""}`}
-        aria-label={label}
         onClick={start}
-        onKeyDown={handleKeyDown}
-        className="flex min-h-8 cursor-pointer items-center gap-1.5 rounded-md px-2 py-1 outline-none select-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+        className="flex min-h-8 cursor-pointer items-center gap-1.5 rounded-md px-2 py-1 select-none hover:bg-sidebar-row-hover"
       >
         <span onClick={stopRowActivation}>
           <Button size="xs" variant="outline" onClick={start}>
@@ -226,7 +214,6 @@ function ManualStepsMachineSection(props: {
       <SectionHeader id={headingId} title={group.machine} className="mb-2" />
       {group.detected.length > 0 ? (
         <ul
-          ref={attachSidebarTree}
           aria-label={t("Sign-ins on {machine}", { machine: group.machine })}
           className="mb-3 flex flex-col gap-px rounded-2xl border border-border/70 bg-sidebar p-1.5 text-sidebar-foreground"
         >

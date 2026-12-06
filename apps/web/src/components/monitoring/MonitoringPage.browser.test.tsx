@@ -230,6 +230,7 @@ const searchOf = (router: ReturnType<typeof getRouter>) =>
   parseMonitoringSearch(router.state.location.search);
 
 it("keeps a heading outline without skipped levels and no accessibility violations", async () => {
+  localStorage.removeItem(OPEN_SECTIONS_KEY);
   await page.viewport(1280, 800);
   using _monitoring = seedMonitoring();
   await using _app = await openApp("/monitoring");
@@ -238,6 +239,17 @@ it("keeps a heading outline without skipped levels and no accessibility violatio
   const main = page.getByRole("main").element();
   expect(headingOutlineProblems(main)).toEqual([]);
   expect(await axeViolations(main)).toEqual([]);
+
+  // A closed panel's headings are hidden from the outline, so open them to check theirs too.
+  // The panels remember being open, which the other tests must not inherit.
+  using _forgetPanels = { [Symbol.dispose]: () => localStorage.removeItem(OPEN_SECTIONS_KEY) };
+  for (const name of ["Where the time goes", "Steps", "Daily trend", "Breakdowns"]) {
+    await userEvent.click(page.getByRole("button", { name, exact: true }));
+    await expect
+      .element(page.getByRole("button", { name, exact: true }))
+      .toHaveAttribute("aria-expanded", "true");
+  }
+  expect(headingOutlineProblems(main)).toEqual([]);
 });
 
 it("offers Clear filters when only a weak point filters the list, and it clears it", async () => {

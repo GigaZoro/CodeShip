@@ -7,6 +7,7 @@ import type { UsageViewEnvironment } from "@t3tools/client-runtime/state/usage-v
 
 import { mergeAnsweredUsage } from "../../state/usage";
 import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
+import { MetricStrip } from "../MetricStrip";
 import { Button } from "../ui/button";
 import {
   Dialog,
@@ -105,14 +106,7 @@ export function UsageModelDialog({
         ) : null}
         <DialogPanel>
           <div className="flex flex-col gap-8">
-            <dl className="grid grid-cols-2 gap-x-6 gap-y-4 sm:grid-cols-4">
-              {stats.map((stat) => (
-                <div key={stat.label} className="flex min-w-0 flex-col gap-0.5">
-                  <dt className="text-xs text-muted-foreground">{stat.label}</dt>
-                  <dd className="text-2xl font-semibold text-foreground">{stat.value}</dd>
-                </div>
-              ))}
-            </dl>
+            <MetricStrip className="grid-cols-2 sm:grid-cols-4" metrics={stats} />
 
             {/* Unpriced cost is unknown, not zero, so its trend shows tokens. */}
             <UsageProviderChart

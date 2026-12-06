@@ -15,6 +15,7 @@ import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { useUsageDocumentVisible, useUsageNow } from "../../hooks/useUsageNow";
 import { serverEnvironment } from "../../state/server";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
+import { SectionHeader } from "../SectionHeader";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { Skeleton } from "../ui/skeleton";
@@ -64,23 +65,27 @@ export function ApiCreditRows({
       aria-label={t("Claude API credits on {environment}", { environment: label })}
       className="space-y-3 py-4"
     >
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <div className="min-w-0">
-          <h2 className="text-sm font-medium">
+      <SectionHeader
+        title={
+          <>
             {t("Claude API credits")} <span className="text-muted-foreground">· {label}</span>
-          </h2>
-          {summary && summary.accounts.length > 0 ? (
-            <p className="text-sm text-muted-foreground tabular-nums">
+          </>
+        }
+        meta={
+          summary && summary.accounts.length > 0 ? (
+            <span className="tabular-nums">
               {[formatApiCreditTotal(summary), formatApiCreditNext(summary, now)]
                 .filter(Boolean)
                 .join(" · ")}
-            </p>
-          ) : null}
-        </div>
-        <Button variant="outline" size="sm" disabled={loading} onClick={onRefresh}>
-          {t("Refresh credits")}
-        </Button>
-      </div>
+            </span>
+          ) : undefined
+        }
+        aside={
+          <Button variant="outline" size="sm" disabled={loading} onClick={onRefresh}>
+            {t("Refresh credits")}
+          </Button>
+        }
+      />
       {error ? (
         <div role="alert" className="text-sm text-muted-foreground">
           {t("Could not load API credits. Try refreshing.")}
