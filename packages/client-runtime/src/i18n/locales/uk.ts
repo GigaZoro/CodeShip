@@ -4039,6 +4039,7 @@ const catalog: MessageCatalog = {
   "Changed {name}": "Змінено {name}",
   "Changed an issue's state": "Змінено стан задачі",
   "Changed by Calm preset": "Змінено спокійним набором",
+  "Changed elsewhere": "Змінено деінде",
   "Changed files": "Змінені файли",
   "Changed files the tour does not otherwise cover.":
     "Змінені файли, яких тур не охоплює в інших місцях.",
@@ -9896,6 +9897,7 @@ const catalog: MessageCatalog = {
   "Load earlier turns": "Завантажити попередні ходи",
   "Load earlier turns, then click the citation to try again. Your saved quote is unchanged.":
     "Завантажте попередні ходи, потім натисніть цитату, щоб спробувати ще раз. Збережена цитата не змінилася.",
+  "Load latest version": "Завантажити найновішу версію",
   "Load more": "Завантажити ще",
   "Load more comments": "Завантажити більше коментарів",
   "Load more files": "Завантажити більше файлів",
@@ -18146,6 +18148,8 @@ const catalog: MessageCatalog = {
     "Це завдання раніше запускалося частіше ніж раз на хвилину. Для збереження потрібен інтервал не менше 1 хвилини.",
   "This task uses a legacy interval below one minute. Saving updates it to at least one minute.":
     "Це завдання використовує застарілий інтервал менше однієї хвилини. Після збереження він стане не меншим за одну хвилину.",
+  "This task was changed since you opened it, so nothing was saved. Your edits are still below. Loading the latest version replaces them.":
+    "Це завдання змінили, відколи ви його відкрили, тому нічого не збережено. Ваші зміни лишилися нижче. Завантаження найновішої версії замінить їх.",
   "This task was deleted or belongs to a different project. Check your project filter.":
     "Це завдання видалено, або воно належить до іншого проєкту. Перевірте фільтр проєктів.",
   "This task's chats go in a sidebar folder with this name.":

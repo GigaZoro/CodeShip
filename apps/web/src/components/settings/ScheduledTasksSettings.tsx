@@ -1,5 +1,6 @@
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { useAtomValue } from "@effect/atom-react";
+import * as Schema from "effect/Schema";
 import { AsyncResult } from "effect/reactivity";
 import {
   ChevronDownIcon,
@@ -31,6 +32,7 @@ import {
   MAX_RUN_CONDITION_TIMEOUT_SECONDS,
   MAX_SCHEDULED_TASK_DESCRIPTION_LENGTH,
   MAX_SCHEDULED_TASK_MAX_LIVE_RUNS,
+  ScheduledTaskError,
   scheduledTaskMachineOrderWitness,
 } from "@t3tools/contracts";
 import {
@@ -465,6 +467,8 @@ interface OpenSheet {
   readonly id: number;
   readonly content: SheetContent;
 }
+
+const isScheduledTaskError = Schema.is(ScheduledTaskError);
 
 export function ScheduledTasksSettings(target: {
   readonly environmentId?: EnvironmentId | undefined;
@@ -1014,12 +1018,18 @@ function ScheduledTaskSheet({
     readonly environmentId: EnvironmentId;
     readonly task: ScheduledTask;
   } | null>(null);
+  // The latest stored version, loaded after another client changed the task under the form.
+  const [reloaded, setReloaded] = useState<{
+    readonly task: ScheduledTask;
+    readonly count: number;
+  } | null>(null);
   const [openedId, setOpenedId] = useState<number | null>(null);
   if (sheet !== null && sheet.id !== openedId) {
     setOpenedId(sheet.id);
     setSaving(false);
     setEdited(false);
     setCreated(null);
+    setReloaded(null);
   }
   const content = sheet?.content;
   const requestClose = async () => {
@@ -1045,14 +1055,18 @@ function ScheduledTaskSheet({
       <SheetPopup className="max-w-2xl">
         {content?.kind === "editor" ? (
           <ScheduledTaskEditorForm
-            key={`${sheet?.id}:${created?.task.id ?? ""}`}
+            key={`${sheet?.id}:${created?.task.id ?? ""}:${reloaded?.count ?? 0}`}
             initialEnvironmentId={created?.environmentId ?? content.environmentId}
-            task={created?.task ?? content.task}
+            task={reloaded?.task ?? created?.task ?? content.task}
             source={created === null && content.task === null ? content.source : undefined}
             justCreated={created !== null}
             saving={saving}
             onSavingChange={setSaving}
             onEdited={() => setEdited(true)}
+            onReload={(latest) => {
+              setEdited(false);
+              setReloaded((previous) => ({ task: latest, count: (previous?.count ?? 0) + 1 }));
+            }}
             onClose={onClose}
             onCreatedWebhook={(environmentId, task) => {
               setEdited(false);
@@ -1245,6 +1259,7 @@ function ScheduledTaskEditorForm({
   saving,
   onSavingChange: setSaving,
   onEdited,
+  onReload,
   onClose,
   onCreatedWebhook,
 }: {
@@ -1257,6 +1272,8 @@ function ScheduledTaskEditorForm({
   readonly onSavingChange: (saving: boolean) => void;
   /** Every draft change comes from the user, so the first one marks the form as edited. */
   readonly onEdited: () => void;
+  /** Starts the form over from the stored task, dropping the draft. */
+  readonly onReload: (latest: ScheduledTask) => void;
   readonly onClose: () => void;
   readonly onCreatedWebhook: (environmentId: EnvironmentId, task: ScheduledTask) => void;
 }) {
@@ -1344,6 +1361,8 @@ function ScheduledTaskEditorForm({
     )
     .sort((left, right) => Number(right.pinnedAt != null) - Number(left.pinnedAt != null));
   const submissionPending = useRef(false);
+  // Another client saved the task after this form loaded it; the draft stays until the user reloads.
+  const [conflicted, setConflicted] = useState(false);
   const listedTask = tasksQuery.data?.tasks.find((entry) => entry.id === draft.editingId) ?? null;
   // Until the live list catches up with a save, the task it answered with stands in for it.
   const [awaitingList, setAwaitingList] = useState(justCreated);
@@ -1709,7 +1728,16 @@ function ScheduledTaskEditorForm({
             witness: witnessChosen ? machineWitness : null,
           });
     const input: ScheduledTaskUpsertInput = {
-      ...(draft.editingId ? { id: draft.editingId as ScheduledTaskId, requireExisting: true } : {}),
+      ...(draft.editingId
+        ? {
+            id: draft.editingId as ScheduledTaskId,
+            requireExisting: true,
+            // A server that records no revision leaves it undefined: nothing to check against.
+            ...(task?.changedBy === undefined
+              ? {}
+              : { expectedRevision: task.changedBy?.at ?? null }),
+          }
+        : {}),
       title: draft.title.trim(),
       ...descriptionField,
       ...promptUpsertFields({ supportsPromptFiles, draft }),
@@ -1753,13 +1781,19 @@ function ScheduledTaskEditorForm({
     };
     // Lock before React renders, and keep successful creates locked until the form closes.
     submissionPending.current = true;
+    setConflicted(false);
     setSaving(true);
     const result = await upsertTask({ environmentId, input });
     setSaving(false);
     if (result._tag === "Failure") {
       submissionPending.current = false;
       if (!isAtomCommandInterrupted(result)) {
-        reportFailure(t("Could not save scheduled task"), squashAtomCommandFailure(result));
+        const error = squashAtomCommandFailure(result);
+        if (isScheduledTaskError(error) && error.reason === "revision_conflict") {
+          setConflicted(true);
+        } else {
+          reportFailure(t("Could not save scheduled task"), error);
+        }
       }
       return;
     }
@@ -2082,6 +2116,27 @@ function ScheduledTaskEditorForm({
             <p className="text-sm text-destructive-foreground" role="status">
               {tasksQuery.error}
             </p>
+          ) : null}
+          {conflicted ? (
+            <Alert variant="warning">
+              <TriangleAlertIcon />
+              <AlertTitle>{t("Changed elsewhere")}</AlertTitle>
+              <AlertDescription>
+                {t(
+                  "This task was changed since you opened it, so nothing was saved. Your edits are still below. Loading the latest version replaces them.",
+                )}
+              </AlertDescription>
+              <AlertAction>
+                <Button
+                  size="xs"
+                  variant="outline"
+                  disabled={listedTask === null}
+                  onClick={() => listedTask && onReload(listedTask)}
+                >
+                  {t("Load latest version")}
+                </Button>
+              </AlertAction>
+            </Alert>
           ) : null}
           {editingTaskMissing ? (
             <p className="text-xs text-destructive-foreground" role="status">

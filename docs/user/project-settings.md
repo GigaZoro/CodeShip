@@ -211,6 +211,9 @@ task that posts into a thread, has a webhook URL, or is shared can't be moved.
 Webhook tasks only run when their URL is called, so they can't be run
 immediately.
 Leaving an edited form asks before discarding unsaved changes.
+If the task was changed elsewhere while you edited it, such as in another window or by
+an agent, saving saves nothing and shows **Changed elsewhere**. Your edits stay in the
+form, and **Load latest version** replaces them with the stored task.
 
 ## Edit tasks in a side sheet
 

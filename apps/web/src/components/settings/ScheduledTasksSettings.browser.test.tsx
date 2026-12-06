@@ -10,6 +10,7 @@ import {
   ProviderDriverKind,
   type ServerProvider,
   type UnifiedSettings,
+  ScheduledTaskError,
   ScheduledTaskId,
   ThreadId,
   type ScheduledTask,
@@ -1038,6 +1039,87 @@ describe("ScheduledTasksSettings", () => {
 
       await act(() => screen.router.history.back());
       await expect.element(sheet).not.toBeInTheDocument();
+    });
+  });
+
+  describe("a task another client changed", () => {
+    const changedAt = (at: string) => ({ kind: "ui" as const, threadId: null, at });
+
+    it("refuses the stale save, keeps the draft in view and reloads the latest on request", async () => {
+      setupEffortTask();
+      const stored = state.tasks[0]!;
+      state.tasks = [{ ...stored, changedBy: changedAt("2026-09-17T01:00:00.000Z") }];
+      // The server's check: a save based on anything but the stored revision is refused.
+      state.upsert.mockImplementation((_registry, { input }) =>
+        input.expectedRevision === state.tasks[0]!.changedBy?.at
+          ? Effect.succeed({ task: { ...state.tasks[0]!, title: input.title } })
+          : Effect.fail(
+              new ScheduledTaskError({
+                message: "This task was changed since it was loaded.",
+                taskId: task.id,
+                reason: "revision_conflict",
+              }),
+            ),
+      );
+      await using screen = await renderSettings({ taskId: task.id });
+      const sheet = page.getByRole("dialog", { name: "Edit task" });
+      const name = sheet.getByRole("textbox", { name: "Name" });
+      await userEvent.fill(name, "My rename");
+
+      // Another client turns the task off and renames it while this editor is open.
+      state.tasks = [
+        {
+          ...stored,
+          title: "Renamed elsewhere",
+          enabled: false,
+          changedBy: changedAt("2026-09-17T02:00:00.000Z"),
+        },
+      ];
+      await act(() => screen.router.invalidate());
+      await sheet.getByRole("button", { name: "Save task" }).click();
+
+      const alert = sheet.getByRole("alert");
+      await expect.element(alert).toBeVisible();
+      await expect.element(alert.getByText("Changed elsewhere")).toBeVisible();
+      expect(state.upsert).toHaveBeenLastCalledWith(expect.anything(), {
+        environmentId,
+        input: expect.objectContaining({
+          title: "My rename",
+          requireExisting: true,
+          expectedRevision: "2026-09-17T01:00:00.000Z",
+        }),
+      });
+      await expect.element(name).toHaveValue("My rename");
+      await expect.element(sheet).toBeVisible();
+
+      await alert.getByRole("button", { name: "Load latest version" }).click();
+      await expect.element(sheet.getByRole("alert")).not.toBeInTheDocument();
+      await expect.element(name).toHaveValue("Renamed elsewhere");
+      await expect.element(sheet.getByRole("switch", { name: /Enabled/ })).not.toBeChecked();
+
+      await userEvent.fill(name, "Second try");
+      await sheet.getByRole("button", { name: "Save task" }).click();
+      await vi.waitFor(() =>
+        expect(state.upsert).toHaveBeenLastCalledWith(expect.anything(), {
+          environmentId,
+          input: expect.objectContaining({
+            title: "Second try",
+            enabled: false,
+            expectedRevision: "2026-09-17T02:00:00.000Z",
+          }),
+        }),
+      );
+      await expect.element(sheet).not.toBeInTheDocument();
+    });
+
+    it("saves without a precondition when the server records no revision", async () => {
+      setupEffortTask();
+      await using _screen = await renderSettings({ taskId: task.id });
+      const sheet = page.getByRole("dialog", { name: "Edit task" });
+      await userEvent.fill(sheet.getByRole("textbox", { name: "Name" }), "Renamed");
+      await sheet.getByRole("button", { name: "Save task" }).click();
+      await vi.waitFor(() => expect(state.upsert).toHaveBeenCalled());
+      expect(state.upsert.mock.lastCall?.[1].input).not.toHaveProperty("expectedRevision");
     });
   });
 });

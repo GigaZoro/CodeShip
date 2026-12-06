@@ -890,6 +890,10 @@ export const ScheduledTaskUpsertInput = Schema.Struct({
     description:
       "Reject the save if the task no longer exists, for edits based on an earlier read.",
   }),
+  expectedRevision: Schema.optional(Schema.NullOr(IsoDateTime)).annotate({
+    description:
+      "The `changedBy.at` of the version this edit is based on, null if that version had none. The save fails with reason `revision_conflict` when the stored task was changed since. Omitted saves without the check.",
+  }),
   commandId: Schema.optional(CommandId),
   title: TrimmedNonEmptyString,
   description: Schema.optional(Schema.NullOr(ScheduledTaskDescription)).annotate({
@@ -1247,8 +1251,13 @@ export class ScheduledTaskError extends Schema.TaggedError<ScheduledTaskError>()
   {
     message: Schema.String,
     taskId: Schema.optional(ScheduledTaskId),
-    /** A save refused for its witness, which the caller can fix in what it sends. */
-    reason: Schema.optional(Schema.Literals(["witness_not_in_order", "witness_unconfirmed"])),
+    /**
+     * A save refused for its witness, which the caller can fix in what it sends, or for an
+     * `expectedRevision` the stored task has moved past, which the caller fixes by reloading.
+     */
+    reason: Schema.optional(
+      Schema.Literals(["witness_not_in_order", "witness_unconfirmed", "revision_conflict"]),
+    ),
     cause: Schema.optional(Schema.Defect()),
   },
 ) {}

@@ -202,6 +202,12 @@ const witnessUnconfirmed = (taskId: ScheduledTaskId, machines: ReadonlyArray<str
     taskId,
     reason: "witness_unconfirmed",
   });
+const revisionConflict = (taskId: ScheduledTaskId) =>
+  new ScheduledTaskError({
+    message: "This task was changed since it was loaded. Reload it to see the latest version.",
+    taskId,
+    reason: "revision_conflict",
+  });
 // Recorded in scheduled_task_upgrades once shares stored before origin keys have moved there.
 const ORIGIN_KEYED_SHARES_UPGRADE = "origin-keyed-shares";
 const INTERRUPTED_BY_RESTART = "Run was interrupted by a server restart.";
@@ -6270,6 +6276,17 @@ export const layer = Layer.effect(
           Effect.gen(function* () {
             // Checked in the transaction so a replay of a creation cannot undo a later change.
             const created = existingTask === null && !(yield* hasTask(id));
+            if (input.expectedRevision !== undefined) {
+              // A task that is gone is left to the save, which reports it as not found.
+              const [stored] = yield* sql<{ readonly revision: string | null }>`
+                SELECT json_extract(cb.changed_by_json, '$.at') AS revision
+                FROM scheduled_tasks t
+                LEFT JOIN scheduled_task_changed_by cb ON cb.task_id = t.task_id
+                WHERE t.task_id = ${id}`;
+              if (stored !== undefined && stored.revision !== input.expectedRevision) {
+                return yield* revisionConflict(id);
+              }
+            }
             const keptText = promptFileKept ? yield* storedPrompt(id) : undefined;
             yield* saveTask(
               keptText === undefined ? task : { ...task, prompt: keptText },
