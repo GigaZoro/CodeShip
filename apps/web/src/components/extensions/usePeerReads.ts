@@ -99,12 +99,14 @@ export function usePeerReads<A>(
     const targets = decodePeerTargets(key);
     const reads: Array<PeerRead<A> | null> = targets.map(() => null);
     const started: Array<ReadSlot> = [];
-    let next = 0;
+    // A cursor object, not `let`: React Compiler cannot lower `++` on a variable a closure captures.
+    const cursor = { next: 0 };
     let active = true;
     const startMore = () => {
       if (!active) return;
-      while (slots.hasRoom() && next < targets.length) {
-        const index = next++;
+      while (slots.hasRoom() && cursor.next < targets.length) {
+        const index = cursor.next;
+        cursor.next += 1;
         const slot = slots.acquire();
         started.push(slot);
         slot.unsubscribe = registry.subscribe(
