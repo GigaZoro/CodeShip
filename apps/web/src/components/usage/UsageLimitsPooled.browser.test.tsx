@@ -665,6 +665,57 @@ describe("UsageLimitsPooled layout", () => {
     },
   );
 
+  it.each([360, 1280])(
+    "keeps a redemption's pending message and one outcome when a failed refresh drops the account at %ipx",
+    async (width) => {
+      await page.viewport(width, 800);
+      const outcome = { _tag: "Success", value: { outcome: "reset" } } as const;
+      const pending = Promise.withResolvers<typeof outcome>();
+      const started = Promise.withResolvers<void>();
+      consumeResetCredit.mockReset().mockImplementation(() => {
+        started.resolve();
+        return pending.promise;
+      });
+      const desk = EnvironmentId.make("desk");
+      const readings = matrixReadings().get(desk)!;
+      const provider = readings.serverConfig.providers[0]!;
+      const withProviders = (providers: ServerProvider[]) => (
+        <MatrixLimits
+          presentations={new Map([[desk, { ...readings, serverConfig: { providers } }]])}
+        />
+      );
+      await using screen = await render(withProviders([provider]));
+      if (width === 360) await screen.getByText("Reset credits", { exact: true }).click();
+      await screen.getByRole("button", { name: "Use: Alpha codex, Weekly reset" }).click();
+      await page.getByRole("alertdialog").getByRole("button", { name: "Use credit" }).click();
+      await started.promise;
+
+      // The probe failed: no windows and no credits, so the account has nothing to show.
+      const failedProbe: ServerProvider = {
+        ...provider,
+        usageLimits: {
+          checkedAt,
+          windows: [],
+          unavailable: { reason: "probeFailed", message: "Probe failed." },
+        },
+      };
+      await screen.rerender(withProviders([failedProbe]));
+      await expect
+        .element(screen.getByRole("status").filter({ hasText: "Using reset credit…" }))
+        .toBeVisible();
+
+      await act(() => pending.resolve(outcome));
+      const applied = screen.getByRole("status").filter({ hasText: "Reset applied." });
+      await expect.element(applied).toBeVisible();
+      expect(applied.elements()).toHaveLength(1);
+
+      await screen.rerender(withProviders([provider]));
+      await expect.element(applied).toBeVisible();
+      expect(applied.elements()).toHaveLength(1);
+      expect(consumeResetCredit).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it("keeps a pending redemption and one outcome across layout changes", async () => {
     await page.viewport(1280, 800);
     const container = document.createElement("div");

@@ -62,7 +62,7 @@ import { MeterCell } from "../ui/meter-cell";
 import { Popover, PopoverCreateHandle, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../ui/table";
 import { accountChipColors } from "./accountChipColors";
-import { PaceIcon, ResetCreditDialog, useResetCredit } from "./UsageLimits";
+import { PaceIcon, ResetCreditDialog, useResetCredit, useUnownedResetCredits } from "./UsageLimits";
 import { AccountFailoverNotice, LimitsFreshness, formatCheckedAgo } from "./UsageLimitsStatus";
 import { CodexLimitsSignIn } from "./CodexLimitsSignIn";
 import { ProviderHolds } from "./UsageHolds";
@@ -469,7 +469,11 @@ function LimitCreditsCell({
   const focusOwnerId = useId();
   const takeCreditFocus = use(TakeCreditFocusContext);
   const redeemAt = account.redeem;
-  const redeem = useResetCredit(redeemAt?.environmentId ?? null, redeemAt?.input ?? null);
+  const redeem = useResetCredit(
+    redeemAt?.environmentId ?? null,
+    redeemAt?.input ?? null,
+    accountLabel(account),
+  );
   const credits = account.limits.resetCredits;
   const hasActivity = redeem.confirming || redeem.busy || redeem.status !== null;
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keep the portal slot mounted while this owner's redemption is active
@@ -1217,7 +1221,32 @@ export function UsageLimitsPooled({
           ) : null
         }
       </Popover>
+      <UnownedResetCredits />
       <LimitNotices notices={notices} />
+    </div>
+  );
+}
+
+/** Outcomes of redemptions whose account a refresh dropped, until it reports again. */
+function UnownedResetCredits() {
+  const { unowned, dismiss } = useUnownedResetCredits();
+  return (
+    <div role="status" className="flex flex-col gap-1 text-xs empty:hidden">
+      {unowned.map((activity) => (
+        <div key={activity.target} className="flex flex-wrap items-center gap-2">
+          <span className="text-foreground">
+            {t("{account}: {message}", {
+              account: activity.label ?? t("Reset credits"),
+              message: activity.busy ? t("Using reset credit…") : (activity.status ?? ""),
+            })}
+          </span>
+          {activity.busy ? null : (
+            <Button size="xs" variant="ghost" onClick={() => dismiss(activity.target)}>
+              {t("Dismiss")}
+            </Button>
+          )}
+        </div>
+      ))}
     </div>
   );
 }
