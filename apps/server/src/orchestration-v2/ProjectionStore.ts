@@ -11163,6 +11163,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
     );
 
+    // MachinePlacement's isReadyPullRequest reads the same pull requests as ready to land.
     const getThreadsAwaitingLanding = sql<{ thread_id: string }>`
       SELECT t.thread_id FROM orchestration_v2_projection_threads AS t
       WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
@@ -11280,12 +11281,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
 
     const getTurnCommandCheckouts: ProjectionStoreV2Shape["getTurnCommandCheckouts"] = (threadId) =>
       sql<{ readonly thread_id: string; readonly cwd: string }>`
+        -- CROSS JOIN keeps this order, so only active runs' own tasks are read, never all of them.
         SELECT DISTINCT task.thread_id, json_extract(task.payload_json, '$.command.cwd') AS cwd
         FROM orchestration_v2_projection_threads AS thread
-        JOIN orchestration_v2_projection_runs AS run
+        CROSS JOIN orchestration_v2_projection_runs AS run
           ON run.thread_id = thread.thread_id
           AND run.status IN ('preparing', 'starting', 'running', 'waiting')
-        JOIN orchestration_v2_projection_subagents AS task
+        CROSS JOIN orchestration_v2_projection_subagents AS task
           ON task.thread_id = run.thread_id AND task.run_id = run.run_id
         WHERE thread.deleted_at IS NULL
           AND task.origin = 'app_owned'

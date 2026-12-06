@@ -2610,6 +2610,79 @@ describe("RepoConcurrencyAdmission checks the repository the work runs in", () =
       }),
   );
 
+  const openCommand = (threadId: ThreadId, cwd: string): ProjectionOpenCommandTask => ({
+    parentThreadId: threadId,
+    taskId: NodeId.make(`cmd:${threadId}:${cwd}`),
+    threadTitle: threadId,
+    threadClosed: null,
+    label: null,
+    command: "npm test",
+    cwd,
+  });
+
+  it.effect("checks a woken chat at its project's root where it falls back to, its root", () =>
+    Effect.gen(function* () {
+      const busy = thread("codeship-busy");
+      const [rootId, root] = thread("codeship-root-old-command-in-other");
+      const decision = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission.use((admission) =>
+        admission.check({ projectId: TARGET_PROJECT_ID, wakeThreadId: rootId }),
+      ).pipe(
+        Effect.provide(
+          makeAdmissionLayer({
+            threads: new Map([busy, [rootId, root]]),
+            activeWorkspaces: turning([busy]),
+            openCommands: [openCommand(rootId, "/wt/other-old")],
+            options: { limit: 1 },
+          }),
+        ),
+      );
+      assert.isFalse(decision.allowed);
+      assert.equal(decision.repoKey, "github.com/gigazoro/codeship");
+    }),
+  );
+
+  it.effect("checks a woken chat working in two repositories against each one's own count", () =>
+    Effect.gen(function* () {
+      const busyHere = thread("codeship-busy");
+      const busyOther = thread("other-busy", { projectId: OTHER_PROJECT_ID });
+      const [rootId, root] = thread("codeship-root-in-both");
+      const decision = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission.use((admission) =>
+        admission.check({ projectId: TARGET_PROJECT_ID, wakeThreadId: rootId }),
+      ).pipe(
+        Effect.provide(
+          makeAdmissionLayer({
+            threads: new Map([busyHere, busyOther, [rootId, root]]),
+            activeWorkspaces: turning([busyHere, busyOther]),
+            openCommands: [openCommand(rootId, "/wt/codeship-x")],
+            turnCommands: [{ threadId: rootId, cwd: "/wt/other-check" }],
+            options: { limit: 2 },
+          }),
+        ),
+      );
+      assert.isTrue(decision.allowed);
+    }),
+  );
+
+  it.effect("holds no slot while a wake that adds none starts", () =>
+    Effect.gen(function* () {
+      const lander = thread("zero-slot-lander");
+      const [landerId] = lander;
+      const [childId, child] = thread("zero-slot-child", { parent: landerId });
+      const layer = makeAdmissionLayer({
+        threads: new Map([lander, [childId, child]]),
+        activeWorkspaces: turning([lander]),
+        options: { limit: 2 },
+      });
+      const woken = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission.use((admission) =>
+        admission.withReservation({ projectId: TARGET_PROJECT_ID, wakeThreadId: childId }, () =>
+          admission.check({ projectId: TARGET_PROJECT_ID }),
+        ),
+      ).pipe(Effect.provide(layer));
+      assert.isTrue(woken.admitted);
+      if (woken.admitted) assert.isTrue(woken.value.allowed);
+    }),
+  );
+
   it.effect("counts each start in flight once under every key of its repository", () =>
     Effect.gen(function* () {
       const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;

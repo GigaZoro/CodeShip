@@ -18,6 +18,7 @@ import type {
   OrchestratorMcpProviderCapability,
 } from "@t3tools/contracts/orchestratorMcp";
 import type { PeerLinkSummary } from "@t3tools/contracts/peerLink";
+import type { ThreadPullRequestLink } from "@t3tools/contracts/threadPullRequest";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { isCommitSha } from "../orchestration-v2/ThreadLaunchService.ts";
 import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
@@ -48,6 +49,7 @@ import type * as ProjectService from "../project/ProjectService.ts";
 import type * as HostResources from "../resourceTelemetry/HostResources.ts";
 import type * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
 import type * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
 import type * as PeerForwarding from "./PeerForwarding.ts";
 import type * as PeerLinks from "./PeerLinks.ts";
 import type * as RepoCapTuner from "./RepoCapTuner.ts";
@@ -286,7 +288,8 @@ const includesAll = (keys: ReadonlyArray<string>, of: ReadonlyArray<string>) =>
 /**
  * Resolves each checkout's repository once per read. A landing unit follows where a thread lives
  * (its worktree or project root); its keys follow where it works: a root chat's open commands' and
- * its active turn's commands' checkouts (its root with none), plus the checkout it is admitted into.
+ * its active turn's commands' checkouts (its root with none), plus, when it is being woken, the
+ * checkout it is admitted into or else its root.
  */
 export function makeSlotRepositoryResolver(
   deps: SlotRepositoryDeps,
@@ -339,17 +342,32 @@ export function makeSlotRepositoryResolver(
     }
     return [...keys];
   });
-  const keysOf = Effect.fnUntraced(function* (
-    thread: Pick<SlotThread, "id" | "projectId" | "worktreePath">,
-  ) {
-    if (thread.worktreePath != null) return yield* homeKeysOf(thread);
+  // Where a thread works: its worktree, or a root chat's commands' checkouts (its root with none).
+  const checkoutsOf = (thread: Pick<SlotThread, "id" | "worktreePath">) => {
+    if (thread.worktreePath != null) return [thread.worktreePath];
     const checkouts = new Set<string | null>([
       ...(openByThread.get(thread.id) ?? []),
       ...(turnByThread.get(thread.id) ?? []),
     ]);
-    if (wake?.checkoutPath != null && thread.id === wake.threadId) checkouts.add(wake.checkoutPath);
+    // A woken turn works at its root unless it is admitted into a command's checkout, and it
+    // falls back there once its older commands end, so it is admitted there now.
+    if (thread.id === wake?.threadId) checkouts.add(wake.checkoutPath ?? null);
     if (checkouts.size === 0) checkouts.add(null);
-    return yield* keysOfCheckouts(thread.projectId, checkouts);
+    return [...checkouts];
+  };
+  const keysOf = (thread: Pick<SlotThread, "id" | "projectId" | "worktreePath">) =>
+    keysOfCheckouts(thread.projectId, checkoutsOf(thread));
+  /** The repositories `keysOf` names, kept apart so each is checked against its own cap. */
+  const repositoriesOf = Effect.fnUntraced(function* (
+    thread: Pick<SlotThread, "id" | "projectId" | "worktreePath">,
+  ) {
+    const byKeys = new Map<string, SlotRepository>();
+    for (const checkout of checkoutsOf(thread)) {
+      const repository = yield* ofCheckout(thread.projectId, checkout);
+      const keys = keysOfRepository(repository).join("\n");
+      if (keys !== "" && !byKeys.has(keys)) byKeys.set(keys, repository);
+    }
+    return [...byKeys.values()];
   });
   /**
    * The keys a root chat stays counted under until its turn ends whatever its commands do: its
@@ -398,12 +416,51 @@ export function makeSlotRepositoryResolver(
     keysOfCheckouts,
     homeKeysOf,
     keysOf,
+    repositoriesOf,
     heldForTurnKeysOf,
     unitHead,
   };
 }
 
 export type SlotRepositoryResolver = ReturnType<typeof makeSlotRepositoryResolver>;
+
+// What getThreadsAwaitingLanding counts as a pull request ready to land; keep the two in step.
+const isReadyPullRequest = (link: ThreadPullRequestLink) =>
+  link.source !== "stack-dismissed" &&
+  link.snapshot?.state === "open" &&
+  !link.snapshot.isDraft &&
+  link.snapshot.reviewDecision !== "changes-requested";
+
+/**
+ * Where a change with no landing running waits to land: its ready pull requests' repositories,
+ * with every key of a checkout the chat works in that one names, or its home without any.
+ */
+const readyPullRequestKeysOf = Effect.fnUntraced(function* (
+  repositories: Pick<SlotRepositoryResolver, "homeKeysOf" | "repositoriesOf">,
+  thread: SlotThread & Pick<OrchestrationV2AppThread, "pullRequests">,
+) {
+  const canonical = (key: string) =>
+    sourceControlDefinitions.canonicalRepositoryKey(key.toLowerCase());
+  const unmatched = new Set(
+    (thread.pullRequests ?? [])
+      .filter(isReadyPullRequest)
+      .map((link) => canonical(`${link.host}/${link.repository}`)),
+  );
+  if (unmatched.size === 0) return yield* repositories.homeKeysOf(thread);
+  const keys = new Set<string>();
+  const known = [
+    ...(yield* repositories.repositoriesOf(thread)).map(keysOfRepository),
+    yield* repositories.homeKeysOf(thread),
+  ];
+  for (const repositoryKeys of known) {
+    const named = repositoryKeys.filter((key) => unmatched.has(canonical(key)));
+    if (named.length === 0) continue;
+    for (const key of repositoryKeys) keys.add(key);
+    for (const key of named) unmatched.delete(canonical(key));
+  }
+  for (const key of unmatched) keys.add(key);
+  return [...keys];
+});
 
 /**
  * The checkout a root chat needs room in before it starts a command in `cwd`, or `undefined`.
@@ -636,7 +693,7 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
             const landed = landedCheckouts.get(id);
             const keys =
               landed === undefined
-                ? yield* repositories.homeKeysOf(thread)
+                ? yield* readyPullRequestKeysOf(repositories, thread)
                 : yield* repositories.keysOfCheckouts(thread.projectId, landed);
             if (inTarget(keys)) finishedTargetUnits.add(unit);
             for (const key of keys) {

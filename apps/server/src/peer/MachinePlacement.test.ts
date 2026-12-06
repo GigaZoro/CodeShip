@@ -2,6 +2,7 @@ import { assert, describe, it } from "@effect/vitest";
 import { countWaitForTurn } from "@t3tools/shared/landingMetrics";
 import { EnvironmentId, NodeId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { RepositoryIdentity } from "@t3tools/contracts/environment";
+import type { ThreadPullRequestLink } from "@t3tools/contracts/threadPullRequest";
 import type { OrchestrationV2AppThread } from "@t3tools/contracts/orchestrationV2";
 import {
   type OrchestratorMcpCapabilitiesResult,
@@ -736,6 +737,7 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
     readonly commands?: ReadonlyArray<{ readonly command: string; readonly cwd: string }>;
     /** Checkouts of its active run's commands, ended or not. */
     readonly turnCommands?: ReadonlyArray<string>;
+    readonly pullRequests?: ReadonlyArray<ThreadPullRequestLink>;
   }
 
   const read = (input: {
@@ -758,6 +760,7 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
           deletedAt: null,
           worktreePath: fixture.worktreePath ?? null,
           tags: fixture.tags ?? [],
+          pullRequests: fixture.pullRequests ?? [],
           lineage: {
             rootThreadId: idOf(fixture.parent ?? fixture.name),
             parentThreadId: fixture.parent === undefined ? null : idOf(fixture.parent),
@@ -1056,6 +1059,55 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
       });
       assert.deepEqual(capacity.finishedChangesByRepo, { "dev.azure.com/acme/agent-config": 1 });
     }),
+  );
+
+  it.effect("counts a root chat's ready pull request under the repository it lands in", () =>
+    Effect.gen(function* () {
+      const readyIn = (repository: string): ThreadPullRequestLink => ({
+        host: "github.com",
+        repository,
+        number: 7,
+        url: `https://github.com/${repository}/pull/7`,
+        source: "agent",
+        linkedAt: "2026-12-01T00:00:00.000Z",
+        snapshot: {
+          state: "open",
+          title: "fix",
+          headBranch: "fix",
+          baseBranch: "main",
+          isDraft: false,
+          updatedAt: null,
+          syncedAt: "2026-12-01T00:00:00.000Z",
+        },
+        stack: null,
+      });
+      const { capacity } = yield* read({
+        threads: [
+          { name: "root-pr-other", turning: false, pullRequests: [readyIn("GigaZoro/Other-Repo")] },
+        ],
+        awaitingLanding: ["root-pr-other"],
+      });
+      assert.deepEqual(capacity.finishedChangesByRepo, { "github.com/gigazoro/other-repo": 1 });
+    }),
+  );
+
+  it.effect(
+    "counts a root chat woken without a checkout at its root, whatever its old commands",
+    () =>
+      Effect.gen(function* () {
+        const { wakeTargetSlots } = yield* read({
+          threads: [
+            {
+              name: "root-old-command",
+              turning: false,
+              commands: [{ command: "npm test", cwd: "/checkouts/agent-config" }],
+            },
+          ],
+          wake: "root-old-command",
+          target: CODESHIP_KEYS,
+        });
+        assert.equal(wakeTargetSlots, 1);
+      }),
   );
 
   it.effect("counts a passive chat switching to implementation as the seat it will take", () =>
