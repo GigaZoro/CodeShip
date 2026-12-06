@@ -7,16 +7,25 @@ const { spawn, spawnSync } = require("node:child_process");
 const STOP_TREE_MS = 30 * 1000;
 const GONE_POLL_MS = 50;
 
-/** Signals every process of `group`; false when it has none left. */
-function signalGroup(group, name) {
+/** Signals every process of `group`; false when it has none left but zombies. */
+function signalGroup(group, name, deadline) {
   try {
     // oxlint-disable-next-line t3code/no-raw-process-group-signal -- standalone script: anchor keeps the root group id and frozen parents keep child group ids
     process.kill(-group, name);
     return true;
   } catch (error) {
     if (error.code === "ESRCH") return false;
+    // macOS refuses to signal a group of only zombies a frozen parent has not reaped. A live process
+    // we may not signal, or one the listing hides (Linux hidepid), still fails the stop.
+    if (error.code === "EPERM" && isZombieOnly(listProcesses(deadline), group)) return false;
     throw error;
   }
+}
+
+/** Whether every process of `group` in `table` is a zombie, and it has at least one. */
+function isZombieOnly(table, group) {
+  const members = [...table.values()].filter((each) => each.pgid === group);
+  return members.length > 0 && members.every((each) => each.stat.startsWith("Z"));
 }
 
 /** Whether `group` has a process we can signal ("alive"), only ones we cannot ("eperm"), or none ("gone"). */
@@ -37,19 +46,23 @@ function groupAlive(group) {
   return probeGroup(group) !== "gone";
 }
 
-/** Every process as `pid -> { ppid, pgid }`, listed within what is left until `deadline`. */
+/** Every process as `pid -> { ppid, pgid, stat }`, listed within what is left until `deadline`. */
 function listProcesses(deadline) {
-  const listing = spawnSync("ps", ["-A", "-o", "pid=", "-o", "ppid=", "-o", "pgid="], {
-    encoding: "utf8",
-    timeout: Math.max(1, Math.ceil(deadline - performance.now())),
-    maxBuffer: 64 * 1024 * 1024,
-  });
+  const listing = spawnSync(
+    "ps",
+    ["-A", "-o", "pid=", "-o", "ppid=", "-o", "pgid=", "-o", "stat="],
+    {
+      encoding: "utf8",
+      timeout: Math.max(1, Math.ceil(deadline - performance.now())),
+      maxBuffer: 64 * 1024 * 1024,
+    },
+  );
   if (listing.error) throw listing.error;
   if (listing.status !== 0) throw new Error(`ps failed: ${listing.stderr.trim()}`);
   const table = new Map();
   for (const line of listing.stdout.split("\n")) {
-    const [pid, ppid, pgid] = line.trim().split(/\s+/).map(Number);
-    if (pid > 0) table.set(pid, { ppid, pgid });
+    const [pid, ppid, pgid, stat = ""] = line.trim().split(/\s+/);
+    if (Number(pid) > 0) table.set(Number(pid), { ppid: Number(ppid), pgid: Number(pgid), stat });
   }
   return table;
 }
@@ -84,7 +97,7 @@ async function endGroup(group) {
   const groups = [group];
   let failure = null;
   try {
-    signalGroup(group, "SIGSTOP");
+    signalGroup(group, "SIGSTOP", deadline);
     for (;;) {
       const found = groupsBelow(listProcesses(deadline), new Set(groups));
       if (found.length === 0) break;
@@ -93,7 +106,7 @@ async function endGroup(group) {
       }
       for (const each of found) {
         groups.push(each);
-        signalGroup(each, "SIGSTOP");
+        signalGroup(each, "SIGSTOP", deadline);
       }
     }
   } catch (error) {
@@ -102,7 +115,7 @@ async function endGroup(group) {
   // The deepest first, while the processes that started them stay frozen.
   for (const each of groups.toReversed()) {
     try {
-      signalGroup(each, "SIGKILL");
+      signalGroup(each, "SIGKILL", deadline);
     } catch (error) {
       failure ??= error;
     }
