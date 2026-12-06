@@ -23,6 +23,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
+import * as PubSub from "effect/PubSub";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
@@ -44,6 +45,7 @@ import * as McpOAuth from "../auth/McpOAuth.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as PreviewManager from "../preview/Manager.ts";
@@ -58,6 +60,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
+import * as McpToolCatalog from "./McpToolCatalog.ts";
 import * as McpToolAccessTestkit from "./McpToolAccess.testkit.ts";
 import * as McpClientInput from "./McpClientInput.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
@@ -2292,134 +2295,282 @@ it.effect(
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect("lists optional tools to a deferring client only after tool_search loads them", () =>
-  Effect.scoped(
-    Effect.gen(function* () {
-      const scopeFor = (token: string): McpInvocationContext.McpThreadInvocationScope => ({
-        environmentId,
-        requestNamespace: token,
-        thread: {
-          threadId: ThreadId.make(`thread-${token}`),
-          providerSessionId: token,
-          providerInstanceId: ProviderInstanceId.make("copilot"),
-        },
-        client: undefined,
-        capabilities: new Set(["orchestration"]),
-        issuedAt: 1,
-      });
-      const scopes = new Map([
-        ["deferringToken", scopeFor("deferringToken")],
-        ["otherToken", scopeFor("otherToken")],
-      ]);
-      const tool = (name: string, description: string) =>
-        Tool.make(name, {
-          description,
-          success: Schema.Struct({}),
-          failure: OrchestratorMcpFailure,
-          dependencies: [
-            McpInvocationContext.McpInvocationContext,
-            ThreadManagementService.ThreadManagementService,
+it.effect(
+  "pins ordered tool definitions across credentials and preserves explicit tool loading",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const scopeFor = (token: string): McpInvocationContext.McpThreadInvocationScope => ({
+          environmentId,
+          requestNamespace: token,
+          thread: {
+            threadId: ThreadId.make(`thread-${token}`),
+            providerSessionId: token,
+            providerInstanceId: ProviderInstanceId.make("copilot"),
+          },
+          client: undefined,
+          capabilities: new Set(["orchestration"]),
+          issuedAt: 1,
+        });
+        const scopes = new Map([
+          ["deferringToken", scopeFor("deferringToken")],
+          ["otherToken", scopeFor("otherToken")],
+          [
+            "resumedToken",
+            {
+              ...scopeFor("deferringToken"),
+              thread: {
+                ...scopeFor("deferringToken").thread,
+                providerSessionId: "resumedToken",
+              },
+            },
           ],
-          failureMode: "return",
-        });
-      const OptionalToolkit = Toolkit.make(
-        tool("delegate_task", "Delegates a task."),
-        tool("preview_open", "Opens a browser preview."),
-        tool("schedule_task", "Schedules a task."),
-      );
-      const reads = McpToolAccess.reads(() => Effect.succeed({}));
-      const serverLayer = McpHttpServer.layerMcpTransport(
-        Layer.mergeAll(
-          McpHttpServer.toolkitRegistration(
-            OptionalToolkit,
-            McpToolAccess.toLayer(OptionalToolkit, {
-              delegate_task: reads,
-              preview_open: reads,
-              schedule_task: reads,
-            }),
-          ),
-          McpHttpServer.layerToolSearch,
-        ),
-      ).pipe(
-        Layer.provide(ServerSettings.layerTest()),
-        Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
-        Layer.provide(
-          Layer.mock(McpSessionRegistry.McpSessionRegistry)({
-            resolve: (token) => Effect.succeed(scopes.get(token)),
-          }),
-        ),
-      );
-      yield* HttpRouter.serve(serverLayer, { disableListenLog: true, disableLogger: true }).pipe(
-        Layer.build,
-      );
-      const httpClient = yield* HttpClient.HttpClient;
-      const session = (token: string, deferred: boolean) =>
-        Effect.gen(function* () {
-          const headers = {
-            accept: "application/json, text/event-stream",
-            authorization: `Bearer ${token}`,
-            ...(deferred ? { "t3-tool-exposure": "deferred" } : {}),
-          };
-          const initialize = yield* httpClient.post("/mcp", {
-            headers,
-            body: HttpBody.text(
-              `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"probe","version":"1.0.0"}}}`,
-              "application/json",
-            ),
+          ["newToken", scopeFor("newToken")],
+          ["searchFirstToken", scopeFor("searchFirstToken")],
+          ["listFirstToken", scopeFor("listFirstToken")],
+          [
+            "searchFirstResumedToken",
+            {
+              ...scopeFor("searchFirstToken"),
+              thread: {
+                ...scopeFor("searchFirstToken").thread,
+                providerSessionId: "searchFirstResumedToken",
+              },
+            },
+          ],
+        ]);
+        const tool = (name: string, description: string) =>
+          Tool.make(name, {
+            description,
+            success: Schema.Struct({}),
+            failure: OrchestratorMcpFailure,
+            dependencies: [
+              McpInvocationContext.McpInvocationContext,
+              ThreadManagementService.ThreadManagementService,
+            ],
+            failureMode: "return",
           });
-          const rpc = (method: string, params: object) =>
-            httpClient
-              .post("/mcp", {
-                headers: {
-                  ...headers,
-                  "mcp-session-id": initialize.headers["mcp-session-id"]!,
-                  "mcp-protocol-version": "2025-06-18",
-                },
-                body: HttpBody.text(
-                  JSON.stringify({ jsonrpc: "2.0", id: 2, method, params }),
-                  "application/json",
-                ),
-              })
-              .pipe(
-                Effect.flatMap((response) => response.text),
-                // tool_search answers over SSE, after its list_changed notification.
-                Effect.map((text): unknown =>
-                  text
-                    .split("\n")
-                    .filter((line) => line.startsWith("data: ") || line.startsWith("{"))
-                    .map((line) => JSON.parse(line.replace(/^data: /u, "")) as { id?: number })
-                    .find((message) => message.id === 2),
-                ),
+        const startVersion = Effect.fnUntraced(function* (
+          previewDescription: string,
+          schedules = true,
+        ) {
+          const catalogContext = yield* Layer.build(Layer.fresh(McpToolCatalog.layer));
+          const reads = McpToolAccess.reads(() => Effect.succeed({}));
+          const OptionalToolkit = Toolkit.make(
+            tool("schedule_task", "Schedules a task."),
+            tool("preview_open", previewDescription),
+            tool("delegate_task", "Delegates a task."),
+          );
+          const UnschedulingToolkit = Toolkit.make(
+            tool("preview_open", previewDescription),
+            tool("delegate_task", "Delegates a task."),
+          );
+          const registration = schedules
+            ? McpHttpServer.toolkitRegistration(
+                OptionalToolkit,
+                McpToolAccess.toLayer(OptionalToolkit, {
+                  delegate_task: reads,
+                  preview_open: reads,
+                  schedule_task: reads,
+                }),
+              )
+            : McpHttpServer.toolkitRegistration(
+                UnschedulingToolkit,
+                McpToolAccess.toLayer(UnschedulingToolkit, {
+                  delegate_task: reads,
+                  preview_open: reads,
+                }),
               );
-          return {
-            listed: rpc("tools/list", {}).pipe(
-              Effect.map((body) =>
-                (body as { result: { tools: ReadonlyArray<{ name: string }> } }).result.tools
-                  .map((listed) => listed.name)
-                  .sort(),
-              ),
+          const serverLayer = McpHttpServer.layerMcpTransport(
+            Layer.mergeAll(registration, McpHttpServer.layerToolSearch),
+          ).pipe(
+            Layer.provide(Layer.succeedContext(catalogContext)),
+            Layer.provide(ServerSettings.layerTest()),
+            Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
+            Layer.provide(
+              Layer.mock(McpSessionRegistry.McpSessionRegistry)({
+                resolve: (token) => Effect.succeed(scopes.get(token)),
+              }),
             ),
-            call: (name: string, args: object) =>
-              rpc("tools/call", { name, arguments: args }).pipe(
-                Effect.map((body) => (body as { result: { structuredContent?: unknown } }).result),
-              ),
+          );
+          const http = yield* Layer.build(Layer.fresh(NodeHttpServer.layerTest));
+          yield* HttpRouter.serve(serverLayer, {
+            disableListenLog: true,
+            disableLogger: true,
+          }).pipe(Layer.build, Effect.provideContext(http));
+          return {
+            client: Context.get(http, HttpClient.HttpClient),
+            catalog: Context.get(catalogContext, McpToolCatalog.McpToolCatalog),
           };
         });
+        const session = (httpClient: HttpClient.HttpClient, token: string, deferred: boolean) =>
+          Effect.gen(function* () {
+            const headers = {
+              accept: "application/json, text/event-stream",
+              authorization: `Bearer ${token}`,
+              ...(deferred ? { "t3-tool-exposure": "deferred" } : {}),
+            };
+            const initialize = yield* httpClient.post("/mcp", {
+              headers,
+              body: HttpBody.text(
+                `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"probe","version":"1.0.0"}}}`,
+                "application/json",
+              ),
+            });
+            const messages = (method: string, params: object) =>
+              httpClient
+                .post("/mcp", {
+                  headers: {
+                    ...headers,
+                    "mcp-session-id": initialize.headers["mcp-session-id"]!,
+                    "mcp-protocol-version": "2025-06-18",
+                  },
+                  body: HttpBody.text(
+                    JSON.stringify({ jsonrpc: "2.0", id: 2, method, params }),
+                    "application/json",
+                  ),
+                })
+                .pipe(
+                  Effect.flatMap((response) => response.text),
+                  // tool_search answers over SSE, after its list_changed notification.
+                  Effect.map((text) =>
+                    text
+                      .split("\n")
+                      .filter((line) => line.startsWith("data: ") || line.startsWith("{"))
+                      .map(
+                        (line) =>
+                          JSON.parse(line.replace(/^data: /u, "")) as {
+                            id?: number;
+                            method?: string;
+                          },
+                      ),
+                  ),
+                );
+            const rpc = (method: string, params: object) =>
+              messages(method, params).pipe(
+                Effect.map((all): unknown => all.find((message) => message.id === 2)),
+              );
+            return {
+              search: (query: string) =>
+                messages("tools/call", { name: "tool_search", arguments: { query } }),
+              response: rpc("tools/list", {}),
+              definitions: rpc("tools/list", {}).pipe(
+                Effect.map(
+                  (body) =>
+                    (
+                      body as {
+                        result: { tools: ReadonlyArray<{ name: string; description: string }> };
+                      }
+                    ).result.tools,
+                ),
+              ),
+              listed: rpc("tools/list", {}).pipe(
+                Effect.map((body) =>
+                  (body as { result: { tools: ReadonlyArray<{ name: string }> } }).result.tools.map(
+                    (listed) => listed.name,
+                  ),
+                ),
+              ),
+              call: (name: string, args: object) =>
+                rpc("tools/call", { name, arguments: args }).pipe(
+                  Effect.map(
+                    (body) => (body as { result: { structuredContent?: unknown } }).result,
+                  ),
+                ),
+            };
+          });
 
-      const deferring = yield* session("deferringToken", true);
-      const other = yield* session("otherToken", false);
-      expect(yield* deferring.listed).toEqual(["delegate_task", "tool_search"]);
-      expect(yield* other.listed).toEqual(["delegate_task", "preview_open", "schedule_task"]);
-      // Unlisted tools stay callable.
-      expect((yield* deferring.call("schedule_task", {})).structuredContent).toEqual({});
+        const previous = yield* startVersion("Opens a browser preview.");
+        const deferring = yield* session(previous.client, "deferringToken", true);
+        const other = yield* session(previous.client, "otherToken", false);
+        expect(yield* deferring.listed).toEqual(["delegate_task", "tool_search"]);
+        expect(yield* other.listed).toEqual(["delegate_task", "preview_open", "schedule_task"]);
+        // Unlisted tools stay callable.
+        expect((yield* deferring.call("schedule_task", {})).structuredContent).toEqual({});
 
-      expect(
-        (yield* deferring.call("tool_search", { query: "browser" })).structuredContent,
-      ).toEqual({ tools: [{ name: "preview_open", description: "Opens a browser preview." }] });
-      expect(yield* deferring.listed).toEqual(["delegate_task", "preview_open", "tool_search"]);
-      expect(yield* other.listed).toEqual(["delegate_task", "preview_open", "schedule_task"]);
-    }),
-  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+        expect(
+          (yield* deferring.call("tool_search", { query: "browser" })).structuredContent,
+        ).toEqual({ tools: [{ name: "preview_open", description: "Opens a browser preview." }] });
+        expect(yield* deferring.listed).toEqual(["delegate_task", "preview_open", "tool_search"]);
+        expect(yield* other.listed).toEqual(["delegate_task", "preview_open", "schedule_task"]);
+        const before = yield* deferring.definitions;
+        const updated = yield* startVersion("Shows the updated preview.");
+        const resumed = yield* session(updated.client, "resumedToken", true);
+        expect(yield* resumed.definitions).toEqual(before);
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`ALTER TABLE mcp_tool_catalog_revisions RENAME TO unavailable_revisions`;
+        expect(
+          yield* resumed.response,
+          "A storage failure must not hand the thread a list it never saw.",
+        ).toMatchObject({ error: { code: -32603 } });
+        const searchFailsQuietly = Effect.gen(function* () {
+          const replies = yield* resumed.search("schedule");
+          const reply = replies.find((message) => message.id === 2) as
+            | { result: { isError?: boolean; content: ReadonlyArray<{ text?: string }> } }
+            | undefined;
+          expect(reply).toMatchObject({ result: { isError: true } });
+          const text = reply?.result.content.map((part) => part.text ?? "").join("\n") ?? "";
+          expect(text).toContain("orchestration_error");
+          expect(text, "Storage details must stay in the server log.").not.toMatch(
+            /unavailable_(revisions|deferred_tools)|no such table|SqlError/u,
+          );
+          expect(
+            replies.some((message) => message.method === "notifications/tools/list_changed"),
+          ).toBe(false);
+        });
+        yield* searchFailsQuietly;
+        yield* sql`ALTER TABLE unavailable_revisions RENAME TO mcp_tool_catalog_revisions`;
+        expect(yield* resumed.definitions).toEqual(before);
+        yield* sql`ALTER TABLE mcp_thread_deferred_tools RENAME TO unavailable_deferred_tools`;
+        yield* searchFailsQuietly;
+        yield* sql`ALTER TABLE unavailable_deferred_tools RENAME TO mcp_thread_deferred_tools`;
+        expect(yield* resumed.listed).toEqual(["delegate_task", "preview_open", "tool_search"]);
+        // A pin from a release that deferred delegate_task keeps deferring it after an update promotes it.
+        yield* sql`
+          UPDATE mcp_thread_tool_catalogs SET direct_tools = '["tool_search"]'
+          WHERE thread_id = ${scopeFor("deferringToken").thread.threadId}
+        `;
+        expect(yield* resumed.listed).toEqual(["preview_open", "tool_search"]);
+        const fresh = yield* session(updated.client, "newToken", false);
+        expect(
+          (yield* fresh.definitions).find((tool) => tool.name === "preview_open")?.description,
+        ).toBe("Shows the updated preview.");
+        const resets = yield* updated.catalog.subscribeResets;
+        yield* updated.catalog.reset(scopeFor("deferringToken").thread.threadId);
+        yield* PubSub.take(resets);
+        expect(yield* resumed.listed).toEqual(["delegate_task", "tool_search"]);
+        expect(
+          (yield* resumed.call("tool_search", { query: "preview" })).structuredContent,
+        ).toEqual({ tools: [{ name: "preview_open", description: "Shows the updated preview." }] });
+
+        // A search before the thread's first list pins the list, so an update that drops the tool keeps what it loaded.
+        const searchesFirst = yield* session(previous.client, "searchFirstToken", true);
+        expect(
+          (yield* searchesFirst.call("tool_search", { query: "schedules" })).structuredContent,
+        ).toEqual({ tools: [{ name: "schedule_task", description: "Schedules a task." }] });
+        yield* (yield* session(previous.client, "listFirstToken", true)).listed;
+        // Search and tools/list build the pin separately; a descriptor or filter that differs between them would split one release into two revisions.
+        const revisions = yield* sql<{ readonly revision_id: string }>`
+          SELECT revision_id FROM mcp_thread_tool_catalogs
+          WHERE thread_id IN (${scopeFor("searchFirstToken").thread.threadId}, ${scopeFor("listFirstToken").thread.threadId})
+        `;
+        expect(revisions).toHaveLength(2);
+        expect(revisions[0]?.revision_id).toBe(revisions[1]?.revision_id);
+        const unscheduling = yield* startVersion("Shows the updated preview.", false);
+        const searchedResumed = yield* session(
+          unscheduling.client,
+          "searchFirstResumedToken",
+          true,
+        );
+        expect(yield* searchedResumed.listed).toEqual([
+          "delegate_task",
+          "schedule_task",
+          "tool_search",
+        ]);
+      }),
+    ).pipe(
+      Effect.provide(Layer.mergeAll(Sqlite.layerMemory, NodeCrypto.layer, NodeServices.layer)),
+    ),
 );
 
 it.effect(

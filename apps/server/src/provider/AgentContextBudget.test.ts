@@ -7,11 +7,13 @@ import { McpProviderSessions } from "@t3tools/provider-core/server/McpProviderSe
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Context from "effect/Context";
+import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import { McpSchema, McpServer } from "effect/ai";
+import { stableStringify } from "@t3tools/shared/relaySigning";
 
 import { AssetSigner } from "../assets/AssetSigner.ts";
 import { ServerSecretStore } from "../auth/ServerSecretStore.ts";
@@ -71,6 +73,8 @@ import { ProviderMcp } from "./ProviderMcp.ts";
 import { EnvironmentThemeService } from "../environmentTheme.ts";
 import { ProviderRegistry } from "./ProviderRegistry.ts";
 import budget from "./agentContextBudget.json" with { type: "json" };
+import catalogRevisions from "./mcpToolCatalogRevisions.json" with { type: "json" };
+import publishedInputs from "./mcpToolInputContracts.json" with { type: "json" };
 
 // Registration only stores tool definitions, so the handlers' services are never called.
 const toolHandlerServices = Layer.mergeAll(
@@ -214,14 +218,14 @@ const PEER_LINK_ONLY_TOOLS: ReadonlySet<string> = new Set([
 ]);
 
 // The tool list depends on the host, so each platform's is measured wherever the test runs.
-const mcpToolListJson = (platform: NodeJS.Platform) =>
+const mcpToolListJson = (platform: NodeJS.Platform, includePeerTools = false) =>
   McpServer.McpServer.pipe(
     // The model sees these fields. outputSchema and annotations are protocol metadata.
     Effect.map((mcp) =>
       JSON.stringify(
         mcp.tools
-          .filter(({ tool }) => !PEER_LINK_ONLY_TOOLS.has(tool.name))
-          .sort((first, second) => first.tool.name.localeCompare(second.tool.name))
+          .filter(({ tool }) => includePeerTools || !PEER_LINK_ONLY_TOOLS.has(tool.name))
+          .sort(({ tool: a }, { tool: b }) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
           .map(({ tool }) => ({
             name: tool.name,
             description: tool.description,
@@ -237,6 +241,45 @@ const mcpToolListJson = (platform: NodeJS.Platform) =>
       ),
     ),
   );
+
+it.effect("records each published MCP tool list revision", () =>
+  Effect.gen(function* () {
+    const digest = yield* Digest.Digest;
+    const fingerprint = Effect.fnUntraced(function* (platform: NodeJS.Platform) {
+      const tools = yield* mcpToolListJson(platform, true);
+      return yield* digest.digestHex(
+        Digest.sha256,
+        new TextEncoder().encode(stableStringify(JSON.parse(tools))),
+      );
+    });
+    const published = catalogRevisions.at(-1);
+    expect(
+      {
+        linux: yield* fingerprint("linux"),
+        darwin: yield* fingerprint("darwin"),
+        win32: yield* fingerprint("win32"),
+      },
+      "Append a revision when the published catalog changes. Existing tool names must keep accepting their previous inputs.",
+    ).toEqual(published);
+  }).pipe(Effect.provide(NodeCrypto.layer)),
+);
+
+it.effect("keeps previously published tool inputs available", () =>
+  Effect.gen(function* () {
+    const digest = yield* Digest.Digest;
+    const list = yield* mcpToolListJson("win32", true);
+    const tools = JSON.parse(list) as ReadonlyArray<{ name: string; inputSchema: unknown }>;
+    const inputContracts = yield* Effect.forEach(tools, ({ name, inputSchema }) =>
+      digest
+        .digestHex(Digest.sha256, new TextEncoder().encode(stableStringify(inputSchema)))
+        .pipe(Effect.map((hash) => [name, hash] as const)),
+    );
+    expect(
+      Object.fromEntries(inputContracts),
+      "Keep published input contracts unchanged and record every new tool. Introduce a new name for a changed contract.",
+    ).toEqual(publishedInputs);
+  }).pipe(Effect.provide(NodeCrypto.layer)),
+);
 
 it.effect("agent context on every platform matches the committed budget", () =>
   Effect.gen(function* () {

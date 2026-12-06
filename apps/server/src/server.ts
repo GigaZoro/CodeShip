@@ -131,6 +131,7 @@ import * as ScheduledTaskStats from "./scheduledTasks/ScheduledTaskStats.ts";
 import * as PeerMcpClient from "./peer/PeerMcpClient.ts";
 import * as PeerThreadRelay from "./peer/PeerThreadRelay.ts";
 import * as McpSessionRegistry from "./mcp/McpSessionRegistry.ts";
+import * as McpToolCatalog from "./mcp/McpToolCatalog.ts";
 import * as ReviewAssignmentRegistry from "./mcp/ReviewAssignmentRegistry.ts";
 import * as SessionHostService from "./sessionHost/SessionHostService.ts";
 import * as PreviewAutomationBroker from "./mcp/PreviewAutomationBroker.ts";
@@ -1067,6 +1068,7 @@ const layerRuntimeCoreDependencies = layerRuntimeCoreDependenciesBase.pipe(
       ResetCreditCoordinator.layer,
       ProviderLatestVersions.layer,
       McpProviderSessions.layer,
+      McpToolCatalog.layer.pipe(Layer.provide(layerPersistence)),
     ),
   ),
   Layer.provideMerge(

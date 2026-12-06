@@ -17,6 +17,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Predicate from "effect/Predicate";
+import * as PubSub from "effect/PubSub";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Sink from "effect/Sink";
@@ -52,6 +53,7 @@ import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
 import * as McpClientInput from "./McpClientInput.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
+import * as McpToolCatalog from "./McpToolCatalog.ts";
 import * as McpToolExposure from "./McpToolExposure.ts";
 import * as McpWebhookTransport from "./McpWebhookTransport.ts";
 import { HTML_RENDER_TOOL_NAME } from "@t3tools/shared/htmlRender";
@@ -1594,14 +1596,23 @@ export const layerInProcessMcpServer = McpServer.middleware<{
 ).pipe(Layer.provideMerge(McpServer.McpServer.layer));
 
 export const layerMcpTransport = <RA, RE, RR>(registrations: Layer.Layer<RA, RE, RR>) =>
-  McpServer.layerHttp({
-    name: "T3.CodeShip",
-    version: packageJson.version,
-    path: MCP_HTTP_PATH,
-    protocols: mcpProtocols,
-    allowSessionTermination: true,
-    registrations,
-  }).pipe(Layer.provide(layerMcpAuthMiddleware));
+  Layer.unwrap(
+    Effect.map(Effect.serviceOption(McpToolCatalog.McpToolCatalog), (catalog) =>
+      McpServer.layerHttp({
+        name: "T3.CodeShip",
+        version: packageJson.version,
+        path: MCP_HTTP_PATH,
+        protocols: Option.isNone(catalog)
+          ? mcpProtocols
+          : [
+              McpToolCatalog.withThreadCatalog(mcpProtocols[0], catalog.value),
+              McpToolCatalog.withThreadCatalog(mcpProtocols[1], catalog.value),
+            ],
+        allowSessionTermination: true,
+        registrations,
+      }).pipe(Layer.provide(layerMcpAuthMiddleware)),
+    ),
+  );
 
 /** Every tool the T3 MCP server advertises. AgentContextBudget.test.ts measures this set. */
 export const layerTools = Layer.mergeAll(
@@ -1630,6 +1641,16 @@ const layerToolExposure = Layer.effect(
   McpToolExposure.McpToolExposure,
   Effect.gen(function* () {
     const server = yield* McpServer.McpServer;
+    const catalog = yield* Effect.serviceOption(McpToolCatalog.McpToolCatalog);
+    const announceListChanged = () => server.notifications["notifications/tools/list_changed"]({});
+    if (Option.isSome(catalog)) {
+      const resets = yield* catalog.value.subscribeResets;
+      yield* PubSub.take(resets).pipe(
+        Effect.andThen(announceListChanged),
+        Effect.forever,
+        Effect.forkScoped,
+      );
+    }
     return McpToolExposure.make(
       () =>
         server.tools
@@ -1640,8 +1661,13 @@ const layerToolExposure = Layer.effect(
               enabledWhen === undefined || enabledWhen({ protocolVersion: "", capabilities: {} })
             );
           })
-          .map(({ tool }) => ({ name: tool.name, description: tool.description ?? "" })),
-      () => server.notifications["notifications/tools/list_changed"]({}),
+          // The descriptor the SDK lists, so a pin from search matches a pin from tools/list.
+          .map(
+            ({ tool }) =>
+              new McpSchema.Tool({ ...tool, title: tool.title ?? tool.annotations?.title }),
+          ),
+      announceListChanged,
+      Option.getOrUndefined(catalog),
     );
   }),
 );
@@ -1654,11 +1680,13 @@ const layerToolExposure = Layer.effect(
 const layerDeferredListing = McpServer.visibility(
   Effect.gen(function* () {
     const exposure = yield* McpToolExposure.McpToolExposure;
+    const catalog = yield* Effect.serviceOption(McpToolCatalog.McpToolCatalog);
     // Untraced: it runs once per tool on every list request.
     return Effect.fnUntraced(function* ({ method, target, headers }: McpServer.MiddlewareOptions) {
       if (method !== "tools/list") return true;
       const scope = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
       const providerSessionId = Option.getOrUndefined(scope)?.thread?.providerSessionId;
+      if (providerSessionId !== undefined && Option.isSome(catalog)) return true;
       if (headers[MCP_TOOL_EXPOSURE_HEADER] !== "deferred" || providerSessionId === undefined) {
         return target !== McpToolExposure.TOOL_SEARCH;
       }

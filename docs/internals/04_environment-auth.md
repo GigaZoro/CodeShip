@@ -59,6 +59,19 @@ model.
   picks its own modes, so only a caller at the broadest mode a thread may run in here (full access,
   or an administrator's ceiling below it) can start or change runs, change what workflows store, or
   read webhook paths. Narrower callers can still read runs.
+
+  Provider threads pin their first visible, name-sorted MCP tool catalog in SQLite so resuming
+  after a restart preserves the model's prompt prefix. A snapshot covers discovery only. Tool calls
+  still use current handlers and permission checks, so changes to input schemas must continue to
+  accept arguments that an existing thread can produce. The catalog tests retain the original
+  input fingerprints. Keep the existing entry point when introducing a changed input contract.
+  Explicit tool search can load more tools from that snapshot. A completed provider compaction
+  releases the pin and asks connected clients to list again. Clients that keep a local list pick
+  up the current catalog when they reconnect.
+  After rollback, a tool introduced by the reverted release may stay listed and return
+  “tool not found” until that release is restored or the thread refreshes its catalog.
+  Outside MCP clients discover the current catalog at each request.
+
 - **A project's worktree layout commands run only as a person approved them.** The commands come
   from the project folder's `t3.json` and run as the server's OS user, so each runs only after a
   client session holding `terminal:operate` approved its exact text for that project.

@@ -27,6 +27,7 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlError from "effect/sql/SqlError";
 
@@ -38,6 +39,7 @@ import {
 } from "../telemetry/ProviderUsageAnalytics.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
+import * as McpToolCatalog from "../mcp/McpToolCatalog.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import { UsageLimitResetFallback } from "../usage/UsageLimitSources.ts";
 import * as EventSink from "./EventSink.ts";
@@ -280,6 +282,9 @@ export const layer: Layer.Layer<
     const agentScope = yield* AgentScope;
     const instances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
     const usageLimitResets = yield* UsageLimitResetFallback;
+    const toolCatalog = Option.getOrUndefined(
+      yield* Effect.serviceOption(McpToolCatalog.McpToolCatalog),
+    );
     const scope = yield* Effect.scope;
     const completedTurnAnalytics = new Set<string>();
 
@@ -1104,6 +1109,30 @@ export const layer: Layer.Layer<
                       write,
                     )
                   : write,
+              Effect.tap((storedEvents) =>
+                Effect.forEach(
+                  storedEvents,
+                  ({ event }) => {
+                    if (
+                      toolCatalog === undefined ||
+                      event.type !== "turn-item.updated" ||
+                      event.payload.type !== "compaction" ||
+                      event.payload.status !== "completed" ||
+                      event.payload.parentItemId !== null
+                    )
+                      return Effect.void;
+                    return toolCatalog.reset(event.payload.threadId).pipe(
+                      Effect.catch((cause) =>
+                        Effect.logError("Failed to reset the MCP tool catalog after compaction", {
+                          threadId: event.payload.threadId,
+                          cause,
+                        }),
+                      ),
+                    );
+                  },
+                  { discard: true },
+                ),
+              ),
               Effect.tap((storedEvents) =>
                 Effect.gen(function* () {
                   if (

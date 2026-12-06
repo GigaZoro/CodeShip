@@ -224,24 +224,20 @@ describe("upgrade under load", () => {
       }
     });
 
-    // Guards the expected failure below: the captures work, and they differ only by what the
-    // "next" release changed, never by an error reply or text that changes on its own.
-    it("lists the same tools across the swap apart from the release's own change", async () => {
+    it("gives new threads the updated tools", async () => {
+      const run = await swapAndRollback();
+      const [before] = capturesOf(run, run.swapHeld.sessionId!, "tools/list");
+      const [after] = capturesOf(run, run.rollbackHeld.sessionId!, "tools/list");
+      expect(after!.bytes).not.toBe(before!.bytes);
+      expect(withoutReleaseChange(after!.bytes)).toBe(withoutReleaseChange(before!.bytes));
+    });
+
+    it("gives the agent a byte-identical tools/list across the swap and the rollback", async () => {
       const run = await swapAndRollback();
       for (const held of [run.swapHeld, run.rollbackHeld]) {
         const lists = capturesOf(run, held.sessionId!, "tools/list").map((c) => c.bytes);
         expect(lists.length).toBeGreaterThan(1);
-        expect(new Set(lists.map(withoutReleaseChange)).size).toBe(1);
-      }
-    });
-
-    // Expected failure until AB#8111 (freeze each thread's MCP tool list): "next" adds two tools
-    // and rewords one, and today the agent sees the new list mid-thread, which breaks its prompt
-    // cache. Flip this to `it` when the fix lands.
-    it.fails("gives the agent a byte-identical tools/list across the swap and the rollback", async () => {
-      const run = await swapAndRollback();
-      for (const held of [run.swapHeld, run.rollbackHeld]) {
-        const lists = capturesOf(run, held.sessionId!, "tools/list").map((c) => c.bytes);
+        expect(JSON.parse(lists[0]!).tools.length).toBeGreaterThan(0);
         expect(new Set(lists).size).toBe(1);
       }
     });

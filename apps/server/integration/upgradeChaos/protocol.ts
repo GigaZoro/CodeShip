@@ -1,6 +1,7 @@
 /** What the harness and the fake provider CLI agree on: the instance, its model and the prompt directives. */
 export const CHAOS_INSTANCE_ID = "chaos";
-export const CHAOS_MODEL_ID = "chaos";
+// ACP Registry advertises "default" when its discovery probe has no model catalog yet.
+export const CHAOS_MODEL_ID = "default";
 /** Keeps the turn running after its first chunks until it is cancelled or killed. */
 export const HOLD_DIRECTIVE = "chaos:hold";
 /** Calls the side-effecting app tool `delegate_task` and waits on a child that holds its turn. */

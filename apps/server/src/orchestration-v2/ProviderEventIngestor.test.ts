@@ -5,6 +5,7 @@ import {
   CheckpointId,
   CheckpointRef,
   CheckpointScopeId,
+  EnvironmentId,
   EventId,
   MessageId,
   NodeId,
@@ -13,6 +14,7 @@ import {
   RunAttemptId,
   RunId,
   RuntimeRequestId,
+  type ThreadId,
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
 import { GitCommandError } from "@t3tools/contracts/git";
@@ -40,9 +42,12 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
 import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
+import { McpSchema } from "effect/ai";
 
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import { toolOutputImages } from "@t3tools/shared/toolOutput";
+import type { McpThreadInvocationScope } from "../mcp/McpInvocationContext.ts";
+import * as McpToolCatalog from "../mcp/McpToolCatalog.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerConfig from "../config.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
@@ -180,18 +185,19 @@ const isProviderEvent = Schema.is(ProviderAdapter.ProviderAdapterV2Event);
 
 function threadCreatedEvent(
   now: DateTime.Utc,
+  fixtureName = "provider-event-ingestor",
 ): Effect.Effect<
-  OrchestrationV2DomainEvent,
+  Extract<OrchestrationV2DomainEvent, { type: "thread.created" }>,
   IdAllocator.IdAllocatorV2Error,
   IdAllocator.IdAllocatorV2
 > {
   return Effect.gen(function* () {
     const idAllocator = yield* IdAllocator.IdAllocatorV2;
     const projectId = yield* idAllocator.allocate.project({
-      fixtureName: "provider-event-ingestor",
+      fixtureName,
     });
     const threadId = yield* idAllocator.allocate.thread({
-      fixtureName: "provider-event-ingestor",
+      fixtureName,
       projectId,
     });
     const providerThreadId = idAllocator.derive.providerThread({
@@ -239,6 +245,19 @@ function threadCreatedEvent(
 }
 
 const layer = it.layer(layerTest);
+
+const catalogScope = (threadId: ThreadId): McpThreadInvocationScope => ({
+  environmentId: EnvironmentId.make("ingestor-test"),
+  requestNamespace: "ingestor-test",
+  thread: {
+    threadId,
+    providerSessionId: "catalog-test",
+    providerInstanceId: modelSelection.instanceId,
+  },
+  client: undefined,
+  capabilities: new Set(["orchestration"]),
+  issuedAt: 1,
+});
 
 it.effect("takes a hub's reset for an unreset usage_limit, then refreshes the snapshot", () =>
   Effect.gen(function* () {
@@ -601,6 +620,150 @@ it.effect(
       ]);
     }).pipe(Effect.provide(layerTest)),
 );
+
+it.layer(Layer.mergeAll(layerTest, NodeCrypto.layer))("MCP catalog lifecycle", (it) => {
+  it.effect("releases the MCP tool catalog only after a top-level compaction is committed", () =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const catalog = yield* McpToolCatalog.McpToolCatalog.pipe(
+        Effect.provide(McpToolCatalog.layer),
+      );
+      const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2.pipe(
+        Effect.provide(Layer.fresh(ProviderEventIngestor.layer)),
+        Effect.provideService(McpToolCatalog.McpToolCatalog, catalog),
+      );
+      const thread = yield* threadCreatedEvent(now);
+      const { threadId } = thread;
+      const providerSessionId = yield* idAllocator.allocate.providerSession({
+        providerInstanceId: modelSelection.instanceId,
+        threadId,
+      });
+      yield* eventSink.write({ events: [thread] });
+      const scope = catalogScope(threadId);
+      const pinned = yield* catalog.pin(scope, [
+        new McpSchema.Tool({ name: "old_tool", inputSchema: { type: "object" } }),
+      ]);
+      yield* catalog.load(threadId, ["old_tool"]);
+
+      const compaction = {
+        id: TurnItemId.make("compaction"),
+        threadId,
+        runId: null,
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 1,
+        status: "completed",
+        title: null,
+        startedAt: now,
+        completedAt: now,
+        updatedAt: now,
+        type: "compaction",
+        driver: CODEX_DRIVER,
+      } satisfies OrchestrationV2TurnItem;
+      const ingest = (turnItem: OrchestrationV2TurnItem, stale = false) =>
+        ingestor.ingestNormalized({
+          providerSessionId,
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+          event: { type: "turn_item.updated", driver: CODEX_DRIVER, turnItem },
+          ...(stale
+            ? {
+                writeIfRunCurrent: {
+                  runId: RunId.make("missing-run"),
+                  activeAttemptId: RunAttemptId.make("missing-attempt"),
+                  expectedStatus: "running" as const,
+                },
+              }
+            : {}),
+        });
+
+      const running = { ...compaction, status: "running", completedAt: null } as const;
+      const nested = {
+        ...compaction,
+        id: TurnItemId.make("nested-compaction"),
+        parentItemId: compaction.id,
+      };
+      const fileChange = {
+        ...compaction,
+        id: TurnItemId.make("completed-file-change"),
+        type: "file_change",
+        fileName: "file.txt",
+      } as const;
+      for (const item of [running, nested, fileChange]) {
+        assert.equal((yield* ingest(item))[0]?.event.type, "turn-item.updated");
+        assert.deepEqual(yield* catalog.read(scope), pinned);
+      }
+      assert.deepEqual(yield* ingest(compaction, true), []);
+      assert.deepEqual(yield* catalog.read(scope), pinned);
+      assert.deepEqual(yield* catalog.loaded(threadId), new Set(["old_tool"]));
+
+      assert.equal((yield* ingest(compaction))[0]?.event.type, "turn-item.updated");
+      assert.isUndefined(yield* catalog.read(scope));
+      assert.equal((yield* catalog.loaded(threadId)).size, 0);
+    }),
+  );
+
+  it.effect("prunes old catalogs for deleted threads while keeping live pins", () =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const sql = yield* SqlClient.SqlClient;
+      const deleted = yield* threadCreatedEvent(now, "deleted-thread-catalog");
+      const live = yield* threadCreatedEvent(now, "live-thread-catalog");
+      yield* eventSink.write({ events: [deleted, live] });
+      const catalog = yield* McpToolCatalog.McpToolCatalog.pipe(
+        Effect.provide(McpToolCatalog.layer),
+      );
+      yield* catalog.pin(catalogScope(deleted.threadId), [
+        new McpSchema.Tool({ name: "deleted_tool", inputSchema: { type: "object" } }),
+      ]);
+      const liveScope = catalogScope(live.threadId);
+      const liveTools = yield* catalog.pin(liveScope, [
+        new McpSchema.Tool({ name: "live_tool", inputSchema: { type: "object" } }),
+      ]);
+      yield* catalog.load(deleted.threadId, ["deleted_tool"]);
+      yield* catalog.load(live.threadId, ["live_tool"]);
+      const [deletedPin] = yield* sql<{ readonly revision_id: string }>`
+        SELECT revision_id FROM mcp_thread_tool_catalogs WHERE thread_id = ${deleted.threadId}
+      `;
+      assert.isDefined(deletedPin);
+      yield* sql`
+        INSERT INTO mcp_tool_catalog_revisions (id, catalog)
+        VALUES ('new-1', '[]'), ('new-2', '[]'), ('new-3', '[]'), ('new-4', '[]')
+      `;
+      yield* eventSink.write({
+        events: [
+          {
+            ...deleted,
+            id: yield* idAllocator.allocate.event(),
+            type: "thread.deleted",
+            payload: { ...deleted.payload, deletedAt: now },
+          },
+        ],
+      });
+
+      const restarted = yield* McpToolCatalog.McpToolCatalog.pipe(
+        Effect.provide(Layer.fresh(McpToolCatalog.layer)),
+      );
+      assert.isUndefined(yield* restarted.read(catalogScope(deleted.threadId)));
+      assert.equal((yield* restarted.loaded(deleted.threadId)).size, 0);
+      assert.deepEqual(
+        yield* sql`
+        SELECT id FROM mcp_tool_catalog_revisions WHERE id = ${deletedPin!.revision_id}
+      `,
+        [],
+      );
+      assert.deepEqual(yield* restarted.read(liveScope), liveTools);
+      assert.deepEqual(yield* restarted.loaded(live.threadId), new Set(["live_tool"]));
+    }),
+  );
+});
 
 layer("ProviderEventIngestorV2", (it) => {
   it.effect("normalizes provider events through the real event log and projection store", () =>
