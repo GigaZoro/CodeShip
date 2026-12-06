@@ -396,19 +396,45 @@ const disclosureClassName =
   "min-h-6 cursor-pointer rounded-sm py-1 text-muted-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring pointer-coarse:min-h-11";
 
 function ResetCreditsDisclosure({
+  focusOwnerId,
   initiallyOpen,
   children,
 }: {
+  readonly focusOwnerId: string;
   readonly initiallyOpen: boolean;
   readonly children: ReactNode;
 }) {
   const [open, setOpen] = useState(initiallyOpen);
   return (
-    <details open={open} onToggle={(event) => setOpen(event.currentTarget.open)}>
+    <details
+      data-credit-focus-owner={focusOwnerId}
+      open={open}
+      onToggle={(event) => setOpen(event.currentTarget.open)}
+    >
       <summary className={disclosureClassName}>{t("Reset credits")}</summary>
       {children}
     </details>
   );
+}
+
+type CreditFocus = {
+  readonly ownerId: string;
+  readonly choiceKey: string | undefined;
+};
+
+const TakeCreditFocusContext = createContext<((ownerId: string) => CreditFocus | null) | null>(
+  null,
+);
+
+function creditFocusTarget(slot: HTMLDivElement | undefined, choiceKey: string | undefined) {
+  if (!slot?.isConnected) return null;
+  const details = slot.querySelector("details");
+  const button = Array.from(
+    slot.querySelectorAll<HTMLButtonElement>("button[data-credit-choice]:enabled"),
+  ).find((candidate) => choiceKey === undefined || candidate.dataset.creditChoice === choiceKey);
+  if (!button) return details?.querySelector("summary") ?? null;
+  if (details) details.open = true;
+  return button;
 }
 
 type RegisterCreditsSlot = (accountKey: string, slot: HTMLDivElement | null) => void;
@@ -430,15 +456,39 @@ function LimitCreditsCell({
   now,
   compact,
   slot,
+  labelledBy,
+  registerActivity,
 }: {
   readonly account: LimitAccount;
   readonly now: number;
   readonly compact: boolean;
   readonly slot: HTMLDivElement | undefined;
+  readonly labelledBy: string;
+  readonly registerActivity: (accountKey: string) => () => void;
 }) {
+  const focusOwnerId = useId();
+  const takeCreditFocus = use(TakeCreditFocusContext);
   const redeemAt = account.redeem;
   const redeem = useResetCredit(redeemAt?.environmentId ?? null, redeemAt?.input ?? null);
   const credits = account.limits.resetCredits;
+  const hasActivity = redeem.confirming || redeem.busy || redeem.status !== null;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keep the portal slot mounted while this owner's redemption is active
+  useLayoutEffect(() => {
+    if (hasActivity) return registerActivity(account.key);
+  }, [account.key, hasActivity, registerActivity]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- restore DOM focus after the replacement portal has mounted
+  useLayoutEffect(() => {
+    if (!slot?.isConnected) return;
+    const focus = takeCreditFocus?.(focusOwnerId);
+    if (!focus) return;
+    const doc = slot.ownerDocument;
+    if (doc.activeElement !== doc.body) return;
+    (creditFocusTarget(slot, focus.choiceKey) ?? doc.getElementById(labelledBy))?.focus({
+      preventScroll: true,
+    });
+  }, [focusOwnerId, labelledBy, slot, takeCreditFocus]);
+
   const choices =
     credits && redeemAt
       ? resetCreditChoices(credits, redeemAt.input, now).filter(
@@ -459,6 +509,7 @@ function LimitCreditsCell({
         action: choice.actionLabel,
         name: [accountLabel(account), choice.label].filter(Boolean).join(", "),
       })}
+      data-credit-choice={choice.key}
       disabled={redeem.busy || !redeem.canManageProviders || account.offline}
       onClick={() => redeem.confirm(choice)}
     >
@@ -466,7 +517,10 @@ function LimitCreditsCell({
     </Button>
   );
   const controls = (
-    <div className="flex flex-col items-start gap-1 tabular-nums">
+    <div
+      data-credit-focus-owner={focusOwnerId}
+      className="flex flex-col items-start gap-1 tabular-nums"
+    >
       {itemized ? (
         choices.map((choice) => (
           <div
@@ -513,9 +567,7 @@ function LimitCreditsCell({
       {slot
         ? createPortal(
             compact ? (
-              <ResetCreditsDisclosure
-                initiallyOpen={redeem.confirming || redeem.busy || redeem.status !== null}
-              >
+              <ResetCreditsDisclosure focusOwnerId={focusOwnerId} initiallyOpen={hasActivity}>
                 {controls}
               </ResetCreditsDisclosure>
             ) : (
@@ -530,6 +582,11 @@ function LimitCreditsCell({
         choice={redeem.choice}
         onConfirm={() => void redeem.redeem()}
         disabled={!redeem.canManageProviders}
+        finalFocus={() =>
+          ((credits || redeem.busy || redeem.status !== null) &&
+            creditFocusTarget(slot, redeem.choice?.key)) ||
+          document.getElementById(labelledBy)
+        }
       />
     </>
   );
@@ -709,7 +766,7 @@ function LimitMatrixView({
   readonly now: number;
   readonly compact: boolean;
 }) {
-  const { pool, rows, showsCredits } = matrix;
+  const { pool, rows } = matrix;
   const columns = matrix.columns.map((column) => ({
     ...column,
     ...columnDetails(column, pool),
@@ -727,7 +784,21 @@ function LimitMatrixView({
       });
     },
   );
-  if (columns.length === 0 && !showsCredits) return null;
+  const [activeCredits, setActiveCredits] = useState<ReadonlySet<string>>(() => new Set());
+  const registerActivity = useStableCallback((accountKey: string) => {
+    setActiveCredits((current) => new Set(current).add(accountKey));
+    return () => {
+      setActiveCredits((current) => {
+        const next = new Set(current);
+        next.delete(accountKey);
+        return next;
+      });
+    };
+  });
+  const hasCredits = (account: LimitAccount) =>
+    account.limits.resetCredits !== undefined || activeCredits.has(account.key);
+  const showsCredits = matrix.showsCredits || activeCredits.size > 0;
+  const showLayout = columns.length > 0 || showsCredits;
 
   const showPool = rows.length > 1 && columns.length > 0;
   const pooled = (column: (typeof columns)[number]) =>
@@ -748,7 +819,7 @@ function LimitMatrixView({
 
   return (
     <>
-      {compact ? (
+      {showLayout && compact ? (
         <div className="grid gap-1.5 text-xs">
           {showPool ? (
             <div className="grid gap-2 rounded-lg border border-border/60 px-2 py-2">
@@ -772,7 +843,7 @@ function LimitMatrixView({
                 <h3 className="py-1 font-medium">
                   <LimitAccountHeading account={account} />
                 </h3>
-                {account.limits.resetCredits ? (
+                {hasCredits(account) ? (
                   <CreditsSlot accountKey={account.key} register={registerCreditsSlot} />
                 ) : null}
               </div>
@@ -793,7 +864,7 @@ function LimitMatrixView({
             </article>
           ))}
         </div>
-      ) : (
+      ) : showLayout ? (
         <div className="min-w-0 rounded-lg border border-border/60">
           <Table aria-labelledby={labelledBy}>
             <TableHeader>
@@ -845,7 +916,7 @@ function LimitMatrixView({
                   ))}
                   {showsCredits ? (
                     <TableCell density="compact" className="whitespace-normal">
-                      {account.limits.resetCredits ? (
+                      {hasCredits(account) ? (
                         <CreditsSlot accountKey={account.key} register={registerCreditsSlot} />
                       ) : (
                         <NotReported />
@@ -857,7 +928,7 @@ function LimitMatrixView({
             </TableBody>
           </Table>
         </div>
-      )}
+      ) : null}
       {rows.map(({ account }) => (
         <LimitCreditsCell
           key={account.key}
@@ -865,6 +936,8 @@ function LimitMatrixView({
           now={now}
           compact={compact}
           slot={creditsSlots.get(account.key)}
+          labelledBy={labelledBy}
+          registerActivity={registerActivity}
         />
       ))}
       {columns.map((column) =>
@@ -978,6 +1051,7 @@ function ProviderSection({
         <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
           <h2
             id={headingId}
+            tabIndex={-1}
             className="flex items-center gap-2 text-sm font-medium text-foreground"
           >
             <ProviderInstanceIcon
@@ -1031,6 +1105,13 @@ export function UsageLimitsPooled({
   const [compact, setCompact] = useState<boolean | null>(null);
   const [segmentPopover] = useState(() => PopoverCreateHandle<SegmentPayload>());
   const segmentPopoverActions = useRef<PopoverPrimitive.Root.Actions | null>(null);
+  const pendingCreditFocus = useRef<CreditFocus | null>(null);
+  const takeCreditFocus = useStableCallback((ownerId: string) => {
+    const focus = pendingCreditFocus.current;
+    if (focus?.ownerId !== ownerId) return null;
+    pendingCreditFocus.current = null;
+    return focus;
+  });
   const observeLayout = useStableCallback((probe: HTMLSpanElement) => {
     let compactLayout = probe.offsetWidth > 0;
     setCompact(compactLayout);
@@ -1038,6 +1119,13 @@ export function UsageLimitsPooled({
       const narrow = probe.offsetWidth > 0;
       if (narrow === compactLayout) return;
       compactLayout = narrow;
+      const active = probe.ownerDocument.activeElement;
+      const ownerId = active?.closest<HTMLElement>("[data-credit-focus-owner]")?.dataset
+        .creditFocusOwner;
+      pendingCreditFocus.current =
+        ownerId && active instanceof HTMLElement && probe.parentElement?.contains(active)
+          ? { ownerId, choiceKey: active.dataset.creditChoice }
+          : null;
       segmentPopover.close();
       segmentPopoverActions.current?.unmount();
       setCompact(narrow);
@@ -1098,22 +1186,24 @@ export function UsageLimitsPooled({
           ))}
         </section>
       ))}
-      <SegmentPopoverContext value={segmentPopover}>
-        {sections.map((section) => (
-          <Fragment key={section.driver}>
-            <ProviderSection
-              compact={compact}
-              driver={section.driver}
-              matrix={section.matrix}
-              external={externalLinks.filter((link) => link.driver === section.driver)}
-              now={now}
-              failover={failover}
-              showEnvironment={presentations.size > 1}
-              environments={environments}
-            />
-          </Fragment>
-        ))}
-      </SegmentPopoverContext>
+      <TakeCreditFocusContext value={takeCreditFocus}>
+        <SegmentPopoverContext value={segmentPopover}>
+          {sections.map((section) => (
+            <Fragment key={section.driver}>
+              <ProviderSection
+                compact={compact}
+                driver={section.driver}
+                matrix={section.matrix}
+                external={externalLinks.filter((link) => link.driver === section.driver)}
+                now={now}
+                failover={failover}
+                showEnvironment={presentations.size > 1}
+                environments={environments}
+              />
+            </Fragment>
+          ))}
+        </SegmentPopoverContext>
+      </TakeCreditFocusContext>
       <Popover handle={segmentPopover} actionsRef={segmentPopoverActions}>
         {({ payload }) =>
           payload ? (

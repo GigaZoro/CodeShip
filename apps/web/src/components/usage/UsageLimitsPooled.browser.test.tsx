@@ -401,10 +401,10 @@ function expectEachCreditStatedOnce() {
 }
 
 /** The seeded view on the page's own canvas colour, which contrast is judged against. */
-function MatrixLimits() {
+function MatrixLimits({ presentations = matrixReadings() } = {}) {
   return (
     <div className="bg-background text-foreground">
-      <UsageLimitsPooled presentations={matrixReadings()} now={Date.parse(checkedAt)} />
+      <UsageLimitsPooled presentations={presentations} now={Date.parse(checkedAt)} />
     </div>
   );
 }
@@ -580,6 +580,91 @@ describe("UsageLimitsPooled table", () => {
 });
 
 describe("UsageLimitsPooled layout", () => {
+  it.each(["focused control", "confirmation"])(
+    "returns keyboard focus to the same credit after resizing with a %s",
+    async (startingPoint) => {
+      await page.viewport(1280, 800);
+      const container = document.createElement("div");
+      container.style.width = "1100px";
+      await using screen = await render(<MatrixLimits />, { container });
+      const firstAction = screen.getByRole("button", { name: "Use: Alpha codex, Weekly reset" });
+      const action = screen.getByRole("button", { name: "Use: Alpha codex, Monthly reset" });
+      (firstAction.element() as HTMLElement).focus();
+      await userEvent.keyboard("{Tab}");
+      await expect.element(action).toHaveFocus();
+      const wideButton = action.element();
+
+      const dialog = page.getByRole("alertdialog", { name: "Use a reset credit?" });
+      if (startingPoint === "confirmation") {
+        await userEvent.keyboard("{Enter}");
+        await expect.element(dialog).toBeVisible();
+        await vi.waitFor(() =>
+          expect(dialog.element().contains(document.activeElement)).toBe(true),
+        );
+      }
+      container.style.width = "360px";
+      await vi.waitFor(() => expect(wideButton.isConnected).toBe(false));
+      expect(container.querySelector("article")).not.toBeNull();
+
+      if (startingPoint === "confirmation") {
+        await expect.element(dialog).toBeVisible();
+        expect(dialog.element().contains(document.activeElement)).toBe(true);
+        await userEvent.keyboard("{Escape}");
+        await vi.waitFor(() => expect(dialog.query()?.hasAttribute("data-open")).not.toBe(true));
+      }
+      const compactAction = screen
+        .getByRole("article", { name: "Alpha codex" })
+        .getByRole("button", { name: "Use: Alpha codex, Monthly reset" });
+      await vi.waitFor(() => {
+        expect(document.activeElement?.isConnected).toBe(true);
+        expect(document.activeElement).toBe(compactAction.query());
+      });
+    },
+  );
+
+  it.each([360, 1280])(
+    "shows one redemption outcome after missing credits refresh at %ipx",
+    async (width) => {
+      await page.viewport(width, 800);
+      const outcome = { _tag: "Success", value: { outcome: "reset" } } as const;
+      const pending = Promise.withResolvers<typeof outcome>();
+      const started = Promise.withResolvers<void>();
+      consumeResetCredit.mockReset().mockImplementation(() => {
+        started.resolve();
+        return pending.promise;
+      });
+      const desk = EnvironmentId.make("desk");
+      const readings = matrixReadings().get(desk)!;
+      const provider = readings.serverConfig.providers[0]!;
+      const presentations = new Map([
+        [desk, { ...readings, serverConfig: { providers: [provider] } }],
+      ]);
+      await using screen = await render(<MatrixLimits presentations={presentations} />);
+      if (width === 360) await screen.getByText("Reset credits", { exact: true }).click();
+      await screen.getByRole("button", { name: "Use: Alpha codex, Weekly reset" }).click();
+      await page.getByRole("alertdialog").getByRole("button", { name: "Use credit" }).click();
+      await started.promise;
+
+      const refreshed = {
+        ...provider,
+        usageLimits: { checkedAt, windows: provider.usageLimits!.windows },
+      };
+      await screen.rerender(
+        <MatrixLimits
+          presentations={
+            new Map([[desk, { ...readings, serverConfig: { providers: [refreshed] } }]])
+          }
+        />,
+      );
+      await act(() => pending.resolve(outcome));
+
+      const status = screen.getByRole("status").filter({ hasText: "Reset applied." });
+      expect(status.elements()).toHaveLength(1);
+      await expect.element(status).toBeVisible();
+      expect(consumeResetCredit).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it("keeps a pending redemption and one outcome across layout changes", async () => {
     await page.viewport(1280, 800);
     const container = document.createElement("div");
@@ -610,7 +695,7 @@ describe("UsageLimitsPooled layout", () => {
     const account = screen.getByRole("article", { name: "Alpha codex" });
     await expect.element(account).toBeVisible();
     const credits = account.getByText("Reset credits", { exact: true });
-    if (!credits.element().closest("details")?.open) await credits.click();
+    expect(credits.element().closest("details")?.open).toBe(true);
     await expect.element(action).toBeDisabled();
     await act(() => pending.resolve(outcome));
 
