@@ -169,7 +169,8 @@ const setThreadIntent = Effect.fn("mcp.setThreadIntent")(function* (input: {
     admission: yield* Effect.serviceOption(RepoConcurrencyAdmission.RepoConcurrencyAdmission),
     projections: yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2),
     projectId: thread.projectId,
-    checkoutPath: thread.worktreePath,
+    // Admitted where the chat is counted: its worktree, or the repositories its commands run in.
+    wakeThreadId: thread.id,
     caller,
     runId: caller?.activeRunId ?? null,
     use: () => apply,

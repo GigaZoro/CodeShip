@@ -798,10 +798,10 @@ const make = Effect.gen(function* () {
         }),
     );
   /**
-   * One start of each request at a time until it has recorded its task: a concurrent retry then
-   * finds that task and gets it back, instead of asking again for the repository slot the first
-   * start took. Only a retry of the same request waits on it, and not through the launch, so a
-   * retry can still find and cancel a command whose launch is held. Gives back its early release.
+   * One start of each chat at a time until it has recorded its task: a concurrent retry then finds
+   * that task and gets it back, and a chat's next command sees where the last one runs before it
+   * asks for a repository slot. Not held through the launch, so a retry can still find and cancel
+   * a command whose launch is held. Gives back its early release.
    */
   const requestLocks = new Map<string, { readonly lock: Semaphore.Semaphore; refs: number }>();
   const holdRequestLock = Effect.fnUntraced(function* (key: string) {
@@ -2983,7 +2983,7 @@ const make = Effect.gen(function* () {
           }),
         );
       };
-      const releaseRequest = yield* holdRequestLock(logPath);
+      const releaseRequest = yield* holdRequestLock(scope.thread.threadId);
       const recordedTask =
         parent.subagents.find((task) => task.command?.logPath === logPath) ??
         // Read again: a concurrent first start may have recorded it while this one waited.
@@ -3270,10 +3270,16 @@ const make = Effect.gen(function* () {
     )
       return undefined;
     // Only this chat's own commands say where it works; units follow where chats live.
-    const repositories = MachinePlacement.makeSlotRepositoryResolver(
-      slotRepositoryDeps,
-      yield* projections.getThreadOpenCommandTasks(threadId).pipe(Effect.orElseSucceed(() => [])),
+    const [open, turnCommands] = yield* Effect.all(
+      [
+        projections.getThreadOpenCommandTasks(threadId).pipe(Effect.orElseSucceed(() => [])),
+        projections.getTurnCommandCheckouts(threadId).pipe(Effect.orElseSucceed(() => [])),
+      ],
+      { concurrency: "unbounded" },
     );
+    const repositories = MachinePlacement.makeSlotRepositoryResolver(slotRepositoryDeps, open, {
+      turnCommands,
+    });
     const refusal = yield* MachinePlacement.landingTurnRefusal(
       thread,
       command,

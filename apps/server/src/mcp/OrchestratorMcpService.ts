@@ -5824,8 +5824,11 @@ const make = Effect.gen(function* () {
                   ...(explicitEnvironmentId === undefined
                     ? { delegatingThreadId: parent.thread.id }
                     : {}),
-                  // A local child of this project works in its parent's checkout.
-                  ...(foreignProjectId === undefined && explicitEnvironmentId === undefined
+                  // A local shared child of this project works in its parent's checkout; an
+                  // isolated one gets a worktree of the project's own repository.
+                  ...(foreignProjectId === undefined &&
+                  explicitEnvironmentId === undefined &&
+                  input.isolation !== "worktree"
                     ? { checkoutPath: parent.thread.worktreePath }
                     : {}),
                   caller: parent.thread,

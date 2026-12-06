@@ -734,6 +734,8 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
     readonly tags?: ReadonlyArray<string>;
     readonly turning?: boolean;
     readonly commands?: ReadonlyArray<{ readonly command: string; readonly cwd: string }>;
+    /** Checkouts of its active run's commands, ended or not. */
+    readonly turnCommands?: ReadonlyArray<string>;
   }
 
   const read = (input: {
@@ -789,6 +791,12 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
       projections: Option.some({
         getActiveTurnWorkspaces: () => Effect.succeed(activeWorkspaces),
         getOpenCommandTasks: Effect.succeed(openCommands),
+        getTurnCommandCheckouts: () =>
+          Effect.succeed(
+            input.threads.flatMap((fixture) =>
+              (fixture.turnCommands ?? []).map((cwd) => ({ threadId: idOf(fixture.name), cwd })),
+            ),
+          ),
         getRepoCapacityWorktrees: () => Effect.succeed([]),
         getThreadsAwaitingLanding: Effect.succeed((input.awaitingLanding ?? []).map(idOf)),
         getThread: (threadId) => {
@@ -1022,6 +1030,44 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
     }),
   );
 
+  it.effect("keeps a root chat counted where its turn's commands ran after they end", () =>
+    Effect.gen(function* () {
+      const { capacity } = yield* read({
+        threads: [{ name: "root-checked-agent-config", turnCommands: ["/checkouts/agent-config"] }],
+      });
+      assert.deepEqual(capacity.activeImplementationThreadsByRepo, {
+        "dev.azure.com/acme/agent-config": 1,
+      });
+    }),
+  );
+
+  it.effect("counts a root chat's finished change under the repository it lands in", () =>
+    Effect.gen(function* () {
+      const { capacity } = yield* read({
+        threads: [
+          {
+            name: "root-lands-agent-config",
+            commands: [
+              { command: LAND, cwd: "/checkouts/agent-config" },
+              { command: "vp run check:changed", cwd: "/wt/other-check" },
+            ],
+          },
+        ],
+      });
+      assert.deepEqual(capacity.finishedChangesByRepo, { "dev.azure.com/acme/agent-config": 1 });
+    }),
+  );
+
+  it.effect("counts a passive chat switching to implementation as the seat it will take", () =>
+    Effect.gen(function* () {
+      const { wakeSlots } = yield* read({
+        threads: [{ name: "general-switching", tags: ["delegate:general"] }],
+        wake: "general-switching",
+      });
+      assert.equal(wakeSlots, 1);
+    }),
+  );
+
   it.effect("counts a root chat under every repository it works in", () =>
     Effect.gen(function* () {
       const { capacity } = yield* read({
@@ -1061,10 +1107,12 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
         relationshipToParent: input.parent === undefined ? null : "subagent",
       },
     }) as unknown as MachinePlacement.SlotThread;
+  // Open commands are this turn's unless the test names the turn's apart.
   const moveOf = (
     thread: MachinePlacement.SlotThread,
     cwd: string,
     open: ReadonlyArray<{ readonly command: string; readonly cwd: string }> = [],
+    turn: ReadonlyArray<string> = open.map((command) => command.cwd),
   ) =>
     MachinePlacement.commandSlotMove(
       thread,
@@ -1077,6 +1125,7 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
           threadClosed: null,
           processFinished: false,
         })),
+        { turnCommands: turn.map((checkout) => ({ threadId: thread.id, cwd: checkout })) },
       ),
     );
 
@@ -1115,6 +1164,30 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
         yield* moveOf(root, "/checkouts/codeship-fork-only", [
           { command: "npm test", cwd: "/wt/codeship-upstream" },
         ]),
+      );
+    }),
+  );
+
+  it.effect("keeps a root chat's turn in a repository after its command there ends", () =>
+    Effect.gen(function* () {
+      const root = slotThread("root-turn-sticky");
+      assert.isUndefined(
+        yield* moveOf(root, "/checkouts/agent-config/tools", [], ["/checkouts/agent-config"]),
+      );
+      assert.equal(
+        yield* moveOf(root, `/workspace/${PARENT_PROJECT_ID}`, [], ["/checkouts/agent-config"]),
+        `/workspace/${PARENT_PROJECT_ID}`,
+      );
+    }),
+  );
+
+  it.effect("needs room again where only an earlier turn's command still runs", () =>
+    Effect.gen(function* () {
+      const root = slotThread("root-earlier-turn");
+      const earlier = [{ command: "npm test", cwd: "/checkouts/agent-config" }];
+      assert.equal(
+        yield* moveOf(root, "/checkouts/agent-config", earlier, []),
+        "/checkouts/agent-config",
       );
     }),
   );

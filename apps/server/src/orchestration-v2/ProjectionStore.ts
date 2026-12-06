@@ -293,6 +293,11 @@ export interface ProjectionOpenCommandTask {
   readonly processFinished?: boolean;
 }
 
+export interface ProjectionTurnCommandCheckout {
+  readonly threadId: ThreadId;
+  readonly cwd: string;
+}
+
 /** The latest run of a thread that a lost connection stopped, as network recovery reads it. */
 export interface ProjectionNetworkRecoveryCandidate {
   readonly threadId: ThreadId;
@@ -1057,6 +1062,10 @@ export interface ProjectionStoreV2Shape {
   readonly getThreadOpenCommandTasks: (
     threadId: ThreadId,
   ) => Effect.Effect<ReadonlyArray<ProjectionOpenCommandTask>, ProjectionStoreV2Error>;
+  /** Where each command a thread's active run started runs, finished or not; one thread's alone when given. */
+  readonly getTurnCommandCheckouts: (
+    threadId?: ThreadId,
+  ) => Effect.Effect<ReadonlyArray<ProjectionTurnCommandCheckout>, ProjectionStoreV2Error>;
   readonly getTurnStartContext: (
     threadId: ThreadId,
     runId: RunId,
@@ -11269,6 +11278,27 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
       );
 
+    const getTurnCommandCheckouts: ProjectionStoreV2Shape["getTurnCommandCheckouts"] = (threadId) =>
+      sql<{ readonly thread_id: string; readonly cwd: string }>`
+        SELECT DISTINCT task.thread_id, json_extract(task.payload_json, '$.command.cwd') AS cwd
+        FROM orchestration_v2_projection_threads AS thread
+        JOIN orchestration_v2_projection_runs AS run
+          ON run.thread_id = thread.thread_id
+          AND run.status IN ('preparing', 'starting', 'running', 'waiting')
+        JOIN orchestration_v2_projection_subagents AS task
+          ON task.thread_id = run.thread_id AND task.run_id = run.run_id
+        WHERE thread.deleted_at IS NULL
+          AND task.origin = 'app_owned'
+          AND task.child_thread_id IS NULL
+          AND json_type(task.payload_json, '$.command') = 'object'
+          ${threadId === undefined ? sql`` : sql`AND thread.thread_id = ${threadId}`}
+      `.pipe(
+        Effect.map((rows) =>
+          rows.map((row) => ({ threadId: ThreadId.make(row.thread_id), cwd: row.cwd })),
+        ),
+        Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
+      );
+
     const getThreadsWithPullRequests: ProjectionStoreV2Shape["getThreadsWithPullRequests"] =
       Effect.fn("ProjectionStore.getThreadsWithPullRequests")(
         function* (threadId, options) {
@@ -12436,6 +12466,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getOpenCommandTasks: readOpenCommandTasks(undefined).pipe(NodeSqliteClient.readOnly),
       getThreadOpenCommandTasks: (threadId) =>
         readOpenCommandTasks(threadId).pipe(NodeSqliteClient.readOnly),
+      getTurnCommandCheckouts: (threadId) =>
+        getTurnCommandCheckouts(threadId).pipe(NodeSqliteClient.readOnly),
       getThreadProjection: readOnReader(getThreadProjection),
       getTurnStartContext: readOnReader(getTurnStartContext),
       getTurnStartHistory: readOnReader(getTurnStartHistory),

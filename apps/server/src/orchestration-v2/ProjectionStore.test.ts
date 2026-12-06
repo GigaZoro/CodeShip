@@ -2517,11 +2517,14 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
     origin: "app_owned" | "provider_native",
     status: "running" | "completed",
     command?: string,
+    turn:
+      | { readonly runId: RunId; readonly cwd: string; readonly key: string }
+      | undefined = undefined,
   ) => {
     const threadId = ThreadId.make(id);
-    const nodeId = NodeId.make(`node:${id}:task`);
+    const nodeId = NodeId.make(`node:${id}:task${turn === undefined ? "" : `:${turn.key}`}`);
     return store.apply({
-      id: EventId.make(`event:${id}:task`),
+      id: EventId.make(`event:${id}:task${turn === undefined ? "" : `:${turn.key}`}`),
       type: "subagent.updated",
       threadId,
       nodeId,
@@ -2531,7 +2534,7 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
       payload: {
         id: nodeId,
         threadId,
-        runId: null,
+        runId: turn?.runId ?? null,
         parentNodeId: NodeId.make(`node:${id}:parent`),
         origin,
         createdBy: "agent",
@@ -2542,7 +2545,12 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
         ...(command === undefined
           ? {}
           : {
-              command: { command, cwd: "/worktrees/commands", logPath: "/logs", timeoutMinutes: 1 },
+              command: {
+                command,
+                cwd: turn?.cwd ?? "/worktrees/commands",
+                logPath: "/logs",
+                timeoutMinutes: 1,
+              },
             }),
         nativeTaskRef: null,
         prompt: "Do the work",
@@ -2586,6 +2594,34 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
       .pipe(Effect.map((tasks) => tasks.map((task) => task.taskId)));
   assert.deepEqual(yield* commandsOf("wake:command"), ["node:wake:command:task"]);
   assert.deepEqual(yield* commandsOf("wake:task-open"), []);
+
+  // A turn keeps the checkouts its commands ran in, ended or not, until the run itself ends.
+  yield* create("turn:commands", { worktreePath: null });
+  yield* addRun("turn:commands", 1, "completed");
+  yield* addRun("turn:commands", 2, "running");
+  const turnRun = (ordinal: number) => RunId.make(`run:turn:commands:${ordinal}`);
+  yield* addTask("turn:commands", "app_owned", "completed", "npm test", {
+    runId: turnRun(1),
+    cwd: "/checkouts/earlier-turn",
+    key: "earlier",
+  });
+  yield* addTask("turn:commands", "app_owned", "completed", "npm test", {
+    runId: turnRun(2),
+    cwd: "/checkouts/ended",
+    key: "ended",
+  });
+  yield* addTask("turn:commands", "app_owned", "running", "vp run check:changed", {
+    runId: turnRun(2),
+    cwd: "/checkouts/running",
+    key: "running",
+  });
+  assert.deepEqual(
+    (yield* store.getTurnCommandCheckouts(ThreadId.make("turn:commands")))
+      .map((checkout) => checkout.cwd)
+      .toSorted(),
+    ["/checkouts/ended", "/checkouts/running"],
+  );
+  assert.deepEqual(yield* store.getTurnCommandCheckouts(ThreadId.make("wake:task-open")), []);
 
   const addProviderThread = (id: string, providerThreadId: ProviderThreadId, working: boolean) =>
     store.apply({

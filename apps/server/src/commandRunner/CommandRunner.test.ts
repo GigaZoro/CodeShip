@@ -1811,6 +1811,66 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
     }),
   );
 
+  it.effect("checks a chat's next command only after its first one there is recorded", () =>
+    Effect.gen(function* () {
+      const chat = yield* seedLiveParent({
+        name: "command-root-twice-in-other",
+        driver,
+        modelSelection,
+      });
+      const otherCheckout = NodeFS.realpathSync(
+        NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-other-checkout-")),
+      );
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => NodeFS.rmSync(otherCheckout, { recursive: true, force: true })),
+      );
+      let checks = 0;
+      const otherRepository = Layer.mergeAll(
+        RepoConcurrencyAdmission.layerTest(() =>
+          Effect.sync(() => {
+            checks += 1;
+            return {
+              allowed: true,
+              activeCount: 0,
+              requestedCount: 1,
+              limit: 1,
+              repoKey: "github.com/acme/other",
+              breakdown: [],
+            };
+          }),
+        ),
+        Layer.mock(ProjectEnrichmentService.ProjectEnrichmentService)({
+          readRepositoryIdentity: (path) =>
+            Effect.succeed(
+              path === otherCheckout
+                ? {
+                    canonicalKey: "github.com/acme/other",
+                    locator: {
+                      source: "git-remote" as const,
+                      remoteName: "origin",
+                      remoteUrl: "https://github.com/acme/other.git",
+                    },
+                  }
+                : null,
+            ),
+        }),
+      );
+      const start = (clientRequestId: string) => (runner: CommandRunner.CommandRunner["Service"]) =>
+        runner.run(callerOf(chat.threadId), {
+          command: "true",
+          cwd: otherCheckout,
+          clientRequestId,
+        });
+      yield* withServer((runner) =>
+        Effect.all([start("twice-in-other-1")(runner), start("twice-in-other-2")(runner)], {
+          concurrency: "unbounded",
+        }).pipe(Effect.tap(() => nextWake(chat.threadId))),
+      ).pipe(Effect.provide(otherRepository));
+
+      assert.equal(checks, 1);
+    }),
+  );
+
   describe.skipIf(isWindowsHost)("POSIX shell and process groups", () => {
     it.effect("starts heavy checks at the machine policy's lower priority", () =>
       Effect.gen(function* () {

@@ -2121,7 +2121,10 @@ it.effect(
   "t3_thread_configure switches intent by tag, and leaving a passive intent takes a repository slot",
   () => {
     const commands: Array<unknown> = [];
-    const checkoutPaths: Array<string | null | undefined> = [];
+    const admitted: Array<{
+      wakeThreadId: ThreadId | undefined;
+      checkoutPath: string | null | undefined;
+    }> = [];
     let full = true;
     const threadRecord = (id: string, extra: Record<string, unknown>) => ({
       thread: {
@@ -2179,7 +2182,7 @@ it.effect(
       ]);
       commands.length = 0;
 
-      // A general delegate holds no slot until it implements, and then in its own worktree's repository.
+      // A general delegate holds no slot until it implements, and then where it is counted as woken.
       expect(yield* configure("general-thread")).toMatchObject({
         structuredContent: { intent: "implementation" },
       });
@@ -2193,16 +2196,19 @@ it.effect(
       expect(commands).toMatchObject([
         { type: "thread.tag.set", tag: "Delegate:General", tagged: false },
       ]);
-      expect(checkoutPaths.slice(-2)).toEqual(["/worktrees/general", "/worktrees/general"]);
+      expect(admitted.slice(-2)).toEqual([
+        { wakeThreadId: "general-thread", checkoutPath: undefined },
+        { wakeThreadId: "general-thread", checkoutPath: undefined },
+      ]);
     }).pipe(
       Effect.provide(
         layerThreadToolkit.pipe(
           Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
           Layer.provide(NodeCrypto.layer),
           Layer.provide(
-            RepoConcurrencyAdmission.layerTest(({ requestedCount, checkoutPath }) =>
+            RepoConcurrencyAdmission.layerTest(({ requestedCount, wakeThreadId, checkoutPath }) =>
               Effect.sync(() => {
-                checkoutPaths.push(checkoutPath);
+                admitted.push({ wakeThreadId, checkoutPath });
                 return {
                   allowed: !full,
                   activeCount: full ? 4 : 0,

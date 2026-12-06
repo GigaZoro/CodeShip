@@ -24,6 +24,7 @@ import {
   type ActiveTurnWorkspace,
   type ProjectionOpenCommandTask,
   ProjectionStoreThreadNotFoundError,
+  type ProjectionTurnCommandCheckout,
   ProjectionStoreV2,
 } from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.ts";
@@ -69,6 +70,16 @@ const FORK_ONLY_IDENTITY: RepositoryIdentity = {
     source: "git-remote",
     remoteName: "origin",
     remoteUrl: "https://github.com/gigazoro/codeship.git",
+  },
+};
+
+// A clone of upstream with no fork remote: the same group again, the other key only.
+const UPSTREAM_ONLY_IDENTITY: RepositoryIdentity = {
+  canonicalKey: "github.com/pingdotgg/t3code",
+  locator: {
+    source: "git-remote",
+    remoteName: "origin",
+    remoteUrl: "https://github.com/pingdotgg/t3code.git",
   },
 };
 
@@ -131,6 +142,7 @@ function makeAdmissionDependencies(input: {
   readonly activeWorkspaces?: ReadonlyArray<ActiveTurnWorkspace>;
   readonly afterActiveTurnWorkspaces?: Effect.Effect<void>;
   readonly openCommands?: ReadonlyArray<ProjectionOpenCommandTask>;
+  readonly turnCommands?: ReadonlyArray<ProjectionTurnCommandCheckout>;
   readonly worktrees?: Effect.Success<
     ReturnType<ProjectionStoreV2["Service"]["getRepoCapacityWorktrees"]>
   >;
@@ -173,11 +185,13 @@ function makeAdmissionDependencies(input: {
             ? OTHER_REPO_IDENTITY
             : path.startsWith("/wt/fork-only")
               ? FORK_ONLY_IDENTITY
-              : path.startsWith("/wt/codeship") || path === `/workspace/${TARGET_PROJECT_ID}`
-                ? REPO_IDENTITY
-                : path === `/workspace/${OTHER_PROJECT_ID}`
-                  ? OTHER_REPO_IDENTITY
-                  : null,
+              : path.startsWith("/wt/upstream-only")
+                ? UPSTREAM_ONLY_IDENTITY
+                : path.startsWith("/wt/codeship") || path === `/workspace/${TARGET_PROJECT_ID}`
+                  ? REPO_IDENTITY
+                  : path === `/workspace/${OTHER_PROJECT_ID}`
+                    ? OTHER_REPO_IDENTITY
+                    : null,
         ),
     }),
     Layer.mock(ProjectionStoreV2)({
@@ -187,6 +201,16 @@ function makeAdmissionDependencies(input: {
           return (input.afterActiveTurnWorkspaces ?? Effect.void).pipe(Effect.as(snapshot));
         }),
       getOpenCommandTasks: Effect.succeed(input.openCommands ?? []),
+      getThreadOpenCommandTasks: (threadId) =>
+        Effect.succeed(
+          (input.openCommands ?? []).filter((task) => task.parentThreadId === threadId),
+        ),
+      getTurnCommandCheckouts: (threadId) =>
+        Effect.succeed(
+          (input.turnCommands ?? []).filter(
+            (checkout) => threadId === undefined || checkout.threadId === threadId,
+          ),
+        ),
       getRepoCapacityWorktrees: () => Effect.succeed(input.worktrees ?? []),
       getThreadsAwaitingLanding: Effect.succeed(input.awaitingLanding ?? []),
       hasDrainSender: (threadIds) =>
@@ -218,6 +242,7 @@ function makeAdmissionLayer(input: {
   readonly activeWorkspaces?: ReadonlyArray<ActiveTurnWorkspace>;
   readonly afterActiveTurnWorkspaces?: Effect.Effect<void>;
   readonly openCommands?: ReadonlyArray<ProjectionOpenCommandTask>;
+  readonly turnCommands?: ReadonlyArray<ProjectionTurnCommandCheckout>;
   readonly worktrees?: Effect.Success<
     ReturnType<ProjectionStoreV2["Service"]["getRepoCapacityWorktrees"]>
   >;
@@ -2559,6 +2584,80 @@ describe("RepoConcurrencyAdmission checks the repository the work runs in", () =
       assert.isFalse(full.allowed);
       assert.equal(full.repoKey, "github.com/gigazoro/other-repo");
       assert.isTrue(free.allowed);
+    }),
+  );
+
+  it.effect(
+    "checks a chat at its project's root woken without a checkout where its turn works",
+    () =>
+      Effect.gen(function* () {
+        const busy = thread("other-busy", { projectId: OTHER_PROJECT_ID });
+        const [rootId, root] = thread("codeship-root-checks-other");
+        const decision = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission.use((admission) =>
+          admission.check({ projectId: TARGET_PROJECT_ID, wakeThreadId: rootId }),
+        ).pipe(
+          Effect.provide(
+            makeAdmissionLayer({
+              threads: new Map([busy, [rootId, root]]),
+              activeWorkspaces: turning([busy]),
+              turnCommands: [{ threadId: rootId, cwd: "/wt/other-check" }],
+              options: { limit: 1 },
+            }),
+          ),
+        );
+        assert.isFalse(decision.allowed);
+        assert.equal(decision.repoKey, "github.com/gigazoro/other-repo");
+      }),
+  );
+
+  it.effect("counts each start in flight once under every key of its repository", () =>
+    Effect.gen(function* () {
+      const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+      const at = (checkoutPath: string) => ({ projectId: TARGET_PROJECT_ID, checkoutPath });
+      const forkOnly = yield* admission.withReservation(at("/wt/fork-only-a"), () =>
+        admission.withReservation(at("/wt/upstream-only-b"), () =>
+          admission.check(at("/wt/codeship-c")),
+        ),
+      );
+      assert.isTrue(forkOnly.admitted && forkOnly.value.admitted);
+      if (forkOnly.admitted && forkOnly.value.admitted)
+        assert.equal(forkOnly.value.value.activeCount, 2);
+    }).pipe(Effect.provide(makeAdmissionLayer({ options: { limit: 3 } }))),
+  );
+
+  it.effect("holds only the seats a wake adds while it starts in shadow mode", () =>
+    Effect.gen(function* () {
+      const lander = thread("shadow-lander");
+      const [landerId] = lander;
+      const moving = thread("shadow-moving-child", { parent: landerId });
+      const [movingId] = moving;
+      const records: Array<Record<string, unknown>> = [];
+      const layer = makeAdmissionLayer({
+        threads: new Map([lander, moving]),
+        activeWorkspaces: turning([lander]),
+      }).pipe(
+        Layer.provide(gateSettings("shadow", 4)),
+        Layer.provide(
+          Layer.succeed(AdmissionJournal.AdmissionJournal, {
+            recent: Effect.succeed([]),
+            record: (decision) =>
+              Effect.sync(() => void records.push(decision as Record<string, unknown>)),
+          }),
+        ),
+      );
+      const woken = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission.use((admission) =>
+        admission.withReservation(
+          {
+            projectId: TARGET_PROJECT_ID,
+            wakeThreadId: movingId,
+            checkoutPath: "/wt/other-move",
+            scheduledPurpose: "drain",
+          },
+          () => admission.check({ projectId: OTHER_PROJECT_ID }),
+        ),
+      ).pipe(Effect.provide(layer));
+      assert.isTrue(woken.admitted);
+      assert.equal(records.at(-1)?.occupied, 1);
     }),
   );
 
