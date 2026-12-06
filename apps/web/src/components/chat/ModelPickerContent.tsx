@@ -150,13 +150,11 @@ const AUTO_KEY = "auto";
 function adjacentModelPickerProvider(input: {
   entries: ReadonlyArray<ProviderInstanceEntry>;
   selectedInstanceId: ModelPickerTab;
-  showAuto: boolean;
   direction: 1 | -1;
   disabledInstanceIds: ReadonlySet<ProviderInstanceId> | undefined;
   selectableUnavailableInstanceIds: ReadonlySet<ProviderInstanceId> | undefined;
 }) {
   const providers: Array<ModelPickerTab> = [
-    ...(input.showAuto ? ["auto" as const] : []),
     "favorites",
     ...input.entries
       .filter(
@@ -277,18 +275,17 @@ function ModelPickerProviderNotices({
   );
 }
 
-/** With `auto` null, Auto mode is off and the note says how to turn it on. */
+/** What the chosen Auto does here, under Favorites while Auto is on. */
 function AutoModeNote(props: {
   auto: {
     readonly quotaAware?: boolean;
     readonly providerName: string;
     readonly coordinates: boolean;
     readonly switchesAccounts: boolean;
-  } | null;
-  onRequestClose: (() => void) | undefined;
+  };
+  onOpenSettings: () => void;
 }) {
-  const navigate = useNavigate();
-  if (props.auto?.quotaAware)
+  if (props.auto.quotaAware)
     return (
       <p className="shrink-0 border-t border-border/70 px-3 py-2 text-xs leading-snug text-muted-foreground">
         {t("Auto chooses a provider when work starts, using available allowance and reset times.")}
@@ -296,35 +293,24 @@ function AutoModeNote(props: {
     );
   return (
     <p className="shrink-0 border-t border-border/70 px-3 py-2 text-xs leading-snug text-muted-foreground">
-      {props.auto === null
-        ? t(
-            "Auto runs a coordinator model you choose. It hands routine work to cheaper models and checks the result.",
-          )
-        : [
-            props.auto.coordinates
-              ? t("Hands routine work to cheaper {provider} models and checks the result.", {
-                  provider: props.auto.providerName,
-                })
-              : null,
-            props.auto.switchesAccounts
-              ? t(
-                  "Starts on the first {provider} account with usage left and switches accounts at usage limits.",
-                  { provider: props.auto.providerName },
-                )
-              : t("Starts on the first {provider} account.", {
-                  provider: props.auto.providerName,
-                }),
-          ]
-            .filter((sentence) => sentence !== null)
-            .join(" ")}{" "}
-      <InlineButton
-        onClick={() => {
-          props.onRequestClose?.();
-          void navigate({ to: "/settings/providers", hash: "auto-mode" });
-        }}
-      >
-        {props.auto === null ? t("Turn on in Settings") : t("Change in Settings")}
-      </InlineButton>
+      {[
+        props.auto.coordinates
+          ? t("Hands routine work to cheaper {provider} models and checks the result.", {
+              provider: props.auto.providerName,
+            })
+          : null,
+        props.auto.switchesAccounts
+          ? t(
+              "Starts on the first {provider} account with usage left and switches accounts at usage limits.",
+              { provider: props.auto.providerName },
+            )
+          : t("Starts on the first {provider} account.", {
+              provider: props.auto.providerName,
+            }),
+      ]
+        .filter((sentence) => sentence !== null)
+        .join(" ")}{" "}
+      <InlineButton onClick={props.onOpenSettings}>{t("Change in Settings")}</InlineButton>
     </p>
   );
 }
@@ -425,7 +411,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
   onFocusEffort?: () => void;
   /** Closes the list column, inside the popup's fixed height. */
   listFooter?: ReactNode;
-  /** Auto, offered as its own rail tab: runs Auto's model from Settings on an account it picks. */
+  /** Auto, pinned first in Favorites: runs Auto's model from Settings on an account it picks. */
   auto?: {
     /** What Auto runs here, such as "Claude Opus 5.5 · Max". */
     readonly detail: string;
@@ -438,7 +424,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     readonly checked: boolean;
     readonly onSelect: () => void;
   };
-  /** Auto mode is off here: the Auto tab says how to turn it on instead of offering Auto. */
+  /** Auto mode is off here: its Favorites row opens Settings to turn it on instead of picking Auto. */
   autoSetup?: boolean;
 }) {
   const locale = getFormattingLocale() ?? "en";
@@ -453,6 +439,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     onRequestClose,
     onOpenProviderSetup,
   } = props;
+  const navigate = useNavigate();
   const [searchQuery, setSearchQuery] = useState("");
   const modelListRef = useRef<LegendListRef | null>(null);
   const pickerContentRef = useRef<HTMLDivElement>(null);
@@ -504,7 +491,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
       modelOptionsByInstance.get(props.activeInstanceId) ?? [],
     );
   const [selectedInstanceId, setSelectedInstanceId] = useState<ModelPickerTab>(() => {
-    if (props.auto?.checked) return "auto";
+    if (props.auto?.checked) return "favorites";
     // An unusable selection has no tab of its own; open where a working model can be picked.
     if (activeEntry === undefined || !isProviderInstancePickerVisible(activeEntry)) {
       if (favorites.length > 0) return "favorites";
@@ -544,10 +531,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
   const { scanning: workspaceModelsScanning } = useProviderWorkspaceSnapshotRefresh({
     environmentId: props.environmentId,
     gitCwd: props.workspaceCwd ?? null,
-    instanceId:
-      selectedInstanceId === "favorites" || selectedInstanceId === "auto"
-        ? undefined
-        : selectedInstanceId,
+    instanceId: selectedInstanceId === "favorites" ? undefined : selectedInstanceId,
     providers: instanceEntries.map((entry) => entry.snapshot),
     // Only the open tab's catalog matters here, whatever the skills setting shares.
     availability: "provider",
@@ -725,6 +709,21 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
   );
   const isLocked = lockedProvider !== null;
   const isSearching = searchQuery.trim().length > 0;
+  const offersAuto = props.auto !== undefined || props.autoSetup === true;
+  // Auto leads Favorites, and a search for its name finds it from any tab.
+  const showAutoRow =
+    offersAuto &&
+    (isSearching
+      ? t("Auto").toLocaleLowerCase(locale).startsWith(searchQuery.trim().toLocaleLowerCase(locale))
+      : selectedInstanceId === "favorites");
+  const openAutoSettings = () => {
+    onRequestClose?.();
+    void navigate({ to: "/settings/providers", hash: "auto-mode" });
+  };
+  const selectAuto = () => {
+    if (props.auto) props.auto.onSelect();
+    else openAutoSettings();
+  };
   // Fit the tallest tab so switching tabs never resizes the popup and moves the rail under the cursor.
   const tallestTabUnits = (() => {
     const unitsByTab = new Map<ModelPickerTab, number>();
@@ -735,6 +734,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
         previous === undefined ? ROW_UNITS : previous + ROW_SEPARATOR_UNITS + ROW_UNITS,
       );
     };
+    if (offersAuto) addRow("favorites");
     const tabsWithLegacyRow = new Set<ProviderInstanceId>();
     for (const model of flatModels) {
       if (!matchesLockedProvider(model)) continue;
@@ -821,7 +821,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
   })();
 
   const legacySection = (() => {
-    if (isSearching || selectedInstanceId === "favorites" || selectedInstanceId === "auto") {
+    if (isSearching || selectedInstanceId === "favorites") {
       return null;
     }
     const currentModels: ModelPickerItem[] = [];
@@ -845,8 +845,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
   // A provider whose models run on several backends, such as fx, lists each
   // backend as a collapsible heading. Search and Favorites stay flat.
   const subProviderSections = (() => {
-    if (isSearching || selectedInstanceId === "favorites" || selectedInstanceId === "auto")
-      return null;
+    if (isSearching || selectedInstanceId === "favorites") return null;
     const subProviders = subProvidersByInstance.get(selectedInstanceId);
     if (!subProviders) return null;
     const { ungrouped, groups } = groupModelsBySubProvider(
@@ -891,13 +890,10 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
   })();
 
   const selectedEntry =
-    selectedInstanceId === "favorites" || selectedInstanceId === "auto"
-      ? undefined
-      : entryByInstanceId.get(selectedInstanceId);
-  const offersAuto = props.auto !== undefined || props.autoSetup === true;
-  const showAutoTab = offersAuto && selectedInstanceId === "auto" && !isSearching;
+    selectedInstanceId === "favorites" ? undefined : entryByInstanceId.get(selectedInstanceId);
+  const showFavoritesTab = selectedInstanceId === "favorites" && !isSearching;
   const providerSetupEntries =
-    !isSearching && !showAutoTab && canOpenProviderSetup
+    !isSearching && canOpenProviderSetup
       ? instanceEntries.filter(
           (entry) =>
             matchesLockedProvider(entry) &&
@@ -934,7 +930,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     .slice(0, MODEL_PICKER_JUMP_KEYBINDING_COMMANDS.length)
     .map((model) => modelPickerModelKey(model.instanceId, model.slug));
   const allItemKeys = ((): string[] => [
-    ...(props.auto ? [AUTO_KEY] : []),
+    ...(offersAuto ? [AUTO_KEY] : []),
     ...flatModels.map((model) => modelPickerModelKey(model.instanceId, model.slug)),
     ...new Set(
       flatModels
@@ -948,7 +944,6 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     ),
   ])();
   const filteredItemKeys = ((): string[] => {
-    if (showAutoTab) return props.auto ? [AUTO_KEY] : [];
     const keyOf = (model: ModelPickerItem) => modelPickerModelKey(model.instanceId, model.slug);
     if (subProviderSections) {
       return [
@@ -959,7 +954,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
         ]),
       ];
     }
-    const modelKeys = visibleModels.map(keyOf);
+    const modelKeys = [...(showAutoRow ? [AUTO_KEY] : []), ...visibleModels.map(keyOf)];
     // The toggle trails the list, so expanding it reveals older models above it.
     return legacySection ? [...modelKeys, legacySection.key] : modelKeys;
   })();
@@ -1009,7 +1004,6 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
       const next = adjacentModelPickerProvider({
         entries: sidebarInstanceEntries,
         selectedInstanceId,
-        showAuto: offersAuto,
         direction: command === "modelPicker.nextProvider" ? 1 : -1,
         disabledInstanceIds: lockedDisabledInstanceIds,
         selectableUnavailableInstanceIds,
@@ -1017,11 +1011,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
       setSearchQuery("");
       handleSelectInstance(next);
       announce(
-        next === "favorites"
-          ? t("Favorites")
-          : next === "auto"
-            ? t("Auto")
-            : (entryByInstanceId.get(next)?.displayName ?? next),
+        next === "favorites" ? t("Favorites") : (entryByInstanceId.get(next)?.displayName ?? next),
         "model-picker",
       );
       return;
@@ -1076,7 +1066,6 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
             onSelectInstance={handleSelectInstance}
             onFocusSearch={focusSearchInput}
             instanceEntries={sidebarInstanceEntries}
-            showAuto={offersAuto}
             showFavorites
             {...(selectableUnavailableInstanceIds ? { selectableUnavailableInstanceIds } : {})}
             {...(lockedDisabledInstanceIds
@@ -1126,7 +1115,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
               return;
             }
             if (modelKey === AUTO_KEY) {
-              props.auto?.onSelect();
+              selectAuto();
               return;
             }
             const legacyInstanceId = parseModelPickerLegacySectionKey(modelKey);
@@ -1209,8 +1198,12 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                   e.stopPropagation();
                   // The column shows the selected model's effort, so a highlighted model is picked
                   // first; the owning popup then moves focus to that model's levels.
-                  if (highlightedModelKeyRef.current === AUTO_KEY && !props.auto?.checked) {
-                    props.auto?.onSelect();
+                  if (
+                    highlightedModelKeyRef.current === AUTO_KEY &&
+                    props.auto &&
+                    !props.auto.checked
+                  ) {
+                    props.auto.onSelect();
                     return;
                   }
                   const highlighted = highlightedModelKeyRef.current
@@ -1228,7 +1221,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                   e.preventDefault();
                   e.stopPropagation();
                   if (highlightedModelKeyRef.current === AUTO_KEY) {
-                    props.auto?.onSelect();
+                    selectAuto();
                     return;
                   }
                   const legacyInstanceId = parseModelPickerLegacySectionKey(
@@ -1259,7 +1252,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
               itemKeys={filteredItemKeys}
               extraData={modelListExtraData}
               renderItem={({ item: modelKey, index }) => {
-                if (modelKey === AUTO_KEY && props.auto) {
+                if (modelKey === AUTO_KEY) {
                   return (
                     <ComboboxItem
                       hideIndicator
@@ -1271,10 +1264,10 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                       <RouteIcon className="size-4 shrink-0" aria-hidden />
                       <span className="shrink-0 text-sm leading-snug">{t("Auto")}</span>
                       <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">
-                        {props.auto.detail}
+                        {props.auto ? props.auto.detail : t("Turn on in Settings")}
                       </span>
                       <CheckIcon
-                        className={cn("size-3.5 shrink-0", !props.auto.checked && "invisible")}
+                        className={cn("size-3.5 shrink-0", !props.auto?.checked && "invisible")}
                         aria-hidden="true"
                       />
                     </ComboboxItem>
@@ -1374,19 +1367,26 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
               setupEntries={providerSetupEntries}
               updateRequiredNotices={updateRequiredNotices}
               emptyLabel={
-                showAutoTab
-                  ? t("Auto mode is off")
-                  : selectedInstanceId === "favorites" && !isSearching
-                    ? t("No favorites yet")
-                    : workspaceModelsScanning
-                      ? t("Searching project models...")
-                      : t("No models found")
+                showFavoritesTab
+                  ? t("No favorites yet")
+                  : workspaceModelsScanning
+                    ? t("Searching project models...")
+                    : t("No models found")
               }
               onRequestClose={onRequestClose}
               onOpenProviderSetup={onOpenProviderSetup}
             />
-            {showAutoTab ? (
-              <AutoModeNote auto={props.auto ?? null} onRequestClose={onRequestClose} />
+            {/* Auto fills the list, so the empty state would never show. */}
+            {showFavoritesTab &&
+            showAutoRow &&
+            visibleModels.length === 0 &&
+            providerSetupEntries.length === 0 ? (
+              <p className="shrink-0 p-2 text-center text-sm text-muted-foreground">
+                {t("No favorites yet")}
+              </p>
+            ) : null}
+            {showFavoritesTab && props.auto?.checked ? (
+              <AutoModeNote auto={props.auto} onOpenSettings={openAutoSettings} />
             ) : null}
             {props.listFooter}
           </div>

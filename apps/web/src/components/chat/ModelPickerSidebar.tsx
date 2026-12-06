@@ -2,7 +2,7 @@ import { t } from "~/i18n";
 import { Toolbar } from "@base-ui/react/toolbar";
 import { type ProviderInstanceId } from "@t3tools/contracts";
 import { memo, type ReactNode, useLayoutEffect, useRef, useState } from "react";
-import { RouteIcon, StarIcon } from "lucide-react";
+import { StarIcon } from "lucide-react";
 import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { cn } from "~/lib/utils";
@@ -31,11 +31,11 @@ export function describeUnavailableInstance(entry: ProviderInstanceEntry): strin
 const PICKER_TOOLTIP_SIDE = "left" as const;
 const PICKER_TOOLTIP_SIDE_OFFSET = 8;
 
-/** A rail tab: Auto, Favorites, or one provider account. */
-export type ModelPickerTab = ProviderInstanceId | "favorites" | "auto";
+/** A rail tab: Favorites (with Auto pinned first) or one provider account. */
+export type ModelPickerTab = ProviderInstanceId | "favorites";
 
 function RailTab(props: {
-  tab: "favorites" | "auto";
+  tab: "favorites";
   label: string;
   selected: boolean;
   onSelect: () => void;
@@ -74,7 +74,6 @@ export const ModelPickerSidebar = memo(function ModelPickerSidebar(props: {
   onSelectInstance: (instanceId: ModelPickerTab) => void;
   onFocusSearch: () => void;
   instanceEntries: ReadonlyArray<ProviderInstanceEntry>;
-  showAuto?: boolean;
   showFavorites?: boolean;
   disabledInstanceIds?: ReadonlySet<ProviderInstanceId>;
   selectableUnavailableInstanceIds?: ReadonlySet<ProviderInstanceId>;
@@ -107,7 +106,6 @@ export const ModelPickerSidebar = memo(function ModelPickerSidebar(props: {
     props.instanceEntries,
     props.selectedInstanceId,
     showFavorites,
-    props.showAuto,
   ]);
 
   return (
@@ -134,16 +132,6 @@ export const ModelPickerSidebar = memo(function ModelPickerSidebar(props: {
               style={{ top: selectedIndicatorTop }}
             />
           ) : null}
-          {props.showAuto ? (
-            <RailTab
-              tab="auto"
-              label={t("Auto")}
-              selected={props.selectedInstanceId === "auto"}
-              onSelect={() => handleSelect("auto")}
-            >
-              <RouteIcon className="size-5 shrink-0" aria-hidden />
-            </RailTab>
-          ) : null}
           {showFavorites ? (
             <RailTab
               tab="favorites"
@@ -154,9 +142,7 @@ export const ModelPickerSidebar = memo(function ModelPickerSidebar(props: {
               <StarIcon className="size-5 fill-current shrink-0" aria-hidden />
             </RailTab>
           ) : null}
-          {props.showAuto || showFavorites ? (
-            <div className="border-b border-border/70" aria-hidden="true" />
-          ) : null}
+          {showFavorites ? <div className="border-b border-border/70" aria-hidden="true" /> : null}
 
           {props.instanceEntries.map((entry) => {
             const isUnavailable = !isProviderInstancePickerReady(entry);

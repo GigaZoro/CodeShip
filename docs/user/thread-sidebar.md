@@ -826,7 +826,7 @@ restart. It sends the message again when the agent did no work, and asks it to c
 otherwise. By hand, press **Resume** in an empty composer when the agent had started working,
 or send the message again when it had not.
 
-Choose **Auto** in the model picker to let the machine running a new thread choose its
+Choose **Auto**, the first row under **Favorites** in the model picker (or search for it), to let the machine running a new thread choose its
 provider, account, model and effort. You can also choose Auto as the default for new
 threads, for a scheduled task or for a delegated role. An agent can start a thread in
 Auto, as can `t3 thread start --auto`.

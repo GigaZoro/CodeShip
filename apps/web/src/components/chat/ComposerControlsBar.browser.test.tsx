@@ -10,7 +10,7 @@ import {
 } from "@t3tools/contracts";
 import { compileResolvedKeybindingsConfig } from "@t3tools/shared/keybindings";
 import { useState, type ComponentProps } from "react";
-import { expect, it } from "vite-plus/test";
+import { expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
@@ -257,6 +257,37 @@ it("keeps Auto's displayed model and effort in sync with its settings instead of
   await expect
     .element(page.getByRole("option", { name: /Auto Choose a provider automatically/ }))
     .toBeVisible();
+});
+
+it("offers Auto as the first Favorites row instead of a tab of its own", async () => {
+  const onProviderModelSelect = vi.fn();
+  await using screen = await render(
+    <Controls
+      selectedModelSelection={{ ...saved, autoAccount: false }}
+      onProviderModelSelect={onProviderModelSelect}
+    />,
+  );
+  await screen.getByRole("button", { name: /Claude sonnet/ }).click();
+  const rail = page.getByRole("toolbar", { name: "Providers" });
+  await expect.element(rail.getByRole("button", { name: "Favorites" })).toBeVisible();
+  await expect
+    .element(rail.getByRole("button", { name: "Auto", exact: true }))
+    .not.toBeInTheDocument();
+
+  await rail.getByRole("button", { name: "Favorites" }).click();
+  const options = page.getByRole("option");
+  await expect.element(options.first()).toHaveAccessibleName(/^Auto Claude opus · Extra High/);
+  await expect.element(page.getByText("No favorites yet")).toBeVisible();
+
+  await page.getByRole("combobox").fill("au");
+  await expect.element(options.first()).toHaveAccessibleName(/^Auto /);
+
+  await options.first().click();
+  expect(onProviderModelSelect).toHaveBeenCalledWith(
+    autoPick.instanceId,
+    autoPick.model,
+    expect.anything(),
+  );
 });
 
 const permissionOptions = runtimeModeOptions.map((mode) => resolveRuntimeModeOption(mode));

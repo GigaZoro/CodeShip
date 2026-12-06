@@ -3500,11 +3500,8 @@ const catalog: MessageCatalog = {
   "Auto chooses a provider when work starts, using available allowance and reset times.":
     "На початку роботи автоматичний режим вибирає провайдера з урахуванням залишку квоти й часу її поновлення.",
   "Auto mode": "Режим Auto",
-  "Auto mode is off": "Режим «Авто» вимкнено",
   "Auto mode primary provider": "Основний провайдер режиму Auto",
   "auto pin automations": "автозакріплення автоматизацій",
-  "Auto runs a coordinator model you choose. It hands routine work to cheaper models and checks the result.":
-    "Авто запускає модель-координатор на ваш вибір. Вона передає рутинну роботу дешевшим моделям і перевіряє результат.",
   "Auto runs the model and effort set for each provider in Settings › Providers.":
     "Авто запускає модель і зусилля, задані для кожного провайдера в Налаштування › Провайдери.",
   "Auto runs this model.": "Auto використовує цю модель.",

@@ -243,7 +243,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
             switchesAccounts,
           }
         : null;
-  // Off, the Auto tab stays where Auto could run here, so the picker shows how to turn it on.
+  // Off, Auto keeps its Favorites row where Auto could run here, so the picker shows how to turn it on.
   const autoSetup =
     offersAuto &&
     autoMode === "off" &&
