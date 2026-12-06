@@ -4,7 +4,7 @@ import { cn } from "../../lib/utils";
 import { MachineBadge } from "../MachineBadge";
 import { MachineRows, machineStateLabel } from "../machines/MachineRows";
 import { Popover, PopoverPopup, PopoverTitle, PopoverTrigger } from "../ui/popover";
-import type { SidebarNavDestination } from "./mainAppLocation";
+import type { SidebarNavDestination } from "@t3tools/shared/navigationDestinations";
 import type { SidebarMachine } from "./SidebarFolderHeader";
 import { SidebarMachinesLink } from "./SidebarMachinesLink";
 import { useSidebarMachines } from "./useSidebarMachines";
