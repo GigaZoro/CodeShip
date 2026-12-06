@@ -141,6 +141,33 @@ describe("mobile connection storage", () => {
     await expect(loadPreferences()).resolves.toEqual({ baseFontSize: 17 });
   });
 
+  it.each(["database", "fallback"])("keeps newer mobile preferences in %s", async (store) => {
+    const futureSetting = { mode: "new" };
+    const payload = JSON.stringify({
+      baseFontSize: 17,
+      futureSetting,
+      legacyThreadListEnabled: true,
+    });
+    const fallbackKey = "t3code.preferences.fallback";
+    if (store === "fallback") {
+      mocks.setDatabaseFailures(true, true);
+      await mocks.setItemAsync(fallbackKey, JSON.stringify({ payload, updatedAt: 10 }));
+    } else {
+      mocks.setPreferencesJson(payload, 10);
+    }
+
+    await expect(loadPreferences()).resolves.toEqual({ baseFontSize: 17 });
+    await expect(savePreferencesPatch({ baseFontSize: 19 })).resolves.toEqual({ baseFontSize: 19 });
+    const savedPayload =
+      store === "fallback"
+        ? JSON.parse(mocks.getStoredValue(fallbackKey) ?? "").payload
+        : mocks.getPreferencesJson();
+    expect(JSON.parse(savedPayload ?? "")).toEqual({
+      baseFontSize: 19,
+      futureSetting,
+    });
+  });
+
   it("falls back to secure storage when SQLite cannot save preferences", async () => {
     mocks.setDatabaseFailures(true, true);
     await expect(savePreferencesPatch({ baseFontSize: 19 })).resolves.toEqual({ baseFontSize: 19 });

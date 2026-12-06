@@ -226,9 +226,9 @@ function runAgent(): void {
       .map((block: { type?: string; text?: string }) => (block.type === "text" ? block.text : ""))
       .join("\n");
     event("prompt", { sessionId, text });
-    // A provenance note can precede the request; recovery notes below it can quote old directives.
+    // A sender note can precede the request, and a restart note can quote directives later.
     const body = /<user_request>\s*([\s\S]*?)\s*<\/user_request>/.exec(text)?.[1] ?? text;
-    const request = body.replace(/^\[T3 Code: [^\n]*\]\r?\n\r?\n/u, "").split("\n", 1)[0]!;
+    const request = body.replace(/^\[T3 Code:[^\n]*\]\r?\n\r?\n/u, "").split(/\r?\n/, 1)[0] ?? "";
     const controller = new AbortController();
     session.cancel = () => controller.abort();
     try {

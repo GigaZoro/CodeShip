@@ -334,6 +334,19 @@ export class MobilePreferencesStore extends Context.Service<
 
 const isToolCallVisibility = Schema.is(ToolCallVisibility);
 const isPullRequestMergeMethod = Schema.is(PullRequestMergeMethod);
+const RETIRED_PREFERENCES_KEYS = [
+  "autoSettleAfterDays",
+  "autoSettleMode",
+  "autoSettleOnMerge",
+  "legacyThreadListEnabled",
+  "materialYouStyleLayoutEnabled",
+  "planModeEnabled",
+  "projectSortOrder",
+  "threadListGroupBy",
+  "threadListV2Enabled",
+  "threadListV2SettledShelfExpanded",
+  "threadListV2SnoozedShelfExpanded",
+] as const;
 
 function sanitizePreferences(parsed: Preferences): Preferences {
   const preferences: {
@@ -784,25 +797,33 @@ const make = Effect.fn("MobilePreferencesStore.make")(function* () {
       }
     }
 
-    return parsed === null ? {} : sanitizePreferences(parsed);
+    return parsed ?? {};
   });
 
   const load = lock
     .withPermits(1)(loadUnlocked)
-    .pipe(Effect.mapError((cause) => new MobilePreferencesLoadError({ cause })));
+    .pipe(
+      Effect.map(sanitizePreferences),
+      Effect.mapError((cause) => new MobilePreferencesLoadError({ cause })),
+    );
 
   const update = Effect.fn("MobilePreferencesStore.update")(
     (transform: (current: Preferences) => Partial<Preferences>) =>
       lock
         .withPermits(1)(
           Effect.gen(function* () {
-            const current = yield* loadUnlocked;
+            const stored = yield* loadUnlocked;
+            const current = sanitizePreferences(stored);
             const patch = yield* Effect.try({
               try: () => transform(current),
               catch: (cause) => new MobilePreferencesSaveError({ cause }),
             });
             const next: Preferences = { ...current, ...patch };
-            const payload = yield* encode(PREFERENCES_KEY, next);
+            const document = { ...stored, ...next };
+            for (const key of RETIRED_PREFERENCES_KEYS) {
+              Reflect.deleteProperty(document, key);
+            }
+            const payload = yield* encode(PREFERENCES_KEY, document);
             yield* saveJson(payload);
             return next;
           }),

@@ -4,7 +4,7 @@ import {
   type DesktopServerExposureMode,
   type DesktopUpdateChannel,
 } from "@t3tools/contracts";
-import { fromLenientJson } from "@t3tools/shared/schemaJson";
+import { fromLenientJson, preserveUnknownJsonKeys } from "@t3tools/shared/schemaJson";
 import { resolveSymlinkTarget } from "@t3tools/shared/symlink";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -13,7 +13,6 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
-import * as PlatformError from "effect/PlatformError";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as SynchronizedRef from "effect/SynchronizedRef";
@@ -116,9 +115,12 @@ const DesktopSettingsDocument = Schema.Struct({
 type DesktopSettingsDocument = typeof DesktopSettingsDocument.Type;
 type Mutable<T> = { -readonly [K in keyof T]: T[K] };
 
-const DesktopSettingsJson = fromLenientJson(DesktopSettingsDocument);
-const decodeDesktopSettingsJson = Schema.decodeEffect(DesktopSettingsJson);
-const encodeDesktopSettingsJson = Schema.encodeEffect(DesktopSettingsJson);
+const decodeSettingsRecord = Schema.decodeOption(
+  fromLenientJson(Schema.Record(Schema.String, Schema.Unknown)),
+);
+const decodeDesktopSettingsDocument = Schema.decodeUnknownOption(DesktopSettingsDocument);
+const encodeDesktopSettingsDocument = Schema.encodeEffect(DesktopSettingsDocument);
+const encodeDocumentJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 const decodeDesktopWindowBounds = Schema.decodeUnknownOption(DesktopWindowBoundsSchema);
 const desktopWindowBoundsEquivalence = Schema.toEquivalence(DesktopWindowBoundsSchema);
 
@@ -130,6 +132,7 @@ const settingsChange = (settings: DesktopSettings, changed: boolean): DesktopSet
 const DesktopSettingsWriteOperation = Schema.Literals([
   "create-temporary-file-name",
   "resolve-symlink",
+  "read-file",
   "encode-document",
   "create-directory",
   "write-temporary-file",
@@ -388,32 +391,14 @@ function applyWslWindowsFallback(settings: DesktopSettings): DesktopSettings {
   return setWslOnly(setWslBackendEnabled(settings, false), false);
 }
 
-// Fails only when the file may exist but could not be read; a missing file means defaults.
-function readSettings(
-  fileSystem: FileSystem.FileSystem,
-  settingsPath: string,
-  appVersion: string,
-): Effect.Effect<DesktopSettings, PlatformError.PlatformError> {
-  const defaultSettings = resolveDefaultDesktopSettings(appVersion);
-
-  return fileSystem.readFileString(settingsPath).pipe(
-    Effect.asSome,
+const readSettingsRecord = (fileSystem: FileSystem.FileSystem, settingsPath: string) =>
+  fileSystem.readFileString(settingsPath).pipe(
+    Effect.map(decodeSettingsRecord),
     Effect.catchIf(
       (cause) => cause.reason._tag === "NotFound",
-      () => Effect.succeed(Option.none<string>()),
-    ),
-    Effect.flatMap(
-      Option.match({
-        onNone: () => Effect.succeed(defaultSettings),
-        onSome: (raw) =>
-          decodeDesktopSettingsJson(raw).pipe(
-            Effect.map((parsed) => normalizeDesktopSettingsDocument(parsed, appVersion)),
-            Effect.orElseSucceed(() => defaultSettings),
-          ),
-      }),
+      () => Effect.succeedNone,
     ),
   );
-}
 
 const writeSettings = Effect.fn("desktop.settings.writeSettings")(function* (input: {
   readonly fileSystem: FileSystem.FileSystem;
@@ -437,9 +422,28 @@ const writeSettings = Effect.fn("desktop.settings.writeSettings")(function* (inp
   );
   const directory = input.path.dirname(targetPath);
   const tempPath = `${targetPath}.${process.pid}.${input.suffix}.tmp`;
-  const encoded = yield* encodeDesktopSettingsJson(
+  const stored = yield* readSettingsRecord(input.fileSystem, targetPath).pipe(
+    Effect.mapError(
+      (cause) =>
+        new DesktopSettingsWriteError({
+          operation: "read-file",
+          path: input.settingsPath,
+          cause,
+        }),
+    ),
+  );
+  const encoded = yield* encodeDesktopSettingsDocument(
     toDesktopSettingsDocument(input.settings, input.defaultSettings),
   ).pipe(
+    Effect.flatMap((encoded) =>
+      encodeDocumentJson(
+        preserveUnknownJsonKeys(
+          Option.getOrUndefined(stored),
+          DesktopSettingsDocument.fields,
+          encoded,
+        ),
+      ),
+    ),
     Effect.mapError(
       (cause) =>
         new DesktopSettingsWriteError({
@@ -533,11 +537,7 @@ export const make = Effect.gen(function* () {
   return DesktopAppSettings.of({
     get: SynchronizedRef.get(settingsRef),
     load: Effect.gen(function* () {
-      const settings = yield* readSettings(
-        fileSystem,
-        environment.desktopSettingsPath,
-        environment.appVersion,
-      ).pipe(
+      const stored = yield* readSettingsRecord(fileSystem, environment.desktopSettingsPath).pipe(
         Effect.catch((cause) =>
           Effect.logWarning(
             "Could not read desktop settings; using defaults without saving changes.",
@@ -545,9 +545,16 @@ export const make = Effect.gen(function* () {
           ).pipe(
             Effect.annotateLogs({ settingsPath: environment.desktopSettingsPath }),
             Effect.andThen(Ref.set(persistenceEnabled, false)),
-            Effect.as(resolveDefaultDesktopSettings(environment.appVersion)),
+            Effect.as(Option.none()),
           ),
         ),
+      );
+      const settings = stored.pipe(
+        Option.flatMap(decodeDesktopSettingsDocument),
+        Option.match({
+          onNone: () => environment.defaultDesktopSettings,
+          onSome: (document) => normalizeDesktopSettingsDocument(document, environment.appVersion),
+        }),
       );
       return yield* SynchronizedRef.setAndGet(settingsRef, settings);
     }).pipe(Effect.withSpan("desktop.settings.load")),

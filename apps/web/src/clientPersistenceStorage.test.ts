@@ -38,6 +38,25 @@ afterEach(() => {
 });
 
 describe("clientPersistenceStorage", () => {
+  it("keeps settings from a newer client through a known settings edit", async () => {
+    const { localStorage } = getTestWindow();
+    const key = "t3code:client-settings:v1";
+    const futureSetting = { mode: "new" };
+    localStorage.setItem(
+      key,
+      JSON.stringify({ futureSetting, redesignEnabled: true, wordWrap: false }),
+    );
+    const { readBrowserClientSettings, writeBrowserClientSettings } =
+      await import("./clientPersistenceStorage");
+
+    const loaded = readBrowserClientSettings()!;
+    expect(loaded).not.toHaveProperty("futureSetting");
+    writeBrowserClientSettings({ ...loaded, wordWrap: true });
+    const saved = JSON.parse(localStorage.getItem(key)!);
+    expect(saved).toMatchObject({ futureSetting, wordWrap: true });
+    expect(saved).not.toHaveProperty("redesignEnabled");
+  });
+
   it("returns migrated preferences when storage is read-only and retries persistence", async () => {
     const testWindow = getTestWindow();
     const original = JSON.stringify({ sidebarGroupBy: "machine", timestampFormat: "12-hour" });

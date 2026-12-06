@@ -118,6 +118,32 @@ const withClientSettings = <A, E, R>(
   }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
 
 describe("DesktopClientSettings", () => {
+  it.effect("keeps newer client settings when saving a known setting", () =>
+    withClientSettings(
+      Effect.gen(function* () {
+        const { clientSettingsPath, stateDir } = yield* DesktopEnvironment.DesktopEnvironment;
+        const fs = yield* FileSystem.FileSystem;
+        const settings = yield* DesktopClientSettings.DesktopClientSettings;
+        const futureSetting = { mode: "new" };
+        yield* fs.makeDirectory(stateDir, { recursive: true });
+        yield* fs.writeFileString(
+          clientSettingsPath,
+          JSON.stringify({ futureSetting, compactSidebarEnabled: true }),
+        );
+
+        const loaded = Option.getOrThrow(yield* settings.get);
+        assert.notProperty(loaded, "futureSetting");
+        yield* settings.set({ ...loaded, wordWrap: !loaded.wordWrap });
+        const saved = JSON.parse(yield* fs.readFileString(clientSettingsPath));
+        assert.deepInclude(saved, {
+          futureSetting,
+          wordWrap: !loaded.wordWrap,
+        });
+        assert.notProperty(saved, "compactSidebarEnabled");
+      }),
+    ),
+  );
+
   it.effect.skipIf(!symlinksSupported)(
     "reads migrated preferences through a read-only symlink target and retries persistence",
     () =>
@@ -213,10 +239,18 @@ describe("DesktopClientSettings", () => {
       Effect.gen(function* () {
         const environment = yield* DesktopEnvironment.DesktopEnvironment;
         const fileSystem = yield* FileSystem.FileSystem;
-        const settings = yield* DesktopClientSettings.DesktopClientSettings;
-        yield* fileSystem.makeDirectory(`${environment.clientSettingsPath}/occupied`, {
-          recursive: true,
+        const cause = PlatformError.systemError({
+          _tag: "PermissionDenied",
+          module: "FileSystem",
+          method: "rename",
+          pathOrDescriptor: environment.clientSettingsPath,
         });
+        const settings = yield* DesktopClientSettings.make.pipe(
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fileSystem,
+            rename: () => Effect.fail(cause),
+          }),
+        );
 
         const error = yield* settings.set(clientSettings).pipe(Effect.flip);
 
@@ -319,6 +353,7 @@ describe("DesktopClientSettings", () => {
             "settings": {
               "sidebarGroupBy": "machine",
               "legacySidebarEnabled": true,
+              "futureSetting": [0, false, null],
               "timestampFormat": "12-hour"
             }
           }\n`,
@@ -333,6 +368,7 @@ describe("DesktopClientSettings", () => {
           const saved = yield* fileSystem.readFileString(environment.clientSettingsPath);
           assert.notProperty(JSON.parse(saved), "sidebarGroupBy");
           assert.notProperty(JSON.parse(saved), "legacySidebarEnabled");
+          assert.deepInclude(JSON.parse(saved), { futureSetting: [0, false, null] });
           assert.deepEqual(yield* settings.get, persisted);
           assert.equal(yield* fileSystem.readFileString(environment.clientSettingsPath), saved);
         }

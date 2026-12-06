@@ -1,8 +1,10 @@
 import {
   ClientSettingsSchema,
+  STORED_CLIENT_SETTINGS_FIELDS,
   StoredClientSettingsSchema,
   type ClientSettings,
 } from "@t3tools/contracts";
+import { preserveUnknownJsonKeys } from "@t3tools/shared/schemaJson";
 import * as Schema from "effect/Schema";
 
 import {
@@ -12,7 +14,9 @@ import {
 } from "./hooks/useLocalStorage";
 
 const CLIENT_SETTINGS_STORAGE_KEY = "t3code:client-settings:v1";
+const ClientSettingsDocument = Schema.Record(Schema.String, Schema.Unknown);
 const decodeStoredClientSettings = Schema.decodeSync(StoredClientSettingsSchema);
+const encodeClientSettings = Schema.encodeSync(ClientSettingsSchema);
 
 function hasWindow(): boolean {
   return typeof window !== "undefined";
@@ -23,10 +27,7 @@ export function readBrowserClientSettings(): ClientSettings | null {
     return null;
   }
 
-  const document = getLocalStorageItem(
-    CLIENT_SETTINGS_STORAGE_KEY,
-    Schema.Record(Schema.String, Schema.Unknown),
-  );
+  const document = getLocalStorageItem(CLIENT_SETTINGS_STORAGE_KEY, ClientSettingsDocument);
   if (document === null) return null;
   let settings: ClientSettings;
   try {
@@ -56,7 +57,19 @@ export function writeBrowserClientSettings(settings: ClientSettings): void {
     return;
   }
 
-  setLocalStorageItem(CLIENT_SETTINGS_STORAGE_KEY, settings, ClientSettingsSchema);
+  const stored = getLocalStorageItem(CLIENT_SETTINGS_STORAGE_KEY, ClientSettingsDocument);
+  let encoded: ReturnType<typeof encodeClientSettings>;
+  try {
+    encoded = encodeClientSettings(settings);
+  } catch (cause) {
+    throw new LocalStorageOperationError({
+      operation: "encode",
+      storageKey: CLIENT_SETTINGS_STORAGE_KEY,
+      cause,
+    });
+  }
+  const document = preserveUnknownJsonKeys(stored, STORED_CLIENT_SETTINGS_FIELDS, encoded);
+  setLocalStorageItem(CLIENT_SETTINGS_STORAGE_KEY, document, ClientSettingsDocument);
 }
 
 /** Storage events fire only for other tabs' writes; a null key means storage was cleared. */

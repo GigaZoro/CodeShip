@@ -777,6 +777,32 @@ const LegacyStoredClientSettings = Schema.Struct({
   panelAnimationDurationMs: Schema.optionalKey(Schema.Number),
 });
 
+// Reserve retired names so an older settings write cannot bring them back as unknown keys.
+export const STORED_CLIENT_SETTINGS_FIELDS = {
+  ...LegacyStoredClientSettings.fields,
+  autoOpenPlanSidebar: true,
+  compactSidebarEnabled: true,
+  composerCollapseOnBlur: true,
+  composerCollapseOnScroll: true,
+  contextWindowMeterEnabled: true,
+  continueThreadsAfterServerUpdate: true,
+  diffWordWrap: true,
+  dismissedProviderUpdateNotificationKeys: true,
+  planModeEnabled: true,
+  redesignEnabled: true,
+  sidebarAutoSettleAfterDays: true,
+  sidebarAutoSettleMode: true,
+  sidebarAutoSettleOnMerge: true,
+  sidebarCompactThreadRows: true,
+  sidebarManualStepsEnabled: true,
+  sidebarProjectIconColors: true,
+  sidebarProjectSortOrder: true,
+  sidebarThreadPreviewCount: true,
+  sidebarV2ConfiguredByUser: true,
+  sidebarV2Enabled: true,
+  threadDetailsUsageEnabled: true,
+};
+
 export const StoredClientSettingsSchema = LegacyStoredClientSettings.pipe(
   Schema.decodeTo(
     Schema.toType(ClientSettingsSchema),

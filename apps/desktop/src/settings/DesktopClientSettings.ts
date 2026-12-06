@@ -1,9 +1,10 @@
 import {
   ClientSettingsSchema,
+  STORED_CLIENT_SETTINGS_FIELDS,
   StoredClientSettingsSchema,
   type ClientSettings,
 } from "@t3tools/contracts";
-import { fromLenientJson } from "@t3tools/shared/schemaJson";
+import { fromLenientJson, preserveUnknownJsonKeys } from "@t3tools/shared/schemaJson";
 import { resolveSymlinkTarget } from "@t3tools/shared/symlink";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -18,15 +19,16 @@ import * as Ref from "effect/Ref";
 
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 
-const ClientSettingsJson = fromLenientJson(ClientSettingsSchema);
 const decodeClientSettingsDocument = Schema.decodeEffect(
   fromLenientJson(Schema.Record(Schema.String, Schema.Unknown)),
 );
+const storedClientSettingsValue = (document: Readonly<Record<string, unknown>>) =>
+  Object.hasOwn(document, "settings") ? document.settings : document;
 const decodeClientSettingsValue = Schema.decodeUnknownEffect(StoredClientSettingsSchema);
 const decodeClientSettingsJson = Effect.fnUntraced(function* (raw: string) {
   const document = yield* decodeClientSettingsDocument(raw);
   // Select the shape before validation so invalid legacy settings cannot become defaults.
-  const value = Object.hasOwn(document, "settings") ? document.settings : document;
+  const value = storedClientSettingsValue(document);
   const settings = yield* decodeClientSettingsValue(value);
   return {
     settings,
@@ -36,7 +38,8 @@ const decodeClientSettingsJson = Effect.fnUntraced(function* (raw: string) {
       (Object.hasOwn(value, "sidebarGroupBy") || Object.hasOwn(value, "legacySidebarEnabled")),
   };
 });
-const encodeClientSettingsJson = Schema.encodeEffect(ClientSettingsJson);
+const encodeClientSettings = Schema.encodeEffect(ClientSettingsSchema);
+const encodeDocumentJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 
 export class DesktopClientSettingsReadError extends Schema.TaggedError<DesktopClientSettingsReadError>()(
   "DesktopClientSettingsReadError",
@@ -54,6 +57,8 @@ export class DesktopClientSettingsReadError extends Schema.TaggedError<DesktopCl
 const DesktopClientSettingsWriteOperation = Schema.Literals([
   "create-temporary-file-name",
   "resolve-symlink",
+  "read-file",
+  "decode-document",
   "encode-document",
   "create-directory",
   "write-temporary-file",
@@ -167,7 +172,42 @@ const writeClientSettings = Effect.fnUntraced(function* (input: {
   );
   const directory = input.path.dirname(targetPath);
   const tempPath = `${targetPath}.${process.pid}.${input.suffix}.tmp`;
-  const encoded = yield* encodeClientSettingsJson(input.settings).pipe(
+  const stored = yield* input.fileSystem.readFileString(targetPath).pipe(
+    Effect.asSome,
+    Effect.catchIf(
+      (cause) => cause.reason._tag === "NotFound",
+      () => Effect.succeed(Option.none<string>()),
+    ),
+    Effect.mapError(
+      (cause) =>
+        new DesktopClientSettingsWriteError({
+          operation: "read-file",
+          path: input.settingsPath,
+          cause,
+        }),
+    ),
+    Effect.flatMap(
+      Option.match({
+        onNone: () => Effect.undefined,
+        onSome: (raw) =>
+          decodeClientSettingsDocument(raw).pipe(
+            Effect.map(storedClientSettingsValue),
+            Effect.mapError(
+              (cause) =>
+                new DesktopClientSettingsWriteError({
+                  operation: "decode-document",
+                  path: input.settingsPath,
+                  cause,
+                }),
+            ),
+          ),
+      }),
+    ),
+  );
+  const encoded = yield* encodeClientSettings(input.settings).pipe(
+    Effect.flatMap((encoded) =>
+      encodeDocumentJson(preserveUnknownJsonKeys(stored, STORED_CLIENT_SETTINGS_FIELDS, encoded)),
+    ),
     Effect.mapError(
       (cause) =>
         new DesktopClientSettingsWriteError({

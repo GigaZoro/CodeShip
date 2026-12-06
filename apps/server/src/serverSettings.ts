@@ -1,4 +1,5 @@
 import { ProjectId } from "@t3tools/contracts/baseSchemas";
+import { RETIRED_SHARED_SETTING_KEYS } from "@t3tools/contracts/sharedSettings";
 import type { ManagedPolicySummary } from "@t3tools/contracts/managedPolicy";
 import { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { ProjectScript } from "@t3tools/contracts/project";
@@ -51,7 +52,11 @@ import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import { resolveSymlinkTarget } from "@t3tools/shared/symlink";
 import * as ServerConfig from "./config.ts";
 import { type DeepPartial, deepMerge } from "@t3tools/shared/Struct";
-import { fromJsonStringPretty, fromLenientJson } from "@t3tools/shared/schemaJson";
+import {
+  fromJsonStringPretty,
+  fromLenientJson,
+  preserveUnknownJsonKeys,
+} from "@t3tools/shared/schemaJson";
 import {
   applyServerSettingsPatch,
   deriveLegacyProjectOverrides,
@@ -86,7 +91,8 @@ export {
 } from "@t3tools/shared/serverSettings";
 
 const encodeServerSettings = Schema.encodeEffect(ServerSettings);
-const encodeServerSettingsJson = Schema.encodeUnknownEffect(fromJsonStringPretty(ServerSettings));
+const encodeStoredServerSettings = Schema.encodeUnknownEffect(ServerSettings);
+const encodeStoredSettingsJson = Schema.encodeEffect(fromJsonStringPretty(Schema.Unknown));
 const decodeServerSettings = Schema.decodeUnknownEffect(ServerSettings);
 
 // An opt-out still readable in a settings file that no longer decodes, global or per project.
@@ -516,18 +522,30 @@ const PersistedServerSettings = Schema.Struct({
   ).pipe(Schema.withDecodingDefault(Effect.succeed({}))),
 });
 // Parse first and decode second, so a managed policy can fill its defaults in between.
-const decodeSettingsFileJsonExit = Schema.decodeUnknownExit(fromLenientJson(Schema.Unknown));
+const SettingsFileJson = fromLenientJson(Schema.Unknown);
+const decodeSettingsFileJsonExit = Schema.decodeUnknownExit(SettingsFileJson);
+const decodeSettingsFileJson = Schema.decodeEffect(SettingsFileJson);
 const decodePersistedServerSettingsExit = Schema.decodeUnknownExit(PersistedServerSettings);
 
 /**
- * Each settings key this build no longer reads whose stored value moves to the keys that replace it.
- * The one place to retire or rename a key: each value it returns must decode, or the whole file
- * falls back to defaults. A key without an entry here is dropped when the file is next written.
+ * Retired keys supply replacements or an empty object. Each replacement must decode.
  */
 type RetiredSettingsKeys = Readonly<
   Record<string, (value: unknown) => Partial<Record<keyof ServerSettings, unknown>>>
 >;
-const RETIRED_SETTINGS_KEYS: RetiredSettingsKeys = {};
+const RETIRED_SETTINGS_KEYS: RetiredSettingsKeys = Object.fromEntries(
+  [
+    ...RETIRED_SHARED_SETTING_KEYS,
+    "automaticallyPinScheduledTasks",
+    "autoModelSelection",
+    "cursorKeychainUsageEnabled",
+    "enableAssistantStreaming",
+    "enableLegacyTokenStreaming",
+    "finalReviewInstructions",
+    "finalReviewModelSelections",
+    "shareMcpSignIns",
+  ].map((key) => [key, () => ({})]),
+);
 
 /** A parsed settings file in the current shape; a key the file already sets keeps its value. */
 export function migrateRetiredSettingsKeys(
@@ -560,14 +578,14 @@ export const readServerSettingsFromDisk = Effect.gen(function* () {
     Option.isNone(raw) ? managed.defaults : decodeSettingsFile(raw.value, managed).settings,
   );
 }).pipe(Effect.withSpan("ServerSettings.readServerSettingsFromDisk"));
-const LegacyProviderSettingsJson = fromLenientJson(
-  Schema.Struct({
-    providers: Schema.optionalKey(Schema.Record(Schema.String, Schema.Unknown)),
-    bitbucket: Schema.optionalKey(Schema.Record(Schema.String, Schema.Unknown)),
-    github: Schema.optionalKey(Schema.Record(Schema.String, Schema.Unknown)),
-  }),
-);
+const LegacyProviderSettings = Schema.Struct({
+  providers: Schema.optionalKey(Schema.Record(Schema.String, Schema.Unknown)),
+  bitbucket: Schema.optionalKey(Schema.Record(Schema.String, Schema.Unknown)),
+  github: Schema.optionalKey(Schema.Record(Schema.String, Schema.Unknown)),
+});
+const LegacyProviderSettingsJson = fromLenientJson(LegacyProviderSettings);
 const decodeLegacyProviderSettingsJsonExit = Schema.decodeUnknownExit(LegacyProviderSettingsJson);
+const knownStoredSettings = { ...ServerSettings.fields, ...LegacyProviderSettings.fields };
 
 /**
  * A settings file as the server reads it: its settings, or the defaults when the file or its
@@ -925,27 +943,26 @@ const make = Effect.gen(function* () {
     ),
   );
 
-  // The file before this write, parsed; only read when policy defaults need it.
   const readStoredSettings = Effect.gen(function* () {
     if (!(yield* readConfigExists)) return undefined;
-    const parsed = decodeSettingsFileJsonExit(yield* readRawConfig);
-    return Exit.isSuccess(parsed) ? migrateRetiredSettingsKeys(parsed.value) : undefined;
+    return migrateRetiredSettingsKeys(yield* decodeSettingsFileJson(yield* readRawConfig));
   });
 
   const writeSettingsAtomically = Effect.fnUntraced(
     function* (settings: ServerSettings) {
+      const stored = yield* readStoredSettings;
       const stripped = stripDefaultServerSettings(settings, managed.defaults) ?? {};
-      const sparseSettingsJson = yield* encodeServerSettingsJson(
+      const encoded = yield* encodeStoredServerSettings(
         managed.keepStored === undefined
           ? stripped
-          : managed.keepStored(stripped, settings, yield* readStoredSettings, (key) =>
-              ATOMIC_SETTINGS_KEYS.has(key),
-            ),
+          : managed.keepStored(stripped, settings, stored, (key) => ATOMIC_SETTINGS_KEYS.has(key)),
       );
+      const document = preserveUnknownJsonKeys(stored, knownStoredSettings, encoded);
+      const json = yield* encodeStoredSettingsJson(document);
 
       return yield* writeFileStringAtomically({
         filePath: settingsPath,
-        contents: `${sparseSettingsJson}\n`,
+        contents: `${json}\n`,
       }).pipe(
         Effect.provideService(FileSystem.FileSystem, fs),
         Effect.provideService(Path.Path, pathService),

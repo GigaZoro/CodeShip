@@ -163,6 +163,27 @@ describe("DesktopSettings", () => {
     ),
   );
 
+  it.effect("keeps newer desktop settings when saving window bounds", () =>
+    withSettings(
+      Effect.gen(function* () {
+        const { desktopSettingsPath, stateDir } = yield* DesktopEnvironment.DesktopEnvironment;
+        const fs = yield* FileSystem.FileSystem;
+        const settings = yield* DesktopAppSettings.DesktopAppSettings;
+        const futureSetting = { theme: "new" };
+        const bounds = { x: 10, y: 20, width: 900, height: 600 };
+        yield* fs.makeDirectory(stateDir, { recursive: true });
+        yield* fs.writeFileString(desktopSettingsPath, JSON.stringify({ futureSetting }));
+
+        assert.notProperty(yield* settings.load, "futureSetting");
+        yield* settings.setMainWindowBounds(bounds, true);
+        assert.deepInclude(JSON.parse(yield* fs.readFileString(desktopSettingsPath)), {
+          futureSetting,
+          mainWindowBounds: bounds,
+        });
+      }),
+    ),
+  );
+
   it.effect("keeps saved preferences when a read fails before a bounds save", () =>
     withSettings(
       Effect.gen(function* () {
@@ -365,10 +386,18 @@ describe("DesktopSettings", () => {
       Effect.gen(function* () {
         const environment = yield* DesktopEnvironment.DesktopEnvironment;
         const fileSystem = yield* FileSystem.FileSystem;
-        const settings = yield* DesktopAppSettings.DesktopAppSettings;
-        yield* fileSystem.makeDirectory(`${environment.desktopSettingsPath}/occupied`, {
-          recursive: true,
+        const cause = PlatformError.systemError({
+          _tag: "PermissionDenied",
+          module: "FileSystem",
+          method: "rename",
+          pathOrDescriptor: environment.desktopSettingsPath,
         });
+        const settings = yield* DesktopAppSettings.make.pipe(
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fileSystem,
+            rename: () => Effect.fail(cause),
+          }),
+        );
 
         const error = yield* settings.setServerExposureMode("network-accessible").pipe(Effect.flip);
 
@@ -503,6 +532,8 @@ describe("DesktopSettings", () => {
   it.effect("migrates legacy wslMode=wsl to wslBackendEnabled on load", () =>
     withSettings(
       Effect.gen(function* () {
+        const { desktopSettingsPath } = yield* DesktopEnvironment.DesktopEnvironment;
+        const fs = yield* FileSystem.FileSystem;
         const settings = yield* DesktopAppSettings.DesktopAppSettings;
         yield* writeSettingsPatch({
           wslMode: "wsl",
@@ -511,6 +542,10 @@ describe("DesktopSettings", () => {
         const loaded = yield* settings.load;
         assert.equal(loaded.wslBackendEnabled, true);
         assert.equal(loaded.wslDistro, "Ubuntu-22.04");
+        yield* settings.setWslOnly(true);
+        const saved = JSON.parse(yield* fs.readFileString(desktopSettingsPath));
+        assert.notProperty(saved, "wslMode");
+        assert.propertyVal(saved, "wslBackendEnabled", true);
       }),
     ),
   );

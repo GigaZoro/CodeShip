@@ -223,6 +223,7 @@ export async function makeChaosEnvironment(): Promise<ChaosEnvironment> {
               source: "local",
               commandPath: process.execPath,
               commandArgs: [AGENT_SCRIPT, "--state-dir", agentDir],
+              customModels: [CHAOS_MODEL_ID],
             },
           },
         },

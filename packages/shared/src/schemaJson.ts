@@ -1,5 +1,6 @@
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Predicate from "effect/Predicate";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as SchemaGetter from "effect/SchemaGetter";
@@ -47,6 +48,19 @@ const prettyJsonString = SchemaGetter.parseJson<string>().pipe(
 
 export const fromLenientJson = <S extends Schema.Top>(schema: S) =>
   Schema.String.pipe(Schema.decodeTo(schema, fromLenientJsonString));
+
+/** Keep newer top-level fields while the current writer owns known and retired fields. */
+export function preserveUnknownJsonKeys(
+  stored: unknown,
+  knownFields: Readonly<Record<string, unknown>>,
+  encoded: Readonly<Record<string, unknown>>,
+): Readonly<Record<string, unknown>> {
+  if (!Predicate.isObject(stored)) return encoded;
+  const unknown = Object.fromEntries(
+    Object.entries(stored).filter(([key]) => !Object.hasOwn(knownFields, key)),
+  );
+  return { ...unknown, ...encoded };
+}
 
 export function extractJsonObject(raw: string): string {
   const trimmed = raw.trim();
