@@ -91,3 +91,15 @@ it("does not call a named server unsupported before its config arrives", async (
   expect(scope.capabilityKnown).toBe(false);
   expect(scope.scopedEnvironmentUnsupported).toBe(false);
 });
+
+it("keeps a removed server named instead of querying the others", async () => {
+  useEnvironments.mockReturnValue({
+    environments: [environment(envB, true)],
+    isReady: true,
+  });
+  const scope = await renderScope(search(envA));
+  expect(scope.environmentQueries).toEqual([]);
+  expect(scope.pullRequestsSupported).toBe(false);
+  expect(scope.scopedEnvironmentMissing).toBe(true);
+  expect(scope.capabilityKnown).toBe(false);
+});
