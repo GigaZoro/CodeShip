@@ -1,3 +1,4 @@
+import { machineKey } from "@t3tools/client-runtime/state/manualSteps";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -42,8 +43,18 @@ describe("manualStepCountsByMachine", () => {
       ],
       classes: [{ steps: [{ machine: "Desk" }, { machine: "Server" }] }],
     } as never);
-    expect(counts.get("Desk")).toBe(4);
-    expect(counts.get("Server")).toBe(2);
+    expect(counts.get(machineKey("Desk"))).toBe(4);
+    expect(counts.get(machineKey("Server"))).toBe(2);
+  });
+
+  it("files spellings of one machine together, as the manual-steps view does", () => {
+    const counts = manualStepCountsByMachine({
+      status: "listed",
+      count: 2,
+      groups: [{ machine: "build_01", steps: [{ machine: "build_01" }], detected: [] }],
+      classes: [{ steps: [{ machine: "Build-01" }] }],
+    } as never);
+    expect(counts.get(machineKey("Build-01"))).toBe(2);
   });
 
   it("is empty until the steps are listed", () => {

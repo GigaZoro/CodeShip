@@ -1,4 +1,4 @@
-import type { ManualStepsView } from "@t3tools/client-runtime/state/manualSteps";
+import { machineKey, type ManualStepsView } from "@t3tools/client-runtime/state/manualSteps";
 import { isThreadWorking, threadAwaitsUser } from "@t3tools/client-runtime/state/thread-inbox";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 
@@ -25,13 +25,14 @@ export function countMachineThreads(threads: readonly CountedThread[]): MachineT
 
 /**
  * Manual steps are filed under the machine's name, not its environment id, so the count follows
- * the label; two machines that share a name share a count.
+ * the name under the manual-steps view's own spelling-insensitive key (`machineKey`); two machines
+ * that share a name share a count.
  */
 export function manualStepCountsByMachine(view: ManualStepsView | null): Map<string, number> {
   const counts = new Map<string, number>();
   if (view?.status !== "listed") return counts;
   const add = (machine: string, amount: number) =>
-    counts.set(machine, (counts.get(machine) ?? 0) + amount);
+    counts.set(machineKey(machine), (counts.get(machineKey(machine)) ?? 0) + amount);
   for (const group of view.groups) add(group.machine, group.steps.length + group.detected.length);
   for (const step of view.classes.flatMap((entry) => entry.steps)) add(step.machine, 1);
   return counts;

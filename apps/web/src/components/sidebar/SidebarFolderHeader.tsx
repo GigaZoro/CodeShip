@@ -29,6 +29,8 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { t } from "~/i18n";
 export interface SidebarMachine {
   readonly environmentId: EnvironmentId;
+  /** The machine's own name, which other lists file its work under; `label` may add an address. */
+  readonly name: string;
   readonly label: string;
   readonly machineKind: EnvironmentMachineKind;
   readonly disconnected: boolean;

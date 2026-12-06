@@ -22,6 +22,7 @@ export function useSidebarMachines(): readonly SidebarMachine[] {
   return sortSidebarMachines(
     environments.map((environment, index) => ({
       environmentId: environment.environmentId,
+      name: environment.environmentLabel,
       label: labels[index] ?? environment.environmentLabel,
       machineKind: machineById.get(environment.environmentId) ?? "server",
       // A machine still syncing its threads is answering, so it is not offline.

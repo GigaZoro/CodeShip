@@ -482,6 +482,19 @@ export function createEnvironmentThreadShellAtoms(input: {
     })).pipe(Atom.withLabel(`environment-thread-shell-scope:${environmentId}`)),
   );
 
+  /**
+   * One machine's threads as the sidebar presents them, with the requests rolled up from their
+   * subagents. Null until a snapshot exists, so a machine never seen reads as unknown, not empty.
+   */
+  const environmentPresentedThreadsAtom = Atom.family((environmentId: EnvironmentId) =>
+    Atom.make((get): ReadonlyArray<EnvironmentThreadShell> | null => {
+      const snapshot = get(input.snapshotAtom(environmentId));
+      if (snapshot === null) return null;
+      const scope = get(shellScopeAtom(environmentId));
+      return snapshot.threads.map((thread) => scopedThread(environmentId, thread, scope));
+    }).pipe(Atom.withLabel(`environment-presented-threads:${environmentId}`)),
+  );
+
   const environmentThreadRefsAtom = Atom.family((environmentId: EnvironmentId) => {
     let previous: ReadonlyArray<ScopedThreadRef> = [];
     return Atom.make((get) => {
@@ -1036,6 +1049,7 @@ export function createEnvironmentThreadShellAtoms(input: {
   return {
     environmentThreadsAtom,
     environmentThreadIndexAtom,
+    environmentPresentedThreadsAtom,
     environmentThreadRefsAtom,
     environmentThreadRefsByProjectAtom,
     threadRefsAtom,

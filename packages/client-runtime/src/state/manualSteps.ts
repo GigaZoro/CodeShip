@@ -291,7 +291,7 @@ export const manualStepReviewFailureMessage = (reason: ManualStepReviewProblem) 
  * One machine under the names its ThreadPage folder and its server carry, which differ in case,
  * spaces and separators ("MacBook-Pro-Andrii", "MacBook Pro - Andrii"; "Zoro-VPS", "zoro-vps").
  */
-const machineKey = (machine: string) => machine.toLocaleLowerCase().replace(/[\s._-]+/g, "");
+export const machineKey = (machine: string) => machine.toLocaleLowerCase().replace(/[\s._-]+/g, "");
 
 export type ManualStepStartChatProblem =
   | ManualStepStartChatFailure

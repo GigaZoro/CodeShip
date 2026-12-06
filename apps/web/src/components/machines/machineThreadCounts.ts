@@ -1,4 +1,3 @@
-import { presentThreadShell } from "@t3tools/client-runtime/state/models";
 import type { EnvironmentId } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import { Atom } from "effect/reactivity";
@@ -13,16 +12,18 @@ import { countMachineThreads, type MachineThreadCounts } from "./machineTable";
  */
 export const machineThreadCountsAtom = Atom.family((environmentIdsKey: string) =>
   Atom.make((get) => {
-    const next = new Map<EnvironmentId, MachineThreadCounts>(
+    const next = new Map<EnvironmentId, MachineThreadCounts | null>(
       (environmentIdsKey === "" ? [] : (environmentIdsKey.split("\n") as EnvironmentId[])).map(
-        (environmentId) => [
-          environmentId,
-          countMachineThreads(
-            get(environmentThreadShells.environmentThreadsAtom(environmentId)).map((raw) =>
-              presentThreadShell(environmentId, raw, null),
-            ),
-          ),
-        ],
+        (environmentId) => {
+          const threads = get(
+            environmentThreadShells.environmentPresentedThreadsAtom(environmentId),
+          );
+          return [
+            environmentId,
+            // No snapshot is unknown, not zero; a snapshot of no threads is a real zero.
+            threads === null ? null : countMachineThreads(threads),
+          ] as const;
+        },
       ),
     );
     const previous = Option.getOrNull(get.self<typeof next>());

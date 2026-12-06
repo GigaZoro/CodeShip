@@ -3,6 +3,7 @@ import {
   resourceTone,
   type HostResourcesView,
 } from "@t3tools/client-runtime/host-resources";
+import { machineKey } from "@t3tools/client-runtime/state/manualSteps";
 import { formatBytes } from "@t3tools/shared/formatBytes";
 import { formatPercent } from "@t3tools/shared/usageFormat";
 import { Link } from "@tanstack/react-router";
@@ -72,6 +73,11 @@ function diskFreeBytes(view: HostResourcesView | null): number | null {
   return view?.disk ? view.disk.totalBytes - view.disk.usedBytes : null;
 }
 
+/** The meter shows what is left, so the bar and its accessible value agree with the "Disk free" heading. */
+function diskFreeFraction(view: HostResourcesView | null): number | null {
+  return view?.disk ? (view.disk.totalBytes - view.disk.usedBytes) / view.disk.totalBytes : null;
+}
+
 function toTableRow(
   data: MachineRowData,
   manual: ReadonlyMap<string, number> | null,
@@ -81,9 +87,9 @@ function toTableRow(
     data,
     label: data.machine.label,
     state: HEALTH_RANK[data.health],
-    working: data.counts.working,
-    needsYou: data.counts.needsYou,
-    manual: manual === null ? null : (manual.get(data.machine.label) ?? 0),
+    working: data.counts?.working ?? null,
+    needsYou: data.counts?.needsYou ?? null,
+    manual: manual === null ? null : (manual.get(machineKey(data.machine.name)) ?? 0),
     cpu: view?.cpuFraction ?? null,
     memory: view?.memory?.fraction ?? null,
     diskFree: diskFreeBytes(view),
@@ -104,6 +110,8 @@ function Unreported(props: { readonly loading: boolean }) {
 function Reading(props: {
   readonly label: string;
   readonly fraction: number | null;
+  /** The fraction that sets the warning tone, when it differs from the one the bar shows. */
+  readonly severity?: number | null;
   readonly text: string;
   readonly loading: boolean;
 }) {
@@ -115,7 +123,7 @@ function Reading(props: {
       label={props.label}
       value={props.fraction * 100}
       valueText={props.text}
-      tone={resourceTone(props.fraction)}
+      tone={resourceTone(props.severity ?? props.fraction)}
     />
   );
 }
@@ -208,10 +216,10 @@ function MachineTableRow(props: { readonly row: TableRowData; readonly columns: 
           <StateCell data={data} />
         </TableCell>
         <TableCell>
-          <Count value={data.counts.working} stale={stale} />
+          <Count value={data.counts?.working ?? null} stale={stale} />
         </TableCell>
         <TableCell>
-          <Count value={data.counts.needsYou} stale={stale} />
+          <Count value={data.counts?.needsYou ?? null} stale={stale} />
         </TableCell>
         <TableCell>
           <Count value={props.row.manual} stale={false} />
@@ -235,7 +243,8 @@ function MachineTableRow(props: { readonly row: TableRowData; readonly columns: 
         <TableCell>
           <Reading
             label={t("Disk free")}
-            fraction={view?.disk?.fraction ?? null}
+            fraction={diskFreeFraction(view)}
+            severity={view?.disk?.fraction ?? null}
             text={t("{free} free", { free: formatBytes(diskFreeBytes(view) ?? 0) })}
             loading={loading}
           />

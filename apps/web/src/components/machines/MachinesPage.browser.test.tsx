@@ -15,8 +15,8 @@ import { MachinesPage } from "./MachinesPage";
 const state = vi.hoisted(() => ({
   machines: [] as readonly SidebarMachine[],
   snapshots: new Map<string, HostResourcesSnapshot>(),
-  threadCounts: new Map<string, { working: number; needsYou: number }>(),
-  manualSteps: new Map<string, number>(),
+  threadCounts: new Map<string, { working: number; needsYou: number } | null>(),
+  manualGroups: [] as ReadonlyArray<{ machine: string; steps: unknown[]; detected: unknown[] }>,
 }));
 
 vi.mock("../../state/server", async (importOriginal) => {
@@ -43,16 +43,16 @@ vi.mock("./machineThreadCounts", async () => {
   return { machineThreadCountsAtom: () => Atom.make(() => state.threadCounts) };
 });
 vi.mock("../../state/manualSteps", () => ({
-  useManualSteps: () => ({ state: { view: { status: "listed" } }, refresh: () => {} }),
-}));
-vi.mock("./machineTable", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("./machineTable")>()),
-  manualStepCountsByMachine: () => state.manualSteps,
+  useManualSteps: () => ({
+    state: { view: { status: "listed", groups: state.manualGroups, classes: [] } },
+    refresh: () => {},
+  }),
 }));
 
 function machine(label: string, overrides: Partial<SidebarMachine> = {}): SidebarMachine {
   return {
     environmentId: EnvironmentId.make(label.toLowerCase()),
+    name: label,
     label,
     machineKind: "server",
     disconnected: false,
@@ -93,7 +93,7 @@ async function seed() {
     ["server", { working: 5, needsYou: 1 }],
     ["laptop", { working: 1, needsYou: 0 }],
   ]);
-  state.manualSteps = new Map([["Desk", 3]]);
+  state.manualGroups = [{ machine: "desk", steps: [{}, {}, {}], detected: [] }];
 }
 
 function atoms() {
@@ -243,4 +243,58 @@ it("tells you to add a machine when there are none", async () => {
   await expect
     .element(screen.getByRole("link", { name: "Machines & access" }))
     .toHaveAttribute("href", "/settings/connections");
+});
+
+function manualCell(screen: Awaited<ReturnType<typeof render>>, row: RegExp) {
+  return screen.getByRole("row", { name: row }).getByRole("cell").nth(4);
+}
+
+it("counts manual steps by the machine's own name, however the steps spell it", async () => {
+  await page.viewport(1440, 900);
+  // Two machines named Desk are told apart by an address in their label, not in their name.
+  state.machines = [
+    machine("Desk (host-a)", { name: "Desk" }),
+    machine("Desk (host-b)", { name: "Desk" }),
+    machine("Build-01"),
+  ];
+  state.manualGroups = [
+    { machine: "Desk", steps: [{}, {}], detected: [{}] },
+    { machine: "build_01", steps: [{}], detected: [] },
+  ];
+  using store = atoms();
+  await using screen = await render(store.wrap(<MachinesPage />), { router: "/machines" });
+
+  await expect.element(manualCell(screen, /host-a/)).toHaveTextContent("3");
+  await expect.element(manualCell(screen, /host-b/)).toHaveTextContent("3");
+  await expect.element(manualCell(screen, /Build-01/)).toHaveTextContent("1");
+});
+
+it("shows a machine with no thread snapshot as unreported, not as zero", async () => {
+  await page.viewport(1440, 900);
+  state.machines = [machine("Fresh"), machine("Empty")];
+  state.threadCounts = new Map([
+    ["fresh", null],
+    ["empty", { working: 0, needsYou: 0 }],
+  ]);
+  using store = atoms();
+  await using screen = await render(store.wrap(<MachinesPage />), { router: "/machines" });
+
+  const fresh = screen.getByRole("row", { name: /Fresh/ }).getByRole("cell");
+  await expect.element(fresh.nth(2)).toHaveTextContent("-Not reported");
+  await expect.element(fresh.nth(3)).toHaveTextContent("-Not reported");
+  const empty = screen.getByRole("row", { name: /Empty/ }).getByRole("cell");
+  await expect.element(empty.nth(2)).toHaveTextContent("0");
+});
+
+it("fills the Disk free meter with the space left, warning on the space used", async () => {
+  await page.viewport(1440, 900);
+  state.machines = [machine("Desk")];
+  state.snapshots = new Map([["desk", snapshot(0.1, 95)]]);
+  using store = atoms();
+  await using screen = await render(store.wrap(<MachinesPage />), { router: "/machines" });
+
+  const meter = screen.getByRole("row", { name: /Desk/ }).getByRole("meter").nth(2);
+  expect(Number(meter.element().getAttribute("aria-valuenow"))).toBeCloseTo(5, 5);
+  // 95% used is past the critical line, so the meter is flagged although it is nearly empty.
+  await expect.element(meter).toHaveAccessibleName(/critical level/);
 });

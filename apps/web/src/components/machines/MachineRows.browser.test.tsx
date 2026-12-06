@@ -75,6 +75,7 @@ vi.mock("../../hooks/useReconnectEnvironment", () => ({
 function machine(label: string, overrides: Partial<SidebarMachine> = {}): SidebarMachine {
   return {
     environmentId: EnvironmentId.make(label.toLowerCase()),
+    name: label,
     label,
     machineKind: "server",
     disconnected: false,

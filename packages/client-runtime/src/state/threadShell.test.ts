@@ -612,6 +612,40 @@ describe("v2 thread shell lists", () => {
     registry.dispose();
   });
 
+  it("presents a machine's threads with their subagents' requests, and none before a snapshot", () => {
+    const { registry, threads, snapshotAtom } = makeHarness();
+    registry.set(snapshotAtom(environmentId), null);
+    expect(registry.get(threads.environmentPresentedThreadsAtom(environmentId))).toBeNull();
+    registry.set(snapshotAtom(environmentId), { ...v2ShellSnapshot, threads: [] });
+    expect(registry.get(threads.environmentPresentedThreadsAtom(environmentId))).toEqual([]);
+    const root = v2ThreadShell;
+    const child = {
+      ...root,
+      id: ThreadId.make("child"),
+      creationSource: "mcp" as const,
+      status: "running" as const,
+      activityRunStatus: "running" as const,
+      lineage: {
+        ...root.lineage,
+        parentThreadId: root.id,
+        relationshipToParent: "subagent" as const,
+      },
+      pendingRuntimeRequest: {
+        id: RuntimeRequestId.make("secret-card"),
+        kind: "user_input" as const,
+        createdAt: v2Now,
+        blocking: true,
+        userOnly: true,
+      },
+    };
+    registry.set(snapshotAtom(environmentId), { ...v2ShellSnapshot, threads: [root, child] });
+    const presented = registry.get(threads.environmentPresentedThreadsAtom(environmentId));
+    expect(presented?.find((thread) => thread.id === root.id)?.pendingSubagentRequest).toBe(
+      "user_input",
+    );
+    registry.dispose();
+  });
+
   it("rolls a side chat's questions and approvals up to its parent row", () => {
     const { registry, threads, snapshotAtom } = makeHarness();
     const root = v2ThreadShell;

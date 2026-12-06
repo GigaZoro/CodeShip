@@ -41,7 +41,7 @@ type TightestLimit = ReturnType<typeof tightestLimitWindow>;
 /** A machine the user switched off is "off", not a problem to report. */
 export type MachineHealth = "normal" | "attention" | "checking" | "off";
 
-export function machineHealth(
+function machineHealth(
   machine: SidebarMachine,
   load: MachineLoad | undefined,
   exceptions: ReadonlyArray<MachineException>,
@@ -104,7 +104,8 @@ function quietReadings(view: HostResourcesView): string[] {
   );
 }
 
-function threadCountParts(counts: MachineThreadCounts): string[] {
+function threadCountParts(counts: MachineThreadCounts | null): string[] {
+  if (counts === null) return [];
   return [
     counts.working > 0 ? tn(counts.working, "{count} working", "{count} working") : null,
     counts.needsYou > 0 ? tn(counts.needsYou, "{count} needs you", "{count} need you") : null,
@@ -125,7 +126,8 @@ function MachineRow(props: {
   readonly load: MachineLoad | undefined;
   readonly exceptions: ReadonlyArray<MachineException>;
   readonly nearLimit: TightestLimit;
-  readonly counts: MachineThreadCounts;
+  /** Null while this client has no thread snapshot for the machine. */
+  readonly counts: MachineThreadCounts | null;
 }) {
   const { machine, load, nearLimit } = props;
   const reconnect = useReconnectEnvironment();
@@ -223,11 +225,10 @@ export interface MachineRowData {
   readonly tightest: TightestLimit;
   /** The tightest window, only once it is near its limit. */
   readonly nearLimit: TightestLimit;
-  readonly counts: MachineThreadCounts;
+  /** Null while this client has no thread snapshot for the machine. */
+  readonly counts: MachineThreadCounts | null;
   readonly health: MachineHealth;
 }
-
-const NO_THREADS: MachineThreadCounts = { working: 0, needsYou: 0 };
 
 /** Polls every connected machine while the caller is mounted; shared by the lists and the page. */
 export function useMachineRowData(machines: readonly SidebarMachine[]): MachineRowData[] {
@@ -259,7 +260,7 @@ export function useMachineRowData(machines: readonly SidebarMachine[]): MachineR
       exceptions,
       tightest,
       nearLimit,
-      counts: threadCounts.get(machine.environmentId) ?? NO_THREADS,
+      counts: threadCounts.get(machine.environmentId) ?? null,
       health: machineHealth(machine, load, exceptions, nearLimit),
     };
   });
