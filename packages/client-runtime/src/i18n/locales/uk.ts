@@ -5767,6 +5767,7 @@ const catalog: MessageCatalog = {
     "Не вдалося завантажити засіб перегляду файлів. Закрийте його та спробуйте ще раз.",
   "Could not load the image decoder.": "Не вдалося завантажити декодер зображень.",
   "Could not load the last run.": "Не вдалося завантажити останній запуск.",
+  "Could not load the latest version": "Не вдалося завантажити найновішу версію",
   "Could not load the links {label} holds: {error}":
     "Не вдалося завантажити зв’язки, збережені в {label}: {error}",
   "Could not load the local connection catalog: {cause}":
@@ -9312,6 +9313,10 @@ const catalog: MessageCatalog = {
   "It tries again by itself, or resume it now.":
     "Запуск автоматично повторить спробу. Ви також можете продовжити його зараз.",
   "It waits for you to resume it.": "Запуск очікує, доки ви його продовжите.",
+  "It was edited after you started the move, so it stays on {machine} and the copy on {target} was removed. Move it again to take the latest version.":
+    "Її відредагували після початку перенесення, тому вона залишається на {machine}, а копію на {target} видалено. Перенесіть її ще раз, щоб узяти найновішу версію.",
+  "It was edited after you started the move, so it stays on {machine}. The copy on {target} could not be removed; delete it there or keep both.":
+    "Її відредагували після початку перенесення, тому вона залишається на {machine}. Копію на {target} не вдалося видалити; видаліть її там або залиште обидві.",
   "It will also be turned off.": "Його також буде вимкнено.",
   "It will be back in the composer once the question is answered.":
     "Він повернеться в поле повідомлення, щойно на запитання буде відповідь.",
@@ -11291,6 +11296,7 @@ const catalog: MessageCatalog = {
   "Not known yet whether it is linked": "Ще невідомо, чи встановлено зв’язок",
   "Not linked": "Не зв’язано",
   "Not linked: {plans}": "Не пов’язано: {plans}",
+  "Not moved: {name} changed on {machine}": "Не перенесено: {name} змінено на {machine}",
   "Not now": "Не зараз",
   "Not on {machines}": "Немає на: {machines}",
   "Not on a draft thread": "Не в чернетці чату",
@@ -17160,6 +17166,7 @@ const catalog: MessageCatalog = {
   "The saved credential was rejected.": "Збережені облікові дані відхилено.",
   "The saved environment is offline. Check the URL or start the environment, then retry.":
     "Збережене середовище офлайн. Перевірте URL або запустіть середовище, потім повторіть спробу.",
+  "The scheduled tasks could not be read.": "Не вдалося прочитати заплановані завдання.",
   "The selected cells could not be copied.": "Не вдалося скопіювати вибрані комірки.",
   "the selected environment": "вибране середовище",
   "The selected environment is not connected.": "Вибране середовище не підключене.",

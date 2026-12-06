@@ -1,5 +1,6 @@
 import { markMessage } from "@t3tools/shared/markedMessage";
 import { t, msg } from "@t3tools/shared/i18n";
+import { translatableMessage } from "../errors/translatable.ts";
 import {
   errorI18nMessage,
   type MarkedText,
@@ -65,6 +66,7 @@ import {
 import {
   connectedEnvironmentSessionAtom,
   createAtomCommandScheduler,
+  createEnvironmentCommand,
   createEnvironmentRpcCommand,
   createEnvironmentQueryAtomFamily,
   createEnvironmentRpcQueryAtomFamily,
@@ -87,6 +89,7 @@ import {
   requestGuarded,
   requestInSession,
   requestWithSession,
+  EnvironmentRpcUnavailableError,
   runStream,
   runStreamInSession,
   subscribe,
@@ -2368,6 +2371,29 @@ export function createServerEnvironmentAtoms<R, E>(
     scheduledTasksLive: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
       label: "environment-data:server:scheduled-tasks:live",
       tag: WS_METHODS.scheduledTasksSubscribe,
+    }),
+    // The tasks as stored now: the live list may not have caught up with a change that just
+    // failed an edit, and a form must restart from what is stored, not from what it last saw.
+    readScheduledTasks: createEnvironmentCommand(runtime, {
+      label: "environment-data:server:scheduled-tasks:read",
+      execute: Effect.fn("ServerEnvironment.readScheduledTasks")(function* (
+        input: EnvironmentRpcInput<typeof WS_METHODS.scheduledTasksSubscribe>,
+        _registry,
+        environmentId,
+      ) {
+        const first = yield* subscribe(WS_METHODS.scheduledTasksSubscribe, input).pipe(
+          Stream.runHead,
+          Effect.timeoutOption("10 seconds"),
+          Effect.map(Option.flatten),
+        );
+        if (Option.isNone(first)) {
+          return yield* new EnvironmentRpcUnavailableError({
+            environmentId,
+            ...translatableMessage(msg("The scheduled tasks could not be read.")),
+          });
+        }
+        return first.value;
+      }),
     }),
     linkedScheduledTasksLive: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
       label: "environment-data:server:scheduled-tasks:linked",

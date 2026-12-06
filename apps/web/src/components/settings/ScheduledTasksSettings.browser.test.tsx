@@ -92,6 +92,7 @@ const state = vi.hoisted(() => ({
   providers: null as unknown as Atom.Writable<ReadonlyArray<ServerProvider>>,
   settings: null as unknown as UnifiedSettings,
   upsert: vi.fn(),
+  read: vi.fn(),
 }));
 // The web build runs the React Compiler, so a memoized form re-renders only when a hook it calls
 // changes. The environment mocks read the connection through this store, as the real hooks
@@ -140,6 +141,9 @@ function setup() {
   state.providers = Atom.make<ReadonlyArray<ServerProvider>>([]);
   state.settings = DEFAULT_UNIFIED_SETTINGS;
   state.upsert.mockReset().mockReturnValue(Effect.succeed({ task }));
+  state.read
+    .mockReset()
+    .mockImplementation(() => Effect.succeed({ tasks: state.tasks, timeZone: "UTC" }));
   permissions.clear();
   taskLists.clear();
   permissions.set(environmentId, Atom.make(true));
@@ -218,6 +222,10 @@ vi.mock(import("../../state/server"), async (original) => {
         run: state.remove,
       },
       providersValueAtom: (() => state.providers) as never,
+      readScheduledTasks: {
+        ...actual.serverEnvironment.readScheduledTasks,
+        run: state.read,
+      },
       scheduledTaskRuns: state.runs as never,
       scheduledTasksLive: (({ environmentId }: { environmentId: string }) =>
         taskList(environmentId)) as never,
@@ -280,7 +288,10 @@ vi.mock(import("../../state/environments"), async (original) => ({
 }));
 vi.mock(import("../../state/entities"), async (original) => ({
   ...(await original()),
-  useProjects: (() => [{ id: projectId, environmentId, title: "Project" }]) as never,
+  useProjects: (() => [
+    { id: projectId, environmentId, title: "Project" },
+    ...(state.secondary ? [{ id: projectId, environmentId: secondaryId, title: "Project" }] : []),
+  ]) as never,
 }));
 vi.mock(import("../../hooks/useSettings"), async (original) => ({
   ...(await original()),
@@ -299,7 +310,13 @@ const pageRoute = createRoute({
     return <ScheduledTasksSettings environmentId={environmentId} taskId={taskId} view={view} />;
   },
 });
-const routeTree = rootRoute.addChildren([pageRoute]);
+// A page the user may have moved on to while a save was still running.
+const elsewhereRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/elsewhere",
+  component: () => <p>Elsewhere</p>,
+});
+const routeTree = rootRoute.addChildren([pageRoute, elsewhereRoute]);
 
 async function renderSettings({
   url = "/scheduled-tasks",
@@ -1088,7 +1105,7 @@ describe("ScheduledTasksSettings", () => {
       }
     });
 
-    it("does not ask on Back once the edits are saved or when nothing was edited", async () => {
+    it("does not ask on Back when nothing was edited", async () => {
       setupEffortTask();
       await using screen = await renderSettings({ extra: <ConfirmDialogHost /> });
       await screen.getByRole("button", { name: "Actions for Review issues" }).click();
@@ -1099,6 +1116,47 @@ describe("ScheduledTasksSettings", () => {
       await act(() => screen.router.history.back());
       await expect.element(sheet).not.toBeInTheDocument();
       expect(page.getByRole("alertdialog").query()).toBeNull();
+    });
+
+    it("does not ask on Back once the edits are saved", async () => {
+      setupEffortTask();
+      const created = {
+        ...state.tasks[0]!,
+        id: ScheduledTaskId.make("created-hook"),
+        title: "Hook task",
+        schedule: { type: "webhook", signature: null } as ScheduledTask["schedule"],
+        webhook: { path: "/hooks/created", url: "https://hooks.example/created", hasSecret: false },
+      };
+      state.upsert.mockImplementation(() => {
+        state.tasks = [...state.tasks, created];
+        return Effect.succeed({ task: created });
+      });
+      const original = window.location.href;
+      try {
+        await using screen = await renderSettings({
+          extra: <ConfirmDialogHost />,
+          browserHistory: true,
+        });
+        await screen.getByRole("button", { name: "New task" }).click();
+        const sheet = page.getByRole("dialog", { name: "New task" });
+        await userEvent.fill(sheet.getByRole("textbox", { name: "Name" }), "Hook task");
+        await sheet.getByLabelText("Workspace").click();
+        await page.getByRole("option", { name: "Use the project checkout" }).click();
+        await sheet.getByText("On webhook", { exact: true }).click();
+        await sheet.getByRole("button", { name: "Create task" }).click();
+
+        // A webhook task's sheet stays open on its URL once saved, so Back has a sheet to close.
+        const saved = page.getByRole("dialog", { name: "Edit task" });
+        await expect.element(saved).toBeVisible();
+        await vi.waitFor(() => expect(search(screen).taskId).toBe(created.id));
+
+        await act(() => screen.router.history.back());
+        await expect.element(saved).not.toBeInTheDocument();
+        expect(page.getByRole("alertdialog").query()).toBeNull();
+        await vi.waitFor(() => expect(search(screen)).toEqual({}));
+      } finally {
+        window.history.replaceState(null, "", original);
+      }
     });
 
     it("leaves no extra Back step when the sheet the app opened is closed", async () => {
@@ -1174,6 +1232,30 @@ describe("ScheduledTasksSettings", () => {
       expect(search(screen)).toEqual({ environmentId, taskId: other.id });
     });
 
+    it("lets a save that finishes after the page was left stay on the page the user moved to", async () => {
+      setupEffortTask();
+      let finish!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      state.upsert.mockReturnValue(Effect.promise(() => gate).pipe(Effect.as({ task })));
+      await using screen = await renderSettings({ taskId: task.id });
+      await page
+        .getByRole("dialog", { name: "Edit task" })
+        .getByRole("button", { name: "Save task" })
+        .click();
+      await vi.waitFor(() => expect(state.upsert).toHaveBeenCalledTimes(1));
+
+      await act(() => screen.router.history.push("/elsewhere"));
+      await expect.element(page.getByText("Elsewhere")).toBeVisible();
+
+      finish();
+      await act(() => gate);
+      await act(() => screen.router.invalidate());
+      expect(screen.router.state.location.pathname).toBe("/elsewhere");
+      await expect.element(page.getByText("Elsewhere")).toBeVisible();
+    });
+
     it("puts a created webhook task in the URL, so a reload opens it", async () => {
       setupEffortTask();
       const created = {
@@ -1223,39 +1305,35 @@ describe("ScheduledTasksSettings", () => {
   });
 
   describe("a task another client changed", () => {
-    const changedAt = (at: string) => ({ kind: "ui" as const, threadId: null, at });
+    const conflict = () =>
+      new ScheduledTaskError({
+        message: "This task was changed since it was loaded.",
+        taskId: task.id,
+        reason: "revision_conflict",
+      });
 
-    it("refuses the stale save, keeps the draft in view and reloads the latest on request", async () => {
+    it("refuses the stale save, keeps the draft in view and loads what is stored, not what the list showed", async () => {
       setupEffortTask();
-      const stored = state.tasks[0]!;
-      state.tasks = [{ ...stored, changedBy: changedAt("2026-09-17T01:00:00.000Z") }];
+      const listed: ScheduledTask = { ...state.tasks[0]!, revision: 3 };
+      // The live list the form reads never catches up in this test: only a fresh read can.
+      state.tasks = [listed];
+      let stored = listed;
       // The server's check: a save based on anything but the stored revision is refused.
       state.upsert.mockImplementation((_registry, { input }) =>
-        input.expectedRevision === state.tasks[0]!.changedBy?.at
-          ? Effect.succeed({ task: { ...state.tasks[0]!, title: input.title } })
-          : Effect.fail(
-              new ScheduledTaskError({
-                message: "This task was changed since it was loaded.",
-                taskId: task.id,
-                reason: "revision_conflict",
-              }),
-            ),
+        input.expectedRevision === stored.revision
+          ? Effect.succeed({
+              task: { ...stored, title: input.title, revision: (stored.revision ?? 0) + 1 },
+            })
+          : Effect.fail(conflict()),
       );
-      await using screen = await renderSettings({ taskId: task.id });
+      state.read.mockImplementation(() => Effect.succeed({ tasks: [stored], timeZone: "UTC" }));
+      await using _screen = await renderSettings({ taskId: task.id });
       const sheet = page.getByRole("dialog", { name: "Edit task" });
       const name = sheet.getByRole("textbox", { name: "Name" });
       await userEvent.fill(name, "My rename");
 
       // Another client turns the task off and renames it while this editor is open.
-      state.tasks = [
-        {
-          ...stored,
-          title: "Renamed elsewhere",
-          enabled: false,
-          changedBy: changedAt("2026-09-17T02:00:00.000Z"),
-        },
-      ];
-      await act(() => screen.router.invalidate());
+      stored = { ...listed, title: "Renamed elsewhere", enabled: false, revision: 4 };
       await sheet.getByRole("button", { name: "Save task" }).click();
 
       const alert = sheet.getByRole("alert");
@@ -1266,14 +1344,28 @@ describe("ScheduledTasksSettings", () => {
         input: expect.objectContaining({
           title: "My rename",
           requireExisting: true,
-          expectedRevision: "2026-09-17T01:00:00.000Z",
+          expectedRevision: 3,
         }),
       });
       await expect.element(name).toHaveValue("My rename");
-      await expect.element(sheet).toBeVisible();
+
+      // A read that fails keeps the draft and the way to try again.
+      state.read.mockReturnValueOnce(
+        Effect.fail(new ScheduledTaskError({ message: "Offline", taskId: task.id })),
+      );
+      await alert.getByRole("button", { name: "Load latest version" }).click();
+      await vi.waitFor(() => expect(state.read).toHaveBeenCalledTimes(1));
+      await expect.element(name).toHaveValue("My rename");
+      await expect
+        .element(alert.getByRole("button", { name: "Load latest version" }))
+        .toBeEnabled();
 
       await alert.getByRole("button", { name: "Load latest version" }).click();
       await expect.element(sheet.getByRole("alert")).not.toBeInTheDocument();
+      expect(state.read).toHaveBeenLastCalledWith(expect.anything(), {
+        environmentId,
+        input: {},
+      });
       await expect.element(name).toHaveValue("Renamed elsewhere");
       await expect.element(sheet.getByRole("switch", { name: /Enabled/ })).not.toBeChecked();
 
@@ -1285,14 +1377,30 @@ describe("ScheduledTasksSettings", () => {
           input: expect.objectContaining({
             title: "Second try",
             enabled: false,
-            expectedRevision: "2026-09-17T02:00:00.000Z",
+            expectedRevision: 4,
           }),
         }),
       );
       await expect.element(sheet).not.toBeInTheDocument();
     });
 
-    it("saves without a precondition when the server records no revision", async () => {
+    it("keeps the draft when the stored task is gone", async () => {
+      setupEffortTask();
+      state.tasks = [{ ...state.tasks[0]!, revision: 3 }];
+      state.upsert.mockReturnValue(Effect.fail(conflict()));
+      state.read.mockReturnValue(Effect.succeed({ tasks: [], timeZone: "UTC" }));
+      await using _screen = await renderSettings({ taskId: task.id });
+      const sheet = page.getByRole("dialog", { name: "Edit task" });
+      const name = sheet.getByRole("textbox", { name: "Name" });
+      await userEvent.fill(name, "My rename");
+      await sheet.getByRole("button", { name: "Save task" }).click();
+      await sheet.getByRole("button", { name: "Load latest version" }).click();
+      await vi.waitFor(() => expect(state.read).toHaveBeenCalledTimes(1));
+      await expect.element(name).toHaveValue("My rename");
+      await expect.element(sheet.getByRole("alert")).toBeVisible();
+    });
+
+    it("saves without a precondition when the server counts no revisions", async () => {
       setupEffortTask();
       await using _screen = await renderSettings({ taskId: task.id });
       const sheet = page.getByRole("dialog", { name: "Edit task" });
@@ -1300,6 +1408,59 @@ describe("ScheduledTasksSettings", () => {
       await sheet.getByRole("button", { name: "Save task" }).click();
       await vi.waitFor(() => expect(state.upsert).toHaveBeenCalled());
       expect(state.upsert.mock.lastCall?.[1].input).not.toHaveProperty("expectedRevision");
+    });
+  });
+
+  describe("moving a task to another machine", () => {
+    const moveUrl = `/scheduled-tasks?environmentId=${environmentId}&taskId=${task.id}&view=move`;
+    const copy: ScheduledTask = { ...task, id: ScheduledTaskId.make("copy"), revision: 1 };
+    const startMove = async (prepare: () => void = () => {}) => {
+      setupEffortTask();
+      prepare();
+      state.secondary = true;
+      state.tasks = [{ ...state.tasks[0]!, revision: 3 }];
+      state.upsert.mockReturnValue(Effect.succeed({ task: copy }));
+      const screen = await renderSettings({ url: moveUrl });
+      const sheet = page.getByRole("dialog", { name: "Move task" });
+      await expect.element(sheet).toBeVisible();
+      await sheet.getByRole("button", { name: "Move task" }).click();
+      await vi.waitFor(() => expect(state.upsert).toHaveBeenCalledTimes(1));
+      return screen;
+    };
+
+    it("deletes the original only at the revision the move started from", async () => {
+      await using _screen = await startMove();
+      await vi.waitFor(() => expect(state.remove).toHaveBeenCalledTimes(1));
+      expect(state.remove).toHaveBeenCalledExactlyOnceWith(expect.anything(), {
+        environmentId,
+        input: { id: task.id, expectedRevision: 3 },
+      });
+      await expect.element(page.getByRole("dialog", { name: "Move task" })).not.toBeInTheDocument();
+    });
+
+    it("takes the copy back when the original was edited after the move started", async () => {
+      await using _screen = await startMove(() =>
+        state.remove
+          .mockReturnValueOnce(
+            Effect.fail(
+              new ScheduledTaskError({
+                message: "This task was changed since it was loaded.",
+                taskId: task.id,
+                reason: "revision_conflict",
+              }),
+            ),
+          )
+          .mockReturnValueOnce(Effect.succeed({ id: copy.id })),
+      );
+      await vi.waitFor(() => expect(state.remove).toHaveBeenCalledTimes(2));
+      expect(state.remove).toHaveBeenNthCalledWith(1, expect.anything(), {
+        environmentId,
+        input: { id: task.id, expectedRevision: 3 },
+      });
+      expect(state.remove).toHaveBeenNthCalledWith(2, expect.anything(), {
+        environmentId: secondaryId,
+        input: { id: copy.id, expectedRevision: 1 },
+      });
     });
   });
 });

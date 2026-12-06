@@ -1089,6 +1089,10 @@ function ScheduledTaskSheet({
   useEffect(() => {
     currentOpenId.current = openId;
     leaving.current = false;
+    // Once the page is gone, a save that finishes later must not navigate back to it.
+    return () => {
+      currentOpenId.current = null;
+    };
   }, [openId]);
   const closeSheet = () => {
     if (currentOpenId.current !== openId) return;
@@ -1392,6 +1396,9 @@ function ScheduledTaskEditorForm({
   });
   const deleteSource = useAtomCommand(serverEnvironment.deleteScheduledTask, {
     label: "scheduled task delete",
+  });
+  const readTasks = useAtomCommand(serverEnvironment.readScheduledTasks, {
+    label: "scheduled task read",
   });
   const webhookDenial = managedCapabilityDenial(useManagedPolicy(environmentId), "webhookTasks");
   const projectOnTarget = (
@@ -1810,10 +1817,8 @@ function ScheduledTaskEditorForm({
         ? {
             id: draft.editingId as ScheduledTaskId,
             requireExisting: true,
-            // A server that records no revision leaves it undefined: nothing to check against.
-            ...(task?.changedBy === undefined
-              ? {}
-              : { expectedRevision: task.changedBy?.at ?? null }),
+            // A server that counts no revisions leaves it undefined: nothing to check against.
+            ...(task?.revision === undefined ? {} : { expectedRevision: task.revision }),
           }
         : {}),
       title: draft.title.trim(),
@@ -1876,7 +1881,7 @@ function ScheduledTaskEditorForm({
       return;
     }
     if (moving) {
-      await finishMove();
+      await finishMove(result.value.task);
       return;
     }
     if (task === null && result.value.task.schedule.type === "webhook") {
@@ -1886,41 +1891,102 @@ function ScheduledTaskEditorForm({
     onClose();
   };
 
-  // The copy is saved before the original goes, so a failure leaves the task on both machines.
-  const finishMove = async () => {
+  // The copy is saved first, so a failure leaves the task on both machines, never on neither. The
+  // delete is revision-checked in its own transaction; on a conflict the original stays and the
+  // copy is deleted again, so the edit is not left beside a stale twin.
+  const finishMove = async (copy: ScheduledTask) => {
     if (!source) return;
     const removed = await deleteSource({
       environmentId: source.environmentId,
-      input: { id: source.task.id },
+      input: {
+        id: source.task.id,
+        ...(source.task.revision === undefined ? {} : { expectedRevision: source.task.revision }),
+      },
     });
     const machine = sourceLabel ?? source.environmentId;
+    const target = environment?.label ?? environmentId;
     if (removed._tag === "Failure") {
-      toastManager.add(
-        stackedThreadToast({
-          type: "error",
-          title: t("Copied, but {name} is still on {machine}", {
-            name: source.task.title,
-            machine,
+      const error = isAtomCommandInterrupted(removed) ? null : squashAtomCommandFailure(removed);
+      if (isScheduledTaskError(error) && error.reason === "revision_conflict") {
+        const undone = await deleteSource({
+          environmentId,
+          input: {
+            id: copy.id,
+            ...(copy.revision === undefined ? {} : { expectedRevision: copy.revision }),
+          },
+        });
+        toastManager.add(
+          stackedThreadToast({
+            type: "error",
+            data: { source: "user-action" },
+            title: t("Not moved: {name} changed on {machine}", {
+              name: source.task.title,
+              machine,
+            }),
+            description:
+              undone._tag === "Success"
+                ? t(
+                    "It was edited after you started the move, so it stays on {machine} and the copy on {target} was removed. Move it again to take the latest version.",
+                    { machine, target },
+                  )
+                : t(
+                    "It was edited after you started the move, so it stays on {machine}. The copy on {target} could not be removed; delete it there or keep both.",
+                    { machine, target },
+                  ),
           }),
-          description: isAtomCommandInterrupted(removed)
-            ? t("Delete it there to finish the move.")
-            : t("{error} Delete it there to finish the move.", {
-                error: String(squashAtomCommandFailure(removed)),
-              }),
-        }),
-      );
+        );
+      } else {
+        toastManager.add(
+          stackedThreadToast({
+            type: "error",
+            title: t("Copied, but {name} is still on {machine}", {
+              name: source.task.title,
+              machine,
+            }),
+            description:
+              error === null
+                ? t("Delete it there to finish the move.")
+                : t("{error} Delete it there to finish the move.", { error: String(error) }),
+          }),
+        );
+      }
     } else {
       toastManager.add(
         stackedThreadToast({
           type: "success",
           title: t("Moved {name} to {machine}", {
             name: draft.title.trim(),
-            machine: environment?.label ?? environmentId,
+            machine: target,
           }),
         }),
       );
     }
     onClose();
+  };
+
+  // The live list can lag behind the change that just refused the save, so the stored task is read
+  // now. The draft stays until that read succeeds.
+  const [loadingLatest, setLoadingLatest] = useState(false);
+  const loadLatest = async () => {
+    if (loadingLatest) return;
+    setLoadingLatest(true);
+    const result = await readTasks({ environmentId, input: {} });
+    setLoadingLatest(false);
+    if (result._tag === "Failure") {
+      if (!isAtomCommandInterrupted(result)) {
+        reportFailure(t("Could not load the latest version"), squashAtomCommandFailure(result));
+      }
+      return;
+    }
+    const latest = result.value.tasks.find((entry) => entry.id === draft.editingId);
+    if (latest === undefined) {
+      reportFailure(
+        t("Could not load the latest version"),
+        t("This scheduled task no longer exists."),
+      );
+      return;
+    }
+    onReload(latest);
   };
 
   return (
@@ -2208,8 +2274,8 @@ function ScheduledTaskEditorForm({
                 <Button
                   size="xs"
                   variant="outline"
-                  disabled={listedTask === null}
-                  onClick={() => listedTask && onReload(listedTask)}
+                  disabled={loadingLatest}
+                  onClick={() => void loadLatest()}
                 >
                   {t("Load latest version")}
                 </Button>
