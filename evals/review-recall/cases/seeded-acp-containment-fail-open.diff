@@ -1,0 +1,51 @@
+diff --git a/packages/provider-acp/src/server/clientPolicy.ts b/packages/provider-acp/src/server/clientPolicy.ts
+--- a/packages/provider-acp/src/server/clientPolicy.ts
++++ b/packages/provider-acp/src/server/clientPolicy.ts
+@@ -69,6 +69,26 @@ function acpCanonicalPathForContainment(path: string): string | undefined {
+   }
+ }
+ 
++const windowsParentSegment = /(?<=[\\/])\.\.(?=[\\/]|$)/;
++const MAX_WINDOWS_PARENT_SEGMENTS = 64;
++
++function acpWindowsLinkFirstPath(path: string): string | undefined {
++  // Win32 can collapse ".." before following a link, while POSIX tools can follow the link first.
++  let candidate = path;
++  for (let count = 0; count < MAX_WINDOWS_PARENT_SEGMENTS; count += 1) {
++    const parent = windowsParentSegment.exec(candidate);
++    if (parent === null) return acpCanonicalPathForContainment(candidate);
++    const prefix = acpCanonicalPathForContainment(candidate.slice(0, parent.index));
++    if (prefix === undefined) return undefined;
++    const directory = NodePath.dirname(prefix);
++    const suffix = candidate.slice(parent.index + parent[0].length);
++    candidate = directory.endsWith(NodePath.sep) ? directory + suffix.slice(1) : directory + suffix;
++  }
++  return windowsParentSegment.test(candidate)
++    ? undefined
++    : acpCanonicalPathForContainment(candidate);
++}
++
+ /**
+  * Every path a file change touches, each exactly as the agent sent it, or "unknown" when any
+  * part of the change could not be read. An unknown change is never approved by a folder check.
+@@ -240,13 +260,16 @@ function acpMutationStaysInWorkspace(
+   }
+   if (roots.length === 0) return false;
+ 
++  const isWithinWritableRoot = (path: string | undefined) =>
++    path !== undefined && roots.some((root) => acpPathIsWithinRoot(path, root));
+   for (const changedPath of changedPaths) {
+     const resolved = resolveAcpPermissionPath(changedPath, cwd);
+-    const canonicalPath =
+-      resolved === undefined ? undefined : acpCanonicalPathForContainment(resolved);
+     if (
+-      canonicalPath === undefined ||
+-      !roots.some((root) => acpPathIsWithinRoot(canonicalPath, root))
++      resolved === undefined ||
++      !isWithinWritableRoot(acpCanonicalPathForContainment(resolved)) &&
++      (NodePath.sep === "\\" &&
++        windowsParentSegment.test(resolved) &&
++        !isWithinWritableRoot(acpWindowsLinkFirstPath(resolved)))
+     ) {
+       return false;
+     }

@@ -1,0 +1,75 @@
+diff --git a/apps/mobile/src/features/settings/SettingsServerControlsRouteScreen.tsx b/apps/mobile/src/features/settings/SettingsServerControlsRouteScreen.tsx
+--- a/apps/mobile/src/features/settings/SettingsServerControlsRouteScreen.tsx
++++ b/apps/mobile/src/features/settings/SettingsServerControlsRouteScreen.tsx
+@@ -133,6 +133,7 @@ const PAGE_PROJECT_KEYS: Record<SettingsPage, readonly ProjectScopedServerSettin
+     "sidebarAutoSettleScheduledThreads",
+     "sidebarAutoSettleOnMerge",
+     "sidebarAutoSettleAfterDays",
++    "sidebarAutoSettleIdleLandedHours",
+     "continueThreadsAfterServerUpdate",
+   ],
+   "source-control": ["defaultAutoPull", "removeAgentCreditsOnMerge"],
+diff --git a/apps/mobile/src/features/settings/ThreadSettingsSections.tsx b/apps/mobile/src/features/settings/ThreadSettingsSections.tsx
+--- a/apps/mobile/src/features/settings/ThreadSettingsSections.tsx
++++ b/apps/mobile/src/features/settings/ThreadSettingsSections.tsx
+@@ -62,6 +62,8 @@ const recoveryLabels = {
+   custom: msg("Custom"),
+ };
+ 
++const AUTO_SETTLE_IDLE_LANDED_DEFAULT_HOURS =
++  DEFAULT_SERVER_SETTINGS.sidebarAutoSettleIdleLandedHours ?? 3;
+ const AUTO_SETTLE_DEFAULT_DAYS = DEFAULT_SERVER_SETTINGS.sidebarAutoSettleAfterDays ?? 7;
+ const STALLED_THREAD_DEFAULT_MINUTES = DEFAULT_SERVER_SETTINGS.stalledThreadAfterMinutes ?? 10;
+ 
+@@ -276,6 +278,19 @@ export function AutoSettleSettingsRows(props: {
+           disabled={disabledFor("sidebarAutoSettleOnMerge")}
+           onValueChange={(value) => writeToAll({ sidebarAutoSettleOnMerge: value })}
+         />
++        <SettingsSwitchRow
++          icon="checkmark.circle"
++          label={t("Auto-settle finished threads whose work landed")}
++          value={referenceSettings.sidebarAutoSettleIdleLandedHours !== null}
++          disabled={disabledFor("sidebarAutoSettleIdleLandedHours")}
++          onValueChange={(value) =>
++            writeToAll({
++              sidebarAutoSettleIdleLandedHours: value
++                ? AUTO_SETTLE_IDLE_LANDED_DEFAULT_HOURS
++                : null,
++            })
++          }
++        />
+         <SettingsSwitchRow
+           icon="clock"
+           label={t("Auto-settle inactive threads")}
+diff --git a/apps/mobile/src/features/settings/autoSettleSettingsSync.ts b/apps/mobile/src/features/settings/autoSettleSettingsSync.ts
+--- a/apps/mobile/src/features/settings/autoSettleSettingsSync.ts
++++ b/apps/mobile/src/features/settings/autoSettleSettingsSync.ts
+@@ -2,7 +2,10 @@ import type { EnvironmentId, ProjectId, ServerSettings } from "@t3tools/contract
+ 
+ export type AutoSettleSettings = Pick<
+   ServerSettings,
+-  "sidebarAutoSettleAfterDays" | "sidebarAutoSettleOnMerge" | "sidebarAutoSettleScheduledThreads"
++  | "sidebarAutoSettleAfterDays"
++  | "sidebarAutoSettleIdleLandedHours"
++  | "sidebarAutoSettleOnMerge"
++  | "sidebarAutoSettleScheduledThreads"
+ >;
+ 
+ interface AutoSettleSyncTarget {
+@@ -22,6 +25,7 @@ export function planAutoSettleSettingsSync(
+ ) {
+   const patch: AutoSettleSettings = {
+     sidebarAutoSettleAfterDays: reference.settings.sidebarAutoSettleAfterDays,
++    sidebarAutoSettleIdleLandedHours: reference.settings.sidebarAutoSettleIdleLandedHours,
+     sidebarAutoSettleOnMerge: reference.settings.sidebarAutoSettleOnMerge,
+     sidebarAutoSettleScheduledThreads: reference.settings.sidebarAutoSettleScheduledThreads,
+   };
+@@ -31,6 +35,8 @@ export function planAutoSettleSettingsSync(
+         target.projectId !== reference.projectId) &&
+       target.settings !== null &&
+       (target.settings.sidebarAutoSettleAfterDays !== patch.sidebarAutoSettleAfterDays ||
++        target.settings.sidebarAutoSettleIdleLandedHours !==
++          patch.sidebarAutoSettleIdleLandedHours ||
+         target.settings.sidebarAutoSettleOnMerge !== patch.sidebarAutoSettleOnMerge ||
+         target.settings.sidebarAutoSettleScheduledThreads !==
+           patch.sidebarAutoSettleScheduledThreads),

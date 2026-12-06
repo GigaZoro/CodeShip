@@ -1,0 +1,14 @@
+diff --git a/.github/scripts/landing-turn.cjs b/.github/scripts/landing-turn.cjs
+--- a/.github/scripts/landing-turn.cjs
++++ b/.github/scripts/landing-turn.cjs
+@@ -184,7 +184,9 @@ function git(cwd, args, { allowFailure = false, timeoutMs, input, trimOutput, ..
+   );
+   const timedOut =
+     result.error?.code === "ETIMEDOUT" || (bounded && result.status === TIMED_OUT_STATUS);
+-  if (result.error && !timedOut) throw result.error;
++  // A git that exits before reading its stdin breaks the pipe; its exit and stderr say why.
++  const unreadInput = result.error?.code === "EPIPE" && result.status !== null;
++  if (result.error && !timedOut && !unreadInput) throw result.error;
+   const bound = timedOut ? timeoutMs : undefined;
+   return gitResult(args, { ...result, timeoutMs: bound, allowFailure, trimOutput });
+ }

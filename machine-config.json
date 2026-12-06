@@ -17,9 +17,10 @@
       "one": ["Zoro-PC", "MacBook-Pro-Andrii"],
       "needs": "the CodeShip desktop app in use there, which writes ~/.t3/userdata/ui-feedback/ui-feedback.md, and the Azure DevOps sign-in",
       "ready": "ui-feedback-export"
-    }
+    },
+    "CodeShip: weekly review recall": "one"
   },
-  "$scheduled_tasks": "The weekly sync runs on Opus at xhigh effort with automatic account choice and is gated by scripts/upstream-drift-radar.mjs --needs-run so clean upstream merges without conflicts or security advisories skip with 0 LLM calls. Translations follow the machine's default scheduled-task model and are gated by scripts/i18n-diff-gate.mjs --needs-run so zero-drift days skip with 0 LLM calls. Weekly UI feedback triage runs on Zoro-PC, with MacBook-Pro-Andrii as its backup, because only a machine that runs the Electron desktop app has ~/.t3/userdata/ui-feedback/ui-feedback.md (absent on headless Zoro-VPS). Each holds only its own captures, so a run reads the other one's export through Linked environments. Fixed schedules are staggered on prime minutes (:07, :17, :23), and every recurring task declares 3-provider fallbackModelSelections (Claude + Codex + Antigravity). The former weekly dependency upgrade task was retired.",
+  "$scheduled_tasks": "The weekly sync runs on Opus at xhigh effort with automatic account choice and is gated by scripts/upstream-drift-radar.mjs --needs-run so clean upstream merges without conflicts or security advisories skip with 0 LLM calls. Translations follow the machine's default scheduled-task model and are gated by scripts/i18n-diff-gate.mjs --needs-run so zero-drift days skip with 0 LLM calls. Weekly UI feedback triage runs on Zoro-PC, with MacBook-Pro-Andrii as its backup, because only a machine that runs the Electron desktop app has ~/.t3/userdata/ui-feedback/ui-feedback.md (absent on headless Zoro-VPS). Each holds only its own captures, so a run reads the other one's export through Linked environments. Fixed schedules are staggered on prime minutes (:07, :17, :23), and every recurring task declares 3-provider fallbackModelSelections (Claude + Codex + Antigravity). The weekly review recall benchmark runs on Saturday and spends only included subscription usage: its runner refuses a Codex account without it. The former weekly dependency upgrade task was retired.",
   "scheduled_tasks": {
     "CodeShip: keep translations up to date": {
       "group": "CodeShip maintenance",
@@ -88,6 +89,30 @@
       "not_yet": {
         "Zoro-PC": "gets its copy when MacBook-Pro-Andrii shares its task (https://thread.page/app/threads/b3a2954c-bb05-57e6-9283-436b23fc75cf); remove this entry then"
       },
+      "model": "default",
+      "fallbackModelSelections": [
+        {
+          "instanceId": "claudeAgent",
+          "model": "claude-sonnet-5-5",
+          "options": [{ "id": "effort", "value": "medium" }],
+          "autoAccount": true
+        },
+        {
+          "instanceId": "codex",
+          "model": "gpt-6.2-sol",
+          "options": [{ "id": "reasoningEffort", "value": "medium" }]
+        },
+        {
+          "instanceId": "antigravity",
+          "model": "gemini-4-argon",
+          "options": [{ "id": "thinking_level", "value": "medium" }]
+        }
+      ]
+    },
+    "CodeShip: weekly review recall": {
+      "group": "CodeShip maintenance",
+      "prompt": "automations/review-recall.md",
+      "schedule": { "type": "fixed_time", "timeOfDay": "04:37", "weekdays": [6] },
       "model": "default",
       "fallbackModelSelections": [
         {

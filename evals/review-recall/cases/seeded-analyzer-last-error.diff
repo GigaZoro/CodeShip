@@ -1,0 +1,100 @@
+diff --git a/apps/server/src/monitoring/ThreadAnalyzer.ts b/apps/server/src/monitoring/ThreadAnalyzer.ts
+--- a/apps/server/src/monitoring/ThreadAnalyzer.ts
++++ b/apps/server/src/monitoring/ThreadAnalyzer.ts
+@@ -17,13 +17,16 @@ import type {
+   MonitoringThreadSummary,
+   MonitoringTimeBuckets,
+ } from "@t3tools/contracts/monitoring";
++import type { OrchestrationV2ProviderFailureClass } from "@t3tools/contracts/orchestrationV2";
+ import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+ import { redactSensitiveText } from "@t3tools/shared/redaction";
+ import * as DateTime from "effect/DateTime";
+ import * as Option from "effect/Option";
+ 
+ /** Bump when the analysis changes, so stored analyses are made again. */
+-export const ANALYZER_VERSION = 6;
++export const ANALYZER_VERSION = 7;
++
++const USAGE_LIMIT: OrchestrationV2ProviderFailureClass = "usage_limit";
+ 
+ export interface AnalysisThread {
+   readonly threadId: ThreadId;
+@@ -515,6 +518,20 @@ function itemAt(item: AnalysisItem): number | null {
+   return epoch(item.completedAt) ?? epoch(item.startedAt) ?? epoch(item.updatedAt);
+ }
+ 
++/**
++ * A run whose last error is a usage limit stopped for the limit, which `usage_limit` already
++ * counts; failover can carry a run past a limit, so an earlier limit error does not decide it.
++ */
++function stoppedByUsageLimit(items: ReadonlyArray<AnalysisItem>): boolean {
++  let last: { readonly at: number; readonly failureClass: string | null } | undefined;
++  for (const item of items) {
++    if (item.type !== "error") continue;
++    const at = itemAt(item) ?? Number.NEGATIVE_INFINITY;
++    if (last === undefined || at <= last.at) last = { at, failureClass: item.failureClass };
++  }
++  return last?.failureClass === USAGE_LIMIT;
++}
++
+ function segmentStatus(status: string): MonitoringSegmentStatus {
+   switch (status) {
+     case "completed":
+@@ -825,7 +842,7 @@ export function analyzeThread(input: ThreadAnalysisInput): MonitoringThreadDetai
+         errors[failureClass] = (errors[failureClass] ?? 0) + 1;
+         const at = itemAt(item);
+         if (at === null) break;
+-        if (failureClass === "usage_limit") {
++        if (failureClass === USAGE_LIMIT) {
+           intervals.push({ start: at, end: nextRunStartAfter(at), category: "usageLimit" });
+           markers.push({ at: iso(at), kind: "usage_limit", detail: null });
+         } else {
+@@ -1043,6 +1060,7 @@ export function analyzeThread(input: ThreadAnalysisInput): MonitoringThreadDetai
+   const chatSegments: Array<MonitoringLane["segments"][number]> = [];
+   const steps: Array<MonitoringRunStep> = [];
+   let firstSource: MonitoringPromptSource | undefined;
++  let failedRuns = 0;
+   let failedRunMs = 0;
+   let interruptedRunMs = 0;
+   for (const run of runs) {
+@@ -1063,7 +1081,10 @@ export function analyzeThread(input: ThreadAnalysisInput): MonitoringThreadDetai
+     const requested = epoch(run.requestedAt) ?? createdAt;
+     const span = runSpans.get(run.runId);
+     const durationMs = span === undefined ? 0 : span.end - span.start;
+-    if (run.status === "failed") failedRunMs += durationMs;
++    if (run.status === "failed" && !stoppedByUsageLimit(itemsByRun.get(run.runId) ?? [])) {
++      failedRuns += 1;
++      failedRunMs += durationMs;
++    }
+     if (interruptedRuns.has(run.runId)) interruptedRunMs += durationMs;
+     markers.push({
+       at: iso(clamp(requested)),
+@@ -1185,7 +1206,7 @@ export function analyzeThread(input: ThreadAnalysisInput): MonitoringThreadDetai
+     .slice(0, MAX_COMMAND_RECORDS);
+ 
+   const findings: Array<MonitoringFinding> = [];
+-  const usageLimits = errors["usage_limit"] ?? 0;
++  const usageLimits = errors[USAGE_LIMIT] ?? 0;
+   if (time.usageLimitMs > 0 || usageLimits > 0) {
+     findings.push({
+       code: "usage_limit",
+@@ -1196,15 +1217,15 @@ export function analyzeThread(input: ThreadAnalysisInput): MonitoringThreadDetai
+     });
+   }
+   const otherErrors = Object.entries(errors)
+-    .filter(([failureClass]) => failureClass !== "usage_limit")
++    .filter(([failureClass]) => failureClass !== USAGE_LIMIT)
+     .toSorted((left, right) => right[1] - left[1]);
+   const otherErrorCount = otherErrors.reduce((sum, [, count]) => sum + count, 0);
+-  if (otherErrorCount > 0 || runCounts.failed > 0) {
++  if (otherErrorCount > 0 || failedRuns > 0) {
+     findings.push({
+       code: "run_failures",
+-      severity: severityByCount(Math.max(otherErrorCount, runCounts.failed), 1, 3),
++      severity: severityByCount(Math.max(otherErrorCount, failedRuns), 1, 3),
+       wastedMs: failedRunMs,
+-      count: Math.max(otherErrorCount, runCounts.failed),
++      count: Math.max(otherErrorCount, failedRuns),
+       detail: otherErrors[0]?.[0] ?? null,
+     });
+   }

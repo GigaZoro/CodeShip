@@ -13,6 +13,7 @@ Write or run an eval when a change affects what a model sees or does: agent inst
 | [test-signal](test-signal/)               | Whether a cheap model running the test-signal check flags low-signal tests.                          |
 | [workflow-authoring](workflow-authoring/) | Whether a model writes a working workflow file from the `t3-workflows` skill alone.                  |
 | [worker-routing](worker-routing/)         | Verified coding outcomes, elapsed time, and observed whole-request usage for paired worker routes.   |
+| [review-recall](review-recall/)           | How many seeded and escaped defects each review route finds, with its noise.                         |
 
 ## Run an eval
 
@@ -22,7 +23,7 @@ Write or run an eval when a change affects what a model sees or does: agent inst
 
 Each eval's README lists its models, flags, and cost. Start with one case and one sample to check the setup.
 
-Live evals use provider capacity and can incur charges. CI typechecks this package and runs the graders' unit tests. The worker-routing benchmark accepts only included ChatGPT subscription usage. Its fixture controls run without signing in.
+Live evals use provider capacity and can incur charges. CI typechecks this package and runs the graders' unit tests. The worker-routing and review-recall benchmarks accept only included subscription usage. Their controls run without signing in.
 
 ## The shape of an eval
 

@@ -1,0 +1,105 @@
+diff --git a/.github/scripts/landing-turn.cjs b/.github/scripts/landing-turn.cjs
+--- a/.github/scripts/landing-turn.cjs
++++ b/.github/scripts/landing-turn.cjs
+@@ -144,13 +144,14 @@ function gitCommand(cwd, args, { env, config = [] }) {
+   return [["-C", cwd, ...flags, ...args], { env: mergedEnv, windowsHide: true }];
+ }
+ 
+-function gitResult(args, { status, stdout, stderr, timeoutMs, allowFailure }) {
++function gitResult(args, { status, stdout, stderr, timeoutMs, allowFailure, trimOutput = true }) {
+   // A call that ran out of time is a failed one; like any failed push, it may still have changed origin.
+   const timedOut = timeoutMs !== undefined;
+   const ok = !timedOut && status === 0;
+   const message = timedOut ? `did not finish within ${timeoutMs / 1000} seconds.` : stderr.trim();
+   if (!ok && !allowFailure) throw new Error(`git ${args[0]} failed: ${message}`);
+-  return { ok, timedOut, status, stdout: stdout.trim(), stderr: message };
++  // NUL-separated output keeps its edges: an entry may begin with a space.
++  return { ok, timedOut, status, stdout: trimOutput ? stdout.trim() : stdout, stderr: message };
+ }
+ 
+ function git(cwd, args, { allowFailure = false, timeoutMs, ...options } = {}) {
+@@ -186,7 +187,16 @@ function runAfter(ms, run) {
+ async function gitAsync(
+   cwd,
+   args,
+-  { allowFailure = false, timeoutMs, after = runAfter, trackChild, signal, input, ...options } = {},
++  {
++    allowFailure = false,
++    timeoutMs,
++    after = runAfter,
++    trackChild,
++    signal,
++    input,
++    trimOutput,
++    ...options
++  } = {},
+ ) {
+   if (signal?.aborted) {
+     if (allowFailure) {
+@@ -238,7 +248,14 @@ async function gitAsync(
+       throw new Error(`git ${args[0]} aborted`);
+     }
+     const ranOut = stopped ? timeoutMs : undefined;
+-    return gitResult(args, { status: code, stdout, stderr, timeoutMs: ranOut, allowFailure });
++    return gitResult(args, {
++      status: code,
++      stdout,
++      stderr,
++      timeoutMs: ranOut,
++      allowFailure,
++      trimOutput,
++    });
+   } finally {
+     cancel();
+     signal?.removeEventListener("abort", stop);
+@@ -2250,27 +2267,32 @@ async function resetCheckout(directory, commit, { trackChild, signal, isStopping
+     signal,
+   });
+   if (isStopping?.() || signal?.aborted) return;
+-  // A package the commit removed leaves its node_modules alone in its folder; that goes too.
+-  // Force C locale so git's "Would remove " prefix is never translated.
+-  const listed = await gitAsync(directory, ["-c", "core.quotePath=false", "clean", "-ffdxn"], {
+-    env: { LC_ALL: "C", LANG: "C", LANGUAGE: "" },
+-    trackChild,
+-    signal,
+-  });
+-  if (isStopping?.() || signal?.aborted) return;
+-  const kept = listed.stdout
+-    .split("\n")
+-    .filter((line) => line.startsWith("Would remove "))
+-    .map((line) => line.slice("Would remove ".length).replace(/\/$/, ""))
+-    .filter(
+-      (entry) =>
+-        path.posix.basename(entry) === "node_modules" &&
+-        fs.existsSync(path.join(directory, path.posix.dirname(entry), "package.json")),
+-    );
+-  await gitAsync(directory, ["clean", "-ffdxq", ...kept.flatMap((entry) => ["-e", `/${entry}/`])], {
++  // `git clean -x` reads every file under each node_modules, even one excluded with -e, and a pnpm install's took longer
++  // than the landing's whole budget. `ls-files --directory` names an untracked folder without entering it.
++  const listed = await gitAsync(directory, ["ls-files", "-z", "--others", "--directory"], {
+     trackChild,
+     signal,
++    trimOutput: false,
+   });
++  for (const entry of listed.stdout.split("\0").filter(Boolean)) {
++    if (isStopping?.() || signal?.aborted) return;
++    const relative = entry.replace(/\/$/, "");
++    const target = path.resolve(directory, relative);
++    const inside = path.relative(directory, target);
++    const escapes =
++      inside === ".." || inside.startsWith(`..${path.sep}`) || path.isAbsolute(inside);
++    if (!inside || escapes || inside === ".git") {
++      throw new Error(
++        `git listed ${JSON.stringify(entry)}, which is not a leftover in ${directory}.`,
++      );
++    }
++    // A package the commit removed leaves its node_modules alone in its folder; that goes too.
++    const keep =
++      entry.endsWith("/") &&
++      path.posix.basename(relative) === "node_modules" &&
++      fs.existsSync(path.join(directory, relative, "package.json"));
++    if (!keep) await fs.promises.rm(target, RM_OPTIONS);
++  }
+ }
+ 
+ async function rebuildCheckout(cwd, directory, commit, { trackChild, signal, isStopping } = {}) {

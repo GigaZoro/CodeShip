@@ -1,0 +1,181 @@
+diff --git a/apps/server/src/orchestration-v2/AccountRouting.ts b/apps/server/src/orchestration-v2/AccountRouting.ts
+--- a/apps/server/src/orchestration-v2/AccountRouting.ts
++++ b/apps/server/src/orchestration-v2/AccountRouting.ts
+@@ -70,6 +70,7 @@ import {
+   isCodexCloudAccount,
+   isSubscriptionAccount,
+   meterReadingShowsRoom,
++  accountHeadroomPercent,
+   nextWeeklyResetMs,
+   softDrainingUsageWindow,
+   refusalScopeCoversModel,
+@@ -678,6 +679,20 @@ const routesByBilling = (
+ ) =>
+   isPayPerUseAccount(account) || (auto && hasRunnableApiAccount(providers, account.driver, work));
+ 
++/** Weekly resets nearer than this count as this far, so an account about to reset does not run away with the score. */
++const SCHEDULED_MIN_RESET_HOURS = 6;
++/** An account that reports no weekly reset is scored as if it were a week away. */
++const SCHEDULED_UNKNOWN_RESET_HOURS = 168;
++
++/** Allowance left per hour until it is lost: spends the plan that would otherwise expire unused. */
++function scheduledAccountScore(provider: ServerProvider, nowMs: number, model: string): number {
++  const reset = nextWeeklyResetMs(provider, nowMs, model);
++  const hours = reset === null ? SCHEDULED_UNKNOWN_RESET_HOURS : (reset - nowMs) / 3_600_000;
++  return (
++    accountHeadroomPercent(provider, nowMs, model) / Math.max(hours, SCHEDULED_MIN_RESET_HOURS)
++  );
++}
++
+ export function accountsWithRoom(
+   input: AccountSearch & McpSignIns,
+   observe?: ObserveAccount,
+@@ -717,9 +732,9 @@ export function accountsWithRoom(
+           : hasLiveUsageWindows(provider, input.nowMs, admission.model)
+             ? 0
+             : 1,
+-        resetAt: input.preferEarliestReset
+-          ? (nextWeeklyResetMs(provider, input.nowMs, admission.model) ?? Infinity)
+-          : Infinity,
++        score: input.preferEarliestReset
++          ? scheduledAccountScore(provider, input.nowMs, admission.model)
++          : 0,
+       },
+     ];
+   });
+@@ -737,7 +752,7 @@ export function accountsWithRoom(
+       if (needsSignIn(a) !== needsSignIn(b)) return Number(needsSignIn(a)) - Number(needsSignIn(b));
+       // Keep known-healthy > unread > soft-draining ahead of preferEarliestReset so scheduled runs avoid soft-draining accounts.
+       if (a.healthTier !== b.healthTier) return a.healthTier - b.healthTier;
+-      if (input.preferEarliestReset && a.resetAt !== b.resetAt) return a.resetAt - b.resetAt;
++      if (input.preferEarliestReset && a.score !== b.score) return a.score - b.score;
+       return compareAccountsByHeadroom(a, b, input.nowMs);
+     })
+     .map(({ instanceId, model, onCredits }) => ({ instanceId, model, onCredits }));
+@@ -806,6 +821,28 @@ function firstAccountWithRoomAgain(input: AccountSearch) {
+   ).toSorted((a, b) => roomAt(a) - roomAt(b))[0];
+ }
+ 
++/**
++ * A scheduled run's account is picked by Auto, but the model the task names stays: Auto's own
++ * model would replace the one its author chose (AB#7929). Only a run starting fresh moves, so a
++ * live thread's prompt cache stays warm.
++ */
++function keepsNamedModel(input: {
++  readonly selection: ModelSelection;
++  readonly started: boolean;
++  readonly scheduled?: boolean | undefined;
++  readonly routingConstraints?: AutoRoutingConstraints | undefined;
++  readonly providers: ReadonlyArray<ServerProvider>;
++}): boolean {
++  return (
++    input.scheduled === true &&
++    input.providers.some((provider) => provider.instanceId === input.selection.instanceId) &&
++    excludedVendorFamilies(input.routingConstraints).size === 0 &&
++    !input.started &&
++    input.selection.autoAccount === true &&
++    input.selection.quotaAwareAuto !== true
++  );
++}
++
+ /**
+  * What an Auto selection runs, and the model other accounts are searched for: the saved Auto
+  * model, which each account matches against its own catalog, since `selection` names it by the id
+@@ -818,27 +855,35 @@ export function resolveAutoRoute(
+     readonly started: boolean;
+     readonly background?: boolean | undefined;
+     readonly scheduled?: boolean | undefined;
++    readonly routingConstraints?: AutoRoutingConstraints | undefined;
+   },
+ ) {
+-  const selection = resolveAutoModelSelection({
+-    selection: input.selection,
+-    settings: input.settings,
+-    accounts: input.providers,
+-    projectId: input.projectId,
+-    started: input.started,
+-    background: isBackgroundContext(input),
+-  });
++  const selection = keepsNamedModel(input)
++    ? input.selection
++    : resolveAutoModelSelection({
++        selection: input.selection,
++        settings: input.settings,
++        accounts: input.providers,
++        projectId: input.projectId,
++        started: input.started,
++        background: isBackgroundContext(input),
++      });
+   const provider = input.providers.find(
+     (candidate) => candidate.instanceId === selection.instanceId,
+   );
+   const driver = provider?.driver;
+   const auto =
++    keepsNamedModel(input) ||
+     selection === input.selection ||
+     driver === undefined ||
+     (provider !== undefined && autoModeProfileSelections(input.settings, provider) !== null)
+       ? null
+       : autoModeModelFor(input.settings, driver);
+-  return { selection, driver, searchModel: auto?.model ?? selection.model };
++  // Other accounts list a model under ids of their own, so a kept model is searched by its name.
++  const keptName = keepsNamedModel(input)
++    ? provider?.models.find((candidate) => candidate.slug === selection.model)?.name
++    : undefined;
++  return { selection, driver, searchModel: auto?.model ?? keptName ?? selection.model };
+ }
+ 
+ /**
+@@ -1061,6 +1106,7 @@ export function autoRoute(input: AutoRouteInput, crossProvider = true): AutoRout
+   const background = isBackgroundContext(input);
+   const excludedFamilies = excludedVendorFamilies(input.routingConstraints);
+   const { selection, driver, searchModel } = resolveAutoRoute(input);
++  const namedModelAuto = keepsNamedModel(input);
+   const startedKnownRoomAuto =
+     input.started &&
+     input.selection.autoAccount === true &&
+@@ -1068,7 +1114,10 @@ export function autoRoute(input: AutoRouteInput, crossProvider = true): AutoRout
+     driver !== undefined &&
+     driverKnowsModelRoom(input, driver, searchModel);
+   if (
+-    (selection === input.selection && !billingPriority && !startedKnownRoomAuto) ||
++    (selection === input.selection &&
++      !billingPriority &&
++      !startedKnownRoomAuto &&
++      !namedModelAuto) ||
+     driver === undefined
+   ) {
+     return stay(selection);
+@@ -1094,7 +1143,12 @@ export function autoRoute(input: AutoRouteInput, crossProvider = true): AutoRout
+     }
+   }
+ 
+-  if (excludedFamilies.size === 0 || input.started || input.selection.autoAccount !== true) {
++  if (
++    namedModelAuto ||
++    excludedFamilies.size === 0 ||
++    input.started ||
++    input.selection.autoAccount !== true
++  ) {
+     const current = input.providers.find(
+       (provider) =>
+         provider.instanceId === input.currentInstanceId &&
+@@ -1115,7 +1169,7 @@ export function autoRoute(input: AutoRouteInput, crossProvider = true): AutoRout
+         : undefined;
+     // Only Auto may change the model or options a selection names.
+     const candidates =
+-      input.selection.autoAccount === true
++      input.selection.autoAccount === true && !namedModelAuto
+         ? autoDriverCandidates(input.settings, input.providers, driver)
+         : [];
+     const pickForSearch = (
+@@ -1297,6 +1351,9 @@ export function autoRoute(input: AutoRouteInput, crossProvider = true): AutoRout
+           : target.instanceId === selection.instanceId && target.model === selection.model
+             ? selection
+             : { ...selection, instanceId: target.instanceId, model: target.model };
++    if (namedModelAuto) {
++      return stay(modelPicksEqual(routed, input.selection) ? input.selection : routed);
++    }
+     const tuned = applyRequestComplexity({
+       context: input,
+       selection: routed,

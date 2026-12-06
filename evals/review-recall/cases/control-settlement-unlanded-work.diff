@@ -1,0 +1,88 @@
+diff --git a/apps/server/src/orchestration-v2/ProjectionStore.ts b/apps/server/src/orchestration-v2/ProjectionStore.ts
+--- a/apps/server/src/orchestration-v2/ProjectionStore.ts
++++ b/apps/server/src/orchestration-v2/ProjectionStore.ts
+@@ -10867,6 +10867,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
+                 WHERE active.thread_id = t.thread_id
+                   AND active.status IN ('preparing', 'starting', 'running', 'waiting')
+               )
++              -- A message the repository cap or an update drain holds starts by itself; settling cancels it.
++              AND NOT EXISTS (
++                SELECT 1 FROM orchestration_v2_projection_runs held
++                WHERE held.thread_id = t.thread_id AND held.status = 'queued'
++                  AND (
++                    json_extract(held.payload_json, '$.queueHeldByRepoCap') IS 1
++                    OR json_extract(held.payload_json, '$.queueHeldByUpdateDrain') IS 1
++                  )
++              )
+               -- A provider-native subagent works on its parent's run, so only its task shows it working.
+               AND NOT coalesce(
+                 task.origin = 'provider_native' AND task.status IN ('pending', 'running', 'waiting'),
+diff --git a/apps/server/src/orchestration-v2/ThreadSettlementService.ts b/apps/server/src/orchestration-v2/ThreadSettlementService.ts
+--- a/apps/server/src/orchestration-v2/ThreadSettlementService.ts
++++ b/apps/server/src/orchestration-v2/ThreadSettlementService.ts
+@@ -104,7 +104,7 @@ type UnmergedWorkAction =
+   | "open-pull-request"
+   | "keep-worktree-active"
+   | "keep-thread-active"
+-  // A delivered subagent's work lands as its delegating agent decides: no pull request lookup or action.
++  // A delegated task's work lands as its delegator decides: no pull request lookup or action.
+   | "keep-for-delegator";
+ 
+ function toMillis(value: DateTime.Utc | null | undefined): number | null {
+@@ -685,7 +685,7 @@ export const make = Effect.gen(function* () {
+   const releasesUnmergedWork = Effect.fnUntraced(function* (
+     thread: ProjectionStore.ProjectionSettlementCandidate,
+     opensPullRequests: boolean,
+-    deliveredToParent: boolean,
++    handedBack: boolean,
+     nowMs: number,
+   ) {
+     const cwd = thread.worktreePath;
+@@ -695,7 +695,7 @@ export const make = Effect.gen(function* () {
+     return yield* Effect.gen(function* () {
+       // Only a thread the user wrote in is theirs to publish; agents and scheduled tasks decide how
+       // the work of the threads they started lands.
+-      const action: UnmergedWorkAction = deliveredToParent
++      const action: UnmergedWorkAction = handedBack
+         ? "keep-for-delegator"
+         : !opensPullRequests
+           ? "keep-worktree-active"
+@@ -856,16 +856,15 @@ export const make = Effect.gen(function* () {
+             blockers: [],
+           });
+         });
+-        if (settlesWithParent) {
+-          yield* dispatchSettle();
+-          return null;
+-        }
++        // Either way a delegator, not this chat, decides how its work lands. A done or remote
++        // delegator may never do so, so unlanded work still keeps the chat in view.
++        const handedBack = settlesWithParent || deliveredAt !== null;
+         // thread.auto-settle does not recheck settings, so read them per decision; reads are cached.
+         const currentSettings = resolveProjectSettings(
+           yield* settingsService.getSettings,
+           thread.projectId,
+         ).settings;
+-        if (deliveredAt === null) {
++        if (!handedBack) {
+           const settlement = resolveAutoSettlement({
+             thread,
+             pullRequest,
+@@ -900,7 +899,7 @@ export const make = Effect.gen(function* () {
+           thread,
+           // An hours-idle chat is not abandoned, so it never gets a pull request opened for it.
+           currentSettings.sidebarAutoSettleOpensPullRequests && settledReason !== "idle_landed",
+-          deliveredAt !== null,
++          handedBack,
+           decisionNowMs,
+         );
+         if (thread.worktreePath === null) {
+@@ -913,7 +912,7 @@ export const make = Effect.gen(function* () {
+         const sharedWorktree = {
+           worktreePath,
+           requiresPersonWritten:
+-            deliveredAt === null &&
++            !handedBack &&
+             currentSettings.sidebarAutoSettleOpensPullRequests &&
+             settledReason !== "idle_landed" &&
+             thread.hasPersonWrittenMessage,

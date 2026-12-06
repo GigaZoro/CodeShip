@@ -1,0 +1,195 @@
+diff --git a/.github/scripts/landing-record.cjs b/.github/scripts/landing-record.cjs
+--- a/.github/scripts/landing-record.cjs
++++ b/.github/scripts/landing-record.cjs
+@@ -10,6 +10,9 @@ const FILE_MAX_LINES = 1000;
+ // A rotation takes milliseconds, so a lock this old was left by a lander that died in one.
+ const STALE_LOCK_MS = 60 * 1000;
+ const RECORDS_FOLDER = "t3-landing";
++const PASSES_FOLDER = "passed";
++// The tree names the code and its lockfile, not the machine's toolchain, so a pass is trusted for a day.
++const PASS_TTL_MS = 24 * 60 * 60 * 1000;
+ // Oldest first: the rotated file, then the current one.
+ const RECORD_FILES = ["landings.1.jsonl", "landings.jsonl"];
+ 
+@@ -104,6 +107,7 @@ function startLandingRecord({ now, clock, carried }) {
+     stage: "before-wait",
+     releaseConfirmed: null,
+     speculativeReused: null,
++    reusedChecks: null,
+     remote: null,
+     tree: null,
+     failedSteps: null,
+@@ -136,10 +140,9 @@ function startLandingRecord({ now, clock, carried }) {
+       }
+     },
+     /**
+-     * `branch`, `base`, `head`, `tree`, `stage` ("before-wait", "waiting", "under-turn" or "remote"), `releaseConfirmed`
+-     * (null while no turn was taken), `speculativeReused` (null unless a speculative pre-check ran), `remote` (null unless
+-     * landing ran on a remote host; never a host name or path), `failedSteps` (a failed check's name, outcome
+-     * and optional validated test identities), `windowsFailures` (the failure lines of a failed Windows check), or `conflictFiles` (paths relative to the repository).
++     * Fields `write` records; unset ones are null. `stage` is "before-wait", "waiting", "under-turn" or "remote",
++     * `reusedChecks` the stages an earlier pass covered, `remote` never a host name or path, `failedSteps` and
++     * `windowsFailures` what failed, `conflictFiles` repository-relative paths.
+      */
+     note: (values) => Object.assign(fields, values),
+     carry: () => JSON.stringify({ startedAt, elapsedMs: elapsed(), phases }),
+@@ -173,6 +176,7 @@ function startLandingRecord({ now, clock, carried }) {
+           releaseConfirmed,
+           ...(typeof speculativeReused === "boolean" ? { speculativeReused } : {}),
+           ...(typeof remote === "boolean" ? { remote } : {}),
++          ...(fields.reusedChecks ? { reusedChecks: fields.reusedChecks } : {}),
+           ...(typeof tree === "string" ? { tree } : {}),
+           ...(fields.windowsResults?.length ? { windowsResults: fields.windowsResults } : {}),
+           ...(windowsFailuresOf(fields.windowsFailures).length
+@@ -241,4 +245,39 @@ function failedChecksOf(gitDir, tree, base) {
+   return failures;
+ }
+ 
+-module.exports = { failedChecksOf, startLandingRecord };
++const passFile = (gitDir, tree, base) =>
++  path.join(gitDir, RECORDS_FOLDER, PASSES_FOLDER, `${tree}.${base}`);
++
++/**
++ * Notes that a landing's check passed for `tree` against `base`, and drops expired notes. Only landings write these, so
++ * a note means the check read a private checkout, which a `vp run check:changed` in a worktree does not.
++ * It never throws: without the note the next landing checks again.
++ */
++function recordLandingPass(gitDir, tree, base) {
++  try {
++    const file = passFile(gitDir(), tree, base);
++    const folder = path.dirname(file);
++    fs.mkdirSync(folder, { recursive: true });
++    for (const name of fs.readdirSync(folder)) {
++      const old = path.join(folder, name);
++      const stat = fs.statSync(old, { throwIfNoEntry: false });
++      if (stat && Date.now() - stat.mtimeMs > PASS_TTL_MS) fs.rmSync(old, { force: true });
++    }
++    fs.writeFileSync(file, "");
++  } catch (error) {
++    warn("note the check's pass", error);
++  }
++}
++
++/** Whether a landing's check passed for `tree` against `base` within the last day. */
++function landingPassed(gitDir, tree, base) {
++  try {
++    const stat = fs.statSync(passFile(gitDir(), tree, base), { throwIfNoEntry: false });
++    return stat !== undefined && Date.now() - stat.mtimeMs <= PASS_TTL_MS;
++  } catch (error) {
++    warn("read the earlier passes", error);
++    return false;
++  }
++}
++
++module.exports = { failedChecksOf, landingPassed, recordLandingPass, startLandingRecord };
+diff --git a/.github/scripts/landing-turn.cjs b/.github/scripts/landing-turn.cjs
+--- a/.github/scripts/landing-turn.cjs
++++ b/.github/scripts/landing-turn.cjs
+@@ -22,7 +22,12 @@ const {
+ } = require("../../packages/shared/src/machineCheckPolicy.ts");
+ const { TIMED_OUT_STATUS } = require("./bounded-git.cjs");
+ const { GIT_OUTPUT_MAX_BYTES, REAL_HISTORY_ENV, markedFiles } = require("./git-history.cjs");
+-const { failedChecksOf, startLandingRecord } = require("./landing-record.cjs");
++const {
++  failedChecksOf,
++  landingPassed,
++  recordLandingPass,
++  startLandingRecord,
++} = require("./landing-record.cjs");
+ const { parseTestFailures } = require("./check-test-failures.cjs");
+ const { QUEUE_STALE_MS, createQueueWaiter, machineTag } = require("./lease-queue.cjs");
+ const { STOP_TREE_MS, endGroup, probeGroup, spawnChild, spawnTree } = require("./process-tree.cjs");
+@@ -2812,7 +2817,8 @@ async function withPrivateCheckout(
+ }
+ 
+ /**
+- * Lands HEAD on main: checks before the wait, again under the turn only if main moved. `finalize` runs under the turn
++ * Lands HEAD on main: checks before the wait, again under the turn only if main moved, and never a candidate that
++ * passed already. `finalize` runs under the turn
+  * on that candidate first, and drift afterwards aborts. Every end appends one record (landing-record.cjs) but a rebase
+  * before the wait: `onRebased` gets its state, which the relaunch takes as `carried`.
+  */
+@@ -3329,6 +3335,23 @@ async function runLanding(
+     const { expiresAt, paths } = refusal;
+     return { status: "sync-lease", head: tip, expiresAt, paths };
+   };
++  const reusedChecks = [];
++  // A candidate is a tree against a base. One a landing's check already passed, this one's or an earlier one's, is not
++  // checked again at any stage; the pass check:changed recorded for the push gate then still covers it.
++  const checkOnce = async (stage, tree, base, run) => {
++    const gitDir = () => commonGitDir(cwd);
++    if (landingPassed(gitDir, tree, base)) {
++      reusedChecks.push(stage);
++      record.note({ reusedChecks: [...reusedChecks] });
++      report(
++        `landing: check:changed already passed for this code against ${base.slice(0, 12)}, so it does not run again`,
++      );
++      return true;
++    }
++    const passed = await run();
++    if (passed) recordLandingPass(gitDir, tree, base);
++    return passed;
++  };
+   if (rebased && tip !== rebased.head) return { status: "head-moved" };
+   const preflightIssue = checkLocalWorktree(cwd);
+   if (preflightIssue) return preflightIssue;
+@@ -3483,17 +3506,19 @@ async function runLanding(
+         const { signal: localSignal } = localController;
+         let preWaitPassed;
+         try {
+-          preWaitPassed = await record.time("preWaitCheck", () =>
+-            runInCheckoutSlot(
+-              preSlot,
+-              tip,
+-              (directory, checkoutContext) =>
+-                check(null, checked, undefined, directory, localSignal, {
+-                  ...checkoutContext,
+-                  recordSlotWait,
+-                  recordFailedSteps,
+-                }),
+-              { signal: localSignal },
++          preWaitPassed = await checkOnce("preWait", tipTree, checked, () =>
++            record.time("preWaitCheck", () =>
++              runInCheckoutSlot(
++                preSlot,
++                tip,
++                (directory, checkoutContext) =>
++                  check(null, checked, undefined, directory, localSignal, {
++                    ...checkoutContext,
++                    recordSlotWait,
++                    recordFailedSteps,
++                  }),
++                { signal: localSignal },
++              ),
+             ),
+           );
+         } finally {
+@@ -3663,13 +3688,8 @@ async function runLanding(
+                     rebuild: (rebuildSignal) => checkoutContext.rebuild(rebuildSignal, specTip),
+                     recordSlotWait,
+                   };
+-                  return await check(
+-                    null,
+-                    candidate,
+-                    undefined,
+-                    directory,
+-                    specSignal,
+-                    specCheckoutContext,
++                  return await checkOnce("speculative", task.specTree, candidate, () =>
++                    check(null, candidate, undefined, directory, specSignal, specCheckoutContext),
+                   );
+                 },
+                 { signal: specSignal },
+@@ -3934,8 +3954,10 @@ async function runLanding(
+               }
+               if (rebasedUnderTurn && !speculativeReused && !turnLocalSignal.aborted) {
+                 const budget = checkBudgetSeconds(leftMs, turnClock() - turnStarted);
+-                const passed = await record.time("underTurnCheck", () =>
+-                  checkUnderTurn(turn, base, budget, turnLocalSignal),
++                const passed = await checkOnce("underTurn", tipTree, base, () =>
++                  record.time("underTurnCheck", () =>
++                    checkUnderTurn(turn, base, budget, turnLocalSignal),
++                  ),
+                 );
+                 if (signal.aborted) return lostTurn();
+                 if (!turnLocalSignal.aborted) {

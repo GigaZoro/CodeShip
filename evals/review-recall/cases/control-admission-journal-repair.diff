@@ -1,0 +1,102 @@
+diff --git a/apps/server/src/peer/AdmissionJournal.ts b/apps/server/src/peer/AdmissionJournal.ts
+--- a/apps/server/src/peer/AdmissionJournal.ts
++++ b/apps/server/src/peer/AdmissionJournal.ts
+@@ -51,9 +51,21 @@ export const layer = Layer.unwrap(
+     });
+     const writeFailed = (error: unknown) =>
+       Effect.logWarning("repository admission journal write failed", { filePath, error });
++    // Counted by the caller and logged by the writer: logging can wait on the disk too.
++    let dropped = 0;
++    const reportDropped = Effect.suspend(() => {
++      if (dropped === 0) return Effect.void;
++      const count = dropped;
++      dropped = 0;
++      return Effect.logWarning("repository admission journal dropped decisions", {
++        filePath,
++        count,
++      });
++    });
+     if (sink !== undefined) {
+       const writer = yield* Queue.take(queue).pipe(
+         Effect.flatMap((line) => sink.write(line).pipe(Effect.catch(writeFailed))),
++        Effect.andThen(reportDropped),
+         Effect.forever,
+         Effect.forkScoped,
+       );
+@@ -68,8 +80,10 @@ export const layer = Layer.unwrap(
+           const now = yield* DateTime.now;
+           yield* encodeLine({ time: DateTime.formatIso(now), ...decision }).pipe(
+             Effect.flatMap((line) => Queue.offer(queue, `${line}\n`)),
+-            Effect.flatMap((queued) => (queued ? Effect.void : writeFailed("queue full"))),
+-            Effect.catch(writeFailed),
++            Effect.orElseSucceed(() => false),
++            Effect.map((queued) => {
++              if (!queued) dropped++;
++            }),
+           );
+         }),
+       }),
+diff --git a/packages/shared/src/logging.ts b/packages/shared/src/logging.ts
+--- a/packages/shared/src/logging.ts
++++ b/packages/shared/src/logging.ts
+@@ -239,31 +239,48 @@ export const makeAsyncRotatingFileSink = Effect.fnUntraced(function* (
+       yield* fs.rename(options.filePath, `${options.filePath}.1`);
+     currentSize = 0;
+   }).pipe(Effect.mapError(failure("rotate")));
++  // A full disk can leave part of a chunk, which would join the next line. Until it is cut
++  // back to the last whole chunk, nothing more is appended.
++  let torn = false;
++  const repair = Effect.suspend(() => fs.truncate(options.filePath, currentSize)).pipe(
++    Effect.catch((cause) =>
++      cause.reason._tag === "NotFound" ? Effect.void : Effect.fail(failure("write")(cause)),
++    ),
++    Effect.tap(() =>
++      Effect.sync(() => {
++        torn = false;
++      }),
++    ),
++  );
+   const write = (chunk: string | Buffer) =>
+     semaphore
+       .withPermits(1)(
+         Effect.gen(function* () {
+           const buffer = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+           if (buffer.length === 0) return;
++          if (torn) yield* repair;
+           if (currentSize > 0 && currentSize + buffer.length > options.maxBytes) yield* rotate;
+           yield* fs.writeFile(options.filePath, buffer, { flag: "a" }).pipe(
+-            // A full disk can leave part of the chunk, which would join the next line.
+-            Effect.tapError(() =>
+-              fs.truncate(options.filePath, currentSize).pipe(Effect.ignore({ log: "Warn" })),
+-            ),
+             Effect.mapError(failure("write")),
++            Effect.tapError(() => {
++              torn = true;
++              return repair.pipe(Effect.ignore({ log: "Warn" }));
++            }),
+           );
+           currentSize += buffer.length;
+         }).pipe(
+           Effect.tapError(() =>
+-            readSize.pipe(
+-              Effect.tap((size) =>
+-                Effect.sync(() => {
+-                  currentSize = size;
+-                }),
+-              ),
+-              Effect.ignore,
+-            ),
++            // A torn file keeps its last whole size, where the repair cuts it.
++            torn
++              ? Effect.void
++              : readSize.pipe(
++                  Effect.tap((size) =>
++                    Effect.sync(() => {
++                      currentSize = size;
++                    }),
++                  ),
++                  Effect.ignore,
++                ),
+           ),
+         ),
+       )

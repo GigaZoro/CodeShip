@@ -1,0 +1,105 @@
+diff --git a/scripts/approval-metrics.ts b/scripts/approval-metrics.ts
+--- a/scripts/approval-metrics.ts
++++ b/scripts/approval-metrics.ts
+@@ -109,6 +109,12 @@ export function renderApprovalMetrics(metrics: ApprovalMetrics): string {
+   return lines.join("\n");
+ }
+ 
++export function reportApprovals(database: string, days = 14): ApprovalMetrics {
++  using db = new NodeSqlite.DatabaseSync(database, { readOnly: true });
++  const since = new Date(Date.now() - days * 86_400_000).toISOString();
++  return aggregateApprovals(readRequestRows(db, since));
++}
++
+ export function parseApprovalMetricsArguments(argv: ReadonlyArray<string>) {
+   const { values, positionals } = parseCommandLine({
+     args: [...argv],
+@@ -130,7 +136,7 @@ export function parseApprovalMetricsArguments(argv: ReadonlyArray<string>) {
+   return {
+     command: "report",
+     json: values.json,
+-    days: values.days === undefined ? 14 : positiveInteger(values.days, "--days"),
++    days: values.days === undefined ? undefined : positiveInteger(values.days, "--days"),
+     database: nonBlankPath(database, "database"),
+   } as const;
+ }
+@@ -140,9 +146,7 @@ if (import.meta.main) {
+   if (options.command === "help") {
+     console.log(HELP);
+   } else {
+-    using db = new NodeSqlite.DatabaseSync(options.database, { readOnly: true });
+-    const since = new Date(Date.now() - options.days * 86_400_000).toISOString();
+-    const metrics = aggregateApprovals(readRequestRows(db, since));
++    const metrics = reportApprovals(options.database, options.days);
+     console.log(options.json ? JSON.stringify(metrics, null, 2) : renderApprovalMetrics(metrics));
+   }
+ }
+diff --git a/scripts/landing-metrics.ts b/scripts/landing-metrics.ts
+--- a/scripts/landing-metrics.ts
++++ b/scripts/landing-metrics.ts
+@@ -11,10 +11,11 @@ import {
+   summarizeLandingConflicts,
+   type LandingMetrics,
+ } from "@t3tools/shared/landingMetrics";
++import { reportApprovals, renderApprovalMetrics } from "./approval-metrics.ts";
+ import { nonBlankPath, parseCommandLine, positiveInteger } from "./lib/command-line.ts";
+ 
+ const HELP = `Usage:
+-  node scripts/landing-metrics.ts [--json] [--days <n>] [--file <landings.jsonl>]
++  node scripts/landing-metrics.ts [--json] [--days <n>] [--file <landings.jsonl>] [--approvals <db>]
+ 
+ Reads the landing records that .github/scripts/landing-record.cjs appends to
+ <git-common-dir>/t3-landing/landings.jsonl (and the rotated landings.1.jsonl) and prints,
+@@ -26,7 +27,10 @@ It never writes anything.
+ --json   Prints the report as one JSON object (schema ${METRICS_SCHEMA}); it holds no branch, commit,
+          path or machine name, so it can be posted as is.
+ --days   Keeps only the newest <n> days.
+---file   Reads this file instead of the clone's records.`;
++--file   Reads this file instead of the clone's records.
++--approvals
++         Adds the approval metrics (see scripts/approval-metrics.ts) of this statev2.sqlite copy,
++         over --days days (14 without it).`;
+ 
+ const duration = (ms: number | null) =>
+   ms === null ? "-" : ms < 120_000 ? `${Math.round(ms / 1000)}s` : `${roundMinutes(ms)}m`;
+@@ -81,6 +85,7 @@ export function parseLandingMetricsArguments(argv: ReadonlyArray<string>) {
+       json: { type: "boolean", default: false },
+       days: { type: "string" },
+       file: { type: "string" },
++      approvals: { type: "string" },
+       help: { type: "boolean", short: "h", default: false },
+     },
+   });
+@@ -93,6 +98,8 @@ export function parseLandingMetricsArguments(argv: ReadonlyArray<string>) {
+     json: values.json,
+     days: values.days === undefined ? undefined : positiveInteger(values.days, "--days"),
+     file: values.file === undefined ? undefined : nonBlankPath(values.file, "--file"),
++    approvals:
++      values.approvals === undefined ? undefined : nonBlankPath(values.approvals, "--approvals"),
+   } as const;
+ }
+ 
+@@ -119,12 +126,19 @@ if (import.meta.main) {
+       texts,
+       options.days === undefined ? {} : { days: options.days },
+     );
++    const approvals =
++      options.approvals === undefined
++        ? undefined
++        : reportApprovals(options.approvals, options.days);
+     if (options.json) {
+-      console.log(JSON.stringify(metrics, null, 2));
++      console.log(JSON.stringify({ ...metrics, approvals }, null, 2));
+     } else {
+-      const report = renderLandingMetrics(metrics);
+-      const conflicts = renderLandingConflicts(texts, metrics);
+-      console.log(conflicts ? `${report}\n\n${conflicts}` : report);
++      const sections = [
++        renderLandingMetrics(metrics),
++        renderLandingConflicts(texts, metrics),
++        approvals === undefined ? "" : renderApprovalMetrics(approvals),
++      ];
++      console.log(sections.filter(Boolean).join("\n\n"));
+     }
+   }
+ }

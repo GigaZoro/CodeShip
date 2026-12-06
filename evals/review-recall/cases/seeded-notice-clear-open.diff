@@ -1,0 +1,107 @@
+diff --git a/apps/web/src/components/ui/toastNoticeLog.ts b/apps/web/src/components/ui/toastNoticeLog.ts
+--- a/apps/web/src/components/ui/toastNoticeLog.ts
++++ b/apps/web/src/components/ui/toastNoticeLog.ts
+@@ -62,6 +62,10 @@ export interface NoticeRecord {
+   readonly clicked: boolean;
+   readonly outcome: NoticeOutcome;
+   readonly endedAt: number | null;
++  /** How long it stayed open, on the monotonic clock; null while open. */
++  readonly durationMs: number | null;
++  /** Hidden from the activity log popover by Clear resolved; Diagnostics still counts it. */
++  readonly cleared: boolean;
+ }
+ 
+ export type NoticeEvent =
+@@ -122,20 +126,18 @@ export interface NoticeLog {
+   readonly isDismissing: (id: string) => boolean;
+   readonly lastSeenAt: () => number;
+   readonly markSeen: () => void;
+-  /** Activity log entries that ended at or before this time are hidden from the popover. */
+-  readonly clearedAt: () => number;
+-  /** Hides ended activity log entries; Diagnostics still counts them. */
++  /** Hides the activity log entries that have ended so far. */
+   readonly clearEnded: () => void;
+ }
+ 
+ export function createNoticeLog(clock: NoticeClock = defaultClock): NoticeLog {
+   let records: ReadonlyArray<NoticeRecord> = [];
+   const lastRepeatAt = new Map<string, number>();
++  const openedAt = new Map<string, number>();
+   const listeners = new Set<() => void>();
+   const eventListeners = new Set<(event: NoticeEvent) => void>();
+   const dismissing = new Set<string>();
+   let seenAt = 0;
+-  let clearedAt = 0;
+ 
+   const notify = () => {
+     for (const listener of listeners) listener();
+@@ -154,7 +156,10 @@ export function createNoticeLog(clock: NoticeClock = defaultClock): NoticeLog {
+     const evict = oldestEnded === -1 ? records.length - 1 : oldestEnded;
+     const evictedId = records[evict]?.id;
+     records = records.filter((_, index) => index !== evict);
+-    if (evictedId !== undefined) lastRepeatAt.delete(evictedId);
++    if (evictedId !== undefined) {
++      lastRepeatAt.delete(evictedId);
++      openedAt.delete(evictedId);
++    }
+   };
+ 
+   const findCoalesceTarget = (candidate: NoticeRecord): NoticeRecord | undefined => {
+@@ -200,6 +205,8 @@ export function createNoticeLog(clock: NoticeClock = defaultClock): NoticeLog {
+         clicked: false,
+         outcome: "open",
+         endedAt: null,
++        durationMs: null,
++        cleared: false,
+       };
+       if (existing?.outcome === "open" && existing.delivery === candidate.delivery) {
+         // The caller updating its own notice: not a repeat.
+@@ -230,6 +237,7 @@ export function createNoticeLog(clock: NoticeClock = defaultClock): NoticeLog {
+       records = [candidate, ...records.filter((record) => record.id !== id)];
+       trim();
+       lastRepeatAt.set(id, clock.monotonicNow());
++      openedAt.set(id, clock.monotonicNow());
+       notify();
+       emit({ kind: "shown", record: candidate, coalesced: false });
+       return null;
+@@ -262,7 +270,9 @@ export function createNoticeLog(clock: NoticeClock = defaultClock): NoticeLog {
+         ...record,
+         outcome: record.clicked ? "clicked" : outcome,
+         endedAt: clock.now(),
++        durationMs: Math.max(0, clock.monotonicNow() - (openedAt.get(id) ?? clock.monotonicNow())),
+       };
++      openedAt.delete(id);
+       replace(ended);
+       notify();
+       emit({ kind: "ended", record: ended });
+@@ -278,9 +288,12 @@ export function createNoticeLog(clock: NoticeClock = defaultClock): NoticeLog {
+       seenAt = clock.now();
+       notify();
+     },
+-    clearedAt: () => clearedAt,
+     clearEnded() {
+-      clearedAt = clock.now();
++      records = records.map((record) =>
++        record.delivery === "activity-log" && !record.cleared
++          ? { ...record, cleared: true }
++          : record,
++      );
+       notify();
+     },
+   };
+@@ -289,14 +302,9 @@ export function createNoticeLog(clock: NoticeClock = defaultClock): NoticeLog {
+ /** The popover's entries: ongoing ones first, then the rest, each newest first. */
+ export function activityLogEntries(
+   records: ReadonlyArray<NoticeRecord>,
+-  clearedAt: number,
+ ): ReadonlyArray<NoticeRecord> {
+   return records
+-    .filter(
+-      (record) =>
+-        record.delivery === "activity-log" &&
+-        (record.endedAt === null || record.endedAt > clearedAt),
+-    )
++    .filter((record) => record.delivery === "activity-log" && !record.cleared)
+     .toSorted(
+       (a, b) => Number(b.outcome === "open") - Number(a.outcome === "open") || b.lastAt - a.lastAt,
+     );

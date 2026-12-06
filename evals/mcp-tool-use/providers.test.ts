@@ -1,10 +1,6 @@
 import { assert, it } from "@effect/vitest";
-import {
-  codexUsageBlock,
-  selectEvalProvider,
-  openAiConnection,
-  publicResponsesRequest,
-} from "./providers.ts";
+import { codexUsageBlock, selectEvalProvider, publicResponsesRequest } from "./providers.ts";
+import { openAiConnection } from "../shared/openAiConnection.ts";
 
 it("uses the sole available provider and requires a choice when both are available", () => {
   assert.equal(selectEvalProvider({ available: ["openai"] }), "openai");

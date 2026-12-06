@@ -1,0 +1,76 @@
+diff --git a/apps/server/src/cloud/machineReboot.ts b/apps/server/src/cloud/machineReboot.ts
+--- a/apps/server/src/cloud/machineReboot.ts
++++ b/apps/server/src/cloud/machineReboot.ts
+@@ -38,14 +38,15 @@ export const REBOOT_STOP_LIMIT = Duration.minutes(5);
+ /**
+  * Left by the drained update for the server it installs, which reboots before it activates.
+  * `bootId` is the boot that handed off: a request read on another boot was answered by that boot.
+- * `helper` is how far a server on that boot got, since the launcher may replace it mid-run.
++ * `helper` is how far a server on that boot got, since the launcher may replace it mid-run, and
++ * `waitUntilMillis` ends the one wait for the reboot that every later start on that boot shares.
+  */
+ const RebootAfterUpdate = Schema.fromJsonString(
+   Schema.Struct({
+     targetVersion: Schema.String,
+     bootId: Schema.String,
+     helper: Schema.optional(Schema.Literals(["started", "rebooting"])),
+-    // Wall-clock, since the servers replacing the first waiting one share its wait.
++    // Wall-clock, since the servers replacing the first one share its wait.
+     waitUntilMillis: Schema.optional(Schema.Number),
+   }),
+ );
+@@ -258,14 +259,8 @@ export const make = Effect.fn("cloud.machine_reboot.make")(function* (
+ 
+   const stopLimitMillis = Duration.toMillis(REBOOT_STOP_LIMIT);
+ 
+-  /** Starts the one wait for the reboot that every later start on this boot shares. */
+-  const waitForReboot = Effect.fn("cloud.machine_reboot.wait_for_reboot")(function* (
+-    request: typeof RebootAfterUpdate.Type,
+-  ) {
+-    const waitUntilMillis = (yield* Clock.currentTimeMillis) + stopLimitMillis;
+-    yield* writeRequest({ ...request, helper: "rebooting", waitUntilMillis });
+-    return REBOOT_STOP_LIMIT;
+-  });
++  /** A wait for the reboot starting now, which later starts on this boot share. */
++  const waitFromNow = Clock.currentTimeMillis.pipe(Effect.map((now) => now + stopLimitMillis));
+ 
+   /** What is left of the wait an earlier start began; `undefined` once it is over. */
+   const remainingWait = Effect.fn("cloud.machine_reboot.remaining_wait")(function* (
+@@ -289,7 +284,9 @@ export const make = Effect.fn("cloud.machine_reboot.make")(function* (
+       yield* cancelRebootAfterUpdate;
+       return undefined;
+     }
+-    if (request.helper === "rebooting") {
++    // A start the launcher replaced may have issued the reboot before the helper answered, so the
++    // helper runs at most once per request and later starts only wait out what is left.
++    if (request.helper === undefined) {
+       const wait = yield* remainingWait(request.waitUntilMillis);
+       if (wait === undefined) {
+         yield* Effect.logWarning("Automatic update reboot did not stop an earlier start.");
+@@ -299,19 +296,18 @@ export const make = Effect.fn("cloud.machine_reboot.make")(function* (
+       yield* Effect.logInfo("Automatic update waits for the reboot an earlier start issued.");
+       return wait;
+     }
+-    // A server the launcher stopped mid-run may have issued the reboot before the helper answered.
+-    const ranBefore = request.helper === "started";
+     // Without that record, a replacement could not tell a reboot this run issued from none.
+-    if (!ranBefore && !(yield* writeRequest({ ...request, helper: "started" }))) {
++    if (
++      !(yield* writeRequest({ ...request, helper: "started", waitUntilMillis: yield* waitFromNow }))
++    ) {
+       yield* cancelRebootAfterUpdate;
+       return undefined;
+     }
+-    // The helper's own lock makes this wait for a run a replaced server left behind.
+     const answer = yield* helperAnswer;
+-    if (answer === REBOOT_HELPER_EXIT.rebooting) return yield* waitForReboot(request);
+-    if (answer === REBOOT_HELPER_EXIT.rebootedRecently && ranBefore) {
+-      yield* Effect.logInfo("Automatic update waits for the reboot an earlier start issued.");
+-      return yield* waitForReboot(request);
++    if (answer === REBOOT_HELPER_EXIT.rebooting) {
++      // Best effort: should this write fail, replacements still share the deadline set above.
++      yield* writeRequest({ ...request, helper: "rebooting", waitUntilMillis: yield* waitFromNow });
++      return REBOOT_STOP_LIMIT;
+     }
+     yield* cancelRebootAfterUpdate;
+     return undefined;

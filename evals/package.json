@@ -13,6 +13,8 @@
     "test-signal": "node --env-file-if-exists=../.env test-signal/run.ts",
     "workflow-authoring": "node --env-file-if-exists=../.env workflow-authoring/run.ts",
     "worker-routing": "node worker-routing/run.ts",
+    "review-recall": "node review-recall/run.ts",
+    "review-recall:mine": "node review-recall/mine.ts",
     "typecheck": "effect-tsgo tsrs --noEmit",
     "test": "vp test run --config ../vite.config.ts --dir ."
   },

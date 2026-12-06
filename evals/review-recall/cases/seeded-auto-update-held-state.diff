@@ -1,0 +1,120 @@
+diff --git a/apps/server/src/cloud/autoUpdate.ts b/apps/server/src/cloud/autoUpdate.ts
+--- a/apps/server/src/cloud/autoUpdate.ts
++++ b/apps/server/src/cloud/autoUpdate.ts
+@@ -132,6 +132,15 @@ interface DrainedStep {
+   readonly fail: (reason: string) => Effect.Effect<void>;
+ }
+ 
++/**
++ * What a release lookup found: a release to install, none due, or one that cannot be installed
++ * now (its retry waits, policy refuses it, or the index could not be read).
++ */
++type TargetLookup =
++  | { readonly _tag: "due"; readonly target: AutomaticUpdateTarget }
++  | { readonly _tag: "none-due" }
++  | { readonly _tag: "held" };
++
+ /** The schedule a check found, and the moment it changes. */
+ interface UpdateSchedule {
+   readonly channel: CliReleaseChannel;
+@@ -551,9 +560,9 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
+     afterPatience: boolean,
+     preStaged?: ServerSelfUpdate.PreparedServerSelfUpdate,
+   ) {
+-    const target = yield* findTarget(schedule);
+-    if (target === undefined) return;
+-    const version = installerVersion(target);
++    const found = yield* findTarget(schedule);
++    if (found._tag !== "due") return;
++    const version = installerVersion(found.target);
+     yield* Ref.set(schedule.attempted, version);
+     yield* Effect.logInfo("Automatic update starting.", { targetVersion: version });
+     // Set when the last check puts the update off, which is not a failed attempt.
+@@ -639,15 +648,17 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
+ 
+   /**
+    * Reboots once the final check allows it, with every start held: a chat that started meanwhile
+-   * sends it back to waiting, as it does a handoff.
++   * sends it back to waiting, as it does a handoff. Unlike an install, a reboot cuts nothing: work
++   * still held after the drain leaves it for another night.
+    */
+   const rebootNow = Effect.fn("cloud.auto_update.reboot_now")(function* (
+     schedule: UpdateSchedule,
+     afterPatience: boolean,
+   ) {
+     const attempt = Effect.gen(function* () {
+-      const holdOff = yield* reasonToHoldOff(schedule, afterPatience);
+-      if (holdOff !== undefined) return holdOff;
++      const holdOff = yield* reasonToHoldOff(schedule, false);
++      // After the drain, chats no longer send it back to waiting: they leave it for another night.
++      if (holdOff !== undefined) return afterPatience ? { ...holdOff, chats: false } : holdOff;
+       const rebooting = yield* reboot.rebootIfRequired;
+       // Taken before this drain ends, so nothing held starts in between.
+       if (rebooting) yield* holdUntilStopped("reboot", {});
+@@ -714,7 +725,7 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
+ 
+   const findTarget = Effect.fn("cloud.auto_update.find_target")(function* (
+     schedule: UpdateSchedule,
+-  ) {
++  ): Effect.fn.Return<TargetLookup> {
+     const now = yield* nowLocal;
+     const target = yield* automaticUpdateTarget(
+       lookup.releases(schedule.channel),
+@@ -724,13 +735,15 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
+     ).pipe(
+       Effect.catch((error) =>
+         Effect.logDebug("Automatic update could not read the release index.", { error }).pipe(
+-          Effect.as(Option.none<AutomaticUpdateTarget>()),
++          Effect.as(undefined),
+         ),
+       ),
+     );
+-    if (Option.isNone(target)) return;
++    if (target === undefined) return { _tag: "none-due" };
++    if (Option.isNone(target)) return { _tag: "none-due" };
++    const found = target.value;
+     const decision = decideAutoUpdate({
+-      dueVersion: target.value.due,
++      dueVersion: found.due,
+       settledOutcome: launcher.settledOutcome,
+       notAppliedDesktopVersion: yield* selfUpdate.notAppliedDesktopVersion,
+       attempt: yield* lastAttempt,
+@@ -740,18 +753,19 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
+       const refusal = managedUpdateRefusal(policy.document, schedule.channel);
+       if (refusal !== undefined) {
+         yield* Effect.logDebug("Automatic update skipped by policy.", { reason: refusal });
+-        return;
++        return { _tag: "held" };
+       }
+-      return target.value;
++      return { _tag: "due", target: found };
+     }
+-    const skip = [decision._tag, decision.version, target.value.due].join(" ");
++    const skip = [decision._tag, decision.version, found.due].join(" ");
+     if ((yield* Ref.getAndSet(reportedSkipRef, skip)) !== skip) {
+       yield* Effect.logInfo("Automatic update is holding off a release that did not install.", {
+         targetVersion: decision.version,
+-        dueVersion: target.value.due,
++        dueVersion: found.due,
+         reason: decision._tag,
+       });
+     }
++    return { _tag: "held" };
+   });
+ 
+   const check = Effect.fn("cloud.auto_update.check")(function* () {
+@@ -777,8 +791,12 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
+       changed: Deferred.await(changed),
+       attempted: yield* Ref.make<string | undefined>(undefined),
+     };
+-    const target = yield* findTarget(schedule);
+-    if (target === undefined) return yield* rebootIfDue(schedule);
++    const found = yield* findTarget(schedule);
++    // Only a lookup that saw no release due: a failed one or a release waiting for its retry would
++    // otherwise reboot onto the version it is about to replace.
++    if (found._tag === "none-due") return yield* rebootIfDue(schedule);
++    if (found._tag !== "due") return;
++    const { target } = found;
+     if ((yield* install(target, schedule)) === "handed-off") return;
+     // A check can end with no line of its own (a schedule change, a release no longer due), and
+     // without this one its log would read as an install still under way.
