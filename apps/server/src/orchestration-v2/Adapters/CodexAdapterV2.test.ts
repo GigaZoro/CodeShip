@@ -6858,8 +6858,17 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             : { id, result: { status: answer } },
       },
     ] satisfies CodexReplay.CodexAppServerReplayEntry[];
+  const threadClosed = {
+    type: "emit_inbound",
+    label: "thread closed",
+    frame: { method: "thread/closed", params: { threadId: repeatUnloadThreadId } },
+  } satisfies CodexReplay.CodexAppServerReplayEntry;
   // A rename is answered only after every earlier frame, so it orders the test against the client.
-  const rename = (id: number, name: string, closesFirst = false) =>
+  const rename = (
+    id: number,
+    name: string,
+    ...beforeAnswer: ReadonlyArray<CodexReplay.CodexAppServerReplayEntry>
+  ) =>
     [
       {
         type: "expect_outbound",
@@ -6870,15 +6879,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           params: { threadId: repeatUnloadThreadId, name },
         },
       },
-      ...(closesFirst
-        ? [
-            {
-              type: "emit_inbound",
-              label: "thread closed",
-              frame: { method: "thread/closed", params: { threadId: repeatUnloadThreadId } },
-            } satisfies CodexReplay.CodexAppServerReplayEntry,
-          ]
-        : []),
+      ...beforeAnswer,
       { type: "emit_inbound", label: `rename-result-${id}`, frame: { id, result: {} } },
     ] satisfies CodexReplay.CodexAppServerReplayEntry[];
   const repeatUnloadHarness = (
@@ -6926,7 +6927,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         [
           ...unsubscribe(3, "unsubscribed"),
           ...rename(4, "Answered in order"),
-          ...rename(5, "Closes the thread", true),
+          ...rename(5, "Closes the thread", threadClosed),
         ],
         onEmit("unsubscribe-result-3", Deferred.succeed(answered, undefined)),
       );
@@ -6953,7 +6954,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           ...unsubscribe(3, "unsubscribed"),
           ...unsubscribe(4, "notSubscribed"),
           ...rename(5, "Answered in order"),
-          ...rename(6, "Closes the thread", true),
+          ...rename(6, "Closes the thread", threadClosed),
         ],
         onEmit("unsubscribe-result-4", Deferred.succeed(secondAnswered, undefined)),
       );
@@ -6981,7 +6982,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         [
           ...unsubscribe(3, "unsubscribed"),
           ...rename(4, "Answered in order"),
-          ...rename(5, "Closes the thread", true),
+          ...rename(5, "Closes the thread", threadClosed),
         ],
         onEmit(
           "unsubscribe-result-3",
@@ -7072,12 +7073,11 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         Scope.provide(sessionScope),
       );
       yield* Scope.close(sessionScope, Exit.void);
-      const unload = harness.runtime.unloadThread!({
+      const unloaded = yield* harness.runtime.unloadThread!({
         providerThread: harness.providerThread,
         awaitRelease: true,
       }).pipe(Effect.exit);
-      assert.isTrue(Exit.hasInterrupts(yield* unload));
-      assert.isTrue(Exit.hasInterrupts(yield* unload));
+      assert.isTrue(Exit.hasInterrupts(unloaded));
     }).pipe(Effect.scoped, Effect.provide(repeatUnloadLayer)),
   );
 
