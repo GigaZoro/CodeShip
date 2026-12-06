@@ -16,6 +16,8 @@ import { makeWindow, usageWindowLabel } from "@t3tools/shared/usageFormat";
 import { expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
+import { axeViolations } from "../../../test/axe";
+import { headingOutlineProblems } from "../../../test/headingOutline";
 import { act, fakeTimers, render } from "../../../test/render";
 import { AppAtomRegistryProvider } from "../../rpc/atomRegistry";
 import { resolveHour12 } from "../../timestampFormat";
@@ -155,10 +157,13 @@ vi.mock("../../state/session", async (importOriginal) => {
 vi.mock("../../state/server", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../state/server")>();
   const { Atom, AsyncResult } = await import("effect/reactivity");
+  const credits = Atom.family((_environmentId: string) => Atom.make(AsyncResult.success([])));
   return {
     ...actual,
     serverEnvironment: {
       ...actual.serverEnvironment,
+      // The fake environment never answers this RPC, and the loading skeleton animates forever.
+      apiCreditUsage: ({ environmentId }: { environmentId: string }) => credits(environmentId),
       scheduledTaskStats: (request: { environmentId: EnvironmentId }) => {
         state.statsRequests.push(request.environmentId);
         return Atom.make(AsyncResult.initial());
@@ -503,6 +508,15 @@ it.each([
   await expect.element(screen.getByText("other-model", { exact: true })).not.toBeInTheDocument();
   await userEvent.keyboard("{Escape}");
   await expect.element(dialog).not.toBeInTheDocument();
+});
+
+it("keeps a heading outline without skipped levels and no accessibility violations", async () => {
+  setup();
+  await using screen = await render(<Screen />);
+  await expect.element(screen.getByRole("button", { name: "usage-test-model" })).toBeVisible();
+  await expect.element(screen.getByRole("heading", { name: "Totals" })).toBeVisible();
+  expect(headingOutlineProblems(screen.container)).toEqual([]);
+  expect(await axeViolations(screen.container)).toEqual([]);
 });
 
 it("shows the failed environment's own error after it is unselected", async () => {

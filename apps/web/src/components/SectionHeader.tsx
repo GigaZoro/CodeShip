@@ -1,0 +1,44 @@
+import type { ReactNode } from "react";
+
+import { cn } from "../lib/utils";
+
+type SectionHeaderLevel = 2 | 3 | 4;
+
+/**
+ * The title line of a page section: a rule above it, the title, an optional meta line and a
+ * control beside them. The level is the caller's, because a section's place in the outline
+ * depends on what encloses it, and a skipped level breaks screen reader navigation.
+ */
+export function SectionHeader({
+  title,
+  meta,
+  aside,
+  level = 2,
+  id,
+  className,
+}: {
+  readonly title: ReactNode;
+  readonly meta?: ReactNode;
+  readonly aside?: ReactNode;
+  readonly level?: SectionHeaderLevel;
+  readonly id?: string;
+  readonly className?: string;
+}) {
+  const Heading = `h${level}` as const;
+  return (
+    <div
+      className={cn(
+        "flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 border-t border-border pt-3",
+        className,
+      )}
+    >
+      <div className="min-w-0 grow">
+        <Heading id={id} className="text-sm font-semibold text-foreground">
+          {title}
+        </Heading>
+        {meta ? <p className="text-xs text-muted-foreground">{meta}</p> : null}
+      </div>
+      {aside}
+    </div>
+  );
+}

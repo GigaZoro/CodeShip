@@ -21,6 +21,7 @@ import { cn } from "../../lib/utils";
 import { useManualSteps } from "../../state/manualSteps";
 import { searchableSetting } from "../settings/settingsSearch";
 import { detectedStepText, useOpenDetectedStep } from "./detectedManualStep";
+import { SectionHeader } from "../SectionHeader";
 import { Button } from "../ui/button";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible";
 import { RefreshIcon } from "../ui/refresh-icon";
@@ -67,7 +68,7 @@ function DetectedStepRow(props: {
   return (
     <li className="list-none">
       <div
-        role="button"
+        role="group"
         tabIndex={0}
         data-sidebar-row={`detected-step:${detectedManualStepKey(entry)}`}
         aria-label={[text.step, text.detail].join(", ")}
@@ -129,7 +130,7 @@ function SignInAllRow(props: {
   return (
     <li className="list-none">
       <div
-        role="button"
+        role="group"
         tabIndex={0}
         data-sidebar-row={`sign-in-all:${props.entries[0]?.environmentId ?? ""}:${props.entries[0]?.step.machine ?? ""}`}
         aria-label={label}
@@ -222,9 +223,7 @@ function ManualStepsMachineSection(props: {
   const openDetected = useOpenDetectedStep();
   return (
     <section aria-labelledby={headingId}>
-      <h2 id={headingId} className="px-1 pb-2 text-xs font-medium text-muted-foreground">
-        {group.machine}
-      </h2>
+      <SectionHeader id={headingId} title={group.machine} className="mb-2" />
       {group.detected.length > 0 ? (
         <ul
           ref={attachSidebarTree}
@@ -337,9 +336,7 @@ function ManualStepsPageList(props: {
     <div className="flex flex-col gap-4">
       {props.classes.length > 0 ? (
         <section aria-labelledby={headingId}>
-          <h2 id={headingId} className="px-1 pb-2 text-xs font-medium text-muted-foreground">
-            {t("Same cause")}
-          </h2>
+          <SectionHeader id={headingId} title={t("Same cause")} className="mb-2" />
           <ul className="flex flex-col gap-3">
             {props.classes.map((entry) => (
               <ManualStepClassSection

@@ -30,6 +30,8 @@ import {
   installFakeEnvironment,
   type FakeDriver,
 } from "../../../test/fakeEnvironment";
+import { axeViolations } from "../../../test/axe";
+import { headingOutlineProblems } from "../../../test/headingOutline";
 import { act, render } from "../../../test/render";
 import { parseMonitoringSearch, type TriageFilters } from "./monitoringSearch.logic";
 
@@ -226,6 +228,17 @@ const clearFilters = () => page.getByRole("button", { name: "Clear filters" });
 
 const searchOf = (router: ReturnType<typeof getRouter>) =>
   parseMonitoringSearch(router.state.location.search);
+
+it("keeps a heading outline without skipped levels and no accessibility violations", async () => {
+  await page.viewport(1280, 800);
+  using _monitoring = seedMonitoring();
+  await using _app = await openApp("/monitoring");
+  await expect.element(page.getByText("Chats settled")).toBeVisible();
+  await expect.element(page.getByRole("heading", { name: "Weak points" })).toBeVisible();
+  const main = page.getByRole("main").element();
+  expect(headingOutlineProblems(main)).toEqual([]);
+  expect(await axeViolations(main)).toEqual([]);
+});
 
 it("offers Clear filters when only a weak point filters the list, and it clears it", async () => {
   using _monitoring = seedMonitoring();

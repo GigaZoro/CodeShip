@@ -5,6 +5,7 @@ import { useState, type ReactNode } from "react";
 import { useLocalStorage } from "../../hooks/useLocalStorage";
 import { cn } from "../../lib/utils";
 import { t, tn } from "~/i18n";
+import { SectionHeader } from "../SectionHeader";
 import { Button } from "../ui/button";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible";
 import { RefreshIcon } from "../ui/refresh-icon";
@@ -25,13 +26,7 @@ export function MonitoringSection({
 }) {
   return (
     <section className={cn("flex min-w-0 flex-col gap-3", className)}>
-      <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
-        <div className="min-w-0">
-          <h2 className="text-sm font-medium text-foreground">{title}</h2>
-          {description ? <p className="text-xs text-muted-foreground">{description}</p> : null}
-        </div>
-        {aside}
-      </div>
+      <SectionHeader title={title} meta={description} aside={aside} />
       {children}
     </section>
   );
@@ -75,15 +70,17 @@ export function CollapsibleMonitoringSection({
       open={state.open}
       onOpenChange={toggle}
     >
-      <h2 className="text-sm font-medium text-foreground">
-        <CollapsibleTrigger className="group flex min-h-8 w-full items-center gap-1.5 rounded-md text-left outline-none hover:bg-accent/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset">
-          <ChevronRightIcon
-            aria-hidden
-            className="size-4 shrink-0 text-muted-foreground group-data-panel-open:rotate-90"
-          />
-          {title}
-        </CollapsibleTrigger>
-      </h2>
+      <SectionHeader
+        title={
+          <CollapsibleTrigger className="group flex min-h-8 w-full items-center gap-1.5 rounded-md text-left outline-none hover:bg-accent/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset">
+            <ChevronRightIcon
+              aria-hidden
+              className="size-4 shrink-0 text-muted-foreground group-data-panel-open:rotate-90"
+            />
+            {title}
+          </CollapsibleTrigger>
+        }
+      />
       <CollapsiblePanel animate={false}>
         <div className="flex flex-col gap-3 pt-2 pb-4">
           {description ? <p className="text-xs text-muted-foreground">{description}</p> : null}
@@ -91,24 +88,6 @@ export function CollapsibleMonitoringSection({
         </div>
       </CollapsiblePanel>
     </Collapsible>
-  );
-}
-
-export function MonitoringKpi({
-  label,
-  value,
-  hint,
-}: {
-  readonly label: string;
-  readonly value: string;
-  readonly hint?: string | undefined;
-}) {
-  return (
-    <div className="flex min-w-0 flex-col gap-0.5 rounded-lg border border-border px-3 py-2.5">
-      <dt className="truncate text-xs text-muted-foreground">{label}</dt>
-      <dd className="truncate text-lg font-medium tabular-nums text-foreground">{value}</dd>
-      {hint ? <dd className="truncate text-xs text-muted-foreground">{hint}</dd> : null}
-    </div>
   );
 }
 

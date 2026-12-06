@@ -57,6 +57,7 @@ import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../
 import { SidebarInset } from "../ui/sidebar";
 import { Skeleton } from "../ui/skeleton";
 import { Toggle, ToggleGroup } from "../ui/toggle-group";
+import { MetricStrip } from "../MetricStrip";
 import { WorkspaceBreadcrumb, WorkspaceBreadcrumbItem } from "../WorkspaceBreadcrumb";
 import { WorkspacePageContainer } from "../WorkspacePageContainer";
 import { WorkspacePageHeader } from "../WorkspacePageHeader";
@@ -69,7 +70,6 @@ import {
 import { MonitoringFindingRanking } from "./MonitoringFindings";
 import {
   CollapsibleMonitoringSection,
-  MonitoringKpi,
   MonitoringAnalysisNotes,
   MonitoringEnvironmentNotices,
   MonitoringRefreshButton,
@@ -417,39 +417,35 @@ function MonitoringOverview({
           </Empty>
         ) : (
           <>
-            <dl className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
-              <MonitoringKpi label={t("Chats settled")} value={String(totals.chats)} />
-              <MonitoringKpi
-                label={t("Median lifetime")}
-                value={formatDuration(totals.medianLifetimeMs)}
-              />
-              <MonitoringKpi
-                label={t("Median active time")}
-                value={formatDuration(totals.medianActiveMs)}
-              />
-              <MonitoringKpi
-                label={t("Agents working")}
-                value={formatPercent(totals.workingShare, 0)}
-                hint={t("{share} waiting", { share: formatPercent(1 - totals.workingShare, 0) })}
-              />
-              <MonitoringKpi
-                label={t("Cost")}
-                value={formatUsd(totals.costUsd)}
-                hint={
-                  totals.unpricedTurns > 0
-                    ? tn(totals.unpricedTurns, "{count} turn unpriced", "{count} turns unpriced")
-                    : undefined
-                }
-              />
-              <MonitoringKpi
-                label={t("Cache reuse")}
-                value={totals.cacheReuse === null ? "-" : formatPercent(totals.cacheReuse, 0)}
-                hint={t("{failed} of {runs} runs failed", {
-                  failed: totals.failedRuns,
-                  runs: totals.runs,
-                })}
-              />
-            </dl>
+            <MetricStrip
+              className="grid-cols-2 md:grid-cols-3 xl:grid-cols-6"
+              metrics={[
+                { label: t("Chats settled"), value: String(totals.chats) },
+                { label: t("Median lifetime"), value: formatDuration(totals.medianLifetimeMs) },
+                { label: t("Median active time"), value: formatDuration(totals.medianActiveMs) },
+                {
+                  label: t("Agents working"),
+                  value: formatPercent(totals.workingShare, 0),
+                  hint: t("{share} waiting", { share: formatPercent(1 - totals.workingShare, 0) }),
+                },
+                {
+                  label: t("Cost"),
+                  value: formatUsd(totals.costUsd),
+                  hint:
+                    totals.unpricedTurns > 0
+                      ? tn(totals.unpricedTurns, "{count} turn unpriced", "{count} turns unpriced")
+                      : undefined,
+                },
+                {
+                  label: t("Cache reuse"),
+                  value: totals.cacheReuse === null ? "-" : formatPercent(totals.cacheReuse, 0),
+                  hint: t("{failed} of {runs} runs failed", {
+                    failed: totals.failedRuns,
+                    runs: totals.runs,
+                  }),
+                },
+              ]}
+            />
 
             <div className="grid gap-8 xl:grid-cols-[minmax(0,2fr)_minmax(0,3fr)] xl:items-start xl:gap-6">
               <MonitoringSection

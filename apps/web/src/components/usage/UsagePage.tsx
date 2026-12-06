@@ -47,6 +47,8 @@ import {
 } from "@t3tools/shared/usageMerge";
 
 import { isElectron } from "../../env";
+import { MetricStrip } from "../MetricStrip";
+import { SectionHeader } from "../SectionHeader";
 import { cn } from "../../lib/utils";
 import { usePrimarySettings } from "../../hooks/useSettings";
 import { resolveHour12 } from "../../timestampFormat";
@@ -962,18 +964,18 @@ function UsageOverview({
         </div>
 
         <div className="flex min-w-0 flex-col gap-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-sm font-medium text-foreground">
-              {shownHourly
+          <SectionHeader
+            title={
+              shownHourly
                 ? metric === "tokens"
                   ? t("Hourly processed tokens")
                   : t("Hourly cost")
                 : metric === "tokens"
                   ? t("Daily processed tokens")
-                  : t("Daily cost")}
-            </h2>
-            {chartControls}
-          </div>
+                  : t("Daily cost")
+            }
+            aside={chartControls}
+          />
           <UsageProviderChart
             chartType={chartType}
             providers={activeProviders}
@@ -992,38 +994,40 @@ function UsageOverview({
       </section>
 
       <section className="flex flex-col gap-2">
-        <h2 className="text-sm font-medium text-foreground">{t("Totals")}</h2>
-        <dl className="grid grid-cols-2 gap-x-6 gap-y-4 py-1 md:grid-cols-5">
-          <Metric
-            loading={loadingPartial}
-            label={t("Processed tokens")}
-            value={formatTokens(merged.totalTokens)}
-          />
-          <Metric
-            loading={loadingPartial}
-            label={t("Cached input")}
-            value={formatTokens(merged.cachedInputTokens)}
-          />
-          <Metric
-            loading={loadingPartial}
-            label={t("Uncached input")}
-            value={formatTokens(merged.uncachedInputTokens)}
-          />
-          <Metric
-            loading={loadingPartial}
-            label={t("Output")}
-            value={formatTokens(merged.outputTokens)}
-          />
-          <Metric
-            loading={loadingPartial}
-            label={t("Cache savings")}
-            value={
-              merged.costQuality.cacheSavingsUsd === null
-                ? t("Unpriced")
-                : formatUsd(merged.costQuality.cacheSavingsUsd)
-            }
-          />
-        </dl>
+        <SectionHeader title={t("Totals")} />
+        <MetricStrip
+          className="grid-cols-2 py-1 md:grid-cols-5"
+          metrics={[
+            {
+              label: t("Processed tokens"),
+              value: formatTokens(merged.totalTokens),
+              valueClassName: figureClass(loadingPartial),
+            },
+            {
+              label: t("Cached input"),
+              value: formatTokens(merged.cachedInputTokens),
+              valueClassName: figureClass(loadingPartial),
+            },
+            {
+              label: t("Uncached input"),
+              value: formatTokens(merged.uncachedInputTokens),
+              valueClassName: figureClass(loadingPartial),
+            },
+            {
+              label: t("Output"),
+              value: formatTokens(merged.outputTokens),
+              valueClassName: figureClass(loadingPartial),
+            },
+            {
+              label: t("Cache savings"),
+              value:
+                merged.costQuality.cacheSavingsUsd === null
+                  ? t("Unpriced")
+                  : formatUsd(merged.costQuality.cacheSavingsUsd),
+              valueClassName: figureClass(loadingPartial),
+            },
+          ]}
+        />
       </section>
 
       <section className={cn("grid gap-x-12 gap-y-8 lg:grid-cols-2", figureClass(loadingPartial))}>
@@ -1059,31 +1063,33 @@ function UsageOverview({
       </section>
 
       <section className="flex flex-col gap-3">
-        <div className="flex items-center justify-between gap-3">
-          <h2 className="text-sm font-medium text-foreground">{t("Breakdown")}</h2>
-          <ToggleGroup
-            aria-label={t("Usage breakdown")}
-            variant="segmented"
-            value={[breakdown]}
-            onValueChange={(next) => {
-              const value = next[0];
-              if (!showingKept && (value === "model" || value === "time")) {
-                onBreakdownChange(value);
-              }
-            }}
-          >
-            {(
-              [
-                { value: "model", label: t("Model") },
-                { value: "time", label: shownHourly ? t("Hour") : t("Day") },
-              ] as const
-            ).map((option) => (
-              <Toggle key={option.value} value={option.value} aria-disabled={showingKept}>
-                {option.label}
-              </Toggle>
-            ))}
-          </ToggleGroup>
-        </div>
+        <SectionHeader
+          title={t("Breakdown")}
+          aside={
+            <ToggleGroup
+              aria-label={t("Usage breakdown")}
+              variant="segmented"
+              value={[breakdown]}
+              onValueChange={(next) => {
+                const value = next[0];
+                if (!showingKept && (value === "model" || value === "time")) {
+                  onBreakdownChange(value);
+                }
+              }}
+            >
+              {(
+                [
+                  { value: "model", label: t("Model") },
+                  { value: "time", label: shownHourly ? t("Hour") : t("Day") },
+                ] as const
+              ).map((option) => (
+                <Toggle key={option.value} value={option.value} aria-disabled={showingKept}>
+                  {option.label}
+                </Toggle>
+              ))}
+            </ToggleGroup>
+          }
+        />
 
         {breakdown === "model" ? (
           <table className="w-full text-sm">
@@ -1274,27 +1280,6 @@ function ProviderMark({
 
 function figureClass(loading: boolean) {
   return loading ? "text-usage-retained-foreground" : undefined;
-}
-
-function Metric({
-  label,
-  value,
-  loading,
-}: {
-  readonly label: string;
-  readonly value: string;
-  readonly loading: boolean;
-}) {
-  return (
-    <div className="flex min-w-0 flex-col gap-0.5">
-      <dt className="text-xs text-muted-foreground">{label}</dt>
-      <dd
-        className={cn("text-base font-medium text-foreground tabular-nums", figureClass(loading))}
-      >
-        {value}
-      </dd>
-    </div>
-  );
 }
 
 function UsageCoverageNotice({
@@ -1562,15 +1547,16 @@ function UsageSkeleton({
       </section>
 
       <section className="flex flex-col gap-2">
-        <h2 className="text-sm font-medium text-foreground">{t("Totals")}</h2>
-        <MetricSkeletons
-          labels={[
+        <SectionHeader title={t("Totals")} />
+        <MetricStrip
+          className="grid-cols-2 py-1 md:grid-cols-5"
+          metrics={[
             t("Processed tokens"),
             t("Cached input"),
             t("Uncached input"),
             t("Output"),
             t("Cache savings"),
-          ]}
+          ].map((label) => ({ label, value: <Skeleton className="h-7 w-16" /> }))}
         />
       </section>
 
@@ -1583,25 +1569,12 @@ function UsageSkeleton({
       </section>
 
       <section className="flex flex-col gap-3">
-        <div className="flex items-center justify-between gap-3">
-          <h2 className="text-sm font-medium text-foreground">{t("Breakdown")}</h2>
-          <Skeleton shape="card" className="h-7 w-28" />
-        </div>
+        <SectionHeader
+          title={t("Breakdown")}
+          aside={<Skeleton shape="card" className="h-7 w-28" />}
+        />
         <Skeleton className="h-44" />
       </section>
     </>
-  );
-}
-
-function MetricSkeletons({ labels }: { readonly labels: readonly string[] }) {
-  return (
-    <div className="grid grid-cols-2 gap-x-6 gap-y-4 py-1 md:grid-cols-5">
-      {labels.map((label) => (
-        <div key={label} className="flex flex-col gap-0.5">
-          <span className="text-xs text-muted-foreground">{label}</span>
-          <Skeleton className="h-6 w-16" />
-        </div>
-      ))}
-    </div>
   );
 }

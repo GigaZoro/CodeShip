@@ -3,6 +3,7 @@ import { createFileRoute } from "@tanstack/react-router";
 import { ManualStepsPageContent } from "../components/manualSteps/ManualSteps";
 import { SidebarInset } from "../components/ui/sidebar";
 import { WorkspaceBreadcrumb, WorkspaceBreadcrumbItem } from "../components/WorkspaceBreadcrumb";
+import { WorkspacePageContainer } from "../components/WorkspacePageContainer";
 import { WorkspacePageHeader } from "../components/WorkspacePageHeader";
 import { isElectron } from "../env";
 import { workspaceAreaProps } from "../lib/workspaceFocus";
@@ -23,10 +24,10 @@ function ManualStepsRoute() {
           </WorkspaceBreadcrumbItem>
         </WorkspaceBreadcrumb>
       </WorkspacePageHeader>
-      <div className="min-h-0 flex-1 overflow-y-auto scrollbar-gutter-both px-4 py-6 sm:px-8">
-        <div className="mx-auto w-full max-w-3xl">
+      <div className="min-h-0 flex-1 overflow-y-auto scrollbar-gutter-both">
+        <WorkspacePageContainer>
           <ManualStepsPageContent />
-        </div>
+        </WorkspacePageContainer>
       </div>
     </SidebarInset>
   );

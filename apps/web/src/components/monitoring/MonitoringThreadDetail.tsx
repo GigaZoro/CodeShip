@@ -20,12 +20,13 @@ import { resolveHour12 } from "../../timestampFormat";
 import { Alert, AlertAction, AlertDescription } from "../ui/alert";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
+import { MetricStrip } from "../MetricStrip";
 import { Skeleton } from "../ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../ui/table";
 import { RetryButton } from "./MonitoringChatList";
 import { MonitoringFixChatButton, MonitoringFixChatStatus } from "./MonitoringFixChat";
 import { MonitoringGantt } from "./MonitoringGantt";
-import { MonitoringKpi, MonitoringSection, MonitoringTruncated } from "./MonitoringSection";
+import { MonitoringSection, MonitoringTruncated } from "./MonitoringSection";
 import { closeChatSearch } from "./monitoringSearch.logic";
 import { MonitoringTimeBar } from "./MonitoringTimeBar";
 import {
@@ -203,59 +204,60 @@ function DeepDiveBody({
         </Button>
       </div>
 
-      <dl className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
-        <MonitoringKpi label={t("Lifetime")} value={formatDuration(summary.lifetimeMs)} />
-        <MonitoringKpi
-          label={t("Active time")}
-          value={formatDuration(summary.activeMs)}
-          hint={t("{share} of lifetime working", {
-            share: formatPercent(summary.lifetimeMs > 0 ? workingMs / summary.lifetimeMs : 0, 0),
-          })}
-        />
-        <MonitoringKpi
-          label={t("Cost")}
-          value={formatUsd(summary.costUsd)}
-          hint={
-            summary.unpricedTurns > 0
-              ? tn(summary.unpricedTurns, "{count} turn unpriced", "{count} turns unpriced")
-              : undefined
-          }
-        />
-        <MonitoringKpi
-          label={t("Runs")}
-          value={formatCount(summary.runs.total)}
-          hint={tn(
-            summary.runs.userPrompts,
-            "{failed} failed, {count} prompt",
-            "{failed} failed, {count} prompts",
-            { failed: summary.runs.failed },
-          )}
-        />
-        <MonitoringKpi
-          label={t("Commands")}
-          value={formatCount(summary.commands.count)}
-          hint={t("{failed} failed, {duration}", {
-            failed: summary.commands.failed,
-            duration: formatDuration(summary.commands.durationMs),
-          })}
-        />
-        <MonitoringKpi
-          label={t("Tokens")}
-          value={t("{input} in, {output} out", {
-            input: formatTokens(input),
-            output: formatTokens(summary.tokens.outputTokens),
-          })}
-          hint={
-            input > 0
-              ? t("{percent} from cache", {
-                  percent: formatPercent(summary.tokens.cachedInputTokens / input, 0),
-                })
-              : undefined
-          }
-        />
-        <MonitoringKpi label={t("Files changed")} value={formatCount(summary.filesChanged)} />
-        <MonitoringKpi label={t("Helpers")} value={formatCount(helpers)} />
-      </dl>
+      <MetricStrip
+        className="grid-cols-2 sm:grid-cols-3 lg:grid-cols-4"
+        metrics={[
+          { label: t("Lifetime"), value: formatDuration(summary.lifetimeMs) },
+          {
+            label: t("Active time"),
+            value: formatDuration(summary.activeMs),
+            hint: t("{share} of lifetime working", {
+              share: formatPercent(summary.lifetimeMs > 0 ? workingMs / summary.lifetimeMs : 0, 0),
+            }),
+          },
+          {
+            label: t("Cost"),
+            value: formatUsd(summary.costUsd),
+            hint:
+              summary.unpricedTurns > 0
+                ? tn(summary.unpricedTurns, "{count} turn unpriced", "{count} turns unpriced")
+                : undefined,
+          },
+          {
+            label: t("Runs"),
+            value: formatCount(summary.runs.total),
+            hint: tn(
+              summary.runs.userPrompts,
+              "{failed} failed, {count} prompt",
+              "{failed} failed, {count} prompts",
+              { failed: summary.runs.failed },
+            ),
+          },
+          {
+            label: t("Commands"),
+            value: formatCount(summary.commands.count),
+            hint: t("{failed} failed, {duration}", {
+              failed: summary.commands.failed,
+              duration: formatDuration(summary.commands.durationMs),
+            }),
+          },
+          {
+            label: t("Tokens"),
+            value: t("{input} in, {output} out", {
+              input: formatTokens(input),
+              output: formatTokens(summary.tokens.outputTokens),
+            }),
+            hint:
+              input > 0
+                ? t("{percent} from cache", {
+                    percent: formatPercent(summary.tokens.cachedInputTokens / input, 0),
+                  })
+                : undefined,
+          },
+          { label: t("Files changed"), value: formatCount(summary.filesChanged) },
+          { label: t("Helpers"), value: formatCount(helpers) },
+        ]}
+      />
 
       <MonitoringSection title={t("Where the time went")}>
         <MonitoringTimeBar buckets={summary.time} />
