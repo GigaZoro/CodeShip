@@ -1175,6 +1175,9 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 ),
                 projections: yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2),
                 projectId,
+                ...(workspaceStrategy?.type === "existing_worktree"
+                  ? { checkoutPath: workspaceStrategy.worktreePath }
+                  : {}),
                 caller,
                 runId: caller?.activeRunId ?? null,
                 use: performLaunch,

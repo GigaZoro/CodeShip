@@ -6467,6 +6467,8 @@ const make = Effect.gen(function* () {
                   projections,
                   projectId: parent.thread.projectId,
                   requestedCount: requestedImplementationCount,
+                  // The new threads share the parent's checkout, so its repository is the one checked.
+                  checkoutPath: parent.thread.worktreePath,
                   caller: parent.thread,
                   runId: parentRun.id,
                   use: createBatch,
