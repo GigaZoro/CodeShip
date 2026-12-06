@@ -1978,6 +1978,7 @@ const catalog: MessageCatalog = {
   "{platform} not available": "{platform} недоступно",
   "{platform} support was not detected.": "Підтримки {platform} не виявлено.",
   "{platform} unavailable": "{platform}: недоступно",
+  "{plugin} (on {machines})": "{plugin} (на: {machines})",
   "{policy} Nightly builds are not available; switch to Stable to keep getting updates.":
     "{policy} Нічні збірки недоступні; перемкніться на Стабільну, щоб і далі отримувати оновлення.",
   "{policy} Nightly builds are not available.": "{policy} Нічні збірки недоступні.",
@@ -10486,6 +10487,7 @@ const catalog: MessageCatalog = {
   Missing: "Відсутній",
   "Missing capability": "Бракує функції",
   "Missing data URL payload.": "В URL даних відсутній вміст.",
+  "Missing here: {plugins}": "Немає тут: {plugins}",
   "Missing here: {servers}": "Немає тут: {servers}",
   Misspelling: "Неправильне написання",
   Mixed: "Різні",

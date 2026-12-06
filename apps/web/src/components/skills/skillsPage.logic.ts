@@ -5,7 +5,7 @@ import {
 import type { EnvironmentId, ServerProviderSkill } from "@t3tools/contracts";
 import { formatProviderSkillDisplayName } from "@t3tools/shared/inlineSkills";
 
-import { differencesOnlyActive } from "../extensions/compareItems";
+import { differencesOnlyActive, tallyDifferences } from "../extensions/compareItems";
 
 type SkillStatusFilter = "enabled" | "disabled";
 
@@ -150,10 +150,8 @@ export function buildSkillsView<Machine extends SkillsMachine, Provider>(input: 
   readonly search: SkillsSearch;
 }): SkillsView<Machine, Provider> {
   const { search } = input;
-  const columns = input.machines.map(({ machine, agents }) => ({
-    machine,
-    agents: agents.filter((agent) => agent.skills.length > 0),
-  }));
+  // An agent that answered with no skills stays: what the other machines have is missing there.
+  const columns = input.machines;
   const hiddenMachines = new Set<string>(search.hideMachine);
   const hiddenAgents = new Set(search.hideAgent);
   const hiddenSources = new Set(search.hideSource);
@@ -217,8 +215,9 @@ export function buildSkillsView<Machine extends SkillsMachine, Provider>(input: 
       }
     }
   }
+  const counts = tallyDifferences({ differing: differingKeys, identical: identicalKeys });
   const differencesOnly = differencesOnlyActive({
-    differing: differingKeys.size,
+    differing: counts.differing,
     showIdentical: search.showSame === true,
   });
 
@@ -242,6 +241,7 @@ export function buildSkillsView<Machine extends SkillsMachine, Provider>(input: 
   let total = 0;
   for (const column of columns) {
     for (const agent of column.agents) {
+      if (agent.skills.length === 0) continue;
       if (!agents.has(agent.key)) agents.set(agent.key, agent.provider);
       total += agent.skills.length;
       for (const skill of agent.skills) sources.add(resolveProviderSkillSourceKind(skill));
@@ -251,8 +251,8 @@ export function buildSkillsView<Machine extends SkillsMachine, Provider>(input: 
   return {
     total,
     shown: shownColumns.reduce((count, column) => count + column.shown, 0),
-    differing: differingKeys.size,
-    identical: identicalKeys.size,
+    differing: counts.differing,
+    identical: counts.identical,
     differencesOnly,
     columns: shownColumns,
     agents: [...agents].map(([key, provider]) => ({ key, provider })),

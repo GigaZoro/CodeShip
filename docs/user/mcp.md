@@ -43,10 +43,12 @@ Claude account you add in T3.CodeShip keeps a copy of those servers in its own f
   server but keep them, choose **Turn off instead**.
 - With more than one machine connected, **Compare** marks each server that another machine lacks
   (**Not on**) or sets up with another address, command, or switch (**Differs on**), and lists the
-  servers only other machines have. It checks each machine's servers, which starts its providers,
-  so it stays off until you turn it on. Once it is on, **Differences only (N)** is on by default
-  while some server differs, with N the number of servers that do. It lists only those, and one
-  line says how many identical servers are hidden, with **Show identical** to list them. Signing
+  servers only other machines have. It is on by default, and your choice to turn it off is kept.
+  It checks each machine's servers, which starts its providers, so it reads them only while this
+  page is open. **Differences only (N)** is on by default while some server differs, with N the
+  number of servers that differ on any machine, counting those only another machine has. It lists
+  only those, and one line says how many identical servers are hidden, with **Show identical** to
+  list them. Signing
   in or a failed connection is each machine's own state, not a difference.
 
 ## Sign in

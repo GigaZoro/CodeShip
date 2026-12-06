@@ -5,6 +5,7 @@ import { page } from "vite-plus/test/browser";
 
 import "~/index.css";
 import { axeViolations } from "../../../test/axe";
+import { outOfView } from "../../../test/inView";
 import { render } from "../../../test/render";
 import type { ProviderInstanceEntry } from "../../providerInstances";
 import type { SidebarMachine } from "../sidebar/SidebarFolderHeader";
@@ -67,7 +68,7 @@ function entry(skills: ReadonlyArray<ServerProviderSkill>): ProviderInstanceEntr
 }
 
 /** Four machines sharing 30 skills; "alpha" is missing on one and "beta" is on one only. */
-function seed() {
+function seed(options: { readonly emptyAgentOn?: string } = {}) {
   const shared = Array.from({ length: 30 }, (_, index) => skill(`shared-${index + 1}`));
   const extra: Record<string, ServerProviderSkill[]> = {
     Mac: [skill("alpha")],
@@ -87,7 +88,7 @@ function seed() {
   }));
   state.entries = MACHINES.map((label) => ({
     environmentId: EnvironmentId.make(label.toLowerCase()),
-    entries: [entry([...shared, ...(extra[label] ?? [])])],
+    entries: [entry(label === options.emptyAgentOn ? [] : [...shared, ...(extra[label] ?? [])])],
   }));
 }
 
@@ -120,10 +121,9 @@ it("leads with the skills that differ between four machines, in view without scr
   // alpha on three machines and beta on one: four drifted rows, none of the 30 shared ones.
   expect(screen.container.querySelectorAll("li")).toHaveLength(4);
   expect(screen.container.textContent).not.toContain("shared-1");
+  // Both axes and every scrolling ancestor count: a row inside the scroll area's fold is hidden.
   for (const row of screen.container.querySelectorAll("li")) {
-    const { top, bottom } = row.getBoundingClientRect();
-    expect(top).toBeGreaterThanOrEqual(0);
-    expect(bottom).toBeLessThanOrEqual(768);
+    expect(outOfView(row), row.textContent ?? "").toBeNull();
   }
   expect(await axeViolations(screen.container)).toEqual([]);
 
@@ -138,4 +138,14 @@ it("leads with the skills that differ between four machines, in view without scr
   );
   expect(screen.container.textContent).toContain("shared-1");
   expect(screen.container.querySelectorAll("li").length).toBeGreaterThan(100);
+});
+
+it("counts a skill only another machine has, and one that an empty agent lacks", async () => {
+  await page.viewport(1024, 768);
+  seed({ emptyAgentOn: "Server" });
+  await using _screen = await render(<Harness />);
+
+  // Server answered with no skills: all 31 skills the other three have are missing there.
+  const toggle = page.getByRole("button", { name: "Differences only (31)" }).first();
+  await expect.element(toggle).toHaveAttribute("aria-pressed", "true");
 });

@@ -17,6 +17,7 @@ import { useAtomCommand } from "../../state/use-atom-command";
 import { comparePlugins, uniquePluginsById } from "./pluginsPage.logic";
 import { failureMessage, reportFailure } from "../extensions/commandFailure";
 import {
+  differenceCounts,
   differencesOnlyActive,
   type ItemComparison,
   type ItemDifference,
@@ -76,27 +77,35 @@ const formatVersion = (version: string) => (/^\d/.test(version) ? `v${version}` 
 
 const pluginLabel = (plugin: ProviderPlugin) => plugin.displayName ?? plugin.name;
 
-const NO_PEERS = Atom.make((): ReadonlyArray<PeerItems<ProviderPlugin>> => []);
+interface PeerPlugins extends PeerItems<ProviderPlugin> {
+  readonly failed: boolean;
+}
 
-/** Every other machine's installed plugins, read together so rows can say where they differ. */
-const peerPluginsAtom = Atom.family((key: string) => {
-  const peers = decodePeerTargets(key);
-  return Atom.make((get): ReadonlyArray<PeerItems<ProviderPlugin>> =>
-    peers.map((peer) => {
-      // Only the installed list is compared; one available entry keeps the catalog read small.
-      const result = get(
-        serverEnvironment.providerPlugins({
-          environmentId: peer.environmentId,
-          input: { instanceId: peer.instanceId, query: "", limit: 1 },
-        }),
-      );
-      return {
-        label: peer.label,
-        items: AsyncResult.getOrElse(result, () => null)?.installed ?? null,
-      };
-    }),
-  );
-});
+const NO_PEERS = Atom.make((): ReadonlyArray<PeerPlugins> => []);
+
+/**
+ * Every other machine's installed plugins, read together so rows can say where they differ. The
+ * search narrows them as it does this machine's list, so neither side lacks what the other
+ * merely hides.
+ */
+const peerPluginsAtom = Atom.family((query: string) =>
+  Atom.family((key: string) => {
+    const peers = decodePeerTargets(key);
+    return Atom.make((get): ReadonlyArray<PeerPlugins> =>
+      peers.map((peer) => {
+        // Only the installed list is compared; one available entry keeps the catalog read small.
+        const result = get(
+          serverEnvironment.providerPlugins({
+            environmentId: peer.environmentId,
+            input: { instanceId: peer.instanceId, query, limit: 1 },
+          }),
+        );
+        const items = AsyncResult.getOrElse(result, () => null)?.installed ?? null;
+        return { label: peer.label, items, failed: items === null && result._tag === "Failure" };
+      }),
+    );
+  }),
+);
 
 /** What another machine's copy sets up differently, one machine per line. */
 function differenceText(difference: ItemDifference<ProviderPlugin>) {
@@ -328,15 +337,21 @@ function ProviderPluginsPanel(props: {
   const reload = useAtomCommand(serverEnvironment.refreshProviderPlugins, { reportFailure: false });
 
   const peerPlugins = useAtomValue(
-    props.peers.length === 0 ? NO_PEERS : peerPluginsAtom(encodePeerTargets(props.peers)),
+    props.peers.length === 0 ? NO_PEERS : peerPluginsAtom(query)(encodePeerTargets(props.peers)),
   );
   const everyInstalled = result === null ? [] : uniquePluginsById(result.installed);
   const comparison = comparePlugins(everyInstalled, peerPlugins);
-  const differing = everyInstalled.filter((plugin) => comparison.byKey.has(plugin.id)).length;
+  const elsewhere = comparison.onlyElsewhere;
+  const { differing, identical } = differenceCounts({
+    byKey: comparison.byKey,
+    localKeys: everyInstalled.map((plugin) => plugin.id),
+    elsewhereKeys: elsewhere.map((entry) => entry.key),
+  });
   const differencesOnly = differencesOnlyActive({ differing, showIdentical });
   const installed = differencesOnly
     ? everyInstalled.filter((plugin) => comparison.byKey.has(plugin.id))
     : everyInstalled;
+  const notCompared = peerPlugins.filter((peer) => peer.failed).map((peer) => peer.label);
   const comparedMachines = peerPlugins.filter((peer) => peer.items !== null).length + 1;
   const marketplaceLabels = new Map(
     (result?.marketplaces ?? []).map((marketplace) => [
@@ -616,20 +631,20 @@ function ProviderPluginsPanel(props: {
             </div>
             {comparedMachines > 1 && differing > 0 ? (
               <IdenticalItemsLine
-                hidden={everyInstalled.length - differing}
+                hidden={identical}
                 machines={comparedMachines}
                 differing={differing}
                 narrowed={differencesOnly}
                 onChange={(narrowed) => onShowIdenticalChange(!narrowed)}
               />
             ) : null}
-            {installed.length === 0 ? (
+            {installed.length === 0 && !differencesOnly ? (
               <p className="text-muted-foreground text-sm">
                 {query
                   ? t("No installed plugins match “{query}”.", { query })
                   : t("No plugins installed yet.")}
               </p>
-            ) : (
+            ) : installed.length === 0 ? null : (
               <ul className="divide-y rounded-lg border">
                 {installed.map((plugin) => (
                   <PluginRow
@@ -642,6 +657,25 @@ function ProviderPluginsPanel(props: {
                 ))}
               </ul>
             )}
+            {elsewhere.length > 0 ? (
+              <p className="text-muted-foreground text-xs">
+                {t("Missing here: {plugins}", {
+                  plugins: elsewhere
+                    .map((entry) =>
+                      t("{plugin} (on {machines})", {
+                        plugin: entry.key,
+                        machines: entry.labels.join(", "),
+                      }),
+                    )
+                    .join(", "),
+                })}
+              </p>
+            ) : null}
+            {notCompared.length > 0 ? (
+              <p className="text-muted-foreground text-xs">
+                {t("Could not read {machines} to compare.", { machines: notCompared.join(", ") })}
+              </p>
+            ) : null}
           </section>
           <section
             aria-labelledby={`plugins-available-${target.key}`}

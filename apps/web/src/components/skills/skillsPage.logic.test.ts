@@ -78,6 +78,26 @@ describe("buildSkillsView", () => {
     expect(macOnly.shown).toBe(4);
   });
 
+  it("keeps an agent that answered with no skills, so what the other machine has differs", () => {
+    const result = buildSkillsView({
+      machines: [
+        {
+          machine: mac,
+          agents: [{ key: "claude", provider: "Claude", skills: [skill("deploy")] }],
+        },
+        { machine: pc, agents: [{ key: "claude", provider: "Claude", skills: [] }] },
+      ],
+      search: {},
+    });
+    expect(result.differing).toBe(1);
+    expect(result.identical).toBe(0);
+    expect(result.differencesOnly).toBe(true);
+    expect(missingByName(result, "Mac")).toEqual({ deploy: ["PC"] });
+    // The empty agent has nothing to list, so it neither adds a group nor a filter choice.
+    expect(result.columns.find((column) => column.machine.label === "PC")?.groups).toEqual([]);
+    expect(result.agents).toEqual([{ key: "claude", provider: "Claude" }]);
+  });
+
   it("counts a skill that drifts across several machines once", () => {
     const laptop = { environmentId: EnvironmentId.make("laptop"), label: "Laptop" };
     const result = buildSkillsView({

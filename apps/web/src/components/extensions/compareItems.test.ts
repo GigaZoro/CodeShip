@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { compareItems, differencesOnlyActive } from "./compareItems";
+import {
+  compareItems,
+  differenceCounts,
+  differencesOnlyActive,
+  tallyDifferences,
+} from "./compareItems";
 
 interface Item {
   readonly id: string;
@@ -51,5 +56,72 @@ describe("differencesOnlyActive", () => {
     ["nothing differs, so there is nothing to narrow to", 0, false, false],
   ] as const)("when %s", (_label, differing, showIdentical, expected) => {
     expect(differencesOnlyActive({ differing, showIdentical })).toBe(expected);
+  });
+});
+
+const countOf = (
+  comparison: ReturnType<typeof compareItems<Item>>,
+  localKeys: ReadonlyArray<string>,
+  elsewhereKeys = comparison.onlyElsewhere.map((entry) => entry.key),
+) => differenceCounts({ byKey: comparison.byKey, localKeys, elsewhereKeys });
+
+describe("differenceCounts", () => {
+  const ids = (prefix: string, count: number) =>
+    Array.from({ length: count }, (_, index) => item(`${prefix}-${index + 1}`));
+  const counts = (here: ReadonlyArray<Item>, there: ReadonlyArray<Item> | null) =>
+    countOf(compareItems(here, [{ label: "Other", items: there }], rule), here.map(rule.key));
+
+  it("counts an item only a peer has, apart from the identical ones kept for the summary", () => {
+    const shared = ids("shared", 30);
+    expect(counts(shared, [...shared, item("extra")])).toEqual({ differing: 1, identical: 30 });
+  });
+
+  it("gives the same count whichever of the two machines is selected", () => {
+    const left = [item("only-left"), item("same"), item("changed", "a")];
+    const right = [item("same"), item("changed", "b"), item("only-right")];
+    expect(counts(left, right)).toEqual({ differing: 3, identical: 1 });
+    expect(counts(right, left)).toEqual(counts(left, right));
+  });
+
+  it("counts every item its peer has as missing when an inventory answered empty", () => {
+    const peerItems = ids("deploy", 4);
+    expect(counts([], peerItems)).toEqual({ differing: 4, identical: 0 });
+    expect(counts(peerItems, [])).toEqual({ differing: 4, identical: 0 });
+  });
+
+  it("counts nothing for a machine that has not answered", () => {
+    expect(counts(ids("one", 2), null)).toEqual({ differing: 0, identical: 2 });
+  });
+
+  it("counts an item once however many machines lack it or have it alone", () => {
+    const comparison = compareItems(
+      [item("here")],
+      [
+        { label: "Mac", items: [item("there")] },
+        { label: "PC", items: [item("there")] },
+      ],
+      rule,
+    );
+    expect(countOf(comparison, ["here"])).toEqual({ differing: 2, identical: 0 });
+  });
+
+  it("leaves out peer-only items the caller's own filter excludes", () => {
+    const comparison = compareItems(
+      [item("a")],
+      [{ label: "Mac", items: [item("b"), item("c")] }],
+      rule,
+    );
+    expect(countOf(comparison, ["a"], ["b"])).toEqual({ differing: 2, identical: 0 });
+  });
+});
+
+describe("tallyDifferences", () => {
+  it("counts each key once and never calls a differing key identical", () => {
+    expect(
+      tallyDifferences({
+        differing: ["a", "a", "b"],
+        identical: ["b", "c", "c"],
+      }),
+    ).toEqual({ differing: 2, identical: 1 });
   });
 });

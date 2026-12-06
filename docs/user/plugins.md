@@ -8,10 +8,12 @@ their plugins, so they are listed once, unless you gave an account its own confi
 
 With more than one machine connected, **Compare** marks each installed plugin that another
 machine lacks (**Not on**) or has in another version or with another on/off switch (**Differs
-on**). It reads each machine's plugins, so it stays off until you turn it on. Once it is on,
-**Differences only (N)** is on by default while some plugin differs, with N the number of plugins
-that do. It lists only those, and one line says how many identical plugins are hidden, with **Show
-identical** to list them.
+on**), and lists the plugins only other machines have. It is on by default, and your choice to turn
+it off is kept. Reading each machine's plugins starts its providers, so it happens only while this
+page is open. **Differences only (N)** is on by default while some plugin differs, with N the
+number of plugins that differ on any machine, counting those only another machine has. It lists
+only those, and one line says how many identical plugins are hidden, with **Show identical** to
+list them. A machine that could not be read is named instead of counted as matching.
 
 Cursor, OpenCode, and Antigravity manage their plugins in their own apps and settings, so they are
 not listed here.

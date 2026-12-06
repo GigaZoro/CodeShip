@@ -37,7 +37,7 @@ import {
   useCompareMachines,
   useShowIdentical,
 } from "../extensions/DifferencesControls";
-import { differencesOnlyActive } from "../extensions/compareItems";
+import { differenceCounts, differencesOnlyActive } from "../extensions/compareItems";
 import type { McpFocus } from "../extensions/extensionsSearch";
 import {
   decodePeerTargets,
@@ -1071,8 +1071,15 @@ function ProviderMcpSection(props: {
   const result = servers.data;
   const matching = result?.servers.filter((server) => matchesFilter(server, needle)) ?? [];
   const comparison = result === null ? null : compareMcpServers(result.servers, peerServers);
-  // Counted over what the search leaves, so the count is the number of rows narrowing shows.
-  const differing = matching.filter((server) => comparison?.byName.has(server.name)).length;
+  // Counted over what the search leaves, so the count is what narrowing to differences shows.
+  const elsewhere = (comparison?.onlyElsewhere ?? []).filter((entry) =>
+    entry.name.toLowerCase().includes(needle),
+  );
+  const { differing, identical } = differenceCounts({
+    byKey: comparison?.byName ?? new Map(),
+    localKeys: matching.map((server) => server.name),
+    elsewhereKeys: elsewhere.map((entry) => entry.name),
+  });
   const differencesOnly = differencesOnlyActive({ differing, showIdentical });
   const visibleServers = differencesOnly
     ? matching.filter((server) => comparison?.byName.has(server.name))
@@ -1166,7 +1173,7 @@ function ProviderMcpSection(props: {
             provider: providerName,
           })}
         </p>
-      ) : visibleServers.length === 0 ? (
+      ) : matching.length === 0 ? (
         <p className="text-muted-foreground text-sm">
           {t("No {provider} servers match.", { provider: providerName })}
         </p>
@@ -1174,30 +1181,32 @@ function ProviderMcpSection(props: {
         <>
           {comparedMachines > 1 && differing > 0 ? (
             <IdenticalItemsLine
-              hidden={matching.length - differing}
+              hidden={identical}
               machines={comparedMachines}
               differing={differing}
               narrowed={differencesOnly}
               onChange={(narrowed) => onShowIdenticalChange(!narrowed)}
             />
           ) : null}
-          <ul className="divide-y rounded-lg border">
-            {visibleServers.map((server) => (
-              <ServerRow
-                key={server.name}
-                server={server}
-                providerName={providerName}
-                comparison={comparison?.byName.get(server.name)}
-                actions={actions(server)}
-              />
-            ))}
-          </ul>
+          {visibleServers.length > 0 ? (
+            <ul className="divide-y rounded-lg border">
+              {visibleServers.map((server) => (
+                <ServerRow
+                  key={server.name}
+                  server={server}
+                  providerName={providerName}
+                  comparison={comparison?.byName.get(server.name)}
+                  actions={actions(server)}
+                />
+              ))}
+            </ul>
+          ) : null}
         </>
       )}
-      {comparison !== null && comparison.onlyElsewhere.length > 0 ? (
+      {elsewhere.length > 0 ? (
         <p className="text-muted-foreground text-xs">
           {t("Missing here: {servers}", {
-            servers: comparison.onlyElsewhere
+            servers: elsewhere
               .map((entry) =>
                 t("{server} (on {machines})", {
                   server: entry.name,
@@ -1299,7 +1308,6 @@ export function McpServersPanel(props: {
     appliedMachine.current = focusedMachine;
     selectMachine(focusedMachine);
   }, [focusedMachine, machines, selectMachine]);
-  // Each machine's list starts its providers, so comparing waits until asked for.
   const [compare, setCompare] = useCompareMachines();
   const [showIdentical, setShowIdentical] = useShowIdentical();
   const needle = filter.trim().toLowerCase();

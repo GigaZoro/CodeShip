@@ -10,9 +10,13 @@ import { t } from "~/i18n";
 const COMPARE_MACHINES_KEY = "t3code:extensions:compare-machines";
 const SHOW_IDENTICAL_KEY = "t3code:extensions:show-identical";
 
-/** Each machine's list starts its providers, so MCP and Plugins compare only once asked to. */
+/**
+ * On unless the person turned it off, so a first visit already shows drift. The server has no
+ * read of another machine's MCP servers or plugins that leaves its providers alone, so those
+ * lists are read only while the page is mounted and comparing is on.
+ */
 export function useCompareMachines() {
-  return useLocalStorage(COMPARE_MACHINES_KEY, false, Schema.Boolean);
+  return useLocalStorage(COMPARE_MACHINES_KEY, true, Schema.Boolean);
 }
 
 /** Opting out of the narrowed list is a per-viewer choice; the Skills tab keeps it in its address. */

@@ -76,6 +76,41 @@ export function compareItems<Item>(
   };
 }
 
+export interface DifferenceCounts {
+  /** Distinct keys that differ on some machine, counting items only another machine has. */
+  readonly differing: number;
+  /** Distinct keys this machine has that match on every machine that answered. */
+  readonly identical: number;
+}
+
+/** Each key counts once, and a key that differs anywhere is never also counted as identical. */
+export function tallyDifferences(input: {
+  readonly differing: Iterable<string>;
+  readonly identical: Iterable<string>;
+}): DifferenceCounts {
+  const differing = new Set(input.differing);
+  const identical = new Set(input.identical);
+  for (const key of differing) identical.delete(key);
+  return { differing: differing.size, identical: identical.size };
+}
+
+/**
+ * The one definition of "how many differ": keys from both sides, so an item only a peer has
+ * counts and the count is the same whichever machine is selected. `localKeys` are the items
+ * this machine lists after the page's own filters and `elsewhereKeys` the peer-only items
+ * narrowed the same way.
+ */
+export function differenceCounts(input: {
+  readonly byKey: ReadonlyMap<string, unknown>;
+  readonly localKeys: Iterable<string>;
+  readonly elsewhereKeys: Iterable<string>;
+}): DifferenceCounts {
+  const differing: Array<string> = [...input.elsewhereKeys];
+  const identical: Array<string> = [];
+  for (const key of input.localKeys) (input.byKey.has(key) ? differing : identical).push(key);
+  return tallyDifferences({ differing, identical });
+}
+
 /**
  * Narrowing to differences is the default whenever some exist, so drift is what the page leads
  * with; with none there is nothing to narrow to, so the whole list shows.
