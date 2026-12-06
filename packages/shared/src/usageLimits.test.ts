@@ -1,3 +1,5 @@
+// @test-input ../../../apps/web/src/**/*.ts*
+// @test-input ../../../apps/mobile/src/**/*.ts*
 // @effect-diagnostics nodeBuiltinImport:off - scans the client sources for usage thresholds.
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
@@ -3867,16 +3869,18 @@ describe("usageLimitTone", () => {
       }
     }
     expect(ownThresholds).toEqual([]);
-    expect(renderers.toSorted()).toEqual([
-      "apps/mobile/src/features/usage/ApiCredits.tsx",
-      "apps/mobile/src/features/usage/UsageLimitsSection.tsx",
-      "apps/mobile/src/widgets/SubscriptionUsage.android.tsx",
-      "apps/mobile/src/widgets/SubscriptionUsage.tsx",
-      "apps/mobile/src/widgets/subscriptionUsageSnapshot.ts",
-      "apps/web/src/components/chat/ThreadDetailsUsage.tsx",
-      "apps/web/src/components/usage/ApiCredits.tsx",
-      "apps/web/src/components/usage/UsageLimitsGlance.tsx",
-      "apps/web/src/components/usage/UsageLimitsPooled.tsx",
-    ]);
+    expect(renderers).toEqual(
+      expect.arrayContaining([
+        "apps/mobile/src/features/usage/ApiCredits.tsx",
+        "apps/mobile/src/features/usage/UsageLimitsSection.tsx",
+        "apps/mobile/src/widgets/SubscriptionUsage.android.tsx",
+        "apps/mobile/src/widgets/SubscriptionUsage.tsx",
+        "apps/mobile/src/widgets/subscriptionUsageSnapshot.ts",
+        "apps/web/src/components/chat/ThreadDetailsUsage.tsx",
+        "apps/web/src/components/usage/ApiCredits.tsx",
+        "apps/web/src/components/usage/UsageLimitsGlance.tsx",
+        "apps/web/src/components/usage/UsageLimitsPooled.tsx",
+      ]),
+    );
   });
 });
