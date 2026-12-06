@@ -214,7 +214,7 @@ function isLandCommand(command: string): boolean {
  * when the thread is no such child and heads its own unit. Remote children (`delegatedFrom`) head
  * their own, since their parent's slot is counted on its own machine.
  */
-export const landingUnitHead = Effect.fn("MachinePlacement.landingUnitHead")(function* (
+const landingUnitHead = Effect.fn("MachinePlacement.landingUnitHead")(function* (
   thread: LandingUnitThread,
   getThread: (threadId: ThreadId) => Effect.Effect<LandingUnitThread | null>,
 ): Effect.fn.Return<ThreadId | null> {
@@ -244,7 +244,7 @@ type SlotCommand = Pick<
 >;
 
 /** A command still open on a live thread, which keeps that thread's work going. */
-export const isLiveCommand = (task: Pick<SlotCommand, "threadClosed" | "processFinished">) =>
+const isLiveCommand = (task: Pick<SlotCommand, "threadClosed" | "processFinished">) =>
   task.threadClosed === null && task.processFinished !== true;
 
 /**
@@ -252,7 +252,7 @@ export const isLiveCommand = (task: Pick<SlotCommand, "threadClosed" | "processF
  * works where its open commands run (a landing or check command's folder first), since it may
  * land another repository from there; with none it works at the root (`null`).
  */
-export function slotCheckoutOf(
+function slotCheckoutOf(
   worktreePath: string | null | undefined,
   commands: ReadonlyArray<Pick<SlotCommand, "command" | "cwd">>,
 ): string | null {
