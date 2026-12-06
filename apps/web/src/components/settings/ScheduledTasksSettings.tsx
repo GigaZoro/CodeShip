@@ -649,7 +649,11 @@ function RunStatusBadge({
     "lastRunStatus" | "lastOccurrenceSkippedWithError" | "lastActualRunFailed"
   >;
 }) {
-  if (task.lastOccurrenceSkippedWithError && !isFailingScheduledTask(task)) {
+  // The row's own "failed" can come from a held-occurrence skip, which is not a failed run.
+  if (
+    !isFailingScheduledTask(task) &&
+    (task.lastOccurrenceSkippedWithError || task.lastRunStatus === "failed")
+  ) {
     return <Badge variant="warning">{t("Skipped with an error")}</Badge>;
   }
   if (task.lastRunStatus === "never") return null;
@@ -1196,7 +1200,10 @@ function ScheduledTaskEnvironmentList({
         <Fragment key={itemKeyForAttention(item)}>{renderItem(item)}</Fragment>
       ))}
       {/* Only once every machine answered: one still loading or failing may hold a failing task. */}
-      {failingOnly && failingItems.length === 0 && loaded.length === connectedIds.length ? (
+      {failingOnly &&
+      failingItems.length === 0 &&
+      loaded.length > 0 &&
+      loaded.length === connectedIds.length ? (
         <SettingsRow title={t("No failing scheduled tasks")} />
       ) : null}
       {!failingOnly && grouped ? (

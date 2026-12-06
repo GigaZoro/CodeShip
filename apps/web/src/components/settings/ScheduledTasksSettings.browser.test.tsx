@@ -574,6 +574,19 @@ describe("ScheduledTasksSettings", () => {
     await expect.element(preset).toBeVisible();
     expect(preset.element().querySelector("[aria-live='polite']")?.textContent).toBe("Failing (0)");
     await expect.element(screen.getByText("Skipped with an error")).toBeVisible();
+
+    // Released, then a quiet skip: the row keeps the held error but no run failed.
+    await act(() =>
+      registry.set(
+        taskList(environmentId),
+        AsyncResult.success({
+          tasks: [{ ...skippedAfter(false), lastOccurrenceSkippedWithError: undefined }],
+          timeZone: "UTC",
+        }),
+      ),
+    );
+    await expect.element(screen.getByText("Skipped with an error")).toBeVisible();
+    await expect.element(screen.getByText("failed", { exact: true })).not.toBeInTheDocument();
   });
 
   it("says nothing is failing only once every machine answered", async () => {
