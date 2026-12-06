@@ -7,6 +7,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import { runMigrations } from "../src/persistence/Migrations.ts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import { dropResumableFamilies, runMigrateDevDb } from "./migrate-dev-db.ts";
 
 const withDatabase = <A, E, R>(
@@ -289,7 +290,10 @@ it.layer(NodeServices.layer)("migrate-dev-db", (it) => {
     }),
   );
 
-  it.effect("refuses to drop from the shared database through a symlink or a hard link", () =>
+  /** Links the live shared database from elsewhere, tries to drop through the link, and checks it is untouched. */
+  const refusesThroughLink = (
+    makeLink: (live: string, link: string) => Effect.Effect<void, unknown, FileSystem.FileSystem>,
+  ) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -299,16 +303,11 @@ it.layer(NodeServices.layer)("migrate-dev-db", (it) => {
       const live = path.join(sharedHome, "userdata", "statev2.sqlite");
       yield* fs.makeDirectory(path.dirname(live), { recursive: true });
       yield* fs.rename(fixture, live);
-      const symlink = path.join(elsewhere, "statev2.sqlite");
-      yield* fs.symlink(live, symlink);
-      // A hard link has its own path; only the file's identity gives it away.
-      const hardLink = path.join(elsewhere, "copy.sqlite");
-      yield* fs.link(live, hardLink);
+      const link = path.join(elsewhere, "statev2.sqlite");
+      yield* makeLink(live, link);
 
-      for (const link of [symlink, hardLink]) {
-        const refused = yield* Effect.flip(dropResumableFamilies(link, { sharedHome }));
-        assert.equal(refused._tag, "MigrateDevDbSharedHomeError", link);
-      }
+      const refused = yield* Effect.flip(dropResumableFamilies(link, { sharedHome }));
+      assert.equal(refused._tag, "MigrateDevDbSharedHomeError");
       const threads = yield* withDatabase(
         live,
         Effect.gen(function* () {
@@ -319,7 +318,22 @@ it.layer(NodeServices.layer)("migrate-dev-db", (it) => {
         }),
       );
       assert.equal(threads, 10, "the shared database is untouched");
-    }),
+    });
+
+  // A hard link has its own path; only the file's identity gives it away.
+  it.effect("refuses to drop from the shared database through a hard link", () =>
+    refusesThroughLink((live, link) =>
+      Effect.flatMap(FileSystem.FileSystem, (fs) => fs.link(live, link)),
+    ),
+  );
+
+  // A file symlink needs Developer Mode or elevation on Windows.
+  it.effect.skipIf(!symlinksSupported)(
+    "refuses to drop from the shared database through a symlink",
+    () =>
+      refusesThroughLink((live, link) =>
+        Effect.flatMap(FileSystem.FileSystem, (fs) => fs.symlink(live, link)),
+      ),
   );
 
   it.effect("never copies an archived thread, and new events append after the source's", () =>
