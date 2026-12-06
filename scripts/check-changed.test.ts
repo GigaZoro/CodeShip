@@ -2120,9 +2120,21 @@ describe("check:changed", () => {
   it("bounds the test step by an explicit timeout and caps its per-file growth otherwise", () => {
     assert.strictEqual(testStepTimeoutSeconds(3, 900, false), 900);
     assert.strictEqual(testStepTimeoutSeconds(20, 900, false), 2400);
+    assert.strictEqual(testStepTimeoutSeconds(34, 900, false), 3600);
     assert.strictEqual(testStepTimeoutSeconds(5000, 900, false), 3600);
     assert.strictEqual(testStepTimeoutSeconds(5000, 600, true), 600);
-    assert.strictEqual(testStepTimeoutSeconds(5000, 900, false, 9000), 9000);
+  });
+
+  it("gives a landing's test steps its whole budget, before its turn as under it", () => {
+    // What a landing passes before its turn: CHECK_CHANGED_TEST_STEP_MAX, no timeout, no T3_LANDING_TURN.
+    const preTurn = Option.some(10_800);
+    assert.strictEqual(testStepTimeoutSeconds(4, 900, false, preTurn), 10_800);
+    assert.strictEqual(testStepTimeoutSeconds(34, 900, false, preTurn), 10_800);
+    assert.strictEqual(testStepTimeoutSeconds(4, 900, false, Option.some(1200)), 1200);
+    assert.strictEqual(testStepTimeoutSeconds(4, 600, true, preTurn), 600);
+    // The React Compiler step: no per-file growth, so 900 s outside a landing and the budget inside one.
+    assert.strictEqual(testStepTimeoutSeconds(0, 900, false), 900);
+    assert.strictEqual(testStepTimeoutSeconds(0, 900, false, preTurn), 10_800);
   });
 
   it("gives each node --test batch the test step's time limit for its file count", () => {
