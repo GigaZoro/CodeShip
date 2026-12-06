@@ -1779,6 +1779,31 @@ function unmergedFiles(cwd) {
     .slice(0, CONFLICT_FILES_MAX);
 }
 
+// Files the rebase merges itself: migrations are renumbered and the budget file summed, so a textual conflict in
+// them does not stop a landing.
+const SELF_MERGED_FILES = new Set([
+  MIGRATIONS_FILE,
+  "apps/server/src/provider/agentContextBudget.json",
+]);
+
+/**
+ * The files HEAD and `base` change in conflicting ways, which stop a rebase onto `base`; empty when it would go through.
+ * Reads the merge without touching the worktree, so a lander can ask it while it waits for its turn.
+ */
+function conflictsWith(cwd, base) {
+  const merged = git(cwd, ["merge-tree", "--write-tree", "--name-only", "-z", "HEAD", base], {
+    allowFailure: true,
+    trimOutput: false,
+  });
+  if (merged.ok) return [];
+  // -z: the tree id, the conflicted names, an empty field, then the informational messages.
+  const [, ...fields] = merged.stdout.split("\0");
+  const end = fields.indexOf("");
+  const names = (end < 0 ? fields : fields.slice(0, end)).filter(Boolean);
+  const real = names.filter((name) => !SELF_MERGED_FILES.has(name));
+  return real.slice(0, CONFLICT_FILES_MAX);
+}
+
 /**
  * Rebases HEAD onto `base` unless HEAD holds it already. A conflict must not leave the worktree in the middle of the
  * rebase: the next landing would refuse it. Two branches that each appended a migration conflict in Migrations.ts
@@ -3322,6 +3347,7 @@ async function runLanding(
     waitSlot,
     localSlotPollMs,
     onSpeculativeSettled = () => {},
+    conflictWatchMs = SLOT_WAIT_REBASE_MS,
     ...rest
   },
   record,
@@ -3767,6 +3793,45 @@ async function runLanding(
       }
       specTask = startSpeculative(candidate);
     };
+    // The queue wait lasts hours when others land ahead, and main moves meanwhile: a conflict then showed only when the
+    // turn came, so the branch waited again and conflicted again. Looking while the wait goes on ends it at once.
+    let conflictFound = null;
+    let stopConflictWatch = () => {};
+    const watchForConflict = () => {
+      const controller = new AbortController();
+      const looking = (async () => {
+        while (!controller.signal.aborted && !conflictFound) {
+          await new Promise((resolve) => {
+            const timer = setTimeout(resolve, conflictWatchMs);
+            controller.signal.addEventListener(
+              "abort",
+              () => {
+                clearTimeout(timer);
+                resolve();
+              },
+              { once: true },
+            );
+          });
+          if (controller.signal.aborted) return;
+          try {
+            const latestBase = await fetchMain(cwd, remote, branch, randomUUID(), mainCall);
+            if (controller.signal.aborted || holds(cwd, latestBase)) continue;
+            const files = conflictsWith(cwd, latestBase);
+            if (files.length > 0 && !controller.signal.aborted) {
+              record.note({ base: latestBase, conflictFiles: files });
+              conflictFound = { status: "conflict", files };
+            }
+          } catch {
+            // A failed look is retried on the next tick; the turn's own rebase still decides.
+          }
+        }
+      })();
+      return async () => {
+        controller.abort();
+        await looking;
+      };
+    };
+    stopConflictWatch = watchForConflict();
     record.note({ stage: "waiting" });
     const waited = record.begin("waitForTurn");
     let result;
@@ -3781,11 +3846,12 @@ async function runLanding(
           after,
           awakeClock,
           onWaitState,
-          checkAbort: checkHeadDrift,
+          checkAbort: () => checkHeadDrift() ?? conflictFound,
           ...rest,
         },
         async (turn, signal, pushMain, publishCandidate) => {
           waited();
+          await stopConflictWatch();
           const held = record.begin("leaseHold");
           try {
             record.note({ stage: "under-turn" });
@@ -4039,6 +4105,7 @@ async function runLanding(
       }
       throw error;
     } finally {
+      await stopConflictWatch();
       await stopSpeculative("landing finished");
     }
     record.note({ releaseConfirmed });
