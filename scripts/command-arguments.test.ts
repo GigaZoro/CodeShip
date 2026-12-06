@@ -18,6 +18,7 @@ import {
   isRepositoryCommandSource,
 } from "./lib/repository-command-source.ts";
 import { afterAll, describe, expect, it } from "vite-plus/test";
+import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 
 import { GIT_OUTPUT_MAX_BYTES } from "../.github/scripts/git-history.cjs";
 
@@ -526,6 +527,10 @@ function readsArgv(text: string): boolean {
   return visit(module) === true;
 }
 
+// A hang guard just inside the test's own timeout (vite.config.ts): a loaded Windows runner took 48 s to start a
+// script with a large import graph, so a shorter guard fails a script that would have refused correctly.
+const REFUSAL_HANG_GUARD_MS = isWindowsHost ? 170_000 : 55_000;
+
 const releaseNotes = "../.github/scripts/release-notes.cjs";
 function commandPath(file: string, sandbox: string): string {
   const path = toRepositoryPath(file);
@@ -816,7 +821,7 @@ describe("command-line scripts", () => {
             cwd: sandbox,
             env,
             stdio: ["ignore", "pipe", "pipe"],
-            timeout: 45_000,
+            timeout: REFUSAL_HANG_GUARD_MS,
           });
           let output = "";
           child.stdout.on("data", (chunk) => (output += chunk));
