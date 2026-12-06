@@ -4798,6 +4798,12 @@ const make = Effect.gen(function* () {
                   yield* repoConcurrencyAdmission.value.lastObservedFleetSeats,
               }
             : {}),
+          ...(Option.isSome(repoConcurrencyAdmission) &&
+          repoConcurrencyAdmission.value.recentDecisions
+            ? {
+                recentAdmissionDecisions: yield* repoConcurrencyAdmission.value.recentDecisions,
+              }
+            : {}),
         },
         features: {
           appOwnedSubagents: true,

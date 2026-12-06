@@ -38,6 +38,19 @@ describe("AdmissionJournal", () => {
     }).pipe(Effect.provide(testServices)),
   );
 
+  it.effect("keeps only the newest decisions for the status query", () =>
+    Effect.gen(function* () {
+      const journal = yield* AdmissionJournal.AdmissionJournal;
+      for (let n = 0; n < AdmissionJournal.RECENT_DECISIONS + 5; n++) {
+        yield* journal.record({ n });
+      }
+      const recent = yield* journal.recent;
+      assert.equal(recent.length, AdmissionJournal.RECENT_DECISIONS);
+      assert.equal(recent[0]?.n, 5);
+      assert.equal(recent.at(-1)?.n, AdmissionJournal.RECENT_DECISIONS + 4);
+    }).pipe(Effect.provide(AdmissionJournal.layer.pipe(Layer.provide(testServices)))),
+  );
+
   it.effect("returns before a stalled disk takes the line, and writes it before closing", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

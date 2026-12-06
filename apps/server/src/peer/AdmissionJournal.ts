@@ -21,11 +21,20 @@ const JOURNAL_QUEUE_LINES = 1024;
 
 const encodeLine = Schema.encodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
 
+// The newest decisions stay in memory so "why is this waiting?" needs no file read.
+export const RECENT_DECISIONS = 50;
+
+export interface RecentAdmissionDecision {
+  readonly time: string;
+  readonly [field: string]: unknown;
+}
+
 /** One dated line per implementation admission decision. Writing never fails or delays an admission. */
 export class AdmissionJournal extends Context.Reference<{
   readonly record: (decision: object) => Effect.Effect<void>;
+  readonly recent: Effect.Effect<ReadonlyArray<RecentAdmissionDecision>>;
 }>("t3/peer/AdmissionJournal", {
-  defaultValue: () => ({ record: () => Effect.void }),
+  defaultValue: () => ({ record: () => Effect.void, recent: Effect.succeed([]) }),
 }) {}
 
 export const layer = Layer.unwrap(
@@ -72,12 +81,16 @@ export const layer = Layer.unwrap(
       // Runs before the writer's interruption, so queued lines reach the disk on shutdown.
       yield* Effect.addFinalizer(() => Queue.end(queue).pipe(Effect.andThen(Fiber.await(writer))));
     }
+    const recent: Array<RecentAdmissionDecision> = [];
     return Layer.succeed(
       AdmissionJournal,
       AdmissionJournal.of({
+        recent: Effect.sync(() => [...recent]),
         record: Effect.fn("AdmissionJournal.record")(function* (decision) {
-          if (sink === undefined) return;
           const now = yield* DateTime.now;
+          recent.push({ time: DateTime.formatIso(now), ...decision });
+          if (recent.length > RECENT_DECISIONS) recent.shift();
+          if (sink === undefined) return;
           yield* encodeLine({ time: DateTime.formatIso(now), ...decision }).pipe(
             Effect.flatMap((line) => Queue.offer(queue, `${line}\n`)),
             Effect.orElseSucceed(() => false),

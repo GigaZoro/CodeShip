@@ -1321,6 +1321,10 @@ export const OrchestratorMcpMachineCapacity = Schema.Struct({
     }),
   ),
   lastObservedFleetSeats: Schema.optional(NonNegativeInt),
+  /** The newest implementation admission decisions, oldest first: why a start was admitted or held. */
+  recentAdmissionDecisions: Schema.optional(
+    Schema.Array(Schema.Record(Schema.String, Schema.Unknown)),
+  ),
   occupiedImplementationSeats: Schema.optional(NonNegativeInt),
   finishedChangesByRepo: Schema.optional(Schema.Record(Schema.String, NonNegativeInt)),
   activeImplementationThreadsByRepo: Schema.optional(Schema.Record(Schema.String, NonNegativeInt)),

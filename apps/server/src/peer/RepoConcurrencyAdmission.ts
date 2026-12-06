@@ -320,6 +320,10 @@ export class RepoConcurrencyAdmission extends Context.Service<
   RepoConcurrencyAdmission,
   {
     readonly lastObservedFleetSeats?: Effect.Effect<number | undefined>;
+    /** The newest admission decisions with their gate failure, for "why is this waiting?". */
+    readonly recentDecisions?: Effect.Effect<
+      ReadonlyArray<AdmissionJournal.RecentAdmissionDecision>
+    >;
     readonly check: (input: RepoConcurrencyCheckInput) => Effect.Effect<RepoConcurrencyDecision>;
     /**
      * Atomically checks capacity and reserves `requestedCount` local in-flight slots for the
@@ -1120,13 +1124,33 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     );
   };
 
+  // Starts that skip the capacity evaluation still leave a record, so the journal covers every start.
+  const journalStart = (
+    input: RepoConcurrencyCheckInput,
+    requestedCount: number,
+    admittedWithout: "exempt" | "no_repository",
+  ) =>
+    journal.record({
+      mode: enforce ? "enforce" : "shadow",
+      projectId: input.projectId,
+      wakeThreadId: input.wakeThreadId,
+      purpose: input.scheduledPurpose,
+      requested: requestedCount,
+      wouldAdmit: true,
+      admittedWithout,
+    });
+
   const check: RepoConcurrencyAdmission["Service"]["check"] = Effect.fn(
     "RepoConcurrencyAdmission.check",
   )(function* (input) {
     const requestedCount = Math.max(1, Math.floor(input.requestedCount ?? 1));
-    if (input.exempt === true) return exemptDecision(requestedCount);
+    if (input.exempt === true) {
+      yield* journalStart(input, requestedCount, "exempt");
+      return exemptDecision(requestedCount);
+    }
     const target = yield* resolveTarget(input.projectId);
     if (target.keys.length === 0 && !enforcesDrainAdmission(input.scheduledPurpose)) {
+      yield* journalStart(input, requestedCount, "no_repository");
       return {
         allowed: true,
         activeCount: 0,
@@ -1159,13 +1183,17 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     use: (decision: RepoConcurrencyDecision) => Effect.Effect<A, E, R>,
   ) {
     const requestedCount = Math.max(1, Math.floor(input.requestedCount ?? 1));
-    if (input.exempt === true) return yield* withExemptSeats(requestedCount, use);
+    if (input.exempt === true) {
+      yield* journalStart(input, requestedCount, "exempt");
+      return yield* withExemptSeats(requestedCount, use);
+    }
     const { keys: targetKeys, workspaceRoot } = yield* resolveTarget(input.projectId);
     const unitHead =
       requestedCount === 1 && targetKeys.length > 0
         ? yield* resolveUnitHead(input.delegatingThreadId, input.projectId)
         : undefined;
     if (targetKeys.length === 0 && !enforcesDrainAdmission(input.scheduledPurpose)) {
+      yield* journalStart(input, requestedCount, "no_repository");
       const decision: RepoConcurrencyDecision = {
         allowed: true,
         activeCount: 0,
@@ -1236,6 +1264,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     check,
     withReservation,
     lastObservedFleetSeats: Effect.sync(() => lastFleetSeats),
+    recentDecisions: journal.recent,
   });
 });
 

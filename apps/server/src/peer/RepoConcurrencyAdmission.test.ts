@@ -655,6 +655,32 @@ describe("RepoConcurrencyAdmission.check", () => {
     }),
   );
 
+  it.effect("journals exempt and repository-less starts too, so every start has a record", () =>
+    Effect.gen(function* () {
+      const records: Array<Record<string, unknown>> = [];
+      const layer = makeAdmissionLayer({}).pipe(
+        Layer.provide(gateSettings("shadow", 0)),
+        Layer.provide(
+          Layer.succeed(AdmissionJournal.AdmissionJournal, {
+            recent: Effect.succeed([]),
+            record: (decision) =>
+              Effect.sync(() => void records.push(decision as Record<string, unknown>)),
+          }),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        const input = { projectId: TARGET_PROJECT_ID, exempt: true } as const;
+        yield* admission.check(input);
+        yield* admission.withReservation(input, () => Effect.void);
+      }).pipe(Effect.provide(layer));
+      assert.deepEqual(
+        records.map((record) => record.admittedWithout),
+        ["exempt", "exempt"],
+      );
+    }),
+  );
+
   it.effect("passes a full landing buffer only for a reviewer's message to a finished chat", () =>
     Effect.gen(function* () {
       const first = ThreadId.make("thread:finished-1");
@@ -723,6 +749,7 @@ describe("RepoConcurrencyAdmission.check", () => {
           Layer.provide(gateSettings(mode, 0)),
           Layer.provide(
             Layer.succeed(AdmissionJournal.AdmissionJournal, {
+              recent: Effect.succeed([]),
               record: (decision) =>
                 Effect.sync(() => void records.push(decision as Record<string, unknown>)),
             }),
@@ -2129,6 +2156,7 @@ describe("RepoConcurrencyAdmission landing units", () => {
       const layer = makeAdmissionLayer(fixture).pipe(
         Layer.provide(
           Layer.succeed(AdmissionJournal.AdmissionJournal, {
+            recent: Effect.succeed([]),
             record: (decision) =>
               Effect.sync(() => void records.push(decision as Record<string, unknown>)),
           }),
