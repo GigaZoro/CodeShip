@@ -1376,10 +1376,16 @@ export function PullRequestsPage() {
             search.involvement !== "all" ||
             view !== "all" ||
             scopedProjectId !== undefined ||
+            scopedEnvironmentId !== null ||
             search.host !== undefined
           }
           searching={searching}
-          canLoadMore={listData?.truncated === true && (canContinue || pageSize < MAX_PAGE_SIZE)}
+          // With rows listed, the footer below owns paging; two controls would race each other.
+          canLoadMore={
+            entries.length === 0 &&
+            listData?.truncated === true &&
+            (canContinue || pageSize < MAX_PAGE_SIZE)
+          }
           loadingMore={loadingMore}
           onClearQuery={() => updateListScope({ q: undefined })}
           onClearFilters={clearFilters}

@@ -1,10 +1,13 @@
 import { createRef, type RefObject, useState } from "react";
+import { t } from "~/i18n";
 import { page, userEvent } from "vite-plus/test/browser";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import { act, render } from "../../../test/render";
 import { registerCommands } from "../../shortcuts/dispatcher";
-import { PullRequestSearchInput } from "./PullRequestListFilters";
+import { AppAtomRegistryProvider } from "../../rpc/atomRegistry";
+import { PullRequestFiltersMenu, PullRequestSearchInput } from "./PullRequestListFilters";
+import { INVOLVEMENT_TABS, resolveFilterOptions, STATE_TABS } from "./pullRequestListOptions";
 import { PullRequestsColumn } from "./PullRequestsColumn";
 
 import "~/index.css";
@@ -62,6 +65,33 @@ function dispatchFindShortcut() {
   return event;
 }
 
+function realFiltersMenu() {
+  return (
+    <PullRequestFiltersMenu
+      state="open"
+      stateOptions={resolveFilterOptions(STATE_TABS, t)}
+      onState={() => {}}
+      involvement="all"
+      involvementOptions={resolveFilterOptions(INVOLVEMENT_TABS, t)}
+      onInvolvement={() => {}}
+      filters={{}}
+      onFilters={() => {}}
+      optionScope={[]}
+      host={undefined}
+      hostOptions={[]}
+      onHost={() => {}}
+      server={undefined}
+      serverOptions={[]}
+      onServer={() => {}}
+      projects={[]}
+      projectId={undefined}
+      projectEnvironmentId={undefined}
+      unavailable={new Map()}
+      onProject={() => {}}
+    />
+  );
+}
+
 describe("PullRequestsColumn facets", () => {
   const facetNames = [
     "Filter by provider",
@@ -73,13 +103,15 @@ describe("PullRequestsColumn facets", () => {
   it("leaves every facet to the Filters menu, expanded and condensed", async () => {
     const scrollRef = createRef<HTMLDivElement>();
     await using screen = await render(
-      <div style={{ display: "flex", height: 400 }}>
-        <PullRequestsColumn
-          {...columnProps(scrollRef)}
-          filtersMenu={<button type="button">Filters</button>}
-          listBody={<div style={{ height: 2000 }} />}
-        />
-      </div>,
+      <AppAtomRegistryProvider>
+        <div style={{ display: "flex", height: 400 }}>
+          <PullRequestsColumn
+            {...columnProps(scrollRef)}
+            filtersMenu={realFiltersMenu()}
+            listBody={<div style={{ height: 2000 }} />}
+          />
+        </div>
+      </AppAtomRegistryProvider>,
     );
     for (const name of facetNames) {
       await expect.element(page.getByRole("button", { name })).not.toBeInTheDocument();
@@ -90,6 +122,11 @@ describe("PullRequestsColumn facets", () => {
     await expect.element(page.getByRole("button", { name: "Filters" }).nth(1)).toBeInTheDocument();
     for (const name of facetNames) {
       await expect.element(page.getByRole("button", { name })).not.toBeInTheDocument();
+    }
+    // The condensed header's Filters button opens the real menu, which holds the facets.
+    await page.getByRole("button", { name: "Filters" }).nth(1).click();
+    for (const name of ["State", "Involvement", "Project"]) {
+      await expect.element(page.getByRole("menuitem", { name: new RegExp(name) })).toBeVisible();
     }
     void screen;
   });
