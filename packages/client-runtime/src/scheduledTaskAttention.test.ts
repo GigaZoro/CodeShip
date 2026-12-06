@@ -1,11 +1,19 @@
 import type { ScheduledTask } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { sortTasksForAttention } from "./scheduledTaskAttention.ts";
+import {
+  isFailingScheduledTask,
+  scheduledTaskAttentionRank,
+  sortTasksForAttention,
+} from "./scheduledTaskAttention.ts";
 
 type AttentionTask = Pick<
   ScheduledTask,
-  "enabled" | "lastRunStatus" | "lastOccurrenceSkippedWithError" | "nextRunAt"
+  | "enabled"
+  | "lastRunStatus"
+  | "lastOccurrenceSkippedWithError"
+  | "lastActualRunFailed"
+  | "nextRunAt"
 >;
 const healthy: AttentionTask = {
   enabled: true,
@@ -37,6 +45,36 @@ describe("sortTasksForAttention", () => {
     const rows = [second, first];
     expect(sortTasksForAttention(rows, (row) => row)).toEqual([first, second]);
     expect(rows).toEqual([second, first]);
+  });
+
+  // An error skip writes "failed" onto the row, so only the server knows whether a real run failed.
+  it.each<[string, AttentionTask, boolean, number]>([
+    [
+      "a failed run then an error skip",
+      {
+        ...healthy,
+        lastRunStatus: "failed",
+        lastOccurrenceSkippedWithError: true,
+        lastActualRunFailed: true,
+      },
+      true,
+      0,
+    ],
+    [
+      "a successful run then an error skip",
+      {
+        ...healthy,
+        lastRunStatus: "failed",
+        lastOccurrenceSkippedWithError: true,
+        lastActualRunFailed: false,
+      },
+      false,
+      1,
+    ],
+    ["a failed run from a server without the field", failed, true, 0],
+  ])("ranks %s", (_label, task, failing, rank) => {
+    expect(isFailingScheduledTask(task)).toBe(failing);
+    expect(scheduledTaskAttentionRank(task)).toBe(rank);
   });
 
   it("keeps input order for equal ranks without a next run", () => {

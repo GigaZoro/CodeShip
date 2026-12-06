@@ -458,12 +458,14 @@ the next time after a run finishes starts as usual.
 ## Finding failing scheduled tasks
 
 On web and desktop, the **Scheduled tasks** page brings failed runs, skips with
-errors, and running tasks forward. Upcoming tasks are ordered by their next run
-within each machine or folder. Pinned tasks in the sidebar also use this order
-until you move them by hand.
+errors, and running tasks forward, then upcoming tasks by their next run, then
+paused ones. Without folders, one list covers every machine in this order, and
+each row names its machine; with folders, each folder keeps this order. Pinned
+tasks in the sidebar also use this order until you move them by hand.
 
-Select **Failing (N)** to see tasks whose latest run failed on a connected machine
-in the current scope. A shared task counts once if any of its visible copies
+Select **Failing (N)** to see tasks whose latest actual run failed on a connected
+machine in the current scope. A later skip doesn't hide that failure, and a skip
+with its own error doesn't count as a failed run. A shared task counts once if any of its visible copies
 failed. Select **Failing (N)** again to restore the full list. Where seven days of
 run counts are available, each row shows how many recorded occurrences failed.
 
@@ -527,8 +529,7 @@ shared task on one machine does the same on the others; pinning and **Run now**
 stay on the machine where you use them. Choosing **Only** with the machine's name
 keeps the task only on that machine.
 
-A shared task is listed once, under **On more than one machine**, with a line
-for each machine: when it runs there next, how its last run went, and anything
+A shared task is listed once, with a line for each machine: when it runs there next, how its last run went, and anything
 that stops it, such as a copy that didn't sync. Its **Run history** covers every
 machine.
 

@@ -343,11 +343,33 @@ it.effect("keeps one queued occurrence of a recurring task while its bound threa
         }),
         ScheduledTaskService.CHANGED_IN_APP,
       );
+      // One live subscription for the whole test: each state below must reach it as it happens.
+      const emissions = yield* Queue.unbounded<ScheduledTask | undefined>();
+      yield* service.subscribeList().pipe(
+        Stream.runForEach(({ tasks }) =>
+          Queue.offer(
+            emissions,
+            tasks.find((candidate) => candidate.id === task.id),
+          ),
+        ),
+        Effect.forkChild,
+      );
+      const emitted = (matches: (current: ScheduledTask) => boolean) =>
+        Effect.gen(function* () {
+          while (true) {
+            const current = yield* Queue.take(emissions);
+            if (current !== undefined && matches(current)) return current;
+          }
+        });
 
       for (let interval = 0; interval < 3; interval++) {
         yield* TestClock.adjust("61 seconds");
         yield* Effect.flatten(Ref.get(runDueWork));
       }
+      // A skip without an error is routine.
+      const quiet = yield* emitted((current) => current.runCount === 1);
+      expect(quiet.lastOccurrenceSkippedWithError).toBeUndefined();
+      expect(quiet.lastActualRunFailed).toBe(false);
 
       const queuedOccurrencesOf = (taskId: typeof task.id) =>
         Ref.get(thread).pipe(
@@ -380,6 +402,11 @@ it.effect("keeps one queued occurrence of a recurring task while its bound threa
       expect(blocked?.lastRunError).toBe(
         "A previous occurrence is held in the thread queue. Resume or remove it to run this task again.",
       );
+      // The skip's own error follows a run that succeeded, so the task is not failing.
+      const skippedAfterSuccess = yield* emitted(
+        (current) => current.lastOccurrenceSkippedWithError === true,
+      );
+      expect(skippedAfterSuccess.lastActualRunFailed).toBe(false);
       expect(yield* queuedOccurrences).toBe(1);
 
       // The prior run can finish while the poll is looking up its held occurrence.
@@ -394,6 +421,21 @@ it.effect("keeps one queued occurrence of a recurring task while its bound threa
       expect(Date.parse(raced?.nextRunAt ?? "")).toBeGreaterThan(
         Date.parse(blocked?.nextRunAt ?? ""),
       );
+      const failedBeforeSkip = yield* emitted(
+        (current) => current.lastRunError === "Provider failed",
+      );
+      expect(failedBeforeSkip.lastOccurrenceSkippedWithError).toBe(true);
+      expect(failedBeforeSkip.lastActualRunFailed).toBe(true);
+
+      // A later error skip keeps the real failure's error instead of writing its own over it.
+      yield* TestClock.adjust("61 seconds");
+      yield* Effect.flatten(Ref.get(runDueWork));
+      const skippedAgain = yield* emitted(
+        (current) => Date.parse(current.nextRunAt ?? "") > Date.parse(raced?.nextRunAt ?? ""),
+      );
+      expect(skippedAgain.lastRunError).toBe("Provider failed");
+      expect(skippedAgain.lastOccurrenceSkippedWithError).toBe(true);
+      expect(skippedAgain.lastActualRunFailed).toBe(true);
 
       // Run now is an explicit request, so it still queues behind the held one.
       yield* service.runNow({ id: task.id });
@@ -420,7 +462,7 @@ it.effect("keeps one queued occurrence of a recurring task while its bound threa
           title: "Check once",
           prompt: "Check once",
           enabled: true,
-          schedule: { type: "once", runAt: "2026-07-01T09:07:00.000Z" },
+          schedule: { type: "once", runAt: "2026-07-01T09:08:00.000Z" },
           projectId: "project-busy-thread",
           threadId: "thread:busy",
           workspaceStrategy: { type: "root" },

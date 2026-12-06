@@ -754,6 +754,8 @@ export const ScheduledTask = Schema.Struct({
   lastRunError: Schema.NullOr(Schema.String),
   /** True when the newest occurrence skipped with an error on this machine. */
   lastOccurrenceSkippedWithError: Schema.optional(Schema.Boolean),
+  /** Whether the newest actual run failed; a skip's own error does not count. Absent from older streams. */
+  lastActualRunFailed: Schema.optional(Schema.Boolean),
   /** Seven days of outcomes on this machine. Absent from older scheduled-task streams. */
   recentRunCounts: Schema.optional(ScheduledTaskRunCounts),
   runCount: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),

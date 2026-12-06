@@ -492,6 +492,89 @@ describe("ScheduledTasksSettings", () => {
     expect(state.runs).not.toHaveBeenCalled();
   });
 
+  it("orders rows across machines by what needs attention, not by machine", async () => {
+    setup();
+    state.secondary = true;
+    state.third = true;
+    const registry = AtomRegistry.make();
+    using _registry = { [Symbol.dispose]: () => registry.dispose() };
+    const sharedPaused = {
+      ...task,
+      id: ScheduledTaskId.make("shared-paused"),
+      title: "Paused everywhere",
+      enabled: false,
+      shared: {
+        revision: { at: "2026-11-01T00:00:00.000Z", environmentId },
+        project: { type: "none" },
+        excludedEnvironmentIds: [],
+      },
+    } as unknown as ScheduledTask;
+    const due = (id: string, title: string, nextRunAt: string): ScheduledTask => ({
+      ...task,
+      id: ScheduledTaskId.make(id),
+      title,
+      nextRunAt,
+    });
+    for (const [id, tasks] of [
+      [environmentId, [sharedPaused, due("soon", "Due in a minute", "2027-01-01T09:01:00.000Z")]],
+      [secondaryId, [sharedPaused, due("tomorrow", "Due tomorrow", "2027-01-02T09:00:00.000Z")]],
+      [thirdId, [due("today", "Due today", "2027-01-01T12:00:00.000Z")]],
+    ] as const) {
+      registry.set(taskList(id), AsyncResult.success({ tasks, timeZone: "UTC" }));
+    }
+    await using screen = await render(
+      <RegistryContext.Provider value={registry}>
+        <ScheduledTasksSettings />
+      </RegistryContext.Provider>,
+    );
+
+    const titles = ["Due in a minute", "Due today", "Due tomorrow", "Paused everywhere"];
+    await expect.element(screen.getByText("Paused everywhere")).toBeVisible();
+    const elements = titles.map((title) => screen.getByText(title, { exact: true }).element());
+    const documentOrder = elements
+      .toSorted((left, right) =>
+        left.compareDocumentPosition(right) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1,
+      )
+      .map((element) => element.textContent);
+    expect(documentOrder).toEqual(titles);
+  });
+
+  it("counts a real failure behind a later error skip and updates the count live", async () => {
+    setup();
+    state.secondary = true;
+    const registry = AtomRegistry.make();
+    using _registry = { [Symbol.dispose]: () => registry.dispose() };
+    registry.set(taskList(secondaryId), AsyncResult.success({ tasks: [], timeZone: "UTC" }));
+    const skippedAfter = (lastActualRunFailed: boolean): ScheduledTask => ({
+      ...task,
+      lastRunStatus: "failed",
+      lastRunError: "A previous occurrence is held in the thread queue.",
+      lastOccurrenceSkippedWithError: true,
+      lastActualRunFailed,
+    });
+    registry.set(
+      taskList(environmentId),
+      AsyncResult.success({ tasks: [skippedAfter(true)], timeZone: "UTC" }),
+    );
+    await using screen = await render(
+      <RegistryContext.Provider value={registry}>
+        <ScheduledTasksSettings />
+      </RegistryContext.Provider>,
+    );
+    await expect.element(screen.getByRole("button", { name: "Failing (1)" })).toBeVisible();
+
+    await act(() =>
+      registry.set(
+        taskList(environmentId),
+        AsyncResult.success({ tasks: [skippedAfter(false)], timeZone: "UTC" }),
+      ),
+    );
+    const preset = screen.getByRole("button", { name: "Failing (0)" });
+    await expect.element(preset).toBeVisible();
+    expect(preset.element().querySelector("[aria-live='polite']")?.textContent).toBe("Failing (0)");
+    await expect.element(screen.getByText("Skipped with an error")).toBeVisible();
+  });
+
   it("waits for every machine before saying there are no tasks", async () => {
     setup();
     state.secondary = true;

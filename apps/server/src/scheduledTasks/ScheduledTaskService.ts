@@ -3609,6 +3609,7 @@ export const layer = Layer.effect(
                     THEN 'failed' ELSE last_run_status END,
                   last_run_error = CASE
                     WHEN last_run_status IS ${task.lastRunStatus} AND last_run_error IS ${task.lastRunError}
+                      AND last_run_status IS NOT 'failed'
                     THEN ${runError} ELSE last_run_error END`
                   }
               WHERE task_id = ${task.id}
@@ -7296,16 +7297,17 @@ export const layer = Layer.effect(
       const result = yield* list();
       const counts = yield* recentRunCounts();
       // The task row tracks actual runs. Quiet skips live in the occurrence history instead.
-      const errorSkips = yield* sql<{ readonly task_id: ScheduledTaskId }>`
-        SELECT task_id FROM scheduled_tasks AS task
-        WHERE (
-          SELECT outcome = 'skipped' AND (
-            NULLIF(trim(error), '') IS NOT NULL OR json_extract(check_json, '$.outcome') = 'failed'
-          )
+      const errorSkips = yield* sql<{
+        readonly task_id: ScheduledTaskId;
+        readonly error: string | null;
+      }>`
+        SELECT task_id, error FROM (
+          SELECT task_id, outcome, error, check_json,
+            ROW_NUMBER() OVER (PARTITION BY task_id ORDER BY started_at DESC, run_id DESC) AS rank
           FROM scheduled_task_runs
-          WHERE task_id = task.task_id
-          ORDER BY started_at DESC, run_id DESC
-          LIMIT 1
+        )
+        WHERE rank = 1 AND outcome = 'skipped' AND (
+          NULLIF(trim(error), '') IS NOT NULL OR json_extract(check_json, '$.outcome') = 'failed'
         )
       `.pipe(
         NodeSqliteClient.readOnly,
@@ -7313,12 +7315,16 @@ export const layer = Layer.effect(
           taskError("Could not read the latest scheduled task outcomes.", { cause }),
         ),
       );
-      const skippedWithError = new Set(errorSkips.map(({ task_id }) => task_id));
+      const skipErrors = new Map(errorSkips.map(({ task_id, error }) => [task_id, error]));
       return {
         ...result,
         tasks: result.tasks.map((task) => ({
           ...task,
-          ...(skippedWithError.has(task.id) ? { lastOccurrenceSkippedWithError: true } : {}),
+          ...(skipErrors.has(task.id) ? { lastOccurrenceSkippedWithError: true } : {}),
+          // An error skip writes its error onto the row only over a run that did not fail.
+          lastActualRunFailed:
+            task.lastRunStatus === "failed" &&
+            !(task.lastRunError !== null && task.lastRunError === skipErrors.get(task.id)),
           recentRunCounts: counts.get(task.id)?.last7Days ?? { outcomes: {}, skipReasons: {} },
         })),
       };

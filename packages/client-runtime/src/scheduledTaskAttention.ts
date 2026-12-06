@@ -2,13 +2,19 @@ import type { ScheduledTask } from "@t3tools/contracts";
 
 type TaskAttention = Pick<
   ScheduledTask,
-  "enabled" | "lastRunStatus" | "lastOccurrenceSkippedWithError" | "nextRunAt"
+  | "enabled"
+  | "lastRunStatus"
+  | "lastOccurrenceSkippedWithError"
+  | "lastActualRunFailed"
+  | "nextRunAt"
 >;
 
+/** A real run failed; a later skip, with or without its own error, does not hide it. */
 export function isFailingScheduledTask(
-  task: Pick<TaskAttention, "lastRunStatus" | "lastOccurrenceSkippedWithError">,
+  task: Pick<TaskAttention, "lastRunStatus" | "lastActualRunFailed">,
 ): boolean {
-  return task.lastRunStatus === "failed" && !task.lastOccurrenceSkippedWithError;
+  // Older servers send only the row's status.
+  return task.lastActualRunFailed ?? task.lastRunStatus === "failed";
 }
 
 export function scheduledTaskAttentionRank(task: TaskAttention): number {

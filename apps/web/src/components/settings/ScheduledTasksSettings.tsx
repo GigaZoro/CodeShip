@@ -157,7 +157,6 @@ import {
 } from "@t3tools/client-runtime/scheduled-task-sharing";
 import {
   isFailingScheduledTask,
-  scheduledTaskAttentionRank,
   sortTasksForAttention,
 } from "@t3tools/client-runtime/scheduled-task-attention";
 import {
@@ -193,7 +192,7 @@ import { useManagedPolicy } from "~/state/managedPolicy";
 import { ManagedNotice } from "../ManagedPolicy";
 import { readEnvironmentScope } from "~/state/session";
 import { useSettingsScope } from "./SettingsScopeContext";
-import { EnvironmentRow, useEnvironmentTransportLabel } from "./EnvironmentRow";
+import { EnvironmentRow } from "./EnvironmentRow";
 import { SettingsGroup } from "./SettingsGroup";
 import { settingsScopeEnvironmentLabel, settingsScopeEnvironmentLabels } from "./settingsScopeAxis";
 import {
@@ -645,9 +644,12 @@ function TaskFailureRatio({ task }: { readonly task: ScheduledTask }) {
 function RunStatusBadge({
   task,
 }: {
-  readonly task: Pick<ScheduledTask, "lastRunStatus" | "lastOccurrenceSkippedWithError">;
+  readonly task: Pick<
+    ScheduledTask,
+    "lastRunStatus" | "lastOccurrenceSkippedWithError" | "lastActualRunFailed"
+  >;
 }) {
-  if (task.lastOccurrenceSkippedWithError) {
+  if (task.lastOccurrenceSkippedWithError && !isFailingScheduledTask(task)) {
     return <Badge variant="warning">{t("Skipped with an error")}</Badge>;
   }
   if (task.lastRunStatus === "never") return null;
@@ -1167,14 +1169,8 @@ function ScheduledTaskEnvironmentList({
     tasksForAttention(item).some(isFailingScheduledTask),
   );
   const grouped = savedFolders.length > 0 || hasScheduledTaskGroups(listItems);
-  const attentionItems = failingOnly
-    ? failingItems
-    : grouped
-      ? []
-      : sortedItems.filter((item) =>
-          tasksForAttention(item).some((task) => scheduledTaskAttentionRank(task) < 3),
-        );
-  const shownInAttention = new Set(attentionItems.map(itemKeyForAttention));
+  // Each row names its machine, so one list in attention order keeps every row comparable.
+  const listedItems = failingOnly ? failingItems : grouped ? [] : sortedItems;
   const renderItem = (item: ScheduledTaskListItem) =>
     item.kind === "shared" ? (
       <SharedScheduledTaskRow group={item.group} actions={actions} />
@@ -1196,7 +1192,7 @@ function ScheduledTaskEnvironmentList({
         pressed={failingOnly}
         onChange={setFailingOnly}
       />
-      {attentionItems.map((item) => (
+      {listedItems.map((item) => (
         <Fragment key={itemKeyForAttention(item)}>{renderItem(item)}</Fragment>
       ))}
       {failingOnly && failingItems.length === 0 && !loading ? (
@@ -1208,65 +1204,6 @@ function ScheduledTaskEnvironmentList({
           savedFolders={savedFolders}
           renderItem={renderItem}
         />
-      ) : null}
-      {!grouped && !failingOnly ? (
-        <>
-          {sortedItems.some(
-            (item) => item.kind === "shared" && !shownInAttention.has(itemKeyForAttention(item)),
-          ) ? (
-            <div className="divide-y divide-border/50">
-              <p className="px-3 py-2.5 text-sm font-medium text-foreground sm:px-4">
-                {t("On more than one machine")}
-              </p>
-              {sortedItems
-                .filter(
-                  (item) =>
-                    item.kind === "shared" && !shownInAttention.has(itemKeyForAttention(item)),
-                )
-                .map((item) => (
-                  <Fragment key={itemKeyForAttention(item)}>{renderItem(item)}</Fragment>
-                ))}
-            </div>
-          ) : null}
-          {populated.map(({ environment }) => {
-            const items = sortedItems.filter(
-              (item) =>
-                item.kind === "local" &&
-                item.environmentId === environment.environmentId &&
-                !shownInAttention.has(itemKeyForAttention(item)),
-            );
-            if (items.length === 0) return null;
-            const { primary, secondary } = settingsScopeEnvironmentLabels(
-              environment,
-              environments,
-            );
-            return (
-              <div key={environment.environmentId} className="divide-y divide-border/50">
-                <EnvironmentRow
-                  kind={resolveEnvironmentMachineKind(environment.serverConfig)}
-                  label={primary}
-                  subtitle={
-                    <ScheduledTaskEnvironmentSubtitle
-                      environment={environment}
-                      secondary={secondary}
-                    />
-                  }
-                >
-                  <ConnectionStatusDot
-                    dotClassName={connectionPhaseDotClassName(environment.connection.phase)}
-                    tooltipText={connectionStatusTitle(environment.connection)}
-                  />
-                  <span className="text-xs text-muted-foreground">
-                    {connectionStatusTitle(environment.connection)}
-                  </span>
-                </EnvironmentRow>
-                {items.map((item) => (
-                  <Fragment key={itemKeyForAttention(item)}>{renderItem(item)}</Fragment>
-                ))}
-              </div>
-            );
-          })}
-        </>
       ) : null}
       {taskId && linkedState?.tasks && linkedState.error === null && !linkedTask ? (
         <SettingsRow
@@ -1614,24 +1551,6 @@ function ScheduledTaskProject({
     return <TaskProjectLabel name={member.isScratch ? t("No project") : group.displayName} />;
   }
   return null;
-}
-
-function ScheduledTaskEnvironmentSubtitle({
-  environment,
-  secondary,
-}: {
-  readonly environment: EnvironmentPresentation;
-  readonly secondary: string;
-}) {
-  const transport = useEnvironmentTransportLabel(environment);
-  return (
-    <>
-      {secondary && secondary !== transport ? (
-        <span className="block truncate">{secondary}</span>
-      ) : null}
-      <span className="block truncate">{transport}</span>
-    </>
-  );
 }
 
 function ScheduledTaskEnvironmentSection({

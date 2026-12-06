@@ -3215,22 +3215,34 @@ it.effect(
               skipReasons: { no_work: 63, usage_limited: 62 },
             },
           });
-          const snapshot = yield* service.subscribeList().pipe(Stream.runHead);
-          assert.deepEqual(Option.getOrThrow(snapshot).tasks[0]?.recentRunCounts, {
+          const listed = yield* Queue.unbounded<ScheduledTask | undefined>();
+          yield* service.subscribeList().pipe(
+            Stream.runForEach(({ tasks }) => Queue.offer(listed, tasks[0])),
+            Effect.forkChild,
+          );
+          const first = yield* Queue.take(listed);
+          assert.deepEqual(first?.recentRunCounts, {
             outcomes: { succeeded: 1, skipped: 122 },
             skipReasons: { no_work: 61, usage_limited: 61 },
           });
-          const errorSkipAt = DateTime.formatIso(DateTime.makeUnsafe(now + 1_000));
+          assert.isUndefined(first?.lastOccurrenceSkippedWithError);
+          // A failed check stored without an error, then a real failure on the row.
+          const checkSkipAt = DateTime.formatIso(DateTime.makeUnsafe(now + 1_000));
           yield* sql`
             INSERT INTO scheduled_task_runs (run_id, task_id, trigger, started_at,
-              completed_at, outcome, error)
-            VALUES ('skipped-with-error', ${task.id}, 'scheduled', ${errorSkipAt}, ${errorSkipAt},
-              'skipped', 'The previous occurrence was still queued')
+              completed_at, outcome, check_json)
+            VALUES ('skipped-check-failed', ${task.id}, 'scheduled', ${checkSkipAt}, ${checkSkipAt},
+              'skipped', ${JSON.stringify({ outcome: "failed", failure: "timeout", exitCode: null, detail: null })})
           `;
-          const skippedSnapshot = yield* service.subscribeList().pipe(Stream.runHead);
-          assert.isTrue(
-            Option.getOrThrow(skippedSnapshot).tasks[0]?.lastOccurrenceSkippedWithError,
+          yield* sql`UPDATE scheduled_tasks SET last_run_status = 'failed', last_run_error = NULL
+            WHERE task_id = ${task.id}`;
+          yield* service.upsert(
+            conditionTask({ id: task.id, title: "Renamed", requireExisting: true }),
+            ScheduledTaskService.CHANGED_IN_APP,
           );
+          const afterEdit = yield* Queue.take(listed);
+          assert.isTrue(afterEdit?.lastOccurrenceSkippedWithError);
+          assert.isTrue(afterEdit?.lastActualRunFailed);
           yield* service.delete({ id: task.id });
           assert.lengthOf(yield* days, 0);
         }),
