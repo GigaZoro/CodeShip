@@ -87,6 +87,13 @@ export function usePullRequestScope(
     (environment) => environment.environmentId === search.environmentId,
   );
   const scopedEnvironmentId = scopedEnvironment?.environmentId ?? null;
+  // A named server this client no longer knows (a stale bookmark) must not widen to the others.
+  const scopedEnvironmentMissing =
+    search.environmentId !== undefined && scopedEnvironment === undefined;
+  const requestedEnvironments =
+    search.environmentId === undefined
+      ? environments
+      : environments.filter((environment) => environment.environmentId === search.environmentId);
   const scopedEnvironmentUnsupported =
     scopedEnvironment?.serverConfig != null &&
     scopedEnvironment.serverConfig.environment.capabilities.pullRequests !== true;
@@ -94,13 +101,14 @@ export function usePullRequestScope(
   const environmentIds = capableEnvironments
     .filter(
       (environment) =>
-        scopedEnvironmentId === null || environment.environmentId === scopedEnvironmentId,
+        search.environmentId === undefined || environment.environmentId === search.environmentId,
     )
     .map((environment) => environment.environmentId);
   const environmentKey = pullRequestEnvironmentSetKey(environmentIds);
   const capabilityKnown =
     scopedEnvironment === undefined
-      ? environments.some((environment) => environment.serverConfig !== null)
+      ? !scopedEnvironmentMissing &&
+        environments.some((environment) => environment.serverConfig !== null)
       : scopedEnvironment.serverConfig !== null;
   const pullRequestsSupported = environmentIds.length > 0;
   const projects = allProjects.filter(
@@ -201,6 +209,8 @@ export function usePullRequestScope(
     capableEnvironments,
     scopedEnvironmentId,
     scopedEnvironmentUnsupported,
+    scopedEnvironmentMissing,
+    requestedEnvironments,
     environmentKey,
     capabilityKnown,
     pullRequestsSupported,

@@ -18119,6 +18119,7 @@ const catalog: MessageCatalog = {
   "This server does not support registry lookups. Update it before switching tracks.":
     "Цей сервер не підтримує пошук у реєстрі. Оновіть його перед перемиканням каналу.",
   "This server has no name.": "У цього сервера немає назви.",
+  "This server is no longer connected.": "Цей сервер більше не підключено.",
   "This server's host blocks the sandbox its browser runs in. Run this once on the host, then try again:":
     "Хост цього сервера блокує пісочницю, у якій працює його браузер. Виконайте це один раз на хості, потім спробуйте ще раз:",
   "This server's host is missing libraries its browser needs. Run this once on the host, then try again:":

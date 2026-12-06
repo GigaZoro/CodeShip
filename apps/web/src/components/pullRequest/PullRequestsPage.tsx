@@ -214,16 +214,7 @@ export function PullRequestsPage() {
   const navigate = useNavigate({ from: "/pull-requests" });
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
   const openSourceControlSettings = useOpenSourceControlSettings();
-  const { environments: knownEnvironments, isReady: environmentsReady } = useEnvironments();
-  // Pull requests need a server's config; with none on its way, loading would never end.
-  const noServerConnecting =
-    environmentsReady &&
-    !knownEnvironments.some((environment) =>
-      connectionMayStillAnswer(environment.connection.phase),
-    );
-  const serverTooOld = knownEnvironments.some(
-    (environment) => environment.connection.phase === "unsupported",
-  );
+  const { isReady: environmentsReady } = useEnvironments();
   const [hostReads, setHostReads] = useState<ReadonlyMap<EnvironmentId, PullRequestHostRead>>(
     () => new Map(),
   );
@@ -231,6 +222,8 @@ export function PullRequestsPage() {
     capableEnvironments,
     scopedEnvironmentId,
     scopedEnvironmentUnsupported,
+    scopedEnvironmentMissing,
+    requestedEnvironments,
     environmentKey,
     capabilityKnown,
     pullRequestsSupported,
@@ -248,6 +241,16 @@ export function PullRequestsPage() {
     expectedHosts,
     projectsKnown,
   } = usePullRequestScope(search, hostReads);
+  // Pull requests need a server's config; with none requested on its way, loading would never
+  // end. Judged over the requested server only, so another server's connection cannot hide it.
+  const noServerConnecting =
+    environmentsReady &&
+    !requestedEnvironments.some((environment) =>
+      connectionMayStillAnswer(environment.connection.phase),
+    );
+  const serverTooOld = requestedEnvironments.some(
+    (environment) => environment.connection.phase === "unsupported",
+  );
   const rightPanelRef = capableEnvironments.length === 0 ? null : PULL_REQUESTS_PANEL_REF;
   const openPanelPullRequestUrl = useOpenPanelPullRequestUrl(rightPanelRef);
   const rightPanelState = useRightPanelStore((state) =>
@@ -1336,15 +1339,20 @@ export function PullRequestsPage() {
       {!capabilityKnown ? (
         noServerConnecting ? (
           <PullRequestsUnavailableState
-            {...(serverTooOld
+            {...(scopedEnvironmentMissing
               ? {
-                  title: t("Pull requests unavailable"),
-                  error: t("Update your T3.CodeShip servers to browse pull requests."),
-                }
-              : {
                   title: t("No server connected"),
-                  error: t("Connect to a T3.CodeShip server to browse its pull requests."),
-                })}
+                  error: t("This server is no longer connected."),
+                }
+              : serverTooOld
+                ? {
+                    title: t("Pull requests unavailable"),
+                    error: t("Update your T3.CodeShip servers to browse pull requests."),
+                  }
+                : {
+                    title: t("No server connected"),
+                    error: t("Connect to a T3.CodeShip server to browse its pull requests."),
+                  })}
           />
         ) : (
           <PullRequestListGhost rows={7} caption={t("Loading pull requests…")} />

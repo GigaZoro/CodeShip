@@ -29,18 +29,32 @@ describe("reportHiddenGoDestinations", () => {
     expect(console.error).toHaveBeenCalledTimes(1);
   });
 
-  it("stops after a bounded number of attempts and keeps logging the failures", async () => {
+  it("stops after four attempts spaced 1s, 4s and 15s apart and keeps logging the failures", async () => {
     const report = vi.fn().mockRejectedValue(new Error("ipc down"));
 
     reportHiddenGoDestinations(report, []);
-    await vi.advanceTimersByTimeAsync(10 * 60_000);
-    const attempts = report.mock.calls.length;
-    expect(attempts).toBeGreaterThan(1);
-    expect(attempts).toBeLessThanOrEqual(5);
-    expect(console.error).toHaveBeenCalledTimes(attempts);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(report).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(999);
+    expect(report).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(report).toHaveBeenCalledTimes(2);
+
+    await vi.advanceTimersByTimeAsync(3_999);
+    expect(report).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(report).toHaveBeenCalledTimes(3);
+
+    await vi.advanceTimersByTimeAsync(14_999);
+    expect(report).toHaveBeenCalledTimes(3);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(report).toHaveBeenCalledTimes(4);
+    expect(console.error).toHaveBeenCalledTimes(4);
 
     await vi.advanceTimersByTimeAsync(10 * 60_000);
-    expect(report).toHaveBeenCalledTimes(attempts);
+    expect(report).toHaveBeenCalledTimes(4);
+    expect(console.error).toHaveBeenCalledTimes(4);
   });
 
   it("stops retrying once superseded", async () => {
@@ -49,6 +63,25 @@ describe("reportHiddenGoDestinations", () => {
     const cancel = reportHiddenGoDestinations(report, []);
     await vi.advanceTimersByTimeAsync(0);
     cancel();
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(report).toHaveBeenCalledTimes(1);
+  });
+
+  it("makes no further report when superseded while a report is still pending and then rejects", async () => {
+    let reject: (error: Error) => void = () => undefined;
+    const report = vi.fn(
+      () =>
+        new Promise<void>((_resolve, rejectReport) => {
+          reject = rejectReport;
+        }),
+    );
+
+    const cancel = reportHiddenGoDestinations(report, []);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(report).toHaveBeenCalledTimes(1);
+
+    cancel();
+    reject(new Error("ipc down"));
     await vi.advanceTimersByTimeAsync(10 * 60_000);
     expect(report).toHaveBeenCalledTimes(1);
   });

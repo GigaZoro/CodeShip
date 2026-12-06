@@ -96,3 +96,15 @@ describe("usePullRequestDisplayGroups view membership", () => {
       .toHaveTextContent('{"needs-action":1,"reviewing":0,"all":2}');
   });
 });
+
+it("keeps a removed server named instead of querying the others", async () => {
+  useEnvironments.mockReturnValue({
+    environments: [environment(envB, true)],
+    isReady: true,
+  });
+  const scope = await renderScope(search(envA));
+  expect(scope.environmentQueries).toEqual([]);
+  expect(scope.pullRequestsSupported).toBe(false);
+  expect(scope.scopedEnvironmentMissing).toBe(true);
+  expect(scope.capabilityKnown).toBe(false);
+});
