@@ -13,7 +13,7 @@ import {
   Trash2Icon,
   TriangleAlertIcon,
 } from "lucide-react";
-import { type ReactNode, useRef, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import type {
   EnvironmentId,
   EnvironmentMachineKind,
@@ -78,7 +78,7 @@ import { providerInstanceEntriesFor } from "../../providerInstances";
 import { usePrimaryCloudLinkState } from "../../cloud/cloudLinkState";
 import { requestConfirmDialog } from "../../confirmDialog";
 import { webhookAddress } from "@t3tools/client-runtime/webhook-address";
-import { Link, useNavigate } from "@tanstack/react-router";
+import { Link, useBlocker, useNavigate, useRouter } from "@tanstack/react-router";
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import { useNowMinute } from "../../hooks/useNowMinute";
 import { useSaveScheduledTaskFolder } from "../../hooks/useScheduledTaskFolders";
@@ -460,9 +460,19 @@ type SheetContent =
       readonly task: ScheduledTask;
     };
 
+declare module "@tanstack/react-router" {
+  interface HistoryState {
+    /** Set on the entry the page pushed to open a sheet, so closing can go back to the page's own entry. */
+    scheduledTaskSheetPushed?: boolean;
+  }
+}
+
 interface OpenSheet {
-  /** What the URL names; the same key means the same sheet. */
-  readonly key: string;
+  /**
+   * What the URL names, newest last; the same key means the same sheet. A created task adds the
+   * key of its saved URL, which replaces the one it was created under.
+   */
+  readonly keys: readonly string[];
   /** Distinct for every open, so a reopen within the exit animation starts a fresh form. */
   readonly id: number;
   readonly content: SheetContent;
@@ -478,16 +488,24 @@ export function ScheduledTasksSettings(target: {
   const { scope, environments, connectedEnvironments, environment } = useSettingsScope();
   const [failingOnly, setFailingOnly] = useState(false);
   const navigate = useNavigate({ from: "/scheduled-tasks" });
-  // Opening pushes a history entry so Back closes the sheet; closing replaces it, so Back after
-  // a close does not reopen it.
+  const router = useRouter();
+  // Opening pushes a history entry so Back closes the sheet.
   const openSheet = (next: Parameters<typeof withScheduledTaskSheet>[1]) => {
     void navigate({
       to: "/scheduled-tasks",
       search: (previous) => withScheduledTaskSheet(previous, next),
+      state: (previous) => ({ ...previous, scheduledTaskSheetPushed: true }),
       resetScroll: false,
     });
   };
+  // An entry this page pushed has the page's own entry beneath it, so closing steps back to it
+  // and leaves no duplicate for Back to land on. A sheet loaded from a link has nothing beneath
+  // it, so its entry is replaced.
   const closeSheet = () => {
+    if (router.state.location.state.scheduledTaskSheetPushed === true) {
+      router.history.back();
+      return;
+    }
     void navigate({
       to: "/scheduled-tasks",
       search: (previous) => withScheduledTaskSheet(previous, null),
@@ -495,6 +513,26 @@ export function ScheduledTasksSettings(target: {
       resetScroll: false,
     });
   };
+  // Points the open entry at the task a save created, so a reload or a shared link opens it.
+  const showSavedTask = async (environmentId: EnvironmentId, taskId: ScheduledTaskId) => {
+    setSheet((current) =>
+      current === null
+        ? null
+        : {
+            ...current,
+            keys: [...current.keys, scheduledTaskSheetKey(undefined, environmentId, taskId)],
+          },
+    );
+    await navigate({
+      to: "/scheduled-tasks",
+      search: (previous) => withScheduledTaskSheet(previous, { environmentId, taskId }),
+      state: (previous) => previous,
+      replace: true,
+      resetScroll: false,
+    });
+  };
+  const [sheet, setSheet] = useState<OpenSheet | null>(null);
+  const [opened, setOpened] = useState(0);
   const folderEnvironmentIds = connectedEnvironments
     .filter(supportsSavedScheduledTaskFolders)
     .map((entry) => entry.environmentId);
@@ -597,13 +635,11 @@ export function ScheduledTasksSettings(target: {
       ? "new"
       : target.taskId === undefined
         ? null
-        : `${target.view ?? "edit"}:${linkedEnvironmentId}:${target.taskId}`;
-  const [sheet, setSheet] = useState<OpenSheet | null>(null);
-  const [opened, setOpened] = useState(0);
+        : scheduledTaskSheetKey(target.view, linkedEnvironmentId, target.taskId);
   if (sheetKey === null) {
     if (sheet !== null) setSheet(null);
-  } else if (sheet?.key !== sheetKey && (candidate !== null || sheet !== null)) {
-    setSheet(candidate === null ? null : { key: sheetKey, id: opened + 1, content: candidate });
+  } else if (!sheet?.keys.includes(sheetKey) && (candidate !== null || sheet !== null)) {
+    setSheet(candidate === null ? null : { keys: [sheetKey], id: opened + 1, content: candidate });
     if (candidate !== null) setOpened(opened + 1);
   }
   return (
@@ -673,9 +709,17 @@ export function ScheduledTasksSettings(target: {
         )}
         {!failingOnly ? <LinkedMachineTaskSections /> : null}
       </SettingsPageContainer>
-      <ScheduledTaskSheet sheet={sheet} onClose={closeSheet} />
+      <ScheduledTaskSheet sheet={sheet} onClose={closeSheet} onSavedTask={showSavedTask} />
     </>
   );
+}
+
+function scheduledTaskSheetKey(
+  view: ScheduledTaskSheetView | undefined,
+  environmentId: EnvironmentId | undefined,
+  taskId: ScheduledTaskId,
+) {
+  return `${view ?? "edit"}:${environmentId}:${taskId}`;
 }
 
 function supportsSavedScheduledTaskFolders(environment: EnvironmentPresentation) {
@@ -1007,9 +1051,12 @@ function WebhookDeliveryMode({ environmentId }: { readonly environmentId: Enviro
 function ScheduledTaskSheet({
   sheet,
   onClose,
+  onSavedTask,
 }: {
   readonly sheet: OpenSheet | null;
   readonly onClose: () => void;
+  /** Replaces the sheet's history entry with the editor of the task a save created. */
+  readonly onSavedTask: (environmentId: EnvironmentId, taskId: ScheduledTaskId) => Promise<void>;
 }) {
   const [saving, setSaving] = useState(false);
   const [edited, setEdited] = useState(false);
@@ -1032,16 +1079,50 @@ function ScheduledTaskSheet({
     setReloaded(null);
   }
   const content = sheet?.content;
+  const openId = sheet?.id ?? null;
+  // A save or a confirmation can finish after its sheet is gone, even after another one opened.
+  // What it started belongs to its own open, so it must not act on the current one.
+  const currentOpenId = useRef<number | null>(null);
+  // Set by the sheet's own close or retarget, which the leave guard below must let through.
+  const leaving = useRef(false);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- refs read by callbacks that outlive their render; they must name the open that is on screen
+  useEffect(() => {
+    currentOpenId.current = openId;
+    leaving.current = false;
+  }, [openId]);
+  const closeSheet = () => {
+    if (currentOpenId.current !== openId) return;
+    leaving.current = true;
+    onClose();
+  };
+  const changeSaving = (next: boolean) => {
+    if (currentOpenId.current === openId) setSaving(next);
+  };
+  const showCreated = async (environmentId: EnvironmentId, task: ScheduledTask) => {
+    if (currentOpenId.current !== openId) return;
+    setEdited(false);
+    setCreated({ environmentId, task });
+    leaving.current = true;
+    try {
+      await onSavedTask(environmentId, task.id);
+    } finally {
+      leaving.current = false;
+    }
+  };
+  const confirmDiscard = async () =>
+    (await requestConfirmDialog(t("Discard changes?\nYour unsaved changes will be lost."), {
+      variant: "destructive",
+    })) ?? window.confirm(t("Discard changes? Your unsaved changes will be lost."));
   const requestClose = async () => {
     if (saving) return;
-    const discard =
-      !edited ||
-      ((await requestConfirmDialog(t("Discard changes?\nYour unsaved changes will be lost."), {
-        variant: "destructive",
-      })) ??
-        window.confirm(t("Discard changes? Your unsaved changes will be lost.")));
-    if (discard) onClose();
+    if (!edited || (await confirmDiscard())) closeSheet();
   };
+  // Back, Forward and links leave the sheet too, so they ask like Escape and Cancel do.
+  useBlocker({
+    shouldBlockFn: async () =>
+      sheet !== null && edited && !leaving.current && !(await confirmDiscard()),
+    enableBeforeUnload: () => sheet !== null && edited && !leaving.current,
+  });
   return (
     <Sheet
       open={sheet !== null}
@@ -1061,17 +1142,14 @@ function ScheduledTaskSheet({
             source={created === null && content.task === null ? content.source : undefined}
             justCreated={created !== null}
             saving={saving}
-            onSavingChange={setSaving}
+            onSavingChange={changeSaving}
             onEdited={() => setEdited(true)}
             onReload={(latest) => {
               setEdited(false);
               setReloaded((previous) => ({ task: latest, count: (previous?.count ?? 0) + 1 }));
             }}
-            onClose={onClose}
-            onCreatedWebhook={(environmentId, task) => {
-              setEdited(false);
-              setCreated({ environmentId, task });
-            }}
+            onClose={closeSheet}
+            onCreatedWebhook={showCreated}
           />
         ) : content?.kind === "deliveries" ? (
           <WebhookDeliveries environmentId={content.environmentId} task={content.task} />
@@ -1275,7 +1353,7 @@ function ScheduledTaskEditorForm({
   /** Starts the form over from the stored task, dropping the draft. */
   readonly onReload: (latest: ScheduledTask) => void;
   readonly onClose: () => void;
-  readonly onCreatedWebhook: (environmentId: EnvironmentId, task: ScheduledTask) => void;
+  readonly onCreatedWebhook: (environmentId: EnvironmentId, task: ScheduledTask) => Promise<void>;
 }) {
   const { scope, connectedEnvironments } = useSettingsScope();
   const [environmentId, setEnvironmentId] = useState(initialEnvironmentId);
@@ -1802,7 +1880,7 @@ function ScheduledTaskEditorForm({
       return;
     }
     if (task === null && result.value.task.schedule.type === "webhook") {
-      onCreatedWebhook(environmentId, result.value.task);
+      await onCreatedWebhook(environmentId, result.value.task);
       return;
     }
     onClose();

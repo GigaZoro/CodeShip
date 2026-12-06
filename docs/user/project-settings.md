@@ -223,8 +223,11 @@ and **Deliveries** open a sheet that slides in over the right edge of the
 position and filters, and returns to focus on the task's menu when you close the sheet
 with **Escape**, **Cancel** or the close button. The address bar
 names the open task, so you can copy the link to a task's editor; opening it loads the page
-with the sheet open, and **Back** closes the sheet. A link to a deleted task shows
-**Task unavailable** instead.
+with the sheet open, and **Back** closes the sheet. Closing it with **Cancel** or
+**Escape** steps back the same way, so **Back** afterwards does not land on the page you
+just left. With unsaved edits, **Back** asks before discarding them, as **Cancel** does.
+After you create a webhook task, the address changes to that saved task, so reloading the
+page opens it. A link to a deleted task shows **Task unavailable** instead.
 
 ## Check before running
 

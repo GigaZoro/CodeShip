@@ -16,6 +16,7 @@ import {
   type ScheduledTask,
 } from "@t3tools/contracts";
 import {
+  createBrowserHistory,
   createMemoryHistory,
   createRootRoute,
   createRoute,
@@ -306,18 +307,23 @@ async function renderSettings({
   registry,
   extra,
   container,
+  browserHistory = false,
 }: {
+  /** Memory history ignores blockers on Back, so a test of the leave guard needs the real one. */
+  readonly browserHistory?: boolean;
   readonly url?: string;
   readonly taskId?: ScheduledTaskId;
   readonly registry?: AtomRegistry.AtomRegistry;
   readonly extra?: ReactNode;
   readonly container?: HTMLElement;
 } = {}) {
+  const initialUrl = taskId ? `/scheduled-tasks?taskId=${taskId}` : url;
+  if (browserHistory) window.history.replaceState(null, "", initialUrl);
   const router = createRouter({
     routeTree,
-    history: createMemoryHistory({
-      initialEntries: [taskId ? `/scheduled-tasks?taskId=${taskId}` : url],
-    }),
+    history: browserHistory
+      ? createBrowserHistory()
+      : createMemoryHistory({ initialEntries: [initialUrl] }),
     disableGlobalCatchBoundary: true,
   });
   const page = (
@@ -1025,6 +1031,180 @@ describe("ScheduledTasksSettings", () => {
       const { taskId, view } = search(screen) as { taskId?: string; view?: string };
       expect(taskId?.length).toBeLessThanOrEqual(200);
       expect(view).toBeUndefined();
+    });
+
+    const historyIndex = (screen: SettingsScreen) =>
+      screen.router.history.location.state.__TSR_index;
+
+    it("asks before Back discards unsaved edits, keeping the draft or dropping it as answered", async () => {
+      setupEffortTask();
+      const original = window.location.href;
+      try {
+        await using screen = await renderSettings({
+          extra: <ConfirmDialogHost />,
+          browserHistory: true,
+        });
+        await screen.getByRole("button", { name: "Actions for Review issues" }).click();
+        await page.getByRole("menuitem", { name: "Edit", exact: true }).click();
+        const sheet = page.getByRole("dialog", { name: "Edit task" });
+        const name = sheet.getByRole("textbox", { name: "Name" });
+        await userEvent.fill(name, "My draft");
+
+        await act(() => screen.router.history.back());
+        await expect.element(page.getByRole("alertdialog")).toBeVisible();
+        await userEvent.click(page.getByRole("button", { name: "Cancel", exact: true }));
+        await expect.element(name).toHaveValue("My draft");
+        await vi.waitFor(() => expect(search(screen)).toEqual({ environmentId, taskId: task.id }));
+
+        await act(() => screen.router.history.back());
+        await userEvent.click(page.getByRole("button", { name: "Confirm", exact: true }));
+        await expect.element(sheet).not.toBeInTheDocument();
+        await vi.waitFor(() => expect(search(screen)).toEqual({}));
+      } finally {
+        window.history.replaceState(null, "", original);
+      }
+    });
+
+    it("asks once when Escape discards edits, however the sheet then closes", async () => {
+      setupEffortTask();
+      const original = window.location.href;
+      try {
+        await using screen = await renderSettings({
+          extra: <ConfirmDialogHost />,
+          browserHistory: true,
+        });
+        await screen.getByRole("button", { name: "Actions for Review issues" }).click();
+        await page.getByRole("menuitem", { name: "Edit", exact: true }).click();
+        const sheet = page.getByRole("dialog", { name: "Edit task" });
+        await userEvent.fill(sheet.getByRole("textbox", { name: "Name" }), "My draft");
+
+        await userEvent.keyboard("{Escape}");
+        await userEvent.click(page.getByRole("button", { name: "Confirm", exact: true }));
+        await expect.element(sheet).not.toBeInTheDocument();
+        await vi.waitFor(() => expect(search(screen)).toEqual({}));
+        expect(page.getByRole("alertdialog").query()).toBeNull();
+      } finally {
+        window.history.replaceState(null, "", original);
+      }
+    });
+
+    it("does not ask on Back once the edits are saved or when nothing was edited", async () => {
+      setupEffortTask();
+      await using screen = await renderSettings({ extra: <ConfirmDialogHost /> });
+      await screen.getByRole("button", { name: "Actions for Review issues" }).click();
+      await page.getByRole("menuitem", { name: "Edit", exact: true }).click();
+      const sheet = page.getByRole("dialog", { name: "Edit task" });
+      await expect.element(sheet).toBeVisible();
+
+      await act(() => screen.router.history.back());
+      await expect.element(sheet).not.toBeInTheDocument();
+      expect(page.getByRole("alertdialog").query()).toBeNull();
+    });
+
+    it("leaves no extra Back step when the sheet the app opened is closed", async () => {
+      setup();
+      await using screen = await renderSettings();
+      expect(historyIndex(screen)).toBe(0);
+      await screen.getByRole("button", { name: "Actions for Review issues" }).click();
+      await page.getByRole("menuitem", { name: "Edit", exact: true }).click();
+      const sheet = page.getByRole("dialog", { name: "Edit task" });
+      await expect.element(sheet).toBeVisible();
+      expect(historyIndex(screen)).toBe(1);
+
+      await sheet.getByRole("button", { name: "Cancel" }).click();
+      await expect.element(sheet).not.toBeInTheDocument();
+      expect(search(screen)).toEqual({});
+      expect(historyIndex(screen)).toBe(0);
+    });
+
+    it("keeps a directly loaded sheet's history to one entry when it closes", async () => {
+      setup();
+      await using screen = await renderSettings({ taskId: task.id });
+      const sheet = page.getByRole("dialog", { name: "Edit task" });
+      await expect.element(sheet).toBeVisible();
+
+      await sheet.getByRole("button", { name: "Cancel" }).click();
+      await expect.element(sheet).not.toBeInTheDocument();
+      expect(search(screen)).toEqual({});
+      expect(historyIndex(screen)).toBe(0);
+    });
+
+    it("lets a save that finishes after Back and a reopen leave the newer sheet alone", async () => {
+      setupEffortTask();
+      const [stored] = state.tasks as [ScheduledTask];
+      const other = { ...stored, id: ScheduledTaskId.make("other"), title: "Other task" };
+      state.tasks = [stored, other];
+      let finish!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      let answered = false;
+      state.upsert.mockReturnValue(
+        Effect.promise(() => gate).pipe(
+          Effect.as({ task: stored }),
+          Effect.tap(() =>
+            Effect.sync(() => {
+              answered = true;
+            }),
+          ),
+        ),
+      );
+      await using screen = await renderSettings();
+      await screen.getByRole("button", { name: "Actions for Review issues" }).click();
+      await page.getByRole("menuitem", { name: "Edit", exact: true }).click();
+      await page
+        .getByRole("dialog", { name: "Edit task" })
+        .getByRole("button", { name: "Save task" })
+        .click();
+      await vi.waitFor(() => expect(state.upsert).toHaveBeenCalledTimes(1));
+
+      await act(() => screen.router.history.back());
+      await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
+      await screen.getByRole("button", { name: "Actions for Other task" }).click();
+      await page.getByRole("menuitem", { name: "Edit", exact: true }).click();
+      const second = page.getByRole("dialog", { name: "Edit task" });
+      const name = second.getByRole("textbox", { name: "Name" });
+      await userEvent.fill(name, "Second draft");
+
+      finish();
+      await vi.waitFor(() => expect(answered).toBe(true));
+      await act(() => gate);
+      await expect.element(second).toBeVisible();
+      await expect.element(name).toHaveValue("Second draft");
+      expect(search(screen)).toEqual({ environmentId, taskId: other.id });
+    });
+
+    it("puts a created webhook task in the URL, so a reload opens it", async () => {
+      setupEffortTask();
+      const created = {
+        ...state.tasks[0]!,
+        id: ScheduledTaskId.make("created-hook"),
+        title: "Hook task",
+        schedule: { type: "webhook", signature: null } as ScheduledTask["schedule"],
+        webhook: { path: "/hooks/created", url: "https://hooks.example/created", hasSecret: false },
+      };
+      state.upsert.mockImplementation(() => {
+        state.tasks = [...state.tasks, created];
+        return Effect.succeed({ task: created });
+      });
+      await using screen = await renderSettings();
+      await screen.getByRole("button", { name: "New task" }).click();
+      const sheet = page.getByRole("dialog", { name: "New task" });
+      await userEvent.fill(sheet.getByRole("textbox", { name: "Name" }), "Hook task");
+      await sheet.getByLabelText("Workspace").click();
+      await page.getByRole("option", { name: "Use the project checkout" }).click();
+      await sheet.getByText("On webhook", { exact: true }).click();
+      await sheet.getByRole("button", { name: "Create task" }).click();
+
+      const saved = page.getByRole("dialog", { name: "Edit task" });
+      await expect.element(saved).toBeVisible();
+      await expect.element(saved.getByRole("textbox", { name: "Webhook URL" })).toBeVisible();
+      expect(search(screen)).toEqual({ environmentId, taskId: created.id });
+      expect(historyIndex(screen)).toBe(1);
+
+      const reloaded = await renderSettings({ url: screen.router.history.location.href });
+      await expect.element(page.getByRole("dialog", { name: "Edit task" }).last()).toBeVisible();
+      await reloaded.unmount();
     });
 
     it("lists a webhook task's deliveries in the sheet", async () => {
