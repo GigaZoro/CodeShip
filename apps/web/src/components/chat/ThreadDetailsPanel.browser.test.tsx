@@ -1,7 +1,10 @@
+import { RegistryContext } from "@effect/atom-react";
 import {
+  type AssetResource,
   DEFAULT_CLIENT_SETTINGS,
   EnvironmentId,
   ProjectId,
+  ORCHESTRATION_V2_HTML_RENDER_LIST_MAX,
   type OrchestrationV2HtmlRenderListItem,
   ThreadId,
   type ScopedThreadRef,
@@ -15,7 +18,7 @@ import {
   Outlet,
   RouterProvider,
 } from "@tanstack/react-router";
-import { AsyncResult, Atom } from "effect/reactivity";
+import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
@@ -25,6 +28,7 @@ const state = vi.hoisted(() => ({
   workspaceRoot: "",
   folder: "",
   renders: [] as OrchestrationV2HtmlRenderListItem[],
+  rendersFailed: false,
   pullRequests: [] as unknown[],
   configLoaded: true,
 }));
@@ -135,17 +139,25 @@ vi.mock(import("~/state/vcs"), async (importOriginal) => {
 
 vi.mock(import("~/state/orchestration"), async (importOriginal) => {
   const actual = await importOriginal();
+  const query = Atom.family((key: string) => {
+    const { limit, threadId } = JSON.parse(key) as { limit: number; threadId?: string };
+    return Atom.make(() => {
+      if (state.rendersFailed) return AsyncResult.fail(new Error("HTML render list failed"));
+      const eligible = state.renders.filter(
+        (artifact) => threadId === undefined || artifact.threadId === threadId,
+      );
+      return AsyncResult.success({
+        renders: eligible.slice(0, limit),
+        truncated: eligible.length > limit,
+      });
+    });
+  });
   return {
     ...actual,
     orchestrationEnvironment: {
       ...actual.orchestrationEnvironment,
-      htmlRenders: (() =>
-        Atom.make(
-          AsyncResult.success({
-            renders: state.renders,
-            truncated: false,
-          }),
-        )) as never,
+      htmlRenders: ({ input }: Parameters<typeof actual.orchestrationEnvironment.htmlRenders>[0]) =>
+        query(JSON.stringify(input)),
     },
   };
 });
@@ -157,13 +169,17 @@ vi.mock(import("~/state/environments"), async (importOriginal) => ({
 
 vi.mock(import("~/assets/longLivedAssetUrls"), async (importOriginal) => ({
   ...(await importOriginal()),
-  useLongLivedAssetUrl: () => ({
-    _tag: "Success" as const,
-    url: "about:blank",
-    expiresAt: Number.MAX_SAFE_INTEGER,
-  }),
+  useLongLivedAssetUrl: (environmentId: EnvironmentId | null, resource: AssetResource) =>
+    environmentId !== null && resource._tag === "attachment"
+      ? {
+          _tag: "Success" as const,
+          url: `about:blank#${environmentId}/${resource.attachmentId}`,
+          expiresAt: Number.MAX_SAFE_INTEGER,
+        }
+      : { _tag: "Loading" as const },
 }));
 
+import { AppAtomRegistryProvider } from "~/rpc/atomRegistry";
 import { Route as ArtifactsRoute } from "~/routes/_chat.artifacts";
 import { render } from "../../../test/render";
 import { DraftId } from "../../composerDraftStore";
@@ -197,11 +213,13 @@ function setup(input: {
   pullRequests?: ThreadPullRequestLink[];
   configLoaded?: boolean;
   renders?: OrchestrationV2HtmlRenderListItem[];
+  rendersFailed?: boolean;
 }) {
   state.configLoaded = input.configLoaded ?? true;
   state.workspaceRoot = input.workspaceRoot;
   state.folder = input.folder;
   state.renders = input.renders ?? [];
+  state.rendersFailed = input.rendersFailed ?? false;
   state.pullRequests = input.pullRequests ?? [];
   __setClientSettingsForTests({
     ...DEFAULT_CLIENT_SETTINGS,
@@ -212,11 +230,14 @@ function setup(input: {
     threadPanelVisibilityByThreadKey: {},
   });
   const anchor = document.createElement("div");
+  const registry = AtomRegistry.make();
   document.body.append(anchor);
   return {
+    registry,
     anchor: { current: anchor },
     handle: PopoverCreateHandle(),
     [Symbol.dispose]: () => {
+      registry.dispose();
       anchor.remove();
     },
   };
@@ -385,39 +406,7 @@ it("lists the t3.json actions on disk when the actions menu opens again after th
   await expect.element(page.getByRole("menuitem", { name: /Dev 4200/ })).toBeVisible();
 });
 
-it("opens each published artifact from its thread and groups the gallery by thread", async () => {
-  const renders = [
-    {
-      attachmentId: "chart",
-      title: "Sales chart",
-      threadId: threadRef.threadId,
-      threadTitle: "Sales",
-      publishedAt: "2026-12-06T12:00:00.000Z",
-    },
-    {
-      attachmentId: "diagram",
-      title: "Other diagram",
-      threadId: ThreadId.make("other"),
-      threadTitle: "Planning",
-      publishedAt: "2026-12-06T11:00:00.000Z",
-    },
-    {
-      attachmentId: "table",
-      title: "Sales table",
-      threadId: threadRef.threadId,
-      threadTitle: "Sales",
-      publishedAt: "2026-12-06T10:00:00.000Z",
-    },
-  ].map((artifact) => ({
-    ...artifact,
-    height: 300,
-    versions: 1,
-    archived: false,
-    projectId: ProjectId.make("project"),
-    projectTitle: "Reports",
-    providerInstanceId: null,
-  }));
-  using fixture = setup({ workspaceRoot: "/work/plain", folder: "/work/plain", renders });
+function artifactRouter(fixture: ReturnType<typeof setup>, initialEntry = "/") {
   const root = createRootRoute({ component: Outlet });
   const chat = createRoute({ getParentRoute: () => root, id: "_chat", component: Outlet });
   const thread = createRoute({
@@ -430,17 +419,86 @@ it("opens each published artifact from its thread and groups the gallery by thre
     path: "/artifacts",
     getParentRoute: () => chat,
   } as never);
-  const router = createRouter({
+  return createRouter({
     routeTree: root.addChildren([chat.addChildren([thread, artifacts])]),
-    history: createMemoryHistory({ initialEntries: ["/"] }),
+    history: createMemoryHistory({ initialEntries: [initialEntry] }),
     disableGlobalCatchBoundary: true,
   });
-  // This test uses both actual route locations to exercise link navigation.
-  await using _screen = await render(<RouterProvider router={router} />, { router: false });
+}
+
+function renderArtifactRouter(
+  router: ReturnType<typeof artifactRouter>,
+  registry: AtomRegistry.AtomRegistry,
+) {
+  // Use the fixture's router to exercise the actual artifact route.
+  return render(
+    <RegistryContext value={registry}>
+      <RouterProvider router={router} />
+    </RegistryContext>,
+    { router: false },
+  );
+}
+
+function publishedPage(
+  page: Pick<OrchestrationV2HtmlRenderListItem, "attachmentId" | "title"> &
+    Partial<OrchestrationV2HtmlRenderListItem>,
+): OrchestrationV2HtmlRenderListItem {
+  return {
+    publishedAt: "2026-12-06T10:00:00.000Z",
+    threadId: threadRef.threadId,
+    threadTitle: "Sales",
+    height: 300,
+    versions: 1,
+    archived: false,
+    projectId: ProjectId.make("project"),
+    projectTitle: "Reports",
+    providerInstanceId: null,
+    ...page,
+  };
+}
+
+function pagesBeyondGalleryLimit() {
+  const older = publishedPage({ attachmentId: "older", title: "Older chart" });
+  const newer = Array.from({ length: ORCHESTRATION_V2_HTML_RENDER_LIST_MAX }, (_, index) =>
+    publishedPage({
+      attachmentId: `newer-${index}`,
+      title: `Newer chart ${index}`,
+      threadId: ThreadId.make("other"),
+      threadTitle: "Planning",
+      publishedAt: "2026-12-06T11:00:00.000Z",
+    }),
+  );
+  return [...newer, older];
+}
+
+it("opens each published artifact from its thread and groups the gallery by thread", async () => {
+  const salesChart = publishedPage({
+    attachmentId: "chart",
+    title: "Sales chart",
+    publishedAt: "2026-12-06T12:00:00.000Z",
+  });
+  const salesTable = publishedPage({ attachmentId: "table", title: "Sales table" });
+  const renders = [
+    salesChart,
+    publishedPage({
+      attachmentId: "diagram",
+      title: "Other diagram",
+      threadId: ThreadId.make("other"),
+      threadTitle: "Planning",
+      publishedAt: "2026-12-06T11:00:00.000Z",
+    }),
+    salesTable,
+  ];
+  using fixture = setup({ workspaceRoot: "/work/plain", folder: "/work/plain", renders });
+  const { innerWidth, innerHeight } = window;
+  await page.viewport(1400, 900);
+  await using _viewport = { [Symbol.asyncDispose]: () => page.viewport(innerWidth, innerHeight) };
+  const router = artifactRouter(fixture);
+  await using _screen = await renderArtifactRouter(router, fixture.registry);
 
   const details = page.getByRole("region", { name: "Artifacts", exact: true });
   await expect.element(details.getByRole("listitem")).toHaveLength(2);
-  for (const [index, title] of ["Sales chart", "Sales table"].entries()) {
+  for (const [index, { title, attachmentId }] of [salesChart, salesTable].entries()) {
     const link = details.getByRole("link", { name: title, exact: true });
     await expect.element(link).toBeVisible();
     const target = link.element();
@@ -449,6 +507,11 @@ it("opens each published artifact from its thread and groups the gallery by thre
     await expect.element(link).toHaveFocus();
     await userEvent.keyboard("{Enter}");
     await expect.element(page.getByTitle(title)).toBeVisible();
+    expect(router.state.location.pathname).toBe("/artifacts");
+    expect(router.state.location.search).toMatchObject({
+      environmentId: threadRef.environmentId,
+      page: attachmentId,
+    });
 
     if (index === 0) {
       await router.navigate({ to: "/artifacts", search: {}, replace: true });
@@ -463,5 +526,104 @@ it("opens each published artifact from its thread and groups the gallery by thre
       await expect.element(salesPages.nth(1)).toHaveAccessibleName(/^Sales table/);
       router.history.back();
     }
+  }
+});
+
+it("lists an older thread's artifacts beyond the gallery cap", async () => {
+  using fixture = setup({
+    workspaceRoot: "/work/plain",
+    folder: "/work/plain",
+    renders: pagesBeyondGalleryLimit(),
+  });
+  const router = artifactRouter(fixture);
+  await using _screen = await renderArtifactRouter(router, fixture.registry);
+
+  const details = page.getByRole("region", { name: "Artifacts", exact: true });
+  await expect.element(details.getByRole("link", { name: "Older chart" })).toBeVisible();
+  await expect.element(details.getByRole("listitem")).toHaveLength(1);
+});
+
+it("keeps a deep link beyond the cap on its requested artifact", async () => {
+  using fixture = setup({
+    workspaceRoot: "/work/plain",
+    folder: "/work/plain",
+    renders: pagesBeyondGalleryLimit(),
+  });
+  const { innerWidth, innerHeight } = window;
+  await page.viewport(1400, 900);
+  await using _viewport = { [Symbol.asyncDispose]: () => page.viewport(innerWidth, innerHeight) };
+  const router = artifactRouter(fixture, "/artifacts?environmentId=environment&page=older");
+  await using _screen = await renderArtifactRouter(router, fixture.registry);
+
+  await expect.element(page.getByText("This artifact is outside the latest pages.")).toBeVisible();
+  await expect
+    .element(page.getByRole("link", { name: "Open artifact" }))
+    .toHaveAttribute("href", "about:blank#environment/older");
+  await expect.element(page.getByTitle(/^Newer chart/)).not.toBeInTheDocument();
+});
+
+it("lets the thread retry a failed artifact read and hides the section after an empty result", async () => {
+  using fixture = setup({
+    workspaceRoot: "/work/plain",
+    folder: "/work/plain",
+    renders: [],
+    rendersFailed: true,
+  });
+  const router = artifactRouter(fixture);
+  // Use the fixture's router and the production registry so Retry refreshes the mounted query.
+  await using _screen = await render(
+    <AppAtomRegistryProvider>
+      <RouterProvider router={router} />
+    </AppAtomRegistryProvider>,
+    { router: false },
+  );
+
+  const details = page.getByRole("region", { name: "Artifacts", exact: true });
+  await expect.element(details.getByText("Couldn't load artifacts.")).toBeVisible();
+  state.rendersFailed = false;
+  await details.getByRole("button", { name: "Retry" }).click();
+  await expect.element(details).not.toBeInTheDocument();
+});
+
+it("labels same-title artifact groups with the project and thread when needed", async () => {
+  using fixture = setup({
+    workspaceRoot: "/work/plain",
+    folder: "/work/plain",
+    renders: [
+      publishedPage({
+        attachmentId: "first",
+        title: "First chart",
+        threadTitle: "Planning",
+        threadId: ThreadId.make("first-id-1234"),
+      }),
+      publishedPage({
+        attachmentId: "second",
+        title: "Second chart",
+        threadTitle: "Planning",
+        threadId: ThreadId.make("second-id-1234"),
+      }),
+      publishedPage({
+        attachmentId: "third",
+        title: "Third chart",
+        threadTitle: "Planning",
+        threadId: ThreadId.make("third-id-1234"),
+        projectTitle: "Product",
+        projectId: ProjectId.make("product"),
+      }),
+    ],
+  });
+  const router = artifactRouter(fixture, "/artifacts");
+  await using _screen = await renderArtifactRouter(router, fixture.registry);
+
+  for (const [name, title] of [
+    ["Planning · Reports · first-id", "First chart"],
+    ["Planning · Reports · second-i", "Second chart"],
+    ["Planning · Product", "Third chart"],
+  ] as const) {
+    const heading = page.getByRole("heading", { name, exact: true });
+    const list = page.getByRole("list", { name, exact: true });
+    await expect.element(heading).toBeVisible();
+    await expect.element(list).toHaveAttribute("aria-labelledby", heading.element().id);
+    await expect.element(list.getByRole("button", { name: new RegExp(`^${title}`) })).toBeVisible();
   }
 });

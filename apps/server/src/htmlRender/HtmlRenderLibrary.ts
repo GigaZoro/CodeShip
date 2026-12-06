@@ -149,9 +149,9 @@ const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
 
   const renderRows = SqlSchema.findAll({
-    Request: Schema.Struct({ scanLimit: Schema.Int }),
+    Request: Schema.Struct({ scanLimit: Schema.Int, threadId: Schema.optionalKey(ThreadId) }),
     Result: RenderRow,
-    execute: ({ scanLimit }) => sql`
+    execute: ({ scanLimit, threadId }) => sql`
       SELECT
         item.thread_id AS "threadId",
         json_extract(item.payload_json, '$.toolName') AS "toolName",
@@ -173,6 +173,7 @@ const make = Effect.gen(function* () {
       LEFT JOIN orchestration_v2_projection_runs AS run
         ON run.run_id = item.run_id
       WHERE item.type = 'dynamic_tool'
+        ${threadId === undefined ? sql`` : sql`AND item.thread_id = ${threadId}`}
         AND json_extract(item.payload_json, '$.toolName') LIKE ${`%${HTML_RENDER_TOOL_NAME}`}
         AND threads.deleted_at IS NULL
       ORDER BY "publishedAt" DESC, item.turn_item_id DESC
@@ -183,7 +184,10 @@ const make = Effect.gen(function* () {
   const list = Effect.fn("HtmlRenderLibrary.list")(function* (
     input: OrchestrationV2ListHtmlRendersInput,
   ) {
-    const rows = yield* renderRows({ scanLimit: SCAN_LIMIT }).pipe(
+    const rows = yield* renderRows({
+      scanLimit: SCAN_LIMIT,
+      ...(input.threadId === undefined ? {} : { threadId: input.threadId }),
+    }).pipe(
       NodeSqliteClient.readOnly,
       Effect.mapError(
         (cause) =>

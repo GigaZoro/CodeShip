@@ -5294,6 +5294,8 @@ export type OrchestrationV2GetWorktreeThreadIdsInput =
 export const ORCHESTRATION_V2_HTML_RENDER_LIST_MAX = 200;
 
 export const OrchestrationV2ListHtmlRendersInput = Schema.Struct({
+  /** Send only to servers that advertise htmlRenderThreadFilter. */
+  threadId: Schema.optionalKey(ThreadId),
   limit: Schema.Int.check(
     Schema.isBetween({ minimum: 1, maximum: ORCHESTRATION_V2_HTML_RENDER_LIST_MAX }),
   ),

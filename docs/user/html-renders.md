@@ -12,9 +12,9 @@ Ask an agent for a visual (e.g. "show this as a chart" or "make a collage of the
 
 Ask for a change to a page ("sort the bars", "use a line chart instead") and the agent publishes a new version with its reply. The earlier version collapses to one line in the thread. Click it to show that version again, or on mobile, tap it to open it full screen.
 
-On web and desktop, right-click the thread details card and turn on **Artifacts** to open that thread’s published pages directly.
+On web and desktop, right-click the thread details card and turn on **Artifacts** to open that thread’s published pages directly. If the list fails to load, choose **Retry**.
 
-**Work** → **Artifacts** in the sidebar rail lists published pages from every connected machine. Pages are grouped by thread, with the most recently published pages and their threads first by default. Only the newest version of each page is listed. Search by page, thread, or project title, and use **Open thread** to go back to the conversation. **Copy link** copies a link that opens the page in the app, and **Delete** removes it from the list; the thread keeps showing it. On mobile, **Artifacts** in the thread list's menu opens the gallery.
+**Work** → **Artifacts** in the sidebar rail lists published pages from every connected machine. Pages are grouped by thread, with the most recently published pages and their threads first by default. Only the newest version of each page is listed. When several threads share a title, their headings include project, machine, or thread details to tell them apart. Search by page, thread, or project title, and use **Open thread** to go back to the conversation. **Copy link** copies a link that opens the page in the app. If the page falls outside the latest gallery results, **Open artifact** opens the linked page from its publishing machine while it remains available. **Delete** removes a page from the list. You can still open it from the thread. On mobile, **Artifacts** in the thread list's menu opens the gallery.
 
 ## MCP apps
 

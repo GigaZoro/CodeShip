@@ -8,6 +8,7 @@ import {
   type OrchestrationV2ThreadLinkMetadata,
   type OrchestrationGetTurnDiffResult,
   type OrchestrationV2GetTurnItemInput,
+  type OrchestrationV2ListHtmlRendersInput,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -262,11 +263,31 @@ export function createOrchestrationEnvironmentAtoms<R, E>(
       idleTtlMs: 0,
     }),
     archivedShellSnapshotRefresh,
-    htmlRenders: createEnvironmentRpcQueryAtomFamily(runtime, {
+    htmlRenders: createEnvironmentQueryAtomFamily(runtime, {
       label: "environment-data:orchestration:html-renders",
-      tag: ORCHESTRATION_V2_WS_METHODS.listHtmlRenders,
       staleTimeMs: 30_000,
       idleTtlMs: 5 * 60_000,
+      execute: Effect.fn("orchestration.htmlRenders")(function* (
+        input: OrchestrationV2ListHtmlRendersInput,
+      ) {
+        const { threadId, limit } = input;
+        const tag = ORCHESTRATION_V2_WS_METHODS.listHtmlRenders;
+        if (threadId === undefined) return yield* request(tag, { limit });
+
+        const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
+        const session = yield* SubscriptionRef.get(supervisor.session);
+        if (Option.isNone(session)) {
+          return yield* new EnvironmentRpcUnavailableError({
+            environmentId: supervisor.target.environmentId,
+            ...translatableMessage(msg("The environment has no session.")),
+          });
+        }
+        const config = yield* session.value.initialConfig;
+        if (config.htmlRenderThreadFilter === true) return yield* request(tag, input);
+
+        const list = yield* request(tag, { limit });
+        return { ...list, renders: list.renders.filter((render) => render.threadId === threadId) };
+      }),
     }),
     // Read right before deleting a worktree, so never served from cache.
     worktreeThreadIds: createEnvironmentRpcQueryAtomFamily(runtime, {
