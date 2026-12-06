@@ -1,4 +1,5 @@
 import {
+  CAPABILITY_DEPENDENT_GO_DESTINATION_IDS,
   GO_DESTINATION_IDS,
   NAVIGATION_DESTINATIONS,
   navigationMenuAction,
@@ -187,7 +188,10 @@ export const make = Effect.gen(function* () {
   const context = yield* Effect.context<DesktopApplicationMenuRuntimeServices>();
   const runPromise = Effect.runPromiseWith(context);
   const runSync = Effect.runSyncWith(context);
-  const hiddenDestinations = yield* Ref.make<ReadonlySet<GoDestinationId>>(new Set());
+  const hiddenDestinations = yield* Ref.make<ReadonlySet<GoDestinationId>>(
+    // Hidden until the renderer reports what its environments support.
+    new Set(CAPABILITY_DEPENDENT_GO_DESTINATION_IDS),
+  );
 
   const runMenuEffect = <E>(
     action: string,

@@ -57,6 +57,15 @@ export const GO_DESTINATION_IDS: ReadonlyArray<GoDestinationId> = SIDEBAR_NAV_DE
       : [id],
 );
 
+/**
+ * Pages that depend on what the connected environments advertise. Until a renderer reports
+ * availability, every surface treats them as unavailable rather than offering a page that may
+ * not open.
+ */
+export const CAPABILITY_DEPENDENT_GO_DESTINATION_IDS: ReadonlyArray<GoDestinationId> = [
+  "pull-requests",
+];
+
 export function navigationShortcutCommand(id: GoDestinationId) {
   const destination: NavigationDestination = NAVIGATION_DESTINATIONS[id];
   return destination.shortcutCommand;

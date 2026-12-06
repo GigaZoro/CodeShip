@@ -414,7 +414,8 @@ export function createEnvironmentSummaryAtoms(input: {
   const pullRequestsSupportedAtom = Atom.make((get) =>
     get(environmentIdsAtom).some(
       (environmentId) =>
-        (get(input.presentationAtom(environmentId))?.serverConfig ?? null) !== null,
+        get(input.presentationAtom(environmentId))?.serverConfig?.environment.capabilities
+          .pullRequests === true,
     ),
   );
   const issuesSupportedAtom = Atom.make((get) =>

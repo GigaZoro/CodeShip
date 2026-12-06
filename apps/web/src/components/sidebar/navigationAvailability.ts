@@ -1,4 +1,8 @@
-import { GO_DESTINATION_IDS, type GoDestinationId } from "@t3tools/shared/navigationDestinations";
+import {
+  CAPABILITY_DEPENDENT_GO_DESTINATION_IDS,
+  GO_DESTINATION_IDS,
+  type GoDestinationId,
+} from "@t3tools/shared/navigationDestinations";
 
 /** What this client can open: pull requests need a forge, ThreadPage needs desktop. */
 export interface NavigationCapabilities {
@@ -29,8 +33,11 @@ export function hiddenGoDestinationIds(
   return GO_DESTINATION_IDS.filter((id) => !isNavigationAvailable(id, capabilities));
 }
 
-// Read by the desktop menu-action handler, which runs outside React.
-let unavailableDestinations: ReadonlySet<GoDestinationId> = new Set();
+// Read by the desktop menu-action handler, which runs outside React. Starts conservative so a
+// menu click before the first report cannot open a page the environments may not support.
+let unavailableDestinations: ReadonlySet<GoDestinationId> = new Set(
+  CAPABILITY_DEPENDENT_GO_DESTINATION_IDS,
+);
 
 export function recordNavigationAvailability(capabilities: NavigationCapabilities) {
   unavailableDestinations = new Set(hiddenGoDestinationIds(capabilities));

@@ -9,6 +9,8 @@ import { railGroupPages } from "./mainAppLocation";
 import {
   availableGoDestinationIds,
   hiddenGoDestinationIds,
+  isGoDestinationAvailable,
+  recordNavigationAvailability,
   type NavigationCapabilities,
 } from "./navigationAvailability";
 
@@ -45,5 +47,17 @@ describe("navigation availability", () => {
     expect([...available, ...hidden].toSorted()).toEqual([...GO_DESTINATION_IDS].toSorted());
     expect(hidden.includes("pull-requests")).toBe(!state.pullRequests);
     expect(hidden.includes("thread-page")).toBe(!state.threadPage);
+  });
+});
+
+describe("navigation availability before the first report", () => {
+  it("treats capability-dependent pages as unavailable until recorded", () => {
+    // Module state starts conservative and this file records nothing before this test.
+    expect(isGoDestinationAvailable("pull-requests")).toBe(false);
+    expect(isGoDestinationAvailable("thread-page")).toBe(true);
+    expect(isGoDestinationAvailable("machines")).toBe(true);
+
+    recordNavigationAvailability({ pullRequests: true, threadPage: true });
+    expect(isGoDestinationAvailable("pull-requests")).toBe(true);
   });
 });

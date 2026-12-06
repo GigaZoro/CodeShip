@@ -25,10 +25,13 @@ function entry(environmentId: EnvironmentId, label = environmentId as string) {
     profile: Option.none(),
   };
 }
-function config(cwd = "/workspace"): ServerConfig {
+function config(
+  cwd = "/workspace",
+  capabilities: { pullRequests?: boolean } = { pullRequests: true },
+): ServerConfig {
   return {
     cwd,
-    environment: { capabilities: {}, platform: { machine: "desktop" } },
+    environment: { capabilities, platform: { machine: "desktop" } },
   } as ServerConfig;
 }
 function harness() {
@@ -85,6 +88,35 @@ describe("environment summary subscriptions", () => {
       expect(h.registry.get(h.environmentIdsAtom)).toEqual([]);
       expect(h.registry.get(h.identitiesAtom)).toEqual([]);
       expect(h.registry.get(h.environmentsAtom)).toEqual([]);
+    } finally {
+      stop();
+      h.registry.dispose();
+    }
+  });
+});
+
+describe("pull request support", () => {
+  const supported = (h: ReturnType<typeof harness>) => h.registry.get(h.pullRequestsSupportedAtom);
+
+  it("follows the advertised capability, not whether a config has loaded", () => {
+    const h = harness();
+    const stop = h.registry.subscribe(h.pullRequestsSupportedAtom, () => {});
+    try {
+      h.registry.set(h.configs(FIRST), null);
+      h.registry.set(h.configs(SECOND), null);
+      expect(supported(h)).toBe(false);
+
+      h.registry.set(h.configs(FIRST), config("/a", { pullRequests: false }));
+      expect(supported(h)).toBe(false);
+
+      h.registry.set(h.configs(FIRST), config("/a", {}));
+      expect(supported(h)).toBe(false);
+
+      h.registry.set(h.configs(SECOND), config("/b", { pullRequests: true }));
+      expect(supported(h)).toBe(true);
+
+      h.registry.set(h.configs(SECOND), config("/b", { pullRequests: false }));
+      expect(supported(h)).toBe(false);
     } finally {
       stop();
       h.registry.dispose();

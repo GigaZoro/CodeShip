@@ -77,7 +77,9 @@ export function usePullRequestScope(
   const allProjects = useProjects();
   const projectsKnown = useAllEnvironmentShellsBootstrapped();
   const capableEnvironments = environments
-    .filter((environment) => environment.serverConfig !== null)
+    .filter(
+      (environment) => environment.serverConfig?.environment.capabilities.pullRequests === true,
+    )
     .toSorted((left, right) => left.environmentId.localeCompare(right.environmentId));
   const scopedEnvironmentId =
     capableEnvironments.find((environment) => environment.environmentId === search.environmentId)

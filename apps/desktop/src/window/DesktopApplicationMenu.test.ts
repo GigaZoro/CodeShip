@@ -1,4 +1,8 @@
-import { GO_DESTINATION_IDS, navigationMenuAction } from "@t3tools/shared/navigationDestinations";
+import {
+  CAPABILITY_DEPENDENT_GO_DESTINATION_IDS,
+  GO_DESTINATION_IDS,
+  navigationMenuAction,
+} from "@t3tools/shared/navigationDestinations";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { assert, describe, it } from "@effect/vitest";
@@ -257,7 +261,11 @@ describe("DesktopApplicationMenu", () => {
         go.filter((item) => item.accelerator !== undefined),
         [],
       );
-      assert.isTrue(go.every((item) => item.visible === true));
+      assert.deepEqual(
+        go.filter((item) => item.visible === false).map((item) => item.id),
+        CAPABILITY_DEPENDENT_GO_DESTINATION_IDS.map(navigationMenuAction),
+      );
+      assert.deepEqual(CAPABILITY_DEPENDENT_GO_DESTINATION_IDS, ["pull-requests"]);
       go.find((item) => item.label === "Usage")?.click?.(
         {} as Electron.MenuItem,
         undefined,
@@ -321,12 +329,14 @@ describe("DesktopApplicationMenu", () => {
           const menu = yield* DesktopApplicationMenu.DesktopApplicationMenu;
           yield* menu.configure;
           yield* menu.setHiddenDestinations(["pull-requests"]);
-          yield* menu.setHiddenDestinations(["pull-requests"]);
+          assert.equal(templates.length, 1);
+          yield* menu.setHiddenDestinations(["pull-requests", "thread-page"]);
+          yield* menu.setHiddenDestinations(["pull-requests", "thread-page"]);
           assert.equal(templates.length, 2);
           const hidden = goMenuItems(templates[1]!).filter((item) => item.visible === false);
           assert.deepEqual(
             hidden.map((item) => item.id),
-            [navigationMenuAction("pull-requests")],
+            [navigationMenuAction("pull-requests"), navigationMenuAction("thread-page")],
           );
           yield* menu.setHiddenDestinations([]);
           assert.equal(templates.length, 3);
