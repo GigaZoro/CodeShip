@@ -10,6 +10,7 @@ import { TextGenerationError } from "@t3tools/contracts/git";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { isProviderAvailable, isProviderTextGenerationCapable } from "@t3tools/contracts/provider";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import {
   isProviderInstanceBackgroundAllowed,
   resolveProjectProviderInstanceEnabled,
@@ -28,7 +29,12 @@ import * as SourceControlProviderRegistry from "../sourceControl/SourceControlPr
 import { ApiCreditBalance } from "../provider/ApiCreditBalance.ts";
 import { UsageService } from "../usage/UsageService.ts";
 import { TokenPricing } from "../usage/TokenPricing.ts";
-import { routeAutoAccount } from "../orchestration-v2/AccountRouting.ts";
+import {
+  recordedLimitHolds,
+  routeAutoAccount,
+  runLiftsScope,
+} from "../orchestration-v2/AccountRouting.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadTitleLinks from "./ThreadTitleLinks.ts";
 import * as TextGenerators from "./TextGenerators.ts";
 import * as TextGenerationUsageRepository from "../persistence/TextGenerationUsage.ts";
@@ -38,6 +44,17 @@ import {
   TextGenerationUsageSink,
   unknownCallUsage,
 } from "./TextGenerationUsage.ts";
+
+type RecordedLimits = Map<ProviderInstanceId, Array<ProjectionStore.RecordedUsageLimit>>;
+
+// The account's allowance is used up, as each text generator words it, so another account can
+// take the call. Plain rate limits and 429s are left out: they clear in moments, not hours.
+const USAGE_LIMIT_DETAIL =
+  /\b(?:usage[\s_-]+limit|(?:5-hour|weekly|session|daily|monthly)\s+limit\s+reached|you(?:'ve|\s+have)\s+(?:hit|reached)\s+(?:your|the)\s+(?:[a-z0-9-]+\s+)?limit|exceeded\s+(?:your\s+)?(?:current\s+)?quota|insufficient[\s_]+quota|quota[\s_]+(?:exceeded|exhausted)|resource[\s_]+exhausted)\b/i;
+
+/** The provider refused the call because the account is out of usage. */
+export const isUsageLimitRefusal = (error: TextGenerationError): boolean =>
+  error.retryable === false && USAGE_LIMIT_DETAIL.test(error.detail);
 
 type UsageOutcome = Pick<
   TextGenerationUsageRepository.TextGenerationUsageRow,
@@ -141,6 +158,56 @@ export const make = Effect.gen(function* () {
   const balances = yield* Effect.serviceOption(ApiCreditBalance);
   const usage = yield* Effect.serviceOption(UsageService);
   const providerRegistry = yield* Effect.serviceOption(ProviderRegistry);
+  const projections = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
+  // Limits only steer; a failed read leaves every account usable.
+  const readLimits = (
+    operation: TextGenerationOp,
+    now: number,
+    snapshots: Parameters<typeof runLiftsScope>[0],
+  ): Effect.Effect<RecordedLimits> =>
+    Option.isNone(projections)
+      ? Effect.succeed(new Map())
+      : projections.value
+          .getUsageLimitedProviderInstances(DateTime.makeUnsafe(now), runLiftsScope(snapshots))
+          .pipe(
+            Effect.map(
+              (limits): RecordedLimits =>
+                new Map([...limits].map(([instanceId, refusals]) => [instanceId, [...refusals]])),
+            ),
+            Effect.catchCause((cause) =>
+              Effect.logWarning("TextGeneration.limits-unavailable", { operation, cause }).pipe(
+                Effect.as<RecordedLimits>(new Map()),
+              ),
+            ),
+          );
+  const recordRefusal = Effect.fn("TextGeneration.recordRefusal")(
+    function* (
+      operation: TextGenerationOp,
+      instanceId: ProviderInstanceId,
+      refusedAt: DateTime.Utc,
+    ) {
+      if (Option.isSome(projections)) {
+        yield* projections.value.recordUsageLimitRefusal({
+          providerInstanceId: instanceId,
+          refusedAt,
+        });
+      }
+      // The refusal can come before the account's own meter shows the limit; read it again.
+      if (Option.isSome(providerRegistry)) {
+        yield* Effect.forkDetach(providerRegistry.value.refreshInstance(instanceId));
+      }
+    },
+    (effect, operation, instanceId) =>
+      effect.pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("TextGeneration.record-usage-limit-failed", {
+            operation,
+            providerInstanceId: instanceId,
+            cause,
+          }),
+        ),
+      ),
+  );
   const generate = Effect.fn("TextGeneration.generate")(function* <A>(
     operation: TextGenerationOp,
     selection: ModelSelection,
@@ -149,6 +216,48 @@ export const make = Effect.gen(function* () {
       service: ProviderTextGeneration,
       modelSelection: ModelSelection,
     ) => Effect.Effect<A, TextGenerationError>,
+  ) {
+    const refused: RecordedLimits = new Map();
+    const attempt: { ran?: ProviderInstanceId } = {};
+    const first = yield* Effect.exit(
+      generateOnce(operation, selection, projectId, invoke, refused, attempt),
+    );
+    const error = Exit.isFailure(first)
+      ? Option.getOrUndefined(Cause.findErrorOption(first.cause))
+      : undefined;
+    if (error === undefined || attempt.ran === undefined || !isUsageLimitRefusal(error)) {
+      return yield* first;
+    }
+    // One more try, on another account: this one stays held for later calls too.
+    const refusedAt = yield* DateTime.now;
+    yield* recordRefusal(operation, attempt.ran, refusedAt);
+    refused.set(attempt.ran, [{ resetAt: null, refusedAt: DateTime.formatIso(refusedAt) }]);
+    const refusedInstance = attempt.ran;
+    delete attempt.ran;
+    return yield* generateOnce(operation, selection, projectId, invoke, refused, attempt).pipe(
+      Effect.catchIf(
+        () => attempt.ran === undefined,
+        () => first,
+      ),
+      Effect.tap(() =>
+        Effect.logInfo("TextGeneration.moved-off-usage-limit", {
+          operation,
+          from: refusedInstance,
+          to: attempt.ran,
+        }),
+      ),
+    );
+  });
+  const generateOnce = Effect.fn("TextGeneration.generateOnce")(function* <A>(
+    operation: TextGenerationOp,
+    selection: ModelSelection,
+    projectId: ProjectId | null | undefined,
+    invoke: (
+      service: ProviderTextGeneration,
+      modelSelection: ModelSelection,
+    ) => Effect.Effect<A, TextGenerationError>,
+    refused: RecordedLimits,
+    attempt: { ran?: ProviderInstanceId },
   ) {
     if (selection.quotaAwareAuto === true) {
       return yield* new TextGenerationError({
@@ -194,6 +303,13 @@ export const make = Effect.gen(function* () {
         detail: "Validated API credit account routing is unavailable.",
       });
     }
+    const recordedLimits = yield* readLimits(operation, now, snapshots);
+    for (const [instanceId, refusals] of refused) {
+      recordedLimits.set(instanceId, [...(recordedLimits.get(instanceId) ?? []), ...refusals]);
+    }
+    const outOfUsage = (provider: ServerProvider | undefined, model: string) =>
+      exhaustedUsageWindow(provider, now, model) ||
+      (provider !== undefined && recordedLimitHolds(provider, recordedLimits, now, model));
     const route = (candidate: ModelSelection) =>
       routeAutoAccount({
         selection: candidate,
@@ -203,7 +319,7 @@ export const make = Effect.gen(function* () {
         projectId: ProjectId.make("text-generation"),
         currentInstanceId: candidate.instanceId,
         started: true,
-        recordedLimits: new Map(),
+        recordedLimits,
         mcpSignInsNeeded: new Map(),
       });
     selection = route(selection);
@@ -219,7 +335,7 @@ export const make = Effect.gen(function* () {
             ?.supportsTextGeneration === false ||
           (selected.status === "error" &&
             (!selected.installed || selected.auth.status === "unauthenticated"))));
-    if (unusable || exhaustedUsageWindow(selected, now, selection.model)) {
+    if (unusable || outOfUsage(selected, selection.model)) {
       const rejected = selection;
       const fallbackWhere = (sameInstance: boolean) =>
         fallbackTextGenerationModelSelection(
@@ -240,7 +356,7 @@ export const make = Effect.gen(function* () {
                 ?.supportsTextGeneration !== false &&
               (operation !== "generateReviewGuide" ||
                 instanceById.get(instanceId)?.textGeneration.supportsInvestigation === true) &&
-              !exhaustedUsageWindow(provider, now, model)
+              !outOfUsage(provider, model)
             );
           },
           {
@@ -290,12 +406,13 @@ export const make = Effect.gen(function* () {
           ),
         );
     }
-    if (provider && exhaustedUsageWindow(provider, now, selection.model)) {
+    if (provider && outOfUsage(provider, selection.model)) {
       return yield* new TextGenerationError({
         operation,
         detail: "No provider account has usage available for text generation.",
       });
     }
+    attempt.ran = selection.instanceId;
     return yield* installationGate.execute(
       selection.instanceId,
       Effect.gen(function* () {
@@ -426,5 +543,5 @@ export const make = Effect.gen(function* () {
 
 export const layer = Layer.effect(TextGeneration, make).pipe(
   Layer.provideMerge(TextGenerators.layer),
-  Layer.provide(TextGenerationUsageRepository.layer),
+  Layer.provide(Layer.merge(TextGenerationUsageRepository.layer, ProjectionStore.layer)),
 );

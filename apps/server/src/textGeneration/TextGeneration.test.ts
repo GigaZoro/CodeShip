@@ -10,6 +10,7 @@ import { CursorSettings } from "@t3tools/provider-cursor/settings";
 import { makeCursorTextGeneration } from "@t3tools/provider-cursor/testing";
 import { describe, expect, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
@@ -20,6 +21,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vite-plus/test";
 
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import { PersistenceSqlError } from "../persistence/Errors.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as TextGenerationUsageRepository from "../persistence/TextGenerationUsage.ts";
@@ -361,5 +363,127 @@ describe("TextGeneration usage accounting", () => {
       expect(cancel).toHaveBeenCalledOnce();
       expect(yield* harness.rows).toEqual([unknownRow("interrupted", null)]);
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+  );
+});
+
+const BACKUP = ProviderInstanceId.make("codex_backup");
+const WEEKLY_LIMIT = new TextGenerationError({
+  operation: "generateBranchName",
+  detail:
+    "Claude CLI command failed: You've hit your weekly limit · resets Dec 11, 2am (Europe/Kyiv)",
+  retryable: false,
+});
+
+/** A Claude account that may be out of usage, and a Codex account that can take its calls. */
+const makeLimitHarness = Effect.fn(function* (options: { readonly backup: boolean }) {
+  const calls: Array<ProviderInstanceId> = [];
+  const runner = (instanceId: ProviderInstanceId, refuse: () => boolean) =>
+    ({
+      generateBranchName: (input) =>
+        Effect.suspend(() => {
+          calls.push(instanceId);
+          return refuse()
+            ? Effect.fail(WEEKLY_LIMIT)
+            : Effect.succeed({ branch: `from-${input.modelSelection.instanceId}` });
+        }),
+    }) as ProviderInstance["textGeneration"];
+  let primaryRefuses = false;
+  const instances = [
+    instanceOf(
+      FAKE,
+      ProviderDriverKind.make("claudeAgent"),
+      runner(FAKE, () => primaryRefuses),
+    ),
+    ...(options.backup
+      ? [
+          instanceOf(
+            BACKUP,
+            ProviderDriverKind.make("codex"),
+            runner(BACKUP, () => false),
+          ),
+        ]
+      : []),
+  ];
+  const service = yield* TextGeneration.make.pipe(
+    Effect.provide(
+      Layer.mergeAll(
+        Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
+          listInstances: Effect.succeed(instances),
+          getInstance: (id) =>
+            Effect.succeed(instances.find((instance) => instance.instanceId === id)),
+        }),
+        ServerSettings.layerTest({
+          providerInstances: {
+            [FAKE]: { driver: ProviderDriverKind.make("claudeAgent"), config: {} },
+            ...(options.backup
+              ? { [BACKUP]: { driver: ProviderDriverKind.make("codex"), config: {} } }
+              : {}),
+          },
+        }),
+        Layer.mock(SourceControlProviderRegistry.SourceControlProviderRegistry)({
+          resolveLink: () => Effect.die("unused"),
+        }),
+        ProviderInstallationGate.layer,
+        Layer.mock(TextGenerators.TextGenerators)({ runner: () => Effect.undefined }),
+        Layer.mock(TextGenerationUsageRepository.TextGenerationUsageRepository)({
+          record: () => Effect.void,
+        }),
+      ),
+    ),
+  );
+  const branch = service.generateBranchName({
+    cwd: "/workspace",
+    message: "Add usage routing",
+    modelSelection: { instanceId: FAKE, model: "claude-haiku" },
+  });
+  return {
+    calls,
+    branch,
+    refuse: () => {
+      primaryRefuses = true;
+    },
+  };
+});
+
+describe("TextGeneration usage limits", () => {
+  it.effect("skips an account a chat already found out of usage", () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      yield* store.recordUsageLimitRefusal({
+        providerInstanceId: FAKE,
+        refusedAt: yield* DateTime.now,
+      });
+      const harness = yield* makeLimitHarness({ backup: true });
+
+      expect(yield* harness.branch).toEqual({ branch: `from-${BACKUP}` });
+      expect(harness.calls).toEqual([BACKUP]);
+    }).pipe(
+      Effect.provide(ProjectionStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory))),
+    ),
+  );
+
+  it.effect("moves a refused call to another account and keeps the refused one held", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeLimitHarness({ backup: true });
+      harness.refuse();
+
+      expect(yield* harness.branch).toEqual({ branch: `from-${BACKUP}` });
+      expect(yield* harness.branch).toEqual({ branch: `from-${BACKUP}` });
+      expect(harness.calls).toEqual([FAKE, BACKUP, BACKUP]);
+    }).pipe(
+      Effect.provide(ProjectionStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory))),
+    ),
+  );
+
+  it.effect("returns the provider's own refusal when no other account can take the call", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeLimitHarness({ backup: false });
+      harness.refuse();
+
+      expect(yield* Effect.flip(harness.branch)).toBe(WEEKLY_LIMIT);
+      expect(harness.calls).toEqual([FAKE]);
+    }).pipe(
+      Effect.provide(ProjectionStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory))),
+    ),
   );
 });

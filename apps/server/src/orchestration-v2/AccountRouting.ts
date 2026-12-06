@@ -410,6 +410,23 @@ function usageHolds(
   });
 }
 
+/** Whether a recorded usage refusal still holds `model` on this account. */
+export function recordedLimitHolds(
+  provider: ServerProvider,
+  recordedLimits: AccountRoutingContext["recordedLimits"],
+  nowMs: number,
+  model: string,
+): boolean {
+  return (
+    refusalEnds(
+      provider,
+      recordedLimits.get(provider.instanceId) ?? [],
+      nowMs,
+      canonicalModel(provider, model),
+    ).length > 0
+  );
+}
+
 /** Whether a model-scoped refusal still holds `model` on this subscription account. */
 export function modelScopeHolds(
   provider: ServerProvider,
