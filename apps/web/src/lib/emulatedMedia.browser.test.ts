@@ -2,21 +2,30 @@ import { expect, it } from "vite-plus/test";
 
 import { emulateMediaFeatures } from "../../test/emulatedMedia";
 
-const forcedColors = () => window.matchMedia("(forced-colors: active)").matches;
-const reducedMotion = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+const matches = (query: string) => window.matchMedia(query).matches;
+const forcedColors = () => matches("(forced-colors: active)");
+const reducedMotion = () => matches("(prefers-reduced-motion: reduce)");
+const dark = () => matches("(prefers-color-scheme: dark)");
 
-it("returns forced-colors to the host value after the scope ends", async () => {
-  const before = forcedColors();
+// The harness baseline (test/mediaBaseline.ts), whatever the host machine prefers.
+const expectBaseline = () => {
+  expect(forcedColors()).toBe(false);
+  expect(reducedMotion()).toBe(false);
+  expect(dark()).toBe(false);
+};
+
+it("keeps every other feature at the harness baseline while one is emulated", async () => {
+  expectBaseline();
   {
     await using _scope = await emulateMediaFeatures([{ name: "forced-colors", value: "active" }]);
     expect(forcedColors()).toBe(true);
+    expect(reducedMotion()).toBe(false);
+    expect(dark()).toBe(false);
   }
-  expect(forcedColors()).toBe(before);
+  expectBaseline();
 });
 
 it("keeps the outer feature active after an inner scope ends", async () => {
-  const motionBefore = reducedMotion();
-  const colorsBefore = forcedColors();
   {
     await using _outer = await emulateMediaFeatures([{ name: "forced-colors", value: "active" }]);
     {
@@ -27,9 +36,7 @@ it("keeps the outer feature active after an inner scope ends", async () => {
       expect(reducedMotion()).toBe(true);
     }
     expect(forcedColors()).toBe(true);
+    expect(reducedMotion()).toBe(false);
   }
-  // Compared only once nothing is emulated: under forced colors, Chromium on Windows also reports
-  // reduced motion, so the host's motion value can differ while the outer scope is active.
-  expect(forcedColors()).toBe(colorsBefore);
-  expect(reducedMotion()).toBe(motionBefore);
+  expectBaseline();
 });

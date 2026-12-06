@@ -26,6 +26,7 @@ import { fontPreloadPlugin } from "./vite/fontPreload";
 import { releaseNotesPlugin } from "./vite/releaseNotes";
 import { tailwindPlugins } from "./vite/tailwind";
 import { warmBundledDevPlugin } from "./vite/warmBundledDev";
+import { BROWSER_MEDIA_BASELINE } from "./test/mediaBaseline";
 import { formatAppDisplayName, resolveWebAppStageLabel } from "./src/branding.logic";
 
 const repoEnv = loadRepoEnv();
@@ -152,7 +153,7 @@ const browserTestProject = {
       enabled: true,
       headless: true,
       // Chromium otherwise takes the machine's locale, so a count reads "1 000" where tests expect "1,000".
-      provider: playwright({ contextOptions: { locale: "en-US" } }),
+      provider: playwright({ contextOptions: { locale: "en-US", ...BROWSER_MEDIA_BASELINE } }),
       instances: [{ browser: "chromium" }],
       screenshotFailures: false,
       commands: {

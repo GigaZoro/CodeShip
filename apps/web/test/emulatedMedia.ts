@@ -1,15 +1,17 @@
 import { cdp } from "vite-plus/test/browser";
 
+import { BROWSER_MEDIA_BASELINE_FEATURES } from "./mediaBaseline";
+
 export type EmulatedMediaFeature = { readonly name: string; readonly value: string };
 
 const activeScopes: Array<ReadonlyArray<EmulatedMediaFeature>> = [];
 
-// Later scopes win per feature name; an empty result is sent as [] so the host setting takes over.
-// Clearing, rather than resetting to an explicit value, is what stops an override leaking into later
-// tests on a high-contrast or reduced-motion host.
+// The CDP call replaces every emulated feature at once, so each change sends the harness baseline
+// with the active scopes over it (later scopes win per feature). Sending only the scopes, or [],
+// would hand the other features to the host and leak its settings into later tests.
 async function applyActiveScopes(): Promise<void> {
   const merged = new Map<string, string>();
-  for (const scope of activeScopes) {
+  for (const scope of [BROWSER_MEDIA_BASELINE_FEATURES, ...activeScopes]) {
     for (const { name, value } of scope) merged.set(name, value);
   }
   await cdp().send("Emulation.setEmulatedMedia", {
