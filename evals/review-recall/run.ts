@@ -11,18 +11,18 @@ import * as Effect from "effect/Effect";
 import { GIT_OUTPUT_MAX_BYTES } from "../../.github/scripts/git-history.cjs";
 import { parseCommandLine, positiveInteger } from "../../scripts/lib/command-line.ts";
 import { cases } from "./cases.ts";
-import { claudeLoginProblem, isClaudeUsageStop, reviewWithClaude } from "./claude.ts";
+import { isClaudeUsageStop, openClaudeReviewer } from "./claude.ts";
 import { modelCatalog, reviewInCodex, subscription } from "./codex.ts";
 import { checkCases, readDiff } from "./controls.ts";
 import { parseDiff } from "./diff.ts";
 import {
+  baselineFrom,
   compare,
   parseFindings,
   report,
   summarize,
   type ReviewCase,
   type ReviewRow,
-  type Summary,
 } from "./grade.ts";
 import { reviewPrompt } from "./prompt.ts";
 import { reviewers, routes, type Reviewer, type Route } from "./routes.ts";
@@ -76,14 +76,16 @@ async function run(selected: ReadonlyArray<ReviewCase>, selectedRoutes: Readonly
   const baseline =
     values.baseline === undefined
       ? undefined
-      : (JSON.parse(
-          NodeFS.readFileSync(
-            NodeFS.statSync(values.baseline).isDirectory()
-              ? NodePath.join(values.baseline, "summary.json")
-              : values.baseline,
-            "utf8",
+      : baselineFrom(
+          JSON.parse(
+            NodeFS.readFileSync(
+              NodeFS.statSync(values.baseline).isDirectory()
+                ? NodePath.join(values.baseline, "summary.json")
+                : values.baseline,
+              "utf8",
+            ),
           ),
-        ) as Summary);
+        );
   checkCases(selected);
   const needed = reviewers.filter(({ id }) =>
     selectedRoutes.some((route) => route.reviewers.includes(id)),
@@ -99,15 +101,22 @@ async function run(selected: ReadonlyArray<ReviewCase>, selectedRoutes: Readonly
     const skipped: Record<string, string> = {};
     const configDir = values["claude-config-dir"];
     const claude = needed.filter(({ provider }) => provider === "claude");
+    let claudeReview:
+      | Extract<Awaited<ReturnType<typeof openClaudeReviewer>>, { review: unknown }>["review"]
+      | undefined;
     if (claude.length > 0) {
-      const problem =
+      // The gate runs once, before any review: a review that bills cannot be taken back.
+      const claudeReviewer =
         configDir === undefined
-          ? "no --claude-config-dir was given; the runner never reads the default Claude login"
-          : await claudeLoginProblem(NodePath.resolve(configDir), workspace);
-      if (problem !== undefined) {
-        for (const { id } of claude) skipped[id] = problem;
-        process.stderr.write(`Skipping Claude reviewers: ${problem}.\n`);
-      }
+          ? {
+              problem:
+                "no --claude-config-dir was given; the runner never reads the default Claude login",
+            }
+          : await openClaudeReviewer(NodePath.resolve(configDir), workspace);
+      if ("problem" in claudeReviewer) {
+        for (const { id } of claude) skipped[id] = claudeReviewer.problem;
+        process.stderr.write(`Skipping Claude reviewers: ${claudeReviewer.problem}.\n`);
+      } else claudeReview = claudeReviewer.review;
     }
     const codex = needed.filter(({ provider }) => provider === "codex");
     let auth: Awaited<ReturnType<typeof subscription>> | undefined;
@@ -143,6 +152,14 @@ async function run(selected: ReadonlyArray<ReviewCase>, selectedRoutes: Readonly
     const prompts = new Map(
       selected.map((entry) => [entry.id, reviewPrompt(parseDiff(readDiff(entry.id)))]),
     );
+    const caseInputs = Object.fromEntries(
+      selected.map((entry) => [
+        entry.id,
+        NodeCrypto.createHash("sha256")
+          .update(JSON.stringify([entry, prompts.get(entry.id)]))
+          .digest("hex"),
+      ]),
+    );
     const manifest = {
       repoHead: head ?? null,
       startedAt: DateTime.formatIso(DateTime.nowUnsafe()),
@@ -154,6 +171,8 @@ async function run(selected: ReadonlyArray<ReviewCase>, selectedRoutes: Readonly
       inputsSha256: NodeCrypto.createHash("sha256")
         .update(JSON.stringify([selected, [...prompts.values()]]))
         .digest("hex"),
+      // The same per case, so a comparison can leave out just the cases that changed.
+      caseInputs,
     };
     NodeFS.writeFileSync(
       NodePath.join(directory, "manifest.json"),
@@ -180,9 +199,7 @@ async function run(selected: ReadonlyArray<ReviewCase>, selectedRoutes: Readonly
       return reviewer.provider === "codex"
         ? auth!.session(NodePath.join(scratch, `codex-${index}`), workspace, reviewInCodex(input))
         : // A failed call is a defect like a failed Codex turn; the cause is recorded below.
-          Effect.promise(() =>
-            reviewWithClaude({ ...input, configDir: NodePath.resolve(configDir!) }),
-          );
+          Effect.promise(() => claudeReview!(input));
     };
     const record = (row: ReviewRow) => {
       rows.push(row);
@@ -242,6 +259,7 @@ async function run(selected: ReadonlyArray<ReviewCase>, selectedRoutes: Readonly
       rows,
       samples,
       skipped,
+      caseInputs,
     });
     const comparison = baseline === undefined ? undefined : compare(summary, baseline);
     NodeFS.writeFileSync(

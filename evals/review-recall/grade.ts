@@ -43,16 +43,20 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 
 const text = (value: unknown) => (typeof value === "string" ? value : "");
 
+/** A well-formed finding, or undefined: a member that is no finding makes the reply unreadable. */
 function readFinding(value: unknown): Finding | undefined {
   if (!isRecord(value)) return undefined;
+  const file = value.file ?? value.path;
+  const summary = value.summary ?? value.description ?? value.message;
+  if (typeof file !== "string" || typeof summary !== "string") return undefined;
   const rawLine = value.line ?? value.startLine ?? value.start_line ?? value.lines;
   const first = Array.isArray(rawLine) ? rawLine[0] : rawLine;
   const line = Number(/\d+/.exec(String(first ?? ""))?.[0] ?? 0);
   return {
-    file: text(value.file ?? value.path),
+    file,
     line,
     severity: text(value.severity).trim().toLowerCase() || "major",
-    summary: text(value.summary ?? value.description ?? value.message),
+    summary,
   };
 }
 
@@ -93,7 +97,8 @@ function jsonValues(source: string) {
 
 /**
  * Reads the findings from a reply that may wrap its JSON in prose or a code fence.
- * Returns null when the reply holds no findings list, which is not the same as an empty one.
+ * Returns null when the reply holds no findings list or a member of it is no finding, which is not
+ * the same as an empty list.
  */
 export function parseFindings(reply: string): ReadonlyArray<Finding> | null {
   const values = jsonValues(reply);
@@ -109,18 +114,70 @@ export function parseFindings(reply: string): ReadonlyArray<Finding> | null {
             : value.every((item) => isRecord(item) && ("file" in item || "path" in item))),
       );
   if (list === undefined) return null;
-  return list.flatMap((item) => readFinding(item) ?? []);
+  const findings = list.map(readFinding);
+  // Only an explicit empty list is a clean review; one member that is no finding spoils the reply.
+  return findings.every((finding) => finding !== undefined) ? findings : null;
 }
 
 const normalizePath = (path: string) => path.replaceAll("\\", "/").replace(/^(?:\.\/|[ab]\/)/, "");
 
-export function hits(finding: Finding, defect: Defect) {
+const STOP_WORDS = new Set(
+  (
+    "the and for that this with from are was were when while not but can may will only instead which its " +
+    "has have had does did than then into onto over also any all out use used uses via per each both " +
+    "other another still even just more most such there their they them these those should would could " +
+    "line lines code file"
+  ).split(" "),
+);
+
+function stem(token: string) {
+  const bare = token.replace(/(?:ing|ed|es|s|ly)$/, "").replace(/e$/, "");
+  return bare.replace(/([^aeiou])\1$/, "$1");
+}
+
+/** The words of a text that carry meaning, lightly stemmed so "drops" and "dropped" agree. */
+function terms(source: string) {
+  return new Set(
+    source
+      .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .filter((token) => token.length >= 3 && !STOP_WORDS.has(token))
+      .map(stem),
+  );
+}
+
+/** Words a finding must share with the defect's recorded description, by how close it stands. */
+const TERMS_NEAR = 2;
+const TERMS_FAR = 3;
+
+const inFile = (finding: Finding, defect: Defect) => {
   const named = normalizePath(finding.file);
-  if (named === "" || (named !== defect.file && !defect.file.endsWith(`/${named}`))) return false;
+  return named !== "" && (named === defect.file || defect.file.endsWith(`/${named}`));
+};
+
+/** The finding sits in the defect's file within a few lines of its range. */
+export function isNear(finding: Finding, defect: Defect) {
   const [first, last] = defect.lines;
   return (
-    finding.line > 0 && finding.line >= first - LINE_SLACK && finding.line <= last + LINE_SLACK
+    inFile(finding, defect) &&
+    finding.line > 0 &&
+    finding.line >= first - LINE_SLACK &&
+    finding.line <= last + LINE_SLACK
   );
+}
+
+/**
+ * The finding identifies the recorded defect. Its file shortlists it and its summary decides: it
+ * must share words with the defect's description, and a few more when it names a line elsewhere or
+ * none. A remark at the right lines that names something else is noise, and the right diagnosis a
+ * few lines off is a find.
+ */
+export function hits(finding: Finding, defect: Defect) {
+  if (!inFile(finding, defect)) return false;
+  const wanted = terms(defect.description);
+  const shared = [...terms(finding.summary)].filter((word) => wanted.has(word)).length;
+  return shared >= Math.min(isNear(finding, defect) ? TERMS_NEAR : TERMS_FAR, wanted.size);
 }
 
 /** 95% Wilson score interval of a proportion, or null without a trial. */
@@ -210,6 +267,14 @@ function scoreRoute(
         found: caught(false),
         foundBlocking: caught(true),
         blocked: majority(findings.map((sample) => sample.flat().some(isBlocking))),
+        // Somebody commented at the defect's lines without naming it: worth a human look.
+        locatedOnly:
+          defect !== undefined &&
+          majority(
+            findings.map((sample) =>
+              sample.flat().some((finding) => isNear(finding, defect) && !hits(finding, defect)),
+            ),
+          ),
         noise: mean(
           findings.map((sample) =>
             distinctCount(
@@ -232,9 +297,12 @@ function scoreRoute(
   });
   const bugs = scored.filter((result) => result.entry.kind !== "control");
   const controls = scored.filter((result) => result.entry.kind === "control");
-  const recallOf = (kind?: "seeded" | "escaped") => {
+  const recallOf = (kind?: "seeded" | "escaped", blockingOnly = false) => {
     const group = bugs.filter((result) => kind === undefined || result.entry.kind === kind);
-    return recall(group.filter((result) => result.found).length, group.length);
+    return recall(
+      group.filter((result) => (blockingOnly ? result.foundBlocking : result.found)).length,
+      group.length,
+    );
   };
   const ids = (group: typeof scored) => group.map((result) => result.entry.id);
   const tokens = scored.flatMap((result) => result.tokens);
@@ -244,8 +312,24 @@ function scoreRoute(
     recall: recallOf(),
     seeded: recallOf("seeded"),
     escaped: recallOf("escaped"),
+    // A hit that is only a nit would not stop a landing, so it is counted apart.
+    recallBlocking: recallOf(undefined, true),
+    seededBlocking: recallOf("seeded", true),
+    escapedBlocking: recallOf("escaped", true),
     found: ids(bugs.filter((result) => result.found)),
     misses: ids(bugs.filter((result) => !result.found)),
+    missedWithFindingsAtTheLines: ids(bugs.filter((result) => !result.found && result.locatedOnly)),
+    cases: Object.fromEntries(
+      scored.map((result) => [
+        result.entry.id,
+        {
+          found: result.found,
+          foundBlocking: result.foundBlocking,
+          blocked: result.blocked,
+          noise: result.noise,
+        },
+      ]),
+    ),
     foundOnlyAsNit: ids(bugs.filter((result) => result.found && !result.foundBlocking)),
     noise: {
       perCase: mean(scored.map((result) => result.noise)),
@@ -301,8 +385,10 @@ export function summarize(input: {
   readonly samples: number;
   /** Reviewers that could not run, with the reason. */
   readonly skipped: Readonly<Record<string, string>>;
+  /** Per case, the hash of what a reviewer saw: runs compare only cases whose hash is the same. */
+  readonly caseInputs: Readonly<Record<string, string>>;
 }) {
-  const { cases, rows, samples, skipped } = input;
+  const { cases, rows, samples, skipped, caseInputs } = input;
   const routes: RouteSummary[] = input.routes.map((route) => {
     const reason = route.reviewers.map((id) => skipped[id]).find((value) => value !== undefined);
     return reason === undefined
@@ -321,6 +407,7 @@ export function summarize(input: {
       control: cases.filter(({ kind }) => kind === "control").length,
     },
     samples,
+    caseInputs,
     routes,
     overlap: routes.flatMap((route) =>
       route.status === "run" && route.reviewers.length === 2
@@ -342,32 +429,67 @@ export function summarize(input: {
 
 export type Summary = ReturnType<typeof summarize>;
 
-/** Per route, what changed against an earlier summary, over the bug cases both runs scored. */
-export function compare(current: Summary, baseline: Summary) {
-  return current.routes.flatMap((route) => {
-    const before = baseline.routes.find(({ id }) => id === route.id);
-    if (route.status !== "run" || before?.status !== "run") return [];
-    const shared = [...route.found, ...route.misses].filter(
-      (id) => before.found.includes(id) || before.misses.includes(id),
+/** What an earlier run recorded for one route. */
+export interface BaselineRoute {
+  readonly route: RouteSummary;
+  /** Per case, the hash of its inputs in that run; absent when the run recorded none. */
+  readonly caseInputs: Readonly<Record<string, string>>;
+  readonly recordedAt?: string | undefined;
+}
+export type Baseline = Readonly<Record<string, BaselineRoute>>;
+
+/** A baseline from a run's summary, or from the per-route record the weekly task keeps. */
+export function baselineFrom(source: {
+  readonly routes: ReadonlyArray<RouteSummary> | Readonly<Record<string, unknown>>;
+  readonly caseInputs?: Readonly<Record<string, string>>;
+  readonly generatedAt?: string;
+}): Baseline {
+  if (Array.isArray(source.routes)) {
+    return Object.fromEntries(
+      (source.routes as ReadonlyArray<RouteSummary>).map((route) => [
+        route.id,
+        { route, caseInputs: source.caseInputs ?? {}, recordedAt: source.generatedAt },
+      ]),
     );
-    const gained = shared.filter((id) => route.found.includes(id) && before.misses.includes(id));
-    const lost = shared.filter((id) => route.misses.includes(id) && before.found.includes(id));
+  }
+  return source.routes as Baseline;
+}
+
+const fraction = (ids: ReadonlyArray<string>, of: ReadonlyArray<string>) =>
+  ids.length === 0 ? null : of.length / ids.length;
+
+/**
+ * Per route, what changed against an earlier run, over the cases both scored whose inputs (case,
+ * diff and prompt) are the same in both. A changed case would show up as a recall change that no
+ * reviewer caused, so it is left out and listed.
+ */
+export function compare(current: Summary, baseline: Baseline) {
+  return current.routes.flatMap((route) => {
+    const earlier = baseline[route.id];
+    const before = earlier?.route;
+    if (route.status !== "run" || before?.status !== "run") return [];
+    const both = Object.keys(route.cases).filter((id) => id in before.cases);
+    const same = both.filter(
+      (id) =>
+        current.caseInputs[id] !== undefined && current.caseInputs[id] === earlier!.caseInputs[id],
+    );
+    const bugs = same.filter((id) => route.found.includes(id) || route.misses.includes(id));
+    const foundNow = bugs.filter((id) => route.cases[id]!.found);
+    const foundBefore = bugs.filter((id) => before.cases[id]!.found);
+    const noise = (cases: Record<string, { noise: number }>) =>
+      same.length === 0 ? null : same.reduce((sum, id) => sum + cases[id]!.noise, 0) / same.length;
     return [
       {
         route: route.id,
-        sharedBugCases: shared.length,
-        recallBefore:
-          shared.length === 0
-            ? null
-            : shared.filter((id) => before.found.includes(id)).length / shared.length,
-        recallNow:
-          shared.length === 0
-            ? null
-            : shared.filter((id) => route.found.includes(id)).length / shared.length,
-        gained,
-        lost,
-        noisePerCaseBefore: before.noise.perCase,
-        noisePerCaseNow: route.noise.perCase,
+        baselineRecordedAt: earlier!.recordedAt ?? null,
+        sharedBugCases: bugs.length,
+        excludedChanged: both.filter((id) => !same.includes(id)),
+        recallBefore: fraction(bugs, foundBefore),
+        recallNow: fraction(bugs, foundNow),
+        gained: bugs.filter((id) => route.cases[id]!.found && !before.cases[id]!.found),
+        lost: bugs.filter((id) => !route.cases[id]!.found && before.cases[id]!.found),
+        noisePerCaseBefore: noise(before.cases),
+        noisePerCaseNow: noise(route.cases),
       },
     ];
   });
@@ -385,18 +507,29 @@ export function report(summary: Summary, comparison?: ReturnType<typeof compare>
     "",
     `Cases: ${summary.cases.seeded} seeded, ${summary.cases.escaped} escaped, ${summary.cases.control} controls. Samples: ${summary.samples}. Replies: ${summary.attempts.ok} ok, ${summary.attempts.unparsed} unparsed, ${summary.attempts.error} failed.`,
     "",
-    "| Route | Recall (95% Wilson) | Seeded | Escaped | Noise per case | Controls blocked | Tokens per case |",
-    "| --- | --- | --- | --- | --- | --- | --- |",
+    "| Route | Recall (95% Wilson) | Blocking recall | Seeded | Escaped | Noise per case | Controls blocked | Tokens per case |",
+    "| --- | --- | --- | --- | --- | --- | --- | --- |",
     ...summary.routes.map((route) =>
       route.status === "not-run"
-        ? `| ${route.id} | not run: ${route.reason} | | | | | |`
-        : `| ${route.id}${route.complete ? "" : " (incomplete)"} | ${shown(route.recall)} | ${shown(route.seeded)} | ${shown(route.escaped)} | ${route.noise.perCase?.toFixed(2) ?? "n/a"} | ${route.controlsBlocked.length}/${route.controls} | ${route.tokensPerCase === null ? "unknown" : Math.round(route.tokensPerCase)} |`,
+        ? `| ${route.id} | not run: ${route.reason} | | | | | | |`
+        : `| ${route.id}${route.complete ? "" : " (incomplete)"} | ${shown(route.recall)} | ${shown(route.recallBlocking)} | ${shown(route.seeded)} | ${shown(route.escaped)} | ${route.noise.perCase?.toFixed(2) ?? "n/a"} | ${route.controlsBlocked.length}/${route.controls} | ${route.tokensPerCase === null ? "unknown" : Math.round(route.tokensPerCase)} |`,
     ),
     "",
     "## Misses",
     "",
     ...summary.routes.flatMap((route) =>
-      route.status === "run" ? [`- ${route.id}: ${route.misses.join(", ") || "none"}`] : [],
+      route.status === "run"
+        ? [
+            `- ${route.id}: ${route.misses.join(", ") || "none"}${
+              route.missedWithFindingsAtTheLines.length === 0
+                ? ""
+                : ` (findings at the defect's lines that name something else: ${route.missedWithFindingsAtTheLines.join(", ")})`
+            }`,
+            ...(route.foundOnlyAsNit.length === 0
+              ? []
+              : [`  - found only as a nit: ${route.foundOnlyAsNit.join(", ")}`]),
+          ]
+        : [],
     ),
     "",
     "## Correlated misses",
@@ -413,7 +546,11 @@ export function report(summary: Summary, comparison?: ReturnType<typeof compare>
           "",
           ...comparison.map(
             (row) =>
-              `- ${row.route}: recall ${row.recallBefore === null ? "n/a" : percent(row.recallBefore)} to ${row.recallNow === null ? "n/a" : percent(row.recallNow)} over ${row.sharedBugCases} shared bugs; gained ${row.gained.join(", ") || "none"}; lost ${row.lost.join(", ") || "none"}`,
+              `- ${row.route}: recall ${row.recallBefore === null ? "n/a" : percent(row.recallBefore)} to ${row.recallNow === null ? "n/a" : percent(row.recallNow)} over ${row.sharedBugCases} shared bugs; gained ${row.gained.join(", ") || "none"}; lost ${row.lost.join(", ") || "none"}${
+                row.excludedChanged.length === 0
+                  ? ""
+                  : `; ${row.excludedChanged.length} ${row.excludedChanged.length === 1 ? "case left out: its inputs changed" : "cases left out: their inputs changed"} (${row.excludedChanged.join(", ")})`
+              }`,
           ),
         ]),
   ];

@@ -15,6 +15,7 @@
     "worker-routing": "node worker-routing/run.ts",
     "review-recall": "node review-recall/run.ts",
     "review-recall:mine": "node review-recall/mine.ts",
+    "review-recall:publish": "node review-recall/publish.ts",
     "typecheck": "effect-tsgo tsrs --noEmit",
     "test": "vp test run --config ../vite.config.ts --dir ."
   },
