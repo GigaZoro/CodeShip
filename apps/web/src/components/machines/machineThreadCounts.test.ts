@@ -10,11 +10,31 @@ vi.mock("../../state/threads", async () => {
   const { Atom } = await import("effect/reactivity");
   const { createEnvironmentThreadShellAtoms } =
     await import("@t3tools/client-runtime/state/threads");
+  const { PrimaryConnectionTarget } = await import("@t3tools/client-runtime/connection");
+  const Option = await import("effect/Option");
   const snapshotAtom = Atom.family((_environmentId: string) => Atom.make<unknown>(null));
   harness.snapshotAtom = snapshotAtom as never;
   return {
     environmentThreadShells: createEnvironmentThreadShellAtoms({
-      catalogValueAtom: Atom.make({ isReady: true, entries: new Map() }),
+      catalogValueAtom: Atom.make({
+        isReady: true,
+        // Both machines are enabled, so the delegated-task scan sees their threads like the app's.
+        entries: new Map(
+          ["desk", "server"].map((id) => [
+            id,
+            {
+              target: new PrimaryConnectionTarget({
+                environmentId: EnvironmentId.make(id),
+                label: id,
+                httpBaseUrl: "https://example.test",
+                wsBaseUrl: "wss://example.test",
+              }),
+              profile: Option.none(),
+              enabled: true,
+            },
+          ]),
+        ),
+      }),
       snapshotAtom: snapshotAtom as never,
       hiddenThreadTagsAtom: () => Atom.make(null),
       stalledAfterMsAtom: () => Atom.make<number | null>(null),
@@ -105,7 +125,7 @@ describe("machineThreadCountsAtom", () => {
     registry.dispose();
   });
 
-  it("counts a parent whose subagent waits on the user as needing you", () => {
+  it("counts a subagent's question once, through its parent's row", () => {
     const registry = AtomRegistry.make();
     const parent = shell("parent", { status: "running", activeRunId: "run" });
     const child = shell("child", {
@@ -128,8 +148,8 @@ describe("machineThreadCountsAtom", () => {
     withSnapshot(desk, registry, [parent, child]);
     withSnapshot(server, registry, []);
     const counts = registry.get(machineThreadCountsAtom(key));
-    // Parent and child both wait on the user; neither is also counted as working.
-    expect(counts.get(desk)).toEqual({ working: 0, needsYou: 2 });
+    // The sidebar lists only the parent, which shows the child's question; one row, one count.
+    expect(counts.get(desk)).toEqual({ working: 0, needsYou: 1 });
     expect(counts.get(server)).toEqual({ working: 0, needsYou: 0 });
     registry.dispose();
   });

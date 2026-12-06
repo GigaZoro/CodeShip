@@ -643,6 +643,7 @@ describe("v2 thread shell lists", () => {
     expect(presented?.find((thread) => thread.id === root.id)?.pendingSubagentRequest).toBe(
       "user_input",
     );
+    expect(presented?.map((thread) => thread.id)).toEqual([root.id]);
     registry.dispose();
   });
 

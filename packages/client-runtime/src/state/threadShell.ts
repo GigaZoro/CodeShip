@@ -483,15 +483,26 @@ export function createEnvironmentThreadShellAtoms(input: {
   );
 
   /**
-   * One machine's threads as the sidebar presents them, with the requests rolled up from their
-   * subagents. Null until a snapshot exists, so a machine never seen reads as unknown, not empty.
+   * One machine's threads as the sidebar presents them: without the subagents, side chats and
+   * delegated tasks that show under a parent, whose requests are rolled up into that parent. Null
+   * until a snapshot exists, so a machine never seen reads as unknown, not empty.
    */
   const environmentPresentedThreadsAtom = Atom.family((environmentId: EnvironmentId) =>
     Atom.make((get): ReadonlyArray<EnvironmentThreadShell> | null => {
       const snapshot = get(input.snapshotAtom(environmentId));
       if (snapshot === null) return null;
       const scope = get(shellScopeAtom(environmentId));
-      return snapshot.threads.map((thread) => scopedThread(environmentId, thread, scope));
+      const underParent = get(delegatedUnderParentAtom);
+      return snapshot.threads
+        .filter(
+          (thread) =>
+            !isShownUnderParent(
+              { environmentId, threadId: thread.id },
+              thread.lineage,
+              underParent,
+            ),
+        )
+        .map((thread) => scopedThread(environmentId, thread, scope));
     }).pipe(Atom.withLabel(`environment-presented-threads:${environmentId}`)),
   );
 
