@@ -26,19 +26,20 @@ export const judgePrompt = ({ defect, finding }: JudgeQuestion) =>
 
 /** The verdict in a judge's reply, or null when it is anything but the one JSON object asked for. */
 export function readVerdict(reply: string): JudgeVerdict | null {
-  const start = reply.indexOf("{");
-  const end = reply.lastIndexOf("}");
-  if (start < 0 || end < start) return null;
+  // The whole reply, optionally in one code fence: an object inside prose may be an example the
+  // judge quotes while abstaining.
+  const body = /^```(?:json)?\s*\n([\s\S]*?)\n?```$/.exec(reply.trim())?.[1] ?? reply.trim();
   let value: unknown;
   try {
-    value = JSON.parse(reply.slice(start, end + 1));
+    value = JSON.parse(body);
   } catch {
     return null;
   }
-  if (typeof value !== "object" || value === null) return null;
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
   const { verdict, reason } = value as Record<string, unknown>;
   if (verdict !== "yes" && verdict !== "no") return null;
-  return { hit: verdict === "yes", reason: typeof reason === "string" ? reason : "" };
+  if (reason !== undefined && typeof reason !== "string") return null;
+  return { hit: verdict === "yes", reason: reason ?? "" };
 }
 
 /** A judge that asks a model and refuses a reply it cannot read, rather than guessing. */
@@ -75,6 +76,12 @@ interface CachedVerdict extends JudgeVerdict {
   readonly summary: string;
 }
 
+const isCachedVerdict = (entry: unknown): entry is CachedVerdict => {
+  if (typeof entry !== "object" || entry === null) return false;
+  const { key, hit, reason } = entry as Record<string, unknown>;
+  return typeof key === "string" && typeof hit === "boolean" && typeof reason === "string";
+};
+
 const cacheKey = (identity: string, { caseInput, finding }: JudgeQuestion) =>
   NodeCrypto.createHash("sha256")
     .update(JSON.stringify([identity, caseInput, finding.file, finding.line, finding.summary]))
@@ -89,7 +96,9 @@ export function cachedJudge(inner: Judge, identity: string, file: string): Judge
   if (NodeFS.existsSync(file)) {
     for (const line of NodeFS.readFileSync(file, "utf8").split("\n")) {
       if (line.trim() === "") continue;
-      const entry = JSON.parse(line) as CachedVerdict;
+      const entry: unknown = JSON.parse(line);
+      // A hand-edited or damaged entry is asked again rather than scored: `"false"` is truthy.
+      if (!isCachedVerdict(entry)) continue;
       known.set(entry.key, { hit: entry.hit, reason: entry.reason });
     }
   }

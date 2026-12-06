@@ -45,12 +45,19 @@ describe("judge replies", () => {
     expect(readVerdict(reply)).toEqual(verdict);
   });
 
-  it.each(["yes", '{"verdict":"maybe"}', '{"verdict":true}', "{broken", "[]", ""])(
-    "reads %j as no verdict",
-    (reply) => {
-      expect(readVerdict(reply)).toBeNull();
-    },
-  );
+  it.each([
+    "yes",
+    '{"verdict":"maybe"}',
+    '{"verdict":true}',
+    '{"verdict":"yes","reason":1}',
+    "{broken",
+    "[]",
+    "",
+    'I cannot decide. Example output: {"verdict":"yes"}',
+    'Answer: {"verdict":"no","reason":"r"}',
+  ])("reads %j as no verdict", (reply) => {
+    expect(readVerdict(reply)).toBeNull();
+  });
 
   it("asks again once, then fails instead of guessing", async () => {
     const replies = ["I think so", '{"verdict":"yes","reason":"r"}'];
@@ -113,6 +120,21 @@ describe("judge cache", () => {
     await judge({ ...question, finding: { ...question.finding, summary: "another" } });
     await cachedJudge(spy.judge, judgeIdentity("other", "medium"), file)(question);
     expect(spy.asked).toHaveLength(4);
+  });
+
+  it("asks again about a cached entry whose verdict is not a boolean", async () => {
+    const file = NodePath.join(directory, "judgements.ndjson");
+    const identity = judgeIdentity("m", "medium");
+    const first = counting();
+    await cachedJudge(first.judge, identity, file)(question);
+    const entry = JSON.parse(NodeFS.readFileSync(file, "utf8"));
+    NodeFS.writeFileSync(file, `${JSON.stringify({ ...entry, hit: "false" })}\n`);
+    const later = counting();
+    expect(await cachedJudge(later.judge, identity, file)(question)).toEqual({
+      hit: true,
+      reason: "asked",
+    });
+    expect(later.asked).toEqual([question.finding.summary]);
   });
 
   it("names the judge model and the question it was asked", () => {
