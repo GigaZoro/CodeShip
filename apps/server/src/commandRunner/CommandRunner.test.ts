@@ -15,6 +15,7 @@ import {
   EnvironmentId,
   EventId,
   NodeId,
+  ProjectId,
   type ThreadId,
 } from "@t3tools/contracts/baseSchemas";
 import type { MemoryShortage } from "@t3tools/contracts/hostMemory";
@@ -81,6 +82,8 @@ import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.t
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ProjectService from "../project/ProjectService.ts";
+import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.ts";
+import * as RepoConcurrencyAdmission from "../peer/RepoConcurrencyAdmission.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import { readProcessStartedAt } from "../serverRuntimeState.ts";
 import * as CommandRunner from "./CommandRunner.ts";
@@ -1592,6 +1595,74 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
         assert.equal(refused.code, "passive_intent_cannot_land");
       }
       const projection = yield* orchestrator.getThreadProjection(chat.threadId);
+      assert.lengthOf(projection.subagents, 0);
+    }),
+  );
+
+  it.effect("admits a chat at its project's root into the repository it lands before landing", () =>
+    Effect.gen(function* () {
+      const chat = yield* seedLiveParent({
+        name: "command-root-lands-other",
+        driver,
+        modelSelection,
+      });
+      const otherCheckout = NodeFS.realpathSync(
+        NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-other-checkout-")),
+      );
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => NodeFS.rmSync(otherCheckout, { recursive: true, force: true })),
+      );
+      const reservations: Array<RepoConcurrencyAdmission.RepoConcurrencyCheckInput> = [];
+      const fullOtherRepository = Layer.mergeAll(
+        RepoConcurrencyAdmission.layerTest((input) =>
+          Effect.sync(() => {
+            reservations.push(input);
+            return {
+              allowed: false,
+              activeCount: 1,
+              requestedCount: 1,
+              limit: 1,
+              repoKey: "github.com/acme/other",
+              breakdown: [],
+            };
+          }),
+        ),
+        Layer.mock(ProjectEnrichmentService.ProjectEnrichmentService)({
+          readRepositoryIdentity: (path) =>
+            Effect.succeed(
+              path === otherCheckout
+                ? {
+                    canonicalKey: "github.com/acme/other",
+                    locator: {
+                      source: "git-remote" as const,
+                      remoteName: "origin",
+                      remoteUrl: "https://github.com/acme/other.git",
+                    },
+                  }
+                : null,
+            ),
+        }),
+      );
+
+      const refused = yield* withServer((runner) =>
+        runner.run(
+          callerOf(chat.threadId),
+          keyed({ command: "node .github/scripts/landing-turn.cjs land", cwd: otherCheckout }),
+        ),
+      ).pipe(Effect.provide(fullOtherRepository), Effect.flip);
+
+      assert.equal(refused.code, "repo_capacity_full");
+      assert.deepEqual(reservations, [
+        {
+          projectId: ProjectId.make("project:command-root-lands-other"),
+          wakeThreadId: chat.threadId,
+          checkoutPath: otherCheckout,
+          scheduledPurpose: "drain",
+        },
+      ]);
+      const projection = yield* Orchestrator.OrchestratorV2.pipe(
+        Effect.flatMap((orchestrator) => orchestrator.getThreadProjection(chat.threadId)),
+      );
       assert.lengthOf(projection.subagents, 0);
     }),
   );

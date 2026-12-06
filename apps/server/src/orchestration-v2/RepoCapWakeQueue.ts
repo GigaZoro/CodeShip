@@ -1,7 +1,6 @@
 import {
   CommandId,
   type MessageId,
-  type ProjectId,
   type RunId,
   type ThreadId,
 } from "@t3tools/contracts/baseSchemas";
@@ -196,7 +195,9 @@ export const make = Effect.gen(function* () {
     }
     // Once a repository at its cap refuses its oldest send, later ones for it wait behind that one.
     // A gate refusal holds back only that send: a later one may need no new seat, or clear the gate.
-    const refused = new Set<ProjectId>();
+    // Keyed by the repository the thread works in, which another project's repository can share
+    // and a worktree of another repository does not.
+    const refused = new Set<string>();
     // Once a thread's oldest held send is seen in this sweep, later sends on it wait behind it.
     const seenThreads = new Set<ThreadId>();
     const seenHeldIds = new Set<RunId>();
@@ -213,7 +214,10 @@ export const make = Effect.gen(function* () {
         }
         const projectId = yield* projectOf(run.threadId);
         if (projectId === null) continue;
-        if (refused.has(projectId) || seenThreads.has(run.threadId)) {
+        const repository = Option.isNone(admission)
+          ? projectId
+          : yield* admission.value.repositoryOf({ projectId, wakeThreadId: run.threadId });
+        if (refused.has(repository) || seenThreads.has(run.threadId)) {
           stillWaiting = true;
           continue;
         }
@@ -267,7 +271,7 @@ export const make = Effect.gen(function* () {
           if (rework !== undefined) result = yield* reserve(rework);
         }
         if (!result.admitted) {
-          if (result.decision.gateFailure === undefined) refused.add(projectId);
+          if (result.decision.gateFailure === undefined) refused.add(repository);
           stillWaiting = true;
         } else if (!result.value.lifted || result.value.threadStillHasHeld) {
           stillWaiting = true;

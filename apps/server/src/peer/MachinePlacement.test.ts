@@ -673,6 +673,16 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
     },
   };
   const CODESHIP_KEYS = ["github.com/gigazoro/codeship", "github.com/pingdotgg/t3code"];
+  const LAND = "node .github/scripts/landing-turn.cjs land";
+  // A clone of the fork with no upstream remote answers only to the fork's key.
+  const FORK_ONLY_IDENTITY: RepositoryIdentity = {
+    canonicalKey: "github.com/gigazoro/codeship",
+    locator: {
+      source: "git-remote",
+      remoteName: "origin",
+      remoteUrl: "https://github.com/gigazoro/codeship.git",
+    },
+  };
   const PROJECT_IDENTITIES = new Map<ProjectId, RepositoryIdentity>([
     [PARENT_PROJECT_ID, REPO_IDENTITY],
     [POLYBOT_PROJECT_ID, POLYBOT_IDENTITY],
@@ -684,9 +694,27 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
     ["/checkouts/agent-config", AGENT_CONFIG_IDENTITY],
     ["/checkouts/forecasting-research", FORECASTING_IDENTITY],
     ["/checkouts/broken", "fail"],
+    ["/checkouts/codeship-fork-only", FORK_ONLY_IDENTITY],
     [`/workspace/${PARENT_PROJECT_ID}`, REPO_IDENTITY],
     [`/workspace/${POLYBOT_PROJECT_ID}`, POLYBOT_IDENTITY],
   ];
+
+  const slotDeps: MachinePlacement.SlotRepositoryDeps = {
+    projects: {
+      getWithRepositoryIdentity: (projectId) =>
+        Effect.succeed(
+          Option.fromUndefinedOr(PROJECT_IDENTITIES.get(projectId)).pipe(
+            Option.map((identity) => makeProject(projectId, identity)),
+          ),
+        ),
+    },
+    readRepositoryIdentity: (path) => {
+      const found = CHECKOUTS.find(([root]) => path.startsWith(root))?.[1];
+      return found === "fail"
+        ? Effect.fail(new Error("git failed") as never)
+        : Effect.succeed(found ?? null);
+    },
+  };
 
   interface FixtureThread {
     readonly name: string;
@@ -758,20 +786,7 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
             : Effect.succeed(found);
         },
       }),
-      projects: {
-        getWithRepositoryIdentity: (projectId) =>
-          Effect.succeed(
-            Option.fromUndefinedOr(PROJECT_IDENTITIES.get(projectId)).pipe(
-              Option.map((identity) => makeProject(projectId, identity)),
-            ),
-          ),
-      },
-      readRepositoryIdentity: (path) => {
-        const found = CHECKOUTS.find(([root]) => path.startsWith(root))?.[1];
-        return found === "fail"
-          ? Effect.fail(new Error("git failed") as never)
-          : Effect.succeed(found ?? null);
-      },
+      ...slotDeps,
       ...(input.wake === undefined ? {} : { wakeThreadId: idOf(input.wake) }),
     }).pipe(withIsolatedMachineChecks);
   };
@@ -901,6 +916,123 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
         awaitingLanding: ["finished-other"],
       });
       assert.deepEqual(capacity.finishedChangesByRepo, { "github.com/gigazoro/other-repo": 1 });
+    }),
+  );
+
+  it.effect("counts a clone without an upstream remote only under the fork's key", () =>
+    Effect.gen(function* () {
+      const { capacity } = yield* read({
+        threads: [
+          { name: "with-upstream", worktreePath: "/wt/codeship-u" },
+          { name: "fork-only", worktreePath: "/checkouts/codeship-fork-only/wt" },
+          {
+            name: "finished-with-upstream",
+            worktreePath: "/wt/codeship-f",
+            turning: false,
+          },
+          {
+            name: "finished-fork-only",
+            worktreePath: "/checkouts/codeship-fork-only/f",
+            turning: false,
+          },
+        ],
+        awaitingLanding: ["finished-with-upstream", "finished-fork-only"],
+      });
+      assert.deepEqual(capacity.activeImplementationThreadsByRepo, {
+        "github.com/gigazoro/codeship": 2,
+        "github.com/pingdotgg/t3code": 1,
+      });
+      assert.deepEqual(holderNames(capacity, "github.com/pingdotgg/t3code"), ["with-upstream"]);
+      assert.deepEqual(capacity.finishedChangesByRepo, {
+        "github.com/gigazoro/codeship": 2,
+        "github.com/pingdotgg/t3code": 1,
+      });
+    }),
+  );
+
+  it.effect("counts a root chat under the repository it lands, not the one it checks", () =>
+    Effect.gen(function* () {
+      const { capacity } = yield* read({
+        threads: [
+          {
+            name: "root-checks-then-lands",
+            commands: [
+              { command: "vp run check:changed", cwd: "/wt/other-check" },
+              { command: LAND, cwd: "/checkouts/agent-config" },
+            ],
+          },
+        ],
+      });
+      assert.deepEqual(capacity.activeImplementationThreadsByRepo, {
+        "dev.azure.com/acme/agent-config": 1,
+      });
+    }),
+  );
+
+  const slotThread = (
+    name: string,
+    input: { readonly worktreePath?: string; readonly parent?: string } = {},
+  ): MachinePlacement.SlotThread =>
+    ({
+      id: ThreadId.make(`thread:${name}`),
+      projectId: PARENT_PROJECT_ID,
+      interactionMode: "default",
+      archivedAt: null,
+      deletedAt: null,
+      worktreePath: input.worktreePath ?? null,
+      tags: [],
+      lineage: {
+        rootThreadId: ThreadId.make(`thread:${input.parent ?? name}`),
+        parentThreadId: input.parent === undefined ? null : ThreadId.make(`thread:${input.parent}`),
+        relationshipToParent: input.parent === undefined ? null : "subagent",
+      },
+    }) as unknown as MachinePlacement.SlotThread;
+  const moveOf = (thread: MachinePlacement.SlotThread, command: string, cwd: string) =>
+    MachinePlacement.commandSlotMove(
+      thread,
+      { command, cwd },
+      MachinePlacement.commandSlotRepositories(slotDeps, [], {
+        parentThreadId: thread.id,
+        command,
+        cwd,
+      }),
+    );
+
+  it.effect("moves only a root chat's slot, and only into another repository it works in", () =>
+    Effect.gen(function* () {
+      const root = slotThread("root");
+      const inWorktree = slotThread("in-worktree", { worktreePath: "/wt/codeship-w" });
+      const land = "node tools/land-main.mjs";
+      assert.equal(yield* moveOf(root, land, "/checkouts/agent-config"), "/checkouts/agent-config");
+      assert.isUndefined(yield* moveOf(root, land, `/workspace/${PARENT_PROJECT_ID}`));
+      assert.equal(
+        yield* moveOf(root, "npm install", "/checkouts/agent-config"),
+        "/checkouts/agent-config",
+      );
+      assert.isUndefined(yield* moveOf(root, "npm install", `/workspace/${PARENT_PROJECT_ID}`));
+      assert.isUndefined(yield* moveOf(inWorktree, land, "/checkouts/agent-config"));
+    }),
+  );
+
+  it.effect("lets a child land another repository than its landing chat's", () =>
+    Effect.gen(function* () {
+      const parent = slotThread("landing-parent");
+      const child = slotThread("child-of-root", { parent: "landing-parent" });
+      const getThread = (threadId: ThreadId) =>
+        Effect.succeed(threadId === parent.id ? parent : null);
+      const refusalIn = (cwd: string) =>
+        MachinePlacement.landingTurnRefusal(
+          child,
+          LAND,
+          getThread,
+          MachinePlacement.commandSlotRepositories(slotDeps, [], {
+            parentThreadId: child.id,
+            command: LAND,
+            cwd,
+          }).withCommand,
+        );
+      assert.isUndefined(yield* refusalIn("/checkouts/agent-config"));
+      assert.isString(yield* refusalIn(`/workspace/${PARENT_PROJECT_ID}`));
     }),
   );
 

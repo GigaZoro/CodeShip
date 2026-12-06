@@ -158,7 +158,8 @@ export interface RepoConcurrencyCheckInput {
   readonly delegatingThreadId?: ThreadId;
   /**
    * The checkout the new work runs in when it is not its project's root, such as its parent's
-   * worktree: its repository is the one checked. A wake checks the woken thread's own checkout.
+   * worktree: its repository is the one checked. A wake checks the woken thread's worktree, or
+   * this checkout when the thread has none, such as a root chat landing another repository.
    */
   readonly checkoutPath?: string | null;
   /** Who sent the messages this wake starts; only a drain sender makes it rework. */
@@ -242,6 +243,8 @@ function describeRepoConcurrencyFull(decision: RepoConcurrencyDecision): string 
   return `Repository concurrency limit reached for ${repoLabel}: ${decision.activeCount}/${decision.limit} active or landing implementation threads${where}${requesting}.`;
 }
 
+const projectRepositoryKey = (projectId: ProjectId) => `project:${projectId}`;
+
 export function formatRepoConcurrencyFailure(
   decision: RepoConcurrencyDecision,
 ): OrchestratorMcpFailure {
@@ -317,6 +320,13 @@ export class RepoConcurrencyAdmission extends Context.Service<
       ReadonlyArray<AdmissionJournal.RecentAdmissionDecision>
     >;
     readonly check: (input: RepoConcurrencyCheckInput) => Effect.Effect<RepoConcurrencyDecision>;
+    /**
+     * The repository a request is checked against, as one key: requests with the same key wait
+     * on the same slots. A project without a repository is its own.
+     */
+    readonly repositoryOf: (
+      input: Pick<RepoConcurrencyCheckInput, "projectId" | "wakeThreadId" | "checkoutPath">,
+    ) => Effect.Effect<string>;
     /**
      * Atomically checks capacity and reserves `requestedCount` local in-flight slots for the
      * target repository across `use`, serializing only the check-and-reserve phase per repo key
@@ -616,15 +626,11 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     Math.max(0, children - MachinePlacement.LANDING_UNIT_SHARED_CHILDREN);
 
   const readSlotRepositories = Effect.fn("RepoConcurrencyAdmission.readSlotRepositories")(
-    function* (wakeThreadId: ThreadId | undefined) {
+    function* () {
       const openCommands = Option.isNone(projections)
         ? []
         : yield* fallbackOnNonInterrupt(projections.value.getOpenCommandTasks, () => []);
-      return MachinePlacement.makeSlotRepositoryResolver(
-        slotRepositoryDeps,
-        openCommands,
-        wakeThreadId,
-      );
+      return MachinePlacement.makeSlotRepositoryResolver(slotRepositoryDeps, openCommands);
     },
   );
 
@@ -646,7 +652,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     ) {
       return undefined;
     }
-    const repositories = yield* readSlotRepositories(undefined);
+    const repositories = yield* readSlotRepositories();
     if ((yield* repositories.groupOf(delegatingThreadId, thread)) !== targetGroup) return undefined;
     return (
       (yield* repositories.unitHead(delegatingThreadId, thread, getThread)) ?? delegatingThreadId
@@ -725,7 +731,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     const { identity, workspaceRoot } = yield* MachinePlacement.resolveSlotRepository(
       slotRepositoryDeps,
       input.projectId,
-      woken === null ? input.checkoutPath : woken.worktreePath,
+      woken === null ? input.checkoutPath : (woken.worktreePath ?? input.checkoutPath),
     );
     return identity === null
       ? { keys: [], group: undefined, workspaceRoot: "" }
@@ -838,7 +844,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     targetKeys: ReadonlyArray<string>,
     workspaceRoot: string,
     requestedCount: number,
-    wakeThreadId: ThreadId | undefined,
+    wake: MachinePlacement.SlotWake | undefined,
     scheduledPurpose: RepoConcurrencyCheckInput["scheduledPurpose"],
     senderThreadIds: RepoConcurrencyCheckInput["senderThreadIds"],
     linkedSenderDrains: boolean,
@@ -861,7 +867,8 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       projects,
       readRepositoryIdentity,
       worktreeCapacity,
-      wakeThreadId,
+      wakeThreadId: wake?.threadId,
+      wakeCheckoutPath: wake?.checkoutPath,
     }).pipe(
       Effect.provideService(HostProcess.Platform, platform),
       Effect.map(({ capacity, unitChildrenByHead, wakeSlots, wakeDrainsBuffer }) => {
@@ -973,7 +980,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       yield* journal.record({
         mode: enforce ? "enforce" : "shadow",
         repoKey: targetKeys[0],
-        wakeThreadId,
+        wakeThreadId: wake?.threadId,
         purpose: scheduledPurpose,
         occupied: local.occupied,
         budget,
@@ -1038,7 +1045,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       } satisfies RepoConcurrencyDecision;
     }
     if (enforce && unitLocal) {
-      const requested = wakeThreadId === undefined ? requestedCount : unitLocal.wakeSlots;
+      const requested = wake === undefined ? requestedCount : unitLocal.wakeSlots;
       const gateFailure = implementationGateFailure({
         occupied: unitLocal.occupied,
         limit: budget.limit,
@@ -1071,7 +1078,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     const breakdown = [local.entry, ...peerCounts.map((peer) => peer.entry)];
     const activeCount = breakdown.reduce((sum, entry) => sum + entry.count, 0);
     // A woken thread that joins a landing unit already counted here takes no new slot.
-    const slotsNeeded = wakeThreadId === undefined ? requestedCount : local.wakeSlots;
+    const slotsNeeded = wake === undefined ? requestedCount : local.wakeSlots;
     const answered = peerCounts.flatMap((peer) =>
       peer.answered === undefined ? [] : [peer.answered],
     );
@@ -1119,6 +1126,11 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       observedAtMs: yield* Clock.currentTimeMillis,
     } satisfies RepoConcurrencyDecision;
   });
+
+  const wakeOf = (input: RepoConcurrencyCheckInput): MachinePlacement.SlotWake | undefined =>
+    input.wakeThreadId === undefined
+      ? undefined
+      : { threadId: input.wakeThreadId, checkoutPath: input.checkoutPath };
 
   const exemptDecision = (requestedCount: number): RepoConcurrencyDecision => ({
     allowed: true,
@@ -1198,7 +1210,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       target.keys,
       target.workspaceRoot,
       requestedCount,
-      input.wakeThreadId,
+      wakeOf(input),
       input.scheduledPurpose,
       input.senderThreadIds,
       input.linkedSenderDrains === true,
@@ -1250,7 +1262,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
                     targetKeys,
                     workspaceRoot,
                     requestedCount,
-                    input.wakeThreadId,
+                    wakeOf(input),
                     input.scheduledPurpose,
                     input.senderThreadIds,
                     input.linkedSenderDrains === true,
@@ -1290,8 +1302,16 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     });
   });
 
+  const repositoryOf = Effect.fn("RepoConcurrencyAdmission.repositoryOf")(function* (
+    input: Pick<RepoConcurrencyCheckInput, "projectId" | "wakeThreadId" | "checkoutPath">,
+  ) {
+    const { group } = yield* resolveTarget(input);
+    return group ?? projectRepositoryKey(input.projectId);
+  });
+
   return RepoConcurrencyAdmission.of({
     check,
+    repositoryOf,
     withReservation,
     lastObservedFleetSeats: Effect.sync(() => lastFleetSeats),
     recentDecisions: journal.recent,
@@ -1337,9 +1357,12 @@ export const layerTest = (
       return { admitted: true, decision, value } satisfies RepoConcurrencyReservationResult<A>;
     });
 
+  const repositoryOf: RepoConcurrencyAdmission["Service"]["repositoryOf"] = (input) =>
+    Effect.succeed(projectRepositoryKey(input.projectId));
   if (typeof impl === "function") {
     return Layer.succeed(RepoConcurrencyAdmission, {
       check: honorExempt(impl),
+      repositoryOf,
       withReservation: defaultWithReservation(honorExempt(impl)),
     });
   }
@@ -1357,6 +1380,7 @@ export const layerTest = (
   );
   return Layer.succeed(RepoConcurrencyAdmission, {
     check,
+    repositoryOf: impl?.repositoryOf ?? repositoryOf,
     withReservation: impl?.withReservation ?? defaultWithReservation(check),
   });
 };

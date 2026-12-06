@@ -1929,6 +1929,22 @@ describe("RepoConcurrencyAdmission.withReservation", () => {
   );
 });
 
+/** Every thread works in its project's repository, as without checkout identities. */
+const projectSlotRepositories = MachinePlacement.makeSlotRepositoryResolver(
+  {
+    projects: {
+      getWithRepositoryIdentity: (projectId) =>
+        Effect.succeedSome(
+          makeProject(
+            projectId,
+            projectId === OTHER_PROJECT_ID ? OTHER_REPO_IDENTITY : REPO_IDENTITY,
+          ),
+        ),
+    },
+  },
+  [],
+);
+
 describe("RepoConcurrencyAdmission landing units", () => {
   const LAND = "node .github/scripts/landing-turn.cjs land";
 
@@ -2044,6 +2060,7 @@ describe("RepoConcurrencyAdmission landing units", () => {
               fixture.threads.get(childOfAChild)!,
               LAND,
               fixture.getThread,
+              projectSlotRepositories,
             ),
           );
           assert.isString(
@@ -2051,6 +2068,7 @@ describe("RepoConcurrencyAdmission landing units", () => {
               fixture.threads.get(childOfAChild)!,
               `node .github/scripts/landing-turn.cjs push ${"f".repeat(40)}`,
               fixture.getThread,
+              projectSlotRepositories,
             ),
           );
           assert.isString(
@@ -2058,6 +2076,7 @@ describe("RepoConcurrencyAdmission landing units", () => {
               fixture.threads.get(childOfAChild)!,
               `node ".github/scripts/landing-turn.cjs" "land-rebased" --base ${"a".repeat(40)} --head ${"b".repeat(40)}`,
               fixture.getThread,
+              projectSlotRepositories,
             ),
           );
           assert.isString(
@@ -2065,6 +2084,7 @@ describe("RepoConcurrencyAdmission landing units", () => {
               fixture.threads.get(childOfAChild)!,
               `${LAND}&&echo landed`,
               fixture.getThread,
+              projectSlotRepositories,
             ),
           );
           for (const split of [
@@ -2077,6 +2097,7 @@ describe("RepoConcurrencyAdmission landing units", () => {
                 fixture.threads.get(childOfAChild)!,
                 split,
                 fixture.getThread,
+                projectSlotRepositories,
               ),
             );
           }
@@ -2085,6 +2106,7 @@ describe("RepoConcurrencyAdmission landing units", () => {
               fixture.threads.get(a)!,
               LAND,
               fixture.getThread,
+              projectSlotRepositories,
             ),
           );
           assert.isUndefined(
@@ -2092,6 +2114,7 @@ describe("RepoConcurrencyAdmission landing units", () => {
               fixture.threads.get(childOfAChild)!,
               "git commit -m done",
               fixture.getThread,
+              projectSlotRepositories,
             ),
           );
           const fork = fixture.addThread("a-fork", { id: a, relationship: "fork" });
@@ -2100,6 +2123,7 @@ describe("RepoConcurrencyAdmission landing units", () => {
               fixture.threads.get(fork)!,
               LAND,
               fixture.getThread,
+              projectSlotRepositories,
             ),
           );
         }).pipe(Effect.provide(fullLayer));
@@ -2406,6 +2430,7 @@ describe("RepoConcurrencyAdmission landing units", () => {
             fixture.threads.get(orphan)!,
             LAND,
             fixture.getThread,
+            projectSlotRepositories,
           ),
         );
       }),
@@ -2482,6 +2507,36 @@ describe("RepoConcurrencyAdmission checks the repository the work runs in", () =
         return yield* admission.check({ projectId: TARGET_PROJECT_ID, wakeThreadId: wokenId });
       }).pipe(Effect.provide(layer));
       assert.isFalse(decision.allowed);
+    }),
+  );
+
+  it.effect("checks a chat at its project's root against the repository it is woken into", () =>
+    Effect.gen(function* () {
+      const busy = thread("other-busy", { projectId: OTHER_PROJECT_ID });
+      const [rootId, root] = thread("codeship-root-lands-other");
+      const wakeInto = (activeWorkspaces: ReadonlyArray<ActiveTurnWorkspace>) =>
+        Effect.gen(function* () {
+          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+          return yield* admission.check({
+            projectId: TARGET_PROJECT_ID,
+            wakeThreadId: rootId,
+            checkoutPath: "/wt/other-land",
+            scheduledPurpose: "drain",
+          });
+        }).pipe(
+          Effect.provide(
+            makeAdmissionLayer({
+              threads: new Map([busy, [rootId, root]]),
+              activeWorkspaces,
+              options: { limit: 1 },
+            }),
+          ),
+        );
+      const full = yield* wakeInto(turning([busy]));
+      const free = yield* wakeInto([]);
+      assert.isFalse(full.allowed);
+      assert.equal(full.repoKey, "github.com/gigazoro/other-repo");
+      assert.isTrue(free.allowed);
     }),
   );
 

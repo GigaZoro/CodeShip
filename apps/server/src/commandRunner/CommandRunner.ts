@@ -73,6 +73,8 @@ import * as ProcessRunner from "../processRunner.ts";
 import { explicitBareRepositoryEnv } from "../vcs/VcsProcess.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as MachinePlacement from "../peer/MachinePlacement.ts";
+import * as RepoConcurrencyAdmission from "../peer/RepoConcurrencyAdmission.ts";
+import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as CpuAdmission from "../resourceTelemetry/CpuAdmission.ts";
 import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
@@ -705,6 +707,15 @@ const make = Effect.gen(function* () {
   const threads = yield* ThreadManagement.ThreadManagementService;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const projects = yield* ProjectService.ProjectService;
+  const repoAdmission = yield* Effect.serviceOption(
+    RepoConcurrencyAdmission.RepoConcurrencyAdmission,
+  );
+  const slotRepositoryDeps: MachinePlacement.SlotRepositoryDeps = {
+    projects,
+    readRepositoryIdentity: Option.getOrUndefined(
+      yield* Effect.serviceOption(ProjectEnrichmentService.ProjectEnrichmentService),
+    )?.readRepositoryIdentity,
+  };
   const providerInstances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
   const processRunner = yield* ProcessRunner.ProcessRunner;
   const agentScope = yield* AgentScope;
@@ -2895,17 +2906,6 @@ const make = Effect.gen(function* () {
           "Commands require an active run owned by this MCP provider session.",
         );
       }
-      const landingRefusal = yield* MachinePlacement.landingTurnRefusal(
-        parent.thread,
-        input.command,
-        (threadId) =>
-          threads.getThreadRecords(threadId, []).pipe(
-            Effect.map((projection) => projection.thread),
-            Effect.orElseSucceed(() => null),
-          ),
-      );
-      if (landingRefusal !== undefined)
-        return yield* failure("landing_not_allowed", landingRefusal);
       if (isNonImplementationThread(parent.thread) && isLandingOrCheckCommand(input.command))
         return yield* failure(
           "passive_intent_cannot_land",
@@ -2924,6 +2924,7 @@ const make = Effect.gen(function* () {
         );
       }
       const cwd = base === undefined ? input.cwd! : path.resolve(base, input.cwd ?? ".");
+      const slotMove = yield* commandSlot(parent.thread, scope.thread.threadId, input.command, cwd);
       yield* admitWorkspaceProcess([base ?? cwd, cwd]);
       const isFolder = yield* fs.stat(cwd).pipe(
         Effect.map((info) => info.type === "Directory"),
@@ -2989,7 +2990,7 @@ const make = Effect.gen(function* () {
       // admission permit keeps it from overtaking a command queued meanwhile, or starting as
       // memory runs short. The launch runs after both the permit and the lock, so a slow launcher
       // holds back no retry or other command, and a cancel can close its gate.
-      return yield* Effect.uninterruptible(
+      const start = Effect.uninterruptible(
         Effect.gen(function* () {
           const admitted = yield* admission.withPermits(1)(
             Effect.gen(function* () {
@@ -3190,9 +3191,55 @@ const make = Effect.gen(function* () {
           return result(admitted.taskId);
         }),
       );
+      if (slotMove === undefined || Option.isNone(repoAdmission)) return yield* start;
+      // The chat moves a slot it already holds, so only room for it is checked, not the gates.
+      const moved = yield* repoAdmission.value.withReservation(
+        {
+          projectId: parent.thread.projectId,
+          wakeThreadId: scope.thread.threadId,
+          checkoutPath: slotMove,
+          scheduledPurpose: "drain",
+        },
+        () => start,
+      );
+      if (!moved.admitted)
+        return yield* RepoConcurrencyAdmission.formatRepoConcurrencyFailure(moved.decision);
+      return moved.value;
     }),
     Effect.scoped,
   );
+
+  /**
+   * Refuses a landing that belongs to the unit of another chat working in the same repository.
+   * Returns the checkout a chat at its project's root moves its repository slot to, when this
+   * command runs in another repository than the one it counts under.
+   */
+  const commandSlot = Effect.fn("CommandRunner.commandSlot")(function* (
+    thread: MachinePlacement.SlotThread,
+    threadId: ThreadId,
+    command: string,
+    cwd: string,
+  ) {
+    // A worktree's slot stays in its repository; only its landing needs the unit check.
+    if (thread.worktreePath != null && !isLandingOrCheckCommand(command)) return undefined;
+    const repositories = MachinePlacement.commandSlotRepositories(
+      slotRepositoryDeps,
+      yield* projections.getOpenCommandTasks.pipe(Effect.orElseSucceed(() => [])),
+      { parentThreadId: threadId, command, cwd },
+    );
+    const refusal = yield* MachinePlacement.landingTurnRefusal(
+      thread,
+      command,
+      (parentId) =>
+        threads.getThreadRecords(parentId, []).pipe(
+          Effect.map((projection) => projection.thread),
+          Effect.orElseSucceed(() => null),
+        ),
+      repositories.withCommand,
+    );
+    if (refusal !== undefined) return yield* failure("landing_not_allowed", refusal);
+    return yield* MachinePlacement.commandSlotMove(thread, { command, cwd }, repositories);
+  });
 
   /** The gate proves non-execution; unreadable evidence proves nothing. */
   const recoverPid = Effect.fn("CommandRunner.recoverPid")(
