@@ -365,7 +365,8 @@ function MonitoringOverview({
   );
   if (overview.isLoading) {
     return (
-      <div className="flex flex-col gap-4">
+      // The same frame as the loaded overview, so its live region survives loading.
+      <div className="flex flex-col">
         <MonitoringEnvironmentNotices>{missingNotices}</MonitoringEnvironmentNotices>
         <div className="flex flex-col gap-4" aria-busy>
           <Skeleton className="h-20 w-full" />
@@ -386,9 +387,9 @@ function MonitoringOverview({
   const unanalyzed = unanalyzedCounts(overview.unanalyzed, filters.project);
 
   return (
-    <div className="flex flex-col gap-8">
-      <div className="flex flex-col">
-        <MonitoringEnvironmentNotices>{missingNotices}</MonitoringEnvironmentNotices>
+    <div className="flex flex-col">
+      <MonitoringEnvironmentNotices>{missingNotices}</MonitoringEnvironmentNotices>
+      <div className="flex flex-col gap-8">
         <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
           <MonitoringFilters
             overview={overview}
@@ -398,154 +399,156 @@ function MonitoringOverview({
           />
           <MonitoringAnalysisNotes stale={overview.stale ?? false} {...unanalyzed} />
         </div>
-      </div>
 
-      {scoped.length === 0 && overview.complete ? (
-        <Empty>
-          <EmptyHeader>
-            <EmptyTitle>
-              {filtered ? t("No chats match these filters") : t("No analyzed chats in this period")}
-            </EmptyTitle>
-            <EmptyDescription>
-              {filtered
-                ? t("Clear a filter or choose a longer period.")
-                : t("Chats show up here once they settle and have been analyzed.")}
-            </EmptyDescription>
-          </EmptyHeader>
-        </Empty>
-      ) : (
-        <>
-          <dl className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
-            <MonitoringKpi label={t("Chats settled")} value={String(totals.chats)} />
-            <MonitoringKpi
-              label={t("Median lifetime")}
-              value={formatDuration(totals.medianLifetimeMs)}
-            />
-            <MonitoringKpi
-              label={t("Median active time")}
-              value={formatDuration(totals.medianActiveMs)}
-            />
-            <MonitoringKpi
-              label={t("Agents working")}
-              value={formatPercent(totals.workingShare, 0)}
-              hint={t("{share} waiting", { share: formatPercent(1 - totals.workingShare, 0) })}
-            />
-            <MonitoringKpi
-              label={t("Cost")}
-              value={formatUsd(totals.costUsd)}
-              hint={
-                totals.unpricedTurns > 0
-                  ? tn(totals.unpricedTurns, "{count} turn unpriced", "{count} turns unpriced")
-                  : undefined
-              }
-            />
-            <MonitoringKpi
-              label={t("Cache reuse")}
-              value={totals.cacheReuse === null ? "-" : formatPercent(totals.cacheReuse, 0)}
-              hint={t("{failed} of {runs} runs failed", {
-                failed: totals.failedRuns,
-                runs: totals.runs,
-              })}
-            />
-          </dl>
-
-          <div className="grid gap-8 xl:grid-cols-[minmax(0,2fr)_minmax(0,3fr)] xl:items-start xl:gap-6">
-            <MonitoringSection
-              title={t("Weak points")}
-              description={t("Choose one to list only the chats it hit.")}
-            >
-              <MonitoringFindingRanking
-                ranks={ranks}
-                groups={scoped}
-                scope={retained ? null : requests.scope}
-                activeCode={filters.finding}
-                onSelect={(finding) => onFiltersChange({ ...filters, finding })}
+        {scoped.length === 0 && overview.complete ? (
+          <Empty>
+            <EmptyHeader>
+              <EmptyTitle>
+                {filtered
+                  ? t("No chats match these filters")
+                  : t("No analyzed chats in this period")}
+              </EmptyTitle>
+              <EmptyDescription>
+                {filtered
+                  ? t("Clear a filter or choose a longer period.")
+                  : t("Chats show up here once they settle and have been analyzed.")}
+              </EmptyDescription>
+            </EmptyHeader>
+          </Empty>
+        ) : (
+          <>
+            <dl className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
+              <MonitoringKpi label={t("Chats settled")} value={String(totals.chats)} />
+              <MonitoringKpi
+                label={t("Median lifetime")}
+                value={formatDuration(totals.medianLifetimeMs)}
               />
-            </MonitoringSection>
+              <MonitoringKpi
+                label={t("Median active time")}
+                value={formatDuration(totals.medianActiveMs)}
+              />
+              <MonitoringKpi
+                label={t("Agents working")}
+                value={formatPercent(totals.workingShare, 0)}
+                hint={t("{share} waiting", { share: formatPercent(1 - totals.workingShare, 0) })}
+              />
+              <MonitoringKpi
+                label={t("Cost")}
+                value={formatUsd(totals.costUsd)}
+                hint={
+                  totals.unpricedTurns > 0
+                    ? tn(totals.unpricedTurns, "{count} turn unpriced", "{count} turns unpriced")
+                    : undefined
+                }
+              />
+              <MonitoringKpi
+                label={t("Cache reuse")}
+                value={totals.cacheReuse === null ? "-" : formatPercent(totals.cacheReuse, 0)}
+                hint={t("{failed} of {runs} runs failed", {
+                  failed: totals.failedRuns,
+                  runs: totals.runs,
+                })}
+              />
+            </dl>
 
-            <MonitoringSection
-              title={t("Chats")}
-              // The pull keeps the button from pushing this heading below its neighbor's.
-              aside={
-                <ReservedControl className="-my-1" shown={filters.finding !== null}>
-                  <Button
-                    size="xs"
-                    variant="outline"
-                    onClick={() => onFiltersChange({ ...filters, finding: null })}
-                  >
-                    <XIcon aria-hidden />
-                    {t("Clear weak point filter")}
-                  </Button>
-                </ReservedControl>
-              }
-            >
-              <MonitoringChatListQuery
-                request={requests.list}
-                onOrderChange={onListOrderChange}
+            <div className="grid gap-8 xl:grid-cols-[minmax(0,2fr)_minmax(0,3fr)] xl:items-start xl:gap-6">
+              <MonitoringSection
+                title={t("Weak points")}
+                description={t("Choose one to list only the chats it hit.")}
+              >
+                <MonitoringFindingRanking
+                  ranks={ranks}
+                  groups={scoped}
+                  scope={retained ? null : requests.scope}
+                  activeCode={filters.finding}
+                  onSelect={(finding) => onFiltersChange({ ...filters, finding })}
+                />
+              </MonitoringSection>
+
+              <MonitoringSection
+                title={t("Chats")}
+                // The pull keeps the button from pushing this heading below its neighbor's.
+                aside={
+                  <ReservedControl className="-my-1" shown={filters.finding !== null}>
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      onClick={() => onFiltersChange({ ...filters, finding: null })}
+                    >
+                      <XIcon aria-hidden />
+                      {t("Clear weak point filter")}
+                    </Button>
+                  </ReservedControl>
+                }
+              >
+                <MonitoringChatListQuery
+                  request={requests.list}
+                  onOrderChange={onListOrderChange}
+                  onRetry={onRetry}
+                  refreshing={refreshing}
+                  projectTitleOf={projectTitleOf}
+                />
+              </MonitoringSection>
+            </div>
+
+            <MonitoringSection title={t("Outliers")}>
+              <MonitoringOutliers
+                requests={requests.outliers}
                 onRetry={onRetry}
                 refreshing={refreshing}
                 projectTitleOf={projectTitleOf}
               />
             </MonitoringSection>
-          </div>
 
-          <MonitoringSection title={t("Outliers")}>
-            <MonitoringOutliers
-              requests={requests.outliers}
-              onRetry={onRetry}
-              refreshing={refreshing}
-              projectTitleOf={projectTitleOf}
-            />
-          </MonitoringSection>
+            <div className="flex flex-col gap-4">
+              <CollapsibleMonitoringSection
+                id="time"
+                title={t("Where the time goes")}
+                description={t(
+                  "Every chat's lifetime, from creation to settling, split by what it waited on.",
+                )}
+              >
+                <MonitoringTimeBar buckets={buckets} />
+              </CollapsibleMonitoringSection>
 
-          <div className="flex flex-col gap-4">
-            <CollapsibleMonitoringSection
-              id="time"
-              title={t("Where the time goes")}
-              description={t(
-                "Every chat's lifetime, from creation to settling, split by what it waited on.",
-              )}
-            >
-              <MonitoringTimeBar buckets={buckets} />
-            </CollapsibleMonitoringSection>
+              <CollapsibleMonitoringSection
+                id="steps"
+                title={t("Steps")}
+                description={t("Shell commands by what they were for.")}
+              >
+                <MonitoringPhaseTable phases={phases} />
+              </CollapsibleMonitoringSection>
 
-            <CollapsibleMonitoringSection
-              id="steps"
-              title={t("Steps")}
-              description={t("Shell commands by what they were for.")}
-            >
-              <MonitoringPhaseTable phases={phases} />
-            </CollapsibleMonitoringSection>
+              <CollapsibleMonitoringSection id="trend" title={t("Daily trend")}>
+                <MonitoringTrendChart points={trend} />
+              </CollapsibleMonitoringSection>
 
-            <CollapsibleMonitoringSection id="trend" title={t("Daily trend")}>
-              <MonitoringTrendChart points={trend} />
-            </CollapsibleMonitoringSection>
-
-            <CollapsibleMonitoringSection id="breakdowns" title={t("Breakdowns")}>
-              <div className="flex flex-col gap-6">
-                <MonitoringBreakdownTable
-                  caption={t("By project")}
-                  dimension={t("Project")}
-                  rows={breakdownByProject(scoped)}
-                  labelOf={projectTitleOfKey}
-                />
-                <MonitoringBreakdownTable
-                  caption={t("By kind")}
-                  dimension={t("Kind")}
-                  rows={breakdownByKind(scoped)}
-                  labelOf={(key) => t(KIND_LABEL[key as MonitoringThreadKind])}
-                />
-                <MonitoringBreakdownTable
-                  caption={t("By model")}
-                  dimension={t("Model")}
-                  rows={breakdownByModel(scoped)}
-                  labelOf={(key) => (key === NO_MODEL ? t("No model") : key)}
-                />
-              </div>
-            </CollapsibleMonitoringSection>
-          </div>
-        </>
-      )}
+              <CollapsibleMonitoringSection id="breakdowns" title={t("Breakdowns")}>
+                <div className="flex flex-col gap-6">
+                  <MonitoringBreakdownTable
+                    caption={t("By project")}
+                    dimension={t("Project")}
+                    rows={breakdownByProject(scoped)}
+                    labelOf={projectTitleOfKey}
+                  />
+                  <MonitoringBreakdownTable
+                    caption={t("By kind")}
+                    dimension={t("Kind")}
+                    rows={breakdownByKind(scoped)}
+                    labelOf={(key) => t(KIND_LABEL[key as MonitoringThreadKind])}
+                  />
+                  <MonitoringBreakdownTable
+                    caption={t("By model")}
+                    dimension={t("Model")}
+                    rows={breakdownByModel(scoped)}
+                    labelOf={(key) => (key === NO_MODEL ? t("No model") : key)}
+                  />
+                </div>
+              </CollapsibleMonitoringSection>
+            </div>
+          </>
+        )}
+      </div>
     </div>
   );
 }

@@ -163,14 +163,17 @@ function seededOverview(
 }
 
 /** An environment whose Monitoring has one settled chat for each seeded weak point. */
-function seedMonitoring(unanalyzed: () => ReadonlyArray<MonitoringUnanalyzed> = () => []) {
+function seedMonitoring(
+  unanalyzed: () => ReadonlyArray<MonitoringUnanalyzed> = () => [],
+  answered: () => Promise<void> = () => Promise.resolve(),
+) {
   vi.setSystemTime(NOW);
   const environment = installFakeEnvironment(
     [{ id: ThreadId.make("monitored-retries"), title: "Chat with retries", runs: [], items: [] }],
     { monitoring: true },
   );
   const overview = answerRpc(WS_METHODS.monitoringOverview, () =>
-    Effect.succeed(seededOverview(unanalyzed())),
+    Effect.promise(() => answered().then(() => seededOverview(unanalyzed()))),
   );
   const chats = answerRpc(WS_METHODS.monitoringChats, (input: MonitoringChatsInput) => {
     const matching = SEEDED_FINDINGS.map(seededChat)
@@ -314,6 +317,50 @@ it("starts the filters under the header and keeps the overview still as analysis
   await expect.element(page.getByText("2 settled chats are still being analyzed.")).toBeVisible();
   await expect.element(page.getByText("1 chat could not be analyzed.")).toBeVisible();
   expect(kpis.element().getBoundingClientRect().top).toBe(kpisTop);
+});
+
+it("keeps the environment notices live region mounted from loading to the loaded overview", async () => {
+  await page.viewport(1280, 800);
+  let release!: () => void;
+  const answered = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  using _monitoring = seedMonitoring(undefined, () => answered);
+  // A period no other test opens, so no overview cached by an earlier test skips loading.
+  await using _app = await openApp("/monitoring?days=90");
+  const skeletons = await vi.waitFor(
+    () => {
+      const busy = document.querySelector("main div[aria-busy=true]");
+      if (!busy) throw new Error("Monitoring is not loading yet");
+      return busy;
+    },
+    // The app boots before Monitoring asks for its overview.
+    { timeout: 10_000 },
+  );
+  // A region mounted already holding a notice is not announced, so it must outlive loading.
+  const region = skeletons.previousElementSibling!;
+  expect(region.getAttribute("role")).toBe("status");
+
+  release();
+
+  await expect.element(page.getByText("Chats settled")).toBeVisible();
+  expect(region.isConnected).toBe(true);
+  expect(
+    region.nextElementSibling!.contains(page.getByRole("combobox", { name: "Project" }).element()),
+  ).toBe(true);
+});
+
+it("keeps analysis notes on a 390 wide window without scrolling sideways", async () => {
+  await page.viewport(390, 800);
+  using _monitoring = seedMonitoring(() => [{ projectId: PROJECT_ID, pending: 2, failed: 1 }]);
+  await using _app = await openApp("/monitoring");
+  const note = page.getByText("2 settled chats are still being analyzed.");
+  await expect.element(note).toBeInViewport({ ratio: 1 });
+  await expect
+    .element(page.getByText("1 chat could not be analyzed."))
+    .toBeInViewport({ ratio: 1 });
+  const main = page.getByRole("main").element();
+  expect(main.scrollWidth).toBeLessThanOrEqual(main.clientWidth);
 });
 
 it("keeps the period and weak point on the way to a chat and back", async () => {
