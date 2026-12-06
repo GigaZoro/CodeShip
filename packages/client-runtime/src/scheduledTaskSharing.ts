@@ -715,8 +715,6 @@ export function groupSharedTasksAcrossMachines(
   };
 }
 
-export const groupSharedScheduledTasks = groupSharedTasksAcrossMachines;
-
 export interface ScheduledTaskRunOnMachine {
   readonly environmentId: EnvironmentId;
   readonly run: ScheduledTaskRunRecord;

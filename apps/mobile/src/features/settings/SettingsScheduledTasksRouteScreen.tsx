@@ -110,7 +110,7 @@ import { ThemedSwitch } from "../../components/ui/ThemedSwitch";
 import {
   describeOneMachineLinkWarning,
   effectiveOneMachineOrder,
-  groupSharedScheduledTasks,
+  groupSharedTasksAcrossMachines,
   newestProjectMachineOrder,
   oneMachineLinkWarnings,
   seedMachineOrder,
@@ -682,7 +682,7 @@ function ScheduledTasksContent(props: { readonly workspace?: boolean }) {
   const lists = useAtomValue(
     scheduledTaskListsAtom(visibleEnvironments.map((entry) => entry.environmentId).join("\n")),
   );
-  const { shared: sharedGroups } = groupSharedScheduledTasks(
+  const { shared: sharedGroups } = groupSharedTasksAcrossMachines(
     lists.map(({ environmentId, tasks }) => {
       const projectIds = projectIdsFor(environmentId);
       return {

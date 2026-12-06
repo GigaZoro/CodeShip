@@ -16,7 +16,7 @@ import {
   scheduledTaskStatsRange,
   summarizeScheduledTaskGroup,
 } from "./scheduledTaskGroups.ts";
-import { groupSharedScheduledTasks } from "./scheduledTaskSharing.ts";
+import { groupSharedTasksAcrossMachines } from "./scheduledTaskSharing.ts";
 
 const A = EnvironmentId.make("env-a");
 const B = EnvironmentId.make("env-b");
@@ -113,7 +113,7 @@ describe("scheduledTaskGroupCopy", () => {
     } as unknown as ScheduledTask,
   });
   const groupCopyOf = (copies: ReadonlyArray<ReturnType<typeof copy>>) => {
-    const [shared] = groupSharedScheduledTasks(
+    const [shared] = groupSharedTasksAcrossMachines(
       copies.map(({ environmentId, task }) => ({ environmentId, tasks: [task] })),
     ).shared;
     if (shared === undefined) throw new Error("expected one shared task");
