@@ -1,0 +1,221 @@
+diff --git a/apps/web/src/components/WorkspacePageHeader.tsx b/apps/web/src/components/WorkspacePageHeader.tsx
+--- a/apps/web/src/components/WorkspacePageHeader.tsx
++++ b/apps/web/src/components/WorkspacePageHeader.tsx
+@@ -1,12 +1,14 @@
+ import type { ComponentPropsWithoutRef } from "react";
+ 
+ import { cn } from "../lib/utils";
++import { RailGroupTabs } from "./sidebar/RailGroupTabs";
+ import { COLLAPSED_SIDEBAR_TITLEBAR_INSET_CLASS } from "../workspaceTitlebar";
+ 
+ export function WorkspacePageHeader({
+   electron = false,
+   reserveNativeControls = electron,
+   className,
++  children,
+   ...props
+ }: ComponentPropsWithoutRef<"header"> & {
+   readonly electron?: boolean;
+@@ -22,6 +24,9 @@ export function WorkspacePageHeader({
+         className,
+       )}
+       {...props}
+-    />
++    >
++      {children}
++      <RailGroupTabs />
++    </header>
+   );
+ }
+diff --git a/apps/web/src/components/sidebar/RailGroupTabs.tsx b/apps/web/src/components/sidebar/RailGroupTabs.tsx
+new file mode 100644
+--- /dev/null
++++ b/apps/web/src/components/sidebar/RailGroupTabs.tsx
+@@ -0,0 +1,99 @@
++import { useLocation, useNavigate } from "@tanstack/react-router";
++
++import { isElectron } from "../../env";
++import { usePullRequestsSupported } from "../../state/environments";
++import { cn } from "../../lib/utils";
++import { readPullRequestListPreferences } from "../pullRequest/pullRequestListPreferences";
++import {
++  railGroupOfPath,
++  railGroupPageOfPath,
++  railGroupPages,
++  type RailGroup,
++  type RailGroupPage,
++} from "./mainAppLocation";
++
++import { t } from "~/i18n";
++
++function railGroupPageLabel(page: RailGroupPage): string {
++  switch (page) {
++    case "manual-steps":
++      return t("Manual steps");
++    case "pull-requests":
++      return t("Pull requests");
++    case "scheduled-tasks":
++      return t("Scheduled tasks");
++    case "artifacts":
++      return t("Artifacts");
++    case "extensions":
++      return t("Extensions");
++    case "thread-page":
++      return "ThreadPage";
++    case "monitoring":
++      return t("Monitoring");
++    case "machines":
++      return t("Machines");
++  }
++}
++
++function railGroupLabel(group: RailGroup): string {
++  return group === "work" ? t("Work") : t("Fleet");
++}
++
++/** The pages a group offers on this client. */
++export function useRailGroupPages(group: RailGroup) {
++  const pullRequests = usePullRequestsSupported();
++  return railGroupPages(group, { pullRequests, threadPage: isElectron });
++}
++
++export function useNavigateToRailPage() {
++  const navigate = useNavigate();
++  return (page: RailGroupPage) => {
++    if (page === "pull-requests") {
++      return navigate({ to: "/pull-requests", search: readPullRequestListPreferences() });
++    }
++    return navigate({ to: `/${page}` });
++  };
++}
++
++/**
++ * Switches between the pages of the rail group the current page belongs to. Page headers render it;
++ * it is empty on every other page. Clicks count under the nav rail so usage counters keep covering
++ * these destinations.
++ */
++export function RailGroupTabs() {
++  const group = useLocation({ select: (location) => railGroupOfPath(location.pathname) });
++  const current = useLocation({
++    select: (location) => {
++      const owner = railGroupOfPath(location.pathname);
++      return owner ? railGroupPageOfPath(owner, location.pathname) : null;
++    },
++  });
++  const pages = useRailGroupPages(group ?? "work");
++  const navigateToPage = useNavigateToRailPage();
++  if (group === null || pages.length < 2) return null;
++  return (
++    <nav
++      aria-label={t("{group} pages", { group: railGroupLabel(group) })}
++      data-ui-usage-area="nav-rail"
++      className="ml-auto flex min-w-0 shrink items-center gap-0.5 overflow-x-auto"
++    >
++      {pages.map((page) => (
++        <button
++          key={page}
++          type="button"
++          data-ui-usage={page}
++          aria-current={page === current ? "page" : undefined}
++          onClick={() => void navigateToPage(page)}
++          className={cn(
++            "shrink-0 rounded-md px-2 py-1 text-xs whitespace-nowrap outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
++            page === current
++              ? "bg-accent font-medium text-foreground"
++              : "text-muted-foreground hover:bg-accent/50 hover:text-foreground",
++          )}
++        >
++          {railGroupPageLabel(page)}
++        </button>
++      ))}
++    </nav>
++  );
++}
+diff --git a/apps/web/src/components/sidebar/mainAppLocation.ts b/apps/web/src/components/sidebar/mainAppLocation.ts
+--- a/apps/web/src/components/sidebar/mainAppLocation.ts
++++ b/apps/web/src/components/sidebar/mainAppLocation.ts
+@@ -4,25 +4,74 @@ import { useLocation, useNavigate, useRouter, type AnyRouter } from "@tanstack/r
+ import { GUEST_PAGE_PATH } from "../../guestPage";
+ import { withoutAssistantCitationHash } from "../../lib/assistantCitationNavigation";
+ 
+-/** Every place the nav rail can link to; uiSlotLimits.test.ts caps how many there are. */
++/**
++ * Every place the nav rail links to; uiSlotLimits.test.ts caps how many there are. Work and Fleet
++ * open grouped pages that switch between their members with tabs (RAIL_GROUP_PAGES).
++ */
+ export const SIDEBAR_NAV_DESTINATIONS = [
+   "threads",
+   "projects",
+-  "pull-requests",
+-  "artifacts",
+-  "extensions",
+-  "scheduled-tasks",
+-  "thread-page",
+-  "manual-steps",
+-  "machines",
++  "work",
++  "fleet",
+   "usage",
+-  "monitoring",
+   "settings",
+ ] as const;
+ 
+ export type SidebarNavDestination = (typeof SIDEBAR_NAV_DESTINATIONS)[number];
+ 
+-export function isSettingsPage(pathname: string) {
++export type RailGroup = Extract<SidebarNavDestination, "work" | "fleet">;
++
++/**
++ * The pages behind each grouped rail destination, in tab order, each served at "/<page>". Opening
++ * the group lands on its first available page, so the page people act on most comes first.
++ */
++export const RAIL_GROUP_PAGES = {
++  work: [
++    "manual-steps",
++    "pull-requests",
++    "scheduled-tasks",
++    "artifacts",
++    "extensions",
++    "thread-page",
++  ],
++  fleet: ["monitoring", "machines"],
++} as const satisfies Record<RailGroup, ReadonlyArray<string>>;
++
++export type RailGroupPage = (typeof RAIL_GROUP_PAGES)[RailGroup][number];
++
++export const RAIL_GROUPS = Object.keys(RAIL_GROUP_PAGES) as ReadonlyArray<RailGroup>;
++
++/** Pages a group leaves out where they cannot work: pull requests need a forge, ThreadPage needs desktop. */
++export function railGroupPages(
++  group: RailGroup,
++  available: { readonly pullRequests: boolean; readonly threadPage: boolean },
++): ReadonlyArray<RailGroupPage> {
++  return RAIL_GROUP_PAGES[group].filter(
++    (page) =>
++      (page !== "pull-requests" || available.pullRequests) &&
++      (page !== "thread-page" || available.threadPage),
++  );
++}
++
++export function railGroupOfPath(pathname: string): RailGroup | null {
++  return RAIL_GROUPS.find((group) => railGroupPageOfPath(group, pathname) !== null) ?? null;
++}
++
++export function railGroupPageOfPath(group: RailGroup, pathname: string): RailGroupPage | null {
++  return RAIL_GROUP_PAGES[group].find((page) => pathname === `/${page}`) ?? null;
++}
++
++/** The rail destination a location highlights; Archived and other section pages highlight none. */
++export function resolveRailDestination(pathname: string): SidebarNavDestination | null {
++  if (pathname === "/projects") return "projects";
++  if (pathname === "/usage") return "usage";
++  const group = railGroupOfPath(pathname);
++  if (group) return group;
++  if (isSettingsPage(pathname)) return "settings";
++  return isSidebarSectionPage(pathname) ? null : "threads";
++}
++
++function isSettingsPage(pathname: string) {
+   return pathname === "/settings" || pathname.startsWith("/settings/");
+ }
+ 

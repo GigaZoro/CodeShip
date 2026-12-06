@@ -116,13 +116,8 @@ import { ThemeToolkit } from "../../apps/server/src/mcp/toolkits/theme/tools.ts"
 import { ThreadToolkit } from "../../apps/server/src/mcp/toolkits/thread/tools.ts";
 import { WorktreeToolkit } from "../../apps/server/src/mcp/toolkits/worktree/tools.ts";
 import * as ClaudeAdapter from "../../apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts";
-import {
-  openAiConnection,
-  publicResponsesRequest,
-  readCodexConnection,
-  selectEvalProvider,
-  type OpenAiConnection,
-} from "./providers.ts";
+import { publicResponsesRequest, readCodexConnection, selectEvalProvider } from "./providers.ts";
+import { openAiConnection, type OpenAiConnection } from "../shared/openAiConnection.ts";
 import { proxyConfig } from "../shared/proxy.ts";
 import { changeRequestsCreatedBy } from "../../apps/server/src/orchestration-v2/PullRequestSyncReactor.ts";
 import { AGENT_SHELL_TOOLS, DeviceExpect, gradeDevice } from "./device-grading.ts";

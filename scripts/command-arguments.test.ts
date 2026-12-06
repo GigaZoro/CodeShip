@@ -346,6 +346,8 @@ const EXEMPT: Readonly<Record<string, string>> = {
   "../evals/thread-titles/run.ts": "uses parseCommandLine before invoking a model",
   "../evals/mcp-tool-use/run.ts": "uses parseCommandLine before invoking a model",
   "../evals/worker-routing/run.ts": "uses parseCommandLine before invoking a model",
+  "../evals/review-recall/run.ts": "uses parseCommandLine before invoking a model",
+  "../evals/review-recall/mine.ts": "uses parseCommandLine before running Git",
   "./lib/command-line.ts": "implements the shared parser and forwards its caller's config",
   "../apps/server/scripts/record-codex-app-server-replay-fixture.ts":
     "covered by the replay recorder parser tests",

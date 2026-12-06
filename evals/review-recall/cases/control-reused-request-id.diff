@@ -1,0 +1,144 @@
+diff --git a/apps/server/src/commandRunner/CommandRunner.ts b/apps/server/src/commandRunner/CommandRunner.ts
+--- a/apps/server/src/commandRunner/CommandRunner.ts
++++ b/apps/server/src/commandRunner/CommandRunner.ts
+@@ -7,6 +7,8 @@ import { admitWorkspaceProcess } from "../workspace/workspaceLease.ts";
+ 
+ import { CommandId, NodeId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+ import type { ModelSelection } from "@t3tools/contracts/modelSelection";
++import { clientRequestIdReusedMessage } from "../mcp/clientRequestReuse.ts";
++import type { OrchestrationV2TaskCommand } from "@t3tools/contracts/orchestrationV2";
+ import {
+   ORCHESTRATOR_MCP_COMMAND_DEFAULT_TIMEOUT_MINUTES,
+   ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
+@@ -2922,6 +2924,27 @@ const make = Effect.gen(function* () {
+         NodeCrypto.createHash("sha256").update(commandId).digest("hex").slice(0, 32),
+       );
+       const logPath = path.join(directory, LOG_FILE);
++      // A reused key names the first request's task, so a different command must not get it back.
++      const requireSameRequest = (
++        task: { readonly command?: OrchestrationV2TaskCommand | undefined } | undefined,
++      ) => {
++        const earlier = task?.command;
++        if (
++          earlier === undefined ||
++          (earlier.command === input.command &&
++            earlier.cwd === cwd &&
++            earlier.timeoutMinutes === timeoutMinutes)
++        )
++          return Effect.void;
++        return failure(
++          "invalid_request",
++          clientRequestIdReusedMessage(input.clientRequestId, {
++            what: "command",
++            text: `${earlier.command} in ${earlier.cwd}`,
++          }),
++        );
++      };
++      yield* requireSameRequest(parent.subagents.find((task) => task.command?.logPath === logPath));
+       const result = (taskId: NodeId): OrchestratorMcpRunCommandResult => ({
+         taskId,
+         // A queued command reads its agent's environment as it starts; the host's names it till then.
+@@ -2985,6 +3008,7 @@ const make = Effect.gen(function* () {
+                       (task) => task.command?.logPath === logPath,
+                     ))
+                   : undefined;
++              yield* requireSameRequest(prior);
+               const taskId =
+                 taskEvent?.event.type === "subagent.updated"
+                   ? taskEvent.event.payload.id
+diff --git a/apps/server/src/mcp/OrchestratorMcpService.ts b/apps/server/src/mcp/OrchestratorMcpService.ts
+--- a/apps/server/src/mcp/OrchestratorMcpService.ts
++++ b/apps/server/src/mcp/OrchestratorMcpService.ts
+@@ -262,6 +262,7 @@ import * as PeerLinks from "../peer/PeerLinks.ts";
+ import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
+ import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
+ import * as CommandRunner from "../commandRunner/CommandRunner.ts";
++import { clientRequestIdReusedMessage } from "./clientRequestReuse.ts";
+ import * as ReviewAssignmentRegistry from "./ReviewAssignmentRegistry.ts";
+ import {
+   RESTRICTED_REVIEW_DRIVERS,
+@@ -4832,6 +4833,15 @@ const make = Effect.gen(function* () {
+                 : { childThreadId: original.childThreadId },
+             requested: reviewAssignment,
+           });
++          // A task on a linked environment holds the prompt that box resolved, with its own role.
++          if (original.remoteChild === undefined && original.prompt !== taskPrompt(input))
++            return yield* failure(
++              "invalid_request",
++              clientRequestIdReusedMessage(input.clientRequestId ?? key, {
++                what: "task",
++                text: original.prompt,
++              }),
++            );
+         }
+         // A retained task without its receipt is still readable, but its creation cannot be safely dispatched again.
+         if (
+@@ -6494,6 +6504,16 @@ const make = Effect.gen(function* () {
+         requestKey: key,
+         operation: "thread-send",
+       });
++      const earlierMessage = (yield* threadManagement.hasReceipt(commandId))
++        ? (yield* threadManagement
++            .getMessagesById(input.threadId, [messageId])
++            .pipe(Effect.mapError(threadManagementFailure))).get(messageId)
++        : undefined;
++      if (earlierMessage !== undefined && earlierMessage.text !== input.message)
++        return yield* failure(
++          "invalid_request",
++          clientRequestIdReusedMessage(key, { what: "message", text: earlierMessage.text }),
++        );
+       const wakeInput = {
+         target,
+         senderThreadId: parent?.thread.id,
+diff --git a/apps/server/src/mcp/clientRequestReuse.ts b/apps/server/src/mcp/clientRequestReuse.ts
+new file mode 100644
+--- /dev/null
++++ b/apps/server/src/mcp/clientRequestReuse.ts
+@@ -0,0 +1,16 @@
++const EARLIER_PREVIEW_CHARS = 200;
++
++/**
++ * A reused clientRequestId replays the request it first named. When the new request asks for
++ * something else, answering with the earlier one's result looks like a start that never happened.
++ */
++export function clientRequestIdReusedMessage(
++  clientRequestId: string,
++  earlier: { readonly what: string; readonly text: string },
++): string {
++  const preview =
++    earlier.text.length > EARLIER_PREVIEW_CHARS
++      ? `${earlier.text.slice(0, EARLIER_PREVIEW_CHARS)}…`
++      : earlier.text;
++  return `clientRequestId-reused: ${clientRequestId} already names a different ${earlier.what} (${preview}); use a new clientRequestId. Nothing was started.`;
++}
+diff --git a/apps/server/src/mcp/toolkits/project/handlers.ts b/apps/server/src/mcp/toolkits/project/handlers.ts
+--- a/apps/server/src/mcp/toolkits/project/handlers.ts
++++ b/apps/server/src/mcp/toolkits/project/handlers.ts
+@@ -77,6 +77,7 @@ import * as McpInvocationContext from "../../McpInvocationContext.ts";
+ import * as McpToolAccess from "../../McpToolAccess.ts";
+ import * as OrchestrationMcp from "../../OrchestratorMcpService.ts";
+ import { assertSameLink } from "../../linkOrigin.ts";
++import { clientRequestIdReusedMessage } from "../../clientRequestReuse.ts";
+ import {
+   assertTargetWithinLimits,
+   type Caller,
+@@ -599,6 +600,19 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
+             : yield* context.threads.getThreadShell(threadId).pipe(Effect.mapError(unavailable));
+         const limits = { runtimeMode, interactionMode };
+         if (launched !== null) yield* checkKeyedLaunchTarget(context, limits, projectId, launched);
++        if (launched !== null && input.message !== undefined) {
++          const earlier = (yield* context.threads
++            .getMessagesById(threadId, [messageId])
++            .pipe(Effect.mapError(unavailable))).get(messageId);
++          if (earlier !== undefined && earlier.text !== input.message)
++            return yield* new OrchestratorMcpFailure({
++              code: "invalid_request",
++              message: clientRequestIdReusedMessage(input.clientRequestId ?? "", {
++                what: "launch",
++                text: earlier.text,
++              }),
++            });
++        }
+         if (launched === null && input.scopeKey !== undefined) {
+           const open = yield* context.threads
+             .getShellSnapshot({

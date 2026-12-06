@@ -1,0 +1,78 @@
+diff --git a/scripts/check-changed.ts b/scripts/check-changed.ts
+--- a/scripts/check-changed.ts
++++ b/scripts/check-changed.ts
+@@ -85,6 +85,7 @@ import {
+   countServerTestGroups,
+   gitEnvironment,
+   gitPaths,
++  hostUncachedTests,
+   installFingerprint,
+   isFileAt,
+   isReferenceRepoPath,
+@@ -1503,6 +1504,32 @@ export const uncachedTests = [
+   "scripts/lib/cached-tests.test.ts",
+ ];
+ 
++const REGULAR_GIT_FILE_MODES = new Set(["100644", "100755"]);
++
++/** Parses `git ls-tree -r -z` records into all listed paths and regular-file paths. */
++export const parseTreeEntries = (entries: ReadonlyArray<string>) => {
++  const files = new Set<string>();
++  const regularFiles = new Set<string>();
++  for (const entry of entries) {
++    const tab = entry.indexOf("\t");
++    if (tab === -1) continue;
++    const space = entry.indexOf(" ");
++    const mode = space === -1 || space > tab ? "" : entry.slice(0, space);
++    const file = entry.slice(tab + 1);
++    if (!file) continue;
++    files.add(file);
++    if (REGULAR_GIT_FILE_MODES.has(mode)) regularFiles.add(file);
++  }
++  return { files, regularFiles };
++};
++
++/** Entries from an uncached test list that are not regular files listed by Git and on disk. */
++export const invalidUncachedTests = (
++  entries: ReadonlyArray<string>,
++  regularFiles: ReadonlySet<string>,
++  isRegularFileOnDisk: (file: string) => boolean,
++) => entries.filter((file) => !regularFiles.has(file) && !isRegularFileOnDisk(file));
++
+ // Output is piped, so keep the colors a terminal would get, and only those: on Windows the color
+ // libraries color piped output too, and a test group that runs uncached logs those codes raw. Node
+ // ignores NO_COLOR, warning in every tool, while a FORCE_COLOR the check inherited is set.
+@@ -2262,7 +2289,9 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
+     return yield* recordPassForPush;
+   }
+   yield* Console.log(`check:changed: ${files.length} files since ${base.slice(0, 12)} (${ref})`);
+-  const workspaceFiles = new Set(yield* paths("ls-tree", "-r", "--name-only", tree));
++  const { files: workspaceFiles, regularFiles: regularWorkspaceFiles } = parseTreeEntries(
++    yield* paths("ls-tree", "-r", tree),
++  );
+   // Where core.ignoreCase is on for a disk that tells case apart, Git can record a name the disk
+   // does not hold, whose checks would then find nothing.
+   const requireOnDisk = Effect.fn("checkChanged.requireOnDisk")(function* (
+@@ -2284,6 +2313,22 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
+     );
+   });
+   yield* requireOnDisk(files);
++  const invalidUncached = yield* Effect.try({
++    try: () =>
++      invalidUncachedTests(
++        [...new Set([...uncachedTests, ...hostUncachedTests])],
++        regularWorkspaceFiles,
++        (file) => unlessAbsent(() => NodeFS.lstatSync(inRoot(file)))?.isFile() === true,
++      ),
++    catch: (cause) => `check:changed cannot read the working tree: ${String(cause)}`,
++  });
++  if (invalidUncached.length > 0) {
++    return yield* Effect.fail(
++      `check:changed: uncached test list names ${invalidUncached.join(", ")}, which is not a ` +
++        "regular file Git lists. Update uncachedTests in scripts/check-changed.ts or " +
++        "hostUncachedTests in scripts/lib/cached-tests.ts when a listed test is renamed or removed.",
++    );
++  }
+ 
+   const vp = (
+     args: ReadonlyArray<string>,

@@ -1,0 +1,117 @@
+diff --git a/apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts b/apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts
+--- a/apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts
++++ b/apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts
+@@ -9759,16 +9759,24 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
+             function* (unloadInput) {
+               const nativeThreadId = yield* getNativeThreadId(unloadInput.providerThread);
+               sessionApprovals.delete(nativeThreadId);
++              let release: Effect.Effect<void> = Effect.void;
+               // Archive also unloads, inline and without thread/closed; resumeNativeThread
+               // unarchives it on the next turn.
+               if (unloadInput.archive === true) {
+                 yield* client.request("thread/archive", { threadId: nativeThreadId });
+               } else {
+                 // A resume may already wait on the pending entry; replacing it would strand that wait.
+-                if (!threadClosings.has(nativeThreadId)) {
+-                  threadClosings.set(nativeThreadId, yield* Deferred.make<void>());
++                const closing =
++                  threadClosings.get(nativeThreadId) ?? (yield* Deferred.make<void>());
++                threadClosings.set(nativeThreadId, closing);
++                const { status } = yield* client.request("thread/unsubscribe", {
++                  threadId: nativeThreadId,
++                });
++                // Codex holds the thread's writer lock until thread/closed; the other
++                // answers mean this process had nothing to close.
++                if (unloadInput.awaitRelease === true && status === "unsubscribed") {
++                  release = Deferred.await(closing);
+                 }
+-                yield* client.request("thread/unsubscribe", { threadId: nativeThreadId });
+               }
+               // No turn/completed arrives for an unloaded thread, so a Stop Codex never
+               // confirmed would otherwise keep its turn open for the life of the session.
+@@ -9787,6 +9795,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
+                   completedAt,
+                 });
+               }
++              yield* release;
+             },
+             (effect, unloadInput) =>
+               effect.pipe(
+diff --git a/apps/server/src/orchestration-v2/ProviderSessionManager.ts b/apps/server/src/orchestration-v2/ProviderSessionManager.ts
+--- a/apps/server/src/orchestration-v2/ProviderSessionManager.ts
++++ b/apps/server/src/orchestration-v2/ProviderSessionManager.ts
+@@ -4682,7 +4682,7 @@ export const layerWithOptions = (
+                 return [
+                   Option.none<{
+                     readonly entry: LiveSessionEntry;
+-                    readonly idleUnloadFibers: ReadonlyArray<Fiber.Fiber<void, never>>;
++                    readonly idleUnloads: ReadonlyArray<IdleThreadUnload>;
+                   }>(),
+                   current,
+                 ] as const;
+@@ -4704,11 +4704,11 @@ export const layerWithOptions = (
+                     })()
+                   : entry.mcpCredentialIdByThread;
+               const idleThreadUnloads = new Map(entry.idleThreadUnloads);
+-              const idleUnloadFibers: Array<Fiber.Fiber<void, never>> = [];
++              const idleUnloads: Array<IdleThreadUnload> = [];
+               for (const [providerThreadId, pending] of entry.idleThreadUnloads) {
+                 if (pending.threadId !== input.threadId) continue;
+                 idleThreadUnloads.delete(providerThreadId);
+-                if (pending.fiber !== null) idleUnloadFibers.push(pending.fiber);
++                idleUnloads.push(pending);
+               }
+               const updatedEntry = {
+                 ...entry,
+@@ -4723,15 +4723,27 @@ export const layerWithOptions = (
+               return [
+                 Option.some({
+                   entry: updatedEntry,
+-                  idleUnloadFibers,
++                  idleUnloads,
+                 }),
+                 updated,
+               ] as const;
+             });
+             if (Option.isSome(detachResult)) {
+-              yield* Effect.forEach(detachResult.value.idleUnloadFibers, cancelIdleFiber, {
++              const { idleUnloads } = detachResult.value;
++              yield* Effect.forEach(idleUnloads, ({ fiber }) => cancelIdleFiber(fiber), {
+                 discard: true,
+               });
++              // An account switch moves a provider thread to its new session before this
++              // detach runs, so also unload what this session recorded holding loaded.
++              // A thread left loaded keeps Codex's writer lock against the new account.
++              detachedProviderThreads = [
++                ...new Map(
++                  [
++                    ...detachedProviderThreads,
++                    ...idleUnloads.map(({ providerThread }) => providerThread),
++                  ].map((providerThread) => [providerThread.id, providerThread] as const),
++                ).values(),
++              ];
+             }
+             const detached = Option.map(detachResult, (result) => result.entry);
+             // Plain detaches preserve credentials held by live shared providers across workspace handoffs.
+@@ -4773,7 +4785,8 @@ export const layerWithOptions = (
+                     ) {
+                       return;
+                     }
+-                    yield* unloadThread({ providerThread }).pipe(
++                    // The thread's next turn may start on another process once this returns.
++                    yield* unloadThread({ providerThread, awaitRelease: true }).pipe(
+                       Effect.timeout(UNLOAD_THREAD_TIMEOUT_MS),
+                       Effect.catchCause((cause) =>
+                         Effect.logWarning("orchestration-v2.driver-session.detach-unload-failed", {
+diff --git a/packages/provider-core/src/server/ProviderAdapter.ts b/packages/provider-core/src/server/ProviderAdapter.ts
+--- a/packages/provider-core/src/server/ProviderAdapter.ts
++++ b/packages/provider-core/src/server/ProviderAdapter.ts
+@@ -1158,6 +1158,8 @@ export interface ProviderAdapterV2SessionRuntime {
+     readonly providerThread: OrchestrationV2ProviderThread;
+     /** Also hide it from the provider's own clients where it can; resuming it must restore it. */
+     readonly archive?: boolean;
++    /** Complete only once the process has let go of the thread, so another process can resume it. */
++    readonly awaitRelease?: boolean;
+   }) => Effect.Effect<void, ProviderAdapterV2Error>;
+   readonly respondToRuntimeRequest: (
+     input: ProviderAdapterV2RuntimeRequestResponseInput,

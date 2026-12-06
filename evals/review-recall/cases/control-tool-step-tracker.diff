@@ -1,0 +1,168 @@
+diff --git a/apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts b/apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts
+--- a/apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts
++++ b/apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts
+@@ -86,6 +86,7 @@ import {
+ } from "../../provider/codexUsageLimits.ts";
+ import { SKILL_MENTION_PATTERN } from "@t3tools/shared/composerInlineTokens";
+ import { AgentScope } from "@t3tools/shared/AgentScope";
++import { makeToolStepTracker, type ToolStepTracker } from "@t3tools/shared/ToolStepTracker";
+ import { CHATGPT_APP_CAP_CODE } from "@t3tools/shared/usageLimits";
+ import * as HostProcess from "@t3tools/shared/HostProcess";
+ import { endingWindowsTrees } from "@t3tools/shared/windowsProcessTree";
+@@ -762,6 +763,16 @@ function codexNativeItemRef(nativeItemId: string) {
+   };
+ }
+ 
++function providerStepIdFor(
++  context: Pick<ActiveCodexTurnContext, "toolSteps" | "providerTurnId">,
++  nativeItemId: string,
++  settled: boolean,
++): string {
++  const step = `${context.providerTurnId}:${context.toolSteps.stepFor(nativeItemId)}`;
++  if (settled) context.toolSteps.settle(nativeItemId);
++  return step;
++}
++
+ const codexReasoningPartKey = (
+   turnId: string,
+   nativeItemId: string,
+@@ -1752,6 +1763,8 @@ const isChatGptSharingLimit = (failure: OrchestrationV2ProviderFailure) =>
+   classifyCodexManagedError(failure.code)?.code === "subscription_sharing_usage_limit_exceeded";
+ 
+ interface ActiveCodexTurnContext extends CodexItemPositions {
++  /** Codex names no model step, so tool calls are grouped by settlement. */
++  readonly toolSteps: ToolStepTracker;
+   promptPending?: boolean;
+   hookStopReason?: string;
+   appliedServiceTier?: string;
+@@ -3449,6 +3462,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
+             subagent: null,
+             startedAt: input.startedAt,
+             itemPositions: new Map(),
++            toolSteps: makeToolStepTracker(),
+             nextItemOrdinal: firstCodexItemOrdinal(input.turnInput.providerTurnOrdinal),
+             fileChangeKindsByItem: new Map(),
+             messagePhases: new Map(),
+@@ -4153,6 +4167,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
+               subagent,
+               startedAt: turn.startedAt,
+               itemPositions: new Map(),
++              toolSteps: makeToolStepTracker(),
+               nextItemOrdinal: firstCodexItemOrdinal(providerTurnOrdinal),
+               fileChangeKindsByItem: new Map(),
+               messagePhases: new Map(),
+@@ -5113,6 +5128,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
+             startedAt,
+             completedAt,
+             updatedAt,
++            providerStepId: providerStepIdFor(context, item.id, status.completed),
+             type: "command_execution",
+             input: item.command,
+             ...(context.subagent === null && continuationRequests !== undefined
+@@ -5307,6 +5323,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
+               startedAt,
+               completedAt,
+               updatedAt,
++              providerStepId: providerStepIdFor(context, item.id, status.completed),
+               type: "dynamic_tool",
+               ...projection,
+             };
+@@ -8643,6 +8660,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
+             subagent: null,
+             startedAt: now,
+             itemPositions: new Map(),
++            toolSteps: makeToolStepTracker(),
+             nextItemOrdinal: firstCodexItemOrdinal(turnInput.providerTurnOrdinal),
+             fileChangeKindsByItem: new Map(),
+             messagePhases: new Map(),
+diff --git a/packages/provider-acp/src/server/adapter.ts b/packages/provider-acp/src/server/adapter.ts
+--- a/packages/provider-acp/src/server/adapter.ts
++++ b/packages/provider-acp/src/server/adapter.ts
+@@ -43,6 +43,7 @@ import {
+ import type { ThreadTokenUsageSnapshot, TurnTokenUsage } from "@t3tools/contracts/providerRuntime";
+ import { AgentScope, AgentScopeThreadId } from "@t3tools/shared/AgentScope";
+ import { parseGrepOutput } from "@t3tools/shared/grepOutput";
++import { makeToolStepTracker, type ToolStepTracker } from "@t3tools/shared/ToolStepTracker";
+ import * as HostProcess from "@t3tools/shared/HostProcess";
+ import { HTML_RENDER_TOOL_NAME } from "@t3tools/shared/htmlRender";
+ import { modelSelectionsEqual } from "@t3tools/shared/model";
+@@ -1854,6 +1855,8 @@ interface ActiveAcpTurn {
+   readonly stoppedToolCallIds: Set<string>;
+   readonly toolUpdatesSkipped: Map<string, number>;
+   readonly toolStartedAt: Map<string, DateTime.Utc>;
++  /** ACP names no model step, so tool calls are grouped by settlement. */
++  readonly toolSteps: ToolStepTracker;
+   readonly subagents: Map<string, ActiveAcpSubagent>;
+   readonly subagentsBySessionId: Map<string, ActiveAcpSubagent>;
+   readonly pendingSubagentNotifications: Map<string, Array<EffectAcpSchema.SessionNotification>>;
+@@ -5617,6 +5620,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
+             yield* closeTextStream(context, "reasoning");
+           yield* closeTextStream(context, "user");
+           const previous = context.tools.get(incoming.toolCallId);
++          const providerStepId = `${context.providerTurnId}:${context.toolSteps.stepFor(incoming.toolCallId)}`;
+           const merged = mergeToolCallState(previous, incoming);
+           const normalized = flavor.normalizeToolCall?.(merged) ?? merged;
+           const backgroundTaskId = flavor.extractBackgroundTaskId?.(normalized);
+@@ -5825,6 +5829,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
+               ? stoppedToolStatus(context, toolCall)
+               : undefined) ??
+             toolStatus(toolCall.status);
++          if (status === "completed" || status === "failed") {
++            context.toolSteps.settle(toolCall.toolCallId);
++          }
+           const now = yield* DateTime.now;
+           const nativeItemId = `${context.nativeThreadId}:tool:${toolCall.toolCallId}`;
+           const ordinal = yield* resolveItemOrdinal(context, nativeItemId);
+@@ -5876,6 +5883,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
+             startedAt,
+             completedAt,
+             updatedAt: now,
++            ...(toolCall.toolCallId.startsWith("acp-compaction:") ? {} : { providerStepId }),
+           } as const;
+           const rawInput = toolCall.data.rawInput;
+           const rawOutput = toolCall.data.rawOutput ?? toolCall.data.content;
+@@ -11164,6 +11172,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
+               stoppedToolCallIds: new Set(),
+               toolUpdatesSkipped: new Map(),
+               toolStartedAt: new Map(),
++              toolSteps: makeToolStepTracker(),
+               subagents: new Map(),
+               subagentsBySessionId: new Map(),
+               pendingSubagentNotifications: new Map(),
+diff --git a/packages/shared/src/ToolStepTracker.ts b/packages/shared/src/ToolStepTracker.ts
+new file mode 100644
+--- /dev/null
++++ b/packages/shared/src/ToolStepTracker.ts
+@@ -0,0 +1,32 @@
++/**
++ * Groups tool calls into model steps for providers that do not name them.
++ *
++ * A model sees tool results only once every call it issued has settled, so a call that starts
++ * while an earlier one is still open belongs to that step, and the first call after all have
++ * settled starts the next one.
++ */
++export interface ToolStepTracker {
++  /** The step of `callId`, assigned when the call is first seen. */
++  readonly stepFor: (callId: string) => string;
++  readonly settle: (callId: string) => void;
++}
++
++export function makeToolStepTracker(): ToolStepTracker {
++  const stepByCall = new Map<string, string>();
++  const open = new Set<string>();
++  let current = 0;
++  return {
++    stepFor: (callId) => {
++      const known = stepByCall.get(callId);
++      if (known !== undefined) return known;
++      if (open.size === 0) current += 1;
++      const step = `step:${current}`;
++      stepByCall.set(callId, step);
++      open.add(callId);
++      return step;
++    },
++    settle: (callId) => {
++      open.delete(callId);
++    },
++  };
++}

@@ -553,7 +553,15 @@ async function run(
     nativeDialect,
     repoHead: git(import.meta.dirname, ["rev-parse", "HEAD"]),
     runnerSha256: hash(
-      ["run.ts", "native.ts", "nativeAttempts.ts", "cases.ts", "accounting.ts"]
+      [
+        "run.ts",
+        "native.ts",
+        "nativeAttempts.ts",
+        "cases.ts",
+        "accounting.ts",
+        "../shared/codexSubscription.ts",
+        "../shared/openAiConnection.ts",
+      ]
         .map((file) => NodeFS.readFileSync(NodePath.join(import.meta.dirname, file), "utf8"))
         .join("\n"),
     ),
