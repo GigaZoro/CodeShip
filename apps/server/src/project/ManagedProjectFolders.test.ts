@@ -5,6 +5,7 @@ import { assert, it } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { linkDirectory } from "@t3tools/shared/testing/symlinks";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -369,7 +370,7 @@ it.effect("still knows No project when its folder is the target of a symlinked S
       const root = yield* requireRoot;
       const target = path.join(baseDir, "visible-chats");
       yield* fileSystem.makeDirectory(target);
-      yield* fileSystem.symlink(target, root);
+      yield* linkDirectory(target, root);
       const { projectId } = yield* scratch.ensureScratchProject;
       yield* projects.update({
         commandId: CommandId.make("command:point-at-target"),

@@ -13,7 +13,7 @@ import type { OrchestrationProjectShell } from "@t3tools/contracts/orchestration
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ServerSettings as ContractServerSettings } from "@t3tools/contracts/settings";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { linkDirectory, symlinksSupported } from "@t3tools/shared/testing/symlinks";
+import { linkDirectory } from "@t3tools/shared/testing/symlinks";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -1139,7 +1139,7 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
         const links = yield* makeTempDir("t3code-workspace-links-");
         const unknown = yield* makeTempDir("t3code-workspace-unknown-");
         yield* fileSystem.makeDirectory(path.join(configBaseDir, "state-repo"));
-        yield* fileSystem.symlink(path.join(configBaseDir, "state-repo"), path.join(links, "repo"));
+        yield* linkDirectory(path.join(configBaseDir, "state-repo"), path.join(links, "repo"));
         const hiddenCheckouts: Array<string> = [];
         for (const [main, config] of [
           [unknown, null],
@@ -1395,7 +1395,7 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
         const realBaseDir = yield* fileSystem.realPath(yield* makeTempDir("t3code-scanner-base-"));
         const linkParent = yield* makeTempDir("t3code-scanner-links-");
         const configBaseDir = path.join(linkParent, "t3-home");
-        yield* fileSystem.symlink(realBaseDir, configBaseDir);
+        yield* linkDirectory(realBaseDir, configBaseDir);
 
         const worktreeCwd = path.join(realBaseDir, "worktrees", "t3code", "wt-4");
         yield* fileSystem.makeDirectory(worktreeCwd, { recursive: true });
@@ -1423,9 +1423,9 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
         const realBaseDir = yield* fileSystem.realPath(yield* makeTempDir("t3code-scanner-base-"));
         const linkParent = yield* makeTempDir("t3code-scanner-links-");
         const configBaseDir = path.join(linkParent, "t3-home");
-        yield* fileSystem.symlink(realBaseDir, configBaseDir);
+        yield* linkDirectory(realBaseDir, configBaseDir);
         const projectLink = path.join(realBaseDir, "project-link");
-        yield* fileSystem.symlink(projectDir, projectLink);
+        yield* linkDirectory(projectDir, projectLink);
         yield* writeTranscript({
           filePath: path.join(claudeHomePath, "projects", "-slug", "a.jsonl"),
           contents: claudeSessionLine(projectLink),
@@ -2325,7 +2325,7 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
             realBaseDir = path.join(homeDir, "Downloads", "t3-data");
             yield* fileSystem.makeDirectory(realBaseDir, { recursive: true });
             configBaseDir = path.join(homeDir, "t3-link");
-            yield* fileSystem.symlink(realBaseDir, configBaseDir);
+            yield* linkDirectory(realBaseDir, configBaseDir);
           }
           const projectDir = path.join(homeDir, "code", "my-project");
           const sandboxDir = path.join(realBaseDir, "worktrees", "my-project", "wt-1");
@@ -3030,101 +3030,91 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
       }),
     );
 
-    for (const source of ["claudeAgent", "codex"] as const) {
-      for (const replacement of [
-        "same root",
-        "other root",
-        "symlink alias",
-        "other then same",
-      ] as const) {
-        it.effect.skipIf(replacement === "symlink alias" && !symlinksSupported)(
-          `rechecks ${source} snapshot cwd after replacement with ${replacement}`,
-          () =>
-            Effect.gen(function* () {
-              const path = yield* Path.Path;
-              const fileSystem = yield* FileSystem.FileSystem;
-              const nowMs = Date.parse("2026-08-24T12:00:00.000Z");
-              yield* TestClock.setTime(nowMs);
-              const fixture = yield* makeTempDir("t3code-replaced-cwd-");
-              const workspace = path.join(fixture, "original");
-              const otherWorkspace = path.join(fixture, "other");
-              const alias = path.join(fixture, "alias");
-              const claudeHomePath = path.join(fixture, "claude");
-              const codexHomePath = path.join(fixture, "codex");
-              yield* fileSystem.makeDirectory(workspace);
-              yield* fileSystem.makeDirectory(otherWorkspace);
-              if (replacement === "symlink alias") yield* fileSystem.symlink(workspace, alias);
-              const filePath =
-                source === "codex"
-                  ? path.join(
-                      codexHomePath,
-                      "sessions",
-                      "2026",
-                      "08",
-                      "24",
-                      "rollout-replaced.jsonl",
-                    )
-                  : path.join(claudeHomePath, "projects", "p", "replaced.jsonl");
-              const makeContents = (cwd: string, text: string, laterCwd?: string) =>
-                [
-                  ...(source === "codex"
-                    ? [
-                        { type: "session_meta", payload: { id: "replacement-session", cwd } },
-                        { type: "event_msg", payload: { type: "user_message", message: text } },
-                      ]
-                    : [
-                        {
-                          type: "user",
-                          cwd,
-                          sessionId: "replacement-session",
-                          message: { content: text },
-                        },
-                      ]),
-                  ...(laterCwd === undefined ? [] : [{ cwd: laterCwd }]),
-                ]
-                  .map((record) => encodeTranscriptRecord(record))
-                  .join("\n");
-              yield* writeTranscript({
-                filePath,
-                contents: makeContents(workspace, "Original prompt"),
-                mtimeMs: nowMs,
-              });
+    it.effect.each(
+      (["claudeAgent", "codex"] as const).flatMap((source) =>
+        (["same root", "other root", "symlink alias", "other then same"] as const).map(
+          (replacement) => ({ source, replacement }),
+        ),
+      ),
+    )(
+      "rechecks $source snapshot cwd after replacement with $replacement",
+      ({ source, replacement }) =>
+        Effect.gen(function* () {
+          const path = yield* Path.Path;
+          const fileSystem = yield* FileSystem.FileSystem;
+          const nowMs = Date.parse("2026-08-24T12:00:00.000Z");
+          yield* TestClock.setTime(nowMs);
+          const fixture = yield* makeTempDir("t3code-replaced-cwd-");
+          const workspace = path.join(fixture, "original");
+          const otherWorkspace = path.join(fixture, "other");
+          const alias = path.join(fixture, "alias");
+          const claudeHomePath = path.join(fixture, "claude");
+          const codexHomePath = path.join(fixture, "codex");
+          yield* fileSystem.makeDirectory(workspace);
+          yield* fileSystem.makeDirectory(otherWorkspace);
+          if (replacement === "symlink alias") yield* linkDirectory(workspace, alias);
+          const filePath =
+            source === "codex"
+              ? path.join(codexHomePath, "sessions", "2026", "08", "24", "rollout-replaced.jsonl")
+              : path.join(claudeHomePath, "projects", "p", "replaced.jsonl");
+          const makeContents = (cwd: string, text: string, laterCwd?: string) =>
+            [
+              ...(source === "codex"
+                ? [
+                    { type: "session_meta", payload: { id: "replacement-session", cwd } },
+                    { type: "event_msg", payload: { type: "user_message", message: text } },
+                  ]
+                : [
+                    {
+                      type: "user",
+                      cwd,
+                      sessionId: "replacement-session",
+                      message: { content: text },
+                    },
+                  ]),
+              ...(laterCwd === undefined ? [] : [{ cwd: laterCwd }]),
+            ]
+              .map((record) => encodeTranscriptRecord(record))
+              .join("\n");
+          yield* writeTranscript({
+            filePath,
+            contents: makeContents(workspace, "Original prompt"),
+            mtimeMs: nowMs,
+          });
 
-              yield* Effect.gen(function* () {
-                const scanner = yield* AgentSessionScanner.AgentSessionScanner;
-                const scan = yield* scanner.scan;
-                expect(scan.candidates.map((candidate) => candidate.path)).toEqual([workspace]);
-                const replacementCwd =
-                  replacement === "symlink alias"
-                    ? alias
-                    : replacement === "same root"
-                      ? workspace
-                      : otherWorkspace;
-                yield* fileSystem.remove(filePath);
-                yield* writeTranscript({
-                  filePath,
-                  contents: makeContents(
-                    replacementCwd,
-                    "Replacement prompt",
-                    replacement === "other then same" ? workspace : undefined,
-                  ),
-                  mtimeMs: nowMs,
-                });
-                const outcomes = yield* scanner.recentThreads(workspace).pipe(Stream.runCollect);
-                if (replacement === "same root" || replacement === "symlink alias") {
-                  expect(outcomes).toHaveLength(1);
-                  expect(outcomes[0]).toMatchObject({
-                    _tag: "Importable",
-                    thread: { messages: [{ text: "Replacement prompt" }] },
-                  });
-                } else {
-                  expect(outcomes).toEqual([{ _tag: "Skipped" }]);
-                }
-              }).pipe(Effect.provide(layerScannerTest({ claudeHomePath, codexHomePath })));
-            }),
-        );
-      }
-    }
+          yield* Effect.gen(function* () {
+            const scanner = yield* AgentSessionScanner.AgentSessionScanner;
+            const scan = yield* scanner.scan;
+            expect(scan.candidates.map((candidate) => candidate.path)).toEqual([workspace]);
+            const replacementCwd =
+              replacement === "symlink alias"
+                ? alias
+                : replacement === "same root"
+                  ? workspace
+                  : otherWorkspace;
+            yield* fileSystem.remove(filePath);
+            yield* writeTranscript({
+              filePath,
+              contents: makeContents(
+                replacementCwd,
+                "Replacement prompt",
+                replacement === "other then same" ? workspace : undefined,
+              ),
+              mtimeMs: nowMs,
+            });
+            const outcomes = yield* scanner.recentThreads(workspace).pipe(Stream.runCollect);
+            if (replacement === "same root" || replacement === "symlink alias") {
+              expect(outcomes).toHaveLength(1);
+              expect(outcomes[0]).toMatchObject({
+                _tag: "Importable",
+                thread: { messages: [{ text: "Replacement prompt" }] },
+              });
+            } else {
+              expect(outcomes).toEqual([{ _tag: "Skipped" }]);
+            }
+          }).pipe(Effect.provide(layerScannerTest({ claudeHomePath, codexHomePath })));
+        }),
+    );
 
     it.effect("checks file identity and provider before skipping completed history", () =>
       Effect.gen(function* () {
