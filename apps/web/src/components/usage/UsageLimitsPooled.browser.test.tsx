@@ -13,6 +13,7 @@ import { page } from "vite-plus/test/browser";
 
 import "~/index.css";
 
+import { axeViolations } from "../../../test/axe";
 import { act, fakeTimers, render } from "../../../test/render";
 import { UsageLimitsPooled } from "./UsageLimitsPooled";
 import { AccountFailoverNotice } from "./UsageLimitsStatus";
@@ -150,26 +151,6 @@ it("updates the limit countdown at the minute and reset boundaries", async () =>
   await expect.element(segment).toHaveAccessibleName(/↻ <1m/);
   await act(() => vi.advanceTimersByTimeAsync(30_000));
   await expect.element(segment).toHaveAccessibleName(/resets now/);
-});
-
-it("keeps pooled account columns stable when the reset order changes", async () => {
-  const early = "2026-10-25T17:00:00.000Z";
-  const late = "2026-10-25T18:00:00.000Z";
-  await using screen = await render(
-    <UsageLimitsPooled
-      presentations={accountReadings(["Alpha", early], ["Beta", late])}
-      now={Date.parse(checkedAt)}
-    />,
-  );
-  const alpha = screen.getByRole("button", { name: /Alpha: 80% left/ });
-  await expect.element(alpha).toHaveStyle("grid-column: 1");
-  await screen.rerender(
-    <UsageLimitsPooled
-      presentations={accountReadings(["Alpha", late], ["Beta", early])}
-      now={Date.parse(checkedAt)}
-    />,
-  );
-  await expect.element(alpha).toHaveStyle("grid-column: 1");
 });
 
 it("uses hidden accounts' deadlines for the filtered Limits countdown", async () => {
@@ -311,6 +292,141 @@ it("labels freshness from the same observation time as the pool countdown", asyn
   await expect.element(screen.getByText("Checked just now")).toBeVisible();
   await screen.rerender(<UsageLimitsPooled presentations={presentations} now={now + 120_000} />);
   expect(screen.container.textContent).toContain("Checked 2m ago");
+});
+
+const MATRIX_DRIVERS = ["codex", "claudeAgent", "opencode", "antigravity"];
+const MATRIX_NAMES = ["Alpha", "Beta", "Gamma"];
+const MATRIX_WINDOWS = [
+  { id: "session", kind: "session", label: "5-hour", windowDurationMins: 300 },
+  { id: "weekly", kind: "weekly", label: "Weekly", windowDurationMins: 10_080 },
+  { id: "monthly", kind: "monthly", label: "Monthly", windowDurationMins: 43_200 },
+] as const;
+// Distinct and unlike any percentage, date or countdown, so each one can be counted on the page.
+const MATRIX_CREDITS = Array.from({ length: 12 }, (_, index) => 101 + index);
+
+/** Four providers with three accounts each, every account with three windows and reset credits. */
+function matrixReadings() {
+  const providers = MATRIX_DRIVERS.flatMap((driver, driverIndex) =>
+    MATRIX_NAMES.map((name, nameIndex): ServerProvider => {
+      const index = driverIndex * MATRIX_NAMES.length + nameIndex;
+      return {
+        ...managedChatGpt(`${driver}_${name}`, `${name} ${driver}`),
+        driver: ProviderDriverKind.make(driver),
+        usageLimits: {
+          checkedAt,
+          windows: MATRIX_WINDOWS.map((window, windowIndex) => ({
+            ...window,
+            // Every severity appears: plenty left, a warning and a critical level.
+            usedPercent: [40, 80, 95][(nameIndex + windowIndex) % 3]!,
+            resetsAt: "2026-10-25T18:00:00.000Z",
+          })),
+          resetCredits: {
+            availableCount: MATRIX_CREDITS[index]!,
+            nextExpiresAt: "2026-10-28T16:00:00.000Z",
+          },
+        },
+      };
+    }),
+  );
+  return new Map([
+    [
+      EnvironmentId.make("desk"),
+      { entry: { target: { label: "Desk" } }, serverConfig: { providers } },
+    ],
+  ]);
+}
+
+/** How many text nodes and accessible strings on the page, popups included, state this number. */
+function statements(value: number): number {
+  const pattern = new RegExp(`(?<!\\d)${value}(?!\\d)`);
+  const texts: string[] = [];
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  while (walker.nextNode()) texts.push(walker.currentNode.textContent ?? "");
+  for (const element of document.body.querySelectorAll("*")) {
+    for (const name of ["aria-label", "aria-description", "aria-valuetext", "title"]) {
+      texts.push(element.getAttribute(name) ?? "");
+    }
+  }
+  return texts.filter((text) => pattern.test(text)).length;
+}
+
+/** The seeded view on the page's own canvas colour, which contrast is judged against. */
+function MatrixLimits() {
+  return (
+    <div className="bg-background text-foreground">
+      <UsageLimitsPooled presentations={matrixReadings()} now={Date.parse(checkedAt)} />
+    </div>
+  );
+}
+
+describe("UsageLimitsPooled table", () => {
+  it("shows one table per provider and each account's reset credits only once", async () => {
+    await page.viewport(1280, 900);
+    await using screen = await render(<MatrixLimits />);
+    await expect.element(screen.getByRole("table").nth(3)).toBeVisible();
+    expect(screen.getByRole("table").elements()).toHaveLength(MATRIX_DRIVERS.length);
+    // Each table: the account, its three windows and its credits.
+    expect(screen.getByRole("columnheader").elements()).toHaveLength(MATRIX_DRIVERS.length * 5);
+    // Each table: three accounts and all of them pooled.
+    expect(screen.getByRole("rowheader").elements()).toHaveLength(MATRIX_DRIVERS.length * 4);
+    expect(MATRIX_CREDITS.map(statements)).toEqual(MATRIX_CREDITS.map(() => 1));
+
+    // The cell detail must not state the credits a second time.
+    await screen.getByRole("button", { name: /^Alpha codex: 60% left/ }).click();
+    const detail = page.getByRole("dialog");
+    await expect.element(detail.getByText("Even pace")).toBeVisible();
+    expect(MATRIX_CREDITS.map(statements)).toEqual(MATRIX_CREDITS.map(() => 1));
+    // Text still fading in reads as low contrast, or is skipped as invisible.
+    await expect.element(detail).toHaveStyle({ opacity: "1" });
+    expect(await axeViolations(detail.element())).toEqual([]);
+  });
+
+  it.each(["light", "dark"])("has no accessibility violations in the %s theme", async (theme) => {
+    await page.viewport(1280, 900);
+    document.documentElement.classList.toggle("dark", theme === "dark");
+    using _theme = {
+      [Symbol.dispose]: () => document.documentElement.classList.remove("dark"),
+    };
+    await using screen = await render(<MatrixLimits />);
+    await expect.element(screen.getByRole("table").nth(3)).toBeVisible();
+    expect(await axeViolations(screen.container)).toEqual([]);
+  });
+
+  it("folds per-model windows into one cell whose detail lists the rest", async () => {
+    const desk = EnvironmentId.make("desk");
+    const seeded = accountReadings(["Alpha", "2026-10-25T17:00:00.000Z"]).get(desk)!;
+    const model = (family: string, usedPercent: number) => ({
+      id: `seven_day_${family}`,
+      kind: "weekly" as const,
+      label: `Weekly · ${family}`,
+      model: family,
+      usedPercent,
+    });
+    const claude: ServerProvider = {
+      ...seeded.serverConfig.providers[0]!,
+      driver: ProviderDriverKind.make("claudeAgent"),
+      usageLimits: { checkedAt, windows: [model("Fable", 30), model("Opus", 70)] },
+    };
+    const presentations = new Map([[desk, { ...seeded, serverConfig: { providers: [claude] } }]]);
+    await using screen = await render(
+      <UsageLimitsPooled presentations={presentations} now={Date.parse(checkedAt)} />,
+    );
+    await expect.element(screen.getByRole("columnheader", { name: "Models" })).toBeVisible();
+    await screen.getByRole("button", { name: /Alpha: 30% left Weekly · Opus · \+1 model/ }).click();
+    await expect.element(page.getByRole("dialog").getByText("Weekly · Fable")).toBeVisible();
+  });
+
+  it("scrolls a table that does not fit inside its own box, never the page", async () => {
+    await page.viewport(360, 800);
+    await using screen = await render(<MatrixLimits />);
+    await expect.element(screen.getByRole("table").first()).toBeVisible();
+    const box = screen.getByRole("table").first().element().parentElement!;
+    expect(box.scrollWidth).toBeGreaterThan(box.clientWidth);
+    expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(
+      document.documentElement.clientWidth,
+    );
+    expect(await axeViolations(screen.container)).toEqual([]);
+  });
 });
 
 describe("UsageLimitsPooled next refill", () => {

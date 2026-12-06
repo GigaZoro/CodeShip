@@ -14,6 +14,8 @@ const tones = {
 const layoutClassName = {
   default: "inline-grid grid-cols-[auto_minmax(2rem,1fr)_auto] gap-x-2",
   subgrid: "col-span-full grid grid-cols-subgrid",
+  // For a table cell, whose headers already show what the label names.
+  bar: "grid grid-cols-[minmax(3rem,1fr)_auto] gap-x-2",
 };
 
 function boundedPercent(value: number | null): number | undefined {
@@ -58,7 +60,7 @@ export function MeterCell({
       aria-valuetext={percent === undefined ? undefined : text}
       className={cn("items-center", layoutClassName[layout], className)}
     >
-      <span className="text-muted-foreground">{label}</span>
+      <span className={layout === "bar" ? "sr-only" : "text-muted-foreground"}>{label}</span>
       <span aria-hidden className="relative h-1.5 min-w-0 overflow-hidden rounded-full bg-muted">
         {percent !== undefined ? (
           <span

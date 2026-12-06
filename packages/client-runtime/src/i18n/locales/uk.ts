@@ -133,6 +133,7 @@ const catalog: MessageCatalog = {
   "{action} for {serverLabel}": "{action} для {serverLabel}",
   "{action} for {title}": "{action}: {title}",
   "{action}: {agent}": "{action}: {agent}",
+  "{action}: {name}": "{action}: {name}",
   "{action}?": "{action}?",
   "{actionRequired} of {total} awaiting action": "Очікують дії: {actionRequired} із {total}",
   "{additions} additions, {deletions} deletions": "{additions} додано, {deletions} видалено",
@@ -1864,7 +1865,6 @@ const catalog: MessageCatalog = {
   "{name} was not saved with this draft. Attach it again to send it.":
     "{name} не збережено разом із цією чернеткою. Додайте його знову, щоб надіслати.",
   "{name}, zoomable image": "{name}, зображення з масштабуванням",
-  "{name}: {percent}% left": "{name}: залишилось {percent}%",
   "{name}: installed {installed}; required {required}; running {running}.":
     "{name}: встановлено {installed}; потрібно {required}; запущено {running}.",
   "{name}: installed {installed}; required {required}.":
@@ -2301,6 +2301,12 @@ const catalog: MessageCatalog = {
     other: "+ {count} файлу",
   },
   "+{count}": "+{count}",
+  "+{count} models": {
+    one: "+{count} модель",
+    few: "+{count} моделі",
+    many: "+{count} моделей",
+    other: "+{count} моделі",
+  },
   "+{count} more": {
     one: "і ще {count}",
     few: "і ще {count}",
@@ -2905,6 +2911,7 @@ const catalog: MessageCatalog = {
     other: "Усі {count} комп’ютера в нормі",
   },
   "All {count} workflows": "Усі робочі процеси ({count})",
+  "All accounts": "Усі облікові записи",
   "All activity": "Уся активність",
   "All authors": "Усі автори",
   "All chats": "Усі чати",
@@ -14556,7 +14563,6 @@ const catalog: MessageCatalog = {
   "See your agents, import projects, and set up your phone.":
     "Переглядайте своїх агентів, імпортуйте проєкти та налаштуйте телефон.",
   Seedling: "Паросток",
-  Segment: "Сегмент",
   "Segment {number}, {name}, {percent}% left": "Сегмент {number}, {name}, залишилось {percent}%",
   "Segment status": "Стан відрізка",
   Select: "Вибрати",

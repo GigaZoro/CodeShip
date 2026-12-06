@@ -67,7 +67,7 @@ const PACE: Record<
   },
 };
 
-export function barColor(driver: ServerProvider["driver"]): string {
+function barColor(driver: ServerProvider["driver"]): string {
   const presentation = Object.values(PROVIDER_PRESENTATION).find(
     (entry) => entry.driverKind === driver,
   );
@@ -89,7 +89,7 @@ export function PaceIcon({
         <span
           role="img"
           aria-label={t(PACE[pace].label)}
-          className="inline-flex text-muted-foreground"
+          className="inline-flex items-center gap-1 text-muted-foreground"
         />
       }
       label={t(PACE[pace].label)}
@@ -125,7 +125,7 @@ function paceMarkStyles(timeLeft: number | null) {
  * Pace mark styles for the bar given the returned ref. Below 6px there is no room for the gap
  * and tick, so the bar draws neither, as the mobile bars do.
  */
-export function usePaceMark(timeLeft: number | null) {
+function usePaceMark(timeLeft: number | null) {
   const [bar, setBar] = useState<HTMLElement | null>(null);
   const [roomy, setRoomy] = useState(false);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- measures the bar DOM width before paint and remeasures through a ResizeObserver

@@ -201,21 +201,29 @@ or machines spending the org's credit, so give each organization's key to one Co
 ## Track subscription limits
 
 **Usage → Limits** pools every subscription account it can see per provider, so with several Codex
-or Claude accounts across your enabled environments and hubs you read one number per window rather than a
-list. Each window card shows how much of the pool is left and a bar with one segment per account,
-kept in the same column across windows. Accounts are ordered by their next 5-hour refill, soonest
-first. For an account with no weekly quota left, this is when its session becomes usable again.
-The first available window is used when no account reports a 5-hour limit. A gap means the
-account does not report that window. When the provider reports reset times, the card also says
-when the window resets, or for several accounts when the next reset lands and how much of the
-pool it hands back. The hatched
-part of a segment is what that reset restores. Tap a segment or account row for the account's plan,
-where it is signed in, and its reset time. On web, you can hover too. Codex and Claude accounts
-with banked reset credits get a row under the window cards with the count, when the next one
-expires, and **Use reset**; the account details offer it too. A reset applies to the whole account
-at once: new threads and account switching can use it right away. When the provider takes the
-credit but its new limits cannot be read back yet, **Use reset** says so; refresh to see them.
-When the machine's login has switched to another account, it uses nothing and says so.
+or Claude accounts across your enabled environments and hubs you can compare them and read one
+pooled number per window.
+
+On web and desktop, each provider has one table: a row per account, the account closest to running
+out first, and a column per limit window. Each cell shows the share left as a bar and a number,
+with a warning or critical icon when little is left, a mark where even spending would be, and when
+the window resets. With two or more per-model windows, one **Models** column shows each account's
+tightest one and how many more it has. Select a cell, or hover it, for the account's plan, where it
+is signed in, its reset time and its other model windows. For several accounts, **All accounts**
+shows how much of the pool is left in each window, whether it is ahead of pace, and when the next
+reset lands and how much of the pool it hands back. A narrow window scrolls the table sideways.
+
+On mobile, each window has a card with how much of the pool is left and a bar with one segment per
+account, kept in the same position across windows. The hatched part of a segment is what the next
+reset restores. On a narrow screen, numbered rows below the bar show each account's quota,
+countdown and reset credits. Tap a segment or row for the account's details.
+
+Codex and Claude accounts with banked reset credits show the count, when the next one expires and
+**Use reset**: on web and desktop in the account's **Reset credits** column, on mobile under the
+window cards and in the account's details. A reset applies to the whole account at once: new
+threads and account switching can use it right away. When the provider takes the credit but its new
+limits cannot be read back yet, **Use reset** says so; refresh to see them. When the machine's
+login has switched to another account, it uses nothing and says so.
 
 To redeem resets without asking, turn on **Redeem usage resets automatically** in **Settings →
 Recovery**. It is off by default and applies to every Claude and Codex account on that machine.
@@ -232,8 +240,7 @@ Codex redeems a limit once even when the account is on several machines. Claude 
 machines apart, so turn it on on one machine per Claude account.
 Claude accounts list the resets Claude's own `/limit-reset` shows. CodeShip asks it in a hidden
 terminal at most every six hours and again when the account reaches a limit, and asking never uses
-a reset. On narrow screens, numbered rows below
-the bar show each account's quota, countdown, and credits. Tap a row to open its details.
+a reset.
 
 The same account signed in on more than one environment, or reported by a hub as well, counts once.
 Filter with the environment dropdown to see what a single machine has.
