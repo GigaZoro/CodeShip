@@ -899,6 +899,42 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
   );
 
   it.effect.skipIf(isWindowsHost)(
+    "reports a memory cap kill with its code and stops what the command left in its scope",
+    () =>
+      Effect.gen(function* () {
+        const chat = yield* liveChat("memory-cap");
+        const agentScope = yield* AgentScope;
+        const unit = "t3code-command-memory-cap.scope";
+        const stops = yield* Queue.unbounded<string>();
+        const started = yield* withServer((runner) =>
+          runner
+            .run(callerOf(chat.threadId), keyed({ command: "exit 137" }))
+            .pipe(Effect.tap(() => nextWake(chat.threadId))),
+        ).pipe(
+          Effect.provideService(AgentScope, {
+            ...agentScope,
+            wrap: (input) =>
+              agentScope.wrap(input).pipe(Effect.map((wrapped) => ({ ...wrapped, unit }))),
+            commandMemoryKill: (name) =>
+              Effect.succeed(
+                name === unit
+                  ? { scope: "command", capBytes: 16 * 1024 ** 3, peakBytes: 16 * 1024 ** 3 }
+                  : undefined,
+              ),
+            stopCommand: (name) => Queue.offer(stops, name).pipe(Effect.as(true)),
+          }),
+        );
+        assert.equal(yield* Queue.take(stops), unit);
+        const task = yield* taskOf(chat.threadId, started.taskId);
+        assert.equal(task?.status, "failed");
+        assert.include(
+          task?.result ?? "",
+          "[memory_cap_exceeded] Killed: the command scope exceeded its 16.0 GiB memory cap (peak 16.0 GiB).",
+        );
+      }),
+  );
+
+  it.effect.skipIf(isWindowsHost)(
     "a paused POSIX wrapper cannot run after restart cancels its gate",
     () =>
       Effect.gen(function* () {

@@ -632,6 +632,8 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
       command: input.binaryPath,
       args,
       name: "opencode",
+      // One server serves every OpenCode session; a one-session cap would end them all.
+      memoryCap: "none",
       env: input.environment,
       shared: true,
     });

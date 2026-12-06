@@ -16,6 +16,7 @@ import {
   OrchestrationV2StoredEvent,
   type OrchestrationV2PendingBackgroundTask,
   type OrchestrationV2PlanArtifact,
+  type OrchestrationV2ProviderFailureClass,
   type OrchestrationV2Run,
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadProjection,
@@ -29,7 +30,7 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as SqlError from "effect/sql/SqlError";
 
-import { AgentScope } from "@t3tools/shared/AgentScope";
+import { AgentScope, memoryKillFailure } from "@t3tools/shared/AgentScope";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import {
   ProviderTurnAnalytics,
@@ -162,6 +163,13 @@ function withPlanStepDurations(
     }),
   };
 }
+
+// A dead agent process reaches us as one of these; a quota or permission failure keeps its class.
+const DEATH_FAILURE_CLASSES = new Set<OrchestrationV2ProviderFailureClass>([
+  "provider_error",
+  "transport_error",
+  "unknown",
+]);
 
 const CONVERSATION_RUN_STATUSES = new Set<OrchestrationV2Run["status"]>([
   "completed",
@@ -940,13 +948,17 @@ export const layer: Layer.Layer<
                 undefined,
                 input.event.retainedRuntimeRequestIds,
               );
+              // Read at every turn end, so a shared scope's cap kill that a turn survived is
+              // spent there and never relabels a later failure.
+              const memoryKill = yield* agentScope.memoryKill(input.threadId);
               if (input.event.status !== "failed") {
                 return dismissed;
               }
               const occurredAt = yield* DateTime.now;
-              const reported = (yield* agentScope.oomKilled(input.threadId))
-                ? { ...input.event.failure, message: "Killed: out of memory.", code: "oom_kill" }
-                : input.event.failure;
+              const reported =
+                memoryKill === undefined || !DEATH_FAILURE_CLASSES.has(input.event.failure.class)
+                  ? input.event.failure
+                  : { ...input.event.failure, ...memoryKillFailure(memoryKill) };
               // A proxied CLI can drop the reset time; the hub still knows when its pool refills.
               const endpoint =
                 reported.class === "usage_limit" && reported.resetAt == null
