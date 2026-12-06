@@ -1,5 +1,5 @@
 import type { OrchestrationV2AppThread } from "@t3tools/contracts/orchestrationV2";
-import { isPassiveThreadIntentTag } from "@t3tools/contracts/repoCap";
+import { isNonImplementationTag } from "@t3tools/contracts/repoCap";
 
 // A package-runner prefix (`pnpm exec`, `npx`) still runs the same check; missing it let the
 // settle gate skip a passing `pnpm exec vp test` and judge an older failed run instead.
@@ -23,5 +23,5 @@ export function isNonImplementationThread(
 ): boolean {
   if (thread.interactionMode === "plan") return true;
   if (thread.reviewAssignment !== undefined) return true;
-  return thread.tags?.some(isPassiveThreadIntentTag) === true;
+  return thread.tags?.some(isNonImplementationTag) === true;
 }

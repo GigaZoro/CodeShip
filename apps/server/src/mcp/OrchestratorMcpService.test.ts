@@ -12433,6 +12433,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
               threadClosed: null,
               label: "land",
               command: "node .github/scripts/landing-turn.cjs land",
+              cwd: "/wt/impl",
             },
           ]),
           getThread: (threadId) =>

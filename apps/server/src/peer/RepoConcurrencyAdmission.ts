@@ -1,7 +1,6 @@
 import type { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { MemoryShortage } from "@t3tools/contracts/hostMemory";
-import type { DelegatedTaskRole } from "@t3tools/contracts/delegatedTaskRole";
-import { repositoryKeysOf } from "@t3tools/contracts/environment";
+import { repositoryGroupingKeyOf, repositoryKeysOf } from "@t3tools/contracts/environment";
 import type {
   OrchestrationV2LinkedSender,
   OrchestrationV2Run,
@@ -26,6 +25,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import { isActiveRun } from "../orchestration-v2/ThreadManagementService.ts";
+import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
@@ -67,13 +67,6 @@ type PeerProbeOutcome =
   | { readonly _tag: "missed"; readonly transient: boolean };
 const TRANSIENT_MISS: PeerProbeOutcome = { _tag: "missed", transient: true };
 const DEFINITE_MISS: PeerProbeOutcome = { _tag: "missed", transient: false };
-
-export type NonImplementationDelegatedRole = "review" | "research" | "design";
-const NON_IMPLEMENTATION_ROLES: ReadonlySet<string> = new Set<NonImplementationDelegatedRole>([
-  "review",
-  "research",
-  "design",
-]);
 
 const decodePeerCapacity = Schema.decodeUnknownOption(
   Schema.Struct({
@@ -163,6 +156,11 @@ export interface RepoConcurrencyCheckInput {
   readonly wakeThreadId?: ThreadId;
   /** The thread delegating this one, whose landing unit the new child joins while it has room. */
   readonly delegatingThreadId?: ThreadId;
+  /**
+   * The checkout the new work runs in when it is not its project's root, such as its parent's
+   * worktree: its repository is the one checked. A wake checks the woken thread's own checkout.
+   */
+  readonly checkoutPath?: string | null;
   /** Who sent the messages this wake starts; only a drain sender makes it rework. */
   readonly senderThreadIds?: ReadonlyArray<ThreadId>;
   /**
@@ -180,12 +178,6 @@ export interface RepoConcurrencyCheckInput {
 export interface RepoConcurrencyAdmissionOptions {
   readonly limit?: number;
   readonly probeTimeout?: Duration.Input;
-}
-
-export function isNonImplementationRole(
-  role: DelegatedTaskRole | undefined,
-): role is NonImplementationDelegatedRole {
-  return role !== undefined && NON_IMPLEMENTATION_ROLES.has(role);
 }
 
 /** What a peer published for this repository, by its first matching key. */
@@ -379,6 +371,7 @@ export const withRepoConcurrencySlot = <A, E, R>(input: {
   readonly projectId: ProjectId;
   readonly requestedCount?: number;
   readonly delegatingThreadId?: ThreadId;
+  readonly checkoutPath?: string | null;
   readonly exempt?: boolean;
   readonly use: (decision: RepoConcurrencyDecision | undefined) => Effect.Effect<A, E, R>;
 }): Effect.Effect<A, E | OrchestratorMcpFailure, R> => {
@@ -391,6 +384,7 @@ export const withRepoConcurrencySlot = <A, E, R>(input: {
         ...(input.delegatingThreadId === undefined
           ? {}
           : { delegatingThreadId: input.delegatingThreadId }),
+        ...(input.checkoutPath == null ? {} : { checkoutPath: input.checkoutPath }),
         ...(input.exempt === true ? { exempt: true } : {}),
       },
       (decision) => input.use(decision),
@@ -500,6 +494,10 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
 ) {
   const platform = yield* HostProcess.Platform;
   const projects = yield* ProjectService.ProjectService;
+  const readRepositoryIdentity = Option.getOrUndefined(
+    yield* Effect.serviceOption(ProjectEnrichmentService.ProjectEnrichmentService),
+  )?.readRepositoryIdentity;
+  const slotRepositoryDeps = { projects, readRepositoryIdentity };
   const memoryAdmission = yield* MemoryAdmission.MemoryAdmission;
   const hostResources = yield* Effect.serviceOption(HostResources.HostResources);
   const projections = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
@@ -613,11 +611,25 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
   const unitOverflow = (children: number): number =>
     Math.max(0, children - MachinePlacement.LANDING_UNIT_SHARED_CHILDREN);
 
+  const readSlotRepositories = Effect.fn("RepoConcurrencyAdmission.readSlotRepositories")(
+    function* (wakeThreadId: ThreadId | undefined) {
+      const openCommands = Option.isNone(projections)
+        ? []
+        : yield* fallbackOnNonInterrupt(projections.value.getOpenCommandTasks, () => []);
+      return MachinePlacement.makeSlotRepositoryResolver(
+        slotRepositoryDeps,
+        openCommands,
+        wakeThreadId,
+      );
+    },
+  );
+
   // A child joins its delegating thread's unit only when that thread is a live implementation
-  // thread of the same project, which holds or shares a slot there.
+  // thread of the same project working in the same repository, which holds or shares a slot there.
   const resolveUnitHead = Effect.fn("RepoConcurrencyAdmission.resolveUnitHead")(function* (
     delegatingThreadId: ThreadId | undefined,
     projectId: ProjectId,
+    targetGroup: string,
   ): Effect.fn.Return<ThreadId | undefined> {
     if (delegatingThreadId === undefined || Option.isNone(projections)) return undefined;
     const getThread = (threadId: ThreadId) =>
@@ -630,7 +642,11 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     ) {
       return undefined;
     }
-    return (yield* MachinePlacement.landingUnitHead(thread, getThread)) ?? delegatingThreadId;
+    const repositories = yield* readSlotRepositories(undefined);
+    if ((yield* repositories.groupOf(delegatingThreadId, thread)) !== targetGroup) return undefined;
+    return (
+      (yield* repositories.unitHead(delegatingThreadId, thread, getThread)) ?? delegatingThreadId
+    );
   });
 
   const maxInFlightForKeys = (targetKeys: ReadonlyArray<string>): number => {
@@ -688,19 +704,33 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     return acquireAll(0);
   };
 
-  const resolveTarget = (
-    projectId: ProjectId,
-  ): Effect.Effect<{ readonly keys: ReadonlyArray<string>; readonly workspaceRoot: string }> =>
-    fallbackOnNonInterrupt(projects.getWithRepositoryIdentity(projectId), () => Option.none()).pipe(
-      Effect.map((project) =>
-        Option.isNone(project) || project.value.repositoryIdentity == null
-          ? { keys: [], workspaceRoot: "" }
-          : {
-              keys: repositoryKeysOf(project.value.repositoryIdentity),
-              workspaceRoot: project.value.workspaceRoot,
-            },
-      ),
+  const resolveTarget = Effect.fn("RepoConcurrencyAdmission.resolveTarget")(function* (
+    input: Pick<RepoConcurrencyCheckInput, "projectId" | "wakeThreadId" | "checkoutPath">,
+  ): Effect.fn.Return<{
+    readonly keys: ReadonlyArray<string>;
+    readonly group: string | undefined;
+    readonly workspaceRoot: string;
+  }> {
+    const woken =
+      input.wakeThreadId === undefined || Option.isNone(projections)
+        ? null
+        : yield* fallbackOnNonInterrupt(
+            projections.value.getThread(input.wakeThreadId),
+            () => null,
+          );
+    const { identity, workspaceRoot } = yield* MachinePlacement.resolveSlotRepository(
+      slotRepositoryDeps,
+      input.projectId,
+      woken === null ? input.checkoutPath : woken.worktreePath,
     );
+    return identity === null
+      ? { keys: [], group: undefined, workspaceRoot: "" }
+      : {
+          keys: repositoryKeysOf(identity),
+          group: repositoryGroupingKeyOf(identity),
+          workspaceRoot,
+        };
+  });
 
   const probePeer = (
     client: PeerMcpClient.PeerMcpClient["Service"],
@@ -825,8 +855,8 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       memoryAdmission,
       projections,
       projects,
+      readRepositoryIdentity,
       worktreeCapacity,
-
       wakeThreadId,
     }).pipe(
       Effect.provideService(HostProcess.Platform, platform),
@@ -1125,7 +1155,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
   )(function* (input) {
     const requestedCount = Math.max(1, Math.floor(input.requestedCount ?? 1));
     if (input.exempt === true) return exemptDecision(requestedCount);
-    const target = yield* resolveTarget(input.projectId);
+    const target = yield* resolveTarget(input);
     if (target.keys.length === 0 && !enforcesDrainAdmission(input.scheduledPurpose)) {
       return {
         allowed: true,
@@ -1137,8 +1167,8 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       } satisfies RepoConcurrencyDecision;
     }
     const unitHead =
-      requestedCount === 1 && target.keys.length > 0
-        ? yield* resolveUnitHead(input.delegatingThreadId, input.projectId)
+      requestedCount === 1 && target.group !== undefined
+        ? yield* resolveUnitHead(input.delegatingThreadId, input.projectId, target.group)
         : undefined;
     return yield* evaluateForKeys(
       target.keys,
@@ -1160,10 +1190,10 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
   ) {
     const requestedCount = Math.max(1, Math.floor(input.requestedCount ?? 1));
     if (input.exempt === true) return yield* withExemptSeats(requestedCount, use);
-    const { keys: targetKeys, workspaceRoot } = yield* resolveTarget(input.projectId);
+    const { keys: targetKeys, group, workspaceRoot } = yield* resolveTarget(input);
     const unitHead =
-      requestedCount === 1 && targetKeys.length > 0
-        ? yield* resolveUnitHead(input.delegatingThreadId, input.projectId)
+      requestedCount === 1 && group !== undefined
+        ? yield* resolveUnitHead(input.delegatingThreadId, input.projectId, group)
         : undefined;
     if (targetKeys.length === 0 && !enforcesDrainAdmission(input.scheduledPurpose)) {
       const decision: RepoConcurrencyDecision = {
