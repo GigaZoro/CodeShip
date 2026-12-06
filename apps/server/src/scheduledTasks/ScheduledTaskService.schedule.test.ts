@@ -367,7 +367,9 @@ it.effect("keeps one queued occurrence of a recurring task while its bound threa
         yield* Effect.flatten(Ref.get(runDueWork));
       }
       // A skip without an error is routine.
-      const quiet = yield* emitted((current) => current.runCount === 1);
+      const [afterQuietSkips] = (yield* service.list()).tasks;
+      const quiet = yield* emitted((current) => current.nextRunAt === afterQuietSkips?.nextRunAt);
+      expect(quiet.runCount).toBe(1);
       expect(quiet.lastOccurrenceSkippedWithError).toBeUndefined();
       expect(quiet.lastActualRunFailed).toBe(false);
 
@@ -407,6 +409,28 @@ it.effect("keeps one queued occurrence of a recurring task while its bound threa
         (current) => current.lastOccurrenceSkippedWithError === true,
       );
       expect(skippedAfterSuccess.lastActualRunFailed).toBe(false);
+
+      // Released but still queued behind the busy run: the next skip is quiet and the row keeps
+      // the held error, which is still not a failed run.
+      yield* Ref.update(thread, (current) => ({
+        ...current,
+        runs: current.runs.map((run) =>
+          run.status === "queued" ? { ...run, queueHeld: false } : run,
+        ),
+      }));
+      yield* TestClock.adjust("61 seconds");
+      yield* Effect.flatten(Ref.get(runDueWork));
+      const [quietAfterHeld] = (yield* service.list()).tasks;
+      const released = yield* emitted((current) => current.nextRunAt === quietAfterHeld?.nextRunAt);
+      expect(released.lastOccurrenceSkippedWithError).toBeUndefined();
+      expect(released.lastRunStatus).toBe("failed");
+      expect(released.lastActualRunFailed).toBe(false);
+      yield* Ref.update(thread, (current) => ({
+        ...current,
+        runs: current.runs.map((run) =>
+          run.status === "queued" ? { ...run, queueHeld: true } : run,
+        ),
+      }));
       expect(yield* queuedOccurrences).toBe(1);
 
       // The prior run can finish while the poll is looking up its held occurrence.
@@ -462,7 +486,7 @@ it.effect("keeps one queued occurrence of a recurring task while its bound threa
           title: "Check once",
           prompt: "Check once",
           enabled: true,
-          schedule: { type: "once", runAt: "2026-07-01T09:08:00.000Z" },
+          schedule: { type: "once", runAt: "2026-07-01T09:09:00.000Z" },
           projectId: "project-busy-thread",
           threadId: "thread:busy",
           workspaceStrategy: { type: "root" },

@@ -1,5 +1,6 @@
 import { RegistryContext } from "@effect/atom-react";
 import * as Effect from "effect/Effect";
+import * as Cause from "effect/Cause";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import {
   DEFAULT_UNIFIED_SETTINGS,
@@ -573,6 +574,23 @@ describe("ScheduledTasksSettings", () => {
     await expect.element(preset).toBeVisible();
     expect(preset.element().querySelector("[aria-live='polite']")?.textContent).toBe("Failing (0)");
     await expect.element(screen.getByText("Skipped with an error")).toBeVisible();
+  });
+
+  it("says nothing is failing only once every machine answered", async () => {
+    setup();
+    state.secondary = true;
+    const registry = AtomRegistry.make();
+    using _registry = { [Symbol.dispose]: () => registry.dispose() };
+    registry.set(taskList(environmentId), AsyncResult.success({ tasks: [task], timeZone: "UTC" }));
+    registry.set(taskList(secondaryId), AsyncResult.failure(Cause.die(new Error("offline"))));
+    await using screen = await render(
+      <RegistryContext.Provider value={registry}>
+        <ScheduledTasksSettings />
+      </RegistryContext.Provider>,
+    );
+    await screen.getByRole("button", { name: "Failing (0)" }).click();
+    await expect.element(screen.getByText(/Could not load scheduled tasks/)).toBeVisible();
+    await expect.element(screen.getByText("No failing scheduled tasks")).not.toBeInTheDocument();
   });
 
   it("waits for every machine before saying there are no tasks", async () => {

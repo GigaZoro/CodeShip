@@ -7297,11 +7297,8 @@ export const layer = Layer.effect(
       const result = yield* list();
       const counts = yield* recentRunCounts();
       // The task row tracks actual runs. Quiet skips live in the occurrence history instead.
-      const errorSkips = yield* sql<{
-        readonly task_id: ScheduledTaskId;
-        readonly error: string | null;
-      }>`
-        SELECT task_id, error FROM (
+      const errorSkips = yield* sql<{ readonly task_id: ScheduledTaskId }>`
+        SELECT task_id FROM (
           SELECT task_id, outcome, error, check_json,
             ROW_NUMBER() OVER (PARTITION BY task_id ORDER BY started_at DESC, run_id DESC) AS rank
           FROM scheduled_task_runs
@@ -7315,16 +7312,16 @@ export const layer = Layer.effect(
           taskError("Could not read the latest scheduled task outcomes.", { cause }),
         ),
       );
-      const skipErrors = new Map(errorSkips.map(({ task_id, error }) => [task_id, error]));
+      const skippedWithError = new Set(errorSkips.map(({ task_id }) => task_id));
       return {
         ...result,
         tasks: result.tasks.map((task) => ({
           ...task,
-          ...(skipErrors.has(task.id) ? { lastOccurrenceSkippedWithError: true } : {}),
-          // An error skip writes its error onto the row only over a run that did not fail.
+          ...(skippedWithError.has(task.id) ? { lastOccurrenceSkippedWithError: true } : {}),
+          // Only a held-occurrence skip writes this error onto the row, and never over a run that
+          // failed; a run that fails afterwards replaces it. Later quiet skips leave the row alone.
           lastActualRunFailed:
-            task.lastRunStatus === "failed" &&
-            !(task.lastRunError !== null && task.lastRunError === skipErrors.get(task.id)),
+            task.lastRunStatus === "failed" && task.lastRunError !== HELD_OCCURRENCE_ERROR,
           recentRunCounts: counts.get(task.id)?.last7Days ?? { outcomes: {}, skipReasons: {} },
         })),
       };

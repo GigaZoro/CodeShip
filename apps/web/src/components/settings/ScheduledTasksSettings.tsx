@@ -1195,7 +1195,8 @@ function ScheduledTaskEnvironmentList({
       {listedItems.map((item) => (
         <Fragment key={itemKeyForAttention(item)}>{renderItem(item)}</Fragment>
       ))}
-      {failingOnly && failingItems.length === 0 && !loading ? (
+      {/* Only once every machine answered: one still loading or failing may hold a failing task. */}
+      {failingOnly && failingItems.length === 0 && loaded.length === connectedIds.length ? (
         <SettingsRow title={t("No failing scheduled tasks")} />
       ) : null}
       {!failingOnly && grouped ? (
