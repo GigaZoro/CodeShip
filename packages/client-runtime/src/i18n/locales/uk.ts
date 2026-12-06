@@ -106,6 +106,7 @@ const catalog: MessageCatalog = {
   "(last known)": "(останні відомі)",
   "(no prompt)": "(без запиту)",
   "{access}. {reachable} of {count} reachable": "{access}. Доступно: {reachable} із {count}",
+  "{account} is on hold": "{account}: призупинено",
   "{account} is out of usage": "{account}: ліміт вичерпано",
   "{account} is out of usage · resets {time}": "{account}: ліміт вичерпано · оновиться {time}",
   "{account} is spent first, expires in {duration}":
@@ -367,12 +368,6 @@ const catalog: MessageCatalog = {
     other: "Знайдено {count} сумісного агента.",
   },
   "{count} completed": "Завершено: {count}",
-  "{count} conflicts": {
-    one: "{count} конфлікт",
-    few: "{count} конфлікти",
-    many: "{count} конфліктів",
-    other: "{count} конфлікту",
-  },
   "{count} connections": {
     one: "{count} підключення",
     few: "{count} підключення",
@@ -461,12 +456,6 @@ const catalog: MessageCatalog = {
     other: "{count} середовища",
   },
   "{count} failed": "{count} з помилкою",
-  "{count} failing checks": {
-    one: "{count} невдала перевірка",
-    few: "{count} невдалі перевірки",
-    many: "{count} невдалих перевірок",
-    other: "{count} невдалої перевірки",
-  },
   "{count} favorites": {
     one: "{count} вибрана",
     few: "{count} вибрані",
@@ -838,12 +827,6 @@ const catalog: MessageCatalog = {
     few: "Ширина: {count} пункти",
     many: "Ширина: {count} пунктів",
     other: "Ширина: {count} пункта",
-  },
-  "{count} problems need attention": {
-    one: "{count} проблема потребує уваги",
-    few: "{count} проблеми потребують уваги",
-    many: "{count} проблем потребують уваги",
-    other: "{count} проблеми потребують уваги",
   },
   "{count} processes": {
     one: "{count} процес",
@@ -1761,6 +1744,8 @@ const catalog: MessageCatalog = {
   "{language}: not benchmarked": "{language}: не оцінено",
   "{lastRun}, failed": "{lastRun}, не вдалося",
   "{left}% left": "Залишилось {left}%",
+  "{limited} still limited, {failed} could not be released.":
+    "Ще обмежено: {limited}, не вдалося зняти призупинення: {failed}.",
   "{line} (failed)": "{line} (невдало)",
   "{list}, switch list": "{list}, змінити список",
   "{live} of {total} agents working": "Працюють агенти: {live} із {total}",
@@ -1898,7 +1883,6 @@ const catalog: MessageCatalog = {
     "{name}: встановлено {installed}; потрібно {required}; запущено {running}.",
   "{name}: installed {installed}; required {required}.":
     "{name}: встановлено {installed}; потрібно {required}.",
-  "{names} +{count}": "{names} +{count}",
   "{names} and {count} more": "{names} та ще {count}",
   "{names} are still restarting.": {
     one: "{names} ще перезапускається.",
@@ -3101,6 +3085,12 @@ const catalog: MessageCatalog = {
   analysis: "аналіз",
   and: "і",
   "and {count} more": "і ще {count}",
+  "and {count} more, open Manual steps": {
+    one: "і ще {count}, відкрити Ручні кроки",
+    few: "і ще {count}, відкрити Ручні кроки",
+    many: "і ще {count}, відкрити Ручні кроки",
+    other: "і ще {count}, відкрити Ручні кроки",
+  },
   Android: "Android",
   "Android device": "Пристрій Android",
   "Android Devices": "Пристрої Android",
@@ -3727,6 +3717,7 @@ const catalog: MessageCatalog = {
   Block: "Заблокувати",
   Blocked: "Заблоковано",
   "Blocked by {item}": "Заблоковано через {item}",
+  "Blocked by the system": "Заблоковано системою",
   "blocked by your organization's policy": "заблоковано політикою вашої організації",
   "Blocked on me": "Чекають на мене",
   Blockquote: "Блок цитати",
@@ -4122,6 +4113,7 @@ const catalog: MessageCatalog = {
   "Check account": "Перевірити обліковий запис",
   "Check again": "Перевірити знову",
   "Check API credit": "Перевірити кредити API",
+  "Check API credit: {account}": "Перевірити API-кредит: {account}",
   "Check before running": "Перевірка перед запуском",
   "Check capture access": "Перевірити доступ до захоплення",
   "Check capture access in setup": "Перевірте доступ до захоплення в налаштуванні",
@@ -7767,13 +7759,6 @@ const catalog: MessageCatalog = {
   extensions: "розширення",
   Extensions: "Розширення",
   "Extensions breadcrumb": "Шлях розширень",
-  "Extensions: {count} MCP servers need sign-in or failed when last checked: {names}": {
-    one: "Розширення: {count} MCP-сервер потребує входу або не працював під час останньої перевірки: {names}",
-    few: "Розширення: {count} MCP-сервери потребують входу або не працювали під час останньої перевірки: {names}",
-    many: "Розширення: {count} MCP-серверів потребують входу або не працювали під час останньої перевірки: {names}",
-    other:
-      "Розширення: {count} MCP-сервера потребують входу або не працювали під час останньої перевірки: {names}",
-  },
   "External power": "Зовнішнє живлення",
   "Extra large": "Дуже великий",
   "Extracting Antigravity.": "Розпакування Antigravity.",
@@ -10214,7 +10199,6 @@ const catalog: MessageCatalog = {
   "Manual steps": "Ручні кроки",
   "Manual steps ({count})": "Ручні кроки ({count})",
   "Manual steps breadcrumb": "Навігація ручних кроків",
-  "Manual steps: {reason}": "Ручні кроки: {reason}",
   "Manual update required": "Потрібне ручне оновлення",
   Map: "Мапа",
   "Map {model} to model": "Зіставити {model} з моделлю",
@@ -11720,6 +11704,7 @@ const catalog: MessageCatalog = {
   "Open logs folder": "Відкрити папку журналів",
   "Open machines": "Відкрити комп’ютери",
   "Open Machines & access": "Відкрити «Комп’ютери та доступ»",
+  "Open manual step: {step}": "Відкрити ручний крок: {step}",
   "Open MCP servers": "Відкрити сервери MCP",
   "Open merge request": "Відкритий мердж-реквест",
   "Open merge request #{number} on host": "Відкрити запит на злиття №{number} на хості",
@@ -12503,7 +12488,6 @@ const catalog: MessageCatalog = {
   "Pro · up to {pro} tunnels. {upgradeLink} to Premier for {premier}.":
     "Pro · до {pro} тунелів. {upgradeLink} до Premier, щоб отримати до {premier}.",
   "proactive panels": "автоматичні панелі",
-  Problems: "Проблеми",
   process: "процес",
   Process: "Процес",
   "Process already exited": "Процес уже завершився",
@@ -12704,7 +12688,6 @@ const catalog: MessageCatalog = {
   "Pull requests the agent opens from this thread land here. Link one yourself from a URL or a number.":
     "Пул-реквести, які агент відкриває з цього чату, з’являються тут. Прив’яжіть власний за URL або номером.",
   "Pull requests unavailable": "Пул-реквести недоступні",
-  "Pull requests: {parts}": "Пул-реквести: {parts}",
   Pulled: "Зміни отримано",
   "Pulling latest changes": "Отримання останніх змін",
   "Pulling latest changes...": "Отримання останніх змін…",
@@ -13353,6 +13336,12 @@ const catalog: MessageCatalog = {
   "Release notes": "Нотатки до випуску",
   "Release the model’s memory on the environment after it sits idle.":
     "Звільняти пам’ять моделі в середовищі після простою.",
+  "Released {count} accounts": {
+    one: "Знято призупинення: {count} обліковий запис",
+    few: "Знято призупинення: {count} облікові записи",
+    many: "Знято призупинення: {count} облікових записів",
+    other: "Знято призупинення: {count} облікового запису",
+  },
   Reload: "Перезавантажити",
   "Reload {title}": "Перезавантажити {title}",
   "Reload app": "Перезавантажити застосунок",
@@ -13971,6 +13960,13 @@ const catalog: MessageCatalog = {
   Retry: "Повторити",
   "Retry {name}": "Повторити {name}",
   "Retry after network errors": "Повторювати після збоїв мережі",
+  "Retry all ({count})": "Повторити для всіх ({count})",
+  "Retry all {count} held accounts": {
+    one: "Повторити для всіх: {count} призупинений обліковий запис",
+    few: "Повторити для всіх: {count} призупинені облікові записи",
+    many: "Повторити для всіх: {count} призупинених облікових записів",
+    other: "Повторити для всіх: {count} призупиненого облікового запису",
+  },
   "Retry and keep files": "Повторити, зберегти файли",
   "Retry and revert repositories": "Повторити й відкотити репозиторії",
   "Retry and undo file changes": "Повторити й скасувати зміни файлів",
@@ -14489,12 +14485,6 @@ const catalog: MessageCatalog = {
   "Scheduled tasks model not saved": "Модель запланованих завдань не збережено",
   "Scheduled tasks, delegated tasks, the commands agents run and the emulators they open wait while this machine is short of memory. Chats you start always run.":
     "Заплановані й делеговані завдання, команди, які запускають агенти, та емулятори, які вони відкривають, чекають, поки цій машині бракує пам’яті. Чати, які ви запускаєте, працюють завжди.",
-  "Scheduled tasks: {count} tasks' last runs failed": {
-    one: "Заплановані завдання: останній запуск {count} завдання не вдався",
-    few: "Заплановані завдання: останні запуски {count} завдань не вдалися",
-    many: "Заплановані завдання: останні запуски {count} завдань не вдалися",
-    other: "Заплановані завдання: останні запуски {count} завдання не вдалися",
-  },
   "scheduled: {title}": "за розкладом: {title}",
   "Scheduling a task": "Планування завдання",
   Scheme: "Схема",
@@ -14977,12 +14967,6 @@ const catalog: MessageCatalog = {
     "Налаштування, які ви зберігаєте для всіх комп’ютерів, потрапляють і на комп’ютер, що їх приймає, навіть якщо він був вимкнений. Увімкніть це для кожного комп’ютера.",
   "Settings you save for all machines also reach this machine, even if it was off at the time.":
     "Налаштування, які ви зберігаєте для всіх комп’ютерів, потрапляють і на цей комп’ютер, навіть якщо він був вимкнений.",
-  "Settings: {count} providers need attention: {names}": {
-    one: "Налаштування: {count} провайдер потребує уваги: {names}",
-    few: "Налаштування: {count} провайдери потребують уваги: {names}",
-    many: "Налаштування: {count} провайдерів потребують уваги: {names}",
-    other: "Налаштування: {count} провайдера потребують уваги: {names}",
-  },
   "Settings...": "Налаштування...",
   settle: "завершити",
   Settle: "Завершити",
@@ -15366,6 +15350,18 @@ const catalog: MessageCatalog = {
   "Sign in to {server} for {account}": "Увійти в {server} для {account}",
   "Sign in to all": "Увійти скрізь",
   "Sign in to all ({count})": "Увійти скрізь ({count})",
+  "Sign in to all {count} expired provider sign-ins": {
+    one: "Увійти скрізь: {count} прострочений вхід провайдера",
+    few: "Увійти скрізь: {count} прострочені входи провайдерів",
+    many: "Увійти скрізь: {count} прострочених входів провайдерів",
+    other: "Увійти скрізь: {count} простроченого входу провайдера",
+  },
+  "Sign in to all {count} MCP server sign-ins": {
+    one: "Увійти скрізь: {count} вхід на MCP-сервер",
+    few: "Увійти скрізь: {count} входи на MCP-сервери",
+    many: "Увійти скрізь: {count} входів на MCP-сервери",
+    other: "Увійти скрізь: {count} входу на MCP-сервер",
+  },
   "Sign in to Antigravity in provider settings before sending.":
     "Увійдіть в Antigravity в налаштуваннях провайдера, перш ніж надсилати.",
   "Sign in to approve": "Увійдіть, щоб схвалити",
@@ -16279,7 +16275,7 @@ const catalog: MessageCatalog = {
   "Syncing messages...": "Синхронізація повідомлень…",
   "Syncing messages…": "Синхронізація повідомлень…",
   "Syncing threads...": "Синхронізація чатів...",
-  System: "Системна",
+  System: "Система",
   "System alerts": "Системні сповіщення",
   "System alerts when a thread finishes, fails, or needs input or approval. Applies to this device while T3.CodeShip is open.":
     "Системні сповіщення, коли чат завершується, зазнає помилки або потребує введення чи схвалення. Діє на цьому пристрої, поки T3.CodeShip відкрито.",
@@ -17362,6 +17358,7 @@ const catalog: MessageCatalog = {
     "Бекенд WSL зупиниться. Чати та проєкти, відкриті в WSL, залишаються в безпеці всередині дистрибутива, але будуть недоступні в T3.CodeShip, доки ви знову не ввімкнете WSL.",
   "The ZIP wasn't downloaded. Try again to list its files.":
     "ZIP не завантажено. Спробуйте ще раз, щоб показати його файли.",
+  "Their next turns try them again.": "Їхні наступні ходи знову спробують ними скористатися.",
   theme: "тема",
   Theme: "Тема",
   "Theme added, but it could not be selected. Try again.":
@@ -19170,6 +19167,7 @@ const catalog: MessageCatalog = {
   "Try again when it connects.": "Спробуйте ще раз, коли він підключиться.",
   "Try again, or check that this browser allows site storage.":
     "Спробуйте ще раз або перевірте, чи дозволяє цей браузер зберігати дані сайтів.",
+  "Try again: {account}": "Спробувати ще раз: {account}",
   "Try again.": "Спробуйте ще раз.",
   "Try again. If it keeps happening, copy the details for a bug report.":
     "Спробуйте ще раз. Якщо проблема повторюється, скопіюйте подробиці для звіту про помилку.",

@@ -109,29 +109,6 @@ export function scheduledTaskLogicalKey(
   return task.shared != null ? `shared:${task.id}` : `${environmentId}:${task.id}`;
 }
 
-/**
- * Tasks whose latest run failed, once each however many machines hold a copy. The next run
- * that starts clears a task, and pausing it counts as dealing with it.
- */
-export function failedScheduledTaskCount(
-  lists: ReadonlyArray<{
-    readonly environmentId: EnvironmentId;
-    readonly tasks: ReadonlyArray<
-      Pick<ScheduledTask, "id" | "shared" | "enabled" | "lastRunStatus">
-    >;
-  }>,
-): number {
-  return new Set(
-    lists.flatMap(({ environmentId, tasks }) =>
-      tasks.flatMap((task) =>
-        task.enabled && task.lastRunStatus === "failed"
-          ? [scheduledTaskLogicalKey(environmentId, task)]
-          : [],
-      ),
-    ),
-  ).size;
-}
-
 /** The thread a pinned task opens: the one its last run used, else the one it is bound to. */
 export function pinnedTaskRunThreadId(
   task: Pick<ScheduledTask, "lastRunThreadId" | "threadId">,

@@ -30,6 +30,8 @@ import { attachSidebarTree } from "../lib/sidebarTree";
 import { type EnvironmentId, type ScopedProjectRef } from "@t3tools/contracts";
 import { type EnvironmentServerConfig } from "@t3tools/client-runtime/connection";
 import { SidebarNeedsYouPanel } from "./sidebar/SidebarNeedsYouPanel";
+import { SidebarNeedsYouSystemGroup } from "./sidebar/SidebarNeedsYouSystemGroup";
+import { useOperatorBlockers } from "./sidebar/useOperatorBlockers";
 import { FinishedNotSeenRow, NeedsYouBoxRow } from "./sidebar/NeedsYouBoxRow";
 import { markCaughtUp, useAway } from "./sidebar/whileAwayPresence";
 import {
@@ -2232,8 +2234,12 @@ export default function Sidebar({
   // blocked line counts the box's rows now.
   const whileAway =
     awaySummary !== null && awaySummary.finished + awaySummary.recovered > 0 ? awaySummary : null;
+  const operatorBlockers = useOperatorBlockers(needsYouNowThreads);
   const needsYouBoxShown =
-    needsYouThreads.length > 0 || finishedNotSeenThreads.length > 0 || whileAway !== null;
+    needsYouThreads.length > 0 ||
+    finishedNotSeenThreads.length > 0 ||
+    operatorBlockers.blockers.length > 0 ||
+    whileAway !== null;
 
   // Siblings share a parent: the list's top level, or one machine folder.
   const projectFolderSiblings = (folderKey: string): SidebarProjectFolder[] => {
@@ -5453,10 +5459,14 @@ export default function Sidebar({
                       items.push(
                         createPortal(
                           <SidebarNeedsYouPanel
-                            rows={needsYouNowThreads.map((thread) => renderBoxRow(thread, "box"))}
+                            rows={operatorBlockers.entries.flatMap((entry) =>
+                              entry.type === "thread" ? [renderBoxRow(entry.thread, "box")] : [],
+                            )}
                             laterRows={needsYouLaterThreads.map((thread) =>
                               renderBoxRow(thread, "later"),
                             )}
+                            system={<SidebarNeedsYouSystemGroup selection={operatorBlockers} />}
+                            systemCount={operatorBlockers.blockers.length}
                             finishedRows={finishedNotSeenThreads.map(renderFinishedRow)}
                             onSettleAllFinished={settleAllFinished}
                             whileAway={whileAway}

@@ -1,17 +1,10 @@
 import { useAtomValue } from "@effect/atom-react";
 
 import { t, tn } from "~/i18n";
-import { useServerConfigs } from "../../state/entities";
 import { useManualSteps } from "../../state/manualSteps";
 import { RailCountBadge } from "./SidebarNavRailBadge";
-import {
-  brokenProvidersAtom,
-  failedScheduledTaskCountAtom,
-  mcpProblemSummaryAtom,
-  needsYouBreakdownAtom,
-  pullRequestProblemsAtom,
-} from "./sidebarNavRailAtoms";
-import { manualStepsBadge, railNeedsYou, railProblems } from "./sidebarNavRailCounts";
+import { needsYouBreakdownAtom } from "./sidebarNavRailAtoms";
+import { manualStepsBadge, railNeedsYou } from "./sidebarNavRailCounts";
 
 export function useThreadsRailBadge() {
   const manualSteps = manualStepsBadge(useManualSteps().state?.view ?? null);
@@ -33,19 +26,6 @@ export function useThreadsRailBadge() {
     label: tn(count, "Threads, {count} needs you: {parts}", "Threads, {count} need you: {parts}", {
       parts: parts.join(", "),
     }),
-    badge: <RailCountBadge count={count} source="needs-you" />,
+    badge: <RailCountBadge count={count} />,
   };
-}
-
-export function useRailProblems() {
-  const serverConfigs = useServerConfigs();
-  return railProblems({
-    providers: useAtomValue(brokenProvidersAtom),
-    mcp: useAtomValue(mcpProblemSummaryAtom),
-    manualSteps: manualStepsBadge(useManualSteps().state?.view ?? null),
-    pullRequests: useAtomValue(pullRequestProblemsAtom),
-    scheduledTaskFailures: useAtomValue(
-      failedScheduledTaskCountAtom(JSON.stringify([...serverConfigs.keys()])),
-    ),
-  });
 }

@@ -13,6 +13,7 @@ export function RetryAccountButton({
   variant = "ghost",
   resumes = false,
   apiCredit = false,
+  accountName,
 }: {
   readonly onRetry: () => Promise<ProviderRetryUsageLimitResult>;
   readonly formatTime: (isoDate: string) => string;
@@ -20,6 +21,8 @@ export function RetryAccountButton({
   /** The chat is set to resume, so the server continues it once the account has room. */
   readonly resumes?: boolean;
   readonly apiCredit?: boolean;
+  /** Names the account in the button's label when several share one list. */
+  readonly accountName?: string;
 }) {
   const [pending, setPending] = useState(false);
   return (
@@ -27,6 +30,13 @@ export function RetryAccountButton({
       size="xs"
       variant={variant}
       disabled={pending}
+      {...(accountName === undefined
+        ? {}
+        : {
+            "aria-label": apiCredit
+              ? t("Check API credit: {account}", { account: accountName })
+              : t("Try again: {account}", { account: accountName }),
+          })}
       onClick={() => {
         setPending(true);
         onRetry()

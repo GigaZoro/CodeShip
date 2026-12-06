@@ -14,7 +14,7 @@ import { codexLimitPresentations } from "../../../test/limitPresentations";
 import { act, fakeTimers, render } from "../../../test/render";
 import { SidebarMenu, SidebarProvider } from "../ui/sidebar";
 import { UsageLimitsGlance } from "../usage/UsageLimitsGlance";
-import { SidebarNavRailUsageItem } from "./SidebarNavRail";
+import { SidebarNavRail, SidebarNavRailUsageItem } from "./SidebarNavRail";
 
 const state = vi.hoisted(() => ({ presentations: new Map() as LimitPresentations }));
 
@@ -164,4 +164,29 @@ it("an empty web Limits section displays its message without a minute subscripti
   );
   expect(screen.container.textContent).toMatch(/No provider/);
   expect(minute).not.toHaveBeenCalled();
+});
+
+it("the rail keeps its six places and has no Problems or Manual steps item of its own", async () => {
+  state.presentations = readings("2026-11-21T12:00:00.000Z");
+  await using screen = await render(
+    <SidebarProvider>
+      <SidebarNavRail />
+    </SidebarProvider>,
+    { router: "/manual-steps" },
+  );
+  const rail = screen.getByRole("navigation", { name: "Sections" });
+  await expect.element(rail.getByRole("button", { name: "Settings" })).toBeVisible();
+  const names = rail
+    .getByRole("button")
+    .elements()
+    .map((button) => button.getAttribute("aria-label"));
+  expect(names).toEqual([
+    "Threads",
+    "Projects",
+    "Work",
+    "Fleet",
+    expect.stringMatching(/^Usage/),
+    "Settings",
+  ]);
+  expect(rail.element().querySelector('[data-ui-usage="problems"]')).toBeNull();
 });

@@ -4,7 +4,6 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   applyHeldPinOrder,
   collectPinnedTasks,
-  failedScheduledTaskCount,
   formatLastRunAgo,
   formatNextRunCountdown,
   formatNextRunIn,
@@ -446,32 +445,6 @@ describe("scheduledTasksForThread", () => {
     expect(scheduledTasksForThread([task as unknown as ScheduledTask], "t1")).toHaveLength(
       expected ? 1 : 0,
     );
-  });
-});
-
-describe("failedScheduledTaskCount", () => {
-  const task = (id: string, lastRunStatus: ScheduledTask["lastRunStatus"], enabled = true) =>
-    ({ id, enabled, lastRunStatus }) as unknown as ScheduledTask;
-
-  it("counts enabled tasks whose latest run failed, a shared task once and look-alikes apart", () => {
-    const shared = { ...task("shared", "failed"), shared: {} } as ScheduledTask;
-    expect(
-      failedScheduledTaskCount([
-        {
-          environmentId: EnvironmentId.make("laptop"),
-          tasks: [
-            shared,
-            task("recovered", "succeeded"),
-            task("paused", "failed", false),
-            task("local", "failed"),
-          ],
-        },
-        {
-          environmentId: EnvironmentId.make("server"),
-          tasks: [shared, task("rerunning", "running"), task("local", "failed")],
-        },
-      ]),
-    ).toBe(3);
   });
 });
 

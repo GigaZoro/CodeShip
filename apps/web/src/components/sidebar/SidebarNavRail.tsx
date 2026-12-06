@@ -36,7 +36,6 @@ import { resolveRailDestination, useNavigateToMainApp } from "./mainAppLocation"
 import { useNavigateToRailPage } from "./RailGroupTabs";
 import { SidebarMachinesLink } from "./SidebarMachinesLink";
 import { SidebarUpdatePill } from "./SidebarUpdatePill";
-import { SidebarNavRailProblemsItem } from "./SidebarNavRailProblems";
 import { useSidebarMachines } from "./useSidebarMachines";
 import { useThreadsRailBadge } from "./useSidebarNavRailBadges";
 
@@ -298,7 +297,6 @@ export const SidebarNavRail = memo(function SidebarNavRail() {
         />
       </SidebarMenu>
       <SidebarMenu className="items-center">
-        <SidebarNavRailProblemsItem go={go} />
         <SidebarUpdatePill />
         <SidebarNavRailFleetItem
           isActive={active === "fleet"}

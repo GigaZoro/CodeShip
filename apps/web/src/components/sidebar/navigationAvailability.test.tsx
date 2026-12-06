@@ -50,6 +50,20 @@ describe("navigation availability", () => {
   });
 });
 
+describe("Manual steps without a rail item of its own", () => {
+  it("stays a Work tab and a palette row that opens /manual-steps", async () => {
+    const state: NavigationCapabilities = { pullRequests: false, threadPage: false };
+    expect(railGroupPages("work", state)).toContain("manual-steps");
+    expect(availableGoDestinationIds(state)).toContain("manual-steps");
+    const navigate = vi.fn();
+    const row = navigationActionItems(state, navigate as never).find(
+      (item) => item.value === "action:manual-steps",
+    );
+    await row?.run();
+    expect(navigate).toHaveBeenCalledWith({ to: "/manual-steps" });
+  });
+});
+
 describe("navigation availability before the first report", () => {
   it("treats capability-dependent pages as unavailable until recorded", () => {
     // Module state starts conservative and this file records nothing before this test.

@@ -1,0 +1,233 @@
+import type {
+  DetectedManualStep,
+  EnvironmentId,
+  ManualStep,
+  ProviderInstanceId,
+} from "@t3tools/contracts";
+import { describe, expect, it } from "vite-plus/test";
+
+import type { DetectedManualStepEntry, ManualStepsView } from "./manualSteps.ts";
+import {
+  MAX_VISIBLE_OPERATOR_BLOCKERS,
+  OPERATOR_BLOCKER_KINDS,
+  selectOperatorBlockers,
+  type OperatorUsageHold,
+} from "./operatorBlockers.ts";
+
+const environmentId = "environment-mac" as EnvironmentId;
+
+const detected = (
+  kind: DetectedManualStep["kind"],
+  instanceId: string,
+  serverName?: string,
+): DetectedManualStepEntry =>
+  ({
+    environmentId,
+    step: {
+      id: [kind, instanceId, serverName ?? ""].join(":"),
+      kind,
+      machine: "Mac",
+      instanceId,
+      driver: "claudeAgent",
+      ...(serverName ? { serverName } : {}),
+    },
+  }) as DetectedManualStepEntry;
+
+const manualStep = (threadId: string, overrides: Partial<ManualStep> = {}): ManualStep => ({
+  threadId,
+  title: `Step ${threadId}`,
+  step: "Do it",
+  kind: "hands-on",
+  machine: "Mac",
+  updatedAt: "2026-12-06T10:00:00.000Z",
+  url: `https://thread.page/${threadId}`,
+  ...overrides,
+});
+
+const listed = (input: {
+  detected?: ReadonlyArray<DetectedManualStepEntry>;
+  steps?: ReadonlyArray<ManualStep>;
+  classes?: ManualStepsView extends infer V ? (V extends { classes: infer C } ? C : never) : never;
+}): ManualStepsView => ({
+  status: "listed",
+  groups: [{ machine: "Mac", steps: input.steps ?? [], detected: input.detected ?? [] }],
+  classes: input.classes ?? [],
+  count: 0,
+  reviewEnvironmentId: null,
+  chatHosts: [],
+});
+
+const hold = (instanceId: string): OperatorUsageHold => ({
+  environmentId,
+  machine: "Mac",
+  instanceId: instanceId as ProviderInstanceId,
+  accountName: instanceId,
+  hold: { instanceId: instanceId as ProviderInstanceId },
+});
+
+const select = (input: {
+  threads?: ReadonlyArray<string>;
+  manualSteps?: ManualStepsView | null;
+  usageHolds?: ReadonlyArray<OperatorUsageHold>;
+}) =>
+  selectOperatorBlockers({
+    threads: input.threads ?? [],
+    manualSteps: input.manualSteps ?? null,
+    usageHolds: input.usageHolds ?? [],
+  });
+
+describe("selectOperatorBlockers", () => {
+  it("pins the kinds that may join the group", () => {
+    expect(OPERATOR_BLOCKER_KINDS).toEqual([
+      "provider-sign-in",
+      "mcp-sign-in",
+      "usage-hold",
+      "manual-step",
+    ]);
+  });
+
+  it("takes only blocking detected states: an expired login and an MCP sign-in", () => {
+    const everyDetectedKind = (
+      [
+        "signed-out",
+        "login-expiring",
+        "login-expired",
+        "mcp-needs-auth",
+        "connected-app-cap",
+      ] as const
+    ).map((kind) =>
+      detected(kind, `acct-${kind}`, kind === "mcp-needs-auth" ? "linear" : undefined),
+    );
+    const selection = select({ manualSteps: listed({ detected: everyDetectedKind }) });
+    expect(selection.blockers.map((blocker) => blocker.kind)).toEqual([
+      "provider-sign-in",
+      "mcp-sign-in",
+    ]);
+    expect(
+      selection.blockers.map((blocker) =>
+        blocker.kind === "provider-sign-in" || blocker.kind === "mcp-sign-in"
+          ? blocker.entry.step.kind
+          : null,
+      ),
+    ).toEqual(["login-expired", "mcp-needs-auth"]);
+  });
+
+  it("never adds a kind outside the pinned list", () => {
+    const selection = select({
+      manualSteps: listed({
+        detected: [detected("login-expired", "a"), detected("mcp-needs-auth", "b", "linear")],
+        steps: [manualStep("s1")],
+      }),
+      usageHolds: [hold("codex")],
+    });
+    const kinds: ReadonlyArray<string> = OPERATOR_BLOCKER_KINDS;
+    expect(selection.blockers.every((blocker) => kinds.includes(blocker.kind))).toBe(true);
+    expect(new Set(selection.blockers.map((blocker) => blocker.kind))).toEqual(
+      new Set(OPERATOR_BLOCKER_KINDS),
+    );
+  });
+
+  it("ranks sign-ins, then MCP, then holds, then manual steps, money decisions first", () => {
+    const selection = select({
+      manualSteps: listed({
+        detected: [detected("mcp-needs-auth", "b", "linear"), detected("login-expired", "a")],
+        steps: [
+          manualStep("hands", { updatedAt: "2026-12-06T12:00:00.000Z" }),
+          manualStep("money", { kind: "needs-you", updatedAt: "2026-12-06T08:00:00.000Z" }),
+        ],
+      }),
+      usageHolds: [hold("codex")],
+    });
+    expect(selection.blockers.map((blocker) => blocker.kind)).toEqual([
+      "provider-sign-in",
+      "mcp-sign-in",
+      "usage-hold",
+      "manual-step",
+      "manual-step",
+    ]);
+    expect(selection.blockers.map((blocker) => blocker.key).slice(3)).toEqual([
+      "manual-step:money",
+      "manual-step:hands",
+    ]);
+  });
+
+  it("lists a class of steps once", () => {
+    const steps = [
+      manualStep("c1", { classKey: "host-admin" }),
+      manualStep("c2", { classKey: "host-admin" }),
+    ];
+    const selection = select({
+      manualSteps: listed({
+        classes: [
+          {
+            classKey: "host-admin",
+            kind: "hands-on",
+            steps,
+            machines: ["Mac"],
+          },
+        ],
+      }),
+    });
+    expect(selection.blockers).toHaveLength(1);
+    expect(selection.blockers[0]).toMatchObject({ kind: "manual-step", label: "Host admin" });
+  });
+
+  it("ranks approval threads above every system blocker", () => {
+    const selection = select({
+      threads: ["approval-1", "approval-2"],
+      manualSteps: listed({
+        detected: [detected("login-expired", "a")],
+        steps: [manualStep("money", { kind: "needs-you" })],
+      }),
+      usageHolds: [hold("codex")],
+    });
+    expect(selection.entries.map((entry) => entry.type)).toEqual([
+      "thread",
+      "thread",
+      "blocker",
+      "blocker",
+      "blocker",
+    ]);
+    expect(selection.entries.slice(0, 2)).toEqual([
+      { type: "thread", thread: "approval-1" },
+      { type: "thread", thread: "approval-2" },
+    ]);
+  });
+
+  it("collapses more than three blockers into three rows and a count", () => {
+    const four = select({
+      manualSteps: listed({ steps: ["a", "b", "c", "d"].map((id) => manualStep(id)) }),
+    });
+    expect(four.blockers).toHaveLength(4);
+    expect(four.visible).toHaveLength(MAX_VISIBLE_OPERATOR_BLOCKERS);
+    expect(four.hidden).toBe(1);
+    const three = select({
+      manualSteps: listed({ steps: ["a", "b", "c"].map((id) => manualStep(id)) }),
+    });
+    expect(three.visible).toHaveLength(3);
+    expect(three.hidden).toBe(0);
+  });
+
+  it("offers a batch for a resolvable kind with two or more blockers, not for manual steps", () => {
+    const selection = select({
+      manualSteps: listed({
+        detected: [detected("login-expired", "a"), detected("login-expired", "b")],
+        steps: [manualStep("s1"), manualStep("s2")],
+      }),
+      usageHolds: [hold("codex"), hold("claude")],
+    });
+    expect(selection.batchKinds).toEqual(["provider-sign-in", "usage-hold"]);
+    expect(select({ usageHolds: [hold("codex")] }).batchKinds).toEqual([]);
+  });
+
+  it("is empty while ThreadPage is not listed and nothing is held", () => {
+    for (const manualSteps of [
+      null,
+      { status: "loading" } as const,
+      { status: "not-connected" } as const,
+      { status: "failed", reason: "unreachable" } as const,
+    ]) {
+      expect(select({ manualSteps }).blockers).toEqual([]);
+    }
+  });
+});

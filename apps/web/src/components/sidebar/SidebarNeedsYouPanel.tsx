@@ -23,6 +23,9 @@ import { SidebarNeedsYouHeader } from "./SidebarListMarkers";
 export function SidebarNeedsYouPanel(props: {
   rows: readonly ReactNode[];
   laterRows: readonly ReactNode[];
+  /** Blockers that are not threads, below the threads that wait on an answer. */
+  system: ReactNode;
+  systemCount: number;
   finishedRows: readonly ReactNode[];
   onSettleAllFinished: () => void;
   whileAway: WhileAwaySummary | null;
@@ -30,8 +33,8 @@ export function SidebarNeedsYouPanel(props: {
 }) {
   const [laterOpen, setLaterOpen] = useState(false);
   const [finishedOpen, setFinishedOpen] = useState(true);
-  const needsYou = props.rows.length + props.laterRows.length > 0;
-  const hasRows = needsYou || props.finishedRows.length > 0;
+  const needsYou = props.rows.length + props.laterRows.length + props.systemCount > 0;
+  const hasRows = props.rows.length + props.laterRows.length + props.finishedRows.length > 0;
   return (
     <section
       {...workspaceAreaProps("needs-you", 6, t("Needs you"))}
@@ -46,7 +49,7 @@ export function SidebarNeedsYouPanel(props: {
       ) : null}
       {needsYou ? (
         <ul className="shrink-0">
-          <SidebarNeedsYouHeader count={props.rows.length} />
+          <SidebarNeedsYouHeader count={props.rows.length + props.systemCount} />
         </ul>
       ) : null}
       {hasRows ? (
@@ -102,6 +105,7 @@ export function SidebarNeedsYouPanel(props: {
           ) : null}
         </ul>
       ) : null}
+      {props.system}
       <TriageHint />
     </section>
   );

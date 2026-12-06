@@ -1,0 +1,329 @@
+import { useAtomValue } from "@effect/atom-react";
+import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
+import type {
+  OperatorBlocker,
+  OperatorBlockerKind,
+  OperatorBlockerSelection,
+} from "@t3tools/client-runtime/state/operator-blockers";
+import { signInWalkEntries } from "@t3tools/client-runtime/state/manualStepsSignIn.logic";
+import type { DetectedManualStepEntry } from "@t3tools/client-runtime/state/manualSteps";
+import { describeUsageHold } from "@t3tools/client-runtime/usage-holds";
+import { Link } from "@tanstack/react-router";
+import {
+  ChevronRightIcon,
+  CircleDollarSignIcon,
+  HandIcon,
+  KeyRoundIcon,
+  PauseCircleIcon,
+} from "lucide-react";
+import { lazy, Suspense, useEffect, useId, useRef, useState, type ReactNode } from "react";
+
+import { usePrimarySettings } from "../../hooks/useSettings";
+import { cn } from "~/lib/utils";
+import { serverEnvironment } from "../../state/server";
+import { useAtomCommand } from "../../state/use-atom-command";
+import { formatUpcomingTimestamp } from "../../timestampFormat";
+import { RetryAccountButton } from "../chat/RetryAccountButton";
+import { detectedStepText } from "../manualSteps/detectedManualStep";
+import { Button, InlineButton } from "../ui/button";
+import { toastManager } from "../ui/toast";
+import { t, tn } from "~/i18n";
+
+// The guided sign-in carries the provider and MCP sign-in flows, which most visits never open.
+const SignInAllDialog = lazy(() => import("../manualSteps/SignInAllDialog"));
+
+type UsageHoldBlocker = Extract<OperatorBlocker, { kind: "usage-hold" }>;
+type SignInBlocker = Extract<OperatorBlocker, { kind: "provider-sign-in" | "mcp-sign-in" }>;
+
+const isSignIn = (blocker: OperatorBlocker): blocker is SignInBlocker =>
+  blocker.kind === "provider-sign-in" || blocker.kind === "mcp-sign-in";
+
+/** Releases an account's hold, so its next turn tries it again. */
+function useRetryUsageHold() {
+  const retryUsageLimit = useAtomCommand(serverEnvironment.retryUsageLimit, {
+    reportFailure: false,
+  });
+  return async ({ hold }: UsageHoldBlocker) => {
+    const result = await retryUsageLimit({
+      environmentId: hold.environmentId,
+      input: { instanceId: hold.instanceId },
+    });
+    if (result._tag === "Failure") throw squashAtomCommandFailure(result);
+    return result.value;
+  };
+}
+
+function HoldRetryButton(props: { readonly blocker: UsageHoldBlocker }) {
+  const { hold } = props.blocker;
+  const retry = useRetryUsageHold();
+  const canRetry = useAtomValue(
+    serverEnvironment.retryUsageLimit.permissionAtom(hold.environmentId),
+  );
+  const timestampFormat = usePrimarySettings((settings) => settings.timestampFormat);
+  if (!canRetry) return null;
+  return (
+    <RetryAccountButton
+      apiCredit={hold.hold.apiCredit === true}
+      variant="outline"
+      accountName={`${hold.accountName} (${hold.machine})`}
+      formatTime={(isoDate) => formatUpcomingTimestamp(isoDate, timestampFormat)}
+      onRetry={() => retry(props.blocker)}
+    />
+  );
+}
+
+function BlockerRow(props: {
+  readonly blocker: OperatorBlocker;
+  readonly onSignIn: (entries: ReadonlyArray<DetectedManualStepEntry>) => void;
+  readonly index: number;
+}) {
+  const { blocker } = props;
+  const timestampFormat = usePrimarySettings((settings) => settings.timestampFormat);
+  let icon = <HandIcon aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />;
+  let title: string;
+  let detail: string;
+  let action: ReactNode;
+  switch (blocker.kind) {
+    case "provider-sign-in":
+    case "mcp-sign-in": {
+      const text = detectedStepText(blocker.entry);
+      icon = <KeyRoundIcon aria-hidden className="size-3.5 shrink-0 text-destructive-foreground" />;
+      title = text.step;
+      detail = text.detail;
+      action = (
+        <Button
+          size="xs"
+          variant="outline"
+          aria-label={text.step}
+          onClick={() => props.onSignIn([blocker.entry])}
+        >
+          {t("Sign in")}
+        </Button>
+      );
+      break;
+    }
+    case "usage-hold":
+      icon = <PauseCircleIcon aria-hidden className="size-3.5 shrink-0 text-warning-foreground" />;
+      title = t("{account} is on hold", { account: blocker.hold.accountName });
+      detail = `${blocker.hold.machine}: ${describeUsageHold(blocker.hold.hold, (isoDate) =>
+        formatUpcomingTimestamp(isoDate, timestampFormat),
+      )}`;
+      action = <HoldRetryButton blocker={blocker} />;
+      break;
+    case "manual-step": {
+      const first = blocker.steps[0];
+      if (blocker.moneyDecision) {
+        icon = (
+          <CircleDollarSignIcon aria-hidden className="size-3.5 shrink-0 text-warning-foreground" />
+        );
+      }
+      title = blocker.label;
+      detail =
+        blocker.steps.length > 1
+          ? tn(blocker.steps.length, "{count} step", "{count} steps")
+          : (first?.machine ?? "");
+      action = (
+        <InlineButton
+          render={<Link to="/manual-steps" search={first ? { step: first.threadId } : {}} />}
+          aria-label={t("Open manual step: {step}", { step: title })}
+        >
+          {t("Open")}
+        </InlineButton>
+      );
+      break;
+    }
+  }
+  return (
+    <li
+      data-system-row={props.index}
+      data-ui-usage={`system-blocker:${blocker.kind}`}
+      className="flex min-h-9 list-none items-center gap-1.5 rounded-md px-2 py-1"
+    >
+      {icon}
+      <span className="min-w-0 flex-1">
+        <span className="block truncate text-sm">{title}</span>
+        <span className="block truncate text-xs text-muted-foreground">{detail}</span>
+      </span>
+      <span className="shrink-0">{action}</span>
+    </li>
+  );
+}
+
+const BATCH_LABELS: Record<
+  Exclude<OperatorBlockerKind, "manual-step">,
+  (count: number) => { readonly text: string; readonly name: string }
+> = {
+  "provider-sign-in": (count) => ({
+    text: t("Sign in to all ({count})", { count }),
+    name: tn(
+      count,
+      "Sign in to all {count} expired provider sign-in",
+      "Sign in to all {count} expired provider sign-ins",
+    ),
+  }),
+  "mcp-sign-in": (count) => ({
+    text: t("Sign in to all ({count})", { count }),
+    name: tn(
+      count,
+      "Sign in to all {count} MCP server sign-in",
+      "Sign in to all {count} MCP server sign-ins",
+    ),
+  }),
+  "usage-hold": (count) => ({
+    text: t("Retry all ({count})", { count }),
+    name: tn(count, "Retry all {count} held account", "Retry all {count} held accounts"),
+  }),
+};
+
+/**
+ * Things that stop agents until the user acts: expired sign-ins, MCP sign-ins, held accounts and
+ * manual steps. It sits under the threads that wait on an answer, collapses to three rows and
+ * links the rest to Manual steps.
+ */
+export function SidebarNeedsYouSystemGroup(props: {
+  readonly selection: Pick<
+    OperatorBlockerSelection<unknown>,
+    "blockers" | "visible" | "hidden" | "batchKinds"
+  >;
+}) {
+  const { blockers, visible, hidden, batchKinds } = props.selection;
+  const [open, setOpen] = useState(true);
+  const [signInWalk, setSignInWalk] = useState<ReadonlyArray<DetectedManualStepEntry> | null>(null);
+  const [retryingAll, setRetryingAll] = useState(false);
+  const retry = useRetryUsageHold();
+  const listId = useId();
+  const rootRef = useRef<HTMLDivElement>(null);
+  const focusedRow = useRef<number | null>(null);
+  const rowKeys = visible.map((blocker) => blocker.key).join("\n");
+
+  // A resolved row leaves the list and takes focus with it; the next row, or the group's own
+  // button when none is left, keeps the keyboard where the user was working.
+  const lastRowKeys = useRef(rowKeys);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- restores DOM focus after a row unmounts
+  useEffect(() => {
+    if (lastRowKeys.current === rowKeys) return;
+    lastRowKeys.current = rowKeys;
+    const root = rootRef.current;
+    const index = focusedRow.current;
+    if (root === null || index === null || document.activeElement !== document.body) return;
+    const rows = root.querySelectorAll<HTMLElement>("[data-system-row]");
+    const target = rows[Math.min(index, rows.length - 1)]?.querySelector<HTMLElement>("button, a");
+    // The last blocker took the whole group with it, so the box's own first row is next.
+    (
+      target ??
+      root.querySelector<HTMLElement>("[data-system-toggle]") ??
+      root.closest("section")?.querySelector<HTMLElement>("[data-sidebar-row]")
+    )?.focus({ preventScroll: true });
+  }, [rowKeys]);
+
+  // Stays mounted while empty, so the effect above can still move focus when the last row goes.
+  if (blockers.length === 0) return <div ref={rootRef} />;
+
+  const retryAll = async () => {
+    const holds = blockers.filter((blocker) => blocker.kind === "usage-hold");
+    setRetryingAll(true);
+    const results = await Promise.allSettled(holds.map((blocker) => retry(blocker)));
+    setRetryingAll(false);
+    const failed = results.filter((result) => result.status === "rejected").length;
+    const stillLimited = results.filter(
+      (result) => result.status === "fulfilled" && result.value.limitedUntil !== undefined,
+    ).length;
+    const released = holds.length - failed - stillLimited;
+    toastManager.add({
+      type: failed + stillLimited > 0 ? "warning" : "success",
+      title: tn(released, "Released {count} account", "Released {count} accounts"),
+      description:
+        failed + stillLimited > 0
+          ? t("{limited} still limited, {failed} could not be released.", {
+              limited: stillLimited,
+              failed,
+            })
+          : t("Their next turns try them again."),
+      data: { source: "user-action" },
+    });
+  };
+  const batchAction = (kind: Exclude<OperatorBlockerKind, "manual-step">) => {
+    const members = blockers.filter((blocker) => blocker.kind === kind);
+    const label = BATCH_LABELS[kind](members.length);
+    const run =
+      kind === "usage-hold"
+        ? () => void retryAll()
+        : () =>
+            setSignInWalk(
+              signInWalkEntries(members.filter(isSignIn).map((blocker) => blocker.entry)),
+            );
+    return (
+      <Button
+        key={kind}
+        size="xs"
+        variant="outline"
+        aria-label={label.name}
+        disabled={kind === "usage-hold" && retryingAll}
+        onClick={run}
+      >
+        {label.text}
+      </Button>
+    );
+  };
+
+  return (
+    <div
+      ref={rootRef}
+      role="group"
+      aria-label={t("System")}
+      data-testid="sidebar-needs-you-system"
+      className="mt-1 shrink-0 border-t border-border/60 pt-1"
+      onFocus={(event) => {
+        const row = (event.target as HTMLElement).closest<HTMLElement>("[data-system-row]");
+        focusedRow.current = row ? Number(row.dataset.systemRow) : null;
+      }}
+    >
+      <button
+        type="button"
+        data-system-toggle=""
+        aria-expanded={open}
+        aria-controls={listId}
+        onClick={() => setOpen((current) => !current)}
+        className="flex h-7 w-full cursor-pointer items-center gap-1.5 rounded-md px-2 text-xs text-muted-foreground outline-none select-none hover:bg-sidebar-row-hover hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+      >
+        <ChevronRightIcon aria-hidden className={cn("size-3.5 shrink-0", open && "rotate-90")} />
+        <span className="min-w-0 flex-1 truncate text-left">{t("System")}</span>
+        <span className="tabular-nums">{blockers.length}</span>
+      </button>
+      <div id={listId} hidden={!open}>
+        {batchKinds.length > 0 ? (
+          <div className="flex flex-wrap gap-1.5 px-2 pb-1">{batchKinds.map(batchAction)}</div>
+        ) : null}
+        <ul aria-label={t("Blocked by the system")} className="flex flex-col gap-px">
+          {visible.map((blocker, index) => (
+            <BlockerRow
+              key={blocker.key}
+              blocker={blocker}
+              index={index}
+              onSignIn={setSignInWalk}
+            />
+          ))}
+        </ul>
+        {hidden > 0 ? (
+          <InlineButton
+            tone="muted"
+            className="ms-2 mt-0.5"
+            render={<Link to="/manual-steps" />}
+            aria-label={tn(
+              hidden,
+              "and {count} more, open Manual steps",
+              "and {count} more, open Manual steps",
+            )}
+          >
+            {tn(hidden, "and {count} more", "and {count} more")}
+          </InlineButton>
+        ) : null}
+      </div>
+      {signInWalk === null ? null : (
+        <Suspense fallback={null}>
+          <SignInAllDialog entries={signInWalk} onClose={() => setSignInWalk(null)} />
+        </Suspense>
+      )}
+    </div>
+  );
+}

@@ -167,11 +167,13 @@ On web and desktop, choosing **Fleet** or **Usage** in the rail first opens a su
 machine badges at the bottom of the sidebar.
 
 On web and desktop the rail's **Threads** count also includes money decisions waiting in
-**Manual steps**. Failures share one **Problems** icon, which appears at the bottom of the rail only
-while something has failed: installed providers with an error or signed out, MCP servers that failed
-or need sign-in when last checked, open pull requests with failing checks or conflicts, scheduled
-tasks whose latest run failed, and Manual steps when ThreadPage cannot be read. Its count is the
-total; click it to see each failure and open the page that fixes it.
+**Manual steps**.
+
+Things that stop agents until you act appear in a **System** group at the bottom of **Needs you**,
+below the approvals: an expired provider sign-in, an MCP server that needs sign-in, an account on a
+usage hold, and Manual steps. It shows three rows and an **and N more** link to the Manual steps page.
+Each row resolves in place with **Sign in** or **Try again**, and two or more of one kind offer a
+single action for all of them.
 
 ## Choose where scheduled tasks show
 

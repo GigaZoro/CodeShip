@@ -447,6 +447,10 @@
       "types": "./src/state/needsYouTriage.ts",
       "default": "./src/state/needsYouTriage.ts"
     },
+    "./state/operator-blockers": {
+      "types": "./src/state/operatorBlockers.ts",
+      "default": "./src/state/operatorBlockers.ts"
+    },
     "./state/thread-inbox": {
       "types": "./src/state/threadInbox.ts",
       "default": "./src/state/threadInbox.ts"
@@ -818,10 +822,6 @@
     "./state/usage-view": {
       "types": "./src/state/usageView.ts",
       "default": "./src/state/usageView.ts"
-    },
-    "./state/provider-mcp-problems": {
-      "types": "./src/state/providerMcpProblems.ts",
-      "default": "./src/state/providerMcpProblems.ts"
     },
     "./state/device-settings-profile": {
       "types": "./src/state/deviceSettingsProfile.ts",
