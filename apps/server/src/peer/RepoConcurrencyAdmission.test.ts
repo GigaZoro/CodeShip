@@ -62,6 +62,16 @@ const REPO_IDENTITY: RepositoryIdentity = {
   },
 };
 
+// A clone of the fork with no upstream remote: the same group as REPO_IDENTITY, fewer keys.
+const FORK_ONLY_IDENTITY: RepositoryIdentity = {
+  canonicalKey: "github.com/gigazoro/codeship",
+  locator: {
+    source: "git-remote",
+    remoteName: "origin",
+    remoteUrl: "https://github.com/gigazoro/codeship.git",
+  },
+};
+
 const OTHER_REPO_IDENTITY: RepositoryIdentity = {
   canonicalKey: "github.com/gigazoro/other-repo",
   locator: {
@@ -161,11 +171,13 @@ function makeAdmissionDependencies(input: {
         Effect.succeed(
           path.startsWith("/wt/other")
             ? OTHER_REPO_IDENTITY
-            : path.startsWith("/wt/codeship") || path === `/workspace/${TARGET_PROJECT_ID}`
-              ? REPO_IDENTITY
-              : path === `/workspace/${OTHER_PROJECT_ID}`
-                ? OTHER_REPO_IDENTITY
-                : null,
+            : path.startsWith("/wt/fork-only")
+              ? FORK_ONLY_IDENTITY
+              : path.startsWith("/wt/codeship") || path === `/workspace/${TARGET_PROJECT_ID}`
+                ? REPO_IDENTITY
+                : path === `/workspace/${OTHER_PROJECT_ID}`
+                  ? OTHER_REPO_IDENTITY
+                  : null,
         ),
     }),
     Layer.mock(ProjectionStoreV2)({
@@ -2537,6 +2549,19 @@ describe("RepoConcurrencyAdmission checks the repository the work runs in", () =
       assert.isFalse(full.allowed);
       assert.equal(full.repoKey, "github.com/gigazoro/other-repo");
       assert.isTrue(free.allowed);
+    }),
+  );
+
+  it.effect("keys requests apart for checkouts of one repository with different keys", () =>
+    Effect.gen(function* () {
+      const [both, forkOnly] = yield* Effect.gen(function* () {
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        return yield* Effect.all([
+          admission.repositoryOf({ projectId: TARGET_PROJECT_ID, checkoutPath: "/wt/codeship-x" }),
+          admission.repositoryOf({ projectId: TARGET_PROJECT_ID, checkoutPath: "/wt/fork-only" }),
+        ]);
+      }).pipe(Effect.provide(makeAdmissionLayer({})));
+      assert.notEqual(both, forkOnly);
     }),
   );
 

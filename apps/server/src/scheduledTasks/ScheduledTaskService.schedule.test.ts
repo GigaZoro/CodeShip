@@ -2389,9 +2389,16 @@ it.effect("admits a run bound to a thread as a wake of that thread", () =>
         yield* historyTask("Fresh", { schedule: runAt }),
         ScheduledTaskService.CHANGED_IN_APP,
       );
+      const { task: inWorktree } = yield* service.upsert(
+        yield* historyTask("In worktree", {
+          schedule: runAt,
+          workspaceStrategy: { type: "existing_worktree", worktreePath: "/wt/existing" },
+        }),
+        ScheduledTaskService.CHANGED_IN_APP,
+      );
       const deferred = yield* service.subscribeList().pipe(
         Stream.filter(({ tasks }) =>
-          [bound, fresh].every(
+          [bound, fresh, inWorktree].every(
             (task) => tasks.find((entry) => entry.id === task.id)?.nextRunAt !== task.nextRunAt,
           ),
         ),
@@ -2401,9 +2408,15 @@ it.effect("admits a run bound to a thread as a wake of that thread", () =>
       yield* TestClock.adjust("35 seconds");
       yield* Fiber.join(deferred);
 
-      // The bound run wakes its thread; a run that starts a new one has none to wake.
-      const woken = new Set((yield* Ref.get(checked)).map((input) => input.wakeThreadId));
-      expect(woken).toEqual(new Set(["thread:bound", undefined]));
+      // The bound run wakes its thread; a run that starts a new one has none to wake, and one in
+      // an existing worktree is checked against that worktree's repository.
+      const inputs = yield* Ref.get(checked);
+      expect(new Set(inputs.map((input) => input.wakeThreadId))).toEqual(
+        new Set(["thread:bound", undefined]),
+      );
+      expect(new Set(inputs.map((input) => input.checkoutPath))).toEqual(
+        new Set([undefined, "/wt/existing"]),
+      );
     }).pipe(Effect.provide(layer));
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );

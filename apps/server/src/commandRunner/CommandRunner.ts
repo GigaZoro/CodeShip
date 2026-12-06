@@ -2924,24 +2924,6 @@ const make = Effect.gen(function* () {
         );
       }
       const cwd = base === undefined ? input.cwd! : path.resolve(base, input.cwd ?? ".");
-      const slotMove = yield* commandSlot(parent.thread, scope.thread.threadId, input.command, cwd);
-      yield* admitWorkspaceProcess([base ?? cwd, cwd]);
-      const isFolder = yield* fs.stat(cwd).pipe(
-        Effect.map((info) => info.type === "Directory"),
-        Effect.orElseSucceed(() => false),
-      );
-      if (!isFolder) return yield* failure("invalid_request", `No folder at ${cwd}.`);
-      // Before the environment read, which can start a process of the provider's own.
-      const early = yield* waitingReason;
-      const commandEnv =
-        early === undefined
-          ? yield* commandEnvironment(
-              scope.thread.threadId,
-              scope.thread.providerInstanceId,
-              base ?? cwd,
-              parentRun.modelSelection,
-            )
-          : undefined;
       const timeoutMinutes =
         input.timeoutMinutes ?? ORCHESTRATOR_MCP_COMMAND_DEFAULT_TIMEOUT_MINUTES;
       const commandId = CommandId.make(
@@ -2973,7 +2955,30 @@ const make = Effect.gen(function* () {
           }),
         );
       };
-      yield* requireSameRequest(parent.subagents.find((task) => task.command?.logPath === logPath));
+      const recordedTask = parent.subagents.find((task) => task.command?.logPath === logPath);
+      yield* requireSameRequest(recordedTask);
+      // A retry of a recorded request gets its task back, which its slot was checked for once.
+      const slotMove =
+        recordedTask === undefined
+          ? yield* commandSlot(parent.thread, scope.thread.threadId, input.command, cwd)
+          : undefined;
+      yield* admitWorkspaceProcess([base ?? cwd, cwd]);
+      const isFolder = yield* fs.stat(cwd).pipe(
+        Effect.map((info) => info.type === "Directory"),
+        Effect.orElseSucceed(() => false),
+      );
+      if (!isFolder) return yield* failure("invalid_request", `No folder at ${cwd}.`);
+      // Before the environment read, which can start a process of the provider's own.
+      const early = yield* waitingReason;
+      const commandEnv =
+        early === undefined
+          ? yield* commandEnvironment(
+              scope.thread.threadId,
+              scope.thread.providerInstanceId,
+              base ?? cwd,
+              parentRun.modelSelection,
+            )
+          : undefined;
       const result = (taskId: NodeId): OrchestratorMcpRunCommandResult => ({
         taskId,
         // A queued command reads its agent's environment as it starts; the host's names it till then.
@@ -3220,12 +3225,17 @@ const make = Effect.gen(function* () {
     command: string,
     cwd: string,
   ) {
-    // A worktree's slot stays in its repository; only its landing needs the unit check.
-    if (thread.worktreePath != null && !isLandingOrCheckCommand(command)) return undefined;
+    // A passive chat holds no slot, and a worktree's stays in its repository; only its
+    // landing needs the unit check.
+    if (
+      !MachinePlacement.isLiveImplementationThread(thread) ||
+      (thread.worktreePath != null && !isLandingOrCheckCommand(command))
+    )
+      return undefined;
     const repositories = MachinePlacement.commandSlotRepositories(
       slotRepositoryDeps,
       yield* projections.getOpenCommandTasks.pipe(Effect.orElseSucceed(() => [])),
-      { parentThreadId: threadId, command, cwd },
+      { threadId, cwd },
     );
     const refusal = yield* MachinePlacement.landingTurnRefusal(
       thread,
@@ -3235,10 +3245,10 @@ const make = Effect.gen(function* () {
           Effect.map((projection) => projection.thread),
           Effect.orElseSucceed(() => null),
         ),
-      repositories.withCommand,
+      repositories.atCommand,
     );
     if (refusal !== undefined) return yield* failure("landing_not_allowed", refusal);
-    return yield* MachinePlacement.commandSlotMove(thread, { command, cwd }, repositories);
+    return yield* MachinePlacement.commandSlotMove(thread, cwd, repositories);
   });
 
   /** The gate proves non-execution; unreadable evidence proves nothing. */

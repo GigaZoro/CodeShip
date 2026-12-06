@@ -378,38 +378,40 @@ export function makeSlotRepositoryResolver(
 export type SlotRepositoryResolver = ReturnType<typeof makeSlotRepositoryResolver>;
 
 /**
- * The thread's repositories as counted now, and once it also runs `command` in `cwd`, which
- * may move a chat at its project's root into the repository it lands.
+ * The thread's repositories as counted now, and as if it worked where it starts a command
+ * (`cwd`): a chat at its project's root works in the repository of each command it runs.
  */
 export function commandSlotRepositories(
   deps: SlotRepositoryDeps,
   openCommands: ReadonlyArray<SlotCommand>,
-  pending: Pick<SlotCommand, "parentThreadId" | "command" | "cwd">,
+  pending: { readonly threadId: ThreadId; readonly cwd: string },
 ) {
   return {
     current: makeSlotRepositoryResolver(deps, openCommands),
-    withCommand: makeSlotRepositoryResolver(deps, [
-      ...openCommands,
-      { ...pending, threadClosed: null, processFinished: false },
-    ]),
+    atCommand: makeSlotRepositoryResolver(deps, openCommands, {
+      threadId: pending.threadId,
+      checkoutPath: pending.cwd,
+    }),
   };
 }
 
 /**
- * The checkout whose repository a thread's slot moves to when it starts `command` there, or
- * `undefined` when its slot stays put. Only a chat at its project's root moves, into the
- * repository its commands run in; that repository has to admit it like any other start.
+ * The checkout a thread needs room in before it starts a command in `cwd`, or `undefined` when it
+ * needs none. A chat at its project's root that starts one in a repository it is not counted
+ * under may be counted there for as long as the command runs, whichever of its commands counts
+ * first, so it needs room under each key of that repository. A worktree's slot never moves.
  */
 export const commandSlotMove = Effect.fn("MachinePlacement.commandSlotMove")(function* (
   thread: SlotThread,
-  command: Pick<SlotCommand, "command" | "cwd">,
+  cwd: string,
   repositories: ReturnType<typeof commandSlotRepositories>,
 ): Effect.fn.Return<string | undefined> {
   if (thread.worktreePath != null || !isLiveImplementationThread(thread)) return undefined;
-  const moved = yield* repositories.withCommand.groupOf(thread.id, thread);
-  if (moved === null || moved === (yield* repositories.current.groupOf(thread.id, thread)))
-    return undefined;
-  return command.cwd;
+  const { identity: target } = yield* repositories.atCommand.ofThread(thread.id, thread);
+  if (target === null) return undefined;
+  const { identity: counted } = yield* repositories.current.ofThread(thread.id, thread);
+  const countedKeys = counted === null ? [] : repositoryKeysOf(counted);
+  return repositoryKeysOf(target).every((key) => countedKeys.includes(key)) ? undefined : cwd;
 });
 
 /**
