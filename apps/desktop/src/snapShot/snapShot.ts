@@ -2,6 +2,10 @@
 // @effect-diagnostics nodeBuiltinImport:off -- This desktop-only platform check reads procfs and resolves Wayland socket paths with Node.
 import { msg, t, type Message } from "@t3tools/shared/i18n";
 
+import { toElectronAccelerator } from "../electron/accelerator.ts";
+
+export { toElectronAccelerator };
+
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
@@ -551,16 +555,6 @@ function findBrowserTitleMatch<T extends { readonly name?: string | null }>(
 }
 
 // Keyed by the lowercase tokens parseKeybindingShortcut stores; Electron has no `ArrowUp` token.
-const ELECTRON_KEY_NAMES: Readonly<Record<string, string>> = {
-  " ": "Space",
-  "+": "Plus",
-  arrowdown: "Down",
-  arrowleft: "Left",
-  arrowright: "Right",
-  arrowup: "Up",
-  escape: "Esc",
-};
-
 export function sameSnapShotShortcut(left: SnapShotShortcut, right: SnapShotShortcut): boolean {
   if (isModifierPairShortcut(left) || isModifierPairShortcut(right)) {
     return (
@@ -570,17 +564,6 @@ export function sameSnapShotShortcut(left: SnapShotShortcut, right: SnapShotShor
     );
   }
   return toElectronAccelerator(left) === toElectronAccelerator(right);
-}
-
-export function toElectronAccelerator(shortcut: SnapShotKeyChord): string {
-  const parts: string[] = [];
-  if (shortcut.modKey) parts.push("CommandOrControl");
-  if (shortcut.metaKey) parts.push("Super");
-  if (shortcut.ctrlKey) parts.push("Control");
-  if (shortcut.altKey) parts.push("Alt");
-  if (shortcut.shiftKey) parts.push("Shift");
-  parts.push(ELECTRON_KEY_NAMES[shortcut.key] ?? shortcut.key.toUpperCase());
-  return parts.join("+");
 }
 
 export function isWaylandSession(

@@ -14,6 +14,12 @@ Move the mouse to the middle of the left window edge to find a handle. Drag it r
 it to show the sidebar again. Dragging back to the edge before releasing hides the preview
 and leaves it hidden. The sidebar toggle and shortcut still keep it open.
 
+## Navigate from the desktop menu
+
+Open **Go** in the desktop app to jump to a sidebar destination or a page under
+**Work** or **Fleet**. The menu shows the default shortcuts where available. Choose
+**Help → Keybindings** to see your configured shortcuts.
+
 ## Start a thread
 
 On web and desktop, **New thread** opens the project picker when you have more than one

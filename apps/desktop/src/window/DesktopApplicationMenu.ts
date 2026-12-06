@@ -1,3 +1,11 @@
+import { DEFAULT_KEYBINDINGS, parseKeybindingShortcut } from "@t3tools/shared/keybindings";
+import {
+  NAVIGATION_DESTINATIONS,
+  NAVIGATION_DESTINATION_IDS,
+  navigationMenuAction,
+  navigationShortcutCommand,
+} from "@t3tools/shared/navigationDestinations";
+import { toElectronAccelerator } from "../electron/accelerator.ts";
 import { t } from "@t3tools/shared/i18n";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -248,7 +256,6 @@ export const make = Effect.gen(function* () {
           { type: "separator" },
           {
             label: t("Settings..."),
-            accelerator: "CmdOrCtrl+,",
             click: settingsClick,
           },
           { type: "separator" },
@@ -275,7 +282,6 @@ export const make = Effect.gen(function* () {
             : [
                 {
                   label: t("Settings..."),
-                  accelerator: "CmdOrCtrl+,",
                   click: settingsClick,
                 },
                 { type: "separator" as const },
@@ -385,6 +391,26 @@ export const make = Effect.gen(function* () {
           { type: "separator" },
           { role: "togglefullscreen", label: t("Toggle Full Screen") },
         ],
+      },
+      {
+        label: t("Go"),
+        submenu: NAVIGATION_DESTINATION_IDS.map((id) => {
+          const command = navigationShortcutCommand(id);
+          const binding = DEFAULT_KEYBINDINGS.find((rule) => rule.command === command);
+          const shortcut = binding ? parseKeybindingShortcut(binding.key) : null;
+          const accelerator =
+            id === "settings" ? "CmdOrCtrl+," : shortcut ? toElectronAccelerator(shortcut) : null;
+          const action = navigationMenuAction(id);
+          return {
+            id: action,
+            label: t(NAVIGATION_DESTINATIONS[id].label),
+            ...(accelerator ? { accelerator } : {}),
+            // Where Electron supports display-only shortcuts, leave configured keys and focus
+            // conditions to the renderer. The native Settings chord has no renderer binding.
+            ...(id !== "settings" ? { registerAccelerator: false } : {}),
+            click: () => runMenuEffect(action, dispatchMenuAction(action)),
+          };
+        }),
       },
       {
         // Electron's default Window submenu adds a Ctrl+W close role off macOS.

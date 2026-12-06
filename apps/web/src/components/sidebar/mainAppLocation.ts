@@ -4,40 +4,26 @@ import { useLocation, useNavigate, useRouter, type AnyRouter } from "@tanstack/r
 import { GUEST_PAGE_PATH } from "../../guestPage";
 import { withoutAssistantCitationHash } from "../../lib/assistantCitationNavigation";
 
-/**
- * Every place the nav rail links to; uiSlotLimits.test.ts caps how many there are. Work and Fleet
- * open grouped pages that switch between their members with tabs (RAIL_GROUP_PAGES).
- */
-export const SIDEBAR_NAV_DESTINATIONS = [
-  "threads",
-  "projects",
-  "work",
-  "fleet",
-  "usage",
-  "settings",
-] as const;
+import {
+  RAIL_GROUP_DESTINATIONS,
+  RAIL_PAGES,
+  SIDEBAR_DESTINATIONS,
+  type RailGroup,
+  type RailGroupPage,
+  type SidebarNavDestination,
+} from "@t3tools/shared/navigationDestinations";
 
-export type SidebarNavDestination = (typeof SIDEBAR_NAV_DESTINATIONS)[number];
+export type { RailGroup, RailGroupPage, SidebarNavDestination };
+export { SIDEBAR_NAV_DESTINATIONS } from "@t3tools/shared/navigationDestinations";
 
-export type RailGroup = Extract<SidebarNavDestination, "work" | "fleet">;
-
-/**
- * The pages behind each grouped rail destination, in tab order, each served at "/<page>". Opening
- * the group lands on its first available page, so the page people act on most comes first.
- */
 export const RAIL_GROUP_PAGES = {
-  work: [
-    "manual-steps",
-    "pull-requests",
-    "scheduled-tasks",
-    "artifacts",
-    "extensions",
-    "thread-page",
-  ],
-  fleet: ["monitoring", "machines"],
-} as const satisfies Record<RailGroup, ReadonlyArray<string>>;
-
-export type RailGroupPage = (typeof RAIL_GROUP_PAGES)[RailGroup][number];
+  work: Object.keys(RAIL_GROUP_DESTINATIONS.work) as Array<
+    keyof typeof RAIL_GROUP_DESTINATIONS.work
+  >,
+  fleet: Object.keys(RAIL_GROUP_DESTINATIONS.fleet) as Array<
+    keyof typeof RAIL_GROUP_DESTINATIONS.fleet
+  >,
+};
 
 export const RAIL_GROUPS = Object.keys(RAIL_GROUP_PAGES) as ReadonlyArray<RailGroup>;
 
@@ -58,13 +44,13 @@ export function railGroupOfPath(pathname: string): RailGroup | null {
 }
 
 export function railGroupPageOfPath(group: RailGroup, pathname: string): RailGroupPage | null {
-  return RAIL_GROUP_PAGES[group].find((page) => pathname === `/${page}`) ?? null;
+  return RAIL_GROUP_PAGES[group].find((page) => pathname === RAIL_PAGES[page].to) ?? null;
 }
 
 /** The rail destination a location highlights; Archived and other section pages highlight none. */
 export function resolveRailDestination(pathname: string): SidebarNavDestination | null {
-  if (pathname === "/projects") return "projects";
-  if (pathname === "/usage") return "usage";
+  if (pathname === SIDEBAR_DESTINATIONS.projects.to) return "projects";
+  if (pathname === SIDEBAR_DESTINATIONS.usage.to) return "usage";
   const group = railGroupOfPath(pathname);
   if (group) return group;
   if (isSettingsPage(pathname)) return "settings";
@@ -78,17 +64,11 @@ function isSettingsPage(pathname: string) {
 /** The sidebar rail's sections other than Threads. */
 export function isSidebarSectionPage(pathname: string) {
   return (
-    pathname === "/projects" ||
+    pathname === SIDEBAR_DESTINATIONS.projects.to ||
     isSidebarUtilityPage(pathname) ||
-    pathname === "/artifacts" ||
-    pathname === "/extensions" ||
     pathname === "/archived" ||
-    pathname === "/scheduled-tasks" ||
-    pathname === "/thread-page" ||
-    pathname === "/manual-steps" ||
-    pathname === "/usage" ||
-    pathname === "/monitoring" ||
-    pathname === "/machines" ||
+    pathname === SIDEBAR_DESTINATIONS.usage.to ||
+    railGroupOfPath(pathname) !== null ||
     isSettingsPage(pathname)
   );
 }
@@ -114,7 +94,11 @@ export function useSidebarPanel(): SidebarPanel {
 
 /** Settings and Usage open as modals over the last main-app view. */
 export function isAppModalPage(pathname: string) {
-  return pathname === "/settings" || pathname.startsWith("/settings/") || pathname === "/usage";
+  return (
+    pathname === "/settings" ||
+    pathname.startsWith("/settings/") ||
+    pathname === SIDEBAR_DESTINATIONS.usage.to
+  );
 }
 
 function isSidebarUtilityPage(pathname: string) {
@@ -154,12 +138,12 @@ export function startMainAppLocationTracking(router: AnyRouter): () => void {
 }
 
 export function readMainAppHref() {
-  return mainAppHref ?? "/";
+  return mainAppHref ?? SIDEBAR_DESTINATIONS.threads.to;
 }
 
 export function useNavigateToMainApp() {
   const navigate = useNavigate();
-  return () => navigate({ href: mainAppHref ?? "/" });
+  return () => navigate({ href: readMainAppHref() });
 }
 
 /** Leaves Settings or Usage for the page that opened it. */

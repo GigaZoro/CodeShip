@@ -8584,6 +8584,7 @@ const catalog: MessageCatalog = {
   "GNOME has not loaded the extension. Sign out and back in, then try again.":
     "GNOME не завантажив розширення. Вийдіть і увійдіть знову, потім повторіть спробу.",
   "GNOME returned no setup information.": "GNOME не повернув даних про налаштування.",
+  Go: "Перехід",
   "Go back": "Назад",
   "Go forward": "Вперед",
   "Go home": "На головну",

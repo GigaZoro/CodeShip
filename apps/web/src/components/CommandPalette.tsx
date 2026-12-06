@@ -1,3 +1,4 @@
+import { RAIL_PAGES, SIDEBAR_DESTINATIONS } from "@t3tools/shared/navigationDestinations";
 import { msg, t, tx } from "~/i18n";
 
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
@@ -2056,7 +2057,10 @@ function OpenCommandPaletteDialog(props: {
       title: t("Open pull requests"),
       icon: <PullRequestGlyph.pullRequest className={ITEM_ICON_CLASS} />,
       run: async () => {
-        await navigate({ to: "/pull-requests", search: readPullRequestListPreferences() });
+        await navigate({
+          to: RAIL_PAGES["pull-requests"].to,
+          search: readPullRequestListPreferences(),
+        });
       },
     });
   }
@@ -2085,7 +2089,7 @@ function OpenCommandPaletteDialog(props: {
     title: t("Open projects"),
     icon: <LayoutGridIcon className={ITEM_ICON_CLASS} />,
     run: async () => {
-      await navigate({ to: "/projects" });
+      await navigate({ to: SIDEBAR_DESTINATIONS.projects.to });
     },
   });
 
@@ -2096,7 +2100,7 @@ function OpenCommandPaletteDialog(props: {
     title: t("Open artifacts"),
     icon: <ShapesIcon className={ITEM_ICON_CLASS} />,
     run: async () => {
-      await navigate({ to: "/artifacts" });
+      await navigate({ to: RAIL_PAGES["artifacts"].to });
     },
   });
 
@@ -2107,7 +2111,7 @@ function OpenCommandPaletteDialog(props: {
     title: t("Open extensions"),
     icon: <BlocksIcon className={ITEM_ICON_CLASS} />,
     run: async () => {
-      await navigate({ to: "/extensions" });
+      await navigate({ to: RAIL_PAGES["extensions"].to });
     },
   });
 
@@ -2118,7 +2122,7 @@ function OpenCommandPaletteDialog(props: {
     title: t("Open skills"),
     icon: <ScrollTextIcon className={ITEM_ICON_CLASS} />,
     run: async () => {
-      await navigate({ to: "/extensions", search: { tab: "skills" } });
+      await navigate({ to: RAIL_PAGES["extensions"].to, search: { tab: "skills" } });
     },
   });
 
@@ -2129,7 +2133,7 @@ function OpenCommandPaletteDialog(props: {
     title: t("Open plugins"),
     icon: <BlocksIcon className={ITEM_ICON_CLASS} />,
     run: async () => {
-      await navigate({ to: "/extensions", search: { tab: "plugins" } });
+      await navigate({ to: RAIL_PAGES["extensions"].to, search: { tab: "plugins" } });
     },
   });
 
@@ -2140,7 +2144,7 @@ function OpenCommandPaletteDialog(props: {
     title: t("Open MCP servers"),
     icon: <ServerIcon className={ITEM_ICON_CLASS} />,
     run: async () => {
-      await navigate({ to: "/extensions", search: { tab: "mcp" } });
+      await navigate({ to: RAIL_PAGES["extensions"].to, search: { tab: "mcp" } });
     },
   });
 
@@ -2248,7 +2252,7 @@ function OpenCommandPaletteDialog(props: {
     title: t("Open scheduled tasks"),
     icon: <CalendarClockIcon className={ITEM_ICON_CLASS} />,
     run: async () => {
-      await navigate({ to: "/scheduled-tasks" });
+      await navigate({ to: RAIL_PAGES["scheduled-tasks"].to });
     },
   });
 
@@ -2259,7 +2263,7 @@ function OpenCommandPaletteDialog(props: {
     title: t("Open ThreadPage"),
     icon: <NotebookPenIcon className={ITEM_ICON_CLASS} />,
     run: async () => {
-      await navigate({ to: "/thread-page" });
+      await navigate({ to: RAIL_PAGES["thread-page"].to });
     },
   });
 
@@ -2278,7 +2282,7 @@ function OpenCommandPaletteDialog(props: {
     title: t("Manual steps"),
     icon: <HandIcon className={ITEM_ICON_CLASS} />,
     run: async () => {
-      await navigate({ to: "/manual-steps" });
+      await navigate({ to: RAIL_PAGES["manual-steps"].to });
     },
   });
 
@@ -2329,9 +2333,9 @@ function OpenCommandPaletteDialog(props: {
     searchTerms: ["usage", "use", "tokens", "cost", "spend", "limits", "stats", "analytics"],
     title: t("Open usage"),
     icon: <ChartNoAxesColumnIcon className={ITEM_ICON_CLASS} />,
-    shortcutCommand: "usage.open",
+    shortcutCommand: SIDEBAR_DESTINATIONS.usage.shortcutCommand,
     run: async () => {
-      await navigate({ to: "/usage" });
+      await navigate({ to: SIDEBAR_DESTINATIONS.usage.to });
     },
   });
 
@@ -2351,9 +2355,9 @@ function OpenCommandPaletteDialog(props: {
     ],
     title: t("Open monitoring"),
     icon: <ActivityIcon className={ITEM_ICON_CLASS} />,
-    shortcutCommand: "monitoring.open",
+    shortcutCommand: RAIL_PAGES.monitoring.shortcutCommand,
     run: async () => {
-      await navigate({ to: "/monitoring" });
+      await navigate({ to: RAIL_PAGES["monitoring"].to });
     },
   });
 
@@ -2364,7 +2368,7 @@ function OpenCommandPaletteDialog(props: {
     title: t("Open machines"),
     icon: <GaugeIcon className={ITEM_ICON_CLASS} />,
     run: async () => {
-      await navigate({ to: "/machines" });
+      await navigate({ to: RAIL_PAGES["machines"].to });
     },
   });
 
@@ -2391,7 +2395,7 @@ function OpenCommandPaletteDialog(props: {
     title: t("Open settings"),
     icon: <SettingsIcon className={ITEM_ICON_CLASS} />,
     run: async () => {
-      await navigate({ to: "/settings/general" });
+      await navigate({ to: SIDEBAR_DESTINATIONS.settings.to });
     },
   });
 

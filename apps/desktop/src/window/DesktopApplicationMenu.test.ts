@@ -1,3 +1,7 @@
+import {
+  NAVIGATION_DESTINATION_IDS,
+  navigationMenuAction,
+} from "@t3tools/shared/navigationDestinations";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { assert, describe, it } from "@effect/vitest";
@@ -233,6 +237,33 @@ const pressPasteAsText = (
 };
 
 describe("DesktopApplicationMenu", () => {
+  it.effect("lists the sidebar destinations in the Go menu with their shortcuts", () =>
+    Effect.gen(function* () {
+      const selectedAction = yield* Deferred.make<string>();
+      const applicationMenuTemplate =
+        yield* Deferred.make<readonly Electron.MenuItemConstructorOptions[]>();
+      yield* configureMenu(selectedAction, applicationMenuTemplate);
+
+      const template = yield* Deferred.await(applicationMenuTemplate);
+      const go = template.find((item) => item.label === "Go");
+      if (!Array.isArray(go?.submenu)) {
+        throw new Error("Expected the Go menu to list the sidebar destinations.");
+      }
+      assert.deepEqual(
+        go.submenu.map((item) => item.id),
+        NAVIGATION_DESTINATION_IDS.map(navigationMenuAction),
+      );
+      assert.equal(
+        go.submenu.find((item) => item.label === "Settings")?.accelerator,
+        "CmdOrCtrl+,",
+      );
+      const usage = go.submenu.find((item) => item.label === "Usage");
+      assert.equal(usage?.accelerator, "CommandOrControl+U");
+      usage?.click?.({} as Electron.MenuItem, undefined, {} as KeyboardEvent);
+      assert.equal(yield* Deferred.await(selectedAction), navigationMenuAction("usage"));
+    }),
+  );
+
   it.effect.each(["linux", "win32"] as const)(
     "leaves the %s accelerator to Chromium instead of injecting a paste",
     (platform) =>

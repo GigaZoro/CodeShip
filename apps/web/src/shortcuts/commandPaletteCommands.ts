@@ -1,3 +1,12 @@
+import {
+  NAVIGATION_DESTINATIONS,
+  NAVIGATION_DESTINATION_IDS,
+  RAIL_PAGES,
+  SIDEBAR_DESTINATIONS,
+  navigationMenuAction,
+} from "@t3tools/shared/navigationDestinations";
+import { readMainAppHref } from "../components/sidebar/mainAppLocation";
+import { readPullRequestListPreferences } from "../components/pullRequest/pullRequestListPreferences";
 import { t } from "~/i18n";
 import type { AnyRouter } from "@tanstack/react-router";
 
@@ -99,7 +108,7 @@ export function installCommandPaletteCommands(
           ? selectActiveRightPanel(useRightPanelStore.getState().byThreadKey, threadRef) ===
             "preview"
           : false,
-        usagePageOpen: router.state.location.pathname === "/usage",
+        usagePageOpen: router.state.location.pathname === SIDEBAR_DESTINATIONS.usage.to,
       };
     },
   };
@@ -144,12 +153,12 @@ export function installCommandPaletteCommands(
         consume(event);
         if (event.repeat) return;
         dispatchCommandPalette({ _tag: "SetOpen", open: false });
-        void router.navigate({ to: "/usage" });
+        void router.navigate({ to: SIDEBAR_DESTINATIONS.usage.to });
       },
       "monitoring.open": (event) => {
         consume(event);
         dispatchCommandPalette({ _tag: "SetOpen", open: false });
-        void router.navigate({ to: "/monitoring" });
+        void router.navigate({ to: RAIL_PAGES.monitoring.to });
       },
       "commandPalette.toggle": toggleOverlay("commandPalette.toggle"),
       "filePicker.toggle": toggleOverlay("filePicker.toggle"),
@@ -171,7 +180,24 @@ export function installCommandPaletteCommands(
 
   const disposeMenuAction = registerMenuAction("commandPalette.open", () => openCommandPalette());
 
+  const disposeNavigation = NAVIGATION_DESTINATION_IDS.map((id) =>
+    registerMenuAction(navigationMenuAction(id), () => {
+      dispatchCommandPalette({ _tag: "SetOpen", open: false });
+      if (id === "threads") {
+        void router.navigate({ href: readMainAppHref() });
+      } else if (id === "pull-requests") {
+        void router.navigate({
+          to: RAIL_PAGES[id].to,
+          search: readPullRequestListPreferences(),
+        });
+      } else {
+        void router.navigate({ to: NAVIGATION_DESTINATIONS[id].to });
+      }
+    }),
+  );
+
   return () => {
+    for (const dispose of disposeNavigation) dispose();
     disposeEscape();
     disposeCommands();
     disposeRecentThreads();

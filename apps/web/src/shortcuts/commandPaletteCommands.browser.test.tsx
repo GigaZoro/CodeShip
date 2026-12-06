@@ -1,4 +1,5 @@
 import { compileResolvedKeybindingsConfig } from "@t3tools/shared/keybindings";
+import { navigationMenuAction } from "@t3tools/shared/navigationDestinations";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
@@ -11,6 +12,7 @@ import {
 } from "../commandPaletteStore";
 import { useThemeEditorStore } from "../components/settings/themeEditorStore";
 import { installCommandPaletteCommands } from "./commandPaletteCommands";
+import { dispatchMenuAction } from "./dispatcher";
 
 const keybindings = compileResolvedKeybindingsConfig([
   { key: "mod+k", command: "commandPalette.toggle" },
@@ -29,6 +31,20 @@ function setup() {
 }
 
 describe("command palette shortcuts", () => {
+  it("navigates through the desktop menu bridge and closes the palette", async () => {
+    setup();
+    await using screen = await render(<MountedPalette />, { router: "/" });
+    using commands = new DisposableStack();
+    commands.defer(installCommandPaletteCommands(screen.router!));
+    using navigate = vi.spyOn(screen.router!, "navigate").mockResolvedValue(undefined);
+
+    dispatchCommandPalette({ _tag: "OpenRecentThreads" });
+    dispatchMenuAction(navigationMenuAction("machines"));
+
+    expect(navigate).toHaveBeenCalledWith({ to: "/machines" });
+    expect(useCommandPaletteStore.getState().open).toBe(false);
+  });
+
   it("stay inert on routes without the palette", async () => {
     setup();
     using _platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");

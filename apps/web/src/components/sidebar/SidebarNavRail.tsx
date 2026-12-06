@@ -1,3 +1,4 @@
+import { SIDEBAR_DESTINATIONS } from "@t3tools/shared/navigationDestinations";
 import { useAtomValue } from "@effect/atom-react";
 import {
   ActivityIcon,
@@ -33,7 +34,7 @@ import {
   type SidebarNavDestination,
   useNavigateToMainApp,
 } from "./mainAppLocation";
-import { useNavigateToRailPage, useRailGroupPages } from "./RailGroupTabs";
+import { useNavigateToRailPage } from "./RailGroupTabs";
 import { SidebarMachinesLink } from "./SidebarMachinesLink";
 import { SidebarUpdatePill } from "./SidebarUpdatePill";
 import { SidebarNavRailProblemsItem } from "./SidebarNavRailProblems";
@@ -156,7 +157,7 @@ export function SidebarNavRailUsageItem({
   onOpenUsage: () => void;
 }) {
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
-  const shortcut = shortcutLabelForCommand(keybindings, "usage.open");
+  const shortcut = shortcutLabelForCommand(keybindings, SIDEBAR_DESTINATIONS.usage.shortcutCommand);
   const accounts = useLimitAccounts();
   const now = useUsageLimitNow(undefined, false);
   const tightest = nearLimitWindow(collectLimitPools(accounts, now), now);
@@ -166,7 +167,7 @@ export function SidebarNavRailUsageItem({
         window: limitWindowLabel(tightest.pool, tightest.window),
         percent: tightest.window.remainingPercent,
       })
-    : t("Usage");
+    : t(SIDEBAR_DESTINATIONS.usage.label);
   return (
     <SidebarNavRailGlanceItem
       destination="usage"
@@ -219,13 +220,15 @@ export function SidebarNavRailFleetItem({
   onOpenMonitoring: () => void;
 }) {
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
-  const shortcut = shortcutLabelForCommand(keybindings, "monitoring.open");
+  const shortcut = shortcutLabelForCommand(keybindings, SIDEBAR_DESTINATIONS.fleet.shortcutCommand);
   return (
     <SidebarNavRailGlanceItem
       destination="fleet"
       icon={<ActivityIcon />}
-      label={t("Fleet")}
-      tooltip={shortcut ? t("Fleet ({shortcut})", { shortcut }) : t("Fleet")}
+      label={t(SIDEBAR_DESTINATIONS.fleet.label)}
+      tooltip={
+        shortcut ? t("Fleet ({shortcut})", { shortcut }) : t(SIDEBAR_DESTINATIONS.fleet.label)
+      }
       isActive={isActive}
       title={t("Machines")}
       renderActions={(close) => (
@@ -256,7 +259,6 @@ export const SidebarNavRail = memo(function SidebarNavRail() {
   const navigateToMainApp = useNavigateToMainApp();
   const { isMobile, setOpenMobile } = useSidebar();
   const navigateToRailPage = useNavigateToRailPage();
-  const workPages = useRailGroupPages("work");
   const active = useLocation({ select: (location) => resolveRailDestination(location.pathname) });
   const threads = useThreadsRailBadge();
   const go = (destination: () => unknown) => () => {
@@ -284,16 +286,16 @@ export const SidebarNavRail = memo(function SidebarNavRail() {
         <SidebarNavRailItem
           destination="projects"
           icon={<LayoutGridIcon />}
-          label={t("Projects")}
+          label={t(SIDEBAR_DESTINATIONS.projects.label)}
           isActive={active === "projects"}
-          onClick={go(() => navigate({ to: "/projects" }))}
+          onClick={go(() => navigate({ to: SIDEBAR_DESTINATIONS.projects.to }))}
         />
         <SidebarNavRailItem
           destination="work"
           icon={<ListChecksIcon />}
-          label={t("Work")}
+          label={t(SIDEBAR_DESTINATIONS.work.label)}
           isActive={active === "work"}
-          onClick={go(() => navigateToRailPage(workPages[0] ?? "manual-steps"))}
+          onClick={go(() => navigate({ to: SIDEBAR_DESTINATIONS.work.to }))}
         />
       </SidebarMenu>
       <SidebarMenu className="items-center">
@@ -305,14 +307,14 @@ export const SidebarNavRail = memo(function SidebarNavRail() {
         />
         <SidebarNavRailUsageItem
           isActive={active === "usage"}
-          onOpenUsage={go(() => navigate({ to: "/usage" }))}
+          onOpenUsage={go(() => navigate({ to: SIDEBAR_DESTINATIONS.usage.to }))}
         />
         <SidebarNavRailItem
           destination="settings"
           icon={<SettingsIcon />}
-          label={t("Settings")}
+          label={t(SIDEBAR_DESTINATIONS.settings.label)}
           isActive={active === "settings"}
-          onClick={go(() => navigate({ to: "/settings/general" }))}
+          onClick={go(() => navigate({ to: SIDEBAR_DESTINATIONS.settings.to }))}
         />
       </SidebarMenu>
     </nav>

@@ -3,6 +3,10 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./navigationDestinations": {
+      "types": "./src/navigationDestinations.ts",
+      "import": "./src/navigationDestinations.ts"
+    },
     "./machineCheckPolicy": {
       "types": "./src/machineCheckPolicy.ts",
       "import": "./src/machineCheckPolicy.ts",

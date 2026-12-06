@@ -1,3 +1,4 @@
+import { RAIL_PAGES, SIDEBAR_DESTINATIONS } from "@t3tools/shared/navigationDestinations";
 import { useLocation, useNavigate } from "@tanstack/react-router";
 
 import { isElectron } from "../../env";
@@ -14,31 +15,6 @@ import {
 
 import { t } from "~/i18n";
 
-function railGroupPageLabel(page: RailGroupPage): string {
-  switch (page) {
-    case "manual-steps":
-      return t("Manual steps");
-    case "pull-requests":
-      return t("Pull requests");
-    case "scheduled-tasks":
-      return t("Scheduled tasks");
-    case "artifacts":
-      return t("Artifacts");
-    case "extensions":
-      return t("Extensions");
-    case "thread-page":
-      return "ThreadPage";
-    case "monitoring":
-      return t("Monitoring");
-    case "machines":
-      return t("Machines");
-  }
-}
-
-function railGroupLabel(group: RailGroup): string {
-  return group === "work" ? t("Work") : t("Fleet");
-}
-
 /** The pages a group offers on this client. */
 export function useRailGroupPages(group: RailGroup) {
   const pullRequests = usePullRequestsSupported();
@@ -49,9 +25,9 @@ export function useNavigateToRailPage() {
   const navigate = useNavigate();
   return (page: RailGroupPage) => {
     if (page === "pull-requests") {
-      return navigate({ to: "/pull-requests", search: readPullRequestListPreferences() });
+      return navigate({ to: RAIL_PAGES[page].to, search: readPullRequestListPreferences() });
     }
-    return navigate({ to: `/${page}` });
+    return navigate({ to: RAIL_PAGES[page].to });
   };
 }
 
@@ -73,7 +49,7 @@ export function RailGroupTabs({ className }: { readonly className?: string }) {
   if (group === null || pages.length < 2) return null;
   return (
     <nav
-      aria-label={t("{group} pages", { group: railGroupLabel(group) })}
+      aria-label={t("{group} pages", { group: t(SIDEBAR_DESTINATIONS[group].label) })}
       data-ui-usage-area="nav-rail"
       className={cn("ml-auto flex min-w-0 shrink items-center gap-0.5 overflow-x-auto", className)}
     >
@@ -94,7 +70,7 @@ export function RailGroupTabs({ className }: { readonly className?: string }) {
               : "text-muted-foreground hover:bg-accent/50 hover:text-foreground",
           )}
         >
-          {railGroupPageLabel(page)}
+          {t(RAIL_PAGES[page].label)}
         </button>
       ))}
     </nav>
