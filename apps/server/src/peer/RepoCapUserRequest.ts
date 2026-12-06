@@ -83,6 +83,8 @@ export const withRepoSlotOrUserRequest = <A, E, R>(input: {
   readonly projectId: ProjectId;
   readonly requestedCount?: number;
   readonly delegatingThreadId?: ThreadId;
+  /** The checkout the new work runs in, when it is not its project's root. */
+  readonly checkoutPath?: string | null;
   readonly caller: ShellOrigin | undefined;
   readonly runId: RunId | null;
   readonly use: (
@@ -100,6 +102,7 @@ export const withRepoSlotOrUserRequest = <A, E, R>(input: {
       ...(input.delegatingThreadId === undefined
         ? {}
         : { delegatingThreadId: input.delegatingThreadId }),
+      ...(input.checkoutPath == null ? {} : { checkoutPath: input.checkoutPath }),
       use: (decision) => {
         admitted = true;
         return input.use(undefined, decision);

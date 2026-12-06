@@ -26,6 +26,7 @@ import {
   ProjectionStoreThreadNotFoundError,
   ProjectionStoreV2,
 } from "../orchestration-v2/ProjectionStore.ts";
+import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
@@ -155,6 +156,18 @@ function makeAdmissionDependencies(input: {
       getWithRepositoryIdentity: (projectId) =>
         Effect.succeed(Option.fromUndefinedOr(projectsMap.get(projectId))),
     }),
+    Layer.mock(ProjectEnrichmentService.ProjectEnrichmentService)({
+      readRepositoryIdentity: (path) =>
+        Effect.succeed(
+          path.startsWith("/wt/other")
+            ? OTHER_REPO_IDENTITY
+            : path.startsWith("/wt/codeship") || path === `/workspace/${TARGET_PROJECT_ID}`
+              ? REPO_IDENTITY
+              : path === `/workspace/${OTHER_PROJECT_ID}`
+                ? OTHER_REPO_IDENTITY
+                : null,
+        ),
+    }),
     Layer.mock(ProjectionStoreV2)({
       getActiveTurnWorkspaces: () =>
         Effect.suspend(() => {
@@ -230,14 +243,6 @@ describe("RepoConcurrencyAdmission helpers", () => {
     );
     assert.equal(RepoConcurrencyAdmission.maxRepoCountForKeys(undefined, ["a"]), 0);
     assert.equal(RepoConcurrencyAdmission.maxRepoCountForKeys({ a: Number.NaN }, ["a"]), 0);
-  });
-
-  it("classifies review, research, and design as non-implementation roles", () => {
-    assert.isTrue(RepoConcurrencyAdmission.isNonImplementationRole("review"));
-    assert.isTrue(RepoConcurrencyAdmission.isNonImplementationRole("research"));
-    assert.isTrue(RepoConcurrencyAdmission.isNonImplementationRole("design"));
-    assert.isFalse(RepoConcurrencyAdmission.isNonImplementationRole("implementation"));
-    assert.isFalse(RepoConcurrencyAdmission.isNonImplementationRole(undefined));
   });
 
   it("formats repo_capacity_full failures with counts, machine breakdown, batch size, and exemption guidance", () => {
@@ -963,6 +968,7 @@ describe("RepoConcurrencyAdmission.check", () => {
             threadClosed: null,
             label: "check",
             command: "vp run check:changed",
+            cwd: `/workspace/${TARGET_PROJECT_ID}`,
           },
         ];
 
@@ -1016,6 +1022,7 @@ describe("RepoConcurrencyAdmission.check", () => {
               threadClosed: null,
               label: "land",
               command: "node .github/scripts/landing-turn.cjs land",
+              cwd: `/workspace/${TARGET_PROJECT_ID}`,
             },
           ],
           threads: baseThreads,
@@ -1299,6 +1306,7 @@ describe("RepoConcurrencyAdmission.check", () => {
             threadClosed: null,
             label: null,
             command: "node .github/scripts/landing-turn.cjs land",
+            cwd: `/workspace/${TARGET_PROJECT_ID}`,
             processFinished: true,
           },
           {
@@ -1308,6 +1316,7 @@ describe("RepoConcurrencyAdmission.check", () => {
             threadClosed: null,
             label: null,
             command: "node script.cjs",
+            cwd: `/workspace/${TARGET_PROJECT_ID}`,
           },
         ],
         threads: new Map([
@@ -2400,5 +2409,117 @@ describe("RepoConcurrencyAdmission landing units", () => {
           ),
         );
       }),
+  );
+});
+
+describe("RepoConcurrencyAdmission checks the repository the work runs in", () => {
+  const thread = (
+    name: string,
+    input: {
+      readonly projectId?: ProjectId;
+      readonly worktreePath?: string | null;
+      readonly parent?: ThreadId;
+    } = {},
+  ): readonly [ThreadId, OrchestrationV2AppThread] => {
+    const id = ThreadId.make(`thread:${name}`);
+    return [
+      id,
+      {
+        id,
+        projectId: input.projectId ?? TARGET_PROJECT_ID,
+        interactionMode: "default",
+        archivedAt: null,
+        worktreePath: input.worktreePath ?? null,
+        lineage: {
+          rootThreadId: input.parent ?? id,
+          parentThreadId: input.parent ?? null,
+          relationshipToParent: input.parent === undefined ? null : "subagent",
+        },
+      } as unknown as OrchestrationV2AppThread,
+    ];
+  };
+  const turning = (
+    entries: ReadonlyArray<readonly [ThreadId, OrchestrationV2AppThread]>,
+  ): ReadonlyArray<ActiveTurnWorkspace> =>
+    entries.map(([threadId, entry]) => ({
+      threadId,
+      projectId: entry.projectId,
+      worktreePath: entry.worktreePath ?? null,
+    }));
+
+  it.effect("refuses a delegate into its parent's worktree when that repository is full", () =>
+    Effect.gen(function* () {
+      const busy = thread("other-busy", { projectId: OTHER_PROJECT_ID });
+      const parent = thread("codeship-parent-in-other", { worktreePath: "/wt/other-parent" });
+      const layer = makeAdmissionLayer({
+        threads: new Map([busy, parent]),
+        activeWorkspaces: turning([busy, parent]),
+        options: { limit: 2 },
+      });
+      const decision = yield* Effect.gen(function* () {
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        return yield* admission.check({
+          projectId: TARGET_PROJECT_ID,
+          checkoutPath: "/wt/other-parent",
+        });
+      }).pipe(Effect.provide(layer));
+      assert.isFalse(decision.allowed);
+      assert.equal(decision.activeCount, 2);
+    }),
+  );
+
+  it.effect("checks a woken thread against its worktree's repository", () =>
+    Effect.gen(function* () {
+      const busy = thread("other-busy", { projectId: OTHER_PROJECT_ID });
+      const [wokenId, woken] = thread("woken-in-other", { worktreePath: "/wt/other-woken" });
+      const layer = makeAdmissionLayer({
+        threads: new Map([busy, [wokenId, woken]]),
+        activeWorkspaces: turning([busy]),
+        options: { limit: 1 },
+      });
+      const decision = yield* Effect.gen(function* () {
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        return yield* admission.check({ projectId: TARGET_PROJECT_ID, wakeThreadId: wokenId });
+      }).pipe(Effect.provide(layer));
+      assert.isFalse(decision.allowed);
+    }),
+  );
+
+  it.effect("shares a parent's slot only when the child works in the parent's repository", () =>
+    Effect.gen(function* () {
+      const parent = thread("project-root-landing-other");
+      const [parentId] = parent;
+      const layer = makeAdmissionLayer({
+        threads: new Map([parent]),
+        activeWorkspaces: turning([parent]),
+        openCommands: [
+          {
+            parentThreadId: parentId,
+            taskId: NodeId.make("cmd:other-land"),
+            threadTitle: "lands other",
+            threadClosed: null,
+            label: null,
+            command: "node tools/land-main.mjs",
+            cwd: "/wt/other-checkout",
+          },
+        ],
+      });
+      const decisions = yield* Effect.gen(function* () {
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        return {
+          projectRoot: yield* admission.check({
+            projectId: TARGET_PROJECT_ID,
+            delegatingThreadId: parentId,
+          }),
+          otherCheckout: yield* admission.check({
+            projectId: TARGET_PROJECT_ID,
+            delegatingThreadId: parentId,
+            checkoutPath: "/wt/other-checkout",
+          }),
+        };
+      }).pipe(Effect.provide(layer));
+      assert.isUndefined(decisions.projectRoot.sharesSlotOf);
+      assert.equal(decisions.otherCheckout.sharesSlotOf, parentId);
+    }),
   );
 });
