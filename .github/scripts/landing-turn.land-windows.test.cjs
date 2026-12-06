@@ -304,3 +304,57 @@ test("land re-runs Windows check under the turn after an under-turn rebase and r
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+// AB#8925: the lease lasts as long as the slower under-turn check, not the sum of both.
+test("under the turn the local and Windows checks both start before either finishes, and a local failure cancels Windows", async () => {
+  for (const localPasses of [true, false]) {
+    const { root, origin, git, clone, commit } = setup();
+    try {
+      const lander = clone("lander");
+      const racer = clone("racer");
+      commit(lander, "mine.txt");
+      let raced = false;
+      const firstBase = git(origin, "rev-parse", "main");
+      const localStarted = Promise.withResolvers();
+      const windowsStarted = Promise.withResolvers();
+      let windowsAborted = false;
+      const result = await land({
+        cwd: lander,
+        remote: origin,
+        check: async (turn) => {
+          if (turn === null) {
+            if (!raced) {
+              raced = true;
+              commit(racer, "raced.txt");
+              git(racer, "push", "-q", "origin", "HEAD:main");
+            }
+            return true;
+          }
+          localStarted.resolve();
+          await windowsStarted.promise;
+          return localPasses;
+        },
+        windowsCheck: async ({ base, signal }) => {
+          if (base === firstBase) return { status: "passed", url: null };
+          windowsStarted.resolve();
+          await localStarted.promise;
+          if (localPasses) return { status: "passed", url: null };
+          await new Promise((resolve) => {
+            if (signal?.aborted) resolve();
+            else signal?.addEventListener("abort", resolve, { once: true });
+          });
+          windowsAborted = true;
+          return { status: "aborted", url: null };
+        },
+      });
+      if (localPasses) {
+        assert.equal(result.status, "landed");
+      } else {
+        assert.equal(result.status, "check-failed");
+        assert.equal(windowsAborted, true, "a failed local check must cancel the Windows run");
+      }
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
