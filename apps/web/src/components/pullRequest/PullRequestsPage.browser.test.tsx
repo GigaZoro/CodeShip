@@ -49,6 +49,12 @@ vi.mock(import("./usePullRequestListView"), async (original) => ({
     return {
       capableEnvironments: environments,
       scopedEnvironmentId: fixture.scoped,
+      scopedEnvironmentUnsupported: false,
+      scopedEnvironmentMissing: false,
+      requestedEnvironments: environmentIds.map((environmentId) => ({
+        environmentId,
+        connection: { phase: "ready" },
+      })),
       environmentKey: environmentIds.join(","),
       capabilityKnown: true,
       pullRequestsSupported: true,
