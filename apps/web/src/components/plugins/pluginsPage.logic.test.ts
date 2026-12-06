@@ -1,7 +1,7 @@
 import type { ProviderPlugin } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { comparePlugins, uniquePluginsById } from "./pluginsPage.logic";
+import { comparePlugins, matchesPluginSearch, uniquePluginsById } from "./pluginsPage.logic";
 
 const plugin = (overrides: Partial<ProviderPlugin>): ProviderPlugin => ({
   id: "frontend-design@claude-plugins-official",
@@ -55,5 +55,19 @@ describe("comparePlugins", () => {
       [{ label: "Mac", items: [installed("a@m"), installed("b@m")] }],
     );
     expect(comparison.onlyElsewhere).toEqual([{ key: "b@m", labels: ["Mac"] }]);
+  });
+});
+
+describe("matchesPluginSearch", () => {
+  const formatter = plugin({ name: "alpha", description: "A formatter for prose" });
+
+  it("matches every term across the id, names, description and marketplace", () => {
+    expect(matchesPluginSearch(formatter, "formatter prose")).toBe(true);
+    expect(matchesPluginSearch(formatter, "ALPHA official")).toBe(true);
+    expect(matchesPluginSearch(formatter, "formatter missing")).toBe(false);
+  });
+
+  it("matches everything for a blank search", () => {
+    expect(matchesPluginSearch(formatter, "  ")).toBe(true);
   });
 });

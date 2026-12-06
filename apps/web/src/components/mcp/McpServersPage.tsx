@@ -5,7 +5,7 @@ import {
 } from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
 import { useNavigate } from "@tanstack/react-router";
-import { AsyncResult, Atom } from "effect/reactivity";
+import { AsyncResult } from "effect/reactivity";
 import {
   CircleAlertIcon,
   CircleCheckIcon,
@@ -32,6 +32,7 @@ import { useAtomCommand } from "../../state/use-atom-command";
 import { failureMessage, reportFailure } from "../extensions/commandFailure";
 import {
   CompareMachinesToggle,
+  PeerProgress,
   DifferencesOnlyToggle,
   IdenticalItemsLine,
   useCompareMachines,
@@ -39,12 +40,8 @@ import {
 } from "../extensions/DifferencesControls";
 import { differenceCounts, differencesOnlyActive } from "../extensions/compareItems";
 import type { McpFocus } from "../extensions/extensionsSearch";
-import {
-  decodePeerTargets,
-  encodePeerTargets,
-  peerTargets,
-  type PeerTarget,
-} from "../extensions/peerTargets";
+import { peerTargets, type PeerTarget } from "../extensions/peerTargets";
+import { usePeerReads } from "../extensions/usePeerReads";
 import {
   MachinePicker,
   ProviderListSkeleton,
@@ -759,34 +756,14 @@ const matchesFilter = (server: ProviderMcpServer, needle: string) =>
   );
 
 interface PeerServers extends McpPeerServers {
-  /** The machine's list has not answered yet. */
-  readonly loading: boolean;
   readonly failed: boolean;
 }
 
-const NO_PEERS = Atom.make((): ReadonlyArray<PeerServers> => []);
-
-/** Every other machine's list, read together so each row can say where it differs. */
-const peerServersAtom = Atom.family((key: string) => {
-  const peers = decodePeerTargets(key);
-  return Atom.make((get): ReadonlyArray<PeerServers> =>
-    peers.map((peer) => {
-      const result = get(
-        serverEnvironment.providerMcpServers({
-          environmentId: peer.environmentId,
-          input: { instanceId: peer.instanceId },
-        }),
-      );
-      const servers = AsyncResult.getOrElse(result, () => null)?.servers ?? null;
-      return {
-        label: peer.label,
-        servers,
-        loading: servers === null && result._tag === "Initial",
-        failed: servers === null && result._tag === "Failure",
-      };
-    }),
-  );
-});
+const readPeerServers = (peer: PeerTarget) =>
+  serverEnvironment.providerMcpServers({
+    environmentId: peer.environmentId,
+    input: { instanceId: peer.instanceId },
+  });
 
 /** A switch shows what was asked for until a list fetched after the change arrives. */
 interface WantedSwitch {
@@ -812,9 +789,15 @@ function ProviderMcpSection(props: {
   const servers = useEnvironmentQuery(
     serverEnvironment.providerMcpServers({ environmentId, input: { instanceId } }),
   );
-  const peerServers = useAtomValue(
-    props.peers.length === 0 ? NO_PEERS : peerServersAtom(encodePeerTargets(props.peers)),
-  );
+  const peerReads = usePeerReads(props.peers, readPeerServers);
+  const peerServers = props.peers.map((peer, index): PeerServers => {
+    const read = peerReads.reads[index] ?? null;
+    return {
+      label: peer.label,
+      servers: read === null ? null : (AsyncResult.getOrElse(read, () => null)?.servers ?? null),
+      failed: read?._tag === "Failure",
+    };
+  });
   const [pending, setPending] = useState<ReadonlySet<string>>(new Set());
   const [wanted, setWanted] = useState<ReadonlyMap<string, WantedSwitch>>(new Map());
   const [refreshing, setRefreshing] = useState(false);
@@ -1085,7 +1068,6 @@ function ProviderMcpSection(props: {
     ? matching.filter((server) => comparison?.byName.has(server.name))
     : matching;
   const comparedMachines = peerServers.filter((peer) => peer.servers !== null).length + 1;
-  const comparing = peerServers.some((peer) => peer.loading);
   const notCompared = peerServers.filter((peer) => peer.failed).map((peer) => peer.label);
   return (
     <section aria-labelledby={headingId} className="flex min-w-0 flex-col gap-2">
@@ -1110,12 +1092,8 @@ function ProviderMcpSection(props: {
             <Spinner size="sm" tone="muted" />
             {t("Checking…")}
           </span>
-        ) : comparing ? (
-          <span className="inline-flex shrink-0 items-center gap-1 text-muted-foreground text-xs">
-            <Spinner size="sm" tone="muted" />
-            {t("Comparing…")}
-          </span>
         ) : null}
+        <PeerProgress settled={peerReads.settled} total={peerReads.total} />
         <div className="ml-auto flex shrink-0 items-center gap-2">
           {comparedMachines > 1 ? (
             <DifferencesOnlyToggle
@@ -1185,6 +1163,7 @@ function ProviderMcpSection(props: {
               machines={comparedMachines}
               differing={differing}
               narrowed={differencesOnly}
+              complete={peerReads.settled === peerReads.total}
               onChange={(narrowed) => onShowIdenticalChange(!narrowed)}
             />
           ) : null}

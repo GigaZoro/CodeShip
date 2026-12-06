@@ -3,6 +3,7 @@ import { GitCompareArrowsIcon, ListChecksIcon } from "lucide-react";
 
 import { useLocalStorage } from "../../hooks/useLocalStorage";
 import { Button } from "../ui/button";
+import { Spinner } from "../ui/spinner";
 import { Toggle } from "../ui/toggle";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { t } from "~/i18n";
@@ -50,6 +51,28 @@ export function CompareMachinesToggle(props: {
   );
 }
 
+/**
+ * How far the comparison has got while peers are still being read. The status region is always
+ * mounted so a screen reader hears the text when it appears, and empty once every machine has
+ * answered.
+ */
+export function PeerProgress(props: { readonly settled: number; readonly total: number }) {
+  const reading = props.settled < props.total;
+  return (
+    <span className="inline-flex shrink-0 items-center gap-1 text-muted-foreground text-xs empty:hidden">
+      {reading ? <Spinner size="sm" tone="muted" aria-hidden /> : null}
+      <span role="status">
+        {reading
+          ? t("Compared with {done} of {total} machines…", {
+              done: props.settled,
+              total: props.total,
+            })
+          : null}
+      </span>
+    </span>
+  );
+}
+
 /** The count is part of the name, so a screen reader hears how many items differ. */
 export function DifferencesOnlyToggle(props: {
   readonly pressed: boolean;
@@ -81,16 +104,19 @@ export function IdenticalItemsLine(props: {
   readonly machines: number;
   readonly differing: number;
   readonly narrowed: boolean;
+  /** False while peers are still being read, when "the same everywhere" is not yet known. */
+  readonly complete?: boolean;
   readonly onChange: (narrowed: boolean) => void;
 }) {
   return (
     <div className="flex min-h-9 items-center justify-between gap-3 rounded-lg border border-dashed px-4 py-1 text-muted-foreground text-sm">
       <span className="min-w-0">
         {props.narrowed
-          ? `${t("{count} identical hidden", { count: props.hidden })}. ${t(
-              "Same on all {count} machines",
-              { count: props.machines },
-            )}.`
+          ? `${t("{count} identical hidden", { count: props.hidden })}.${
+              (props.complete ?? true)
+                ? ` ${t("Same on all {count} machines", { count: props.machines })}.`
+                : ""
+            }`
           : t("Showing identical items too.")}
       </span>
       <Button size="compact" variant="outline" onClick={() => props.onChange(!props.narrowed)}>

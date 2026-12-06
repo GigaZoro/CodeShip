@@ -4,7 +4,7 @@ import {
   type ProviderPluginsListResult,
 } from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
-import { AsyncResult, Atom } from "effect/reactivity";
+import { AsyncResult } from "effect/reactivity";
 import { BlocksIcon, PlusIcon, RefreshCwIcon, SearchIcon, Trash2Icon } from "lucide-react";
 import { useId, useState, type FormEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
@@ -14,7 +14,7 @@ import { readLocalApi } from "../../localApi";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
-import { comparePlugins, uniquePluginsById } from "./pluginsPage.logic";
+import { comparePlugins, matchesPluginSearch, uniquePluginsById } from "./pluginsPage.logic";
 import { failureMessage, reportFailure } from "../extensions/commandFailure";
 import {
   differenceCounts,
@@ -27,15 +27,12 @@ import {
   CompareMachinesToggle,
   DifferencesOnlyToggle,
   IdenticalItemsLine,
+  PeerProgress,
   useCompareMachines,
   useShowIdentical,
 } from "../extensions/DifferencesControls";
-import {
-  decodePeerTargets,
-  encodePeerTargets,
-  peerTargets,
-  type PeerTarget,
-} from "../extensions/peerTargets";
+import { peerTargets, type PeerTarget } from "../extensions/peerTargets";
+import { usePeerReads } from "../extensions/usePeerReads";
 import {
   MachinePicker,
   ProviderListSkeleton,
@@ -81,31 +78,16 @@ interface PeerPlugins extends PeerItems<ProviderPlugin> {
   readonly failed: boolean;
 }
 
-const NO_PEERS = Atom.make((): ReadonlyArray<PeerPlugins> => []);
-
 /**
- * Every other machine's installed plugins, read together so rows can say where they differ. The
- * search narrows them as it does this machine's list, so neither side lacks what the other
- * merely hides.
+ * Peers are read without the search: whether a plugin is missing on a machine depends on what
+ * is installed there, never on what the person typed. Only the installed list is compared, so
+ * one available entry keeps the catalog read small.
  */
-const peerPluginsAtom = Atom.family((query: string) =>
-  Atom.family((key: string) => {
-    const peers = decodePeerTargets(key);
-    return Atom.make((get): ReadonlyArray<PeerPlugins> =>
-      peers.map((peer) => {
-        // Only the installed list is compared; one available entry keeps the catalog read small.
-        const result = get(
-          serverEnvironment.providerPlugins({
-            environmentId: peer.environmentId,
-            input: { instanceId: peer.instanceId, query, limit: 1 },
-          }),
-        );
-        const items = AsyncResult.getOrElse(result, () => null)?.installed ?? null;
-        return { label: peer.label, items, failed: items === null && result._tag === "Failure" };
-      }),
-    );
-  }),
-);
+const readPeerPlugins = (peer: PeerTarget) =>
+  serverEnvironment.providerPlugins({
+    environmentId: peer.environmentId,
+    input: { instanceId: peer.instanceId, query: "", limit: 1 },
+  });
 
 /** What another machine's copy sets up differently, one machine per line. */
 function differenceText(difference: ItemDifference<ProviderPlugin>) {
@@ -336,12 +318,40 @@ function ProviderPluginsPanel(props: {
   });
   const reload = useAtomCommand(serverEnvironment.refreshProviderPlugins, { reportFailure: false });
 
-  const peerPlugins = useAtomValue(
-    props.peers.length === 0 ? NO_PEERS : peerPluginsAtom(query)(encodePeerTargets(props.peers)),
+  // This machine's whole inventory, read like the peers', so the comparison never depends on the search.
+  const inventory = useEnvironmentQuery(
+    serverEnvironment.providerPlugins({
+      environmentId,
+      input: { instanceId, query: "", limit: 1 },
+    }),
   );
+  const refreshPlugins = () => {
+    plugins.refresh();
+    inventory.refresh();
+  };
+  const peerReads = usePeerReads(props.peers, readPeerPlugins);
+  const peerPlugins = props.peers.map((peer, index): PeerPlugins => {
+    const read = peerReads.reads[index] ?? null;
+    return {
+      label: peer.label,
+      items: read === null ? null : (AsyncResult.getOrElse(read, () => null)?.installed ?? null),
+      failed: read?._tag === "Failure",
+    };
+  });
   const everyInstalled = result === null ? [] : uniquePluginsById(result.installed);
-  const comparison = comparePlugins(everyInstalled, peerPlugins);
-  const elsewhere = comparison.onlyElsewhere;
+  const comparison = comparePlugins(
+    inventory.data === null ? [] : inventory.data.installed,
+    peerPlugins,
+  );
+  // The search narrows what is listed, never what is compared: counts and the "Missing here"
+  // line cover the plugins the search leaves, as the rows do.
+  const peerPluginsById = new Map(
+    peerPlugins.flatMap((peer) => peer.items ?? []).map((plugin) => [plugin.id, plugin]),
+  );
+  const elsewhere = comparison.onlyElsewhere.filter((entry) => {
+    const there = peerPluginsById.get(entry.key);
+    return there !== undefined && matchesPluginSearch(there, query);
+  });
   const { differing, identical } = differenceCounts({
     byKey: comparison.byKey,
     localKeys: everyInstalled.map((plugin) => plugin.id),
@@ -386,7 +396,7 @@ function ProviderPluginsPanel(props: {
       );
       return;
     }
-    plugins.refresh();
+    refreshPlugins();
     const apps = outcome.value.appsNeedingAuth;
     const connectable = apps.find((app) => app.installUrl !== undefined);
     toastManager.add({
@@ -425,7 +435,7 @@ function ProviderPluginsPanel(props: {
       );
       return;
     }
-    plugins.refresh();
+    refreshPlugins();
     toastManager.add({
       type: "success",
       title: t("Uninstalled {plugin}", { plugin: pluginLabel(plugin) }),
@@ -445,7 +455,7 @@ function ProviderPluginsPanel(props: {
       );
       return;
     }
-    plugins.refresh();
+    refreshPlugins();
   };
   const handleRefresh = async () => {
     setRefreshing(true);
@@ -454,7 +464,7 @@ function ProviderPluginsPanel(props: {
       input: { instanceId, query, limit, refresh: true },
     });
     setRefreshing(false);
-    if (outcome._tag === "Success") plugins.refresh();
+    if (outcome._tag === "Success") refreshPlugins();
     else reportFailure(t("Could not refresh plugins"), outcome, t(FAILURE_FALLBACK));
   };
 
@@ -579,7 +589,7 @@ function ProviderPluginsPanel(props: {
           <AlertDescription>
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span>{plugins.error}</span>
-              <Button size="compact" variant="outline" onClick={() => plugins.refresh()}>
+              <Button size="compact" variant="outline" onClick={() => refreshPlugins()}>
                 {t("Try again")}
               </Button>
             </div>
@@ -619,6 +629,7 @@ function ProviderPluginsPanel(props: {
                       })}
                 </span>
               </h2>
+              <PeerProgress settled={peerReads.settled} total={peerReads.total} />
               {comparedMachines > 1 ? (
                 <span className="ml-auto">
                   <DifferencesOnlyToggle
@@ -635,6 +646,7 @@ function ProviderPluginsPanel(props: {
                 machines={comparedMachines}
                 differing={differing}
                 narrowed={differencesOnly}
+                complete={peerReads.settled === peerReads.total}
                 onChange={(narrowed) => onShowIdenticalChange(!narrowed)}
               />
             ) : null}
@@ -728,7 +740,7 @@ function ProviderPluginsPanel(props: {
         target={target}
         open={addingMarketplace}
         onOpenChange={setAddingMarketplace}
-        onAdded={() => plugins.refresh()}
+        onAdded={() => refreshPlugins()}
       />
     </div>
   );

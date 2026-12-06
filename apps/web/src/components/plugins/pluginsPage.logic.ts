@@ -45,3 +45,27 @@ export function comparePlugins(
     { key: (plugin) => plugin.id, differs },
   );
 }
+
+/**
+ * The server's own search over installed plugins: every term appears in the id, name, display
+ * name, description or marketplace. Mirrors `searchProviderPlugins` so a peer-only plugin is
+ * listed under "Missing here" exactly when the same search would list it on its own machine.
+ */
+export function matchesPluginSearch(plugin: ProviderPlugin, query: string): boolean {
+  const terms = query
+    .trim()
+    .toLocaleLowerCase()
+    .split(/\s+/)
+    .filter((term) => term.length > 0);
+  if (terms.length === 0) return true;
+  const haystack = [
+    plugin.id,
+    plugin.name,
+    plugin.displayName ?? "",
+    plugin.description ?? "",
+    plugin.marketplace,
+  ]
+    .join("\n")
+    .toLocaleLowerCase();
+  return terms.every((term) => haystack.includes(term));
+}
