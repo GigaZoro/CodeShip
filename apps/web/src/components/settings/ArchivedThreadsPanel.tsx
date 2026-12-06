@@ -338,41 +338,41 @@ export function ArchivedThreadsPanel() {
     if (batch.length === 0) return;
     setStaleNotice(false);
     setRestoreStatus({ kind: "running", total: batch.length });
-    try {
-      const outcomes = await Promise.all(
-        batch.map(async (row) => {
-          const outcome = await settlePromise(() =>
-            unarchiveThread(scopeThreadRef(row.thread.environmentId, row.thread.id)),
-          );
-          const result = outcome._tag === "Failure" ? outcome : outcome.value;
-          return { key: rowKey(row), result, failed: result._tag === "Failure" };
-        }),
-      );
-      const failures = outcomes.filter((outcome) => outcome.failed);
-      // Restored threads leave the selection; failed ones stay so one click retries exactly them.
-      const restoredKeys = new Set(
-        outcomes.filter((outcome) => !outcome.failed).map((outcome) => outcome.key),
-      );
-      setSelectedKeys((previous) => new Set([...previous].filter((key) => !restoredKeys.has(key))));
-      setRestoreStatus({
-        kind: "done",
-        restored: outcomes.length - failures.length,
-        failed: failures.length,
-      });
-      archive.refresh();
-      if (failures.length > 0) {
-        const title = tn(
-          failures.length,
-          "Failed to unarchive {count} thread",
-          "Failed to unarchive {count} threads",
+    // `.finally` rather than try/finally: React Compiler cannot compile try without catch.
+    await restoreBatch(batch).finally(() => release([...claimed]));
+  };
+  const restoreBatch = async (batch: ReadonlyArray<(typeof selectedRows)[number]>) => {
+    const outcomes = await Promise.all(
+      batch.map(async (row) => {
+        const outcome = await settlePromise(() =>
+          unarchiveThread(scopeThreadRef(row.thread.environmentId, row.thread.id)),
         );
-        const firstFailure = failures.find((outcome) => !isAtomCommandInterrupted(outcome.result));
-        // With every failure interrupted there is no error worth showing, but the user still hears it.
-        if (firstFailure !== undefined) showFailure(firstFailure.result, title);
-        else addFailureToast(title);
-      }
-    } finally {
-      release([...claimed]);
+        const result = outcome._tag === "Failure" ? outcome : outcome.value;
+        return { key: rowKey(row), result, failed: result._tag === "Failure" };
+      }),
+    );
+    const failures = outcomes.filter((outcome) => outcome.failed);
+    // Restored threads leave the selection; failed ones stay so one click retries exactly them.
+    const restoredKeys = new Set(
+      outcomes.filter((outcome) => !outcome.failed).map((outcome) => outcome.key),
+    );
+    setSelectedKeys((previous) => new Set([...previous].filter((key) => !restoredKeys.has(key))));
+    setRestoreStatus({
+      kind: "done",
+      restored: outcomes.length - failures.length,
+      failed: failures.length,
+    });
+    archive.refresh();
+    if (failures.length > 0) {
+      const title = tn(
+        failures.length,
+        "Failed to unarchive {count} thread",
+        "Failed to unarchive {count} threads",
+      );
+      const firstFailure = failures.find((outcome) => !isAtomCommandInterrupted(outcome.result));
+      // With every failure interrupted there is no error worth showing, but the user still hears it.
+      if (firstFailure !== undefined) showFailure(firstFailure.result, title);
+      else addFailureToast(title);
     }
   };
   const batchStatusText =
