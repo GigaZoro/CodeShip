@@ -63,12 +63,12 @@ const USAGE_LIMIT_DETAIL =
 const RATE_LIMIT_DETAIL = /\b(?:rate[\s_-]*limit(?:ed)?|too\s+many\s+requests|429)\b/i;
 
 /** How a usage refusal holds the account: `modelScope` names the one model family it limits. */
-export interface UsageLimitRefusal {
+interface UsageLimitRefusal {
   readonly modelScope?: string;
 }
 
 /** The refusal, when the provider refused the call because the account is out of usage. */
-export function usageLimitRefusal(error: TextGenerationError): UsageLimitRefusal | undefined {
+function usageLimitRefusal(error: TextGenerationError): UsageLimitRefusal | undefined {
   if (
     error.retryable !== false ||
     RATE_LIMIT_DETAIL.test(error.detail) ||
