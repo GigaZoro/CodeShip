@@ -54,7 +54,7 @@ import { type PullRequestDetailTab, useRightPanelStore } from "~/rightPanelStore
 import { useEnvironmentSettings } from "~/hooks/useSettings";
 import { useNewThreadHandler } from "~/hooks/useHandleNewThread";
 import { useCopyToClipboard } from "~/hooks/useCopyToClipboard";
-import { isCommandPaletteOpen, openCommandPalette } from "~/commandPaletteBus";
+import { isCommandPaletteOpen } from "~/commandPaletteBus";
 import { resolveShortcutCommand, type ShortcutMatchContext } from "~/keybindings";
 import { primaryServerKeybindingsAtom } from "~/state/server";
 import {
@@ -111,6 +111,7 @@ import {
 } from "./PullRequestDetailActions";
 import { PullRequestBaseBranch } from "./PullRequestBaseBranch";
 import { PullRequestNeedsActionButton } from "./PullRequestNeedsActionButton";
+import { usePullRequestLinkedThreadOpener } from "./usePullRequestLinkedThreadOpener";
 import { pullRequestActionState, threadOwnsPrimaryAction } from "./pullRequestViews";
 import { PullRequestDetailCrumbs } from "./PullRequestDetailCrumbs";
 import { PullRequestTitleEditor } from "./PullRequestTitleEditor";
@@ -1542,6 +1543,11 @@ export function PullRequestDetailPanel({
   const addCommentToChatStable = useStableCallback(addCommentToChat);
   const refreshFromHostStable = useStableCallback(refreshFromHost);
 
+  const linkedThreadOpener = usePullRequestLinkedThreadOpener({
+    environmentId,
+    url: detail?.url ?? "",
+    threads: linkedThreadsQuery.data?.threads,
+  });
   if (detailQuery.isPending && !detail) {
     return (
       <PullRequestDetailGhost
@@ -1647,9 +1653,9 @@ export function PullRequestDetailPanel({
                 state={needsActionState}
                 handoff={handoff}
                 canFix={canFixFindings}
-                linkedThreadCount={linkedThreadsQuery.data?.threads.length ?? 0}
+                linkedThreadCount={linkedThreadOpener.count}
                 onFix={startFixFindings}
-                onOpenLinkedThread={() => openCommandPalette({ query: detail.url })}
+                onOpenLinkedThread={linkedThreadOpener.open}
               />
               <PullRequestPrimaryAction
                 mergeBlockedReason={mergeBlockedReason}

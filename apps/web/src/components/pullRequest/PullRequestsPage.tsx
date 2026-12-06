@@ -21,7 +21,6 @@ import type {
   PullRequestListCursors,
   PullRequestListInput,
   PullRequestListResult,
-  PullRequestListState,
   PullRequestSummary,
 } from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
@@ -81,12 +80,7 @@ import {
 import { PullRequestsColumn } from "./PullRequestsColumn";
 import { pullRequestFilterChips } from "./pullRequestFilterChips";
 import { PullRequestFilterChips, PullRequestViewTabs } from "./PullRequestViewTabs";
-import {
-  countPullRequestViews,
-  DEFAULT_PULL_REQUEST_VIEW,
-  filterPullRequestGroupsByView,
-  type PullRequestView,
-} from "./pullRequestViews";
+import { DEFAULT_PULL_REQUEST_VIEW, type PullRequestView } from "./pullRequestViews";
 import { PullRequestListGroups } from "./PullRequestListGroups";
 import { pullRequestPanelReference } from "./usePullRequestDetail";
 import { usePullRequestIntentPrefetch } from "./usePullRequestIntentPrefetch";
@@ -828,8 +822,6 @@ export function PullRequestsPage() {
 
   // Not in the URL or the saved preferences: the page always opens on what needs action.
   const [view, setView] = useState<PullRequestView>(DEFAULT_PULL_REQUEST_VIEW);
-  const viewCounts = countPullRequestViews(groups.flatMap((group) => group.entries));
-  const viewGroups = filterPullRequestGroupsByView(groups, view);
 
   const visibleStatsKeys = useRef({ key: filterKey, values: new Set<string>() });
   const [statsByRow, setStatsByRow] = useState<PullRequestDiffStats>(() => new Map());
@@ -1027,6 +1019,7 @@ export function PullRequestsPage() {
   const {
     hosts,
     displayGroups,
+    viewCounts,
     shownCount,
     hostActionsOf,
     closeSweepRows,
@@ -1034,7 +1027,8 @@ export function PullRequestsPage() {
   } = usePullRequestDisplayGroups({
     answered,
     host: search.host,
-    groups: viewGroups,
+    groups,
+    view,
     statsByRow,
     overrides,
     state: search.state,
@@ -1534,20 +1528,19 @@ export function PullRequestsPage() {
     refreshing,
     onRefresh: () => void refreshFromHost(),
     searchValue: search.q ?? "",
-    involvement: search.involvement,
-    state: search.state,
-    host: search.host,
-    hostMenuOptions,
-    onInvolvement: (involvement: PullRequestInvolvement) => updateListScope({ involvement }),
-    onState: (state: PullRequestListState) => updateListScope({ state }),
-    onHost: (host: string | undefined) => updateListScope({ host }),
     searchInput,
     sortMenu,
     filtersMenu,
     viewTabs: <PullRequestViewTabs view={view} counts={viewCounts} onView={setView} />,
     filterChips: (
       <PullRequestFilterChips
-        chips={pullRequestFilterChips(search, hostMenuOptions)}
+        chips={pullRequestFilterChips(search, hostMenuOptions, {
+          serverLabel:
+            scopedEnvironmentId === null
+              ? undefined
+              : serverMenuOptions.find((option) => option.value === scopedEnvironmentId)?.label,
+          projectLabel: scopedProject?.title,
+        })}
         onRemove={(chip) => updateListScope(chip.remove)}
       />
     ),

@@ -28,7 +28,12 @@ export function PullRequestNeedsActionButton({
   const preparing = handoff === "findings";
   if (state === "changes-requested" && linkedThreadCount > 0) {
     return (
-      <Button size="xs" variant="default" onClick={onOpenLinkedThread}>
+      <Button
+        size="xs"
+        variant="default"
+        onClick={onOpenLinkedThread}
+        aria-label={t("Open linked thread")}
+      >
         <MessageSquareIcon aria-hidden className="size-3.5" />
         <span className="@max-[30rem]/pr-header:hidden">{t("Open linked thread")}</span>
       </Button>

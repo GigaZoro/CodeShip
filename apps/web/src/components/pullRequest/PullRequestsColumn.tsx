@@ -1,7 +1,5 @@
 import { t } from "~/i18n";
-import type { PullRequestInvolvement, PullRequestListState } from "@t3tools/contracts";
-
-import { Plug2Icon, SearchIcon } from "lucide-react";
+import { SearchIcon } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 
 import { isElectron } from "~/env";
@@ -17,9 +15,6 @@ import { WorkspacePageContainer } from "../WorkspacePageContainer";
 import { RailGroupTabs } from "../sidebar/RailGroupTabs";
 import { WorkspacePageHeader } from "../WorkspacePageHeader";
 import { workspaceAreaProps } from "../../lib/workspaceFocus";
-import { PullRequestCompactFilterMenu } from "./PullRequestCompactFilterMenu";
-import type { PullRequestFilterOption } from "./PullRequestListFilters";
-import { INVOLVEMENT_TABS, resolveFilterOptions, STATE_TABS } from "./pullRequestListOptions";
 
 function ExpandableSearch({
   searchInput,
@@ -79,13 +74,6 @@ export function PullRequestsColumn({
   refreshing,
   onRefresh,
   searchValue,
-  involvement,
-  state,
-  host,
-  hostMenuOptions,
-  onInvolvement,
-  onState,
-  onHost,
   searchInput,
   sortMenu,
   filtersMenu,
@@ -102,13 +90,6 @@ export function PullRequestsColumn({
   refreshing: boolean;
   onRefresh: () => void;
   searchValue: string;
-  involvement: PullRequestInvolvement;
-  state: PullRequestListState;
-  host: string | undefined;
-  hostMenuOptions: ReadonlyArray<PullRequestFilterOption<string>>;
-  onInvolvement: (involvement: PullRequestInvolvement) => void;
-  onState: (state: PullRequestListState) => void;
-  onHost: (host: string | undefined) => void;
   searchInput: ReactNode;
   sortMenu: ReactNode;
   filtersMenu: ReactNode;
@@ -207,27 +188,7 @@ export function PullRequestsColumn({
             </WorkspaceBreadcrumbItem>
             {searchExpanded ? null : <WorkspaceBreadcrumbSeparator />}
             <WorkspaceBreadcrumbItem className="shrink gap-1.5">
-              <PullRequestCompactFilterMenu
-                label={t("Filter by state")}
-                value={state}
-                options={resolveFilterOptions(STATE_TABS, t)}
-                onChange={onState}
-                className="shrink-0"
-              />
-              <PullRequestCompactFilterMenu
-                label={t("Filter by involvement")}
-                value={involvement}
-                options={resolveFilterOptions(INVOLVEMENT_TABS, t)}
-                onChange={onInvolvement}
-              />
-              {hostMenuOptions.length > 2 ? (
-                <PullRequestCompactFilterMenu
-                  label={t("Filter by host")}
-                  value={host ?? ""}
-                  options={hostMenuOptions}
-                  onChange={(next) => onHost(next === "" ? undefined : next)}
-                />
-              ) : null}
+              {filtersMenu}
             </WorkspaceBreadcrumbItem>
           </WorkspaceBreadcrumb>
         ) : (
@@ -272,16 +233,6 @@ export function PullRequestsColumn({
               {sortMenu}
               {filtersMenu}
               {savedViewsMenu}
-              <PullRequestCompactFilterMenu
-                label={t("Filter by provider")}
-                outlined
-                iconOnly={host !== undefined}
-                triggerIcon={<Plug2Icon aria-hidden className="size-4" />}
-                triggerLabel={t("All")}
-                value={host ?? ""}
-                options={hostMenuOptions}
-                onChange={(next) => onHost(next === "" ? undefined : next)}
-              />
               {!condensed ? (
                 <PullRequestRefreshControl refreshing={refreshing} onRefresh={onRefresh} />
               ) : null}

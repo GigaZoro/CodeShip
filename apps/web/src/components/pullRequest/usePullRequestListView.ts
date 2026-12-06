@@ -42,6 +42,11 @@ import {
 } from "./pullRequestProjectAssignment.logic";
 import { pullRequestFilterProjects } from "@t3tools/client-runtime/pull-request-project-filter";
 import { pullRequestListEntryId } from "./pullRequestListGroups.logic";
+import {
+  countPullRequestViews,
+  filterPullRequestGroupsByView,
+  type PullRequestView,
+} from "./pullRequestViews";
 
 export interface PullRequestsSearch extends PullRequestListPreferences {
   readonly selectedUrl?: string;
@@ -257,6 +262,7 @@ export function usePullRequestDisplayGroups({
   sort,
   text,
   involvement,
+  view,
 }: {
   answered: MergedPullRequestList | null;
   host: string | undefined;
@@ -270,6 +276,7 @@ export function usePullRequestDisplayGroups({
   sort: PullRequestListSort;
   text: string;
   involvement: PullRequestInvolvement;
+  view: PullRequestView;
 }) {
   const [hostsState, setHostsState] = useState<{
     readonly source: MergedPullRequestList | null;
@@ -285,32 +292,35 @@ export function usePullRequestDisplayGroups({
     });
   }
   const hosts = hostsState.hosts;
+  // The view's membership and counts read the rows as displayed: after the host's answer, the
+  // reader's optimistic actions and the facets, so a row they just closed leaves Needs action.
+  const enrichedGroups = groups.map((group) => {
+    const overridden = applyPullRequestOverrides(
+      group.entries.map((entry) => withDiffStat(entry, statsByRow)),
+      overrides,
+      pullRequestEntryKey,
+      state,
+    );
+    return {
+      ...group,
+      entries:
+        hasLocalFilters && overrides.size > 0
+          ? overridden.filter(
+              (entry) =>
+                !overrides.has(pullRequestEntryKey(entry)) ||
+                matchesPullRequestFilters(
+                  entry,
+                  localFilters,
+                  pullRequestEntryViewer(entry, viewers),
+                ),
+            )
+          : overridden,
+    };
+  });
+  const viewCounts = countPullRequestViews(enrichedGroups.flatMap((group) => group.entries));
   const displayGroups = (() => {
-    const enriched = groups.map((group) => {
-      const overridden = applyPullRequestOverrides(
-        group.entries.map((entry) => withDiffStat(entry, statsByRow)),
-        overrides,
-        pullRequestEntryKey,
-        state,
-      );
-      return {
-        ...group,
-        entries:
-          hasLocalFilters && overrides.size > 0
-            ? overridden.filter(
-                (entry) =>
-                  !overrides.has(pullRequestEntryKey(entry)) ||
-                  matchesPullRequestFilters(
-                    entry,
-                    localFilters,
-                    pullRequestEntryViewer(entry, viewers),
-                  ),
-              )
-            : overridden,
-      };
-    });
     return sortPullRequestGroups(
-      enriched,
+      filterPullRequestGroupsByView(enrichedGroups, view),
       sort,
       text,
       (entry) =>
@@ -336,6 +346,7 @@ export function usePullRequestDisplayGroups({
   return {
     hosts,
     displayGroups,
+    viewCounts,
     shownCount,
     hostActionsOf,
     closeSweepRows,

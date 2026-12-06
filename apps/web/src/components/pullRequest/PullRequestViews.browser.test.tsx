@@ -155,6 +155,25 @@ describe("pullRequestFilterChips", () => {
   });
 });
 
+describe("scope chips", () => {
+  const defaults = { state: "open", involvement: "all" } as const;
+
+  it("names the server and project, and removing the server clears the project too", () => {
+    const chips = pullRequestFilterChips(defaults, [], {
+      serverLabel: "Work laptop",
+      projectLabel: "t3code",
+    });
+    expect(chips.map((chip) => [chip.label, chip.remove])).toEqual([
+      ["Server: Work laptop", { environmentId: undefined, projectId: undefined }],
+      ["Project: t3code", { projectId: undefined }],
+    ]);
+  });
+
+  it("shows none while unscoped", () => {
+    expect(pullRequestFilterChips(defaults, [])).toEqual([]);
+  });
+});
+
 describe("PullRequestNeedsActionButton", () => {
   const props = () => ({
     handoff: null,
@@ -181,6 +200,22 @@ describe("PullRequestNeedsActionButton", () => {
     await screen.getByRole("button", { name: "Open linked thread" }).click();
     expect(handlers.onOpenLinkedThread).toHaveBeenCalledTimes(1);
     expect(handlers.onFix).not.toHaveBeenCalled();
+  });
+
+  it("keeps the linked thread button named where the panel is too narrow for its text", async () => {
+    await using screen = await render(
+      <div className="@container/pr-header" style={{ width: 160 }}>
+        <PullRequestNeedsActionButton
+          state="changes-requested"
+          {...props()}
+          linkedThreadCount={1}
+        />
+      </div>,
+    );
+    const button = screen.getByRole("button", { name: "Open linked thread" });
+    await expect.element(button).toBeVisible();
+    expect(button.element().textContent?.trim()).toBe("Open linked thread");
+    expect(getComputedStyle(button.element().querySelector("span")!).display).toBe("none");
   });
 
   it("starts a thread for requested changes when none is linked", async () => {

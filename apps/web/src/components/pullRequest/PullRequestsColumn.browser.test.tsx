@@ -9,19 +9,32 @@ import { PullRequestsColumn } from "./PullRequestsColumn";
 
 import "~/index.css";
 
+function columnProps(scrollRef: RefObject<HTMLDivElement | null>) {
+  return {
+    refreshing: false,
+    onRefresh: () => {},
+    searchValue: "",
+    searchInput: <input aria-label="Search pull requests" />,
+    sortMenu: null,
+    filtersMenu: null,
+    viewTabs: null,
+    filterChips: null,
+    savedViewsMenu: null,
+    rightPanelControl: null,
+    titlebarControls: null,
+    rightPanelOpen: false,
+    maximizedAway: false,
+    listBody: null,
+    scrollRef,
+  };
+}
+
 function createColumn(maximizedAway: boolean, scrollRef: RefObject<HTMLDivElement | null>) {
   return (
     <PullRequestsColumn
       refreshing={false}
       onRefresh={() => {}}
       searchValue=""
-      involvement="all"
-      state="open"
-      host={undefined}
-      hostMenuOptions={[]}
-      onInvolvement={() => {}}
-      onState={() => {}}
-      onHost={() => {}}
       searchInput={<input aria-label="Search pull requests" />}
       sortMenu={null}
       filtersMenu={null}
@@ -48,6 +61,39 @@ function dispatchFindShortcut() {
   window.dispatchEvent(event);
   return event;
 }
+
+describe("PullRequestsColumn facets", () => {
+  const facetNames = [
+    "Filter by provider",
+    "Filter by state",
+    "Filter by involvement",
+    "Filter by host",
+  ];
+
+  it("leaves every facet to the Filters menu, expanded and condensed", async () => {
+    const scrollRef = createRef<HTMLDivElement>();
+    await using screen = await render(
+      <div style={{ display: "flex", height: 400 }}>
+        <PullRequestsColumn
+          {...columnProps(scrollRef)}
+          filtersMenu={<button type="button">Filters</button>}
+          listBody={<div style={{ height: 2000 }} />}
+        />
+      </div>,
+    );
+    for (const name of facetNames) {
+      await expect.element(page.getByRole("button", { name })).not.toBeInTheDocument();
+    }
+    await expect.element(page.getByRole("button", { name: "Filters" })).toBeInTheDocument();
+
+    scrollRef.current?.scrollTo({ top: 1000 });
+    await expect.element(page.getByRole("button", { name: "Filters" }).nth(1)).toBeInTheDocument();
+    for (const name of facetNames) {
+      await expect.element(page.getByRole("button", { name })).not.toBeInTheDocument();
+    }
+    void screen;
+  });
+});
 
 describe("PullRequestsColumn find shortcut", () => {
   it("leaves Cmd/Ctrl+F to the browser while the detail panel is maximized", async () => {
@@ -79,13 +125,6 @@ function CondensedSearchColumn({
         refreshing={false}
         onRefresh={() => {}}
         searchValue={query}
-        involvement="all"
-        state="open"
-        host={undefined}
-        hostMenuOptions={[]}
-        onInvolvement={() => {}}
-        onState={() => {}}
-        onHost={() => {}}
         searchInput={
           <PullRequestSearchInput
             value={query}

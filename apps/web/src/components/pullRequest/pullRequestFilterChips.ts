@@ -27,6 +27,12 @@ function optionLabel<Value extends string>(
   return option === undefined ? value : t(option.label);
 }
 
+/** The server and project the page is scoped to, by display name; absent while unscoped. */
+export interface PullRequestScopeChips {
+  readonly serverLabel?: string | undefined;
+  readonly projectLabel?: string | undefined;
+}
+
 /**
  * One chip per facet that narrows the list away from its defaults, so the narrowing is visible
  * without opening the filters menu. State, involvement and host are facets too: the views do not
@@ -38,6 +44,7 @@ export function pullRequestFilterChips(
     "state" | "involvement" | "host" | "draft" | "review" | "checks" | "author" | "labels"
   >,
   hostOptions: ReadonlyArray<PullRequestFilterOption<string>>,
+  scope: PullRequestScopeChips = {},
 ): ReadonlyArray<PullRequestFilterChip> {
   const chips: PullRequestFilterChip[] = [];
   if (search.state !== "open") {
@@ -59,6 +66,21 @@ export function pullRequestFilterChips(
       key: "host",
       label: hostOptions.find((option) => option.value === search.host)?.label ?? search.host,
       remove: { host: undefined },
+    });
+  }
+  if (scope.serverLabel !== undefined) {
+    chips.push({
+      key: "server",
+      label: t("Server: {name}", { name: scope.serverLabel }),
+      // The project belongs to the server, so dropping the server drops it too.
+      remove: { environmentId: undefined, projectId: undefined },
+    });
+  }
+  if (scope.projectLabel !== undefined) {
+    chips.push({
+      key: "project",
+      label: t("Project: {name}", { name: scope.projectLabel }),
+      remove: { projectId: undefined },
     });
   }
   if (search.draft !== undefined) {
