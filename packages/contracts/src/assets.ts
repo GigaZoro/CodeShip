@@ -26,6 +26,10 @@ export const NativeAppIconReference = Schema.Union([
 ]);
 export type NativeAppIconReference = typeof NativeAppIconReference.Type;
 
+/** An attachment a link or asset URL may name; route parsers decode with it too. */
+export const AssetAttachmentId = TrimmedNonEmptyString.check(Schema.isMaxLength(256));
+export type AssetAttachmentId = typeof AssetAttachmentId.Type;
+
 export const AssetResource = Schema.Union([
   Schema.TaggedStruct("workspace-file", {
     threadId: ThreadId,
@@ -44,7 +48,7 @@ export const AssetResource = Schema.Union([
     disposition: Schema.optionalKey(Schema.Literal("attachment")),
   }),
   Schema.TaggedStruct("attachment", {
-    attachmentId: TrimmedNonEmptyString.check(Schema.isMaxLength(256)),
+    attachmentId: AssetAttachmentId,
     fileName: Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(255))),
     mimeType: Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(100))),
     /** Defaults to download; viewers may request inline after checking the type is safe. */

@@ -28,6 +28,8 @@ const state = vi.hoisted(() => ({
   workspaceRoot: "",
   folder: "",
   renders: [] as OrchestrationV2HtmlRenderListItem[],
+  // A second connected machine ("other"), named Server; empty means one machine.
+  serverRenders: null as OrchestrationV2HtmlRenderListItem[] | null,
   rendersFailed: false,
   pullRequests: [] as unknown[],
   configLoaded: true,
@@ -140,10 +142,15 @@ vi.mock(import("~/state/vcs"), async (importOriginal) => {
 vi.mock(import("~/state/orchestration"), async (importOriginal) => {
   const actual = await importOriginal();
   const query = Atom.family((key: string) => {
-    const { limit, threadId } = JSON.parse(key) as { limit: number; threadId?: string };
+    const { environmentId, limit, threadId } = JSON.parse(key) as {
+      environmentId: string;
+      limit: number;
+      threadId?: string;
+    };
     return Atom.make(() => {
       if (state.rendersFailed) return AsyncResult.fail(new Error("HTML render list failed"));
-      const eligible = state.renders.filter(
+      const renders = environmentId === "other" ? (state.serverRenders ?? []) : state.renders;
+      const eligible = renders.filter(
         (artifact) => threadId === undefined || artifact.threadId === threadId,
       );
       return AsyncResult.success({
@@ -156,16 +163,36 @@ vi.mock(import("~/state/orchestration"), async (importOriginal) => {
     ...actual,
     orchestrationEnvironment: {
       ...actual.orchestrationEnvironment,
-      htmlRenders: ({ input }: Parameters<typeof actual.orchestrationEnvironment.htmlRenders>[0]) =>
-        query(JSON.stringify(input)),
+      htmlRenders: ({
+        environmentId,
+        input,
+      }: Parameters<typeof actual.orchestrationEnvironment.htmlRenders>[0]) =>
+        query(JSON.stringify({ environmentId, ...input })),
     },
   };
 });
 
-vi.mock(import("~/state/environments"), async (importOriginal) => ({
-  ...(await importOriginal()),
-  useConnectedEnvironmentIds: () => [EnvironmentId.make("environment")],
-}));
+const oneMachine = [EnvironmentId.make("environment")];
+const twoMachines = [EnvironmentId.make("environment"), EnvironmentId.make("other")];
+vi.mock(import("~/state/environments"), async (importOriginal) => {
+  const actual = await importOriginal();
+  return {
+    ...actual,
+    useConnectedEnvironmentIds: () => (state.serverRenders ? twoMachines : oneMachine),
+    useEnvironments: () => {
+      const real = actual.useEnvironments();
+      if (!state.serverRenders) return real;
+      return {
+        ...real,
+        environments: twoMachines.map((environmentId, index) => ({
+          environmentId,
+          label: index === 0 ? "Desk" : "Server",
+          displayUrl: null,
+        })) as never,
+      };
+    },
+  };
+});
 
 vi.mock(import("~/assets/longLivedAssetUrls"), async (importOriginal) => ({
   ...(await importOriginal()),
@@ -213,12 +240,14 @@ function setup(input: {
   pullRequests?: ThreadPullRequestLink[];
   configLoaded?: boolean;
   renders?: OrchestrationV2HtmlRenderListItem[];
+  serverRenders?: OrchestrationV2HtmlRenderListItem[];
   rendersFailed?: boolean;
 }) {
   state.configLoaded = input.configLoaded ?? true;
   state.workspaceRoot = input.workspaceRoot;
   state.folder = input.folder;
   state.renders = input.renders ?? [];
+  state.serverRenders = input.serverRenders ?? null;
   state.rendersFailed = input.rendersFailed ?? false;
   state.pullRequests = input.pullRequests ?? [];
   __setClientSettingsForTests({
@@ -627,3 +656,61 @@ it("labels same-title artifact groups with the project and thread when needed", 
     await expect.element(list.getByRole("button", { name: new RegExp(`^${title}`) })).toBeVisible();
   }
 });
+
+it("names the machine when same-title groups come from different machines", async () => {
+  const planning = { threadTitle: "Planning", projectTitle: "Reports" } as const;
+  using fixture = setup({
+    workspaceRoot: "/work/plain",
+    folder: "/work/plain",
+    renders: [
+      publishedPage({
+        ...planning,
+        attachmentId: "desk",
+        title: "Desk chart",
+        threadId: ThreadId.make("desk-thread"),
+      }),
+    ],
+    serverRenders: [
+      publishedPage({
+        ...planning,
+        attachmentId: "server",
+        title: "Server chart",
+        threadId: ThreadId.make("server-thread"),
+      }),
+    ],
+  });
+  const router = artifactRouter(fixture, "/artifacts");
+  await using _screen = await renderArtifactRouter(router, fixture.registry);
+
+  for (const [name, title] of [
+    ["Planning · Reports · Desk", "Desk chart"],
+    ["Planning · Reports · Server", "Server chart"],
+  ] as const) {
+    const heading = page.getByRole("heading", { name, exact: true });
+    const list = page.getByRole("list", { name, exact: true });
+    await expect.element(heading).toBeVisible();
+    await expect.element(list).toHaveAttribute("aria-labelledby", heading.element().id);
+    await expect.element(list.getByRole("button", { name: new RegExp(`^${title}`) })).toBeVisible();
+  }
+});
+
+it.each([
+  { name: "blank", page: "%20" },
+  { name: "oversized", page: "x".repeat(257) },
+])(
+  "drops a $name page from an artifact link instead of failing the gallery",
+  async ({ page: link }) => {
+    using fixture = setup({
+      workspaceRoot: "/work/plain",
+      folder: "/work/plain",
+      renders: [publishedPage({ attachmentId: "listed", title: "Listed chart" })],
+    });
+    const router = artifactRouter(fixture, `/artifacts?environmentId=environment&page=${link}`);
+    await using _screen = await renderArtifactRouter(router, fixture.registry);
+
+    await expect.element(page.getByRole("button", { name: /^Listed chart/ })).toBeVisible();
+    await expect
+      .element(page.getByText("This artifact isn't in the gallery."))
+      .not.toBeInTheDocument();
+  },
+);

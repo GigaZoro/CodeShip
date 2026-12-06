@@ -133,6 +133,8 @@ export function useOpenChangeRequestLink(
         // The pull request list keeps its selection in the URL; the Issues page's panel does not.
         if (resolvedPanelRef === PULL_REQUESTS_PANEL_REF) {
           void navigate({
+            // This panel ref is the Pull requests page, so its own search is the one to keep.
+            from: "/pull-requests",
             to: "/pull-requests",
             search: (previous) => ({
               ...previous,
