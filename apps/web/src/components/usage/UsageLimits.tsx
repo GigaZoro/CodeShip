@@ -11,8 +11,7 @@ import {
   ServerProviderUsageWindow,
   UsageProviderKind,
 } from "@t3tools/contracts";
-import { useAtomSet, useAtomValue } from "@effect/atom-react";
-import { Atom } from "effect/reactivity";
+import { useAtomValue } from "@effect/atom-react";
 import { normalizeProviderAccentColor } from "@t3tools/client-runtime/state/provider-instance-display";
 import {
   collectAccountFailover,
@@ -26,7 +25,7 @@ import {
 } from "@t3tools/shared/usageLimits";
 import { GaugeIcon, TrendingDownIcon, TrendingUpIcon } from "lucide-react";
 
-import { type ComponentProps, Fragment, useEffect, useLayoutEffect, useState } from "react";
+import { type ComponentProps, Fragment, useLayoutEffect, useState } from "react";
 
 import { usePrimarySettings } from "../../hooks/useSettings";
 import { useStableCallback } from "../../hooks/useStableCallback";
@@ -287,58 +286,57 @@ const OUTCOME_TEXT: Record<ProviderConsumeResetCreditOutcome, Message> = {
 };
 
 type ResetCreditActivity = {
+  /** The account's name when redemption started, for when its row is gone. */
   readonly label: string | undefined;
   readonly busy: boolean;
   readonly status: string | null;
-  /** Mounted views of this credit; at zero a finished outcome is shown by the Limits page instead. */
-  readonly owners: number;
 };
 
-/** A refresh can drop the account while its credit is being spent, so a redemption outlives its row. */
-const resetCreditActivityAtom = Atom.make<ReadonlyMap<string, ResetCreditActivity>>(new Map()).pipe(
-  Atom.keepAlive,
-  Atom.withLabel("reset-credit-activity"),
-);
-
-const IDLE_ACTIVITY: ResetCreditActivity = {
-  label: undefined,
-  busy: false,
-  status: null,
-  owners: 0,
+/** Redemption progress and outcomes by credit target, held by whichever view should keep them. */
+export type ResetCreditActivities = {
+  readonly byTarget: ReadonlyMap<string, ResetCreditActivity>;
+  readonly update: (
+    target: string,
+    change: (activity: ResetCreditActivity | undefined) => ResetCreditActivity | null,
+  ) => void;
 };
 
-function useUpdateResetCreditActivity() {
-  const setActivities = useAtomSet(resetCreditActivityAtom);
-  // A new identity would re-run the owner effect, briefly dropping to zero owners and an idle outcome.
-  return useStableCallback(
-    (target: string, change: (activity: ResetCreditActivity) => ResetCreditActivity | null) =>
-      setActivities((current) => {
+export function resetCreditTarget(
+  environmentId: EnvironmentId,
+  input: ProviderConsumeResetCreditInput,
+): string {
+  return JSON.stringify([environmentId, input]);
+}
+
+export function useResetCreditActivities(): ResetCreditActivities {
+  const [byTarget, setByTarget] = useState<ReadonlyMap<string, ResetCreditActivity>>(
+    () => new Map(),
+  );
+  // Redemption writes after an await, by which time the view that started it may have re-rendered.
+  const update = useStableCallback(
+    (
+      target: string,
+      change: (activity: ResetCreditActivity | undefined) => ResetCreditActivity | null,
+    ) =>
+      setByTarget((current) => {
         const next = new Map(current);
-        const updated = change(current.get(target) ?? IDLE_ACTIVITY);
-        if (updated === null || (updated.owners === 0 && !updated.busy && updated.status === null))
-          next.delete(target);
+        const updated = change(current.get(target));
+        if (updated === null) next.delete(target);
         else next.set(target, updated);
         return next;
       }),
   );
+  return { byTarget, update };
 }
 
-/** Redemptions whose account left every view, so their outcome would otherwise go unseen. */
-export function useUnownedResetCredits() {
-  const activities = useAtomValue(resetCreditActivityAtom);
-  const update = useUpdateResetCreditActivity();
-  return {
-    unowned: [...activities].flatMap(([target, activity]) =>
-      activity.owners === 0 ? [{ target, ...activity }] : [],
-    ),
-    dismiss: (target: string) => update(target, () => null),
-  };
-}
-
+/**
+ * `activities` lets a parent keep the redemption when a refresh drops this view's account
+ * mid-request; without it the view keeps its own.
+ */
 export function useResetCredit(
   environmentId: EnvironmentId | null,
   input: ProviderConsumeResetCreditInput | null,
-  label?: string,
+  options: { readonly label?: string; readonly activities?: ResetCreditActivities | null } = {},
 ) {
   const canManageProviders = useEnvironmentScope(environmentId, AuthProvidersManageScope);
   const consume = useAtomCommand(serverEnvironment.consumeResetCredit, { reportFailure: false });
@@ -346,30 +344,17 @@ export function useResetCredit(
   // Kept after close so the dialog's text survives its exit animation.
   const [choice, setChoice] = useState<ResetCreditChoice | null>(null);
   const target =
-    environmentId === null || input === null ? null : JSON.stringify([environmentId, input]);
+    environmentId === null || input === null ? null : resetCreditTarget(environmentId, input);
   const [confirmation, setConfirmation] = useState<string | null>(null);
   if (confirmation !== null && confirmation !== target) setConfirmation(null);
   const confirming = confirmation !== null && confirmation === target;
   const setConfirming = (open: boolean) => setConfirmation(open ? target : null);
-  const activity = useAtomValue(resetCreditActivityAtom).get(target ?? "");
+  const ownActivities = useResetCreditActivities();
+  const { byTarget, update } = options.activities ?? ownActivities;
+  const activity = target === null ? undefined : byTarget.get(target);
   const busy = activity?.busy ?? false;
   const status = activity?.status ?? null;
-  const update = useUpdateResetCreditActivity();
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- counts this view as the credit's owner so an outcome only goes unowned when no view shows it
-  useEffect(() => {
-    if (target === null) return;
-    update(target, (current) => ({ ...current, owners: current.owners + 1 }));
-    return () =>
-      update(target, (current) => {
-        const owners = current.owners - 1;
-        // An idle outcome leaves with its last view, as it did when the view held it.
-        return {
-          ...current,
-          owners,
-          status: owners === 0 && !current.busy ? null : current.status,
-        };
-      });
-  }, [target, update]);
+  const label = options.label;
 
   const redeem = async () => {
     setConfirming(false);
@@ -380,7 +365,7 @@ export function useResetCredit(
       !readEnvironmentScope(environmentId, AuthProvidersManageScope)
     )
       return;
-    update(target, (current) => ({ ...current, label, busy: true, status: null }));
+    update(target, () => ({ label, busy: true, status: null }));
     const result = await consume({ environmentId, input: choice.input });
     const outcome =
       result._tag === "Success"
@@ -388,7 +373,7 @@ export function useResetCredit(
         : "error" in result.cause && result.cause.error instanceof Error
           ? result.cause.error.message
           : t("Could not use the reset credit.");
-    update(target, (current) => ({ ...current, busy: false, status: outcome }));
+    update(target, (current) => ({ label: current?.label ?? label, busy: false, status: outcome }));
   };
 
   const confirm = (next: ResetCreditChoice) => {

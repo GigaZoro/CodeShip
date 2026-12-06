@@ -62,7 +62,14 @@ import { MeterCell } from "../ui/meter-cell";
 import { Popover, PopoverCreateHandle, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "../ui/table";
 import { accountChipColors } from "./accountChipColors";
-import { PaceIcon, ResetCreditDialog, useResetCredit, useUnownedResetCredits } from "./UsageLimits";
+import {
+  PaceIcon,
+  ResetCreditDialog,
+  type ResetCreditActivities,
+  resetCreditTarget,
+  useResetCredit,
+  useResetCreditActivities,
+} from "./UsageLimits";
 import { AccountFailoverNotice, LimitsFreshness, formatCheckedAgo } from "./UsageLimitsStatus";
 import { CodexLimitsSignIn } from "./CodexLimitsSignIn";
 import { ProviderHolds } from "./UsageHolds";
@@ -437,6 +444,9 @@ function creditFocusTarget(slot: HTMLDivElement | undefined, choiceKey: string |
   return button;
 }
 
+/** The Limits view keeps each redemption, so a refresh that drops its account mid-request loses nothing. */
+const ResetCreditActivitiesContext = createContext<ResetCreditActivities | null>(null);
+
 type RegisterCreditsSlot = (accountKey: string, slot: HTMLDivElement | null) => void;
 
 function CreditsSlot({
@@ -469,11 +479,10 @@ function LimitCreditsCell({
   const focusOwnerId = useId();
   const takeCreditFocus = use(TakeCreditFocusContext);
   const redeemAt = account.redeem;
-  const redeem = useResetCredit(
-    redeemAt?.environmentId ?? null,
-    redeemAt?.input ?? null,
-    accountLabel(account),
-  );
+  const redeem = useResetCredit(redeemAt?.environmentId ?? null, redeemAt?.input ?? null, {
+    label: accountLabel(account),
+    activities: use(ResetCreditActivitiesContext),
+  });
   const credits = account.limits.resetCredits;
   const hasActivity = redeem.confirming || redeem.busy || redeem.status !== null;
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keep the portal slot mounted while this owner's redemption is active
@@ -1135,8 +1144,21 @@ export function UsageLimitsPooled({
       setCompact(narrow);
     });
   });
+  const creditActivities = useResetCreditActivities();
   const accounts = collectLimitAccounts(presentations, workspaces);
   const matrices = collectLimitPools(accounts, now).map(limitMatrix);
+  const shownCreditTargets = new Set(
+    matrices.flatMap((matrix) =>
+      matrix.rows.flatMap(({ account }) =>
+        account.redeem
+          ? [resetCreditTarget(account.redeem.environmentId, account.redeem.input)]
+          : [],
+      ),
+    ),
+  );
+  const unshownCredits = [...creditActivities.byTarget].filter(
+    ([target]) => !shownCreditTargets.has(target),
+  );
   const failover = getFailover?.(now) ?? [];
   const notices = collectLimitNotices(presentations);
   const externalLinks = collectExternalUsageLinks(presentations);
@@ -1190,24 +1212,26 @@ export function UsageLimitsPooled({
           ))}
         </section>
       ))}
-      <TakeCreditFocusContext value={takeCreditFocus}>
-        <SegmentPopoverContext value={segmentPopover}>
-          {sections.map((section) => (
-            <Fragment key={section.driver}>
-              <ProviderSection
-                compact={compact}
-                driver={section.driver}
-                matrix={section.matrix}
-                external={externalLinks.filter((link) => link.driver === section.driver)}
-                now={now}
-                failover={failover}
-                showEnvironment={presentations.size > 1}
-                environments={environments}
-              />
-            </Fragment>
-          ))}
-        </SegmentPopoverContext>
-      </TakeCreditFocusContext>
+      <ResetCreditActivitiesContext value={creditActivities}>
+        <TakeCreditFocusContext value={takeCreditFocus}>
+          <SegmentPopoverContext value={segmentPopover}>
+            {sections.map((section) => (
+              <Fragment key={section.driver}>
+                <ProviderSection
+                  compact={compact}
+                  driver={section.driver}
+                  matrix={section.matrix}
+                  external={externalLinks.filter((link) => link.driver === section.driver)}
+                  now={now}
+                  failover={failover}
+                  showEnvironment={presentations.size > 1}
+                  environments={environments}
+                />
+              </Fragment>
+            ))}
+          </SegmentPopoverContext>
+        </TakeCreditFocusContext>
+      </ResetCreditActivitiesContext>
       <Popover handle={segmentPopover} actionsRef={segmentPopoverActions}>
         {({ payload }) =>
           payload ? (
@@ -1221,19 +1245,37 @@ export function UsageLimitsPooled({
           ) : null
         }
       </Popover>
-      <UnownedResetCredits />
+      <UnshownResetCredits
+        activities={unshownCredits}
+        onDismiss={(target) => creditActivities.update(target, () => null)}
+      />
       <LimitNotices notices={notices} />
     </div>
   );
 }
 
-/** Outcomes of redemptions whose account a refresh dropped, until it reports again. */
-function UnownedResetCredits() {
-  const { unowned, dismiss } = useUnownedResetCredits();
+/** Redemptions whose account a refresh dropped, until it reports again. The live region stays in
+ * the accessibility tree while empty so its first message is announced. */
+function UnshownResetCredits({
+  activities,
+  onDismiss,
+}: {
+  readonly activities: ReadonlyArray<
+    readonly [
+      string,
+      {
+        readonly label: string | undefined;
+        readonly busy: boolean;
+        readonly status: string | null;
+      },
+    ]
+  >;
+  readonly onDismiss: (target: string) => void;
+}) {
   return (
-    <div role="status" className="flex flex-col gap-1 text-xs empty:hidden">
-      {unowned.map((activity) => (
-        <div key={activity.target} className="flex flex-wrap items-center gap-2">
+    <div role="status" className="flex flex-col gap-1 text-xs empty:sr-only">
+      {activities.map(([target, activity]) => (
+        <div key={target} className="flex flex-wrap items-center gap-2">
           <span className="text-foreground">
             {t("{account}: {message}", {
               account: activity.label ?? t("Reset credits"),
@@ -1241,7 +1283,7 @@ function UnownedResetCredits() {
             })}
           </span>
           {activity.busy ? null : (
-            <Button size="xs" variant="ghost" onClick={() => dismiss(activity.target)}>
+            <Button size="xs" variant="ghost" onClick={() => onDismiss(target)}>
               {t("Dismiss")}
             </Button>
           )}

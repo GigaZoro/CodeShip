@@ -679,10 +679,20 @@ describe("UsageLimitsPooled layout", () => {
       const desk = EnvironmentId.make("desk");
       const readings = matrixReadings().get(desk)!;
       const provider = readings.serverConfig.providers[0]!;
+      // A second Limits view of another machine shares nothing with the one that redeemed.
+      const otherMachine = new Map([
+        [
+          EnvironmentId.make("other"),
+          { entry: { target: { label: "Other" } }, serverConfig: { providers: [] } },
+        ],
+      ]);
       const withProviders = (providers: ServerProvider[]) => (
-        <MatrixLimits
-          presentations={new Map([[desk, { ...readings, serverConfig: { providers } }]])}
-        />
+        <>
+          <MatrixLimits
+            presentations={new Map([[desk, { ...readings, serverConfig: { providers } }]])}
+          />
+          <MatrixLimits presentations={otherMachine} />
+        </>
       );
       await using screen = await render(withProviders([provider]));
       if (width === 360) await screen.getByText("Reset credits", { exact: true }).click();
@@ -699,19 +709,32 @@ describe("UsageLimitsPooled layout", () => {
           unavailable: { reason: "probeFailed", message: "Probe failed." },
         },
       };
+      // The fallback's live region is exposed before its first message, so that message is announced.
+      const emptyLiveRegions = screen
+        .getByRole("status")
+        .elements()
+        .filter(
+          (element) => element.textContent === "" && getComputedStyle(element).display !== "none",
+        );
+      expect(emptyLiveRegions.length).toBeGreaterThan(0);
       await screen.rerender(withProviders([failedProbe]));
-      await expect
-        .element(screen.getByRole("status").filter({ hasText: "Using reset credit…" }))
-        .toBeVisible();
+      const pendingStatus = screen
+        .getByRole("status")
+        .filter({ hasText: "Alpha codex: Using reset credit…" });
+      await expect.element(pendingStatus).toBeVisible();
+      expect(pendingStatus.elements()).toHaveLength(1);
 
       await act(() => pending.resolve(outcome));
       const applied = screen.getByRole("status").filter({ hasText: "Reset applied." });
       await expect.element(applied).toBeVisible();
       expect(applied.elements()).toHaveLength(1);
+      expect(screen.getByText(/Reset applied\./).elements()).toHaveLength(1);
+      expect(screen.getByRole("button", { name: "Dismiss" }).elements()).toHaveLength(1);
 
       await screen.rerender(withProviders([provider]));
       await expect.element(applied).toBeVisible();
       expect(applied.elements()).toHaveLength(1);
+      expect(screen.getByText(/Reset applied\./).elements()).toHaveLength(1);
       expect(consumeResetCredit).toHaveBeenCalledTimes(1);
     },
   );
