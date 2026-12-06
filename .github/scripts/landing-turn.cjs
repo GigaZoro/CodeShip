@@ -1803,6 +1803,11 @@ function renumbersOnto(cwd, base) {
   const range = `${fork.stdout}..HEAD`;
   const commits = git(cwd, ["rev-list", "--count", range, "--", MIGRATIONS_FILE]).stdout;
   if (commits !== "1") return true;
+  // A commit main already took under another id, as a landed parent branch's, is one the rebase skips.
+  const unapplied = ["--cherry-pick", "--right-only", "--no-merges", `${base}...HEAD`];
+  if (git(cwd, ["rev-list", "--count", ...unapplied, "--", MIGRATIONS_FILE]).stdout === "0") {
+    return true;
+  }
   const stages = [fork.stdout, base, "HEAD"].map((rev) =>
     git(cwd, ["show", `${rev}:${MIGRATIONS_FILE}`], { allowFailure: true }),
   );
@@ -3374,6 +3379,7 @@ async function runLanding(
     localSlotPollMs,
     onSpeculativeSettled = () => {},
     conflictWatchMs = SLOT_WAIT_REBASE_MS,
+    onConflictLook = () => {},
     ...rest
   },
   record,
@@ -3847,6 +3853,7 @@ async function runLanding(
               record.note({ base: latestBase, conflictFiles: files });
               conflictFound = { status: "conflict", files };
             }
+            onConflictLook();
           } catch {
             // A failed look is retried on the next tick; the turn's own rebase still decides.
           }
