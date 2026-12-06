@@ -373,35 +373,35 @@ const WEEKLY_LIMIT = new TextGenerationError({
     "Claude CLI command failed: You've hit your weekly limit · resets Dec 11, 2am (Europe/Kyiv)",
   retryable: false,
 });
+const limitError = (detail: string) =>
+  new TextGenerationError({ operation: "generateBranchName", detail, retryable: false });
+const storedLimits = Effect.gen(function* () {
+  const store = yield* ProjectionStore.ProjectionStoreV2;
+  return yield* store.getUsageLimitedProviderInstances(yield* DateTime.now, () => false);
+});
 
 /** A Claude account that may be out of usage, and a Codex account that can take its calls. */
-const makeLimitHarness = Effect.fn(function* (options: { readonly backup: boolean }) {
+const makeLimitHarness = Effect.fn(function* (options: {
+  readonly backup: boolean;
+  readonly model?: string;
+}) {
   const calls: Array<ProviderInstanceId> = [];
-  const runner = (instanceId: ProviderInstanceId, refuse: () => boolean) =>
+  const refusals = new Map<ProviderInstanceId, TextGenerationError>();
+  const runner = (instanceId: ProviderInstanceId) =>
     ({
       generateBranchName: (input) =>
         Effect.suspend(() => {
           calls.push(instanceId);
-          return refuse()
-            ? Effect.fail(WEEKLY_LIMIT)
+          const refusal = refusals.get(instanceId);
+          return refusal
+            ? Effect.fail(refusal)
             : Effect.succeed({ branch: `from-${input.modelSelection.instanceId}` });
         }),
     }) as ProviderInstance["textGeneration"];
-  let primaryRefuses = false;
   const instances = [
-    instanceOf(
-      FAKE,
-      ProviderDriverKind.make("claudeAgent"),
-      runner(FAKE, () => primaryRefuses),
-    ),
+    instanceOf(FAKE, ProviderDriverKind.make("claudeAgent"), runner(FAKE)),
     ...(options.backup
-      ? [
-          instanceOf(
-            BACKUP,
-            ProviderDriverKind.make("codex"),
-            runner(BACKUP, () => false),
-          ),
-        ]
+      ? [instanceOf(BACKUP, ProviderDriverKind.make("codex"), runner(BACKUP))]
       : []),
   ];
   const service = yield* TextGeneration.make.pipe(
@@ -434,13 +434,13 @@ const makeLimitHarness = Effect.fn(function* (options: { readonly backup: boolea
   const branch = service.generateBranchName({
     cwd: "/workspace",
     message: "Add usage routing",
-    modelSelection: { instanceId: FAKE, model: "claude-haiku" },
+    modelSelection: { instanceId: FAKE, model: options.model ?? "claude-haiku" },
   });
   return {
     calls,
     branch,
-    refuse: () => {
-      primaryRefuses = true;
+    refuse: (instanceId = FAKE, error = WEEKLY_LIMIT) => {
+      refusals.set(instanceId, error);
     },
   };
 });
@@ -470,6 +470,51 @@ describe("TextGeneration usage limits", () => {
       expect(yield* harness.branch).toEqual({ branch: `from-${BACKUP}` });
       expect(yield* harness.branch).toEqual({ branch: `from-${BACKUP}` });
       expect(harness.calls).toEqual([FAKE, BACKUP, BACKUP]);
+    }).pipe(
+      Effect.provide(ProjectionStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory))),
+    ),
+  );
+
+  it.effect("holds every account that refuses, and gives up after one retry", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeLimitHarness({ backup: true });
+      const backupLimit = limitError("Codex CLI command failed: You've hit your usage limit.");
+      harness.refuse();
+      harness.refuse(BACKUP, backupLimit);
+
+      expect(yield* Effect.flip(harness.branch)).toBe(backupLimit);
+      expect(harness.calls).toEqual([FAKE, BACKUP]);
+      expect([...(yield* storedLimits).keys()].toSorted()).toEqual([BACKUP, FAKE].toSorted());
+      yield* Effect.flip(harness.branch);
+      expect(harness.calls).toEqual([FAKE, BACKUP]);
+    }).pipe(
+      Effect.provide(ProjectionStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory))),
+    ),
+  );
+
+  it.effect("leaves a rate-limited account in rotation", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeLimitHarness({ backup: true });
+      const rateLimit = limitError("Claude CLI command failed: You've hit your rate limit.");
+      harness.refuse(FAKE, rateLimit);
+
+      expect(yield* Effect.flip(harness.branch)).toBe(rateLimit);
+      expect(harness.calls).toEqual([FAKE]);
+      expect((yield* storedLimits).size).toBe(0);
+    }).pipe(
+      Effect.provide(ProjectionStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory))),
+    ),
+  );
+
+  it.effect("holds only the model family a model limit names", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeLimitHarness({ backup: true, model: "claude-opus-4-5" });
+      harness.refuse(FAKE, limitError("Claude CLI command failed: You've hit your Opus limit."));
+
+      expect(yield* harness.branch).toEqual({ branch: `from-${BACKUP}` });
+      expect((yield* storedLimits).get(FAKE)).toEqual([
+        expect.objectContaining({ modelScope: "opus", resetAt: null }),
+      ]);
     }).pipe(
       Effect.provide(ProjectionStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory))),
     ),

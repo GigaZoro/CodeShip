@@ -16,7 +16,12 @@ import {
   resolveProjectProviderInstanceEnabled,
 } from "@t3tools/contracts/settings";
 import * as DateTime from "effect/DateTime";
-import { exhaustedUsageWindow, isPayPerUseAccount } from "@t3tools/shared/usageLimits";
+import {
+  CLAUDE_MODEL_FAMILIES,
+  exhaustedUsageWindow,
+  isPayPerUseAccount,
+  isSubscriptionAccount,
+} from "@t3tools/shared/usageLimits";
 import { fallbackTextGenerationModelSelection } from "@t3tools/shared/serverSettings";
 import * as ServerSettings from "../serverSettings.ts";
 import type { ProviderTextGeneration } from "@t3tools/provider-core/server/textGeneration";
@@ -46,15 +51,35 @@ import {
 } from "./TextGenerationUsage.ts";
 
 type RecordedLimits = Map<ProviderInstanceId, Array<ProjectionStore.RecordedUsageLimit>>;
+/** The account a call reached, once its provider is resolved. */
+interface Attempt {
+  ran?: { readonly instanceId: ProviderInstanceId; readonly subscription: boolean };
+}
 
 // The account's allowance is used up, as each text generator words it, so another account can
-// take the call. Plain rate limits and 429s are left out: they clear in moments, not hours.
+// take the call. Rate limits are left out: they clear in moments, not hours.
 const USAGE_LIMIT_DETAIL =
   /\b(?:usage[\s_-]+limit|(?:5-hour|weekly|session|daily|monthly)\s+limit\s+reached|you(?:'ve|\s+have)\s+(?:hit|reached)\s+(?:your|the)\s+(?:[a-z0-9-]+\s+)?limit|exceeded\s+(?:your\s+)?(?:current\s+)?quota|insufficient[\s_]+quota|quota[\s_]+(?:exceeded|exhausted)|resource[\s_]+exhausted)\b/i;
+const RATE_LIMIT_DETAIL = /\b(?:rate[\s_-]*limit(?:ed)?|too\s+many\s+requests|429)\b/i;
 
-/** The provider refused the call because the account is out of usage. */
-export const isUsageLimitRefusal = (error: TextGenerationError): boolean =>
-  error.retryable === false && USAGE_LIMIT_DETAIL.test(error.detail);
+/** How a usage refusal holds the account: `modelScope` names the one model family it limits. */
+export interface UsageLimitRefusal {
+  readonly modelScope?: string;
+}
+
+/** The refusal, when the provider refused the call because the account is out of usage. */
+export function usageLimitRefusal(error: TextGenerationError): UsageLimitRefusal | undefined {
+  if (
+    error.retryable !== false ||
+    RATE_LIMIT_DETAIL.test(error.detail) ||
+    !USAGE_LIMIT_DETAIL.test(error.detail)
+  ) {
+    return undefined;
+  }
+  const words = error.detail.toLowerCase().split(/[^a-z0-9]+/);
+  const modelScope = CLAUDE_MODEL_FAMILIES.find((family) => words.includes(family));
+  return modelScope === undefined ? {} : { modelScope };
+}
 
 type UsageOutcome = Pick<
   TextGenerationUsageRepository.TextGenerationUsageRow,
@@ -185,11 +210,13 @@ export const make = Effect.gen(function* () {
       operation: TextGenerationOp,
       instanceId: ProviderInstanceId,
       refusedAt: DateTime.Utc,
+      refusal: UsageLimitRefusal,
     ) {
       if (Option.isSome(projections)) {
         yield* projections.value.recordUsageLimitRefusal({
           providerInstanceId: instanceId,
           refusedAt,
+          ...refusal,
         });
       }
       // The refusal can come before the account's own meter shows the limit; read it again.
@@ -218,35 +245,53 @@ export const make = Effect.gen(function* () {
     ) => Effect.Effect<A, TextGenerationError>,
   ) {
     const refused: RecordedLimits = new Map();
-    const attempt: { ran?: ProviderInstanceId } = {};
+    const attempt: Attempt = {};
+    // Holds the account that refused for usage, here and for later calls; false when it did not.
+    const noteRefusal = Effect.fnUntraced(function* (exit: Exit.Exit<A, TextGenerationError>) {
+      const ran = attempt.ran;
+      const error = Exit.isFailure(exit)
+        ? Option.getOrUndefined(Cause.findErrorOption(exit.cause))
+        : undefined;
+      const refusal =
+        ran === undefined || error === undefined ? undefined : usageLimitRefusal(error);
+      if (ran === undefined || refusal === undefined) return false;
+      const refusedAt = yield* DateTime.now;
+      // Chat routing weighs a paid account by its billing state, not by refusals.
+      if (ran.subscription) yield* recordRefusal(operation, ran.instanceId, refusedAt, refusal);
+      refused.set(ran.instanceId, [
+        ...(refused.get(ran.instanceId) ?? []),
+        { resetAt: null, refusedAt: DateTime.formatIso(refusedAt), ...refusal },
+      ]);
+      return true;
+    });
     const first = yield* Effect.exit(
       generateOnce(operation, selection, projectId, invoke, refused, attempt),
     );
-    const error = Exit.isFailure(first)
-      ? Option.getOrUndefined(Cause.findErrorOption(first.cause))
-      : undefined;
-    if (error === undefined || attempt.ran === undefined || !isUsageLimitRefusal(error)) {
+    // Read through a closure: TypeScript keeps `attempt.ran` narrowed after the `delete` below.
+    const reached = () => attempt.ran?.instanceId;
+    const refusedInstance = reached();
+    if (!(yield* noteRefusal(first))) return yield* first;
+    delete attempt.ran;
+    const second = yield* Effect.exit(
+      generateOnce(operation, selection, projectId, invoke, refused, attempt),
+    );
+    // No other account could take it: the provider's own refusal says more than "no account".
+    if (
+      attempt.ran === undefined &&
+      Exit.isFailure(second) &&
+      Option.isSome(Cause.findErrorOption(second.cause))
+    ) {
       return yield* first;
     }
-    // One more try, on another account: this one stays held for later calls too.
-    const refusedAt = yield* DateTime.now;
-    yield* recordRefusal(operation, attempt.ran, refusedAt);
-    refused.set(attempt.ran, [{ resetAt: null, refusedAt: DateTime.formatIso(refusedAt) }]);
-    const refusedInstance = attempt.ran;
-    delete attempt.ran;
-    return yield* generateOnce(operation, selection, projectId, invoke, refused, attempt).pipe(
-      Effect.catchIf(
-        () => attempt.ran === undefined,
-        () => first,
-      ),
-      Effect.tap(() =>
-        Effect.logInfo("TextGeneration.moved-off-usage-limit", {
-          operation,
-          from: refusedInstance,
-          to: attempt.ran,
-        }),
-      ),
-    );
+    yield* noteRefusal(second);
+    if (Exit.isSuccess(second)) {
+      yield* Effect.logInfo("TextGeneration.moved-off-usage-limit", {
+        operation,
+        from: refusedInstance,
+        to: reached(),
+      });
+    }
+    return yield* second;
   });
   const generateOnce = Effect.fn("TextGeneration.generateOnce")(function* <A>(
     operation: TextGenerationOp,
@@ -257,7 +302,7 @@ export const make = Effect.gen(function* () {
       modelSelection: ModelSelection,
     ) => Effect.Effect<A, TextGenerationError>,
     refused: RecordedLimits,
-    attempt: { ran?: ProviderInstanceId },
+    attempt: Attempt,
   ) {
     if (selection.quotaAwareAuto === true) {
       return yield* new TextGenerationError({
@@ -303,7 +348,15 @@ export const make = Effect.gen(function* () {
         detail: "Validated API credit account routing is unavailable.",
       });
     }
-    const recordedLimits = yield* readLimits(operation, now, snapshots);
+    const subscriptionIds = new Set(
+      snapshots.filter(isSubscriptionAccount).map((provider) => provider.instanceId),
+    );
+    // As in chat routing, stored refusals hold only subscription accounts; this call's own hold any.
+    const recordedLimits: RecordedLimits = new Map(
+      [...(yield* readLimits(operation, now, snapshots))].filter(([instanceId]) =>
+        subscriptionIds.has(instanceId),
+      ),
+    );
     for (const [instanceId, refusals] of refused) {
       recordedLimits.set(instanceId, [...(recordedLimits.get(instanceId) ?? []), ...refusals]);
     }
@@ -412,11 +465,14 @@ export const make = Effect.gen(function* () {
         detail: "No provider account has usage available for text generation.",
       });
     }
-    attempt.ran = selection.instanceId;
     return yield* installationGate.execute(
       selection.instanceId,
       Effect.gen(function* () {
         const instance = yield* resolveInstance(registry, operation, selection.instanceId);
+        attempt.ran = {
+          instanceId: selection.instanceId,
+          subscription: subscriptionIds.has(selection.instanceId),
+        };
         const services = yield* Effect.context<never>();
         const unknownCalls = (count: number) =>
           Array.from({ length: count }, () => unknownCallUsage(selection.model));
