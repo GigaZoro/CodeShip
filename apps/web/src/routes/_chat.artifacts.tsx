@@ -1,12 +1,7 @@
-import type { EnvironmentId } from "@t3tools/contracts";
 import { createFileRoute } from "@tanstack/react-router";
 
 import { ArtifactsPage } from "../components/artifacts/ArtifactsPage";
-
-export interface ArtifactsSearch {
-  readonly environmentId?: EnvironmentId;
-  readonly page?: string;
-}
+import { validateArtifactsSearch } from "../components/artifacts/artifactsSearch";
 
 function ArtifactsRoute() {
   const search = Route.useSearch();
@@ -32,11 +27,6 @@ function ArtifactsRoute() {
 }
 
 export const Route = createFileRoute("/_chat/artifacts")({
-  validateSearch: (raw: Record<string, unknown>): ArtifactsSearch => ({
-    ...(typeof raw.environmentId === "string" && raw.environmentId
-      ? { environmentId: raw.environmentId.slice(0, 200) as EnvironmentId }
-      : {}),
-    ...(typeof raw.page === "string" && raw.page ? { page: raw.page.slice(0, 256) } : {}),
-  }),
+  validateSearch: validateArtifactsSearch,
   component: ArtifactsRoute,
 });
