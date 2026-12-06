@@ -119,12 +119,15 @@ describe("PullRequestsColumn facets", () => {
     await expect.element(page.getByRole("button", { name: "Filters" })).toBeInTheDocument();
 
     scrollRef.current?.scrollTo({ top: 1000 });
-    await expect.element(page.getByRole("button", { name: "Filters" }).nth(1)).toBeInTheDocument();
+    const condensedFilters = page
+      .getByRole("navigation", { name: "Pull request scope" })
+      .getByRole("button", { name: "Filters" });
+    await expect.element(condensedFilters).toBeInTheDocument();
     for (const name of facetNames) {
       await expect.element(page.getByRole("button", { name })).not.toBeInTheDocument();
     }
     // The condensed header's Filters button opens the real menu, which holds the facets.
-    await page.getByRole("button", { name: "Filters" }).nth(1).click();
+    await condensedFilters.click();
     for (const name of ["State", "Involvement", "Project"]) {
       await expect.element(page.getByRole("menuitem", { name: new RegExp(name) })).toBeVisible();
     }
