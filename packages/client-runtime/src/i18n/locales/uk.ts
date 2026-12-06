@@ -51,6 +51,8 @@ const catalog: MessageCatalog = {
     "У «{name}» уже є світла палітра. Виберіть іншу назву.",
   "“{name}” already has light and dark palettes. Pick another name.":
     "У «{name}» уже є світла й темна палітри. Виберіть іншу назву.",
+  "“{name}” changed after you chose to delete it, so it was kept. Review it and delete it again if you still want to.":
+    "«{name}» змінили після того, як ви вирішили її видалити, тому її збережено. Перегляньте її й видаліть ще раз, якщо все ще хочете.",
   "“{name}” has different custom CSS. Use the same CSS or pick another name.":
     "У теми «{name}» інший власний CSS. Використайте той самий CSS або виберіть іншу назву.",
   "“{name}” has no dark palette. Create a theme with the same name to add one.":

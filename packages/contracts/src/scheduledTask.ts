@@ -1281,3 +1281,9 @@ export class ScheduledTaskError extends Schema.TaggedError<ScheduledTaskError>()
     cause: Schema.optional(Schema.Defect()),
   },
 ) {}
+
+const isScheduledTaskError = Schema.is(ScheduledTaskError);
+
+/** The stored task was changed after the caller read it; the caller reloads before trying again. */
+export const isScheduledTaskRevisionConflict = (error: unknown): boolean =>
+  isScheduledTaskError(error) && error.reason === "revision_conflict";

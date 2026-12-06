@@ -2223,9 +2223,8 @@ export const layer = Layer.effect(
             ON CONFLICT (task_id) DO UPDATE SET changed_by_json = excluded.changed_by_json
           `;
 
-    // Every write that changes what an editor shows goes through here, in the transaction of the
-    // change, so a version read before it can never be saved over it. A counter, not a timestamp:
-    // two changes in one millisecond must not look like one version.
+    // Every editor-visible write bumps this in its own transaction. A counter, not a timestamp.
+    // Deleting a task keeps its row, so a recreated id never reuses a revision a client holds.
     const bumpRevision = (id: ScheduledTaskId) =>
       sql<{ readonly revision: number }>`
         INSERT INTO scheduled_task_revision (task_id, revision) VALUES (${id}, 1)
@@ -2430,7 +2429,6 @@ export const layer = Layer.effect(
         Effect.andThen(sql`DELETE FROM scheduled_task_cap_exemption WHERE task_id = ${id}`),
         Effect.andThen(sql`DELETE FROM scheduled_task_routing_constraints WHERE task_id = ${id}`),
         Effect.andThen(sql`DELETE FROM scheduled_task_changed_by WHERE task_id = ${id}`),
-        Effect.andThen(sql`DELETE FROM scheduled_task_revision WHERE task_id = ${id}`),
         Effect.andThen(sql`DELETE FROM scheduled_task_runs WHERE task_id = ${id}`),
         Effect.andThen(sql`DELETE FROM scheduled_task_threads WHERE task_id = ${id}`),
         Effect.andThen(sql`DELETE FROM scheduled_tasks WHERE task_id = ${id}`),
@@ -5941,7 +5939,8 @@ export const layer = Layer.effect(
       );
     });
 
-    // Placement is this machine's own choice, so it never bumps a shared task's revision.
+    // Placement is this machine's own choice, so it never stamps a shared task's revision. The
+    // callers bump the local revision, which open editors compare against.
     const writePlacement = (
       ids: ReadonlyArray<ScheduledTaskId>,
       placement: ScheduledTaskPlacement,
@@ -6326,7 +6325,7 @@ export const layer = Layer.effect(
       // Omitted keeps the stored choice, so a client that predates it can re-save a task.
       const followsDefaultModel =
         input.followsDefaultModel ?? existingTask?.followsDefaultModel ?? false;
-      yield* sql
+      const written = yield* sql
         .withTransaction(
           Effect.gen(function* () {
             // Checked in the transaction so a replay of a creation cannot undo a later change.
@@ -6405,6 +6404,9 @@ export const layer = Layer.effect(
             } else if ((yield* storedRevisions(id)).shared !== null) {
               yield* writeDeletion(id, yield* stampRevision(id));
             }
+            // Read in the transaction: after the commit, another client's edit could have
+            // advanced the revision, and a caller that rolls back by it would delete that edit.
+            return yield* findTask(id);
           }),
         )
         .pipe(
@@ -6416,7 +6418,7 @@ export const layer = Layer.effect(
         );
       yield* notifyChanged;
       if (input.group !== undefined) yield* fileTaskChats(id);
-      return { task: (yield* findTask(id)) ?? { ...task, followsDefaultModel } };
+      return { task: written ?? { ...task, followsDefaultModel } };
     });
 
     const applyShared: ScheduledTaskService["Service"]["applyShared"] = Effect.fn(
@@ -7051,7 +7053,14 @@ export const layer = Layer.effect(
     )(function* (input) {
       const now = yield* localNow;
       const changed = yield* sql
-        .withTransaction(writePlacement(input.ids, input.placement, now))
+        .withTransaction(
+          Effect.gen(function* () {
+            const rows = yield* writePlacement(input.ids, input.placement, now);
+            // An editor open on a task must see that its placement moved.
+            yield* Effect.forEach(rows, (row) => bumpRevision(row.task_id), { discard: true });
+            return rows;
+          }),
+        )
         .pipe(Effect.mapError((cause) => taskError("Could not update schedule tasks.", { cause })));
       if (changed.length > 0) yield* notifyChanged;
       return { ids: changed.map((row) => row.task_id) };

@@ -697,6 +697,8 @@ it.effect("thread cleanup notifies subscribers and a finishing run cannot recrea
       const tables = yield* sql<{ readonly name: string }>`
         SELECT m.name FROM sqlite_master m
         WHERE m.type = 'table' AND m.name LIKE 'scheduled_task%'
+          -- Kept on purpose: a recreated id must continue its revisions, not restart them.
+          AND m.name != 'scheduled_task_revision'
           AND EXISTS (SELECT 1 FROM pragma_table_info(m.name) WHERE name = 'task_id')
       `;
       const leftover = yield* Effect.forEach(tables, ({ name }) =>
@@ -4251,5 +4253,107 @@ it.effect("moving a thread's tasks to another project advances their revision", 
         getThreadShell: () => Effect.succeed(threadShell(ProjectId.make("project:test"))),
       }).pipe(Layer.provideMerge(SqlitePersistence.layerMemory)),
     ),
+  ),
+);
+
+it.effect("answers a save with the task it wrote, not what a later edit left", () =>
+  Effect.gen(function* () {
+    const id = ScheduledTaskId.make("task:revision-response");
+    const edit: { run: Effect.Effect<void, unknown> } = { run: Effect.void };
+    yield* Effect.gen(function* () {
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      const sql = yield* SqlClient.SqlClient;
+      const created = (yield* service.upsert(
+        revisionTaskInput(id),
+        ScheduledTaskService.CHANGED_IN_APP,
+      )).task;
+      // Filing the task's chats runs after the save commits; another client edits meanwhile.
+      yield* sql`
+        INSERT INTO scheduled_task_threads (task_id, thread_id, filed_folder)
+        VALUES (${id}, 'thread:filed', 'Old folder')
+      `;
+      edit.run = service
+        .setEnabled({ id, enabled: false }, ScheduledTaskService.CHANGED_IN_APP)
+        .pipe(Effect.asVoid);
+      const saved = (yield* service.upsert(
+        revisionTaskInput(id, {
+          group: "Autopilot",
+          requireExisting: true,
+          expectedRevision: created.revision,
+        }),
+        ScheduledTaskService.CHANGED_IN_APP,
+      )).task;
+      const [stored] = (yield* service.list()).tasks;
+      assert.equal(saved.revision, (created.revision ?? 0) + 1);
+      assert.equal(stored?.revision, (created.revision ?? 0) + 2);
+    }).pipe(
+      Effect.provide(
+        revisionTestLayer({
+          getThreadShell: () => edit.run.pipe(Effect.as(null), Effect.orDie),
+        }).pipe(Layer.provideMerge(SqlitePersistence.layerMemory)),
+      ),
+    );
+  }),
+);
+
+it.effect("keeps counting revisions when a deleted task's id is created again", () =>
+  Effect.gen(function* () {
+    const service = yield* ScheduledTaskService.ScheduledTaskService;
+    const id = ScheduledTaskId.make("task:revision-recreated");
+    const first = (yield* service.upsert(
+      revisionTaskInput(id),
+      ScheduledTaskService.CHANGED_IN_APP,
+    )).task;
+    yield* service.delete({ id });
+    const again = (yield* service.upsert(
+      revisionTaskInput(id),
+      ScheduledTaskService.CHANGED_IN_APP,
+    )).task;
+    assert.isAbove(again.revision ?? 0, first.revision ?? 0);
+    const stale = yield* service
+      .upsert(
+        revisionTaskInput(id, { requireExisting: true, expectedRevision: first.revision }),
+        ScheduledTaskService.CHANGED_IN_APP,
+      )
+      .pipe(Effect.flip);
+    assert.equal(stale.reason, "revision_conflict");
+    const staleDelete = yield* service
+      .delete({ id, expectedRevision: first.revision })
+      .pipe(Effect.flip);
+    assert.equal(staleDelete.reason, "revision_conflict");
+  }).pipe(
+    Effect.provide(revisionTestLayer().pipe(Layer.provideMerge(SqlitePersistence.layerMemory))),
+  ),
+);
+
+it.effect("changing a task's placement advances its revision only when it changed", () =>
+  Effect.gen(function* () {
+    const service = yield* ScheduledTaskService.ScheduledTaskService;
+    const id = ScheduledTaskId.make("task:revision-placement");
+    const other = ScheduledTaskId.make("task:revision-placement-other");
+    const created = (yield* service.upsert(
+      revisionTaskInput(id, { placement: "chat" }),
+      ScheduledTaskService.CHANGED_IN_APP,
+    )).task;
+    const untouched = (yield* service.upsert(
+      revisionTaskInput(other, { placement: "pinned" }),
+      ScheduledTaskService.CHANGED_IN_APP,
+    )).task;
+    const revisions = () =>
+      service
+        .list()
+        .pipe(Effect.map(({ tasks }) => new Map(tasks.map((task) => [task.id, task.revision]))));
+    yield* service.setPlacement({ ids: [id, other], placement: "pinned" });
+    const pinned = yield* revisions();
+    assert.equal(pinned.get(id), (created.revision ?? 0) + 1);
+    assert.equal(pinned.get(other), untouched.revision);
+    yield* service.setPlacement({ ids: [id], placement: "pinned" });
+    assert.equal((yield* revisions()).get(id), pinned.get(id));
+    const conflict = yield* service
+      .delete({ id, expectedRevision: created.revision })
+      .pipe(Effect.flip);
+    assert.equal(conflict.reason, "revision_conflict");
+  }).pipe(
+    Effect.provide(revisionTestLayer().pipe(Layer.provideMerge(SqlitePersistence.layerMemory))),
   ),
 );

@@ -17,7 +17,10 @@ import {
 } from "lucide-react";
 import { Fragment, type ReactNode, useState } from "react";
 import type { EnvironmentId, ProjectId, ScheduledTask, ThreadId } from "@t3tools/contracts";
-import { scheduledTaskMachineOrderWitness } from "@t3tools/contracts";
+import {
+  isScheduledTaskRevisionConflict,
+  scheduledTaskMachineOrderWitness,
+} from "@t3tools/contracts";
 import {
   resolveEnvironmentMachineKind,
   scheduledTaskSharedProjectKey,
@@ -374,6 +377,8 @@ function useScheduledTaskCommands() {
     environmentId: EnvironmentId,
     failureTitle: string,
     command: () => Promise<AtomCommandResult<A, E>>,
+    /** A clearer message for a failure the person can act on; null keeps the error's own. */
+    describe?: (error: unknown) => string | null,
   ): Promise<A | null> => {
     if (busy || !readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)) return null;
     setBusy(true);
@@ -381,7 +386,8 @@ function useScheduledTaskCommands() {
     setBusy(false);
     if (result._tag === "Success") return result.value;
     if (!isAtomCommandInterrupted(result)) {
-      failToast(failureTitle, String(squashAtomCommandFailure(result)));
+      const error = squashAtomCommandFailure(result);
+      failToast(failureTitle, describe?.(error) ?? String(error));
     }
     return null;
   };
@@ -437,8 +443,25 @@ function useScheduledTaskCommands() {
       (await requestConfirmDialog(message, { variant: "destructive" })) ??
       window.confirm(message.replace("\n", " "));
     if (confirmed) {
-      await perform(environmentId, t("Could not delete task"), () =>
-        remove({ environmentId, input: { id: task.id } }),
+      // The version the confirmation showed: a task edited since is kept, not deleted unseen.
+      await perform(
+        environmentId,
+        t("Could not delete task"),
+        () =>
+          remove({
+            environmentId,
+            input: {
+              id: task.id,
+              ...(task.revision === undefined ? {} : { expectedRevision: task.revision }),
+            },
+          }),
+        (error) =>
+          isScheduledTaskRevisionConflict(error)
+            ? t(
+                "“{name}” changed after you chose to delete it, so it was kept. Review it and delete it again if you still want to.",
+                { name: task.title },
+              )
+            : null,
       );
     }
   };

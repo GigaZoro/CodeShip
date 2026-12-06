@@ -1,6 +1,5 @@
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { useAtomValue } from "@effect/atom-react";
-import * as Schema from "effect/Schema";
 import { AsyncResult } from "effect/reactivity";
 import {
   ChevronDownIcon,
@@ -32,7 +31,7 @@ import {
   MAX_RUN_CONDITION_TIMEOUT_SECONDS,
   MAX_SCHEDULED_TASK_DESCRIPTION_LENGTH,
   MAX_SCHEDULED_TASK_MAX_LIVE_RUNS,
-  ScheduledTaskError,
+  isScheduledTaskRevisionConflict,
   scheduledTaskMachineOrderWitness,
 } from "@t3tools/contracts";
 import {
@@ -477,8 +476,6 @@ interface OpenSheet {
   readonly id: number;
   readonly content: SheetContent;
 }
-
-const isScheduledTaskError = Schema.is(ScheduledTaskError);
 
 export function ScheduledTasksSettings(target: {
   readonly environmentId?: EnvironmentId | undefined;
@@ -1109,9 +1106,11 @@ function ScheduledTaskSheet({
     leaving.current = true;
     try {
       await onSavedTask(environmentId, task.id);
-    } finally {
+    } catch (error) {
       leaving.current = false;
+      throw error;
     }
+    leaving.current = false;
   };
   const confirmDiscard = async () =>
     (await requestConfirmDialog(t("Discard changes?\nYour unsaved changes will be lost."), {
@@ -1872,7 +1871,7 @@ function ScheduledTaskEditorForm({
       submissionPending.current = false;
       if (!isAtomCommandInterrupted(result)) {
         const error = squashAtomCommandFailure(result);
-        if (isScheduledTaskError(error) && error.reason === "revision_conflict") {
+        if (isScheduledTaskRevisionConflict(error)) {
           setConflicted(true);
         } else {
           reportFailure(t("Could not save scheduled task"), error);
@@ -1907,7 +1906,7 @@ function ScheduledTaskEditorForm({
     const target = environment?.label ?? environmentId;
     if (removed._tag === "Failure") {
       const error = isAtomCommandInterrupted(removed) ? null : squashAtomCommandFailure(removed);
-      if (isScheduledTaskError(error) && error.reason === "revision_conflict") {
+      if (isScheduledTaskRevisionConflict(error)) {
         const undone = await deleteSource({
           environmentId,
           input: {

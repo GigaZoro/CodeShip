@@ -41,6 +41,7 @@ import {
 import { mergeSavedThreadFolders } from "@t3tools/client-runtime/thread-folders";
 import { providerDriverDisplayName } from "@t3tools/client-runtime/state/provider-instance-display";
 import {
+  isScheduledTaskRevisionConflict,
   MAX_SCHEDULED_TASK_DESCRIPTION_LENGTH,
   scheduledTaskMachineOrderWitness,
   MAX_THREAD_FOLDER_LENGTH,
@@ -2787,9 +2788,23 @@ function SharedTaskRow({
     label: "scheduled task placement",
     reportFailure: false,
   });
-  const failure = (title: string, result: AtomCommandResult<unknown, unknown>) => {
+  const failure = (
+    title: string,
+    result: AtomCommandResult<unknown, unknown>,
+    /** The task a revision-checked delete was for, to say it was kept. */
+    keptTask?: ScheduledTask,
+  ) => {
     if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
-      Dialog.alert(title, String(squashAtomCommandFailure(result)));
+      const error = squashAtomCommandFailure(result);
+      Dialog.alert(
+        title,
+        keptTask !== undefined && isScheduledTaskRevisionConflict(error)
+          ? t(
+              "“{name}” changed after you chose to delete it, so it was kept. Review it and delete it again if you still want to.",
+              { name: keptTask.title },
+            )
+          : String(error),
+      );
     }
   };
   const operate = (targetId: EnvironmentId) =>
@@ -2814,8 +2829,10 @@ function SharedTaskRow({
       id: `${prefix}:${copy.environmentId}`,
       title: labelOf(copy.environmentId),
     }));
-  const confirmDelete = () =>
-    Dialog.alert(
+  const confirmDelete = () => {
+    // The version the dialog describes: a task edited since is kept, not deleted unseen.
+    const shown = task;
+    return Dialog.alert(
       t("Delete on every machine?"),
       t(
         "“{name}” is shared, so this deletes it on {machines} and on any other machine with a copy. This cannot be undone.",
@@ -2831,13 +2848,18 @@ function SharedTaskRow({
           style: "destructive",
           onPress: () => {
             if (!operate(environmentId)) return;
-            void remove({ environmentId, input: { id: task.id } }).then((result) =>
-              failure(t("Could not delete task"), result),
-            );
+            void remove({
+              environmentId,
+              input: {
+                id: shown.id,
+                ...(shown.revision === undefined ? {} : { expectedRevision: shown.revision }),
+              },
+            }).then((result) => failure(t("Could not delete task"), result, shown));
           },
         },
       ],
     );
+  };
   const copyFor = (prefix: string, action: string) =>
     group.copies.find((copy) => action === `${prefix}:${copy.environmentId}`);
   const failingChecks = new Map(
@@ -3169,9 +3191,23 @@ function EnvironmentTasks({
     label: "scheduled task placement",
     reportFailure: false,
   });
-  const failure = (title: string, result: AtomCommandResult<unknown, unknown>) => {
+  const failure = (
+    title: string,
+    result: AtomCommandResult<unknown, unknown>,
+    /** The task a revision-checked delete was for, to say it was kept. */
+    keptTask?: ScheduledTask,
+  ) => {
     if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
-      Dialog.alert(title, String(squashAtomCommandFailure(result)));
+      const error = squashAtomCommandFailure(result);
+      Dialog.alert(
+        title,
+        keptTask !== undefined && isScheduledTaskRevisionConflict(error)
+          ? t(
+              "“{name}” changed after you chose to delete it, so it was kept. Review it and delete it again if you still want to.",
+              { name: keptTask.title },
+            )
+          : String(error),
+      );
     }
   };
 
@@ -3230,7 +3266,13 @@ function EnvironmentTasks({
       action === "toggle"
         ? await setEnabled({ environmentId, input: { id: task.id, enabled: !task.enabled } })
         : action === "delete"
-          ? await remove({ environmentId, input: { id: task.id } })
+          ? await remove({
+              environmentId,
+              input: {
+                id: task.id,
+                ...(task.revision === undefined ? {} : { expectedRevision: task.revision }),
+              },
+            })
           : await setPlacement({ environmentId, input: { ids: [task.id], placement: action } });
     failure(
       action === "delete"
@@ -3239,6 +3281,7 @@ function EnvironmentTasks({
           ? t("Could not update task")
           : t("Could not move task"),
       result,
+      action === "delete" ? task : undefined,
     );
   };
 

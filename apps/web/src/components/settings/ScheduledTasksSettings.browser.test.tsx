@@ -34,6 +34,7 @@ import { ThreadFolderNameDialogHost } from "../ThreadFolderNameDialog";
 import { ScheduledTasksSettings } from "./ScheduledTasksSettings";
 import { validateScheduledTasksSearch } from "./scheduledTasksSettings.logic";
 import { ConfirmDialogHost } from "../ConfirmDialogHost";
+import { toastManager } from "../ui/toast";
 
 const environmentId = EnvironmentId.make("laptop");
 const projectId = ProjectId.make("project");
@@ -422,6 +423,7 @@ async function fillTitleAndPrompt() {
 describe("ScheduledTasksSettings", () => {
   it("only deletes a scheduled task after confirmation, including after cancelling", async () => {
     setup();
+    state.tasks = [{ ...task, revision: 5 }];
     await using screen = await renderSettings({ extra: <ConfirmDialogHost /> });
     await userEvent.click(screen.getByRole("button", { name: "Actions for Review issues" }));
     await userEvent.click(page.getByRole("menuitem", { name: "Delete", exact: true }));
@@ -438,9 +440,37 @@ describe("ScheduledTasksSettings", () => {
     await vi.waitFor(() =>
       expect(state.remove).toHaveBeenCalledExactlyOnceWith(expect.anything(), {
         environmentId,
-        input: { id: task.id },
+        input: { id: task.id, expectedRevision: 5 },
       }),
     );
+  });
+
+  it("keeps a task that was edited after the delete was confirmed and says so", async () => {
+    setup();
+    state.tasks = [{ ...task, revision: 5 }];
+    state.remove.mockReturnValue(
+      Effect.fail(
+        new ScheduledTaskError({
+          message: "This task was changed since it was loaded.",
+          taskId: task.id,
+          reason: "revision_conflict",
+        }),
+      ),
+    );
+    const toast = vi.spyOn(toastManager, "add");
+    await using screen = await renderSettings({ extra: <ConfirmDialogHost /> });
+    await userEvent.click(screen.getByRole("button", { name: "Actions for Review issues" }));
+    await userEvent.click(page.getByRole("menuitem", { name: "Delete", exact: true }));
+    await userEvent.click(page.getByRole("button", { name: "Confirm", exact: true }));
+    await vi.waitFor(() =>
+      expect(toast).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: "Could not delete task",
+          description: expect.stringContaining("changed after you chose to delete it"),
+        }),
+      ),
+    );
+    toast.mockRestore();
   });
 
   it.each([
@@ -1413,7 +1443,7 @@ describe("ScheduledTasksSettings", () => {
 
   describe("moving a task to another machine", () => {
     const moveUrl = `/scheduled-tasks?environmentId=${environmentId}&taskId=${task.id}&view=move`;
-    const copy: ScheduledTask = { ...task, id: ScheduledTaskId.make("copy"), revision: 1 };
+    const copy: ScheduledTask = { ...task, id: ScheduledTaskId.make("copy"), revision: 7 };
     const startMove = async (prepare: () => void = () => {}) => {
       setupEffortTask();
       prepare();
@@ -1459,7 +1489,7 @@ describe("ScheduledTasksSettings", () => {
       });
       expect(state.remove).toHaveBeenNthCalledWith(2, expect.anything(), {
         environmentId: secondaryId,
-        input: { id: copy.id, expectedRevision: 1 },
+        input: { id: copy.id, expectedRevision: 7 },
       });
     });
   });
