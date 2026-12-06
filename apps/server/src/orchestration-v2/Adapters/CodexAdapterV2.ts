@@ -90,7 +90,6 @@ import { AgentScope } from "@t3tools/shared/AgentScope";
 import { makeToolStepTracker, type ToolStepTracker } from "@t3tools/shared/ToolStepTracker";
 import { CHATGPT_APP_CAP_CODE } from "@t3tools/shared/usageLimits";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { endingWindowsTrees } from "@t3tools/shared/windowsProcessTree";
 import {
   COMPUTER_USE_TOOL_SOURCE,
@@ -3109,8 +3108,6 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         );
         /** Completed by thread/closed after this connection unsubscribes from the native thread. */
         const threadClosings = new Map<string, Deferred.Deferred<void>>();
-        /** One unsubscribe per native thread at a time, so each reads the close the last one left. */
-        const unsubscribing = yield* KeyedLock.make<string>();
         /** Codex acceptForSession covers only the exact command or patch, not future commands. */
         const sessionApprovals = new Map<
           string,
@@ -8880,6 +8877,37 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           );
         });
 
+        // Returns the close to await, or undefined when this request closed nothing.
+        const unsubscribeNativeThread = Effect.fn("CodexAdapterV2.unsubscribeNativeThread")(
+          function* (nativeThreadId: string) {
+            // A resume may already wait on the pending entry; replacing it would strand that wait.
+            const pendingClose = threadClosings.get(nativeThreadId);
+            const closing = pendingClose ?? (yield* Deferred.make<void>());
+            threadClosings.set(nativeThreadId, closing);
+            // Only a close Codex confirmed may stay in the map: a later unload waits on it.
+            const forgetClosing = Effect.sync(() => {
+              if (pendingClose === undefined && threadClosings.get(nativeThreadId) === closing) {
+                threadClosings.delete(nativeThreadId);
+              }
+            });
+            const { status } = yield* client
+              .request("thread/unsubscribe", { threadId: nativeThreadId })
+              .pipe(Effect.tapError(() => forgetClosing));
+            // Codex holds the thread's writer lock until thread/closed. Another answer means
+            // this request closed nothing, though an earlier unsubscribe may still be closing.
+            if (status === "unsubscribed" || pendingClose !== undefined) return closing;
+            yield* forgetClosing;
+            return undefined;
+          },
+        );
+        const unsubscribes = new Map<
+          string,
+          Fiber.Fiber<
+            Effect.Success<ReturnType<typeof unsubscribeNativeThread>>,
+            Effect.Error<ReturnType<typeof unsubscribeNativeThread>>
+          >
+        >();
+
         const startNativeTurn = Effect.fn("CodexAdapterV2.startNativeTurn")(
           function* (
             turnInput: ProviderAdapter.ProviderAdapterV2TurnInput,
@@ -9810,32 +9838,19 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               if (unloadInput.archive === true) {
                 yield* client.request("thread/archive", { threadId: nativeThreadId });
               } else {
-                const closing = yield* unsubscribing.withLock(
-                  nativeThreadId,
-                  Effect.gen(function* () {
-                    // A resume may already wait on the pending entry; replacing it would strand that wait.
-                    const pendingClose = threadClosings.get(nativeThreadId);
-                    const provisional = pendingClose ?? (yield* Deferred.make<void>());
-                    threadClosings.set(nativeThreadId, provisional);
-                    // Only a confirmed close may stay in the map: a later unload waits on it.
-                    const forgetProvisional = () => {
-                      if (
-                        pendingClose === undefined &&
-                        threadClosings.get(nativeThreadId) === provisional
-                      ) {
-                        threadClosings.delete(nativeThreadId);
-                      }
-                    };
-                    const { status } = yield* client
-                      .request("thread/unsubscribe", { threadId: nativeThreadId })
-                      .pipe(Effect.onError(() => Effect.sync(forgetProvisional)));
-                    // Codex holds the thread's writer lock until thread/closed. Another answer means
-                    // this request closed nothing, though an earlier unsubscribe may still be closing.
-                    if (status === "unsubscribed" || pendingClose !== undefined) return provisional;
-                    forgetProvisional();
-                    return undefined;
-                  }),
-                );
+                // Codex may close the thread after a caller stops waiting, so the request runs on
+                // and a later unload joins it instead of reading a notSubscribed as released.
+                // The fork starts after this fiber yields, so the entry is set before it can end.
+                const unsubscribe =
+                  unsubscribes.get(nativeThreadId) ??
+                  (yield* unsubscribeNativeThread(nativeThreadId).pipe(
+                    Effect.ensuring(Effect.sync(() => unsubscribes.delete(nativeThreadId))),
+                    Effect.forkIn(scope),
+                    Effect.tap((fiber) =>
+                      Effect.sync(() => unsubscribes.set(nativeThreadId, fiber)),
+                    ),
+                  ));
+                const closing = yield* Fiber.join(unsubscribe);
                 if (unloadInput.awaitRelease === true && closing !== undefined) {
                   release = Deferred.await(closing);
                 }

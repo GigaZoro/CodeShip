@@ -6840,95 +6840,62 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     ),
   );
 
-  // Another account's process cannot resume the thread while this one still holds it.
-  it.effect("an unload that awaits the release completes only after thread/closed", () =>
-    Effect.gen(function* () {
-      const nativeThreadId = "released-thread";
-      const harness = yield* makeCodexReplayHarness(
-        makeCodexReplayTranscript({
-          scenario: "unload-awaits-release",
-          entries: [
-            ...codexReplayPreamble({
-              nativeThreadId,
-              nativeTurnId: "unused-turn",
-              prompt: "unused-prompt",
-            }).slice(0, 5),
-            {
-              type: "expect_outbound",
-              label: "unsubscribe",
-              frame: { id: 3, method: "thread/unsubscribe", params: { threadId: nativeThreadId } },
-            },
-            {
-              type: "emit_inbound",
-              label: "unsubscribe result",
-              frame: { id: 3, result: { status: "unsubscribed" } },
-            },
+  // A failover asks the old account to unload again after its first wait for thread/closed ran out.
+  const repeatUnloadThreadId = "repeat-unload-thread";
+  const unsubscribe = (id: number, answer: "unsubscribed" | "notSubscribed" | "failed") =>
+    [
+      {
+        type: "expect_outbound",
+        label: `unsubscribe-${id}`,
+        frame: { id, method: "thread/unsubscribe", params: { threadId: repeatUnloadThreadId } },
+      },
+      {
+        type: "emit_inbound",
+        label: `unsubscribe-result-${id}`,
+        frame:
+          answer === "failed"
+            ? { id, error: { code: -32603, message: "Internal error" } }
+            : { id, result: { status: answer } },
+      },
+    ] satisfies CodexReplay.CodexAppServerReplayEntry[];
+  // A rename is answered only after every earlier frame, so it orders the test against the client.
+  const rename = (id: number, name: string, closesFirst = false) =>
+    [
+      {
+        type: "expect_outbound",
+        label: `rename-${id}`,
+        frame: {
+          id,
+          method: "thread/name/set",
+          params: { threadId: repeatUnloadThreadId, name },
+        },
+      },
+      ...(closesFirst
+        ? [
             {
               type: "emit_inbound",
               label: "thread closed",
-              afterMs: 2_000,
-              frame: { method: "thread/closed", params: { threadId: nativeThreadId } },
-            },
-          ],
-        }),
-      );
-      const unload = yield* harness.runtime.unloadThread!({
-        providerThread: harness.providerThread,
-        awaitRelease: true,
-      }).pipe(Effect.forkScoped);
-      yield* TestClock.adjust("1 second");
-      assert.isUndefined(unload.pollUnsafe());
-      yield* TestClock.adjust("1 second");
-      yield* Fiber.join(unload);
-    }).pipe(
-      Effect.scoped,
-      Effect.provide(
-        Layer.mergeAll(
-          IdAllocator.layer,
-          McpProviderSessions.layer,
-          NodeServices.layer,
-          NodeCrypto.layer,
-        ),
-      ),
-    ),
-  );
-
-  // A failover asks the old account to unload again after its first wait for thread/closed ran out.
+              frame: { method: "thread/closed", params: { threadId: repeatUnloadThreadId } },
+            } satisfies CodexReplay.CodexAppServerReplayEntry,
+          ]
+        : []),
+      { type: "emit_inbound", label: `rename-result-${id}`, frame: { id, result: {} } },
+    ] satisfies CodexReplay.CodexAppServerReplayEntry[];
   const repeatUnloadHarness = (
     scenario: string,
-    first: "unsubscribed" | "notSubscribed" | "failed",
-    afterSecond: ReadonlyArray<CodexReplay.CodexAppServerReplayEntry>,
+    entries: ReadonlyArray<CodexReplay.CodexAppServerReplayEntry>,
     beforeEmitInbound?: CodexReplay.CodexAppServerReplayDriver["beforeEmitInbound"],
-  ) => {
-    const nativeThreadId = "repeat-unload-thread";
-    const unsubscribe = (id: number, status: "unsubscribed" | "notSubscribed" | "failed") =>
-      [
-        {
-          type: "expect_outbound",
-          label: `unsubscribe-${id}`,
-          frame: { id, method: "thread/unsubscribe", params: { threadId: nativeThreadId } },
-        },
-        {
-          type: "emit_inbound",
-          label: `unsubscribe-result-${id}`,
-          frame:
-            status === "failed"
-              ? { id, error: { code: -32603, message: "Internal error" } }
-              : { id, result: { status } },
-        },
-      ] satisfies CodexReplay.CodexAppServerReplayEntry[];
-    return makeCodexReplayHarness(
+  ) =>
+    makeCodexReplayHarness(
       makeCodexReplayTranscript({
         scenario,
         entries: [
           ...codexReplayPreamble({
-            nativeThreadId,
+            nativeThreadId: repeatUnloadThreadId,
             nativeTurnId: "unused-turn",
             prompt: "unused-prompt",
           }).slice(0, 5),
-          ...unsubscribe(3, first),
-          ...unsubscribe(4, "notSubscribed"),
-          ...afterSecond,
+          ...entries,
         ],
       }),
       undefined,
@@ -6938,7 +6905,11 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       undefined,
       beforeEmitInbound,
     );
-  };
+  const onEmit = (label: string, effect: Effect.Effect<unknown>) =>
+    ((entry) =>
+      entry.label === label
+        ? Effect.asVoid(effect)
+        : Effect.void) satisfies CodexReplay.CodexAppServerReplayDriver["beforeEmitInbound"];
   const repeatUnloadLayer = Layer.mergeAll(
     IdAllocator.layer,
     McpProviderSessions.layer,
@@ -6946,45 +6917,47 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     NodeCrypto.layer,
   );
 
+  // Another account's process cannot resume the thread while this one still holds it.
+  it.effect("an unload that awaits the release completes only after thread/closed", () =>
+    Effect.gen(function* () {
+      const answered = yield* Deferred.make<void>();
+      const harness = yield* repeatUnloadHarness(
+        "unload-awaits-release",
+        [
+          ...unsubscribe(3, "unsubscribed"),
+          ...rename(4, "Answered in order"),
+          ...rename(5, "Closes the thread", true),
+        ],
+        onEmit("unsubscribe-result-3", Deferred.succeed(answered, undefined)),
+      );
+      const setTitle = (title: string) =>
+        harness.runtime.applyThreadTitle!({ providerThread: harness.providerThread, title });
+      const unload = yield* harness.runtime.unloadThread!({
+        providerThread: harness.providerThread,
+        awaitRelease: true,
+      }).pipe(Effect.forkScoped);
+      yield* Deferred.await(answered);
+      yield* setTitle("Answered in order");
+      assert.isUndefined(unload.pollUnsafe());
+      yield* setTitle("Closes the thread");
+      yield* Fiber.join(unload);
+    }).pipe(Effect.scoped, Effect.provide(repeatUnloadLayer)),
+  );
+
   it.effect("a repeated unload waits for the close an earlier unsubscribe started", () =>
     Effect.gen(function* () {
-      const expectRename = (id: number, name: string) =>
-        ({
-          type: "expect_outbound",
-          label: `rename-${id}`,
-          frame: {
-            id,
-            method: "thread/name/set",
-            params: { threadId: "repeat-unload-thread", name },
-          },
-        }) satisfies CodexReplay.CodexAppServerReplayEntry;
-      const renamed = (id: number) =>
-        ({
-          type: "emit_inbound",
-          label: `rename-result-${id}`,
-          frame: { id, result: {} },
-        }) satisfies CodexReplay.CodexAppServerReplayEntry;
       const secondAnswered = yield* Deferred.make<void>();
       const harness = yield* repeatUnloadHarness(
         "repeat-unload-pending-close",
-        "unsubscribed",
         [
-          expectRename(5, "Answered in order"),
-          renamed(5),
-          expectRename(6, "Closes the thread"),
-          {
-            type: "emit_inbound",
-            label: "thread closed",
-            frame: { method: "thread/closed", params: { threadId: "repeat-unload-thread" } },
-          },
-          renamed(6),
+          ...unsubscribe(3, "unsubscribed"),
+          ...unsubscribe(4, "notSubscribed"),
+          ...rename(5, "Answered in order"),
+          ...rename(6, "Closes the thread", true),
         ],
-        (entry) =>
-          entry.label === "unsubscribe-result-4"
-            ? Deferred.succeed(secondAnswered, undefined)
-            : Effect.void,
+        onEmit("unsubscribe-result-4", Deferred.succeed(secondAnswered, undefined)),
       );
-      const rename = (title: string) =>
+      const setTitle = (title: string) =>
         harness.runtime.applyThreadTitle!({ providerThread: harness.providerThread, title });
       yield* harness.runtime.unloadThread!({ providerThread: harness.providerThread });
       const unload = yield* harness.runtime.unloadThread!({
@@ -6992,17 +6965,57 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         awaitRelease: true,
       }).pipe(Effect.forkScoped);
       yield* Deferred.await(secondAnswered);
-      // The client reads frames in order, so the unsubscribe answer is handled before this one.
-      yield* rename("Answered in order");
+      yield* setTitle("Answered in order");
       assert.isUndefined(unload.pollUnsafe());
-      yield* rename("Closes the thread");
+      yield* setTitle("Closes the thread");
       yield* Fiber.join(unload);
+    }).pipe(Effect.scoped, Effect.provide(repeatUnloadLayer)),
+  );
+
+  it.effect("an unload joins an unsubscribe whose first caller stopped waiting", () =>
+    Effect.gen(function* () {
+      const dispatched = yield* Deferred.make<void>();
+      const answer = yield* Deferred.make<void>();
+      const harness = yield* repeatUnloadHarness(
+        "repeat-unload-interrupted-caller",
+        [
+          ...unsubscribe(3, "unsubscribed"),
+          ...rename(4, "Answered in order"),
+          ...rename(5, "Closes the thread", true),
+        ],
+        onEmit(
+          "unsubscribe-result-3",
+          Deferred.succeed(dispatched, undefined).pipe(Effect.andThen(Deferred.await(answer))),
+        ),
+      );
+      const setTitle = (title: string) =>
+        harness.runtime.applyThreadTitle!({ providerThread: harness.providerThread, title });
+      const unload = harness.runtime.unloadThread!({
+        providerThread: harness.providerThread,
+        awaitRelease: true,
+      });
+      const timedOut = yield* Effect.forkScoped(unload);
+      yield* Deferred.await(dispatched);
+      yield* Fiber.interrupt(timedOut);
+      const joinedStarted = yield* Deferred.make<void>();
+      const joined = yield* Effect.forkScoped(
+        Deferred.succeed(joinedStarted, undefined).pipe(Effect.andThen(unload)),
+      );
+      yield* Deferred.await(joinedStarted);
+      yield* Deferred.succeed(answer, undefined);
+      yield* setTitle("Answered in order");
+      assert.isUndefined(joined.pollUnsafe());
+      yield* setTitle("Closes the thread");
+      yield* Fiber.join(joined);
     }).pipe(Effect.scoped, Effect.provide(repeatUnloadLayer)),
   );
 
   it.effect("an unload after a failed unsubscribe does not wait for a close", () =>
     Effect.gen(function* () {
-      const harness = yield* repeatUnloadHarness("repeat-unload-after-failure", "failed", []);
+      const harness = yield* repeatUnloadHarness("repeat-unload-after-failure", [
+        ...unsubscribe(3, "failed"),
+        ...unsubscribe(4, "notSubscribed"),
+      ]);
       const failed = yield* harness.runtime.unloadThread!({
         providerThread: harness.providerThread,
       }).pipe(Effect.exit);
@@ -7014,20 +7027,33 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     }).pipe(Effect.scoped, Effect.provide(repeatUnloadLayer)),
   );
 
-  it.effect("overlapping unloads of a thread this process never held both finish", () =>
+  it.effect("overlapping unloads of a thread this process never held share one answer", () =>
     Effect.gen(function* () {
-      const harness = yield* repeatUnloadHarness("repeat-unload-overlap", "notSubscribed", []);
+      const secondStarted = yield* Deferred.make<void>();
+      const harness = yield* repeatUnloadHarness(
+        "repeat-unload-overlap",
+        unsubscribe(3, "notSubscribed"),
+        onEmit("unsubscribe-result-3", Deferred.await(secondStarted)),
+      );
       const unload = harness.runtime.unloadThread!({
         providerThread: harness.providerThread,
         awaitRelease: true,
       });
-      yield* Effect.all([unload, unload], { concurrency: "unbounded", discard: true });
+      const first = yield* Effect.forkScoped(unload);
+      const second = yield* Effect.forkScoped(
+        Deferred.succeed(secondStarted, undefined).pipe(Effect.andThen(unload)),
+      );
+      yield* Fiber.join(first);
+      yield* Fiber.join(second);
     }).pipe(Effect.scoped, Effect.provide(repeatUnloadLayer)),
   );
 
   it.effect("an unload of a thread this process never held does not wait", () =>
     Effect.gen(function* () {
-      const harness = yield* repeatUnloadHarness("repeat-unload-never-held", "notSubscribed", []);
+      const harness = yield* repeatUnloadHarness("repeat-unload-never-held", [
+        ...unsubscribe(3, "notSubscribed"),
+        ...unsubscribe(4, "notSubscribed"),
+      ]);
       yield* harness.runtime.unloadThread!({ providerThread: harness.providerThread });
       yield* harness.runtime.unloadThread!({
         providerThread: harness.providerThread,
