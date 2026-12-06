@@ -24,7 +24,7 @@ describe("machineSettingDifferences", () => {
       expect.objectContaining({
         id: "usage-limit-recovery",
         title: "When a thread hits a usage limit",
-        page: "/settings/threads",
+        location: { to: "/settings/threads", hash: "usage-limit-recovery" },
         values: [
           {
             environmentId: "Laptop",
@@ -66,7 +66,7 @@ describe("machineSettingDifferences", () => {
     expect(recovery).toEqual([
       expect.objectContaining({
         id: "continue-threads-after-server-update",
-        page: "/settings/threads",
+        location: { to: "/settings/threads", hash: "continue-threads-after-server-update" },
       }),
     ]);
   });

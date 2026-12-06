@@ -56,6 +56,7 @@ import { useSettingsSectionPrefetch } from "./useSettingsSectionPrefetch";
 import {
   isSettingsPageSearchItem,
   searchSettings,
+  settingsSearchItemLocation,
   revealSettingsSearchTarget,
   searchableSetting,
   settingsSearchItemPage,
@@ -72,6 +73,7 @@ import {
   useAvailableSettingsSearchItems,
   useHasSecretProvidersEnvironment,
 } from "./useAvailableSettingsSearchItems";
+import { useSettingsSearchProjectKey } from "./useSettingsSearchProjectKey";
 import { handleSettingsSectionKeyDown } from "./settingsSectionNavigation";
 import { workspaceAreaProps } from "../../lib/workspaceFocus";
 
@@ -94,7 +96,6 @@ const SETTINGS_SECTION_ICONS: Readonly<
   "/settings/voice": MicIcon,
   "/settings/appearance": PaletteIcon,
   "/settings/chat": MessageSquareTextIcon,
-  "/settings/projects": PanelsTopLeftIcon,
   "/settings/keybindings": KeyboardIcon,
   "/settings/providers": BotIcon,
   "/settings/threads": MessagesSquareIcon,
@@ -124,19 +125,21 @@ function SettingsSectionIcon({ to }: { to: SettingsPath }) {
 function SettingsSearchResultIcon({ item }: { item: SettingsSearchItem }) {
   if (isSettingsPageSearchItem(item)) return <SettingsSectionIcon to={item.to} />;
   const Icon =
-    item.to === "/scheduled-tasks"
-      ? CalendarClockIcon
-      : item.to === "/usage"
-        ? ChartNoAxesColumnIcon
-        : item.to === "/monitoring"
-          ? ActivityIcon
-          : item.to === "/machines"
-            ? GaugeIcon
-            : item.extensionsTab === "skills"
-              ? ScrollTextIcon
-              : item.extensionsTab === "mcp"
-                ? ServerIcon
-                : BlocksIcon;
+    item.to === "/projects"
+      ? PanelsTopLeftIcon
+      : item.to === "/scheduled-tasks"
+        ? CalendarClockIcon
+        : item.to === "/usage"
+          ? ChartNoAxesColumnIcon
+          : item.to === "/monitoring"
+            ? ActivityIcon
+            : item.to === "/machines"
+              ? GaugeIcon
+              : item.extensionsTab === "skills"
+                ? ScrollTextIcon
+                : item.extensionsTab === "mcp"
+                  ? ServerIcon
+                  : BlocksIcon;
   return <Icon className="size-4 shrink-0 text-(--sidebar-icon-color)" />;
 }
 
@@ -184,6 +187,7 @@ export function SettingsSidebarNav({
   const compactLayout = useMediaQuery("max-md");
   const [activeResultIndex, setActiveResultIndex] = useState(0);
   const searchableItems = useAvailableSettingsSearchItems();
+  const projectSearchKey = useSettingsSearchProjectKey();
   const navGroups = settingsNavGroups(useHasSecretProvidersEnvironment());
   const multiMachine = useEnvironments().environments.length > 1;
   const results = searchSettings(query, [...SETTINGS_SEARCH_APP_PAGES, ...searchableItems]);
@@ -258,6 +262,18 @@ export function SettingsSidebarNav({
     clearSearch();
     setCompactSearchOpen(false);
     if (!isSettingsPageSearchItem(item)) {
+      if (item.to === "/projects") {
+        // The sheet reads the row's anchor from the address to scroll to it, as a settings page does.
+        const { search, hash } = settingsSearchItemLocation(item, { projectKey: projectSearchKey });
+        void navigate({
+          to: "/projects",
+          search: search ?? {},
+          hash,
+          hashScrollIntoView: false,
+          state: { settingsTargetHighlight: true },
+        });
+        return;
+      }
       void (item.to === "/extensions"
         ? navigate({
             to: "/extensions",

@@ -63,6 +63,7 @@ import { useSettingsProjectGroups } from "./useSettingsProjectGroups";
 import { readUnloadedThreadCount } from "../../state/olderSettledShelf";
 import { settingsScopeEnvironmentLabels } from "./settingsScopeAxis";
 import { t } from "~/i18n";
+import { validateProjectsSearch } from "../projects/projectsOverview.logic";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 
 const ProjectIconPickerDialog = lazy(() =>
@@ -265,7 +266,7 @@ function ProjectDetail({
   allMembers: ReadonlyArray<SidebarProjectGroupMember>;
   hasOtherMembers: boolean;
 }) {
-  const navigate = useNavigate({ from: "/settings" });
+  const navigate = useNavigate();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const { environments } = useEnvironments();
   const environmentById = new Map(
@@ -416,9 +417,10 @@ function ProjectDetail({
     }
 
     if (isWholeGroup && !hasOtherMembers) {
+      // The project's sheet is open on /projects; dropping its key from the address closes it.
       void navigate({
-        to: "/settings/projects",
-        search: ({ machine }) => ({ project: undefined, machine, checkout: undefined }),
+        to: "/projects",
+        search: (previous) => validateProjectsSearch({ ...previous, project: undefined }),
         replace: true,
       });
     }

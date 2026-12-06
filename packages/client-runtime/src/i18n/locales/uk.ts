@@ -4373,8 +4373,6 @@ const catalog: MessageCatalog = {
   "Choose a project icon": "Виберіть значок проєкту",
   "Choose a project icon file": "Виберіть файл значка проєкту",
   "Choose a project in this environment.": "Виберіть проєкт у цьому середовищі.",
-  "Choose a project to manage its name, icon, checkouts and actions.":
-    "Виберіть проєкт, щоб керувати його назвою, значком, робочими копіями та діями.",
   "Choose a project with the filter above to manage its name, actions, checkouts and removal.":
     "Виберіть проєкт у фільтрі вище, щоб керувати його назвою, діями, робочими копіями та видаленням.",
   "Choose a provider automatically": "Вибрати провайдера автоматично",
@@ -6746,6 +6744,7 @@ const catalog: MessageCatalog = {
   "Default viewport width": "Типова ширина вікна перегляду",
   "default workspace": "робочий простір за замовчуванням",
   "Default workspace": "Робочий простір за замовчуванням",
+  Defaults: "Типові",
   "Defaults differ. Select one environment or choose a shared model to edit effort.":
     "Значення за замовчуванням різняться. Виберіть одне середовище або спільну модель, щоб змінити рівень зусиль.",
   "Defaults to the hub's host name": "За замовчуванням ім’я хоста хаба",
@@ -12473,6 +12472,7 @@ const catalog: MessageCatalog = {
   "Project already exists": "Проєкт уже існує",
   "Project checkout": "Робоча копія проєкту",
   "Project created": "Проєкт створено",
+  "Project defaults": "Типові налаштування проєктів",
   "Project defaults and overrides": "Типові значення проєктів і перевизначення",
   "Project dictionary": "Словник проєкту",
   "Project dictionary entries": "Записи словника проєкту",
@@ -18293,6 +18293,7 @@ const catalog: MessageCatalog = {
   "ThreadPage token on {machine}": "Токен ThreadPage на {machine}",
   Threads: "Чати",
   "Threads allowed: {count}": "Дозволено чатів: {count}",
+  "Threads in {name}": "Чати в {name}",
   "Threads needing you": "Чати, що потребують вас",
   "Threads you archive will appear here.": "Тут з’являться чати, які ви архівуєте.",
   "Threads you archived, with restore and delete.":
@@ -20443,6 +20444,8 @@ const catalog: MessageCatalog = {
     "Де відкривати субагента, бічний чат або чат пов’язаного середовища після клацання. Клацніть із {modifier} або середньою кнопкою миші, щоб відкрити на бічній панелі.",
   "Where links in the chat and terminal open. Hold ⌘ or Ctrl while clicking a link to open it in your default browser either way.":
     "Де відкриваються посилання з чату й терміналу. Утримуйте ⌘ або Ctrl під час кліку, щоб відкрити посилання у вашому браузері за замовчуванням за будь-яких налаштувань.",
+  "Where new projects start and which conversations are imported.":
+    "Де починаються нові проєкти та які розмови імпортуються.",
   "Where new scheduled tasks appear on every machine. Change a task's place from its menu.":
     "Де нові заплановані завдання з’являються на всіх комп’ютерах. Змінити місце завдання можна в його меню.",
   "Where new scheduled tasks appear. Change a task's place from its menu.":

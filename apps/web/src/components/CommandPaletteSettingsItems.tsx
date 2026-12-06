@@ -4,7 +4,11 @@ import { useLocation, useNavigate } from "@tanstack/react-router";
 import { SettingsIcon } from "lucide-react";
 
 import { ITEM_ICON_CLASS, type CommandPaletteActionItem } from "./CommandPalette.logic";
-import { settingsForThisPlatform, SETTINGS_SECTION_LABELS } from "./settings/settingsSearch";
+import {
+  settingsForThisPlatform,
+  settingsSearchItemLocation,
+  settingsSearchSectionLabel,
+} from "./settings/settingsSearch";
 import { useAvailableSettingsSearchItems } from "./settings/useAvailableSettingsSearchItems";
 
 const NO_SETTINGS_ITEMS: ReadonlyArray<CommandPaletteActionItem> = [];
@@ -28,18 +32,21 @@ export function useCommandPaletteSettingsItems(
     searchTerms: [
       item.title,
       t(item.title, item.titleValues),
-      SETTINGS_SECTION_LABELS[item.to],
-      t(SETTINGS_SECTION_LABELS[item.to]),
+      settingsSearchSectionLabel(item.to),
+      t(settingsSearchSectionLabel(item.to)),
       ...(item.searchTerms ?? []),
     ],
     title: t(item.title, item.titleValues),
-    description: t("Settings · {section}", { section: t(SETTINGS_SECTION_LABELS[item.to]) }),
+    description: t("Settings · {section}", { section: t(settingsSearchSectionLabel(item.to)) }),
     ...(item.secondary ? { secondary: true } : {}),
     icon: <SettingsIcon className={ITEM_ICON_CLASS} />,
     run: async () => {
+      // The palette opens a per-project row on the Projects page, where the person picks the project.
+      const { search, hash } = settingsSearchItemLocation(item, { projectKey: null });
       await navigate({
         to: item.to,
-        hash: item.targetId ?? item.id,
+        ...(search ? { search } : {}),
+        hash,
         replace: pathname === item.to,
         hashScrollIntoView: false,
       });

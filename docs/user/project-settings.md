@@ -135,7 +135,7 @@ default) on the highlighted row. **Pin project** in the command palette and **Se
 Projects** work too. A list keeps its order while it is open, so a new pin moves up the next time
 you open it.
 
-Archive a project you are done with in **Settings → Projects**, or with **Archive project** in its
+Archive a project you are done with in its **Project settings** sheet on the Projects page, or with **Archive project** in its
 menu on the **Projects** page. It leaves the project pickers. Its threads, settings, and files stay
 as they are, and archived projects still show in the Settings project list, marked **Archived**,
 and in the folded **Archived** group at the bottom of the Projects page. Select **Unarchive** in
@@ -785,7 +785,7 @@ Existing branches keep their current settings. If the owner moved the task branc
 meantime, the follow-up uses the new branch tip.
 
 When a recovered checkout's setup action fails, open **Worktree setup** in the thread to see the
-command and its output. Fix the action in **Settings → Projects → Actions** or turn off its
+command and its output. Fix the action in the project's **Project settings** sheet, under **Actions** or turn off its
 worktree trigger if setup is no longer needed. If the checkout changed branches, save your local
 changes and switch it back to the expected branch shown in the error. Send a follow-up in an
 owning chat to retry setup in this checkout. Keep the setup receipt and saved-file directory
@@ -848,9 +848,9 @@ local work, resolve it yourself before automatic pulls can resume.
 
 ## Import Claude Code and Codex conversations
 
-In **Settings → Projects**, enable **Import conversations** to bring Claude Code and Codex conversations from that
+On the Projects page, open **Defaults** and enable **Import conversations** to bring Claude Code and Codex conversations from that
 computer into T3.CodeShip. Choose an environment to set the default or a project to override it. The
-project's settings page has the same switch. On mobile, use **Settings → Threads**.
+project's settings sheet has the same switch. On mobile, use **Settings → Threads**.
 
 While it is on, T3.CodeShip imports a project's whole history, then picks up new conversations when the
 server starts, when you add the project, and every few minutes. Conversations from while T3.CodeShip was
@@ -862,3 +862,18 @@ desktop, **Show** opens the most recently active one and expands **Settled**.
 Conversations T3.CodeShip already owns, and imported threads you deleted, are not imported again.
 Imports follow the limits described in [the Welcome page](welcome-page.md#projects),
 except that there is no 30-day window and no per-run file cap.
+
+## Projects page
+
+**Projects** lists every project as one compact row: its name, how many threads need you, are working and
+are finished, and the new-thread and menu buttons. Select the arrow at the end of a row to expand it into
+its recent thread previews, and again to fold it. While a filter or search is active, matching rows open
+by themselves.
+
+- **Defaults** in the page header opens a sheet with the settings that apply to every project: **Add project starts in**,
+  **Clone into host folders** and **Import conversations**. Press Esc to close it.
+- **Project settings** in a row's menu opens that project's name, icon, checkouts, repositories and actions in a sheet.
+  The address becomes `/projects?project=<id>`, so the link opens the same sheet.
+
+**Settings → Projects** no longer exists on web and desktop. Old links to it, and settings search results for
+these fields, open the Projects page with the right sheet. Mobile keeps its own **Settings → Projects**.

@@ -189,7 +189,7 @@ clones over HTTPS with Git's credentials for that host instead, and the project'
 HTTPS URL.
 
 To lay clones out like [ghq](https://github.com/x-motemen/ghq), turn on **Clone into host folders**
-below **Add project starts in** in **Settings → Projects** (or **Source control** on mobile).
+below **Add project starts in** in **Defaults** on the Projects page (or **Source control** on mobile).
 Clones then default to `<host>/<owner>/<repo>` under that folder, so set it to `~/ghq` to share
 ghq's folders. You can still change the destination before cloning.
 

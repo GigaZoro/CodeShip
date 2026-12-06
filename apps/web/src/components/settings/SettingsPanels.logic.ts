@@ -283,9 +283,13 @@ export function backgroundActivityOverrideSettings(
 
 type RestorableKey = keyof UnifiedSettings;
 
+/** The Defaults sheet on /projects resets its rows as a page of their own. */
+export const PROJECT_DEFAULTS_RESTORE_PAGE = "/projects";
+type RestorePage = SettingsPath | typeof PROJECT_DEFAULTS_RESTORE_PAGE;
+
 /** One row (or a few related rows) that a page's reset restores. */
 interface RestorableSettings {
-  readonly page: SettingsPath;
+  readonly page: RestorePage;
   readonly keys: ReadonlyArray<RestorableKey>;
   /** Set for single-row entries, so a project reset can name what it clears. */
   readonly label?: Message;
@@ -318,7 +322,7 @@ export function isBackgroundIntervalOverridden(
 }
 
 function restorable(
-  page: SettingsPath,
+  page: RestorePage,
   label: Message,
   keys: ReadonlyArray<RestorableKey>,
 ): RestorableSettings {
@@ -474,9 +478,13 @@ const RESTORABLE_SETTINGS: ReadonlyArray<RestorableSettings> = [
   restorable("/settings/source-control", msg("Open pull requests in T3.CodeShip"), [
     "pullRequestLinksOpenInApp",
   ]),
-  restorable("/settings/projects", msg("Add project base directory"), ["addProjectBaseDirectory"]),
-  restorable("/settings/projects", msg("Clone into host folders"), ["ghqCloneLayout"]),
-  restorable("/settings/projects", msg("Import conversations"), ["importAgentConversations"]),
+  restorable(PROJECT_DEFAULTS_RESTORE_PAGE, msg("Add project base directory"), [
+    "addProjectBaseDirectory",
+  ]),
+  restorable(PROJECT_DEFAULTS_RESTORE_PAGE, msg("Clone into host folders"), ["ghqCloneLayout"]),
+  restorable(PROJECT_DEFAULTS_RESTORE_PAGE, msg("Import conversations"), [
+    "importAgentConversations",
+  ]),
   restorable("/settings/providers", msg("Default for new threads"), ["defaultModelSelection"]),
   restorable("/settings/providers", msg("Use the last picked model"), ["newThreadsUseLastModel"]),
   restorable("/settings/providers", msg("Fallback model"), ["fallbackModelSelection"]),

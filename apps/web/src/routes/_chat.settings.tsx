@@ -3,9 +3,7 @@ import { workspaceAreaProps } from "../lib/workspaceFocus";
 import { Outlet, createFileRoute, useLocation, useRouter } from "@tanstack/react-router";
 import { useState, type ReactNode } from "react";
 
-import { RotateCcwIcon } from "lucide-react";
-import { Button } from "../components/ui/button";
-import { useSettingsRestore } from "../components/settings/SettingsPanels";
+import { ResetPageButton } from "../components/settings/ResetPageButton";
 import { hasRestorableSettings } from "../components/settings/SettingsPanels.logic";
 import { resolveProvidersSettingsTab } from "../components/settings/providersSettingsTab";
 
@@ -28,21 +26,6 @@ import {
 } from "../components/settings/settingsScopeNavigation";
 import type { SettingsScopeSearch } from "../components/settings/settingsScope";
 
-function ResetPageButton({ page, onRestored }: { page: string; onRestored: () => void }) {
-  const { changedSettingLabels, restoreDefaults } = useSettingsRestore(page, onRestored);
-  return (
-    <Button
-      size="xs"
-      variant="ghost"
-      disabled={changedSettingLabels.length === 0}
-      onClick={() => void restoreDefaults()}
-    >
-      <RotateCcwIcon className="mx-1 size-3.5" />
-      <span className="max-sm:sr-only">{t("Reset page")}</span>
-    </Button>
-  );
-}
-
 function useProvidersTab() {
   return useLocation({
     select: (location) =>
@@ -61,15 +44,14 @@ function useSingleEnvironmentSettingsPage(pathname: string) {
 }
 
 /** Pages that show things for a machine or project; every other page's rows pick their own scope. */
-function useSettingsViewFilter(pathname: string, project: string | undefined) {
+function useSettingsViewFilter(pathname: string) {
   const providersTab = useProvidersTab();
   if (pathname === "/settings/keybindings" || pathname === "/settings/diagnostics") {
     return "machine";
   }
   if (
     pathname === "/settings/secrets" ||
-    (pathname === "/settings/providers" && providersTab === "providers") ||
-    (pathname === "/settings/projects" && project !== undefined)
+    (pathname === "/settings/providers" && providersTab === "providers")
   ) {
     return "project-and-machine";
   }
@@ -78,9 +60,7 @@ function useSettingsViewFilter(pathname: string, project: string | undefined) {
 
 function SettingsScopeBoundary({ children }: { children: ReactNode }) {
   const { scope, connectedEnvironments, viewFilter } = useSettingsScope();
-  const pathname = useLocation({ select: (location) => location.pathname });
-  // The projects page explains its own unavailable project.
-  if (viewFilter === null || pathname === "/settings/projects") return children;
+  if (viewFilter === null) return children;
   if (scope.kind === "unavailable")
     return (
       <SettingsPageContainer>
@@ -155,12 +135,10 @@ function SettingsRouteLayout() {
   const hash = useLocation({ select: (location) => location.hash });
   const singleEnvironment = useSingleEnvironmentSettingsPage(pathname);
   const router = useRouter();
-  const viewFilter = useSettingsViewFilter(pathname, rawSearch.project);
+  const viewFilter = useSettingsViewFilter(pathname);
   return (
     <SettingsScopeProvider
-      search={
-        viewFilter !== null || pathname === "/settings/projects" ? rawSearch : EVERY_MACHINE_SEARCH
-      }
+      search={viewFilter !== null ? rawSearch : EVERY_MACHINE_SEARCH}
       singleEnvironment={singleEnvironment}
       viewFilter={viewFilter}
       onChange={(next) => {

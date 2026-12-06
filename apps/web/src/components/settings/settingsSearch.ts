@@ -19,7 +19,6 @@ import { commandLabel } from "./KeybindingsSettings.logic";
 import type { ExtensionsTab } from "../extensions/extensionsSearch";
 
 export type SettingsPath =
-  | "/settings/projects"
   | "/settings/general"
   | "/settings/diagnostics"
   | "/settings/voice"
@@ -36,11 +35,14 @@ export type SettingsPath =
 
 /** Pages outside Settings that people still look for from its search. */
 type SettingsSearchAppPage =
+  | "/projects"
   | "/scheduled-tasks"
   | "/extensions"
   | "/usage"
   | "/monitoring"
   | "/machines";
+
+export type ProjectsSheet = "defaults" | "project";
 
 export type SettingsSearchScope = "environment" | "environment-defaults" | "project-defaults";
 
@@ -50,6 +52,11 @@ export interface SettingsSearchItem {
   readonly titleValues?: Readonly<Record<string, string>>;
   readonly to: SettingsPath | SettingsSearchAppPage;
   readonly extensionsTab?: ExtensionsTab;
+  /**
+   * On /projects: "defaults" opens the page's Defaults sheet, "project" a project's settings
+   * sheet. A setting row that moved off the retired Settings > Projects page names its sheet here.
+   */
+  readonly projectsSheet?: ProjectsSheet;
   readonly targetId?: string;
   readonly searchTerms?: ReadonlyArray<string>;
   /** Null marks a device setting on a page whose other rows are scoped. */
@@ -102,7 +109,6 @@ export interface SettingsSearchAvailability {
 
 export const SETTINGS_SECTION_LABELS: Readonly<Record<SettingsPath, Message>> = {
   "/settings/diagnostics": msg("Diagnostics"),
-  "/settings/projects": msg("Projects"),
   "/settings/general": msg("General"),
   "/settings/voice": msg("Voice"),
   "/settings/appearance": msg("Appearance"),
@@ -118,6 +124,7 @@ export const SETTINGS_SECTION_LABELS: Readonly<Record<SettingsPath, Message>> = 
 };
 
 const SETTINGS_SEARCH_APP_PAGE_LABELS: Readonly<Record<SettingsSearchAppPage, Message>> = {
+  "/projects": msg("Projects"),
   "/scheduled-tasks": msg("Scheduled tasks"),
   "/extensions": msg("Extensions"),
   "/usage": msg("Usage"),
@@ -156,7 +163,7 @@ const ALL_SETTINGS_NAV_GROUPS: ReadonlyArray<SettingsNavGroup> = [
   },
   {
     heading: msg("Code"),
-    paths: ["/settings/projects", "/settings/source-control"],
+    paths: ["/settings/source-control"],
   },
   {
     heading: msg("Connections"),
@@ -297,7 +304,8 @@ export const SETTINGS_SEARCH_ITEMS = [
   {
     id: "project-overview",
     title: msg("Project overview"),
-    to: "/settings/projects",
+    to: "/projects",
+    projectsSheet: "project",
     searchTerms: ["name icon emoji image checkout remove delete"],
   },
   {
@@ -1053,14 +1061,16 @@ export const SETTINGS_SEARCH_ITEMS = [
   {
     id: "add-project-starts-in",
     title: msg("Add project starts in"),
-    to: "/settings/projects",
+    to: "/projects",
+    projectsSheet: "defaults",
     scope: "environment-defaults",
     searchTerms: ["base directory folder browser path home"],
   },
   {
     id: "import-agent-conversations",
     title: msg("Import conversations"),
-    to: "/settings/projects",
+    to: "/projects",
+    projectsSheet: "defaults",
     scope: "project-defaults",
     searchTerms: [
       "claude code codex pi history sessions transcripts sync existing past old chats bring in",
@@ -1069,7 +1079,8 @@ export const SETTINGS_SEARCH_ITEMS = [
   {
     id: "ghq-clone-layout",
     title: msg("Clone into host folders"),
-    to: "/settings/projects",
+    to: "/projects",
+    projectsSheet: "defaults",
     scope: "environment-defaults",
     searchTerms: ["ghq clone destination host owner repository root layout"],
   },
@@ -1618,13 +1629,15 @@ export const SETTINGS_SEARCH_ITEMS = [
   {
     id: "project-actions",
     title: msg("Actions"),
-    to: "/settings/projects",
+    to: "/projects",
+    projectsSheet: "project",
     searchTerms: ["commands scripts setup run dev server checkout worktree t3.json import"],
   },
   {
     id: "project-repositories",
     title: msg("Repositories"),
-    to: "/settings/projects",
+    to: "/projects",
+    projectsSheet: "project",
     searchTerms: [msg("tracked folders multi repo workspace code-workspace rescan add folder")],
   },
   {
@@ -1784,7 +1797,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     to: "/settings/threads",
     searchTerms: ["archive restore reopen deleted history projects search open read delete"],
   },
-] as const satisfies ReadonlyArray<SettingsPageSearchItem>;
+] as const satisfies ReadonlyArray<SettingsSearchItem>;
 
 export const SETTINGS_SEARCH_APP_PAGES: ReadonlyArray<SettingsSearchItem> = [
   {
@@ -1840,11 +1853,12 @@ export const SETTINGS_SEARCH_APP_PAGES: ReadonlyArray<SettingsSearchItem> = [
 
 export type SettingsSearchItemId = (typeof SETTINGS_SEARCH_ITEMS)[number]["id"];
 
-const SEARCH_ITEMS_BY_ID = new Map(SETTINGS_SEARCH_ITEMS.map((item) => [item.id, item] as const));
+/** The rows with the one shape every consumer reads, whatever page each lives on. */
+const SEARCH_ITEMS: ReadonlyArray<SettingsSearchItem> = SETTINGS_SEARCH_ITEMS;
+const SEARCH_ITEMS_BY_ID = new Map(SEARCH_ITEMS.map((item) => [item.id, item] as const));
 
 const SETTINGS_CATEGORY_SCOPES: Readonly<Record<SettingsPath, SettingsSearchScope | null>> = {
   "/settings/diagnostics": null,
-  "/settings/projects": null,
   "/settings/general": null,
   "/settings/voice": null,
   "/settings/appearance": null,
@@ -1882,7 +1896,6 @@ const SPLIT_SETTINGS_PATHS: ReadonlySet<string> = new Set([
   "/settings/providers",
   "/settings/keybindings",
   "/settings/browser",
-  "/settings/projects",
   ...Object.keys(RENAMED_SETTINGS_PATHS),
 ]);
 // Section anchors that moved but are not search results themselves.
@@ -1895,8 +1908,6 @@ const MOVED_SECTION_ANCHORS: Readonly<Record<string, SettingsPath>> = {
   "new-thread-models": "/settings/providers",
   "text-generation": "/settings/providers",
   "source-control-models": "/settings/providers",
-  "new-projects": "/settings/projects",
-  "agent-conversations": "/settings/projects",
   "worktree-creation": "/settings/source-control",
   "worktree-branches": "/settings/source-control",
   about: "/settings/maintenance",
@@ -1924,7 +1935,7 @@ export const consolidatedSettingsAnchor = (hash: string) =>
 export function movedSettingsPath(pathname: string, hash: string): SettingsPath | null {
   if (!SPLIT_SETTINGS_PATHS.has(pathname)) return null;
   hash = consolidatedSettingsAnchor(hash);
-  const items: readonly SettingsPageSearchItem[] = SETTINGS_SEARCH_ITEMS;
+  const items = SEARCH_ITEMS.filter(isSettingsPageSearchItem);
   const anchored = hash
     ? (items.find((item) => item.id === hash) ?? items.find((item) => item.targetId === hash))
     : undefined;
@@ -1989,15 +2000,70 @@ export function searchableSetting(id: SettingsSearchItemId): {
   return { id: anchorId, title: t(title) };
 }
 
-export function settingsSearchItemPage(id: SettingsSearchItemId): SettingsPath {
-  return SEARCH_ITEMS_BY_ID.get(id)!.to;
+type SettingsPageItemId = Extract<
+  (typeof SETTINGS_SEARCH_ITEMS)[number],
+  { readonly to: SettingsPath }
+>["id"];
+
+export function settingsSearchItemPage(id: SettingsPageItemId): SettingsPath {
+  // The id type admits only rows that live on a settings page.
+  return SEARCH_ITEMS_BY_ID.get(id)!.to as SettingsPath;
+}
+
+export function settingsSearchLocationById(
+  id: SettingsSearchItemId,
+  context: { readonly projectKey: string | null },
+): SettingsSearchLocation {
+  return settingsSearchItemLocation(SEARCH_ITEMS_BY_ID.get(id)!, context);
+}
+
+/** A page location a settings link can open, as the router takes it. */
+export interface SettingsSearchLocation {
+  readonly to: SettingsSearchItem["to"];
+  readonly search?: { readonly project?: string; readonly defaults?: true };
+  readonly hash: string;
+}
+
+/**
+ * Where a settings row lives now. Rows that left Settings > Projects open a sheet on /projects:
+ * the Defaults sheet, or a project's own sheet when `projectKey` says which project. Without one
+ * a project row opens the page, where the project's menu leads to its settings.
+ */
+export function settingsSearchItemLocation(
+  item: SettingsSearchItem,
+  context: { readonly projectKey: string | null },
+): SettingsSearchLocation {
+  const hash = item.targetId ?? item.id;
+  if (item.projectsSheet === "defaults") return { to: item.to, search: { defaults: true }, hash };
+  if (item.projectsSheet === "project" && context.projectKey !== null) {
+    return { to: item.to, search: { project: context.projectKey }, hash };
+  }
+  return { to: item.to, hash };
+}
+
+/** Section anchors of the retired Settings > Projects page, by the sheet that took them over. */
+const PROJECTS_SECTION_SHEETS: Readonly<Record<string, ProjectsSheet>> = {
+  "new-projects": "defaults",
+  "agent-conversations": "defaults",
+};
+
+/** The /projects location an old Settings > Projects link now opens. */
+export function legacyProjectsSettingsLocation(project: string | undefined, hash: string) {
+  const anchored = SEARCH_ITEMS.find((item) => item.id === hash || item.targetId === hash);
+  const sheet = PROJECTS_SECTION_SHEETS[hash] ?? anchored?.projectsSheet;
+  return {
+    to: "/projects" as const,
+    search:
+      project !== undefined ? { project } : sheet === "defaults" ? { defaults: true as const } : {},
+    hash,
+    replace: true as const,
+  };
 }
 
 export function filterAvailableSettingsSearchItems(
   availability: SettingsSearchAvailability,
-): ReadonlyArray<SettingsPageSearchItem> {
-  const items: ReadonlyArray<SettingsPageSearchItem> = SETTINGS_SEARCH_ITEMS;
-  return items.filter(
+): ReadonlyArray<SettingsSearchItem> {
+  return SEARCH_ITEMS.filter(
     (item) =>
       (!item.cloudOnly || availability.hasCloudPublicConfig) &&
       (!item.environmentOnly || availability.hasEnvironment) &&

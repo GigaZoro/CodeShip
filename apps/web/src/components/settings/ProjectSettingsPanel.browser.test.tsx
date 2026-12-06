@@ -142,6 +142,7 @@ import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { assetEnvironment } from "../../state/assets";
 import { buildSidebarProjectSnapshots } from "../../sidebarProjectGrouping";
 import { ProjectSettingsPanel } from "./ProjectSettingsPanel";
+import { validateProjectsSearch } from "../projects/projectsOverview.logic";
 import { ProjectsSettings } from "./ProjectsSettings";
 import { SettingsScopeProvider } from "./SettingsScopeContext";
 import { validateSettingsScopeSearch, type SettingsScopeSearch } from "./settingsScope";
@@ -250,12 +251,21 @@ async function mountPanel(search: Omit<SettingsScopeSearch, "project"> = {}) {
       />
     ),
   });
+  // Removing the last checkout closes the sheet by dropping the project from this page's address.
+  const projectsPageRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: "projects",
+    validateSearch: validateProjectsSearch,
+  });
   const query = new URLSearchParams({ project: key });
   for (const [name, value] of Object.entries(search)) {
     if (value !== undefined) query.set(name, value);
   }
   const router = createRouter({
-    routeTree: rootRoute.addChildren([settingsRoute.addChildren([projectsRoute])]),
+    routeTree: rootRoute.addChildren([
+      settingsRoute.addChildren([projectsRoute]),
+      projectsPageRoute,
+    ]),
     history: createMemoryHistory({ initialEntries: [`/settings/projects?${query}`] }),
   });
   await router.load();
@@ -620,46 +630,6 @@ describe("project settings scope", () => {
   const primaryOption = () => page.getByRole("menuitemradio", { name: /^primary/ });
   const remoteOption = () => page.getByRole("menuitemradio", { name: /^remote/ });
 
-  it("picks a project from the list while none is selected", async () => {
-    setup();
-    state.projects = state.projects.filter((project) => project.environmentId === primaryId);
-    await using screen = await mountSettings({});
-
-    await userEvent.click(page.getByRole("button", { name: /^Shared repo/ }));
-
-    await vi.waitFor(() =>
-      expect(screen.router.state.location.search).toEqual({ project: projectKey() }),
-    );
-    await expect.element(environmentMenu()).toBeVisible();
-  });
-
-  it("lists only the selected environment's projects and keeps it when one is opened", async () => {
-    setup();
-    const [primaryProject, remoteProject] = state.projects;
-    state.projects = [
-      primaryProject!,
-      {
-        ...remoteProject!,
-        title: "Remote only",
-        repositoryIdentity: null,
-      },
-    ];
-    await using screen = await mountSettings({ machine: primaryId });
-
-    await expect.element(page.getByRole("button", { name: /^Shared repo/ })).toBeVisible();
-    await expect
-      .element(page.getByRole("button", { name: /^Remote only/ }))
-      .not.toBeInTheDocument();
-
-    await userEvent.click(page.getByRole("button", { name: /^Shared repo/ }));
-    await vi.waitFor(() =>
-      expect(screen.router.state.location.search).toEqual({
-        project: projectKey(),
-        machine: primaryId,
-      }),
-    );
-  });
-
   it("offers only the selected project's checkout environments", async () => {
     setup();
     state.projects = state.projects.filter((project) => project.environmentId === primaryId);
@@ -755,7 +725,7 @@ describe("project settings scope", () => {
   });
 });
 
-it("returns to the project overview after removal, clearing the selection but keeping the environment", async () => {
+it("closes the project's sheet after removal by dropping it from the Projects page address", async () => {
   setup();
   state.projects = [state.projects[1]!];
   await using screen = await mountPanel({ machine: remoteId, checkout: "remote:/work/remote" });
@@ -766,8 +736,8 @@ it("returns to the project overview after removal, clearing the selection but ke
   await userEvent.click(removeProject);
 
   await vi.waitFor(() => {
-    expect(screen.router.state.location.pathname).toBe("/settings/projects");
-    expect(screen.router.state.location.search).toEqual({ machine: remoteId });
+    expect(screen.router.state.location.pathname).toBe("/projects");
+    expect(screen.router.state.location.search).toEqual({});
   });
 });
 

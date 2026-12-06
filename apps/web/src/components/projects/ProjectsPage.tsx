@@ -30,12 +30,14 @@ import {
   FolderPlusIcon,
   PinIcon,
   SearchIcon,
+  SlidersHorizontalIcon,
   SquarePenIcon,
 } from "lucide-react";
 import { useId, useState } from "react";
 import { AuthOrchestrationOperateScope, type EnvironmentId } from "@t3tools/contracts";
 
 import { BrandedEmptyIllustration, BrandedEmptyScreen } from "../BrandedEmptyIllustration";
+import { ProjectDefaultsSheet } from "./ProjectDefaultsSheet";
 import { ProjectSettingsSheet } from "./ProjectSettingsSheet";
 import { openCommandPalette } from "../../commandPaletteBus";
 import { isElectron } from "../../env";
@@ -141,6 +143,8 @@ interface ProjectCard {
 
 /** What a card or a quiet row does, shared so both act the same way. */
 interface ProjectCardHandlers {
+  /** Whether cards open their thread list without being asked, because a search or filter is on. */
+  readonly revealThreads: boolean;
   readonly stateOf: (thread: EnvironmentThreadShell) => ProjectThreadState;
   readonly isWoke: (thread: EnvironmentThreadShell) => boolean;
   readonly canSettle: (thread: EnvironmentThreadShell) => boolean;
@@ -199,7 +203,6 @@ export function ProjectsPage() {
   const search = useSearch({ from: "/_chat/projects" });
   const navigate = useNavigate({ from: "/projects" });
   const { handleNewThread } = useHandleNewThread();
-  const [settingsProjectKey, setSettingsProjectKey] = useState<string | null>(null);
   const { settleThread, confirmDismissingThreads } = useThreadActions();
   const { updateProjectGroup, canOrganizeProjectGroup } = useProjectGroupUpdate();
   const operableEnvironmentIds = useEnvironmentsWithScope(
@@ -230,6 +233,9 @@ export function ProjectsPage() {
       replace: true,
       resetScroll: false,
     });
+  // The open sheet lives in the address, so a link such as ?project=… lands with it open.
+  const settingsProjectKey = search.project ?? null;
+  const closeSheets = () => updateSearch({ project: undefined, defaults: undefined });
 
   const now = new Date(Math.max(deadlineClock, Date.parse(`${nowMinute}:00.000Z`))).toISOString();
   const stateByKey = new Map<string, ProjectThreadState>();
@@ -373,14 +379,14 @@ export function ProjectsPage() {
     .filter((section) => section.cards.length > 0);
 
   const openProjectSettings = (card: ProjectCard) =>
-    setSettingsProjectKey(
-      getSidebarProjectSettingsKey(
+    updateSearch({
+      project: getSidebarProjectSettingsKey(
         card.group,
         projectGroupingSettings,
         projects,
         card.member ? scopeProjectRef(card.member.environmentId, card.member.id) : undefined,
       ),
-    );
+    });
   const startThread = (card: ProjectCard) => {
     const project = card.newThreadTarget;
     if (project === null) return;
@@ -427,7 +433,11 @@ export function ProjectsPage() {
     card.member ? [card.key] : sidebarFolderExpansionKeys(card.group);
   const sidebarFolderOpen = (card: ProjectCard) =>
     resolveProjectExpanded(projectExpandedById, sidebarFolderKeys(card));
+  // A search or a status filter asks for specific threads, so archived projects that match show
+  // and every card lists its matching threads instead of folding them behind its summary.
+  const revealMatches = filter !== "all" || query.trim().length > 0;
   const handlers: ProjectCardHandlers = {
+    revealThreads: revealMatches,
     stateOf,
     isWoke: (thread) => wokeKeys.has(threadKeyOf(thread)),
     canSettle,
@@ -458,8 +468,6 @@ export function ProjectsPage() {
       card.group.memberProjects.every((member) => operableEnvironmentIds.has(member.environmentId)),
     onSetArchived: setArchived,
   };
-  // A search or a status filter asks for specific threads, so archived projects that match show.
-  const revealArchived = filter !== "all" || query.trim().length > 0;
 
   const filterOptions: ReadonlyArray<{
     readonly value: ProjectsOverviewFilter;
@@ -509,6 +517,10 @@ export function ProjectsPage() {
                 }}
               />
             </InputGroup>
+            <Button size="sm" variant="outline" onClick={() => updateSearch({ defaults: true })}>
+              <SlidersHorizontalIcon aria-hidden />
+              <span className="max-sm:sr-only">{t("Defaults")}</span>
+            </Button>
             <Button
               size="sm"
               variant="outline"
@@ -583,7 +595,7 @@ export function ProjectsPage() {
                       key={section.machine?.environmentId ?? "all"}
                       section={section}
                       handlers={handlers}
-                      revealArchived={revealArchived}
+                      revealArchived={revealMatches}
                     />
                   ))
                 )}
@@ -592,10 +604,8 @@ export function ProjectsPage() {
           </WorkspacePageContainer>
         </ScrollArea>
       </div>
-      <ProjectSettingsSheet
-        projectKey={settingsProjectKey}
-        onClose={() => setSettingsProjectKey(null)}
-      />
+      <ProjectSettingsSheet projectKey={settingsProjectKey} onClose={closeSheets} />
+      <ProjectDefaultsSheet open={search.defaults === true} onClose={closeSheets} />
     </SidebarInset>
   );
 }
@@ -690,7 +700,7 @@ function ArchivedProjects(props: {
   const [open, setOpen] = useState<boolean | null>(null);
   const expanded = open ?? props.reveal;
   return (
-    <Collapsible open={expanded} onOpenChange={setOpen}>
+    <Collapsible open={expanded} onOpenChange={setOpen} className="min-w-0">
       <CollapsibleTrigger render={<Button size="xs" variant="ghost-muted" />}>
         <ChevronRightIcon aria-hidden className={cn(expanded && "rotate-90")} />
         {t("Archived")}
@@ -886,6 +896,9 @@ function ProjectCardMenu(props: { card: ProjectCard; handlers: ProjectCardHandle
 function ProjectCardView(props: { card: ProjectCard; handlers: ProjectCardHandlers }) {
   const { card, handlers } = props;
   const headingId = useId();
+  // The card is one compact row until asked; threads a search or filter found open on their own.
+  const [open, setOpen] = useState<boolean | null>(null);
+  const expanded = open ?? handlers.revealThreads;
   const [showingAll, setShowingAll] = useState(false);
   const preview = capSidebarFolderThreads(
     card.threads,
@@ -899,70 +912,89 @@ function ProjectCardView(props: { card: ProjectCard; handlers: ProjectCardHandle
   const rows = showingAll ? card.threads : preview.visible;
   const archived = card.group.archived;
   return (
-    <section
-      aria-labelledby={headingId}
-      className={cn(
-        "flex min-w-0 flex-col rounded-xl border text-card-foreground",
-        archived ? "border-dashed" : "bg-card shadow-xs/5",
-      )}
-    >
-      <div className="flex items-start gap-2 px-3 pt-3 pb-2">
-        <ProjectFavicon
-          project={card.group}
-          className={cn("mt-0.5 size-4 shrink-0", archived && "opacity-60")}
-        />
-        <div className="min-w-0 flex-1">
-          <h3
-            id={headingId}
-            className={cn("truncate text-sm font-semibold", archived && "text-muted-foreground")}
-          >
-            {card.group.displayName}
-          </h3>
-          <ProjectCountsSummary counts={card.counts} className="mt-0.5" />
-        </div>
-        {archived ? (
-          <UnarchiveButton card={card} handlers={handlers} />
-        ) : (
-          <NewThreadButton card={card} handlers={handlers} />
+    <Collapsible open={expanded} onOpenChange={setOpen} className="min-w-0">
+      <section
+        aria-labelledby={headingId}
+        className={cn(
+          "flex min-w-0 flex-col rounded-xl border text-card-foreground",
+          archived ? "border-dashed" : "bg-card shadow-xs/5",
         )}
-        <ProjectCardMenu card={card} handlers={handlers} />
-      </div>
-      <ul className="flex flex-col px-1.5 pb-1.5">
-        {rows.map((thread) => (
-          <ProjectThreadRow
-            key={threadKeyOf(thread)}
-            thread={thread}
-            state={handlers.stateOf(thread)}
-            woke={handlers.isWoke(thread)}
-            onSettle={handlers.canSettle(thread) ? handlers.onSettle : null}
-            machine={
-              handlers.showMachineIcons && thread.environmentId !== handlers.primaryEnvironmentId
-                ? (handlers.machineById.get(thread.environmentId) ?? null)
-                : null
-            }
+      >
+        <div className="flex items-center gap-2 py-2 ps-3 pe-1.5">
+          <ProjectFavicon
+            project={card.group}
+            className={cn("size-4 shrink-0", archived && "opacity-60")}
           />
-        ))}
-        {preview.overflow.length > 0 ? (
-          <li>
-            <Button
-              size="xs"
-              variant="ghost-muted"
-              className="w-full justify-start"
-              onClick={() => setShowingAll((value) => !value)}
+          <div className="min-w-0 flex-1">
+            <h3
+              id={headingId}
+              className={cn("truncate text-sm font-semibold", archived && "text-muted-foreground")}
             >
-              {showingAll
-                ? t("Show less")
-                : t("Show {count} more", { count: preview.overflow.length })}
-            </Button>
-          </li>
-        ) : null}
-      </ul>
-      {card.snoozedCount > 0 ? (
-        <p className="border-t px-3 py-2 text-xs text-muted-foreground">
-          {tn(card.snoozedCount, "{count} snoozed", "{count} snoozed")}
-        </p>
-      ) : null}
-    </section>
+              {card.group.displayName}
+            </h3>
+            <ProjectCountsSummary counts={card.counts} className="mt-0.5" />
+          </div>
+          {archived ? (
+            <UnarchiveButton card={card} handlers={handlers} />
+          ) : (
+            <NewThreadButton card={card} handlers={handlers} />
+          )}
+          <ProjectCardMenu card={card} handlers={handlers} />
+          <CollapsibleTrigger
+            render={
+              <Button
+                size="icon-xs"
+                variant="ghost-muted"
+                aria-label={t("Threads in {name}", { name: card.group.displayName })}
+              />
+            }
+          >
+            <ChevronRightIcon
+              aria-hidden
+              className={cn("transition-transform", expanded && "rotate-90")}
+            />
+          </CollapsibleTrigger>
+        </div>
+        <CollapsiblePanel>
+          <ul className="flex flex-col border-t px-1.5 py-1.5">
+            {rows.map((thread) => (
+              <ProjectThreadRow
+                key={threadKeyOf(thread)}
+                thread={thread}
+                state={handlers.stateOf(thread)}
+                woke={handlers.isWoke(thread)}
+                onSettle={handlers.canSettle(thread) ? handlers.onSettle : null}
+                machine={
+                  handlers.showMachineIcons &&
+                  thread.environmentId !== handlers.primaryEnvironmentId
+                    ? (handlers.machineById.get(thread.environmentId) ?? null)
+                    : null
+                }
+              />
+            ))}
+            {preview.overflow.length > 0 ? (
+              <li>
+                <Button
+                  size="xs"
+                  variant="ghost-muted"
+                  className="w-full justify-start"
+                  onClick={() => setShowingAll((value) => !value)}
+                >
+                  {showingAll
+                    ? t("Show less")
+                    : t("Show {count} more", { count: preview.overflow.length })}
+                </Button>
+              </li>
+            ) : null}
+          </ul>
+          {card.snoozedCount > 0 ? (
+            <p className="border-t px-3 py-2 text-xs text-muted-foreground">
+              {tn(card.snoozedCount, "{count} snoozed", "{count} snoozed")}
+            </p>
+          ) : null}
+        </CollapsiblePanel>
+      </section>
+    </Collapsible>
   );
 }
 

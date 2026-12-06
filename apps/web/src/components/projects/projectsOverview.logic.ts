@@ -45,12 +45,20 @@ export function addProjectThreadCounts(
 export interface ProjectsSearch {
   readonly show?: Exclude<ProjectsOverviewFilter, "all">;
   readonly q?: string;
+  /** The settings key of the project whose settings sheet is open. */
+  readonly project?: string;
+  /** Whether the Defaults sheet is open; the project's sheet wins when both are asked for. */
+  readonly defaults?: true;
 }
 
 const MAX_PROJECTS_SEARCH_LENGTH = 200;
 
-/** The page's filter and search live in its address, so going back returns to the same view. */
+/** The page's filter, search and open sheet live in its address, so going back returns to the same view. */
 export function validateProjectsSearch(raw: Record<string, unknown>): ProjectsSearch {
+  const project =
+    typeof raw.project === "string" && raw.project.trim().length > 0
+      ? raw.project.slice(0, MAX_PROJECTS_SEARCH_LENGTH)
+      : undefined;
   return {
     ...(raw.show === "attention" || raw.show === "working" || raw.show === "done"
       ? { show: raw.show }
@@ -58,6 +66,7 @@ export function validateProjectsSearch(raw: Record<string, unknown>): ProjectsSe
     ...(typeof raw.q === "string" && raw.q.trim().length > 0
       ? { q: raw.q.slice(0, MAX_PROJECTS_SEARCH_LENGTH) }
       : {}),
+    ...(project !== undefined ? { project } : raw.defaults === true ? { defaults: true } : {}),
   };
 }
 

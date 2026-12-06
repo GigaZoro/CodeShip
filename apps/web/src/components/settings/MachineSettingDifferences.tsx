@@ -75,11 +75,7 @@ function MachineSettingDifferences() {
             key={difference.id}
             title={difference.title}
             control={
-              <Button
-                size="xs"
-                variant="ghost"
-                render={<Link to={difference.page} hash={difference.anchor} />}
-              >
+              <Button size="xs" variant="ghost" render={<Link {...difference.location} />}>
                 {t("Open")}
               </Button>
             }

@@ -13,9 +13,9 @@ import * as Equal from "effect/Equal";
 
 import {
   searchableSetting,
-  settingsSearchItemPage,
-  type SettingsPath,
+  settingsSearchLocationById,
   type SettingsSearchItemId,
+  type SettingsSearchLocation,
 } from "./settingsSearch";
 import { formatSettingValue } from "./settingValueFormat";
 
@@ -192,7 +192,7 @@ interface MachineSettingDifference {
   readonly id: SettingsSearchItemId;
   readonly anchor: string;
   readonly title: string;
-  readonly page: SettingsPath;
+  readonly location: SettingsSearchLocation;
   readonly values: ReadonlyArray<MachineSettingValue>;
 }
 
@@ -217,7 +217,8 @@ export function machineSettingDifferences(
         id: setting.id,
         anchor,
         title,
-        page: settingsSearchItemPage(setting.id),
+        // Per-project rows open the Projects page, where the person picks which project.
+        location: settingsSearchLocationById(setting.id, { projectKey: null }),
         values: values.map(({ machine, value }) => ({
           environmentId: machine.environmentId,
           label: machine.label,
