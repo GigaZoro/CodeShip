@@ -4259,7 +4259,7 @@ it.effect("moving a thread's tasks to another project advances their revision", 
 it.effect("answers a save with the task it wrote, not what a later edit left", () =>
   Effect.gen(function* () {
     const id = ScheduledTaskId.make("task:revision-response");
-    const edit: { run: Effect.Effect<void, unknown> } = { run: Effect.void };
+    const edit: { run: Effect.Effect<void> } = { run: Effect.void };
     yield* Effect.gen(function* () {
       const service = yield* ScheduledTaskService.ScheduledTaskService;
       const sql = yield* SqlClient.SqlClient;
@@ -4274,7 +4274,7 @@ it.effect("answers a save with the task it wrote, not what a later edit left", (
       `;
       edit.run = service
         .setEnabled({ id, enabled: false }, ScheduledTaskService.CHANGED_IN_APP)
-        .pipe(Effect.asVoid);
+        .pipe(Effect.asVoid, Effect.orDie);
       const saved = (yield* service.upsert(
         revisionTaskInput(id, {
           group: "Autopilot",
@@ -4289,7 +4289,7 @@ it.effect("answers a save with the task it wrote, not what a later edit left", (
     }).pipe(
       Effect.provide(
         revisionTestLayer({
-          getThreadShell: () => edit.run.pipe(Effect.as(null), Effect.orDie),
+          getThreadShell: () => edit.run.pipe(Effect.as(null)),
         }).pipe(Layer.provideMerge(SqlitePersistence.layerMemory)),
       ),
     );
