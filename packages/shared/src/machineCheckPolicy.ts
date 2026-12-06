@@ -201,7 +201,7 @@ export function checkNicePrefix(
 }
 
 /** CPU weight of each class of landing check; the default weight of a cgroup is 100. */
-export const CHECK_CPU_WEIGHTS = { turn: 1000, speculative: 300, preWait: 100 } as const;
+const CHECK_CPU_WEIGHTS = { turn: 1000, speculative: 300, preWait: 100 } as const;
 export type CheckClass = keyof typeof CHECK_CPU_WEIGHTS;
 export const CPU_WEIGHTS_ENV = "T3_LANDING_CPU_WEIGHTS";
 const DAY_MS = 24 * 60 * 60 * 1000;
