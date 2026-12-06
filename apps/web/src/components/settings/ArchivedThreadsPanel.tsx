@@ -24,13 +24,13 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import { Link, useNavigate } from "@tanstack/react-router";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useSettingsScope } from "./SettingsScopeContext";
 import { useThreadActions } from "../../hooks/useThreadActions";
 import { readLocalApi } from "../../localApi";
 import { useArchivedThreadSnapshots } from "../../lib/archivedThreadsState";
 import { useDebouncedValue } from "../../state/queries";
-import { readEnvironmentScope, useEnvironmentScope } from "../../state/session";
+import { useEnvironmentsWithScope } from "../../state/session";
 import { buildThreadRouteParams } from "../../threadRoutes";
 import { RelativeTime } from "../RelativeTime";
 import { Button } from "../ui/button";
@@ -66,16 +66,14 @@ interface ArchivedRow {
   readonly environmentLabel: string;
 }
 
+function addFailureToast(title: string, description?: string) {
+  toastManager.add(stackedThreadToast({ type: "error", title, description }));
+}
+
 function showFailure(result: AtomCommandResult<unknown, unknown>, title: string) {
   if (result._tag !== "Failure" || isAtomCommandInterrupted(result)) return;
   const error = squashAtomCommandFailure(result);
-  toastManager.add(
-    stackedThreadToast({
-      type: "error",
-      title,
-      description: thrownErrorMessage(error, t) ?? t("An error occurred."),
-    }),
-  );
+  addFailureToast(title, thrownErrorMessage(error, t) ?? t("An error occurred."));
 }
 
 function ArchivedThreadRow(props: {
@@ -83,34 +81,30 @@ function ArchivedThreadRow(props: {
   readonly showProject: boolean;
   readonly showEnvironment: boolean;
   readonly onChanged: () => void;
+  readonly canOperate: boolean;
   readonly selected: boolean;
   readonly onSelectedChange: (selected: boolean) => void;
-  /** A batch restore owns every row's actions until it settles. */
-  readonly batchBusy: boolean;
+  /** The panel owns one in-flight guard per thread, shared by this row's actions and the batch. */
+  readonly busy: boolean;
+  readonly isBusy: () => boolean;
+  readonly claim: () => boolean;
+  readonly release: () => void;
 }) {
   const { thread, project, environmentLabel } = props.row;
   const navigate = useNavigate();
   const { unarchiveThread, confirmAndDeleteThread } = useThreadActions();
-  const canOperate = useEnvironmentScope(thread.environmentId, AuthOrchestrationOperateScope);
+  const { canOperate, busy } = props;
   const threadRef = scopeThreadRef(thread.environmentId, thread.id);
-  // A context menu can outlive its render, so the guard lives in a ref, not in state alone.
-  const pendingRef = useRef(false);
-  const [pending, setPending] = useState(false);
   const runExclusive = async (
     title: string,
     action: () => Promise<AtomCommandResult<unknown, unknown>>,
   ) => {
-    if (pendingRef.current) return;
-    pendingRef.current = true;
-    setPending(true);
+    if (!props.claim()) return;
     const result = await settlePromise(async () => {
       const result = await action();
       if (result._tag === "Success") props.onChanged();
       return result;
-    }).finally(() => {
-      pendingRef.current = false;
-      setPending(false);
-    });
+    }).finally(props.release);
     showFailure(result._tag === "Failure" ? result : result.value, title);
   };
   const unarchive = () =>
@@ -121,7 +115,7 @@ function ArchivedThreadRow(props: {
     );
   const openContextMenu = async (position: { x: number; y: number }, source: ContextMenuSource) => {
     const api = readLocalApi();
-    if (!api || pendingRef.current) return;
+    if (!api || props.isBusy()) return;
     const clicked = await api.contextMenu.show(
       [
         { id: "open", label: t("Open") },
@@ -161,7 +155,7 @@ function ArchivedThreadRow(props: {
           <Checkbox
             aria-label={t("Select {title}", { title: thread.title })}
             checked={props.selected}
-            disabled={!canOperate || props.batchBusy}
+            disabled={!canOperate || busy}
             onCheckedChange={(checked) => props.onSelectedChange(checked)}
           />
           <Link
@@ -201,7 +195,7 @@ function ArchivedThreadRow(props: {
             type="button"
             variant="outline"
             size="sm"
-            disabled={!canOperate || pending || props.batchBusy}
+            disabled={!canOperate || busy}
             onClick={() => void unarchive()}
           >
             <ArchiveRestoreIcon aria-hidden />
@@ -214,7 +208,7 @@ function ArchivedThreadRow(props: {
                   type="button"
                   variant="ghost-destructive"
                   size="icon-sm"
-                  disabled={!canOperate || pending || props.batchBusy}
+                  disabled={!canOperate || busy}
                   aria-label={t('Delete "{title}"', { title: thread.title })}
                   onClick={() => void remove()}
                 />
@@ -234,8 +228,11 @@ export function ArchivedThreadsPanel() {
   const { scope, environments } = useSettingsScope();
   const { unarchiveThread } = useThreadActions();
   const [selectedKeys, setSelectedKeys] = useState<ReadonlySet<string>>(new Set());
+  const inFlightRef = useRef<Set<string>>(new Set());
+  const [busyKeys, setBusyKeys] = useState<ReadonlySet<string>>(new Set());
+  const emptyHeadingRef = useRef<HTMLSpanElement>(null);
+  const hadRowsRef = useRef(false);
   const [restoreStatus, setRestoreStatus] = useState<RestoreStatus>({ kind: "idle" });
-  const restoringRef = useRef(false);
   const [query, setQuery] = useState("");
   const searchedQuery = useDebouncedValue(query.trim(), SEARCH_DEBOUNCE_MS);
   const scopedToProjects = scope.kind === "project" || scope.kind === "checkout";
@@ -271,25 +268,42 @@ export function ArchivedThreadsPanel() {
       return rightKey.localeCompare(leftKey) || left.thread.id.localeCompare(right.thread.id);
     });
   // Rows that left the list (restored elsewhere, or out of the search) cannot stay selected.
-  const selectableRows = rows.filter((row) =>
-    readEnvironmentScope(row.thread.environmentId, AuthOrchestrationOperateScope),
+  const operable = useEnvironmentsWithScope(
+    archive.snapshots.map(({ environmentId }) => ({ environmentId })),
+    AuthOrchestrationOperateScope,
   );
+  const selectableRows = rows.filter((row) => operable.has(row.thread.environmentId));
+  const selectableKeys = new Set(selectableRows.map(rowKey));
+  // Search, scope, refresh and revoked grants change what is shown; a thread that is no longer
+  // shown and eligible must not stay selected, or it would silently return with the next batch.
+  if (!archive.isLoading && [...selectedKeys].some((key) => !selectableKeys.has(key))) {
+    setSelectedKeys(new Set([...selectedKeys].filter((key) => selectableKeys.has(key))));
+  }
   const selectedRows = selectableRows.filter((row) => selectedKeys.has(rowKey(row)));
   const restoring = restoreStatus.kind === "running";
   const allSelected = selectedRows.length > 0 && selectedRows.length === selectableRows.length;
+  const claim = (keys: ReadonlyArray<string>) => {
+    const claimed = keys.filter((key) => !inFlightRef.current.has(key));
+    for (const key of claimed) inFlightRef.current.add(key);
+    if (claimed.length > 0) setBusyKeys(new Set(inFlightRef.current));
+    return claimed;
+  };
+  const release = (keys: ReadonlyArray<string>) => {
+    for (const key of keys) inFlightRef.current.delete(key);
+    setBusyKeys(new Set(inFlightRef.current));
+  };
   const setRowSelected = (key: string, selected: boolean) => {
     setRestoreStatus({ kind: "idle" });
-    setSelectedKeys((current) => {
-      const next = new Set(current);
-      if (selected) next.add(key);
-      else next.delete(key);
-      return next;
-    });
+    const next = new Set(selectedRows.map(rowKey));
+    if (selected) next.add(key);
+    else next.delete(key);
+    setSelectedKeys(next);
   };
   const restoreSelected = async () => {
-    if (restoringRef.current || selectedRows.length === 0) return;
-    restoringRef.current = true;
-    const batch = selectedRows;
+    const claimed = new Set(claim(selectedRows.map(rowKey)));
+    // A row action already running owns its thread; the batch leaves it out.
+    const batch = selectedRows.filter((row) => claimed.has(rowKey(row)));
+    if (batch.length === 0) return;
     setRestoreStatus({ kind: "running", total: batch.length });
     try {
       const outcomes = await Promise.all(
@@ -310,19 +324,19 @@ export function ArchivedThreadsPanel() {
         failed: failures.length,
       });
       archive.refresh();
-      const firstFailure = failures.find((outcome) => !isAtomCommandInterrupted(outcome.result));
-      if (firstFailure !== undefined) {
-        showFailure(
-          firstFailure.result,
-          tn(
-            failures.length,
-            "Failed to unarchive {count} thread",
-            "Failed to unarchive {count} threads",
-          ),
+      if (failures.length > 0) {
+        const title = tn(
+          failures.length,
+          "Failed to unarchive {count} thread",
+          "Failed to unarchive {count} threads",
         );
+        const firstFailure = failures.find((outcome) => !isAtomCommandInterrupted(outcome.result));
+        // With every failure interrupted there is no error worth showing, but the user still hears it.
+        if (firstFailure !== undefined) showFailure(firstFailure.result, title);
+        else addFailureToast(title);
       }
     } finally {
-      restoringRef.current = false;
+      release([...claimed]);
     }
   };
   const restoreStatusText =
@@ -351,6 +365,18 @@ export function ArchivedThreadsPanel() {
   const initialLoad = archive.isLoading && rows.length === 0;
   const archiveSetting = searchableSetting("archive");
 
+  // Restoring the last row unmounts the control that had focus; hand focus to the empty state.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- moves DOM focus after the focused row unmounts
+  useEffect(() => {
+    if (rows.length > 0) {
+      hadRowsRef.current = true;
+      return;
+    }
+    const focusLost = document.activeElement === null || document.activeElement === document.body;
+    if (hadRowsRef.current && !initialLoad && focusLost) emptyHeadingRef.current?.focus();
+    hadRowsRef.current = false;
+  }, [rows.length, initialLoad]);
+
   const searchField = (
     <InputGroup className="w-44 sm:w-56">
       <InputGroupAddon>
@@ -374,6 +400,10 @@ export function ArchivedThreadsPanel() {
 
   return (
     <SettingsPageContainer scopeLead={t("Showing archived threads for")}>
+      {/* Mounted for the whole page: emptying the list must not drop the announcement with it. */}
+      <p role="status" className="sr-only">
+        {restoreStatusText}
+      </p>
       <SettingsSection
         id={initialLoad ? undefined : archiveSetting.id}
         title={archiveSetting.title}
@@ -382,7 +412,11 @@ export function ArchivedThreadsPanel() {
         {rows.length === 0 ? (
           <SettingsRow
             title={
-              <span className="inline-flex items-center gap-2">
+              <span
+                ref={emptyHeadingRef}
+                tabIndex={-1}
+                className="inline-flex items-center gap-2 outline-none"
+              >
                 {initialLoad ? (
                   <Spinner size="sm" tone="muted" />
                 ) : (
@@ -418,7 +452,7 @@ export function ArchivedThreadsPanel() {
                 }}
               />
               {/* The bar is always laid out, so selecting never moves the rows below it. */}
-              <p role="status" className="min-w-0 flex-1 truncate text-xs text-muted-foreground">
+              <p aria-hidden className="min-w-0 flex-1 truncate text-xs text-muted-foreground">
                 {restoreStatusText}
               </p>
               <Button
@@ -443,9 +477,13 @@ export function ArchivedThreadsPanel() {
                 showProject={!scopedToProjects}
                 showEnvironment={showEnvironment}
                 onChanged={archive.refresh}
+                canOperate={operable.has(row.thread.environmentId)}
                 selected={selectedKeys.has(rowKey(row))}
                 onSelectedChange={(selected) => setRowSelected(rowKey(row), selected)}
-                batchBusy={restoring}
+                busy={busyKeys.has(rowKey(row))}
+                isBusy={() => inFlightRef.current.has(rowKey(row))}
+                claim={() => claim([rowKey(row)]).length > 0}
+                release={() => release([rowKey(row)])}
               />
             ))}
           </>

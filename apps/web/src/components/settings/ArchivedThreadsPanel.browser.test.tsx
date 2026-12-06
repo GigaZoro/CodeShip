@@ -3,7 +3,7 @@ import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
-import { page } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 
 const environmentId = "environment";
 
@@ -12,8 +12,15 @@ const state = vi.hoisted(() => ({
   failing: new Set<string>(),
   unarchive: vi.fn(),
   listeners: new Set<() => void>(),
+  grantListeners: new Set<() => void>(),
   version: 0,
+  granted: true,
+  menuShow: vi.fn(),
+  confirmAndDelete: vi.fn(),
 }));
+
+const GRANTED = new Set(["environment"]);
+const NOT_GRANTED = new Set<string>();
 
 vi.mock(import("@t3tools/client-runtime/state/shell"), async (original) => ({
   ...(await original()),
@@ -31,7 +38,7 @@ vi.mock(import("../../lib/archivedThreadsState"), async () => {
   const { useSyncExternalStore } = await import("react");
   return {
     // A restore refreshes the archive on the real hook, so the fixture's change must re-render.
-    useArchivedThreadSnapshots: (() => {
+    useArchivedThreadSnapshots: ((args: { query: string }) => {
       useSyncExternalStore(
         (listener) => {
           state.listeners.add(listener);
@@ -45,11 +52,13 @@ vi.mock(import("../../lib/archivedThreadsState"), async () => {
             environmentId,
             snapshot: {
               projects: [],
-              threads: state.threads.map((thread) => ({
-                ...thread,
-                projectId: "project",
-                createdAt: thread.archivedAt,
-              })),
+              threads: state.threads
+                .filter((thread) => thread.title.toLowerCase().includes(args.query.toLowerCase()))
+                .map((thread) => ({
+                  ...thread,
+                  projectId: "project",
+                  createdAt: thread.archivedAt,
+                })),
             },
           },
         ],
@@ -65,21 +74,45 @@ vi.mock(import("../../lib/archivedThreadsState"), async () => {
 vi.mock(import("../../hooks/useThreadActions"), () => ({
   useThreadActions: (() => ({
     unarchiveThread: state.unarchive,
-    confirmAndDeleteThread: vi.fn(),
+    confirmAndDeleteThread: state.confirmAndDelete,
   })) as never,
 }));
-vi.mock(import("../../state/session"), async (original) => ({
+vi.mock(import("../../localApi"), async (original) => ({
   ...(await original()),
-  useEnvironmentScope: (() => true) as never,
-  readEnvironmentScope: (() => true) as never,
+  readLocalApi: (() => ({
+    contextMenu: { show: state.menuShow },
+  })) as never,
 }));
+vi.mock(import("../../state/session"), async (original) => {
+  const { useSyncExternalStore } = await import("react");
+  // Its own channel: a grant change must not ride on the archive's re-render.
+  const subscribe = (listener: () => void) => {
+    state.grantListeners.add(listener);
+    return () => void state.grantListeners.delete(listener);
+  };
+  return {
+    ...(await original()),
+    useEnvironmentScope: (() => useSyncExternalStore(subscribe, () => state.granted)) as never,
+    useEnvironmentsWithScope: (() =>
+      useSyncExternalStore(subscribe, () => (state.granted ? GRANTED : NOT_GRANTED))) as never,
+    readEnvironmentScope: (() => state.granted) as never,
+  };
+});
 
 import { act, render } from "../../../test/render";
 import { ToastProvider } from "../ui/toast";
 import { ArchivedThreadsPanel } from "./ArchivedThreadsPanel";
 
+function notify() {
+  state.version += 1;
+  for (const listener of state.listeners) listener();
+}
+
 function resetFixtures() {
   state.failing = new Set();
+  state.granted = true;
+  state.menuShow.mockReset();
+  state.confirmAndDelete.mockReset();
   state.threads = ["Alpha", "Beta", "Gamma"].map((title, index) => ({
     id: title.toLowerCase(),
     title,
@@ -91,8 +124,7 @@ function resetFixtures() {
       return AsyncResult.failure(Cause.fail(new Error(`${ref.threadId} is locked`)));
     }
     state.threads = state.threads.filter((thread) => thread.id !== ref.threadId);
-    state.version += 1;
-    for (const listener of state.listeners) listener();
+    notify();
     return AsyncResult.success(undefined);
   });
 }
@@ -164,8 +196,9 @@ it("keeps the threads that failed selected and says how many failed", async () =
   await expect.element(screen.getByRole("button", { name: "Restore 1" })).toBeEnabled();
 
   state.failing = new Set();
-  // The error toast sits over the bar, as it does for a user who retries at once.
-  await act(() => screen.getByRole("button", { name: "Restore 1" }).element().click());
+  // The toast sits over the bar (its placement is global), so a pointer user dismisses it first.
+  await page.getByRole("button", { name: "Dismiss notification" }).click();
+  await screen.getByRole("button", { name: "Restore 1" }).click();
   await expect.element(screen.getByText("Beta", { exact: true })).not.toBeInTheDocument();
 });
 
@@ -177,4 +210,117 @@ it("does not move the rows when a selection makes the batch action ready", async
   await screen.getByRole("checkbox", { name: "Select Alpha" }).click();
 
   expect(row.getBoundingClientRect().top).toBe(before);
+});
+
+/** Holds the next unarchive call open until `release` runs. */
+function holdNextUnarchive() {
+  let release = () => {};
+  state.unarchive.mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        release = () => {
+          state.threads = state.threads.filter((thread) => thread.id !== "alpha");
+          notify();
+          resolve(AsyncResult.success(undefined));
+        };
+      }),
+  );
+  return () => release();
+}
+
+const openContextMenu = (title: string) => {
+  screen_row(title).dispatchEvent(
+    new MouseEvent("contextmenu", { bubbles: true, cancelable: true }),
+  );
+};
+const screen_row = (title: string) =>
+  page.getByText(title, { exact: true }).element() as HTMLElement;
+
+it("ignores a batch restore of a thread whose row action is still running", async () => {
+  await using screen = await renderPanel();
+  const release = holdNextUnarchive();
+
+  await screen.getByRole("checkbox", { name: "Select Alpha" }).click();
+  await screen.getByRole("button", { name: "Unarchive" }).first().click();
+  await screen.getByRole("button", { name: "Restore 1" }).click();
+
+  expect(state.unarchive).toHaveBeenCalledTimes(1);
+  await act(async () => release());
+});
+
+it("keeps a context menu opened earlier from acting on a thread the batch is restoring", async () => {
+  await using screen = await renderPanel();
+  const release = holdNextUnarchive();
+  const choices: Array<(choice: string) => void> = [];
+  state.menuShow.mockImplementation(() => new Promise<string>((resolve) => choices.push(resolve)));
+
+  await act(async () => openContextMenu("Alpha"));
+  await act(async () => openContextMenu("Alpha"));
+  await vi.waitFor(() => expect(choices).toHaveLength(2));
+  await screen.getByRole("checkbox", { name: "Select Alpha" }).click();
+  await screen.getByRole("button", { name: "Restore 1" }).click();
+  await act(async () => {
+    choices[0]!("unarchive");
+    choices[1]!("delete");
+  });
+
+  expect(state.unarchive).toHaveBeenCalledTimes(1);
+  expect(state.confirmAndDelete).not.toHaveBeenCalled();
+  await act(async () => release());
+});
+
+it("restores only the threads selected in the view that is showing", async () => {
+  await using screen = await renderPanel();
+
+  await screen.getByRole("checkbox", { name: "Select Alpha" }).click();
+  await screen.getByRole("searchbox", { name: "Search archived threads" }).fill("Beta");
+  await screen.getByRole("checkbox", { name: "Select Beta" }).click();
+  await screen.getByRole("searchbox", { name: "Search archived threads" }).fill("");
+  await expect.element(screen.getByText("Alpha", { exact: true })).toBeVisible();
+
+  await expect.element(screen.getByRole("button", { name: "Restore 1" })).toBeEnabled();
+  await screen.getByRole("button", { name: "Restore 1" }).click();
+  expect(state.unarchive).toHaveBeenCalledExactlyOnceWith({
+    environmentId: EnvironmentId.make(environmentId),
+    threadId: ThreadId.make("beta"),
+  });
+});
+
+it("stops offering restore when the grant is revoked while mounted", async () => {
+  await using screen = await renderPanel();
+
+  await screen.getByRole("checkbox", { name: "Select Alpha" }).click();
+  await expect.element(screen.getByRole("button", { name: "Restore 1" })).toBeEnabled();
+  await act(async () => {
+    state.granted = false;
+    for (const listener of state.grantListeners) listener();
+  });
+
+  await expect.element(screen.getByRole("button", { name: "Restore 0" })).toBeDisabled();
+  await expect
+    .element(screen.getByRole("checkbox", { name: "Select all archived threads" }))
+    .toBeDisabled();
+});
+
+it("keeps announcing and keeps focus when restoring the last rows empties the list", async () => {
+  await using screen = await renderPanel();
+
+  screen.getByRole("checkbox", { name: "Select all archived threads" }).element().focus();
+  await userEvent.keyboard("{ }");
+  await userEvent.keyboard("{Tab}");
+  await userEvent.keyboard("{Enter}");
+
+  await expect.element(screen.getByText("No archived threads")).toBeVisible();
+  await expect.element(screen.getByRole("status")).toHaveTextContent("Restored 3 threads.");
+  await expect.poll(() => document.activeElement?.textContent).toBe("No archived threads");
+});
+
+it("says so when every restore in a batch was interrupted", async () => {
+  await using screen = await renderPanel();
+  state.unarchive.mockResolvedValue(AsyncResult.failure(Cause.interrupt()));
+
+  await screen.getByRole("checkbox", { name: "Select Alpha" }).click();
+  await screen.getByRole("button", { name: "Restore 1" }).click();
+
+  await expect.element(page.getByText("Failed to unarchive 1 thread")).toBeVisible();
 });
