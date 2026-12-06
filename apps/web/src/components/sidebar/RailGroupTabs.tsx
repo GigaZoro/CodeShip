@@ -14,7 +14,7 @@ import { useNavigationCapabilities } from "./useNavigationAvailability";
 import { t } from "~/i18n";
 
 /** The pages a group offers on this client. */
-export function useRailGroupPages(group: RailGroup) {
+function useRailGroupPages(group: RailGroup) {
   return railGroupPages(group, useNavigationCapabilities());
 }
 

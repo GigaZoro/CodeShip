@@ -459,7 +459,8 @@ export const make = Effect.gen(function* () {
     const current = yield* Ref.get(hiddenDestinations);
     if (next.length === current.size && next.every((id) => current.has(id))) return;
     yield* Ref.set(hiddenDestinations, new Set(next));
-    yield* configure;
+    // The menu still shows `current` if the rebuild fails, so an identical retry must not be skipped.
+    yield* configure.pipe(Effect.onError(() => Ref.set(hiddenDestinations, current)));
   });
 
   return DesktopApplicationMenu.of({ configure, setHiddenDestinations });

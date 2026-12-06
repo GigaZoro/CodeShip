@@ -18114,6 +18114,8 @@ const catalog: MessageCatalog = {
   "This server does not accept file attachments right now. Remove the files to send.":
     "Цей сервер зараз не приймає вкладення файлів. Видаліть файли, щоб надіслати.",
   "This server does not support file attachments.": "Цей сервер не підтримує вкладення файлів.",
+  "This server does not support pull requests. Update it to browse them.":
+    "Цей сервер не підтримує пул-реквести. Оновіть його, щоб переглядати їх.",
   "This server does not support registry lookups. Update it before switching tracks.":
     "Цей сервер не підтримує пошук у реєстрі. Оновіть його перед перемиканням каналу.",
   "This server has no name.": "У цього сервера немає назви.",

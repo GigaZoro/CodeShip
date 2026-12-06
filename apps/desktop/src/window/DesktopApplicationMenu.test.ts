@@ -345,6 +345,54 @@ describe("DesktopApplicationMenu", () => {
       }),
   );
 
+  it.effect("applies an identical hidden set again when the rebuild before it failed", () =>
+    Effect.gen(function* () {
+      const templates: Array<readonly Electron.MenuItemConstructorOptions[]> = [];
+      let failNext = false;
+      const layer = DesktopApplicationMenu.layer.pipe(
+        Layer.provideMerge(
+          Layer.effect(
+            ElectronMenu.ElectronMenu,
+            ElectronMenu.make.pipe(
+              Effect.map((menu) => ({
+                ...menu,
+                setApplicationMenu: (template: readonly Electron.MenuItemConstructorOptions[]) =>
+                  Effect.suspend(() => {
+                    if (failNext) {
+                      failNext = false;
+                      return Effect.die(new Error("menu rebuild failed"));
+                    }
+                    templates.push(template);
+                    return Effect.void;
+                  }),
+              })),
+            ),
+          ).pipe(Layer.provide(Layer.succeed(HostProcess.Platform, "linux"))),
+        ),
+        Layer.provideMerge(layerDesktopWindow(yield* Deferred.make<string>())),
+        Layer.provideMerge(layerDesktopUpdates({})),
+        Layer.provideMerge(layerElectronDialog({})),
+        Layer.provideMerge(layerElectronApp),
+        Layer.provideMerge(
+          DesktopEnvironment.layer(environmentInput).pipe(
+            Layer.provide(Layer.mergeAll(NodeServices.layer, DesktopConfig.layerTest({}))),
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const menu = yield* DesktopApplicationMenu.DesktopApplicationMenu;
+        failNext = true;
+        // Pull requests start hidden, so reporting an empty hidden set is a real change.
+        const failed = yield* menu.setHiddenDestinations([]).pipe(Effect.exit);
+        assert.isTrue(failed._tag === "Failure");
+        assert.equal(templates.length, 0);
+        yield* menu.setHiddenDestinations([]);
+        assert.equal(templates.length, 1);
+        assert.isTrue(goMenuItems(templates[0]!).every((item) => item.visible === true));
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
   it.effect.each(["linux", "win32"] as const)(
     "leaves the %s accelerator to Chromium instead of injecting a paste",
     (platform) =>

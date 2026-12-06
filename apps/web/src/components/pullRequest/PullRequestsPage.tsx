@@ -230,6 +230,7 @@ export function PullRequestsPage() {
   const {
     capableEnvironments,
     scopedEnvironmentId,
+    scopedEnvironmentUnsupported,
     environmentKey,
     capabilityKnown,
     pullRequestsSupported,
@@ -1351,7 +1352,11 @@ export function PullRequestsPage() {
       ) : !pullRequestsSupported ? (
         <PullRequestsUnavailableState
           title={t("Pull requests unavailable")}
-          error={t("Update your T3.CodeShip servers to browse pull requests.")}
+          error={
+            scopedEnvironmentUnsupported
+              ? t("This server does not support pull requests. Update it to browse them.")
+              : t("Update your T3.CodeShip servers to browse pull requests.")
+          }
         />
       ) : firstLoad ? (
         <PullRequestListGhost rows={7} caption={t("Loading pull requests…")} />

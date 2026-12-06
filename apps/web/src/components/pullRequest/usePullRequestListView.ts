@@ -81,9 +81,15 @@ export function usePullRequestScope(
       (environment) => environment.serverConfig?.environment.capabilities.pullRequests === true,
     )
     .toSorted((left, right) => left.environmentId.localeCompare(right.environmentId));
-  const scopedEnvironmentId =
-    capableEnvironments.find((environment) => environment.environmentId === search.environmentId)
-      ?.environmentId ?? null;
+  // An explicit server stays the scope even when it cannot list pull requests: falling back to
+  // "all servers" would show another server's pull requests under this server's URL.
+  const scopedEnvironment = environments.find(
+    (environment) => environment.environmentId === search.environmentId,
+  );
+  const scopedEnvironmentId = scopedEnvironment?.environmentId ?? null;
+  const scopedEnvironmentUnsupported =
+    scopedEnvironment?.serverConfig != null &&
+    scopedEnvironment.serverConfig.environment.capabilities.pullRequests !== true;
   const knownEnvironmentIds = new Set(environments.map((environment) => environment.environmentId));
   const environmentIds = capableEnvironments
     .filter(
@@ -92,7 +98,10 @@ export function usePullRequestScope(
     )
     .map((environment) => environment.environmentId);
   const environmentKey = pullRequestEnvironmentSetKey(environmentIds);
-  const capabilityKnown = environments.some((environment) => environment.serverConfig !== null);
+  const capabilityKnown =
+    scopedEnvironment === undefined
+      ? environments.some((environment) => environment.serverConfig !== null)
+      : scopedEnvironment.serverConfig !== null;
   const pullRequestsSupported = environmentIds.length > 0;
   const projects = allProjects.filter(
     (project) => !project.isScratch && environmentIds.includes(project.environmentId),
@@ -191,6 +200,7 @@ export function usePullRequestScope(
   return {
     capableEnvironments,
     scopedEnvironmentId,
+    scopedEnvironmentUnsupported,
     environmentKey,
     capabilityKnown,
     pullRequestsSupported,

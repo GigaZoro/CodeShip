@@ -7,6 +7,7 @@ import {
   recordNavigationAvailability,
   type NavigationCapabilities,
 } from "./navigationAvailability";
+import { reportHiddenGoDestinations } from "./reportNavigationAvailability";
 
 export function useNavigationCapabilities(): NavigationCapabilities {
   const pullRequests = usePullRequestsSupported();
@@ -23,10 +24,11 @@ export function useSyncNavigationAvailability() {
   useEffect(() => {
     const capabilities = { pullRequests, threadPage };
     recordNavigationAvailability(capabilities);
-    window.desktopBridge
-      ?.setNavigationAvailability?.(hiddenGoDestinationIds(capabilities))
-      .catch((error: unknown) => {
-        console.error("Could not update the desktop Go menu.", error);
-      });
+    const bridge = window.desktopBridge;
+    if (bridge?.setNavigationAvailability === undefined) return;
+    return reportHiddenGoDestinations(
+      (hidden) => bridge.setNavigationAvailability!(hidden),
+      hiddenGoDestinationIds(capabilities),
+    );
   }, [pullRequests, threadPage]);
 }
