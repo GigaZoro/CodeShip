@@ -1,5 +1,6 @@
 import { RegistryContext } from "@effect/atom-react";
 import { EnvironmentId, type HostResourcesSnapshot } from "@t3tools/contracts";
+import type { LimitPresentations } from "@t3tools/shared/usageLimits";
 import { AtomRegistry } from "effect/reactivity";
 import type { ReactNode } from "react";
 import { expect, it, vi } from "vite-plus/test";
@@ -7,6 +8,7 @@ import { page } from "vite-plus/test/browser";
 
 import "~/index.css";
 import { axeViolations } from "../../../test/axe";
+import { codexLimitPresentations } from "../../../test/limitPresentations";
 import { render } from "../../../test/render";
 import type { SidebarMachine } from "../sidebar/SidebarFolderHeader";
 import { SidebarProvider } from "../ui/sidebar";
@@ -15,6 +17,7 @@ import { MachinesPage } from "./MachinesPage";
 const state = vi.hoisted(() => ({
   machines: [] as readonly SidebarMachine[],
   snapshots: new Map<string, HostResourcesSnapshot>(),
+  presentations: new Map() as LimitPresentations,
   threadCounts: new Map<string, { working: number; needsYou: number } | null>(),
   manualGroups: [] as ReadonlyArray<{ machine: string; steps: unknown[]; detected: unknown[] }>,
 }));
@@ -33,6 +36,17 @@ vi.mock("../../state/server", async (importOriginal) => {
     serverEnvironment: {
       ...actual.serverEnvironment,
       liveHostResources: ({ environmentId }: { environmentId: string }) => load(environmentId),
+    },
+  };
+});
+vi.mock("../../state/presentation", async (importOriginal) => {
+  const { Atom } = await import("effect/reactivity");
+  const actual = await importOriginal<typeof import("../../state/presentation")>();
+  return {
+    ...actual,
+    environmentPresentations: {
+      ...actual.environmentPresentations,
+      presentationsWithProvidersAtom: Atom.make(() => state.presentations),
     },
   };
 });
@@ -297,4 +311,20 @@ it("fills the Disk free meter with the space left, warning on the space used", a
   expect(Number(meter.element().getAttribute("aria-valuenow"))).toBeCloseTo(5, 5);
   // 95% used is past the critical line, so the meter is flagged although it is nearly empty.
   await expect.element(meter).toHaveAccessibleName(/critical level/);
+});
+
+it("fills the Tightest limit meter with the quota left, so bar, value and text agree", async () => {
+  await page.viewport(1440, 900);
+  state.machines = [machine("Desk")];
+  state.snapshots = new Map([["desk", snapshot(0.1, 40)]]);
+  state.presentations = codexLimitPresentations("2026-11-21T12:00:00.000Z", [
+    { id: "weekly", kind: "weekly", label: "Weekly", usedPercent: 95 },
+  ]);
+  using store = atoms();
+  await using screen = await render(store.wrap(<MachinesPage />), { router: "/machines" });
+
+  const meter = screen.getByRole("row", { name: /Desk/ }).getByRole("meter").nth(3);
+  await expect.element(meter).toHaveAccessibleName("Codex Weekly 5% left, critical level");
+  expect(Number(meter.element().getAttribute("aria-valuenow"))).toBeCloseTo(5, 5);
+  expect(meter.element().getAttribute("aria-valuetext")).toBe("5% left");
 });

@@ -159,9 +159,9 @@ it("draws one bar for a usage limit that is running out on a healthy machine", a
 
   await expect.element(screen.getByRole("status")).toHaveTextContent("1 machine needs attention");
   expect(screen.getByRole("meter").elements()).toHaveLength(1);
-  await expect
-    .element(screen.getByRole("meter", { name: "Codex Weekly 5% left, critical level" }))
-    .toBeVisible();
+  const meter = screen.getByRole("meter", { name: "Codex Weekly 5% left, critical level" });
+  await expect.element(meter).toBeVisible();
+  expect(Number(meter.element().getAttribute("aria-valuenow"))).toBeCloseTo(5, 5);
 });
 
 it("draws exactly one bar, with icon and text, for a disk at 94%", async () => {

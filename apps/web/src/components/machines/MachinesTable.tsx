@@ -255,7 +255,7 @@ function MachineTableRow(props: { readonly row: TableRowData; readonly columns: 
               <MeterCell
                 layout="bar"
                 label={`${limitPoolLabel(tightest.pool)} ${limitWindowLabel(tightest.pool, tightest.window)}`}
-                value={tightest.window.usedPercent}
+                value={tightest.window.remainingPercent}
                 valueText={t("{percent}% left", { percent: tightest.window.remainingPercent })}
                 tone={limitTone(tightest.window.remainingPercent)}
               />

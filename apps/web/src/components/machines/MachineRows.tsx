@@ -194,7 +194,7 @@ function MachineRow(props: {
             {nearLimit ? (
               <MeterCell
                 label={`${limitPoolLabel(nearLimit.pool)} ${limitWindowLabel(nearLimit.pool, nearLimit.window)}`}
-                value={nearLimit.window.usedPercent}
+                value={nearLimit.window.remainingPercent}
                 valueText={t("{percent}% left", { percent: nearLimit.window.remainingPercent })}
                 tone={limitTone(nearLimit.window.remainingPercent)}
                 layout="subgrid"
