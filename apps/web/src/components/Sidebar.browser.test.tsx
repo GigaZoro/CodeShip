@@ -14,7 +14,7 @@ import {
 } from "@t3tools/contracts";
 import { isMacPlatform } from "@t3tools/shared/keybindings";
 import { describe, expect, it, vi } from "vite-plus/test";
-import { userEvent } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 
 import { act, fakeTimers, render } from "../../test/render";
 import { openCommandPalette } from "../commandPaletteBus";
@@ -605,5 +605,30 @@ describe("sidebar settled pagination", () => {
     const loadedRows = screen.container.querySelectorAll("[data-thread-item]").length;
     await act(() => moreButton.click());
     expect(screen.container.querySelectorAll("[data-thread-item]")).toHaveLength(loadedRows);
+  });
+});
+
+describe("sidebar filter menu", () => {
+  it("opens the archived threads page without the command palette", async () => {
+    const activeProject = project("active");
+    vi.mocked(useProjects).mockReturnValue([activeProject]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([threadShell(activeProject.id, 0)]);
+    vi.mocked(openCommandPalette).mockClear();
+    await using screen = await render(
+      <SidebarProvider>
+        <Sidebar
+          routeReveal={{ observedKey: null, pendingKey: null, widenedKey: null }}
+          needsYouPanelTarget={null}
+        />
+      </SidebarProvider>,
+      { router: "/" },
+    );
+    const navigate = vi.spyOn(screen.router!, "navigate").mockResolvedValue(undefined);
+
+    await userEvent.click(screen.getByRole("combobox", { name: "Filter threads by project" }));
+    await userEvent.click(page.getByRole("button", { name: "Archived threads" }));
+
+    expect(navigate).toHaveBeenCalledExactlyOnceWith({ to: "/archived" });
+    expect(openCommandPalette).not.toHaveBeenCalled();
   });
 });

@@ -1235,6 +1235,12 @@ const catalog: MessageCatalog = {
     many: "Не вдалося імпортувати {count} чатів.",
     other: "Не вдалося імпортувати {count} чату.",
   },
+  "{count} threads could not be restored and stay selected.": {
+    one: "{count} чат не вдалося відновити, він залишається вибраним.",
+    few: "{count} чати не вдалося відновити, вони залишаються вибраними.",
+    many: "{count} чатів не вдалося відновити, вони залишаються вибраними.",
+    other: "{count} чату не вдалося відновити, вони залишаються вибраними.",
+  },
   "{count} threads need approval": {
     one: "{count} чат потребує схвалення",
     few: "{count} чати потребують схвалення",
@@ -1252,6 +1258,12 @@ const catalog: MessageCatalog = {
     few: "{count} чатам потрібна ваша увага",
     many: "{count} чатам потрібна ваша увага",
     other: "{count} чату потрібна ваша увага",
+  },
+  "{count} threads selected": {
+    one: "Вибрано {count} чат",
+    few: "Вибрано {count} чати",
+    many: "Вибрано {count} чатів",
+    other: "Вибрано {count} чату",
   },
   "{count} times": {
     one: "{count} раз",
@@ -8084,6 +8096,12 @@ const catalog: MessageCatalog = {
   "Failed to type in the preview browser":
     "Не вдалося ввести текст у браузері попереднього перегляду",
   "Failed to un-settle thread": "Не вдалося скасувати завершення чату",
+  "Failed to unarchive {count} threads": {
+    one: "Не вдалося розархівувати {count} чат",
+    few: "Не вдалося розархівувати {count} чати",
+    many: "Не вдалося розархівувати {count} чатів",
+    other: "Не вдалося розархівувати {count} чату",
+  },
   "Failed to unarchive project": "Не вдалося розархівувати проєкт",
   "Failed to unarchive thread": "Не вдалося розархівувати чат",
   "Failed to undo archive": "Не вдалося скасувати архівування",
@@ -13839,6 +13857,7 @@ const catalog: MessageCatalog = {
   "Restarts T3.CodeShip there. It will be offline for about {minutes} min.":
     "Перезапускає там T3.CodeShip. Він буде офлайн приблизно {minutes} хв.",
   restore: "відновити",
+  "Restore {count}": "Відновити ({count})",
   "Restore 3D view": "Відновити 3D-вигляд",
   "Restore branch": "Відновити гілку",
   "Restore every setting on these pages to its default. Each page also has its own reset.":
@@ -13852,9 +13871,21 @@ const catalog: MessageCatalog = {
     "Відновіть цей запит після відповіді на запитання агента.",
   "Restore this prompt in the environment that received its files.":
     "Відновіть цей запит у середовищі, яке отримало його файли.",
+  "Restored {count} threads.": {
+    one: "Відновлено {count} чат.",
+    few: "Відновлено {count} чати.",
+    many: "Відновлено {count} чатів.",
+    other: "Відновлено {count} чату.",
+  },
   "Restored prompt may reappear in the stash": "Відновлений запит може знову з’явитися у сховищі",
   Restores: "Відновлюється",
   "Restores {percent}% of the pool": "Відновлює {percent}% пулу",
+  "Restoring {count} threads…": {
+    one: "Відновлення {count} чату…",
+    few: "Відновлення {count} чатів…",
+    many: "Відновлення {count} чатів…",
+    other: "Відновлення {count} чату…",
+  },
   "Restoring a checkpoint.": "Відновлення контрольної точки.",
   "Restoring your threads…": "Відновлення ваших чатів…",
   "Restoring...": "Відновлення...",
@@ -14603,6 +14634,7 @@ const catalog: MessageCatalog = {
   "Segment status": "Стан відрізка",
   Select: "Вибрати",
   "Select {name}": "Вибрати {name}",
+  "Select {title}": "Вибрати «{title}»",
   "Select a base branch before sending in New worktree mode.":
     "Виберіть базову гілку, перш ніж надсилати в режимі нового worktree.",
   "Select a color below": "Виберіть колір нижче",
@@ -14628,6 +14660,7 @@ const catalog: MessageCatalog = {
   "Select a thread to inspect turn diffs.": "Виберіть чат, щоб переглянути зміни за ходами.",
   "Select all": "Вибрати все",
   "Select All": "Вибрати все",
+  "Select all archived threads": "Вибрати всі архівовані чати",
   "Select an ACP or configure one manually.": "Виберіть ACP або налаштуйте вручну.",
   "Select an artifact to preview it.": "Виберіть артефакт для попереднього перегляду.",
   "Select an element · Esc to cancel": "Виберіть елемент · Esc, щоб скасувати",

@@ -1,4 +1,4 @@
-import { t, tx } from "~/i18n";
+import { t, tn, tx } from "~/i18n";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import type { ContextMenuSource } from "@t3tools/contracts";
 import { contextMenuSourceOf } from "../../contextMenuSource";
@@ -30,10 +30,11 @@ import { useThreadActions } from "../../hooks/useThreadActions";
 import { readLocalApi } from "../../localApi";
 import { useArchivedThreadSnapshots } from "../../lib/archivedThreadsState";
 import { useDebouncedValue } from "../../state/queries";
-import { useEnvironmentScope } from "../../state/session";
+import { readEnvironmentScope, useEnvironmentScope } from "../../state/session";
 import { buildThreadRouteParams } from "../../threadRoutes";
 import { RelativeTime } from "../RelativeTime";
 import { Button } from "../ui/button";
+import { Checkbox } from "../ui/checkbox";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "../ui/input-group";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
@@ -42,6 +43,14 @@ import { searchableSetting } from "./settingsSearch";
 import { ProjectFavicon } from "../ProjectFavicon";
 
 const SEARCH_DEBOUNCE_MS = 250;
+
+const rowKey = (row: ArchivedRow) => `${row.thread.environmentId}:${row.thread.id}`;
+
+/** What the last batch restore did, announced to assistive technology and shown in the bar. */
+type RestoreStatus =
+  | { readonly kind: "idle" }
+  | { readonly kind: "running"; readonly total: number }
+  | { readonly kind: "done"; readonly restored: number; readonly failed: number };
 
 function projectIdsByEnvironment(
   members: ReadonlyArray<{ readonly environmentId: string; readonly id: ProjectId }>,
@@ -74,6 +83,10 @@ function ArchivedThreadRow(props: {
   readonly showProject: boolean;
   readonly showEnvironment: boolean;
   readonly onChanged: () => void;
+  readonly selected: boolean;
+  readonly onSelectedChange: (selected: boolean) => void;
+  /** A batch restore owns every row's actions until it settles. */
+  readonly batchBusy: boolean;
 }) {
   const { thread, project, environmentLabel } = props.row;
   const navigate = useNavigate();
@@ -144,13 +157,21 @@ function ArchivedThreadRow(props: {
         );
       }}
       title={
-        <Link
-          to="/$environmentId/$threadId"
-          params={buildThreadRouteParams(threadRef)}
-          className="rounded-sm outline-none hover:underline focus-visible:underline focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-        >
-          {thread.title}
-        </Link>
+        <span className="flex min-w-0 items-center gap-2.5">
+          <Checkbox
+            aria-label={t("Select {title}", { title: thread.title })}
+            checked={props.selected}
+            disabled={!canOperate || props.batchBusy}
+            onCheckedChange={(checked) => props.onSelectedChange(checked)}
+          />
+          <Link
+            to="/$environmentId/$threadId"
+            params={buildThreadRouteParams(threadRef)}
+            className="min-w-0 rounded-sm outline-none hover:underline focus-visible:underline focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+          >
+            {thread.title}
+          </Link>
+        </span>
       }
       description={
         <span className="flex min-w-0 items-center gap-1.5">
@@ -180,7 +201,7 @@ function ArchivedThreadRow(props: {
             type="button"
             variant="outline"
             size="sm"
-            disabled={!canOperate || pending}
+            disabled={!canOperate || pending || props.batchBusy}
             onClick={() => void unarchive()}
           >
             <ArchiveRestoreIcon aria-hidden />
@@ -193,7 +214,7 @@ function ArchivedThreadRow(props: {
                   type="button"
                   variant="ghost-destructive"
                   size="icon-sm"
-                  disabled={!canOperate || pending}
+                  disabled={!canOperate || pending || props.batchBusy}
                   aria-label={t('Delete "{title}"', { title: thread.title })}
                   onClick={() => void remove()}
                 />
@@ -211,6 +232,10 @@ function ArchivedThreadRow(props: {
 
 export function ArchivedThreadsPanel() {
   const { scope, environments } = useSettingsScope();
+  const { unarchiveThread } = useThreadActions();
+  const [selectedKeys, setSelectedKeys] = useState<ReadonlySet<string>>(new Set());
+  const [restoreStatus, setRestoreStatus] = useState<RestoreStatus>({ kind: "idle" });
+  const restoringRef = useRef(false);
   const [query, setQuery] = useState("");
   const searchedQuery = useDebouncedValue(query.trim(), SEARCH_DEBOUNCE_MS);
   const scopedToProjects = scope.kind === "project" || scope.kind === "checkout";
@@ -245,6 +270,82 @@ export function ArchivedThreadsPanel() {
       const rightKey = right.thread.archivedAt ?? right.thread.createdAt;
       return rightKey.localeCompare(leftKey) || left.thread.id.localeCompare(right.thread.id);
     });
+  // Rows that left the list (restored elsewhere, or out of the search) cannot stay selected.
+  const selectableRows = rows.filter((row) =>
+    readEnvironmentScope(row.thread.environmentId, AuthOrchestrationOperateScope),
+  );
+  const selectedRows = selectableRows.filter((row) => selectedKeys.has(rowKey(row)));
+  const restoring = restoreStatus.kind === "running";
+  const allSelected = selectedRows.length > 0 && selectedRows.length === selectableRows.length;
+  const setRowSelected = (key: string, selected: boolean) => {
+    setRestoreStatus({ kind: "idle" });
+    setSelectedKeys((current) => {
+      const next = new Set(current);
+      if (selected) next.add(key);
+      else next.delete(key);
+      return next;
+    });
+  };
+  const restoreSelected = async () => {
+    if (restoringRef.current || selectedRows.length === 0) return;
+    restoringRef.current = true;
+    const batch = selectedRows;
+    setRestoreStatus({ kind: "running", total: batch.length });
+    try {
+      const outcomes = await Promise.all(
+        batch.map(async (row) => {
+          const outcome = await settlePromise(() =>
+            unarchiveThread(scopeThreadRef(row.thread.environmentId, row.thread.id)),
+          );
+          const result = outcome._tag === "Failure" ? outcome : outcome.value;
+          return { key: rowKey(row), result, failed: result._tag === "Failure" };
+        }),
+      );
+      const failures = outcomes.filter((outcome) => outcome.failed);
+      // Failed threads stay selected so one click retries exactly them.
+      setSelectedKeys(new Set(failures.map((outcome) => outcome.key)));
+      setRestoreStatus({
+        kind: "done",
+        restored: outcomes.length - failures.length,
+        failed: failures.length,
+      });
+      archive.refresh();
+      const firstFailure = failures.find((outcome) => !isAtomCommandInterrupted(outcome.result));
+      if (firstFailure !== undefined) {
+        showFailure(
+          firstFailure.result,
+          tn(
+            failures.length,
+            "Failed to unarchive {count} thread",
+            "Failed to unarchive {count} threads",
+          ),
+        );
+      }
+    } finally {
+      restoringRef.current = false;
+    }
+  };
+  const restoreStatusText =
+    restoreStatus.kind === "running"
+      ? tn(restoreStatus.total, "Restoring {count} thread…", "Restoring {count} threads…")
+      : restoreStatus.kind === "done"
+        ? [
+            restoreStatus.restored > 0
+              ? tn(restoreStatus.restored, "Restored {count} thread.", "Restored {count} threads.")
+              : null,
+            restoreStatus.failed > 0
+              ? tn(
+                  restoreStatus.failed,
+                  "{count} thread could not be restored and stays selected.",
+                  "{count} threads could not be restored and stay selected.",
+                )
+              : null,
+          ]
+            .filter((part) => part !== null)
+            .join(" ")
+        : selectedRows.length > 0
+          ? tn(selectedRows.length, "{count} thread selected", "{count} threads selected")
+          : "";
   const showEnvironment = new Set(rows.map((row) => row.thread.environmentId)).size > 1;
   const searching = searchedQuery.length > 0;
   const initialLoad = archive.isLoading && rows.length === 0;
@@ -304,15 +405,50 @@ export function ArchivedThreadsPanel() {
             }
           />
         ) : (
-          rows.map((row) => (
-            <ArchivedThreadRow
-              key={`${row.thread.environmentId}:${row.thread.id}`}
-              row={row}
-              showProject={!scopedToProjects}
-              showEnvironment={showEnvironment}
-              onChanged={archive.refresh}
-            />
-          ))
+          <>
+            <div className="flex min-h-11 items-center gap-3 border-b border-border/60 px-3 py-1.5 sm:px-4">
+              <Checkbox
+                aria-label={t("Select all archived threads")}
+                checked={allSelected}
+                indeterminate={selectedRows.length > 0 && !allSelected}
+                disabled={selectableRows.length === 0 || restoring}
+                onCheckedChange={(checked) => {
+                  setRestoreStatus({ kind: "idle" });
+                  setSelectedKeys(new Set(checked ? selectableRows.map(rowKey) : []));
+                }}
+              />
+              {/* The bar is always laid out, so selecting never moves the rows below it. */}
+              <p role="status" className="min-w-0 flex-1 truncate text-xs text-muted-foreground">
+                {restoreStatusText}
+              </p>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={selectedRows.length === 0 || restoring}
+                onClick={() => void restoreSelected()}
+              >
+                {restoring ? (
+                  <Spinner size="sm" tone="muted" />
+                ) : (
+                  <ArchiveRestoreIcon aria-hidden />
+                )}
+                {t("Restore {count}", { count: selectedRows.length })}
+              </Button>
+            </div>
+            {rows.map((row) => (
+              <ArchivedThreadRow
+                key={rowKey(row)}
+                row={row}
+                showProject={!scopedToProjects}
+                showEnvironment={showEnvironment}
+                onChanged={archive.refresh}
+                selected={selectedKeys.has(rowKey(row))}
+                onSelectedChange={(selected) => setRowSelected(rowKey(row), selected)}
+                batchBusy={restoring}
+              />
+            ))}
+          </>
         )}
         {rows.length > 0 && archive.error ? (
           <SettingsRow

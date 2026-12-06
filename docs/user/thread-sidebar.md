@@ -676,8 +676,11 @@ already settled threads.
 Settle is for work that is done for now. A settled thread stays in the sidebar's Settled
 section and in search, and a message to it, from you, an agent, or a scheduled task, makes it
 active again. Archive is for work you want out of the way. An archived thread leaves the
-sidebar and search and shows only in **Settings → Archive**, where you can unarchive or
-delete it. It refuses new messages, including ones from agents and scheduled tasks, until you
+sidebar and search and shows only on the **Archived threads** page. Open it from **Archived
+threads** in the thread list's filter menu, where you can unarchive or delete it. To bring back
+several at once, tick the threads (or **Select all archived threads**) and choose **Restore N**.
+Threads that fail to restore stay ticked so you can retry them, and the page says how many
+failed. An archived thread refuses new messages, including ones from agents and scheduled tasks, until you
 unarchive it. Removing a project deletes its threads either way.
 
 A scheduled task that posts into one thread keeps running after you archive that thread, and
