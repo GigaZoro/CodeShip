@@ -16576,6 +16576,8 @@ const catalog: MessageCatalog = {
     "Це розширення теми завелике для безпечного імпорту.",
   "That theme file is invalid.": "Цей файл теми недійсний.",
   "That theme file is not valid JSON.": "Цей файл теми не є дійсним JSON.",
+  "That thread changed while the menu was open, so nothing was done.":
+    "Чат змінився, поки меню було відкрите, тому нічого не зроблено.",
   "That thread isn't available here": "Цей чат тут недоступний",
   "That thread no longer exists": "Цього чату більше не існує",
   "That time does not exist in your time zone.": "Такого часу не існує у вашому часовому поясі.",

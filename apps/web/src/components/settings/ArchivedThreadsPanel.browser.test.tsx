@@ -14,6 +14,8 @@ const state = vi.hoisted(() => ({
   listeners: new Set<() => void>(),
   grantListeners: new Set<() => void>(),
   version: 0,
+  loading: false,
+  hidden: new Set<string>(),
   granted: true,
   menuShow: vi.fn(),
   confirmAndDelete: vi.fn(),
@@ -53,6 +55,7 @@ vi.mock(import("../../lib/archivedThreadsState"), async () => {
             snapshot: {
               projects: [],
               threads: state.threads
+                .filter((thread) => !state.hidden.has(thread.id))
                 .filter((thread) => thread.title.toLowerCase().includes(args.query.toLowerCase()))
                 .map((thread) => ({
                   ...thread,
@@ -62,7 +65,7 @@ vi.mock(import("../../lib/archivedThreadsState"), async () => {
             },
           },
         ],
-        isLoading: false,
+        isLoading: state.loading,
         error: null,
         hasMore: false,
         refresh: () => undefined,
@@ -110,6 +113,8 @@ function notify() {
 
 function resetFixtures() {
   state.failing = new Set();
+  state.loading = false;
+  state.hidden = new Set();
   state.granted = true;
   state.menuShow.mockReset();
   state.confirmAndDelete.mockReset();
@@ -274,6 +279,8 @@ it("restores only the threads selected in the view that is showing", async () =>
 
   await screen.getByRole("checkbox", { name: "Select Alpha" }).click();
   await screen.getByRole("searchbox", { name: "Search archived threads" }).fill("Beta");
+  // The search applies after its debounce; only then is Alpha out of the view and pruned.
+  await expect.element(screen.getByText("Alpha", { exact: true })).not.toBeInTheDocument();
   await screen.getByRole("checkbox", { name: "Select Beta" }).click();
   await screen.getByRole("searchbox", { name: "Search archived threads" }).fill("");
   await expect.element(screen.getByText("Alpha", { exact: true })).toBeVisible();
@@ -323,4 +330,81 @@ it("says so when every restore in a batch was interrupted", async () => {
   await screen.getByRole("button", { name: "Restore 1" }).click();
 
   await expect.element(page.getByText("Failed to unarchive 1 thread")).toBeVisible();
+});
+
+it("locks the selection while a batch runs and keeps later selection changes out of its result", async () => {
+  await using screen = await renderPanel();
+  const release = holdNextUnarchive();
+
+  await screen.getByRole("checkbox", { name: "Select Alpha" }).click();
+  await screen.getByRole("button", { name: "Restore 1" }).click();
+
+  await expect.element(screen.getByRole("checkbox", { name: "Select Beta" })).toBeDisabled();
+  await expect
+    .element(screen.getByRole("checkbox", { name: "Select all archived threads" }))
+    .toBeDisabled();
+  await expect.element(screen.getByRole("status").first()).toHaveTextContent("Restoring 1 thread…");
+  await act(async () => release());
+
+  await expect.element(screen.getByRole("status").first()).toHaveTextContent("Restored 1 thread.");
+  await expect.element(screen.getByRole("checkbox", { name: "Select Beta" })).toBeEnabled();
+  await screen.getByRole("checkbox", { name: "Select Beta" }).click();
+  await expect.element(screen.getByRole("button", { name: "Restore 1" })).toBeEnabled();
+});
+
+it("does nothing and says so when a menu choice resolves after the thread is gone", async () => {
+  await using screen = await renderPanel();
+  const choices: Array<(choice: string) => void> = [];
+  state.menuShow.mockImplementation(() => new Promise<string>((resolve) => choices.push(resolve)));
+
+  await act(async () => openContextMenu("Alpha"));
+  await vi.waitFor(() => expect(choices).toHaveLength(1));
+  await screen.getByRole("button", { name: "Unarchive" }).first().click();
+  await expect.element(screen.getByText("Alpha", { exact: true })).not.toBeInTheDocument();
+  await act(async () => choices[0]!("delete"));
+
+  expect(state.confirmAndDelete).not.toHaveBeenCalled();
+  await expect
+    .element(screen.getByRole("status"))
+    .toHaveTextContent("That thread changed while the menu was open, so nothing was done.");
+});
+
+it("keeps a selected thread selected when a refresh hides it while another is ticked", async () => {
+  await using screen = await renderPanel();
+
+  await screen.getByRole("checkbox", { name: "Select Alpha" }).click();
+  await act(async () => {
+    state.loading = true;
+    state.hidden = new Set(["alpha"]);
+    notify();
+  });
+  await screen.getByRole("checkbox", { name: "Select Beta" }).click();
+  await act(async () => {
+    state.loading = false;
+    state.hidden = new Set();
+    notify();
+  });
+
+  await expect.element(screen.getByRole("button", { name: "Restore 2" })).toBeEnabled();
+  await expect.element(screen.getByRole("checkbox", { name: "Select Alpha" })).toBeChecked();
+});
+
+it("moves focus to the empty state when the list empties through a loading refresh", async () => {
+  await using screen = await renderPanel();
+  state.threads = state.threads.filter((thread) => thread.id === "gamma");
+  notify();
+
+  await vi.waitFor(() => expect(page.getByText("Beta", { exact: true }).query()).toBeNull());
+  screen.getByRole("checkbox", { name: "Select Gamma" }).element().focus();
+  await act(async () => {
+    state.loading = true;
+    state.threads = [];
+    notify();
+  });
+  await act(async () => {
+    state.loading = false;
+    notify();
+  });
+
+  await expect.poll(() => document.activeElement?.textContent).toBe("No archived threads");
 });

@@ -50,7 +50,9 @@ const rowKey = (row: ArchivedRow) => `${row.thread.environmentId}:${row.thread.i
 type RestoreStatus =
   | { readonly kind: "idle" }
   | { readonly kind: "running"; readonly total: number }
-  | { readonly kind: "done"; readonly restored: number; readonly failed: number };
+  | { readonly kind: "done"; readonly restored: number; readonly failed: number }
+  /** A menu choice was dropped because its thread was no longer available for that action. */
+  | { readonly kind: "stale" };
 
 function projectIdsByEnvironment(
   members: ReadonlyArray<{ readonly environmentId: string; readonly id: ProjectId }>,
@@ -87,6 +89,11 @@ function ArchivedThreadRow(props: {
   /** The panel owns one in-flight guard per thread, shared by this row's actions and the batch. */
   readonly busy: boolean;
   readonly isBusy: () => boolean;
+  /** A running batch owns the selection; the checkbox is locked until it settles. */
+  readonly selectionLocked: boolean;
+  /** Whether this thread is still in the current archive, eligible and not in flight. */
+  readonly canAct: () => boolean;
+  readonly onStaleAction: () => void;
   readonly claim: () => boolean;
   readonly release: () => void;
 }) {
@@ -134,10 +141,13 @@ function ArchivedThreadRow(props: {
         to: "/$environmentId/$threadId",
         params: buildThreadRouteParams(threadRef),
       });
-    } else if (clicked === "unarchive") {
-      await unarchive();
-    } else if (clicked === "delete") {
-      await remove();
+    } else if (clicked === "unarchive" || clicked === "delete") {
+      // The menu may have been open while a batch, another action or a refresh changed the thread.
+      if (!props.canAct()) {
+        props.onStaleAction();
+        return;
+      }
+      await (clicked === "unarchive" ? unarchive() : remove());
     }
   };
 
@@ -155,7 +165,7 @@ function ArchivedThreadRow(props: {
           <Checkbox
             aria-label={t("Select {title}", { title: thread.title })}
             checked={props.selected}
-            disabled={!canOperate || busy}
+            disabled={!canOperate || busy || props.selectionLocked}
             onCheckedChange={(checked) => props.onSelectedChange(checked)}
           />
           <Link
@@ -292,12 +302,21 @@ export function ArchivedThreadsPanel() {
     for (const key of keys) inFlightRef.current.delete(key);
     setBusyKeys(new Set(inFlightRef.current));
   };
+  // Read by menu choices that resolve later, so they judge the thread by what is shown now.
+  const actionableKeysRef = useRef<ReadonlySet<string>>(selectableKeys);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- publishes the latest eligible keys to menu choices that resolve after this render
+  useEffect(() => {
+    actionableKeysRef.current = selectableKeys;
+  });
   const setRowSelected = (key: string, selected: boolean) => {
     setRestoreStatus({ kind: "idle" });
-    const next = new Set(selectedRows.map(rowKey));
-    if (selected) next.add(key);
-    else next.delete(key);
-    setSelectedKeys(next);
+    // Built on the previous keys: a selected row hidden by a partial refresh stays selected.
+    setSelectedKeys((previous) => {
+      const next = new Set(previous);
+      if (selected) next.add(key);
+      else next.delete(key);
+      return next;
+    });
   };
   const restoreSelected = async () => {
     const claimed = new Set(claim(selectedRows.map(rowKey)));
@@ -316,8 +335,11 @@ export function ArchivedThreadsPanel() {
         }),
       );
       const failures = outcomes.filter((outcome) => outcome.failed);
-      // Failed threads stay selected so one click retries exactly them.
-      setSelectedKeys(new Set(failures.map((outcome) => outcome.key)));
+      // Restored threads leave the selection; failed ones stay so one click retries exactly them.
+      const restoredKeys = new Set(
+        outcomes.filter((outcome) => !outcome.failed).map((outcome) => outcome.key),
+      );
+      setSelectedKeys((previous) => new Set([...previous].filter((key) => !restoredKeys.has(key))));
       setRestoreStatus({
         kind: "done",
         restored: outcomes.length - failures.length,
@@ -357,9 +379,11 @@ export function ArchivedThreadsPanel() {
           ]
             .filter((part) => part !== null)
             .join(" ")
-        : selectedRows.length > 0
-          ? tn(selectedRows.length, "{count} thread selected", "{count} threads selected")
-          : "";
+        : restoreStatus.kind === "stale"
+          ? t("That thread changed while the menu was open, so nothing was done.")
+          : selectedRows.length > 0
+            ? tn(selectedRows.length, "{count} thread selected", "{count} threads selected")
+            : "";
   const showEnvironment = new Set(rows.map((row) => row.thread.environmentId)).size > 1;
   const searching = searchedQuery.length > 0;
   const initialLoad = archive.isLoading && rows.length === 0;
@@ -372,6 +396,8 @@ export function ArchivedThreadsPanel() {
       hadRowsRef.current = true;
       return;
     }
+    // A refresh can empty the list for a moment; judge focus only once the result settles.
+    if (initialLoad) return;
     const focusLost = document.activeElement === null || document.activeElement === document.body;
     if (hadRowsRef.current && !initialLoad && focusLost) emptyHeadingRef.current?.focus();
     hadRowsRef.current = false;
@@ -481,6 +507,12 @@ export function ArchivedThreadsPanel() {
                 selected={selectedKeys.has(rowKey(row))}
                 onSelectedChange={(selected) => setRowSelected(rowKey(row), selected)}
                 busy={busyKeys.has(rowKey(row))}
+                selectionLocked={restoring}
+                canAct={() =>
+                  actionableKeysRef.current.has(rowKey(row)) &&
+                  !inFlightRef.current.has(rowKey(row))
+                }
+                onStaleAction={() => setRestoreStatus({ kind: "stale" })}
                 isBusy={() => inFlightRef.current.has(rowKey(row))}
                 claim={() => claim([rowKey(row)]).length > 0}
                 release={() => release([rowKey(row)])}
