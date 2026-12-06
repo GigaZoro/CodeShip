@@ -449,8 +449,8 @@ it("keeps keyboard focus inside the panel when Restore disables itself for a bat
 
   await expect.element(screen.getByRole("button", { name: /Restore/ })).toBeDisabled();
   await expect
-    .poll(() => document.activeElement?.closest("[role=status], [data-archived-panel]") ?? null)
-    .not.toBeNull();
+    .poll(() => document.activeElement)
+    .toBe(screen.getByRole("searchbox", { name: "Search archived threads" }).element());
   await act(async () => release());
 });
 
@@ -465,8 +465,8 @@ it("keeps keyboard focus inside the panel when a revoked grant disables the focu
 
   await expect.element(screen.getByRole("checkbox", { name: "Select Beta" })).toBeDisabled();
   await expect
-    .poll(() => document.activeElement?.closest("[role=status], [data-archived-panel]") ?? null)
-    .not.toBeNull();
+    .poll(() => document.activeElement)
+    .toBe(screen.getByRole("searchbox", { name: "Search archived threads" }).element());
 });
 
 it("selects all visible threads without dropping a selection a refresh is hiding", async () => {

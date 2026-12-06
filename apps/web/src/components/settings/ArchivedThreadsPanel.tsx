@@ -248,7 +248,7 @@ export function ArchivedThreadsPanel() {
   // A dropped menu choice is announced beside the batch status, never in place of it: the batch
   // lock derives from the status, so overwriting a running batch would unlock the selection.
   const [staleNotice, setStaleNotice] = useState(false);
-  const statusRef = useRef<HTMLParagraphElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
   const lastPanelFocusRef = useRef<Element | null>(null);
   const [query, setQuery] = useState("");
   const searchedQuery = useDebouncedValue(query.trim(), SEARCH_DEBOUNCE_MS);
@@ -422,7 +422,8 @@ export function ArchivedThreadsPanel() {
   }, [rows.length, initialLoad]);
 
   // A control that disables itself (Restore when a batch starts, a checkbox when a grant changes)
-  // drops keyboard focus to the body while rows remain; keep it in the panel on the status region.
+  // drops keyboard focus to the body while rows remain; keep it in the panel on the search field,
+  // a visible control that stays enabled while a batch runs.
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- moves DOM focus after the focused control became disabled or unmounted
   useLayoutEffect(() => {
     const onFocusIn = (event: FocusEvent) => {
@@ -449,7 +450,7 @@ export function ArchivedThreadsPanel() {
       (!last.isConnected || isDisabledControl(last));
     if (onDisabledControl || fellToBody) {
       lastPanelFocusRef.current = null;
-      statusRef.current?.focus();
+      searchInputRef.current?.focus();
     }
   });
 
@@ -459,6 +460,7 @@ export function ArchivedThreadsPanel() {
         <SearchIcon aria-hidden />
       </InputGroupAddon>
       <InputGroupInput
+        ref={searchInputRef}
         type="search"
         size="sm"
         aria-label={t("Search archived threads")}
@@ -477,7 +479,7 @@ export function ArchivedThreadsPanel() {
   return (
     <SettingsPageContainer scopeLead={t("Showing archived threads for")}>
       {/* Mounted for the whole page: emptying the list must not drop the announcement with it. */}
-      <p ref={statusRef} role="status" tabIndex={-1} className="sr-only outline-none">
+      <p role="status" className="sr-only">
         {restoreStatusText}
       </p>
       <SettingsSection
