@@ -117,7 +117,7 @@ import {
 } from "./lib/staged-test-cache.ts";
 
 const GiB = 1024 ** 3;
-// The test step's limit grows by this much per selected file: each server chain runs its test files one at a time.
+// A test step's limit grows by this much per selected file: with one slot, a step runs its files one at a time.
 const TEST_FILE_SECONDS = 120;
 // Without an explicit timeout, a test step stops growing here, so a run selecting thousands of files ends.
 // A landing raises it to what its lease has left (CHECK_CHANGED_TEST_STEP_MAX).
@@ -150,6 +150,16 @@ export const argumentBatches = (
     }
   }
   return batches;
+};
+
+const batched = <S>(
+  items: ReadonlyArray<string>,
+  step: (batch: Array<string>, part: string) => S,
+) => {
+  const batches = argumentBatches(items);
+  return batches.map((batch, index) =>
+    step(batch, batches.length > 1 ? ` ${index + 1}/${batches.length}` : ""),
+  );
 };
 
 // A typecheck or test step can take several cores and gigabytes of memory, so
@@ -640,6 +650,20 @@ export interface Step<R> {
   // Replaces the run's timeout for a step whose work grows with its input.
   readonly timeoutSeconds?: number;
 }
+
+// node --test runs each file in its own process, so a batch holds a slot for each file it runs at once.
+export const nodeTestSteps = <R>(
+  files: ReadonlyArray<string>,
+  timeoutSeconds: (files: number) => number,
+  run: (batch: ReadonlyArray<string>) => Step<R>["run"],
+): Array<Step<R>> =>
+  batched(files, (batch, part) => ({
+    name: `node --test (${batch.length} files)${part}`,
+    workers: batch.length,
+    slowTest: true,
+    timeoutSeconds: timeoutSeconds(batch.length),
+    run: run(batch),
+  }));
 
 // Interrupting a step closes its process scopes, killing its process group (or tree on Windows).
 // Under the landing turn the first FAIL or TIMEOUT stops every remaining step; outside it, a
@@ -2806,15 +2830,6 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
       spawnVpIsolated(fs, spawner, platform, args, root, {}, collect),
   });
   const compilerFiles = compilerApps.reduce((count, app) => count + app.names.length, 0);
-  const batched = <S>(
-    items: ReadonlyArray<string>,
-    step: (batch: Array<string>, part: string) => S,
-  ) => {
-    const batches = argumentBatches(items);
-    return batches.map((batch, index) =>
-      step(batch, batches.length > 1 ? ` ${index + 1}/${batches.length}` : ""),
-    );
-  };
 
   const requestUncached = keepProviderEnv
     ? vitestTests
@@ -2986,12 +3001,10 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
           },
         ]
       : []),
-    // node --test runs each file in its own process, so the step holds a slot for each it runs at once.
-    ...batched(nodeTests, (batch, part) => ({
-      name: `node --test (${batch.length} files)${part}`,
-      workers: batch.length,
-      slowTest: true,
-      run: (slots: number, collect: (chunk: string) => void) =>
+    ...nodeTestSteps(
+      nodeTests,
+      (files) => testStepTimeoutSeconds(files, timeoutSeconds, explicitTimeout, testStepMaxSeconds),
+      (batch) => (slots, collect) =>
         spawnVpIsolated(
           fs,
           spawner,
@@ -3011,7 +3024,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
           {},
           collect,
         ),
-    })),
+    ),
     ...batched(
       compilerApps.flatMap((app) => app.pattern),
       (batch, part) => ({

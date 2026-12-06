@@ -56,6 +56,7 @@ import {
   runSpawner,
   runSteps,
   noticingSleep,
+  nodeTestSteps,
   runTestGroups,
   selectTestTempBase,
   SLOW_TEST_MARKER,
@@ -2122,6 +2123,22 @@ describe("check:changed", () => {
     assert.strictEqual(testStepTimeoutSeconds(5000, 900, false), 3600);
     assert.strictEqual(testStepTimeoutSeconds(5000, 600, true), 600);
     assert.strictEqual(testStepTimeoutSeconds(5000, 900, false, 9000), 9000);
+  });
+
+  it("gives each node --test batch the test step's time limit for its file count", () => {
+    const files = Array.from(
+      { length: 36 },
+      (_, index) => `.github/scripts/case-${index}.test.cjs`,
+    );
+    const steps = nodeTestSteps(
+      files,
+      (count) => testStepTimeoutSeconds(count, 900, false),
+      () => () => Effect.never,
+    );
+    assert.deepStrictEqual(
+      steps.map(({ name, workers, timeoutSeconds }) => ({ name, workers, timeoutSeconds })),
+      [{ name: "node --test (36 files)", workers: 36, timeoutSeconds: 3600 }],
+    );
   });
 
   it("splits a path list into steps whose arguments fit a Windows command line", () => {
