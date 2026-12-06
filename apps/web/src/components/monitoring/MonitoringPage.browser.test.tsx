@@ -326,7 +326,9 @@ it("keeps the environment notices live region mounted from loading to the loaded
     release = resolve;
   });
   using _monitoring = seedMonitoring(undefined, () => answered);
-  // A period no other test opens, so no overview cached by an earlier test skips loading.
+  // The overview stays cached for the whole file by its period's days and end. A day later than
+  // every other test's clock gives this test a period of its own, still holding the seeded day.
+  vi.setSystemTime(NOW + 24 * 60 * 60 * 1000);
   await using _app = await openApp("/monitoring?days=90");
   const skeletons = await vi.waitFor(
     () => {
