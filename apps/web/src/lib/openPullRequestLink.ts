@@ -4,7 +4,7 @@ import { parsePullRequestAnchor } from "@t3tools/shared/pullRequestAnchor";
 import type { EnvironmentId, ScopedThreadRef } from "@t3tools/contracts";
 
 import { useAtomValue } from "@effect/atom-react";
-import { useNavigate } from "@tanstack/react-router";
+import { useNavigate, useRouter } from "@tanstack/react-router";
 import { type MouseEvent } from "react";
 
 import {
@@ -87,6 +87,7 @@ export function useOpenChangeRequestLink(
   onCommitUnavailable?: () => void,
 ) => boolean {
   const navigate = useNavigate();
+  const router = useRouter();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const openInApp = useClientSettings((settings) => settings.pullRequestLinksOpenInApp);
   const ignoreWhitespace = useClientSettings((settings) => settings.diffIgnoreWhitespace);
@@ -132,18 +133,25 @@ export function useOpenChangeRequestLink(
         });
         // The pull request list keeps its selection in the URL; the Issues page's panel does not.
         if (resolvedPanelRef === PULL_REQUESTS_PANEL_REF) {
-          void navigate({
-            // This panel ref is the Pull requests page, so its own search is the one to keep.
-            from: "/pull-requests",
-            to: "/pull-requests",
-            search: (previous) => ({
-              ...previous,
-              involvement: previous.involvement ?? "all",
-              state: previous.state ?? "all",
-              ...pullRequestsSearch,
-            }),
-            replace: true,
-          });
+          // Workflows also opens this panel ref; its search belongs to Workflows, not the PR list.
+          if (router.state.location.pathname === "/pull-requests") {
+            void navigate({
+              from: "/pull-requests",
+              to: "/pull-requests",
+              search: (previous) => ({
+                ...previous,
+                involvement: previous.involvement ?? "all",
+                state: previous.state ?? "all",
+                ...pullRequestsSearch,
+              }),
+              replace: true,
+            });
+          } else {
+            void navigate({
+              to: "/pull-requests",
+              search: { involvement: "all", state: "all", ...pullRequestsSearch },
+            });
+          }
         }
         return true;
       }
