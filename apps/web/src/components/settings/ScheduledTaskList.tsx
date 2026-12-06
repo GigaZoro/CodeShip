@@ -5,7 +5,7 @@ import {
 } from "@t3tools/client-runtime/connection";
 import { AsyncResult } from "effect/reactivity";
 import { PlusIcon } from "lucide-react";
-import { Fragment, useContext } from "react";
+import { useContext } from "react";
 import type { EnvironmentId, ScheduledTaskId } from "@t3tools/contracts";
 import { resolveEnvironmentMachineKind } from "@t3tools/contracts";
 
@@ -33,14 +33,13 @@ import { SettingsGroup } from "./SettingsGroup";
 import { settingsScopeEnvironmentLabel } from "./settingsScopeAxis";
 import { matchesScheduledTaskScope } from "./scheduledTasksSettings.logic";
 import { hasScheduledTaskGroups, ScheduledTaskGroupSections } from "./ScheduledTaskGroups";
-import { Skeleton } from "../ui/skeleton";
 import { Button } from "../ui/button";
 import { SettingsRow, SettingsSection } from "./settingsLayout";
 import {
-  ScheduledTaskRow,
-  SharedScheduledTaskRow,
+  ScheduledTasksTable,
+  ScheduledTasksTableSkeleton,
   type ScheduledTaskActions,
-} from "./ScheduledTaskRows";
+} from "./ScheduledTasksTable";
 
 export const scheduledTasksListAtom = environmentAtomList(
   "web-scheduled-tasks-list",
@@ -73,12 +72,6 @@ function FailingTaskPreset({
 
 function tasksForAttention(item: ScheduledTaskListItem) {
   return scheduledTaskListItemCopies(item).map(({ task }) => task);
-}
-
-function itemKeyForAttention(item: ScheduledTaskListItem) {
-  return item.kind === "shared"
-    ? `shared:${item.group.primary.task.id}`
-    : `local:${item.environmentId}:${item.task.id}`;
 }
 
 export function ScheduledTaskList({
@@ -190,19 +183,11 @@ export function ScheduledTaskList({
   const grouped = savedFolders.length > 0 || hasScheduledTaskGroups(listItems);
   // Each row names its machine, so one list in attention order keeps every row comparable.
   const listedItems = failingOnly ? failingItems : grouped ? [] : sortedItems;
-  const renderItem = (item: ScheduledTaskListItem) =>
-    item.kind === "shared" ? (
-      <SharedScheduledTaskRow group={item.group} actions={actions} />
-    ) : (
-      <ScheduledTaskRow
-        environmentId={item.environmentId}
-        task={item.task}
-        timeZone={
-          states.find((state) => state.environment.environmentId === item.environmentId)?.timeZone
-        }
-        actions={actions}
-      />
-    );
+  const timeZoneOf = (id: EnvironmentId) =>
+    states.find((state) => state.environment.environmentId === id)?.timeZone;
+  const renderItems = (items: ReadonlyArray<ScheduledTaskListItem>, label: string) => (
+    <ScheduledTasksTable items={items} label={label} timeZoneOf={timeZoneOf} actions={actions} />
+  );
 
   return (
     <SettingsGroup>
@@ -211,9 +196,7 @@ export function ScheduledTaskList({
         pressed={failingOnly}
         onChange={setFailingOnly}
       />
-      {listedItems.map((item) => (
-        <Fragment key={itemKeyForAttention(item)}>{renderItem(item)}</Fragment>
-      ))}
+      {listedItems.length > 0 ? renderItems(listedItems, t("Scheduled tasks")) : null}
       {/* Only once every machine answered: one still loading or failing may hold a failing task. */}
       {failingOnly &&
       failingItems.length === 0 &&
@@ -225,7 +208,7 @@ export function ScheduledTaskList({
         <ScheduledTaskGroupSections
           items={sortedItems}
           savedFolders={savedFolders}
-          renderItem={renderItem}
+          renderItems={renderItems}
         />
       ) : null}
       {taskId && linkedState?.tasks && linkedState.error === null && !linkedTask ? (
@@ -237,7 +220,7 @@ export function ScheduledTaskList({
           role="status"
         />
       ) : null}
-      {placeholder ? <ScheduledTaskRowsSkeleton /> : null}
+      {placeholder ? <ScheduledTasksTableSkeleton /> : null}
       {/* Only once every machine answered: one still loading or failing may hold tasks. */}
       {!failingOnly &&
       populated.length === 0 &&
@@ -400,7 +383,18 @@ export function ScheduledTaskEnvironmentSection({
     environmentId: environment.environmentId,
     task,
   }));
+  const failingItems = listItems.filter(
+    (item) => item.kind === "local" && isFailingScheduledTask(item.task),
+  );
   const grouped = savedFolders.length > 0 || hasScheduledTaskGroups(listItems);
+  const renderItems = (items: ReadonlyArray<ScheduledTaskListItem>, label: string) => (
+    <ScheduledTasksTable
+      items={items}
+      label={label}
+      timeZoneOf={() => tasksQuery.data?.timeZone}
+      actions={actions}
+    />
+  );
   return (
     <SettingsSection
       title={environment.label}
@@ -459,27 +453,11 @@ export function ScheduledTaskEnvironmentSection({
             <ScheduledTaskGroupSections
               items={listItems}
               savedFolders={savedFolders}
-              renderItem={(item) =>
-                item.kind === "local" ? (
-                  <ScheduledTaskRow
-                    environmentId={item.environmentId}
-                    task={item.task}
-                    actions={actions}
-                  />
-                ) : null
-              }
+              renderItems={renderItems}
             />
-          ) : (
-            (failingOnly ? failingTasks : sortedTasks).map((task) => (
-              <ScheduledTaskRow
-                key={task.id}
-                environmentId={environment.environmentId}
-                task={task}
-                timeZone={tasksQuery.data?.timeZone}
-                actions={actions}
-              />
-            ))
-          )}
+          ) : (failingOnly ? failingTasks : sortedTasks).length > 0 ? (
+            renderItems(failingOnly ? failingItems : listItems, t("Scheduled tasks"))
+          ) : null}
           {failingOnly && failingTasks.length === 0 ? (
             <SettingsRow title={t("No failing scheduled tasks")} />
           ) : null}
@@ -489,35 +467,5 @@ export function ScheduledTaskEnvironmentSection({
         </>
       )}
     </SettingsSection>
-  );
-}
-
-const SKELETON_ROWS = [0, 1] as const;
-
-function ScheduledTaskRowsSkeleton() {
-  return (
-    <div
-      role="status"
-      aria-label={t("Loading scheduled tasks…")}
-      className="divide-y divide-border/50"
-    >
-      {SKELETON_ROWS.map((row) => (
-        <div
-          key={row}
-          aria-hidden
-          className="flex items-center justify-between gap-3 px-3 py-3 sm:px-4"
-        >
-          <div className="min-w-0 flex-1 space-y-2">
-            <Skeleton shape="pill" className="h-4 w-40" />
-            <Skeleton shape="pill" className="h-3 w-full max-w-sm" />
-            <Skeleton shape="pill" className="h-3 w-48" />
-          </div>
-          <div className="flex shrink-0 items-center gap-2">
-            <Skeleton shape="pill" className="h-5 w-9" />
-            <Skeleton className="size-7" />
-          </div>
-        </div>
-      ))}
-    </div>
   );
 }

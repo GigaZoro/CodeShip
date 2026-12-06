@@ -1,3 +1,7 @@
+import { CirclePlayIcon, PauseIcon } from "lucide-react";
+import { cn } from "../../lib/utils";
+import { Skeleton } from "../ui/skeleton";
+import { scheduledTaskRowStatus, type ScheduledTaskRowStatus } from "./scheduledTasksTable.logic";
 import { useAtomValue } from "@effect/atom-react";
 import {
   ArrowRightLeftIcon,
@@ -31,7 +35,7 @@ import {
   type AtomCommandResult,
 } from "@t3tools/client-runtime/state/runtime";
 
-import { getFormattingLocale, t, tn, tx } from "~/i18n";
+import { getFormattingLocale, t, tn } from "~/i18n";
 import { useClientSettings } from "../../hooks/useSettings";
 import { requestConfirmDialog } from "../../confirmDialog";
 import { Link, useNavigate } from "@tanstack/react-router";
@@ -41,7 +45,7 @@ import {
   supportsScheduledTaskPlacement,
   useSetScheduledTaskPlacement,
 } from "../../hooks/useSetScheduledTaskPlacement";
-import { useEnvironment, useEnvironments } from "../../state/environments";
+import { useEnvironments } from "../../state/environments";
 import { useQuietThreadShell } from "../../state/entities";
 import { buildThreadRouteParams } from "../../threadRoutes";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
@@ -68,7 +72,6 @@ import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { isThreadFolderMenuAction } from "../threadActionMenu.logic";
-import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
 import { readEnvironmentScope } from "~/state/session";
 import { useSettingsScope } from "./SettingsScopeContext";
@@ -101,9 +104,7 @@ import {
   DialogPopup,
   DialogTitle,
 } from "../ui/dialog";
-import { Switch } from "../ui/switch";
 import { stackedThreadToast, toastManager } from "../ui/toast";
-import { SettingsRow } from "./settingsLayout";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import {
   RunError,
@@ -132,29 +133,6 @@ function deliveryOutcomeVariant(outcome: string) {
   }
   if (outcome === "dispatch_failed" || outcome === "rejected_signature") return "error";
   return "outline";
-}
-
-/** Where a task runs: its machine, then the project its threads start in. */
-function ScheduledTaskPlace({
-  environmentId,
-  projectId,
-}: {
-  readonly environmentId: EnvironmentId;
-  readonly projectId: ProjectId;
-}) {
-  const { environments } = useEnvironments();
-  const environment = environments.find((entry) => entry.environmentId === environmentId);
-  return (
-    <span className="inline-flex min-w-0 max-w-full items-center gap-2">
-      <TaskMachineLabel
-        kind={resolveEnvironmentMachineKind(environment?.serverConfig ?? null)}
-        label={
-          environment ? settingsScopeEnvironmentLabel(environment, environments) : environmentId
-        }
-      />
-      <ScheduledTaskProject environmentId={environmentId} projectId={projectId} />
-    </span>
-  );
 }
 
 /** The task's project, named as the "Showing tasks for" picker names it. */
@@ -536,7 +514,248 @@ function ScheduledTaskFolderMenu({ target }: { readonly target: ScheduledTaskLis
   );
 }
 
-export function ScheduledTaskRow({
+const COLUMNS = [
+  { id: "status", width: "w-28" },
+  { id: "task", width: "w-auto" },
+  { id: "machines", width: "w-44" },
+  { id: "schedule", width: "w-52" },
+  { id: "result", width: "w-56" },
+  { id: "actions", width: "w-40" },
+] as const;
+
+/** Fixed widths keep columns still while data loads, and across the tables of grouped folders. */
+function TableColumns() {
+  return (
+    <colgroup>
+      {COLUMNS.map((column) => (
+        <col key={column.id} className={column.width} />
+      ))}
+    </colgroup>
+  );
+}
+
+const CELL = "px-3 py-3 align-top";
+
+const STATUS_BADGE: Record<
+  ScheduledTaskRowStatus,
+  { readonly variant: "error" | "info" | "outline" | "success"; readonly label: () => string }
+> = {
+  failing: { variant: "error", label: () => t("Failing") },
+  running: { variant: "info", label: () => t("Running") },
+  paused: { variant: "outline", label: () => t("Paused") },
+  active: { variant: "success", label: () => t("Active") },
+};
+
+function TaskStatusBadge({ status }: { readonly status: ScheduledTaskRowStatus }) {
+  const { variant, label } = STATUS_BADGE[status];
+  return <Badge variant={variant}>{label()}</Badge>;
+}
+
+/** A machine as a badge. Its name stays in the text, so the badge is not colour alone. */
+function MachineBadge({ environmentId }: { readonly environmentId: EnvironmentId }) {
+  const { environments } = useEnvironments();
+  const environment = environments.find((entry) => entry.environmentId === environmentId);
+  return (
+    <Badge variant="outline" className="max-w-full">
+      <TaskMachineLabel
+        kind={resolveEnvironmentMachineKind(environment?.serverConfig ?? null)}
+        label={
+          environment ? settingsScopeEnvironmentLabel(environment, environments) : environmentId
+        }
+      />
+    </Badge>
+  );
+}
+
+function TaskNameCell({ task, children }: { readonly task: ScheduledTask; children?: ReactNode }) {
+  const folder = task.group?.trim() ?? "";
+  return (
+    <th scope="row" className={cn(CELL, "min-w-0 text-left font-normal")}>
+      <div className="break-words font-medium text-foreground">{task.title}</div>
+      <div className="line-clamp-2 break-words text-xs text-muted-foreground">
+        {scheduledTaskPreview(task)}
+      </div>
+      {folder !== "" ? (
+        <div className="mt-1 flex min-w-0 items-center gap-1 text-xs text-muted-foreground">
+          <FolderIcon aria-hidden className="size-3 shrink-0" />
+          <span className="sr-only">{t("Folder: {value}", { value: folder })}</span>
+          <span aria-hidden className="truncate">
+            {folder}
+          </span>
+        </div>
+      ) : null}
+      {children}
+    </th>
+  );
+}
+
+function NotRunYet() {
+  return <span className="text-xs text-muted-foreground">{t("Not run yet")}</span>;
+}
+
+/** What a copy's last run left behind: how it ended, when, and why a run was held or skipped. */
+function LastResult({
+  environmentId,
+  task,
+  decision,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly task: ScheduledTask;
+  readonly decision?: string | null;
+}) {
+  const quiet =
+    task.lastRunStatus === "never" &&
+    !task.lastRunAt &&
+    !task.lastRunError &&
+    !decision &&
+    task.failingCheck == null;
+  if (quiet) return <NotRunYet />;
+  return (
+    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+      <RunStatusBadge task={task} />
+      <TaskFailureRatio task={task} />
+      <TaskLastRun environmentId={environmentId} task={task} />
+      <TaskNoWorkSkip task={task} />
+      <TaskFailingCheck task={task} />
+      {decision ? <span>{decision}</span> : null}
+      {task.lastRunError ? <RunError error={task.lastRunError} /> : null}
+    </div>
+  );
+}
+
+interface RunTarget {
+  readonly environmentId: EnvironmentId;
+  readonly task: ScheduledTask;
+  readonly label: string;
+}
+
+/**
+ * Run now, Pause or Resume and History are one click; everything else stays in the menu.
+ * Each name carries the task title, so a screen reader can tell the rows' buttons apart.
+ */
+function TaskRowActions({
+  task,
+  environmentId,
+  everyMachine,
+  canOperate,
+  commands,
+  runTargets,
+  history,
+  menu,
+  dialogs,
+}: {
+  readonly task: ScheduledTask;
+  readonly environmentId: EnvironmentId;
+  readonly everyMachine: boolean;
+  readonly canOperate: boolean;
+  readonly commands: ReturnType<typeof useScheduledTaskCommands>;
+  readonly runTargets: ReadonlyArray<RunTarget>;
+  /** Null when no machine keeps run history; `environmentIds` limits a shared task's history. */
+  readonly history: { readonly environmentIds?: ReadonlyArray<EnvironmentId> } | null;
+  readonly menu: ReactNode;
+  readonly dialogs?: ReactNode;
+}) {
+  const [runsOpen, setRunsOpen] = useState(false);
+  const disabled = commands.busy || !canOperate;
+  const runLabel = t("Run {name} now", { name: task.title });
+  const toggleLabel = task.enabled
+    ? everyMachine
+      ? t("Pause {name} on every machine", { name: task.title })
+      : t("Pause {name}", { name: task.title })
+    : everyMachine
+      ? t("Resume {name} on every machine", { name: task.title })
+      : t("Resume {name}", { name: task.title });
+  const historyLabel = t("Run history for {name}", { name: task.title });
+  return (
+    <div className="flex items-center gap-0.5">
+      {runTargets.length === 1 ? (
+        <Button
+          size="icon-sm"
+          variant="ghost"
+          disabled={disabled}
+          aria-label={runLabel}
+          title={runLabel}
+          onClick={() => void commands.runNow(runTargets[0]!.environmentId, runTargets[0]!.task)}
+        >
+          <PlayIcon className="size-4" />
+        </Button>
+      ) : runTargets.length > 1 ? (
+        <Menu>
+          <MenuTrigger
+            render={
+              <Button
+                size="icon-sm"
+                variant="ghost"
+                disabled={disabled}
+                aria-label={runLabel}
+                title={runLabel}
+              />
+            }
+          >
+            <PlayIcon className="size-4" />
+          </MenuTrigger>
+          <MenuPopup align="end">
+            {runTargets.map((target) => (
+              <MenuItem
+                key={target.environmentId}
+                onClick={() => void commands.runNow(target.environmentId, target.task)}
+              >
+                {t("Run on {machine}", { machine: target.label })}
+              </MenuItem>
+            ))}
+          </MenuPopup>
+        </Menu>
+      ) : null}
+      <Button
+        size="icon-sm"
+        variant="ghost"
+        disabled={disabled}
+        aria-label={toggleLabel}
+        title={toggleLabel}
+        onClick={() => void commands.toggleEnabled(environmentId, task)}
+      >
+        {task.enabled ? <PauseIcon className="size-4" /> : <CirclePlayIcon className="size-4" />}
+      </Button>
+      {history ? (
+        <Button
+          size="icon-sm"
+          variant="ghost"
+          aria-label={historyLabel}
+          title={historyLabel}
+          onClick={() => setRunsOpen(true)}
+        >
+          <HistoryIcon className="size-4" />
+        </Button>
+      ) : null}
+      <Menu>
+        <MenuTrigger
+          render={
+            <Button
+              size="icon-sm"
+              variant="ghost"
+              disabled={disabled}
+              aria-label={t("Actions for {name}", { name: task.title })}
+            />
+          }
+        >
+          <MoreHorizontalIcon className="size-4" />
+        </MenuTrigger>
+        <MenuPopup align="end">{menu}</MenuPopup>
+      </Menu>
+      {runsOpen && history ? (
+        <ScheduledTaskRunsDialog
+          environmentId={environmentId}
+          {...(history.environmentIds ? { environmentIds: history.environmentIds } : {})}
+          task={task}
+          onClose={() => setRunsOpen(false)}
+        />
+      ) : null}
+      {dialogs}
+    </div>
+  );
+}
+
+function LocalTaskRow({
   environmentId,
   task,
   timeZone,
@@ -553,13 +772,11 @@ export function ScheduledTaskRow({
   const { environments } = useEnvironments();
   const timestampFormat = useClientSettings((settings) => settings.timestampFormat);
   const commands = useScheduledTaskCommands();
-  const busy = commands.busy;
   const [deliveriesOpen, setDeliveriesOpen] = useState(false);
-  const [runsOpen, setRunsOpen] = useState(false);
   const isWebhook = task.schedule.type === "webhook";
-  const environment = environments.find((entry) => entry.environmentId === environmentId);
   const offersRunHistory =
-    environment?.serverConfig?.environment.capabilities.scheduledTaskRunHistory === true;
+    environments.find((entry) => entry.environmentId === environmentId)?.serverConfig?.environment
+      .capabilities.scheduledTaskRunHistory === true;
   const setPlacement = useSetScheduledTaskPlacement();
   const sharedHolders = useAtomValue(
     sharedScheduledTaskSnapshotsAtom(
@@ -582,56 +799,55 @@ export function ScheduledTaskRow({
     return entry ? settingsScopeEnvironmentLabel(entry, environments) : id;
   };
   return (
-    <SettingsRow
-      title={task.title}
-      description={<span className="line-clamp-2">{scheduledTaskPreview(task)}</span>}
-      status={
-        <div className="flex flex-wrap items-center gap-2">
-          <ScheduledTaskPlace environmentId={environmentId} projectId={task.projectId} />
-          <span>
-            {tx("{schedule} · {status}", {
-              schedule: scheduleLabel(task.schedule, timestampFormat, timeZone, task.nextRunAt),
-              status: <TaskNextRun task={task} />,
-            })}
-          </span>
-          <RunStatusBadge task={task} />
-          <TaskFailureRatio task={task} />
-          <TaskLastRun environmentId={environmentId} task={task} />
-          <TaskNoWorkSkip task={task} />
-          <TaskFailingCheck task={task} />
-          {task.threadId !== null && scheduledTaskThreadMode(task) !== "new_thread" ? (
+    <tr className="border-t border-border/50 first:border-t-0">
+      <td className={CELL}>
+        <TaskStatusBadge status={scheduledTaskRowStatus([task])} />
+      </td>
+      <TaskNameCell task={task}>
+        {task.threadId !== null && scheduledTaskThreadMode(task) !== "new_thread" ? (
+          <div className="mt-1 text-xs text-muted-foreground">
             <ScheduledTaskThreadLink environmentId={environmentId} threadId={task.threadId} />
-          ) : null}
+          </div>
+        ) : null}
+      </TaskNameCell>
+      <td className={CELL}>
+        <div className="flex flex-col items-start gap-1.5 text-xs">
+          <MachineBadge environmentId={environmentId} />
+          <ScheduledTaskProject environmentId={environmentId} projectId={task.projectId} />
           {task.shared ? <SharedTaskStatus environmentId={environmentId} task={task} /> : null}
-          {task.lastRunError ? <RunError error={task.lastRunError} /> : null}
         </div>
-      }
-      control={
-        <div className="flex items-center gap-2">
-          <Switch
-            checked={task.enabled}
-            disabled={busy || !canOperate}
-            aria-label={
-              task.shared
-                ? t("Enable {name} on every machine", { name: task.title })
-                : t("Enable {name}", { name: task.title })
-            }
-            onCheckedChange={() => void commands.toggleEnabled(environmentId, task)}
-          />
-          <Menu>
-            <MenuTrigger
-              render={
-                <Button
-                  size="icon-sm"
-                  variant="ghost"
-                  disabled={busy || !canOperate}
-                  aria-label={t("Actions for {name}", { name: task.title })}
-                />
-              }
-            >
-              <MoreHorizontalIcon className="size-4" />
-            </MenuTrigger>
-            <MenuPopup align="end">
+      </td>
+      <td className={cn(CELL, "text-xs")}>
+        <div className="text-foreground">
+          {scheduleLabel(task.schedule, timestampFormat, timeZone, task.nextRunAt)}
+        </div>
+        <div className="text-muted-foreground">
+          <TaskNextRun task={task} />
+        </div>
+      </td>
+      <td className={CELL}>
+        <LastResult environmentId={environmentId} task={task} />
+      </td>
+      <td className={CELL}>
+        <TaskRowActions
+          task={task}
+          environmentId={environmentId}
+          everyMachine={false}
+          canOperate={canOperate}
+          commands={commands}
+          runTargets={isWebhook ? [] : [{ environmentId, task, label: labelOf(environmentId) }]}
+          history={offersRunHistory ? {} : null}
+          dialogs={
+            deliveriesOpen ? (
+              <WebhookDeliveriesDialog
+                environmentId={environmentId}
+                task={task}
+                onClose={() => setDeliveriesOpen(false)}
+              />
+            ) : null
+          }
+          menu={
+            <>
               <MenuItem onClick={() => actions.onEdit(environmentId, task)}>
                 <PencilIcon />
                 {t("Edit")}
@@ -653,17 +869,6 @@ export function ScheduledTaskRow({
                 <MenuItem onClick={() => setDeliveriesOpen(true)}>
                   <InboxIcon />
                   {t("Deliveries")}
-                </MenuItem>
-              ) : (
-                <MenuItem onClick={() => void commands.runNow(environmentId, task)}>
-                  <PlayIcon />
-                  {t("Run now")}
-                </MenuItem>
-              )}
-              {offersRunHistory ? (
-                <MenuItem onClick={() => setRunsOpen(true)}>
-                  <HistoryIcon />
-                  {t("Run history")}
                 </MenuItem>
               ) : null}
               {supportsScheduledTaskPlacement(task) ? (
@@ -694,63 +899,11 @@ export function ScheduledTaskRow({
                 <Trash2Icon />
                 {task.shared ? t("Delete on every machine") : t("Delete")}
               </MenuItem>
-            </MenuPopup>
-          </Menu>
-          {runsOpen ? (
-            <ScheduledTaskRunsDialog
-              environmentId={environmentId}
-              task={task}
-              onClose={() => setRunsOpen(false)}
-            />
-          ) : null}
-          {deliveriesOpen ? (
-            <WebhookDeliveriesDialog
-              environmentId={environmentId}
-              task={task}
-              onClose={() => setDeliveriesOpen(false)}
-            />
-          ) : null}
-        </div>
-      }
-    />
-  );
-}
-
-/** One machine's copy of a shared task: when it runs there, how its last run went, and why not. */
-function SharedTaskCopyLine({
-  view,
-  environmentId,
-  task,
-}: {
-  readonly view: SharedTaskView;
-  readonly environmentId: EnvironmentId;
-  readonly task: ScheduledTask;
-}) {
-  const environment = useEnvironment(environmentId);
-  const decision = lastOneMachineDecisionLabel(view, environmentId, task);
-  return (
-    <li className="flex flex-wrap items-center gap-x-2 gap-y-1">
-      <EnvironmentMachineIcon
-        aria-hidden
-        kind={resolveEnvironmentMachineKind(environment?.serverConfig ?? null)}
-        className="size-3.5 shrink-0"
-      />
-      <span className="font-medium text-foreground">{view.labelOf(environmentId)}</span>
-      <ScheduledTaskProject environmentId={environmentId} projectId={task.projectId} />
-      <span>
-        <TaskNextRun task={task} />
-      </span>
-      <RunStatusBadge task={task} />
-      <TaskFailureRatio task={task} />
-      <TaskLastRun environmentId={environmentId} task={task} />
-      <TaskNoWorkSkip task={task} />
-      <TaskFailingCheck task={task} />
-      {decision ? <span>{decision}</span> : null}
-      {task.lastRunError ? <RunError error={task.lastRunError} /> : null}
-      <TaskWarnings
-        warnings={[...copyWarnings(view, environmentId, task), ...view.syncWarnings(environmentId)]}
-      />
-    </li>
+            </>
+          }
+        />
+      </td>
+    </tr>
   );
 }
 
@@ -758,7 +911,7 @@ function SharedTaskCopyLine({
  * A shared task once, however many machines hold it. Edits, pausing and deleting go to the
  * newest copy and reach the others by sync; running and history are per machine.
  */
-export function SharedScheduledTaskRow({
+function SharedTaskTableRow({
   group,
   actions,
 }: {
@@ -772,9 +925,7 @@ export function SharedScheduledTaskRow({
   const { environments } = useEnvironments();
   const view = useSharedTaskView(task);
   const commands = useScheduledTaskCommands();
-  const busy = commands.busy;
   const setPlacement = useSetScheduledTaskPlacement();
-  const [runsOpen, setRunsOpen] = useState(false);
   const rank = (id: EnvironmentId) => {
     const index = view.order.indexOf(id);
     return index < 0 ? view.order.length : index;
@@ -792,79 +943,90 @@ export function SharedScheduledTaskRow({
       : [],
   );
   const placeable = copies.filter((copy) => supportsScheduledTaskPlacement(copy.task));
+  const warnings = [
+    ...new Set([
+      ...view.linkWarnings,
+      ...copies.flatMap((copy) => copyWarnings(view, copy.environmentId, copy.task)),
+      ...view.syncWarnings(),
+    ]),
+  ];
+  const named = copies.length > 1;
+  const machineName = (id: EnvironmentId) => (
+    <span className="font-medium text-foreground">{view.labelOf(id)}: </span>
+  );
   return (
-    <SettingsRow
-      title={task.title}
-      description={<span className="line-clamp-2">{scheduledTaskPreview(task)}</span>}
-      status={
-        <div className="space-y-1.5">
-          <div className="flex flex-wrap items-center gap-2">
-            <span>
-              {task.enabled
-                ? scheduleLabel(task.schedule)
-                : t("{schedule} · paused", { schedule: scheduleLabel(task.schedule) })}
-            </span>
-            <SharedTaskBadge
-              view={view}
-              warn={
-                view.linkWarnings.length > 0 ||
-                view.notSyncedIds.length > 0 ||
-                copies.some((copy) => copyWarnings(view, copy.environmentId, copy.task).length > 0)
-              }
-            />
-          </div>
-          <ul aria-label={t("Machines")} className="space-y-1">
+    <tr className="border-t border-border/50 first:border-t-0">
+      <td className={CELL}>
+        <TaskStatusBadge status={scheduledTaskRowStatus(copies.map((copy) => copy.task))} />
+      </td>
+      <TaskNameCell task={task} />
+      <td className={CELL}>
+        <div className="flex flex-col items-start gap-1.5 text-xs">
+          <ul aria-label={t("Machines")} className="flex max-w-full flex-wrap gap-1">
             {copies.map((copy) => (
-              <SharedTaskCopyLine
-                key={copy.environmentId}
-                view={view}
-                environmentId={copy.environmentId}
-                task={copy.task}
-              />
+              <li key={copy.environmentId} className="min-w-0 max-w-full">
+                <MachineBadge environmentId={copy.environmentId} />
+              </li>
             ))}
             {unsynced.map((id) => (
-              <li key={id} className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                <span className="font-medium text-foreground">{view.labelOf(id)}</span>
-                <span>{t("Not synced yet")}</span>
-                <TaskWarnings warnings={view.syncWarnings(id)} />
+              <li key={id} className="min-w-0 max-w-full">
+                <Badge variant="warning" className="max-w-full">
+                  <span className="truncate">
+                    {t("{machine} · Not synced yet", { machine: view.labelOf(id) })}
+                  </span>
+                </Badge>
               </li>
             ))}
           </ul>
-          <TaskWarnings
-            warnings={[
-              ...view.linkWarnings,
-              ...view.notSyncedIds
-                .filter(
-                  (id) =>
-                    !unsynced.includes(id) && !copies.some((copy) => copy.environmentId === id),
-                )
-                .flatMap((id) => view.syncWarnings(id)),
-            ]}
-          />
+          <ScheduledTaskProject environmentId={environmentId} projectId={task.projectId} />
+          <SharedTaskBadge view={view} warn={warnings.length > 0} />
+          <TaskWarnings warnings={warnings} />
         </div>
-      }
-      control={
-        <div className="flex items-center gap-2">
-          <Switch
-            checked={task.enabled}
-            disabled={busy || !canOperate}
-            aria-label={t("Enable {name} on every machine", { name: task.title })}
-            onCheckedChange={() => void commands.toggleEnabled(environmentId, task)}
-          />
-          <Menu>
-            <MenuTrigger
-              render={
-                <Button
-                  size="icon-sm"
-                  variant="ghost"
-                  disabled={busy || !canOperate}
-                  aria-label={t("Actions for {name}", { name: task.title })}
-                />
-              }
-            >
-              <MoreHorizontalIcon className="size-4" />
-            </MenuTrigger>
-            <MenuPopup align="end">
+      </td>
+      <td className={cn(CELL, "text-xs")}>
+        <div className="text-foreground">
+          {task.enabled
+            ? scheduleLabel(task.schedule)
+            : t("{schedule} · paused", { schedule: scheduleLabel(task.schedule) })}
+        </div>
+        <ul className="space-y-0.5 text-muted-foreground">
+          {copies.map((copy) => (
+            <li key={copy.environmentId}>
+              {named ? machineName(copy.environmentId) : null}
+              <TaskNextRun task={copy.task} />
+            </li>
+          ))}
+        </ul>
+      </td>
+      <td className={CELL}>
+        <ul className="space-y-2">
+          {copies.map((copy) => (
+            <li key={copy.environmentId} className="text-xs">
+              {named ? machineName(copy.environmentId) : null}
+              <LastResult
+                environmentId={copy.environmentId}
+                task={copy.task}
+                decision={lastOneMachineDecisionLabel(view, copy.environmentId, copy.task)}
+              />
+            </li>
+          ))}
+        </ul>
+      </td>
+      <td className={CELL}>
+        <TaskRowActions
+          task={task}
+          environmentId={environmentId}
+          everyMachine
+          canOperate={canOperate}
+          commands={commands}
+          runTargets={copies.map((copy) => ({
+            environmentId: copy.environmentId,
+            task: copy.task,
+            label: view.labelOf(copy.environmentId),
+          }))}
+          history={historyIds.length > 0 ? { environmentIds: historyIds } : null}
+          menu={
+            <>
               <MenuItem onClick={() => actions.onEdit(environmentId, task)}>
                 <PencilIcon />
                 {t("Edit")}
@@ -876,35 +1038,6 @@ export function SharedScheduledTaskRow({
                 </MenuItem>
               ) : null}
               <ScheduledTaskFolderMenu target={{ kind: "shared", group }} />
-              {copies.length === 1 ? (
-                <MenuItem onClick={() => void commands.runNow(environmentId, task)}>
-                  <PlayIcon />
-                  {t("Run now")}
-                </MenuItem>
-              ) : (
-                <MenuSub>
-                  <MenuSubTrigger>
-                    <PlayIcon />
-                    {t("Run now on")}
-                  </MenuSubTrigger>
-                  <MenuSubPopup>
-                    {copies.map((copy) => (
-                      <MenuItem
-                        key={copy.environmentId}
-                        onClick={() => void commands.runNow(copy.environmentId, copy.task)}
-                      >
-                        {view.labelOf(copy.environmentId)}
-                      </MenuItem>
-                    ))}
-                  </MenuSubPopup>
-                </MenuSub>
-              )}
-              {historyIds.length > 0 ? (
-                <MenuItem onClick={() => setRunsOpen(true)}>
-                  <HistoryIcon />
-                  {t("Run history")}
-                </MenuItem>
-              ) : null}
               {placeable.length > 0 ? (
                 <MenuSub>
                   <MenuSubTrigger>
@@ -941,19 +1074,103 @@ export function SharedScheduledTaskRow({
                 <Trash2Icon />
                 {t("Delete on every machine")}
               </MenuItem>
-            </MenuPopup>
-          </Menu>
-          {runsOpen ? (
-            <ScheduledTaskRunsDialog
-              environmentId={environmentId}
-              environmentIds={historyIds}
-              task={task}
-              onClose={() => setRunsOpen(false)}
-            />
-          ) : null}
-        </div>
-      }
-    />
+            </>
+          }
+        />
+      </td>
+    </tr>
+  );
+}
+
+/**
+ * Every task as one row, whichever machine holds it. The table scrolls inside its own container
+ * at narrow widths, so the page itself never scrolls sideways.
+ */
+export function ScheduledTasksTable({
+  items,
+  label,
+  timeZoneOf,
+  actions,
+}: {
+  readonly items: ReadonlyArray<ScheduledTaskListItem>;
+  /** Names the table for assistive technology. */
+  readonly label: string;
+  readonly timeZoneOf: (environmentId: EnvironmentId) => string | undefined;
+  readonly actions: ScheduledTaskActions;
+}) {
+  return (
+    <div
+      role="region"
+      aria-label={label}
+      tabIndex={0}
+      className="overflow-x-auto focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70"
+    >
+      <table aria-label={label} className="w-full min-w-[62rem] table-fixed text-left text-sm">
+        <TableColumns />
+        <thead className="border-b border-border/50 bg-muted/30 text-xs text-muted-foreground">
+          <tr>
+            {[
+              t("Status"),
+              t("Task"),
+              t("Machines"),
+              t("Schedule"),
+              t("Last result"),
+              t("Actions"),
+            ].map((heading) => (
+              <th key={heading} scope="col" className="px-3 py-2 text-left font-medium">
+                {heading}
+              </th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {items.map((item) =>
+            item.kind === "shared" ? (
+              <SharedTaskTableRow
+                key={`shared:${item.group.primary.task.id}`}
+                group={item.group}
+                actions={actions}
+              />
+            ) : (
+              <LocalTaskRow
+                key={`local:${item.environmentId}:${item.task.id}`}
+                environmentId={item.environmentId}
+                task={item.task}
+                timeZone={timeZoneOf(item.environmentId)}
+                actions={actions}
+              />
+            ),
+          )}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+const SKELETON_ROWS = [0, 1] as const;
+
+/** The table's own columns with empty rows, so the data replaces them without moving the page. */
+export function ScheduledTasksTableSkeleton() {
+  return (
+    <div role="status" aria-label={t("Loading scheduled tasks…")} className="overflow-x-auto">
+      <table aria-hidden className="w-full min-w-[62rem] table-fixed">
+        <TableColumns />
+        <tbody>
+          {SKELETON_ROWS.map((row) => (
+            <tr key={row} className="border-t border-border/50 first:border-t-0">
+              {COLUMNS.map((column) => (
+                <td key={column.id} className={CELL}>
+                  <Skeleton
+                    shape="pill"
+                    className={column.id === "task" ? "h-10 w-48" : "h-5 w-20"}
+                  />
+                </td>
+              ))}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
   );
 }
 

@@ -459,9 +459,17 @@ the next time after a run finishes starts as usual.
 
 On web and desktop, the **Scheduled tasks** page brings failed runs, skips with
 errors, and running tasks forward, then upcoming tasks by their next run, then
-paused ones. Without folders, one list covers every machine in this order, and
-each row names its machine; with folders, each folder keeps this order. Pinned
-tasks in the sidebar also use this order until you move them by hand.
+paused ones. Without folders, one table covers every machine in this order, with
+no machine to switch to; with folders, each folder is its own table in this
+order. Pinned tasks in the sidebar also use this order until you move them by
+hand.
+
+Each row has a **Status**, the task's name and folder, the **Machines** it runs
+on as badges, its **Schedule** and next run, and its **Last result**. The
+row's buttons **Run now**, **Pause** or **Resume**, and **Run history** each
+name the task, and the **Actions** menu holds the rest: edit, duplicate, move,
+folder, where it shows, and delete. At narrow widths the table scrolls sideways
+inside its own frame, which you can reach with the keyboard.
 
 Select **Failing (N)** to see tasks whose latest actual run failed on a connected
 machine in the current scope. A later skip doesn't hide that failure, and a skip
@@ -529,7 +537,7 @@ shared task on one machine does the same on the others; pinning and **Run now**
 stay on the machine where you use them. Choosing **Only** with the machine's name
 keeps the task only on that machine.
 
-A shared task is listed once, with a line for each machine: when it runs there next, how its last run went, and anything
+A shared task is one row, with a badge and a line for each machine: when it runs there next, how its last run went, and anything
 that stops it, such as a copy that didn't sync. Its **Run history** covers every
 machine.
 

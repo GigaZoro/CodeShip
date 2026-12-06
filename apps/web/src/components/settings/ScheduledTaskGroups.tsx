@@ -2,7 +2,7 @@ import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentId, ScheduledTaskId } from "@t3tools/contracts";
 import { ChevronDownIcon } from "lucide-react";
 import * as Schema from "effect/Schema";
-import { Fragment, type ReactNode, useState } from "react";
+import { type ReactNode, useState } from "react";
 import {
   groupScheduledTaskItems,
   scheduledTaskGroupAction,
@@ -34,11 +34,6 @@ import { useAtomCommand } from "../../state/use-atom-command";
 import { Button } from "../ui/button";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import { ScheduledRelativeLabel } from "./ScheduledTaskParts";
-
-function itemKey(item: ScheduledTaskListItem): string {
-  const { environmentId, task } = scheduledTaskListItemGroupCopy(item);
-  return item.kind === "shared" ? task.id : `${environmentId}:${task.id}`;
-}
 
 /** Whether any listed task has a group, which is what switches the page to its grouped layout. */
 export function hasScheduledTaskGroups(items: ReadonlyArray<ScheduledTaskListItem>): boolean {
@@ -228,11 +223,12 @@ function ScheduledTaskGroupHeader({
 export function ScheduledTaskGroupSections({
   items,
   savedFolders,
-  renderItem,
+  renderItems,
 }: {
   readonly items: ReadonlyArray<ScheduledTaskListItem>;
   readonly savedFolders: ReadonlyArray<string>;
-  readonly renderItem: (item: ScheduledTaskListItem) => ReactNode;
+  /** Draws one group's tasks; `label` is the group's name, for the table's accessible name. */
+  readonly renderItems: (items: ReadonlyArray<ScheduledTaskListItem>, label: string) => ReactNode;
 }) {
   const sections = sortTasksForAttention(
     groupScheduledTaskItems(
@@ -315,11 +311,7 @@ export function ScheduledTaskGroupSections({
               }
             />
             {expanded && section.items.length > 0 ? (
-              <div className="divide-y divide-border/50 border-t border-border/50">
-                {section.items.map((item) => (
-                  <Fragment key={itemKey(item)}>{renderItem(item)}</Fragment>
-                ))}
-              </div>
+              <div className="border-t border-border/50">{renderItems(section.items, label)}</div>
             ) : null}
           </div>
         );

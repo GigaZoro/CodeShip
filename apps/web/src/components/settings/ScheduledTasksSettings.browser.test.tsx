@@ -254,6 +254,15 @@ vi.mock(import("../../state/query"), async (original) => ({
 }));
 vi.mock(import("../../state/environments"), async (original) => ({
   ...(await original()),
+  // Rows name their machines from this list, as the scope mock above does for the page.
+  useEnvironments: (() => {
+    useConnected();
+    const entry = environment();
+    const environments = [entry];
+    if (state.secondary) environments.push(secondaryEnvironment());
+    if (state.third) environments.push({ ...entry, environmentId: thirdId, label: "Third" });
+    return { environments };
+  }) as never,
   useEnvironment: ((id: EnvironmentId) => {
     useConnected();
     return id === secondaryId ? secondaryEnvironment() : environment();
@@ -491,6 +500,77 @@ describe("ScheduledTasksSettings", () => {
     await userEvent.keyboard(" ");
     await expect.element(screen.getByText("Review issues")).toBeVisible();
     expect(state.runs).not.toHaveBeenCalled();
+  });
+
+  it("lists 20 tasks from three machines as one table with the failing ones first", async () => {
+    setup();
+    state.secondary = true;
+    state.third = true;
+    await page.viewport(1280, 800);
+    const registry = AtomRegistry.make();
+    using _registry = { [Symbol.dispose]: () => registry.dispose() };
+    const shared = (id: string, title: string, patch: Partial<ScheduledTask> = {}) =>
+      ({
+        ...task,
+        id: ScheduledTaskId.make(id),
+        title,
+        threadId: null,
+        shared: {
+          revision: { at: "2026-11-01T00:00:00.000Z", environmentId },
+          project: { type: "none" },
+          excludedEnvironmentIds: [],
+        },
+        ...patch,
+      }) as unknown as ScheduledTask;
+    const own = (id: string, patch: Partial<ScheduledTask> = {}): ScheduledTask => ({
+      ...task,
+      id: ScheduledTaskId.make(id),
+      title: `Task ${id}`,
+      threadId: null,
+      nextRunAt: `2027-01-01T${String(10 + (id.length % 9)).padStart(2, "0")}:00:00.000Z`,
+      ...patch,
+    });
+    const filler = (prefix: string, count: number) =>
+      Array.from({ length: count }, (_, index) => own(`${prefix}${index}`));
+    const sharedOk = shared("shared-ok", "Sync notes");
+    const sharedBad = shared("shared-bad", "Nightly backup check");
+    registry.set(
+      taskList(environmentId),
+      AsyncResult.success({ tasks: [...filler("l", 8), sharedOk, sharedBad], timeZone: "UTC" }),
+    );
+    registry.set(
+      taskList(secondaryId),
+      AsyncResult.success({
+        tasks: [...filler("s", 6), sharedOk, { ...sharedBad, lastRunStatus: "failed" }],
+        timeZone: "UTC",
+      }),
+    );
+    registry.set(
+      taskList(thirdId),
+      AsyncResult.success({
+        tasks: [
+          ...filler("t", 3),
+          own("broken", { title: "Repair backups", lastRunStatus: "failed" }),
+        ],
+        timeZone: "UTC",
+      }),
+    );
+    await using screen = await render(
+      <RegistryContext.Provider value={registry}>
+        <ScheduledTasksSettings />
+      </RegistryContext.Provider>,
+    );
+
+    const table = screen.getByRole("table", { name: "Scheduled tasks" });
+    const rows = table.getByRole("row");
+    await expect.poll(() => rows.nth(1).element().textContent).toContain("Nightly backup check");
+    await expect.poll(() => rows.nth(2).element().textContent).toContain("Repair backups");
+    // One header row, then 18 single-machine tasks and the 2 shared ones, each listed once.
+    expect(rows.elements()).toHaveLength(1 + 20);
+    expect(screen.getByRole("table").elements()).toHaveLength(1);
+    await expect.element(screen.getByRole("tab")).not.toBeInTheDocument();
+    await expect.element(rows.nth(1).getByText("Runs on Laptop")).toBeInTheDocument();
+    await expect.element(rows.nth(1).getByText("Runs on Secondary")).toBeInTheDocument();
   });
 
   it("orders rows across machines by what needs attention, not by machine", async () => {

@@ -153,7 +153,7 @@
   "apps/web/src/components/settings/ResourceTelemetryDiagnostics.tsx": 4,
   "apps/web/src/components/settings/SavedEnvironmentRows.tsx": 6,
   "apps/web/src/components/settings/ScheduledTaskGroups.tsx": 1,
-  "apps/web/src/components/settings/ScheduledTaskRows.tsx": 2,
+  "apps/web/src/components/settings/ScheduledTasksTable.tsx": 2,
   "apps/web/src/components/settings/ScheduledTasksOwnModelRow.tsx": 2,
   "apps/web/src/components/settings/ScheduledTasksSettings.tsx": 4,
   "apps/web/src/components/settings/SettingsPanels.tsx": 3,

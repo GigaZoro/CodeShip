@@ -1742,6 +1742,7 @@ const catalog: MessageCatalog = {
   "{list}, switch list": "{list}, змінити список",
   "{live} of {total} agents working": "Працюють агенти: {live} із {total}",
   "{machine} · {status}": "{machine} · {status}",
+  "{machine} · Not synced yet": "{machine} · Ще не синхронізовано",
   "{machine} cannot read prompts from files. Use the text instead or pick another machine.":
     "{machine} не може читати запити з файлів. Використайте текст або виберіть інший комп’ютер.",
   "{machine} cannot run checks. Remove the check or pick another machine.":
@@ -2261,11 +2262,11 @@ const catalog: MessageCatalog = {
   "{used} of {total}": "{used} з {total}",
   "{used}% used": "Використано {used}%",
   "{value} · {severity}": "{value} · {severity}",
-  "{value}, {severity}": "{value} ({severity})",
   "{value} ms": "{value} мс",
   "{value} px": "{value} px",
   "{value} s": "{value} с",
   "{value} µs": "{value} мкс",
+  "{value}, {severity}": "{value} ({severity})",
   "{value}/s": "{value}/с",
   "{value}h": "{value} год",
   "{value}m": "{value} хв",
@@ -6272,8 +6273,8 @@ const catalog: MessageCatalog = {
   "Couldn’t list microphones. The system default still works.":
     "Не вдалося отримати список мікрофонів. Системний мікрофон за замовчуванням усе одно працює.",
   "Couldn't load {name} models": "Не вдалося завантажити моделі {name}",
-  "Couldn't load artifacts.": "Не вдалося завантажити артефакти.",
   "Couldn't load artifacts from {labels}.": "Не вдалося завантажити артефакти з {labels}.",
+  "Couldn't load artifacts.": "Не вдалося завантажити артефакти.",
   "Couldn't load diff: {error}": "Не вдалося завантажити зміни: {error}",
   "Couldn't load issues": "Не вдалося завантажити задачі",
   "Couldn't load labels": "Не вдалося завантажити мітки",
@@ -7386,7 +7387,6 @@ const catalog: MessageCatalog = {
   Emulator: "Емулятор",
   Enable: "Увімкнути",
   "Enable {name}": "Увімкнути {name}",
-  "Enable {name} on every machine": "Увімкнути «{name}» на кожному комп’ютері",
   "Enable {plugin}": "Увімкнути {plugin}",
   "Enable a provider in Settings": "Увімкніть провайдера в налаштуваннях",
   "Enable a provider in Settings to send a message":
@@ -8122,6 +8122,7 @@ const catalog: MessageCatalog = {
     "Не вдалося записати бібліотеку тем у {storageKey}.",
   "Failed: {reason}": "Не вдалося: {reason}",
   Failing: "Не пройдено",
+  "Failing ({count})": "Зі збоєм ({count})",
   "Failing commands": "Команди зі збоями",
   Failure: "Збій",
   "Failure rate": "Частка збоїв",
@@ -8352,6 +8353,7 @@ const catalog: MessageCatalog = {
   "Folder path": "Шлях до папки",
   "Folder where new worktrees are created, on any drive, such as D:\\worktrees or ~/worktrees. Existing worktrees stay where they are. Leave empty to use the T3.CodeShip home folder.":
     "Папка для нових worktree на будь-якому диску, наприклад D:\\worktrees або ~/worktrees. Наявні worktree залишаться на своїх місцях. Залиште поле порожнім, щоб використовувати домашню папку T3.CodeShip.",
+  "Folder: {value}": "Тека: {value}",
   folders: "папки",
   Folders: "Папки",
   "Folders can only be referenced on a server running on this computer":
@@ -9451,10 +9453,12 @@ const catalog: MessageCatalog = {
   "Largest shown": "Спочатку більші",
   Last: "Останнє",
   "Last {count} in this window": "Останні {count} у цьому вікні",
+  "Last 7 days: {failed}/{total} failed": "За останні 7 днів: збої у {failed} з {total}",
   "Last activity": "Остання активність",
   "Last connected at {time}": "Востаннє підключено {time}",
   "last project": "останній проєкт",
   "Last reached": "Останнє успішне підключення",
+  "Last result": "Останній результат",
   "Last run": "Останній запуск",
   "last run {ago}": "останній запуск {ago}",
   "Last run {when}": "Останній запуск {when}",
@@ -10899,6 +10903,7 @@ const catalog: MessageCatalog = {
   "no events for {elapsed}": "немає подій {elapsed}",
   "No events yet.": "Подій ще немає.",
   "No failed spans found.": "Невдалих спанів не знайдено.",
+  "No failing scheduled tasks": "Немає запланованих завдань зі збоєм",
   "No favorite models": "Немає обраних моделей",
   "No favorites yet": "Обраного поки немає",
   "no files": "немає файлів",
@@ -11098,8 +11103,6 @@ const catalog: MessageCatalog = {
   "No saved remote environments": "Немає збережених віддалених середовищ",
   "No scheduled task runs in this period.":
     "У цьому періоді не було запусків запланованих завдань.",
-  "Skipped with an error": "Пропущено через помилку",
-  "No failing scheduled tasks": "Немає запланованих завдань зі збоєм",
   "No scheduled tasks": "Немає запланованих завдань",
   "No scheduled tasks found": "Запланованих завдань не знайдено",
   "No scheduled tasks on {name}": "Немає запланованих завдань на {name}",
@@ -11281,7 +11284,6 @@ const catalog: MessageCatalog = {
   "Not started": "Не запущено",
   "Not supported on this platform.": "Не підтримується на цій платформі.",
   "Not synced to {machine}: {error}": "Не синхронізовано з {machine}: {error}",
-  "Not synced yet": "Ще не синхронізовано",
   "Not used": "Не використовується",
   Note: "Примітка",
   "Note (optional)": "Нотатка (необов’язково)",
@@ -12112,6 +12114,7 @@ const catalog: MessageCatalog = {
     other: "Призупинити {count} завдання в групі «{group}»?",
   },
   "Pause {name}": "Призупинити {name}",
+  "Pause {name} on every machine": "Призупинити {name} на всіх комп’ютерах",
   "Pause {title}": "Призупинити {title}",
   "Pause audio": "Призупинити аудіо",
   "pause continuous indicators": "призупинення безперервних індикаторів",
@@ -13849,6 +13852,8 @@ const catalog: MessageCatalog = {
     many: "Відновити {count} завдань у групі «{group}»?",
     other: "Відновити {count} завдання в групі «{group}»?",
   },
+  "Resume {name}": "Відновити {name}",
+  "Resume {name} on every machine": "Відновити {name} на всіх комп’ютерах",
   "Resume {title}": "Відновити {title}",
   "Resume a held queue": "Відновити призупинену чергу",
   "Resume after the restart": "Відновляться після перезапуску",
@@ -14101,6 +14106,7 @@ const catalog: MessageCatalog = {
   Run: "Запустити",
   "Run {command} in this terminal.": "Виконайте {command} у цьому терміналі.",
   "Run {name}": "Запустити: {name}",
+  "Run {name} now": "Запустити {name} зараз",
   "Run {title} now": "Запустити {title} зараз",
   "Run `{command}` on {server}, then restart t3 with your usual options.":
     "Виконайте `{command}` на {server}, а потім перезапустіть t3 зі своїми звичними параметрами.",
@@ -14126,6 +14132,7 @@ const catalog: MessageCatalog = {
   "Run hermes mcp login t3code.": "Виконайте hermes mcp login t3code.",
   "Run history": "Історія запусків",
   "Run history · {name}": "Історія запусків · {name}",
+  "Run history for {name}": "Історія запусків {name}",
   "Run in": "Запускати в",
   "Run in terminal": "Запустити в терміналі",
   "Run in terminal?": "Запустити в терміналі?",
@@ -14391,8 +14398,6 @@ const catalog: MessageCatalog = {
   "Scheduled task": "Заплановане завдання",
   "Scheduled task groups": "Групи запланованих завдань",
   "Scheduled task is incomplete": "Заплановане завдання неповне",
-  "Failing ({count})": "Зі збоєм ({count})",
-  "Last 7 days: {failed}/{total} failed": "За останні 7 днів: збої у {failed} з {total}",
   "Scheduled tasks": "Заплановані завдання",
   "Scheduled tasks breadcrumb": "Навігаційний ланцюжок запланованих завдань",
   "scheduled tasks model": "модель запланованих завдань",
@@ -15406,6 +15411,7 @@ const catalog: MessageCatalog = {
   "Skipped {when}: {reason}": "Пропущено {when}: {reason}",
   "skipped runs kept": "кількість збережених пропущених запусків",
   "Skipped runs kept": "Скільки пропущених запусків зберігати",
+  "Skipped with an error": "Пропущено через помилку",
   "Skipped: the account is not signed in": "Пропущено: у обліковий запис не ввійшли",
   "Skipped: the account's sign-in failed": "Пропущено: вхід в обліковий запис не вдався",
   "Skipped: this device cannot run that sign-in":
@@ -17325,9 +17331,6 @@ const catalog: MessageCatalog = {
     "У цих worktree можуть бути ще не злиті зміни:",
   Thinking: "Міркує",
   "Third-party notices": "Повідомлення про сторонні компоненти",
-  "This artifact is outside the latest pages.":
-    "Цей артефакт не входить до списку найновіших сторінок.",
-  "This artifact isn't in the gallery.": "Цього артефакту немає в галереї.",
   "This {build} build can't update from the {saved} track on its own. Switch the update track back to {build}, or use Review beside Update track to retry the switch to {saved}.":
     "Ця збірка {build} не може самостійно оновлюватися з каналу {saved}. Поверніть канал оновлень на {build} або натисніть «Переглянути» біля параметра «Канал оновлень», щоб повторити перехід на {saved}.",
   "This {build} build ignores {track} releases. Review the update track in Settings to finish the switch.":
@@ -17405,6 +17408,9 @@ const catalog: MessageCatalog = {
   "This archive contains more than 2,048 entries.": "Цей архів містить понад 2 048 записів.",
   "This archive entry is unavailable.": "Цей елемент архіву недоступний.",
   "This archive has no readable entries.": "У цьому архіві немає елементів, доступних для читання.",
+  "This artifact is outside the latest pages.":
+    "Цей артефакт не входить до списку найновіших сторінок.",
+  "This artifact isn't in the gallery.": "Цього артефакту немає в галереї.",
   "This attachment is no longer available. Attach the file again.":
     "Це вкладення більше недоступне. Прикріпіть файл знову.",
   "This audio could not be played. Try again or save it to open in another app.":
@@ -19415,9 +19421,9 @@ const catalog: MessageCatalog = {
   "Unsupported TIFF strip layout.": "Непідтримувана структура смуги TIFF.",
   "Unsupported version": "Непідтримувана версія",
   "Unsupported ZIP64 directory.": "Непідтримуваний каталог ZIP64.",
+  "Untitled artifact": "Артефакт без назви",
   "Untitled chat": "Чат без назви",
   "Untitled commit": "Коміт без назви",
-  "Untitled artifact": "Артефакт без назви",
   "Untitled project": "Проєкт без назви",
   "Untitled thread": "Чат без назви",
   "Unwatching {changeRequest} #{number}": "Вимкнення стеження за {changeRequest} #{number}",

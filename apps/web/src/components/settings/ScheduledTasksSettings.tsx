@@ -235,7 +235,7 @@ import {
   scheduledTasksListAtom,
   useLinkedMachineTasks,
 } from "./ScheduledTaskList";
-import { type EditorSource, type ScheduledTaskActions } from "./ScheduledTaskRows";
+import { type EditorSource, type ScheduledTaskActions } from "./ScheduledTasksTable";
 import {
   RunStatusBadge,
   ScheduledRelativeLabel,
