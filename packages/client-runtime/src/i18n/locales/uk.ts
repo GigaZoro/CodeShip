@@ -2753,7 +2753,7 @@ const catalog: MessageCatalog = {
   "Add light palette": "Додати світлу палітру",
   "Add marketplace": "Додати маркетплейс",
   "Add MCP server": "Додати сервер MCP",
-  "Add MCP server to {provider}": "Додати MCP-сервер до {provider}",
+  "Add server to {provider}": "Додати сервер до {provider}",
   "Add model price": "Додати ціну моделі",
   "Add more agents": "Додати більше агентів",
   "Add new project": "Додати новий проєкт",

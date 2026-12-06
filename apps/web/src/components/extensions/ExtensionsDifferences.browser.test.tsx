@@ -175,9 +175,7 @@ it("MCP leads with a server only a peer has, on first load, counted and with the
   expect(outOfView(missing.element())).toBeNull();
   expect(screen.container.textContent).not.toContain("shared-1");
   expect(screen.container.querySelectorAll("li")).toHaveLength(0);
-  // The unchanged "Add server" button's name omits its visible text; not part of this feature.
-  const violations = await axeViolations(screen.container);
-  expect(violations.filter(({ id }) => id !== "label-content-name-mismatch")).toEqual([]);
+  expect(await axeViolations(screen.container)).toEqual([]);
   // Reading peers is what starts their providers, so it happens only because comparing is on.
   expect(state.requested).toContain("mcp:pc:");
 

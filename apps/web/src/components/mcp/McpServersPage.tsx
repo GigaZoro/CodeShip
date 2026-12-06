@@ -1143,7 +1143,7 @@ function ProviderMcpSection(props: {
           <Button
             size="sm"
             variant="outline"
-            aria-label={t("Add MCP server to {provider}", { provider: providerName })}
+            aria-label={t("Add server to {provider}", { provider: providerName })}
             disabled={!canManage}
             onClick={() => setDialog({ mode: "add" })}
           >
