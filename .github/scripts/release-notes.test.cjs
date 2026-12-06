@@ -5,6 +5,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 
+const { isWindowsHost } = require("../../packages/shared/src/testing/hostPlatform.ts");
 const { compileReleaseNotes } = require("./release-notes.cjs");
 
 // The fixtures' git init and git config must not reach the checkout whose hook exported GIT_DIR.
@@ -40,6 +41,7 @@ const withRepo = (run) => {
       fs.writeFileSync(path.join(root, file), text);
     };
     const repo = {
+      root,
       git,
       write,
       read: (file) => fs.readFileSync(path.join(root, file), "utf8"),
@@ -186,6 +188,25 @@ test("a push to main needs its own fragment, and keeps every entry main holds", 
     fails(repo, /preserve existing entries/, "HEAD");
   });
 });
+
+// Symlinks need privileges on Windows.
+test(
+  "a commit's fragments are the files a checkout of it reads: no nested file or link",
+  { skip: isWindowsHost },
+  () => {
+    withRepo((repo) => {
+      repo.write("docs/release-notes.md", notes(shipped));
+      repo.commit();
+      repo.fragment("2026-11-19-mine", mine);
+      repo.write("docs/release-notes.d/archive/notes.txt", "Not a fragment.\n");
+      fs.symlinkSync("2026-11-19-mine.md", path.join(repo.root, "docs/release-notes.d/linked.md"));
+      repo.commit();
+
+      passes(repo, "HEAD~1");
+      passes(repo, "HEAD~1", "HEAD");
+    });
+  },
+);
 
 test("a shipment cannot edit the shared file, with or without a fragment of its own", () => {
   withRepo((repo) => {

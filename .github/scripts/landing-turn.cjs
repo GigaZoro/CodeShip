@@ -29,6 +29,7 @@ const {
   startLandingRecord,
 } = require("./landing-record.cjs");
 const { parseTestFailures } = require("./check-test-failures.cjs");
+const { checkReleaseNotes, readNotesAt } = require("./release-notes.cjs");
 const { QUEUE_STALE_MS, createQueueWaiter, machineTag } = require("./lease-queue.cjs");
 const { STOP_TREE_MS, endGroup, probeGroup, spawnChild, spawnTree } = require("./process-tree.cjs");
 const {
@@ -2919,6 +2920,31 @@ function formatFailure(cwd, base, head, report) {
   return { status: "format-failed", head, files };
 }
 
+// check:changed's release notes step needs no install and decides in milliseconds, yet a landing reached it only after a
+// check slot, often after a long wait. A main without release notes has none to check. Returns `release-notes-failed`,
+// or null.
+function releaseNotesFailure(cwd, base, head, report) {
+  let notes;
+  try {
+    notes = { base: readNotesAt(cwd, base), head: readNotesAt(cwd, head) };
+  } catch (error) {
+    report(
+      `landing: skipped the early release notes check (${String(error.message).split("\n")[0]})`,
+    );
+    return null;
+  }
+  if (notes.base.notes === null && notes.base.fragments.length === 0) return null;
+  try {
+    checkReleaseNotes(notes.head, notes.base);
+    return null;
+  } catch (error) {
+    report(
+      `landing: the release notes would fail check:changed: ${error.message}\nFix them, commit and land again.`,
+    );
+    return { status: "release-notes-failed", head, reason: error.message };
+  }
+}
+
 // Windows refuses to replace a file another process holds open without delete sharing, such as a virus scan
 // of the lock just written; that ends within moments, and a landing failing on it loses its whole check.
 const RENAME_BUSY_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
@@ -3392,6 +3418,8 @@ async function runLanding(
     if (heldBeforeCheck) return heldBeforeCheck;
     const unformatted = formatFailure(cwd, checked, tip, report);
     if (unformatted) return unformatted;
+    const notesFailure = releaseNotesFailure(cwd, checked, tip, report);
+    if (notesFailure) return notesFailure;
     // Before the wait too, so a failure holds no turn and the turn lasts for the push alone while main stays still.
     let endSlotWait = null;
     let preSlot;
@@ -4807,6 +4835,7 @@ const REMOTE_TERMINAL_STATUSES = new Set([
   "check-backoff",
   "sync-lease",
   "format-failed",
+  "release-notes-failed",
 ]);
 
 function isValidRemoteLandingResult(parsed) {

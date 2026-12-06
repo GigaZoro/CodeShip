@@ -212,6 +212,7 @@ and if the holder lands that exact commit and the rebased tree matches, the wait
 Before it queues for a warm checkout, `land` checks the format of the files the branch changes with the worktree's own formatter and stops with `format-failed`,
 because `git rebase --continue` runs no pre-commit hook on a conflict resolved by hand.
 The early check installs nothing: a worktree without the gate's formatter, or one that cannot run it, is left to `check:changed`.
+It then runs `check:changed`'s release notes step on the commit and stops with `release-notes-failed`, since that step needs no install and otherwise first ran after a check slot.
 A branch that was behind main starts again from the rebased tree, so the wait and the turn run the rebased copy of the script, which holds main's changes to it.
 A landing refuses to start while the volume of the clone's Git folder or of its warm checkouts has less than 10 GiB free, since running out halfway loses its status.
 `T3_LANDING_MIN_FREE_BYTES` sets another floor in bytes; the landing tests set it to `0`, so their result does not depend on the host's free space.

@@ -9,6 +9,7 @@ const NOTES_PATH = "docs/release-notes.md";
 const FRAGMENTS_DIR = "docs/release-notes.d";
 const FRAGMENT_NAME = /^(\d{4}-\d{2}-\d{2})-[a-z0-9]+(?:-[a-z0-9]+)*\.md$/;
 const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+const REGULAR_FILE_MODES = new Set(["100644", "100755"]);
 
 function splitEntries(text) {
   const normalized = text.replace(/\r\n/g, "\n").trim();
@@ -146,8 +147,15 @@ function readNotesAt(root, ref) {
     .filter(Boolean)
     .map((line) => {
       const tab = line.indexOf("\t");
-      return { id: line.slice(0, tab).split(" ")[2], file: line.slice(tab + 1) };
-    });
+      const [mode, , id] = line.slice(0, tab).split(" ");
+      return { mode, id, file: line.slice(tab + 1) };
+    })
+    // What a checkout of the commit reads (fragmentNames): regular files, none in a subfolder of FRAGMENTS_DIR.
+    .filter(
+      ({ mode, file }) =>
+        REGULAR_FILE_MODES.has(mode) &&
+        (file === NOTES_PATH || !file.slice(FRAGMENTS_DIR.length + 1).includes("/")),
+    );
   // A release checks out a blobless clone, where cat-file fetches one blob at a time; this diff fetches them at once.
   git(["diff", "--no-ext-diff", "--no-textconv", "--numstat", EMPTY_TREE, commit, ...paths]);
   const batch = git(["cat-file", "--batch"], files.map(({ id }) => `${id}\n`).join(""));
@@ -232,4 +240,11 @@ if (require.main === module) {
   }
 }
 
-module.exports = { FRAGMENTS_DIR, compileReleaseNotes, foldReleaseNotes, fragmentNames };
+module.exports = {
+  FRAGMENTS_DIR,
+  checkReleaseNotes,
+  compileReleaseNotes,
+  foldReleaseNotes,
+  fragmentNames,
+  readNotesAt,
+};

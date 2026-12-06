@@ -1,0 +1,3 @@
+## 2026-12-06 — Landing refuses a missing release note at once
+
+- Maintainers: `land` now stops with `release-notes-failed` before it queues for a check slot when the commit lacks its release note fragment or edits `docs/release-notes.md`, instead of finding out after the wait. The ship skill also asks for `vp run knip:check` before landing a change that adds or removes exports. No change to the app.
