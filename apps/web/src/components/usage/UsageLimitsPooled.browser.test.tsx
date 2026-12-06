@@ -9,7 +9,7 @@ import { Atom } from "effect/reactivity";
 import { useUsageLimitNow } from "../../hooks/useUsageNow";
 import { CHATGPT_USAGE_URL, limitAccountWorkspaces } from "@t3tools/shared/usageLimits";
 import { describe, expect, it, vi } from "vite-plus/test";
-import { page } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
 
@@ -17,6 +17,12 @@ import { axeViolations } from "../../../test/axe";
 import { act, fakeTimers, render } from "../../../test/render";
 import { UsageLimitsPooled } from "./UsageLimitsPooled";
 import { AccountFailoverNotice } from "./UsageLimitsStatus";
+
+vi.mock("../../state/session", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../state/session")>()),
+  useEnvironmentScope: () => true,
+  readEnvironmentScope: () => true,
+}));
 
 const checkedAt = "2026-10-25T16:00:00.000Z";
 
@@ -137,6 +143,7 @@ function accountReadings(...accounts: readonly (readonly [string, string])[]) {
 }
 
 it("updates the limit countdown at the minute and reset boundaries", async () => {
+  await page.viewport(1280, 800);
   using _timers = fakeTimers();
   vi.setSystemTime(new Date(checkedAt));
   const presentations = accountReadings(["Alpha", "2026-10-25T16:01:30.000Z"]);
@@ -154,6 +161,7 @@ it("updates the limit countdown at the minute and reset boundaries", async () =>
 });
 
 it("uses hidden accounts' deadlines for the filtered Limits countdown", async () => {
+  await page.viewport(1280, 800);
   using _timers = fakeTimers();
   vi.setSystemTime(new Date(checkedAt));
   const beta = ["Beta", "2026-10-25T16:02:10.000Z"] as const;
@@ -181,6 +189,7 @@ it("uses hidden accounts' deadlines for the filtered Limits countdown", async ()
 });
 
 it("closes a work workspace detail when only the personal workspace starts reporting", async () => {
+  await page.viewport(1280, 800);
   const now = Date.parse(checkedAt);
   const reading = (workspaceId: string, usedPercent: number) => {
     const input = accountReadings([workspaceId, "2026-10-25T17:00:00.000Z"]);
@@ -219,6 +228,7 @@ it("closes a work workspace detail when only the personal workspace starts repor
 });
 
 it("keeps the web workspace detail open on the hub reading after a native timeout", async () => {
+  await page.viewport(1280, 800);
   const now = Date.parse(checkedAt);
   const base = accountReadings(["NativeWork", "2026-10-25T17:00:00.000Z"]);
   const desk = base.get(EnvironmentId.make("desk"))!;
@@ -427,6 +437,7 @@ describe("UsageLimitsPooled table", () => {
   });
 
   it("folds per-model windows into one column that still details and pools each", async () => {
+    await page.viewport(1280, 800);
     const desk = EnvironmentId.make("desk");
     const seeded = accountReadings(
       ["Alpha", "2026-10-25T17:00:00.000Z"],
@@ -460,15 +471,76 @@ describe("UsageLimitsPooled table", () => {
     await expect.element(page.getByRole("dialog").getByText("Weekly · Fable")).toBeVisible();
   });
 
-  it("scrolls a table that does not fit inside its own box, never the page", async () => {
+  it("fits four providers in 1000px and starts each table with the pooled row", async () => {
+    await page.viewport(1280, 800);
+    await using screen = await render(<MatrixLimits />);
+    const tables = screen.getByRole("table").elements();
+    expect(tables).toHaveLength(4);
+    expect(screen.container.getBoundingClientRect().height).toBeLessThanOrEqual(1000);
+    for (const table of tables) {
+      const firstReading = page.elementLocator(table).getByRole("row").nth(1);
+      await expect.element(firstReading.getByRole("rowheader")).toHaveTextContent("All accounts");
+      expect(firstReading.getByRole("meter").elements()).toHaveLength(3);
+    }
+  });
+
+  it("keeps all account windows and reset credits reachable at 360px", async () => {
     await page.viewport(360, 800);
     await using screen = await render(<MatrixLimits />);
-    await expect.element(screen.getByRole("table").first()).toBeVisible();
-    const box = screen.getByRole("table").first().element().parentElement!;
-    expect(box.scrollWidth).toBeGreaterThan(box.clientWidth);
-    expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(
-      document.documentElement.clientWidth,
-    );
+    expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(360);
+    for (const box of screen.container.querySelectorAll("[data-slot='table-container']")) {
+      expect(box.scrollWidth).toBeLessThanOrEqual(box.clientWidth);
+    }
+
+    for (const driver of MATRIX_DRIVERS) {
+      for (const name of MATRIX_NAMES) {
+        const account = screen.getByRole("article", { name: `${name} ${driver}` });
+        for (const window of MATRIX_WINDOWS) {
+          const reading = account.getByRole("button", { name: new RegExp(`^${window.label} `) });
+          (reading.element() as HTMLElement).focus();
+          await expect.element(reading).toHaveFocus();
+          await userEvent.keyboard("{Enter}");
+          await expect
+            .element(page.getByRole("dialog", { name: `${name} ${driver}, ${window.label}` }))
+            .toBeVisible();
+          await userEvent.keyboard("{Escape}");
+        }
+        const credits = account.getByText("Reset credits", { exact: true });
+        (credits.element() as HTMLElement).focus();
+        await userEvent.keyboard("{Enter}");
+        expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(360);
+        const choices = account.getByRole("button", { name: /^Use( reset)?:/ }).elements();
+        expect(choices).toHaveLength(driver === "codex" && name === "Alpha" ? 2 : 1);
+        for (const choice of choices) {
+          const button = page.elementLocator(choice);
+          (choice as HTMLElement).focus();
+          await expect.element(button).toHaveFocus();
+          await userEvent.keyboard("{Enter}");
+          const confirm = page.getByRole("alertdialog", { name: "Use a reset credit?" });
+          await expect.element(confirm).toBeVisible();
+          await confirm.getByRole("button", { name: "Cancel" }).click();
+        }
+        await credits.click();
+      }
+    }
+    const session = screen
+      .getByRole("article", { name: "Alpha codex" })
+      .getByRole("button", { name: /^5-hour / });
+    await session.click();
+    await expect.element(page.getByRole("dialog", { name: "Alpha codex, 5-hour" })).toBeVisible();
+    expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(360);
+  });
+
+  it.each(["light", "dark"])("has accessible narrow cards in the %s theme", async (theme) => {
+    await page.viewport(360, 800);
+    document.documentElement.classList.toggle("dark", theme === "dark");
+    using _theme = {
+      [Symbol.dispose]: () => document.documentElement.classList.remove("dark"),
+    };
+    await using screen = await render(<MatrixLimits />);
+    const account = screen.getByRole("article", { name: "Alpha codex" });
+    await account.getByText("Reset credits", { exact: true }).click();
+    await expect.element(account.getByText(/^Weekly reset · 101 left/)).toBeVisible();
     expect(await axeViolations(screen.container)).toEqual([]);
   });
 });

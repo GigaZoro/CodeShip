@@ -47,7 +47,9 @@ import {
 
 import { ensureLocalApi } from "../../localApi";
 import { usePrimarySettings } from "../../hooks/useSettings";
+import { useStableCallback } from "../../hooks/useStableCallback";
 import { cn } from "../../lib/utils";
+import { observeResize } from "../../lib/observeResize";
 import { formatDayAwareTimestamp, formatUpcomingTimestamp } from "../../timestampFormat";
 import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
 import { providerClients } from "../settings/providerDriverMeta";
@@ -308,12 +310,14 @@ function LimitReadingCell({
   label,
   cell,
   now,
+  compact,
 }: {
   readonly payload: SegmentPayload;
   readonly account: LimitAccount;
   readonly label: string;
   readonly cell: ReadingCell;
   readonly now: number;
+  readonly compact: boolean;
 }) {
   const popover = use(SegmentPopoverContext) ?? undefined;
   const { window } = cell.reading.member;
@@ -332,40 +336,44 @@ function LimitReadingCell({
             : []),
         ].join(" · ")
       : null;
-  // The name leads with the cell's visible text as shown, so speaking what you see selects it.
-  const shown = [left, resetsIn, folded].filter(Boolean).join(" ");
+  const value = compact ? `${remaining}%` : left;
+  const shown = compact
+    ? [`${label} ${value}`, accountLabel(account), resetsIn, folded]
+    : [`${accountLabel(account)}: ${[left, resetsIn, folded].filter(Boolean).join(" ")}`];
+  const severity =
+    tone === "warning" ? t("warning") : tone === "error" ? t("critical level") : null;
   return (
     <PopoverTrigger
       handle={popover}
       payload={payload}
-      openOnHover
+      openOnHover={!compact}
       render={
         <button
           type="button"
           aria-label={[
-            `${accountLabel(account)}: ${shown}`,
-            ...(tone === "warning" ? [t("warning")] : []),
-            ...(tone === "error" ? [t("critical level")] : []),
-            ...(folded ? [] : [label]),
-            ...(timeLeft === null
-              ? []
-              : [t("{percent}% of the window left", { percent: timeLeft })]),
-            ...(account.offline ? [t("not connected")] : []),
-          ].join(", ")}
-          className="flex w-full min-w-36 cursor-pointer flex-col gap-1 rounded-md p-1 text-start outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring data-[popup-open]:bg-muted"
+            ...shown,
+            severity,
+            compact || folded ? null : label,
+            timeLeft === null ? null : t("{percent}% of the window left", { percent: timeLeft }),
+            account.offline ? t("not connected") : null,
+          ]
+            .filter(Boolean)
+            .join(", ")}
+          className="flex min-h-9 w-full min-w-0 cursor-pointer flex-col justify-center gap-0.5 rounded-md px-1 text-start outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring data-[popup-open]:bg-muted pointer-coarse:min-h-11"
         />
       }
     >
       <MeterCell
-        layout="bar"
+        layout={compact ? "stack" : "bar"}
+        className="w-full"
         label={label}
         value={remaining}
-        valueText={left}
+        valueText={value}
         tone={tone ?? "default"}
         {...(timeLeft === null ? {} : { tick: timeLeft })}
       />
-      {resetsIn || folded ? (
-        <span className="flex justify-between gap-3 text-muted-foreground tabular-nums">
+      {!compact && (resetsIn || folded) ? (
+        <span className="flex flex-wrap justify-between gap-x-2 text-muted-foreground tabular-nums">
           <span>{resetsIn}</span>
           {folded ? <span>{folded}</span> : null}
         </span>
@@ -424,13 +432,16 @@ function LimitCreditsCell({
     <div className="flex flex-col items-start gap-1 tabular-nums">
       {itemized ? (
         choices.map((choice) => (
-          <div key={choice.key} className="flex w-full items-center justify-between gap-3">
+          <div
+            key={choice.key}
+            className="flex w-full items-center justify-between gap-2 wrap-anywhere"
+          >
             <span>{choice.summary}</span>
             {redeemButton(choice)}
           </div>
         ))
       ) : credits ? (
-        <div className="flex w-full items-center justify-between gap-3">
+        <div className="flex w-full items-center justify-between gap-2 wrap-anywhere">
           <div className="flex flex-col">
             <span className="font-medium text-foreground">
               {tn(count, "{count} reset credit", "{count} reset credits")}
@@ -469,30 +480,55 @@ function LimitCreditsCell({
   );
 }
 
+function poolAccountColor(account: LimitAccount) {
+  return `oklch(0.58 0.09 ${accountHue(account.key)})`;
+}
+
 /** Every account of the pool taken together, for one window. */
 function PooledCell({
   pool,
   label,
   now,
+  compact,
 }: {
   readonly pool: LimitPoolWindow;
   readonly label: string;
   readonly now: number;
+  readonly compact: boolean;
 }) {
   const refill = poolResetSummary(pool, now);
+  const shares = pool.remainingShares.filter(({ percent }) => percent > 0);
   return (
-    <div className="flex min-w-36 flex-col gap-1 p-1">
+    <div className="flex min-w-0 flex-col gap-0.5 px-1">
       <MeterCell
-        layout="bar"
+        layout={compact ? "stack" : "bar"}
         label={label}
         value={pool.remainingPercent}
         valueText={t("{remaining}% left", { remaining: pool.remainingPercent })}
         tone={usageLimitTone(pool.remainingPercent) ?? "default"}
+        largeValue
+        segments={shares.map(({ account, percent }) => ({
+          key: account.key,
+          color: poolAccountColor(account),
+          percent,
+        }))}
       />
-      <span className="flex items-center gap-2 text-muted-foreground tabular-nums">
-        {pool.pace ? <PaceIcon pace={pool.pace} withLabel /> : null}
-        {refill ? <span>{refill.text}</span> : null}
+      <span className="sr-only">
+        {shares
+          .map(({ account, percent }) =>
+            t("{account}: {percent}% of pool", {
+              account: accountLabel(account),
+              percent: Math.round(percent * 10) / 10,
+            }),
+          )
+          .join(", ")}
       </span>
+      {pool.pace || refill ? (
+        <span className="flex flex-wrap items-center gap-x-2 text-muted-foreground tabular-nums">
+          {pool.pace ? <PaceIcon pace={pool.pace} withLabel /> : null}
+          {refill ? <span>{refill.text}</span> : null}
+        </span>
+      ) : null}
     </div>
   );
 }
@@ -504,14 +540,69 @@ function columnDetails(column: LimitMatrixColumn, pool: LimitPool) {
   return { label: cursor?.label ?? column.window.label, description: cursor?.description };
 }
 
-function LimitTable({
+function LimitAccountHeading({ account }: { readonly account: LimitAccount }) {
+  return (
+    <span className="flex min-w-0 flex-wrap items-center gap-x-1.5">
+      <span
+        aria-hidden
+        className="size-2 shrink-0 rounded-full"
+        style={{ backgroundColor: poolAccountColor(account) }}
+      />
+      {account.displayName ? <AccountAvatar account={account} /> : null}
+      <AccountName account={account} className="max-w-40 truncate" />
+      {account.offline ? (
+        <span className="inline-flex items-center gap-1 font-normal text-warning-foreground">
+          <CloudOffIcon aria-hidden className="size-3.5 shrink-0" />
+          {t("Not connected")}
+        </span>
+      ) : null}
+    </span>
+  );
+}
+
+function LimitWindowCell({
+  account,
+  cell,
+  column,
+  now,
+  compact,
+}: {
+  readonly account: LimitAccount;
+  readonly cell: LimitMatrixCell;
+  readonly column: LimitMatrixColumn & { readonly label: string };
+  readonly now: number;
+  readonly compact: boolean;
+}) {
+  if (cell.kind === "reading") {
+    return (
+      <LimitReadingCell
+        payload={{ driver: account.driver, accountKey: account.key, columnKey: column.key }}
+        account={account}
+        label={column.label}
+        cell={cell}
+        now={now}
+        compact={compact}
+      />
+    );
+  }
+  return (
+    <div className="px-1 text-muted-foreground">
+      {compact ? <span className="block truncate">{column.label}</span> : null}
+      {cell.kind === "zeroSpendCap" ? t("$0 cap") : <NotReported />}
+    </div>
+  );
+}
+
+function LimitMatrixView({
   matrix,
   labelledBy,
   now,
+  compact,
 }: {
   readonly matrix: LimitMatrix;
   readonly labelledBy: string;
   readonly now: number;
+  readonly compact: boolean;
 }) {
   const { pool, rows, showsCredits } = matrix;
   const columns = matrix.columns.map((column) => ({
@@ -519,95 +610,136 @@ function LimitTable({
     ...columnDetails(column, pool),
   }));
   if (columns.length === 0 && !showsCredits) return null;
+
+  const pooled = (column: (typeof columns)[number]) =>
+    column.kind === "window" ? (
+      <PooledCell pool={column.window} label={column.label} now={now} compact={compact} />
+    ) : (
+      column.windows.map((window) => (
+        <div key={window.id}>
+          {!compact ? (
+            <span aria-hidden className="px-1 text-muted-foreground">
+              {window.label}
+            </span>
+          ) : null}
+          <PooledCell pool={window} label={window.label} now={now} compact={compact} />
+        </div>
+      ))
+    );
+
   return (
     <>
-      <div className="min-w-0 rounded-lg border border-border/60">
-        <Table aria-labelledby={labelledBy}>
-          <TableHeader>
-            <TableRow>
-              <TableHead scope="col">{t("Account")}</TableHead>
-              {columns.map((column) => (
-                <TableHead key={column.key} scope="col">
-                  <span className="px-1">{column.label}</span>
-                </TableHead>
-              ))}
-              {showsCredits ? <TableHead scope="col">{t("Reset credits")}</TableHead> : null}
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {rows.map(({ account, cells }) => (
-              <TableRow key={account.key}>
-                <TableHead scope="row">
-                  <span className="flex items-center gap-2">
-                    {account.displayName ? <AccountAvatar account={account} /> : null}
-                    <AccountName account={account} className="max-w-48 truncate" />
-                    {account.offline ? (
-                      <span className="inline-flex items-center gap-1 font-normal text-warning-foreground">
-                        <CloudOffIcon aria-hidden className="size-3.5 shrink-0" />
-                        {t("Not connected")}
-                      </span>
-                    ) : null}
-                  </span>
-                </TableHead>
-                {columns.map((column, index) => {
-                  const cell = cells[index]!;
-                  return (
-                    <TableCell key={column.key}>
-                      {cell.kind === "reading" ? (
-                        <LimitReadingCell
-                          payload={{
-                            driver: pool.driver,
-                            accountKey: account.key,
-                            columnKey: column.key,
-                          }}
-                          account={account}
-                          label={column.label}
-                          cell={cell}
-                          now={now}
-                        />
-                      ) : cell.kind === "zeroSpendCap" ? (
-                        <span className="px-1 text-muted-foreground">{t("$0 cap")}</span>
-                      ) : (
-                        <NotReported />
-                      )}
-                    </TableCell>
-                  );
-                })}
-                {showsCredits ? (
-                  <TableCell>
+      {compact ? (
+        <div className="grid gap-1.5 text-xs">
+          {columns.length > 0 ? (
+            <div className="grid gap-2 rounded-lg border border-border/60 px-2 py-2">
+              <div className="font-semibold">{t("All accounts")}</div>
+              <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,8rem),1fr))] gap-2">
+                {columns.map((column) => (
+                  <div key={column.key} className="min-w-0">
+                    {pooled(column)}
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : null}
+          {rows.map(({ account, cells }) => (
+            <article
+              key={account.key}
+              aria-label={accountLabel(account)}
+              className="grid min-w-0 gap-1 rounded-lg border border-border/60 px-2 py-1.5"
+            >
+              <div className="flex flex-wrap items-start justify-between gap-x-2 gap-y-1">
+                <h3 className="py-1 font-medium">
+                  <LimitAccountHeading account={account} />
+                </h3>
+                {account.limits.resetCredits ? (
+                  <details className="min-w-0 max-w-full">
+                    <summary className="min-h-6 cursor-pointer rounded-sm py-1 text-muted-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring pointer-coarse:min-h-11">
+                      {t("Reset credits")}
+                    </summary>
                     <LimitCreditsCell account={account} now={now} />
-                  </TableCell>
+                  </details>
+                ) : null}
+              </div>
+              {columns.length > 0 ? (
+                <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,5.5rem),1fr))] gap-x-1">
+                  {columns.map((column, index) => (
+                    <LimitWindowCell
+                      key={column.key}
+                      account={account}
+                      cell={cells[index]!}
+                      column={column}
+                      now={now}
+                      compact
+                    />
+                  ))}
+                </div>
+              ) : null}
+            </article>
+          ))}
+        </div>
+      ) : (
+        <div className="min-w-0 rounded-lg border border-border/60">
+          <Table aria-labelledby={labelledBy}>
+            <TableHeader>
+              <TableRow>
+                <TableHead scope="col" className="h-6">
+                  {t("Account")}
+                </TableHead>
+                {columns.map((column) => (
+                  <TableHead key={column.key} scope="col" className="h-6 whitespace-normal">
+                    <span className="px-1">{column.label}</span>
+                  </TableHead>
+                ))}
+                {showsCredits ? (
+                  <TableHead scope="col" className="h-6">
+                    {t("Reset credits")}
+                  </TableHead>
                 ) : null}
               </TableRow>
-            ))}
-          </TableBody>
-          {rows.length > 1 && columns.length > 0 ? (
-            <tfoot className="border-t border-border">
-              <TableRow>
-                <TableHead scope="row">{t("All accounts")}</TableHead>
-                {columns.map((column) => (
-                  <TableCell key={column.key}>
-                    {column.kind === "window" ? (
-                      <PooledCell pool={column.window} label={column.label} now={now} />
-                    ) : (
-                      column.windows.map((window) => (
-                        <div key={window.id}>
-                          {/* The meter below names itself to a screen reader. */}
-                          <span aria-hidden className="px-1 text-muted-foreground">
-                            {window.label}
-                          </span>
-                          <PooledCell pool={window} label={window.label} now={now} />
-                        </div>
-                      ))
-                    )}
-                  </TableCell>
-                ))}
-                {showsCredits ? <TableCell /> : null}
-              </TableRow>
-            </tfoot>
-          ) : null}
-        </Table>
-      </div>
+            </TableHeader>
+            <TableBody>
+              {columns.length > 0 ? (
+                <TableRow>
+                  <TableHead scope="row" className="h-auto">
+                    <strong className="font-semibold">{t("All accounts")}</strong>
+                  </TableHead>
+                  {columns.map((column) => (
+                    <TableCell key={column.key} density="compact" className="whitespace-normal">
+                      <div className="py-1">{pooled(column)}</div>
+                    </TableCell>
+                  ))}
+                  {showsCredits ? <TableCell /> : null}
+                </TableRow>
+              ) : null}
+              {rows.map(({ account, cells }) => (
+                <TableRow key={account.key}>
+                  <TableHead scope="row" className="h-auto whitespace-normal">
+                    <LimitAccountHeading account={account} />
+                  </TableHead>
+                  {columns.map((column, index) => (
+                    <TableCell key={column.key} density="compact" className="whitespace-normal">
+                      <LimitWindowCell
+                        account={account}
+                        cell={cells[index]!}
+                        column={column}
+                        now={now}
+                        compact={false}
+                      />
+                    </TableCell>
+                  ))}
+                  {showsCredits ? (
+                    <TableCell density="compact" className="whitespace-normal">
+                      <LimitCreditsCell account={account} now={now} />
+                    </TableCell>
+                  ) : null}
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        </div>
+      )}
       {columns.map((column) =>
         column.description ? (
           <p key={column.key} className="text-xs text-muted-foreground">
@@ -693,6 +825,7 @@ function ExternalUsageAccounts({
 }
 
 function ProviderSection({
+  compact,
   driver,
   matrix,
   external,
@@ -702,6 +835,7 @@ function ProviderSection({
   environments,
 }: {
   readonly environments: ReadonlyMap<EnvironmentId, string>;
+  readonly compact: boolean;
   readonly driver: ProviderDriverKind;
   readonly matrix: LimitMatrix | null;
   readonly external: readonly ExternalUsageLink[];
@@ -712,7 +846,7 @@ function ProviderSection({
   const headingId = useId();
   const label = providerClients.get(driver)?.label ?? String(driver);
   return (
-    <section className="flex min-w-0 flex-col gap-3">
+    <section className="flex min-w-0 flex-col gap-1.5">
       <div className="flex flex-col gap-1">
         <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
           <h2
@@ -739,7 +873,9 @@ function ProviderSection({
         />
         <ProviderHolds driver={driver} environments={environments} now={now} />
       </div>
-      {matrix ? <LimitTable matrix={matrix} labelledBy={headingId} now={now} /> : null}
+      {matrix ? (
+        <LimitMatrixView matrix={matrix} labelledBy={headingId} now={now} compact={compact} />
+      ) : null}
       {external.map((link) => (
         <ExternalUsageAccounts key={link.url} link={link} showEnvironment={showEnvironment} />
       ))}
@@ -760,8 +896,20 @@ export function UsageLimitsPooled({
   readonly getFailover?: (now: number) => readonly AccountFailoverEntry[];
   readonly emptyMessage?: string;
 }) {
+  const [compact, setCompact] = useState(false);
   const [segmentPopover] = useState(() => PopoverCreateHandle<SegmentPayload>());
   const segmentPopoverActions = useRef<PopoverPrimitive.Root.Actions | null>(null);
+  const observeLayout = useStableCallback((probe: HTMLSpanElement) => {
+    let compactLayout = false;
+    return observeResize(probe, () => {
+      const narrow = probe.offsetWidth > 0;
+      if (narrow === compactLayout) return;
+      compactLayout = narrow;
+      segmentPopover.close();
+      segmentPopoverActions.current?.unmount();
+      setCompact(narrow);
+    });
+  });
   const accounts = collectLimitAccounts(presentations, workspaces);
   const matrices = collectLimitPools(accounts, now).map(limitMatrix);
   const failover = getFailover?.(now) ?? [];
@@ -778,7 +926,12 @@ export function UsageLimitsPooled({
       .map((driver) => ({ driver, matrix: null })),
   ];
   return (
-    <div className="flex flex-col gap-8">
+    <div className="@container/limits relative flex min-w-0 flex-col gap-4">
+      <span
+        aria-hidden
+        className="pointer-events-none absolute h-px w-px @2xl/limits:w-0"
+        ref={observeLayout}
+      />
       {matrices.length === 0 &&
       notices.length === 0 &&
       externalLinks.length === 0 &&
@@ -816,6 +969,7 @@ export function UsageLimitsPooled({
         {sections.map((section) => (
           <Fragment key={section.driver}>
             <ProviderSection
+              compact={compact}
               driver={section.driver}
               matrix={section.matrix}
               external={externalLinks.filter((link) => link.driver === section.driver)}

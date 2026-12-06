@@ -54,11 +54,19 @@ function TableHead({ className, ...props }: React.ComponentProps<"th">) {
   );
 }
 
-function TableCell({ className, ...props }: React.ComponentProps<"td">) {
+function TableCell({
+  className,
+  density = "default",
+  ...props
+}: React.ComponentProps<"td"> & { readonly density?: "default" | "compact" }) {
   return (
     <td
       data-slot="table-cell"
-      className={cn("p-2 align-middle whitespace-nowrap [&:has([role=checkbox])]:pr-0", className)}
+      className={cn(
+        "align-middle whitespace-nowrap [&:has([role=checkbox])]:pr-0",
+        density === "compact" ? "px-2 py-0.5" : "p-2",
+        className,
+      )}
       {...props}
     />
   );

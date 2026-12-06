@@ -15,7 +15,8 @@ const layoutClassName = {
   default: "inline-grid grid-cols-[auto_minmax(2rem,1fr)_auto] gap-x-2",
   subgrid: "col-span-full grid grid-cols-subgrid",
   // For a table cell, whose headers already show what the label names.
-  bar: "grid grid-cols-[minmax(3rem,1fr)_auto] gap-x-2",
+  bar: "grid grid-cols-[minmax(1rem,1fr)_auto] gap-x-1.5",
+  stack: "grid grid-cols-[minmax(0,1fr)_auto] gap-x-1 gap-y-0.5",
 };
 
 function boundedPercent(value: number | null): number | undefined {
@@ -30,6 +31,8 @@ export function MeterCell({
   valueText,
   layout = "default",
   className,
+  segments,
+  largeValue = false,
 }: {
   readonly label: string;
   /** Percentage from 0 to 100, or null for an unavailable reading. */
@@ -40,6 +43,9 @@ export function MeterCell({
   readonly valueText?: string;
   readonly layout?: keyof typeof layoutClassName;
   readonly className?: string;
+  /** Coloured contributions, each sized against the full meter scale. */
+  readonly segments?: readonly { key: string; percent: number; color: string }[];
+  readonly largeValue?: boolean;
 }) {
   const nameId = useId();
   const percent = boundedPercent(value);
@@ -60,9 +66,32 @@ export function MeterCell({
       aria-valuetext={percent === undefined ? undefined : text}
       className={cn("items-center", layoutClassName[layout], className)}
     >
-      <span className={layout === "bar" ? "sr-only" : "text-muted-foreground"}>{label}</span>
-      <span aria-hidden className="relative h-1.5 min-w-0 overflow-hidden rounded-full bg-muted">
-        {percent !== undefined ? (
+      <span
+        className={cn(
+          "text-muted-foreground",
+          layout === "bar" && "sr-only",
+          layout === "stack" && "truncate",
+        )}
+      >
+        {label}
+      </span>
+      {layout === "stack" ? " " : null}
+      <span
+        aria-hidden
+        className={cn(
+          "relative flex h-1.5 min-w-0 overflow-hidden rounded-full bg-muted",
+          layout === "stack" && "col-span-full row-start-2",
+        )}
+      >
+        {segments ? (
+          segments.map((segment) => (
+            <span
+              key={segment.key}
+              className="h-full shrink-0 border-e border-background"
+              style={{ width: `${segment.percent}%`, backgroundColor: segment.color }}
+            />
+          ))
+        ) : percent !== undefined ? (
           <span
             className={cn("block h-full rounded-full", fillClassName)}
             style={{ width: `${percent}%` }}
@@ -76,7 +105,12 @@ export function MeterCell({
           />
         ) : null}
       </span>
-      <span className="inline-flex items-center justify-end gap-1 whitespace-nowrap text-foreground tabular-nums">
+      <span
+        className={cn(
+          "inline-flex items-center justify-end gap-1 whitespace-nowrap text-foreground tabular-nums",
+          largeValue && "text-xl leading-none font-semibold",
+        )}
+      >
         {Icon ? <Icon aria-hidden className="size-3 shrink-0" /> : null}
         {text}
         {severity === null ? null : (

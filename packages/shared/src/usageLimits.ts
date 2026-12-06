@@ -1313,6 +1313,8 @@ export interface LimitPoolWindow {
   readonly columns: ReadonlyArray<
     LimitPoolMember | { readonly account: LimitAccount; readonly window: null }
   >;
+  /** Each account’s remaining share of the total weighted capacity. */
+  readonly remainingShares: readonly { readonly account: LimitAccount; readonly percent: number }[];
   readonly remainingPercent: number;
   readonly usedPercent: number;
   readonly pace: LimitPace | null;
@@ -1590,6 +1592,10 @@ function poolWindows(accounts: readonly LimitAccount[], now: number): readonly L
         (account) => memberByAccount.get(account.key) ?? { account, window: null },
       ),
       usedPercent: Math.round(usedPercent),
+      remainingShares: members.map(({ account, window }, index) => ({
+        account,
+        percent: ((100 - window.usedPercent) * weights[index]!) / totalWeight,
+      })),
       remainingPercent: Math.round(100 - usedPercent),
       pace: meanElapsed === null ? null : paceOfShares(timedUsed, meanElapsed),
       resets,

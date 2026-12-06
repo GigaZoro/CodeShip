@@ -649,7 +649,7 @@ export function UsagePage() {
                 />
               </>
             ) : null}
-            {!hiddenProviders.has("claude")
+            {!showingLimits && !hiddenProviders.has("claude")
               ? selectedEnvironments
                   .filter(
                     (environment) => environment.canReadDiagnostics && environment.isConnected,

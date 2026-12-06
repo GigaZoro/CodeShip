@@ -187,7 +187,8 @@ again, then use **Check API credit** to lift the stop. Restarting CodeShip or si
 
 ## API credits on Usage
 
-**Usage → API credits** shows one row per Claude plan, with its linked grant, spend this cycle,
+In **Usage**, choose **Cost** or **Tokens** to see **Claude API credits**. It shows one row per
+Claude plan, with its linked grant, spend this cycle,
 estimated remaining credit, expiry and state: **Not linked**, **Has balance** or **Spent**.
 An unlinked row includes the claim and setup steps. Each connected environment reports its own
 configured accounts.
@@ -204,15 +205,16 @@ or machines spending the org's credit, so give each organization's key to one Co
 or Claude accounts across your enabled environments and hubs you can compare them and read one
 pooled number per window.
 
-On web and desktop, each provider has one table: a row per account, the account closest to running
-out first, and a column per limit window. Each cell shows the share left as a bar and a number,
-with a warning or critical icon when little is left, a mark where even spending would be, and when
-the window resets. With two or more per-model windows, one **Models** column shows each account's
-tightest one and how many more it has. Select a cell, or hover it, for the account's plan, where it
-is signed in, its reset time and its other model windows. For several accounts, **All accounts**
-shows how much of the pool is left in each window, whether it is ahead of pace, and when the next
-reset lands and how much of the pool it hands back; under **Models** it does so for each model
-window. A narrow window scrolls the table sideways.
+On web and desktop, each provider starts with **All accounts**. The stacked bar shows how much
+quota each account contributes to the pool. Each window also shows the total left, its pace,
+and how much the next reset restores. With several model-specific windows, **Models** shows a
+pooled reading for each one.
+
+The accounts closest to running out appear first. On wide screens, compare them in a table with
+a column for each limit window. On narrower screens, each account has a card with its windows
+and a **Reset credits** disclosure when it reports credits. Select a window with a click, tap
+or Enter to see the account's plan, where it is signed in, the reset time and any other model
+windows. A **Models** reading shows the tightest model window and lists the others in its details.
 
 On mobile, each window has a card with how much of the pool is left and a bar with one segment per
 account, kept in the same position across windows. The hatched part of a segment is what the next
@@ -221,8 +223,8 @@ countdown and reset credits. Tap a segment or row for the account's details.
 
 Codex and Claude accounts with banked reset credits show the count, when the next one expires and
 **Use reset**, or one line and **Use** for each kind of reset the provider names: on web and desktop
-in the account's **Reset credits** column, on mobile under the window cards and in the account's
-details. A reset applies to the whole account at once: new threads and account switching can use it
+in the account's **Reset credits** column or disclosure, on mobile under the window cards and in
+the account's details. A reset applies to the whole account at once: new threads and account switching can use it
 right away. When the provider takes the credit but its new limits cannot be read back yet, CodeShip
 says so; refresh to see them. When the machine's login has switched to another
 account, it uses nothing and says so.

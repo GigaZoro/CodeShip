@@ -108,6 +108,7 @@ const catalog: MessageCatalog = {
   "{account} is spent first, expires in {duration}":
     "Першим витрачається {account}, спливає через {duration}",
   "{account}: {percent}% left": "{account}: залишилося {percent}%",
+  "{account}: {percent}% of pool": "{account}: {percent}% від спільного ліміту",
   "{account}: remaining credit unknown": "{account}: залишок кредитів невідомий",
   "{account}: reset credits": "{account}: кредити скидання",
   "{accounts} are at their limits, and the first resets {time}. Limited threads continue on {account}.":

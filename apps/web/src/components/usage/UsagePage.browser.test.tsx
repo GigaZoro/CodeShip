@@ -447,6 +447,25 @@ it("opens the production web Limits view without reading transcripts", async () 
   expect(state.usageCalls).toEqual(new Set(["desk", "laptop"]));
 });
 
+it("shows Claude API credits in Cost and Tokens only", async () => {
+  setup();
+  state.startOnLimits = true;
+  state.productionUsage = true;
+  const registry = AtomRegistry.make();
+  using _registry = { [Symbol.dispose]: () => registry.dispose() };
+  await using screen = await render(
+    <RegistryContext value={registry}>
+      <UsagePage />
+    </RegistryContext>,
+  );
+  const credits = screen.getByRole("region", { name: "Claude API credits on Desk" });
+  await expect.element(credits).not.toBeInTheDocument();
+  await userEvent.keyboard("c");
+  await expect.element(credits).toBeVisible();
+  await userEvent.keyboard("t");
+  await expect.element(credits).toBeVisible();
+});
+
 function Screen() {
   return (
     <AppAtomRegistryProvider>
