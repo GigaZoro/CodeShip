@@ -1,4 +1,4 @@
-import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { workspaceAreaProps } from "../../lib/workspaceFocus";
 import type { EnvironmentId } from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
@@ -300,6 +300,17 @@ export function ArtifactsPage(props: {
     ),
     sort,
   );
+  const byThread = new Map<string, { title: string; artifacts: Artifact[] }>();
+  for (const artifact of shown) {
+    const key = scopedThreadKey(scopeThreadRef(artifact.environmentId, artifact.threadId));
+    const group = byThread.get(key);
+    if (group) group.artifacts.push(artifact);
+    else
+      byThread.set(key, {
+        title: artifact.threadTitle || t("Untitled thread"),
+        artifacts: [artifact],
+      });
+  }
   const filtersActive = sort !== "newest" || activeProject !== ALL_PROJECTS;
   const labelFor = (environmentId: EnvironmentId) => {
     if (environmentIds.length < 2) return undefined;
@@ -412,7 +423,9 @@ export function ArtifactsPage(props: {
             onKeyDown={(event) => {
               if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
               const buttons = [
-                ...event.currentTarget.querySelectorAll<HTMLElement>(":scope > li > button"),
+                ...event.currentTarget.querySelectorAll<HTMLElement>(
+                  ":scope > li > ul > li > button",
+                ),
               ];
               const index = buttons.indexOf(document.activeElement as HTMLElement);
               if (index < 0) return;
@@ -420,28 +433,39 @@ export function ArtifactsPage(props: {
               buttons[event.key === "ArrowDown" ? index + 1 : index - 1]?.focus();
             }}
           >
-            {shown.map((artifact) => (
-              <ArtifactRow
-                key={artifactKey(artifact)}
-                artifact={artifact}
-                provider={
-                  artifact.providerInstanceId === null
-                    ? undefined
-                    : providerEntries.get(
-                        `${artifact.environmentId}:${artifact.providerInstanceId}`,
-                      )
-                }
-                selected={selected !== undefined && artifactKey(selected) === artifactKey(artifact)}
-                environmentLabel={labelFor(artifact.environmentId)}
-                onCopyLink={() => void copyLink(artifact)}
-                onDelete={() => void deleteArtifact(artifact)}
-                onSelect={() =>
-                  props.onSelectionChange({
-                    environmentId: artifact.environmentId,
-                    attachmentId: artifact.attachmentId,
-                  })
-                }
-              />
+            {[...byThread].map(([key, group]) => (
+              <li key={key}>
+                <h2 className="truncate px-2.5 pt-3 pb-1 text-xs font-medium text-muted-foreground">
+                  {group.title}
+                </h2>
+                <ul aria-label={group.title} className="flex flex-col gap-0.5">
+                  {group.artifacts.map((artifact) => (
+                    <ArtifactRow
+                      key={artifactKey(artifact)}
+                      artifact={artifact}
+                      provider={
+                        artifact.providerInstanceId === null
+                          ? undefined
+                          : providerEntries.get(
+                              `${artifact.environmentId}:${artifact.providerInstanceId}`,
+                            )
+                      }
+                      selected={
+                        selected !== undefined && artifactKey(selected) === artifactKey(artifact)
+                      }
+                      environmentLabel={labelFor(artifact.environmentId)}
+                      onCopyLink={() => void copyLink(artifact)}
+                      onDelete={() => void deleteArtifact(artifact)}
+                      onSelect={() =>
+                        props.onSelectionChange({
+                          environmentId: artifact.environmentId,
+                          attachmentId: artifact.attachmentId,
+                        })
+                      }
+                    />
+                  ))}
+                </ul>
+              </li>
             ))}
           </ul>
         )}

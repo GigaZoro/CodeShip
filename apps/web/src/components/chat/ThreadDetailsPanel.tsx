@@ -28,6 +28,7 @@ import { ThreadAgentStatusPanel } from "./ThreadAgentStatusPanel";
 import { ThreadMachineLoadPanel } from "./ThreadMachineLoadPanel";
 import { ThreadDetailsSummary } from "./ThreadDetailsSummary";
 import { ThreadOutlinePanel } from "./ThreadOutlinePanel";
+import { ThreadDetailsArtifacts } from "./ThreadDetailsArtifacts";
 import { ThreadTasksPanel } from "./ThreadTasksPanel";
 import { ThreadDetailsCard } from "./ThreadDetailsCard";
 import { OpenInPicker } from "./OpenInPicker";
@@ -386,6 +387,8 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
           ) : null}
 
           {visible.usage ? <ThreadDetailsUsage {...props.usage} /> : null}
+
+          {visible.artifacts ? <ThreadDetailsArtifacts {...activeThreadRef} /> : null}
 
           {visible.tasks ? (
             <ThreadTasksPanel environmentId={props.environmentId} threadId={props.threadId} />

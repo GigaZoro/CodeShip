@@ -6,17 +6,14 @@ import { readLocalApi } from "../../localApi";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import { threadEnvironment } from "../../state/threads";
 import { stackedThreadToast, toastManager } from "../ui/toast";
-import type { Artifact } from "./artifactsState";
+import { artifactRouteOptions, type Artifact } from "./artifactsState";
 
 import { t } from "~/i18n";
 /** The URL the Artifacts page itself uses to select a page, rooted at the current origin. */
 function useArtifactLink() {
   const router = useRouter();
   return (artifact: Pick<Artifact, "environmentId" | "attachmentId">) => {
-    const location = router.buildLocation({
-      to: "/artifacts",
-      search: { environmentId: artifact.environmentId, page: artifact.attachmentId },
-    });
+    const location = router.buildLocation(artifactRouteOptions(artifact));
     return new URL(router.history.createHref(location.href), window.location.origin).href;
   };
 }

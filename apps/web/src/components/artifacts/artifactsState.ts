@@ -17,6 +17,13 @@ export interface Artifact extends OrchestrationV2HtmlRenderListItem {
 export const artifactKey = (artifact: Pick<Artifact, "environmentId" | "attachmentId">) =>
   `${artifact.environmentId}:${artifact.attachmentId}`;
 
+export const artifactRouteOptions = (
+  artifact: Pick<Artifact, "environmentId" | "attachmentId">,
+) => ({
+  to: "/artifacts" as const,
+  search: { environmentId: artifact.environmentId, page: artifact.attachmentId },
+});
+
 const rendersAtom = (environmentId: EnvironmentId) =>
   orchestrationEnvironment.htmlRenders({
     environmentId,

@@ -66,6 +66,8 @@ describe("thread details items", () => {
 
   it.each([
     { current: {}, id: "status", visible: false, stored: { status: false } },
+    { current: {}, id: "artifacts", visible: true, stored: { artifacts: true } },
+    { current: { artifacts: true }, id: "artifacts", visible: false, stored: {} },
     { current: {}, id: "status", visible: true, stored: {} },
     { current: {}, id: "outline", visible: true, stored: { outline: true } },
     { current: { gitActions: true }, id: "gitActions", visible: false, stored: {} },

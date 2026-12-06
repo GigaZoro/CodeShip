@@ -15,6 +15,7 @@ export const THREAD_DETAILS_ITEMS = [
   { id: "status", label: msg("Agent status"), defaultVisible: true },
   { id: "context", label: msg("Context window"), defaultVisible: true },
   { id: "usage", label: msg("Usage limits"), defaultVisible: false },
+  { id: "artifacts", label: msg("Artifacts"), defaultVisible: false },
   { id: "tasks", label: msg("Tasks"), defaultVisible: true },
   { id: "lineage", label: msg("Lineage"), defaultVisible: true },
   { id: "sideChats", label: msg("Side chats"), defaultVisible: false },

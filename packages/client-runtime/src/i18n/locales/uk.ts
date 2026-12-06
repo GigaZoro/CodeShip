@@ -19404,6 +19404,7 @@ const catalog: MessageCatalog = {
   "Unsupported ZIP64 directory.": "Непідтримуваний каталог ZIP64.",
   "Untitled chat": "Чат без назви",
   "Untitled commit": "Коміт без назви",
+  "Untitled artifact": "Артефакт без назви",
   "Untitled project": "Проєкт без назви",
   "Untitled thread": "Чат без назви",
   "Unwatching {changeRequest} #{number}": "Вимкнення стеження за {changeRequest} #{number}",
