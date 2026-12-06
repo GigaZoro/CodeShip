@@ -1,13 +1,16 @@
-import { memo, useState } from "react";
+import { memo, useLayoutEffect, useRef, useState } from "react";
 
 import { cn } from "../../lib/utils";
 import { MachineBadge } from "../MachineBadge";
 import { MachineRows, machineStateLabel } from "../machines/MachineRows";
 import { Popover, PopoverPopup, PopoverTitle, PopoverTrigger } from "../ui/popover";
+import type { SidebarNavDestination } from "./mainAppLocation";
 import type { SidebarMachine } from "./SidebarFolderHeader";
 import { SidebarMachinesLink } from "./SidebarMachinesLink";
 import { useSidebarMachines } from "./useSidebarMachines";
 import { t, tn } from "~/i18n";
+
+const FLEET_DESTINATION: SidebarNavDestination = "fleet";
 
 /**
  * Every machine at a glance, for users who run more than one. The strip reads only connection
@@ -23,6 +26,20 @@ export const SidebarMachineStrip = memo(function SidebarMachineStrip() {
 // must not reopen the popover (and restart its polling) without the user asking.
 function MachineStripPopover({ machines }: { machines: readonly SidebarMachine[] }) {
   const [open, setOpen] = useState(false);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const popupRef = useRef<HTMLDivElement>(null);
+  // When a machine leaves and the strip goes with it, focus would fall to the page body;
+  // the rail's Fleet button opens the same machines list, so it takes focus instead.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- moves DOM focus off this subtree as it unmounts
+  useLayoutEffect(
+    () => () => {
+      const focused = document.activeElement;
+      if (!focused) return;
+      if (!triggerRef.current?.contains(focused) && !popupRef.current?.contains(focused)) return;
+      document.querySelector<HTMLElement>(`[data-ui-usage="${FLEET_DESTINATION}"]`)?.focus();
+    },
+    [],
+  );
   // A machine the user switched off is not a problem to report.
   const unreachable = machines.filter((machine) => machine.disconnected && machine.enabled);
   const summary =
@@ -39,6 +56,7 @@ function MachineStripPopover({ machines }: { machines: readonly SidebarMachine[]
       <PopoverTrigger
         render={
           <button
+            ref={triggerRef}
             type="button"
             aria-label={t("Machines: {states}", {
               states: machines
@@ -67,7 +85,7 @@ function MachineStripPopover({ machines }: { machines: readonly SidebarMachine[]
         </span>
       </PopoverTrigger>
       <PopoverPopup side="top" align="start" width="lg" padding="compact">
-        <div className="flex flex-col gap-2 py-1">
+        <div ref={popupRef} className="flex flex-col gap-2 py-1">
           <PopoverTitle>{t("Machines")}</PopoverTitle>
           <MachineRows machines={machines} />
           <div className="flex justify-end border-t border-border/60 pt-2">
