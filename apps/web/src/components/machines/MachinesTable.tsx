@@ -127,8 +127,8 @@ function Count(props: { readonly value: number | null; readonly stale: boolean }
       className={cn("tabular-nums", (props.value === 0 || props.stale) && "text-muted-foreground")}
     >
       {props.value}
-      {/* An offline machine's counts are the last ones this client saw. */}
-      {props.stale ? <span className="sr-only"> {t("(last known)")}</span> : null}
+      {/* An offline machine's counts are the last ones this client saw; say so in text, not only by colour. */}
+      {props.stale ? <span className="text-xs"> {t("(last known)")}</span> : null}
     </span>
   );
 }

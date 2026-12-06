@@ -91,6 +91,7 @@ async function seed() {
   state.threadCounts = new Map([
     ["desk", { working: 2, needsYou: 0 }],
     ["server", { working: 5, needsYou: 1 }],
+    ["laptop", { working: 1, needsYou: 0 }],
   ]);
   state.manualSteps = new Map([["Desk", 3]]);
 }
@@ -139,6 +140,28 @@ it("shows a row per machine under every column header, with a caption", async ()
     .element(screen.getByRole("row", { name: /Desk/ }).getByRole("cell").nth(4))
     .toHaveTextContent("3");
   expect(await axeViolations(screen.container)).toEqual([]);
+});
+
+it("marks an offline machine's counts as last known in visible text, not only by colour", async () => {
+  await seed();
+  using store = atoms();
+  await using screen = await render(store.wrap(<MachinesPage />), { router: "/machines" });
+
+  const working = screen
+    .getByRole("row", { name: /Laptop/ })
+    .getByRole("cell")
+    .nth(2);
+  await expect.element(working).toHaveTextContent("1 (last known)");
+  const marker = working.getByText("(last known)").element();
+  expect(marker.getBoundingClientRect().width).toBeGreaterThan(1);
+  await expect
+    .element(
+      screen
+        .getByRole("row", { name: /Server/ })
+        .getByRole("cell")
+        .nth(2),
+    )
+    .not.toHaveTextContent("last known");
 });
 
 it("sorts by a column from a real button in its header and says so with aria-sort", async () => {
