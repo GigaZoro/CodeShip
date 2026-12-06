@@ -301,4 +301,42 @@ describe("retired settings pages", () => {
 
     expect(router.state.redirect?.options).toMatchObject({ to, replace: true });
   });
+
+  it.each([
+    ["/settings/general#new-projects", { defaults: true }, "new-projects"],
+    ["/settings/general#agent-conversations", { defaults: true }, "agent-conversations"],
+    ["/settings/general#add-project-starts-in", { defaults: true }, "add-project-starts-in"],
+    [
+      "/settings/threads#import-agent-conversations",
+      { defaults: true },
+      "import-agent-conversations",
+    ],
+    ["/settings/general#project-overview", {}, "project-overview"],
+  ] as const)(
+    "sends the saved %s link to the /projects sheet that took its rows",
+    async (href, search, hash) => {
+      const root = createRootRoute();
+      const settings = createRoute({
+        getParentRoute: () => root,
+        path: "settings",
+        beforeLoad: ({ location }) => redirectMovedSettingsLocation(location),
+      });
+      const general = createRoute({ getParentRoute: () => settings, path: "general" });
+      const threads = createRoute({ getParentRoute: () => settings, path: "threads" });
+      const projects = createRoute({ getParentRoute: () => root, path: "projects" });
+      const router = createRouter({
+        routeTree: root.addChildren([settings.addChildren([general, threads]), projects]),
+        history: createMemoryHistory({ initialEntries: ["/settings/general"] }),
+      });
+
+      await router.navigate({ href });
+
+      expect(router.state.redirect?.options).toMatchObject({
+        to: "/projects",
+        search,
+        hash,
+        replace: true,
+      });
+    },
+  );
 });

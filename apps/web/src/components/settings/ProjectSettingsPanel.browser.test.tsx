@@ -148,6 +148,7 @@ import { ProjectsSettings } from "./ProjectsSettings";
 import { ProjectSettingsSheet } from "../projects/ProjectSettingsSheet";
 import { legacyProjectsSettingsLocation } from "./settingsSearch";
 import { derivePhysicalProjectKey } from "@t3tools/client-runtime/state/project-grouping";
+import "~/index.css";
 import { SettingsScopeProvider } from "./SettingsScopeContext";
 import { validateSettingsScopeSearch, type SettingsScopeSearch } from "./settingsScope";
 import { retainSettingsScope, validateSettingsRouteSearch } from "./settingsScopeNavigation";
@@ -799,7 +800,6 @@ it("shows the saved project name again after an empty name is rejected", async (
 });
 
 describe("the project sheet's checkout scope", () => {
-  // The modal sheet's inert backdrop intercepts pointer clicks, so the keyboard opens its menus.
   async function openMenu(name: RegExp) {
     const trigger = page.getByRole("button", { name });
     await expect.element(trigger).toBeVisible();
@@ -900,6 +900,21 @@ describe("the project sheet's checkout scope", () => {
     await openMenu(/^Project scope:/);
     await expect.element(page.getByRole("menuitemradio").first()).toBeVisible();
     expect(page.getByRole("menuitemradio", { name: "All projects" }).elements()).toHaveLength(0);
+  });
+
+  it("opens a scope menu with a pointer click and picks an item", async () => {
+    await using _screen = await mountSheet((project, checkout) => ({
+      project,
+      machine: primaryId,
+      checkout,
+    }));
+    const checkoutRule = (root: string) =>
+      document.querySelector(`[aria-label^="Grouping rule for ${root} "]`);
+
+    await userEvent.click(page.getByRole("button", { name: /^Checkout scope: .*clone-b/ }));
+    await userEvent.click(page.getByRole("menuitemradio", { name: "All checkouts" }));
+
+    await vi.waitFor(() => expect(checkoutRule("/work/clone-a")).not.toBeNull());
   });
 
   it("explains that settings are unavailable when the scope has no project", async () => {

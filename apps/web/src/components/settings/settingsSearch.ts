@@ -2048,13 +2048,21 @@ const PROJECTS_SECTION_SHEETS: Readonly<Record<string, ProjectsSheet>> = {
   "agent-conversations": "defaults",
 };
 
+/** The sheet an anchor's rows moved into on /projects, or null when the anchor did not move there. */
+function projectsAnchorSheet(hash: string): ProjectsSheet | "page" | null {
+  const sheet = PROJECTS_SECTION_SHEETS[hash];
+  if (sheet !== undefined) return sheet;
+  const anchored = SEARCH_ITEMS.find(
+    (item) => item.to === "/projects" && (item.id === hash || item.targetId === hash),
+  );
+  return anchored ? (anchored.projectsSheet ?? "page") : null;
+}
+
 /** The /projects location an old Settings > Projects link now opens. */
 export function legacyProjectsSettingsLocation(
   { project, machine, checkout }: SettingsScopeSearch,
   hash: string,
 ) {
-  const anchored = SEARCH_ITEMS.find((item) => item.id === hash || item.targetId === hash);
-  const sheet = PROJECTS_SECTION_SHEETS[hash] ?? anchored?.projectsSheet;
   return {
     to: "/projects" as const,
     search:
@@ -2064,12 +2072,18 @@ export function legacyProjectsSettingsLocation(
             ...(machine !== undefined ? { machine } : {}),
             ...(checkout !== undefined ? { checkout } : {}),
           }
-        : sheet === "defaults"
+        : projectsAnchorSheet(hash) === "defaults"
           ? { defaults: true as const }
           : {},
     hash,
     replace: true as const,
   };
+}
+
+/** Where an old link to a section of a split settings page lands when its rows moved to /projects. */
+export function movedProjectsLocation(pathname: string, hash: string) {
+  if (!SPLIT_SETTINGS_PATHS.has(pathname) || projectsAnchorSheet(hash) === null) return null;
+  return legacyProjectsSettingsLocation({}, hash);
 }
 
 export function filterAvailableSettingsSearchItems(
