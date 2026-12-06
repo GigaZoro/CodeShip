@@ -5,8 +5,8 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { GIT_OUTPUT_MAX_BYTES } from "../../.github/scripts/git-history.cjs";
 import { isPersonalClaudeGuestLogin } from "../../apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts";
-
-const executable = process.env.CLAUDE_BIN ?? "claude";
+import { claudeEnv, claudeExecutable } from "./claudeEnv.ts";
+import { readClaudeFunding, type ClaudeFundingFacts } from "./claudeFunding.ts";
 
 /** A reply that must stop every further Claude call: it could bill, or no usage is left. */
 export class ClaudeUsageStop extends Schema.TaggedError<ClaudeUsageStop>()("ClaudeUsageStop", {
@@ -14,35 +14,30 @@ export class ClaudeUsageStop extends Schema.TaggedError<ClaudeUsageStop>()("Clau
 }) {}
 export const isClaudeUsageStop = Schema.is(ClaudeUsageStop);
 
-function runClaude(
-  args: ReadonlyArray<string>,
-  options: { configDir: string; cwd: string; input?: string; timeoutSeconds: number },
-) {
-  // Only these reach the CLI, so no API key, token or provider override can replace the login.
-  const env = Object.fromEntries(
-    [
-      "PATH",
-      "HOME",
-      "USER",
-      "LOGNAME",
-      "USERPROFILE",
-      "APPDATA",
-      "LOCALAPPDATA",
-      "SystemRoot",
-      "TMPDIR",
-      "TEMP",
-      "LANG",
-    ]
-      .map((key) => [key, process.env[key]] as const)
-      .filter((entry): entry is readonly [string, string] => entry[1] !== undefined),
-  );
-  return new Promise<{ stdout: string; error: string | undefined }>((resolve) => {
+interface RunOptions {
+  readonly configDir: string;
+  readonly cwd: string;
+  readonly input?: string;
+  readonly timeoutSeconds: number;
+}
+
+/** What the Claude reviews touch, so a test can stand in for the CLI. */
+export interface ClaudeRuntime {
+  readonly run: (
+    args: ReadonlyArray<string>,
+    options: RunOptions,
+  ) => Promise<{ stdout: string; error: string | undefined }>;
+  readonly readFunding: (configDir: string, cwd: string) => Promise<ClaudeFundingFacts>;
+}
+
+const runClaude: ClaudeRuntime["run"] = (args, options) =>
+  new Promise((resolve) => {
     const child = NodeChildProcess.execFile(
-      executable,
+      claudeExecutable,
       [...args],
       {
         cwd: options.cwd,
-        env: { ...env, CLAUDE_CONFIG_DIR: options.configDir, DISABLE_AUTOUPDATER: "1" },
+        env: claudeEnv(options.configDir),
         timeout: options.timeoutSeconds * 1_000,
         maxBuffer: GIT_OUTPUT_MAX_BYTES,
         windowsHide: true,
@@ -54,13 +49,56 @@ function runClaude(
     child.stdin!.on("error", () => {});
     child.stdin!.end(options.input ?? "");
   });
-}
+
+const defaultRuntime: ClaudeRuntime = { run: runClaude, readFunding: readClaudeFunding };
 
 const decodeJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
 
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+const PERSONAL_PLANS = new Set(["pro", "max", "ultra", "Claude Pro", "Claude Max", "Claude Ultra"]);
+
+/**
+ * Why the account might bill for a review, or undefined when it cannot. Anything the CLI does not
+ * state outright counts against the account: a review that bills cannot be taken back.
+ */
+export function fundingProblem(facts: unknown): string | undefined {
+  const account = isRecord(facts) && isRecord(facts.account) ? facts.account : undefined;
+  const usage = isRecord(facts) && isRecord(facts.usage) ? facts.usage : undefined;
+  if (account === undefined || usage === undefined) {
+    return "Claude reported no account or usage facts, so its funding could not be established";
+  }
+  if (
+    account.apiProvider !== "firstParty" ||
+    typeof account.subscriptionType !== "string" ||
+    !PERSONAL_PLANS.has(account.subscriptionType) ||
+    (account.apiKeySource !== undefined && account.apiKeySource !== "none") ||
+    (account.tokenSource !== undefined &&
+      account.tokenSource !== "none" &&
+      account.tokenSource !== "claude.ai")
+  ) {
+    return "The Claude account is not a personal subscription login (an API key, another provider or a team plan can bill)";
+  }
+  const limits = usage.rate_limits_available === true ? usage.rate_limits : undefined;
+  if (!isRecord(limits)) {
+    return "Claude reports no plan rate limits, so paid extra usage cannot be ruled out";
+  }
+  if (!isRecord(limits.extra_usage)) {
+    return "Claude did not report whether paid extra usage is enabled";
+  }
+  if (limits.extra_usage.is_enabled !== false) {
+    return "The Claude account has paid extra usage enabled";
+  }
+  if (limits.spend != null && !(isRecord(limits.spend) && limits.spend.enabled === false)) {
+    return "The Claude account has a paid spend budget enabled";
+  }
+  return undefined;
+}
+
 /** Why the login cannot run reviews on a personal subscription, or undefined when it can. */
-export async function claudeLoginProblem(configDir: string, cwd: string) {
-  const { stdout, error } = await runClaude(["auth", "status", "--json"], {
+async function loginProblem(runtime: ClaudeRuntime, configDir: string, cwd: string) {
+  const { stdout, error } = await runtime.run(["auth", "status", "--json"], {
     configDir,
     cwd,
     timeoutSeconds: 30,
@@ -131,37 +169,59 @@ export function readClaudeStream(stdout: string, model: string) {
   };
 }
 
-export async function reviewWithClaude(input: {
-  configDir: string;
-  cwd: string;
-  model: string;
-  effort: string;
-  prompt: string;
-  timeoutSeconds: number;
-}) {
-  const { stdout, error } = await runClaude(
-    [
-      "-p",
-      "--model",
-      input.model,
-      "--effort",
-      input.effort,
-      // The stream carries the same result as `json`, plus the usage events that reveal billing.
-      "--output-format",
-      "stream-json",
-      "--verbose",
-      "--tools",
-      "",
-      "--strict-mcp-config",
-      "--safe-mode",
-      "--no-session-persistence",
-    ],
-    { ...input, input: input.prompt },
-  );
+export interface ClaudeReviewInput {
+  readonly model: string;
+  readonly effort: string;
+  readonly prompt: string;
+  readonly timeoutSeconds: number;
+}
+
+/**
+ * The only way to review with Claude. The login and the account's funding are checked first, and no
+ * review process starts unless both pass: the reply's own usage events arrive after the call is
+ * already billed, so they only stop later calls. Returns the reason when the account is refused.
+ */
+export async function openClaudeReviewer(
+  configDir: string,
+  cwd: string,
+  runtime: ClaudeRuntime = defaultRuntime,
+) {
+  const login = await loginProblem(runtime, configDir, cwd);
+  if (login !== undefined) return { problem: login };
+  let problem: string | undefined;
   try {
-    return readClaudeStream(stdout, input.model);
+    problem = fundingProblem(await runtime.readFunding(configDir, cwd));
   } catch (cause) {
-    if (isClaudeUsageStop(cause) || error === undefined) throw cause;
-    throw new Error(error.slice(0, 500), { cause });
+    problem = `Claude funding could not be read before the first review (${(cause instanceof Error ? cause.message : String(cause)).slice(0, 200)})`;
   }
+  if (problem !== undefined) return { problem };
+  return {
+    review: async (input: ClaudeReviewInput) => {
+      const { stdout, error } = await runtime.run(
+        [
+          "-p",
+          "--model",
+          input.model,
+          "--effort",
+          input.effort,
+          // The stream carries the same result as `json`, plus the usage events that reveal billing.
+          "--output-format",
+          "stream-json",
+          "--verbose",
+          "--tools",
+          "",
+          "--strict-mcp-config",
+          "--safe-mode",
+          "--no-session-persistence",
+        ],
+        { configDir, cwd, input: input.prompt, timeoutSeconds: input.timeoutSeconds },
+      );
+      try {
+        return readClaudeStream(stdout, input.model);
+      } catch (cause) {
+        if (isClaudeUsageStop(cause) || error === undefined) throw cause;
+        throw new Error(error.slice(0, 500), { cause });
+      }
+    },
+  };
 }
