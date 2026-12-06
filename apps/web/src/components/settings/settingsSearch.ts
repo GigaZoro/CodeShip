@@ -17,6 +17,7 @@ import { TYPOGRAPHY_ADVANCED_STORAGE_KEY } from "../../appearanceFonts";
 import { writeLocalStorageValue } from "../../hooks/useLocalStorage";
 import { commandLabel } from "./KeybindingsSettings.logic";
 import type { ExtensionsTab } from "../extensions/extensionsSearch";
+import type { SettingsScopeSearch } from "./settingsScope";
 
 export type SettingsPath =
   | "/settings/general"
@@ -2048,13 +2049,24 @@ const PROJECTS_SECTION_SHEETS: Readonly<Record<string, ProjectsSheet>> = {
 };
 
 /** The /projects location an old Settings > Projects link now opens. */
-export function legacyProjectsSettingsLocation(project: string | undefined, hash: string) {
+export function legacyProjectsSettingsLocation(
+  { project, machine, checkout }: SettingsScopeSearch,
+  hash: string,
+) {
   const anchored = SEARCH_ITEMS.find((item) => item.id === hash || item.targetId === hash);
   const sheet = PROJECTS_SECTION_SHEETS[hash] ?? anchored?.projectsSheet;
   return {
     to: "/projects" as const,
     search:
-      project !== undefined ? { project } : sheet === "defaults" ? { defaults: true as const } : {},
+      project !== undefined
+        ? {
+            project,
+            ...(machine !== undefined ? { machine } : {}),
+            ...(checkout !== undefined ? { checkout } : {}),
+          }
+        : sheet === "defaults"
+          ? { defaults: true as const }
+          : {},
     hash,
     replace: true as const,
   };

@@ -144,6 +144,9 @@ import { buildSidebarProjectSnapshots } from "../../sidebarProjectGrouping";
 import { ProjectSettingsPanel } from "./ProjectSettingsPanel";
 import { validateProjectsSearch } from "../projects/projectsOverview.logic";
 import { ProjectsSettings } from "./ProjectsSettings";
+import { ProjectSettingsSheet } from "../projects/ProjectSettingsSheet";
+import { legacyProjectsSettingsLocation } from "./settingsSearch";
+import { derivePhysicalProjectKey } from "@t3tools/client-runtime/state/project-grouping";
 import { SettingsScopeProvider } from "./SettingsScopeContext";
 import { validateSettingsScopeSearch, type SettingsScopeSearch } from "./settingsScope";
 import { retainSettingsScope, validateSettingsRouteSearch } from "./settingsScopeNavigation";
@@ -792,4 +795,59 @@ it("shows the saved project name again after an empty name is rejected", async (
   await userEvent.keyboard("{Tab}");
   expect(state.toast).toHaveBeenCalledOnce();
   expect(state.update).not.toHaveBeenCalled();
+});
+
+describe("the project sheet's checkout scope", () => {
+  async function mountSheet(scopeOf: (key: string, checkout: string) => Record<string, unknown>) {
+    setup();
+    const [first] = state.projects;
+    state.projects = [
+      { ...first!, id: ProjectId.make("clone-a"), workspaceRoot: "/work/clone-a" },
+      { ...first!, id: ProjectId.make("clone-b"), workspaceRoot: "/work/clone-b" },
+    ];
+    const key = projectKey();
+    const members = buildSidebarProjectSnapshots({
+      projects: state.projects,
+      settings: DEFAULT_CLIENT_SETTINGS,
+      primaryEnvironmentId: primaryId,
+      resolveEnvironmentLabel: (id) => id,
+    })[0]!.memberProjects;
+    const cloneB = derivePhysicalProjectKey(
+      members.find((m) => m.workspaceRoot === "/work/clone-b")!,
+    );
+    const address = validateProjectsSearch(scopeOf(key, cloneB));
+    return render(
+      <RegistryContext.Provider value={appAtomRegistry}>
+        <ProjectSettingsSheet
+          projectKey={address.project ?? null}
+          machine={address.machine}
+          checkout={address.checkout}
+          onClose={() => undefined}
+        />
+      </RegistryContext.Provider>,
+      { router: "/projects" },
+    );
+  }
+
+  it.each([
+    [
+      "after the legacy redirect",
+      (project: string, checkout: string) =>
+        legacyProjectsSettingsLocation({ project, machine: primaryId, checkout }, "").search,
+    ],
+    [
+      "on direct entry",
+      (project: string, checkout: string) => ({ project, machine: primaryId, checkout }),
+    ],
+  ])("edits only the linked checkout %s", async (_name, scopeOf) => {
+    await using _screen = await mountSheet(scopeOf);
+    const checkoutRule = (root: string) =>
+      document.querySelector(`[aria-label^="Grouping rule for ${root} "]`);
+
+    await expect
+      .element(page.getByRole("button", { name: /^Checkout scope: .*clone-b/ }))
+      .toBeVisible();
+    expect(checkoutRule("/work/clone-b")).not.toBeNull();
+    expect(checkoutRule("/work/clone-a")).toBeNull();
+  });
 });

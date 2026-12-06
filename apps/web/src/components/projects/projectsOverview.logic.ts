@@ -47,26 +47,41 @@ export interface ProjectsSearch {
   readonly q?: string;
   /** The settings key of the project whose settings sheet is open. */
   readonly project?: string;
+  /** The machine the project's sheet edits; absent edits every machine with the project. */
+  readonly machine?: string;
+  /** The checkout (physical project key) the sheet edits; absent edits every checkout. */
+  readonly checkout?: string;
   /** Whether the Defaults sheet is open; the project's sheet wins when both are asked for. */
   readonly defaults?: true;
 }
 
-const MAX_PROJECTS_SEARCH_LENGTH = 200;
+const MAX_QUERY_LENGTH = 200;
+// A separate-mode key holds the environment id and the checkout's full path.
+const MAX_SCOPE_KEY_LENGTH = 4096;
+
+const nonBlank = (value: unknown, maxLength: number) =>
+  typeof value === "string" && value.trim().length > 0 ? value.slice(0, maxLength) : undefined;
 
 /** The page's filter, search and open sheet live in its address, so going back returns to the same view. */
 export function validateProjectsSearch(raw: Record<string, unknown>): ProjectsSearch {
-  const project =
-    typeof raw.project === "string" && raw.project.trim().length > 0
-      ? raw.project.slice(0, MAX_PROJECTS_SEARCH_LENGTH)
-      : undefined;
+  const project = nonBlank(raw.project, MAX_SCOPE_KEY_LENGTH);
+  const query = nonBlank(raw.q, MAX_QUERY_LENGTH);
+  const machine = nonBlank(raw.machine, MAX_SCOPE_KEY_LENGTH);
+  const checkout = nonBlank(raw.checkout, MAX_SCOPE_KEY_LENGTH);
   return {
     ...(raw.show === "attention" || raw.show === "working" || raw.show === "done"
       ? { show: raw.show }
       : {}),
-    ...(typeof raw.q === "string" && raw.q.trim().length > 0
-      ? { q: raw.q.slice(0, MAX_PROJECTS_SEARCH_LENGTH) }
-      : {}),
-    ...(project !== undefined ? { project } : raw.defaults === true ? { defaults: true } : {}),
+    ...(query !== undefined ? { q: query } : {}),
+    ...(project !== undefined
+      ? {
+          project,
+          ...(machine !== undefined ? { machine } : {}),
+          ...(checkout !== undefined ? { checkout } : {}),
+        }
+      : raw.defaults === true
+        ? { defaults: true }
+        : {}),
   };
 }
 

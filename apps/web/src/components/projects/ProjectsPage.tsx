@@ -235,7 +235,13 @@ export function ProjectsPage() {
     });
   // The open sheet lives in the address, so a link such as ?project=… lands with it open.
   const settingsProjectKey = search.project ?? null;
-  const closeSheets = () => updateSearch({ project: undefined, defaults: undefined });
+  const closeSheets = () =>
+    updateSearch({
+      project: undefined,
+      machine: undefined,
+      checkout: undefined,
+      defaults: undefined,
+    });
 
   const now = new Date(Math.max(deadlineClock, Date.parse(`${nowMinute}:00.000Z`))).toISOString();
   const stateByKey = new Map<string, ProjectThreadState>();
@@ -380,6 +386,8 @@ export function ProjectsPage() {
 
   const openProjectSettings = (card: ProjectCard) =>
     updateSearch({
+      machine: undefined,
+      checkout: undefined,
       project: getSidebarProjectSettingsKey(
         card.group,
         projectGroupingSettings,
@@ -604,7 +612,12 @@ export function ProjectsPage() {
           </WorkspacePageContainer>
         </ScrollArea>
       </div>
-      <ProjectSettingsSheet projectKey={settingsProjectKey} onClose={closeSheets} />
+      <ProjectSettingsSheet
+        projectKey={settingsProjectKey}
+        machine={search.machine}
+        checkout={search.checkout}
+        onClose={closeSheets}
+      />
       <ProjectDefaultsSheet open={search.defaults === true} onClose={closeSheets} />
     </SidebarInset>
   );

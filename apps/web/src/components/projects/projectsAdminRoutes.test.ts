@@ -22,7 +22,10 @@ async function redirectedBy(run: () => unknown) {
   throw new Error("expected a redirect");
 }
 
-const settingsRedirect = (search: { project?: string }, hash = "") =>
+const settingsRedirect = (
+  search: { project?: string; machine?: string; checkout?: string },
+  hash = "",
+) =>
   redirectedBy(() =>
     ProjectsSettingsRoute.options.beforeLoad!({
       search,
@@ -38,6 +41,18 @@ describe("old Settings > Projects links", () => {
   it("open the project's settings sheet when they name a project", async () => {
     const options = await settingsRedirect({ project: "repository:t3code" });
     expect(options).toMatchObject({ to: "/projects", search: { project: "repository:t3code" } });
+  });
+
+  it("keep the checkout scope the old Settings panel filtered to", async () => {
+    const options = await settingsRedirect({
+      project: "repository:t3code",
+      machine: "env-a",
+      checkout: "/work/clone-b",
+    });
+    expect(options).toMatchObject({
+      to: "/projects",
+      search: { project: "repository:t3code", machine: "env-a", checkout: "/work/clone-b" },
+    });
   });
 
   it.each(["new-projects", "agent-conversations", "add-project-starts-in", "ghq-clone-layout"])(
@@ -68,6 +83,18 @@ describe("the Projects page address", () => {
       project: "repository:t3code",
     });
     expect(validateProjectsSearch({ defaults: true })).toEqual({ defaults: true });
+  });
+
+  it("keeps the machine and checkout a project's sheet is scoped to", () => {
+    const scoped = { project: "repository:t3code", machine: "env-a", checkout: "/work/clone-b" };
+    expect(validateProjectsSearch(scoped)).toEqual(scoped);
+    expect(validateProjectsSearch({ machine: "env-a", checkout: "/work/clone-b" })).toEqual({});
+  });
+
+  it("round-trips a long separate-mode project key whole", () => {
+    const project = `separate:env-a:${"/very/long/checkout/path".repeat(40)}`;
+    expect(project.length).toBeGreaterThan(200);
+    expect(validateProjectsSearch({ project })).toEqual({ project });
   });
 
   it("shows one sheet at a time, the project's first", () => {

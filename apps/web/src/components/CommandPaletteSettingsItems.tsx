@@ -10,6 +10,7 @@ import {
   settingsSearchSectionLabel,
 } from "./settings/settingsSearch";
 import { useAvailableSettingsSearchItems } from "./settings/useAvailableSettingsSearchItems";
+import { useSettingsSearchProjectKey } from "./settings/useSettingsSearchProjectKey";
 
 const NO_SETTINGS_ITEMS: ReadonlyArray<CommandPaletteActionItem> = [];
 
@@ -24,6 +25,7 @@ export function useCommandPaletteSettingsItems(
   const navigate = useNavigate();
   const pathname = useLocation({ select: (location) => location.pathname });
   const availableSettingsSearchItems = useAvailableSettingsSearchItems();
+  const projectKey = useSettingsSearchProjectKey();
   if (!searching) return NO_SETTINGS_ITEMS;
   return settingsForThisPlatform(availableSettingsSearchItems).map((item) => ({
     kind: "action",
@@ -41,8 +43,7 @@ export function useCommandPaletteSettingsItems(
     ...(item.secondary ? { secondary: true } : {}),
     icon: <SettingsIcon className={ITEM_ICON_CLASS} />,
     run: async () => {
-      // The palette opens a per-project row on the Projects page, where the person picks the project.
-      const { search, hash } = settingsSearchItemLocation(item, { projectKey: null });
+      const { search, hash } = settingsSearchItemLocation(item, { projectKey });
       await navigate({
         to: item.to,
         ...(search ? { search } : {}),

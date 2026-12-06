@@ -85,7 +85,20 @@ vi.mock(import("../../state/entities"), async (original) => ({
   useServerConfigs: () => new Map([[environmentId, config]]),
 }));
 
+import { useNavigate, useSearch } from "@tanstack/react-router";
 import { ProjectDefaultsSheet } from "./ProjectDefaultsSheet";
+
+// As on /projects: the address, not a prop, decides whether the sheet is open.
+function AddressDrivenSheet() {
+  const defaults = useSearch({ strict: false, select: (search) => search.defaults === true });
+  const navigate = useNavigate();
+  return (
+    <ProjectDefaultsSheet
+      open={defaults}
+      onClose={() => void navigate({ to: "/projects", search: {} })}
+    />
+  );
+}
 
 it("holds the new-project and agent-conversation sections in one named dialog", async () => {
   const onClose = vi.fn();
@@ -100,4 +113,19 @@ it("holds the new-project and agent-conversation sections in one named dialog", 
 
   await userEvent.keyboard("{Escape}");
   await vi.waitFor(() => expect(onClose).toHaveBeenCalled());
+});
+
+it("stays open and keeps the row focused after a settings search result clears its hash", async () => {
+  await using screen = await render(<AddressDrivenSheet />, {
+    router: "/projects?defaults=true#add-project-starts-in",
+  });
+
+  const dialog = page.getByRole("dialog", { name: "Project defaults" });
+  await expect.element(dialog).toBeVisible();
+  await vi.waitFor(() => expect(screen.router?.state.location.hash).toBe(""));
+
+  expect(screen.router?.state.location.search).toEqual({ defaults: true });
+  await expect.element(dialog).toBeVisible();
+  const row = document.getElementById("add-project-starts-in")!;
+  expect(row.contains(document.activeElement)).toBe(true);
 });

@@ -634,6 +634,8 @@ export function SettingsPageContainer({
   const targetId = hash.replace(/^#/, "") || null;
   const clearTargetHash = () => {
     void navigate({
+      // Clearing the anchor must not drop the page's search, which can hold an open sheet.
+      search: true,
       hash: "",
       replace: true,
       resetScroll: false,

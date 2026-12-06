@@ -10,14 +10,18 @@ import { t } from "~/i18n";
 export function ProjectSettingsSheet(props: {
   /** The settings key of the project to show, or null while closed. */
   readonly projectKey: string | null;
+  /** The machine and checkout the sheet edits, or undefined for every one of the project's. */
+  readonly machine?: string | undefined;
+  readonly checkout?: string | undefined;
   readonly onClose: () => void;
 }) {
   // The sheet animates out after projectKey clears, so it keeps the last scope until then.
   const [scope, setScope] = useState<SettingsScopeSearch>({});
-  const [openedKey, setOpenedKey] = useState<string | null>(null);
-  if (props.projectKey !== null && props.projectKey !== openedKey) {
-    setOpenedKey(props.projectKey);
-    setScope({ project: props.projectKey });
+  const [openedFor, setOpenedFor] = useState<string | null>(null);
+  const requested = JSON.stringify([props.projectKey, props.machine, props.checkout]);
+  if (props.projectKey !== null && requested !== openedFor) {
+    setOpenedFor(requested);
+    setScope({ project: props.projectKey, machine: props.machine, checkout: props.checkout });
   }
   return (
     <Sheet open={props.projectKey !== null} onOpenChange={(open) => !open && props.onClose()}>
