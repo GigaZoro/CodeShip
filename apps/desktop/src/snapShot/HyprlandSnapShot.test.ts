@@ -7,6 +7,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
 const execute = vi.hoisted(() => vi.fn());
 const startEffects = vi.hoisted(() => vi.fn());
 vi.mock("node:child_process", () => ({ execFile: execute }));
+vi.mock("node:fs/promises", { spy: true });
 vi.mock("./NativeCaptureFeedback.ts", () => ({ startNativeCaptureFeedback: startEffects }));
 vi.mock("electron", () => ({
   nativeImage: {
@@ -171,4 +172,33 @@ it("keeps capture working when an overlay cannot start", async () => {
   expect(result.png).toEqual(png);
   expect(result.feedback?.animationStarted).toBe(false);
   result.feedback?.close();
+});
+
+it("removes the retained capture once when feedback completion closes the helper", async () => {
+  await setup.perform("install-hyprland-helper");
+  const closed = Promise.withResolvers<void>();
+  startEffects.mockResolvedValue({
+    animationStarted: true,
+    closed: closed.promise,
+    complete: async () => closed.resolve(),
+    close: () => closed.resolve(),
+  });
+  const result = await captureHyprlandWindow(paths, { flash: true, animate: true });
+  const captureDirectory = execute.mock.calls.find(([, args]) => args[0] === "capture")![1][1];
+  const { rm: remove } = await vi.importActual<typeof NodeFSP>("node:fs/promises");
+  let removingCapture = false;
+  using _cleanup = vi.spyOn(NodeFSP, "rm").mockImplementation(async (path, options) => {
+    if (path === captureDirectory) {
+      if (removingCapture) {
+        throw Object.assign(new Error("Capture directory is already being removed"), {
+          code: "EPERM",
+        });
+      }
+      removingCapture = true;
+    }
+    return remove(path, options);
+  });
+  expect(result.feedback?.animationStarted).toBe(true);
+  await result.feedback?.complete();
+  await expect(NodeFSP.stat(captureDirectory)).rejects.toMatchObject({ code: "ENOENT" });
 });

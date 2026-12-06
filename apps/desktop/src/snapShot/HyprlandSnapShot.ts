@@ -8,9 +8,13 @@ import * as NodeURL from "node:url";
 import * as Schema from "effect/Schema";
 import type { DesktopCaptureHelperState } from "@t3tools/contracts";
 import type { LinuxWindowSnapshot } from "./LinuxSnapShot.ts";
-import { CaptureSetupRequiredError, readPortalPng } from "./linuxCaptureSession.ts";
+import {
+  CaptureSetupRequiredError,
+  HYPRLAND_CAPTURE_ACTION,
+  captureDirectoryCleanup,
+  readPortalPng,
+} from "./linuxCaptureSession.ts";
 import { startNativeCaptureFeedback } from "./NativeCaptureFeedback.ts";
-import { HYPRLAND_CAPTURE_ACTION } from "./linuxCaptureSession.ts";
 export { isHyprlandCaptureSession } from "./linuxCaptureSession.ts";
 
 export const HYPRLAND_CAPTURE_EXECUTABLE = "t3-hyprland-snap-shot";
@@ -183,7 +187,7 @@ export async function captureHyprlandWindow(
   if (state.status !== "ready") throw new CaptureSetupRequiredError({ state: state.message });
   const executable = hyprlandCaptureExecutable(paths);
   const directory = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-hyprland-capture-"));
-  const cleanup = () => NodeFSP.rm(directory, { recursive: true, force: true });
+  const cleanup = captureDirectoryCleanup(directory);
   let retained = false;
   try {
     const result = decodeCapture(await run(executable, ["capture", directory]));

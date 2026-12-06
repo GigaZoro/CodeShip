@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off -- Reads portal-owned screenshot files at the native boundary.
+// @effect-diagnostics nodeBuiltinImport:off -- Manages screenshot files at the native boundary.
 import { t } from "@t3tools/shared/i18n";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeURL from "node:url";
@@ -140,6 +140,11 @@ export function resizeLinuxCapture(png: Buffer): Buffer {
         })
         .toPNG()
     : png;
+}
+
+export function captureDirectoryCleanup(directory: string): () => Promise<void> {
+  let removing: Promise<void> | undefined;
+  return () => (removing ??= NodeFSP.rm(directory, { recursive: true, force: true }));
 }
 
 export async function readPortalPng(uri: string): Promise<Buffer> {
