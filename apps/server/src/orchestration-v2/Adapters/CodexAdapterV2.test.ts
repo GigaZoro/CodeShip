@@ -6896,12 +6896,12 @@ describe("CodexAdapterV2 post-settle continuation", () => {
   // A failover asks the old account to unload again after its first wait for thread/closed ran out.
   const repeatUnloadHarness = (
     scenario: string,
-    first: "unsubscribed" | "notSubscribed",
+    first: "unsubscribed" | "notSubscribed" | "failed",
     afterSecond: ReadonlyArray<CodexReplay.CodexAppServerReplayEntry>,
     beforeEmitInbound?: CodexReplay.CodexAppServerReplayDriver["beforeEmitInbound"],
   ) => {
     const nativeThreadId = "repeat-unload-thread";
-    const unsubscribe = (id: number, status: "unsubscribed" | "notSubscribed") =>
+    const unsubscribe = (id: number, status: "unsubscribed" | "notSubscribed" | "failed") =>
       [
         {
           type: "expect_outbound",
@@ -6911,7 +6911,10 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         {
           type: "emit_inbound",
           label: `unsubscribe-result-${id}`,
-          frame: { id, result: { status } },
+          frame:
+            status === "failed"
+              ? { id, error: { code: -32603, message: "Internal error" } }
+              : { id, result: { status } },
         },
       ] satisfies CodexReplay.CodexAppServerReplayEntry[];
     return makeCodexReplayHarness(
@@ -6994,6 +6997,31 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       assert.isUndefined(unload.pollUnsafe());
       yield* rename("Closes the thread");
       yield* Fiber.join(unload);
+    }).pipe(Effect.scoped, Effect.provide(repeatUnloadLayer)),
+  );
+
+  it.effect("an unload after a failed unsubscribe does not wait for a close", () =>
+    Effect.gen(function* () {
+      const harness = yield* repeatUnloadHarness("repeat-unload-after-failure", "failed", []);
+      const failed = yield* harness.runtime.unloadThread!({
+        providerThread: harness.providerThread,
+      }).pipe(Effect.exit);
+      assert.isTrue(Exit.isFailure(failed));
+      yield* harness.runtime.unloadThread!({
+        providerThread: harness.providerThread,
+        awaitRelease: true,
+      });
+    }).pipe(Effect.scoped, Effect.provide(repeatUnloadLayer)),
+  );
+
+  it.effect("overlapping unloads of a thread this process never held both finish", () =>
+    Effect.gen(function* () {
+      const harness = yield* repeatUnloadHarness("repeat-unload-overlap", "notSubscribed", []);
+      const unload = harness.runtime.unloadThread!({
+        providerThread: harness.providerThread,
+        awaitRelease: true,
+      });
+      yield* Effect.all([unload, unload], { concurrency: "unbounded", discard: true });
     }).pipe(Effect.scoped, Effect.provide(repeatUnloadLayer)),
   );
 
