@@ -50,6 +50,8 @@ const lists = vi.hoisted(() => new Map<string, unknown>());
 const allowed = vi.hoisted(() => ({ atom: null as unknown }));
 // Per-machine permission to run a task; a machine not listed follows `allowed`.
 const runAllowed = vi.hoisted(() => new Map<string, unknown>());
+// The machines Run now was dispatched to, in order.
+const runRequests = vi.hoisted(() => [] as string[]);
 
 function environmentEntry(environmentId: EnvironmentId, label: string) {
   return {
@@ -119,6 +121,14 @@ vi.mock(import("../../state/server"), async (original) => {
   };
 });
 
+vi.mock(import("../../state/use-atom-command"), () => ({
+  useAtomCommand: ((_command: unknown, options?: { label?: string }) =>
+    async ({ environmentId }: { environmentId: string }) => {
+      if (options?.label === "scheduled task run now") runRequests.push(environmentId);
+      return AsyncResult.success({ task: base });
+    }) as never,
+}));
+
 function seed(registry: AtomRegistry.AtomRegistry, id: EnvironmentId, tasks: ScheduledTask[]) {
   lists.set(
     id,
@@ -146,6 +156,7 @@ function renderList(registry: AtomRegistry.AtomRegistry) {
 function setup() {
   lists.clear();
   runAllowed.clear();
+  runRequests.length = 0;
   allowed.atom = Atom.make(true);
   const registry = AtomRegistry.make();
   return { registry, [Symbol.dispose]: () => registry.dispose() };
@@ -240,17 +251,21 @@ describe("ScheduledTaskList", () => {
   });
 
   it.each([
-    ["a read-only newest copy", laptop, desktop],
-    ["a read-only older copy", desktop, laptop],
+    ["a read-only newest copy", desktop, laptop],
+    ["a read-only older copy", laptop, desktop],
   ])(
     "runs a shared task only where the machine allows it: %s",
     async (_label, readOnly, runnable) => {
       using ctx = setup();
       runAllowed.set(readOnly, Atom.make(false));
       runAllowed.set(runnable, Atom.make(true));
-      const copy = task("everywhere", "Everywhere", { shared: shared as never });
-      seed(ctx.registry, laptop, [copy]);
-      seed(ctx.registry, desktop, [copy]);
+      // The desktop holds the newer revision, so it is the copy the row edits.
+      const copyOn = (id: EnvironmentId, at: string) =>
+        task("everywhere", "Everywhere", {
+          shared: { ...shared, revision: { at, environmentId: id } } as never,
+        });
+      seed(ctx.registry, laptop, [copyOn(laptop, "2026-11-01T00:00:00.000Z")]);
+      seed(ctx.registry, desktop, [copyOn(desktop, "2026-11-02T00:00:00.000Z")]);
       await using screen = await renderList(ctx.registry);
       const run = screen.getByRole("button", { name: "Run Everywhere now" });
       await expect.element(run).toBeEnabled();
@@ -259,9 +274,10 @@ describe("ScheduledTaskList", () => {
       await expect
         .element(page.getByRole("menuitem", { name: `Run on ${name(readOnly)} (read-only)` }))
         .toBeDisabled();
-      await expect
-        .element(page.getByRole("menuitem", { name: `Run on ${name(runnable)}`, exact: true }))
-        .toBeEnabled();
+      const item = page.getByRole("menuitem", { name: `Run on ${name(runnable)}`, exact: true });
+      await expect.element(item).toBeEnabled();
+      await userEvent.click(item);
+      await vi.waitFor(() => expect(runRequests).toEqual([runnable]));
     },
   );
 
