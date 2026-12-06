@@ -415,28 +415,34 @@ it.each([
   await expect.element(screen.getByRole("button", { name: "Sheet closed" })).toBeVisible();
 });
 
-it("moves focus to the rail's Fleet button when the footer strip leaves with focus inside", async () => {
-  seed([machine("Desk"), machine("Server")]);
-  using store = atoms();
-  await using screen = await render(
-    store.wrap(
-      <SidebarProvider>
-        <SidebarMenu>
-          <SidebarNavRailFleetItem isActive={false} onOpenMonitoring={() => {}} />
-        </SidebarMenu>
-        <SidebarMachineStrip />
-      </SidebarProvider>,
-    ),
-  );
-  await screen.getByRole("button", { name: /^Machines:/ }).click();
-  const link = page
-    .getByRole("dialog", { name: "Machines" })
-    .getByRole("link", { name: "All machines and pairing" });
-  (link.element() as HTMLElement).focus();
-  await expect.element(link).toHaveFocus();
+it.each([
+  { name: "its link", target: "link" },
+  { name: "the dialog itself", target: "dialog" },
+] as const)(
+  "moves focus to the rail's Fleet button when the footer strip leaves with focus on $name",
+  async ({ target }) => {
+    seed([machine("Desk"), machine("Server")]);
+    using store = atoms();
+    await using screen = await render(
+      store.wrap(
+        <SidebarProvider>
+          <SidebarMenu>
+            <SidebarNavRailFleetItem isActive={false} onOpenMonitoring={() => {}} />
+          </SidebarMenu>
+          <SidebarMachineStrip />
+        </SidebarProvider>,
+      ),
+    );
+    await screen.getByRole("button", { name: /^Machines:/ }).click();
+    const dialog = page.getByRole("dialog", { name: "Machines" });
+    const focused =
+      target === "dialog" ? dialog : dialog.getByRole("link", { name: "All machines and pairing" });
+    (focused.element() as HTMLElement).focus();
+    await expect.element(focused).toHaveFocus();
 
-  await act(() => seed([machine("Desk")]));
+    await act(() => seed([machine("Desk")]));
 
-  await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
-  await expect.element(screen.getByRole("button", { name: "Fleet" })).toHaveFocus();
-});
+    await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
+    await expect.element(screen.getByRole("button", { name: "Fleet" })).toHaveFocus();
+  },
+);

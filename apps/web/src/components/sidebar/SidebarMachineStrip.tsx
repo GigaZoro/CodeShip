@@ -84,8 +84,8 @@ function MachineStripPopover({ machines }: { machines: readonly SidebarMachine[]
           {summary}
         </span>
       </PopoverTrigger>
-      <PopoverPopup side="top" align="start" width="lg" padding="compact">
-        <div ref={popupRef} className="flex flex-col gap-2 py-1">
+      <PopoverPopup ref={popupRef} side="top" align="start" width="lg" padding="compact">
+        <div className="flex flex-col gap-2 py-1">
           <PopoverTitle>{t("Machines")}</PopoverTitle>
           <MachineRows machines={machines} />
           <div className="flex justify-end border-t border-border/60 pt-2">
