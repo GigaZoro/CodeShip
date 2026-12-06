@@ -9,6 +9,7 @@ import {
   __setClientSettingsForTests,
   getClientSettings,
 } from "../../hooks/useSettings";
+import { THREAD_DETAILS_ITEMS } from "../chat/threadDetailsItems";
 import { __resetCalmPresetForTests } from "./calmPreset";
 import { CalmPresetRow } from "./CalmPresetRow";
 
@@ -50,7 +51,11 @@ describe("CalmPresetRow", () => {
     await expect
       .element(screen.getByText("Interface density: Comfortable → Compact spacing"))
       .toBeVisible();
-    await expect.element(screen.getByText("Thread details: 8 of 18 on → Essentials")).toBeVisible();
+    await expect
+      .element(
+        screen.getByText(`Thread details: 8 of ${THREAD_DETAILS_ITEMS.length} on → Essentials`),
+      )
+      .toBeVisible();
     await expect.element(screen.getByText("Fold finished work: Never → Older turns")).toBeVisible();
     await expect.element(screen.getByText("Status colors: Vivid → Calm")).toBeVisible();
 

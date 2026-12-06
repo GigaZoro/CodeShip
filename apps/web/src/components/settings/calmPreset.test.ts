@@ -12,7 +12,11 @@ import {
   __setClientSettingsForTests,
   getClientSettings,
 } from "../../hooks/useSettings";
-import { THREAD_DETAILS_PRESETS, threadDetailsItemsForPreset } from "../chat/threadDetailsItems";
+import {
+  THREAD_DETAILS_ITEMS,
+  THREAD_DETAILS_PRESETS,
+  threadDetailsItemsForPreset,
+} from "../chat/threadDetailsItems";
 import {
   __resetCalmPresetForTests,
   applyCalmPreset,
@@ -133,7 +137,8 @@ describe("planCalmPreset", () => {
       {
         key: "threadDetailsItems",
         label: "Thread details",
-        from: "8 of 18 on",
+        // Every catalog item counts, so adding one must not break this case.
+        from: `8 of ${THREAD_DETAILS_ITEMS.length} on`,
         to: "Essentials",
       },
     ]);
