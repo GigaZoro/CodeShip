@@ -1,10 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import {
-  checkScopePrefix,
-  cpuWeightsActive,
-  parseCpuPressure,
-} from "./machineCheckPolicy.ts";
+import { checkScopePrefix, cpuWeightsActive, parseCpuPressure } from "./machineCheckPolicy.ts";
 
 const DAY = 24 * 60 * 60 * 1000;
 
@@ -38,7 +34,9 @@ describe("cpuWeightsActive", () => {
   });
 
   it("alternates two UTC days on and two off, at the same hours of each day", () => {
-    const days = [0, 1, 2, 3, 4, 5].map((day) => cpuWeightsActive(undefined, day * DAY + 13 * 3_600_000));
+    const days = [0, 1, 2, 3, 4, 5].map((day) =>
+      cpuWeightsActive(undefined, day * DAY + 13 * 3_600_000),
+    );
     expect(days).toEqual([true, true, false, false, true, true]);
   });
 });

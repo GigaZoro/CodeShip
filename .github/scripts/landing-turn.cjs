@@ -4282,27 +4282,27 @@ async function runCheck(
   }
 
   async function runCheckSteps() {
-  if (command !== undefined) {
-    return measured ? await runMeasuredCheck(command) : (await runStep(command)).ok;
-  }
-  let installed = await runStep(installCommand);
-  if (
-    !installed.ok &&
-    !installed.stopped &&
-    !signal?.aborted &&
-    !isStopping?.() &&
-    reused &&
-    rebuild
-  ) {
-    process.stderr.write(
-      `landing: install failed in reused checkout ${directory}; rebuilding cleanly and retrying.\n`,
-    );
-    await rebuild(signal);
-    if (signal?.aborted || isStopping?.()) return false;
-    installed = await runStep(installCommand);
-  }
-  if (!installed.ok || signal?.aborted || isStopping?.()) return false;
-  return measured ? await runMeasuredCheck(checkCommand) : (await runStep(checkCommand)).ok;
+    if (command !== undefined) {
+      return measured ? await runMeasuredCheck(command) : (await runStep(command)).ok;
+    }
+    let installed = await runStep(installCommand);
+    if (
+      !installed.ok &&
+      !installed.stopped &&
+      !signal?.aborted &&
+      !isStopping?.() &&
+      reused &&
+      rebuild
+    ) {
+      process.stderr.write(
+        `landing: install failed in reused checkout ${directory}; rebuilding cleanly and retrying.\n`,
+      );
+      await rebuild(signal);
+      if (signal?.aborted || isStopping?.()) return false;
+      installed = await runStep(installCommand);
+    }
+    if (!installed.ok || signal?.aborted || isStopping?.()) return false;
+    return measured ? await runMeasuredCheck(checkCommand) : (await runStep(checkCommand)).ok;
   }
 }
 

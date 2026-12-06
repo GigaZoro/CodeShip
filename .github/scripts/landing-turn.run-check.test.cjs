@@ -231,7 +231,13 @@ test("runCheck reports its class, scope and CPU pressure to the landing record, 
   try {
     const loads = [];
     const policy = {
-      settings: { slots: 1, nice: 0, max_workers: 1, min_available_memory_gib: 6, workloads: ["node"] },
+      settings: {
+        slots: 1,
+        nice: 0,
+        max_workers: 1,
+        min_available_memory_gib: 6,
+        workloads: ["node"],
+      },
     };
     const passed = await withPrivateCheckout(
       { cwd: dir, commit: second, warmLimit: 1 },
@@ -258,7 +264,13 @@ test("runCheck takes the scope only on a managed machine whose user manager can 
   const { root, dir, second } = checkoutFixture();
   try {
     const policy = {
-      settings: { slots: 1, nice: 0, max_workers: 1, min_available_memory_gib: 6, workloads: ["node"] },
+      settings: {
+        slots: 1,
+        nice: 0,
+        max_workers: 1,
+        min_available_memory_gib: 6,
+        workloads: ["node"],
+      },
     };
     const scopedFor = async (options) => {
       const loads = [];
@@ -275,7 +287,10 @@ test("runCheck takes the scope only on a managed machine whose user manager can 
       return loads[0].scoped;
     };
     // A fake systemd-run on PATH would be needed to run the scope; here only the decision is observed, on darwin.
-    assert.equal(await scopedFor({ policy, platform: "darwin", scopesAvailable: () => true }), false);
+    assert.equal(
+      await scopedFor({ policy, platform: "darwin", scopesAvailable: () => true }),
+      false,
+    );
     assert.equal(await scopedFor({ policy: { settings: null }, platform: "darwin" }), false);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });

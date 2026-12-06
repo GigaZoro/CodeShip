@@ -48,6 +48,10 @@ describe("aggregateLandings", () => {
             windowsCheck: { count: 1, p50Ms: 180000, p90Ms: 180000 },
             leaseHold: { count: 1, p50Ms: 230000, p90Ms: 230000 },
           },
+          underTurnCheckByScope: {
+            scoped: none,
+            unscoped: { count: 1, p50Ms: 200000, p90Ms: 200000 },
+          },
           waitForTurnCounts: {
             count: 1,
             below2Min: 1,
@@ -75,6 +79,10 @@ describe("aggregateLandings", () => {
             underTurnCheck: { count: 1, p50Ms: 150000, p90Ms: 150000 },
             windowsCheck: { count: 1, p50Ms: 240000, p90Ms: 240000 },
             leaseHold: { count: 3, p50Ms: 160000, p90Ms: 250000 },
+          },
+          underTurnCheckByScope: {
+            scoped: none,
+            unscoped: { count: 1, p50Ms: 150000, p90Ms: 150000 },
           },
           waitForTurnCounts: {
             count: 3,
