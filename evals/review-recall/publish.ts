@@ -4,7 +4,7 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import { parseCommandLine } from "../../scripts/lib/command-line.ts";
 import { cases } from "./cases.ts";
-import { mergeLatest, type Latest, type PublishedSummary } from "./latest.ts";
+import { mergeLatest, readLatest, type PublishedSummary } from "./latest.ts";
 
 const { values } = parseCommandLine({
   options: { summary: { type: "string" }, latest: { type: "string" } },
@@ -19,11 +19,8 @@ const summaryPath = NodeFS.statSync(values.summary).isDirectory()
 const summary = JSON.parse(NodeFS.readFileSync(summaryPath, "utf8")) as PublishedSummary;
 const latestPath = NodePath.resolve(values.latest);
 const previous = NodeFS.existsSync(latestPath)
-  ? (JSON.parse(NodeFS.readFileSync(latestPath, "utf8")) as Latest)
+  ? readLatest(NodeFS.readFileSync(latestPath, "utf8"), latestPath)
   : undefined;
-if (previous !== undefined && previous.version !== 1) {
-  throw new Error(`${latestPath} is not a per-route record; move it aside before publishing.`);
-}
 
 const merged = mergeLatest(previous, summary, { expectedCases: cases.length });
 const updated = Object.keys(merged.routes).filter(

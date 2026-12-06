@@ -1,5 +1,6 @@
 import { taskPrompt } from "../../apps/server/src/mcp/delegatedTaskModes.ts";
 import { numberedDiff, type DiffFile } from "./diff.ts";
+import { SEVERITIES } from "./grade.ts";
 
 /**
  * What `delegate_task` role "review" sends its reviewer: the product's role line around a task. The
@@ -11,7 +12,7 @@ export const reviewPrompt = (files: ReadonlyArray<DiffFile>) =>
     task: [
       "Review the change below for defects before it lands. You have only this diff: run no tools and read no files.",
       "Each line is prefixed with its line number in the changed file; removed lines have none.",
-      'Reply with only this JSON: {"findings":[{"file":"<path as in the diff>","line":<line number in the changed file>,"severity":"critical|major|minor|nit","summary":"<one sentence>"}]}',
+      `Reply with only this JSON: {"findings":[{"file":"<path as in the diff>","line":<line number in the changed file>,"severity":"${SEVERITIES.join("|")}","summary":"<one sentence>"}]}`,
       'Use "nit" for anything that should not block landing. Reply {"findings":[]} when nothing is wrong.',
       "",
       numberedDiff(files),

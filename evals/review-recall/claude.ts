@@ -176,10 +176,18 @@ export interface ClaudeReviewInput {
   readonly timeoutSeconds: number;
 }
 
+/** Why the account might bill, read now; a funding read that fails counts against the account. */
+async function currentFundingProblem(runtime: ClaudeRuntime, configDir: string, cwd: string) {
+  try {
+    return fundingProblem(await runtime.readFunding(configDir, cwd));
+  } catch (cause) {
+    return `Claude funding could not be read (${(cause instanceof Error ? cause.message : String(cause)).slice(0, 200)})`;
+  }
+}
+
 /**
- * The only way to review with Claude. The login and the account's funding are checked first, and no
- * review process starts unless both pass: the reply's own usage events arrive after the call is
- * already billed, so they only stop later calls. Returns the reason when the account is refused.
+ * The only way to review with Claude: funding is read before every review, reviews run one at a
+ * time, and the first refusal stops every later call. Returns the reason when the account is refused.
  */
 export async function openClaudeReviewer(
   configDir: string,
@@ -188,40 +196,46 @@ export async function openClaudeReviewer(
 ) {
   const login = await loginProblem(runtime, configDir, cwd);
   if (login !== undefined) return { problem: login };
-  let problem: string | undefined;
-  try {
-    problem = fundingProblem(await runtime.readFunding(configDir, cwd));
-  } catch (cause) {
-    problem = `Claude funding could not be read before the first review (${(cause instanceof Error ? cause.message : String(cause)).slice(0, 200)})`;
-  }
-  if (problem !== undefined) return { problem };
+  const opening = await currentFundingProblem(runtime, configDir, cwd);
+  if (opening !== undefined) return { problem: opening };
+
+  let refusal: string | undefined;
+  let queue: Promise<unknown> = Promise.resolve();
+  const reviewNow = async (input: ClaudeReviewInput) => {
+    refusal ??= await currentFundingProblem(runtime, configDir, cwd);
+    if (refusal !== undefined) throw new ClaudeUsageStop({ message: refusal });
+    const { stdout, error } = await runtime.run(
+      [
+        "-p",
+        "--model",
+        input.model,
+        "--effort",
+        input.effort,
+        // The stream carries the same result as `json`, plus the usage events that reveal billing.
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--tools",
+        "",
+        "--strict-mcp-config",
+        "--safe-mode",
+        "--no-session-persistence",
+      ],
+      { configDir, cwd, input: input.prompt, timeoutSeconds: input.timeoutSeconds },
+    );
+    try {
+      return readClaudeStream(stdout, input.model);
+    } catch (cause) {
+      if (isClaudeUsageStop(cause)) refusal ??= cause.message;
+      if (isClaudeUsageStop(cause) || error === undefined) throw cause;
+      throw new Error(error.slice(0, 500), { cause });
+    }
+  };
   return {
-    review: async (input: ClaudeReviewInput) => {
-      const { stdout, error } = await runtime.run(
-        [
-          "-p",
-          "--model",
-          input.model,
-          "--effort",
-          input.effort,
-          // The stream carries the same result as `json`, plus the usage events that reveal billing.
-          "--output-format",
-          "stream-json",
-          "--verbose",
-          "--tools",
-          "",
-          "--strict-mcp-config",
-          "--safe-mode",
-          "--no-session-persistence",
-        ],
-        { configDir, cwd, input: input.prompt, timeoutSeconds: input.timeoutSeconds },
-      );
-      try {
-        return readClaudeStream(stdout, input.model);
-      } catch (cause) {
-        if (isClaudeUsageStop(cause) || error === undefined) throw cause;
-        throw new Error(error.slice(0, 500), { cause });
-      }
+    review: (input: ClaudeReviewInput) => {
+      const turn = queue.then(() => reviewNow(input));
+      queue = turn.catch(() => undefined);
+      return turn;
     },
   };
 }
