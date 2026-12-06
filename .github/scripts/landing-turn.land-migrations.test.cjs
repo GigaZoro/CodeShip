@@ -2,7 +2,11 @@ const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const fs = require("node:fs");
 const path = require("node:path");
-const { land } = require("./landing-turn.cjs");
+const {
+  land,
+  testing: { release, tryAcquire },
+} = require("./landing-turn.cjs");
+const { ELSEWHERE } = require("./landing-turn.env.testkit.cjs");
 const { setup } = require("./landing-turn.repo.testkit.cjs");
 
 const MIGRATIONS_FILE = "apps/server/src/persistence/Migrations.ts";
@@ -345,4 +349,78 @@ test("a lander refuses to renumber a migration main already has by name, or one 
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+/**
+ * Lands a branch that appends migration 2 while another lander holds the turn and main takes migration 2 itself.
+ * `edit` changes the branch's Migrations.ts further, in the same commit.
+ */
+async function landQueuedBehindMigration({ edit = (text) => text, onWatched }) {
+  const { root, origin, git, clone } = setup();
+  try {
+    const seed = path.join(root, "seed");
+    commitMigrations(git, seed, [[1, "First"]], [[1, "First", 0]], "first migration");
+    git(seed, "push", "-q", "origin", "HEAD:main");
+    const lander = clone("lander");
+    const holder = clone("holder");
+    const mover = clone("mover");
+    commitMigrations(
+      git,
+      lander,
+      [
+        [1, "First"],
+        [2, "Mine"],
+      ],
+      [[2, "Mine"]],
+      "mine",
+    );
+    const registry = path.join(lander, MIGRATIONS_FILE);
+    fs.writeFileSync(registry, edit(fs.readFileSync(registry, "utf8")));
+    git(lander, "commit", "-qa", "--amend", "--no-edit", "--allow-empty");
+    const holding = tryAcquire({
+      cwd: holder,
+      remote: origin,
+      runId: "holder",
+      machine: ELSEWHERE,
+    });
+    let pushed = false;
+    return await land({
+      cwd: lander,
+      remote: origin,
+      check: () => {
+        if (!pushed) {
+          pushed = true;
+          const theirs = [
+            [1, "First"],
+            [2, "Theirs"],
+          ];
+          commitMigrations(git, mover, theirs, [[2, "Theirs"]], "theirs");
+          git(mover, "push", "-q", "origin", "HEAD:main");
+          onWatched?.(() => release({ cwd: holder, remote: origin }, holding));
+        }
+        return true;
+      },
+      pollMs: 20,
+      maxWaitMs: 60_000,
+      conflictWatchMs: 20,
+    });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test("a queued lander ends its wait on a migration conflict its rebase cannot renumber", async () => {
+  const result = await landQueuedBehindMigration({
+    edit: (text) => text.replace('import * as Effect from "effect/Effect";', "// edited too"),
+  });
+  assert.equal(result.status, "conflict");
+  assert.deepEqual(result.files, [MIGRATIONS_FILE]);
+});
+
+test("a queued lander keeps its place when its rebase can renumber, and lands", async () => {
+  const result = await landQueuedBehindMigration({
+    // Long enough for the watch to look at the moved main several times before the turn frees.
+    onWatched: (free) => setTimeout(free, 15_000),
+  });
+  assert.equal(result.status, "landed");
 });

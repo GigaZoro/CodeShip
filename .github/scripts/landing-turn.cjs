@@ -1667,16 +1667,10 @@ function appendMigrations(text, added) {
 }
 
 /**
- * Resolves a rebase stop where main and the picked commit only appended migrations: the commit's new ones move after
- * main's last, with their files, and their tests' `toMigrationInclusive`. Across the rebase's picks, `state.ids` maps a
- * branch's migration id to its new one, `state.final` each moved name to its id, and `state.tests` each rewritten test
- * to the blob staged for it. Returns what it renumbered, or null for any other conflict.
+ * What a commit appended to Migrations.ts, from its `git show` at the base, ours and theirs, with ours parsed; null
+ * unless appending is all it did and ours kept the base's. `moved` maps an id the rebase already renumbered.
  */
-function renumberMigrations(cwd, state) {
-  if (git(cwd, ["diff", "--name-only", "--diff-filter=U"]).stdout !== MIGRATIONS_FILE) return null;
-  const stages = [1, 2, 3].map((stage) =>
-    git(cwd, ["show", `:${stage}:${MIGRATIONS_FILE}`], { allowFailure: true }),
-  );
+function appendedMigrations(stages, moved = new Map()) {
   if (!stages.every(({ ok }) => ok)) return null;
   const [base, ours, theirs] = stages.map(({ stdout }) => parseMigrations(stdout));
   if (!base || !ours || !theirs) return null;
@@ -1687,10 +1681,27 @@ function renumberMigrations(cwd, state) {
     return null;
   }
   const inOurs = new Set(ours.entries.map(({ id, name }) => key(id, name)));
-  const kept = base.entries.every(({ id, name }) => inOurs.has(key(state.ids.get(id) ?? id, name)));
+  const kept = base.entries.every(({ id, name }) => inOurs.has(key(moved.get(id) ?? id, name)));
   // A migration main already has under the same name, such as one a stacked branch landed, is not the branch's to move.
   const oursNames = new Set(ours.entries.map(({ name }) => name));
   if (!kept || added.some(({ name }) => oursNames.has(name))) return null;
+  return { ours, added };
+}
+
+/**
+ * Resolves a rebase stop where main and the picked commit only appended migrations: the commit's new ones move after
+ * main's last, with their files, and their tests' `toMigrationInclusive`. Across the rebase's picks, `state.ids` maps a
+ * branch's migration id to its new one, `state.final` each moved name to its id, and `state.tests` each rewritten test
+ * to the blob staged for it. Returns what it renumbered, or null for any other conflict.
+ */
+function renumberMigrations(cwd, state) {
+  if (git(cwd, ["diff", "--name-only", "--diff-filter=U"]).stdout !== MIGRATIONS_FILE) return null;
+  const stages = [1, 2, 3].map((stage) =>
+    git(cwd, ["show", `:${stage}:${MIGRATIONS_FILE}`], { allowFailure: true }),
+  );
+  const appended = appendedMigrations(stages, state.ids);
+  if (!appended) return null;
+  const { ours, added } = appended;
   let next = ours.entries.at(-1).id + 1;
   const moved = added.map(({ id, name }) => {
     const to = Math.max(id, next);
@@ -1779,12 +1790,24 @@ function unmergedFiles(cwd) {
     .slice(0, CONFLICT_FILES_MAX);
 }
 
-// Files the rebase merges itself: migrations are renumbered and the budget file summed, so a textual conflict in
-// them does not stop a landing.
-const SELF_MERGED_FILES = new Set([
-  MIGRATIONS_FILE,
-  "apps/server/src/provider/agentContextBudget.json",
-]);
+// The rebase sums the budget file itself, so a textual conflict in it does not stop a landing.
+const SELF_MERGED_FILES = new Set(["apps/server/src/provider/agentContextBudget.json"]);
+
+/**
+ * Whether the rebase onto `base` renumbers its way past a Migrations.ts conflict. With several commits changing the
+ * file only the rebase can tell, pick by pick, so they count as renumbered rather than end a wait that may well land.
+ */
+function renumbersOnto(cwd, base) {
+  const fork = git(cwd, ["merge-base", "HEAD", base], { allowFailure: true });
+  if (!fork.ok) return true;
+  const range = `${fork.stdout}..HEAD`;
+  const commits = git(cwd, ["rev-list", "--count", range, "--", MIGRATIONS_FILE]).stdout;
+  if (commits !== "1") return true;
+  const stages = [fork.stdout, base, "HEAD"].map((rev) =>
+    git(cwd, ["show", `${rev}:${MIGRATIONS_FILE}`], { allowFailure: true }),
+  );
+  return appendedMigrations(stages) !== null;
+}
 
 /**
  * The files HEAD and `base` change in conflicting ways, which stop a rebase onto `base`; empty when it would go through.
@@ -1800,7 +1823,10 @@ function conflictsWith(cwd, base) {
   const [, ...fields] = merged.stdout.split("\0");
   const end = fields.indexOf("");
   const names = (end < 0 ? fields : fields.slice(0, end)).filter(Boolean);
-  const real = names.filter((name) => !SELF_MERGED_FILES.has(name));
+  const real = names.filter(
+    (name) =>
+      !SELF_MERGED_FILES.has(name) && !(name === MIGRATIONS_FILE && renumbersOnto(cwd, base)),
+  );
   return real.slice(0, CONFLICT_FILES_MAX);
 }
 
