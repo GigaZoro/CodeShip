@@ -400,8 +400,8 @@ function LimitCreditsCell({
           (choice) => choice.availableCount > 0,
         )
       : [];
-  // Several kinds of credit each state their own count, so a total would only repeat them.
-  const itemized = choices.length > 1;
+  // A named kind of credit states its own count, so a total would only repeat it.
+  const itemized = choices[0]?.label !== undefined;
   const count = credits?.availableCount ?? 0;
   const expiresIn = credits?.nextExpiresAt
     ? formatDuration(Date.parse(credits.nextExpiresAt) - now)
@@ -412,7 +412,7 @@ function LimitCreditsCell({
       variant="outline"
       aria-label={t("{action}: {name}", {
         action: choice.actionLabel,
-        name: itemized ? `${accountLabel(account)}, ${choice.summary}` : accountLabel(account),
+        name: [accountLabel(account), choice.label].filter(Boolean).join(", "),
       })}
       disabled={redeem.busy || !redeem.canManageProviders || account.offline}
       onClick={() => redeem.confirm(choice)}
@@ -581,7 +581,7 @@ function LimitTable({
               </TableRow>
             ))}
           </TableBody>
-          {rows.length > 1 && columns.some((column) => column.kind === "window") ? (
+          {rows.length > 1 && columns.length > 0 ? (
             <tfoot className="border-t border-border">
               <TableRow>
                 <TableHead scope="row">{t("All accounts")}</TableHead>
@@ -589,7 +589,17 @@ function LimitTable({
                   <TableCell key={column.key}>
                     {column.kind === "window" ? (
                       <PooledCell pool={column.window} label={column.label} now={now} />
-                    ) : null}
+                    ) : (
+                      column.windows.map((window) => (
+                        <div key={window.id}>
+                          {/* The meter below names itself to a screen reader. */}
+                          <span aria-hidden className="px-1 text-muted-foreground">
+                            {window.label}
+                          </span>
+                          <PooledCell pool={window} label={window.label} now={now} />
+                        </div>
+                      ))
+                    )}
                   </TableCell>
                 ))}
                 {showsCredits ? <TableCell /> : null}

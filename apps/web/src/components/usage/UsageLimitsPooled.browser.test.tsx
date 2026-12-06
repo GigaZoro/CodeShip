@@ -302,7 +302,17 @@ const MATRIX_WINDOWS = [
   { id: "monthly", kind: "monthly", label: "Monthly", windowDurationMins: 43_200 },
 ] as const;
 // Distinct and unlike any percentage, date or countdown, so each one can be counted on the page.
-const MATRIX_CREDITS = Array.from({ length: 12 }, (_, index) => 101 + index);
+const MATRIX_CREDITS = Array.from({ length: 13 }, (_, index) => 101 + index);
+// The first account banks two named kinds of reset and the second a single one.
+const MATRIX_CREDIT_KINDS = [
+  [
+    ["Weekly reset", 101],
+    ["Monthly reset", 113],
+  ],
+  [["Weekly 5-hour reset", 102]],
+] as const;
+/** The first account's total, which its two kinds already state between them. */
+const MATRIX_UNSTATED_TOTAL = 101 + 113;
 
 /** Four providers with three accounts each, every account with three windows and reset credits. */
 function matrixReadings() {
@@ -321,8 +331,19 @@ function matrixReadings() {
             resetsAt: "2026-10-25T18:00:00.000Z",
           })),
           resetCredits: {
-            availableCount: MATRIX_CREDITS[index]!,
+            availableCount: index === 0 ? MATRIX_UNSTATED_TOTAL : MATRIX_CREDITS[index]!,
             nextExpiresAt: "2026-10-28T16:00:00.000Z",
+            ...(MATRIX_CREDIT_KINDS[index]
+              ? {
+                  options: MATRIX_CREDIT_KINDS[index].map(([label, availableCount]) => ({
+                    creditId: label,
+                    label,
+                    description: "Refills the window.",
+                    availableCount,
+                    expiresAt: "2026-10-28T16:00:00.000Z",
+                  })),
+                }
+              : {}),
           },
         },
       };
@@ -370,6 +391,12 @@ describe("UsageLimitsPooled table", () => {
     // Each table: three accounts and all of them pooled.
     expect(screen.getByRole("rowheader").elements()).toHaveLength(MATRIX_DRIVERS.length * 4);
     expect(MATRIX_CREDITS.map(statements)).toEqual(MATRIX_CREDITS.map(() => 1));
+    expect(statements(MATRIX_UNSTATED_TOTAL)).toBe(0);
+    // Each named kind says what it refills, even alone, and its button names it.
+    await expect.element(screen.getByText(/^Weekly 5-hour reset · 102 left/)).toBeVisible();
+    await expect
+      .element(screen.getByRole("button", { name: "Use: Alpha codex, Monthly reset" }))
+      .toBeVisible();
 
     // The cell detail must not state the credits a second time.
     await screen.getByRole("button", { name: /^Alpha codex: 60% left/ }).click();
@@ -378,6 +405,8 @@ describe("UsageLimitsPooled table", () => {
     expect(MATRIX_CREDITS.map(statements)).toEqual(MATRIX_CREDITS.map(() => 1));
     // Text still fading in reads as low contrast, or is skipped as invisible.
     await expect.element(detail).toHaveStyle({ opacity: "1" });
+    // Table text under the translucent popover would leave the popover's own text unjudged.
+    screen.container.style.visibility = "hidden";
     expect(await axeViolations(detail.element())).toEqual([]);
   });
 
@@ -392,9 +421,12 @@ describe("UsageLimitsPooled table", () => {
     expect(await axeViolations(screen.container)).toEqual([]);
   });
 
-  it("folds per-model windows into one cell whose detail lists the rest", async () => {
+  it("folds per-model windows into one column that still details and pools each", async () => {
     const desk = EnvironmentId.make("desk");
-    const seeded = accountReadings(["Alpha", "2026-10-25T17:00:00.000Z"]).get(desk)!;
+    const seeded = accountReadings(
+      ["Alpha", "2026-10-25T17:00:00.000Z"],
+      ["Beta", "2026-10-25T18:00:00.000Z"],
+    ).get(desk)!;
     const model = (family: string, usedPercent: number) => ({
       id: `seven_day_${family}`,
       kind: "weekly" as const,
@@ -402,16 +434,23 @@ describe("UsageLimitsPooled table", () => {
       model: family,
       usedPercent,
     });
-    const claude: ServerProvider = {
-      ...seeded.serverConfig.providers[0]!,
+    const providers = seeded.serverConfig.providers.map((provider): ServerProvider => ({
+      ...provider,
       driver: ProviderDriverKind.make("claudeAgent"),
       usageLimits: { checkedAt, windows: [model("Fable", 30), model("Opus", 70)] },
-    };
-    const presentations = new Map([[desk, { ...seeded, serverConfig: { providers: [claude] } }]]);
+    }));
+    const presentations = new Map([[desk, { ...seeded, serverConfig: { providers } }]]);
     await using screen = await render(
       <UsageLimitsPooled presentations={presentations} now={Date.parse(checkedAt)} />,
     );
     await expect.element(screen.getByRole("columnheader", { name: "Models" })).toBeVisible();
+    const pooled = screen.getByRole("row", { name: /^All accounts/ });
+    await expect
+      .element(pooled.getByRole("meter", { name: "Weekly · Fable" }))
+      .toHaveAttribute("aria-valuetext", "70% left");
+    await expect
+      .element(pooled.getByRole("meter", { name: "Weekly · Opus" }))
+      .toHaveAttribute("aria-valuetext", "30% left");
     await screen.getByRole("button", { name: /Alpha: 30% left Weekly · Opus · \+1 model/ }).click();
     await expect.element(page.getByRole("dialog").getByText("Weekly · Fable")).toBeVisible();
   });

@@ -211,7 +211,8 @@ the window resets. With two or more per-model windows, one **Models** column sho
 tightest one and how many more it has. Select a cell, or hover it, for the account's plan, where it
 is signed in, its reset time and its other model windows. For several accounts, **All accounts**
 shows how much of the pool is left in each window, whether it is ahead of pace, and when the next
-reset lands and how much of the pool it hands back. A narrow window scrolls the table sideways.
+reset lands and how much of the pool it hands back; under **Models** it does so for each model
+window. A narrow window scrolls the table sideways.
 
 On mobile, each window has a card with how much of the pool is left and a bar with one segment per
 account, kept in the same position across windows. The hatched part of a segment is what the next
@@ -219,11 +220,12 @@ reset restores. On a narrow screen, numbered rows below the bar show each accoun
 countdown and reset credits. Tap a segment or row for the account's details.
 
 Codex and Claude accounts with banked reset credits show the count, when the next one expires and
-**Use reset**: on web and desktop in the account's **Reset credits** column, on mobile under the
-window cards and in the account's details. A reset applies to the whole account at once: new
-threads and account switching can use it right away. When the provider takes the credit but its new
-limits cannot be read back yet, **Use reset** says so; refresh to see them. When the machine's
-login has switched to another account, it uses nothing and says so.
+**Use reset**, or one line and **Use** for each kind of reset the provider names: on web and desktop
+in the account's **Reset credits** column, on mobile under the window cards and in the account's
+details. A reset applies to the whole account at once: new threads and account switching can use it
+right away. When the provider takes the credit but its new limits cannot be read back yet, CodeShip
+says so; refresh to see them. When the machine's login has switched to another
+account, it uses nothing and says so.
 
 To redeem resets without asking, turn on **Redeem usage resets automatically** in **Settings →
 Recovery**. It is off by default and applies to every Claude and Codex account on that machine.

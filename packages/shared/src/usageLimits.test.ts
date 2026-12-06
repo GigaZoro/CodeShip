@@ -3868,6 +3868,7 @@ describe("usageLimitTone", () => {
       "apps/web/src/components/chat/ThreadDetailsUsage.tsx",
       "apps/web/src/components/usage/ApiCredits.tsx",
       "apps/web/src/components/usage/UsageLimitsGlance.tsx",
+      "apps/web/src/components/usage/UsageLimitsPooled.tsx",
     ]);
   });
 });

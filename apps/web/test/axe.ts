@@ -2,18 +2,27 @@ import axe from "axe-core";
 import { expect } from "vite-plus/test";
 
 /**
- * The accessibility rules `element` breaks, once its opening animation has finished: axe
- * measures contrast from what is painted.
+ * The accessibility rules `element` breaks once its opening animation has finished, as shown and
+ * again without the decorative grain, which otherwise leaves contrast unjudged. Text whose
+ * contrast still cannot be judged counts too.
  */
 export async function axeViolations(element: Element) {
+  // axe measures contrast from what is painted, so text still fading in reads as low contrast.
   await expect.poll(() => element.getAnimations({ subtree: true }).length).toBe(0);
-  // axe cannot judge text contrast over a surface's grain image, only over the colour under it.
-  const flat = document.head.appendChild(document.createElement("style"));
-  flat.textContent = "* { background-image: none !important }";
-  using _flat = { [Symbol.dispose]: () => flat.remove() };
   // A rendered fragment has no page landmarks around it.
-  const { passes, violations } = await axe.run(element, { rules: { region: { enabled: false } } });
-  // Contrast that axe could not measure would otherwise pass silently.
-  expect(passes.map((pass) => pass.id)).toContain("color-contrast");
-  return violations.map(({ id, nodes }) => ({ id, nodes: nodes.map((node) => node.html) }));
+  const options = { rules: { region: { enabled: false } } };
+  const asShown = await axe.run(element, options);
+  const grainless = document.head.appendChild(document.createElement("style"));
+  grainless.textContent = ":root { --surface-grain: none !important }";
+  using _grainless = { [Symbol.dispose]: () => grainless.remove() };
+  const results = await axe.run(element, options);
+  expect(results.passes.map((pass) => pass.id)).toContain("color-contrast");
+  return [
+    ...asShown.violations,
+    ...results.violations,
+    ...results.incomplete.filter((result) => result.id === "color-contrast"),
+  ].map(({ id, nodes }) => ({
+    id,
+    nodes: nodes.map((node) => `${node.html} ${node.failureSummary ?? ""}`.trim()),
+  }));
 }

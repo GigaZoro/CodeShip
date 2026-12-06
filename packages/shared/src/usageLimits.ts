@@ -1702,6 +1702,8 @@ export function formatDuration(ms: number, resolve: typeof t = t): string {
 /** One redeemable reset as clients offer it; `input` already names the chosen credit. */
 export interface ResetCreditChoice {
   readonly key: string;
+  /** The kind of reset, when the provider names it. */
+  readonly label?: string;
   readonly summary: string;
   readonly actionLabel: string;
   readonly confirmDescription: string;
@@ -1724,6 +1726,7 @@ export function resetCreditChoices(
       const values = { label: option.label, count: option.availableCount };
       return {
         key: option.creditId,
+        label: option.label,
         summary: expires
           ? resolve(msg("{label} · {count} left · expires in {expires}"), { ...values, expires })
           : resolve(msg("{label} · {count} left"), values),
