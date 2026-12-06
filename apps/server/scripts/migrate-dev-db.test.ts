@@ -3,6 +3,7 @@ import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import type * as PlatformError from "effect/PlatformError";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { runMigrations } from "../src/persistence/Migrations.ts";
@@ -292,7 +293,10 @@ it.layer(NodeServices.layer)("migrate-dev-db", (it) => {
 
   /** Links the live shared database from elsewhere, tries to drop through the link, and checks it is untouched. */
   const refusesThroughLink = (
-    makeLink: (live: string, link: string) => Effect.Effect<void, unknown, FileSystem.FileSystem>,
+    makeLink: (
+      live: string,
+      link: string,
+    ) => Effect.Effect<void, PlatformError.PlatformError, FileSystem.FileSystem>,
   ) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
