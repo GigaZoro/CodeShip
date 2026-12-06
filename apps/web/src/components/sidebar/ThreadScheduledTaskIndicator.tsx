@@ -8,7 +8,7 @@ import { CalendarClockIcon } from "lucide-react";
 import { memo, type MouseEvent as ReactMouseEvent } from "react";
 
 import { serverEnvironment } from "../../state/server";
-import { ScheduledTaskScheduleLine } from "../settings/ScheduledTasksSettings";
+import { ScheduledTaskScheduleLine } from "../settings/ScheduledTaskParts";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 
 import { t } from "~/i18n";

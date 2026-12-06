@@ -36,7 +36,7 @@ import {
   ScheduledRelativeLabel,
   NoWorkSkipSentence,
   ScheduledTaskScheduleLine,
-} from "../settings/ScheduledTasksSettings";
+} from "../settings/ScheduledTaskParts";
 import { threadScheduledTasks } from "../settings/scheduledTasksSettings.logic";
 import { useQuietThreadProjection } from "../../state/entities";
 import { useEnvironmentQuery } from "../../state/query";

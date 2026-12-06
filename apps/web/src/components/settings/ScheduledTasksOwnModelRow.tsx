@@ -18,7 +18,7 @@ import { useAtomCommand } from "../../state/use-atom-command";
 import { tn, t } from "~/i18n";
 import { Button } from "../ui/button";
 import { toastManager } from "../ui/toast";
-import { scheduledTasksListAtom } from "./ScheduledTasksSettings";
+import { scheduledTasksListAtom } from "./ScheduledTaskList";
 import { useSettingsScope } from "./SettingsScopeContext";
 import { SettingsRow } from "./settingsLayout";
 

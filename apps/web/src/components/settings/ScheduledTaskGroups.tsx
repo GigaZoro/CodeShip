@@ -33,7 +33,7 @@ import { supportsScheduledTaskGroups, useScheduledTaskStats } from "../../state/
 import { useAtomCommand } from "../../state/use-atom-command";
 import { Button } from "../ui/button";
 import { stackedThreadToast, toastManager } from "../ui/toast";
-import { ScheduledRelativeLabel } from "./ScheduledTasksSettings";
+import { ScheduledRelativeLabel } from "./ScheduledTaskParts";
 
 function itemKey(item: ScheduledTaskListItem): string {
   const { environmentId, task } = scheduledTaskListItemGroupCopy(item);

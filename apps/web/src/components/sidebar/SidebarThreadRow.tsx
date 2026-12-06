@@ -29,7 +29,7 @@ import {
   ThreadScheduledTaskIndicator,
   useThreadScheduledTasks,
 } from "./ThreadScheduledTaskIndicator";
-import { ScheduledTaskScheduleLine } from "../settings/ScheduledTasksSettings";
+import { ScheduledTaskScheduleLine } from "../settings/ScheduledTaskParts";
 import { discardComposerDraft } from "../../lib/discardComposerDraft";
 import { formatWorktreePathForDisplay } from "../../worktreeCleanup";
 import { contextMenuSourceOf } from "../../contextMenuSource";
