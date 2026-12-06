@@ -4373,6 +4373,7 @@ const catalog: MessageCatalog = {
   "Choose a project icon": "Виберіть значок проєкту",
   "Choose a project icon file": "Виберіть файл значка проєкту",
   "Choose a project in this environment.": "Виберіть проєкт у цьому середовищі.",
+  "Choose a project to see its settings.": "Виберіть проєкт, щоб побачити його налаштування.",
   "Choose a project with the filter above to manage its name, actions, checkouts and removal.":
     "Виберіть проєкт у фільтрі вище, щоб керувати його назвою, діями, робочими копіями та видаленням.",
   "Choose a provider automatically": "Вибрати провайдера автоматично",

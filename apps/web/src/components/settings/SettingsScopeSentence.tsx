@@ -85,7 +85,10 @@ export function SettingsScopeSentence({
     <p className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 px-3 text-sm text-muted-foreground sm:px-4">
       <span className="flex min-w-0 items-center gap-1.5">
         <span className="shrink-0">{lead}</span>
-        <ProjectScopeMenu {...props} />
+        <ProjectScopeMenu
+          {...props}
+          allowAllProjects={scope.viewFilter !== "one-project-and-machine"}
+        />
       </span>
       <span className="flex min-w-0 items-center gap-1.5">
         <span className="shrink-0">
@@ -355,7 +358,8 @@ export function ProjectScopeMenu({
   groups,
   environments,
   onChange,
-}: SettingsScopeMenuProps) {
+  allowAllProjects = true,
+}: SettingsScopeMenuProps & { readonly allowAllProjects?: boolean }) {
   const selected = groups.find((group) => group.projectKey === value.project);
   const projects = projectScopeMenuGroups(groups, value).map((group) => ({
     group,
@@ -371,7 +375,7 @@ export function ProjectScopeMenu({
       value={projectAxisValue(value)}
       onChange={(next) => onChange(selectProjectAxis(value, next))}
       searchLabel={t("Search projects")}
-      allOption={{ value: ALL_PROJECTS_VALUE, label: t("All projects") }}
+      allOption={allowAllProjects ? { value: ALL_PROJECTS_VALUE, label: t("All projects") } : null}
       options={projects.map(({ group, machines }) => {
         const sameName = projects.filter(
           (other) =>

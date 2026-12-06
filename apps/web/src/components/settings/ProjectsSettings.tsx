@@ -45,7 +45,13 @@ export function ProjectsSettings() {
           unavailable={unavailable}
         />
       ) : (
-        unavailable
+        (unavailable ?? (
+          <SettingsPageContainer>
+            <p className="text-sm text-muted-foreground">
+              {t("Choose a project to see its settings.")}
+            </p>
+          </SettingsPageContainer>
+        ))
       )}
     </div>
   );

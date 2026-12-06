@@ -24,6 +24,7 @@ import {
 } from "@tanstack/react-router";
 import * as Cause from "effect/Cause";
 import { AsyncResult, Atom } from "effect/reactivity";
+import { useState } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
@@ -798,6 +799,14 @@ it("shows the saved project name again after an empty name is rejected", async (
 });
 
 describe("the project sheet's checkout scope", () => {
+  // The modal sheet's inert backdrop intercepts pointer clicks, so the keyboard opens its menus.
+  async function openMenu(name: RegExp) {
+    const trigger = page.getByRole("button", { name });
+    await expect.element(trigger).toBeVisible();
+    (trigger.element() as HTMLElement).focus();
+    await userEvent.keyboard("{Enter}");
+  }
+
   async function mountSheet(scopeOf: (key: string, checkout: string) => Record<string, unknown>) {
     setup();
     const [first] = state.projects;
@@ -828,6 +837,82 @@ describe("the project sheet's checkout scope", () => {
       { router: "/projects" },
     );
   }
+
+  it("opens a linked checkout link again scoped to that checkout after the sheet was widened and closed", async () => {
+    let setOpen: (open: boolean) => void = () => undefined;
+    setup();
+    const [first] = state.projects;
+    state.projects = [
+      { ...first!, id: ProjectId.make("clone-a"), workspaceRoot: "/work/clone-a" },
+      { ...first!, id: ProjectId.make("clone-b"), workspaceRoot: "/work/clone-b" },
+    ];
+    const project = projectKey();
+    const members = buildSidebarProjectSnapshots({
+      projects: state.projects,
+      settings: DEFAULT_CLIENT_SETTINGS,
+      primaryEnvironmentId: primaryId,
+      resolveEnvironmentLabel: (id) => id,
+    })[0]!.memberProjects;
+    const checkout = derivePhysicalProjectKey(
+      members.find((m) => m.workspaceRoot === "/work/clone-b")!,
+    );
+    function Harness() {
+      const [open, setOpenState] = useState(true);
+      setOpen = setOpenState;
+      return (
+        <ProjectSettingsSheet
+          projectKey={open ? project : null}
+          machine={primaryId}
+          checkout={checkout}
+          onClose={() => setOpenState(false)}
+        />
+      );
+    }
+    await using _screen = await render(
+      <RegistryContext.Provider value={appAtomRegistry}>
+        <Harness />
+      </RegistryContext.Provider>,
+      { router: "/projects" },
+    );
+    const checkoutRule = (root: string) =>
+      document.querySelector(`[aria-label^="Grouping rule for ${root} "]`);
+
+    await openMenu(/^Checkout scope: .*clone-b/);
+    await userEvent.click(page.getByRole("menuitemradio", { name: "All checkouts" }));
+    await vi.waitFor(() => expect(checkoutRule("/work/clone-a")).not.toBeNull());
+
+    await act(async () => setOpen(false));
+    await vi.waitFor(() => expect(checkoutRule("/work/clone-b")).toBeNull());
+    await act(async () => setOpen(true));
+
+    await expect
+      .element(page.getByRole("button", { name: /^Checkout scope: .*clone-b/ }))
+      .toBeVisible();
+    expect(checkoutRule("/work/clone-a")).toBeNull();
+  });
+
+  it("does not offer all projects inside the single-project sheet", async () => {
+    await using _screen = await mountSheet((project, checkout) => ({
+      project,
+      machine: primaryId,
+      checkout,
+    }));
+    await openMenu(/^Project scope:/);
+    await expect.element(page.getByRole("menuitemradio").first()).toBeVisible();
+    expect(page.getByRole("menuitemradio", { name: "All projects" }).elements()).toHaveLength(0);
+  });
+
+  it("explains that settings are unavailable when the scope has no project", async () => {
+    await using _screen = await render(
+      <RegistryContext.Provider value={appAtomRegistry}>
+        <SettingsScopeProvider search={{}} onChange={() => undefined}>
+          <ProjectsSettings />
+        </SettingsScopeProvider>
+      </RegistryContext.Provider>,
+      { router: "/projects" },
+    );
+    await expect.element(page.getByText("Choose a project to see its settings.")).toBeVisible();
+  });
 
   it.each([
     [

@@ -108,8 +108,11 @@ export interface SettingScopeUnit {
   readonly axes: SettingScopeAxes;
 }
 
-/** Which scope a page lists or shows things for, picked in the line at the top of the page. */
-export type SettingsViewFilter = "machine" | "project-and-machine";
+/**
+ * Which scope a page lists or shows things for, picked in the line at the top of the page.
+ * "one-project-and-machine" is for a sheet that always shows one project, so it cannot pick all projects.
+ */
+export type SettingsViewFilter = "machine" | "project-and-machine" | "one-project-and-machine";
 
 const SettingsScopeContext = createContext<
   | (ReturnType<typeof useResolvedSettingsScope> & {

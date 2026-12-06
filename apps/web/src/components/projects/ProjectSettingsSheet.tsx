@@ -22,6 +22,10 @@ export function ProjectSettingsSheet(props: {
   if (props.projectKey !== null && requested !== openedFor) {
     setOpenedFor(requested);
     setScope({ project: props.projectKey, machine: props.machine, checkout: props.checkout });
+  } else if (props.projectKey === null && openedFor !== null) {
+    // Forget the link on close so reopening it starts from its own scope, not the widened one;
+    // the scope itself stays for the close animation.
+    setOpenedFor(null);
   }
   return (
     <Sheet open={props.projectKey !== null} onOpenChange={(open) => !open && props.onClose()}>
@@ -30,7 +34,11 @@ export function ProjectSettingsSheet(props: {
         <SheetDescription className="sr-only">
           {t("Name, icon, checkouts and actions for this project.")}
         </SheetDescription>
-        <SettingsScopeProvider search={scope} onChange={setScope} viewFilter="project-and-machine">
+        <SettingsScopeProvider
+          search={scope}
+          onChange={setScope}
+          viewFilter="one-project-and-machine"
+        >
           <ProjectsSettings />
         </SettingsScopeProvider>
       </SheetPopup>
