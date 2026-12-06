@@ -9845,17 +9845,19 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     if (inFlight !== undefined) return Effect.succeed(inFlight);
                     const reserved: UnsubscribeAnswer = Deferred.makeUnsafe();
                     unsubscribes.set(nativeThreadId, reserved);
+                    // Observing the fiber, not its body, also settles a fork into a closed
+                    // session scope, which never starts the body.
                     return unsubscribeNativeThread(nativeThreadId).pipe(
-                      Effect.interruptible,
-                      Effect.onExit((exit) =>
-                        Effect.sync(() => {
+                      Effect.forkIn(scope),
+                      Effect.map((fiber) => {
+                        fiber.addObserver((exit) => {
                           if (unsubscribes.get(nativeThreadId) === reserved) {
                             unsubscribes.delete(nativeThreadId);
                           }
-                        }).pipe(Effect.andThen(Deferred.done(reserved, exit))),
-                      ),
-                      Effect.forkIn(scope),
-                      Effect.as(reserved),
+                          Deferred.doneUnsafe(reserved, exit);
+                        });
+                        return reserved;
+                      }),
                     );
                   }),
                 );

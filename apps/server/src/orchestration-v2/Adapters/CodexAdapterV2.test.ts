@@ -7065,6 +7065,22 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     }).pipe(Effect.scoped, Effect.provide(repeatUnloadLayer)),
   );
 
+  it.effect("an unload after its session closed ends instead of waiting", () =>
+    Effect.gen(function* () {
+      const sessionScope = yield* Scope.make();
+      const harness = yield* repeatUnloadHarness("repeat-unload-closed-session", []).pipe(
+        Scope.provide(sessionScope),
+      );
+      yield* Scope.close(sessionScope, Exit.void);
+      const unload = harness.runtime.unloadThread!({
+        providerThread: harness.providerThread,
+        awaitRelease: true,
+      }).pipe(Effect.exit);
+      assert.isTrue(Exit.hasInterrupts(yield* unload));
+      assert.isTrue(Exit.hasInterrupts(yield* unload));
+    }).pipe(Effect.scoped, Effect.provide(repeatUnloadLayer)),
+  );
+
   it.effect("an unload of a thread this process never held does not wait", () =>
     Effect.gen(function* () {
       const harness = yield* repeatUnloadHarness("repeat-unload-never-held", [
