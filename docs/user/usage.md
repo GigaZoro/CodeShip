@@ -205,10 +205,11 @@ or machines spending the org's credit, so give each organization's key to one Co
 or Claude accounts across your enabled environments and hubs you can compare them and read one
 pooled number per window.
 
-On web and desktop, each provider starts with **All accounts**. The stacked bar shows how much
-quota each account contributes to the pool. Each window also shows the total left, its pace,
-and how much the next reset restores. With several model-specific windows, **Models** shows a
-pooled reading for each one.
+On web and desktop, providers with multiple accounts start with **All accounts**. Open
+**Account shares** to read each account’s remaining share of the full pool for each window,
+in the same order as the stacked bar. Each window also shows the total left, its pace, and how
+much the next reset restores. With several model-specific windows, **Models** shows a pooled
+reading for each one.
 
 The accounts closest to running out appear first. On wide screens, compare them in a table with
 a column for each limit window. On narrower screens, each account has a card with its windows
@@ -224,7 +225,8 @@ countdown and reset credits. Tap a segment or row for the account's details.
 Codex and Claude accounts with banked reset credits show the count, when the next one expires and
 **Use reset**, or one line and **Use** for each kind of reset the provider names: on web and desktop
 in the account's **Reset credits** column or disclosure, on mobile under the window cards and in
-the account's details. A reset applies to the whole account at once: new threads and account switching can use it
+the account's details. On web and desktop, you can resize the window during confirmation or
+while the reset is running and still see its result. A reset applies to the whole account at once: new threads and account switching can use it
 right away. When the provider takes the credit but its new limits cannot be read back yet, CodeShip
 says so; refresh to see them. When the machine's login has switched to another
 account, it uses nothing and says so.

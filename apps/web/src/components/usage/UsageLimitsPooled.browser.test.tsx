@@ -24,6 +24,19 @@ vi.mock("../../state/session", async (importOriginal) => ({
   readEnvironmentScope: () => true,
 }));
 
+const { consumeResetCredit } = vi.hoisted(() => ({ consumeResetCredit: vi.fn() }));
+
+vi.mock("../../state/use-atom-command", async (importOriginal) => {
+  const original = await importOriginal<typeof import("../../state/use-atom-command")>();
+  return {
+    ...original,
+    useAtomCommand: <A, E, W>(...args: Parameters<typeof original.useAtomCommand<A, E, W>>) =>
+      args[0].label === "environment-data:server:consume-reset-credit"
+        ? consumeResetCredit
+        : original.useAtomCommand(...args),
+  };
+});
+
 const checkedAt = "2026-10-25T16:00:00.000Z";
 
 function managedChatGpt(instanceId: string, displayName: string): ServerProvider {
@@ -433,6 +446,8 @@ describe("UsageLimitsPooled table", () => {
     };
     await using screen = await render(<MatrixLimits />);
     await expect.element(screen.getByRole("table").nth(3)).toBeVisible();
+    await screen.getByText("Account shares", { exact: true }).first().click();
+    await expect.element(screen.getByText(/Alpha codex: .*% of pool/).first()).toBeVisible();
     expect(await axeViolations(screen.container)).toEqual([]);
   });
 
@@ -486,7 +501,24 @@ describe("UsageLimitsPooled table", () => {
 
   it("keeps all account windows and reset credits reachable at 360px", async () => {
     await page.viewport(360, 800);
-    await using screen = await render(<MatrixLimits />);
+    const container = document.createElement("div");
+    const tableMounts: Element[] = [];
+    const recordTables = (records: MutationRecord[]) => {
+      for (const { addedNodes } of records) {
+        for (const node of addedNodes) {
+          if (!(node instanceof Element)) continue;
+          if (node.matches("table")) tableMounts.push(node);
+          tableMounts.push(...node.querySelectorAll("table"));
+        }
+      }
+    };
+    const observer = new MutationObserver(recordTables);
+    observer.observe(container, { childList: true, subtree: true });
+    using _observer = { [Symbol.dispose]: () => observer.disconnect() };
+    await using screen = await render(<MatrixLimits />, { container });
+    recordTables(observer.takeRecords());
+    expect(tableMounts).toHaveLength(0);
+    expect(screen.getByRole("article").elements()).toHaveLength(12);
     expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(360);
     for (const box of screen.container.querySelectorAll("[data-slot='table-container']")) {
       expect(box.scrollWidth).toBeLessThanOrEqual(box.clientWidth);
@@ -541,8 +573,124 @@ describe("UsageLimitsPooled table", () => {
     const account = screen.getByRole("article", { name: "Alpha codex" });
     await account.getByText("Reset credits", { exact: true }).click();
     await expect.element(account.getByText(/^Weekly reset · 101 left/)).toBeVisible();
+    await screen.getByText("Account shares", { exact: true }).first().click();
+    await expect.element(screen.getByText(/Alpha codex: .*% of pool/).first()).toBeVisible();
     expect(await axeViolations(screen.container)).toEqual([]);
   });
+});
+
+describe("UsageLimitsPooled layout", () => {
+  it("keeps a pending redemption and one outcome across layout changes", async () => {
+    await page.viewport(1280, 800);
+    const container = document.createElement("div");
+    container.style.width = "1100px";
+    const outcome = { _tag: "Success", value: { outcome: "reset" } } as const;
+    const pending = Promise.withResolvers<typeof outcome>();
+    const started = Promise.withResolvers<void>();
+    consumeResetCredit.mockReset().mockImplementation(() => {
+      started.resolve();
+      return pending.promise;
+    });
+    await using screen = await render(<MatrixLimits />, { container });
+
+    const action = screen.getByRole("button", { name: "Use: Alpha codex, Weekly reset" });
+    await action.click();
+    const dialog = page.getByRole("alertdialog", { name: "Use a reset credit?" });
+    await expect.element(dialog).toBeVisible();
+    container.style.width = "360px";
+    await vi.waitFor(() => expect(container.querySelector("table")).toBeNull());
+    await expect.element(dialog).toBeVisible();
+    container.style.width = "1100px";
+    await vi.waitFor(() => expect(container.querySelector("table")).not.toBeNull());
+    await dialog.getByRole("button", { name: "Use credit" }).click();
+    await started.promise;
+    await expect.element(action).toBeDisabled();
+
+    container.style.width = "360px";
+    const account = screen.getByRole("article", { name: "Alpha codex" });
+    await expect.element(account).toBeVisible();
+    const credits = account.getByText("Reset credits", { exact: true });
+    if (!credits.element().closest("details")?.open) await credits.click();
+    await expect.element(action).toBeDisabled();
+    await act(() => pending.resolve(outcome));
+
+    const status = screen.getByRole("status").filter({ hasText: "Reset applied." });
+    await expect.element(status).toHaveTextContent("Reset applied. Your windows have cleared.");
+    expect(status.elements()).toHaveLength(1);
+    container.style.width = "1100px";
+    await expect.element(screen.getByRole("table").first()).toBeVisible();
+    await expect.element(status).toBeVisible();
+    expect(status.elements()).toHaveLength(1);
+    expect(consumeResetCredit).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([360, 1280])("shows the single account without a pooled row at %ipx", async (width) => {
+    await page.viewport(width, 800);
+    const presentations = accountReadings(["Alpha", "2026-10-25T18:00:00.000Z"]);
+    await using screen = await render(
+      <UsageLimitsPooled presentations={presentations} now={Date.parse(checkedAt)} />,
+    );
+    await expect.element(screen.getByRole(width === 360 ? "article" : "table")).toBeVisible();
+    expect(screen.getByText("All accounts", { exact: true }).elements()).toHaveLength(0);
+  });
+
+  function twoShares() {
+    const desk = EnvironmentId.make("desk");
+    const reading = accountReadings(
+      ["Alpha", "2026-10-25T18:00:00.000Z"],
+      ["Beta", "2026-10-25T18:00:00.000Z"],
+    ).get(desk)!;
+    const providers = reading.serverConfig.providers.map((provider, index) => ({
+      ...provider,
+      displayName: "Work",
+      auth: { ...provider.auth, email: index === 0 ? "amy@example.com" : "ann@example.com" },
+      usageLimits: {
+        ...provider.usageLimits,
+        windows: [{ ...provider.usageLimits.windows[0]!, usedPercent: index === 0 ? 20 : 60 }],
+      },
+    }));
+    return new Map([[desk, { ...reading, serverConfig: { providers } }]]);
+  }
+
+  it.each([360, 1280])(
+    "shows distinguishable account shares by keyboard at %ipx",
+    async (width) => {
+      await page.viewport(width, 800);
+      await using screen = await render(
+        <UsageLimitsPooled presentations={twoShares()} now={Date.parse(checkedAt)} />,
+      );
+      const shares = screen.getByText("Account shares", { exact: true });
+      await expect
+        .element(screen.getByRole(width === 360 ? "article" : "table").first())
+        .toBeVisible();
+      expect(shares.elements()).toHaveLength(1);
+      await expect.element(shares).toBeVisible();
+      (shares.element() as HTMLElement).focus();
+      await userEvent.keyboard("{Enter}");
+      await expect.element(screen.getByText(/amy@example.com.*40% of pool/)).toBeVisible();
+      await expect.element(screen.getByText(/ann@example.com.*20% of pool/)).toBeVisible();
+    },
+  );
+
+  it.each([360, 1280])(
+    "sizes unequal pooled segments against the full track at %ipx",
+    async (width) => {
+      await page.viewport(width, 800);
+      await using screen = await render(
+        <UsageLimitsPooled presentations={twoShares()} now={Date.parse(checkedAt)} />,
+      );
+      await expect
+        .element(screen.getByRole(width === 360 ? "article" : "table").first())
+        .toBeVisible();
+      const meter = screen.getByRole("meter", { name: "5-hour", exact: true }).first();
+      const track = meter.element().querySelector(':scope > [aria-hidden="true"]')!;
+      const fullWidth = track.getBoundingClientRect().width;
+      expect(fullWidth).toBeGreaterThan(0);
+      expect(track.children).toHaveLength(2);
+      expect(track.children[0]!.getBoundingClientRect().width / fullWidth).toBeCloseTo(0.4, 2);
+      expect(track.children[1]!.getBoundingClientRect().width / fullWidth).toBeCloseTo(0.2, 2);
+    },
+  );
 });
 
 describe("UsageLimitsPooled next refill", () => {

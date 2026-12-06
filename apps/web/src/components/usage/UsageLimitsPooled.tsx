@@ -44,6 +44,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { createPortal } from "react-dom";
 
 import { ensureLocalApi } from "../../localApi";
 import { usePrimarySettings } from "../../hooks/useSettings";
@@ -391,13 +392,49 @@ function NotReported() {
   );
 }
 
-/** The one place an account's reset credits show, with the way to spend one. */
+const disclosureClassName =
+  "min-h-6 cursor-pointer rounded-sm py-1 text-muted-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring pointer-coarse:min-h-11";
+
+function ResetCreditsDisclosure({
+  initiallyOpen,
+  children,
+}: {
+  readonly initiallyOpen: boolean;
+  readonly children: ReactNode;
+}) {
+  const [open, setOpen] = useState(initiallyOpen);
+  return (
+    <details open={open} onToggle={(event) => setOpen(event.currentTarget.open)}>
+      <summary className={disclosureClassName}>{t("Reset credits")}</summary>
+      {children}
+    </details>
+  );
+}
+
+type RegisterCreditsSlot = (accountKey: string, slot: HTMLDivElement | null) => void;
+
+function CreditsSlot({
+  accountKey,
+  register,
+}: {
+  readonly accountKey: string;
+  readonly register: RegisterCreditsSlot;
+}) {
+  const ref = useStableCallback((slot: HTMLDivElement | null) => register(accountKey, slot));
+  return <div ref={ref} className="min-w-0 max-w-full" />;
+}
+
+/** The account owns the redemption and dialog. Only the controls move to the active layout. */
 function LimitCreditsCell({
   account,
   now,
+  compact,
+  slot,
 }: {
   readonly account: LimitAccount;
   readonly now: number;
+  readonly compact: boolean;
+  readonly slot: HTMLDivElement | undefined;
 }) {
   const redeemAt = account.redeem;
   const redeem = useResetCredit(redeemAt?.environmentId ?? null, redeemAt?.input ?? null);
@@ -428,7 +465,7 @@ function LimitCreditsCell({
       {redeem.busy ? t("Using…") : choice.actionLabel}
     </Button>
   );
-  return (
+  const controls = (
     <div className="flex flex-col items-start gap-1 tabular-nums">
       {itemized ? (
         choices.map((choice) => (
@@ -469,6 +506,24 @@ function LimitCreditsCell({
           {redeem.busy ? t("Using reset credit…") : redeem.status}
         </span>
       ) : null}
+    </div>
+  );
+  return (
+    <>
+      {slot
+        ? createPortal(
+            compact ? (
+              <ResetCreditsDisclosure
+                initiallyOpen={redeem.confirming || redeem.busy || redeem.status !== null}
+              >
+                {controls}
+              </ResetCreditsDisclosure>
+            ) : (
+              controls
+            ),
+            slot,
+          )
+        : null}
       <ResetCreditDialog
         open={redeem.confirming}
         onOpenChange={redeem.setConfirming}
@@ -476,7 +531,7 @@ function LimitCreditsCell({
         onConfirm={() => void redeem.redeem()}
         disabled={!redeem.canManageProviders}
       />
-    </div>
+    </>
   );
 }
 
@@ -513,16 +568,6 @@ function PooledCell({
           percent,
         }))}
       />
-      <span className="sr-only">
-        {shares
-          .map(({ account, percent }) =>
-            t("{account}: {percent}% of pool", {
-              account: accountLabel(account),
-              percent: Math.round(percent * 10) / 10,
-            }),
-          )
-          .join(", ")}
-      </span>
       {pool.pace || refill ? (
         <span className="flex flex-wrap items-center gap-x-2 text-muted-foreground tabular-nums">
           {pool.pace ? <PaceIcon pace={pool.pace} withLabel /> : null}
@@ -538,6 +583,66 @@ function columnDetails(column: LimitMatrixColumn, pool: LimitPool) {
   const cursor =
     pool.driver === "cursor" ? cursorUsageWindowDetails(column.window.id, pool) : undefined;
   return { label: cursor?.label ?? column.window.label, description: cursor?.description };
+}
+
+function AccountShares({ matrix }: { readonly matrix: LimitMatrix }) {
+  const { pool, columns } = matrix;
+  const [open, setOpen] = useState(false);
+  if (matrix.rows.length <= 1 || columns.length === 0) return null;
+
+  const accounts = pool.accounts;
+  const labels = accounts.map(
+    (account) => account.displayName ?? account.email ?? accountLabel(account),
+  );
+  const distinctLabels = labels.map((label, index) => {
+    if (labels.indexOf(label) === labels.lastIndexOf(label)) return label;
+    const account = accounts[index]!;
+    const detail = account.email ?? limitAccountLocations(account).join(", ");
+    return detail && detail !== label ? `${label} (${detail})` : label;
+  });
+  const labelByKey = new Map(
+    accounts.map((account, index) => {
+      const label = distinctLabels[index]!;
+      const duplicate = distinctLabels.indexOf(label) !== distinctLabels.lastIndexOf(label);
+      return [
+        account.key,
+        duplicate ? `${label} (${t("Account {number}", { number: index + 1 })})` : label,
+      ];
+    }),
+  );
+  const windows = columns.flatMap((column) =>
+    column.kind === "window"
+      ? [{ label: columnDetails(column, pool).label, window: column.window }]
+      : column.windows.map((window) => ({ label: window.label, window })),
+  );
+  return (
+    <details
+      className="min-w-0 max-w-full text-xs"
+      open={open}
+      onToggle={(event) => setOpen(event.currentTarget.open)}
+    >
+      <summary className={disclosureClassName}>{t("Account shares")}</summary>
+      {open ? (
+        <div className="grid gap-2 pb-1">
+          {windows.map(({ label, window }) => (
+            <div key={`${window.kind}:${window.id}`}>
+              <div className="font-medium">{label}</div>
+              <ol className="list-inside list-decimal wrap-anywhere tabular-nums">
+                {window.remainingShares.map(({ account, percent }) => (
+                  <li key={account.key}>
+                    {t("{account}: {percent}% of pool", {
+                      account: labelByKey.get(account.key) ?? accountLabel(account),
+                      percent: Math.round(percent * 10) / 10,
+                    })}
+                  </li>
+                ))}
+              </ol>
+            </div>
+          ))}
+        </div>
+      ) : null}
+    </details>
+  );
 }
 
 function LimitAccountHeading({ account }: { readonly account: LimitAccount }) {
@@ -609,8 +714,22 @@ function LimitMatrixView({
     ...column,
     ...columnDetails(column, pool),
   }));
+  const [creditsSlots, setCreditsSlots] = useState<ReadonlyMap<string, HTMLDivElement>>(
+    () => new Map(),
+  );
+  const registerCreditsSlot = useStableCallback(
+    (accountKey: string, slot: HTMLDivElement | null) => {
+      setCreditsSlots((current) => {
+        const next = new Map(current);
+        if (slot) next.set(accountKey, slot);
+        else next.delete(accountKey);
+        return next;
+      });
+    },
+  );
   if (columns.length === 0 && !showsCredits) return null;
 
+  const showPool = rows.length > 1 && columns.length > 0;
   const pooled = (column: (typeof columns)[number]) =>
     column.kind === "window" ? (
       <PooledCell pool={column.window} label={column.label} now={now} compact={compact} />
@@ -631,7 +750,7 @@ function LimitMatrixView({
     <>
       {compact ? (
         <div className="grid gap-1.5 text-xs">
-          {columns.length > 0 ? (
+          {showPool ? (
             <div className="grid gap-2 rounded-lg border border-border/60 px-2 py-2">
               <div className="font-semibold">{t("All accounts")}</div>
               <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,8rem),1fr))] gap-2">
@@ -654,12 +773,7 @@ function LimitMatrixView({
                   <LimitAccountHeading account={account} />
                 </h3>
                 {account.limits.resetCredits ? (
-                  <details className="min-w-0 max-w-full">
-                    <summary className="min-h-6 cursor-pointer rounded-sm py-1 text-muted-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring pointer-coarse:min-h-11">
-                      {t("Reset credits")}
-                    </summary>
-                    <LimitCreditsCell account={account} now={now} />
-                  </details>
+                  <CreditsSlot accountKey={account.key} register={registerCreditsSlot} />
                 ) : null}
               </div>
               {columns.length > 0 ? (
@@ -700,7 +814,7 @@ function LimitMatrixView({
               </TableRow>
             </TableHeader>
             <TableBody>
-              {columns.length > 0 ? (
+              {showPool ? (
                 <TableRow>
                   <TableHead scope="row" className="h-auto">
                     <strong className="font-semibold">{t("All accounts")}</strong>
@@ -731,7 +845,11 @@ function LimitMatrixView({
                   ))}
                   {showsCredits ? (
                     <TableCell density="compact" className="whitespace-normal">
-                      <LimitCreditsCell account={account} now={now} />
+                      {account.limits.resetCredits ? (
+                        <CreditsSlot accountKey={account.key} register={registerCreditsSlot} />
+                      ) : (
+                        <NotReported />
+                      )}
                     </TableCell>
                   ) : null}
                 </TableRow>
@@ -740,6 +858,15 @@ function LimitMatrixView({
           </Table>
         </div>
       )}
+      {rows.map(({ account }) => (
+        <LimitCreditsCell
+          key={account.key}
+          account={account}
+          now={now}
+          compact={compact}
+          slot={creditsSlots.get(account.key)}
+        />
+      ))}
       {columns.map((column) =>
         column.description ? (
           <p key={column.key} className="text-xs text-muted-foreground">
@@ -835,7 +962,7 @@ function ProviderSection({
   environments,
 }: {
   readonly environments: ReadonlyMap<EnvironmentId, string>;
-  readonly compact: boolean;
+  readonly compact: boolean | null;
   readonly driver: ProviderDriverKind;
   readonly matrix: LimitMatrix | null;
   readonly external: readonly ExternalUsageLink[];
@@ -863,7 +990,12 @@ function ProviderSection({
             {label}
           </h2>
           {matrix ? (
-            <LimitsFreshness now={now} freshness={limitsFreshness(matrix.pool.accounts)} />
+            <div className="flex min-w-0 flex-wrap items-start gap-x-3">
+              <AccountShares matrix={matrix} />
+              <div className="py-1">
+                <LimitsFreshness now={now} freshness={limitsFreshness(matrix.pool.accounts)} />
+              </div>
+            </div>
           ) : null}
         </div>
         <AccountFailoverNotice
@@ -873,7 +1005,7 @@ function ProviderSection({
         />
         <ProviderHolds driver={driver} environments={environments} now={now} />
       </div>
-      {matrix ? (
+      {matrix && compact !== null ? (
         <LimitMatrixView matrix={matrix} labelledBy={headingId} now={now} compact={compact} />
       ) : null}
       {external.map((link) => (
@@ -896,11 +1028,12 @@ export function UsageLimitsPooled({
   readonly getFailover?: (now: number) => readonly AccountFailoverEntry[];
   readonly emptyMessage?: string;
 }) {
-  const [compact, setCompact] = useState(false);
+  const [compact, setCompact] = useState<boolean | null>(null);
   const [segmentPopover] = useState(() => PopoverCreateHandle<SegmentPayload>());
   const segmentPopoverActions = useRef<PopoverPrimitive.Root.Actions | null>(null);
   const observeLayout = useStableCallback((probe: HTMLSpanElement) => {
-    let compactLayout = false;
+    let compactLayout = probe.offsetWidth > 0;
+    setCompact(compactLayout);
     return observeResize(probe, () => {
       const narrow = probe.offsetWidth > 0;
       if (narrow === compactLayout) return;

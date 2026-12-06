@@ -2548,6 +2548,7 @@ const catalog: MessageCatalog = {
   "Account order": "Порядок облікових записів",
   "Account released": "Обліковий запис розблоковано",
   "Account removed": "Обліковий запис видалено",
+  "Account shares": "Частки облікових записів",
   "Account still limited": "Обліковий запис усе ще обмежено",
   "Account-specific home sharing the Codex state above.":
     "Домашня папка облікового запису, що ділить стан Codex зверху.",
