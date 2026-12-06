@@ -86,7 +86,12 @@ it.effect("rejects a stale form save after deletion while preserving explicit-id
         interactionMode: "default",
       });
       const created = yield* service.upsert(input, ScheduledTaskService.CHANGED_IN_APP);
-      const edit = yield* decodeUpsertInput({ ...input, requireExisting: true, title: "Edited" });
+      const edit = yield* decodeUpsertInput({
+        ...input,
+        requireExisting: true,
+        expectedRevision: created.task.revision,
+        title: "Edited",
+      });
       expect((yield* service.upsert(edit, ScheduledTaskService.CHANGED_IN_APP)).task.title).toBe(
         "Edited",
       );
@@ -228,7 +233,12 @@ it.effect("keeps the task list order when a toggle or edit rewrites updated_at",
       expect(yield* listedIds).toEqual(order);
 
       yield* TestClock.adjust("1 second");
-      const edit = { ...input(older.task.id), requireExisting: true, title: "Edited" };
+      const edit = {
+        ...input(older.task.id),
+        requireExisting: true,
+        expectedRevision: toggled.task.revision,
+        title: "Edited",
+      };
       yield* service.upsert(
         yield* decodeUpsertInput({ ...edit, enabled: false }),
         ScheduledTaskService.CHANGED_IN_APP,

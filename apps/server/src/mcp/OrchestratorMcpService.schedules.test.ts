@@ -113,3 +113,48 @@ it.effect("an MCP edit cannot recreate a concurrently deleted schedule", () =>
     ),
   ),
 );
+
+it.effect("an MCP edit cannot overwrite a change made after it read the schedule", () =>
+  Effect.gen(function* () {
+    const { schedules, id } = yield* fixture;
+    const editing = {
+      ...schedules,
+      // Another client turns the schedule off after the MCP edit read it.
+      list: () =>
+        schedules
+          .list()
+          .pipe(
+            Effect.tap(() =>
+              schedules.setEnabled({ id, enabled: false }, Schedules.CHANGED_IN_APP),
+            ),
+          ),
+    };
+    const result = yield* Mcp.OrchestratorMcpService.pipe(
+      Effect.flatMap((mcp) =>
+        mcp.updateScheduledTask(client, { scheduledTaskId: id, title: "Renamed" }),
+      ),
+      Effect.provide(Mcp.layer),
+      Effect.provideService(Schedules.ScheduledTaskService, editing),
+      Effect.result,
+    );
+    expect(result._tag).toBe("Failure");
+    const [stored] = (yield* schedules.list()).tasks;
+    expect([stored?.title, stored?.enabled]).toEqual(["Scheduled review", false]);
+  }).pipe(
+    Effect.provide(
+      layer.pipe(
+        Layer.provideMerge(
+          Layer.mergeAll(
+            Layer.mergeAll(
+              SharedTaskTestLayers.layerSharedTaskDependencies(),
+              MemoryAdmission.layerTest(),
+              ServerSettings.layerTest(),
+            ),
+            Layer.mock(PeerLinks.PeerLinks)({ enabled: Effect.succeed(false) }),
+            Layer.mock(CommandRunner.CommandRunner)({}),
+          ),
+        ),
+      ),
+    ),
+  ),
+);

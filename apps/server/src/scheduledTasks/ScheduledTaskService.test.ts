@@ -3237,7 +3237,12 @@ it.effect(
           yield* sql`UPDATE scheduled_tasks SET last_run_status = 'failed', last_run_error = NULL
             WHERE task_id = ${task.id}`;
           yield* service.upsert(
-            conditionTask({ id: task.id, title: "Renamed", requireExisting: true }),
+            conditionTask({
+              id: task.id,
+              title: "Renamed",
+              requireExisting: true,
+              expectedRevision: (yield* service.list()).tasks[0]!.revision,
+            }),
             ScheduledTaskService.CHANGED_IN_APP,
           );
           const afterEdit = yield* Queue.take(listed);
@@ -4050,51 +4055,56 @@ it.effect("an agent's report decides its occurrence, once, and only for its own 
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
+const revisionTestLayer = (
+  threadManagement: Partial<ThreadManagementService.ThreadManagementService["Service"]> = {},
+) =>
+  ScheduledTaskService.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        ManagedPolicy.layerTest(),
+        ServerSettings.layerTest(),
+        MemoryAdmission.layerTest(),
+        Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+        Layer.mock(ThreadManagementService.ThreadManagementService)(threadManagement),
+        layerSharedTaskDependencies(),
+        Layer.mock(SecretRequests.SecretRequests)({}),
+        Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+          namedProjectsRoot: "/projects",
+          isScratchProject: () => Effect.succeed(false),
+        }),
+        NodeCrypto.layer,
+        Layer.succeed(Scheduler.Scheduler, { register: () => Effect.void }),
+      ),
+    ),
+  );
+
+const revisionTaskInput = (
+  id: ScheduledTaskId,
+  overrides: Partial<ScheduledTaskUpsertInput> = {},
+): ScheduledTaskUpsertInput => ({
+  id,
+  title: "Review issues",
+  prompt: "Review open issues",
+  enabled: true,
+  schedule: { type: "interval", everyMs: 300_000 },
+  projectId: ProjectId.make("project:test"),
+  workspaceStrategy: { type: "root" },
+  modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+  runtimeMode: "full-access",
+  interactionMode: "default",
+  ...overrides,
+});
+
 it.effect("refuses an edit based on a version another client has since changed", () =>
   Effect.gen(function* () {
     yield* TestClock.setTime(Date.parse("2026-11-10T12:00:00.000Z"));
-    const layer = ScheduledTaskService.layer.pipe(
-      Layer.provide(
-        Layer.mergeAll(
-          ManagedPolicy.layerTest(),
-          ServerSettings.layerTest(),
-          MemoryAdmission.layerTest(),
-          Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
-          Layer.mock(ThreadManagementService.ThreadManagementService)({}),
-          layerSharedTaskDependencies(),
-          Layer.mock(SecretRequests.SecretRequests)({}),
-          Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
-            namedProjectsRoot: "/projects",
-            isScratchProject: () => Effect.succeed(false),
-          }),
-          NodeCrypto.layer,
-          Layer.succeed(Scheduler.Scheduler, { register: () => Effect.void }),
-        ),
-      ),
-    );
     yield* Effect.gen(function* () {
       const service = yield* ScheduledTaskService.ScheduledTaskService;
       const id = ScheduledTaskId.make("task:revision");
       const save = (overrides: Partial<ScheduledTaskUpsertInput> = {}) =>
-        service.upsert(
-          {
-            id,
-            title: "Review issues",
-            prompt: "Review open issues",
-            enabled: true,
-            schedule: { type: "interval", everyMs: 300_000 },
-            projectId: ProjectId.make("project:test"),
-            workspaceStrategy: { type: "root" },
-            modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
-            runtimeMode: "full-access",
-            interactionMode: "default",
-            ...overrides,
-          },
-          ScheduledTaskService.CHANGED_IN_APP,
-        );
+        service.upsert(revisionTaskInput(id, overrides), ScheduledTaskService.CHANGED_IN_APP);
       const loaded = (yield* save()).task;
-      assert.isDefined(loaded.changedBy);
-      const readRevision = loaded.changedBy?.at;
+      assert.isDefined(loaded.revision);
 
       // Another client turns the task off after this editor read it.
       yield* TestClock.adjust("1 second");
@@ -4103,7 +4113,7 @@ it.effect("refuses an edit based on a version another client has since changed",
       const conflict = yield* save({
         title: "Renamed",
         enabled: true,
-        expectedRevision: readRevision,
+        expectedRevision: loaded.revision,
         requireExisting: true,
       }).pipe(Effect.flip);
       assert.equal(conflict.reason, "revision_conflict");
@@ -4112,18 +4122,134 @@ it.effect("refuses an edit based on a version another client has since changed",
       assert.deepEqual([stored?.title, stored?.enabled], ["Review issues", false]);
 
       // Saved from what the other client left, the edit goes through.
-      const reloaded = stored?.changedBy?.at;
       const saved = yield* save({
         title: "Renamed",
         enabled: false,
-        expectedRevision: reloaded,
+        expectedRevision: stored?.revision,
         requireExisting: true,
       });
       assert.equal(saved.task.title, "Renamed");
-
-      // Callers that never read the task first keep saving without a precondition.
-      yield* TestClock.adjust("1 second");
-      assert.equal((yield* save({ title: "Unconditional" })).task.title, "Unconditional");
-    }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(revisionTestLayer()));
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect("refuses an edit of a stored task that does not say which revision it was based on", () =>
+  Effect.gen(function* () {
+    const service = yield* ScheduledTaskService.ScheduledTaskService;
+    const id = ScheduledTaskId.make("task:revision-required");
+    yield* service.upsert(revisionTaskInput(id), ScheduledTaskService.CHANGED_IN_APP);
+    const refused = yield* service
+      .upsert(
+        revisionTaskInput(id, { title: "Blind", requireExisting: true }),
+        ScheduledTaskService.CHANGED_IN_APP,
+      )
+      .pipe(Effect.flip);
+    assert.equal(refused.reason, "revision_required");
+    assert.equal((yield* service.list()).tasks[0]?.title, "Review issues");
+  }).pipe(
+    Effect.provide(revisionTestLayer().pipe(Layer.provideMerge(SqlitePersistence.layerMemory))),
+  ),
+);
+
+it.effect("gives every configuration change its own revision, even on a frozen clock", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse("2026-11-10T12:00:00.000Z"));
+    yield* Effect.gen(function* () {
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      const id = ScheduledTaskId.make("task:revision-frozen");
+      const created = (yield* service.upsert(
+        revisionTaskInput(id),
+        ScheduledTaskService.CHANGED_IN_APP,
+      )).task;
+      const renamed = (yield* service.upsert(
+        revisionTaskInput(id, {
+          title: "Renamed",
+          requireExisting: true,
+          expectedRevision: created.revision,
+        }),
+        ScheduledTaskService.CHANGED_IN_APP,
+      )).task;
+      const toggled = (yield* service.setEnabled(
+        { id, enabled: false },
+        ScheduledTaskService.CHANGED_IN_APP,
+      )).task;
+      const revisions = [created.revision, renamed.revision, toggled.revision];
+      assert.equal(new Set(revisions).size, 3);
+
+      // An editor that read the task before the same-millisecond toggle is refused.
+      const conflict = yield* service
+        .upsert(
+          revisionTaskInput(id, {
+            title: "Stale",
+            requireExisting: true,
+            expectedRevision: renamed.revision,
+          }),
+          ScheduledTaskService.CHANGED_IN_APP,
+        )
+        .pipe(Effect.flip);
+      assert.equal(conflict.reason, "revision_conflict");
+    }).pipe(Effect.provide(revisionTestLayer()));
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect("deletes a task only if it is still the version the caller chose to delete", () =>
+  Effect.gen(function* () {
+    const service = yield* ScheduledTaskService.ScheduledTaskService;
+    const id = ScheduledTaskId.make("task:revision-delete");
+    const created = (yield* service.upsert(
+      revisionTaskInput(id),
+      ScheduledTaskService.CHANGED_IN_APP,
+    )).task;
+    yield* service.setEnabled({ id, enabled: false }, ScheduledTaskService.CHANGED_IN_APP);
+
+    const conflict = yield* service
+      .delete({ id, expectedRevision: created.revision })
+      .pipe(Effect.flip);
+    assert.equal(conflict.reason, "revision_conflict");
+    const [kept] = (yield* service.list()).tasks;
+    assert.equal(kept?.id, id);
+
+    yield* service.delete({ id, expectedRevision: kept?.revision });
+    assert.deepEqual((yield* service.list()).tasks, []);
+  }).pipe(
+    Effect.provide(revisionTestLayer().pipe(Layer.provideMerge(SqlitePersistence.layerMemory))),
+  ),
+);
+
+it.effect("moving a thread's tasks to another project advances their revision", () =>
+  Effect.gen(function* () {
+    const service = yield* ScheduledTaskService.ScheduledTaskService;
+    const id = ScheduledTaskId.make("task:revision-move");
+    const threadId = ThreadId.make("thread:bound");
+    const created = (yield* service.upsert(
+      revisionTaskInput(id, { threadId, threadMode: "continue" }),
+      ScheduledTaskService.CHANGED_IN_APP,
+    )).task;
+    yield* service.moveThreadTasks({
+      threadIds: [threadId],
+      projectId: ProjectId.make("project:other"),
+    });
+    const [moved] = (yield* service.list()).tasks;
+    assert.equal(moved?.projectId, "project:other");
+    assert.notEqual(moved?.revision, created.revision);
+    const conflict = yield* service
+      .upsert(
+        revisionTaskInput(id, {
+          projectId: ProjectId.make("project:other"),
+          threadId,
+          threadMode: "continue",
+          requireExisting: true,
+          expectedRevision: created.revision,
+        }),
+        ScheduledTaskService.CHANGED_IN_APP,
+      )
+      .pipe(Effect.flip);
+    assert.equal(conflict.reason, "revision_conflict");
+  }).pipe(
+    Effect.provide(
+      revisionTestLayer({
+        getThreadShell: () => Effect.succeed(threadShell(ProjectId.make("project:test"))),
+      }).pipe(Layer.provideMerge(SqlitePersistence.layerMemory)),
+    ),
+  ),
 );

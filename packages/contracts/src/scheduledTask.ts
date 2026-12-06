@@ -510,6 +510,10 @@ export type ScheduledTaskSharedRevision = typeof ScheduledTaskSharedRevision.Typ
 
 export const MAX_SCHEDULED_TASK_CHANGED_BY_CLIENT_LENGTH = 120;
 
+/** One machine's count of changes to a task's configuration; see `ScheduledTask.revision`. */
+export const ScheduledTaskRevision = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
+export type ScheduledTaskRevision = typeof ScheduledTaskRevision.Type;
+
 /**
  * Who made a task's latest change: a person in the app (`ui`), or an agent or outside client
  * through MCP (`mcp`). A shared task's copy carries it with its revision, so `threadId` names a
@@ -812,6 +816,12 @@ export const ScheduledTask = Schema.Struct({
   routingConstraints: Schema.optional(Schema.NullOr(AutoRoutingConstraints)),
   /** Null when unknown: changed before changes were recorded, or by a machine without them. */
   changedBy: Schema.optional(Schema.NullOr(ScheduledTaskChangedBy)),
+  /**
+   * Counts this machine's changes to the task configuration, so no two versions share one even
+   * within a millisecond. An edit of a stored task sends the one it was based on as
+   * `expectedRevision`. Absent from servers without it.
+   */
+  revision: Schema.optional(ScheduledTaskRevision),
 });
 export type ScheduledTask = typeof ScheduledTask.Type;
 
@@ -890,9 +900,9 @@ export const ScheduledTaskUpsertInput = Schema.Struct({
     description:
       "Reject the save if the task no longer exists, for edits based on an earlier read.",
   }),
-  expectedRevision: Schema.optional(Schema.NullOr(IsoDateTime)).annotate({
+  expectedRevision: Schema.optional(ScheduledTaskRevision).annotate({
     description:
-      "The `changedBy.at` of the version this edit is based on, null if that version had none. The save fails with reason `revision_conflict` when the stored task was changed since. Omitted saves without the check.",
+      "The `revision` of the task version this edit is based on. Required with `requireExisting`, which marks an edit based on a read: the save fails with reason `revision_conflict` when the task was changed since, and with `revision_required` when it is missing. Ignored for a new task.",
   }),
   commandId: Schema.optional(CommandId),
   title: TrimmedNonEmptyString,
@@ -1132,6 +1142,10 @@ export type ScheduledTaskSetFollowsDefaultModelResult =
 
 export const ScheduledTaskDeleteInput = Schema.Struct({
   id: ScheduledTaskId,
+  expectedRevision: Schema.optional(ScheduledTaskRevision).annotate({
+    description:
+      "The `revision` of the task version the caller decided to delete. The delete fails with reason `revision_conflict` when the task was changed since. Omitted deletes without the check.",
+  }),
 });
 export type ScheduledTaskDeleteInput = typeof ScheduledTaskDeleteInput.Type;
 
@@ -1253,10 +1267,16 @@ export class ScheduledTaskError extends Schema.TaggedError<ScheduledTaskError>()
     taskId: Schema.optional(ScheduledTaskId),
     /**
      * A save refused for its witness, which the caller can fix in what it sends, or for an
-     * `expectedRevision` the stored task has moved past, which the caller fixes by reloading.
+     * `expectedRevision` the stored task has moved past, which the caller fixes by reloading, or
+     * for none on a stored task, which the caller fixes by sending the revision it read.
      */
     reason: Schema.optional(
-      Schema.Literals(["witness_not_in_order", "witness_unconfirmed", "revision_conflict"]),
+      Schema.Literals([
+        "witness_not_in_order",
+        "witness_unconfirmed",
+        "revision_conflict",
+        "revision_required",
+      ]),
     ),
     cause: Schema.optional(Schema.Defect()),
   },

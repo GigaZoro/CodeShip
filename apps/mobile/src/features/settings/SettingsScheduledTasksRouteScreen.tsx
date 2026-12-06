@@ -1436,7 +1436,14 @@ function TaskForm({
       return;
     }
     const input: ScheduledTaskUpsertInput = {
-      ...(draft.task ? { id: draft.task.id, requireExisting: true } : {}),
+      ...(draft.task
+        ? {
+            id: draft.task.id,
+            requireExisting: true,
+            // The server refuses a save over a change made since this form read the task.
+            ...(draft.task.revision === undefined ? {} : { expectedRevision: draft.task.revision }),
+          }
+        : {}),
       title: draft.title.trim(),
       ...descriptionField,
       ...promptUpsertFields({ supportsPromptFiles, draft }),

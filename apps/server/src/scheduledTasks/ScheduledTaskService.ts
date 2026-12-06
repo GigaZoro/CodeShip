@@ -202,6 +202,13 @@ const witnessUnconfirmed = (taskId: ScheduledTaskId, machines: ReadonlyArray<str
     taskId,
     reason: "witness_unconfirmed",
   });
+const revisionRequired = (taskId: ScheduledTaskId) =>
+  new ScheduledTaskError({
+    message:
+      "Editing a stored task needs the revision it was read at, so a change made since can't be overwritten.",
+    taskId,
+    reason: "revision_required",
+  });
 const revisionConflict = (taskId: ScheduledTaskId) =>
   new ScheduledTaskError({
     message: "This task was changed since it was loaded. Reload it to see the latest version.",
@@ -602,6 +609,8 @@ interface ScheduledTaskRow {
   readonly routing_constraints_json?: string | null;
   /** From scheduled_task_changed_by: null when who made the latest change is unknown. */
   readonly changed_by_json?: string | null;
+  /** From scheduled_task_revision: 0 when the task has not changed since revisions were counted. */
+  readonly revision?: number;
 }
 
 interface RunRecordRow {
@@ -1179,6 +1188,7 @@ const decodeRow = Effect.fnUntraced(
             changedBy:
               row.changed_by_json === null ? null : yield* decodeChangedByJson(row.changed_by_json),
           }),
+      ...(row.revision === undefined ? {} : { revision: row.revision }),
     });
   },
   (effect, row, _origin?) =>
@@ -1551,6 +1561,14 @@ export const layer = Layer.effect(
         changed_by_json TEXT NOT NULL
       )
     `;
+    // Counts each change to a task's configuration, so an edit can tell that the task moved on
+    // since it was read. A task changed before this table existed has no row and reads as 0.
+    yield* sql`
+      CREATE TABLE IF NOT EXISTS scheduled_task_revision (
+        task_id TEXT PRIMARY KEY,
+        revision INTEGER NOT NULL
+      )
+    `;
     const taskColumns = yield* sql<{ name: string }>`PRAGMA table_info(scheduled_tasks)`;
     if (!taskColumns.some((column) => column.name === "fallback_model_selections_json")) {
       yield* sql`ALTER TABLE scheduled_tasks ADD COLUMN fallback_model_selections_json TEXT`;
@@ -1816,7 +1834,9 @@ export const layer = Layer.effect(
         (SELECT constraints_json FROM scheduled_task_routing_constraints rcon
           WHERE rcon.task_id = scheduled_tasks.task_id) AS routing_constraints_json,
         (SELECT changed_by_json FROM scheduled_task_changed_by cb
-          WHERE cb.task_id = scheduled_tasks.task_id) AS changed_by_json
+          WHERE cb.task_id = scheduled_tasks.task_id) AS changed_by_json,
+        COALESCE((SELECT revision FROM scheduled_task_revision rv
+          WHERE rv.task_id = scheduled_tasks.task_id), 0) AS revision
       FROM scheduled_tasks
       -- Not updated_at: toggles, runs and edits rewrite it, and clients render
       -- this order as-is, so rows would move under the pointer.
@@ -1934,7 +1954,9 @@ export const layer = Layer.effect(
         (SELECT constraints_json FROM scheduled_task_routing_constraints rcon
           WHERE rcon.task_id = scheduled_tasks.task_id) AS routing_constraints_json,
         (SELECT changed_by_json FROM scheduled_task_changed_by cb
-          WHERE cb.task_id = scheduled_tasks.task_id) AS changed_by_json
+          WHERE cb.task_id = scheduled_tasks.task_id) AS changed_by_json,
+        COALESCE((SELECT revision FROM scheduled_task_revision rv
+          WHERE rv.task_id = scheduled_tasks.task_id), 0) AS revision
       FROM scheduled_tasks
       WHERE task_id = ${id}
     `.pipe(NodeSqliteClient.readOnly);
@@ -2201,6 +2223,27 @@ export const layer = Layer.effect(
             ON CONFLICT (task_id) DO UPDATE SET changed_by_json = excluded.changed_by_json
           `;
 
+    // Every write that changes what an editor shows goes through here, in the transaction of the
+    // change, so a version read before it can never be saved over it. A counter, not a timestamp:
+    // two changes in one millisecond must not look like one version.
+    const bumpRevision = (id: ScheduledTaskId) =>
+      sql<{ readonly revision: number }>`
+        INSERT INTO scheduled_task_revision (task_id, revision) VALUES (${id}, 1)
+        ON CONFLICT (task_id) DO UPDATE SET revision = revision + 1
+        RETURNING revision
+      `.pipe(Effect.map(([row]) => row?.revision ?? 0));
+
+    const storedRevision = Effect.fn("ScheduledTaskService.storedRevision")(function* (
+      id: ScheduledTaskId,
+    ) {
+      const [stored] = yield* sql<{ readonly revision: number | null }>`
+        SELECT COALESCE(rv.revision, 0) AS revision
+        FROM scheduled_tasks t
+        LEFT JOIN scheduled_task_revision rv ON rv.task_id = t.task_id
+        WHERE t.task_id = ${id}`;
+      return stored?.revision ?? null;
+    });
+
     // For an edit that is not a save: records who made it, and stamps a shared task with a new
     // revision so other machines take the change and its author together.
     const recordChange = Effect.fn("ScheduledTaskService.recordChange")(function* (
@@ -2209,6 +2252,7 @@ export const layer = Layer.effect(
     ) {
       const changedBy: ScheduledTaskChangedBy = { ...by, at: iso(yield* localNow) };
       yield* writeChangedBy(id, changedBy);
+      const configRevision = yield* bumpRevision(id);
       if ((yield* storedRevisions(id)).shared !== null) {
         const revision = yield* stampRevision(id);
         yield* sql`
@@ -2217,7 +2261,7 @@ export const layer = Layer.effect(
           WHERE task_id = ${id}
         `;
       }
-      return changedBy;
+      return { changedBy, revision: configRevision };
     });
 
     const stampOrderRevision = Effect.fn("ScheduledTaskService.stampOrderRevision")(function* (
@@ -2386,15 +2430,24 @@ export const layer = Layer.effect(
         Effect.andThen(sql`DELETE FROM scheduled_task_cap_exemption WHERE task_id = ${id}`),
         Effect.andThen(sql`DELETE FROM scheduled_task_routing_constraints WHERE task_id = ${id}`),
         Effect.andThen(sql`DELETE FROM scheduled_task_changed_by WHERE task_id = ${id}`),
+        Effect.andThen(sql`DELETE FROM scheduled_task_revision WHERE task_id = ${id}`),
         Effect.andThen(sql`DELETE FROM scheduled_task_runs WHERE task_id = ${id}`),
         Effect.andThen(sql`DELETE FROM scheduled_task_threads WHERE task_id = ${id}`),
         Effect.andThen(sql`DELETE FROM scheduled_tasks WHERE task_id = ${id}`),
       );
 
-    const deleteRow = (id: ScheduledTaskId) =>
+    // With `expectedRevision`, a task changed since the caller read it is kept: the caller chose
+    // to delete the version it saw.
+    const deleteRow = (id: ScheduledTaskId, expectedRevision?: number) =>
       sql
         .withTransaction(
           Effect.gen(function* () {
+            if (expectedRevision !== undefined) {
+              // A task already gone is deleted as far as the caller is concerned.
+              const stored = yield* storedRevision(id);
+              if (stored !== null && stored !== expectedRevision)
+                return yield* revisionConflict(id);
+            }
             if ((yield* storedRevisions(id)).shared !== null) {
               yield* writeDeletion(id, yield* stampRevision(id));
             }
@@ -2403,7 +2456,9 @@ export const layer = Layer.effect(
         )
         .pipe(
           Effect.mapError((cause) =>
-            taskError("Could not delete schedule task.", { taskId: id, cause }),
+            isScheduledTaskError(cause)
+              ? cause
+              : taskError("Could not delete schedule task.", { taskId: id, cause }),
           ),
         );
 
@@ -6276,14 +6331,13 @@ export const layer = Layer.effect(
           Effect.gen(function* () {
             // Checked in the transaction so a replay of a creation cannot undo a later change.
             const created = existingTask === null && !(yield* hasTask(id));
-            if (input.expectedRevision !== undefined) {
-              // A task that is gone is left to the save, which reports it as not found.
-              const [stored] = yield* sql<{ readonly revision: string | null }>`
-                SELECT json_extract(cb.changed_by_json, '$.at') AS revision
-                FROM scheduled_tasks t
-                LEFT JOIN scheduled_task_changed_by cb ON cb.task_id = t.task_id
-                WHERE t.task_id = ${id}`;
-              if (stored !== undefined && stored.revision !== input.expectedRevision) {
+            // A task that is gone is left to the save, which reports it as not found.
+            const stored = yield* storedRevision(id);
+            if (stored !== null) {
+              if (input.requireExisting === true && input.expectedRevision === undefined) {
+                return yield* revisionRequired(id);
+              }
+              if (input.expectedRevision !== undefined && stored !== input.expectedRevision) {
                 return yield* revisionConflict(id);
               }
             }
@@ -6319,6 +6373,7 @@ export const layer = Layer.effect(
             // Turning a task on by saving it ends its group's hold on it.
             yield* writeGroup(id, input.group, input.enabled ? false : "keep");
             yield* writeChangedBy(id, { ...by, at: iso(now) });
+            yield* bumpRevision(id);
             if (sharedExclusions !== undefined && sharedProject !== null) {
               yield* writeSharing(id, {
                 revision: yield* stampRevision(id),
@@ -6541,6 +6596,7 @@ export const layer = Layer.effect(
               yield* writeRoutingConstraints(taskId, task.routingConstraints);
             }
             if (changedByMissing) yield* writeChangedBy(taskId, task.changedBy ?? null);
+            yield* bumpRevision(taskId);
             return { outcome: "applied" as const };
           }),
         );
@@ -6699,6 +6755,7 @@ export const layer = Layer.effect(
           // A copy that does not say who made its revision leaves the author unknown here, not
           // the author of the revision it replaces.
           yield* writeChangedBy(id, task.changedBy ?? null);
+          yield* bumpRevision(id);
           yield* writeSharing(id, task.shared);
         }),
         "applied",
@@ -6760,7 +6817,7 @@ export const layer = Layer.effect(
       if (existing.enabled === input.enabled) {
         if (existing.pausedWithGroup !== true) return { task: existing };
         // Still a choice made by hand: its group's resume must leave the task alone.
-        const changedBy = yield* sql
+        const { changedBy, revision } = yield* sql
           .withTransaction(
             writeGroup(input.id, undefined, false).pipe(Effect.andThen(recordChange(input.id, by))),
           )
@@ -6771,7 +6828,7 @@ export const layer = Layer.effect(
           );
         yield* notifyChanged;
         const { pausedWithGroup: _cleared, ...task } = existing;
-        return { task: { ...task, changedBy } };
+        return { task: { ...task, changedBy, revision } };
       }
       const now = yield* localNow;
       const refusal = input.enabled ? enableRefusal(existing, now) : undefined;
@@ -6779,7 +6836,7 @@ export const layer = Layer.effect(
       const next = nextRunAt({ ...existing, enabled: input.enabled }, now);
       // RETURNING so a task deleted between the load and this UPDATE is a
       // visible not-found error, not a false success.
-      const changedBy = yield* sql
+      const { changedBy, revision } = yield* sql
         .withTransaction(
           Effect.gen(function* () {
             const updated = yield* sql<{ task_id: string }>`
@@ -6808,7 +6865,14 @@ export const layer = Layer.effect(
       yield* notifyChanged;
       const { pausedWithGroup: _cleared, ...task } = existing;
       return {
-        task: { ...task, enabled: input.enabled, nextRunAt: next, updatedAt: iso(now), changedBy },
+        task: {
+          ...task,
+          enabled: input.enabled,
+          nextRunAt: next,
+          updatedAt: iso(now),
+          changedBy,
+          revision,
+        },
       };
     });
 
@@ -7085,7 +7149,7 @@ export const layer = Layer.effect(
       );
 
     const deleteTask: ScheduledTaskService["Service"]["delete"] = (input) =>
-      deleteRow(input.id).pipe(
+      deleteRow(input.id, input.expectedRevision).pipe(
         Effect.andThen(forgetWebhookTask(input.id)),
         Effect.andThen(notifyChanged),
         Effect.as({ id: input.id }),
@@ -7185,15 +7249,24 @@ export const layer = Layer.effect(
       "ScheduledTaskService.moveThreadTasks",
     )(function* (input) {
       if (input.threadIds.length === 0) return;
-      const moved = yield* sql<{ task_id: ScheduledTaskId }>`
-        UPDATE scheduled_tasks SET project_id = ${input.projectId}
-        WHERE project_id != ${input.projectId} AND thread_id IN ${sql.in(input.threadIds)}
-        RETURNING task_id
-      `.pipe(
-        Effect.mapError((cause) =>
-          taskError("Could not move the thread's schedule tasks.", { cause }),
-        ),
-      );
+      // The project is part of what an editor shows, so the revision moves with it.
+      const moved = yield* sql
+        .withTransaction(
+          Effect.gen(function* () {
+            const rows = yield* sql<{ task_id: ScheduledTaskId }>`
+              UPDATE scheduled_tasks SET project_id = ${input.projectId}
+              WHERE project_id != ${input.projectId} AND thread_id IN ${sql.in(input.threadIds)}
+              RETURNING task_id
+            `;
+            yield* Effect.forEach(rows, ({ task_id }) => bumpRevision(task_id), { discard: true });
+            return rows;
+          }),
+        )
+        .pipe(
+          Effect.mapError((cause) =>
+            taskError("Could not move the thread's schedule tasks.", { cause }),
+          ),
+        );
       if (moved.length > 0) yield* notifyChanged;
     });
 

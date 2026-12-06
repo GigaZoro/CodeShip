@@ -4039,6 +4039,8 @@ const make = Effect.gen(function* () {
         ...(input.shared === true ? { shared: sharedChoice(input, replayed?.shared) } : {}),
         ...(input.runCondition === undefined ? {} : { runCondition: input.runCondition }),
         ...replay,
+        // The replay was read above; a change since then must not be overwritten by it.
+        ...(replayed?.revision === undefined ? {} : { expectedRevision: replayed.revision }),
       };
       const { task } = yield* scheduledTasks
         .upsert(upsertInput, scheduledTaskChanger(scope))
@@ -4291,6 +4293,8 @@ const make = Effect.gen(function* () {
         const upsertInput: ScheduledTaskUpsertInput = {
           id: existing.id,
           requireExisting: true,
+          // Built from `existing`: a change made since it was read must not be overwritten.
+          ...(existing.revision === undefined ? {} : { expectedRevision: existing.revision }),
           title: input.title ?? existing.title,
           ...(input.description === undefined ? {} : { description: input.description }),
           prompt: input.prompt ?? existing.prompt,
@@ -4368,7 +4372,10 @@ const make = Effect.gen(function* () {
         const existing = yield* loadScheduledTask(input.scheduledTaskId, limits);
         yield* assertLiveCallerForOtherProject(scope, parent, existing.projectId);
         yield* scheduledTasks
-          .delete({ id: existing.id })
+          .delete({
+            id: existing.id,
+            ...(existing.revision === undefined ? {} : { expectedRevision: existing.revision }),
+          })
           .pipe(
             Effect.mapError((error) =>
               failure("orchestration_error", `Could not delete scheduled task: ${error.message}`),
