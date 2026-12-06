@@ -1,0 +1,223 @@
+import { RegistryContext } from "@effect/atom-react";
+import { EnvironmentId, type HostResourcesSnapshot } from "@t3tools/contracts";
+import { AtomRegistry } from "effect/reactivity";
+import type { ReactNode } from "react";
+import { expect, it, vi } from "vite-plus/test";
+import { page } from "vite-plus/test/browser";
+
+import "~/index.css";
+import { axeViolations } from "../../../test/axe";
+import { render } from "../../../test/render";
+import type { SidebarMachine } from "../sidebar/SidebarFolderHeader";
+import { SidebarProvider } from "../ui/sidebar";
+import { MachinesPage } from "./MachinesPage";
+
+const state = vi.hoisted(() => ({
+  machines: [] as readonly SidebarMachine[],
+  snapshots: new Map<string, HostResourcesSnapshot>(),
+  threadCounts: new Map<string, { working: number; needsYou: number }>(),
+  manualSteps: new Map<string, number>(),
+}));
+
+vi.mock("../../state/server", async (importOriginal) => {
+  const { AsyncResult, Atom } = await import("effect/reactivity");
+  const actual = await importOriginal<typeof import("../../state/server")>();
+  const load = Atom.family((environmentId: string) =>
+    Atom.make(() => {
+      const snapshot = state.snapshots.get(environmentId);
+      return snapshot ? AsyncResult.success(snapshot) : AsyncResult.initial();
+    }),
+  );
+  return {
+    ...actual,
+    serverEnvironment: {
+      ...actual.serverEnvironment,
+      liveHostResources: ({ environmentId }: { environmentId: string }) => load(environmentId),
+    },
+  };
+});
+vi.mock("../sidebar/useSidebarMachines", () => ({ useSidebarMachines: () => state.machines }));
+vi.mock("../../hooks/useReconnectEnvironment", () => ({ useReconnectEnvironment: () => vi.fn() }));
+vi.mock("./machineThreadCounts", async () => {
+  const { Atom } = await import("effect/reactivity");
+  return { machineThreadCountsAtom: () => Atom.make(() => state.threadCounts) };
+});
+vi.mock("../../state/manualSteps", () => ({
+  useManualSteps: () => ({ state: { view: { status: "listed" } }, refresh: () => {} }),
+}));
+vi.mock("./machineTable", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./machineTable")>()),
+  manualStepCountsByMachine: () => state.manualSteps,
+}));
+
+function machine(label: string, overrides: Partial<SidebarMachine> = {}): SidebarMachine {
+  return {
+    environmentId: EnvironmentId.make(label.toLowerCase()),
+    label,
+    machineKind: "server",
+    disconnected: false,
+    availability: "live",
+    enabled: true,
+    lastSeenAt: null,
+    ...overrides,
+  };
+}
+
+function snapshot(cpu: number, diskUsed: number): HostResourcesSnapshot {
+  return {
+    sampledAt: 0,
+    cpuUtilization: cpu,
+    cpuCount: 8,
+    availableMemoryBytes: 39,
+    totalMemoryBytes: 100,
+    swap: { totalBytes: 100, availableBytes: 100 },
+    disk: { totalBytes: 100, availableBytes: 100 - diskUsed },
+    uptimeSeconds: 90_000,
+  };
+}
+
+/** A desktop window, so no column is clipped by the table's scroller while axe judges contrast. */
+async function seed() {
+  await page.viewport(1440, 900);
+  state.machines = [
+    machine("Desk"),
+    machine("Server"),
+    machine("Laptop", { disconnected: true, availability: "offline" }),
+  ];
+  state.snapshots = new Map([
+    ["desk", snapshot(0.14, 42)],
+    ["server", snapshot(0.8, 60)],
+  ]);
+  state.threadCounts = new Map([
+    ["desk", { working: 2, needsYou: 0 }],
+    ["server", { working: 5, needsYou: 1 }],
+  ]);
+  state.manualSteps = new Map([["Desk", 3]]);
+}
+
+function atoms() {
+  const registry = AtomRegistry.make();
+  return {
+    wrap: (ui: ReactNode) => (
+      <RegistryContext value={registry}>
+        <SidebarProvider>{ui}</SidebarProvider>
+      </RegistryContext>
+    ),
+    [Symbol.dispose]: () => registry.dispose(),
+  };
+}
+
+const COLUMNS = [
+  "Machine",
+  "State",
+  "Working",
+  "Needs you",
+  "Manual",
+  "CPU",
+  "Mem",
+  "Disk free",
+  "Tightest limit",
+  "Actions",
+];
+
+it("shows a row per machine under every column header, with a caption", async () => {
+  await seed();
+  using store = atoms();
+  await using screen = await render(store.wrap(<MachinesPage />), { router: "/machines" });
+
+  const table = screen.getByRole("table", { name: "Machines" });
+  await expect.element(table).toBeVisible();
+  for (const name of COLUMNS) {
+    await expect.element(screen.getByRole("columnheader", { name })).toBeVisible();
+  }
+  // Header row plus one row per machine.
+  expect(screen.getByRole("row").elements()).toHaveLength(4);
+  const server = screen.getByRole("row", { name: /Server/ });
+  await expect.element(server.getByRole("cell").nth(2)).toHaveTextContent("5");
+  await expect.element(server.getByRole("cell").nth(3)).toHaveTextContent("1");
+  await expect
+    .element(screen.getByRole("row", { name: /Desk/ }).getByRole("cell").nth(4))
+    .toHaveTextContent("3");
+  expect(await axeViolations(screen.container)).toEqual([]);
+});
+
+it("sorts by a column from a real button in its header and says so with aria-sort", async () => {
+  await seed();
+  using store = atoms();
+  await using screen = await render(store.wrap(<MachinesPage />), { router: "/machines" });
+  const rowNames = () =>
+    screen
+      .getByRole("row")
+      .elements()
+      .slice(1)
+      .map((row) => row.querySelector("[data-machine-name]")?.textContent);
+
+  const machineHeader = screen.getByRole("columnheader", { name: "Machine" });
+  await expect.element(machineHeader).toHaveAttribute("aria-sort", "ascending");
+  expect(rowNames()).toEqual(["Desk", "Laptop", "Server"]);
+
+  // Counts start with the most.
+  const working = screen.getByRole("columnheader", { name: "Working" });
+  await expect.element(working).toHaveAttribute("aria-sort", "none");
+  await working.getByRole("button", { name: "Working" }).click();
+  await expect.element(working).toHaveAttribute("aria-sort", "descending");
+  await expect.element(machineHeader).toHaveAttribute("aria-sort", "none");
+  expect(rowNames()).toEqual(["Server", "Desk", "Laptop"]);
+
+  await working.getByRole("button", { name: "Working" }).click();
+  await expect.element(working).toHaveAttribute("aria-sort", "ascending");
+  expect(rowNames()).toEqual(["Laptop", "Desk", "Server"]);
+
+  // The offline machine has no CPU reading, so it stays last in either direction.
+  const cpu = screen.getByRole("columnheader", { name: "CPU" });
+  await cpu.getByRole("button", { name: "CPU" }).click();
+  expect(rowNames()).toEqual(["Server", "Desk", "Laptop"]);
+  await cpu.getByRole("button", { name: "CPU" }).click();
+  await expect.element(cpu).toHaveAttribute("aria-sort", "ascending");
+  expect(rowNames()).toEqual(["Desk", "Server", "Laptop"]);
+});
+
+it("expands a machine's swap, uptime and links from a disclosure button", async () => {
+  await seed();
+  using store = atoms();
+  await using screen = await render(store.wrap(<MachinesPage />), { router: "/machines" });
+
+  const toggle = screen.getByRole("button", { name: "Details for Desk" });
+  await expect.element(toggle).toHaveAttribute("aria-expanded", "false");
+  await expect.element(screen.getByText("Up 1d 1h")).not.toBeInTheDocument();
+
+  await toggle.click();
+  await expect.element(toggle).toHaveAttribute("aria-expanded", "true");
+  const panelId = toggle.element().getAttribute("aria-controls");
+  expect(panelId).toBeTruthy();
+  expect(document.getElementById(panelId!)).not.toBeNull();
+  await expect.element(screen.getByText("Up 1d 1h")).toBeVisible();
+  await expect.element(screen.getByText("Swap")).toBeVisible();
+  expect(await axeViolations(screen.container)).toEqual([]);
+
+  await toggle.click();
+  await expect.element(toggle).toHaveAttribute("aria-expanded", "false");
+});
+
+it("links to Machines & access from the header and keeps the table inside its own scroller", async () => {
+  await seed();
+  await page.viewport(390, 844);
+  using store = atoms();
+  await using screen = await render(store.wrap(<MachinesPage />), { router: "/machines" });
+
+  const link = screen.getByRole("link", { name: "Machines & access" });
+  await expect.element(link).toHaveAttribute("href", "/settings/connections");
+  expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(window.innerWidth);
+  const container = screen.container.querySelector("[data-slot=table-container]")!;
+  expect(container.scrollWidth).toBeGreaterThan(container.clientWidth);
+});
+
+it("tells you to add a machine when there are none", async () => {
+  state.machines = [];
+  using store = atoms();
+  await using screen = await render(store.wrap(<MachinesPage />), { router: "/machines" });
+  await expect.element(screen.getByText("No machines connected")).toBeVisible();
+  await expect
+    .element(screen.getByRole("link", { name: "Machines & access" }))
+    .toHaveAttribute("href", "/settings/connections");
+});

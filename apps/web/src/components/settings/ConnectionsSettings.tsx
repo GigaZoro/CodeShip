@@ -52,6 +52,7 @@ import { searchableSetting } from "./settingsSearch";
 import { ConnectDeviceApprovalSettings } from "./ConnectDeviceApprovalSettings";
 import { EnvironmentIconMenu } from "./EnvironmentIconPicker";
 import { FoldedSettingsSection } from "./FoldedSettingsSection";
+import { MachinesPageLink } from "./MachinesPageLink";
 import { EnvironmentsMap } from "./EnvironmentsMap";
 import { addEnvironmentPrefillAtom } from "~/state/linkedThreadView";
 import { Toggle, ToggleGroup } from "../ui/toggle-group";
@@ -1799,6 +1800,7 @@ function ConnectionsSettingsContent({
 
   return (
     <SettingsPageContainer>
+      <MachinesPageLink />
       {desktopBridge ? (
         <SettingsSection id="this-app" title={t("This app")}>
           <LocalEnvironmentSetting />

@@ -195,21 +195,6 @@ it("does not report a switched-off machine, and counts an unanswered one as unch
   await expect.element(screen.getByRole("status")).toHaveTextContent("1 machine normal");
 });
 
-it("shows every reading behind Details on the page that offers them", async () => {
-  seed([machine("Desk")], { Desk: 94 });
-  using store = atoms();
-  await using screen = await render(store.wrap(<MachineRows machines={state.machines} detailed />));
-  expect(screen.getByRole("meter").elements()).toHaveLength(1);
-
-  const details = screen.getByRole("button", { name: "Details" });
-  await details.click();
-  await expect.element(details).toHaveAttribute("aria-expanded", "true");
-  // CPU, memory, swap and disk, without repeating the disk's exception above them.
-  await expect.poll(() => screen.getByRole("meter").elements().length).toBe(4);
-  await expect.element(screen.getByText("Up 1d 1h")).toBeVisible();
-  expect(await axeViolations(screen.container)).toEqual([]);
-});
-
 it("reaches Reconnect from the rail Machines item by keyboard alone", async () => {
   seed([machine("Desk"), machine("Server", offline)]);
   const openMonitoring = vi.fn();

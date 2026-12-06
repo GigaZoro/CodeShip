@@ -103,6 +103,7 @@ const catalog: MessageCatalog = {
   "(empty response)": "(порожня відповідь)",
   "(empty)": "(порожньо)",
   "(guest)": "(гість)",
+  "(last known)": "(останні відомі)",
   "(no prompt)": "(без запиту)",
   "{access}. {reachable} of {count} reachable": "{access}. Доступно: {reachable} із {count}",
   "{account} is out of usage": "{account}: ліміт вичерпано",
@@ -1593,6 +1594,7 @@ const catalog: MessageCatalog = {
     many: "{formatted} рядків",
     other: "{formatted} рядка",
   },
+  "{free} free": "Вільно {free}",
   "{free} free of {total}": "Вільно {free} з {total}",
   "{from} to {to}": "{from} – {to}",
   "{grant} grant · spend unknown": "Грант {grant} · витрати невідомі",
@@ -6331,6 +6333,7 @@ const catalog: MessageCatalog = {
   "Couldn't reach T3 Connect": "Не вдалося зв’язатися з T3 Connect",
   "Couldn't read an included Niri config. Check its location in Advanced.":
     "Не вдалося прочитати підключену конфігурацію Niri. Перевірте її розташування в розділі «Додатково».",
+  "Couldn't read resources": "Не вдалося зчитати ресурси",
   "Couldn't read this file": "Не вдалося прочитати цей файл",
   "Couldn't read this machine's resources.": "Не вдалося прочитати ресурси цього комп’ютера.",
   "Couldn't read your settings file. Choose a different file in Advanced.":
@@ -6924,6 +6927,7 @@ const catalog: MessageCatalog = {
     "Відокремлений HEAD: перейдіть на гілку перед надсиланням.",
   Details: "Подробиці",
   "Details for {host}": "Подробиці про {host}",
+  "Details for {machine}": "Подробиці про {machine}",
   "Details may include local file paths and names. Check before sharing.":
     "Відомості можуть містити локальні шляхи та імена файлів. Перевірте перед тим, як ділитися.",
   detected: "виявлено",
@@ -7113,6 +7117,7 @@ const catalog: MessageCatalog = {
   "Discussion reply": "Відповідь в обговоренні",
   disk: "диск",
   Disk: "Диск",
+  "Disk free": "Вільно на диску",
   Dismiss: "Закрити",
   "Dismiss ({shortcut})": "Закрити ({shortcut})",
   "Dismiss {provider} provider notice": "Закрити сповіщення провайдера {provider}",
@@ -10193,6 +10198,7 @@ const catalog: MessageCatalog = {
   "Managed tunnel": "Керований тунель",
   "Management key": "Ключ керування",
   "Managing queued messages": "Керування повідомленнями в черзі",
+  Manual: "Вручну",
   "Manual capture only. You'll choose a window each time":
     "Лише ручне захоплення. Щоразу ви обиратимете вікно",
   "Manual only": "Лише вручну",
@@ -11114,6 +11120,7 @@ const catalog: MessageCatalog = {
     "Для цієї адреси немає QR-коду. Інший пристрій, що скануватиме loopback-посилання, звертався б сам до себе; скопіюйте URL для використання на цьому комп’ютері.",
   "No questions of this kind wait on you.":
     "Запитань цього типу, що чекають на вашу відповідь, немає.",
+  "No readings from this machine yet.": "Цей комп’ютер ще не надав показників.",
   "No reasoning": "Без міркувань",
   "No refs found.": "Посилань не знайдено.",
   "No relay authorization service is available for the environment request.":
@@ -14645,6 +14652,8 @@ const catalog: MessageCatalog = {
   Sections: "Розділи",
   "Secure connection to {host}'s tunnel failed":
     "Не вдалося встановити захищене з’єднання з тунелем {host}",
+  "See each machine's load and threads on the Machines page":
+    "Навантаження й чати кожного комп’ютера дивіться на сторінці «Комп’ютери»",
   "See the {policy}.": "Перегляньте {policy}.",
   "See your agents, import projects, and set up your phone.":
     "Переглядайте своїх агентів, імпортуйте проєкти та налаштуйте телефон.",
@@ -18377,6 +18386,7 @@ const catalog: MessageCatalog = {
   "Tighten spacing in the sidebar, the conversation, and settings.":
     "Зменшити відступи в бічній панелі, розмові та налаштуваннях.",
   "Tighter thread rows on the home list.": "Щільніші рядки чатів у списку на головному екрані.",
+  "Tightest limit": "Найближчий ліміт",
   time: "час",
   Time: "Час",
   "time format": "формат часу",
