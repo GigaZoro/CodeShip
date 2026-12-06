@@ -1073,6 +1073,8 @@ export const AutoRouteDecision = Schema.Struct({
     "provider_rotation",
   ]),
   alternative: Schema.NullOr(ProviderDriverKind),
+  /** When the decisive alternative's allowance next resets; absent when unobserved. */
+  alternativeResetsAt: Schema.optional(IsoDateTime),
   resetsAt: Schema.NullOr(IsoDateTime),
   observedAt: Schema.NullOr(IsoDateTime),
   inventory: Schema.Literals(["measured", "partial", "unknown"]),

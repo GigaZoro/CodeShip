@@ -90,6 +90,16 @@ it("describes the selected route and the reset relative to the decision after it
   expect(privateOption).toContain("Uses authorized credits");
   expect(privateOption).not.toContain("private");
   expect(description).toContain("Reading was 1m old at selection");
+  expect(
+    describeAutoRoute(
+      {
+        ...decision,
+        alternative: ProviderDriverKind.make("codex"),
+        alternativeResetsAt: "2026-11-18T11:00:00.000Z",
+      },
+      [],
+    ),
+  ).toContain("Also considered Codex, which resets 1h 0m after selection");
   const unknown = describeAutoRoute(
     {
       ...decision,

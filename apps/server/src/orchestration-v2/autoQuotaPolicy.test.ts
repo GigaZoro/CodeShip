@@ -178,7 +178,18 @@ describe("Auto quota routing", () => {
     expect(assigned(expiring(20))).toMatchObject({
       reason: "upcoming_reset",
       effectiveResetAtMs: now + 40 * min,
+      alternativeResetAtMs: null,
     });
+    const later = chooseAutoQuotaRoute(
+      [
+        candidate("opus", [{ jobs: 4, full: 10, resetMinutes: 40, reserved: 2 }]),
+        candidate("sonnet", [{ jobs: 4, full: 10, resetMinutes: 55, reserved: 2 }]),
+      ],
+      time,
+    )!;
+    expect(later.reason).toBe("upcoming_reset");
+    expect(later.effectiveResetAtMs).toBe(now + 40 * min);
+    expect(later.alternativeResetAtMs).toBe(now + 55 * min);
     expect(assigned(expiring(2, { accepted: 1 })).winner).toBe(other);
     expect(assigned(expiring(20, { prospective: 1 })).winner).toBe(other);
     expect(assigned(expiring(20, {}, { delay: 41 * min })).effectiveResetAtMs).toBeNull();

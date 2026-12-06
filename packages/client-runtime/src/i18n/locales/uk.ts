@@ -3051,6 +3051,8 @@ const catalog: MessageCatalog = {
   "Already up to date": "Уже актуально",
   "already updating": "уже оновлюється",
   "Also considered {provider}": "Також розглянуто {provider}",
+  "Also considered {provider}, which resets {duration} after selection":
+    "Також розглянуто {provider}, який скидається через {duration} після вибору",
   "Also in this stop": "Також на цьому етапі",
   "Also include skills in the / command menu. Skills always appear when you type $.":
     "Також додавати навички в меню команд «/». Навички завжди з’являються, коли ви вводите $.",

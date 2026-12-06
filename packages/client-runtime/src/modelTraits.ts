@@ -121,12 +121,21 @@ export function describeAutoRoute(
       ? t("Rotates because available usage cannot yet be compared")
       : t(AUTO_ROUTE_REASONS[decision.reason]),
   ];
-  if (decision.alternative && decision.alternative !== decision.driver)
+  if (decision.alternative && decision.alternative !== decision.driver) {
+    const provider = PROVIDER_DISPLAY_NAMES[decision.alternative] ?? decision.alternative;
+    const later =
+      decision.alternativeResetsAt !== undefined
+        ? Date.parse(decision.alternativeResetsAt) - Date.parse(decision.decidedAt)
+        : 0;
     detail.push(
-      t("Also considered {provider}", {
-        provider: PROVIDER_DISPLAY_NAMES[decision.alternative] ?? decision.alternative,
-      }),
+      later > 0
+        ? t("Also considered {provider}, which resets {duration} after selection", {
+            provider,
+            duration: formatDuration(later),
+          })
+        : t("Also considered {provider}", { provider }),
     );
+  }
   if (decision.poolScope) {
     const pool =
       decision.poolScope === "account"
