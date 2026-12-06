@@ -371,6 +371,12 @@ function statements(value: number): number {
   return texts.filter((text) => pattern.test(text)).length;
 }
 
+/** Every banked count is on the page exactly once, and a total its kinds already state never. */
+function expectEachCreditStatedOnce() {
+  expect(MATRIX_CREDITS.map(statements)).toEqual(MATRIX_CREDITS.map(() => 1));
+  expect(statements(MATRIX_UNSTATED_TOTAL)).toBe(0);
+}
+
 /** The seeded view on the page's own canvas colour, which contrast is judged against. */
 function MatrixLimits() {
   return (
@@ -390,8 +396,7 @@ describe("UsageLimitsPooled table", () => {
     expect(screen.getByRole("columnheader").elements()).toHaveLength(MATRIX_DRIVERS.length * 5);
     // Each table: three accounts and all of them pooled.
     expect(screen.getByRole("rowheader").elements()).toHaveLength(MATRIX_DRIVERS.length * 4);
-    expect(MATRIX_CREDITS.map(statements)).toEqual(MATRIX_CREDITS.map(() => 1));
-    expect(statements(MATRIX_UNSTATED_TOTAL)).toBe(0);
+    expectEachCreditStatedOnce();
     // Each named kind says what it refills, even alone, and its button names it.
     await expect.element(screen.getByText(/^Weekly 5-hour reset · 102 left/)).toBeVisible();
     await expect
@@ -402,7 +407,7 @@ describe("UsageLimitsPooled table", () => {
     await screen.getByRole("button", { name: /^Alpha codex: 60% left/ }).click();
     const detail = page.getByRole("dialog");
     await expect.element(detail.getByText("Even pace")).toBeVisible();
-    expect(MATRIX_CREDITS.map(statements)).toEqual(MATRIX_CREDITS.map(() => 1));
+    expectEachCreditStatedOnce();
     // Text still fading in reads as low contrast, or is skipped as invisible.
     await expect.element(detail).toHaveStyle({ opacity: "1" });
     // Table text under the translucent popover would leave the popover's own text unjudged.
