@@ -10,6 +10,7 @@ import {
   REPORTED_PHASES,
   roundMinutes,
   summarizeLandingConflicts,
+  underTurnCheckRegressions,
   type LandingMetrics,
 } from "@t3tools/shared/landingMetrics";
 import { reportApprovals, renderApprovalMetrics } from "./approval-metrics.ts";
@@ -75,6 +76,22 @@ export function renderLandingMetrics(metrics: LandingMetrics): string {
     lines.push(
       `| ${day.date} | ${day.attempts} | ${day.landings} | ${day.failedChecks.minutes} (${percent(day.failedChecks.share)}) | ${day.speculative.reused}/${day.speculative.ran} (${percent(day.speculative.rate)}) | ${phases.join(" | ")} |`,
     );
+  }
+  const withScopes = metrics.days.filter(
+    (day) => day.underTurnCheckByScope.scoped.count > 0,
+  );
+  if (withScopes.length > 0) {
+    lines.push("", "underTurnCheck p50 by CPU-weighted scope (weighted / unweighted)");
+    for (const day of metrics.days) {
+      const { scoped, unscoped } = day.underTurnCheckByScope;
+      lines.push(
+        `  ${day.date}  ${duration(scoped.p50Ms)} (${scoped.count}) / ${duration(unscoped.p50Ms)} (${unscoped.count})`,
+      );
+    }
+  }
+  const regressions = underTurnCheckRegressions(metrics);
+  if (regressions.length > 0) {
+    lines.push("", `underTurnCheck p50 regressed (over 1.3x the earlier days): ${regressions.join(", ")}`);
   }
   if (skipped.length > 0) lines.push("", ...skipped);
   return lines.join("\n");

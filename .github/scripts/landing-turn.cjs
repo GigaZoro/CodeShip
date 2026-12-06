@@ -13,7 +13,11 @@ const {
   CHECKOUTS_FOLDER,
   DEFAULT_WARM_CHECKOUTS: KEPT_CHECKOUTS,
   WARM_CHECKOUTS_ENV,
+  CPU_WEIGHTS_ENV,
   checkNicePrefix,
+  checkScopePrefix,
+  cpuWeightsActive,
+  parseCpuPressure,
   landingCheckoutsRoot,
   landingCheckPolicyProblem,
   landingCheckSlots,
@@ -3439,6 +3443,7 @@ async function runLanding(
     let preTurnWindowsChecked = null;
     const recordSlotWait = (ms) => record.add("checkSlotWait", ms);
     const recordFailedSteps = (failedSteps) => record.note({ failedSteps });
+    const recordCheckLoad = (checkClass, load) => record.noteCheckLoad(checkClass, load);
     try {
       if (preSlot.waited) {
         if (movedFrom(tip)) return { status: "head-moved" };
@@ -3516,6 +3521,8 @@ async function runLanding(
                     ...checkoutContext,
                     recordSlotWait,
                     recordFailedSteps,
+                    recordCheckLoad,
+                    checkClass: "preWait",
                   }),
                 { signal: localSignal },
               ),
@@ -3563,6 +3570,8 @@ async function runLanding(
             ...checkoutContext,
             recordSlotWait,
             recordFailedSteps,
+            recordCheckLoad,
+            checkClass: "turn",
           }),
       );
     let specTask = null;
@@ -3687,6 +3696,8 @@ async function runLanding(
                     ...checkoutContext,
                     rebuild: (rebuildSignal) => checkoutContext.rebuild(rebuildSignal, specTip),
                     recordSlotWait,
+                    recordCheckLoad,
+                    checkClass: "speculative",
                   };
                   return await checkOnce("speculative", task.specTree, candidate, () =>
                     check(null, candidate, undefined, directory, specSignal, specCheckoutContext),
@@ -4095,18 +4106,35 @@ async function refreshRebasedDependencies(
   return { refreshed: true };
 }
 
+let systemdScopeAvailable;
+/** Whether this user can start a transient scope; probed once, since a host without a user manager must not fail checks. */
+function canRunSystemdScope() {
+  systemdScopeAvailable ??=
+    spawnSync("systemd-run", ["--user", "--scope", "--quiet", "true"], { stdio: "ignore" })
+      .status === 0;
+  return systemdScopeAvailable;
+}
+
+function readCpuPressure() {
+  try {
+    return parseCpuPressure(fs.readFileSync("/proc/pressure/cpu", "utf8"));
+  } catch {
+    return null;
+  }
+}
+
 async function runTreeCommand(
   command,
-  { cwd, stdio, env, signal, onSpawn, trackChild, isStopping, nicePrefix = [] },
+  { cwd, stdio, env, signal, onSpawn, trackChild, isStopping, commandPrefix = [] },
 ) {
   if (signal?.aborted || isStopping?.()) return { ok: false, stopped: true };
-  const [nice, ...niceArgs] = nicePrefix;
+  const [launcher, ...launcherArgs] = commandPrefix;
   const { child, stop, done, group } = spawnTree(
-    nice ?? command,
-    nice ? [...niceArgs, "/bin/sh", "-c", command] : [],
+    launcher ?? command,
+    launcher ? [...launcherArgs, "/bin/sh", "-c", command] : [],
     {
       cwd,
-      shell: nice === undefined,
+      shell: launcher === undefined,
       stdio,
       env,
     },
@@ -4168,10 +4196,32 @@ async function runCheck(
     isStopping,
     env: sourceEnv = process.env,
     policy = readMachineCheckPolicy(),
+    // "turn", "speculative" or "preWait": the CPU weight the check's scope gets, and the key of its landing record.
+    checkClass = turn ? "turn" : "preWait",
+    recordCheckLoad,
+    scopesAvailable = canRunSystemdScope,
+    now = Date.now,
+    // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone Node tooling has no Effect runtime.
+    platform = process.platform,
   } = {},
 ) {
-  // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone Node tooling has no Effect runtime.
-  const nicePrefix = checkNicePrefix(policy.settings, process.platform);
+  // Only a managed machine takes part, and only where a user manager can start the scope.
+  const scoped =
+    policy.settings !== null &&
+    platform === "linux" &&
+    cpuWeightsActive(sourceEnv[CPU_WEIGHTS_ENV], now()) &&
+    scopesAvailable();
+  const commandPrefix = [
+    ...checkScopePrefix(checkClass, platform, scoped),
+    ...checkNicePrefix(policy.settings, platform),
+  ];
+  const pressureAtStart = readCpuPressure();
+  const reportLoad = () =>
+    recordCheckLoad?.(checkClass, {
+      scoped,
+      psiStart: pressureAtStart,
+      psiEnd: readCpuPressure(),
+    });
   const testStepMaxSeconds = resolveTestStepMaxSeconds(budgetSeconds, sourceEnv);
   const env = {
     ...withoutManagedCheckEnv(sourceEnv),
@@ -4188,7 +4238,7 @@ async function runCheck(
       onSpawn,
       trackChild,
       isStopping,
-      nicePrefix,
+      commandPrefix,
     });
   const runMeasuredCheck = async (step) => {
     const metricsDir = fs.mkdtempSync(path.join(os.tmpdir(), "t3-check-metrics-"));
@@ -4225,6 +4275,13 @@ async function runCheck(
     }
   };
   const measured = recordSlotWait !== undefined || recordFailedSteps !== undefined;
+  try {
+    return await runCheckSteps();
+  } finally {
+    reportLoad();
+  }
+
+  async function runCheckSteps() {
   if (command !== undefined) {
     return measured ? await runMeasuredCheck(command) : (await runStep(command)).ok;
   }
@@ -4246,6 +4303,7 @@ async function runCheck(
   }
   if (!installed.ok || signal?.aborted || isStopping?.()) return false;
   return measured ? await runMeasuredCheck(checkCommand) : (await runStep(checkCommand)).ok;
+  }
 }
 
 /**

@@ -157,6 +157,11 @@ The text report ranks the ten files involved in the most failed rebases for the 
 - `failures`: for each class (`check-code`, `check-repeat` for a tree that already failed, `check-infra` for a check that failed with no failed step, `windows-test`, `windows-infra`, `conflict`, `other`), `beforeWait` and `afterWait` counts of attempts that did not land. `underTurnCheck`: `ran`, `failed` and `rate` of the Linux check under the turn, apart from conflicts.
 - `speculative`: `ran` (runs that started a speculative pre-check), `reused`, and `rate` (null when none ran).
 - `phases`: for `waitForTurn`, `preWaitCheck`, `underTurnCheck`, `windowsCheck` and `leaseHold`, the `count` of runs that had the phase and its nearest-rank `p50Ms` and `p90Ms` (null when none had it). `leaseHold` is the time a lander holds main's turn.
+- `underTurnCheckByScope`: the `underTurnCheck` stats (`count`, `p50Ms`, `p90Ms`) of landings whose turn check ran in a CPU-weighted scope (`scoped`) and of those that did not (`unscoped`). The text report also lists days whose `underTurnCheck` p50 is over 1.3 times the earlier days' median.
+
+### CPU weights for landing checks
+
+On a fleet-managed Linux machine with a systemd user manager, `.github/scripts/landing-turn.cjs` runs each check in its own `systemd-run --user --scope` with a `CPUWeight`: 1000 for the check under the turn, 300 for the speculative check of the queue head, 100 for checks before the wait. `nice` cannot do this, since autogroup counts it within a session only. `T3_LANDING_CPU_WEIGHTS` is `on`, `off`, or unset to alternate two UTC days on and two off, so the two arms cover the same hours. Each landing record's `checkLoads` names, per class, whether the scope was used and the CPU pressure (`some avg10`) at the check's start and end. Compare `underTurnCheckByScope` after two cycles. Chats' own test runs are not weighted yet.
 
 ### Implementation admission
 

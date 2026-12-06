@@ -200,6 +200,50 @@ export function checkNicePrefix(
   return delta > 0 ? ["/usr/bin/nice", "-n", String(delta)] : [];
 }
 
+/** CPU weight of each class of landing check; the default weight of a cgroup is 100. */
+export const CHECK_CPU_WEIGHTS = { turn: 1000, speculative: 300, preWait: 100 } as const;
+export type CheckClass = keyof typeof CHECK_CPU_WEIGHTS;
+export const CPU_WEIGHTS_ENV = "T3_LANDING_CPU_WEIGHTS";
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * `on` and `off` force the weights; anything else alternates two UTC days on, two off, so a comparison of the two
+ * needs no flipping and covers the same hours of the day.
+ */
+export function cpuWeightsActive(mode: string | undefined, nowMs: number): boolean {
+  const value = mode?.trim().toLowerCase();
+  if (value === "on") return true;
+  if (value === "off") return false;
+  return Math.floor(nowMs / DAY_MS) % 4 < 2;
+}
+
+/**
+ * Runs a check in its own systemd scope so the kernel gives the lease holder's checks more CPU than the ones queued
+ * behind it; `nice` cannot, since autogroup makes it count within a session only. Empty off Linux and when `enabled`
+ * is false.
+ */
+export function checkScopePrefix(
+  checkClass: CheckClass,
+  platform: NodeJS.Platform,
+  enabled: boolean,
+): string[] {
+  if (!enabled || platform !== "linux") return [];
+  return [
+    "systemd-run",
+    "--user",
+    "--scope",
+    "--quiet",
+    "-p",
+    `CPUWeight=${CHECK_CPU_WEIGHTS[checkClass]}`,
+  ];
+}
+
+/** The `some avg10` CPU pressure percentage from the text of /proc/pressure/cpu, or null. */
+export function parseCpuPressure(text: string): number | null {
+  const match = /^some .*?avg10=(\d+(?:\.\d+)?)/m.exec(text);
+  return match ? Number(match[1]) : null;
+}
+
 export function landingCheckoutsRoot(
   home: string,
   env: NodeJS.ProcessEnv,

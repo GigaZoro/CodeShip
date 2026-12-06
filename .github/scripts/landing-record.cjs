@@ -57,6 +57,7 @@ function rotate(file) {
   }
 }
 
+const CHECK_CLASSES = ["turn", "speculative", "preWait"];
 const MAX_WINDOWS_FAILURES = 10;
 const MAX_WINDOWS_FAILURE_LENGTH = 300;
 
@@ -128,9 +129,22 @@ function startLandingRecord({ now, clock, carried }) {
     if (isTime(ms) && ms > 0) phases[name] = (phases[name] ?? 0) + ms;
   };
 
+  // Per check class: whether it ran in a CPU-weighted scope and the machine's CPU pressure around it, so the metrics
+  // report can set the weighted checks' times beside the unweighted ones.
+  const checkLoads = {};
+  const pressure = (value) => (isTime(value) ? Math.round(value * 100) / 100 : null);
+
   return {
     begin,
     add,
+    noteCheckLoad(checkClass, { scoped, psiStart, psiEnd }) {
+      if (!CHECK_CLASSES.includes(checkClass)) return;
+      checkLoads[checkClass] = {
+        scoped: scoped === true,
+        psiStart: pressure(psiStart),
+        psiEnd: pressure(psiEnd),
+      };
+    },
     async time(name, run) {
       const end = begin(name);
       try {
@@ -183,6 +197,7 @@ function startLandingRecord({ now, clock, carried }) {
             ? { windowsFailures: windowsFailuresOf(fields.windowsFailures) }
             : {}),
           ...(Array.isArray(failedSteps) ? { failedSteps } : {}),
+          ...(Object.keys(checkLoads).length > 0 ? { checkLoads } : {}),
           ...(fields.conflictFiles?.length ? { conflictFiles: fields.conflictFiles } : {}),
           durationMs: Math.round(elapsed()),
           phases: Object.fromEntries(

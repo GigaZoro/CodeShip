@@ -103,6 +103,11 @@ export interface DayMetrics {
     readonly rate: number | null;
   };
   readonly phases: Readonly<Record<LandingPhase, PhaseStats>>;
+  /** underTurnCheck by whether the turn's check ran in a CPU-weighted scope (`checkLoads.turn.scoped` of its record). */
+  readonly underTurnCheckByScope: {
+    readonly scoped: PhaseStats;
+    readonly unscoped: PhaseStats;
+  };
   /** The day's waitForTurn samples as threshold counts, for pooling across machines. */
   readonly waitForTurnCounts: WaitForTurnCounts;
 }
@@ -121,6 +126,7 @@ interface LandingRecord {
   readonly durationMs: number;
   readonly speculativeReused: boolean | undefined;
   readonly phases: Readonly<Record<string, number>>;
+  readonly turnScoped: boolean;
   readonly conflictFiles: ReadonlyArray<string>;
   readonly stage: string | undefined;
   readonly tree: string | undefined;
@@ -130,6 +136,12 @@ interface LandingRecord {
 
 const isMs = (value: unknown): value is number =>
   typeof value === "number" && Number.isFinite(value) && value >= 0;
+
+function checkLoadOf(loads: unknown, checkClass: string): { scoped?: unknown } | null {
+  if (loads === null || typeof loads !== "object") return null;
+  const load = (loads as Record<string, unknown>)[checkClass];
+  return load !== null && typeof load === "object" ? load : null;
+}
 
 function parseRecord(line: string): LandingRecord | null {
   let value: unknown;
@@ -166,6 +178,7 @@ function parseRecord(line: string): LandingRecord | null {
         ).length
       : 0,
     windowsFailureCount: Array.isArray(record.windowsFailures) ? record.windowsFailures.length : 0,
+    turnScoped: checkLoadOf(record.checkLoads, "turn")?.scoped === true,
     conflictFiles:
       record.status === "conflict" && Array.isArray(record.conflictFiles)
         ? record.conflictFiles.filter(
@@ -184,6 +197,18 @@ function percentile(sorted: ReadonlyArray<number>, p: number): number | null {
 export const roundMinutes = (ms: number) => Math.round((ms / 60_000) * 10) / 10;
 const ratio = (part: number, whole: number) =>
   whole > 0 ? Math.round((part / whole) * 1000) / 1000 : null;
+
+const underTurnChecks = (records: ReadonlyArray<LandingRecord>, scoped: boolean) =>
+  records.flatMap((record) =>
+    record.turnScoped === scoped && record.phases.underTurnCheck !== undefined
+      ? [record.phases.underTurnCheck]
+      : [],
+  );
+
+const phaseStats = (values: ReadonlyArray<number>): PhaseStats => {
+  const sorted = [...values].sort((a, b) => a - b);
+  return { count: sorted.length, p50Ms: percentile(sorted, 50), p90Ms: percentile(sorted, 90) };
+};
 
 /** Classifies each non-landing attempt; `failedTrees` carries the trees that failed a check earlier, oldest record first. */
 function classifyFailures(records: ReadonlyArray<LandingRecord>, failedTrees: Set<string>) {
@@ -255,6 +280,10 @@ function summarizeDay(
     },
     speculative: { ran: speculated.length, reused, rate: ratio(reused, speculated.length) },
     phases,
+    underTurnCheckByScope: {
+      scoped: phaseStats(underTurnChecks(records, true)),
+      unscoped: phaseStats(underTurnChecks(records, false)),
+    },
     waitForTurnCounts: countWaitForTurn(
       records.flatMap((record) =>
         record.phases.waitForTurn === undefined ? [] : [record.phases.waitForTurn],
@@ -315,4 +344,31 @@ export function summarizeLandingConflicts(
     files: [...counts].sort(([a, aCount], [b, bCount]) => bCount - aCount || a.localeCompare(b)),
     withoutPaths,
   };
+}
+
+const REGRESSION_FACTOR = 1.3;
+const REGRESSION_MIN_BASELINE_DAYS = 3;
+const REGRESSION_MIN_CHECKS = 3;
+
+/**
+ * The days whose underTurnCheck p50 is over 1.3 times the median of the p50s of all earlier days, once at least three
+ * earlier days and three checks that day exist. A CPU-weight or load change that slows the check under the turn shows
+ * here before it shows in the wait for the turn.
+ */
+export function underTurnCheckRegressions(metrics: LandingMetrics): ReadonlyArray<string> {
+  const earlier: number[] = [];
+  const flagged: string[] = [];
+  for (const day of metrics.days) {
+    const { count, p50Ms } = day.phases.underTurnCheck;
+    if (p50Ms === null || count === 0) continue;
+    if (earlier.length >= REGRESSION_MIN_BASELINE_DAYS && count >= REGRESSION_MIN_CHECKS) {
+      const baseline = percentile(
+        [...earlier].sort((a, b) => a - b),
+        50,
+      )!;
+      if (p50Ms > baseline * REGRESSION_FACTOR) flagged.push(day.date);
+    }
+    earlier.push(p50Ms);
+  }
+  return flagged;
 }
