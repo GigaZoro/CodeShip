@@ -1,8 +1,9 @@
 import { expect, it } from "vite-plus/test";
-import { cdp, userEvent } from "vite-plus/test/browser";
+import { userEvent } from "vite-plus/test/browser";
 
 import "../../index.css";
 import { render } from "../../../test/render";
+import { emulateMediaFeatures } from "../../../test/emulatedMedia";
 import { Toggle, ToggleGroup } from "./toggle-group";
 
 /** Paints the layers over each other on a canvas, as the page does, and returns the result. */
@@ -68,11 +69,10 @@ it("does not give a hovered unselected option the selected option's text color",
 });
 
 it("marks the selected option with system colors under forced-colors: active and moves the cue with the selection", async () => {
-  const session = cdp();
-  await session.send("Emulation.setEmulatedMedia", {
-    features: [{ name: "forced-colors", value: "active" }],
-  });
-  try {
+  await using _forcedColors = await emulateMediaFeatures([
+    { name: "forced-colors", value: "active" },
+  ]);
+  {
     expect(window.matchMedia("(forced-colors: active)").matches).toBe(true);
     const group = (value: string) => (
       <main className="bg-background p-4">
@@ -104,9 +104,5 @@ it("marks the selected option with system colors under forced-colors: active and
     await settle();
     expect(look("Week")).toBe(dayOn);
     expect(look("Day")).toBe(weekOff);
-  } finally {
-    await session.send("Emulation.setEmulatedMedia", {
-      features: [{ name: "forced-colors", value: "none" }],
-    });
   }
 });

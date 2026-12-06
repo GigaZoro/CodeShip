@@ -35,6 +35,7 @@ import "~/index.css";
 
 import { environmentThreadDetails } from "../../state/threads";
 import { act, fakeTimers, render, stubGlobal } from "../../../test/render";
+import { emulateMotionPreference } from "../../../test/emulatedMedia";
 import { MessagesTimeline } from "./MessagesTimeline";
 import { stepTimelineFailure } from "./timelineOutlineStore";
 import { createWorkspaceFocusController, workspaceAreaProps } from "../../lib/workspaceFocus";
@@ -1262,11 +1263,8 @@ describe("MessagesTimeline messages", () => {
       reply("pair-b-r"),
       ...["turn-3", "turn-4"].flatMap((id) => [message(id, {}, id), reply(`${id}-r`)]),
     ];
-    const session = cdp();
-    await session.send("Emulation.setEmulatedMedia", {
-      features: [{ name: "prefers-reduced-motion", value: "reduce" }],
-    });
-    try {
+    await using _reducedMotion = await emulateMotionPreference("reduce");
+    {
       await using screen = await renderTimeline(entries, props);
       const viewport = props.listRef.current!.getScrollableNode()!;
       const strips = () => [...screen.container.querySelectorAll("[data-minimap-strip]")];
@@ -1290,8 +1288,6 @@ describe("MessagesTimeline messages", () => {
           expect(turnAtTop(), "turn at the top after Next turn").toBe(id);
         });
       }
-    } finally {
-      await session.send("Emulation.setEmulatedMedia", { features: [] });
     }
   });
 

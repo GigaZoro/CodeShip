@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vite-plus/test";
 
-import { emulateMotionPreference } from "../../../test/motionPreference";
+import { emulateMotionPreference } from "../../../test/emulatedMedia";
 import { fakeTimers } from "../../../test/render";
 import { forwardWheelToTimeline } from "./timelineMinimapWheel";
 

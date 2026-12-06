@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
-import { emulateMotionPreference } from "../../test/motionPreference";
+import { emulateMotionPreference } from "../../test/emulatedMedia";
 import { render } from "../../test/render";
 import { createSidebarListMotion } from "./Sidebar.motion";
 

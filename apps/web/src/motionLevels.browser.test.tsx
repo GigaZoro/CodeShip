@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import "~/index.css";
-import { emulateMotionPreference } from "../test/motionPreference";
+import { emulateMotionPreference } from "../test/emulatedMedia";
 import { render } from "../test/render";
 import { WorkingSpark } from "./components/chat/WorkingSpark";
 import { Skeleton } from "./components/ui/skeleton";

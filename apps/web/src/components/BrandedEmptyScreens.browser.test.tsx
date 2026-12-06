@@ -26,11 +26,11 @@ import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 import { AsyncResult } from "effect/reactivity";
 import { describe, expect, it, vi } from "vite-plus/test";
-import { cdp } from "vite-plus/test/browser";
 
 import indexHtml from "../../index.html?raw";
 import "~/index.css";
 import { render } from "../../test/render";
+import { emulateMediaFeatures } from "../../test/emulatedMedia";
 import { environmentCatalog } from "../connection/catalog";
 import { serverEnvironment } from "../state/server";
 import { environmentShell } from "../state/shell";
@@ -158,23 +158,6 @@ function preserveRootTheme(): Disposable {
       root.classList.toggle("dark", wasDark);
       if (style === null) root.removeAttribute("style");
       else root.setAttribute("style", style);
-    },
-  };
-}
-
-async function emulateMediaFeatures(
-  features: ReadonlyArray<{ readonly name: string; readonly value: string }>,
-): Promise<AsyncDisposable> {
-  const session = cdp();
-  await session.send("Emulation.setEmulatedMedia", { features: [...features] });
-  return {
-    async [Symbol.asyncDispose]() {
-      await session.send("Emulation.setEmulatedMedia", {
-        features: features.map(({ name }) => ({
-          name,
-          value: name === "forced-colors" ? "none" : "no-preference",
-        })),
-      });
     },
   };
 }

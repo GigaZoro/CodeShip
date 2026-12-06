@@ -17,11 +17,12 @@ import * as DateTime from "effect/DateTime";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { createRef, type ComponentProps } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
-import { cdp, page, userEvent } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
 
 import { act, render } from "../../../test/render";
+import { emulateMediaFeatures } from "../../../test/emulatedMedia";
 import { useDiffPanelSessionStore, useDiffPanelStore } from "~/diffPanelStore";
 import { makeThreadFixture } from "~/test-fixtures";
 import { MessagesTimeline } from "./MessagesTimeline";
@@ -253,20 +254,6 @@ function setDarkAppearance(enabled: boolean): Disposable {
   };
 }
 
-async function emulateForcedColors(): Promise<AsyncDisposable> {
-  const session = cdp();
-  await session.send("Emulation.setEmulatedMedia", {
-    features: [{ name: "forced-colors", value: "active" }],
-  });
-  return {
-    async [Symbol.asyncDispose]() {
-      await session.send("Emulation.setEmulatedMedia", {
-        features: [{ name: "forced-colors", value: "none" }],
-      });
-    },
-  };
-}
-
 function observeCumulativeLayoutShift() {
   let cls = 0;
   const observer = new PerformanceObserver((list) => {
@@ -400,7 +387,9 @@ describe("CSS scroll-driven edge shadows", () => {
     });
 
     // Forced-colors mode disables and hides the decorative scroll-edge shadow.
-    await using _forcedColors = await emulateForcedColors();
+    await using _forcedColors = await emulateMediaFeatures([
+      { name: "forced-colors", value: "active" },
+    ]);
     await vi.waitFor(() => {
       expect(getComputedStyle(shadow!).display).toBe("none");
     });
@@ -713,7 +702,9 @@ describe("Timeline scroll-edge shadow and sticky current-prompt header", () => {
       return button!;
     });
     {
-      await using _forcedColors = await emulateForcedColors();
+      await using _forcedColors = await emulateMediaFeatures([
+        { name: "forced-colors", value: "active" },
+      ]);
       await vi.waitFor(() => {
         expect(getComputedStyle(shadow!).display).toBe("none");
         expect(getComputedStyle(restoredStickyButton).borderTopStyle).toBe("solid");
