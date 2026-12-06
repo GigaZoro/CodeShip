@@ -218,7 +218,6 @@ export function SidebarNavRailFleetItem({
   isActive: boolean;
   onOpenMonitoring: () => void;
 }) {
-  const { isMobile, setOpenMobile } = useSidebar();
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
   const shortcut = shortcutLabelForCommand(keybindings, "monitoring.open");
   return (
@@ -242,12 +241,7 @@ export function SidebarNavRailFleetItem({
           >
             {t("Open Monitoring")}
           </Button>
-          <SidebarMachinesLink
-            onFollow={() => {
-              close();
-              if (isMobile) setOpenMobile(false);
-            }}
-          />
+          <SidebarMachinesLink onFollow={close} />
         </>
       )}
     >

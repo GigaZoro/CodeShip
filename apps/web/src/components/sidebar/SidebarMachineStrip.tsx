@@ -4,6 +4,7 @@ import { cn } from "../../lib/utils";
 import { MachineBadge } from "../MachineBadge";
 import { MachineRows, machineStateLabel } from "../machines/MachineRows";
 import { Popover, PopoverPopup, PopoverTitle, PopoverTrigger } from "../ui/popover";
+import type { SidebarMachine } from "./SidebarFolderHeader";
 import { SidebarMachinesLink } from "./SidebarMachinesLink";
 import { useSidebarMachines } from "./useSidebarMachines";
 import { t, tn } from "~/i18n";
@@ -13,9 +14,15 @@ import { t, tn } from "~/i18n";
  * state; resources, thread counts and usage limits load while its popover is open.
  */
 export const SidebarMachineStrip = memo(function SidebarMachineStrip() {
-  const [open, setOpen] = useState(false);
   const machines = useSidebarMachines();
   if (machines.length < 2) return null;
+  return <MachineStripPopover machines={machines} />;
+});
+
+// Owns the open state, so dropping below two machines discards it: a returning machine
+// must not reopen the popover (and restart its polling) without the user asking.
+function MachineStripPopover({ machines }: { machines: readonly SidebarMachine[] }) {
+  const [open, setOpen] = useState(false);
   // A machine the user switched off is not a problem to report.
   const unreachable = machines.filter((machine) => machine.disconnected && machine.enabled);
   const summary =
@@ -70,4 +77,4 @@ export const SidebarMachineStrip = memo(function SidebarMachineStrip() {
       </PopoverPopup>
     </Popover>
   );
-});
+}

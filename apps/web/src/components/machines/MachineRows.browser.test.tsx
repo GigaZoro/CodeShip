@@ -13,7 +13,7 @@ import { act, fakeTimers, render } from "../../../test/render";
 import type { SidebarMachine } from "../sidebar/SidebarFolderHeader";
 import { SidebarMachineStrip } from "../sidebar/SidebarMachineStrip";
 import { SidebarNavRailFleetItem } from "../sidebar/SidebarNavRail";
-import { SidebarMenu, SidebarProvider } from "../ui/sidebar";
+import { SidebarMenu, SidebarProvider, useSidebar } from "../ui/sidebar";
 import { MachineRows } from "./MachineRows";
 
 const hostResourcePollInterval = 5_000;
@@ -113,6 +113,20 @@ function seed(machines: readonly SidebarMachine[], disks: Record<string, number>
   );
   for (const listener of state.machineListeners) listener();
 }
+
+// The strip's link closes the mobile sheet, so it needs the sidebar it lives in.
+const footerStrip = (
+  <SidebarProvider>
+    <SidebarMachineStrip />
+  </SidebarProvider>
+);
+const railFleetItem = (
+  <SidebarProvider>
+    <SidebarMenu>
+      <SidebarNavRailFleetItem isActive={false} onOpenMonitoring={() => {}} />
+    </SidebarMenu>
+  </SidebarProvider>
+);
 
 // Readings are cached per registry, so no test may share one.
 function atoms() {
@@ -276,7 +290,7 @@ it("keeps focus in the popover when a machine comes back and its Reconnect leave
 it("opens the footer strip's machines in an accessible popover", async () => {
   seed([machine("Desk"), machine("Server", { ...offline, lastSeenAt: 0 })], { Desk: 85 });
   using store = atoms();
-  await using screen = await render(store.wrap(<SidebarMachineStrip />));
+  await using screen = await render(store.wrap(footerStrip));
   const trigger = screen.getByRole("button", { name: /^Machines:/ });
   await trigger.click();
 
@@ -302,18 +316,8 @@ it("opens the footer strip's machines in an accessible popover", async () => {
 });
 
 it.each([
-  { name: "footer strip", ui: <SidebarMachineStrip />, trigger: /^Machines:/ },
-  {
-    name: "rail Machines popover",
-    ui: (
-      <SidebarProvider>
-        <SidebarMenu>
-          <SidebarNavRailFleetItem isActive={false} onOpenMonitoring={() => {}} />
-        </SidebarMenu>
-      </SidebarProvider>
-    ),
-    trigger: "Fleet",
-  },
+  { name: "footer strip", ui: footerStrip, trigger: /^Machines:/ },
+  { name: "rail Machines popover", ui: railFleetItem, trigger: "Fleet" },
 ])("polls host resources only while the $name is open", async ({ ui, trigger }) => {
   seed([machine("Desk"), machine("Server")]);
   using _timers = fakeTimers();
@@ -337,4 +341,76 @@ it.each([
   const callsOnClose = state.pollResources.mock.calls.length;
   await advancePoll();
   expect(state.pollResources).toHaveBeenCalledTimes(callsOnClose);
+
+  await screen.getByRole("button", { name: trigger }).click();
+  await expect.element(popover.getByRole("status")).toHaveTextContent("All 2 normal");
+  await screen.unmount();
+  const callsOnUnmount = state.pollResources.mock.calls.length;
+  await advancePoll();
+  expect(state.pollResources).toHaveBeenCalledTimes(callsOnUnmount);
+});
+
+it("does not reopen the footer popover, or poll, when a second machine returns", async () => {
+  seed([machine("Desk"), machine("Server")]);
+  using _timers = fakeTimers();
+  using store = atoms();
+  await using screen = await render(store.wrap(footerStrip));
+  const advancePoll = () => act(() => vi.advanceTimersByTimeAsync(hostResourcePollInterval + 1));
+  await screen.getByRole("button", { name: /^Machines:/ }).click();
+  await expect.element(page.getByRole("dialog", { name: "Machines" })).toBeVisible();
+
+  await act(() => seed([machine("Desk")]));
+  await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
+  await act(() => seed([machine("Desk"), machine("Server")]));
+  await expect.element(screen.getByRole("button", { name: /^Machines:/ })).toBeVisible();
+  await advancePoll();
+
+  await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
+  expect(state.pollResources).not.toHaveBeenCalled();
+});
+
+function MobileSheetProbe() {
+  const { openMobile, setOpenMobile } = useSidebar();
+  return (
+    <button type="button" onClick={() => setOpenMobile(true)}>
+      {openMobile ? "Sheet open" : "Sheet closed"}
+    </button>
+  );
+}
+
+it.each([
+  { name: "footer strip", ui: <SidebarMachineStrip />, trigger: /^Machines:/ },
+  {
+    name: "rail Machines popover",
+    ui: (
+      <SidebarMenu>
+        <SidebarNavRailFleetItem isActive={false} onOpenMonitoring={() => {}} />
+      </SidebarMenu>
+    ),
+    trigger: "Fleet",
+  },
+])("closes the mobile sidebar when the $name link opens Machines", async ({ ui, trigger }) => {
+  await page.viewport(390, 844);
+  seed([machine("Desk"), machine("Server")]);
+  using store = atoms();
+  await using screen = await render(
+    store.wrap(
+      <SidebarProvider>
+        <MobileSheetProbe />
+        {ui}
+      </SidebarProvider>,
+    ),
+  );
+  await screen.getByRole("button", { name: "Sheet closed" }).click();
+  await expect.element(screen.getByRole("button", { name: "Sheet open" })).toBeVisible();
+
+  await screen.getByRole("button", { name: trigger }).click();
+  await page
+    .getByRole("dialog", { name: "Machines" })
+    .getByRole("link", { name: "All machines and pairing" })
+    .click();
+
+  expect(screen.router?.state.location.pathname).toBe("/machines");
+  await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
+  await expect.element(screen.getByRole("button", { name: "Sheet closed" })).toBeVisible();
 });
