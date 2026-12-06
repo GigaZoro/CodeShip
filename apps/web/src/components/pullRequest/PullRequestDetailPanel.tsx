@@ -54,7 +54,7 @@ import { type PullRequestDetailTab, useRightPanelStore } from "~/rightPanelStore
 import { useEnvironmentSettings } from "~/hooks/useSettings";
 import { useNewThreadHandler } from "~/hooks/useHandleNewThread";
 import { useCopyToClipboard } from "~/hooks/useCopyToClipboard";
-import { isCommandPaletteOpen } from "~/commandPaletteBus";
+import { isCommandPaletteOpen, openCommandPalette } from "~/commandPaletteBus";
 import { resolveShortcutCommand, type ShortcutMatchContext } from "~/keybindings";
 import { primaryServerKeybindingsAtom } from "~/state/server";
 import {
@@ -110,6 +110,8 @@ import {
   PullRequestResolveConflictsButton,
 } from "./PullRequestDetailActions";
 import { PullRequestBaseBranch } from "./PullRequestBaseBranch";
+import { PullRequestNeedsActionButton } from "./PullRequestNeedsActionButton";
+import { pullRequestActionState } from "./pullRequestViews";
 import { PullRequestDetailCrumbs } from "./PullRequestDetailCrumbs";
 import { PullRequestTitleEditor } from "./PullRequestTitleEditor";
 import { PullRequestActivityUnavailableState } from "./PullRequestActivityUnavailableState";
@@ -427,7 +429,7 @@ export function PullRequestDetailPanel({
   const linkedReference = sourceControlClients.parseChangeRequestUrl(
     matchingListEntry?.url ?? unavailableHostUrl ?? "",
   )?.link;
-  useEnvironmentQuery(
+  const linkedThreadsQuery = useEnvironmentQuery(
     context === "page" &&
       supportsThreadPullRequests &&
       linkedReference &&
@@ -1432,6 +1434,15 @@ export function PullRequestDetailPanel({
         canEnableAutoMerge: !stackOwnsMerge && can("enable-auto-merge"),
       })
     : null;
+  const needsActionState = detail
+    ? pullRequestActionState({
+        state: detail.state,
+        isDraft: detail.isDraft,
+        mergeability: detail.mergeability,
+        checksState,
+        reviewDecision: sharedSummary?.reviewDecision,
+      })
+    : null;
   const showsDraftToggle =
     detail?.state === "open" &&
     can(detail.isDraft ? "ready" : "draft") &&
@@ -1632,6 +1643,14 @@ export function PullRequestDetailPanel({
                   }}
                 />
               ) : null}
+              <PullRequestNeedsActionButton
+                state={needsActionState}
+                handoff={handoff}
+                canFix={canFixFindings}
+                linkedThreadCount={linkedThreadsQuery.data?.threads.length ?? 0}
+                onFix={startFixFindings}
+                onOpenLinkedThread={() => openCommandPalette({ query: detail.url })}
+              />
               <PullRequestPrimaryAction
                 mergeBlockedReason={mergeBlockedReason}
                 pullRequestKey={pullRequestKey}

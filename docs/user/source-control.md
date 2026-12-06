@@ -226,6 +226,23 @@ meanwhile, the web and desktop apps offer **Load new commits**; until you do, a 
 review draft is kept. Merging from a thread's pull request row, or from the list, lands the head that
 row had when you confirmed.
 
+The Pull requests page opens on **Needs action**, with a count on each of its three views:
+
+- **Needs action**: open pull requests with failing checks, merge conflicts, or changes requested,
+  and those ready to merge (not a draft, mergeable, checks passing, and approved or needing no review).
+- **Reviewing**: open pull requests the host asked you to review.
+- **All**: everything the filters below match.
+
+The view applies on top of the filters, so a filter still narrows it. Everything else (state,
+involvement, host, drafts, review, checks, author, labels) is under **Filters**; each active one
+appears below the search as a chip, and the chip's button removes it. The view is not saved:
+the page opens on **Needs action** each time.
+
+An open pull request shows one main action in its header for what it is waiting on: **Fix checks
+in a thread** for failing checks, **Resolve conflicts** for conflicts, **Open linked thread** (or
+**Address feedback in a thread** when none is linked) for requested changes, and the merge button
+when it is ready.
+
 Save a filter setup with **Views → Save current view** on the Pull Requests page. For example, choose
 **Reviewing** (**Your review** on mobile) and save it as "PRs Requesting My Review". Choose a saved view to restore its search,
 filters, sort order, and server/project scope. After changing filters, use **Update saved view** to

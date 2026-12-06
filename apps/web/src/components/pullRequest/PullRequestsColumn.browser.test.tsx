@@ -25,6 +25,8 @@ function createColumn(maximizedAway: boolean, scrollRef: RefObject<HTMLDivElemen
       searchInput={<input aria-label="Search pull requests" />}
       sortMenu={null}
       filtersMenu={null}
+      viewTabs={null}
+      filterChips={null}
       savedViewsMenu={null}
       rightPanelControl={null}
       titlebarControls={null}
@@ -95,6 +97,8 @@ function CondensedSearchColumn({
         }
         sortMenu={null}
         filtersMenu={null}
+        viewTabs={null}
+        filterChips={null}
         savedViewsMenu={null}
         rightPanelControl={null}
         titlebarControls={null}

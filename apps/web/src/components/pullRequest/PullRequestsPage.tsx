@@ -79,6 +79,14 @@ import {
   STATE_TABS,
 } from "./pullRequestListOptions";
 import { PullRequestsColumn } from "./PullRequestsColumn";
+import { pullRequestFilterChips } from "./pullRequestFilterChips";
+import { PullRequestFilterChips, PullRequestViewTabs } from "./PullRequestViewTabs";
+import {
+  countPullRequestViews,
+  DEFAULT_PULL_REQUEST_VIEW,
+  filterPullRequestGroupsByView,
+  type PullRequestView,
+} from "./pullRequestViews";
 import { PullRequestListGroups } from "./PullRequestListGroups";
 import { pullRequestPanelReference } from "./usePullRequestDetail";
 import { usePullRequestIntentPrefetch } from "./usePullRequestIntentPrefetch";
@@ -818,6 +826,11 @@ export function PullRequestsPage() {
     partitionsWanted,
   });
 
+  // Not in the URL or the saved preferences: the page always opens on what needs action.
+  const [view, setView] = useState<PullRequestView>(DEFAULT_PULL_REQUEST_VIEW);
+  const viewCounts = countPullRequestViews(groups.flatMap((group) => group.entries));
+  const viewGroups = filterPullRequestGroupsByView(groups, view);
+
   const visibleStatsKeys = useRef({ key: filterKey, values: new Set<string>() });
   const [statsByRow, setStatsByRow] = useState<PullRequestDiffStats>(() => new Map());
   if (
@@ -1021,7 +1034,7 @@ export function PullRequestsPage() {
   } = usePullRequestDisplayGroups({
     answered,
     host: search.host,
-    groups,
+    groups: viewGroups,
     statsByRow,
     overrides,
     state: search.state,
@@ -1249,7 +1262,8 @@ export function PullRequestsPage() {
         detail: error.message,
       })),
   ];
-  const clearFilters = () =>
+  const clearFilters = () => {
+    setView("all");
     updateListScope({
       state: "open",
       involvement: "all",
@@ -1262,6 +1276,7 @@ export function PullRequestsPage() {
       author: undefined,
       labels: undefined,
     });
+  };
   const searchInput = (
     <PullRequestSearchInput
       value={search.q ?? ""}
@@ -1365,6 +1380,7 @@ export function PullRequestsPage() {
             menuFiltered ||
             search.state !== "open" ||
             search.involvement !== "all" ||
+            view !== "all" ||
             scopedProjectId !== undefined ||
             search.host !== undefined
           }
@@ -1528,6 +1544,13 @@ export function PullRequestsPage() {
     searchInput,
     sortMenu,
     filtersMenu,
+    viewTabs: <PullRequestViewTabs view={view} counts={viewCounts} onView={setView} />,
+    filterChips: (
+      <PullRequestFilterChips
+        chips={pullRequestFilterChips(search, hostMenuOptions)}
+        onRemove={(chip) => updateListScope(chip.remove)}
+      />
+    ),
     savedViewsMenu: (
       <SavedViewsMenu
         kind={PULL_REQUEST_SAVED_VIEWS}

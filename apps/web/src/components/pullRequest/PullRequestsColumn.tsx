@@ -89,6 +89,8 @@ export function PullRequestsColumn({
   searchInput,
   sortMenu,
   filtersMenu,
+  viewTabs,
+  filterChips,
   savedViewsMenu,
   rightPanelControl,
   titlebarControls,
@@ -110,6 +112,8 @@ export function PullRequestsColumn({
   searchInput: ReactNode;
   sortMenu: ReactNode;
   filtersMenu: ReactNode;
+  viewTabs: ReactNode;
+  filterChips: ReactNode;
   savedViewsMenu: ReactNode;
   rightPanelControl: ReactNode;
   titlebarControls: ReactNode;
@@ -260,6 +264,7 @@ export function PullRequestsColumn({
       >
         <WorkspacePageContainer width="expanded" className="min-h-full gap-4">
           <div className="flex flex-col gap-3">
+            {viewTabs}
             <div ref={inFlowSearchRef} className="flex flex-wrap items-center gap-2">
               <div className="min-w-0 basis-full @lg/pr-list:basis-0 @lg/pr-list:flex-1">
                 {searchInput}
@@ -281,6 +286,7 @@ export function PullRequestsColumn({
                 <PullRequestRefreshControl refreshing={refreshing} onRefresh={onRefresh} />
               ) : null}
             </div>
+            {filterChips}
             <div ref={markerRef} aria-hidden className="-mt-3 h-px w-full" />
           </div>
 
