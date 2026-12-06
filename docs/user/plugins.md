@@ -6,6 +6,13 @@ marketplaces offer and install, turn off, or remove plugins. With more than one 
 machine at the top right, then the provider. Claude and Codex accounts on the same machine share
 their plugins, so they are listed once, unless you gave an account its own config directory.
 
+With more than one machine connected, **Compare** marks each installed plugin that another
+machine lacks (**Not on**) or has in another version or with another on/off switch (**Differs
+on**). It reads each machine's plugins, so it stays off until you turn it on. Once it is on,
+**Differences only (N)** is on by default while some plugin differs, with N the number of plugins
+that do. It lists only those, and one line says how many identical plugins are hidden, with **Show
+identical** to list them.
+
 Cursor, OpenCode, and Antigravity manage their plugins in their own apps and settings, so they are
 not listed here.
 

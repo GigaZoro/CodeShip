@@ -51,7 +51,7 @@ const missingByName = (result: ReturnType<typeof view>, label: string) =>
 
 describe("buildSkillsView", () => {
   it("flags machine-wide skills that the same agent lacks on another shown machine", () => {
-    expect(missingByName(view(), "Mac")).toEqual({
+    expect(missingByName(view({ showSame: true }), "Mac")).toEqual({
       plan: ["PC"],
       review: [],
       // Project skills follow the checkout, and PC has no Codex to compare with.
@@ -60,15 +60,70 @@ describe("buildSkillsView", () => {
     });
   });
 
-  it("narrows to differences, and stops comparing once one machine is left", () => {
-    const differences = view({ missing: true });
+  it("shows only differences by default, and stops comparing once one machine is left", () => {
+    const differences = view();
+    expect(differences.differencesOnly).toBe(true);
+    expect(differences.differing).toBe(1);
     expect(differences.shown).toBe(1);
     expect(missingByName(differences, "Mac")).toEqual({ plan: ["PC"] });
 
-    const macOnly = view({ missing: true, hideMachine: ["pc"] });
+    const everything = view({ showSame: true });
+    expect(everything.differencesOnly).toBe(false);
+    expect(everything.shown).toBe(5);
+
+    const macOnly = view({ hideMachine: ["pc"] });
     expect(macOnly.comparing).toBe(false);
+    expect(macOnly.differencesOnly).toBe(false);
     expect(macOnly.columns.map((column) => column.machine.label)).toEqual(["Mac"]);
     expect(macOnly.shown).toBe(4);
+  });
+
+  it("counts a skill that drifts across several machines once", () => {
+    const laptop = { environmentId: EnvironmentId.make("laptop"), label: "Laptop" };
+    const result = buildSkillsView({
+      machines: [
+        { machine: mac, agents: [{ key: "claude", provider: "Claude", skills: [skill("plan")] }] },
+        { machine: pc, agents: [{ key: "claude", provider: "Claude", skills: [skill("plan")] }] },
+        {
+          machine: laptop,
+          agents: [{ key: "claude", provider: "Claude", skills: [skill("lint"), skill("fmt")] }],
+        },
+      ],
+      search: {},
+    });
+    // plan is on two machines and lint and fmt on one: three skills, four flagged rows.
+    expect(result.shown).toBe(4);
+    expect(result.differing).toBe(3);
+    expect(result.identical).toBe(0);
+  });
+
+  it("counts skills every machine has as identical, and shows them when asked", () => {
+    const both = (search: SkillsSearch) =>
+      buildSkillsView({
+        machines: [mac, pc].map((machine) => ({
+          machine,
+          agents: [
+            {
+              key: "claude",
+              provider: "Claude",
+              skills: [skill("plan"), skill("review"), ...(machine === mac ? [skill("only")] : [])],
+            },
+          ],
+        })),
+        search,
+      });
+    const narrowed = both({});
+    expect(narrowed.differing).toBe(1);
+    expect(narrowed.identical).toBe(2);
+    expect(narrowed.shown).toBe(1);
+    expect(both({ showSame: true }).shown).toBe(5);
+    // Other filters decide what is counted, so the count matches what the filter leaves.
+    expect(both({ q: "only" }).differing).toBe(1);
+    expect(both({ q: "plan" })).toMatchObject({
+      differing: 0,
+      identical: 1,
+      differencesOnly: false,
+    });
   });
 });
 
@@ -81,7 +136,7 @@ describe("validateSkillsSearch", () => {
         hideAgent: ["codex", "codex", 3],
         hideSource: ["personal", "nope"],
         hideMachine: "pc",
-        missing: "true",
+        showSame: "true",
       }),
     ).toEqual({ hideAgent: ["codex"], hideSource: ["personal"] });
   });

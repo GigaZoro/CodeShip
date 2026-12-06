@@ -374,8 +374,12 @@ same provider lacks on another shown machine is marked **Not on** that machine; 
 **Copy to** that machine to copy the skill to the same agent there. Skills that are
 linked from another folder, such as ones kept in a synced `agent-config`, are not
 copied; pull that repository on the other machine instead.
-**Filters** narrows the page by provider, source, status, and machine, or to
-just those differences.
+With several machines, **Differences only (N)** is on by default, where N is the
+number of skills that differ. It lists only those, and one line says how many identical skills are
+hidden ("Same on all 4 machines") with **Show identical** to list them. A skill differs when the
+same provider lacks it on another shown machine; project skills follow their checkout and are
+never compared, and a different enabled state is not a difference. **Filters** narrows the page by
+provider, source, status, and machine.
 
 After you add or change skills, plugins, or MCP servers, use **Restart agent
 session** in the command palette on web and desktop. The conversation continues,

@@ -35,6 +35,7 @@ import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
 import { reportFailure } from "../extensions/commandFailure";
+import { DifferencesOnlyToggle, IdenticalItemsLine } from "../extensions/DifferencesControls";
 import { validateExtensionsSearch } from "../extensions/extensionsSearch";
 import { ProviderName } from "../extensions/ProviderTargets";
 import { SkillSourceBadge, skillSourcePresentation } from "../chat/SkillSourceBadge";
@@ -392,8 +393,13 @@ function SkillsSkeleton() {
   );
 }
 
-function columnEmptyText(column: SkillMachineColumn<SidebarMachine, ProviderInstanceEntry>) {
-  if (column.available > 0) return t("No skills match.");
+function columnEmptyText(
+  column: SkillMachineColumn<SidebarMachine, ProviderInstanceEntry>,
+  differencesOnly: boolean,
+) {
+  if (column.available > 0) {
+    return differencesOnly ? t("Nothing differs on this machine.") : t("No skills match.");
+  }
   return column.machine.disconnected
     ? t("Offline. Its skills show up once it reconnects.")
     : t("No skills on this machine.");
@@ -401,6 +407,7 @@ function columnEmptyText(column: SkillMachineColumn<SidebarMachine, ProviderInst
 
 function SkillMachineColumnView(props: {
   readonly column: SkillMachineColumn<SidebarMachine, ProviderInstanceEntry>;
+  readonly differencesOnly: boolean;
   readonly collapsed: ReadonlySet<string>;
   readonly onToggle: (agentKey: string, open: boolean) => void;
 }) {
@@ -429,7 +436,7 @@ function SkillMachineColumnView(props: {
       </h2>
       {column.groups.length === 0 ? (
         <p className="rounded-lg border border-dashed px-4 py-6 text-center text-muted-foreground text-sm">
-          {columnEmptyText(column)}
+          {columnEmptyText(column, props.differencesOnly)}
         </p>
       ) : (
         <SkillAgentSections
@@ -557,14 +564,6 @@ function SkillFiltersMenu(props: {
                 </MenuCheckboxItem>
               ))}
             </MenuGroup>
-            <MenuSeparator />
-            <MenuCheckboxItem
-              checked={search.missing === true}
-              disabled={!view.comparing}
-              onCheckedChange={(checked) => updateSearch({ missing: checked ? true : undefined })}
-            >
-              {t("Only skills another machine lacks")}
-            </MenuCheckboxItem>
           </>
         ) : null}
         {activeCount > 0 ? (
@@ -577,7 +576,6 @@ function SkillFiltersMenu(props: {
                   hideAgent: undefined,
                   hideSource: undefined,
                   hideMachine: undefined,
-                  missing: undefined,
                 })
               }
             >
@@ -673,6 +671,13 @@ export function SkillsPanel(props: { readonly controlsSlot: HTMLElement | null }
             }}
           />
         </InputGroup>
+        {view.comparing ? (
+          <DifferencesOnlyToggle
+            pressed={view.differencesOnly}
+            differing={view.differing}
+            onPressedChange={(pressed) => updateSearch({ showSame: pressed ? undefined : true })}
+          />
+        ) : null}
         <SkillFiltersMenu
           view={view}
           machines={machines}
@@ -745,12 +750,23 @@ export function SkillsPanel(props: { readonly controlsSlot: HTMLElement | null }
                   {t("Clear search and filters")}
                 </Button>
               </div>
-            ) : multipleMachines ? (
+            ) : null}
+            {view.comparing && view.differing > 0 ? (
+              <IdenticalItemsLine
+                hidden={view.identical}
+                machines={view.columns.length}
+                differing={view.differing}
+                narrowed={view.differencesOnly}
+                onChange={(narrowed) => updateSearch({ showSame: narrowed ? undefined : true })}
+              />
+            ) : null}
+            {view.shown === 0 && filtered ? null : multipleMachines ? (
               <div className="grid grid-cols-[repeat(auto-fit,minmax(min(22rem,100%),1fr))] items-start gap-6">
                 {view.columns.map((column) => (
                   <SkillMachineColumnView
                     key={column.machine.environmentId}
                     column={column}
+                    differencesOnly={view.differencesOnly}
                     collapsed={collapsed}
                     onToggle={toggleAgent}
                   />

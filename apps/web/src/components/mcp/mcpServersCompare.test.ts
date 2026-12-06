@@ -39,12 +39,25 @@ describe("compareMcpServers", () => {
       docs: {
         missingOn: [],
         differentOn: [
-          { label: "Mac", server: server("docs", { target: "https://docs.example/v2/mcp" }) },
-          { label: "PC", server: server("docs", { status: "disabled" }) },
+          { label: "Mac", item: server("docs", { target: "https://docs.example/v2/mcp" }) },
+          { label: "PC", item: server("docs", { status: "disabled" }) },
         ],
       },
       search: { missingOn: ["Mac", "PC"], differentOn: [] },
     });
     expect(comparison.onlyElsewhere).toEqual([{ name: "notes", labels: ["Mac"] }]);
+  });
+
+  it("defines a difference as transport, address or on/off, and nothing else", () => {
+    const count = (other: ProviderMcpServer | null) =>
+      compareMcpServers([server("docs")], [{ label: "Mac", servers: other ? [other] : [] }]).byName
+        .size;
+
+    expect(count(server("docs"))).toBe(0);
+    expect(count(server("docs", { status: "needsAuth", message: "sign in" }))).toBe(0);
+    expect(count(server("docs", { transport: "sse" }))).toBe(1);
+    expect(count(server("docs", { target: "https://other.example/mcp" }))).toBe(1);
+    expect(count(server("docs", { status: "disabled" }))).toBe(1);
+    expect(count(null)).toBe(1);
   });
 });

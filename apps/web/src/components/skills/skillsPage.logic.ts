@@ -5,6 +5,8 @@ import {
 import type { EnvironmentId, ServerProviderSkill } from "@t3tools/contracts";
 import { formatProviderSkillDisplayName } from "@t3tools/shared/inlineSkills";
 
+import { differencesOnlyActive } from "../extensions/compareItems";
+
 type SkillStatusFilter = "enabled" | "disabled";
 
 export interface SkillsSearch {
@@ -13,8 +15,8 @@ export interface SkillsSearch {
   readonly hideAgent?: ReadonlyArray<string>;
   readonly hideSource?: ReadonlyArray<ProviderSkillSourceKind>;
   readonly hideMachine?: ReadonlyArray<string>;
-  /** Only skills some other shown machine's copy of the same agent lacks. */
-  readonly missing?: true;
+  /** Lists skills every machine has too; by default only the ones that differ show. */
+  readonly showSame?: true;
 }
 
 const SOURCE_ORDER: Record<ProviderSkillSourceKind, number> = {
@@ -54,7 +56,7 @@ export function validateSkillsSearch(raw: Record<string, unknown>): SkillsSearch
     ...(hideAgent.length > 0 ? { hideAgent } : {}),
     ...(hideSource.length > 0 ? { hideSource } : {}),
     ...(hideMachine.length > 0 ? { hideMachine } : {}),
-    ...(raw.missing === true ? { missing: true } : {}),
+    ...(raw.showSame === true ? { showSame: true } : {}),
   };
 }
 
@@ -63,8 +65,7 @@ export function countActiveSkillFilters(search: SkillsSearch): number {
     (search.status ? 1 : 0) +
     (search.hideAgent?.length ?? 0) +
     (search.hideSource?.length ?? 0) +
-    (search.hideMachine?.length ?? 0) +
-    (search.missing ? 1 : 0)
+    (search.hideMachine?.length ?? 0)
   );
 }
 
@@ -112,6 +113,12 @@ export interface SkillMachineColumn<Machine, Provider> {
 export interface SkillsView<Machine, Provider> {
   readonly total: number;
   readonly shown: number;
+  /** Skills that differ between the shown machines, each counted once however many columns list it. */
+  readonly differing: number;
+  /** Skills without a difference, counted once; the ones hidden while `differencesOnly` holds. */
+  readonly identical: number;
+  /** Only differing skills are listed. */
+  readonly differencesOnly: boolean;
   readonly columns: ReadonlyArray<SkillMachineColumn<Machine, Provider>>;
   readonly agents: ReadonlyArray<{ readonly key: string; readonly provider: Provider }>;
   readonly sources: ReadonlyArray<ProviderSkillSourceKind>;
@@ -179,11 +186,12 @@ export function buildSkillsView<Machine extends SkillsMachine, Provider>(input: 
     !hiddenAgents.has(agentKey) &&
     !hiddenSources.has(row.source) &&
     (search.status === undefined || row.skill.enabled === (search.status === "enabled")) &&
-    (!search.missing || !comparing || row.missingOn.length > 0) &&
     matchesQuery(row.skill, foldedQuery);
 
-  const shownColumns = visible.map((column) => {
-    const groups = column.agents.flatMap((agent) => {
+  // The other filters run first, so the count is what narrowing to differences would leave.
+  const candidates = visible.map((column) => ({
+    column,
+    agents: column.agents.flatMap((agent) => {
       const skills = agent.skills
         .map((skill): SkillRowModel => {
           const source = resolveProviderSkillSourceKind(skill);
@@ -194,13 +202,38 @@ export function buildSkillsView<Machine extends SkillsMachine, Provider>(input: 
           };
         })
         .filter((row) => keep(agent.key, row));
-      return skills.length === 0 ? [] : [{ key: agent.key, provider: agent.provider, skills }];
+      return skills.length === 0 ? [] : [{ agent, skills }];
+    }),
+  }));
+  const differingKeys = new Set<string>();
+  const identicalKeys = new Set<string>();
+  for (const { agents: groups } of candidates) {
+    for (const { agent, skills } of groups) {
+      for (const row of skills) {
+        // A separator no skill name holds keeps "a" + "bc" apart from "ab" + "c".
+        (row.missingOn.length > 0 ? differingKeys : identicalKeys).add(
+          `${agent.key}\u0000${skillNameKey(row.skill)}`,
+        );
+      }
+    }
+  }
+  const differencesOnly = differencesOnlyActive({
+    differing: differingKeys.size,
+    showIdentical: search.showSame === true,
+  });
+
+  const shownColumns = candidates.map(({ column, agents: groups }) => {
+    const shownGroups = groups.flatMap(({ agent, skills }) => {
+      const listed = differencesOnly ? skills.filter((row) => row.missingOn.length > 0) : skills;
+      return listed.length === 0
+        ? []
+        : [{ key: agent.key, provider: agent.provider, skills: listed }];
     });
     return {
       machine: column.machine,
       available: column.agents.reduce((count, agent) => count + agent.skills.length, 0),
-      shown: groups.reduce((count, group) => count + group.skills.length, 0),
-      groups,
+      shown: shownGroups.reduce((count, group) => count + group.skills.length, 0),
+      groups: shownGroups,
     };
   });
 
@@ -218,6 +251,9 @@ export function buildSkillsView<Machine extends SkillsMachine, Provider>(input: 
   return {
     total,
     shown: shownColumns.reduce((count, column) => count + column.shown, 0),
+    differing: differingKeys.size,
+    identical: identicalKeys.size,
+    differencesOnly,
     columns: shownColumns,
     agents: [...agents].map(([key, provider]) => ({ key, provider })),
     sources: [...sources].toSorted((left, right) => SOURCE_ORDER[left] - SOURCE_ORDER[right]),

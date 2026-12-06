@@ -4,6 +4,7 @@ import {
   type ProviderPluginsListResult,
 } from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
+import { AsyncResult, Atom } from "effect/reactivity";
 import { BlocksIcon, PlusIcon, RefreshCwIcon, SearchIcon, Trash2Icon } from "lucide-react";
 import { useId, useState, type FormEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
@@ -13,8 +14,27 @@ import { readLocalApi } from "../../localApi";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
-import { uniquePluginsById } from "./pluginsPage.logic";
+import { comparePlugins, uniquePluginsById } from "./pluginsPage.logic";
 import { failureMessage, reportFailure } from "../extensions/commandFailure";
+import {
+  differencesOnlyActive,
+  type ItemComparison,
+  type ItemDifference,
+  type PeerItems,
+} from "../extensions/compareItems";
+import {
+  CompareMachinesToggle,
+  DifferencesOnlyToggle,
+  IdenticalItemsLine,
+  useCompareMachines,
+  useShowIdentical,
+} from "../extensions/DifferencesControls";
+import {
+  decodePeerTargets,
+  encodePeerTargets,
+  peerTargets,
+  type PeerTarget,
+} from "../extensions/peerTargets";
 import {
   MachinePicker,
   ProviderListSkeleton,
@@ -52,19 +72,82 @@ const formatInstallCount = (count: number) =>
 
 const FAILURE_FALLBACK = msg("The provider could not finish the change.");
 
+const formatVersion = (version: string) => (/^\d/.test(version) ? `v${version}` : version);
+
 const pluginLabel = (plugin: ProviderPlugin) => plugin.displayName ?? plugin.name;
+
+const NO_PEERS = Atom.make((): ReadonlyArray<PeerItems<ProviderPlugin>> => []);
+
+/** Every other machine's installed plugins, read together so rows can say where they differ. */
+const peerPluginsAtom = Atom.family((key: string) => {
+  const peers = decodePeerTargets(key);
+  return Atom.make((get): ReadonlyArray<PeerItems<ProviderPlugin>> =>
+    peers.map((peer) => {
+      // Only the installed list is compared; one available entry keeps the catalog read small.
+      const result = get(
+        serverEnvironment.providerPlugins({
+          environmentId: peer.environmentId,
+          input: { instanceId: peer.instanceId, query: "", limit: 1 },
+        }),
+      );
+      return {
+        label: peer.label,
+        items: AsyncResult.getOrElse(result, () => null)?.installed ?? null,
+      };
+    }),
+  );
+});
+
+/** What another machine's copy sets up differently, one machine per line. */
+function differenceText(difference: ItemDifference<ProviderPlugin>) {
+  const { label, item } = difference;
+  const setup = [
+    item.version ? formatVersion(item.version) : t("no version"),
+    item.enabled ? t("on") : t("off"),
+  ].join(", ");
+  return t("{machine}: {setup}", { machine: label, setup });
+}
+
+function PluginComparisonBadges(props: {
+  readonly comparison: ItemComparison<ProviderPlugin> | undefined;
+}) {
+  const { comparison } = props;
+  if (comparison === undefined) return null;
+  return (
+    <>
+      {comparison.missingOn.length > 0 ? (
+        <Badge size="sm" variant="warning">
+          {t("Not on {machines}", { machines: comparison.missingOn.join(", ") })}
+        </Badge>
+      ) : null}
+      {comparison.differentOn.length > 0 ? (
+        <Tooltip>
+          <TooltipTrigger render={<Badge size="sm" variant="outline" />}>
+            {t("Differs on {machines}", {
+              machines: comparison.differentOn.map((difference) => difference.label).join(", "),
+            })}
+          </TooltipTrigger>
+          <TooltipPopup>
+            <ul className="flex flex-col gap-0.5">
+              {comparison.differentOn.map((difference) => (
+                <li key={difference.label}>{differenceText(difference)}</li>
+              ))}
+            </ul>
+          </TooltipPopup>
+        </Tooltip>
+      ) : null}
+    </>
+  );
+}
 
 function PluginRow(props: {
   readonly plugin: ProviderPlugin;
   readonly marketplaceLabel: string;
+  readonly comparison?: ItemComparison<ProviderPlugin> | undefined;
   readonly actions: ReactNode;
 }) {
   const { plugin } = props;
-  const version = plugin.version
-    ? /^\d/.test(plugin.version)
-      ? `v${plugin.version}`
-      : plugin.version
-    : null;
+  const version = plugin.version ? formatVersion(plugin.version) : null;
   return (
     <li className="flex min-w-0 items-start gap-3 px-4 py-3">
       <div className="flex min-w-0 flex-1 flex-col gap-1">
@@ -76,6 +159,7 @@ function PluginRow(props: {
             </Badge>
           ) : null}
           {version ? <span className="text-muted-foreground text-xs">{version}</span> : null}
+          <PluginComparisonBadges comparison={props.comparison} />
           {plugin.installCount ? (
             <span className="text-muted-foreground text-xs tabular-nums">
               {tn(plugin.installCount, "{count} install", "{count} installs", {
@@ -199,8 +283,13 @@ function AddMarketplaceDialog(props: {
   );
 }
 
-function ProviderPluginsPanel(props: { readonly target: ProviderTarget }) {
-  const { target } = props;
+function ProviderPluginsPanel(props: {
+  readonly target: ProviderTarget;
+  readonly peers: ReadonlyArray<PeerTarget>;
+  readonly showIdentical: boolean;
+  readonly onShowIdenticalChange: (showIdentical: boolean) => void;
+}) {
+  const { target, showIdentical, onShowIdenticalChange } = props;
   const { environmentId } = target;
   const instanceId = target.provider.instanceId;
   const providerName = target.naming.title;
@@ -238,7 +327,17 @@ function ProviderPluginsPanel(props: { readonly target: ProviderTarget }) {
   });
   const reload = useAtomCommand(serverEnvironment.refreshProviderPlugins, { reportFailure: false });
 
-  const installed = result === null ? [] : uniquePluginsById(result.installed);
+  const peerPlugins = useAtomValue(
+    props.peers.length === 0 ? NO_PEERS : peerPluginsAtom(encodePeerTargets(props.peers)),
+  );
+  const everyInstalled = result === null ? [] : uniquePluginsById(result.installed);
+  const comparison = comparePlugins(everyInstalled, peerPlugins);
+  const differing = everyInstalled.filter((plugin) => comparison.byKey.has(plugin.id)).length;
+  const differencesOnly = differencesOnlyActive({ differing, showIdentical });
+  const installed = differencesOnly
+    ? everyInstalled.filter((plugin) => comparison.byKey.has(plugin.id))
+    : everyInstalled;
+  const comparedMachines = peerPlugins.filter((peer) => peer.items !== null).length + 1;
   const marketplaceLabels = new Map(
     (result?.marketplaces ?? []).map((marketplace) => [
       marketplace.name,
@@ -490,13 +589,40 @@ function ProviderPluginsPanel(props: { readonly target: ProviderTarget }) {
             aria-labelledby={`plugins-installed-${target.key}`}
             className="flex flex-col gap-2"
           >
-            <h2
-              id={`plugins-installed-${target.key}`}
-              className="flex items-center gap-2 font-medium text-sm"
-            >
-              {t("Installed")}
-              <span className="text-muted-foreground text-xs tabular-nums">{installed.length}</span>
-            </h2>
+            <div className="flex min-h-8 items-center gap-2">
+              <h2
+                id={`plugins-installed-${target.key}`}
+                className="flex items-center gap-2 font-medium text-sm"
+              >
+                {t("Installed")}
+                <span className="text-muted-foreground text-xs tabular-nums">
+                  {installed.length === everyInstalled.length
+                    ? installed.length
+                    : t("{shown} of {total}", {
+                        shown: installed.length,
+                        total: everyInstalled.length,
+                      })}
+                </span>
+              </h2>
+              {comparedMachines > 1 ? (
+                <span className="ml-auto">
+                  <DifferencesOnlyToggle
+                    pressed={differencesOnly}
+                    differing={differing}
+                    onPressedChange={(pressed) => onShowIdenticalChange(!pressed)}
+                  />
+                </span>
+              ) : null}
+            </div>
+            {comparedMachines > 1 && differing > 0 ? (
+              <IdenticalItemsLine
+                hidden={everyInstalled.length - differing}
+                machines={comparedMachines}
+                differing={differing}
+                narrowed={differencesOnly}
+                onChange={(narrowed) => onShowIdenticalChange(!narrowed)}
+              />
+            ) : null}
             {installed.length === 0 ? (
               <p className="text-muted-foreground text-sm">
                 {query
@@ -510,6 +636,7 @@ function ProviderPluginsPanel(props: { readonly target: ProviderTarget }) {
                     key={plugin.id}
                     plugin={plugin}
                     marketplaceLabel={marketplaceLabel(plugin)}
+                    comparison={comparison.byKey.get(plugin.id)}
                     actions={installedActions(plugin)}
                   />
                 ))}
@@ -577,6 +704,8 @@ function ProviderPluginsPanel(props: { readonly target: ProviderTarget }) {
 export function PluginsPanel(props: { readonly controlsSlot: HTMLElement | null }) {
   const { machines, machine, target, selectMachine, selectTarget, connecting } =
     useProviderTargets("supportsPlugins");
+  const [compare, setCompare] = useCompareMachines();
+  const [showIdentical, setShowIdentical] = useShowIdentical();
   if (machine === null || target === null) {
     if (connecting) {
       return (
@@ -603,11 +732,25 @@ export function PluginsPanel(props: { readonly controlsSlot: HTMLElement | null 
       </Empty>
     );
   }
+  const others = machines.filter(
+    (candidate) => candidate !== machine && !candidate.machine.disconnected,
+  );
   return (
     <>
       {props.controlsSlot
         ? createPortal(
-            <MachinePicker machines={machines} machine={machine} onSelect={selectMachine} />,
+            <>
+              <MachinePicker machines={machines} machine={machine} onSelect={selectMachine} />
+              {others.length > 0 ? (
+                <CompareMachinesToggle
+                  pressed={compare}
+                  onPressedChange={setCompare}
+                  hint={t(
+                    "Mark plugins another connected machine lacks or has a different version or on/off state of",
+                  )}
+                />
+              ) : null}
+            </>,
             props.controlsSlot,
           )
         : null}
@@ -626,7 +769,13 @@ export function PluginsPanel(props: { readonly controlsSlot: HTMLElement | null 
                 target={target}
                 onSelect={selectTarget}
               />
-              <ProviderPluginsPanel key={target.key} target={target} />
+              <ProviderPluginsPanel
+                key={target.key}
+                target={target}
+                peers={compare ? peerTargets(target, others) : []}
+                showIdentical={showIdentical}
+                onShowIdenticalChange={setShowIdentical}
+              />
             </>
           )}
         </WorkspacePageContainer>

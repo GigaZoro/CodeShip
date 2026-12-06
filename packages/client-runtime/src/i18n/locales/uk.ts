@@ -528,6 +528,7 @@ const catalog: MessageCatalog = {
     many: "{count} годин",
     other: "{count} години",
   },
+  "{count} identical hidden": "Приховано однакових: {count}",
   "{count} idle": "Простоюють: {count}",
   "{count} images dropped": {
     one: "{count} зображення відкинуто",
@@ -1809,6 +1810,7 @@ const catalog: MessageCatalog = {
     "{machine} був вимкнений або в режимі сну в цей час, а наступний запуск буде раніше.",
   "{machine}, last known status: {status}": "{machine}, останній відомий стан: {status}",
   "{machine}: {failure}": "{machine}: {failure}",
+  "{machine}: {setup}": "{machine}: {setup}",
   "{machine}: {target}": "{machine}: {target}",
   "{machine}: turned off": "{machine}: вимкнено",
   "{machines} read and act": "{machines}: читати й діяти",
@@ -7041,6 +7043,7 @@ const catalog: MessageCatalog = {
   "diff whitespace changes": "зміни пробілів у змінах",
   "Diff whitespace changes": "Зміни пробілів у змінах",
   "Differences between machines": "Відмінності між комп’ютерами",
+  "Differences only ({count})": "Лише відмінності ({count})",
   "Different actions across checkouts": "Різні дії в робочих копіях",
   "Different actions across environments": "Різні дії в різних середовищах",
   "Different sound for each event": "Окремий звук для кожної події",
@@ -10221,6 +10224,8 @@ const catalog: MessageCatalog = {
     "Позначити змінну середовища {name} як конфіденційну",
   "Mark every layer being merged ready for review.":
     "Позначте всі шари, що зливаються, як готові до рев’ю.",
+  "Mark plugins another connected machine lacks or has a different version or on/off state of":
+    "Позначати плагіни, яких немає на іншому підключеному комп’ютері або які там мають іншу версію чи стан увімкнення",
   "Mark ready for review": "Позначити як готовий до рев’ю",
   "Mark servers another connected machine lacks or sets up differently":
     "Позначати сервери, яких немає на іншому підключеному комп’ютері або які там налаштовано інакше",
@@ -11235,6 +11240,7 @@ const catalog: MessageCatalog = {
     "Цей сертифікат не видав жоден довірений центр сертифікації.",
   "No usage limits reported yet.": "Дані про ліміти використання ще не надходили.",
   "No usage sources configured.": "Джерела даних про використання не налаштовано.",
+  "no version": "без версії",
   "No video received from the device. Reconnect to try again.":
     "Від пристрою не надійшло відео. Перепідключіться й спробуйте ще раз.",
   "No warnings or errors found.": "Попереджень чи помилок не знайдено.",
@@ -11344,6 +11350,7 @@ const catalog: MessageCatalog = {
     "Попередній перегляд блокнотів доступний для файлів розміром до 8 МБ.",
   "Notes on this stop": "Нотатки до цього етапу",
   "Nothing detected yet": "Поки нічого не виявлено",
+  "Nothing differs on this machine.": "На цьому комп’ютері відмінностей немає.",
   "Nothing has happened here yet.": "Тут ще не було подій.",
   "Nothing has taken the app down during launch in the last 7 days.":
     "За останні 7 днів ніщо не зупиняло застосунок під час запуску.",
@@ -11394,6 +11401,7 @@ const catalog: MessageCatalog = {
   "Occurrence {index} of {count}": "Збіг {index} із {count}",
   Octopus: "Восьминіг",
   "of records, excluded from cost": "записів, виключено з вартості",
+  off: "вимк.",
   Off: "Вимкнено",
   "Off · {url}": "Вимкнено · {url}",
   "Off by default. Sends the transcript and nearby draft text, never audio, to the cleanup model.":
@@ -11548,7 +11556,6 @@ const catalog: MessageCatalog = {
     "Чекати на підключення комп’ютера може лише звичайний текст. Вкладення й контекст надішліть, коли він підключиться.",
   "Only saved bearer environments can be edited.":
     "Редагувати можна лише збережені середовища з bearer-токеном.",
-  "Only skills another machine lacks": "Лише навички, яких бракує іншому комп’ютеру",
   "Only someone who can run agents on this machine can send or decline it.":
     "Надіслати або відхилити звіт може лише той, хто має право запускати агентів на цьому комп’ютері.",
   "Only test files changed": "Змінилися лише тестові файли",
@@ -14333,6 +14340,7 @@ const catalog: MessageCatalog = {
   "Same as writing": "Як для написання",
   "Same cause": "Спільна причина",
   "Same command again and again": "Одна й та сама команда знову і знову",
+  "Same on all {count} machines": "Однаково на всіх комп’ютерах: {count}",
   "Same on all machines": "Однаково на всіх комп’ютерах",
   "Same repository": "Той самий репозиторій",
   "Same repository and path": "Той самий репозиторій і шлях",
@@ -15200,6 +15208,7 @@ const catalog: MessageCatalog = {
   "Show full script": "Показати весь скрипт",
   "Show full title: {title}": "Показати повну назву: {title}",
   "Show HTML source": "Показати вихідний HTML",
+  "Show identical": "Показати однакові",
   "Show in": "Показувати у",
   "Show in activity": "Показати в активності",
   "Show in thread details": "Показувати в подробицях чату",
@@ -15286,6 +15295,7 @@ const catalog: MessageCatalog = {
   "Showing access for": "Показано доступ для",
   "Showing archived threads for": "Показано архівні чати для",
   "Showing diagnostics for": "Показано діагностику для",
+  "Showing identical items too.": "Показано й однакові елементи.",
   "Showing latest {count} commits": "Показано останні коміти: {count}",
   "Showing previous monitoring results.": "Показано попередні результати моніторингу.",
   "Showing previous usage for {environments} · {period}":

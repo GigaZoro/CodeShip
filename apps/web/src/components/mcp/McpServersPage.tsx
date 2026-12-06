@@ -1,12 +1,10 @@
 import {
   EnvironmentId,
-  ProviderInstanceId,
   type ProviderMcpServer,
   type ProviderMcpServerSettings,
 } from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
 import { useNavigate } from "@tanstack/react-router";
-import * as Schema from "effect/Schema";
 import { AsyncResult, Atom } from "effect/reactivity";
 import {
   CircleAlertIcon,
@@ -15,7 +13,6 @@ import {
   CircleMinusIcon,
   CircleOffIcon,
   ExternalLinkIcon,
-  GitCompareArrowsIcon,
   KeyRoundIcon,
   PencilIcon,
   PlusIcon,
@@ -28,13 +25,26 @@ import {
 import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 
-import { useLocalStorage } from "../../hooks/useLocalStorage";
 import { readLocalApi } from "../../localApi";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { failureMessage, reportFailure } from "../extensions/commandFailure";
+import {
+  CompareMachinesToggle,
+  DifferencesOnlyToggle,
+  IdenticalItemsLine,
+  useCompareMachines,
+  useShowIdentical,
+} from "../extensions/DifferencesControls";
+import { differencesOnlyActive } from "../extensions/compareItems";
 import type { McpFocus } from "../extensions/extensionsSearch";
+import {
+  decodePeerTargets,
+  encodePeerTargets,
+  peerTargets,
+  type PeerTarget,
+} from "../extensions/peerTargets";
 import {
   MachinePicker,
   ProviderListSkeleton,
@@ -73,7 +83,6 @@ import { ScrollArea } from "../ui/scroll-area";
 import { Spinner } from "../ui/spinner";
 import { Switch } from "../ui/switch";
 import { Textarea } from "../ui/textarea";
-import { Toggle } from "../ui/toggle";
 import { ToggleGroup, ToggleGroupItem } from "../ui/toggle-group";
 import { toastManager } from "../ui/toast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
@@ -104,7 +113,6 @@ const serverLabel = (server: ProviderMcpServer) => server.displayName ?? server.
 
 const CLAUDE_CONNECTORS_URL = "https://claude.ai/settings/connectors";
 
-const COMPARE_MACHINES_KEY = "t3code:mcp:compare-machines";
 const URL_PLACEHOLDER = "https://example.com/mcp";
 
 const STATUS_LOOKS: Record<
@@ -179,7 +187,7 @@ function originBadge(server: ProviderMcpServer, providerName: string) {
 
 /** Where another machine's copy of the server differs, one machine per line. */
 function differenceText(difference: McpServerDifference) {
-  const { label, server } = difference;
+  const { label, item: server } = difference;
   if (server.status === "disabled") return t("{machine}: turned off", { machine: label });
   return t("{machine}: {target}", { machine: label, target: server.target ?? t("no address") });
 }
@@ -750,25 +758,6 @@ const matchesFilter = (server: ProviderMcpServer, needle: string) =>
     field?.toLowerCase().includes(needle),
   );
 
-/** Another machine's copy of the same provider, compared row by row when comparing is on. */
-interface PeerTarget {
-  readonly environmentId: EnvironmentId;
-  readonly instanceId: ProviderInstanceId;
-  readonly label: string;
-}
-
-const PeerTargetsKey = Schema.fromJsonString(
-  Schema.Array(
-    Schema.Struct({
-      environmentId: EnvironmentId,
-      instanceId: ProviderInstanceId,
-      label: Schema.String,
-    }),
-  ),
-);
-const encodePeerTargets = Schema.encodeSync(PeerTargetsKey);
-const decodePeerTargets = Schema.decodeSync(PeerTargetsKey);
-
 interface PeerServers extends McpPeerServers {
   /** The machine's list has not answered yet. */
   readonly loading: boolean;
@@ -812,8 +801,10 @@ function ProviderMcpSection(props: {
   readonly needle: string;
   readonly canManage: boolean;
   readonly peers: ReadonlyArray<PeerTarget>;
+  readonly showIdentical: boolean;
+  readonly onShowIdenticalChange: (showIdentical: boolean) => void;
 }) {
-  const { target, needle, canManage } = props;
+  const { target, needle, canManage, showIdentical, onShowIdenticalChange } = props;
   const { environmentId } = target;
   const instanceId = target.provider.instanceId;
   const providerName = target.naming.title;
@@ -1078,8 +1069,15 @@ function ProviderMcpSection(props: {
   };
 
   const result = servers.data;
-  const visibleServers = result?.servers.filter((server) => matchesFilter(server, needle)) ?? [];
+  const matching = result?.servers.filter((server) => matchesFilter(server, needle)) ?? [];
   const comparison = result === null ? null : compareMcpServers(result.servers, peerServers);
+  // Counted over what the search leaves, so the count is the number of rows narrowing shows.
+  const differing = matching.filter((server) => comparison?.byName.has(server.name)).length;
+  const differencesOnly = differencesOnlyActive({ differing, showIdentical });
+  const visibleServers = differencesOnly
+    ? matching.filter((server) => comparison?.byName.has(server.name))
+    : matching;
+  const comparedMachines = peerServers.filter((peer) => peer.servers !== null).length + 1;
   const comparing = peerServers.some((peer) => peer.loading);
   const notCompared = peerServers.filter((peer) => peer.failed).map((peer) => peer.label);
   return (
@@ -1092,7 +1090,7 @@ function ProviderMcpSection(props: {
         <ProviderTargetAccounts target={target} />
         {result ? (
           <span className="shrink-0 text-muted-foreground text-xs tabular-nums">
-            {needle === "" || result.servers.length === 0
+            {visibleServers.length === result.servers.length
               ? result.servers.length
               : t("{shown} of {total}", {
                   shown: visibleServers.length,
@@ -1112,6 +1110,13 @@ function ProviderMcpSection(props: {
           </span>
         ) : null}
         <div className="ml-auto flex shrink-0 items-center gap-2">
+          {comparedMachines > 1 ? (
+            <DifferencesOnlyToggle
+              pressed={differencesOnly}
+              differing={differing}
+              onPressedChange={(pressed) => onShowIdenticalChange(!pressed)}
+            />
+          ) : null}
           <Tooltip>
             <TooltipTrigger
               render={
@@ -1166,17 +1171,28 @@ function ProviderMcpSection(props: {
           {t("No {provider} servers match.", { provider: providerName })}
         </p>
       ) : (
-        <ul className="divide-y rounded-lg border">
-          {visibleServers.map((server) => (
-            <ServerRow
-              key={server.name}
-              server={server}
-              providerName={providerName}
-              comparison={comparison?.byName.get(server.name)}
-              actions={actions(server)}
+        <>
+          {comparedMachines > 1 && differing > 0 ? (
+            <IdenticalItemsLine
+              hidden={matching.length - differing}
+              machines={comparedMachines}
+              differing={differing}
+              narrowed={differencesOnly}
+              onChange={(narrowed) => onShowIdenticalChange(!narrowed)}
             />
-          ))}
-        </ul>
+          ) : null}
+          <ul className="divide-y rounded-lg border">
+            {visibleServers.map((server) => (
+              <ServerRow
+                key={server.name}
+                server={server}
+                providerName={providerName}
+                comparison={comparison?.byName.get(server.name)}
+                actions={actions(server)}
+              />
+            ))}
+          </ul>
+        </>
       )}
       {comparison !== null && comparison.onlyElsewhere.length > 0 ? (
         <p className="text-muted-foreground text-xs">
@@ -1222,27 +1238,13 @@ function ProviderMcpSection(props: {
   );
 }
 
-/** The same provider on each other machine, matched by instance id as the Skills page does. */
-function peerTargets(
-  target: ProviderTarget,
-  others: ReadonlyArray<ProviderTargetMachine>,
-): ReadonlyArray<PeerTarget> {
-  return others.flatMap((other) =>
-    other.targets
-      .filter((candidate) => candidate.provider.instanceId === target.provider.instanceId)
-      .map((candidate) => ({
-        environmentId: candidate.environmentId,
-        instanceId: candidate.provider.instanceId,
-        label: other.machine.label,
-      })),
-  );
-}
-
 function McpMachineServers(props: {
   readonly machine: ProviderTargetMachine;
   readonly needle: string;
   /** Connected machines to compare with; empty while comparing is off. */
   readonly compareWith: ReadonlyArray<ProviderTargetMachine>;
+  readonly showIdentical: boolean;
+  readonly onShowIdenticalChange: (showIdentical: boolean) => void;
 }) {
   const { machine } = props.machine;
   const canManage = useAtomValue(
@@ -1272,6 +1274,8 @@ function McpMachineServers(props: {
           needle={props.needle}
           canManage={canManage}
           peers={peerTargets(target, props.compareWith)}
+          showIdentical={props.showIdentical}
+          onShowIdenticalChange={props.onShowIdenticalChange}
         />
       ))}
     </>
@@ -1296,7 +1300,8 @@ export function McpServersPanel(props: {
     selectMachine(focusedMachine);
   }, [focusedMachine, machines, selectMachine]);
   // Each machine's list starts its providers, so comparing waits until asked for.
-  const [compare, setCompare] = useLocalStorage(COMPARE_MACHINES_KEY, false, Schema.Boolean);
+  const [compare, setCompare] = useCompareMachines();
+  const [showIdentical, setShowIdentical] = useShowIdentical();
   const needle = filter.trim().toLowerCase();
   const others = machines.filter(
     (candidate) => candidate !== machine && !candidate.machine.disconnected,
@@ -1305,25 +1310,11 @@ export function McpServersPanel(props: {
     <>
       <MachinePicker machines={machines} machine={machine} onSelect={selectMachine} />
       {others.length > 0 ? (
-        <Tooltip>
-          <TooltipTrigger
-            render={
-              <Toggle
-                size="sm"
-                variant="outline"
-                pressed={compare}
-                aria-label={t("Compare with other machines")}
-                onPressedChange={setCompare}
-              />
-            }
-          >
-            <GitCompareArrowsIcon aria-hidden />
-            <span className="max-sm:sr-only">{t("Compare")}</span>
-          </TooltipTrigger>
-          <TooltipPopup side="bottom">
-            {t("Mark servers another connected machine lacks or sets up differently")}
-          </TooltipPopup>
-        </Tooltip>
+        <CompareMachinesToggle
+          pressed={compare}
+          onPressedChange={setCompare}
+          hint={t("Mark servers another connected machine lacks or sets up differently")}
+        />
       ) : null}
       <InputGroup className="w-40 sm:w-56">
         <InputGroupAddon>
@@ -1357,6 +1348,8 @@ export function McpServersPanel(props: {
               machine={machine}
               needle={needle}
               compareWith={compare ? others : []}
+              showIdentical={showIdentical}
+              onShowIdenticalChange={setShowIdentical}
             />
           </WorkspacePageContainer>
         </ScrollArea>
