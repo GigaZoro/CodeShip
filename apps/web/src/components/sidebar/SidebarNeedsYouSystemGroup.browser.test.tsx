@@ -310,15 +310,26 @@ function renderShortBox(props: {
   readonly answers?: ReadonlyArray<string>;
   readonly finished?: ReadonlyArray<string>;
   readonly holds: number;
+  /** The first held account checks API credit, so its row carries the long cost note. */
+  readonly apiCreditFirst?: boolean;
 }) {
   const selection = selectOperatorBlockers({
     threads: [],
     manualSteps: null,
-    usageHolds: Array.from({ length: props.holds }, (_, index) => hold(`account-${index}`)),
+    usageHolds: Array.from({ length: props.holds }, (_, index) =>
+      hold(`account-${index}`, index === 0 && props.apiCreditFirst === true),
+    ),
     canRetryHold: () => true,
   });
   return render(
-    <div style={{ display: "flex", flexDirection: "column", maxHeight: props.height, width: 320 }}>
+    <div
+      style={{
+        display: "flex",
+        flexDirection: "column",
+        maxHeight: props.height,
+        width: "var(--thread-details-panel-width)",
+      }}
+    >
       <SidebarNeedsYouPanel
         // An approval row: title line, request line and its buttons.
         rows={fakeRows(props.answers ?? [], 56)}
@@ -342,6 +353,10 @@ const whollyInside = (element: Element, container: Element) =>
 const box = () => document.querySelector("section")!;
 const systemRows = () => [...document.querySelectorAll("[data-system-row]")];
 const systemList = () => document.querySelector('[aria-label="Blocked by the system"]')!;
+/** The list scrolls its rows; it never squeezes one shorter than its text. */
+const expectWholeSystemRows = () => {
+  for (const row of systemRows()) expect(row.clientHeight).toBeGreaterThanOrEqual(row.scrollHeight);
+};
 
 it("keeps the threads waiting on an answer readable above many System items", async () => {
   await using screen = await renderShortBox({
@@ -363,6 +378,7 @@ it("keeps the threads waiting on an answer readable above many System items", as
     ),
   ).toBe(true);
   expect(whollyInside(systemRows()[0]!, systemList())).toBe(true);
+  expectWholeSystemRows();
   expect(box().scrollHeight).toBeLessThanOrEqual(box().clientHeight + 0.5);
   // Collapsed, the group still shows its heading in full.
   await screen.getByRole("button", { name: /^System items/ }).click();
@@ -372,9 +388,10 @@ it("keeps the threads waiting on an answer readable above many System items", as
 
 it("in a very short box keeps a thread's title and one whole system row, scrolling the rest", async () => {
   await using screen = await renderShortBox({
-    height: 250,
+    height: 240,
     answers: ["First", "Second"],
     holds: 3,
+    apiCreditFirst: true,
   });
   const tree = screen.getByRole("tree", { name: "Threads needing you" }).element();
   // The first approval's title line (its top 32px) stays in view.
@@ -382,7 +399,12 @@ it("in a very short box keeps a thread's title and one whole system row, scrolli
   expect(rect(screen.getByText("First").element()).top).toBeGreaterThanOrEqual(
     rect(tree).top - 0.5,
   );
-  expect(whollyInside(systemRows()[0]!, systemList())).toBe(true);
+  // A row with the API-credit cost note runs taller than the list's floor, but its icon and
+  // Retry sit in the part that shows.
+  const [first] = systemRows();
+  expect(whollyInside(first!.querySelector("svg")!, systemList())).toBe(true);
+  expect(whollyInside(first!.querySelector("button")!, systemList())).toBe(true);
+  expectWholeSystemRows();
   expect(box().scrollHeight).toBeLessThanOrEqual(box().clientHeight + 0.5);
 });
 
@@ -395,5 +417,6 @@ it("without threads waiting on an answer, finished threads give way to System it
   await expect.element(screen.getByText("Finished 0")).toBeInTheDocument();
   expect(systemRows()).toHaveLength(3);
   for (const row of systemRows()) expect(whollyInside(row, systemList())).toBe(true);
+  expectWholeSystemRows();
   expect(box().scrollHeight).toBeLessThanOrEqual(box().clientHeight + 0.5);
 });

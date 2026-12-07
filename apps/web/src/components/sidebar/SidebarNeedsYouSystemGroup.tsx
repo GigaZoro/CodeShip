@@ -141,7 +141,13 @@ function BlockerRow(props: {
     <li
       data-system-row={props.index}
       data-ui-usage={`system-blocker:${blocker.kind}`}
-      className="flex min-h-9 list-none items-center gap-1.5 rounded-md px-2 py-1"
+      // The list scrolls its rows rather than squeezing them, and a row is as tall as the list's floor.
+      // With the cost note the row runs tall, so its icon and button sit by the title, in view in a
+      // short list.
+      className={cn(
+        "flex min-h-11 shrink-0 list-none gap-1.5 rounded-md px-2 py-1",
+        note === null ? "items-center" : "items-start",
+      )}
     >
       {icon}
       <span className="min-w-0 flex-1">
