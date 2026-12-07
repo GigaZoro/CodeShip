@@ -26,6 +26,32 @@ const PAID_LAUNCH_SLACK_MS = 60_000;
 
 const NOBODY: ReadonlySet<number> = new Set();
 
+/** When an account had a process running: sorted, and overlapping launches merged. */
+function runningWindows(
+  launches: ReadonlyArray<{ readonly startedAtMs: number; readonly endedAtMs: number }>,
+) {
+  const windows: Array<{ readonly from: number; until: number }> = [];
+  for (const launch of launches.toSorted((left, right) => left.startedAtMs - right.startedAtMs)) {
+    const from = launch.startedAtMs - PAID_LAUNCH_SLACK_MS;
+    const until = launch.endedAtMs + PAID_LAUNCH_SLACK_MS;
+    const last = windows.at(-1);
+    if (last !== undefined && from <= last.until) last.until = Math.max(last.until, until);
+    else windows.push({ from, until });
+  }
+  return windows;
+}
+
+function wasRunning(windows: ReturnType<typeof runningWindows>, at: number): boolean {
+  let low = 0;
+  let high = windows.length;
+  while (low < high) {
+    const middle = (low + high) >>> 1;
+    if (windows[middle]!.from <= at) low = middle + 1;
+    else high = middle;
+  }
+  return low > 0 && at <= windows[low - 1]!.until;
+}
+
 /** A recreated account keeps its grant, so launches count for every account on the same plan. */
 export const launchSpendsGrantOf = (
   launch: ClaudeLaunch,
@@ -57,7 +83,10 @@ export function attributeClaudeSpend(input: {
       launchSpendsGrantOf(launch, account) ? [index] : [],
     ),
   }));
-  const paidLaunches = launches.filter((launch) => launch.accounts.length > 0);
+  const running = accounts.map((_, index) =>
+    runningWindows(launches.filter((launch) => launch.accounts.includes(index))),
+  );
+  const earliestSinceMs = Math.min(...accounts.map((account) => account.sinceMs));
   const bySession = Map.groupBy(launches, (launch) => launch.sessionId);
   bySession.delete("");
   const firstRecordAt = new Map<string, number>();
@@ -69,31 +98,32 @@ export function attributeClaudeSpend(input: {
   const ownerOf = ({ sessionId, timestampMs }: UsageRecord, dir: string): Owner => {
     const session = bySession.get(sessionId) ?? [];
     const last = session.findLastIndex((launch) => launch.startedAtMs <= timestampMs);
+    const planRan = session.some(
+      (launch) =>
+        launch.linkedPlanInstanceId === null &&
+        launch.startedAtMs <= timestampMs &&
+        timestampMs <= launch.endedAtMs,
+    );
     // An API credit account keeps a session until another launch takes it over.
     const paid = session.filter(
       (launch, index) =>
         launch.linkedPlanInstanceId !== null &&
-        launch.startedAtMs - PAID_LAUNCH_SLACK_MS <= timestampMs &&
+        launch.startedAtMs - (planRan ? 0 : PAID_LAUNCH_SLACK_MS) <= timestampMs &&
         (index >= last || timestampMs <= launch.endedAtMs),
     );
     if (paid.length > 0)
       return { rank: 2, accounts: new Set(paid.flatMap((launch) => launch.accounts)) };
-    if (
-      session.some((launch) => launch.startedAtMs <= timestampMs && timestampMs <= launch.endedAtMs)
-    )
-      return { rank: 1, accounts: NOBODY };
-    const charged = new Set<number>();
-    if (!planDirs.has(dir))
-      for (const [index, account] of accounts.entries())
-        if (account.historyDirs.has(dir)) charged.add(index);
+    if (planRan) return { rank: 1, accounts: NOBODY };
+    const onlyPaidDir = !planDirs.has(dir);
     const firstAt = sessionId === "" ? timestampMs : firstRecordAt.get(sessionId)!;
-    for (const launch of paidLaunches) {
-      const from = launch.startedAtMs - PAID_LAUNCH_SLACK_MS;
-      const until = launch.endedAtMs + PAID_LAUNCH_SLACK_MS;
-      if ((timestampMs >= from && timestampMs <= until) || (firstAt >= from && firstAt <= until))
-        for (const index of launch.accounts) charged.add(index);
-    }
-    return { rank: 0, accounts: charged };
+    const charged = accounts.flatMap((account, index) =>
+      (onlyPaidDir && account.historyDirs.has(dir)) ||
+      wasRunning(running[index]!, timestampMs) ||
+      wasRunning(running[index]!, firstAt)
+        ? [index]
+        : [],
+    );
+    return { rank: 0, accounts: charged.length === 0 ? NOBODY : new Set(charged) };
   };
 
   // A forked session copies its messages, the last one under a new time, so the earliest copy
@@ -104,8 +134,9 @@ export function attributeClaudeSpend(input: {
       if (record.dedupeKey === null) continue;
       const known = firstCopies.get(record.dedupeKey);
       if (known !== undefined && record.timestampMs > known.at) continue;
-      const owner = ownerOf(record, dir);
       const at = record.timestampMs;
+      const owner: Owner =
+        at < earliestSinceMs ? { rank: 0, accounts: NOBODY } : ownerOf(record, dir);
       if (known === undefined || at < known.at || owner.rank > known.rank)
         firstCopies.set(record.dedupeKey, { ...owner, at });
       else if (owner.rank === known.rank)

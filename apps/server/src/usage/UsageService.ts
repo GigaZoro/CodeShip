@@ -2644,7 +2644,19 @@ export const make = Effect.gen(function* () {
     const retainedSince = usageRetentionCutoff(settings, DateTime.toEpochMillis(now));
     const transcriptDirs = new Map<string, TranscriptSource>();
     const metered: Array<MeteredClaudeAccount> = [];
-    const launchedDirs = new Set<string>();
+    const launchedDirs = new Map<ProviderInstanceId, ReadonlySet<string>>();
+    const resolveDirs = (instanceIds: ReadonlyArray<ProviderInstanceId>, claudeDirs: string[]) =>
+      resolveTranscriptDirs(
+        settings,
+        retainedSince,
+        false,
+        () => {},
+        new Set(instanceIds),
+        claudeDirs,
+      ).pipe(
+        Effect.provideContext(readerContext),
+        Effect.map(({ dirs }) => new Map(dirs.map((source) => [source.dir, source]))),
+      );
     for (const account of meterable) {
       const launched = [
         ...new Set(
@@ -2658,37 +2670,30 @@ export const make = Effect.gen(function* () {
             .map((launch) => launch.historyDir),
         ),
       ];
-      const { dirs } = yield* resolveTranscriptDirs(
-        settings,
-        retainedSince,
-        false,
-        () => {},
-        new Set([account.instanceId]),
-        launched,
-      ).pipe(Effect.provideContext(readerContext));
-      for (const source of dirs) transcriptDirs.set(source.dir, source);
-      for (const dir of launched) launchedDirs.add(dir);
-      metered.push({ ...account, historyDirs: new Set(dirs.map(({ dir }) => dir)) });
+      const ownDirs = yield* resolveDirs([account.instanceId], []);
+      const ranIn = yield* resolveDirs([], launched);
+      for (const [dir, source] of [...ownDirs, ...ranIn]) transcriptDirs.set(dir, source);
+      launchedDirs.set(account.instanceId, new Set(ranIn.keys()));
+      metered.push({ ...account, historyDirs: new Set([...ownDirs.keys(), ...ranIn.keys()]) });
     }
     if (transcriptDirs.size === 0) return result;
     const meteredIds = new Set(metered.map(({ instanceId }) => instanceId));
-    const plans = yield* resolveTranscriptDirs(
-      settings,
-      retainedSince,
-      false,
-      () => {},
-      new Set(
-        [
-          ClaudeDriver.driverKind,
-          ...Object.entries(settings.providerInstances).flatMap(([id, instance]) =>
-            instance.driver === ClaudeDriver.driverKind ? [id] : [],
-          ),
-        ]
-          .map((id) => ProviderInstanceId.make(id))
-          .filter((id) => !meteredIds.has(id)),
-      ),
+    // Without an entry of its own in settings, the default Claude account is a plan account.
+    const plans = (yield* usageInstances(ClaudeDriver, settings)).filter(
+      ({ instanceId, configured, config }) =>
+        (configured || !Object.hasOwn(settings.providerInstances, instanceId)) &&
+        !meteredIds.has(instanceId) &&
+        config?.billingKind !== "payPerUse",
+    );
+    const planHistory = yield* Effect.forEach(plans, (plan) =>
+      claudeUsageReader.directories(plan),
     ).pipe(Effect.provideContext(readerContext));
-    const planDirs = new Set(plans.dirs.map(({ dir }) => dir));
+    const planDirs = new Set(
+      (yield* resolveDirs(
+        [],
+        planHistory.flat().map(({ dir }) => dir),
+      )).keys(),
+    );
     const earliestSinceMs = Math.min(...metered.map(({ sinceMs }) => sinceMs));
     // Metering gates paid turns, so it never waits on the network: it prices with the rates on
     // hand and refreshes stale ones in the background. What they cannot price counts as spent.
@@ -2740,7 +2745,7 @@ export const make = Effect.gen(function* () {
       const incomplete = sources.some(
         ({ status, fingerprint }) =>
           status !== "ok" &&
-          (status !== "missing" || launchedDirs.has(fingerprint.resolvedHomePath)),
+          (status !== "missing" || launchedDirs.get(instanceId)!.has(fingerprint.resolvedHomePath)),
       );
       result.set(instanceId, {
         spendUsd:

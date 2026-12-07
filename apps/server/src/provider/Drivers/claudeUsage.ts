@@ -132,7 +132,7 @@ export const claudeUsageFormat: TranscriptUsageFormat<void> = {
   parseProjected: (projected) => parseClaudeRecord(projected),
 };
 
-export const claudeUsageReader: ProviderUsageReader<ClaudeSettings, Path.Path> = {
+export const claudeUsageReader = {
   kind: "transcripts",
   provider: "claude",
   format: claudeUsageFormat,
@@ -146,4 +146,4 @@ export const claudeUsageReader: ProviderUsageReader<ClaudeSettings, Path.Path> =
       : environment.CLAUDE_CONFIG_DIR?.trim() || path.join(homeDirectory, ".claude");
     return [{ dir: path.resolve(home, "projects") }];
   }),
-};
+} satisfies ProviderUsageReader<ClaudeSettings, Path.Path>;
