@@ -57,6 +57,7 @@ import * as AntigravityUsage from "../provider/Drivers/AntigravityUsage.ts";
 import { resolveAntigravityInstanceDirectories } from "../provider/antigravityAuthSupport.ts";
 import * as ProviderHostLive from "../provider/ProviderHostLive.ts";
 import { totalTokens, type UsageRecord } from "@t3tools/provider-core/server/usage";
+import * as ApiCreditBalance from "../provider/ApiCreditBalance.ts";
 import * as UsageService from "./UsageService.ts";
 import { DESKTOP_HOST_SCOPE_ENV, physicalSourceIdOf } from "./usageTranscriptReader.ts";
 import * as MuseSdk from "../../../../packages/provider-muse/src/server/sdk.ts";
@@ -3988,66 +3989,307 @@ describe("UsageService", () => {
     }),
   );
 
-  it.live("meters each API history home once and exposes unpriced records", () =>
-    Effect.gen(function* () {
-      const { transcript, settings, home } = yield* setup;
-      yield* Effect.promise(() =>
-        NodeFSP.writeFile(
-          transcript,
-          claudeLine(0, 500, "example-model").replace(
-            "2026-08-01T10:00:00Z",
-            "2026-07-31T10:00:00Z",
-          ) +
-            claudeLine(1, 5, "example-model") +
-            claudeLine(2, 5, "unknown-model"),
-        ),
-      );
-      const primary = ProviderInstanceId.make("claudeAgent");
-      const alias = ProviderInstanceId.make("claude_api_alias");
-      const unused = ProviderInstanceId.make("claude_api_unused");
-      yield* Effect.gen(function* () {
-        const service = yield* UsageService.make;
-        const accounts = [primary, alias, unused].map((instanceId) => ({
-          instanceId,
-          since: "2026-08-01T00:00:00Z",
-        }));
-        // The rates fetch never answers; the second read runs while that refresh holds its lock.
-        yield* service.readAccountSpend(accounts);
-        const spend = yield* service.readAccountSpend(accounts);
-        assert.deepStrictEqual(spend.get(unused), { spendUsd: 0, unpricedUsage: false });
-        assert.closeTo(spend.get(primary)?.spendUsd ?? -1, 0.00006, 1e-12);
-        assert.strictEqual(spend.get(primary)?.unpricedUsage, true);
-        assert.deepStrictEqual(spend.get(alias), {
-          spendUsd: null,
-          unpricedUsage: false,
-          sharedWith: primary,
-        });
-      }).pipe(
-        Effect.scoped,
-        Effect.provide(
-          layerService({
-            prefix: "usage-api-spend",
-            home,
-            ratesResponse: () => Effect.never,
-            settings: {
-              ...settings,
-              providerInstances: {
-                ...settings.providerInstances,
-                [alias]: settings.providerInstances[primary]!,
-                [unused]: {
-                  driver: ProviderDriverKind.make("claudeAgent"),
-                  config: { homePath: NodePath.join(home, "claude-unused") },
+  it.live(
+    "meters an API history home for every account using it and exposes unpriced records",
+    () =>
+      Effect.gen(function* () {
+        const { transcript, settings, home } = yield* setup;
+        yield* Effect.promise(() =>
+          NodeFSP.writeFile(
+            transcript,
+            claudeLine(0, 500, "example-model").replace(
+              "2026-08-01T10:00:00Z",
+              "2026-07-31T10:00:00Z",
+            ) +
+              claudeLine(1, 5, "example-model") +
+              claudeLine(2, 5, "unknown-model"),
+          ),
+        );
+        const primary = ProviderInstanceId.make("claudeAgent");
+        const alias = ProviderInstanceId.make("claude_api_alias");
+        const unused = ProviderInstanceId.make("claude_api_unused");
+        yield* Effect.gen(function* () {
+          const service = yield* UsageService.make;
+          const accounts = [primary, alias, unused].map((instanceId) => ({
+            instanceId,
+            linkedPlanInstanceId: `${instanceId}_plan`,
+            since: "2026-08-01T00:00:00Z",
+          }));
+          // The rates fetch never answers; the second read runs while that refresh holds its lock.
+          yield* service.readAccountSpend(accounts, []);
+          const spend = yield* service.readAccountSpend(accounts, []);
+          assert.deepStrictEqual(spend.get(unused), { spendUsd: 0, unpricedUsage: false });
+          assert.closeTo(spend.get(primary)?.spendUsd ?? -1, 0.00006, 1e-12);
+          assert.strictEqual(spend.get(primary)?.unpricedUsage, true);
+          assert.deepStrictEqual(spend.get(alias), spend.get(primary));
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(
+            layerService({
+              prefix: "usage-api-spend",
+              home,
+              ratesResponse: () => Effect.never,
+              settings: {
+                ...settings,
+                providerInstances: {
+                  ...settings.providerInstances,
+                  [alias]: settings.providerInstances[primary]!,
+                  [unused]: {
+                    driver: ProviderDriverKind.make("claudeAgent"),
+                    config: { homePath: NodePath.join(home, "claude-unused") },
+                  },
+                },
+                usagePriceOverrides: {
+                  "example-model": { inputCostPerMillionTokens: 2, outputCostPerMillionTokens: 8 },
                 },
               },
-              usagePriceOverrides: {
-                "example-model": { inputCostPerMillionTokens: 2, outputCostPerMillionTokens: 8 },
-              },
-            },
-          }),
-        ),
-      );
-    }).pipe(Effect.scoped),
+            }),
+          ),
+        );
+      }).pipe(Effect.scoped),
   );
+
+  describe("API credit accounts on the default shared history", () => {
+    const GRANT_USD = 10;
+    const [apiA, apiB] = [ProviderInstanceId.make("api_a"), ProviderInstanceId.make("api_b")];
+    const at = (minutesAgo: number) =>
+      DateTime.toEpochMillis(DateTime.nowUnsafe()) - minutesAgo * 60_000;
+    const isoAt = (minutesAgo: number) => DateTime.formatIso(DateTime.makeUnsafe(at(minutesAgo)));
+
+    /** One message costing `usd`, or unpriced for an unknown model. */
+    const message = (
+      id: number,
+      usd: number,
+      sessionId: string,
+      minutesAgo: number,
+      model = "example-model",
+    ) => claudeLine(id, usd * 1_000_000 - 10, model, sessionId, isoAt(minutesAgo));
+
+    const launch = Effect.fnUntraced(function* (
+      instanceId: string,
+      sessionId: string,
+      startedMinutesAgo: number,
+      endedMinutesAgo: number | null,
+      historyDir = "",
+    ) {
+      const sql = yield* SqlClient.SqlClient;
+      const linked = instanceId.startsWith("api_") ? `plan_${instanceId.slice(4)}` : null;
+      yield* sql`INSERT INTO claude_launches
+        (session_id, instance_id, linked_plan_instance_id, history_dir, started_at_ms, ended_at_ms)
+        VALUES (${sessionId}, ${instanceId}, ${linked}, ${historyDir}, ${at(startedMinutesAgo)},
+          ${endedMinutesAgo === null ? null : at(endedMinutesAgo)})`;
+    });
+
+    const withAccounts = <A, E>(
+      run: (context: {
+        readonly home: string;
+        readonly write: (name: string, text: string) => Effect.Effect<void>;
+        readonly meter: ApiCreditBalance.ApiCreditBalance["Service"]["meter"];
+      }) => Effect.Effect<A, E, SqlClient.SqlClient>,
+    ) =>
+      Effect.gen(function* () {
+        const { home } = yield* setup;
+        const projects = NodePath.join(home, ".claude", "projects");
+        yield* Effect.promise(async () => {
+          await NodeFSP.mkdir(NodePath.join(projects, "proj"), { recursive: true });
+          for (const id of ["plan_b", apiA, apiB]) {
+            await NodeFSP.mkdir(NodePath.join(home, "accounts", id), { recursive: true });
+            await NodeFSP.symlink(
+              projects,
+              NodePath.join(home, "accounts", id, "projects"),
+              "junction",
+            );
+          }
+        });
+        const driver = ProviderDriverKind.make("claudeAgent");
+        return yield* Effect.gen(function* () {
+          const usage = yield* UsageService.make;
+          const balances = yield* ApiCreditBalance.make.pipe(
+            Effect.provideService(ApiCreditBalance.ApiCreditSpend, usage),
+          );
+          for (const [id, plan] of [
+            [apiA, "plan_a"],
+            [apiB, "plan_b"],
+          ] as const)
+            yield* balances.configure(id, {
+              linkedPlanInstanceId: ProviderInstanceId.make(plan),
+              grantUsd: GRANT_USD,
+              cycleEnd: isoAt(-10 * 24 * 60),
+            });
+          return yield* run({
+            home,
+            meter: balances.meter,
+            write: (name, text) =>
+              Effect.promise(() => NodeFSP.writeFile(NodePath.join(projects, "proj", name), text)),
+          });
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(
+            layerService({
+              prefix: "usage-api-shared",
+              home,
+              settings: {
+                providerInstances: {
+                  [ProviderInstanceId.make("plan_a")]: { driver, config: {} },
+                  [ProviderInstanceId.make("plan_b")]: { driver, config: {} },
+                  [apiA]: { driver, config: { billingKind: "payPerUse" } },
+                  [apiB]: { driver, config: { billingKind: "payPerUse" } },
+                },
+                usagePriceOverrides: {
+                  "example-model": { inputCostPerMillionTokens: 1, outputCostPerMillionTokens: 1 },
+                },
+              },
+            }),
+          ),
+        );
+      }).pipe(Effect.scoped);
+
+    const spent = (
+      metered: Effect.Success<ApiCreditBalance.ApiCreditBalance["Service"]["meter"]>,
+    ) =>
+      [apiA, apiB].map((id) => {
+        const credit = metered.get(id);
+        return [
+          credit?.spendUsd == null ? null : Math.round(credit.spendUsd * 100) / 100,
+          credit?.grantStopped ?? false,
+        ];
+      });
+
+    it.live("plan usage above the grant stops no account and lifts a stored false stop", () =>
+      withAccounts(({ write, meter }) =>
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`UPDATE api_credit_balances SET grant_stopped_at = '2026-12-02T03:52:57.000Z'`;
+          yield* write("plan.jsonl", message(1, 500, "plan-session", 120));
+          assert.deepStrictEqual(spent(yield* meter), [
+            [0, false],
+            [0, false],
+          ]);
+          const rows = yield* sql`SELECT 1 FROM api_credit_balances WHERE grant_stopped_at IS NULL`;
+          assert.strictEqual(rows.length, 2);
+        }),
+      ),
+    );
+
+    it.live("an account's own turns stop it at 90% of its grant, and only it", () =>
+      withAccounts(({ write, meter }) =>
+        Effect.gen(function* () {
+          yield* write("plan.jsonl", message(1, 500, "plan-session", 120));
+          yield* launch(apiA, "a", 60, 30);
+          yield* write("a.jsonl", message(2, 8.9, "a", 50));
+          assert.deepStrictEqual(spent(yield* meter), [
+            [8.9, false],
+            [0, false],
+          ]);
+          yield* write("a.jsonl", message(2, 8.9, "a", 50) + message(3, 0.11, "a", 40));
+          assert.deepStrictEqual(spent(yield* meter), [
+            [9.01, true],
+            [0, false],
+          ]);
+        }),
+      ),
+    );
+
+    it.live("an account's own unpriced usage stops it, a plan's does not", () =>
+      withAccounts(({ write, meter }) =>
+        Effect.gen(function* () {
+          yield* launch("plan_a", "plan-session", 60, 30);
+          yield* launch(apiB, "b", 60, 30);
+          yield* write("plan.jsonl", message(1, 1, "plan-session", 50, "unknown-model"));
+          yield* write("b.jsonl", message(2, 1, "b", 50, "unknown-model"));
+          assert.deepStrictEqual(spent(yield* meter), [
+            [0, false],
+            [0, true],
+          ]);
+        }),
+      ),
+    );
+
+    it.live("a thread moved between a plan and an API account splits its spend", () =>
+      withAccounts(({ write, meter }) =>
+        Effect.gen(function* () {
+          yield* launch("plan_a", "moved", 100, 80);
+          yield* launch(apiA, "moved", 80, 60);
+          yield* launch("plan_b", "moved", 50, null);
+          yield* write(
+            "moved.jsonl",
+            message(1, 100, "moved", 90) +
+              message(2, 2, "moved", 70) +
+              // Written after the paid process ended, before another account took over.
+              message(3, 1, "moved", 55) +
+              message(4, 100, "moved", 40),
+          );
+          assert.deepStrictEqual(spent(yield* meter), [
+            [3, false],
+            [0, false],
+          ]);
+        }),
+      ),
+    );
+
+    it.live("a paid fork of a plan chat does not pay for the copied messages", () =>
+      withAccounts(({ write, meter }) =>
+        Effect.gen(function* () {
+          yield* launch("plan_a", "original", 100, 80);
+          yield* launch(apiA, "fork", 60, 30);
+          yield* write("original.jsonl", message(1, 100, "original", 90));
+          yield* write("fork.jsonl", message(1, 100, "fork", 59) + message(2, 2, "fork", 50));
+          assert.deepStrictEqual(spent(yield* meter), [
+            [2, false],
+            [0, false],
+          ]);
+        }),
+      ),
+    );
+
+    it.live("usage no launch explains counts while an API account had a process running", () =>
+      withAccounts(({ write, meter }) =>
+        Effect.gen(function* () {
+          yield* launch(apiA, "a", 60, 30);
+          yield* launch("plan_a", "plan-session", 60, 30);
+          yield* write("plan.jsonl", message(1, 100, "plan-session", 50));
+          // The child outlives the chat that started it.
+          yield* write("child.jsonl", message(2, 3, "child", 40) + message(3, 1, "child", 5));
+          assert.deepStrictEqual(spent(yield* meter), [
+            [4, false],
+            [0, false],
+          ]);
+        }),
+      ),
+    );
+
+    it.live("reads a history folder an API account ran in outside the shared one", () =>
+      withAccounts(({ home, meter }) =>
+        Effect.gen(function* () {
+          const own = NodePath.join(home, "own", "projects");
+          yield* Effect.promise(() => NodeFSP.mkdir(own, { recursive: true }));
+          yield* launch(apiA, "a", 60, 30, own);
+          yield* Effect.promise(() =>
+            NodeFSP.writeFile(NodePath.join(own, "a.jsonl"), message(1, 9.5, "a", 50)),
+          );
+          assert.deepStrictEqual(spent(yield* meter), [
+            [9.5, true],
+            [0, false],
+          ]);
+        }),
+      ),
+    );
+
+    it.live("a recreated API account inherits what its plan's grant already paid for", () =>
+      withAccounts(({ write, meter }) =>
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* launch(apiA, "old", 60, 30);
+          yield* sql`UPDATE claude_launches SET instance_id = 'api_deleted'`;
+          yield* write("old.jsonl", message(1, 9.5, "old", 50));
+          assert.deepStrictEqual(spent(yield* meter), [
+            [9.5, true],
+            [0, false],
+          ]);
+        }),
+      ),
+    );
+  });
 
   // Root reads a folder whatever its mode, and Windows ignores the mode.
   it.live.skipIf(HostProcess.Platform.defaultValue() === "win32" || process.getuid?.() === 0)(
@@ -4066,7 +4308,10 @@ describe("UsageService", () => {
         const instanceId = ProviderInstanceId.make("claude_api_locked");
         const spend = yield* Effect.gen(function* () {
           const service = yield* UsageService.make;
-          return yield* service.readAccountSpend([{ instanceId, since: "2026-08-01T00:00:00Z" }]);
+          return yield* service.readAccountSpend(
+            [{ instanceId, linkedPlanInstanceId: "plan", since: "2026-08-01T00:00:00Z" }],
+            [],
+          );
         }).pipe(
           Effect.scoped,
           Effect.provide(

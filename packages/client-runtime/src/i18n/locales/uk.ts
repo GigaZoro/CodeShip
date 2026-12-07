@@ -15049,8 +15049,6 @@ const catalog: MessageCatalog = {
   "Shared settings require permission to change every checkout in this group.":
     "Для спільних налаштувань потрібен дозвіл змінювати кожну робочу копію в цій групі.",
   "Shared with all your Grok Bots.": "Доступно всім вашим Grok Bots.",
-  "Shares usage history with {account}, so remaining credit is unknown.":
-    "Має спільну історію використання з {account}, тому залишок кредитів невідомий.",
   Sheet: "Аркуш",
   "Sheet {number}": "Аркуш {number}",
   "Sheet {page} of {count}": "Аркуш {page} з {count}",

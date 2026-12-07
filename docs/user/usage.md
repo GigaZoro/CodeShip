@@ -193,11 +193,19 @@ estimated remaining credit, expiry and state: **Not linked**, **Has balance** or
 An unlinked row includes the claim and setup steps. Each connected environment reports its own
 configured accounts.
 
-The page and agent capabilities use the same figures. Spend is estimated from the account's local
-token history in the current cycle, plus auxiliary generation and explicit credit checks, using
-model prices. Missing prices or incomplete history are marked and stop the account; of accounts
-sharing a history home, one is counted and the others stop. These estimates cannot see other apps
-or machines spending the org's credit, so give each organization's key to one CodeShip machine.
+The page and agent capabilities use the same figures. Spend is estimated with model prices from
+the tokens of the Claude sessions each account ran in the current cycle, plus auxiliary generation
+and explicit credit checks. Your Claude accounts can share one history folder, as they do by
+default: plan usage in it does not count against a grant, and a thread moved between a plan and a
+pay-per-use account counts only for the part each one ran. Missing prices or incomplete history
+are marked and stop the account.
+
+Other Claude usage on the machine, such as `claude` in a terminal, counts against a pay-per-use
+account only while one of its CodeShip sessions is open, because CodeShip cannot tell whose it is.
+In a Claude home folder that no plan account uses, all usage counts. These estimates cannot see
+the key used in a terminal at other times, in other apps or on other machines, so give each
+organization's key to one CodeShip machine and use it only there. Each pay-per-use account needs
+its own key.
 
 ## Track subscription limits
 

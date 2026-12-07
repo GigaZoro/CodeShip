@@ -52,11 +52,6 @@ export function summarizeApiCredits(
   rows: ReadonlyArray<ApiCreditUsageRow>,
   now: number,
 ): ApiCreditSummary {
-  const displayNames = new Map(
-    rows.flatMap((row) =>
-      row.apiAccounts.map((account) => [account.instanceId, account.displayName] as const),
-    ),
-  );
   const accounts = rows
     .flatMap((row) =>
       row.apiAccounts.map(({ instanceId, displayName, credit }): ApiCreditAccountView => {
@@ -74,9 +69,6 @@ export function summarizeApiCredits(
             : credit.estimatedRemainingUsd === null
               ? null
               : Math.max(0, credit.estimatedRemainingUsd);
-        const sharedWith = credit.sharedWith
-          ? (displayNames.get(credit.sharedWith) ?? credit.sharedWith)
-          : null;
         return {
           instanceId,
           displayName,
@@ -96,11 +88,7 @@ export function summarizeApiCredits(
             credit.reason ??
             (state !== "unknown"
               ? null
-              : sharedWith
-                ? t("Shares usage history with {account}, so remaining credit is unknown.", {
-                    account: sharedWith,
-                  })
-                : t("Some usage could not be priced; remaining credit is unknown.")),
+              : t("Some usage could not be priced; remaining credit is unknown.")),
         };
       }),
     )

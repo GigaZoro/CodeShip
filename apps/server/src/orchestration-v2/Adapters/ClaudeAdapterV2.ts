@@ -61,6 +61,7 @@ import {
 import { WindowsJobHost, windowsJobOf } from "@t3tools/shared/windowsJob";
 import { windowsJobSpawn } from "@t3tools/shared/windowsJobNode";
 import * as ApiCreditBalance from "../../provider/ApiCreditBalance.ts";
+import type { SqlError } from "effect/sql/SqlError";
 import * as ProjectionStore from "../ProjectionStore.ts";
 import { compactionDelegatedTasksNote } from "../RestartBackgroundNote.ts";
 import * as DocumentText from "../../provider/DocumentText.ts";
@@ -7501,6 +7502,19 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
     paid && Option.isSome(apiCreditBalance)
       ? apiCreditBalance.value.recordSuccess(adapterOptions.instanceId)
       : Effect.void;
+  const updateLaunchJournal = (
+    update: (
+      launches: ApiCreditBalance.ApiCreditBalance["Service"]["launches"],
+    ) => Effect.Effect<void, SqlError>,
+  ) =>
+    Option.isNone(apiCreditBalance)
+      ? Effect.void
+      : update(apiCreditBalance.value.launches).pipe(
+          // An unrecorded end or session counts towards the API credit account, never away from it.
+          Effect.catch((cause) =>
+            Effect.logWarning("Could not update the Claude launch journal", { cause }),
+          ),
+        );
   const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
   // `onElicitation` shows T3 Code's own requests and passes on the person's answer to each.
   yield* mcpSessions.showsApprovalRequests(adapterOptions.instanceId);
@@ -7548,6 +7562,35 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
   ).pipe(Effect.provideService(Path.Path, path));
   const hostPlatform = yield* HostProcess.Platform;
   const hostEnvironment = yield* HostProcess.Environment;
+  const startLaunch = Effect.fn("ClaudeAdapterV2.startLaunch")(function* (sessionId: string) {
+    if (Option.isNone(apiCreditBalance)) return undefined;
+    const projects = path.join(homePath, "projects");
+    const start = apiCreditBalance.value.launches.start({
+      sessionId,
+      instanceId: adapterOptions.instanceId,
+      linkedPlanInstanceId: paid ? adapterOptions.settings.linkedPlanInstanceId : null,
+      historyDir: yield* fileSystem.realPath(projects).pipe(Effect.orElseSucceed(() => projects)),
+    });
+    if (!paid)
+      return yield* start.pipe(
+        Effect.catch((cause) =>
+          Effect.logWarning("Could not journal a Claude launch", { cause }).pipe(
+            Effect.as(undefined),
+          ),
+        ),
+      );
+    return yield* start.pipe(
+      Effect.mapError(
+        (cause) =>
+          new ProviderAdapter.ProviderAdapterProtocolError({
+            driver: CLAUDE_PROVIDER,
+            detail:
+              "API credit tracking could not record this session. This pay-per-use account cannot start work.",
+            cause,
+          }),
+      ),
+    );
+  });
   const customHome =
     adapterOptions.settings.homePath.trim().length > 0 ||
     adapterOptions.environment.CLAUDE_CONFIG_DIR !== hostEnvironment.CLAUDE_CONFIG_DIR;
@@ -17341,9 +17384,17 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               )
             : Effect.void;
           yield* assertApiCredit;
+          let launchId: number | undefined;
+          const endLaunch = Effect.suspend(() => {
+            const id = launchId;
+            return id === undefined
+              ? Effect.void
+              : updateLaunchJournal((launches) => launches.end(id));
+          });
           const openQueryRuntime = Effect.gen(function* () {
             const program = yield* readProgram;
             const executable = yield* resolveExecutable;
+            launchId = yield* startLaunch(nativeThreadId);
             const querySession = yield* queryRunner
               .open({
                 ...(turnInput.workspaceFundingAccount?.auth.workspaceId ||
@@ -17398,6 +17449,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 },
               ),
             }),
+            Effect.onError(() => endLaunch),
             Effect.onError(() =>
               closedExistingNativeThreadId === nativeThreadId
                 ? Effect.gen(function* () {
@@ -17568,7 +17620,19 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     }
                   }
                   const isInit = message.type === "system" && message.subtype === "init";
-                  const handled = handleSdkMessage({ query: querySession, message }).pipe(
+                  const id = launchId;
+                  const recordSession =
+                    id !== undefined &&
+                    message.type === "system" &&
+                    message.subtype === "init" &&
+                    message.session_id.length > 0 &&
+                    message.session_id !== context.nativeThreadId
+                      ? updateLaunchJournal((launches) =>
+                          launches.addSession(id, message.session_id),
+                        )
+                      : Effect.void;
+                  const handled = recordSession.pipe(
+                    Effect.andThen(handleSdkMessage({ query: querySession, message })),
                     Effect.andThen(
                       isInit
                         ? Ref.get(activeTurn).pipe(
@@ -17622,6 +17686,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 }
               }),
             ),
+            Effect.ensuring(endLaunch),
             Effect.ensuring(Deferred.succeed(closed, undefined)),
             Effect.forkIn(sessionScope),
           );

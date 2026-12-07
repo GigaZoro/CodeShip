@@ -14,7 +14,6 @@ const plan = (
     remaining: number | null;
     spend?: number | null;
     exhausted?: boolean;
-    sharedWith?: string;
   }>,
 ): ApiCreditUsageRow => ({
   planInstanceId: ProviderInstanceId.make(id),
@@ -40,7 +39,6 @@ const plan = (
       estimatedRemainingUsd: account.remaining,
       spendSource: "metered",
       unpricedUsage: account.remaining === null,
-      ...(account.sharedWith ? { sharedWith: ProviderInstanceId.make(account.sharedWith) } : {}),
     },
   })),
 });
@@ -61,7 +59,6 @@ it("orders accounts the way routing spends them and totals only usable credit", 
           cycleEnd: "2026-12-20T00:00:00.000Z",
           remaining: null,
           spend: 120,
-          sharedWith: "late_api",
         },
       ]),
       plan("old", [{ id: "old_api", cycleEnd: "2026-11-29T00:00:00.000Z", remaining: 90 }]),
@@ -80,9 +77,6 @@ it("orders accounts the way routing spends them and totals only usable credit", 
   expect(summary.next?.instanceId).toBe("soon_api");
   expect(formatApiCreditTotal(summary)).toBe("At least $150.00 left of $600.00");
   expect(formatApiCreditAmount(summary.accounts[1]!)).toBe("At least $120.00 spent of $200.00");
-  expect(summary.accounts[1]!.note).toBe(
-    "Shares usage history with late_api, so remaining credit is unknown.",
-  );
   expect(summary.unlinkedPlans.map((row) => row.planInstanceId)).toEqual(["school"]);
 });
 

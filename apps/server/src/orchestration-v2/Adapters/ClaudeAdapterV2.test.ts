@@ -114,6 +114,7 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 
 import * as Stream from "effect/Stream";
+import * as SqlError from "effect/sql/SqlError";
 
 import * as TestClock from "effect/testing/TestClock";
 
@@ -314,6 +315,13 @@ beforeEach(() => {
     sources: [],
   });
 });
+
+const NO_LAUNCH_JOURNAL: ApiCreditBalance.ApiCreditBalance["Service"]["launches"] = {
+  start: () => Effect.succeed(1),
+  addSession: () => Effect.void,
+  end: () => Effect.void,
+  read: Effect.succeed([]),
+};
 
 const DEFAULT_CLAUDE_SETTINGS = Schema.decodeSync(ClaudeSettings)({});
 const PAY_PER_USE_CLAUDE_SETTINGS = Schema.decodeSync(ClaudeSettings)({
@@ -3056,6 +3064,7 @@ describe("ClaudeAdapterV2 saved thinking", () => {
     liftChargeStop: () => Effect.die("unused"),
     recordCheckSpend: () => Effect.die("unused"),
     meter: Effect.die("unused"),
+    launches: NO_LAUNCH_JOURNAL,
     changes: Stream.empty,
   });
 
@@ -5910,6 +5919,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         liftChargeStop: () => Effect.void,
         recordCheckSpend: () => Effect.void,
         meter: Effect.succeed(new Map()),
+        launches: NO_LAUNCH_JOURNAL,
         changes: Stream.empty,
       });
       return Effect.gen(function* () {
@@ -5989,6 +5999,117 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       );
     },
   );
+
+  describe("Claude launch journal", () => {
+    const sqlError = new SqlError.SqlError({
+      reason: new SqlError.UnknownError({ cause: "disk full", message: "disk full" }),
+    });
+    const journaled = (
+      events: Array<unknown>,
+      start: Effect.Effect<number, SqlError.SqlError> = Effect.succeed(7),
+    ) =>
+      ApiCreditBalance.ApiCreditBalance.of({
+        configure: () => Effect.void,
+        snapshot: () => Effect.undefined,
+        assertAvailable: () => Effect.void,
+        recordFailure: () => Effect.void,
+        recordSuccess: () => Effect.void,
+        liftChargeStop: () => Effect.void,
+        recordCheckSpend: () => Effect.void,
+        meter: Effect.succeed(new Map()),
+        changes: Stream.empty,
+        launches: {
+          start: (launch) =>
+            Effect.sync(() => {
+              events.push([
+                "start",
+                launch.instanceId,
+                launch.linkedPlanInstanceId,
+                launch.sessionId.length > 0,
+                NodePath.basename(launch.historyDir),
+              ]);
+            }).pipe(Effect.andThen(start)),
+          addSession: (id, sessionId) =>
+            Effect.sync(() => void events.push(["session", id, sessionId])),
+          end: (id) => Effect.sync(() => void events.push(["end", id])),
+          read: Effect.succeed([]),
+        },
+      });
+    const runTurn = Effect.fnUntraced(function* (settings: ClaudeSettings) {
+      const harness = yield* makeWakeHarnessWithOptions({ settings });
+      yield* harness.runtime.startTurn(
+        makeClaudeTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make("launch-journal"),
+          text: "Continue",
+          attachments: [],
+          nativeThreadHasTurns: false,
+        }),
+      );
+      return harness;
+    });
+    const layers = Layer.mergeAll(
+      IdAllocator.layer,
+      McpProviderSessions.layer,
+      NodeServices.layer,
+      NodeCrypto.layer,
+    );
+    const paidSettings: ClaudeSettings = {
+      ...DEFAULT_CLAUDE_SETTINGS,
+      billingKind: "payPerUse",
+      apiKey: "synthetic-key",
+      linkedPlanInstanceId: "claude_plan",
+    };
+    const own = ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID;
+
+    it.effect.each([
+      { name: "a plan account", settings: DEFAULT_CLAUDE_SETTINGS, linkedPlan: null },
+      { name: "an API credit account", settings: paidSettings, linkedPlan: "claude_plan" },
+    ])("records $name's process, its new session after /clear, and its end", (row) => {
+      const events: Array<unknown> = [];
+      return Effect.gen(function* () {
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const harness = yield* runTurn(row.settings);
+            yield* harness.offerAndWait(
+              claudeSdkFrame({
+                type: "system",
+                subtype: "init",
+                uuid: "00000000-0000-4000-8000-000000000901",
+                session_id: "session-after-clear",
+              }),
+            );
+          }),
+        );
+        assert.deepEqual(events, [
+          ["start", own, row.linkedPlan, true, "projects"],
+          ["session", 7, "session-after-clear"],
+          ["end", 7],
+        ]);
+      }).pipe(
+        Effect.provideService(ApiCreditBalance.ApiCreditBalance, journaled(events)),
+        Effect.provide(layers),
+      );
+    });
+
+    it.effect.each([
+      { name: "keeps a plan account working", settings: DEFAULT_CLAUDE_SETTINGS, starts: true },
+      { name: "stops an API credit account", settings: paidSettings, starts: false },
+    ])("a launch that cannot be recorded $name", (row) =>
+      Effect.gen(function* () {
+        const exit = yield* runTurn(row.settings).pipe(Effect.scoped, Effect.exit);
+        assert.equal(Exit.isSuccess(exit), row.starts);
+      }).pipe(
+        Effect.provideService(
+          ApiCreditBalance.ApiCreditBalance,
+          journaled([], Effect.fail(sqlError)),
+        ),
+        Effect.provide(layers),
+      ),
+    );
+  });
 
   describe("ClaudeAdapterV2 session title sync", () => {
     type TitleSyncHarness = Effect.Success<ReturnType<typeof makeWakeHarnessWithOptions>>;

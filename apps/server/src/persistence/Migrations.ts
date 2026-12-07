@@ -209,6 +209,7 @@ import CodeShipMigration0068 from "./CodeShipMigrations/068_ReviewRecordIndexes.
 import CodeShipMigration0069 from "./CodeShipMigrations/069_McpToolCatalog.ts";
 import CodeShipMigration0070 from "./CodeShipMigrations/070_AutoDecisionEvents.ts";
 import CodeShipMigration0071 from "./CodeShipMigrations/071_DemandBudget.ts";
+import CodeShipMigration0072 from "./CodeShipMigrations/072_ClaudeLaunches.ts";
 
 const migrationEntries = [
   [1, "OrchestrationEvents", Migration0001],
@@ -405,6 +406,7 @@ const codeShipMigrationEntries = [
   [69, "McpToolCatalog", CodeShipMigration0069],
   [70, "AutoDecisionEvents", CodeShipMigration0070],
   [71, "DemandBudget", CodeShipMigration0071],
+  [72, "ClaudeLaunches", CodeShipMigration0072],
 ] as const;
 
 export const codeShipMigrationManifest = codeShipMigrationEntries.map(
