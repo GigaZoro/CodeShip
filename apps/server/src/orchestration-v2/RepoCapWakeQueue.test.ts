@@ -302,6 +302,63 @@ it.effect(
   },
 );
 
+it.effect(
+  "slot holders start past a refused chat without a slot, which no newer one passes",
+  () => {
+    const attempts: Array<{ thread: ThreadId | undefined; slotHolderOnly: boolean }> = [];
+    const holders = new Set<ThreadId | undefined>();
+    const running = { free: 1 };
+    const admission = RepoConcurrencyAdmission.layerTest({
+      withReservation: (input, use) =>
+        Effect.gen(function* () {
+          attempts.push({
+            thread: input.wakeThreadId,
+            slotHolderOnly: input.slotHolderOnly === true,
+          });
+          const holdsSlot = holders.has(input.wakeThreadId);
+          const allowed = holdsSlot && running.free > 0;
+          const decision = {
+            allowed,
+            activeCount: 4,
+            requestedCount: 1,
+            limit: 1,
+            repoKey: "github.com/gigazoro/codeship",
+            breakdown: [],
+            ...(holdsSlot ? {} : { takesNewSlot: true as const }),
+          };
+          if (!allowed) return { admitted: false as const, decision };
+          running.free -= 1;
+          return { admitted: true as const, decision, value: yield* use(decision) };
+        }),
+    });
+    return Effect.gen(function* () {
+      const names = ["new-1", "holder-1", "new-2", "holder-2", "holder-3"];
+      const threads: Array<ThreadId> = [];
+      for (const name of names) {
+        const threadId = yield* createIdleThread(`slot-${name}`);
+        if (name.startsWith("holder")) holders.add(threadId);
+        yield* agentSend(threadId, `slot-${name}`, true);
+        yield* TestClock.adjust("1 millis");
+        threads.push(threadId);
+      }
+      const queue = yield* RepoCapWakeQueue.make;
+      yield* queue.queueChanged;
+      // The first holder refused ends the repository's turn: its chats already run at the cap.
+      assert.deepEqual(attempts, [
+        { thread: threads[0], slotHolderOnly: false },
+        { thread: threads[1], slotHolderOnly: true },
+        { thread: threads[2], slotHolderOnly: true },
+        { thread: threads[3], slotHolderOnly: true },
+      ]);
+      const queued = yield* Effect.forEach(threads, (threadId) =>
+        runsOf(threadId).pipe(Effect.map(([run]) => run?.status === "queued")),
+      );
+      assert.deepEqual(queued, [true, false, true, true, true]);
+      assert.isTrue(yield* queue.isWaiting);
+    }).pipe(Effect.provide(Layer.merge(layerTest, admission)));
+  },
+);
+
 it.effect("a reviewer's held send passes one that a repository gate holds ahead of it", () => {
   const attempts: Array<{ thread: ThreadId | undefined; senders: ReadonlyArray<ThreadId> }> = [];
   let reviewer: ThreadId | undefined;

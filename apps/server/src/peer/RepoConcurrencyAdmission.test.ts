@@ -2144,6 +2144,157 @@ describe("RepoConcurrencyAdmission landing units", () => {
       }),
   );
 
+  // Idle chats that each keep unlanded work, so each holds a slot.
+  const idleHolders = (
+    fixture: ReturnType<typeof makeUnitFixture>,
+    names: ReadonlyArray<string>,
+    wakeReason: "watched pull request" | "usage limit" | null = null,
+  ) =>
+    names.map((name) => {
+      const threadId = fixture.addThread(name);
+      const thread = fixture.threads.get(threadId)!;
+      fixture.threads.set(threadId, { ...thread, worktreePath: `/worktrees/${name}` });
+      return { threadId, projectId: TARGET_PROJECT_ID, revision: "initial", wakeReason };
+    });
+  const layerUnlandedWork = (landed: ReadonlySet<ThreadId> = new Set()) =>
+    Layer.succeed(RepoWorktreeCapacity.RepoWorktreeCapacity, {
+      read: ({ threadId }) => Effect.succeed(landed.has(threadId) ? null : "unmerged commits"),
+    });
+
+  it.effect.each(["shadow", "enforce"] as const)(
+    "every set of idle slot holders drains within the limit (%s)",
+    (mode) =>
+      Effect.gen(function* () {
+        const limit = 2;
+        for (const held of [1, 2, 3, 7]) {
+          const fixture = makeUnitFixture();
+          const landed = new Set<ThreadId>();
+          const waiting = idleHolders(
+            fixture,
+            Array.from({ length: held }, (_, index) => `waiting-${index}`),
+          );
+          const worktrees = [
+            ...waiting,
+            ...idleHolders(fixture, ["no-message-1", "no-message-2", "no-message-3"]),
+            ...idleHolders(fixture, ["pr-1", "pr-2"], "watched pull request"),
+            ...idleHolders(fixture, ["limited-1", "limited-2"], "usage limit"),
+          ];
+          // A turn its provider holds until a usage reset works on nothing.
+          fixture.startTurn(worktrees.at(-1)!.threadId);
+          const blocked = fixture.activeWorkspaces.length;
+          const layer = makeAdmissionLayer({
+            ...fixture,
+            worktrees,
+            options: { limit },
+          }).pipe(
+            Layer.provide(gateSettings(mode, limit)),
+            Layer.provide(layerUnlandedWork(landed)),
+          );
+
+          yield* Effect.gen(function* () {
+            const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+            const started: Array<ThreadId> = [];
+            let queue = waiting.map(({ threadId }) => threadId);
+            while (queue.length > 0) {
+              const before = queue.length;
+              for (const wakeThreadId of queue) {
+                const result = yield* admission.withReservation(
+                  { projectId: TARGET_PROJECT_ID, wakeThreadId },
+                  () => Effect.sync(() => void fixture.startTurn(wakeThreadId)),
+                );
+                if (!result.admitted) break;
+                started.push(wakeThreadId);
+              }
+              queue = queue.filter((threadId) => !started.includes(threadId));
+              assert.isBelow(queue.length, before);
+              assert.isAtMost(fixture.activeWorkspaces.length - blocked, limit);
+              assert.isFalse((yield* admission.check({ projectId: TARGET_PROJECT_ID })).allowed);
+              const [finished] = fixture.activeWorkspaces.splice(blocked, 1);
+              landed.add(finished!.threadId);
+            }
+            assert.deepEqual(
+              started,
+              waiting.map(({ threadId }) => threadId),
+            );
+          }).pipe(Effect.provide(layer));
+        }
+      }),
+  );
+
+  it.effect("wakes a chat without a slot only when the full count has room", () =>
+    Effect.gen(function* () {
+      const fixture = makeUnitFixture();
+      const worktrees = idleHolders(fixture, ["holder-1", "holder-2", "clean"]);
+      const clean = worktrees[2]!.threadId;
+      let peerLists = 0;
+      const layer = makeAdmissionLayer({
+        ...fixture,
+        worktrees,
+        options: { limit: 2 },
+        onPeerList: () => Effect.sync(() => (peerLists++, [])),
+      }).pipe(Layer.provide(layerUnlandedWork(new Set([clean]))));
+      yield* Effect.gen(function* () {
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        const wake = { projectId: TARGET_PROJECT_ID, wakeThreadId: clean };
+        const refused = yield* admission.check(wake);
+        assert.isFalse(refused.allowed);
+        assert.equal(refused.activeCount, 2);
+        assert.isTrue(refused.takesNewSlot);
+        assert.equal(peerLists, 1);
+        // A caller that wants slot holders only learns so without asking the fleet.
+        assert.isFalse((yield* admission.check({ ...wake, slotHolderOnly: true })).allowed);
+        assert.equal(peerLists, 1);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect("a slot holder's wake counts only the chats a linked machine has running", () =>
+    Effect.gen(function* () {
+      const fixture = makeUnitFixture();
+      const [holder] = idleHolders(fixture, ["holder"]);
+      const peerHolder = (name: string, reason: string) => ({
+        threadId: ThreadId.make(name),
+        title: name,
+        reason,
+        worktreePath: null,
+        createdAt: "",
+      });
+      for (const [reasons, allowed] of [
+        [["uncommitted work", "unmerged commits", "active turn"], true],
+        [["running command", "unmerged commits", "active turn"], false],
+        // A reason this version does not know may be running work.
+        [["something newer", "unmerged commits", "active turn"], false],
+        // An older server names no holders, so all of them count.
+        [undefined, false],
+      ] as const) {
+        const key = "github.com/gigazoro/codeship";
+        const layer = makeAdmissionLayer({
+          ...fixture,
+          worktrees: [holder!],
+          options: { limit: 2 },
+          peerLinks: [makeLink(PEER_A_ID)],
+          onPeerCall: () =>
+            Effect.succeed({
+              capacity: {
+                activeImplementationThreadsByRepo: { [key]: 3 },
+                ...(reasons === undefined
+                  ? {}
+                  : {
+                      implementationSlotHoldersByRepo: {
+                        [key]: reasons.map((reason, index) => peerHolder(`peer-${index}`, reason)),
+                      },
+                    }),
+              },
+            }),
+        }).pipe(Layer.provide(layerUnlandedWork()));
+        const decision = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission.use((admission) =>
+          admission.check({ projectId: TARGET_PROJECT_ID, wakeThreadId: holder!.threadId }),
+        ).pipe(Effect.provide(layer));
+        assert.equal(decision.allowed, allowed, String(reasons));
+      }
+    }),
+  );
+
   it.effect("admits concurrent children of one unit only while it has room for them", () =>
     Effect.gen(function* () {
       const fixture = makeUnitFixture();

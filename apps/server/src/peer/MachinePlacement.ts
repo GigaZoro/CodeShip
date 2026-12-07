@@ -49,7 +49,7 @@ import type * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import type * as PeerForwarding from "./PeerForwarding.ts";
 import type * as PeerLinks from "./PeerLinks.ts";
 import type * as RepoCapTuner from "./RepoCapTuner.ts";
-import type * as RepoWorktreeCapacity from "./RepoWorktreeCapacity.ts";
+import * as RepoWorktreeCapacity from "./RepoWorktreeCapacity.ts";
 import {
   isCheckOrTestCommand,
   isLandingOrCheckCommand,
@@ -253,6 +253,39 @@ function landingUnitSlots(childrenByHead: ReadonlyMap<ThreadId, number>): number
   return slots;
 }
 
+/**
+ * Why a holder keeps its slot while nothing of it runs. Linked machines send these as text, so a
+ * reason missing here, such as a newer server's, counts as running. "active delegate" is missing
+ * on purpose: the delegate's result restarts its parent without asking for a slot.
+ */
+const IDLE_HOLDER_REASONS: ReadonlySet<string> = new Set([
+  ...RepoWorktreeCapacity.WORKTREE_REASONS,
+  "watched pull request",
+  "usage limit",
+]);
+
+type SlotHolder = Pick<
+  OrchestratorMcpImplementationSlotHolder,
+  "threadId" | "reason" | "landingUnitHead"
+>;
+
+function holderSlots(holders: ReadonlyArray<SlotHolder>): number {
+  const childrenByHead = new Map<ThreadId, number>();
+  for (const { threadId, landingUnitHead: head } of holders) {
+    const unit = head ?? threadId;
+    childrenByHead.set(unit, (childrenByHead.get(unit) ?? 0) + (head === undefined ? 0 : 1));
+  }
+  return landingUnitSlots(childrenByHead);
+}
+
+/** The holders with something running. */
+export const runningHolders = <A extends SlotHolder>(holders: ReadonlyArray<A>): ReadonlyArray<A> =>
+  holders.filter(({ reason }) => !IDLE_HOLDER_REASONS.has(reason));
+
+/** The slots these holders keep only for idle threads. */
+export const idleHolderSlots = (holders: ReadonlyArray<SlotHolder>): number =>
+  holderSlots(holders) - holderSlots(runningHolders(holders));
+
 export interface LocalCapacityWithUnits {
   readonly wakeDrainsBuffer: boolean;
   readonly capacity: OrchestratorMcpMachineCapacity;
@@ -260,6 +293,13 @@ export interface LocalCapacityWithUnits {
   readonly unitChildrenByHead: ReadonlyMap<ThreadId, number>;
   /** Repository slots waking `wakeThreadId` adds; 0 when no thread is being woken. */
   readonly wakeSlots: number;
+  /**
+   * Set when waking `wakeThreadId` takes no slot the full count lacks, because it or its landing
+   * unit already holds one: the slots the wake adds to the running ones.
+   */
+  readonly wakeRunningSlots: number | undefined;
+  /** This machine's occupied seats that only idle threads keep, `wakeThreadId` left out. */
+  readonly idleSeats: number;
 }
 
 /**
@@ -333,6 +373,8 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
           implementationSlotHoldersByRepo,
           unitChildrenByHead,
           wakeSlots: deps.wakeThreadId === undefined ? 0 : 1,
+          wakeRunningSlots: undefined,
+          idleSeats: 0,
         };
       }
 
@@ -402,6 +444,8 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
       ]);
       if (deps.wakeThreadId !== undefined) countedThreadIds.add(deps.wakeThreadId);
       let wakeSlots = 0;
+      let wakeRunningSlots: number | undefined;
+      let idleSeats = 0;
 
       if (countedThreadIds.size > 0) {
         const threadEntries = yield* Effect.forEach(
@@ -467,22 +511,23 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
               return null;
             }
             const worktree = worktreesByThread.get(threadId);
-            let reason =
+            const usageLimited =
+              worktree?.wakeReason === "usage limit" && !commandThreadIds.has(threadId);
+            let reason: string | null =
+              (usageLimited && "usage limit") ||
               (turningThreadIds.has(threadId) && "active turn") ||
               (landingThreadIds.has(threadId) && "landing or check command") ||
               (commandThreadIds.has(threadId) && "running command") ||
               worktree?.wakeReason ||
               null;
-            if (reason === null && threadId !== deps.wakeThreadId) {
-              const cwd = thread.worktreePath;
-              if (
-                worktree === undefined ||
-                cwd == null ||
-                worktreeCapacity === undefined ||
-                repository == null
-              ) {
-                return null;
-              }
+            const cwd = thread.worktreePath;
+            if (
+              reason === null &&
+              worktree !== undefined &&
+              cwd != null &&
+              worktreeCapacity !== undefined &&
+              repository != null
+            ) {
               const watchedMerge = thread.pullRequests?.some(
                 (link) =>
                   link.source !== "stack-dismissed" &&
@@ -500,8 +545,8 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
                     }
                   : {}),
               });
-              if (reason === null) return null;
             }
+            if (reason === null && threadId !== deps.wakeThreadId) return null;
             const head = yield* landingUnitHead(thread, getThread);
             return { threadId, thread, head, reason };
           }),
@@ -538,6 +583,7 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
         const implementationCountByProject = new Map<ProjectId, number>(
           [...unitsByProject].map(([projectId, units]) => [projectId, landingUnitSlots(units)]),
         );
+        for (const holders of holdersByProject.values()) idleSeats += idleHolderSlots(holders);
         for (const count of implementationCountByProject.values())
           occupiedImplementationSeats += count;
         // Counted after the others, so its slot is the difference it makes to its own unit.
@@ -546,6 +592,18 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
           wakeSlots =
             landingUnitSlots(unitsByProject.get(woken.thread.projectId) ?? new Map()) -
             (implementationCountByProject.get(woken.thread.projectId) ?? 0);
+          // An unanswered worktree check keeps a slot counted but does not prove this thread has one.
+          const holdsSlot =
+            woken.reason !== null && woken.reason !== RepoWorktreeCapacity.CHECK_PENDING;
+          if (holdsSlot || wakeSlots === 0) {
+            const running = runningHolders(holdersByProject.get(woken.thread.projectId) ?? []);
+            const started = {
+              threadId: woken.threadId,
+              reason: "active turn",
+              ...(woken.head === null ? {} : { landingUnitHead: woken.head }),
+            };
+            wakeRunningSlots = holderSlots([...running, started]) - holderSlots(running);
+          }
         }
 
         for (const [projectId, count] of implementationCountByProject) {
@@ -572,6 +630,8 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
         implementationSlotHoldersByRepo,
         unitChildrenByHead,
         wakeSlots,
+        wakeRunningSlots,
+        idleSeats,
       };
     });
 
@@ -615,6 +675,8 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
       },
       unitChildrenByHead: projectionCounts.unitChildrenByHead,
       wakeSlots: projectionCounts.wakeSlots,
+      wakeRunningSlots: projectionCounts.wakeRunningSlots,
+      idleSeats: projectionCounts.idleSeats,
     };
   },
 );

@@ -148,6 +148,8 @@ export interface RepoConcurrencyDecision {
   readonly observedAtMs?: number;
   /** The landing chat whose slot this child shares, so it takes none (`requestedCount` 0). */
   readonly sharesSlotOf?: ThreadId;
+  /** A refused wake of a thread that holds no slot: one that holds a slot may still start. */
+  readonly takesNewSlot?: true;
 }
 
 export type RepoConcurrencyReservationResult<A> =
@@ -161,6 +163,8 @@ export interface RepoConcurrencyCheckInput {
   readonly requestedCount?: number;
   /** An idle local thread this request wakes: it is the requested slot, so it is not also counted. */
   readonly wakeThreadId?: ThreadId;
+  /** Refuses a wake that takes a new slot, before any linked machine is asked. */
+  readonly slotHolderOnly?: boolean;
   /** The thread delegating this one, whose landing unit the new child joins while it has room. */
   readonly delegatingThreadId?: ThreadId;
   /** Who sent the messages this wake starts; only a drain sender makes it rework. */
@@ -228,6 +232,16 @@ function repoHoldersForKeys(
 ) {
   const key = keys.find((key) => counts?.[key] === count && holders?.[key] !== undefined);
   return key === undefined ? [] : (holders?.[key] ?? []);
+}
+
+/** What a slot holder's wake is judged by: the slots that have something running. */
+function runningOnly(entry: RepoConcurrencyMachineCount): RepoConcurrencyMachineCount {
+  const holders = entry.holders ?? [];
+  return {
+    ...entry,
+    count: Math.max(0, entry.count - MachinePlacement.idleHolderSlots(holders)),
+    holders: MachinePlacement.runningHolders(holders),
+  };
 }
 
 /** The cap reached, with its counts, as the start of a refusal or of a queued send's reason. */
@@ -812,6 +826,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     scheduledPurpose: RepoConcurrencyCheckInput["scheduledPurpose"],
     senderThreadIds: RepoConcurrencyCheckInput["senderThreadIds"],
     linkedSenderDrains: boolean,
+    slotHolderOnly: boolean,
     unitHead?: ThreadId,
   ) {
     const startedAtNanos = yield* Clock.monotonicTimeNanos;
@@ -834,7 +849,11 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       wakeThreadId,
     }).pipe(
       Effect.provideService(HostProcess.Platform, platform),
-      Effect.map(({ capacity, unitChildrenByHead, wakeSlots, wakeDrainsBuffer }) => {
+      Effect.map((read) => {
+        const { capacity, unitChildrenByHead, wakeSlots, wakeRunningSlots } = read;
+        // A thread that holds a slot already is in every full count. Were idle holders counted
+        // against its wake, enough of them would keep each other from ever landing.
+        const continues = wakeRunningSlots !== undefined;
         // In-flight children can push a unit past its shared children before they are counted.
         let inFlightUnitOverflow = 0;
         for (const [head, pending] of pendingChildrenByHead) {
@@ -873,11 +892,18 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
             inFlight: inFlight + inFlightUnitOverflow,
           } satisfies RepoConcurrencyMachineCount,
           occupied:
-            (capacity.occupiedImplementationSeats ?? 0) + pendingSeats + inFlightUnitOverflow,
+            (capacity.occupiedImplementationSeats ?? 0) -
+            (continues ? read.idleSeats : 0) +
+            pendingSeats +
+            inFlightUnitOverflow,
           finished: maxRepoCountForKeys(capacity.finishedChangesByRepo, targetKeys),
-          wakeDrainsBuffer,
+          wakeDrainsBuffer: read.wakeDrainsBuffer,
           unitHasRoom,
-          wakeSlots,
+          continues,
+          slotsNeeded:
+            wakeThreadId === undefined ? requestedCount : (wakeRunningSlots ?? wakeSlots),
+          // It joins work that passed the repository gates, so only the machine limit applies.
+          joinsCountedUnit: continues && wakeSlots === 0,
           freeCheckSlots: capacity.freeCheckSlots,
           availableMemoryBytes: capacity.availableMemoryBytes,
           memoryShort: capacity.memoryShort,
@@ -896,7 +922,9 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
           finished: 0,
           wakeDrainsBuffer: false,
           unitHasRoom: false,
-          wakeSlots: requestedCount,
+          continues: false,
+          slotsNeeded: requestedCount,
+          joinsCountedUnit: false,
           freeCheckSlots: 0,
           availableMemoryBytes: null,
           memoryShort: null,
@@ -968,7 +996,19 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       );
     });
 
-    const unitLocal = enforce || unitHead !== undefined ? yield* readLocal : undefined;
+    const unitLocal =
+      enforce || unitHead !== undefined || slotHolderOnly ? yield* readLocal : undefined;
+    if (slotHolderOnly && unitLocal?.continues === false) {
+      return {
+        allowed: false,
+        activeCount: unitLocal.entry.count,
+        requestedCount: unitLocal.slotsNeeded,
+        limit: yield* capFor(targetKeys),
+        repoKey: targetKeys[0] ?? null,
+        breakdown: [unitLocal.entry],
+        takesNewSlot: true,
+      } satisfies RepoConcurrencyDecision;
+    }
     if (enforcesDrainAdmission(scheduledPurpose) && unitLocal !== undefined) {
       // The scheduler checks before queued work, so sample again under the admission lock.
       const memoryShortage = yield* memoryAdmission.shortage;
@@ -1008,12 +1048,12 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       } satisfies RepoConcurrencyDecision;
     }
     if (enforce && unitLocal) {
-      const requested = wakeThreadId === undefined ? requestedCount : unitLocal.wakeSlots;
+      const requested = unitLocal.slotsNeeded;
       const gateFailure = implementationGateFailure({
         occupied: unitLocal.occupied,
         limit: budget.limit,
         requested,
-        drainsBuffer: yield* drains(unitLocal.wakeDrainsBuffer),
+        drainsBuffer: unitLocal.joinsCountedUnit || (yield* drains(unitLocal.wakeDrainsBuffer)),
         finishedChanges: 0,
         mainHealth: "unknown",
       });
@@ -1038,10 +1078,10 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       [unitLocal === undefined ? readLocal : Effect.succeed(unitLocal), readPeerCounts],
       { concurrency: "unbounded" },
     );
-    const breakdown = [local.entry, ...peerCounts.map((peer) => peer.entry)];
+    const counted = [local.entry, ...peerCounts.map((peer) => peer.entry)];
+    const breakdown = local.continues ? counted.map(runningOnly) : counted;
     const activeCount = breakdown.reduce((sum, entry) => sum + entry.count, 0);
-    // A woken thread that joins a landing unit already counted here takes no new slot.
-    const slotsNeeded = wakeThreadId === undefined ? requestedCount : local.wakeSlots;
+    const { slotsNeeded } = local;
     const answered = peerCounts.flatMap((peer) =>
       peer.answered === undefined ? [] : [peer.answered],
     );
@@ -1052,7 +1092,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       occupied: local.occupied,
       limit: budget.limit,
       requested: slotsNeeded,
-      drainsBuffer: yield* drains(local.wakeDrainsBuffer),
+      drainsBuffer: local.joinsCountedUnit || (yield* drains(local.wakeDrainsBuffer)),
       finishedChanges,
       mainHealth,
     });
@@ -1067,6 +1107,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       gateFailure,
       wouldAdmit: gateFailure === null,
       fleetSeats: lastFleetSeats,
+      ...(local.continues ? { continues: true } : {}),
       ...(enforce ? {} : { legacyAllowed, legacyLimit: limit, legacyCount: activeCount }),
     });
     if (enforce)
@@ -1087,6 +1128,9 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       repoKey: targetKeys[0] ?? null,
       breakdown,
       observedAtMs: yield* Clock.currentTimeMillis,
+      ...(wakeThreadId !== undefined && !legacyAllowed && !local.continues
+        ? { takesNewSlot: true as const }
+        : {}),
     } satisfies RepoConcurrencyDecision;
   });
 
@@ -1172,6 +1216,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       input.scheduledPurpose,
       input.senderThreadIds,
       input.linkedSenderDrains === true,
+      input.slotHolderOnly === true,
       unitHead,
     );
   });
@@ -1224,6 +1269,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
                     input.scheduledPurpose,
                     input.senderThreadIds,
                     input.linkedSenderDrains === true,
+                    input.slotHolderOnly === true,
                     unitHead,
                   ),
                 );

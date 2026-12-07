@@ -2740,10 +2740,93 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
     });
   }
 
+  const addLimitError = (
+    id: string,
+    ordinal: number,
+    status: "running" | "failed",
+    resetAt: DateTime.Utc,
+    nodeId = NodeId.make(`node:${id}:${ordinal}`),
+  ) => {
+    const threadId = ThreadId.make(id);
+    const runId = RunId.make(`run:${id}:${ordinal}`);
+    return store.apply({
+      id: EventId.make(`event:${id}:limit-${ordinal}`),
+      type: "turn-item.updated",
+      threadId,
+      runId,
+      nodeId,
+      driver,
+      occurredAt: now,
+      payload: {
+        id: TurnItemId.make(`item:${id}:limit-${ordinal}`),
+        threadId,
+        runId,
+        nodeId,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 1,
+        status,
+        title: "Usage limit reached",
+        startedAt: now,
+        completedAt: status === "failed" ? now : null,
+        updatedAt: now,
+        type: "error",
+        failure: {
+          class: "usage_limit",
+          message: "Plan limit reached.",
+          resetAt: DateTime.formatIso(resetAt),
+          code: "usageLimitExceeded",
+          retryable: null,
+        },
+      },
+    });
+  };
+  const clock = yield* DateTime.now;
+  const later = DateTime.add(clock, { hours: 1 });
+  const earlier = DateTime.subtract(clock, { hours: 1 });
+  for (const id of [
+    "limit:held-turn",
+    "limit:turn-resumed",
+    "limit:subagent",
+    "limit:queued",
+    "limit:recovered",
+    "limit:no-queue",
+  ]) {
+    yield* create(id, { worktreePath: `/worktrees/${id}` });
+  }
+  yield* addRun("limit:held-turn", 1, "running");
+  yield* addLimitError("limit:held-turn", 1, "running", later);
+  yield* addRun("limit:turn-resumed", 1, "running");
+  yield* addLimitError("limit:turn-resumed", 1, "running", earlier);
+  // A subagent's limit leaves the turn itself working.
+  yield* addRun("limit:subagent", 1, "running");
+  yield* addLimitError("limit:subagent", 1, "running", later, NodeId.make("node:limit:child"));
+  for (const id of ["limit:queued", "limit:recovered", "limit:no-queue"]) {
+    yield* addRun(id, 1, "failed");
+    yield* addLimitError(id, 1, "failed", later);
+  }
+  yield* addRun("limit:queued", 2, "queued");
+  yield* addRun("limit:recovered", 2, "running");
+  yield* addRun("limit:recovered", 3, "queued");
+  const limitReasons = new Map(
+    (yield* store.getRepoCapacityWorktrees())
+      .filter(({ threadId }) => threadId.startsWith("limit:"))
+      .map(({ threadId, wakeReason }) => [threadId as string, wakeReason]),
+  );
+  assert.equal(limitReasons.get("limit:held-turn"), "usage limit");
+  assert.equal(limitReasons.get("limit:queued"), "usage limit");
+  for (const id of ["turn-resumed", "subagent", "recovered", "no-queue"]) {
+    assert.notEqual(limitReasons.get(`limit:${id}`), "usage limit", id);
+  }
+  // Other tests on this database read every account's recorded limits.
+  yield* sql`DELETE FROM orchestration_v2_projection_turn_items WHERE thread_id LIKE 'limit:%'`;
+
   assert.deepEqual(yield* store.getThreadsAwaitingLanding, [ThreadId.make("wake:pr-ready")]);
   assert.deepEqual(
     (yield* store.getRepoCapacityWorktrees())
-      .filter((thread) => thread.wakeReason !== null)
+      .filter((thread) => thread.wakeReason !== null && !thread.threadId.startsWith("limit:"))
       .map((thread) => {
         assert.equal(thread.projectId, projectId);
         return thread.threadId;

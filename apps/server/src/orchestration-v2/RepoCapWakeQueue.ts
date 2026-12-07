@@ -76,7 +76,8 @@ const affectsQueue = (event: OrchestrationV2DomainEvent, waiting: boolean) => {
 /**
  * Starts the messages agents sent to idle implementation threads while their repository was at
  * its cap. Each waits, held, on its thread; this queue admits them oldest first, each through the
- * same reservation a fresh wake takes, so the cap is never exceeded.
+ * same reservation a fresh wake takes. A thread that already holds a slot needs room only among
+ * the running ones, so idle holders cannot keep each other waiting.
  */
 export const make = Effect.gen(function* () {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
@@ -197,6 +198,9 @@ export const make = Effect.gen(function* () {
     // Once a repository at its cap refuses its oldest send, later ones for it wait behind that one.
     // A gate refusal holds back only that send: a later one may need no new seat, or clear the gate.
     const refused = new Set<ProjectId>();
+    // A refused chat that holds no slot waits for one to free. Only chats that already hold one may
+    // start past it: they are what frees slots.
+    const slotHoldersOnly = new Set<ProjectId>();
     // Once a thread's oldest held send is seen in this sweep, later sends on it wait behind it.
     const seenThreads = new Set<ThreadId>();
     const seenHeldIds = new Set<RunId>();
@@ -253,6 +257,7 @@ export const make = Effect.gen(function* () {
               wakeThreadId: target.threadId,
               senderThreadIds: sendersOf(messages, target),
               ...(linkedSenderDrains(messages, target) ? { linkedSenderDrains: true } : {}),
+              ...(slotHoldersOnly.has(projectId) ? { slotHolderOnly: true } : {}),
             },
             () => admit(target, nowMs),
           );
@@ -267,7 +272,9 @@ export const make = Effect.gen(function* () {
           if (rework !== undefined) result = yield* reserve(rework);
         }
         if (!result.admitted) {
-          if (result.decision.gateFailure === undefined) refused.add(projectId);
+          if (result.decision.gateFailure === undefined) {
+            (result.decision.takesNewSlot === true ? slotHoldersOnly : refused).add(projectId);
+          }
           stillWaiting = true;
         } else if (!result.value.lifted || result.value.threadStillHasHeld) {
           stillWaiting = true;

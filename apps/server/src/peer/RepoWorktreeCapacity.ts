@@ -13,6 +13,12 @@ const REFRESH_AFTER_MS = 15_000;
 const MAX_SAMPLE_AGE_MS = 60_000;
 const INITIAL_SAMPLE_WAIT = "250 millis";
 const UNAVAILABLE = "worktree status unavailable";
+const UNCOMMITTED = "uncommitted work";
+const UNMERGED = "unmerged commits";
+/** The slot is kept because the check has not answered, not because the worktree has work. */
+export const CHECK_PENDING = "worktree check pending";
+/** Every reason an idle thread's worktree keeps its slot. */
+export const WORKTREE_REASONS = [UNAVAILABLE, UNCOMMITTED, UNMERGED, CHECK_PENDING] as const;
 
 interface Worktree {
   readonly threadId: ThreadId;
@@ -58,11 +64,7 @@ const make = Effect.gen(function* () {
       })
       .pipe(
         Effect.map(({ changedFileCount, unmergedCommitCount }) =>
-          changedFileCount > 0
-            ? "uncommitted work"
-            : unmergedCommitCount > 0
-              ? "unmerged commits"
-              : null,
+          changedFileCount > 0 ? UNCOMMITTED : unmergedCommitCount > 0 ? UNMERGED : null,
         ),
         Effect.timeout("10 seconds"),
         Effect.catchCause((cause) =>
@@ -128,9 +130,7 @@ const make = Effect.gen(function* () {
     const now = yield* Clock.currentTimeMillis;
     const currentSample = entry.sample;
     if (currentSample !== undefined && now - currentSample.checkedAtMs < MAX_SAMPLE_AGE_MS) {
-      return cache.get(worktree.threadId) === entry
-        ? currentSample.reason
-        : "worktree check pending";
+      return cache.get(worktree.threadId) === entry ? currentSample.reason : CHECK_PENDING;
     }
     if (entry.pending !== undefined) {
       yield* Deferred.await(entry.pending).pipe(Effect.timeoutOption(INITIAL_SAMPLE_WAIT));
@@ -140,7 +140,7 @@ const make = Effect.gen(function* () {
     return sample === undefined ||
       now - sample.checkedAtMs >= MAX_SAMPLE_AGE_MS ||
       cache.get(worktree.threadId) !== entry
-      ? "worktree check pending"
+      ? CHECK_PENDING
       : sample.reason;
   });
 

@@ -1041,7 +1041,7 @@ export interface ProjectionStoreV2Shape {
       readonly threadId: ThreadId;
       readonly projectId: ProjectId;
       readonly revision: string;
-      readonly wakeReason: "queued turn" | "active delegate" | "watched pull request" | null;
+      readonly wakeReason: RepoCapacityWakeReason | null;
     }>,
     ProjectionStoreV2Error
   >;
@@ -1324,6 +1324,13 @@ type ProjectionWindow = Omit<
   readonly forkRunIdsJson?: string | undefined;
   readonly historyAnchor?: { readonly threadId: ThreadId; readonly itemId: TurnItemId } | undefined;
 };
+
+/** What can start an idle thread again by itself; a turn waiting out a usage limit counts as idle. */
+export type RepoCapacityWakeReason =
+  | "usage limit"
+  | "queued turn"
+  | "active delegate"
+  | "watched pull request";
 
 export interface RecordedUsageLimit {
   readonly resetAt: string | null;
@@ -11429,13 +11436,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
       );
 
-    const getRepoCapacityWorktrees: ProjectionStoreV2Shape["getRepoCapacityWorktrees"] = () =>
-      sql<{
-        readonly thread_id: string;
-        readonly project_id: string;
-        readonly revision: string;
-        readonly wake_reason: "queued turn" | "active delegate" | "watched pull request" | null;
-      }>`
+    const getRepoCapacityWorktrees = Effect.fn("ProjectionStore.getRepoCapacityWorktrees")(
+      function* () {
+        const nowIso = DateTime.formatIso(yield* DateTime.now);
+        const rows = yield* sql<{
+          readonly thread_id: string;
+          readonly project_id: string;
+          readonly revision: string;
+          readonly wake_reason: RepoCapacityWakeReason | null;
+        }>`
         SELECT t.thread_id, t.project_id,
           COALESCE((
             SELECT r.run_id || ':' || r.status || ':' || COALESCE(r.completed_at, '')
@@ -11449,6 +11458,52 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             WHERE c.thread_id = t.thread_id
           ), '') AS revision,
           CASE
+            -- A turn its provider holds until the reset, or messages queued behind a turn that
+            -- stopped on the limit (usageLimitHoldsQueue).
+            WHEN EXISTS (
+              SELECT 1 FROM orchestration_v2_projection_turn_items held
+              INNER JOIN orchestration_v2_projection_runs r ON r.run_id = held.run_id
+              -- The first status term matches the live-item partial index.
+              WHERE held.status IN ('pending', 'running', 'waiting')
+                AND held.status = 'running'
+                AND held.thread_id = t.thread_id
+                AND held.type = 'error'
+                AND json_extract(held.payload_json, '$.failure.class') = 'usage_limit'
+                AND julianday(json_extract(held.payload_json, '$.failure.resetAt')) > julianday(${nowIso})
+                AND held.node_id IS json_extract(r.payload_json, '$.rootNodeId')
+                AND r.status = 'running'
+            ) OR (
+              EXISTS (
+                SELECT 1 FROM orchestration_v2_projection_runs r
+                WHERE r.thread_id = t.thread_id
+                  AND r.status = 'queued'
+                  AND json_extract(r.payload_json, '$.queueHeld') IS NOT 1
+              )
+              AND (
+                SELECT json_extract(failure.payload_json, '$.failure.class')
+                FROM orchestration_v2_projection_runs stopped
+                INNER JOIN orchestration_v2_projection_turn_items failure
+                  ON failure.thread_id = stopped.thread_id AND failure.run_id = stopped.run_id
+                WHERE stopped.run_id = (
+                    SELECT candidate.run_id FROM orchestration_v2_projection_runs candidate
+                    WHERE candidate.thread_id = t.thread_id
+                      AND candidate.status <> 'queued'
+                      AND NOT (
+                        candidate.status = 'cancelled'
+                        AND json_extract(candidate.payload_json, '$.startedAt') IS NULL
+                      )
+                    -- latestExecutedRun: the run that ended last (runRanAfter).
+                    ORDER BY candidate.completed_at IS NULL DESC, candidate.completed_at DESC,
+                      candidate.ordinal DESC, candidate.run_id DESC
+                    LIMIT 1
+                  )
+                  AND stopped.status = 'failed'
+                  AND failure.type = 'error' AND failure.status = 'failed'
+                  AND failure.node_id IS json_extract(stopped.payload_json, '$.rootNodeId')
+                ORDER BY failure.updated_at DESC, failure.ordinal DESC, failure.turn_item_id DESC
+                LIMIT 1
+              ) = 'usage_limit'
+            ) THEN 'usage limit'
             WHEN EXISTS (
               SELECT 1 FROM orchestration_v2_projection_runs r
               WHERE r.thread_id = t.thread_id
@@ -11498,17 +11553,16 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           AND json_extract(t.payload_json, '$.worktreePath') IS NOT NULL
           AND json_extract(t.payload_json, '$.settledOverride') IS NOT 'settled'
           AND json_extract(t.payload_json, '$.settledAt') IS NULL
-      `.pipe(
-        Effect.map((rows) =>
-          rows.map((row) => ({
-            threadId: ThreadId.make(row.thread_id),
-            projectId: ProjectId.make(row.project_id),
-            revision: row.revision,
-            wakeReason: row.wake_reason,
-          })),
-        ),
-        Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
-      );
+      `;
+        return rows.map((row) => ({
+          threadId: ThreadId.make(row.thread_id),
+          projectId: ProjectId.make(row.project_id),
+          revision: row.revision,
+          wakeReason: row.wake_reason,
+        }));
+      },
+      Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
+    );
 
     const shellThreadStateFromRow =
       /* Runs once per shell row; the enclosing snapshot or thread read owns the span. */
