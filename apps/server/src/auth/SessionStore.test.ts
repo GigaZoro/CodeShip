@@ -226,6 +226,24 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("SessionStore.lay
     }).pipe(Effect.scoped, Effect.provide(Layer.merge(layerSessionStore(), TestClock.layer()))),
   );
 
+  it.effect("closes a bearer's sockets when it is traded for a renewable session", () =>
+    Effect.gen(function* () {
+      const sessions = yield* SessionStore.SessionStore;
+      const bearer = yield* sessions.issue({ subject: "paired", method: "bearer-access-token" });
+      const watcher = yield* sessions
+        .awaitInvalidation(bearer.sessionId)
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      yield* sessions.renew(bearer.token, {
+        proofKeyThumbprint: "device-key",
+        ttl: Duration.hours(1),
+        renewalWindow: Duration.hours(2),
+        upgradableBearerSubject: "paired",
+        consumeProof: Effect.void,
+      });
+      yield* Fiber.join(watcher);
+    }).pipe(Effect.scoped, Effect.provide(Layer.merge(layerSessionStore(), TestClock.layer()))),
+  );
+
   it.effect("closes a DPoP socket when an earlier renewal in its chain is revoked", () =>
     Effect.gen(function* () {
       const sessions = yield* SessionStore.SessionStore;

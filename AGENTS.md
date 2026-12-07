@@ -63,7 +63,7 @@ The most common defect in this repo is a change that works on the path you teste
 
 See [00_development.md](docs/operations/00_development.md) for setup, ports, seeding (`vp run migrate-dev-db`), and [reusable dev auth](docs/operations/00_development.md#reusable-dev-credential). Agent-specific rules:
 
-- **Worktree setup:** Wait while `.t3/setup-running` names a live PID; with no `.t3/setup-*` marker, run `vp i` yourself.
+- **Worktree setup:** Wait, without editing files (setup fails on a changed checkout), while `.t3/setup-running` names a live PID; with no `.t3/setup-*` marker, run `vp i` yourself.
 - **Process lifecycle:** Start dev servers, Metro, and builds from your own shell so they exit with your session; never detach them (`systemd-run`, `nohup`, `setsid`, `tmux`) unless asked. Stop them with your harness's own stop (`vp` does not forward SIGTERM to children).
 - **Sharing (`vp run dev --share`):** Wait for `pairingUrl:` and hand the full URL to the user. Never wire `tailscale serve` by hand or open or consume the user's one-time link; mint another with `node apps/server/src/bin.ts pair`.
 - **Test data:** Copy in (never symlink) and refresh `statev2.sqlite`, not `state.sqlite`; bring `secrets` / `settings.json` only if the flow needs them.

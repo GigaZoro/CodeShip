@@ -128,8 +128,9 @@ Android app then trusts it.
 Pairing authorizes that device for future connections. Use a fresh one-time link
 for each new device; you do not need the original token to reconnect. A device
 stays signed in while you keep using it, until you revoke it in **Settings →
-Machines & access** on the host. One unused for 30 days, or paired with a host
-older than this release, has to pair again. Links
+Machines & access** on the host. One unused for 30 days has to pair again. A
+device paired before sign-ins renewed switches over the next time it connects,
+once both it and the host are up to date. Links
 created in Settings can only be copied from the client that created them while
 its Machines & access page stays open. If you leave or reload that page, create
 another link to share.

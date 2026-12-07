@@ -1142,6 +1142,7 @@ export const make = Effect.gen(function* () {
         proofKeyThumbprint,
         ttl: RENEWABLE_ACCESS_TOKEN_TTL,
         renewalWindow: RENEWABLE_SESSION_WINDOW,
+        upgradableBearerSubject: PAIRING_LINK_SUBJECT,
         consumeProof,
       })
       .pipe(

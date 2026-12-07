@@ -64,6 +64,13 @@ export const CreateReplacingActiveAuthSessionInput = Schema.Struct({
 export type CreateReplacingActiveAuthSessionInput =
   typeof CreateReplacingActiveAuthSessionInput.Type;
 
+export const CreateAuthSessionSuccessorInput = Schema.Struct({
+  session: CreateAuthSessionInput,
+  predecessorId: AuthSessionId,
+  now: Schema.DateTimeUtcFromString,
+});
+export type CreateAuthSessionSuccessorInput = typeof CreateAuthSessionSuccessorInput.Type;
+
 export const GetAuthSessionByIdInput = Schema.Struct({
   sessionId: AuthSessionId,
 });
@@ -117,6 +124,10 @@ export class AuthSessionRepository extends Context.Service<
     readonly createReplacingActive: (
       input: CreateReplacingActiveAuthSessionInput,
     ) => Effect.Effect<ReadonlyArray<AuthSessionId>, AuthSessionRepositoryError>;
+    /** Revokes a live predecessor and creates its successor together; false when it is not live. */
+    readonly createSuccessor: (
+      input: CreateAuthSessionSuccessorInput,
+    ) => Effect.Effect<boolean, AuthSessionRepositoryError>;
     readonly createIfAbsent: (
       input: CreateAuthSessionInput,
     ) => Effect.Effect<void, AuthSessionRepositoryError>;
@@ -311,6 +322,20 @@ export const make = Effect.gen(function* () {
       `,
   });
 
+  const revokeLivePredecessor = SqlSchema.findAll({
+    Request: CreateAuthSessionSuccessorInput,
+    Result: Schema.Struct({ sessionId: AuthSessionId }),
+    execute: ({ predecessorId, now }) =>
+      sql`
+        UPDATE auth_sessions
+        SET revoked_at = ${now}
+        WHERE session_id = ${predecessorId}
+          AND revoked_at IS NULL
+          AND expires_at > ${now}
+        RETURNING session_id AS "sessionId"
+      `,
+  });
+
   const listActiveSessionRows = SqlSchema.findAll({
     Request: ListActiveAuthSessionsInput,
     Result: AuthSessionRawDbRow,
@@ -444,6 +469,27 @@ export const make = Effect.gen(function* () {
           toPersistenceSqlOrDecodeError(
             "AuthSessionRepository.createReplacingActive:query",
             "AuthSessionRepository.createReplacingActive:encodeRequest",
+            { sessionId: input.session.sessionId },
+          ),
+        ),
+      );
+
+  const createSuccessor: AuthSessionRepository["Service"]["createSuccessor"] = (input) =>
+    sql
+      .withTransaction(
+        revokeLivePredecessor(input).pipe(
+          Effect.flatMap((revokedRows) =>
+            revokedRows.length === 0
+              ? Effect.succeed(false)
+              : createSessionRow(input.session).pipe(Effect.as(true)),
+          ),
+        ),
+      )
+      .pipe(
+        Effect.mapError(
+          toPersistenceSqlOrDecodeError(
+            "AuthSessionRepository.createSuccessor:query",
+            "AuthSessionRepository.createSuccessor:encodeRequest",
             { sessionId: input.session.sessionId },
           ),
         ),
@@ -589,6 +635,7 @@ export const make = Effect.gen(function* () {
   return {
     create,
     createReplacingActive,
+    createSuccessor,
     createIfAbsent,
     getById,
     listActive,

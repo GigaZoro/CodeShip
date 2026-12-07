@@ -5,7 +5,7 @@ import {
 } from "@t3tools/contracts/auth";
 import * as NodePlatformCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { expect, it } from "@effect/vitest";
+import { describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -431,7 +431,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
         const admin = yield* serverAuth.issueSession({ label: "Owner" });
         const key = makeDpopKey();
         const other = makeDpopKey();
-        const pair = (proofKeyThumbprint?: string) =>
+        const pair = (proofKeyThumbprint: string) =>
           serverAuth
             .issuePairingCredential({ scopes: ["orchestration:read"] })
             .pipe(
@@ -440,7 +440,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
                   pairing.credential,
                   undefined,
                   requestMetadata,
-                  proofKeyThumbprint ? { proofKeyThumbprint } : undefined,
+                  { proofKeyThumbprint },
                 ),
               ),
             );
@@ -496,11 +496,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
         expect(yield* refused(renewed.access_token, other.thumbprint)).toBe(
           "ServerAuthInvalidCredentialError",
         );
-        // Bearer and T3 Connect sessions keep their fixed lifetimes, so unlinking still cuts off.
-        const bearer = yield* pair();
-        expect(yield* refused(bearer.access_token, key.thumbprint)).toBe(
-          "ServerAuthInvalidCredentialError",
-        );
+        // T3 Connect sessions keep their fixed lifetimes, so unlinking still cuts off.
         const connect = yield* serverAuth.issueConnectCredential({
           proofKeyThumbprint: key.thumbprint,
           requireApproval: false,
@@ -529,6 +525,152 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
         );
       }).pipe(Effect.provide(layerEnvironmentAuth({ mode: "web", host: "192.168.1.50" }))),
     );
+
+    describe("a pairing-link bearer traded for a renewable session", () => {
+      const key = makeDpopKey();
+      const otherKey = makeDpopKey();
+      const layerRemote = layerEnvironmentAuth({ mode: "web", host: "192.168.1.50" });
+      const pairBearer = Effect.gen(function* () {
+        const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+        const sessions = yield* SessionStore.SessionStore;
+        const pairing = yield* serverAuth.issuePairingCredential({
+          scopes: ["orchestration:read"],
+        });
+        const paired = yield* serverAuth.exchangeBootstrapCredentialForAccessToken(
+          pairing.credential,
+          undefined,
+          requestMetadata,
+        );
+        const session = yield* sessions.verify(paired.access_token);
+        return { token: paired.access_token, session };
+      });
+      const trade = (token: string, thumbprint = key.thumbprint) =>
+        EnvironmentAuth.EnvironmentAuth.pipe(
+          Effect.flatMap((serverAuth) =>
+            serverAuth.renewAccessToken(token, thumbprint, Effect.void),
+          ),
+        );
+      const refusal = (token: string, thumbprint = key.thumbprint) =>
+        EnvironmentAuth.EnvironmentAuth.pipe(
+          Effect.flatMap((serverAuth) =>
+            serverAuth.renewAccessToken(
+              token,
+              thumbprint,
+              Effect.die("Invalid credentials cannot consume a proof."),
+            ),
+          ),
+          Effect.flip,
+          Effect.map((error) => error._tag),
+        );
+
+      it.effect("stays signed in past day 30 with the same subject and scopes", () =>
+        Effect.gen(function* () {
+          const sessions = yield* SessionStore.SessionStore;
+          const bearer = yield* pairBearer;
+          yield* TestClock.adjust("29 days");
+          const upgraded = yield* trade(bearer.token);
+          yield* TestClock.adjust("20 days");
+          const renewed = yield* trade(upgraded.access_token);
+
+          expect(renewed.scope).toBe("orchestration:read");
+          expect(yield* sessions.verify(renewed.access_token)).toMatchObject({
+            subject: bearer.session.subject,
+            scopes: bearer.session.scopes,
+            method: "dpop-access-token",
+            proofKeyThumbprint: key.thumbprint,
+          });
+        }).pipe(Effect.provide(layerRemote)),
+      );
+
+      it.effect("ends the bearer, and answers a repeated trade with the same session", () =>
+        Effect.gen(function* () {
+          const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+          const sessions = yield* SessionStore.SessionStore;
+          const bearer = yield* pairBearer;
+          const lost = yield* sessions.verify((yield* trade(bearer.token)).access_token);
+
+          expect((yield* sessions.verify(bearer.token).pipe(Effect.flip))._tag).toBe(
+            "SessionTokenRevokedError",
+          );
+          // Past the bearer's own expiry too: the session it was traded for decides.
+          yield* TestClock.adjust("20 days");
+          yield* trade(bearer.token);
+          yield* TestClock.adjust("20 days");
+          const repeated = yield* sessions.verify((yield* trade(bearer.token)).access_token);
+          expect(repeated.sessionId).toBe(lost.sessionId);
+          expect((yield* serverAuth.listSessions()).map((session) => session.sessionId)).toEqual([
+            lost.sessionId,
+          ]);
+          expect(yield* refusal(bearer.token, otherKey.thumbprint)).toBe(
+            "ServerAuthInvalidCredentialError",
+          );
+        }).pipe(Effect.provide(layerRemote)),
+      );
+
+      it.effect("gives one session to trades that race", () =>
+        Effect.gen(function* () {
+          const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+          const bearer = yield* pairBearer;
+          yield* Effect.all([trade(bearer.token), trade(bearer.token)], {
+            concurrency: "unbounded",
+          });
+          expect(yield* serverAuth.listSessions()).toHaveLength(1);
+        }).pipe(Effect.provide(layerRemote)),
+      );
+
+      it.effect("keeps the bearer when the proof is refused", () =>
+        Effect.gen(function* () {
+          const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+          const sessions = yield* SessionStore.SessionStore;
+          const bearer = yield* pairBearer;
+          const replay = new EnvironmentAuth.ServerAuthInvalidCredentialError({
+            dpopFailureReason: "replay",
+          });
+          expect(
+            yield* serverAuth
+              .renewAccessToken(bearer.token, key.thumbprint, Effect.fail(replay))
+              .pipe(Effect.flip),
+          ).toBe(replay);
+          expect((yield* sessions.verify(bearer.token)).sessionId).toBe(bearer.session.sessionId);
+        }).pipe(Effect.provide(layerRemote)),
+      );
+
+      it.effect("refuses an expired or revoked bearer, and one whose new session was revoked", () =>
+        Effect.gen(function* () {
+          const sessions = yield* SessionStore.SessionStore;
+          const revoked = yield* pairBearer;
+          yield* sessions.revoke(revoked.session.sessionId);
+          expect(yield* refusal(revoked.token)).toBe("ServerAuthInvalidCredentialError");
+
+          const traded = yield* pairBearer;
+          const successor = yield* sessions.verify((yield* trade(traded.token)).access_token);
+          yield* sessions.revoke(successor.sessionId);
+          expect(yield* refusal(traded.token)).toBe("ServerAuthInvalidCredentialError");
+          expect(yield* refusal(traded.token, otherKey.thumbprint)).toBe(
+            "ServerAuthInvalidCredentialError",
+          );
+
+          const expired = yield* pairBearer;
+          yield* TestClock.adjust("31 days");
+          expect(yield* refusal(expired.token)).toBe("ServerAuthInvalidCredentialError");
+        }).pipe(Effect.provide(layerRemote)),
+      );
+
+      it.effect("refuses bearers that no pairing link made", () =>
+        Effect.gen(function* () {
+          const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+          const cli = yield* serverAuth.issueSession({ label: "CLI" });
+          expect(yield* refusal(cli.token)).toBe("ServerAuthInvalidCredentialError");
+          const peer = yield* serverAuth.issueMcpClientSession({
+            label: "T3 Code · A",
+            access: "auto",
+            peerLink: true,
+            client: requestMetadata,
+          });
+          expect(yield* refusal(peer.token)).toBe("ServerAuthInvalidCredentialError");
+        }).pipe(Effect.provide(layerRemote)),
+      );
+    });
 
     it.effect("renews a peer link's session while it is used, and no other MCP client's", () =>
       Effect.gen(function* () {

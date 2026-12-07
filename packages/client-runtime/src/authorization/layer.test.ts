@@ -27,7 +27,7 @@ import {
   DpopConnectionCredential,
 } from "../connection/catalog.ts";
 import * as ConnectionCredentialStore from "../connection/credentialStore.ts";
-import { BearerConnectionTarget } from "../connection/model.ts";
+import { BearerConnectionTarget, ConnectionTransientError } from "../connection/model.ts";
 import * as ConnectionProfileStore from "../connection/profileStore.ts";
 import * as ConnectionResolver from "../connection/resolver.ts";
 
@@ -128,6 +128,7 @@ const makeHarness = Effect.fn("TestRemoteAuthorization.makeHarness")(function* (
   readonly beforePut?: Effect.Effect<void>;
   readonly clerkToken?: ClientCapabilities.CloudSession["Service"]["clerkToken"];
   readonly credentials?: ReadonlyArray<readonly [string, ConnectionCredential]>;
+  readonly layerCredentials?: Layer.Layer<ConnectionCredentialStore.ConnectionCredentialStore>;
 }) {
   const tokens = yield* Ref.make(
     new Map(
@@ -223,7 +224,7 @@ const makeHarness = Effect.fn("TestRemoteAuthorization.makeHarness")(function* (
           deviceId: Effect.succeedSome("device-1"),
         }),
         Layer.succeed(TokenStore.RemoteDpopAccessTokenStore, tokenStore),
-        ConnectionCredentialStore.layerMemory(input.credentials),
+        input.layerCredentials ?? ConnectionCredentialStore.layerMemory(input.credentials),
         Layer.succeed(
           ClientCapabilities.ClientPresentation,
           ClientCapabilities.ClientPresentation.of({
@@ -388,6 +389,133 @@ describe("RemoteEnvironmentAuthorization", () => {
       ]);
     }),
   );
+
+  describe("a saved bearer on a host that can trade it", () => {
+    const saved = new BearerConnectionCredential({ token: "saved-bearer" });
+    const descriptor = {
+      ...DESCRIPTOR,
+      capabilities: { ...DESCRIPTOR.capabilities, bearerSessionUpgrade: true },
+    };
+    const connect = Effect.gen(function* () {
+      const remote = yield* RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization;
+      return yield* remote.authorizeBearer({
+        expectedEnvironmentId: ENVIRONMENT_ID,
+        httpBaseUrl: ENDPOINT.httpBaseUrl,
+        wsBaseUrl: ENDPOINT.wsBaseUrl,
+        bearerToken: saved.token,
+        connectionMethod: "direct",
+        upgradeConnectionId: "direct-1",
+      });
+    });
+    const stored = ConnectionCredentialStore.ConnectionCredentialStore.pipe(
+      Effect.flatMap((credentials) => credentials.get("direct-1")),
+      Effect.map(Option.getOrThrow),
+    );
+    const lostResponse = () => Promise.reject(new TypeError("connection reset"));
+
+    it.effect("connects with the renewable token and saves it", () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness({
+          responses: [accessToken("renewable-token"), websocketTicket("dpop-ticket")],
+          descriptor,
+          credentials: [["direct-1", saved]],
+        });
+        yield* Effect.gen(function* () {
+          expect((yield* connect).httpAuthorization).toMatchObject({
+            _tag: "Dpop",
+            accessToken: "renewable-token",
+          });
+          expect(yield* stored).toMatchObject({
+            _tag: "DpopConnectionCredential",
+            accessToken: "renewable-token",
+          });
+        }).pipe(Effect.provide(harness.layer));
+      }),
+    );
+
+    it.effect("stays on the bearer when the host refuses the trade", () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness({
+          responses: [authInvalid(), websocketTicket("bearer-ticket")],
+          descriptor,
+          credentials: [["direct-1", saved]],
+        });
+        yield* Effect.gen(function* () {
+          expect((yield* connect).httpAuthorization).toMatchObject({ _tag: "Bearer" });
+          expect(yield* stored).toEqual(saved);
+        }).pipe(Effect.provide(harness.layer));
+      }),
+    );
+
+    it.effect("retries after a lost response instead of reporting a lost sign-in", () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness({
+          responses: [
+            lostResponse,
+            authInvalid(),
+            accessToken("renewable-token"),
+            websocketTicket("dpop-ticket"),
+          ],
+          descriptor,
+          credentials: [["direct-1", saved]],
+        });
+        yield* Effect.gen(function* () {
+          expect((yield* connect.pipe(Effect.flip))._tag).toBe("ConnectionTransientError");
+          expect(yield* stored).toEqual(saved);
+          expect((yield* connect).socketUrl).toContain("wsTicket=dpop-ticket");
+        }).pipe(Effect.provide(harness.layer));
+      }),
+    );
+
+    it.effect("blocks when the host refuses both the trade and the bearer", () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness({
+          responses: [authInvalid(), authInvalid()],
+          descriptor,
+          credentials: [["direct-1", saved]],
+        });
+        expect(yield* connect.pipe(Effect.flip, Effect.provide(harness.layer))).toMatchObject({
+          _tag: "ConnectionBlockedError",
+          reason: "authentication",
+          hop: "server",
+        });
+      }),
+    );
+
+    it.effect("connects when the renewable token cannot be saved", () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness({
+          responses: [accessToken("renewable-token"), websocketTicket("dpop-ticket")],
+          descriptor,
+          layerCredentials: Layer.succeed(ConnectionCredentialStore.ConnectionCredentialStore, {
+            get: () => Effect.succeedSome(saved),
+            put: () =>
+              Effect.fail(
+                new ConnectionTransientError({ reason: "network", detail: "Storage is full." }),
+              ),
+            remove: () => Effect.void,
+          }),
+        });
+        const authorized = yield* connect.pipe(Effect.provide(harness.layer));
+        expect(authorized.socketUrl).toContain("wsTicket=dpop-ticket");
+      }),
+    );
+
+    it.effect("sends no trade to a host that cannot take it", () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness({
+          responses: [websocketTicket("bearer-ticket")],
+          descriptor: {
+            ...DESCRIPTOR,
+            capabilities: { ...DESCRIPTOR.capabilities, accessTokenRenewal: true },
+          },
+          credentials: [["direct-1", saved]],
+        });
+        yield* connect.pipe(Effect.provide(harness.layer));
+        expect(requestsTo(harness, "/oauth/token")).toBe(0);
+      }),
+    );
+  });
 
   it.effect("renews another direct host while the first host is unresponsive", () =>
     Effect.gen(function* () {

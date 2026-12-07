@@ -420,13 +420,19 @@ export class SessionStore extends Context.Service<
       /** Keeps the session alive this long past each renewal; `ttl` then bounds only the token. */
       readonly renewalWindow?: Duration.Duration;
     }) => Effect.Effect<IssuedSession, SessionCredentialInternalError>;
-    /** Trades a renewable token, even an expired one, for a fresh token on the same session. */
+    /**
+     * Trades a renewable token, even an expired one, for a fresh token on the same session.
+     * A bearer of `upgradableBearerSubject` moves to a renewable session bound to the proof key,
+     * which ends the bearer's own. The same bearer and key keep answering for that session, so a
+     * client that lost the response or could not save it asks again.
+     */
     readonly renew: (
       token: string,
       input: {
         readonly proofKeyThumbprint: string;
         readonly ttl: Duration.Duration;
         readonly renewalWindow: Duration.Duration;
+        readonly upgradableBearerSubject?: string;
         readonly consumeProof: Effect.Effect<
           void,
           ServerAuthInvalidCredentialError | ServerAuthInternalError
@@ -629,6 +635,13 @@ const make = Effect.gen(function* () {
       type: "clientRemoved",
       sessionId,
     }).pipe(Effect.asVoid);
+
+  const forgetRevoked = (sessionId: AuthSessionId) =>
+    Ref.update(connectedSessionsRef, (current) => {
+      const next = new Map(current);
+      next.delete(sessionId);
+      return next;
+    }).pipe(Effect.andThen(emitRemoved(sessionId)));
 
   const loadActiveSession = Effect.fn("SessionStore.loadActiveSession")(function* (
     sessionId: AuthSessionId,
@@ -1003,6 +1016,28 @@ const make = Effect.gen(function* () {
       ),
   );
 
+  /** The renewable claims this token may be traded for with that key, if any. */
+  const renewableClaims = (
+    claims: SessionClaims,
+    input: { readonly proofKeyThumbprint: string; readonly upgradableBearerSubject?: string },
+  ): SessionClaims | undefined => {
+    if (claims.rnw === 1) return claims.jkt === input.proofKeyThumbprint ? claims : undefined;
+    return claims.method === "bearer-access-token" &&
+      claims.jkt === undefined &&
+      claims.plk === undefined &&
+      claims.rtc === undefined &&
+      claims.sub === input.upgradableBearerSubject
+      ? {
+          ...claims,
+          // One successor per key: a retry finds it, and another key cannot reach it.
+          sid: AuthSessionId.make(`${claims.sid}:${input.proofKeyThumbprint}`),
+          method: "dpop-access-token",
+          jkt: input.proofKeyThumbprint,
+          rnw: 1,
+        }
+      : undefined;
+  };
+
   const renew: SessionStore["Service"]["renew"] = Effect.fn("SessionStore.renew")(
     function* (token, input) {
       const [encodedPayload, signature] = token.split(".");
@@ -1012,20 +1047,25 @@ const make = Effect.gen(function* () {
       if (!(yield* signer.verify(encodedPayload, signature))) {
         return yield* new InvalidSessionTokenSignatureError({});
       }
-      const claims = yield* decodeSessionClaims(base64UrlDecodeUtf8(encodedPayload)).pipe(
+      const presented = yield* decodeSessionClaims(base64UrlDecodeUtf8(encodedPayload)).pipe(
         Effect.mapError((cause) => new InvalidSessionTokenPayloadError({ cause })),
       );
       // The token's own expiry is ignored here: the session row's expiry is the renewal window.
-      if (claims.rnw !== 1 || claims.jkt !== input.proofKeyThumbprint) {
-        return yield* new SessionTokenNotRenewableError({ sessionId: claims.sid });
+      const claims = renewableClaims(presented, input);
+      if (claims === undefined) {
+        return yield* new SessionTokenNotRenewableError({ sessionId: presented.sid });
       }
-      const row = yield* authSessions
-        .getById({ sessionId: claims.sid })
-        .pipe(
-          Effect.mapError(
-            (cause) => new SessionCredentialVerificationError({ sessionId: claims.sid, cause }),
-          ),
-        );
+      const readRow = (sessionId: AuthSessionId) =>
+        authSessions
+          .getById({ sessionId })
+          .pipe(
+            Effect.mapError(
+              (cause) => new SessionCredentialVerificationError({ sessionId, cause }),
+            ),
+          );
+      const renewing = yield* readRow(claims.sid);
+      const upgrades = Option.isNone(renewing) && claims.sid !== presented.sid;
+      const row = upgrades ? yield* readRow(presented.sid) : renewing;
       if (Option.isNone(row)) {
         return yield* new UnknownSessionTokenError({ sessionId: claims.sid });
       }
@@ -1045,12 +1085,42 @@ const make = Effect.gen(function* () {
       }
       yield* input.consumeProof;
       const expiresAt = DateTime.add(now, { milliseconds: Duration.toMillis(input.ttl) });
+      const sessionExpiresAt = DateTime.add(now, {
+        milliseconds: Duration.toMillis(input.renewalWindow),
+      });
+      if (upgrades) {
+        yield* authSessions
+          .createSuccessor({
+            predecessorId: presented.sid,
+            now,
+            session: {
+              sessionId: claims.sid,
+              subject: row.value.subject,
+              scopes: row.value.scopes,
+              method: claims.method,
+              client: row.value.client,
+              issuedAt: now,
+              expiresAt: sessionExpiresAt,
+              proofKeyThumbprint: input.proofKeyThumbprint,
+            },
+          })
+          .pipe(
+            Effect.mapError(
+              (cause) => new SessionCredentialIssueError({ sessionId: claims.sid, cause }),
+            ),
+            // Not created: revoked meanwhile, or upgraded by a request beside this one. The
+            // extend below tells them apart.
+            Effect.tap((created) => {
+              if (!created) return Effect.void;
+              latestSessionByProofKey.set(input.proofKeyThumbprint, claims.sid);
+              return forgetRevoked(presented.sid);
+            }),
+            // A client that hangs up must not leave the bearer's sockets open.
+            Effect.uninterruptible,
+          );
+      }
       const extended = yield* authSessions
-        .extend({
-          sessionId: claims.sid,
-          expiresAt: DateTime.add(now, { milliseconds: Duration.toMillis(input.renewalWindow) }),
-          now,
-        })
+        .extend({ sessionId: claims.sid, expiresAt: sessionExpiresAt, now })
         .pipe(
           Effect.mapError(
             (cause) => new SessionCredentialIssueError({ sessionId: claims.sid, cause }),
@@ -1228,14 +1298,7 @@ const make = Effect.gen(function* () {
           revokedAt,
         })
         .pipe(Effect.mapError((cause) => new SessionRevocationError({ sessionId, cause })));
-      if (revoked) {
-        yield* Ref.update(connectedSessionsRef, (current) => {
-          const next = new Map(current);
-          next.delete(sessionId);
-          return next;
-        });
-        yield* emitRemoved(sessionId);
-      }
+      if (revoked) yield* forgetRevoked(sessionId);
       return revoked;
     },
   );
