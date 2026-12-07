@@ -295,30 +295,37 @@ it("sits below the approval rows in the Needs you box", async () => {
   expect(approval.compareDocumentPosition(system) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 });
 
-it("gives way to the threads waiting on an answer when the box runs out of height", async () => {
-  const holds = Array.from({ length: 27 }, (_, index) => hold(`account-${index}`));
+const fakeRows = (names: ReadonlyArray<string>, height: number) =>
+  names.map((name) => (
+    <li key={name} role="none">
+      <div role="treeitem" aria-selected="false" style={{ height }}>
+        {name}
+      </div>
+    </li>
+  ));
+
+/** The box in the chat's details column, which caps it at 40% of the chat's height. */
+function renderShortBox(props: {
+  readonly height: number;
+  readonly answers?: ReadonlyArray<string>;
+  readonly finished?: ReadonlyArray<string>;
+  readonly holds: number;
+}) {
   const selection = selectOperatorBlockers({
     threads: [],
     manualSteps: null,
-    usageHolds: holds,
+    usageHolds: Array.from({ length: props.holds }, (_, index) => hold(`account-${index}`)),
     canRetryHold: () => true,
   });
-  const threads = ["First", "Second", "Third", "Fourth"];
-  // The chat's details column caps the box at 40% of the chat's height; this is a short window.
-  await using screen = await render(
-    <div style={{ display: "flex", flexDirection: "column", maxHeight: 330, width: 320 }}>
+  return render(
+    <div style={{ display: "flex", flexDirection: "column", maxHeight: props.height, width: 320 }}>
       <SidebarNeedsYouPanel
-        rows={threads.map((name) => (
-          <li key={name} role="none">
-            <div role="treeitem" aria-selected="false" style={{ height: 36 }}>
-              {name} thread
-            </div>
-          </li>
-        ))}
+        // An approval row: title line, request line and its buttons.
+        rows={fakeRows(props.answers ?? [], 56)}
         laterRows={[]}
         system={<SidebarNeedsYouSystemGroup selection={selection} onSignIn={() => {}} />}
         systemCount={selection.blockers.length}
-        finishedRows={[]}
+        finishedRows={fakeRows(props.finished ?? [], 29)}
         onSettleAllFinished={() => {}}
         whileAway={null}
         onCaughtUp={() => {}}
@@ -326,32 +333,67 @@ it("gives way to the threads waiting on an answer when the box runs out of heigh
     </div>,
     { router: "/" },
   );
-  const tree = screen
-    .getByRole("tree", { name: "Threads needing you" })
-    .element()
-    .getBoundingClientRect();
-  const shown = threads.filter((name) => {
-    const row = screen.getByText(`${name} thread`).element().getBoundingClientRect();
-    return row.top >= tree.top - 0.5 && row.bottom <= tree.bottom + 0.5;
+}
+
+const rect = (element: Element) => element.getBoundingClientRect();
+const whollyInside = (element: Element, container: Element) =>
+  rect(element).top >= rect(container).top - 0.5 &&
+  rect(element).bottom <= rect(container).bottom + 0.5;
+const box = () => document.querySelector("section")!;
+const systemRows = () => [...document.querySelectorAll("[data-system-row]")];
+const systemList = () => document.querySelector('[aria-label="Blocked by the system"]')!;
+
+it("keeps the threads waiting on an answer readable above many System items", async () => {
+  await using screen = await renderShortBox({
+    height: 330,
+    answers: ["First", "Second", "Third", "Fourth"],
+    holds: 27,
   });
-  // At least two whole rows stay readable, the first of them on top.
-  expect(shown.slice(0, 2)).toEqual(["First", "Second"]);
-  // The group keeps its heading and its batch action in view, and nothing spills out of the box.
-  const box = screen.container.querySelector("section")!.getBoundingClientRect();
-  const toggle = screen.getByRole("button", { name: /^System items/ });
-  const items = document.getElementById(toggle.element().getAttribute("aria-controls")!)!;
-  const retryAll = screen
-    .getByRole("button", { name: "Retry all 27 held accounts" })
-    .element()
-    .getBoundingClientRect();
-  expect(retryAll.bottom).toBeLessThanOrEqual(items.getBoundingClientRect().bottom);
-  expect(toggle.element().getBoundingClientRect().top).toBeGreaterThanOrEqual(tree.bottom);
-  expect(box.height).toBeLessThanOrEqual(330);
+  const tree = screen.getByRole("tree", { name: "Threads needing you" }).element();
+  expect(whollyInside(screen.getByText("First").element(), tree)).toBe(true);
+  // The next one starts in view, so the list reads as one to scroll.
+  expect(rect(screen.getByText("Second").element()).top).toBeLessThan(rect(tree).bottom);
+  // System items keeps its heading, batch action and one whole row, and nothing spills out.
+  const toggle = screen.getByRole("button", { name: /^System items/ }).element();
+  expect(rect(toggle).top).toBeGreaterThanOrEqual(rect(tree).bottom);
+  expect(
+    whollyInside(
+      screen.getByRole("button", { name: "Retry all 27 held accounts" }).element(),
+      box(),
+    ),
+  ).toBe(true);
+  expect(whollyInside(systemRows()[0]!, systemList())).toBe(true);
+  expect(box().scrollHeight).toBeLessThanOrEqual(box().clientHeight + 0.5);
   // Collapsed, the group still shows its heading in full.
-  await toggle.click();
-  const group = screen
-    .getByRole("group", { name: "System items" })
-    .element()
-    .getBoundingClientRect();
-  expect(toggle.element().getBoundingClientRect().bottom).toBeLessThanOrEqual(group.bottom);
+  await screen.getByRole("button", { name: /^System items/ }).click();
+  expect(whollyInside(toggle, box())).toBe(true);
+  expect(box().scrollHeight).toBeLessThanOrEqual(box().clientHeight + 0.5);
+});
+
+it("in a very short box keeps a thread's title and one whole system row, scrolling the rest", async () => {
+  await using screen = await renderShortBox({
+    height: 250,
+    answers: ["First", "Second"],
+    holds: 3,
+  });
+  const tree = screen.getByRole("tree", { name: "Threads needing you" }).element();
+  // The first approval's title line (its top 32px) stays in view.
+  expect(rect(tree).height).toBeGreaterThanOrEqual(32);
+  expect(rect(screen.getByText("First").element()).top).toBeGreaterThanOrEqual(
+    rect(tree).top - 0.5,
+  );
+  expect(whollyInside(systemRows()[0]!, systemList())).toBe(true);
+  expect(box().scrollHeight).toBeLessThanOrEqual(box().clientHeight + 0.5);
+});
+
+it("without threads waiting on an answer, finished threads give way to System items", async () => {
+  await using screen = await renderShortBox({
+    height: 330,
+    finished: Array.from({ length: 30 }, (_, index) => `Finished ${index}`),
+    holds: 3,
+  });
+  await expect.element(screen.getByText("Finished 0")).toBeInTheDocument();
+  expect(systemRows()).toHaveLength(3);
+  for (const row of systemRows()) expect(whollyInside(row, systemList())).toBe(true);
+  expect(box().scrollHeight).toBeLessThanOrEqual(box().clientHeight + 0.5);
 });

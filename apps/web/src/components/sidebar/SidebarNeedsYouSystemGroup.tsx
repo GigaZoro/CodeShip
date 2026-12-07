@@ -221,11 +221,13 @@ export function SidebarNeedsYouSystemGroup(props: {
     const rows = root.querySelectorAll<HTMLElement>("[data-system-row]");
     const target = rows[Math.min(index, rows.length - 1)]?.querySelector<HTMLElement>("button, a");
     // The last blocker took the whole group with it, so the box's own first row is next.
-    (
+    const next =
       target ??
       root.querySelector<HTMLElement>("[data-system-toggle]") ??
-      root.closest("section")?.querySelector<HTMLElement>("[data-sidebar-row]")
-    )?.focus({ preventScroll: true });
+      root.closest("section")?.querySelector<HTMLElement>("[data-sidebar-row]");
+    // The rows scroll in a short box, so the next one may sit out of view.
+    next?.scrollIntoView({ block: "nearest" });
+    next?.focus({ preventScroll: true });
   }, [rowKeys]);
 
   // Stays mounted while empty, so the effect above can still move focus when the last row goes.
@@ -279,17 +281,15 @@ export function SidebarNeedsYouSystemGroup(props: {
       role="group"
       aria-label={t("System items")}
       data-testid="sidebar-needs-you-system"
-      // When the box runs out of height this group gives way first, down to its heading and one
-      // row (border, pt-1, h-7 heading, min-h-9 row), so the threads waiting on an answer stay in view.
-      className={cn(
-        "mt-1 flex shrink-[100] flex-col border-t border-border/60 pt-1",
-        open && "min-h-[calc(--spacing(17)+1px)]",
-      )}
+      // Its parts size as the box's own rows: the heading and batch actions keep their height and
+      // only the blocker list gives way, down to one whole row, when the box runs short.
+      className="contents"
       onFocus={(event) => {
         const row = (event.target as HTMLElement).closest<HTMLElement>("[data-system-row]");
         focusedRow.current = row ? Number(row.dataset.systemRow) : null;
       }}
     >
+      <div aria-hidden className="mt-1 shrink-0 border-t border-border/60 pt-1" />
       <button
         type="button"
         data-system-toggle=""
@@ -302,17 +302,16 @@ export function SidebarNeedsYouSystemGroup(props: {
         <span className="min-w-0 flex-1 truncate text-left">{t("System items")}</span>
         <span className="tabular-nums">{blockers.length}</span>
       </button>
-      <div
-        id={listId}
-        hidden={!open}
-        className="flex max-h-72 min-h-0 flex-col overflow-y-auto overscroll-contain"
-      >
+      <div id={listId} hidden={!open} className="contents">
         {batches.length > 0 ? (
           <div className="flex shrink-0 flex-wrap gap-1.5 px-2 pb-1">
             {batches.map(batchAction)}
           </div>
         ) : null}
-        <ul aria-label={t("Blocked by the system")} className="flex shrink-0 flex-col gap-px">
+        <ul
+          aria-label={t("Blocked by the system")}
+          className="flex max-h-72 min-h-11 shrink-[100] flex-col gap-px overflow-y-auto overscroll-contain"
+        >
           {shown.map((blocker, index) => (
             <BlockerRow
               key={blocker.key}

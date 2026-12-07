@@ -60,7 +60,13 @@ export function SidebarNeedsYouPanel(props: {
           ref={attachTriageTree}
           role="tree"
           aria-label={t("Threads needing you")}
-          className="flex min-h-7 flex-col gap-px overflow-y-auto overscroll-contain"
+          // When the box runs short, the System items list (shrink 100) gives way before threads that
+          // wait on an answer, which keep at least their first title line; finished threads give way
+          // before it. Factors stay at 1 or more: a sum below 1 shrinks only that share of the overflow.
+          className={cn(
+            "flex flex-col gap-px overflow-y-auto overscroll-contain",
+            props.rows.length > 0 ? "min-h-8" : "min-h-7 shrink-[10000]",
+          )}
         >
           {props.rows}
           {props.laterRows.length > 0 ? (
