@@ -13,12 +13,12 @@ export const makeClaudeLaunchJournal = Effect.gen(function* () {
   const openedAtMs = yield* Clock.currentTimeMillis;
   // Claude processes end with the server, so a launch still open belongs to an earlier one.
   yield* sql`UPDATE claude_launches SET ended_at_ms = ${openedAtMs} WHERE ended_at_ms IS NULL`;
-  yield* sql`DELETE FROM claude_launches WHERE ended_at_ms < ${openedAtMs - RETENTION_MS}`;
   return {
     start: Effect.fn("ClaudeLaunchJournal.start")(function* (
       launch: Omit<ClaudeLaunch, "startedAtMs" | "endedAtMs">,
     ) {
       const now = yield* Clock.currentTimeMillis;
+      yield* sql`DELETE FROM claude_launches WHERE ended_at_ms < ${now - RETENTION_MS}`;
       const rows = yield* sql<{ id: number }>`INSERT INTO claude_launches
         (session_id, instance_id, linked_plan_instance_id, history_dir, started_at_ms)
         VALUES (${launch.sessionId}, ${launch.instanceId}, ${launch.linkedPlanInstanceId},

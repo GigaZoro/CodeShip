@@ -1,7 +1,6 @@
 import { assert, it } from "@effect/vitest";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
-import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
@@ -9,7 +8,6 @@ import { makeClaudeLaunchJournal } from "./claudeLaunchJournal.ts";
 
 it.effect("records each session of a launch and closes what an earlier server left open", () =>
   Effect.gen(function* () {
-    const sql = yield* SqlClient.SqlClient;
     const account = { instanceId: "api", linkedPlanInstanceId: "plan", historyDir: "/history" };
     yield* TestClock.setTime(1_000);
     const first = yield* makeClaudeLaunchJournal;
@@ -34,9 +32,10 @@ it.effect("records each session of a launch and closes what an earlier server le
     );
 
     yield* TestClock.setTime(3_500 + Duration.toMillis(Duration.days(70)));
-    yield* makeClaudeLaunchJournal;
-    assert.deepStrictEqual(yield* sql`SELECT session_id FROM claude_launches`, [
-      { session_id: "left-open" },
-    ]);
+    yield* second.start({ ...account, sessionId: "new" });
+    assert.deepStrictEqual(
+      (yield* second.read).map((launch) => launch.sessionId),
+      ["left-open", "new"],
+    );
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );

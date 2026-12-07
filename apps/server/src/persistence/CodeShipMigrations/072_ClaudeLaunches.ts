@@ -21,7 +21,7 @@ export default Effect.gen(function* () {
     INSERT INTO claude_launches
       (session_id, instance_id, linked_plan_instance_id, history_dir, started_at_ms)
     SELECT '', instance_id, linked_plan_instance_id, '',
-      CAST(strftime('%s', cycle_start) AS INTEGER) * 1000
+      COALESCE(CAST(strftime('%s', cycle_start) AS INTEGER) * 1000, 0)
     FROM api_credit_balances AS balance
     WHERE EXISTS (
       SELECT 1 FROM orchestration_v2_projection_run_attempts AS attempt

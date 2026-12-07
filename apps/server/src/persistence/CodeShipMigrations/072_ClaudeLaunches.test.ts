@@ -11,13 +11,14 @@ it.effect("counts an API credit account that ran this cycle as running since the
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     yield* runMigrations({ toCodeShipMigrationInclusive: 71 });
-    for (const id of ["ran", "session", "earlier", "unused"])
+    for (const id of ["bad-cycle", "ran", "session", "earlier", "unused"])
       yield* sql`INSERT INTO api_credit_balances
         (instance_id, linked_plan_instance_id, grant_usd, cycle_anchor, cycle_start, cycle_end,
           balance_state, checked_at, metering_started_at)
-        VALUES (${id}, ${`plan_${id}`}, 200, '', ${CYCLE_START}, '2026-12-26T00:00:00.000Z',
+        VALUES (${id}, ${`plan_${id}`}, 200, '', ${id === "bad-cycle" ? "" : CYCLE_START}, '2026-12-26T00:00:00.000Z',
           'available', '', '')`;
     for (const [id, payload] of [
+      ["bad-cycle", '{"startedAt":"2026-12-01T00:00:00.000Z"}'],
       ["ran", '{"startedAt":"2026-12-01T00:00:00.000Z"}'],
       ["earlier", '{"startedAt":"2026-11-01T00:00:00.000Z"}'],
       ["unused", "{broken"],
@@ -35,11 +36,11 @@ it.effect("counts an API credit account that ran this cycle as running since the
     assert.deepStrictEqual(
       yield* sql`SELECT session_id, instance_id, linked_plan_instance_id, started_at_ms, ended_at_ms
         FROM claude_launches ORDER BY instance_id`,
-      ["ran", "session"].map((id) => ({
+      ["bad-cycle", "ran", "session"].map((id) => ({
         session_id: "",
         instance_id: id,
         linked_plan_instance_id: `plan_${id}`,
-        started_at_ms: Date.parse(CYCLE_START),
+        started_at_ms: id === "bad-cycle" ? 0 : Date.parse(CYCLE_START),
         ended_at_ms: null,
       })),
     );

@@ -4086,6 +4086,7 @@ describe("UsageService", () => {
         readonly write: (name: string, text: string) => Effect.Effect<void>;
         readonly meter: ApiCreditBalance.ApiCreditBalance["Service"]["meter"];
       }) => Effect.Effect<A, E, SqlClient.SqlClient>,
+      homes: Readonly<Record<string, string>> = {},
     ) =>
       Effect.gen(function* () {
         const { home } = yield* setup;
@@ -4129,12 +4130,20 @@ describe("UsageService", () => {
               prefix: "usage-api-shared",
               home,
               settings: {
-                providerInstances: {
-                  [ProviderInstanceId.make("plan_a")]: { driver, config: {} },
-                  [ProviderInstanceId.make("plan_b")]: { driver, config: {} },
-                  [apiA]: { driver, config: { billingKind: "payPerUse" } },
-                  [apiB]: { driver, config: { billingKind: "payPerUse" } },
-                },
+                providerInstances: Object.fromEntries(
+                  ["plan_a", "plan_b", apiA, apiB, ...Object.keys(homes)].map((id) => [
+                    id,
+                    {
+                      driver,
+                      config: {
+                        ...(id.startsWith("api_") ? { billingKind: "payPerUse" } : {}),
+                        ...(homes[id] === undefined
+                          ? {}
+                          : { homePath: NodePath.join(home, homes[id]) }),
+                      },
+                    },
+                  ]),
+                ),
                 usagePriceOverrides: {
                   "example-model": { inputCostPerMillionTokens: 1, outputCostPerMillionTokens: 1 },
                 },
@@ -4214,6 +4223,8 @@ describe("UsageService", () => {
           yield* write(
             "moved.jsonl",
             message(1, 100, "moved", 90) +
+              // The plan's last turn, seconds before the move.
+              message(5, 100, "moved", 80.25) +
               message(2, 2, "moved", 70) +
               // Written after the paid process ended, before another account took over.
               message(3, 1, "moved", 55) +
@@ -4254,6 +4265,64 @@ describe("UsageService", () => {
             [4, false],
             [0, false],
           ]);
+        }),
+      ),
+    );
+
+    it.live("unexplained usage in the default folder counts once no plan account uses it", () =>
+      withAccounts(
+        ({ write, meter }) =>
+          Effect.gen(function* () {
+            yield* write("stray.jsonl", message(1, 9.5, "stray", 50));
+            assert.deepStrictEqual(spent(yield* meter), [
+              [9.5, true],
+              [9.5, true],
+            ]);
+          }),
+        { claudeAgent: "plans", plan_a: "plans", plan_b: "plans" },
+      ),
+    );
+
+    it.live("an API account without a grant row does not make its folder a plan folder", () =>
+      withAccounts(
+        ({ home, meter }) =>
+          Effect.gen(function* () {
+            const own = NodePath.join(home, "own", "projects");
+            yield* Effect.promise(async () => {
+              await NodeFSP.mkdir(own, { recursive: true });
+              await NodeFSP.writeFile(
+                NodePath.join(own, "stray.jsonl"),
+                message(1, 9.5, "stray", 50),
+              );
+            });
+            assert.deepStrictEqual(spent(yield* meter), [
+              [9.5, true],
+              [0, false],
+            ]);
+          }),
+        { [apiA]: "own", api_unmetered: "own" },
+      ),
+    );
+
+    it.live("a folder an API account ran in stops it once gone, whatever path was recorded", () =>
+      withAccounts(({ home, meter }) =>
+        Effect.gen(function* () {
+          const real = NodePath.join(home, "real");
+          const linked = NodePath.join(home, "linked");
+          yield* Effect.promise(async () => {
+            await NodeFSP.mkdir(NodePath.join(real, "projects"), { recursive: true });
+            await NodeFSP.symlink(real, linked, "junction");
+          });
+          yield* launch(apiA, "a", 60, 30, NodePath.join(linked, "projects"));
+          assert.deepStrictEqual(spent(yield* meter), [
+            [0, false],
+            [0, false],
+          ]);
+          yield* Effect.promise(() => NodeFSP.rm(real, { recursive: true }));
+          assert.deepStrictEqual(
+            spent(yield* meter).map(([, stopped]) => stopped),
+            [true, false],
+          );
         }),
       ),
     );
