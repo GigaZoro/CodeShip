@@ -17,7 +17,7 @@ if [ ! -e node_modules/.bin/vp ]; then
 fi
 PATH="$PWD/node_modules/.bin:$PATH"
 vp staged || exit 1
-# The tool list is the agent-context budget's biggest part; catch growth and repeated text here, not at push.
-if git diff --cached --name-only | grep -Eq '^(packages/contracts/src/.*Mcp.*\.ts|apps/server/src/mcp/)'; then
+# These files are the text the agent-context budget measures; catch growth and repeated text here, not at push.
+if git diff --cached --name-only | grep -Eq '^(AGENTS\.md$|packages/contracts/src/.*Mcp.*\.ts|apps/server/src/mcp/|(packages/provider-core/src/server|apps/server/src/provider)/[A-Za-z]*Instructions\.ts$)'; then
   vp test run apps/server/src/provider/AgentContextBudget.test.ts || exit 1
 fi
