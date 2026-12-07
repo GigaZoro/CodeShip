@@ -924,6 +924,41 @@ it.layer(layerTest)("Git worktree creation", (it) => {
   const isWorktreeAdd = (args: ReadonlyArray<string>) =>
     args.includes("worktree") && args.includes("add");
 
+  it.effect.each(["its own checkout", "the main checkout"])(
+    "keeps the checkout on its branch when a rename run from %s stops after moving the ref",
+    (from) =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTmpDir();
+        const { initialBranch } = yield* initRepoWithCommit(cwd);
+        const commit = yield* git(cwd, ["rev-parse", "HEAD"]);
+        const checkout = (yield* Path.Path).join(yield* makeTmpDir("git-worktrees-"), "task");
+        yield* git(cwd, ["worktree", "add", "-b", "t3/aaaa1111", checkout]);
+        const gitDriver = yield* GitVcsDriver.GitVcsDriver;
+        // Git moves the ref, then points each checkout at the new name. A timeout can land between.
+        const { driver } = yield* raceOnce(
+          (args) => args.includes("branch") && args.includes("-m"),
+          "",
+          git(cwd, ["update-ref", "refs/heads/feat/search", commit]).pipe(
+            Effect.andThen(git(cwd, ["update-ref", "-d", "refs/heads/t3/aaaa1111"])),
+            Effect.provideService(GitVcsDriver.GitVcsDriver, gitDriver),
+            Effect.orDie,
+            Effect.asVoid,
+          ),
+        );
+
+        const renamed = yield* driver.renameBranch({
+          cwd: from === "its own checkout" ? checkout : cwd,
+          oldBranch: "t3/aaaa1111",
+          newBranch: "feat/search",
+        });
+
+        assert.equal(renamed.branch, "feat/search");
+        assert.equal(yield* git(checkout, ["symbolic-ref", "HEAD"]), "refs/heads/feat/search");
+        assert.equal(yield* git(checkout, ["status", "--porcelain"]), "");
+        assert.equal(yield* git(cwd, ["branch", "--show-current"]), initialBranch);
+      }),
+  );
+
   it.effect.each([
     ".git/worktrees/sibling/commondir",
     "/Users/alice/My Repo/.git/worktrees/sibling with space/commondir",

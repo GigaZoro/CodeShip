@@ -8613,6 +8613,37 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     );
   });
 
+  // Git moves the ref before it points the branch's checkout at the new name. Left on the old
+  // name, that checkout shows every file as added and its next commit has no parent.
+  const finishCheckoutRename = Effect.fn("finishCheckoutRename")(function* (
+    cwd: string,
+    oldBranch: string,
+    newBranch: string,
+  ) {
+    const listing = yield* executeWorktreeList("GitVcsDriver.renameBranch.checkouts", cwd, [], {
+      timeoutMs: 30_000,
+      maxOutputBytes: 16 * 1024 * 1024,
+    });
+    const checkout = parseWorktreeBranchPaths(listing.stdout).get(oldBranch);
+    if (checkout === undefined) return;
+    const newRef = `refs/heads/${newBranch}`;
+    yield* executeGit(
+      "GitVcsDriver.renameBranch.head",
+      checkout,
+      [
+        "symbolic-ref",
+        "-m",
+        `Branch: renamed refs/heads/${oldBranch} to ${newRef}`,
+        "HEAD",
+        newRef,
+      ],
+      {
+        timeoutMs: 30_000,
+        fallbackErrorDetail: "the branch was renamed but its checkout could not follow",
+      },
+    );
+  });
+
   const renameBranch: GitVcsDriver.GitVcsDriver["Service"]["renameBranch"] = Effect.fn(
     "renameBranch",
   )(function* (input) {
@@ -8637,7 +8668,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             fallbackErrorDetail: "git branch rename failed",
           },
         ).pipe(
-          // Git exits non-zero after moving the ref when it cannot rewrite the locked config.
+          // Git can fail after moving the ref: it cannot rewrite the locked config, or it ran out
+          // of time.
           Effect.catch((error) =>
             Effect.all(
               [branchExists(input.cwd, input.oldBranch), branchExists(input.cwd, targetBranch)],
@@ -8648,6 +8680,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
                 !oldExists && newExists
                   ? Effect.logWarning(
                       "GitVcsDriver.renameBranch: renamed the branch but could not move its config entries",
+                    ).pipe(
+                      Effect.andThen(
+                        finishCheckoutRename(input.cwd, input.oldBranch, targetBranch),
+                      ),
                     )
                   : Effect.fail(error),
               ),
