@@ -309,7 +309,24 @@ describe("Antigravity process environment", () => {
       const path = yield* Path.Path;
       const root = path.join(yield* fs.makeTempDirectoryScoped(), "profile");
       const id = ProviderInstanceId.make("save-test");
-      const profiles = yield* makeAntigravityLoginProfiles(root, id);
+      // Injected, since Windows retries a rename the OS refuses and the test clock never moves.
+      const selectorFaults = FileSystem.FileSystem.of({
+        ...fs,
+        rename: (from, to) =>
+          path.basename(to) === "active-login"
+            ? Effect.fail(
+                PlatformError.systemError({
+                  _tag: "Unknown",
+                  module: "FileSystem",
+                  method: "rename",
+                  pathOrDescriptor: to,
+                }),
+              )
+            : fs.rename(from, to),
+      });
+      const profiles = yield* makeAntigravityLoginProfiles(root, id).pipe(
+        Effect.provideService(FileSystem.FileSystem, selectorFaults),
+      );
       const elsewhere = yield* profiles.stage("00000000-0000-4000-8000-000000000005");
       yield* fs.writeFileString(path.join(elsewhere.home, "antigravity-acp", "renamed"), "secret");
       const missing = yield* elsewhere.persist.pipe(Effect.flip);
@@ -325,10 +342,6 @@ describe("Antigravity process environment", () => {
         path.join(unwritable.home, "antigravity-acp", "antigravity-oauth-token"),
         "new",
       );
-      // A folder in the selector's place makes its atomic rename fail.
-      yield* fs.makeDirectory(path.join(path.dirname(unwritable.home), "active-login", "x"), {
-        recursive: true,
-      });
       const failed = yield* unwritable.persist.pipe(Effect.flip);
       expect(failed.detail).toBe(
         "Could not save the Antigravity sign-in. Check free disk space and folder permissions, then try again.",
