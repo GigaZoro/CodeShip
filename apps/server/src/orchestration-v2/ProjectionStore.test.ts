@@ -2513,7 +2513,7 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
         activeAttemptId: null,
         status,
         requestedAt: now,
-        startedAt: status === "queued" ? null : now,
+        startedAt: status === "queued" || status === "cancelled" ? null : now,
         completedAt: status === "completed" ? now : null,
         checkpointId: null,
         contextHandoffId: null,
@@ -2820,6 +2820,9 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
   yield* addRun("limit:queued", 2, "queued");
   // A queued message changes no file, so the worktree's last check stays valid.
   assert.equal(yield* revisionOf("limit:queued"), beforeMessage);
+  const beforeCancelled = yield* revisionOf("limit:no-queue");
+  yield* addRun("limit:no-queue", 2, "cancelled");
+  assert.equal(yield* revisionOf("limit:no-queue"), beforeCancelled);
   yield* addRun("limit:other-account", 2, "queued", ProviderInstanceId.make("codex_other"));
   yield* addRun("limit:recovered", 2, "running");
   yield* addRun("limit:recovered", 3, "queued");

@@ -2287,6 +2287,65 @@ describe("RepoConcurrencyAdmission landing units", () => {
       }),
   );
 
+  it.effect.each(
+    (["shadow", "enforce"] as const).flatMap((mode) => [
+      // Another child fills the unit while it starts: a woken one, or a delegated one.
+      { mode, limit: 2, running: 2, idle: 0, first: "wake" as const },
+      { mode, limit: 1, running: 1, idle: 1, first: "delegate" as const },
+      { mode, limit: 2, running: 0, idle: 2, first: "wake" as const },
+    ]),
+  )("a child without a slot joins its unit only behind those still starting: %o", (scenario) =>
+    Effect.gen(function* () {
+      const { mode, limit, running, idle, first } = scenario;
+      const fixture = makeUnitFixture();
+      const landed = new Set<ThreadId>();
+      const worktrees: Array<ReturnType<typeof idleHolders>[number]> = [];
+      const idleThread = (name: string) => {
+        const [worktree] = idleHolders(fixture, [name]);
+        worktrees.push(worktree!);
+        return worktree!.threadId;
+      };
+      const head = running === 0 ? idleThread("head") : fixture.addThread("head");
+      if (running > 0) fixture.startTurn(head);
+      const child = (name: string) =>
+        fixture.addThread(name, { id: head, relationship: "subagent" });
+      const idleChild = (name: string) => {
+        const threadId = child(name);
+        const thread = fixture.threads.get(threadId)!;
+        fixture.threads.set(threadId, { ...thread, worktreePath: `/worktrees/${name}` });
+        worktrees.push({
+          threadId,
+          projectId: TARGET_PROJECT_ID,
+          revision: "initial",
+          wakeReason: null,
+        });
+        return threadId;
+      };
+      for (let index = 0; index < running; index++) fixture.startTurn(child(`running-${index}`));
+      for (let index = 0; index < idle; index++) idleChild(`idle-${index}`);
+      if (limit === 2) idleThread("other");
+      const clean = ["clean-1", "clean-2"].map(idleChild);
+      for (const threadId of clean) landed.add(threadId);
+      const layer = makeAdmissionLayer({ ...fixture, worktrees, options: { limit } }).pipe(
+        Layer.provide(gateSettings(mode, limit)),
+        Layer.provide(layerUnlandedWork(landed)),
+      );
+      yield* Effect.gen(function* () {
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        const wake = { projectId: TARGET_PROJECT_ID, wakeThreadId: clean[1]! };
+        const starting = yield* admission.withReservation(
+          first === "wake"
+            ? { projectId: TARGET_PROJECT_ID, wakeThreadId: clean[0]! }
+            : { projectId: TARGET_PROJECT_ID, delegatingThreadId: head },
+          () => admission.withReservation(wake, () => Effect.void),
+        );
+        assert.isTrue(starting.admitted);
+        if (starting.admitted) assert.isFalse(starting.value.admitted);
+        assert.isTrue((yield* admission.check(wake)).allowed);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
   it.effect("wakes a chat without a slot only when the full count has room", () =>
     Effect.gen(function* () {
       const fixture = makeUnitFixture();

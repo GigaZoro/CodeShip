@@ -292,7 +292,10 @@ export const idleHolderSlots = (holders: ReadonlyArray<SlotHolder>): number =>
 export interface LocalCapacityWithUnits {
   readonly wakeDrainsBuffer: boolean;
   readonly capacity: OrchestratorMcpMachineCapacity;
-  /** Each counted landing unit on this machine by its landing chat, with its counted children; kept off the wire. */
+  /**
+   * Each counted landing unit on this machine by its landing chat, with its counted children and
+   * without `wakeThreadId`; kept off the wire.
+   */
   readonly unitChildrenByHead: ReadonlyMap<ThreadId, number>;
   /** `unitChildrenByHead` with only the units and children that have something running. */
   readonly runningUnitChildrenByHead: ReadonlyMap<ThreadId, number>;
@@ -300,11 +303,10 @@ export interface LocalCapacityWithUnits {
   readonly wakeUnitHead: ThreadId | undefined;
   /** Repository slots waking `wakeThreadId` adds; 0 when no thread is being woken. */
   readonly wakeSlots: number;
-  /**
-   * Set when waking `wakeThreadId` takes no slot the full count lacks, because it or its landing
-   * unit already holds one: the slots the wake adds to the running ones.
-   */
+  /** The slots waking `wakeThreadId` adds to the running ones; unset when no thread is woken. */
   readonly wakeRunningSlots: number | undefined;
+  /** Whether `wakeThreadId` itself keeps a slot while idle. */
+  readonly wakeHoldsSlot: boolean;
   /** This machine's occupied seats that only idle threads keep, `wakeThreadId` left out. */
   readonly idleSeats: number;
 }
@@ -383,6 +385,7 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
           runningUnitChildrenByHead,
           wakeSlots: deps.wakeThreadId === undefined ? 0 : 1,
           wakeRunningSlots: undefined,
+          wakeHoldsSlot: false,
           idleSeats: 0,
         };
       }
@@ -454,6 +457,7 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
       if (deps.wakeThreadId !== undefined) countedThreadIds.add(deps.wakeThreadId);
       let wakeSlots = 0;
       let wakeRunningSlots: number | undefined;
+      let wakeHoldsSlot = false;
       let wakeUnitHead: ThreadId | undefined;
       let idleSeats = 0;
 
@@ -569,7 +573,7 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
           const unit = head ?? threadId;
           const children = (units.get(unit) ?? 0) + (head === null ? 0 : 1);
           units.set(unit, children);
-          unitChildrenByHead.set(unit, children);
+          if (threadId !== deps.wakeThreadId) unitChildrenByHead.set(unit, children);
         };
         const woken = implementationThreads.find(
           (entry) => entry !== null && entry.threadId === deps.wakeThreadId,
@@ -609,17 +613,15 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
             landingUnitSlots(unitsByProject.get(woken.thread.projectId) ?? new Map()) -
             (implementationCountByProject.get(woken.thread.projectId) ?? 0);
           // An unanswered worktree check keeps a slot counted but does not prove this thread has one.
-          const holdsSlot =
+          wakeHoldsSlot =
             woken.reason !== null && woken.reason !== RepoWorktreeCapacity.CHECK_PENDING;
-          if (holdsSlot || wakeSlots === 0) {
-            const running = runningHolders(holdersByProject.get(woken.thread.projectId) ?? []);
-            const started = {
-              threadId: woken.threadId,
-              reason: "active turn",
-              ...(woken.head === null ? {} : { landingUnitHead: woken.head }),
-            };
-            wakeRunningSlots = holderSlots([...running, started]) - holderSlots(running);
-          }
+          const running = runningHolders(holdersByProject.get(woken.thread.projectId) ?? []);
+          const started = {
+            threadId: woken.threadId,
+            reason: "active turn",
+            ...(woken.head === null ? {} : { landingUnitHead: woken.head }),
+          };
+          wakeRunningSlots = holderSlots([...running, started]) - holderSlots(running);
         }
 
         for (const [projectId, count] of implementationCountByProject) {
@@ -649,6 +651,7 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
         wakeUnitHead,
         wakeSlots,
         wakeRunningSlots,
+        wakeHoldsSlot,
         idleSeats,
       };
     });
@@ -696,6 +699,7 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
       wakeUnitHead: projectionCounts.wakeUnitHead,
       wakeSlots: projectionCounts.wakeSlots,
       wakeRunningSlots: projectionCounts.wakeRunningSlots,
+      wakeHoldsSlot: projectionCounts.wakeHoldsSlot,
       idleSeats: projectionCounts.idleSeats,
     };
   },
