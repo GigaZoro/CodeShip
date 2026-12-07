@@ -3001,3 +3001,81 @@ it.effect("resolves a later Auto message to a manual pin made after the last run
     expect(dispatched.at(-1)).toMatchObject({ modelSelection: { instanceId, model: "test" } });
   }).pipe(Effect.provide(layer));
 });
+
+it.effect(
+  "sendToThread still rejects a manual continuation whose notification item is missing",
+  () => {
+    const projectId = ProjectId.make("project:thread-management:missing-continuation-item");
+    const threadId = ThreadId.make("thread:thread-management:missing-continuation-item");
+    const stoppedRunId = RunId.make("run:thread-management:missing-continuation-item:1");
+    const resumedRunId = RunId.make("run:thread-management:missing-continuation-item:2");
+    const messageId = MessageId.make("message:thread-management:missing-continuation-item");
+    const layerTest = ThreadManagementService.layer.pipe(
+      Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
+      Layer.provide(
+        Layer.mock(Orchestrator.OrchestratorV2)({
+          getThreadRecords: () =>
+            Effect.succeed({
+              thread: {
+                id: threadId,
+                projectId,
+                deletedAt: null,
+                archivedAt: null,
+                modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5" },
+              },
+              runs: [
+                { id: stoppedRunId, ordinal: 1, status: "failed" },
+                { id: resumedRunId, ordinal: 2, status: "starting" },
+              ],
+              messages: [{ id: messageId, runId: resumedRunId, role: "user" }],
+              turnItems: [],
+            } as unknown as OrchestrationV2ThreadProjection),
+          dispatch: () =>
+            Effect.succeed({
+              sequence: 2,
+              storedEvents: [
+                {
+                  sequence: 1,
+                  event: {
+                    type: "run.created",
+                    threadId,
+                    payload: { id: resumedRunId, status: "starting" },
+                  },
+                },
+                {
+                  sequence: 2,
+                  event: {
+                    type: "message.updated",
+                    threadId,
+                    runId: resumedRunId,
+                    payload: { id: messageId, runId: resumedRunId },
+                  },
+                },
+              ],
+            } as never),
+        }),
+      ),
+      Layer.provide(ServerSettings.layerTest()),
+      Layer.provideMerge(layerReceiptsTest),
+    );
+
+    return Effect.gen(function* () {
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const error = yield* Effect.flip(
+        threads.sendToThread({
+          projectId,
+          threadId,
+          commandId: CommandId.make("command:thread-management:missing-continuation-item"),
+          messageId,
+          text: "Resume",
+          attachments: [],
+          mode: "auto",
+          manualContinuationOfRunId: stoppedRunId,
+          createdBy: "agent",
+          creationSource: "mcp",
+        }),
+      );
+      expect(error._tag).toBe("ThreadManagementDurableRunProjectionError");
+    }).pipe(Effect.provide(layerTest));
+  },
+);

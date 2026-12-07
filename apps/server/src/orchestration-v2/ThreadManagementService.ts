@@ -1856,7 +1856,10 @@ const make = Effect.gen(function* () {
     });
     const projection = yield* getProjectThreadRecords(input, ["runs", "messages", "turnItems"], {
       messageIds: [input.messageId],
-      turnItemTypes: ["user_message"],
+      turnItemTypes:
+        input.manualContinuationOfRunId === undefined
+          ? ["user_message"]
+          : ["user_message", "notification"],
     });
     const message = projection.messages.find((candidate) => candidate.id === input.messageId);
     const acceptedMessage = dispatched.storedEvents.find(
@@ -1884,6 +1887,16 @@ const make = Effect.gen(function* () {
         ): candidate is Extract<OrchestrationV2TurnItem, { readonly type: "user_message" }> =>
           candidate.type === "user_message" && candidate.messageId === input.messageId,
       ) ?? null;
+    // Manual continuations project a notification item ("Resumed thread") instead of a user_message.
+    const continuationTurnItemId =
+      input.manualContinuationOfRunId === undefined
+        ? null
+        : derive.userTurnItem({ messageId: input.messageId });
+    const hasContinuationTurnItem =
+      continuationTurnItemId !== null &&
+      projection.turnItems.some(
+        (candidate) => candidate.type === "notification" && candidate.id === continuationTurnItemId,
+      );
     const created = dispatched.storedEvents.find(
       ({ event }) =>
         event.type === "run.created" &&
@@ -1894,6 +1907,7 @@ const make = Effect.gen(function* () {
       message === undefined ||
       run === undefined ||
       (turnItem === null &&
+        !hasContinuationTurnItem &&
         !(created?.type === "run.created" && created.payload.status === "queued"))
     ) {
       return yield* new ThreadManagementDurableRunProjectionError({

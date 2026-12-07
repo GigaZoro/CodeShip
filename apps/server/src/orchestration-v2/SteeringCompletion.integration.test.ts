@@ -4607,6 +4607,109 @@ it.effect("reports a restart that stops the running turn as restarted", () =>
   }),
 );
 
+it.effect("sendToThread accepts a manual continuation that resumes a stopped run", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { layer, startFirstTurn } = yield* nextTurnSelectionHarness(
+        "manual-continuation-resume",
+      );
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const threadManagement = yield* ThreadManagementService.ThreadManagementService;
+        const threadId = yield* startFirstTurn;
+        const [stopped] = (yield* orchestrator.getThreadProjection(threadId)).runs;
+        assert.isDefined(stopped);
+
+        yield* orchestrator.dispatch({
+          type: "thread.stop",
+          commandId: CommandId.make("stop-before-resume"),
+          threadId,
+        });
+        yield* worker.drain();
+
+        const sent = yield* threadManagement.sendToThread({
+          projectId: ProjectId.make("project:manual-continuation-resume"),
+          commandId: CommandId.make("resume-stopped"),
+          threadId,
+          messageId: MessageId.make("message:resume-stopped"),
+          text: "Continue where you left off.",
+          attachments: [],
+          mode: "auto",
+          manualContinuationOfRunId: stopped.id,
+          createdBy: "agent",
+          creationSource: "mcp",
+        });
+
+        assert.equal(sent.delivery, "started");
+        assert.notEqual(sent.run.id, stopped.id);
+        assert.isNull(sent.turnItem);
+        assert.isTrue(
+          sent.projection.turnItems.some(
+            (item) => item.type === "notification" && item.runId === sent.run.id,
+          ),
+        );
+      }).pipe(
+        Effect.provide(
+          ThreadManagementService.layer.pipe(
+            Layer.provideMerge(layer),
+            Layer.provide(ServerSettings.layerTest()),
+            Layer.provide(
+              CommandReceiptStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
+            ),
+          ),
+        ),
+      );
+    }),
+  ),
+);
+
+it.effect("sendToThread accepts a manual continuation that restarts a running run", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { layer, startFirstTurnFrom } = yield* nextTurnSelectionHarness(
+        "manual-continuation-restart",
+        true,
+      );
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const threadManagement = yield* ThreadManagementService.ThreadManagementService;
+        const threadId = yield* startFirstTurnFrom("mcp");
+        const [stalled] = (yield* orchestrator.getThreadProjection(threadId)).runs;
+        assert.isDefined(stalled);
+
+        const sent = yield* threadManagement.sendToThread({
+          projectId: ProjectId.make("project:manual-continuation-restart"),
+          commandId: CommandId.make("restart-stalled"),
+          threadId,
+          messageId: MessageId.make("message:restart-stalled"),
+          text: "Recover the silent run.",
+          attachments: [],
+          mode: "restart",
+          manualContinuationOfRunId: stalled.id,
+          senderThreadId: ThreadId.make("thread:doctor"),
+          createdBy: "agent",
+          creationSource: "mcp",
+        });
+
+        assert.equal(sent.delivery, "restarted");
+        assert.equal(sent.run.id, stalled.id);
+        assert.isNull(sent.turnItem);
+      }).pipe(
+        Effect.provide(
+          ThreadManagementService.layer.pipe(
+            Layer.provideMerge(layer),
+            Layer.provide(ServerSettings.layerTest()),
+            Layer.provide(
+              CommandReceiptStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
+            ),
+          ),
+        ),
+      );
+    }),
+  ),
+);
+
 it.effect("replays an accepted steer after its target turn completes", () =>
   Effect.gen(function* () {
     const name = "steer-retry-after-completion";
