@@ -51,6 +51,18 @@ describe("AdmissionJournal", () => {
     }).pipe(Effect.provide(AdmissionJournal.layer.pipe(Layer.provide(testServices)))),
   );
 
+  it.effect("keeps the status copy as the JSON value the file holds", () =>
+    Effect.gen(function* () {
+      const journal = yield* AdmissionJournal.AdmissionJournal;
+      // A start without a scheduled purpose records `purpose: undefined`; the status query
+      // returns these decisions through MCP, which accepts JSON values only (AB#10678).
+      yield* journal.record({ mode: "shadow", purpose: undefined, occupied: 3 });
+      const recent = yield* journal.recent;
+      assert.deepEqual(recent, [{ time: "1970-01-01T00:00:00.000Z", mode: "shadow", occupied: 3 }]);
+      assert.isFalse(Object.hasOwn(recent[0] ?? {}, "purpose"));
+    }).pipe(Effect.provide(AdmissionJournal.layer.pipe(Layer.provide(testServices)))),
+  );
+
   it.effect("returns before a stalled disk takes the line, and writes it before closing", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

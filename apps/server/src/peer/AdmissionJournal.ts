@@ -5,6 +5,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
@@ -20,13 +21,17 @@ const JOURNAL_MAX_FILES = 16;
 const JOURNAL_QUEUE_LINES = 1024;
 
 const encodeLine = Schema.encodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
+const decodeLine = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(Schema.Record(Schema.String, Schema.Json)),
+);
 
 // The newest decisions stay in memory so "why is this waiting?" needs no file read.
 export const RECENT_DECISIONS = 50;
 
+/** JSON values only, as the file line holds them: MCP returns these and cannot encode `undefined`. */
 export interface RecentAdmissionDecision {
   readonly time: string;
-  readonly [field: string]: unknown;
+  readonly [field: string]: Schema.Json;
 }
 
 /** One dated line per implementation admission decision. Writing never fails or delays an admission. */
@@ -87,17 +92,22 @@ export const layer = Layer.unwrap(
       AdmissionJournal.of({
         recent: Effect.sync(() => [...recent]),
         record: Effect.fn("AdmissionJournal.record")(function* (decision) {
-          const now = yield* DateTime.now;
-          recent.push({ time: DateTime.formatIso(now), ...decision });
+          const time = DateTime.formatIso(yield* DateTime.now);
+          // The status copy is the line the file holds, so a field left undefined is dropped from both.
+          const encoded = yield* encodeLine({ time, ...decision }).pipe(
+            Effect.flatMap((line) =>
+              decodeLine(line).pipe(Effect.map((fields) => ({ line, fields }))),
+            ),
+            Effect.option,
+          );
+          if (Option.isNone(encoded)) {
+            dropped++;
+            return;
+          }
+          recent.push({ ...encoded.value.fields, time });
           if (recent.length > RECENT_DECISIONS) recent.shift();
           if (sink === undefined) return;
-          yield* encodeLine({ time: DateTime.formatIso(now), ...decision }).pipe(
-            Effect.flatMap((line) => Queue.offer(queue, `${line}\n`)),
-            Effect.orElseSucceed(() => false),
-            Effect.map((queued) => {
-              if (!queued) dropped++;
-            }),
-          );
+          if (!(yield* Queue.offer(queue, `${encoded.value.line}\n`))) dropped++;
         }),
       }),
     );

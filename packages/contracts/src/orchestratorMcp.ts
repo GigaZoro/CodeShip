@@ -1322,9 +1322,9 @@ export const OrchestratorMcpMachineCapacity = Schema.Struct({
     }),
   ),
   lastObservedFleetSeats: Schema.optional(NonNegativeInt),
-  /** The newest implementation admission decisions, oldest first: why a start was admitted or held. */
+  /** The newest implementation admission decisions, oldest first: why a start was admitted or held. JSON only: MCP cannot encode `undefined` (AB#10678). */
   recentAdmissionDecisions: Schema.optional(
-    Schema.Array(Schema.Record(Schema.String, Schema.Unknown)),
+    Schema.Array(Schema.Record(Schema.String, Schema.Json)),
   ),
   occupiedImplementationSeats: Schema.optional(NonNegativeInt),
   finishedChangesByRepo: Schema.optional(Schema.Record(Schema.String, NonNegativeInt)),
