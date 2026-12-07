@@ -888,11 +888,11 @@ const RootStackConfig = createWorkspaceStackNavigator({
       linking: `${THREAD_LINKING_PREFIX}/git-confirm`,
       options: sheetRoute({ detent: 0.55, maxDetent: 0.7, androidFit: true }),
     }),
-    // Archived threads are a detail of the current tab, not a Settings page; the old Settings
-    // link still opens them.
+    // Opened from a chat list, archived threads are a detail of the current tab; Settings opens
+    // its own page, SettingsArchive.
     Archive: createNativeStackScreen({
       screen: ArchivedThreadsRouteScreen,
-      linking: { path: "archive", alias: ["settings/archive"] },
+      linking: "archive",
       options: () => settingsPage(t("Archive")),
     }),
     // Like Archive, a detail of the current tab; the viewer is a plain card so Back returns to the list.
