@@ -53,6 +53,7 @@ import {
   OrchestrationV2PlanArtifact as OrchestrationV2PlanArtifactSchema,
   type OrchestrationV2ProjectedTurnItem,
   OrchestrationV2ProviderSessionJson as OrchestrationV2ProviderSessionJsonSchema,
+  type OrchestrationV2ProviderFailure,
   type OrchestrationV2ProviderThread,
   OrchestrationV2ProviderThreadJson as OrchestrationV2ProviderThreadJsonSchema,
   type OrchestrationV2ProviderTurn,
@@ -94,10 +95,12 @@ import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { makeThreadFind } from "./ThreadFind.ts";
 import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2ManualContinuation";
 import {
+  isProviderOverloadFailure,
   isUndeliveredFailure,
   latestExecutedRun,
   latestRootProviderFailure,
   NON_WORK_TURN_ITEM_TYPES,
+  PROVIDER_OVERLOAD_FAILURE_CODES,
   latestUnheldRun,
   runRanAfter,
   threadErrorSummary,
@@ -291,10 +294,17 @@ export interface ProjectionOpenCommandTask {
   readonly processFinished?: boolean;
 }
 
-/** The latest run of a thread that a lost connection stopped, as network recovery reads it. */
+/**
+ * The latest run of a thread that a lost connection or an overloaded provider API stopped, as
+ * network recovery reads it.
+ */
 export interface ProjectionNetworkRecoveryCandidate {
   readonly threadId: ThreadId;
   readonly run: OrchestrationV2Run;
+  /** The provider's API was overloaded, so the resume waits for it and not for the network. */
+  readonly overloaded: boolean;
+  /** When the run's agent last did something; null when it did nothing. */
+  readonly lastWorkAt: DateTime.Utc | null;
   /** The run failed before its agent received the message, so it is retried, not continued. */
   readonly undelivered: boolean;
 }
@@ -964,9 +974,9 @@ export interface ProjectionStoreV2Shape {
     options?: { readonly waiting?: boolean },
   ) => Effect.Effect<number | null, ProjectionStoreV2Error>;
   /**
-   * Threads whose latest run failed with a transport error after `since`, with nothing queued,
-   * pending, archived, settled or snoozed that makes resuming them unsafe. Delegated children
-   * are left out.
+   * Threads whose latest run a lost connection or an overloaded provider API stopped after
+   * `since`, with nothing queued, pending, archived, settled or snoozed that makes resuming them
+   * unsafe. Delegated children are left out.
    */
   readonly getNetworkRecoveryCandidates: (options: {
     readonly now: DateTime.Utc;
@@ -2075,6 +2085,27 @@ const RUNS_UNDERWAY_LIMIT = 200;
 
 /** Deep enough that the recovery backoff has reached its cap. */
 const RESUME_DEPTH_LIMIT = 12;
+
+/**
+ * Items that show a stopped run's agent got something done before it stopped. An assistant message
+ * does not: Claude and Antigravity write the API error or refusal that stopped the run as one. Nor
+ * do lifecycle items (handoff, compaction, checkpoint, interrupts).
+ */
+const RECOVERY_WORK_ITEM_TYPES = [
+  "reasoning",
+  "proposed_plan",
+  "todo_list",
+  "user_input_request",
+  "file_change",
+  "command_execution",
+  "file_search",
+  "web_search",
+  "approval_request",
+  "subagent",
+  "dynamic_tool",
+  "thread_created",
+] as const satisfies ReadonlyArray<OrchestrationV2TurnItem["type"]>;
+
 /** Sends waiting on the repository cap, across threads; far beyond any real backlog. */
 export const REPO_CAP_HELD_RUNS_LIMIT = 500;
 
@@ -5811,30 +5842,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           WHERE stop.thread_id = t.thread_id AND stop.run_id = r.run_id
             AND stop.type = 'run_interrupt_request'
         ) AS stop_requested`;
-        // Explicit allowlist of concrete work items for reset-credit loop breaking:
-        // excludes assistant_message (Antigravity and Claude emit quota-refusal notices as
-        // assistant_message items) and non-progress lifecycle items (handoff, compaction,
-        // checkpoint, interrupts), and scopes strictly to the run's current attempt.
-        const limitRecoveryWorkItemTypes: ReadonlyArray<OrchestrationV2TurnItem["type"]> = [
-          "reasoning",
-          "proposed_plan",
-          "todo_list",
-          "user_input_request",
-          "file_change",
-          "command_execution",
-          "file_search",
-          "web_search",
-          "approval_request",
-          "subagent",
-          "dynamic_tool",
-          "thread_created",
-        ];
+        // Scoped to the run's current attempt, to break a loop of reset credits.
         const workDoneColumn = sql`EXISTS (
           SELECT 1 FROM orchestration_v2_projection_turn_items work
           LEFT JOIN orchestration_v2_projection_provider_turns pt
             ON pt.provider_turn_id = work.provider_turn_id
           WHERE work.thread_id = t.thread_id AND work.run_id = r.run_id
-            AND work.type IN ${sql.in(limitRecoveryWorkItemTypes)}
+            AND work.type IN ${sql.in(RECOVERY_WORK_ITEM_TYPES)}
             AND (
               pt.run_attempt_id IS NULL
               OR json_extract(r.payload_json, '$.activeAttemptId') IS NULL
@@ -6521,13 +6535,30 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       function* (options: Parameters<ProjectionStoreV2Shape["getNetworkRecoveryCandidates"]>[0]) {
         const nowIso = DateTime.formatIso(options.now);
         const sinceIso = DateTime.formatIso(options.since);
+        // isProviderOverloadFailure, or a lost connection.
+        const passingFailure = (alias: "failure" | "item") => {
+          const failure = sql.literal(`json_extract(${alias}.payload_json, '$.failure.class')`);
+          const code = sql.literal(`json_extract(${alias}.payload_json, '$.failure.code')`);
+          return sql`(${failure} = 'transport_error'
+            OR (${failure} = 'provider_error' AND ${code} IN ${sql.in(PROVIDER_OVERLOAD_FAILURE_CODES)}))`;
+        };
         const rows = yield* sql<{
           readonly thread_id: string;
           readonly run_payload_json: string;
+          readonly failure_class: OrchestrationV2ProviderFailure["class"];
           readonly failure_code: string | null;
+          readonly last_work_at: string | null;
         }>`
           SELECT t.thread_id, r.payload_json AS run_payload_json,
-            json_extract(item.payload_json, '$.failure.code') AS failure_code
+            json_extract(item.payload_json, '$.failure.class') AS failure_class,
+            json_extract(item.payload_json, '$.failure.code') AS failure_code,
+            -- By run alone: the thread's index would walk every earlier run of one that did nothing.
+            (
+              SELECT work.updated_at FROM orchestration_v2_projection_turn_items work
+              WHERE work.run_id = r.run_id AND work.type IN ${sql.in(RECOVERY_WORK_ITEM_TYPES)}
+              ORDER BY work.ordinal DESC
+              LIMIT 1
+            ) AS last_work_at
           FROM orchestration_v2_projection_threads t
           INNER JOIN orchestration_v2_projection_runs r ON r.run_id = (
             SELECT latest.run_id FROM orchestration_v2_projection_runs latest
@@ -6551,15 +6582,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             LIMIT 1
           )
           WHERE t.deleted_at IS NULL
-            -- Only recent transport failures qualify; this keeps the per-tick latest-run
-            -- lookup off threads that never lost their connection.
+            -- Only recent failures of these kinds qualify; this keeps the per-tick latest-run
+            -- lookup off every other thread.
             AND t.thread_id IN (
               SELECT failure.thread_id FROM orchestration_v2_projection_turn_items failure
               WHERE failure.type = 'error' AND failure.status = 'failed'
                 AND failure.updated_at >= ${sinceIso}
-                AND json_extract(failure.payload_json, '$.failure.class') = 'transport_error'
+                AND ${passingFailure("failure")}
             )
-            AND json_extract(item.payload_json, '$.failure.class') = 'transport_error'
+            AND ${passingFailure("item")}
             AND julianday(r.completed_at) >= julianday(${sinceIso})
             -- A delegated child is its parent's call: the parent may already have replaced it.
             AND json_extract(t.payload_json, '$.lineage.relationshipToParent') IS NOT 'subagent'
@@ -6592,6 +6623,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           candidates.push({
             threadId: ThreadId.make(row.thread_id),
             run: yield* decodeRunPayload(row.run_payload_json),
+            overloaded: isProviderOverloadFailure({
+              class: row.failure_class,
+              code: row.failure_code,
+            }),
+            lastWorkAt: row.last_work_at === null ? null : DateTime.makeUnsafe(row.last_work_at),
             undelivered: isUndeliveredFailure({ code: row.failure_code }),
           });
         }

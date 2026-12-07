@@ -55,8 +55,22 @@ const failedRun = (input: {
   };
 };
 
-const plan = (run: OrchestrationV2Run) =>
-  networkRecoveryPlan({ threadId, run, undelivered: false }, nowMs);
+const stopped = (
+  run: OrchestrationV2Run,
+  stop: Partial<ProjectionStore.ProjectionNetworkRecoveryCandidate> = {},
+): ProjectionStore.ProjectionNetworkRecoveryCandidate => ({
+  threadId,
+  run,
+  undelivered: false,
+  overloaded: false,
+  lastWorkAt: null,
+  ...stop,
+});
+
+const plan = (
+  run: OrchestrationV2Run,
+  stop?: Partial<ProjectionStore.ProjectionNetworkRecoveryCandidate>,
+) => networkRecoveryPlan(stopped(run, stop), nowMs);
 
 describe("networkRecoveryPlan", () => {
   it("resumes a first network failure as soon as the network is back", () => {
@@ -91,13 +105,29 @@ describe("networkRecoveryPlan", () => {
       delay: 300_000,
     },
     {
+      name: "a long repeat whose agent did nothing backs off too",
+      from: 1,
+      ranMs: 600_000,
+      attempt: 2,
+      delay: 60_000,
+    },
+    {
+      name: "a long repeat whose agent only worked at its start backs off too",
+      from: 1,
+      ranMs: 600_000,
+      workedMs: 119_999,
+      attempt: 2,
+      delay: 60_000,
+    },
+    {
       name: "a resume that worked a while counts afresh",
       from: 3,
       ranMs: 600_000,
+      workedMs: 120_000,
       attempt: 1,
       delay: 0,
     },
-  ])("$name", ({ from, ranMs, attempt, delay }) => {
+  ])("$name", ({ from, ranMs, workedMs, attempt, delay }) => {
     const resume = plan(
       failedRun({
         id: "run:b",
@@ -105,6 +135,9 @@ describe("networkRecoveryPlan", () => {
         ranMs,
         failedAgoMs: 0,
       }),
+      {
+        lastWorkAt: workedMs === undefined ? null : DateTime.makeUnsafe(nowMs - ranMs + workedMs),
+      },
     );
     assert.equal(resume?.command.commandId, `network-resume:${attempt}:run:b`);
     assert.equal(resume?.dueAtMs, nowMs + delay);
@@ -134,6 +167,63 @@ describe("networkRecoveryPlan", () => {
   });
 });
 
+describe("networkRecoveryPlan for an overloaded provider", () => {
+  // Each failed resume lasts as long as the Claude CLI retries a 529 before it gives up.
+  const overloadedRun = (id: string, userMessageId: string) =>
+    failedRun({ id, userMessageId, ranMs: 260_000, failedAgoMs: 0 });
+
+  it("waits longer after each stop, for over four hours, and then leaves the thread failed", () => {
+    let run = overloadedRun("run:0", "m:user");
+    const waits: Array<number> = [];
+    for (;;) {
+      const resume = plan(run, { overloaded: true });
+      if (resume === null) break;
+      assert.equal(resume.command.commandId, `overload-resume:${waits.length + 1}:${run.id}`);
+      waits.push((resume.dueAtMs - nowMs) / 60_000);
+      run = overloadedRun(`run:${waits.length}`, resume.command.commandId);
+    }
+    const shortest = [2, 5, 10, 20, 40, 60, 60, 60];
+    assert.lengthOf(waits, shortest.length);
+    for (const [index, minutes] of shortest.entries()) {
+      assert.isAtLeast(waits[index]!, minutes);
+      assert.isBelow(waits[index]!, minutes * 1.5);
+    }
+  });
+
+  it("spreads out the threads one outage stopped", () => {
+    const dueAt = Array.from(
+      { length: 20 },
+      (_, index) => plan(overloadedRun(`run:${index}`, "m:user"), { overloaded: true })?.dueAtMs,
+    );
+    assert.isAbove(new Set(dueAt).size, 15);
+  });
+
+  it.each([
+    {
+      name: "a lost connection keeps an overload's delays",
+      from: "overload-resume:3:run:a",
+      overloaded: false,
+      expected: "overload-resume:4:run:b",
+    },
+    {
+      name: "an overload takes over a lost connection's count",
+      from: "network-resume:3:run:a",
+      overloaded: true,
+      expected: "overload-resume:4:run:b",
+    },
+  ])("$name", ({ from, overloaded, expected }) => {
+    assert.equal(plan(overloadedRun("run:b", from), { overloaded })?.command.commandId, expected);
+  });
+
+  it("counts afresh once a resumed agent worked a while", () => {
+    const resume = plan(overloadedRun("run:b", "overload-resume:8:run:a"), {
+      overloaded: true,
+      lastWorkAt: DateTime.makeUnsafe(nowMs - 1_000),
+    });
+    assert.equal(resume?.command.commandId, "overload-resume:1:run:b");
+  });
+});
+
 describe("networkRecoveryPlan for a run whose agent never received the message", () => {
   const setupRun = failedRun({ id: "run:s", userMessageId: "m:user", ranMs: 0, failedAgoMs: 0 });
 
@@ -142,11 +232,7 @@ describe("networkRecoveryPlan for a run whose agent never received the message",
     { retries: 1, delay: 60_000 },
     { retries: 2, delay: 300_000 },
   ])("retries the run after $retries earlier retries in $delay ms", ({ retries, delay }) => {
-    const retry = networkRecoveryPlan(
-      { threadId, run: setupRun, undelivered: true },
-      nowMs,
-      retries,
-    );
+    const retry = networkRecoveryPlan(stopped(setupRun, { undelivered: true }), nowMs, retries);
     assert.deepEqual(retry, {
       dueAtMs: nowMs + delay,
       command: {
@@ -160,7 +246,7 @@ describe("networkRecoveryPlan for a run whose agent never received the message",
   });
 
   it("leaves the run failed after three retries", () => {
-    assert.isNull(networkRecoveryPlan({ threadId, run: setupRun, undelivered: true }, nowMs, 3));
+    assert.isNull(networkRecoveryPlan(stopped(setupRun, { undelivered: true }), nowMs, 3));
   });
 });
 
@@ -199,7 +285,7 @@ it.effect("waits offline, then resumes once the network answers", () =>
           Layer.mock(ProjectionStore.ProjectionStoreV2)({
             getNetworkRecoveryCandidates: () =>
               Queue.size(dispatched).pipe(
-                Effect.map((count) => (count === 0 ? [{ threadId, run, undelivered: false }] : [])),
+                Effect.map((count) => (count === 0 ? [stopped(run)] : [])),
               ),
           }),
           Layer.mock(ThreadManagement.ThreadManagementService)({
@@ -232,11 +318,10 @@ it.effect("retries an undelivered run again a minute after it fails again", () =
     yield* TestClock.setTime(nowMs);
     const retried = yield* Queue.unbounded<string>();
     // The start keeps failing: every read finds the run failed when the test began.
-    const candidate = {
-      threadId,
-      undelivered: true,
-      run: failedRun({ id: "run:s", userMessageId: "m:user", ranMs: 0, failedAgoMs: 0 }),
-    };
+    const candidate = stopped(
+      failedRun({ id: "run:s", userMessageId: "m:user", ranMs: 0, failedAgoMs: 0 }),
+      { undelivered: true },
+    );
     const layer = NetworkRecoveryWorker.layer.pipe(
       Layer.provide(
         Layer.mergeAll(

@@ -16508,6 +16508,7 @@ const RESUMABLE_STOPS = [
   "interrupted",
   "usage_limit",
   "transport_error",
+  "overloaded",
   "authentication_failed",
 ] as const;
 
@@ -16631,6 +16632,12 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
                       message:
                         "API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)",
                       code: "api_error",
+                      retryable: null,
+                    },
+                    overloaded: {
+                      class: "provider_error" as const,
+                      message: "API Error: 529 Overloaded.",
+                      code: "api_error_529",
                       retryable: null,
                     },
                     authentication_failed: {

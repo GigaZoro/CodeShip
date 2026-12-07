@@ -391,6 +391,20 @@ describe("thread execution presentation", () => {
     expect(deriveResumableRunId(lostConnection, deriveThreadRuntime(lostConnection))).toBe(
       failed.id,
     );
+    const overloaded = {
+      ...lostConnection,
+      turnItems: [
+        {
+          ...item,
+          failure: {
+            ...item.failure,
+            class: "provider_error" as const,
+            code: "api_error_529",
+          },
+        },
+      ],
+    };
+    expect(deriveResumableRunId(overloaded, deriveThreadRuntime(overloaded))).toBe(failed.id);
     const rejectedLogin = {
       ...lostConnection,
       turnItems: [

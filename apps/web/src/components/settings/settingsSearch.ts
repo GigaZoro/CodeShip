@@ -1034,7 +1034,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     to: "/settings/threads",
     scope: "environment-defaults",
     searchTerms: [
-      "resume continue failed work internet connection offline outage power cut wifi dns lost network automatically",
+      "resume continue failed work internet connection offline outage power cut wifi dns lost network overloaded overload 529 busy provider automatically",
     ],
   },
   {

@@ -206,7 +206,7 @@ export function AutoSettleSettingsRows(props: {
               label={t("Retry after network errors")}
               subtitle={
                 managedSettingReason(displayTargets, "retryThreadsAfterNetworkErrors") ??
-                t("Resume threads stopped by a lost connection once it is back.")
+                t("Resume threads stopped by a lost connection or an overloaded provider.")
               }
               value={uniformMobileSetting(displayTargets, "retryThreadsAfterNetworkErrors")}
               disabled={disabledFor("retryThreadsAfterNetworkErrors")}

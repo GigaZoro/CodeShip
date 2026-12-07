@@ -23,6 +23,7 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 import { CONTINUE_PROMPT } from "./RestartContinuation.ts";
 import * as ThreadLaunch from "./ThreadLaunchService.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
+import { hashUnit } from "./UsageLimitRecoveryWorker.ts";
 
 // Power cuts and provider outages can last most of a day; an older stop is left to the user.
 export const MAX_NETWORK_FAILURE_AGE_MS = 24 * 60 * 60_000;
@@ -30,10 +31,16 @@ export const MAX_NETWORK_FAILURE_AGE_MS = 24 * 60 * 60_000;
 // A resumed run that fails again while the probe says online points at a flaky link or a
 // provider-side outage, so later resumes back off, and after the last one the thread stays failed.
 const RESUME_DELAYS_MS = [0, 60_000, 5 * 60_000];
-// A resumed run that worked this long made progress, so its failure starts a fresh count.
+// The same for an overloaded provider API. Nothing tells when it has room again, so the waits grow
+// until together they outlast an outage of several hours.
+const OVERLOAD_RESUME_DELAYS_MS = [2, 5, 10, 20, 40, 60, 60, 60].map((minutes) => minutes * 60_000);
+// Adds up to this share of the wait, so the threads one outage stopped do not return together.
+const OVERLOAD_JITTER = 0.5;
+// A resumed run whose agent still worked this long after it started made progress, so its failure
+// starts a fresh count. How long the run lasted says nothing: a CLI can retry its API for minutes.
 const PROGRESS_MS = 2 * 60_000;
 const OFFLINE_RECHECK_MS = 30_000;
-const RESUME_ID = /^network-resume:(\d+):/;
+const RESUME_ID = /^(network|overload)-resume:(\d+):/;
 
 // Any of these answering means the internet is back. The providers' own hosts, so a captive
 // portal or a LAN-only link does not count.
@@ -116,17 +123,28 @@ export const retryAfterLostConnection = Effect.fn("NetworkRecoveryWorker.retryAf
   },
 );
 
-/** Which resume of an unbroken chain this one is, 1-based. */
-function networkResumeAttempt(
-  run: Pick<OrchestrationV2Run, "userMessageId" | "startedAt" | "completedAt">,
-): number {
+/** Which resume of an unbroken chain this one is, 1-based, and which delays the chain is on. */
+function nextResume({
+  run,
+  overloaded,
+  lastWorkAt,
+}: ProjectionStore.ProjectionNetworkRecoveryCandidate): {
+  readonly kind: "network" | "overload";
+  readonly attempt: number;
+} {
   const previous = RESUME_ID.exec(run.userMessageId);
-  if (previous === null) return 1;
-  const worked =
+  const progressed =
     run.startedAt !== null &&
-    run.completedAt !== null &&
-    DateTime.toEpochMillis(run.completedAt) - DateTime.toEpochMillis(run.startedAt) >= PROGRESS_MS;
-  return worked ? 1 : Number(previous[1]) + 1;
+    lastWorkAt !== null &&
+    DateTime.toEpochMillis(lastWorkAt) - DateTime.toEpochMillis(run.startedAt) >= PROGRESS_MS;
+  if (previous === null || progressed) {
+    return { kind: overloaded ? "overload" : "network", attempt: 1 };
+  }
+  return {
+    // A connection lost during an outage must not end its chain on the shorter network delays.
+    kind: overloaded || previous[1] === "overload" ? "overload" : "network",
+    attempt: Number(previous[2]) + 1,
+  };
 }
 
 export interface NetworkRecoveryPlan {
@@ -138,7 +156,8 @@ export interface NetworkRecoveryPlan {
 }
 
 /**
- * The resume for a thread a lost connection stopped, and when it is due; null to leave it.
+ * The resume for a thread a lost connection or an overloaded provider API stopped, and when it is
+ * due; null to leave it.
  * `runRetries` counts the retries of the run this server already made.
  */
 export function networkRecoveryPlan(
@@ -166,13 +185,15 @@ export function networkRecoveryPlan(
       },
     };
   }
-  const attempt = networkResumeAttempt(run);
-  const delayMs = RESUME_DELAYS_MS[attempt - 1];
+  const { kind, attempt } = nextResume(candidate);
+  const delayMs = (kind === "overload" ? OVERLOAD_RESUME_DELAYS_MS : RESUME_DELAYS_MS)[attempt - 1];
   if (delayMs === undefined) return null;
+  const jitterMs =
+    kind === "overload" ? Math.floor(delayMs * OVERLOAD_JITTER * hashUnit(run.id)) : 0;
   // One id per failed run: a repeated tick or a second server cannot resume it twice.
-  const id = `network-resume:${attempt}:${run.id}`;
+  const id = `${kind}-resume:${attempt}:${run.id}`;
   return {
-    dueAtMs: failedAtMs + delayMs,
+    dueAtMs: failedAtMs + delayMs + jitterMs,
     command: {
       type: "message.dispatch",
       commandId: CommandId.make(id),
@@ -273,6 +294,8 @@ const makeSweep = Effect.gen(function* () {
                 Effect.sync(() => refused.add(plan.command.commandId)),
               OrchestratorDispatchError: () =>
                 Effect.sync(() => refused.add(plan.command.commandId)),
+              // Not refused for good: the thread is a candidate again once its snooze ends.
+              OrchestratorContinuationSnoozedError: () => Effect.void,
             }),
             Effect.catchCause((cause) =>
               Effect.logWarning("orchestration-v2.network-recovery.dispatch-failed", {

@@ -315,10 +315,10 @@ order; with **Continue threads after restarts** off, they stay held. When a turn
 messages are held too, but a notice from the agent's own background work still runs, because the
 agent has already started acting on it.
 Press **Resume** in an empty composer to continue. **Resume** also continues a stopped
-run or one that hit a usage limit or lost its connection, even with nothing queued. For stopped
-runs and usage limits, this uses the provider's native continuation without sending a new prompt.
-If the provider does not support it, send a message to continue instead. If the original request
-never reached the provider, Resume sends that request again.
+run or one that hit a usage limit, lost its connection or met an overloaded provider, even with
+nothing queued. For stopped runs and usage limits, this uses the provider's native continuation
+without sending a new prompt. If the provider does not support it, send a message to continue
+instead. If the original request never reached the provider, Resume sends that request again.
 
 Sending a new message also resumes the queue, unless it steers a turn that is already
 running. You can edit or remove held messages without starting them.
@@ -329,10 +329,16 @@ could not be set up because Git could not reach the remote is set up again the s
 then your message is sent. So is a message whose agent failed to start, because the connection
 dropped, the computer slept or the agent did not answer in time, before it received the message:
 the agent gets the message once, as you wrote it. An agent that sent nothing at all while it was
-awaited is stopped first, so the retry starts a new one. If it fails again right away three times, the thread stays failed
-for you to look at. Press **Stop** to keep a waiting thread from resuming. Turn this off with
-**Retry threads after network errors** in
-**Settings → Threads → Recovery**.
+awaited is stopped first, so the retry starts a new one. If it fails again three times before the
+agent gets anything done, the thread stays failed for you to look at.
+
+A turn that stops because Claude, Codex or Kimi reports that it is overloaded (Claude's error 529)
+resumes on its own too. The first try comes after two to three minutes. Each time the provider is
+still overloaded, the next wait is longer, up to about an hour and a half, for roughly four to seven
+hours in all. After that the thread stays failed. Press **Resume** to try sooner.
+
+Press **Stop** to keep a waiting thread from resuming. Turn both off with
+**Retry threads after network errors** in **Settings → Threads → Recovery**.
 
 The pencil on a queued message opens it in the composer for editing. The original message
 stays in the queue until you save, and it is highlighted while you edit. The message's

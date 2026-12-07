@@ -29,6 +29,7 @@ import {
   ReviewAssignmentHandle,
   ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
   ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
+  type OrchestrationV2AppThread,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2ProviderThread,
   type OrchestrationV2RunStatus,
@@ -301,6 +302,54 @@ const addRolledBackRecoveryCandidate = Effect.fn("addRolledBackRecoveryCandidate
   });
 
   return threadId;
+});
+
+const failCandidateRun = Effect.fn("failCandidateRun")(function* (
+  suffix: string,
+  failureClass: "transport_error" | "provider_error",
+  code = "api_error",
+) {
+  const store = yield* ProjectionStore.ProjectionStoreV2;
+  const now = yield* DateTime.now;
+  const threadId = yield* addRolledBackRecoveryCandidate(suffix);
+  const run = (yield* store.getThreadProjection(threadId)).runs[0]!;
+  yield* store.apply({
+    id: EventId.make(`event:${suffix}:error`),
+    type: "turn-item.updated",
+    threadId,
+    occurredAt: now,
+    payload: {
+      id: TurnItemId.make(`${suffix}:error`),
+      threadId,
+      runId: run.id,
+      nodeId: run.rootNodeId,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 2,
+      status: "failed",
+      title: "Provider error",
+      startedAt: now,
+      completedAt: now,
+      updatedAt: now,
+      type: "error",
+      failure: {
+        class: failureClass,
+        message: "API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)",
+        code,
+        retryable: null,
+      },
+    },
+  });
+  yield* store.apply({
+    id: EventId.make(`event:${suffix}:failed`),
+    type: "run.updated",
+    threadId,
+    occurredAt: now,
+    payload: { ...run, status: "failed", completedAt: now },
+  });
+  return { threadId, run };
 });
 
 it("an automatic settle holds only while every parent result it names still matches", () => {
@@ -10063,65 +10112,19 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
     Effect.gen(function* () {
       const store = yield* ProjectionStore.ProjectionStoreV2;
       const now = yield* DateTime.now;
-      const stop = Effect.fnUntraced(function* (
-        suffix: string,
-        failureClass: "transport_error" | "provider_error",
-        code = "api_error",
-      ) {
-        const threadId = yield* addRolledBackRecoveryCandidate(suffix);
-        const run = (yield* store.getThreadProjection(threadId)).runs[0]!;
-        yield* store.apply({
-          id: EventId.make(`event:${suffix}:error`),
-          type: "turn-item.updated",
-          threadId,
-          occurredAt: now,
-          payload: {
-            id: TurnItemId.make(`${suffix}:error`),
-            threadId,
-            runId: run.id,
-            nodeId: run.rootNodeId,
-            providerThreadId: null,
-            providerTurnId: null,
-            nativeItemRef: null,
-            parentItemId: null,
-            ordinal: 2,
-            status: "failed",
-            title: "Provider error",
-            startedAt: now,
-            completedAt: now,
-            updatedAt: now,
-            type: "error",
-            failure: {
-              class: failureClass,
-              message:
-                "API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)",
-              code,
-              retryable: null,
-            },
-          },
-        });
-        yield* store.apply({
-          id: EventId.make(`event:${suffix}:failed`),
-          type: "run.updated",
-          threadId,
-          occurredAt: now,
-          payload: { ...run, status: "failed", completedAt: now },
-        });
-        return { threadId, run };
-      });
-      const offline = yield* stop("network-offline", "transport_error");
-      yield* stop("network-rejected", "provider_error");
-      const setup = yield* stop(
+      const offline = yield* failCandidateRun("network-offline", "transport_error");
+      yield* failCandidateRun("network-rejected", "provider_error");
+      const setup = yield* failCandidateRun(
         "network-setup",
         "transport_error",
         ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
       );
-      const start = yield* stop(
+      const start = yield* failCandidateRun(
         "network-start",
         "transport_error",
         ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
       );
-      const stopped = yield* stop("network-stopped", "transport_error");
+      const stopped = yield* failCandidateRun("network-stopped", "transport_error");
       yield* store.apply({
         id: EventId.make("event:network-stopped:stop"),
         type: "turn-item.updated",
@@ -10185,6 +10188,115 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         [setup.threadId, setup.run.id, true],
         [start.threadId, start.run.id, true],
       ]);
+    }),
+  );
+
+  it.effect("lists threads an overloaded provider stopped, unless the person set them aside", () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const now = yield* DateTime.now;
+      const overloaded = (suffix: string, code = "api_error_529") =>
+        failCandidateRun(`overloaded-${suffix}`, "provider_error", code);
+      const claude = yield* overloaded("claude");
+      const codex = yield* overloaded("codex", "serverOverloaded");
+      const kimi = yield* overloaded("kimi", "provider.overloaded");
+      const gateway = yield* overloaded("gateway", "overloaded");
+      yield* overloaded("server-error", "api_error_500");
+
+      const setAside = Effect.fnUntraced(function* (
+        suffix: string,
+        change: (thread: OrchestrationV2AppThread) => Partial<OrchestrationV2AppThread>,
+      ) {
+        const { threadId } = yield* overloaded(suffix);
+        const { thread } = yield* store.getThreadProjection(threadId);
+        yield* store.apply({
+          id: EventId.make(`event:overloaded-${suffix}:set-aside`),
+          type: "thread.metadata-updated",
+          threadId,
+          occurredAt: now,
+          payload: { ...thread, ...change(thread) },
+        });
+        return thread;
+      });
+      const awake = yield* setAside("snoozed", () => ({
+        snoozedUntil: DateTime.add(now, { hours: 1 }),
+      }));
+      yield* setAside("settled", () => ({ settledOverride: "settled", settledAt: now }));
+      yield* setAside("archived", () => ({ archivedAt: now }));
+      yield* setAside("delegated", (thread) => ({
+        lineage: {
+          ...thread.lineage,
+          parentThreadId: claude.threadId,
+          relationshipToParent: "subagent",
+        },
+      }));
+      const addItem = (
+        { threadId, run }: typeof claude,
+        ordinal: number,
+        item:
+          | { readonly type: "run_interrupt_request"; readonly message: string }
+          | {
+              readonly type: "assistant_message";
+              readonly messageId: MessageId;
+              readonly text: string;
+              readonly streaming: boolean;
+            },
+      ) => {
+        const at = DateTime.add(now, { minutes: ordinal });
+        return store.apply({
+          id: EventId.make(`event:${run.id}:${ordinal}`),
+          type: "turn-item.updated",
+          threadId,
+          occurredAt: at,
+          payload: {
+            id: TurnItemId.make(`${run.id}:${ordinal}`),
+            threadId,
+            runId: run.id,
+            nodeId: run.rootNodeId,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal,
+            status: "completed",
+            title: null,
+            startedAt: at,
+            completedAt: at,
+            updatedAt: at,
+            ...item,
+          },
+        });
+      };
+      yield* addItem(yield* overloaded("stopped"), 3, {
+        type: "run_interrupt_request",
+        message: "Stopped by the user.",
+      });
+      // Claude writes the 529 itself as a reply, which is not the agent at work.
+      yield* addItem(claude, 4, {
+        type: "assistant_message",
+        messageId: MessageId.make("message:overloaded-claude:error"),
+        text: "API Error: 529 Overloaded.",
+        streaming: false,
+      });
+
+      const listed = yield* store.getNetworkRecoveryCandidates({
+        now,
+        since: DateTime.add(now, { hours: -24 }),
+      });
+      assert.deepEqual(
+        listed
+          .filter((row) => row.threadId.startsWith("thread:overloaded-"))
+          .map((row) => [row.run.id, row.overloaded, row.undelivered, row.lastWorkAt]),
+        [claude, codex, gateway, kimi].map(({ run }) => [run.id, true, false, now]),
+      );
+      // The tests share one store, and others read its earliest snooze end.
+      yield* store.apply({
+        id: EventId.make("event:overloaded-snoozed:awake"),
+        type: "thread.metadata-updated",
+        threadId: awake.id,
+        occurredAt: now,
+        payload: awake,
+      });
     }),
   );
 

@@ -67,7 +67,8 @@ const LIFT_RECHECK_MS = 60_000;
 const RESUME_BACKOFF_BASE_MS = 30_000;
 const RESUME_BACKOFF_CAP_MS = 30 * 60_000;
 
-function hashUnit(text: string): number {
+/** A number from 0 to 1 that is always the same for this text, for jitter every sweep agrees on. */
+export function hashUnit(text: string): number {
   let hash = 2166136261;
   for (let index = 0; index < text.length; index += 1) {
     hash = Math.imul(hash ^ text.charCodeAt(index), 16777619);

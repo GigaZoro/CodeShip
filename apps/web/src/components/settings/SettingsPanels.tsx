@@ -2098,7 +2098,7 @@ export function ThreadsSettingsPanel() {
               serverScoped
               settingKeys={["retryThreadsAfterNetworkErrors"]}
               description={t(
-                "Automatically resume threads stopped by a lost internet connection once the connection is back.",
+                "Automatically resume threads stopped by a lost internet connection or an overloaded provider once it is back.",
               )}
               control={
                 <ScopedSwitch

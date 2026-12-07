@@ -77,13 +77,37 @@ export function isUndeliveredFailure(
 }
 
 /**
- * Whether a failed run's turn can be continued: it hit a usage limit, lost its connection, or
- * its account's login was rejected, which signing in again clears.
+ * The codes Claude, Codex and Kimi give a turn their overloaded API stopped. A code and not a
+ * failure class: older clients cannot decode a class they do not know.
+ */
+export const PROVIDER_OVERLOAD_FAILURE_CODES = [
+  "api_error_529",
+  "overloaded",
+  "serverOverloaded",
+  "provider.overloaded",
+] as const;
+
+const providerOverloadFailureCodes: ReadonlySet<string | null> = new Set(
+  PROVIDER_OVERLOAD_FAILURE_CODES,
+);
+
+/** The provider's API had no capacity for the turn, which passes without anyone's help. */
+export function isProviderOverloadFailure(
+  failure: Pick<OrchestrationV2ProviderFailure, "class" | "code"> | null,
+): boolean {
+  // Claude keeps the 529 code on a usage limit, which its reset clears instead.
+  return failure?.class === "provider_error" && providerOverloadFailureCodes.has(failure.code);
+}
+
+/**
+ * Whether a failed run's turn can be continued: it hit a usage limit, lost its connection, met an
+ * overloaded API, or its account's login was rejected, which signing in again clears.
  */
 export function isContinuableFailure(failure: OrchestrationV2ProviderFailure | null): boolean {
   return (
     (failure?.class === "usage_limit" ||
       failure?.class === "transport_error" ||
+      isProviderOverloadFailure(failure) ||
       failure?.code === AUTHENTICATION_FAILED_FAILURE_CODE) &&
     !isUndeliveredFailure(failure)
   );

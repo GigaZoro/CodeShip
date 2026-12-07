@@ -167,6 +167,7 @@ import { applyClaudePromptEffortPrefix } from "@t3tools/shared/model";
 import { claudeCredentialPayer, readClaudeCredentials } from "../../provider/claudeLoginExpiry.ts";
 import { CLAUDE_MODEL_FAMILIES, claudeUsageWindowScope } from "@t3tools/shared/usageLimits";
 import { compareSemverVersions } from "@t3tools/shared/semver";
+import { isProviderOverloadFailure } from "@t3tools/shared/orchestrationV2ThreadError";
 import {
   CLAUDE_RESUME_COMPACTION_COMPACT_ANSWER,
   CLAUDE_RESUME_COMPACTION_NEVER_ANSWER,
@@ -6162,6 +6163,14 @@ function isOverloadedResult(result: SDKResultMessage): boolean {
   return result.subtype === "success" && result.api_error_status === 529;
 }
 
+/**
+ * Whether an API error the CLI calls overloaded is one without its 529 status: a gateway can send
+ * the `overloaded_error` body as a 503, and a cut stream sends it without a status.
+ */
+function isUnstatedOverload(status: number | null, saysOverloaded: boolean): boolean {
+  return saysOverloaded && status !== 529 && (status === null || status >= 500);
+}
+
 function terminalStatusFromResult(
   message: SDKResultMessage,
   failureHint?: string,
@@ -6417,6 +6426,7 @@ function providerFailureFromResult(
   failureHint?: string,
   usageLimited = false,
   authenticationFailed = false,
+  retriedOverload = false,
 ): OrchestrationV2ProviderFailure | null {
   const gatewayResetAt =
     failureHint === undefined &&
@@ -6473,6 +6483,22 @@ function providerFailureFromResult(
     return null;
   }
   const apiErrorStatus = message.api_error_status ?? null;
+  // The CLI sends the body's error type, which the SDK does not declare.
+  const saysOverloaded =
+    retriedOverload || Reflect.get(message, "api_error_type") === "overloaded_error";
+  if (
+    failureClass === "provider_error" &&
+    failureHint === undefined &&
+    message.terminal_reason === "api_error" &&
+    isUnstatedOverload(apiErrorStatus, saysOverloaded)
+  ) {
+    return makeProviderFailure({
+      message: "Claude API is overloaded. Try again shortly.",
+      code: "overloaded",
+      class: "provider_error",
+      retryable: true,
+    });
+  }
   // API-key sessions get no rate_limit_info, so a gateway's 429 carries its reset only as text.
   const resetAt =
     apiErrorStatus === 429 && message.result.startsWith("API Error:")
@@ -6509,16 +6535,17 @@ function providerFailureFromApiRetry(
   usageLimitResetAt: string | null,
 ): OrchestrationV2ProviderFailure {
   const errorName = message.error.replaceAll("_", " ");
+  const unstatedOverload = isUnstatedOverload(message.error_status, message.error === "overloaded");
   return makeProviderFailure({
     message: `Claude API ${errorName}.`,
     code:
-      message.error_status === null
+      message.error_status === null || unstatedOverload
         ? message.error
         : `api_error_${Math.trunc(message.error_status)}`,
     class:
       message.error_status === 429
         ? "usage_limit"
-        : message.error_status === null
+        : message.error_status === null && !unstatedOverload
           ? "transport_error"
           : "provider_error",
     retryable: true,
@@ -15177,6 +15204,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                         failureHint,
                         usageLimited,
                         signedOut,
+                        isProviderOverloadFailure(
+                          (yield* Ref.get(providerRetries)).get(context.providerTurnId)?.failure ??
+                            null,
+                        ),
                       ))));
             const terminalFailure =
               creditFailure === null &&

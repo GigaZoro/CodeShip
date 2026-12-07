@@ -3600,8 +3600,8 @@ const catalog: MessageCatalog = {
   "Automatically pull": "Автоматично виконувати pull",
   "Automatically resume interrupted threads after an update, crash, or machine restart on the selected environments.":
     "Автоматично відновлювати перервані чати після оновлення, збою або перезапуску комп’ютера у вибраних середовищах.",
-  "Automatically resume threads stopped by a lost internet connection once the connection is back.":
-    "Автоматично відновлювати чати, зупинені через втрату інтернет-з’єднання, коли з’єднання повернеться.",
+  "Automatically resume threads stopped by a lost internet connection or an overloaded provider once it is back.":
+    "Автоматично відновлювати чати, зупинені через втрату інтернет-з’єднання або перевантаження провайдера, коли все знову запрацює.",
   "Automatically use an available provider, or choose a model for new threads and new scheduled tasks.":
     "Автоматично використовувати доступного провайдера або вибрати модель для нових чатів і нових запланованих завдань.",
   Automation: "Автоматизація",
@@ -13945,8 +13945,8 @@ const catalog: MessageCatalog = {
   "Resume on every machine": "Відновити на всіх комп’ютерах",
   "Resume queue": "Відновити чергу",
   "Resume thread": "Відновити чат",
-  "Resume threads stopped by a lost connection once it is back.":
-    "Відновлювати чати, зупинені через втрату з’єднання, коли воно повернеться.",
+  "Resume threads stopped by a lost connection or an overloaded provider.":
+    "Відновлювати чати, зупинені через втрату з’єднання або перевантаження провайдера.",
   "Resume when the limit resets": "Продовжити після скидання ліміту",
   "Resumed {count} held queues": {
     one: "Відновлено {count} призупинену чергу",

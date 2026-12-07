@@ -18035,6 +18035,125 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       ),
   );
 
+  // The CLI reads an overload from the body too, so a gateway's 503 or a cut stream can carry one.
+  it.effect.each([
+    {
+      name: "a 503 whose body says overloaded",
+      result: { status: 503, errorType: "overloaded_error" },
+      expected: { class: "provider_error", code: "overloaded" },
+    },
+    {
+      name: "a 503 after a retry that said overloaded",
+      retry: { status: 503, error: "overloaded", code: "overloaded" },
+      result: { status: 503 },
+      expected: { class: "provider_error", code: "overloaded" },
+    },
+    {
+      name: "no status after a retry that said overloaded",
+      retry: { status: null, error: "overloaded", code: "overloaded" },
+      result: {},
+      expected: { class: "provider_error", code: "overloaded" },
+    },
+    {
+      name: "a 503 after a retry that said server error",
+      retry: { status: 503, error: "server_error", code: "api_error_503" },
+      result: { status: 503 },
+      expected: { class: "provider_error", code: "api_error_503" },
+    },
+    {
+      name: "a refused request after a retry that said overloaded",
+      retry: { status: 529, error: "overloaded", code: "api_error_529" },
+      result: { status: 400 },
+      expected: { class: "provider_error", code: "api_error_400" },
+    },
+    {
+      name: "a lost connection after a retry that said overloaded",
+      retry: { status: 529, error: "overloaded", code: "api_error_529" },
+      result: { text: "API Error: Connection lost while your computer was asleep" },
+      expected: { class: "transport_error", code: "api_error" },
+    },
+  ] as ReadonlyArray<{
+    readonly name: string;
+    readonly retry?: {
+      readonly status: number | null;
+      readonly error: string;
+      readonly code: string;
+    };
+    readonly result: {
+      readonly status?: number;
+      readonly errorType?: string;
+      readonly text?: string;
+    };
+    readonly expected: { readonly class: string; readonly code: string | null };
+  }>)("tells an overloaded API from other errors: $name", ({ retry, result, expected }) =>
+    Effect.gen(function* () {
+      const harness = yield* makeWakeHarness;
+      yield* harness.runtime.startTurn(
+        makeClaudeTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make("attempt-claude-overload-evidence"),
+          text: "Continue.",
+          attachments: [],
+        }),
+      );
+      if (retry !== undefined) {
+        yield* Queue.offer(
+          harness.sdkMessages,
+          claudeSdkFrame({
+            type: "system",
+            subtype: "api_retry",
+            attempt: 10,
+            max_retries: 10,
+            retry_delay_ms: 600,
+            error_status: retry.status,
+            error: retry.error,
+            uuid: "00000000-0000-4000-8000-000000000221",
+            session_id: WAKE_NATIVE_SESSION,
+          }),
+        );
+      }
+      yield* Queue.offer(
+        harness.sdkMessages,
+        claudeSdkFrame({
+          ...makeResultFrame({
+            uuid: "00000000-0000-4000-8000-000000000222",
+            result: result.text ?? "API Error: The request failed.",
+            isError: true,
+            terminalReason: "api_error",
+            ...(result.status === undefined ? {} : { apiErrorStatus: result.status }),
+          }),
+          ...(result.errorType === undefined ? {} : { api_error_type: result.errorType }),
+        }),
+      );
+      const terminal = yield* Queue.take(harness.terminalReceipts);
+      assert.equal(terminal.status, "failed");
+      if (terminal.status !== "failed") return;
+      const retried = harness.events.flatMap((event) =>
+        event.type === "turn_item.updated" &&
+        event.turnItem.type === "error" &&
+        event.turnItem.status === "running"
+          ? [{ class: event.turnItem.failure.class, code: event.turnItem.failure.code }]
+          : [],
+      );
+      assert.deepEqual(
+        retried,
+        retry === undefined ? [] : [{ class: "provider_error", code: retry.code }],
+      );
+      assert.deepEqual({ class: terminal.failure.class, code: terminal.failure.code }, expected);
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+
   // Context exhaustion reports blocking_limit even when the rate-limit window is allowed.
   it.effect.each([
     {
