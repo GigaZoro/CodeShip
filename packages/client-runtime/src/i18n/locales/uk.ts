@@ -2892,14 +2892,14 @@ const catalog: MessageCatalog = {
     "Агенти можуть читати вивід терміналів своїх чатів.",
   "Agents can use devices": "Агенти можуть використовувати пристрої",
   "Agents can't see their threads' terminals.": "Агенти не бачать терміналів своїх чатів.",
-  "Agents here can then launch, message and wait on threads on each machine you pick. Each appears under Authorized clients in that machine's Sharing & access, where it can be revoked.":
-    "Тоді місцеві агенти зможуть запускати чати на кожному вибраному комп’ютері, надсилати їм повідомлення й чекати на відповіді. На кожному комп’ютері зв’язок з’явиться в списку «Авторизовані клієнти» розділу «Спільний доступ», де його можна відкликати.",
+  "Agents here can then launch, message and wait on threads on each machine you pick. Each appears under Authorized clients in that machine's Machines & access, where it can be revoked.":
+    "Тоді місцеві агенти зможуть запускати чати на кожному вибраному комп’ютері, надсилати їм повідомлення й чекати на відповіді. На кожному комп’ютері зв’язок з’явиться в списку «Авторизовані клієнти» розділу «Комп’ютери й доступ», де його можна відкликати.",
   "Agents here can then launch, message and wait on threads there. It appears in that environment's Connections, where it can be revoked.":
     "Після цього агенти звідси зможуть запускати чати там, писати в них і чекати на них. Зв’язок з’явиться в розділі «Підключення» того середовища, де його можна відкликати.",
-  "Agents here can then launch, message and wait on threads there. It appears under Authorized clients in that machine's Sharing & access, where it can be revoked.":
-    "Тоді агенти тут зможуть запускати чати там, надсилати їм повідомлення й очікувати на них. Це з’явиться серед авторизованих клієнтів у розділі «Спільний доступ» на тому комп’ютері, де доступ можна відкликати.",
-  "Agents here can then launch, message and wait on threads there. Revoke it in that machine's Sharing & access.":
-    "Тоді місцеві агенти зможуть запускати чати на тому комп’ютері, надсилати їм повідомлення й чекати на відповіді. Відкликати доступ можна в розділі «Спільний доступ» на тому комп’ютері.",
+  "Agents here can then launch, message and wait on threads there. It appears under Authorized clients in that machine's Machines & access, where it can be revoked.":
+    "Тоді агенти тут зможуть запускати чати там, надсилати їм повідомлення й очікувати на них. Це з’явиться серед авторизованих клієнтів у розділі «Комп’ютери й доступ» на тому комп’ютері, де доступ можна відкликати.",
+  "Agents here can then launch, message and wait on threads there. Revoke it in that machine's Machines & access.":
+    "Тоді місцеві агенти зможуть запускати чати на тому комп’ютері, надсилати їм повідомлення й чекати на відповіді. Відкликати доступ можна в розділі «Комп’ютери й доступ» на тому комп’ютері.",
   "Agents in this project stop working in {name}. Files on disk are not touched.":
     "Агенти цього проєкту припинять роботу в папці {name}. Файли на диску залишаться без змін.",
   "Agents on {target} can then work on {source} too.":
@@ -6390,14 +6390,14 @@ const catalog: MessageCatalog = {
   "Create & Clone": "Створити й клонувати",
   "Create a link on {name}: Settings → Machines & access → Authorized clients → Create link, then paste its code here.":
     "Створіть зв’язок на {name}: Налаштування → Комп’ютери й доступ → Авторизовані клієнти → Створити посилання, потім вставте його код сюди.",
-  "Create a link on {target}: Settings → Sharing & access → Authorized clients → Create link, then paste its code here.":
-    "Створіть посилання на {target}: Налаштування → Спільний доступ → Авторизовані клієнти → Створити посилання, а потім вставте його код сюди.",
+  "Create a link on {target}: Settings → Machines & access → Authorized clients → Create link, then paste its code here.":
+    "Створіть посилання на {target}: Налаштування → Комп’ютери й доступ → Авторизовані клієнти → Створити посилання, а потім вставте його код сюди.",
   "Create a merge commit": "Створити коміт злиття",
   "Create a new link to share from this client.":
     "Створіть нове посилання, щоб поділитися з цього клієнта.",
   "Create a new worktree": "Створити новий worktree",
-  "Create a pairing code on {environment}, in its Settings → Sharing & access or with `t3 auth pairing create`, and enter it here.":
-    "Створіть код сполучення в середовищі {environment} у розділі «Налаштування» → «Спільний доступ» або командою `t3 auth pairing create` і введіть його тут.",
+  "Create a pairing code on {environment}, in its Settings → Machines & access or with `t3 auth pairing create`, and enter it here.":
+    "Створіть код сполучення в середовищі {environment} у розділі «Налаштування» → «Комп’ютери й доступ» або командою `t3 auth pairing create` і введіть його тут.",
   "Create a task": "Створити завдання",
   "Create a task to start a new coding session.":
     "Створіть завдання, щоб почати новий сеанс кодування.",
@@ -11440,10 +11440,10 @@ const catalog: MessageCatalog = {
   "On {machines}": "На: {machines}",
   "On {source} it lives in {location}. Pull that repository on {target} to get it; for agent-config, its check --fix also links missing skills.":
     "На {source} вона розташована в {location}. Виконайте pull цього репозиторію на {target}, щоб отримати її; для agent-config команда check --fix також підключає відсутні навички.",
-  "On a device already connected to {host}, open Settings > Sharing & access and approve the device showing {code}.":
-    "На пристрої, уже підключеному до {host}, відкрийте «Налаштування → Спільний доступ» і схваліть пристрій із кодом {code}.",
-  "On a device already connected to {host}, open Settings > Sharing & access and approve this device.":
-    "На пристрої, уже підключеному до {host}, відкрийте «Налаштування → Спільний доступ» і схваліть цей пристрій.",
+  "On a device already connected to {host}, open Settings > Machines & access and approve the device showing {code}.":
+    "На пристрої, уже підключеному до {host}, відкрийте «Налаштування → Комп’ютери й доступ» і схваліть пристрій із кодом {code}.",
+  "On a device already connected to {host}, open Settings > Machines & access and approve this device.":
+    "На пристрої, уже підключеному до {host}, відкрийте «Налаштування → Комп’ютери й доступ» і схваліть цей пристрій.",
   "On a draft thread": "У чернетці чату",
   "On a Mac, clone new worktrees from a checkout cached in the T3 home folder instead of writing every file. Uses Git’s normal checkout when it can’t. Turning it off deletes the cache.":
     "На Mac клонувати нові worktree із робочої копії, кешованої в домашній папці T3, замість запису кожного файлу. Якщо це неможливо, використовується звичайний checkout Git. Вимкнення видаляє кеш.",
@@ -14118,8 +14118,8 @@ const catalog: MessageCatalog = {
   Reviews: "Рев’ю",
   "Reviews approved": "Рев’ю схвалено",
   Revoke: "Відкликати",
-  'Revoke "T3.CodeShip · …" in {label}\'s Sharing & access to end the session there too.':
-    "Щоб також завершити сеанс на {label}, відкличте клієнт «T3.CodeShip · …» у його розділі «Спільний доступ».",
+  'Revoke "T3.CodeShip · …" in {label}\'s Machines & access to end the session there too.':
+    "Щоб також завершити сеанс на {label}, відкличте клієнт «T3.CodeShip · …» у його розділі «Комп’ютери й доступ».",
   "Revoke {name}?": "Відкликати {name}?",
   "Revoke approval of the {kind} command": "Відкликати схвалення команди {kind}",
   "Revoke others": "Відкликати інші",
@@ -18439,7 +18439,7 @@ const catalog: MessageCatalog = {
     "Щоб змінити ці налаштування, зв’яжіть це підключення з дозволами «Перегляд ретранслятора» та «Керування ретранслятором».",
   "To import cookies from {browser}, T3.CodeShip needs Full Disk Access. Turn it on in System Settings, then come back to finish the import. You can revoke it again once the import is done.":
     "Щоб імпортувати cookie з {browser}, T3.CodeShip потрібен повний доступ до диска. Увімкніть його в Системних налаштуваннях, потім поверніться, щоб завершити імпорт. Після імпорту його можна знову відкликати.",
-  "To link from {label}, turn it on in its Settings → Machines & access → Linked environments.":
+  "To link from {label}, turn on linking in its Settings → Machines & access → Linked environments.":
     "Щоб установлювати зв’язки з {label}, увімкніть їх у його розділі «Налаштування → Комп’ютери й доступ → Пов’язані середовища».",
   Toasts: "Сповіщення",
   today: "сьогодні",

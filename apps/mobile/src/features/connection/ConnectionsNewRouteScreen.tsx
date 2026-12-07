@@ -275,7 +275,7 @@ function PairingForm({
               {pairingConnectionError ??
                 (linked
                   ? t(
-                      "Create a pairing code on {environment}, in its Settings → Sharing & access or with `t3 auth pairing create`, and enter it here.",
+                      "Create a pairing code on {environment}, in its Settings → Machines & access or with `t3 auth pairing create`, and enter it here.",
                       { environment: linked.label },
                     )
                   : t(

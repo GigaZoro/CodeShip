@@ -5,10 +5,13 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
+import * as Ref from "effect/Ref";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import * as DesktopObservability from "../app/DesktopObservability.ts";
+import * as DesktopShutdown from "../app/DesktopShutdown.ts";
+import * as DesktopState from "../app/DesktopState.ts";
 import { escapeHtml, startupPage } from "../app/startupPage.ts";
 import * as ElectronTheme from "../electron/ElectronTheme.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
@@ -116,7 +119,9 @@ const showNotice = Effect.fn("desktop.runningInstall.showNotice")(function* (
     if (url === OPEN_ANYWAY_URL) runFork(Deferred.succeed(choice, "open"));
   });
   window.once("closed", () => runFork(Deferred.succeed(choice, "quit")));
-  void window.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(noticeHtml(version))}`);
+  window
+    .loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(noticeHtml(version))}`)
+    .catch(() => runFork(logWarning("the running install notice did not load")));
 });
 
 /**
@@ -129,21 +134,28 @@ export const shouldYieldToInstall = Effect.gen(function* () {
   const version = yield* pendingInstallVersion;
   if (Option.isNone(version) || !Option.contains(yield* installerRunning, true)) return false;
 
+  const { quitting } = yield* DesktopState.DesktopState;
+  const shutdown = yield* DesktopShutdown.DesktopShutdown;
   const choice = yield* Deferred.make<"quit" | "open">();
-  yield* showNotice(version.value, choice);
-  const outcome = yield* Effect.raceAllFirst([
-    Deferred.await(choice),
-    installerExit.pipe(Effect.as("open" as const)),
-    Effect.sleep(NOTICE_DURATION).pipe(Effect.as("quit" as const)),
-  ]);
+  // Keeps a Dock click or second launch from opening the main window before startup has set it up.
+  yield* Ref.set(quitting, true);
+  const outcome = yield* showNotice(version.value, choice).pipe(
+    Effect.andThen(
+      Effect.raceAllFirst([
+        shutdown.awaitRequest.pipe(Effect.as("quit" as const)),
+        Deferred.await(choice),
+        installerExit.pipe(Effect.as("open" as const)),
+        Effect.sleep(NOTICE_DURATION).pipe(Effect.as("quit" as const)),
+      ]),
+    ),
+    Effect.scoped,
+    Effect.catch((error) =>
+      logWarning("could not show the running install", { errorTag: error._tag }).pipe(
+        Effect.as("open" as const),
+      ),
+    ),
+  );
+  if (outcome === "open") yield* Ref.set(quitting, false);
   yield* logInfo("opened while an update was installing", { version: version.value, outcome });
   return outcome === "quit";
-}).pipe(
-  Effect.scoped,
-  Effect.catch((error) =>
-    logWarning("could not show the running install", { errorTag: error._tag }).pipe(
-      Effect.as(false),
-    ),
-  ),
-  Effect.withSpan("desktop.runningInstall.shouldYieldToInstall"),
-);
+}).pipe(Effect.withSpan("desktop.runningInstall.shouldYieldToInstall"));

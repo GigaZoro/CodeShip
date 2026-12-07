@@ -188,13 +188,13 @@ function steps(
         code
           ? resolve(
               msg(
-                "On a device already connected to {host}, open Settings > Sharing & access and approve the device showing {code}.",
+                "On a device already connected to {host}, open Settings > Machines & access and approve the device showing {code}.",
               ),
               { host, code },
             )
           : resolve(
               msg(
-                "On a device already connected to {host}, open Settings > Sharing & access and approve this device.",
+                "On a device already connected to {host}, open Settings > Machines & access and approve this device.",
               ),
               { host },
             ),

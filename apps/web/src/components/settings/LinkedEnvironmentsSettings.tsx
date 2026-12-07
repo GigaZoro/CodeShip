@@ -828,7 +828,7 @@ export function useForgetPeerLink(environmentId: EnvironmentId, link: PeerLinkSu
           type: "warning",
           title: t("{label} did not answer", { label: link.label }),
           description: t(
-            'Revoke "T3.CodeShip · …" in {label}\'s Sharing & access to end the session there too.',
+            'Revoke "T3.CodeShip · …" in {label}\'s Machines & access to end the session there too.',
             { label: link.label },
           ),
         });

@@ -70,7 +70,7 @@ const requestAtom = Atom.make<{ readonly environmentId: EnvironmentId | null } |
   Atom.withLabel("mcp:use-in-another-app"),
 );
 
-/** Opens the wizard for `environmentId`, or for the one Sharing & access picks when null. */
+/** Opens the wizard for `environmentId`, or for the one Machines & access picks when null. */
 export function openUseInAnotherApp(environmentId: EnvironmentId | null): void {
   appAtomRegistry.set(requestAtom, { environmentId });
 }
@@ -885,7 +885,7 @@ function LinkedLine({
   );
 }
 
-/** Opens Sharing & access on this environment, where its clients and T3 Connect tunnels live. */
+/** Opens Machines & access on this environment, where its clients and T3 Connect tunnels live. */
 function ManageAccessButton({
   environment,
   label,

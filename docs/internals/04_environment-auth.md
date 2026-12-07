@@ -22,7 +22,7 @@ model.
   credential; access listings expose metadata only.
 - **DPoP binding.** Browser cookies, bearer tokens, and DPoP tokens share the scoped session model.
   DPoP binds tokens to a client proof key; an invalid proof must fail rather than fall back to
-  bearer auth. Plain paired DPoP sessions renew in place so live sockets and Sharing & access rows
+  bearer auth. Plain paired DPoP sessions renew in place so live sockets and Machines & access rows
   stay stable; T3 Connect, CLI, and desktop sessions never self-renew so revoking/unlinking cuts
   them off.
 - **WebSocket tickets and per-RPC authorization.** Bearer and DPoP clients mint short-lived tickets

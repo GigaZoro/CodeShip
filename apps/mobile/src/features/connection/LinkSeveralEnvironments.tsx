@@ -165,7 +165,7 @@ function LinkSeveralSheet(props: {
       >
         <Text className="font-sans text-sm leading-5 text-foreground-muted">
           {t(
-            "Agents here can then launch, message and wait on threads on each machine you pick. Each appears under Authorized clients in that machine's Sharing & access, where it can be revoked.",
+            "Agents here can then launch, message and wait on threads on each machine you pick. Each appears under Authorized clients in that machine's Machines & access, where it can be revoked.",
           )}
         </Text>
         {candidates.length === 0 ? (

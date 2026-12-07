@@ -48,7 +48,7 @@ Connect account cannot reach the machine from a new device without your
 approval. Review the devices that are already approved, described below.
 
 A new device waits and shows a code such as `K7QM-2XFD`. Approve it from a
-device that is already connected, using the prompt or **Settings → Sharing &
+device that is already connected, using the prompt or **Settings → Machines &
 access**. Check that the code matches the one on the waiting device. On a
 headless host, run `t3 auth connect-device list` and then
 `t3 auth connect-device approve K7QM-2XFD`. A request expires after 10 minutes,
@@ -128,7 +128,7 @@ Android app then trusts it.
 Pairing authorizes that device for future connections. Use a fresh one-time link
 for each new device; you do not need the original token to reconnect. A device
 stays signed in while you keep using it, until you revoke it in **Settings →
-Sharing & access** on the host. One unused for 30 days, or paired with a host
+Machines & access** on the host. One unused for 30 days, or paired with a host
 older than this release, has to pair again. Links
 created in Settings can only be copied from the client that created them while
 its Machines & access page stays open. If you leave or reload that page, create
@@ -331,7 +331,7 @@ and site data on the phone. On iPhone and iPad the page runs under a stand-in
 address while the address bar shows `localhost`, so browser features that need
 a secure page, such as the clipboard or service workers, aren't available there.
 
-All of this rides the host's preview tunnel. Turn off **Settings → Sharing &
+All of this rides the host's preview tunnel. Turn off **Settings → Machines &
 access → Preview tunnel** on the host to stop other devices from loading its
 `localhost` pages themselves: port forwarding and **Open on this device** go
 away, and open tunnels close. Tabs keep working by streaming from the host, so
@@ -664,7 +664,7 @@ any other thread on web and desktop, and a shorter read-only list on mobile.
   pairing code you create on it.
 - This app connects to that machine directly, so it must be able to reach one of
   the addresses the link uses. If it cannot, the view says so and stays
-  read-only. The new connection appears in that machine's **Settings → Sharing &
+  read-only. The new connection appears in that machine's **Settings → Machines &
   access**, named after this device and the machine it came through, and is
   revoked there like any other.
 - Files, images and published visuals stay on that machine and do not load

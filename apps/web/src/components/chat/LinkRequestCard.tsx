@@ -348,7 +348,7 @@ function LinkRequestDialog(props: {
             pickMachine || unnamed ? t("Link a machine") : t("Link {targetName}", { targetName })
           }
           description={t(
-            "Agents here can then launch, message and wait on threads there. Revoke it in that machine's Sharing & access.",
+            "Agents here can then launch, message and wait on threads there. Revoke it in that machine's Machines & access.",
           )}
         >
           {steps.length > 1 && !useExisting ? (

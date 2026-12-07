@@ -339,7 +339,7 @@ function LinkRequestSheet(props: {
         <View className="gap-1">
           <Text className="font-sans text-sm leading-5 text-foreground-muted">
             {t(
-              "Agents here can then launch, message and wait on threads there. It appears under Authorized clients in that machine's Sharing & access, where it can be revoked.",
+              "Agents here can then launch, message and wait on threads there. It appears under Authorized clients in that machine's Machines & access, where it can be revoked.",
             )}
           </Text>
           {item.url !== undefined && target.kind === "machine" ? (
@@ -444,7 +444,7 @@ function LinkRequestSheet(props: {
                 />
                 <Text className="font-sans text-xs text-foreground-muted">
                   {t(
-                    "Create a link on {target}: Settings → Sharing & access → Authorized clients → Create link, then paste its code here.",
+                    "Create a link on {target}: Settings → Machines & access → Authorized clients → Create link, then paste its code here.",
                     { target: targetName },
                   )}
                 </Text>

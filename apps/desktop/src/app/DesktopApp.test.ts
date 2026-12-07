@@ -100,12 +100,13 @@ interface StubbedDesktop {
   readonly runningInstall?: {
     readonly processes: Effect.Effect<string>;
     readonly window: Electron.BrowserWindow;
+    readonly quitting: Ref.Ref<boolean>;
   };
 }
 
 const runStubbedDesktop = (stub: StubbedDesktop) =>
   Effect.gen(function* () {
-    const quitting = yield* Ref.make(false);
+    const quitting = stub.runningInstall?.quitting ?? (yield* Ref.make(false));
     const runApp = DesktopApp.program
       .pipe(
         Effect.provide(NodeCrypto.layer),
@@ -420,16 +421,20 @@ const SHIP_IT =
 it.effect.each([
   { when: "the notice has been up for 5 seconds", outcome: "quit" },
   { when: "the notice is closed", outcome: "quit" },
+  { when: "the app is told to quit", outcome: "quit" },
   { when: "the person opens the current version", outcome: "open" },
   { when: "the installer exits", outcome: "open" },
   { when: "the install started over 30 minutes ago", outcome: "open" },
   { when: "only another app's installer runs", outcome: "open" },
+  { when: "this is already the new version", outcome: "open" },
 ] as const)("opened while an update installs: $outcome when $when", ({ when, outcome }) =>
   Effect.gen(function* () {
     const shown = Promise.withResolvers<string>();
     let loads = 0;
     const windowStarted = yield* Deferred.make<void>();
     const quit = yield* Deferred.make<void>();
+    const quitting = yield* Ref.make(false);
+    const shutdown = yield* DesktopShutdown.DesktopShutdown;
     const events: string[] = [];
     const listeners = new Map<string, (...args: ReadonlyArray<unknown>) => void>();
     let destroyed = false;
@@ -442,13 +447,16 @@ it.effect.each([
       localEnvironmentEnabled: true,
       environment: {
         platform: "darwin",
-        appVersion: "1.0.0",
+        appVersion: when === "this is already the new version" ? "1.1.0" : "1.0.0",
         baseDir: "/isolated",
         resourcesPath: "/Applications/T3.app/Contents/Resources",
         path: yield* Path.Path,
       },
       fileSystem: FileSystem.layerNoop({
-        readFileString: () => Effect.succeed('{"fromVersion":"1.0.0","targetVersion":"1.1.0"}'),
+        readFileString: (path) =>
+          path === "/isolated/runtime/desktop-update-install.json"
+            ? Effect.succeed('{"fromVersion":"1.0.0","targetVersion":"1.1.0"}')
+            : Effect.die(`unexpected read of ${path}`),
         stat: () =>
           Effect.succeed({
             mtime: Option.some(
@@ -468,6 +476,7 @@ it.effect.each([
       windowStarted,
       registerLinuxUrlHandler: Effect.void,
       runningInstall: {
+        quitting,
         processes: Effect.sync(() => processes),
         window: {
           isDestroyed: () => destroyed,
@@ -486,14 +495,21 @@ it.effect.each([
       },
     });
 
-    const noticed = !when.startsWith("the install started") && !when.startsWith("only another");
+    const noticed =
+      !when.startsWith("the install started") &&
+      !when.startsWith("only another") &&
+      when !== "this is already the new version";
     if (noticed) {
       const html = yield* Effect.promise(() => shown.promise);
       assert.include(html, "Still installing 1.1.0");
       assert.notInclude(events, "backend");
+      // A Dock click or second launch opens no main window while this is set.
+      assert.isTrue(yield* Ref.get(quitting));
       if (when === "the notice is closed") {
         destroyed = true;
         listeners.get("closed")!();
+      } else if (when === "the app is told to quit") {
+        yield* shutdown.request;
       } else if (when === "the person opens the current version") {
         const link = /href="([^"]+)"/.exec(html)![1];
         listeners.get("will-navigate")!({ preventDefault: () => {} }, link);
@@ -506,13 +522,14 @@ it.effect.each([
     }
     yield* Deferred.await(outcome === "quit" ? quit : windowStarted);
 
+    assert.equal(yield* Ref.get(quitting), outcome === "quit");
     assert.equal(loads, noticed ? 1 : 0);
     assert.equal(destroyed, noticed);
     for (const started of ["updates", "backend"]) {
       assert.equal(events.includes(started), outcome === "open");
     }
     assert.equal(events.includes("quit"), outcome === "quit");
-    yield* (yield* DesktopShutdown.DesktopShutdown).request;
+    yield* shutdown.request;
     yield* Fiber.join(app);
   }).pipe(Effect.provide(Layer.merge(DesktopShutdown.layer, Path.layer))),
 );

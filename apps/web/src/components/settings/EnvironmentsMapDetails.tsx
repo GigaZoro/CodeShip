@@ -566,7 +566,7 @@ function linksNote(node: FleetEnvironmentNode, gt: GT): string | null {
     case "off":
       return gt(
         msg(
-          "To link from {label}, turn it on in its Settings → Machines & access → Linked environments.",
+          "To link from {label}, turn on linking in its Settings → Machines & access → Linked environments.",
         ),
         {
           label: node.label,

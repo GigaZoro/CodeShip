@@ -121,7 +121,7 @@ const makeIssuer = Effect.gen(function* () {
     const refusedByPolicy = (error: { readonly message: string }) =>
       Effect.fail(new PeerClientPairingRefused({ reason: "policy", message: error.message }));
     if (request.link !== undefined) {
-      // A link pairing code, as this machine's own Sharing & access would mint: the full-access
+      // A link pairing code, as this machine's own Machines & access would mint: the full-access
       // caller could mint it by running the CLI here, so no access level is more than it holds.
       const issued = yield* auth
         .issuePairingCredential({
