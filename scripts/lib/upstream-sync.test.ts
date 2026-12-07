@@ -1109,6 +1109,10 @@ it("requires a trusted checkout and an install-input review for every held sync"
     prompt.indexOf("\n3. In the worktree"),
     prompt.indexOf("\n4. Resolve"),
   );
+  const installReview = prompt.slice(
+    prompt.indexOf("3. Before the first install"),
+    prompt.indexOf("4. Keep git's merged"),
+  );
   const accounting = prompt.slice(
     prompt.indexOf("5. Account for the lockfile"),
     prompt.indexOf("6. Last, after the final resolution"),
@@ -1118,10 +1122,12 @@ it("requires a trusted checkout and an install-input review for every held sync"
     '`workspaceStrategy: {type: "worktree", baseRef: "<trusted fork base>"}`',
   );
   expect(launch).toContain("before checking out the held tip");
+  expect(installReview).toContain("':(glob).pnpmfile.*'");
   expect(resume).toMatch(/every held sync.*before its first install/i);
   expect(resume).toContain("sub-steps 3 to 6");
-  expect(resume).toMatch(/both merges.*main merge.*upstream merge/i);
+  expect(resume).toMatch(/both merges.*newest main merge.*upstream merge/i);
   expect(resume).toContain("--allow");
-  expect(accounting).toMatch(/both checks.*main merge.*upstream merge/i);
+  expect(accounting).toMatch(/both checks.*newest main merge.*upstream merge/i);
   expect(accounting).toContain("--allow");
+  expect(accounting).toMatch(/without `--allow` first/i);
 });

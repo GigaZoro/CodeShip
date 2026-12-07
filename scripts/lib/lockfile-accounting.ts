@@ -197,12 +197,14 @@ function compareConsumer(
   locks: { base: Lock; parent: Lock; result: Lock },
   side: Side,
   append: (pair: ConsumerPair) => void,
+  pairedEdges: Set<string>,
   report: (reversal: EdgeReversal) => void,
 ) {
   const label = before.label === after.label ? before.label : `${before.label} -> ${after.label}`;
   for (const [name, previous] of before.dependencies) {
     const next = after.dependencies.get(name);
     if (!next) continue;
+    pairedEdges.add(`${after.label} > ${name}`);
     const baseEdge = original?.dependencies.get(name);
     const samePackage = previous.group === next.group;
     const order = samePackage ? compareVersions(next.version, previous.version) : undefined;
@@ -232,6 +234,47 @@ function compareConsumer(
   }
 }
 
+function newlyLockedByGroup(base: Lock, parent: Lock) {
+  const baseIds = new Set<string>(base.packages.keys());
+  for (const consumer of [...base.importers.values(), ...base.snapshots.values()]) {
+    for (const edge of consumer.dependencies.values()) baseIds.add(edge.id);
+  }
+  const byGroup = new Map<string, Map<string, { readonly id: string; readonly version: string }>>();
+  const add = (group: string, id: string, version: string) => {
+    if (baseIds.has(id)) return;
+    let groupMap = byGroup.get(group);
+    if (!groupMap) {
+      groupMap = new Map();
+      byGroup.set(group, groupMap);
+    }
+    groupMap.set(id, { id, version });
+  };
+  for (const entry of parent.packages.values()) add(entry.group, entry.id, entry.version);
+  for (const consumer of [...parent.importers.values(), ...parent.snapshots.values()]) {
+    for (const edge of consumer.dependencies.values()) add(edge.group, edge.id, edge.version);
+  }
+  return byGroup;
+}
+
+function highestNewer(
+  next: DependencyEdge,
+  candidates: ReadonlyMap<string, { readonly id: string; readonly version: string }>,
+  base: Lock,
+) {
+  const nextLine = releaseLine(next.version);
+  const higher = [...candidates.values()].filter(
+    (locked) => (compareVersions(next.version, locked.version) ?? 0) < 0,
+  );
+  if (higher.length === 0) return null;
+  const sameLine =
+    nextLine === null ? [] : higher.filter((locked) => releaseLine(locked.version) === nextLine);
+  const pool = sameLine.length > 0 ? sameLine : base.packages.has(next.id) ? higher : [];
+  if (pool.length === 0) return null;
+  return pool.toSorted(
+    (a, b) => compareVersions(b.version, a.version) ?? b.id.localeCompare(a.id),
+  )[0]!;
+}
+
 function edgeReversals(
   locks: { base: Lock; parent: Lock; result: Lock },
   side: Side,
@@ -243,21 +286,38 @@ function edgeReversals(
     ...pairedConsumers(parent.snapshots, result.snapshots, base.snapshots),
   ];
   const visited = new Set<string>();
+  const pairedEdges = new Set<string>();
   const reverted = new Map<string, EdgeReversal>();
+  const recordReversal = (record: EdgeReversal) => {
+    reverted.set(JSON.stringify([record.edge, record.from, record.to]), record);
+  };
   // Follow the actual dependency path so a new snapshot key does not pair with an unrelated peer context.
   for (const pair of queue) {
     const id = JSON.stringify([pair.before.label, pair.after.label, pair.original?.label]);
     if (visited.has(id)) continue;
     visited.add(id);
-    compareConsumer(
-      pair,
-      locks,
-      side,
-      (next) => queue.push(next),
-      (record) => {
-        reverted.set(JSON.stringify([record.edge, record.from, record.to]), record);
-      },
-    );
+    compareConsumer(pair, locks, side, (next) => queue.push(next), pairedEdges, recordReversal);
+  }
+  // Also catch a newly locked version downgraded on a consumer or dependency edge that this side lacked.
+  const newlyLocked = newlyLockedByGroup(base, parent);
+  if (newlyLocked.size > 0) {
+    for (const consumer of [...result.importers.values(), ...result.snapshots.values()]) {
+      for (const [name, next] of consumer.dependencies) {
+        const edge = `${consumer.label} > ${name}`;
+        if (pairedEdges.has(edge)) continue;
+        const candidates = newlyLocked.get(next.group);
+        if (!candidates) continue;
+        const higher = highestNewer(next, candidates, base);
+        if (!higher) continue;
+        recordReversal({
+          id: higher.id,
+          edge,
+          side,
+          from: higher.version,
+          to: next.reference,
+        });
+      }
+    }
   }
   return [...reverted.values()];
 }

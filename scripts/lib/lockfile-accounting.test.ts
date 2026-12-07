@@ -256,6 +256,116 @@ importers:
     });
   });
 
+  it("detects a downgrade when a dependency moves to a new consumer or replaces a consumer, without flagging unchanged older edges", () => {
+    const movedImporter = (
+      importers: string,
+      packages: ReadonlyArray<string>,
+      snapshots: Readonly<Record<string, string>> = {},
+    ) => `lockfileVersion: '9.0'
+importers:
+${importers}
+packages:
+${packages.map((id) => `  ${id}: {resolution: {integrity: sha512-${id}}}`).join("\n")}
+snapshots:
+${packages.map((id) => (snapshots[id] ? `  ${id}:\n    ${snapshots[id]}` : `  ${id}: {}`)).join("\n")}
+`;
+    // Case 1: apps/c still locks 1.0.1 while upstream moved apps/a -> packages/b at 1.0.0.
+    const base1 = movedImporter(
+      `  apps/a:\n    dependencies:\n      p: {specifier: ^1.0.0, version: 1.0.0}\n  apps/c:\n    dependencies:\n      p: {specifier: ^1.0.0, version: 1.0.0}`,
+      ["p@1.0.0"],
+    );
+    const ours1 = movedImporter(
+      `  apps/a:\n    dependencies:\n      p: {specifier: ^1.0.0, version: 1.0.1}\n  apps/c:\n    dependencies:\n      p: {specifier: ^1.0.0, version: 1.0.1}`,
+      ["p@1.0.1"],
+    );
+    const theirs1 = movedImporter(
+      `  packages/b:\n    dependencies:\n      p: {specifier: ^1.0.0, version: 1.0.0}\n  apps/c:\n    dependencies:\n      p: {specifier: ^1.0.0, version: 1.0.0}`,
+      ["p@1.0.0"],
+    );
+    const result1 = movedImporter(
+      `  packages/b:\n    dependencies:\n      p: {specifier: ^1.0.0, version: 1.0.0}\n  apps/c:\n    dependencies:\n      p: {specifier: ^1.0.0, version: 1.0.1}`,
+      ["p@1.0.0", "p@1.0.1"],
+    );
+    const r1 = accountLockfile({ mergeBase: base1, ours: ours1, theirs: theirs1, result: result1 });
+    expect(r1.reverted).toEqual([
+      { id: "p@1.0.1", edge: "importer packages/b > p", side: "ours", from: "1.0.1", to: "1.0.0" },
+    ]);
+    // Can be explicitly allowed with --allow.
+    const allowed1 = accountLockfile(
+      { mergeBase: base1, ours: ours1, theirs: theirs1, result: result1 },
+      [{ edge: "importer packages/b > p", side: "ours", from: "1.0.1", to: "1.0.0", hold: 99 }],
+    );
+    expect(allowed1.reverted).toEqual([]);
+    expect(allowed1.allowed).toEqual([
+      {
+        id: "p@1.0.1",
+        edge: "importer packages/b > p",
+        side: "ours",
+        from: "1.0.1",
+        to: "1.0.0",
+        hold: 99,
+      },
+    ]);
+
+    // Case 2: nothing else locks 1.0.1 after apps/a moves to packages/b at 1.0.0.
+    const base2 = movedImporter(
+      `  apps/a:\n    dependencies:\n      p: {specifier: ^1.0.0, version: 1.0.0}`,
+      ["p@1.0.0"],
+    );
+    const ours2 = movedImporter(
+      `  apps/a:\n    dependencies:\n      p: {specifier: ^1.0.0, version: 1.0.1}`,
+      ["p@1.0.1"],
+    );
+    const theirs2 = movedImporter(
+      `  packages/b:\n    dependencies:\n      p: {specifier: ^1.0.0, version: 1.0.0}`,
+      ["p@1.0.0"],
+    );
+    const r2 = accountLockfile({ mergeBase: base2, ours: ours2, theirs: theirs2, result: theirs2 });
+    expect(r2.reverted).toEqual([
+      { id: "p@1.0.1", edge: "importer packages/b > p", side: "ours", from: "1.0.1", to: "1.0.0" },
+    ]);
+    expect(r2.dropped).toEqual([]);
+
+    // Case 3: upstream replaces consumer snapshot c with d, and both depend on p.
+    const base3 = movedImporter(
+      `  .:\n    dependencies:\n      c: {specifier: ^1.0.0, version: 1.0.0}`,
+      ["p@1.0.0", "c@1.0.0"],
+      { "c@1.0.0": "dependencies: {p: 1.0.0}" },
+    );
+    const ours3 = movedImporter(
+      `  .:\n    dependencies:\n      c: {specifier: ^1.0.0, version: 1.0.0}`,
+      ["p@1.0.1", "c@1.0.0"],
+      { "c@1.0.0": "dependencies: {p: 1.0.1}" },
+    );
+    const theirs3 = movedImporter(
+      `  .:\n    dependencies:\n      d: {specifier: ^1.0.0, version: 1.0.0}`,
+      ["p@1.0.0", "d@1.0.0"],
+      { "d@1.0.0": "dependencies: {p: 1.0.0}" },
+    );
+    const r3 = accountLockfile({ mergeBase: base3, ours: ours3, theirs: theirs3, result: theirs3 });
+    expect(r3.reverted).toEqual([
+      { id: "p@1.0.1", edge: "snapshot d@1.0.0 > p", side: "ours", from: "1.0.1", to: "1.0.0" },
+    ]);
+    expect(r3.dropped).toEqual([]);
+
+    // Legitimate removal: apps/modern stops using jose@6.2.17 while unchanged apps/legacy keeps jose@6.2.2.
+    const base4 = movedImporter(
+      `  apps/modern:\n    dependencies:\n      jose: {specifier: ^6.2.0, version: 6.2.15}\n  apps/legacy:\n    dependencies:\n      jose: {specifier: 6.2.2, version: 6.2.2}`,
+      ["jose@6.2.15", "jose@6.2.2"],
+    );
+    const ours4 = movedImporter(
+      `  apps/modern:\n    dependencies:\n      jose: {specifier: ^6.2.0, version: 6.2.17}\n  apps/legacy:\n    dependencies:\n      jose: {specifier: 6.2.2, version: 6.2.2}`,
+      ["jose@6.2.17", "jose@6.2.2"],
+    );
+    const theirs4 = movedImporter(
+      `  apps/legacy:\n    dependencies:\n      jose: {specifier: 6.2.2, version: 6.2.2}`,
+      ["jose@6.2.2"],
+    );
+    const r4 = accountLockfile({ mergeBase: base4, ours: ours4, theirs: theirs4, result: theirs4 });
+    expect(r4.reverted).toEqual([]);
+    expect(r4.dropped).toEqual([{ id: "jose@6.2.17", side: "ours", result: ["jose@6.2.2"] }]);
+  });
+
   it("refuses a lockfile that still has conflict markers", () => {
     const conflicted = `${lockfile(["a@1.0.0"])}<<<<<<< HEAD\n  a@1.1.0:\n=======\n>>>>>>> upstream\n`;
     expect(() => lockedPackages(conflicted)).toThrow(/conflict markers/);
