@@ -76,22 +76,32 @@ function readStoredBrowserDpopKey(): Effect.Effect<BrowserDpopKey | null, Browse
   );
 }
 
-function writeStoredBrowserDpopKey(key: BrowserDpopKey): Effect.Effect<void, BrowserDpopError> {
+/** Tabs can race to create the key, and sessions stay bound to it: the first one stored wins. */
+function storeBrowserDpopKeyIfAbsent(
+  candidate: BrowserDpopKey,
+): Effect.Effect<BrowserDpopKey, BrowserDpopError> {
   if (typeof indexedDB === "undefined") {
-    return Effect.void;
+    return Effect.succeed(candidate);
   }
   return Effect.acquireUseRelease(
     openDpopDatabase(),
     (database) =>
-      Effect.callback<void, BrowserDpopError>((resume) => {
+      Effect.callback<BrowserDpopKey, BrowserDpopError>((resume) => {
         const transaction = database.transaction(DPOP_KEY_STORE_NAME, "readwrite");
-        transaction.addEventListener("error", () =>
+        const store = transaction.objectStore(DPOP_KEY_STORE_NAME);
+        const existing = store.get(DPOP_KEY_ID);
+        existing.addEventListener("success", () => {
+          if (existing.result === undefined) store.put(candidate, DPOP_KEY_ID);
+        });
+        // A failed request and a full disk both end in an abort.
+        transaction.addEventListener("abort", () =>
           resume(
             Effect.fail(dpopError(t("Could not write DPoP key."), transaction.error ?? undefined)),
           ),
         );
-        transaction.addEventListener("complete", () => resume(Effect.void));
-        transaction.objectStore(DPOP_KEY_STORE_NAME).put(key, DPOP_KEY_ID);
+        transaction.addEventListener("complete", () =>
+          resume(Effect.succeed((existing.result as BrowserDpopKey | undefined) ?? candidate)),
+        );
       }),
     (database) => Effect.sync(() => database.close()),
   );
@@ -139,8 +149,8 @@ const generateBrowserDpopKey = Effect.gen(function* () {
 export const loadOrCreateProofKey = Effect.fn("dpop.loadOrCreateProofKey")(function* () {
   const signature = yield* Signature.Signature;
   const stored = yield* readStoredBrowserDpopKey();
-  const browserKey = stored ?? (yield* generateBrowserDpopKey);
-  if (stored === null) yield* writeStoredBrowserDpopKey(browserKey);
+  const browserKey =
+    stored ?? (yield* generateBrowserDpopKey.pipe(Effect.flatMap(storeBrowserDpopKeyIfAbsent)));
   const privateKey = yield* Signature.privateKeyFromCryptoKey(
     Signature.ecdsaP256,
     browserKey.privateKey,

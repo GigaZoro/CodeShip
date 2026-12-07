@@ -14,13 +14,19 @@ import * as ClientCapabilities from "../platform/capabilities.ts";
 import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
 import {
   BearerConnectionCredential,
+  BearerConnectionProfile,
   type ConnectionCatalogEntry,
   SshConnectionProfile,
   type ConnectionCredential,
   type ConnectionProfile,
 } from "./catalog.ts";
 import * as ConnectionCredentialStore from "./credentialStore.ts";
-import { PrimaryConnectionTarget, SshConnectionTarget, type ConnectionTarget } from "./model.ts";
+import {
+  BearerConnectionTarget,
+  PrimaryConnectionTarget,
+  SshConnectionTarget,
+  type ConnectionTarget,
+} from "./model.ts";
 import * as ConnectionProfileStore from "./profileStore.ts";
 import * as RpcHttp from "../rpc/http.ts";
 import {
@@ -213,6 +219,36 @@ describe("ConnectionResolver", () => {
           capabilities: { repositoryIdentity: true },
         },
       });
+    }),
+  );
+
+  it.effect("trades the saved bearer under the credential its route uses", () =>
+    Effect.gen(function* () {
+      const upgraded: Array<string | undefined> = [];
+      const layerBroker = yield* makeDependencies({
+        credentials: [["bearer-1", new BearerConnectionCredential({ token: "saved-token" })]],
+        authorizeBearer: (input) => {
+          upgraded.push(input.upgradeConnectionId);
+          return Effect.succeed({
+            environmentId: input.expectedEnvironmentId,
+            label: "Bearer",
+            httpBaseUrl: input.httpBaseUrl,
+            socketUrl: input.wsBaseUrl,
+            httpAuthorization: { _tag: "Bearer" as const, token: input.bearerToken },
+          });
+        },
+      });
+      const broker = yield* ConnectionResolver.ConnectionResolver.pipe(Effect.provide(layerBroker));
+      for (const connectionId of ["bearer-1", "learned:https://other.example.test@bearer-1"]) {
+        const shared = { connectionId, environmentId: ENVIRONMENT_ID, label: "Bearer" };
+        yield* broker.prepare(
+          catalogEntry(
+            new BearerConnectionTarget(shared),
+            Option.some(new BearerConnectionProfile({ ...shared, ...ENDPOINT })),
+          ),
+        );
+      }
+      expect(upgraded).toEqual(["bearer-1", "bearer-1"]);
     }),
   );
 

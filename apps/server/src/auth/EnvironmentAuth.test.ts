@@ -618,6 +618,37 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
         }).pipe(Effect.provide(layerRemote)),
       );
 
+      it.effect("gives a bearer that two keys race for to one of them", () =>
+        Effect.gen(function* () {
+          const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+          const bearer = yield* pairBearer;
+          const results = yield* Effect.forEach(
+            [key, otherKey],
+            ({ thumbprint }) => trade(bearer.token, thumbprint).pipe(Effect.result),
+            { concurrency: "unbounded" },
+          );
+          expect(results.map((result) => result._tag).toSorted()).toEqual(["Failure", "Success"]);
+          expect(yield* serverAuth.listSessions()).toHaveLength(1);
+        }).pipe(Effect.provide(layerRemote)),
+      );
+
+      it.effect("refuses a bearer revoked during its trade", () =>
+        Effect.gen(function* () {
+          const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+          const sessions = yield* SessionStore.SessionStore;
+          const bearer = yield* pairBearer;
+          const error = yield* serverAuth
+            .renewAccessToken(
+              bearer.token,
+              key.thumbprint,
+              sessions.revoke(bearer.session.sessionId).pipe(Effect.orDie, Effect.asVoid),
+            )
+            .pipe(Effect.flip);
+          expect(error._tag).toBe("ServerAuthInvalidCredentialError");
+          expect(yield* serverAuth.listSessions()).toEqual([]);
+        }).pipe(Effect.provide(layerRemote)),
+      );
+
       it.effect("keeps the bearer when the proof is refused", () =>
         Effect.gen(function* () {
           const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
@@ -635,7 +666,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
         }).pipe(Effect.provide(layerRemote)),
       );
 
-      it.effect("refuses an expired or revoked bearer, and one whose new session was revoked", () =>
+      it.effect("refuses an expired or revoked bearer, and one whose new session ended", () =>
         Effect.gen(function* () {
           const sessions = yield* SessionStore.SessionStore;
           const revoked = yield* pairBearer;
@@ -650,8 +681,11 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
             "ServerAuthInvalidCredentialError",
           );
 
+          const idle = yield* pairBearer;
+          yield* trade(idle.token);
           const expired = yield* pairBearer;
           yield* TestClock.adjust("31 days");
+          expect(yield* refusal(idle.token)).toBe("ServerAuthInvalidCredentialError");
           expect(yield* refusal(expired.token)).toBe("ServerAuthInvalidCredentialError");
         }).pipe(Effect.provide(layerRemote)),
       );
