@@ -98,11 +98,13 @@ newer than the running version was published by the most recent daily `automatic
 (default `03:00`, in the server's local time). The GitHub release index supplies the publication
 times; the index is newest first but not strictly by version, so the service reads every entry
 above the running release. Once due, the launcher installs the newest release on the running
-track. The desktop shell installs its feed's newest release, which can lag the index, so it gets
-the newest due release as the least it may install. A local time skipped by a clock change moves
-forward by the gap. A repeated time uses the later occurrence once it has passed. An install
-leaves the machine on a release at least as new as every due one, so nothing is due again until
-the next day's time.
+track. The desktop shell installs its feed's newest release, so it gets the newest due release as
+the least it may install. For the desktop app a release counts as published only once the
+installer for its platform is attached: a macOS build can follow its release by hours or never
+come, and the app would refuse an older build while asked for that release. A local time skipped
+by a clock change moves forward by the gap. A repeated time uses the later occurrence once it has
+passed. An install leaves the machine on a release at least as new as every due one, so nothing is
+due again until the next day's time.
 
 The service waits up to two hours for a restart hold with no running turns or work, then
 [`UpdateDrain`](../../apps/server/src/cloud/updateDrain.ts) holds new scheduled starts for up to

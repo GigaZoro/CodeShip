@@ -3,6 +3,7 @@ import {
   type ServerSelfUpdateOutcome,
 } from "@t3tools/contracts/serverUpdate";
 import { cliReleaseChannelOf, type CliReleaseChannel } from "@t3tools/shared/cliRelease";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import {
   isRestartHoldEmpty,
@@ -106,7 +107,7 @@ export interface AutomaticUpdateTarget {
   readonly newest: string;
   /**
    * The newest release published by the install time. A desktop app takes its feed's newest
-   * release, which can lag the release index, so this is the least it may install.
+   * release, so this is the least it may install.
    */
   readonly due: string;
 }
@@ -202,7 +203,7 @@ const higherVersion = (current: string | undefined, candidate: string) =>
  * the running release is read rather than stopping at the first older one.
  */
 export function automaticUpdateTarget<E, R>(
-  releases: Stream.Stream<ReleaseIndex.PublishedRelease, E, R>,
+  releases: Stream.Stream<ReleaseIndex.DatedRelease, E, R>,
   currentVersion: string,
   now: DateTime.Zoned,
   time: string,
@@ -284,6 +285,17 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
   // A desktop app installs its feed's newest release, so it gets the least it may install.
   const installerVersion = (target: AutomaticUpdateTarget) =>
     config.mode === "desktop" ? target.due : target.newest;
+  const platform = yield* HostProcess.Platform;
+  const kernelRelease = yield* HostProcess.KernelRelease;
+  // In WSL this server is a Windows app's backend, and Windows installs the update.
+  const desktopPlatform =
+    platform === "linux" && kernelRelease.toLowerCase().includes("microsoft") ? "win32" : platform;
+  const releasesToInstall = (channel: CliReleaseChannel) => {
+    const releases = lookup.releases(channel);
+    return config.mode === "desktop"
+      ? Stream.map(releases, (release) => ReleaseIndex.desktopRelease(release, desktopPlatform))
+      : releases;
+  };
   const canPrestage = launcher.managed && config.mode !== "desktop";
 
   /** The record of an earlier attempt from the running version, if there is one. */
@@ -728,7 +740,7 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
   ): Effect.fn.Return<TargetLookup> {
     const now = yield* nowLocal;
     const target = yield* automaticUpdateTarget(
-      lookup.releases(schedule.channel),
+      releasesToInstall(schedule.channel),
       packageJson.version,
       now,
       schedule.time,

@@ -39,6 +39,8 @@ export function cliInstallCommand(
     : `curl -fsSL ${cliReleasesPageUrl(repository)}/download/v${version}/install.sh | T3CODE_RELEASE_REPOSITORY=${repository} T3CODE_VERSION=${version} sh`;
 }
 export const CLI_RELEASE_CHECKSUMS_FILE = "SHA256SUMS";
+/** Starts the name of every desktop app file in a release; automatic updates look for it there. */
+export const DESKTOP_ARTIFACT_PREFIX = "T3-Code-";
 // Release staging also embeds this inventory in the desktop server archive.
 export const CODEX_METADATA_INVENTORY = "codex-metadata.files";
 // For the mounted WSL backend, an empty value means the distribution requires an unavailable sidecar.

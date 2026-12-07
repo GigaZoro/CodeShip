@@ -1,6 +1,7 @@
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   cliReleaseIndexPageUrl,
+  DESKTOP_ARTIFACT_PREFIX,
   newestCliReleaseVersion,
   type CliReleaseChannel,
 } from "@t3tools/shared/cliRelease";
@@ -25,6 +26,9 @@ const ReleaseIndex = Schema.Array(
     tag_name: Schema.String,
     draft: Schema.optional(Schema.Boolean),
     published_at: Schema.optional(Schema.NullOr(Schema.String)),
+    assets: Schema.optional(
+      Schema.Array(Schema.Struct({ name: Schema.String, created_at: Schema.String })),
+    ),
   }),
 );
 const decodeReleaseIndex = Schema.decodeUnknownEffect(Schema.fromJsonString(ReleaseIndex));
@@ -60,10 +64,22 @@ const readReleasePage = Effect.fn("cloud.release_index.read_page")(function* (pa
   );
 });
 
-export interface PublishedRelease {
+export interface DatedRelease {
   readonly version: string;
   readonly publishedAtMillis: number | undefined;
 }
+
+export interface PublishedRelease extends DatedRelease {
+  readonly assets: ReadonlyArray<{
+    readonly name: string;
+    readonly attachedAtMillis: number | undefined;
+  }>;
+}
+
+const parseMillis = (time: string | null | undefined) => {
+  const millis = Date.parse(time ?? "");
+  return Number.isFinite(millis) ? millis : undefined;
+};
 
 export const publishedReleases = (channel: CliReleaseChannel) =>
   Stream.paginate(1, (page) =>
@@ -74,13 +90,14 @@ export const publishedReleases = (channel: CliReleaseChannel) =>
             releases.flatMap((release): ReadonlyArray<PublishedRelease> => {
               const version = newestCliReleaseVersion([release], channel);
               if (version === undefined) return [];
-              const publishedAtMillis = Date.parse(release.published_at ?? "");
               return [
                 {
                   version,
-                  publishedAtMillis: Number.isFinite(publishedAtMillis)
-                    ? publishedAtMillis
-                    : undefined,
+                  publishedAtMillis: parseMillis(release.published_at),
+                  assets: (release.assets ?? []).map((asset) => ({
+                    name: asset.name,
+                    attachedAtMillis: parseMillis(asset.created_at),
+                  })),
                 },
               ];
             }),
@@ -91,6 +108,34 @@ export const publishedReleases = (channel: CliReleaseChannel) =>
       ),
     ),
   );
+
+/** The file each platform's desktop update feed installs from. */
+const DESKTOP_INSTALLER_EXTENSIONS: Partial<Record<NodeJS.Platform, string>> = {
+  darwin: ".zip",
+  linux: ".AppImage",
+  win32: ".exe",
+};
+
+/**
+ * `release` as a desktop app on `platform` can install it: published once its installer is
+ * attached too. A macOS build follows its release by hours, or never comes when no runner starts.
+ */
+export function desktopRelease(release: PublishedRelease, platform: NodeJS.Platform): DatedRelease {
+  const extension = DESKTOP_INSTALLER_EXTENSIONS[platform];
+  const attachedAtMillis = release.assets.find(
+    ({ name }) =>
+      extension !== undefined &&
+      name.startsWith(DESKTOP_ARTIFACT_PREFIX) &&
+      name.endsWith(extension),
+  )?.attachedAtMillis;
+  return {
+    version: release.version,
+    publishedAtMillis:
+      release.publishedAtMillis === undefined || attachedAtMillis === undefined
+        ? undefined
+        : Math.max(release.publishedAtMillis, attachedAtMillis),
+  };
+}
 
 /** The newest published release of this build's repository on `channel`, from GitHub's index. */
 export const resolveNewestVersion = Effect.fn("cloud.release_index.resolve_newest")(function* (

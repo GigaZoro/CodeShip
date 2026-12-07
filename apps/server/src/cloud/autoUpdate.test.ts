@@ -8,6 +8,7 @@ import {
   type ServerSelfUpdateOutcome,
 } from "@t3tools/contracts/serverUpdate";
 import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as DateTime from "effect/DateTime";
@@ -26,7 +27,7 @@ import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as TestClock from "effect/testing/TestClock";
-import { FetchHttpClient } from "effect/http";
+import { FetchHttpClient, HttpClient, HttpClientResponse } from "effect/http";
 
 import packageJson from "../../package.json" with { type: "json" };
 import * as ServerConfig from "../config.ts";
@@ -49,6 +50,21 @@ import { SERVICE_LAUNCHER_PROTOCOL } from "./serviceProtocol.ts";
 
 const NEWER = "999.0.0";
 const NEWEST_AFTER = "999.0.1";
+/** Two days before the test clock starts, so before its latest install time. */
+const LONG_PUBLISHED = -86_400_000 * 2;
+
+const isoTime = (millis: number) => DateTime.formatIso(DateTime.makeUnsafe(millis));
+
+/** A release as GitHub's index lists it, with the time each of its files was attached. */
+const indexedRelease = (version: string, assets: Readonly<Record<string, number>>) => ({
+  tag_name: `v${version}`,
+  draft: false,
+  published_at: isoTime(LONG_PUBLISHED),
+  assets: Object.entries(assets).map(([name, attachedAt]) => ({
+    name,
+    created_at: isoTime(attachedAt),
+  })),
+});
 
 describe("automatic update eligibility in America/New_York", () => {
   it.effect.each([
@@ -239,11 +255,23 @@ interface HarnessOptions {
   readonly rebootRequired?: boolean;
   /** A managed policy turned updates off. */
   readonly updatesOff?: boolean;
+  /** GitHub's answer for the first page of the release index, in place of `newest` and `undue`. */
+  readonly releaseIndex?: ReadonlyArray<ReturnType<typeof indexedRelease>>;
+  readonly platform?: NodeJS.Platform;
+  readonly kernelRelease?: string;
 }
 
 const makeHarness = Effect.fn("test.make_auto_update_harness")(function* (
   options: HarnessOptions = {},
 ) {
+  const releaseIndexClient = HttpClient.make((request, url) =>
+    Effect.succeed(
+      HttpClientResponse.fromWeb(
+        request,
+        Response.json(url.searchParams.get("page") === "1" ? options.releaseIndex : []),
+      ),
+    ),
+  );
   const events: Array<string> = [];
   const prepareEvents: Array<{ readonly version: string; readonly draining: boolean }> = [];
   const newest = yield* Ref.make(NEWER);
@@ -394,7 +422,7 @@ const makeHarness = Effect.fn("test.make_auto_update_harness")(function* (
     Layer.succeed(
       AutoUpdate.ServerReleaseLookup,
       AutoUpdate.ServerReleaseLookup.of({
-        releases: () =>
+        releases: (channel) =>
           Stream.unwrap(
             Effect.gen(function* () {
               yield* Ref.update(lookups, (count) => count + 1);
@@ -402,11 +430,24 @@ const makeHarness = Effect.fn("test.make_auto_update_harness")(function* (
               if (yield* Ref.get(failLookup)) {
                 return Stream.fail(new ReleaseIndex.ReleaseIndexError({ reason: "offline" }));
               }
+              if (options.releaseIndex !== undefined) {
+                return ReleaseIndex.publishedReleases(channel).pipe(
+                  Stream.provideService(HttpClient.HttpClient, releaseIndexClient),
+                );
+              }
               const later = yield* Ref.get(undue);
               const now = yield* Clock.currentTimeMillis;
+              const release = (version: string, publishedAtMillis: number) => ({
+                version,
+                publishedAtMillis,
+                assets: ["arm64.zip", "x64.exe", "x86_64.AppImage"].map((file) => ({
+                  name: `T3-Code-${version}-${file}`,
+                  attachedAtMillis: publishedAtMillis,
+                })),
+              });
               return Stream.make(
-                ...(later === undefined ? [] : [{ version: later, publishedAtMillis: now + 1 }]),
-                { version: yield* Ref.get(newest), publishedAtMillis: -86_400_000 * 2 },
+                ...(later === undefined ? [] : [release(later, now + 1)]),
+                release(yield* Ref.get(newest), LONG_PUBLISHED),
               );
             }),
           ),
@@ -469,7 +510,11 @@ const makeHarness = Effect.fn("test.make_auto_update_harness")(function* (
       Layer.provideMerge(dependencies),
     ),
   );
-  const auto = yield* AutoUpdate.make().pipe(Effect.provide(services));
+  const auto = yield* AutoUpdate.make().pipe(
+    Effect.provide(services),
+    Effect.provideService(HostProcess.Platform, options.platform ?? "darwin"),
+    Effect.provideService(HostProcess.KernelRelease, options.kernelRelease ?? "25.5.0"),
+  );
   const startDesktop = AutoUpdate.start().pipe(Effect.provide(services));
   const writeRecord = (record: unknown) =>
     fs
@@ -894,6 +939,64 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerMac))(
         expect(harness.events).toEqual([`update ${installs}`, `handoff ${installs}`]);
       }),
     );
+
+    describe("a desktop app whose newest releases lack its installer", () => {
+      const zip = (version: string) => `T3-Code-${version}-arm64.zip`;
+      const exe = (version: string) => `T3-Code-${version}-x64.exe`;
+      const NO_MAC_BUILD = "999.0.2";
+      // These tests share one clock, which the others move forward.
+      const afterInstallTime = Date.parse("2999-01-01T00:00:00Z");
+      // The macOS build of a release is attached hours after it, or never when no runner starts.
+      const releaseIndex = [
+        indexedRelease(NO_MAC_BUILD, {
+          [exe(NO_MAC_BUILD)]: LONG_PUBLISHED,
+          [`${zip(NO_MAC_BUILD)}.blockmap`]: LONG_PUBLISHED,
+          [`t3-${NO_MAC_BUILD}-darwin-arm64.zip`]: LONG_PUBLISHED,
+          "latest-mac.yml": LONG_PUBLISHED,
+        }),
+        indexedRelease(NEWEST_AFTER, {
+          [exe(NEWEST_AFTER)]: LONG_PUBLISHED,
+          [zip(NEWEST_AFTER)]: afterInstallTime,
+        }),
+        indexedRelease(NEWER, { [exe(NEWER)]: LONG_PUBLISHED, [zip(NEWER)]: LONG_PUBLISHED }),
+      ];
+
+      it.effect.each([
+        { name: "a Mac", platform: "darwin", installs: NEWER },
+        { name: "Windows", platform: "win32", installs: NO_MAC_BUILD },
+        {
+          name: "Windows with its server in WSL",
+          platform: "linux",
+          kernelRelease: "6.6.87.2-microsoft-standard-WSL2",
+          installs: NO_MAC_BUILD,
+        },
+      ] as const)("asks $name for a release it can install", ({ installs, ...host }) =>
+        Effect.gen(function* () {
+          const harness = yield* makeHarness({ desktop: true, releaseIndex, ...host });
+          yield* harness.auto.check();
+          expect(harness.events).toEqual([`update ${installs}`, `handoff ${installs}`]);
+        }),
+      );
+
+      it.effect("has nothing to install until one has it", () =>
+        Effect.gen(function* () {
+          const harness = yield* makeHarness({
+            desktop: true,
+            releaseIndex: releaseIndex.slice(0, 2),
+          });
+          yield* harness.auto.check();
+          expect(harness.events).toEqual([]);
+        }),
+      );
+
+      it.effect("leaves a launcher on the newest release", () =>
+        Effect.gen(function* () {
+          const harness = yield* makeHarness({ releaseIndex });
+          yield* harness.auto.check();
+          expect(harness.events).toEqual([`update ${NO_MAC_BUILD}`, `handoff ${NO_MAC_BUILD}`]);
+        }),
+      );
+    });
 
     it.effect("does nothing with the setting off", () =>
       Effect.gen(function* () {
