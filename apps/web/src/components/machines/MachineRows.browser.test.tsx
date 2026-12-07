@@ -22,6 +22,7 @@ const state = vi.hoisted(() => ({
   machines: [] as readonly SidebarMachine[],
   machineListeners: new Set<() => void>(),
   snapshots: new Map<string, HostResourcesSnapshot>(),
+  snapshotListeners: new Set<() => void>(),
   presentations: new Map() as LimitPresentations,
   pollResources: vi.fn(),
   reconnect: vi.fn(async () => {}),
@@ -32,12 +33,20 @@ vi.mock("../../state/server", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../state/server")>();
   const load = Atom.family((environmentId: string) =>
     Atom.make((get) => {
+      const read = () => {
+        const snapshot = state.snapshots.get(environmentId);
+        return snapshot ? AsyncResult.success(snapshot) : AsyncResult.initial();
+      };
       const poll = () => state.pollResources(environmentId);
       poll();
       const timer = setInterval(poll, hostResourcePollInterval);
-      get.addFinalizer(() => clearInterval(timer));
-      const snapshot = state.snapshots.get(environmentId);
-      return snapshot ? AsyncResult.success(snapshot) : AsyncResult.initial();
+      const onSnapshot = () => get.setSelf(read());
+      state.snapshotListeners.add(onSnapshot);
+      get.addFinalizer(() => {
+        clearInterval(timer);
+        state.snapshotListeners.delete(onSnapshot);
+      });
+      return read();
     }),
   );
   return {
@@ -430,5 +439,94 @@ it.each([
 
     await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
     await expect.element(screen.getByRole("button", { name: "Fleet" })).toHaveFocus();
+  },
+);
+
+it.each([
+  {
+    name: "rail Machines popover",
+    trigger: "Fleet",
+    renderTrigger: () => (
+      <div className="fixed bottom-16 left-2">
+        <SidebarMenu>
+          <SidebarNavRailFleetItem isActive={false} onOpenMonitoring={() => {}} />
+        </SidebarMenu>
+      </div>
+    ),
+  },
+  {
+    name: "footer strip popover",
+    trigger: /^Machines:/,
+    renderTrigger: () => (
+      <div className="fixed right-2 bottom-2 left-2">
+        <SidebarMachineStrip />
+      </div>
+    ),
+  },
+])(
+  "repositions and scrolls the $name inside the viewport when resources expand it",
+  async ({ trigger, renderTrigger }) => {
+    const machines = [
+      machine("EPUAVINW04C6"),
+      machine("CPC-Andri-KOK38"),
+      machine("MacBook Pro - Andrii"),
+      machine("Zoro-PC"),
+      machine("Fifth-Box"),
+    ];
+    const overloadedSnapshots = () =>
+      new Map(
+        machines.map((entry) => [
+          entry.environmentId,
+          {
+            sampledAt: 0,
+            cpuUtilization: 0.97,
+            cpuCount: 8,
+            availableMemoryBytes: 5,
+            totalMemoryBytes: 100,
+            swap: { totalBytes: 100, availableBytes: 10 },
+            disk: { totalBytes: 100, availableBytes: 5 },
+            uptimeSeconds: 90_000,
+          },
+        ]),
+      );
+
+    for (const height of [800, 520]) {
+      await page.viewport(1024, height);
+      seed(machines);
+      state.snapshots = new Map();
+      using store = atoms();
+      await using screen = await render(
+        store.wrap(<SidebarProvider>{renderTrigger()}</SidebarProvider>),
+      );
+
+      await screen.getByRole("button", { name: trigger }).click();
+      const popover = page.getByRole("dialog", { name: "Machines" });
+      await expect.element(popover.getByRole("status")).toHaveTextContent("Checking machines…");
+
+      await act(() => {
+        state.snapshots = overloadedSnapshots();
+        for (const listener of state.snapshotListeners) listener();
+      });
+
+      await expect
+        .element(popover.getByRole("status"))
+        .toHaveTextContent("5 machines need attention");
+      const popup = popover.element() as HTMLElement;
+      const viewport = popup.querySelector<HTMLElement>('[data-slot="popover-viewport"]');
+      expect(viewport).not.toBeNull();
+      await expect.poll(() => popup.getBoundingClientRect().top).toBeGreaterThanOrEqual(0);
+      await expect
+        .poll(() => popup.getBoundingClientRect().bottom)
+        .toBeLessThanOrEqual(window.innerHeight);
+
+      if (height === 520) {
+        expect(viewport!.scrollHeight).toBeGreaterThan(viewport!.clientHeight);
+        viewport!.scrollTop = viewport!.scrollHeight;
+        await expect.element(popover.getByText("Fifth-Box")).toBeVisible();
+        await expect
+          .element(popover.getByRole("link", { name: "All machines and pairing" }))
+          .toBeVisible();
+      }
+    }
   },
 );
