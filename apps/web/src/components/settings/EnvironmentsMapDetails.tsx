@@ -564,9 +564,14 @@ function linksNote(node: FleetEnvironmentNode, gt: GT): string | null {
   }
   switch (node.outgoing) {
     case "off":
-      return gt(msg("To link from {label}, turn on Linked environments in its Labs settings."), {
-        label: node.label,
-      });
+      return gt(
+        msg(
+          "To link from {label}, turn it on in its Settings → Machines & access → Linked environments.",
+        ),
+        {
+          label: node.label,
+        },
+      );
     case "unknown":
       return gt(msg("This app may not read the links {label} holds."), { label: node.label });
     case "error":

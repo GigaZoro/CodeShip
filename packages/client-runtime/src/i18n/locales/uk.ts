@@ -3914,6 +3914,7 @@ const catalog: MessageCatalog = {
   "Cancel stack auto-merge": "Скасувати автоматичне злиття стека",
   "Cancel this run?": "Скасувати цей запуск?",
   "Cancel thread settings": "Скасувати налаштування чату",
+  "Cancel update and open": "Скасувати оновлення й відкрити",
   "Cancel voice input": "Скасувати голосове введення",
   "Cancel worktree setup": "Скасувати налаштування worktree",
   "Canceling a delegated task": "Скасування делегованого завдання",
@@ -6387,8 +6388,8 @@ const catalog: MessageCatalog = {
   "Create & Add": "Створити й додати",
   "Create & checkout": "Створити й перейти",
   "Create & Clone": "Створити й клонувати",
-  "Create a link on {name}: Settings → Connections → Create link, then paste its code here.":
-    "Створіть зв’язок на {name}: Налаштування → Підключення → Створити посилання, потім вставте його код сюди.",
+  "Create a link on {name}: Settings → Machines & access → Authorized clients → Create link, then paste its code here.":
+    "Створіть зв’язок на {name}: Налаштування → Комп’ютери й доступ → Авторизовані клієнти → Створити посилання, потім вставте його код сюди.",
   "Create a link on {target}: Settings → Sharing & access → Authorized clients → Create link, then paste its code here.":
     "Створіть посилання на {target}: Налаштування → Спільний доступ → Авторизовані клієнти → Створити посилання, а потім вставте його код сюди.",
   "Create a merge commit": "Створити коміт злиття",
@@ -9649,10 +9650,10 @@ const catalog: MessageCatalog = {
   "Link expires after {lifetime}": "Термін дії посилання: {lifetime}",
   "Link from {source} to {target}: {summary}": "Зв’язок від {source} до {target}: {summary}",
   "Link issue to a thread": "Пов’язати задачу з чатом",
-  "Link it again in {via}'s Settings → Connections to read its threads from here.":
-    "Відновіть зв’язок у розділі «Налаштування → Підключення» середовища {via}, щоб читати чати звідси.",
-  "Link it again in {via}'s Settings → Connections with a new pairing code.":
-    "Створіть зв’язок із новим кодом сполучення в розділі «Налаштування → Підключення» середовища {via}.",
+  "Link it again in {via}'s Settings → Machines & access → Linked environments to read its threads from here.":
+    "Відновіть зв’язок у розділі «Налаштування → Комп’ютери й доступ → Пов’язані середовища» середовища {via}, щоб читати чати звідси.",
+  "Link it again in {via}'s Settings → Machines & access → Linked environments with a new pairing code.":
+    "Створіть зв’язок із новим кодом сполучення в розділі «Налаштування → Комп’ютери й доступ → Пов’язані середовища» середовища {via}.",
   "link machine": "пов’язати комп’ютер",
   "Link one with a code…": "Пов’язати один за допомогою коду…",
   "Link opening is unavailable.": "Відкриття посилань недоступне.",
@@ -15903,6 +15904,7 @@ const catalog: MessageCatalog = {
     "Прикріплений контекст ще додається до повідомлення.",
   "Still compressing a pasted image.": "Вставлене зображення ще стискається.",
   "Still connecting": "Ще підключається",
+  "Still installing {version}": "{version} ще встановлюється",
   "still loading": "ще завантажується",
   "Still sending your previous message.": "Попереднє повідомлення ще надсилається.",
   "Still starting": "Ще запускається",
@@ -16338,6 +16340,8 @@ const catalog: MessageCatalog = {
   "T3.CodeShip app for iPhone and Android": "Застосунок T3.CodeShip для iPhone і Android",
   "T3.CodeShip cannot install the relay client automatically on {platform}-{arch}.":
     "T3.CodeShip не може автоматично встановити клієнт ретранслятора на {platform}-{arch}.",
+  "T3.CodeShip closes now so the update can finish, then opens by itself.":
+    "T3.CodeShip зараз закриється, щоб оновлення завершилося, а потім відкриється автоматично.",
   "T3.CodeShip collects anonymous usage data to improve the app. To opt out, see the {policy}.":
     "T3.CodeShip збирає анонімні дані про використання, щоб удосконалювати застосунок. Як відмовитися від збору даних, див. у {policy}.",
   "T3.CodeShip could not add the project.": "T3.CodeShip не вдалося додати проєкт.",
@@ -17788,8 +17792,8 @@ const catalog: MessageCatalog = {
     "Це середовище очікує довірених облікових даних сполучення, перш ніж застосунок зможе підключитися.",
   "This environment has no run with that link. {runsLink}":
     "У цьому середовищі немає запуску за цим посиланням. {runsLink}",
-  "This environment is already linked to {name}. The agent can use that link as it is; change its access in Settings → Connections.":
-    "Це середовище вже зв’язане з {name}. Агент може використовувати цей зв’язок як є; змінити доступ можна в Налаштування → Підключення.",
+  "This environment is already linked to {name}. The agent can use that link as it is; change its access in Settings → Machines & access → Linked environments.":
+    "Це середовище вже зв’язане з {name}. Агент може використовувати цей зв’язок як є; змінити доступ можна в розділі «Налаштування → Комп’ютери й доступ → Пов’язані середовища».",
   "This environment is already linked to {target}. The agent can use that link as it is; change its access in Settings → Environments.":
     "Це середовище вже пов’язано з {target}. Агент може використовувати це зв’язування як є; змінити доступ можна в Налаштування → Середовища.",
   "This environment is available through T3 Connect.": "Це середовище доступне через T3 Connect.",
@@ -18435,8 +18439,8 @@ const catalog: MessageCatalog = {
     "Щоб змінити ці налаштування, зв’яжіть це підключення з дозволами «Перегляд ретранслятора» та «Керування ретранслятором».",
   "To import cookies from {browser}, T3.CodeShip needs Full Disk Access. Turn it on in System Settings, then come back to finish the import. You can revoke it again once the import is done.":
     "Щоб імпортувати cookie з {browser}, T3.CodeShip потрібен повний доступ до диска. Увімкніть його в Системних налаштуваннях, потім поверніться, щоб завершити імпорт. Після імпорту його можна знову відкликати.",
-  "To link from {label}, turn on Linked environments in its Labs settings.":
-    "Щоб установлювати зв’язки з {label}, увімкніть «Пов’язані середовища» в його експериментальних налаштуваннях.",
+  "To link from {label}, turn it on in its Settings → Machines & access → Linked environments.":
+    "Щоб установлювати зв’язки з {label}, увімкніть їх у його розділі «Налаштування → Комп’ютери й доступ → Пов’язані середовища».",
   Toasts: "Сповіщення",
   today: "сьогодні",
   Today: "Сьогодні",
@@ -19211,8 +19215,8 @@ const catalog: MessageCatalog = {
     "Увімкніть її знову в вебверсії чи на комп’ютері або виберіть іншу модель.",
   "Turn it back on, or connect a different computer.":
     "Увімкніть його знову або підключіть інший комп’ютер.",
-  "Turn it on in {via}'s Settings → Labs to read threads on the machines it links to.":
-    "Увімкніть їх у розділі «Налаштування → Лабораторія» середовища {via}, щоб читати чати на пов’язаних комп’ютерах.",
+  "Turn it on in {via}'s Settings → Machines & access → Linked environments to read threads on the machines it links to.":
+    "Увімкніть їх у розділі «Налаштування → Комп’ютери й доступ → Пов’язані середовища» середовища {via}, щоб читати чати на пов’язаних комп’ютерах.",
   "Turn off accessibility frames to use 3D": "Вимкніть рамки доступності, щоб використовувати 3D",
   "Turn off instead": "Вимкнути замість цього",
   "Turn off Live Activity preference": "Вимкнути параметр Live Activity",

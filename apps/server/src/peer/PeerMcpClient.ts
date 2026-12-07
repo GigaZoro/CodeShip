@@ -1,7 +1,7 @@
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2LinkedSender } from "@t3tools/contracts/orchestrationV2";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
-import type { PeerLinkError } from "@t3tools/contracts/peerLink";
+import { LINKED_ENVIRONMENTS_SETTINGS_PATH, type PeerLinkError } from "@t3tools/contracts/peerLink";
 import type { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import * as Context from "effect/Context";
 import type * as Cause from "effect/Cause";
@@ -160,8 +160,7 @@ const fromLinkError = (error: PeerLinkError) =>
 /** Not final, so a task already running there resumes once the beta is on there again. */
 const linkedEnvironmentsOffThere = new OrchestratorMcpFailure({
   code: "orchestration_error",
-  message:
-    "The linked environment has Linked environments turned off. Turn it on in its Settings → Machines & access → Linked environments.",
+  message: `The linked environment has Linked environments turned off. Turn it on in its ${LINKED_ENVIRONMENTS_SETTINGS_PATH}.`,
 });
 
 /** One linked environment at the address it answered on, for one call. */

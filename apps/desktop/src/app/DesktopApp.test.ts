@@ -1,6 +1,7 @@
 import { assert, it } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -11,6 +12,7 @@ import * as HttpClient from "effect/http/HttpClient";
 import { ChildProcessSpawner } from "effect/process";
 import * as NetService from "@t3tools/shared/Net";
 import * as Fiber from "effect/Fiber";
+import * as TestClock from "effect/testing/TestClock";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
@@ -94,6 +96,11 @@ interface StubbedDesktop {
   readonly flushRendererHistory?: Effect.Effect<void>;
   readonly tokenRequested?: Deferred.Deferred<void>;
   readonly activationStarted?: Deferred.Deferred<void>;
+  /** What `ps` answers, and the window that says an update is still installing. */
+  readonly runningInstall?: {
+    readonly processes: Effect.Effect<string>;
+    readonly window: Electron.BrowserWindow;
+  };
 }
 
 const runStubbedDesktop = (stub: StubbedDesktop) =>
@@ -109,6 +116,7 @@ const runStubbedDesktop = (stub: StubbedDesktop) =>
         Effect.provideService(ElectronApp.ElectronApp, {
           setPath: () => Effect.void,
           whenReady: stub.record("ready"),
+          quit: stub.record("quit"),
         } as unknown as ElectronApp.ElectronApp["Service"]),
         Effect.provideService(ElectronDialog.ElectronDialog, {
           showErrorBox: () => Effect.die("unexpected fatal startup error"),
@@ -158,7 +166,7 @@ const runStubbedDesktop = (stub: StubbedDesktop) =>
           setHiddenDestinations: () => Effect.void,
         }),
         Effect.provideService(DesktopUpdates.DesktopUpdates, {
-          configure: Effect.void,
+          configure: stub.runningInstall ? stub.record("updates") : Effect.void,
         } as unknown as DesktopUpdates.DesktopUpdates["Service"]),
         Effect.provideService(DesktopLinuxUrlHandler.DesktopLinuxUrlHandler, {
           register: stub.registerLinuxUrlHandler,
@@ -212,7 +220,10 @@ const runStubbedDesktop = (stub: StubbedDesktop) =>
       Effect.provide(
         Layer.mergeAll(
           Layer.mock(BrowserImport.BrowserImport, {}),
-          Layer.mock(ChildProcessSpawner.ChildProcessSpawner, {}),
+          Layer.mock(
+            ChildProcessSpawner.ChildProcessSpawner,
+            stub.runningInstall ? { string: () => stub.runningInstall!.processes } : {},
+          ),
           Layer.mock(DesktopBackendConfiguration.DesktopBackendConfiguration, {}),
           Layer.mock(DesktopCliCommand.DesktopCliCommand, {}),
           Layer.mock(DesktopClientSettings.DesktopClientSettings, {}),
@@ -241,8 +252,13 @@ const runStubbedDesktop = (stub: StubbedDesktop) =>
           Layer.mock(DesktopWslEnvironment.DesktopWslEnvironment, {}),
           Layer.mock(ElectronMenu.ElectronMenu, {}),
           Layer.mock(ElectronShell.ElectronShell, {}),
-          Layer.mock(ElectronTheme.ElectronTheme, {}),
-          Layer.mock(ElectronWindow.ElectronWindow, {}),
+          Layer.mock(ElectronTheme.ElectronTheme, { shouldUseDarkColors: Effect.succeed(false) }),
+          Layer.mock(
+            ElectronWindow.ElectronWindow,
+            stub.runningInstall
+              ? { create: () => Effect.succeed(stub.runningInstall!.window) }
+              : {},
+          ),
           Layer.mock(MacPermissions.MacPermissions, {}),
           Layer.mock(AppleSpeech.AppleSpeech, {}),
           Layer.mock(LoopbackTunnel.LoopbackTunnel, {}),
@@ -396,4 +412,107 @@ it.effect(
         "startup left the t3 <dir> control socket closed",
       );
     }).pipe(Effect.provide(Layer.mergeAll(DesktopShutdown.layer, NodeServices.layer))),
+);
+
+const SHIP_IT =
+  "/Applications/T3.app/Contents/Frameworks/Squirrel.framework/Resources/ShipIt com.t3.ShipIt /state";
+
+it.effect.each([
+  { when: "the notice has been up for 5 seconds", outcome: "quit" },
+  { when: "the notice is closed", outcome: "quit" },
+  { when: "the person opens the current version", outcome: "open" },
+  { when: "the installer exits", outcome: "open" },
+  { when: "the install started over 30 minutes ago", outcome: "open" },
+  { when: "only another app's installer runs", outcome: "open" },
+] as const)("opened while an update installs: $outcome when $when", ({ when, outcome }) =>
+  Effect.gen(function* () {
+    const shown = Promise.withResolvers<string>();
+    let loads = 0;
+    const windowStarted = yield* Deferred.make<void>();
+    const quit = yield* Deferred.make<void>();
+    const events: string[] = [];
+    const listeners = new Map<string, (...args: ReadonlyArray<unknown>) => void>();
+    let destroyed = false;
+    let processes = when.startsWith("only another")
+      ? SHIP_IT.replace("T3.app", "Other.app")
+      : SHIP_IT;
+    const on = (event: string, listener: (...args: ReadonlyArray<unknown>) => void) =>
+      listeners.set(event, listener);
+    const app = yield* runStubbedDesktop({
+      localEnvironmentEnabled: true,
+      environment: {
+        platform: "darwin",
+        appVersion: "1.0.0",
+        baseDir: "/isolated",
+        resourcesPath: "/Applications/T3.app/Contents/Resources",
+        path: yield* Path.Path,
+      },
+      fileSystem: FileSystem.layerNoop({
+        readFileString: () => Effect.succeed('{"fromVersion":"1.0.0","targetVersion":"1.1.0"}'),
+        stat: () =>
+          Effect.succeed({
+            mtime: Option.some(
+              DateTime.toDateUtc(
+                DateTime.makeUnsafe(when.startsWith("the install started") ? -1_800_000 : 0),
+              ),
+            ),
+          } as FileSystem.File.Info),
+      }),
+      record: (event) =>
+        Effect.sync(() => {
+          events.push(event);
+        }).pipe(
+          Effect.andThen(event === "quit" ? Deferred.succeed(quit, undefined) : Effect.void),
+          Effect.asVoid,
+        ),
+      windowStarted,
+      registerLinuxUrlHandler: Effect.void,
+      runningInstall: {
+        processes: Effect.sync(() => processes),
+        window: {
+          isDestroyed: () => destroyed,
+          destroy: () => {
+            destroyed = true;
+            listeners.get("closed")?.();
+          },
+          loadURL: (url: string) => {
+            loads++;
+            shown.resolve(decodeURIComponent(url));
+            return Promise.resolve();
+          },
+          once: on,
+          webContents: { setWindowOpenHandler: () => {}, on },
+        } as unknown as Electron.BrowserWindow,
+      },
+    });
+
+    const noticed = !when.startsWith("the install started") && !when.startsWith("only another");
+    if (noticed) {
+      const html = yield* Effect.promise(() => shown.promise);
+      assert.include(html, "Still installing 1.1.0");
+      assert.notInclude(events, "backend");
+      if (when === "the notice is closed") {
+        destroyed = true;
+        listeners.get("closed")!();
+      } else if (when === "the person opens the current version") {
+        const link = /href="([^"]+)"/.exec(html)![1];
+        listeners.get("will-navigate")!({ preventDefault: () => {} }, link);
+      } else if (when === "the installer exits") {
+        processes = "";
+        yield* TestClock.adjust("1 second");
+      } else {
+        yield* TestClock.adjust("5 seconds");
+      }
+    }
+    yield* Deferred.await(outcome === "quit" ? quit : windowStarted);
+
+    assert.equal(loads, noticed ? 1 : 0);
+    assert.equal(destroyed, noticed);
+    for (const started of ["updates", "backend"]) {
+      assert.equal(events.includes(started), outcome === "open");
+    }
+    assert.equal(events.includes("quit"), outcome === "quit");
+    yield* (yield* DesktopShutdown.DesktopShutdown).request;
+    yield* Fiber.join(app);
+  }).pipe(Effect.provide(Layer.merge(DesktopShutdown.layer, Path.layer))),
 );

@@ -47,13 +47,16 @@ export const PeerLink = Schema.Struct({
 });
 export type PeerLink = typeof PeerLink.Type;
 
+/** Where a person turns linking on and manages links. Translated texts repeat it literally. */
+export const LINKED_ENVIRONMENTS_SETTINGS_PATH =
+  "Settings → Machines & access → Linked environments";
+
 /**
  * What a link does not do. The app's machine list is the client's own saved connections, so a
  * link made for agents never adds to it; saying so keeps people from waiting for the machine
  * to appear in the sidebar.
  */
-export const PEER_LINK_AGENTS_ONLY_NOTE =
-  "Linked for agents only: this does not add the machine to the app's machine list (bottom-left of the sidebar). To see it there, open Settings → Machines & access → Linked environments and choose Add to this app, or use Add environment.";
+export const PEER_LINK_AGENTS_ONLY_NOTE = `Linked for agents only: this does not add the machine to the app's machine list (bottom-left of the sidebar). To see it there, open ${LINKED_ENVIRONMENTS_SETTINGS_PATH} and choose Add to this app, or use Add environment.`;
 
 /** Whether a link can be used now, as worked out when it is listed. */
 export const PeerLinkStatus = Schema.Literals(["reachable", "unreachable", "expired", "rejected"]);

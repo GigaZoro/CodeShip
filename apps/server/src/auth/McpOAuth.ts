@@ -18,6 +18,7 @@ import {
   parseMcpApprovalCode,
 } from "@t3tools/contracts/auth";
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { LINKED_ENVIRONMENTS_SETTINGS_PATH } from "@t3tools/contracts/peerLink";
 import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import { DEFAULT_HOSTED_APP_URL } from "@t3tools/shared/connectAuth";
 import { encodeOAuthScope } from "@t3tools/shared/oauthScope";
@@ -371,8 +372,7 @@ const make = Effect.gen(function* () {
       if (peerLink && !(yield* linksEnabled)) {
         return yield* new AuthMcpRegistrationError({
           error: "invalid_client_metadata",
-          error_description:
-            'Linked environments is off on that machine. Turn it on in its Settings → Machines & access → Linked environments, or without a desktop, set "linkedEnvironmentsEnabled": true in userdata/settings.json in its T3 home (~/.t3 by default).',
+          error_description: `Linked environments is off on that machine. Turn it on in its ${LINKED_ENVIRONMENTS_SETTINGS_PATH}, or without a desktop, set "linkedEnvironmentsEnabled": true in userdata/settings.json in its T3 home (~/.t3 by default).`,
         });
       }
       const peerEnvironmentId = peerLink ? metadata.peer_environment_id : undefined;

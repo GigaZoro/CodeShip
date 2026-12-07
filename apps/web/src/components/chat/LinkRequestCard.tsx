@@ -437,7 +437,7 @@ function LinkRequestDialog(props: {
                         />
                         <span className="block text-xs text-muted-foreground">
                           {t(
-                            "Create a link on {name}: Settings → Connections → Create link, then paste its code here.",
+                            "Create a link on {name}: Settings → Machines & access → Authorized clients → Create link, then paste its code here.",
                             { name: targetName },
                           )}
                         </span>
@@ -461,7 +461,7 @@ function LinkRequestDialog(props: {
             {useExisting ? (
               <p className="text-xs text-muted-foreground">
                 {t(
-                  "This environment is already linked to {name}. The agent can use that link as it is; change its access in Settings → Connections.",
+                  "This environment is already linked to {name}. The agent can use that link as it is; change its access in Settings → Machines & access → Linked environments.",
                   { name: targetName },
                 )}
               </p>

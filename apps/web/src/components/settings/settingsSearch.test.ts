@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vite-plus/test";
 import {
   EnvironmentId,
+  LINKED_ENVIRONMENTS_SETTINGS_PATH,
   makeProviderSettingsSchema,
   SourceControlProviderKind,
 } from "@t3tools/contracts";
@@ -17,6 +18,7 @@ import {
   searchSettings,
   settingsNavGroups,
   SETTINGS_SEARCH_ITEMS,
+  SETTINGS_SECTION_LABELS,
   settingScopeAxesById,
   settingsSearchItemTitle,
   sourceControlHostSearchItems,
@@ -523,4 +525,11 @@ describe("movedSettingsPath", () => {
     expect(movedSettingsPath("/settings/appearance", "effort-display")).toBeNull();
     expect(movedSettingsPath("/settings/providers", "default-model")).toBeNull();
   });
+});
+
+it("names where linked environments are set as the settings page does", () => {
+  const item = SETTINGS_SEARCH_ITEMS.find(({ id }) => id === "linked-environments")!;
+  expect(LINKED_ENVIRONMENTS_SETTINGS_PATH).toBe(
+    `Settings → ${SETTINGS_SECTION_LABELS["/settings/connections"]} → ${settingsSearchItemTitle(item)}`,
+  );
 });

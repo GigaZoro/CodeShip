@@ -7,6 +7,7 @@ import {
   OrchestratorMcpThreadSendResult,
   OrchestratorMcpThreadWaitResult,
 } from "@t3tools/contracts/orchestratorMcp";
+import { LINKED_ENVIRONMENTS_SETTINGS_PATH } from "@t3tools/contracts/peerLink";
 import {
   fileBasename,
   isWindowsDrivePath,
@@ -185,8 +186,7 @@ export const make = Effect.gen(function* () {
   ) {
     if (!(yield* links.enabled)) {
       return yield* new WorkflowAgentError({
-        reason:
-          "Linked environments is off on this machine, so an agent step cannot run in another one. Turn it on in Settings → Labs.",
+        reason: `Linked environments is off on this machine, so an agent step cannot run in another one. Turn it on in ${LINKED_ENVIRONMENTS_SETTINGS_PATH}.`,
       });
     }
     const outputSchema =

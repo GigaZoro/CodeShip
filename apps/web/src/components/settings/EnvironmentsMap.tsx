@@ -135,7 +135,6 @@ import {
 import { LinkEnvironmentDialog, type LinkEnvironmentPrefill } from "./LinkedEnvironmentsSettings";
 import { LinkSeveralEnvironmentsDialog } from "./LinkSeveralEnvironments";
 import { savedBackendStatus } from "./SavedEnvironmentRows";
-import { SettingsSearchTarget } from "./settingsLayout";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 
 type GT = typeof t;
@@ -395,7 +394,7 @@ export function EnvironmentsMap(
   props: Pick<
     FleetDetailsProps,
     "renderSavedEnvironment" | "renderConnectMachine" | "onAddEnvironment"
-  > & { readonly footerId?: string },
+  >,
 ) {
   const { graph, environments, connectProblem } = useFleetGraph();
   const [expanded, setExpanded] = useState(NO_STACKS);
@@ -531,21 +530,19 @@ export function EnvironmentsMap(
           setFound(memberId);
         }}
       />
-      <SettingsSearchTarget id={props.footerId}>
-        <FleetDetails
-          {...props}
-          graph={graph}
-          stacks={stacks}
-          environments={environments}
-          connectProblem={connectProblem}
-          selection={selection}
-          found={found}
-          onSelect={select}
-          onLinkFrom={(sourceId) => requestLink(sourceId, null)}
-          onLinkBack={(edge) => requestOneLink(edge.to, edge.from)}
-          onToggleStack={toggleStack}
-        />
-      </SettingsSearchTarget>
+      <FleetDetails
+        {...props}
+        graph={graph}
+        stacks={stacks}
+        environments={environments}
+        connectProblem={connectProblem}
+        selection={selection}
+        found={found}
+        onSelect={select}
+        onLinkFrom={(sourceId) => requestLink(sourceId, null)}
+        onLinkBack={(edge) => requestOneLink(edge.to, edge.from)}
+        onToggleStack={toggleStack}
+      />
       {linkRequest ? (
         <LinkEnvironmentDialog
           key={linkRequest.serial}

@@ -42,6 +42,7 @@ import * as DesktopShellEnvironment from "../shell/DesktopShellEnvironment.ts";
 import * as DesktopStartupRecovery from "./DesktopStartupRecovery.ts";
 import * as DesktopState from "./DesktopState.ts";
 import * as DesktopRemoteUpdates from "../updates/DesktopRemoteUpdates.ts";
+import * as DesktopRunningInstall from "../updates/DesktopRunningInstall.ts";
 import * as DesktopUpdateHttpControl from "../updates/DesktopUpdateHttpControl.ts";
 import * as DesktopUpdates from "../updates/DesktopUpdates.ts";
 import * as DesktopSnapShot from "../snapShot/DesktopSnapShot.ts";
@@ -436,6 +437,10 @@ const startup = Effect.gen(function* () {
   }
   yield* appIdentity.configure;
   yield* DesktopLanguage.activateSavedLanguage();
+  if (yield* DesktopRunningInstall.shouldYieldToInstall) {
+    yield* electronApp.quit;
+    return;
+  }
   // Sets canInstallUpdates, which the backend bootstrap payload reads.
   yield* updates.configure;
   yield* DesktopRemoteUpdates.listen;

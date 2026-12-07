@@ -2,6 +2,7 @@ import { AuthSessionId, type RunId, ThreadId } from "@t3tools/contracts/baseSche
 import { DeviceToolError } from "@t3tools/contracts/device";
 import { OrchestrationV2LinkedSender } from "@t3tools/contracts/orchestrationV2";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import { LINKED_ENVIRONMENTS_SETTINGS_PATH } from "@t3tools/contracts/peerLink";
 import { PreviewAutomationError } from "@t3tools/contracts/previewAutomation";
 import { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import * as Cache from "effect/Cache";
@@ -292,8 +293,7 @@ const withSenderThread = (
 const linkedEnvironmentsOff = HttpServerResponse.jsonUnsafe(
   {
     error: "linked_environments_off",
-    message:
-      "Linked environments is off on this machine. Turn it on in its Settings → Machines & access → Linked environments.",
+    message: `Linked environments is off on this machine. Turn it on in its ${LINKED_ENVIRONMENTS_SETTINGS_PATH}.`,
   },
   { status: 403, headers: { "cache-control": "no-store" } },
 );

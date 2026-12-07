@@ -1,6 +1,7 @@
 import { AuthMcpClientAccess, AuthStandardClientScopes } from "@t3tools/contracts/auth";
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
+  LINKED_ENVIRONMENTS_SETTINGS_PATH,
   PEER_LINK_AGENTS_ONLY_NOTE,
   peerLinkAccessAllowsLinkBack,
   PeerLinkError,
@@ -322,7 +323,7 @@ const environmentLinkCommand = Command.make("link", {
   ),
 }).pipe(
   Command.withDescription(
-    "Link another T3.CodeShip environment, so agents here can work there. It shows up there under Settings → Connections, where it can be revoked. It is not added to the app's machine list: use Add environment or Linked environments → Add to this app for that.",
+    `Link another T3.CodeShip environment, so agents here can work there. It shows up there under Settings → Machines & access → Authorized clients, where it can be revoked. It is not added to the app's machine list: use Add environment or ${LINKED_ENVIRONMENTS_SETTINGS_PATH} → Add to this app for that.`,
   ),
   Command.withHandler(
     Effect.fn("environment.link")(function* (flags) {

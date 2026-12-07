@@ -728,7 +728,7 @@ export function LinkEnvironmentDialog({
                 {machine !== null ? (
                   <span className="block text-xs text-muted-foreground">
                     {t(
-                      "Create a link on {name}: Settings → Connections → Create link, then paste its code here.",
+                      "Create a link on {name}: Settings → Machines & access → Authorized clients → Create link, then paste its code here.",
                       { name: machine.label },
                     )}
                   </span>

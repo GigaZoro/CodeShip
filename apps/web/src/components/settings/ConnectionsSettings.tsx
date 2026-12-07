@@ -1847,7 +1847,6 @@ function ConnectionsSettingsContent({
       >
         {environmentsView === "map" ? (
           <EnvironmentsMap
-            footerId={searchableSetting("linked-environments").id}
             onAddEnvironment={openAddEnvironment}
             renderSavedEnvironment={(environment) =>
               listedEnvironments.some(
@@ -1910,24 +1909,22 @@ function ConnectionsSettingsContent({
           <FollowSharedSettingsRow />
         </SettingsSection>
       ) : null}
-      {environmentsView !== "list"
-        ? null
-        : peerLinkHosts.map((environment, index) => (
-            <LinkedEnvironmentsSettings
-              key={environment.environmentId}
-              environmentId={environment.environmentId}
-              environmentLabel={peerLinkHosts.length > 1 ? environment.label : null}
-              isSearchTarget={index === 0}
-              leading={
-                index === 0 ? (
-                  <>
-                    <LinkedEnvironmentsRow />
-                    <FollowSharedSettingsRow />
-                  </>
-                ) : null
-              }
-            />
-          ))}
+      {peerLinkHosts.map((environment, index) => (
+        <LinkedEnvironmentsSettings
+          key={environment.environmentId}
+          environmentId={environment.environmentId}
+          environmentLabel={peerLinkHosts.length > 1 ? environment.label : null}
+          isSearchTarget={index === 0}
+          leading={
+            index === 0 ? (
+              <>
+                <LinkedEnvironmentsRow />
+                <FollowSharedSettingsRow />
+              </>
+            ) : null
+          }
+        />
+      ))}
       <LoadBalancingSettings environments={loadBalancingEnvironments} />
       {environments
         .filter(

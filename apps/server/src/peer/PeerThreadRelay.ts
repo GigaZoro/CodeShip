@@ -4,6 +4,7 @@ import {
   OrchestrationV2ThreadStreamItem,
 } from "@t3tools/contracts/orchestrationV2";
 import {
+  LINKED_ENVIRONMENTS_SETTINGS_PATH,
   PEER_LINK_THREAD_HISTORY_ROUTE,
   PEER_LINK_THREAD_ITEM_ROUTE,
   PEER_LINK_THREAD_STREAM_ROUTE,
@@ -114,7 +115,7 @@ const fromStatus = (status: number, code: string | undefined, label: string) => 
       label,
       message:
         code === "linked_environments_off"
-          ? `${label} has Linked environments turned off. Turn it on in its Settings → Labs.`
+          ? `${label} has Linked environments turned off. Turn it on in its ${LINKED_ENVIRONMENTS_SETTINGS_PATH}.`
           : `${label} refused the read. Its link may have been revoked there; link it again.`,
     });
   }

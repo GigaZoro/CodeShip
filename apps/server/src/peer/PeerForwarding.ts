@@ -11,7 +11,11 @@ import {
   OrchestratorMcpThreadWaitInput,
   OrchestratorMcpThreadWaitResult,
 } from "@t3tools/contracts/orchestratorMcp";
-import { PEER_LINK_AGENTS_ONLY_NOTE, type PeerLinkError } from "@t3tools/contracts/peerLink";
+import {
+  LINKED_ENVIRONMENTS_SETTINGS_PATH,
+  PEER_LINK_AGENTS_ONLY_NOTE,
+  type PeerLinkError,
+} from "@t3tools/contracts/peerLink";
 import { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
@@ -120,8 +124,7 @@ export class PeerForwarding extends Context.Service<
 /** What an agent hears when it names another machine while the beta is off here. */
 export const linkedEnvironmentsOff = new OrchestratorMcpFailure({
   code: "capability_denied",
-  message:
-    "Linked environments is off on this machine, so no tool can act on another machine. Leave out environmentId to work here; the user can turn it on in Settings → Machines & access → Linked environments.",
+  message: `Linked environments is off on this machine, so no tool can act on another machine. Leave out environmentId to work here; the user can turn it on in ${LINKED_ENVIRONMENTS_SETTINGS_PATH}.`,
 });
 
 const isRuntimeMode = Schema.is(RuntimeMode);
