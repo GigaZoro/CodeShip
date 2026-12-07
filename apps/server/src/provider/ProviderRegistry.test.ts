@@ -1404,6 +1404,8 @@ it.layer(
         const driver = ProviderDriverKind.make("claudeAgent");
         const planId = ProviderInstanceId.make("plan");
         const apiId = ProviderInstanceId.make("api");
+        const secondPlanId = ProviderInstanceId.make("plan_2");
+        const secondApiId = ProviderInstanceId.make("api_2");
         const makeSnapshot = (instanceId: ProviderInstanceId): ServerProvider => ({
           instanceId,
           driver,
@@ -1416,31 +1418,33 @@ it.layer(
           models: [],
           slashCommands: [],
           skills: [],
-          billingKind: instanceId === apiId ? "payPerUse" : "plan",
+          billingKind: [apiId, secondApiId].includes(instanceId) ? "payPerUse" : "plan",
         });
-        const instances = [planId, apiId].map((instanceId): ProviderInstance => ({
-          instanceId,
-          driverKind: driver,
-          continuationIdentity: { driverKind: driver, continuationKey: instanceId },
-          displayName: undefined,
-          enabled: true,
-          snapshot: {
-            getSnapshot: Effect.succeed(makeSnapshot(instanceId)),
-            refresh: Effect.succeed(makeSnapshot(instanceId)),
-            streamChanges: Stream.empty,
-            bindUsageLimits: Effect.succeed(() => Effect.void),
-            refreshAfterRedemption: Effect.die("unused"),
-            resolveMaintenance: () =>
-              Effect.succeed(
-                makeManualOnlyProviderMaintenanceCapabilities({
-                  provider: driver,
-                  packageName: null,
-                }),
-              ),
-          },
-          orchestrationAdapter: {} as ProviderInstance["orchestrationAdapter"],
-          textGeneration: {} as ProviderInstance["textGeneration"],
-        }));
+        const instances = [planId, apiId, secondPlanId, secondApiId].map(
+          (instanceId): ProviderInstance => ({
+            instanceId,
+            driverKind: driver,
+            continuationIdentity: { driverKind: driver, continuationKey: instanceId },
+            displayName: undefined,
+            enabled: true,
+            snapshot: {
+              getSnapshot: Effect.succeed(makeSnapshot(instanceId)),
+              refresh: Effect.succeed(makeSnapshot(instanceId)),
+              streamChanges: Stream.empty,
+              bindUsageLimits: Effect.succeed(() => Effect.void),
+              refreshAfterRedemption: Effect.die("unused"),
+              resolveMaintenance: () =>
+                Effect.succeed(
+                  makeManualOnlyProviderMaintenanceCapabilities({
+                    provider: driver,
+                    packageName: null,
+                  }),
+                ),
+            },
+            orchestrationAdapter: {} as ProviderInstance["orchestrationAdapter"],
+            textGeneration: {} as ProviderInstance["textGeneration"],
+          }),
+        );
         const config = {
           ...defaultClaudeSettings,
           billingKind: "payPerUse" as const,
@@ -1488,6 +1492,37 @@ it.layer(
             })).find((p) => p.instanceId === apiId)?.payPerUse?.balanceState,
             "available",
           );
+          const sameKey = (reference: string) =>
+            settings
+              .updateSettings({
+                providerInstances: Object.fromEntries(
+                  [
+                    [apiId, planId, "op://vault/one/key"] as const,
+                    [secondApiId, secondPlanId, reference] as const,
+                  ].map(([id, linkedPlanInstanceId, ref]) => [
+                    id,
+                    {
+                      driver,
+                      enabled: true,
+                      config: {
+                        ...config,
+                        linkedPlanInstanceId,
+                        apiKey: { provider: "onepassword", reference: ref },
+                      },
+                    },
+                  ]),
+                ),
+              })
+              .pipe(
+                Effect.andThen(registry.getProviders),
+                Effect.map((providers) =>
+                  [apiId, secondApiId].map(
+                    (id) => providers.find((p) => p.instanceId === id)?.availability ?? "available",
+                  ),
+                ),
+              );
+          assert.deepEqual(yield* sameKey("op://vault/one/key"), ["unavailable", "unavailable"]);
+          assert.deepEqual(yield* sameKey("op://vault/two/key"), ["available", "available"]);
           yield* balance.recordFailure(apiId, "claudeAgent", "Credit balance is too low");
           yield* registry.refreshInstance(apiId);
           assert.equal(

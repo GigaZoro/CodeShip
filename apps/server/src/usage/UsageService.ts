@@ -45,6 +45,8 @@ import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { BUILT_IN_USAGE_DRIVERS, type BuiltInUsageReadersEnv } from "../provider/builtInDrivers.ts";
+import { ClaudeDriver } from "../provider/Drivers/ClaudeDriver.ts";
+import { claudeUsageReader } from "../provider/Drivers/claudeUsage.ts";
 import type { ProviderDriver } from "@t3tools/provider-core/server/driver";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import type {
@@ -58,6 +60,12 @@ import {
   usageTimestampFilter,
   UsageAggregator,
 } from "./usageAggregation.ts";
+import {
+  attributeClaudeSpend,
+  launchSpendsGrantOf,
+  type ClaudeLaunch,
+  type MeteredClaudeAccount,
+} from "./claudeSpendAttribution.ts";
 import {
   createOverrideRateTable,
   parseRateTable,
@@ -268,17 +276,23 @@ function sharedSessions(
 export interface AccountSpend {
   readonly spendUsd: number | null;
   readonly unpricedUsage: boolean;
-  readonly sharedWith?: ProviderInstanceId;
 }
+
+export interface SpendAccount {
+  readonly instanceId: ProviderInstanceId;
+  readonly linkedPlanInstanceId: string;
+  readonly since: string;
+}
+
+const PAYER_SEPARATOR = ",";
 
 export class UsageService extends Context.Service<
   UsageService,
   {
+    /** Each API credit account's own spend; `launches` is the journal of every Claude launch. */
     readonly readAccountSpend: (
-      accounts: ReadonlyArray<{
-        readonly instanceId: ProviderInstanceId;
-        readonly since: string | null;
-      }>,
+      accounts: ReadonlyArray<SpendAccount>,
+      launches: ReadonlyArray<ClaudeLaunch>,
     ) => Effect.Effect<ReadonlyMap<ProviderInstanceId, AccountSpend>, UsageReadError>;
     readonly readSummary: (input: UsageSummaryInput) => Effect.Effect<UsageSummary, UsageReadError>;
     readonly refreshRates: Effect.Effect<UsagePricing>;
@@ -584,6 +598,7 @@ export const make = Effect.gen(function* () {
     awaitRefresh: boolean,
     onProgress: () => void,
     instanceIds?: ReadonlySet<ProviderInstanceId>,
+    claudeDirs: ReadonlyArray<string> = [],
   ) {
     const dirs: Array<TranscriptSource> = [];
     const pending: Array<ScannedDir> = [];
@@ -599,6 +614,8 @@ export const make = Effect.gen(function* () {
             .directories(instance, { awaitRefresh })
             .pipe(Effect.tap(() => Effect.sync(onProgress))),
       );
+      if (provider === claudeUsageReader.provider)
+        directories.push(claudeDirs.map((dir) => ({ dir })));
       for (const { dir: directory, fileName, refreshing } of directories.flat()) {
         if (refreshing) {
           const key = `${provider}\0${directory}`;
@@ -2139,7 +2156,10 @@ export const make = Effect.gen(function* () {
     scannedDirs: readonly ScannedDir[],
     window: ScanWindow,
     flight?: ScanFlight,
-    sinceBySource?: ReadonlyMap<string, number>,
+    /** Names each record's bucket in place of its folder; null leaves the record out. */
+    attribute?: (
+      files: ReadonlyArray<{ readonly dir: string; readonly records: readonly UsageRecord[] }>,
+    ) => (record: UsageRecord, dir: string) => string | null,
   ) {
     const { hourlyWindow, windowStartMs, retentionCutoffMs, startedAtMs, fromMemory } = window;
     const inWindow = usageTimestampFilter({ ...input, ...hourlyWindow });
@@ -2217,6 +2237,11 @@ export const make = Effect.gen(function* () {
       });
 
       const crossFileSessions = sharedSessions(filesByDir.flat());
+      const bucketOf = attribute?.(
+        filesByDir.flatMap((files, source) =>
+          files.map(({ records }) => ({ dir: scannedDirs[source]!.dir, records })),
+        ),
+      );
       const counts = filesByDir.map(() => ({
         scannedFiles: 0,
         skippedFiles: 0,
@@ -2250,11 +2275,8 @@ export const make = Effect.gen(function* () {
         const eventOccurrences = new Map<string, number>();
         for (const rawRecord of file.records) {
           const record = correctedRecord(rawRecord);
-          if (
-            sinceBySource !== undefined &&
-            record.timestampMs < (sinceBySource.get(dir) ?? Infinity)
-          )
-            continue;
+          const bucket = bucketOf === undefined ? dir : bucketOf(record, dir);
+          if (bucket === null) continue;
           let usageRecord = record;
           if (
             sharedSessionProviders.has(record.provider) &&
@@ -2272,7 +2294,7 @@ export const make = Effect.gen(function* () {
             eventOccurrences.set(key, occurrence);
             usageRecord = { ...record, dedupeKey: key + ":" + occurrence };
           }
-          if (aggregator.add(usageRecord, dir)) {
+          if (aggregator.add(usageRecord, bucket)) {
             count.counted = true;
             if (record.sessionId.length > 0) count.sessionIds.add(record.sessionId);
           }
@@ -2606,59 +2628,75 @@ export const make = Effect.gen(function* () {
   );
 
   const readAccountSpend = Effect.fn("UsageService.readAccountSpend")(function* (
-    accounts: ReadonlyArray<{
-      readonly instanceId: ProviderInstanceId;
-      readonly since: string | null;
-    }>,
+    accounts: ReadonlyArray<SpendAccount>,
+    launches: ReadonlyArray<ClaudeLaunch>,
   ) {
     const result = new Map<ProviderInstanceId, AccountSpend>();
-    const instanceIds = accounts
-      .filter((account) => account.since !== null && Number.isFinite(Date.parse(account.since)))
-      .map((account) => account.instanceId);
+    const meterable = accounts
+      .map(({ since, ...account }) => ({ ...account, sinceMs: Date.parse(since) }))
+      .filter(({ sinceMs }) => Number.isFinite(sinceMs));
     for (const account of accounts)
       result.set(account.instanceId, { spendUsd: null, unpricedUsage: true });
-    if (instanceIds.length === 0) return result;
+    if (meterable.length === 0) return result;
     yield* ensureScanCacheLoaded;
     const { settings } = yield* readSettings;
     const now = yield* DateTime.now;
     const retainedSince = usageRetentionCutoff(settings, DateTime.toEpochMillis(now));
-    const owners = new Map<string, ProviderInstanceId>();
-    const sinceBySource = new Map<string, number>();
-    const paths = new Map<ProviderInstanceId, ReadonlySet<string>>();
     const transcriptDirs = new Map<string, TranscriptSource>();
-    for (const instanceId of instanceIds) {
+    const metered: Array<MeteredClaudeAccount> = [];
+    const launchedDirs = new Set<string>();
+    for (const account of meterable) {
+      const launched = [
+        ...new Set(
+          launches
+            .filter(
+              (launch) =>
+                launch.historyDir !== "" &&
+                launchSpendsGrantOf(launch, account) &&
+                (launch.endedAtMs ?? Infinity) >= account.sinceMs,
+            )
+            .map((launch) => launch.historyDir),
+        ),
+      ];
       const { dirs } = yield* resolveTranscriptDirs(
         settings,
         retainedSince,
         false,
         () => {},
-        new Set([instanceId]),
+        new Set([account.instanceId]),
+        launched,
       ).pipe(Effect.provideContext(readerContext));
-      const owned = new Set<string>();
-      const since = Date.parse(
-        accounts.find((account) => account.instanceId === instanceId)!.since!,
-      );
-      for (const source of dirs) {
-        transcriptDirs.set(source.dir, source);
-        sinceBySource.set(source.dir, Math.min(sinceBySource.get(source.dir) ?? Infinity, since));
-        const previous = owners.get(source.dir);
-        if (previous !== undefined) {
-          result.set(instanceId, { spendUsd: null, unpricedUsage: false, sharedWith: previous });
-        } else {
-          owners.set(source.dir, instanceId);
-          owned.add(source.dir);
-        }
-      }
-      paths.set(instanceId, owned);
+      for (const source of dirs) transcriptDirs.set(source.dir, source);
+      for (const dir of launched) launchedDirs.add(dir);
+      metered.push({ ...account, historyDirs: new Set(dirs.map(({ dir }) => dir)) });
     }
-    if (sinceBySource.size === 0) return result;
+    if (transcriptDirs.size === 0) return result;
+    const meteredIds = new Set(metered.map(({ instanceId }) => instanceId));
+    const plans = yield* resolveTranscriptDirs(
+      settings,
+      retainedSince,
+      false,
+      () => {},
+      new Set(
+        [
+          ClaudeDriver.driverKind,
+          ...Object.entries(settings.providerInstances).flatMap(([id, instance]) =>
+            instance.driver === ClaudeDriver.driverKind ? [id] : [],
+          ),
+        ]
+          .map((id) => ProviderInstanceId.make(id))
+          .filter((id) => !meteredIds.has(id)),
+      ),
+    ).pipe(Effect.provideContext(readerContext));
+    const planDirs = new Set(plans.dirs.map(({ dir }) => dir));
+    const earliestSinceMs = Math.min(...metered.map(({ sinceMs }) => sinceMs));
     // Metering gates paid turns, so it never waits on the network: it prices with the rates on
     // hand and refreshes stale ones in the background. What they cannot price counts as spent.
     // Not under ratesLock: a refresh holds it for the whole fetch.
     yield* loadSavedRates;
     yield* ensureRates(false).pipe(Effect.forkIn(scope));
     const startedAtMs = DateTime.toEpochMillis(now);
-    const windowStartMs = Math.min(...sinceBySource.values()) - MTIME_SLACK_MS;
+    const windowStartMs = earliestSinceMs - MTIME_SLACK_MS;
     const listings = new Map<string, Listing>();
     const scannedDirs = yield* Effect.forEach([...transcriptDirs.values()], (source) =>
       scanTranscriptDir(source, windowStartMs, listings, () => {}),
@@ -2667,7 +2705,7 @@ export const make = Effect.gen(function* () {
       {
         timeZone: "UTC",
         sinceDay: UsageDay.make(
-          DateTime.formatIso(DateTime.makeUnsafe(Math.min(...sinceBySource.values()))).slice(0, 10),
+          DateTime.formatIso(DateTime.makeUnsafe(earliestSinceMs)).slice(0, 10),
         ),
         untilDay: UsageDay.make(DateTime.formatIso(now).slice(0, 10)),
       },
@@ -2682,23 +2720,29 @@ export const make = Effect.gen(function* () {
         pricing: pricing(),
       },
       undefined,
-      sinceBySource,
+      (files) => {
+        const payers = attributeClaudeSpend({ accounts: metered, launches, planDirs, files });
+        return (record, dir) => {
+          const charged = payers(record, dir);
+          return charged.length === 0 ? null : charged.join(PAYER_SEPARATOR);
+        };
+      },
     );
-    for (const instanceId of instanceIds) {
-      const owned = paths.get(instanceId)!;
-      const buckets = summary.buckets.filter(
-        (bucket) => bucket.sourcePath !== undefined && owned.has(bucket.sourcePath),
+    for (const [index, { instanceId, historyDirs }] of metered.entries()) {
+      const buckets = summary.buckets.filter((bucket) =>
+        bucket.sourcePath?.split(PAYER_SEPARATOR).includes(String(index)),
       );
       const sources = summary.sources.filter((source) =>
-        owned.has(source.fingerprint.resolvedHomePath),
+        historyDirs.has(source.fingerprint.resolvedHomePath),
       );
-      // A history folder Claude has not created yet holds no spend; with no folder at all the
-      // account's spend cannot be known.
+      // A history folder Claude has not created yet holds no spend. With no folder at all, or one
+      // the account ran in gone, its spend cannot be known.
       const incomplete = sources.some(
-        (source) => source.status !== "ok" && source.status !== "missing",
+        ({ status, fingerprint }) =>
+          status !== "ok" &&
+          (status !== "missing" || launchedDirs.has(fingerprint.resolvedHomePath)),
       );
       result.set(instanceId, {
-        ...result.get(instanceId),
         spendUsd:
           sources.length === 0
             ? null

@@ -622,12 +622,13 @@ export const layer = Layer.effect(
                 );
                 return (
                   Option.isSome(other) &&
-                  other.value.linkedPlanInstanceId === value.linkedPlanInstanceId
+                  (other.value.linkedPlanInstanceId === value.linkedPlanInstanceId ||
+                    Equal.equals(other.value.apiKey, value.apiKey))
                 );
               })
             )
               reason =
-                "Only one Claude API credit account may be linked to each subscription account.";
+                "Give each Claude API credit account its own API key and its own subscription account.";
             else if (
               !(value.apiCreditGrantUsd > 0) ||
               !/^\d{4}-\d{2}-\d{2}T/.test(value.apiCreditCycleEnd) ||

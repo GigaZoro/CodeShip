@@ -68,7 +68,6 @@ export const ServerProviderApiCredit = Schema.Struct({
   spendSource: Schema.Literal("metered"),
   meteringStartedAt: IsoDateTime,
   unpricedUsage: Schema.Boolean,
-  sharedWith: Schema.optional(ProviderInstanceId),
   /** CodeShip stopped the account at its grant cap, whatever Anthropic would still accept. */
   grantStopped: Schema.optional(Schema.Literal(true)),
 });

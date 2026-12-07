@@ -10,8 +10,8 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as ServerSettings from "../serverSettings.ts";
-import type { UsageReadError } from "@t3tools/contracts/usage";
-import type { AccountSpend } from "../usage/UsageService.ts";
+import type { AccountSpend, UsageService } from "../usage/UsageService.ts";
+import { makeClaudeLaunchJournal } from "./claudeLaunchJournal.ts";
 
 export class ApiCreditExhausted extends Schema.TaggedError<ApiCreditExhausted>()(
   "ApiCreditExhausted",
@@ -133,14 +133,7 @@ interface BalanceRow {
  */
 export class ApiCreditSpend extends Context.Service<
   ApiCreditSpend,
-  {
-    readonly readAccountSpend: (
-      accounts: ReadonlyArray<{
-        readonly instanceId: ProviderInstanceId;
-        readonly since: string | null;
-      }>,
-    ) => Effect.Effect<ReadonlyMap<ProviderInstanceId, AccountSpend>, UsageReadError>;
-  }
+  Pick<UsageService["Service"], "readAccountSpend">
 >()("t3/provider/ApiCreditBalance/ApiCreditSpend") {}
 
 export class ApiCreditBalance extends Context.Service<
@@ -170,6 +163,8 @@ export class ApiCreditBalance extends Context.Service<
     ) => Effect.Effect<void>;
     /** Meters every configured account's spend this cycle and applies or lifts its grant stop. */
     readonly meter: Effect.Effect<ReadonlyMap<ProviderInstanceId, ServerProviderApiCredit>>;
+    /** Every Claude launch, plan accounts included, so spend goes to the account that made it. */
+    readonly launches: Effect.Success<typeof makeClaudeLaunchJournal>;
     readonly changes: Stream.Stream<void>;
   }
 >()("t3/provider/ApiCreditBalance") {}
@@ -178,6 +173,7 @@ export const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const usage = yield* ApiCreditSpend;
   const settings = yield* ServerSettings.ServerSettingsService;
+  const launches = yield* makeClaudeLaunchJournal.pipe(Effect.orDie);
   const changes = yield* Effect.acquireRelease(PubSub.unbounded<void>(), PubSub.shutdown);
   const snapshot = Effect.fn("ApiCreditBalance.snapshot")(function* (
     instanceId: ProviderInstanceId,
@@ -274,8 +270,6 @@ export const make = Effect.gen(function* () {
   });
   const meterLock = yield* Semaphore.make(1);
   const meter = Effect.fn("ApiCreditBalance.meter")(function* () {
-    // Every configured account is metered together and in one order, so an account sharing a
-    // history folder with another is the same one each time and its grant stop cannot flap.
     const ids = yield* sql<{
       instance_id: string;
     }>`SELECT instance_id FROM api_credit_balances ORDER BY instance_id`.pipe(Effect.orDie);
@@ -285,17 +279,23 @@ export const make = Effect.gen(function* () {
       const balance = yield* snapshot(instanceId);
       if (balance !== undefined) balances.set(instanceId, balance);
     }
-    const history = yield* usage
-      .readAccountSpend(
-        [...balances].map(([instanceId, balance]) => ({ instanceId, since: balance.cycleStart })),
-      )
-      .pipe(
-        Effect.catchCause((cause) =>
-          Effect.logWarning("Could not meter Claude API credit usage", { cause }).pipe(
-            Effect.as(new Map<ProviderInstanceId, AccountSpend>()),
-          ),
+    const history = yield* launches.read.pipe(
+      Effect.flatMap((journal) =>
+        usage.readAccountSpend(
+          [...balances].map(([instanceId, balance]) => ({
+            instanceId,
+            linkedPlanInstanceId: balance.linkedPlanInstanceId,
+            since: balance.cycleStart,
+          })),
+          journal,
         ),
-      );
+      ),
+      Effect.catchCause((cause) =>
+        Effect.logWarning("Could not meter Claude API credit usage", { cause }).pipe(
+          Effect.as(new Map<ProviderInstanceId, AccountSpend>()),
+        ),
+      ),
+    );
     const result = new Map<ProviderInstanceId, ServerProviderApiCredit>();
     let changed = false;
     for (const [instanceId, balance] of balances) {
@@ -330,7 +330,6 @@ export const make = Effect.gen(function* () {
           unpricedUsage || spendUsd === null
             ? null
             : Math.max(0, grantCapUsd(balance.grantUsd) - spendUsd),
-        ...(spent?.sharedWith ? { sharedWith: spent.sharedWith } : {}),
       });
     }
     if (changed) yield* PubSub.publish(changes, undefined);
@@ -358,6 +357,7 @@ export const make = Effect.gen(function* () {
     configure,
     snapshot,
     meter: meter(),
+    launches,
     assertAvailable: Effect.fn("ApiCreditBalance.assertAvailable")(function* (instanceId) {
       yield* meter();
       const balance = yield* snapshot(instanceId);

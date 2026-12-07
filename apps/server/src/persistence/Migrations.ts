@@ -207,6 +207,7 @@ import CodeShipMigration0066 from "./CodeShipMigrations/066_CommandRunCpuSeconds
 import CodeShipMigration0067 from "./CodeShipMigrations/067_PeerLinkRejected.ts";
 import CodeShipMigration0068 from "./CodeShipMigrations/068_ReviewRecordIndexes.ts";
 import CodeShipMigration0069 from "./CodeShipMigrations/069_McpToolCatalog.ts";
+import CodeShipMigration0070 from "./CodeShipMigrations/070_ClaudeLaunches.ts";
 
 const migrationEntries = [
   [1, "OrchestrationEvents", Migration0001],
@@ -401,6 +402,7 @@ const codeShipMigrationEntries = [
   [67, "PeerLinkRejected", CodeShipMigration0067],
   [68, "ReviewRecordIndexes", CodeShipMigration0068],
   [69, "McpToolCatalog", CodeShipMigration0069],
+  [70, "ClaudeLaunches", CodeShipMigration0070],
 ] as const;
 
 export const codeShipMigrationManifest = codeShipMigrationEntries.map(

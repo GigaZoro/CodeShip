@@ -249,6 +249,7 @@ describe("runMigrations", () => {
           [67, "PeerLinkRejected"],
           [68, "ReviewRecordIndexes"],
           [69, "McpToolCatalog"],
+          [70, "ClaudeLaunches"],
         ]);
         assert.deepEqual(yield* runMigrations(), []);
       }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
