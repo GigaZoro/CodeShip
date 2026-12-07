@@ -1326,7 +1326,7 @@ type ProjectionWindow = Omit<
 };
 
 /** What can start an idle thread again by itself; a turn waiting out a usage limit counts as idle. */
-export type RepoCapacityWakeReason =
+type RepoCapacityWakeReason =
   | "usage limit"
   | "queued turn"
   | "active delegate"

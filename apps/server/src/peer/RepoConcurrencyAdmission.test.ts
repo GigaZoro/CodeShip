@@ -2346,6 +2346,88 @@ describe("RepoConcurrencyAdmission landing units", () => {
     }),
   );
 
+  it.effect.each(
+    (["shadow", "enforce"] as const).flatMap((mode) => [
+      { mode, next: "wake" as const },
+      { mode, next: "start" as const },
+    ]),
+  )("a waking landing chat keeps the slot of a child that stops meanwhile: %o", ({ mode, next }) =>
+    Effect.gen(function* () {
+      const fixture = makeUnitFixture();
+      const worktrees = idleHolders(fixture, next === "wake" ? ["head", "other"] : ["head"]);
+      const head = worktrees[0]!.threadId;
+      fixture.startTurn(fixture.addThread("child", { id: head, relationship: "subagent" }));
+      const layer = makeAdmissionLayer({ ...fixture, worktrees, options: { limit: 1 } }).pipe(
+        Layer.provide(gateSettings(mode, 1)),
+        // A new start is judged by the full count, so there the landing chat holds nothing idle.
+        Layer.provide(layerUnlandedWork(new Set(next === "wake" ? [] : [head]))),
+      );
+      yield* Effect.gen(function* () {
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        const other = {
+          projectId: TARGET_PROJECT_ID,
+          ...(next === "wake" ? { wakeThreadId: worktrees[1]!.threadId } : {}),
+        };
+        const starting = yield* admission.withReservation(
+          { projectId: TARGET_PROJECT_ID, wakeThreadId: head },
+          () =>
+            Effect.suspend(() => {
+              fixture.activeWorkspaces.length = 0;
+              return admission.withReservation(other, () => Effect.void);
+            }),
+        );
+        assert.isTrue(starting.admitted);
+        if (starting.admitted) assert.isFalse(starting.value.admitted);
+        assert.isTrue((yield* admission.check(other)).allowed);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect("a read-only chat that wakes holds no slot while it starts", () =>
+    Effect.gen(function* () {
+      const fixture = makeUnitFixture();
+      const reader = fixture.addThread("reader");
+      fixture.threads.set(reader, { ...fixture.threads.get(reader)!, interactionMode: "plan" });
+      const layer = makeAdmissionLayer({ ...fixture, options: { limit: 1 } });
+      yield* Effect.gen(function* () {
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        const starting = yield* admission.withReservation(
+          { projectId: TARGET_PROJECT_ID, wakeThreadId: reader },
+          () => admission.check({ projectId: TARGET_PROJECT_ID }),
+        );
+        assert.isTrue(starting.admitted && starting.value.allowed);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect(
+    "a child starting past its shared slot takes a machine seat from other repositories",
+    () =>
+      Effect.gen(function* () {
+        const fixture = makeUnitFixture();
+        const head = fixture.addThread("head");
+        const child = (name: string) =>
+          fixture.addThread(name, { id: head, relationship: "subagent" });
+        fixture.startTurn(head);
+        for (const name of ["running-1", "running-2", "running-3"]) fixture.startTurn(child(name));
+        const fourth = child("fourth");
+        const layer = makeAdmissionLayer({ ...fixture, options: { limit: 2 } }).pipe(
+          Layer.provide(gateSettings("enforce", 2)),
+        );
+        yield* Effect.gen(function* () {
+          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+          const elsewhere = { projectId: OTHER_PROJECT_ID };
+          const starting = yield* admission.withReservation(
+            { projectId: TARGET_PROJECT_ID, wakeThreadId: fourth },
+            () => admission.check(elsewhere),
+          );
+          assert.isTrue(starting.admitted);
+          if (starting.admitted) assert.equal(starting.value.gateFailure, "machine_full");
+          assert.isTrue((yield* admission.check(elsewhere)).allowed);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
   it.effect("wakes a chat without a slot only when the full count has room", () =>
     Effect.gen(function* () {
       const fixture = makeUnitFixture();
