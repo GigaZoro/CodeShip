@@ -111,15 +111,17 @@ function importId(source: ReturnType<typeof candidate>) {
 const seedOwner = Effect.fn(function* (
   source: ReturnType<typeof candidate>,
   lifecycle: "active" | "archived" | "deleted" = "active",
+  threadId = ThreadId.make(
+    `owner:${source.source.providerInstanceId}:${source.source.providerSessionId}`,
+  ),
 ) {
   const sink = yield* EventSink.EventSinkV2;
   const ids = yield* IdAllocator.IdAllocatorV2;
-  const { providerInstanceId, providerSessionId, provider } = source.source;
+  const { providerInstanceId, provider } = source.source;
   const nativeThreadId = nativeId(source);
-  const threadId = ThreadId.make(`owner:${providerInstanceId}:${providerSessionId}`);
   const driver = ProviderDriverKind.make(provider);
   const providerThread: OrchestrationV2ProviderThread = {
-    id: ids.derive.providerThread({ driver, nativeThreadId }),
+    id: ids.derive.providerThread({ driver, providerInstanceId, nativeThreadId }),
     driver,
     providerInstanceId,
     providerSessionId: null,
@@ -313,7 +315,13 @@ it.effect(
       const deleted = candidate(CODEX_MODEL_SELECTION, "deleted");
       const ownedPi = candidate(PI_MODEL_SELECTION, "owned-pi", "pi");
       const owners = [
-        yield* seedOwner(active),
+        // Scanned as "codex" below: accounts can share one sessions folder.
+        yield* seedOwner(
+          candidate(
+            { ...CODEX_MODEL_SELECTION, instanceId: ProviderInstanceId.make("codex-other") },
+            active.source.providerSessionId,
+          ),
+        ),
         yield* seedOwner(archived, "archived"),
         yield* seedOwner(deleted, "deleted"),
         yield* seedOwner(ownedPi),
@@ -462,6 +470,38 @@ it.effect("tolerates a missing transcript owner but propagates failed ownership 
         cause: { _tag: "ProjectionStoreReadError" },
       },
     });
+  }).pipe(Effect.scoped, Effect.provide(persistence)),
+);
+
+it.effect("lets an account reread its own import only while no other thread has the session", () =>
+  Effect.gen(function* () {
+    const seedImport = (source: ReturnType<typeof candidate>) =>
+      seedOwner(source, "active", importId(source));
+    const seedOther = (source: ReturnType<typeof candidate>) =>
+      seedOwner(
+        candidate(
+          { ...CODEX_MODEL_SELECTION, instanceId: ProviderInstanceId.make("codex-other") },
+          source.source.providerSessionId,
+        ),
+      );
+    const importOnly = candidate(CODEX_MODEL_SELECTION, "import-only");
+    const importFirst = candidate(CODEX_MODEL_SELECTION, "import-first");
+    const importLast = candidate(CODEX_MODEL_SELECTION, "import-last");
+    yield* seedImport(importOnly);
+    yield* seedImport(importFirst);
+    yield* seedOther(importFirst);
+    yield* seedOther(importLast);
+    yield* seedImport(importLast);
+
+    const importer = yield* makeImporter([]);
+    yield* importer.run;
+    expect(importer.ownedSessions[0]).toEqual(
+      new Map([
+        [AgentSessionScanner.ownedSessionKey("codex", "import-only"), "codex"],
+        [AgentSessionScanner.ownedSessionKey("codex", "import-first"), null],
+        [AgentSessionScanner.ownedSessionKey("codex", "import-last"), null],
+      ]),
+    );
   }).pipe(Effect.scoped, Effect.provide(persistence)),
 );
 

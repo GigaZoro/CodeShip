@@ -1908,13 +1908,24 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
           claudeHomePath,
           codexHomePath,
           workspaceRoot: workspace,
+          // The scanned account's id differs from its driver, so a key by account would miss.
+          providerInstances: {
+            [ProviderInstanceId.make("claudeAgent")]: {
+              driver: ProviderDriverKind.make("claudeAgent"),
+              config: { homePath: yield* makeTempDir("t3code-claude-empty-") },
+            },
+            [ProviderInstanceId.make("claude-work")]: {
+              driver: ProviderDriverKind.make("claudeAgent"),
+              config: { homePath: claudeHomePath },
+            },
+          },
           options: {
             history: "all",
             ownedSessions: new Map([
               // This account's own import stays readable; another account's does not.
               [
                 AgentSessionScanner.ownedSessionKey("claudeAgent", oldClaude),
-                ProviderInstanceId.make("claudeAgent"),
+                ProviderInstanceId.make("claude-work"),
               ],
               [
                 AgentSessionScanner.ownedSessionKey("claudeAgent", ownedClaude),
