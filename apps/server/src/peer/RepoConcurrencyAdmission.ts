@@ -854,10 +854,11 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
         // A thread that holds a slot already is in every full count. Were idle holders counted
         // against its wake, enough of them would keep each other from ever landing.
         const continues = wakeRunningSlots !== undefined;
+        const countedUnits = continues ? read.runningUnitChildrenByHead : unitChildrenByHead;
         // In-flight children can push a unit past its shared children before they are counted.
         let inFlightUnitOverflow = 0;
         for (const [head, pending] of pendingChildrenByHead) {
-          const counted = unitChildrenByHead.get(head);
+          const counted = countedUnits.get(head);
           // A unit no longer counted (its landing chat was archived) holds no slot to share.
           inFlightUnitOverflow +=
             counted === undefined
@@ -872,6 +873,16 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
           countedChildren !== undefined &&
           countedChildren + (pendingChildrenByHead.get(unitHead) ?? 0) <
             MachinePlacement.LANDING_UNIT_SHARED_CHILDREN;
+        // A woken child joins its running unit behind the children still starting there.
+        const { wakeUnitHead } = read;
+        const runningChildren =
+          wakeUnitHead === undefined ? undefined : read.runningUnitChildrenByHead.get(wakeUnitHead);
+        let slotsNeeded =
+          wakeThreadId === undefined ? requestedCount : (wakeRunningSlots ?? wakeSlots);
+        if (continues && wakeUnitHead !== undefined && runningChildren !== undefined) {
+          const joined = runningChildren + (pendingChildrenByHead.get(wakeUnitHead) ?? 0);
+          slotsNeeded = unitOverflow(joined + 1) - unitOverflow(joined);
+        }
         const projectedCount = maxRepoCountForKeys(
           capacity.activeImplementationThreadsByRepo,
           targetKeys,
@@ -900,8 +911,8 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
           wakeDrainsBuffer: read.wakeDrainsBuffer,
           unitHasRoom,
           continues,
-          slotsNeeded:
-            wakeThreadId === undefined ? requestedCount : (wakeRunningSlots ?? wakeSlots),
+          slotsNeeded,
+          wakeSharesSlotOf: continues && slotsNeeded === 0 ? wakeUnitHead : undefined,
           // It joins work that passed the repository gates, so only the machine limit applies.
           joinsCountedUnit: continues && wakeSlots === 0,
           freeCheckSlots: capacity.freeCheckSlots,
@@ -924,6 +935,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
           unitHasRoom: false,
           continues: false,
           slotsNeeded: requestedCount,
+          wakeSharesSlotOf: undefined,
           joinsCountedUnit: false,
           freeCheckSlots: 0,
           availableMemoryBytes: null,
@@ -978,6 +990,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
         availableMemoryBytes: local.availableMemoryBytes,
         memoryShort: local.memoryShort,
         freeCheckSlots: local.freeCheckSlots,
+        ...(local.continues ? { continues: true } : {}),
         evaluationMs: Number((yield* Clock.monotonicTimeNanos) - startedAtNanos) / 1e6,
         ...decision,
       });
@@ -1071,6 +1084,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
           repoKey: targetKeys[0] ?? null,
           breakdown: [unitLocal.entry],
           ...(gateFailure && { gateFailure }),
+          ...(unitLocal.wakeSharesSlotOf && { sharesSlotOf: unitLocal.wakeSharesSlotOf }),
         } satisfies RepoConcurrencyDecision;
       }
     }
@@ -1107,7 +1121,6 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       gateFailure,
       wouldAdmit: gateFailure === null,
       fleetSeats: lastFleetSeats,
-      ...(local.continues ? { continues: true } : {}),
       ...(enforce ? {} : { legacyAllowed, legacyLimit: limit, legacyCount: activeCount }),
     });
     if (enforce)
@@ -1119,6 +1132,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
         repoKey: targetKeys[0] ?? null,
         breakdown: [local.entry],
         ...(gateFailure && { gateFailure }),
+        ...(local.wakeSharesSlotOf && { sharesSlotOf: local.wakeSharesSlotOf }),
       } satisfies RepoConcurrencyDecision;
     return {
       allowed: legacyAllowed,
@@ -1128,6 +1142,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       repoKey: targetKeys[0] ?? null,
       breakdown,
       observedAtMs: yield* Clock.currentTimeMillis,
+      ...(local.wakeSharesSlotOf && { sharesSlotOf: local.wakeSharesSlotOf }),
       ...(wakeThreadId !== undefined && !legacyAllowed && !local.continues
         ? { takesNewSlot: true as const }
         : {}),
@@ -1279,7 +1294,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
                 } else if (evaluated.allowed) {
                   reservedSeats = evaluated.requestedCount;
                   machineReservations += reservedSeats;
-                  reserveKeys(targetKeys, requestedCount);
+                  reserveKeys(targetKeys, reservedSeats);
                   reserved = { sharedWith: undefined };
                 }
                 return evaluated;
@@ -1297,7 +1312,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
           Effect.sync(() => {
             if (reserved?.sharedWith !== undefined) {
               changeInFlightChildren(reserved.sharedWith, targetKeys, -1);
-            } else if (reserved !== undefined) releaseKeys(targetKeys, requestedCount);
+            } else if (reserved !== undefined) releaseKeys(targetKeys, reservedSeats);
             machineReservations -= reservedSeats;
             reserved = undefined;
           }),

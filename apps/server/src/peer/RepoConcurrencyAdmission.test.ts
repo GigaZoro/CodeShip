@@ -2221,6 +2221,72 @@ describe("RepoConcurrencyAdmission landing units", () => {
       }),
   );
 
+  it.effect.each(["shadow", "enforce"] as const)(
+    "children waking together share their landing chat's slot only while it has room (%s)",
+    (mode) =>
+      Effect.gen(function* () {
+        const fixture = makeUnitFixture();
+        const head = fixture.addThread("head");
+        fixture.startTurn(head);
+        const child = (name: string) =>
+          fixture.addThread(name, { id: head, relationship: "subagent" });
+        fixture.startTurn(child("running"));
+        const worktrees = ["idle-1", "idle-2", "idle-3"].map((name) => {
+          const threadId = child(name);
+          const thread = fixture.threads.get(threadId)!;
+          fixture.threads.set(threadId, { ...thread, worktreePath: `/worktrees/${name}` });
+          return {
+            threadId,
+            projectId: TARGET_PROJECT_ID,
+            revision: "initial",
+            wakeReason: null,
+          };
+        });
+        const records: Array<Record<string, unknown>> = [];
+        const layer = makeAdmissionLayer({ ...fixture, worktrees, options: { limit: 1 } }).pipe(
+          Layer.provide(gateSettings(mode, 1)),
+          Layer.provide(layerUnlandedWork()),
+          Layer.provide(
+            Layer.succeed(AdmissionJournal.AdmissionJournal, {
+              recent: Effect.succeed([]),
+              record: (decision) =>
+                Effect.sync(() => void records.push(decision as Record<string, unknown>)),
+            }),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+          const wake = (index: number) => ({
+            projectId: TARGET_PROJECT_ID,
+            wakeThreadId: worktrees[index]!.threadId,
+          });
+          // Each wake is judged while the ones before it are still starting.
+          const outcomes: Array<boolean> = [];
+          yield* admission.withReservation(wake(0), () =>
+            admission.withReservation(wake(1), () =>
+              Effect.gen(function* () {
+                outcomes.push(true);
+                const third = yield* admission.withReservation(wake(2), () => Effect.void);
+                outcomes.push(third.admitted);
+                const delegated = yield* admission.check({
+                  projectId: TARGET_PROJECT_ID,
+                  delegatingThreadId: head,
+                });
+                outcomes.push(delegated.allowed);
+              }),
+            ),
+          );
+          assert.deepEqual(outcomes, [true, false, false]);
+          assert.deepEqual(
+            records.map((record) => record.continues),
+            [true, true, true, undefined],
+          );
+          // Nothing stays reserved once they are done.
+          assert.isTrue((yield* admission.check(wake(2))).allowed);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
   it.effect("wakes a chat without a slot only when the full count has room", () =>
     Effect.gen(function* () {
       const fixture = makeUnitFixture();

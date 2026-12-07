@@ -2793,6 +2793,8 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
     "limit:queued",
     "limit:recovered",
     "limit:no-queue",
+    "limit:delegate",
+    "limit:other-account",
   ]) {
     yield* create(id, { worktreePath: `/worktrees/${id}` });
   }
@@ -2803,11 +2805,22 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
   // A subagent's limit leaves the turn itself working.
   yield* addRun("limit:subagent", 1, "running");
   yield* addLimitError("limit:subagent", 1, "running", later, NodeId.make("node:limit:child"));
-  for (const id of ["limit:queued", "limit:recovered", "limit:no-queue"]) {
+  yield* addRun("limit:delegate", 1, "running");
+  yield* addLimitError("limit:delegate", 1, "running", later);
+  yield* addTask("limit:delegate", "app_owned", "running");
+  for (const id of ["limit:queued", "limit:recovered", "limit:no-queue", "limit:other-account"]) {
     yield* addRun(id, 1, "failed");
     yield* addLimitError(id, 1, "failed", later);
   }
+  const revisionOf = (id: string) =>
+    store
+      .getRepoCapacityWorktrees()
+      .pipe(Effect.map((rows) => rows.find(({ threadId }) => threadId === id)?.revision));
+  const beforeMessage = yield* revisionOf("limit:queued");
   yield* addRun("limit:queued", 2, "queued");
+  // A queued message changes no file, so the worktree's last check stays valid.
+  assert.equal(yield* revisionOf("limit:queued"), beforeMessage);
+  yield* addRun("limit:other-account", 2, "queued", ProviderInstanceId.make("codex_other"));
   yield* addRun("limit:recovered", 2, "running");
   yield* addRun("limit:recovered", 3, "queued");
   const limitReasons = new Map(
@@ -2817,6 +2830,8 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
   );
   assert.equal(limitReasons.get("limit:held-turn"), "usage limit");
   assert.equal(limitReasons.get("limit:queued"), "usage limit");
+  assert.equal(limitReasons.get("limit:delegate"), "active delegate");
+  assert.equal(limitReasons.get("limit:other-account"), "queued turn");
   for (const id of ["turn-resumed", "subagent", "recovered", "no-queue"]) {
     assert.notEqual(limitReasons.get(`limit:${id}`), "usage limit", id);
   }

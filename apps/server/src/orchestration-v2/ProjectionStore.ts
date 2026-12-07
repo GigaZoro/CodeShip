@@ -11450,6 +11450,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             SELECT r.run_id || ':' || r.status || ':' || COALESCE(r.completed_at, '')
             FROM orchestration_v2_projection_runs r
             WHERE r.thread_id = t.thread_id
+              -- A run that never started left the worktree as it was.
+              AND r.status <> 'queued'
+              AND NOT (
+                r.status = 'cancelled' AND json_extract(r.payload_json, '$.startedAt') IS NULL
+              )
             ORDER BY r.ordinal DESC
             LIMIT 1
           ), '') || '/' || COALESCE((
@@ -11458,15 +11463,43 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             WHERE c.thread_id = t.thread_id
           ), '') AS revision,
           CASE
+            -- First, because its result starts the thread whatever else it waits for.
+            WHEN EXISTS (
+              SELECT 1 FROM orchestration_v2_projection_subagents task
+              WHERE task.thread_id = t.thread_id
+                AND task.origin = 'app_owned'
+                AND task.status IN ('pending', 'running', 'waiting')
+                AND json_type(task.payload_json, '$.result') = 'null'
+                AND (task.child_thread_id IS NOT NULL
+                  OR json_type(task.payload_json, '$.remoteChild') = 'object')
+                AND NOT EXISTS (
+                  SELECT 1 FROM orchestration_v2_projection_threads child
+                  WHERE child.thread_id = task.child_thread_id
+                    AND (
+                      child.deleted_at IS NOT NULL OR child.archived_at IS NOT NULL
+                      OR (
+                        EXISTS (
+                          SELECT 1 FROM orchestration_v2_projection_runs r
+                          WHERE r.thread_id = child.thread_id
+                            AND r.status IN ('completed', 'failed', 'cancelled', 'interrupted', 'rolled_back')
+                        )
+                        AND NOT EXISTS (
+                          SELECT 1 FROM orchestration_v2_projection_runs r
+                          WHERE r.thread_id = child.thread_id
+                            AND (r.status IN ('preparing', 'starting', 'running', 'waiting')
+                              OR (r.status = 'queued' AND json_extract(r.payload_json, '$.queueHeld') IS NOT 1))
+                        )
+                      )
+                    )
+                )
+            ) THEN 'active delegate'
             -- A turn its provider holds until the reset, or messages queued behind a turn that
             -- stopped on the limit (usageLimitHoldsQueue).
             WHEN EXISTS (
               SELECT 1 FROM orchestration_v2_projection_turn_items held
               INNER JOIN orchestration_v2_projection_runs r ON r.run_id = held.run_id
-              -- The first status term matches the live-item partial index.
-              WHERE held.status IN ('pending', 'running', 'waiting')
+              WHERE held.thread_id = t.thread_id
                 AND held.status = 'running'
-                AND held.thread_id = t.thread_id
                 AND held.type = 'error'
                 AND json_extract(held.payload_json, '$.failure.class') = 'usage_limit'
                 AND julianday(json_extract(held.payload_json, '$.failure.resetAt')) > julianday(${nowIso})
@@ -11498,6 +11531,14 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                     LIMIT 1
                   )
                   AND stopped.status = 'failed'
+                  -- A message queued for another account starts without waiting for the reset.
+                  AND NOT EXISTS (
+                    SELECT 1 FROM orchestration_v2_projection_runs other
+                    WHERE other.thread_id = stopped.thread_id
+                      AND other.status = 'queued'
+                      AND json_extract(other.payload_json, '$.queueHeld') IS NOT 1
+                      AND other.provider_instance_id IS NOT stopped.provider_instance_id
+                  )
                   AND failure.type = 'error' AND failure.status = 'failed'
                   AND failure.node_id IS json_extract(stopped.payload_json, '$.rootNodeId')
                 ORDER BY failure.updated_at DESC, failure.ordinal DESC, failure.turn_item_id DESC
@@ -11510,35 +11551,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 AND r.status = 'queued'
                 AND json_extract(r.payload_json, '$.queueHeld') IS NOT 1
             ) THEN 'queued turn'
-            WHEN EXISTS (
-              SELECT 1 FROM orchestration_v2_projection_subagents task
-              WHERE task.thread_id = t.thread_id
-                AND task.origin = 'app_owned'
-                AND task.status IN ('pending', 'running', 'waiting')
-                AND json_type(task.payload_json, '$.result') = 'null'
-                AND (task.child_thread_id IS NOT NULL
-                  OR json_type(task.payload_json, '$.remoteChild') = 'object')
-                AND NOT EXISTS (
-                  SELECT 1 FROM orchestration_v2_projection_threads child
-                  WHERE child.thread_id = task.child_thread_id
-                    AND (
-                      child.deleted_at IS NOT NULL OR child.archived_at IS NOT NULL
-                      OR (
-                        EXISTS (
-                          SELECT 1 FROM orchestration_v2_projection_runs r
-                          WHERE r.thread_id = child.thread_id
-                            AND r.status IN ('completed', 'failed', 'cancelled', 'interrupted', 'rolled_back')
-                        )
-                        AND NOT EXISTS (
-                          SELECT 1 FROM orchestration_v2_projection_runs r
-                          WHERE r.thread_id = child.thread_id
-                            AND (r.status IN ('preparing', 'starting', 'running', 'waiting')
-                              OR (r.status = 'queued' AND json_extract(r.payload_json, '$.queueHeld') IS NOT 1))
-                        )
-                      )
-                    )
-                )
-            ) THEN 'active delegate'
             WHEN EXISTS (
               SELECT 1 FROM json_each(t.payload_json, '$.pullRequests') link
               WHERE json_type(link.value, '$.watch') = 'object'
