@@ -224,7 +224,7 @@ describe("DetectedManualSteps layer", () => {
         Layer.provide(
           Layer.mergeAll(
             Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Ref.get(providers) }),
-            Layer.mock(ProviderMcp.ProviderMcp)({ discover: () => Effect.succeed(Option.none()) }),
+            Layer.mock(ProviderMcp.ProviderMcp)({ discover: () => Effect.succeedNone }),
             Layer.mock(ServerEnvironment.ServerEnvironment)({
               getDescriptor: Effect.succeed({ label: "Mac" } as never),
             }),
