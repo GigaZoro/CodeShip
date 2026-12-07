@@ -252,14 +252,18 @@ export type AgentSessionRecentThread =
 export interface AgentSessionThreadOptions {
   /** "recent" is the onboarding window and per-call budget; "all" reads every transcript on disk. */
   readonly history?: "recent" | "all";
-  /** `${providerInstanceId}\0${nativeId}` of sessions that threads already own; they are not read. */
-  readonly ownedSessions?: ReadonlySet<string>;
+  /**
+   * Sessions that threads already own, by `ownedSessionKey`; they are not read. The value is the
+   * account whose import owns the session, which may still reread it, or null for any other thread.
+   */
+  readonly ownedSessions?: ReadonlyMap<string, ProviderInstanceId | null>;
   /** Reads Codex app chats that have no project instead; `workspaceRoot` is the No project folder. */
   readonly projectless?: boolean;
 }
 
-export const ownedSessionKey = (providerInstanceId: string, nativeId: string) =>
-  `${providerInstanceId}\0${nativeId}`;
+/** Leaves out the account: accounts can share a sessions folder, which is scanned as only one of them. */
+export const ownedSessionKey = (source: AgentSessionSource, nativeId: string) =>
+  `${source}\0${nativeId}`;
 
 export class AgentSessionScanner extends Context.Service<
   AgentSessionScanner,
@@ -2406,14 +2410,11 @@ export const make = Effect.gen(function* () {
             `${candidate.providerInstanceId}\0${transcript.filePath}`,
           );
           const fileSessionId = TRANSCRIPT_SESSION_ID_PATTERN.exec(transcript.filePath)?.[1];
-          const owned =
-            (fileSessionId !== undefined &&
-              options.ownedSessions?.has(
-                ownedSessionKey(candidate.providerInstanceId, fileSessionId),
-              ) === true) ||
-            options.ownedSessions?.has(
-              ownedSessionKey(candidate.providerInstanceId, transcript.filePath),
-            ) === true;
+          const owned = [fileSessionId, transcript.filePath].some((nativeId) => {
+            if (nativeId === undefined) return false;
+            const owner = options.ownedSessions?.get(ownedSessionKey(candidate.source, nativeId));
+            return owner !== undefined && owner !== candidate.providerInstanceId;
+          });
           if (completed === undefined) {
             if (owned) return Option.none<AgentSessionRecentThread>();
             if (transcriptsRemaining === 0 || bytesRemaining === 0) {

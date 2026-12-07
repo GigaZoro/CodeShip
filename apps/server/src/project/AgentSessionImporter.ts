@@ -22,7 +22,7 @@ import type {
   OrchestrationV2ProviderThread,
   OrchestrationV2TurnItem,
 } from "@t3tools/contracts/orchestrationV2";
-import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import { ProviderDriverKind, type ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
   DEFAULT_PROVIDER_INTERACTION_MODE,
   DEFAULT_RUNTIME_MODE,
@@ -279,20 +279,21 @@ const make = Effect.gen(function* () {
         ),
       );
     })).flat();
-    const ownedSessions = new Set(
-      (yield* projections
-        .listProjectNativeSessions(input.projectId)
-        .pipe(
-          Effect.mapError(
-            (cause) => new AgentSessionScanError({ operation: "read-projects", cause }),
-          ),
-        ))
-        // An import's own thread still gets reread so an interrupted import can finish.
-        .filter((owner) => !owner.threadId.startsWith(`import:${owner.providerInstanceId}:`))
-        .map((owner) =>
-          AgentSessionScanner.ownedSessionKey(owner.providerInstanceId, owner.nativeId),
+    const owners = yield* projections
+      .listProjectNativeSessions(input.projectId)
+      .pipe(
+        Effect.mapError(
+          (cause) => new AgentSessionScanError({ operation: "read-projects", cause }),
         ),
-    );
+      );
+    const ownedSessions = new Map<string, ProviderInstanceId | null>();
+    for (const owner of owners) {
+      const key = AgentSessionScanner.ownedSessionKey(owner.source, owner.nativeId);
+      // An import's own thread still gets reread so an interrupted import can finish.
+      const isOnlyImport =
+        !ownedSessions.has(key) && owner.threadId.startsWith(`import:${owner.providerInstanceId}:`);
+      ownedSessions.set(key, isOnlyImport ? owner.providerInstanceId : null);
+    }
     const projectless = yield* managedFolders.isScratchProject(input.projectId);
     const outcomes = scanner.recentThreads(project.workspaceRoot, completedSources, {
       history,

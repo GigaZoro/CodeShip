@@ -1910,9 +1910,17 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
           workspaceRoot: workspace,
           options: {
             history: "all",
-            ownedSessions: new Set([
-              AgentSessionScanner.ownedSessionKey("claudeAgent", ownedClaude),
-              AgentSessionScanner.ownedSessionKey("codex", ownedCodex),
+            ownedSessions: new Map([
+              // This account's own import stays readable; another account's does not.
+              [
+                AgentSessionScanner.ownedSessionKey("claudeAgent", oldClaude),
+                ProviderInstanceId.make("claudeAgent"),
+              ],
+              [
+                AgentSessionScanner.ownedSessionKey("claudeAgent", ownedClaude),
+                ProviderInstanceId.make("claude-other"),
+              ],
+              [AgentSessionScanner.ownedSessionKey("codex", ownedCodex), null],
             ]),
           },
         });

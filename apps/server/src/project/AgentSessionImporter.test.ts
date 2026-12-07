@@ -198,7 +198,7 @@ const makeImporter = Effect.fn(function* (
   const events = yield* EventStore.EventStoreV2;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const published: Array<ApplicationStoredEvent> = [];
-  const ownedSessions: Array<ReadonlySet<string> | undefined> = [];
+  const ownedSessions: Array<AgentSessionScanner.AgentSessionThreadOptions["ownedSessions"]> = [];
   const projectless: Array<boolean | undefined> = [];
   const withTransaction: typeof sql.withTransaction = (effect) =>
     beforeTransaction.pipe(Effect.andThen(sql.withTransaction(effect)));
@@ -298,7 +298,7 @@ const makeImporter = Effect.fn(function* (
 });
 
 it.effect(
-  "ignores owned sessions, including archived and deleted threads, but imports other instances and unowned sessions",
+  "ignores owned sessions, including archived, deleted and other accounts' threads, but imports unowned sessions",
   () =>
     Effect.gen(function* () {
       const projections = yield* ProjectionStore.ProjectionStoreV2;
@@ -342,18 +342,19 @@ it.effect(
       ]);
 
       expect(yield* importer.run).toEqual({
-        importedCount: 3,
+        importedCount: 2,
         skippedCount: 0,
         latestCreated: { threadId: importId(unowned), updatedAt: unowned.thread.updatedAt },
       });
       expect(importer.ownedSessions[0]).toEqual(
-        new Set(
-          [active, archived, deleted, ownedPi].map((entry) =>
-            AgentSessionScanner.ownedSessionKey(entry.source.providerInstanceId, nativeId(entry)),
-          ),
+        new Map(
+          [active, archived, deleted, ownedPi].map((entry) => [
+            AgentSessionScanner.ownedSessionKey(entry.source.provider, nativeId(entry)),
+            null,
+          ]),
         ),
       );
-      for (const source of [active, archived, deleted, ownedPi]) {
+      for (const source of [active, archived, deleted, ownedPi, otherInstance]) {
         const threadId = importId(source);
         expect(yield* Effect.option(projections.getThread(threadId))).toEqual(Option.none());
         expect(yield* events.read({ threadId }).pipe(Stream.runCollect)).toEqual([]);
@@ -370,8 +371,8 @@ it.effect(
             "event" in stored ? [stored.event.threadId] : [],
           ),
         ),
-      ).toEqual(new Set([importId(otherInstance), importId(unowned), importId(unownedPi)]));
-      for (const source of [otherInstance, unowned, unownedPi]) {
+      ).toEqual(new Set([importId(unowned), importId(unownedPi)]));
+      for (const source of [unowned, unownedPi]) {
         const threadId = importId(source);
         const records = yield* projections.getThreadRecords(threadId, [
           "messages",
@@ -478,7 +479,13 @@ it.effect("rechecks ownership after the import reaches the commit transaction", 
     const pending = yield* Effect.forkScoped(importer.run);
     yield* Deferred.await(enteringTransaction);
     // Commit ownership after all pre-transaction reads, before the import acquires SQLite.
-    const ownerId = yield* seedOwner(source);
+    // Accounts can share one sessions folder, so the owner may run on another account.
+    const ownerId = yield* seedOwner(
+      candidate(
+        { ...CODEX_MODEL_SELECTION, instanceId: ProviderInstanceId.make("codex-other") },
+        source.source.providerSessionId,
+      ),
+    );
     yield* Deferred.succeed(continueTransaction, undefined);
     expect(yield* Fiber.join(pending)).toMatchObject({ importedCount: 0, skippedCount: 0 });
     expect(yield* importer.run).toMatchObject({ importedCount: 0, skippedCount: 0 });
@@ -529,7 +536,14 @@ it.effect(
         latestCreated: null,
       });
       // The committed import owns its session, but must stay readable to finish its runtime.
-      expect(importer.ownedSessions.at(-1)).toEqual(new Set());
+      expect(importer.ownedSessions.at(-1)).toEqual(
+        new Map([
+          [
+            AgentSessionScanner.ownedSessionKey("codex", nativeId(source)),
+            source.source.providerInstanceId,
+          ],
+        ]),
+      );
       expect(yield* importer.run).toEqual({
         importedCount: 0,
         skippedCount: 0,

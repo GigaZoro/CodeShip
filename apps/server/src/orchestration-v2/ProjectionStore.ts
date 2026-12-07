@@ -859,6 +859,7 @@ export interface ProjectionStoreV2Shape {
   readonly listProjectNativeSessions: (projectId: ProjectId) => Effect.Effect<
     ReadonlyArray<{
       readonly threadId: ThreadId;
+      readonly source: AgentSessionSource;
       readonly providerInstanceId: ProviderInstanceId;
       readonly nativeId: string;
     }>,
@@ -12009,11 +12010,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       function* (projectId: ProjectId) {
         const rows = yield* sql<{
           readonly thread_id: string;
+          readonly driver: AgentSessionSource;
           readonly provider_instance_id: string;
           readonly native_id: string;
         }>`
         SELECT
           threads.thread_id,
+          provider_threads.driver,
           provider_threads.provider_instance_id,
           json_extract(provider_threads.payload_json, '$.nativeThreadRef.nativeId') AS native_id
         FROM orchestration_v2_projection_threads AS threads
@@ -12026,6 +12029,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       `;
         return rows.map((row) => ({
           threadId: ThreadId.make(row.thread_id),
+          source: row.driver,
           providerInstanceId: ProviderInstanceId.make(row.provider_instance_id),
           nativeId: row.native_id,
         }));
