@@ -100,6 +100,8 @@ const newSessionErrorData =
     : Schema.decodeSync(Schema.fromJsonString(Schema.Unknown))(
         process.env.T3_ACP_NEW_SESSION_ERROR_DATA,
       );
+/** `session/new` is answered once this file exists. */
+const newSessionGatePath = process.env.T3_ACP_NEW_SESSION_GATE_PATH;
 const failPromptOrdinal = Number(process.env.T3_ACP_FAIL_PROMPT_ORDINAL);
 const compactionPromptOrdinals = new Set(
   (process.env.T3_ACP_COMPACTION_PROMPT_ORDINALS ?? "").split(",").map(Number),
@@ -695,6 +697,9 @@ const program = Effect.gen(function* () {
       yield* requireAuthentication();
       if (newSessionErrorData !== undefined) {
         return yield* AcpError.AcpRequestError.internalError("Internal error", newSessionErrorData);
+      }
+      while (newSessionGatePath !== undefined && !NodeFS.existsSync(newSessionGatePath)) {
+        yield* Effect.sleep("20 millis");
       }
       if (antigravityProfile) {
         yield* publishAntigravityCommands(sessionId);

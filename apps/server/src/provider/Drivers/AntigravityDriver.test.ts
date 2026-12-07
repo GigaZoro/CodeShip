@@ -66,6 +66,16 @@ const decodeRequest = Schema.decodeEffect(
     }),
   ),
 );
+const isSessionNewStarted = Schema.is(
+  Schema.Struct({
+    event: Schema.Struct({
+      payload: Schema.Struct({
+        method: Schema.Literal("session/new"),
+        status: Schema.Literal("started"),
+      }),
+    }),
+  }),
+);
 const blockedCredentialKeys = new Set([
   "GEMINI_API_KEY",
   "GOOGLE_API_KEY",
@@ -601,6 +611,85 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
         });
         yield* h.assertClosed;
       }),
+  );
+
+  it.effect.skipIf(windowsHost)(
+    "keeps opening a session past 90 seconds while the agent saves its tool files",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const gateDirectory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ag-slow-open-" });
+        const gate = path.join(gateDirectory, "answer");
+        const opening = yield* Deferred.make<void>();
+        const toolFileReads = yield* Queue.unbounded<void>();
+        const toolFileName = path.join("antigravity-acp", "mcp", "t3-code", "ci_logs.json");
+        const h = yield* makeHarness({
+          environment: [{ name: "T3_ACP_NEW_SESSION_GATE_PATH", value: gate }],
+        }).pipe(
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fs,
+            stat: (file) =>
+              fs
+                .stat(file)
+                .pipe(
+                  Effect.tap(() =>
+                    file.endsWith(toolFileName)
+                      ? Queue.offer(toolFileReads, undefined)
+                      : Effect.void,
+                  ),
+                ),
+          }),
+          Effect.provideService(ProviderEventLoggers.ProviderEventLoggers, {
+            canonical: undefined,
+            native: {
+              filePath: "",
+              close: () => Effect.void,
+              write: (entry) =>
+                isSessionNewStarted(entry) ? Deferred.succeed(opening, undefined) : Effect.void,
+            },
+          }),
+        );
+        const toolFile = path.join(h.profileDirectory, toolFileName);
+        yield* fs.makeDirectory(path.dirname(toolFile), { recursive: true });
+        yield* fs.writeFileString(toolFile, "{}");
+        const threadId = ThreadId.make("thread-antigravity-slow-open");
+        const modelSelection = { instanceId: h.instance.instanceId, model: "gemini-test-low" };
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          cwd: gateDirectory,
+        });
+        const open = yield* h.instance.orchestrationAdapter
+          .openSession({
+            threadId,
+            providerSessionId: ProviderSessionId.make("provider-session-antigravity-slow-open"),
+            modelSelection,
+            runtimePolicy,
+          })
+          .pipe(
+            Effect.flatMap((session) =>
+              session.ensureThread({ threadId, modelSelection, runtimePolicy }),
+            ),
+            Effect.forkScoped,
+          );
+        yield* Deferred.await(opening);
+        yield* TestClock.adjust("60 seconds");
+        for (const year of [2100, 2101, 2102]) {
+          // Without a reading the open fails below, on its own error.
+          yield* Queue.take(toolFileReads).pipe(
+            Effect.timeoutOrElse({ duration: "10 seconds", orElse: () => Effect.void }),
+            TestClock.withLive,
+          );
+          const savedAt = Date.UTC(year, 0) / 1_000;
+          yield* fs.utimes(toolFile, savedAt, savedAt);
+          yield* TestClock.adjust("30 seconds");
+        }
+        yield* fs.writeFileString(gate, "");
+        expect((yield* Fiber.join(open)).providerSessionId).toBe(
+          "provider-session-antigravity-slow-open",
+        );
+      }).pipe(Effect.scoped),
   );
 
   for (const [agentVersion, expected] of [

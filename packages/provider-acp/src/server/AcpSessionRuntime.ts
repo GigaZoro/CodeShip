@@ -102,6 +102,10 @@ export type AcpSessionRuntimeEvent =
 const defaultSessionLoadTimeout = Duration.seconds(90);
 // A live child that never answers the handshake would otherwise hold the start open forever.
 const startupRequestTimeout = Duration.seconds(90);
+// How long an open that reports progress may show none before it counts as stuck.
+const sessionOpenProgressWindow = Duration.seconds(30);
+// Below the five minutes a turn gives its provider to open, so the error still names the request.
+const sessionOpenMaxWait = Duration.minutes(4);
 const defaultSessionLoadReplayIdleGap = Duration.seconds(2);
 const defaultCancelTimeout = Duration.seconds(15);
 const maxStartupMetadataUpdates = 32;
@@ -154,6 +158,11 @@ export interface AcpSessionRuntimeOptions {
   readonly authMethodId?: string;
   /** Authenticate before opening: Antigravity selects its credential source from the method. */
   readonly authenticateEagerly?: boolean;
+  /**
+   * A value that changes while the agent works on opening a session. The open may pass the usual
+   * limit for as long as it keeps changing.
+   */
+  readonly sessionOpenProgress?: Effect.Effect<unknown>;
   readonly mcpServers?: ReadonlyArray<EffectAcpSchema.McpServer>;
   /** Sent on every session/new, load, resume and fork; omitting them clears an agent's stored roots. */
   readonly additionalDirectories?: ReadonlyArray<string>;
@@ -1396,23 +1405,41 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
       Effect.andThen(runLoggedRequest(method, payload, effect)),
     );
 
+  const sessionOpenStalled = Effect.fn("AcpSessionRuntime.sessionOpenStalled")(function* (
+    method: string,
+    progress: Effect.Effect<unknown>,
+  ) {
+    yield* Effect.sleep(Duration.subtract(startupRequestTimeout, sessionOpenProgressWindow));
+    let previous = yield* progress;
+    while (true) {
+      yield* Effect.sleep(sessionOpenProgressWindow);
+      const current = yield* progress;
+      if (current === previous) return;
+      previous = current;
+      yield* Effect.logWarning("acp.session-open-slow", { method });
+    }
+  }, Effect.timeoutOption(sessionOpenMaxWait));
+
   const withStartupTimeout = <A>(
     method: string,
     effect: Effect.Effect<A, EffectAcpErrors.AcpError>,
+    progress?: Effect.Effect<unknown>,
   ): Effect.Effect<A, EffectAcpErrors.AcpError> =>
-    effect.pipe(
-      Effect.timeoutOrElse({
-        duration: startupRequestTimeout,
-        orElse: () =>
-          Effect.fail(
-            new EffectAcpErrors.AcpTransportError({
-              operation: "call-rpc",
-              method,
-              detail: `${method} timed out waiting for RPC response`,
-              cause: undefined,
-            }),
-          ),
-      }),
+    Effect.raceFirst(
+      effect,
+      Effect.andThen(
+        progress === undefined
+          ? Effect.sleep(startupRequestTimeout)
+          : sessionOpenStalled(method, progress),
+        Effect.fail(
+          new EffectAcpErrors.AcpTransportError({
+            operation: "call-rpc",
+            method,
+            detail: `${method} timed out waiting for RPC response`,
+            cause: undefined,
+          }),
+        ),
+      ),
     );
 
   const runLoggedRequest = <A>(
@@ -2531,7 +2558,11 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
           sessionSetupResult = yield* runLoggedRequest(
             "session/resume",
             resumePayload,
-            withStartupTimeout("session/resume", acp.agent.resumeSession(resumePayload)),
+            withStartupTimeout(
+              "session/resume",
+              acp.agent.resumeSession(resumePayload),
+              options.sessionOpenProgress,
+            ),
           );
         } else {
           return yield* new EffectAcpErrors.AcpRequestError({
@@ -2548,7 +2579,11 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
         const created = yield* runLoggedRequest(
           "session/new",
           createPayload,
-          withStartupTimeout("session/new", acp.agent.createSession(createPayload)),
+          withStartupTimeout(
+            "session/new",
+            acp.agent.createSession(createPayload),
+            options.sessionOpenProgress,
+          ),
         );
         sessionId = created.sessionId;
         sessionSetupResult = created;

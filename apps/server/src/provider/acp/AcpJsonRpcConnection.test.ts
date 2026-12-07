@@ -11,6 +11,7 @@ import { assert, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Exit from "effect/Exit";
@@ -1677,6 +1678,60 @@ describe("AcpSessionRuntime", () => {
       const exit = yield* Fiber.await(startup);
       expect(Exit.isFailure(exit)).toBe(true);
     }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  const openWithoutAnswer = Effect.fn("openWithoutAnswer")(function* (
+    sessionOpenProgress?: Effect.Effect<unknown>,
+  ) {
+    const opening = yield* Deferred.make<void>();
+    const answered = yield* Deferred.make<void>();
+    const runtime = yield* AcpSessionRuntime.make({
+      ...mockRuntimeOptions,
+      ...(sessionOpenProgress === undefined ? {} : { sessionOpenProgress }),
+      protocolLogging: {
+        logOutgoing: true,
+        logger: (event) =>
+          isOutgoing("session/new")(event)
+            ? Deferred.succeed(opening, undefined).pipe(Effect.andThen(Deferred.await(answered)))
+            : Effect.void,
+      },
+    });
+    const startup = yield* runtime.start().pipe(Effect.forkChild);
+    yield* Deferred.await(opening);
+    return { startup, answer: Deferred.succeed(answered, undefined) };
+  });
+
+  it.effect.each([
+    { progress: "is not reported", reading: undefined, limitSeconds: 90 },
+    { progress: "stands still", reading: () => Effect.succeed(1), limitSeconds: 90 },
+    {
+      progress: "stops after two minutes",
+      reading: () => {
+        let readings = 0;
+        return Effect.sync(() => Math.min(++readings, 3));
+      },
+      limitSeconds: 150,
+    },
+    {
+      progress: "never ends",
+      reading: () => {
+        let readings = 0;
+        return Effect.sync(() => ++readings);
+      },
+      limitSeconds: 240,
+    },
+    { progress: "cannot be read", reading: () => Effect.never, limitSeconds: 240 },
+  ])(
+    "gives up on an unanswered session/new after $limitSeconds seconds when progress $progress",
+    ({ reading, limitSeconds }) =>
+      Effect.gen(function* () {
+        const { startup } = yield* openWithoutAnswer(reading?.());
+        yield* TestClock.adjust(Duration.seconds(limitSeconds - 1));
+        expect(startup.pollUnsafe()).toBeUndefined();
+        yield* TestClock.adjust("1 second");
+        const error = yield* Fiber.join(startup).pipe(Effect.flip);
+        expect(error.message).toContain("session/new timed out");
+      }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
 
   it.effect("sends a cancel after the cancel timeout when its prompt never goes out", () =>

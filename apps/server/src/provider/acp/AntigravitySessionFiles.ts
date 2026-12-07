@@ -4,6 +4,7 @@ import * as NodeURL from "node:url";
 
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
@@ -53,6 +54,30 @@ function decodeTrajectoryOwnership(blob: Uint8Array):
     return undefined;
   }
 }
+
+/**
+ * When the runtime last saved a tool file, or 0 when it has none. It saves one file per MCP tool
+ * while it opens a session, each time under the same names, so only their times show progress.
+ */
+export const antigravityToolFilesSavedAt = Effect.fn("antigravityToolFilesSavedAt")(
+  function* (profileDirectory: string) {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const directory = path.join(profileDirectory, "antigravity-acp", "mcp");
+    let savedAt = 0;
+    for (const name of yield* fileSystem.readDirectory(directory, { recursive: true })) {
+      const { mtime } = yield* fileSystem.stat(path.join(directory, name));
+      if (Option.isSome(mtime)) savedAt = Math.max(savedAt, mtime.value.getTime());
+    }
+    return savedAt;
+  },
+  Effect.catch((error) =>
+    (error.reason._tag === "NotFound"
+      ? Effect.void
+      : Effect.logWarning("Could not read Antigravity's tool files.", error)
+    ).pipe(Effect.as(0)),
+  ),
+);
 
 async function readDatabaseWorkspacePaths(
   profileDirectory: string,
