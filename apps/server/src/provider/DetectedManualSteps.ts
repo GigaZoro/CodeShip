@@ -3,10 +3,8 @@ import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ProviderMcpServer } from "@t3tools/contracts/providerMcp";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import { providerLoginExpiry } from "@t3tools/shared/providerLoginExpiry";
-import * as Cache from "effect/Cache";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
-import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -16,8 +14,6 @@ import * as AccountRouting from "../orchestration-v2/AccountRouting.ts";
 import * as ProviderMcp from "./ProviderMcp.ts";
 import * as ProviderRegistry from "./ProviderRegistry.ts";
 
-// Clients on several screens poll together; they share one pass.
-const RESULT_TTL = Duration.seconds(20);
 const MCP_LIST_CONCURRENCY = 4;
 
 /**
@@ -99,7 +95,9 @@ const make = Effect.gen(function* () {
         ),
       );
 
-  const detect = Effect.gen(function* () {
+  // Not cached: a client reads this right after a sign-in, and an older answer would still ask for
+  // it. Each part is already in memory or cheap to read, and MCP lists keep their own cache.
+  const list = Effect.gen(function* () {
     const providers = yield* registry.getProviders;
     const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
     const machine = (yield* environment.getDescriptor).label;
@@ -128,11 +126,7 @@ const make = Effect.gen(function* () {
     } satisfies DetectedManualStepsResult;
   }).pipe(Effect.withSpan("DetectedManualSteps.detect"));
 
-  const cache = yield* Cache.makeWith(() => detect, {
-    capacity: 1,
-    timeToLive: () => RESULT_TTL,
-  });
-  return DetectedManualSteps.of({ list: Cache.get(cache, "all") });
+  return DetectedManualSteps.of({ list });
 });
 
 export const layer = Layer.effect(DetectedManualSteps, make);

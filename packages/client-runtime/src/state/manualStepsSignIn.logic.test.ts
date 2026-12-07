@@ -245,6 +245,7 @@ describe("providerSignInProgress", () => {
         kind: "signed-out",
         baselineFlowId: null,
         signedIn: false,
+        loginExpiry: undefined,
         flow: flow("starting"),
       }),
     ).toEqual({ state: "pending" });
@@ -256,32 +257,34 @@ describe("providerSignInProgress", () => {
         kind: "login-expired",
         baselineFlowId: "flow-1",
         signedIn: true,
+        loginExpiry: undefined,
         flow: flow("succeeded"),
       }),
     ).toEqual({ state: "signed-in" });
   });
 
-  it("does not take a finished flow from before the step for this step's answer", () => {
-    expect(
-      providerSignInProgress({
-        kind: "login-expiring",
-        baselineFlowId: "flow-2",
-        signedIn: true,
-        flow: flow("succeeded", "flow-2"),
-      }),
-    ).toEqual({ state: "pending" });
-  });
-
-  it("does not read a lapsed login as done only because it still looks signed in", () => {
-    expect(
-      providerSignInProgress({
-        kind: "login-expired",
-        baselineFlowId: null,
-        signedIn: true,
-        flow: undefined,
-      }),
-    ).toEqual({ state: "pending" });
-  });
+  it.each([
+    ["login-expired", "expired", true, "pending"],
+    ["login-expired", undefined, true, "pending"],
+    ["login-expiring", "expiring", true, "pending"],
+    ["login-expired", "valid", false, "pending"],
+    ["login-expired", "valid", true, "signed-in"],
+    ["login-expiring", "valid", true, "signed-in"],
+  ] as const)(
+    "reads a %s step whose login is now %s (signed in: %s) as %s",
+    (kind, loginExpiry, signedIn, state) => {
+      expect(
+        providerSignInProgress({
+          kind,
+          // A flow that ended before this step began never answers for it; the login itself does.
+          baselineFlowId: "flow-2",
+          signedIn,
+          loginExpiry,
+          flow: flow("succeeded", "flow-2"),
+        }),
+      ).toEqual({ state });
+    },
+  );
 
   it("reads a signed-out account as done once it is signed in", () => {
     expect(
@@ -289,6 +292,7 @@ describe("providerSignInProgress", () => {
         kind: "signed-out",
         baselineFlowId: null,
         signedIn: true,
+        loginExpiry: undefined,
         flow: undefined,
       }),
     ).toEqual({ state: "signed-in" });
@@ -303,6 +307,7 @@ describe("providerSignInProgress", () => {
         kind: "signed-out",
         baselineFlowId: null,
         signedIn: false,
+        loginExpiry: undefined,
         flow: flow(phase),
       }),
     ).toEqual({ state: "failed", reason, message });
@@ -320,6 +325,7 @@ describe("a step's baseline and the flow it cancels", () => {
         kind: "login-expired",
         baselineFlowId: baseline.finishedFlowId,
         signedIn: true,
+        loginExpiry: undefined,
         flow: { phase: "succeeded", flowId: "flow-1", message: null },
       }),
     ).toEqual({ state: "signed-in" });

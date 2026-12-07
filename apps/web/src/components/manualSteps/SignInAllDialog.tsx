@@ -24,9 +24,11 @@ import {
   type SignInProgress,
 } from "@t3tools/client-runtime/state/manualStepsSignIn.logic";
 import { AuthProvidersManageScope, type ProviderMcpServerName } from "@t3tools/contracts";
+import { providerLoginExpiry } from "@t3tools/shared/providerLoginExpiry";
 import { CircleAlertIcon, CircleCheckIcon, CircleMinusIcon } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
+import { useNowMinute } from "../../hooks/useNowMinute";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { useManualSteps } from "../../state/manualSteps";
 import { McpSignInFlow } from "../mcp/McpSignInFlow";
@@ -135,6 +137,7 @@ function ProviderStep(props: StepProps) {
     useAtomValue(serverEnvironment.providersValueAtom(environmentId)) ?? EMPTY_SERVER_PROVIDERS;
   const provider = providers.find((candidate) => candidate.instanceId === step.instanceId);
   const canManage = useEnvironmentScope(environmentId, AuthProvidersManageScope);
+  const nowMinute = useNowMinute();
   const query = useEnvironmentQuery(
     serverEnvironment.providerAuthState({ environmentId, input: { instanceId: step.instanceId } }),
   );
@@ -160,6 +163,10 @@ function ProviderStep(props: StepProps) {
             kind: step.kind,
             baselineFlowId: baseline.finishedFlowId,
             signedIn: providerReadsSignedIn(provider, auth?.phase),
+            loginExpiry: providerLoginExpiry(
+              provider.auth.loginExpiresAt,
+              Date.parse(`${nowMinute}:00.000Z`),
+            )?.state,
             flow: auth,
           });
 

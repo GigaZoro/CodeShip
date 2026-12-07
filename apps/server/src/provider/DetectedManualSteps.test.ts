@@ -214,4 +214,30 @@ describe("DetectedManualSteps layer", () => {
         assert.deepEqual([...(yield* Ref.get(asked))].sort(), ["claudeAgent", "codex"]);
       }),
   );
+
+  it.effect("drops a step as soon as its account is signed in again", () =>
+    Effect.gen(function* () {
+      const providers = yield* Ref.make([
+        provider("claudeAgent", { auth: { status: "unauthenticated" } }),
+      ]);
+      const layer = DetectedManualSteps.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Ref.get(providers) }),
+            Layer.mock(ProviderMcp.ProviderMcp)({ discover: () => Effect.succeed(Option.none()) }),
+            Layer.mock(ServerEnvironment.ServerEnvironment)({
+              getDescriptor: Effect.succeed({ label: "Mac" } as never),
+            }),
+            Layer.mock(AccountRouting.AccountRouting)({ holds: Effect.succeed([]) }),
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const { list } = yield* DetectedManualSteps.DetectedManualSteps;
+        assert.equal((yield* list).steps.length, 1);
+        yield* Ref.set(providers, [provider("claudeAgent")]);
+        assert.deepEqual((yield* list).steps, []);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
 });

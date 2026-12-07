@@ -31,6 +31,7 @@ import {
 } from "@t3tools/client-runtime/state/manualStepsSignIn.logic";
 import { AuthProvidersManageScope, type ProviderMcpServerName } from "@t3tools/contracts";
 import type { StaticScreenProps } from "@react-navigation/native";
+import { providerLoginExpiry } from "@t3tools/shared/providerLoginExpiry";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -38,6 +39,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { AppText as Text } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
 import { ScreenScrollView as ScrollView } from "../../components/ui/ScreenScrollView";
+import { useNowMinuteMs } from "../../lib/clock";
 import { getFormattingLocale, t } from "../../lib/i18n";
 import { environmentPresentations } from "../../state/presentation";
 import { useEnvironmentQuery } from "../../state/query";
@@ -138,6 +140,7 @@ function ProviderStep(props: StepProps) {
     .get(environmentId)
     ?.find((candidate) => candidate.instanceId === step.instanceId);
   const canManage = useEnvironmentScope(environmentId, AuthProvidersManageScope);
+  const nowMs = useNowMinuteMs();
   const query = useEnvironmentQuery(
     serverEnvironment.providerAuthState({ environmentId, input: { instanceId: step.instanceId } }),
   );
@@ -185,6 +188,7 @@ function ProviderStep(props: StepProps) {
             kind: step.kind,
             baselineFlowId: baseline.finishedFlowId,
             signedIn: providerReadsSignedIn(provider, auth?.phase),
+            loginExpiry: providerLoginExpiry(provider.auth.loginExpiresAt, nowMs)?.state,
             flow: auth,
           });
   const outcome: SignInOutcome | null = unsupported

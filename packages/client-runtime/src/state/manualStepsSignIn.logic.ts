@@ -1,4 +1,5 @@
 import type { DetectedManualStep, ProviderAuthState, ServerProvider } from "@t3tools/contracts";
+import type { ProviderLoginExpiry } from "@t3tools/shared/providerLoginExpiry";
 
 import {
   byDetectedUrgency,
@@ -216,14 +217,16 @@ export function providerSignInFlowToCancel(
 
 /**
  * Where one provider account's sign-in stands. A flow that had ended when the step began
- * (`baselineFlowId`) never answers for it; one running then does. A signed-out account also
- * counts as done once it reads as signed in, as when signed in from another window.
+ * (`baselineFlowId`) never answers for it; one running then does. An account signed in from
+ * elsewhere counts as done too, once the server would no longer list its step.
  */
 export function providerSignInProgress(input: {
   readonly kind: StepKind;
   readonly baselineFlowId: string | null;
   /** The provider reads as signed in right now. */
   readonly signedIn: boolean;
+  /** How long the account's saved login lasts right now; undefined when it does not say. */
+  readonly loginExpiry: ProviderLoginExpiry["state"] | undefined;
   readonly flow: Pick<ProviderAuthState, "phase" | "flowId" | "message"> | undefined;
 }): SignInProgress {
   const { flow } = input;
@@ -235,10 +238,9 @@ export function providerSignInProgress(input: {
       return { state: "failed", reason: "cancelled", message: flow.message };
     }
   }
-  // A login that is only ending or has lapsed reads as signed in until it is renewed, so only a
-  // signed-out account can be told apart by its status.
-  if (input.signedIn && input.kind === "signed-out") return { state: "signed-in" };
-  return { state: "pending" };
+  // A login that is only ending or has lapsed still reads as signed in, so its end date decides.
+  const done = input.kind === "signed-out" || input.loginExpiry === "valid";
+  return input.signedIn && done ? { state: "signed-in" } : { state: "pending" };
 }
 
 /** An MCP server's sign-in has one flow per step, so its phase and error say it all. */
