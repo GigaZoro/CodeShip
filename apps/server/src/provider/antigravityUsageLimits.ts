@@ -35,6 +35,7 @@ import {
   antigravityAuthUsesBrowser,
   antigravityTokenFileNames,
   antigravityUsageEnvironment,
+  encodeAntigravityCliToken,
   resolveAntigravityCaBundle,
 } from "./antigravityAuthSupport.ts";
 import type { AntigravityInstallationError } from "./AntigravityInstallation.ts";
@@ -108,19 +109,6 @@ const decodeTokenResponse = Schema.decodeUnknownEffect(
   Schema.Struct({ access_token: Schema.NonEmptyString }),
 );
 const decodeUserInfo = Schema.decodeUnknownEffect(Schema.Struct({ id: Schema.NonEmptyString }));
-const encodeCliToken = Schema.encodeEffect(
-  Schema.fromJsonString(
-    Schema.Struct({
-      token: Schema.Struct({
-        access_token: Schema.String,
-        token_type: Schema.String,
-        refresh_token: Schema.String,
-        expiry: Schema.String,
-      }),
-      auth_method: Schema.String,
-    }),
-  ),
-);
 
 // Every reading carries the source: readings without it are dropped from Usage → Limits.
 function unavailableAntigravityLimits(
@@ -303,18 +291,9 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
       usageHomeCredential = key.fingerprint;
     }
     yield* fs.makeDirectory(path.dirname(usageTokenPath), { recursive: true, mode: 0o700 });
-    // The CLI reads only its own token shape and rejects the ACP credential a sign-in stores, so
-    // its refresh token moves into that shape, already expired so the CLI refreshes it first.
+    // The CLI rejects the ACP credential an earlier runtime stores.
     const contents = credential.token?.refresh_token
-      ? yield* encodeCliToken({
-          token: {
-            access_token: "",
-            token_type: "Bearer",
-            refresh_token: credential.token.refresh_token,
-            expiry: "2000-01-01T00:00:00Z",
-          },
-          auth_method: "consumer",
-        })
+      ? encodeAntigravityCliToken(credential.token.refresh_token)
       : credential.contents;
     yield* writeFileStringAtomically({ filePath: usageTokenPath, mode: 0o600, contents });
     const child = yield* spawner.spawn(

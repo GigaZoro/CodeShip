@@ -53,6 +53,22 @@ const ProfileSettingsFile = Schema.Struct({
   ),
 });
 const encodeProfileSettings = Schema.encodeSync(Schema.fromJsonString(ProfileSettingsFile));
+const encodeCliToken = Schema.encodeSync(
+  Schema.fromJsonString(
+    Schema.Struct({
+      token: Schema.Struct({
+        access_token: Schema.String,
+        token_type: Schema.String,
+        refresh_token: Schema.String,
+        expiry: Schema.String,
+      }),
+      auth_method: Schema.String,
+    }),
+  ),
+);
+const decodeLegacyToken = Schema.decodeEffect(
+  Schema.fromJsonString(Schema.Struct({ refresh_token: Schema.optional(Schema.NonEmptyString) })),
+);
 const isAcpRequestError = Schema.is(AcpErrors.AcpRequestError);
 const isAcpTransportError = Schema.is(AcpErrors.AcpTransportError);
 
@@ -77,6 +93,7 @@ const removedEnvironmentKeys = new Set([
   "AGY_ACP_ENABLE_OAUTH",
   "GEMINI_HOME",
   "AGY_ACP_FORCE_FILE_STORAGE",
+  "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
   "AGY_CLI_DISABLE_AUTO_UPDATE",
   "BROWSER",
   "PYTHONUNBUFFERED",
@@ -84,6 +101,13 @@ const removedEnvironmentKeys = new Set([
   // An inherited pipe whose owner exited makes Electron-as-Node print Crashpad errors to stderr.
   "CHROME_CRASHPAD_PIPE_NAME",
 ]);
+
+// Otherwise the runtime keeps Google sign-ins in one OS keyring entry that every profile shares.
+// Runtime 1.5.25 obeys only the second switch, and runtimes before 1.5 only the first.
+const fileStorageEnvironment = {
+  AGY_ACP_FORCE_FILE_STORAGE: "1",
+  AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "true",
+} as const;
 
 export interface AntigravityProfile {
   readonly platform: NodeJS.Platform;
@@ -123,6 +147,22 @@ export function antigravityTokenFileNames(
     "antigravity-oauth-token",
     authMethod === "oauth-business" ? "acp_business_token.json" : "acp_token.json",
   ];
+}
+
+/**
+ * The only token shape runtime 1.5.25 reads for a Google account. It is written already expired, so
+ * the runtime refreshes it first.
+ */
+export function encodeAntigravityCliToken(refreshToken: string): string {
+  return encodeCliToken({
+    token: {
+      access_token: "",
+      token_type: "Bearer",
+      refresh_token: refreshToken,
+      expiry: "2000-01-01T00:00:00Z",
+    },
+    auth_method: "consumer",
+  });
 }
 
 export function antigravityAuthLabel(authMethod: AntigravityAuthMethod): string {
@@ -232,6 +272,14 @@ export const makeAntigravityLoginProfiles = Effect.fn("AntigravityAuth.makeLogin
       ),
     );
     let active = selectedId ? path.join(generations, selectedId) : base;
+    const acp = "antigravity-acp";
+    const tokenFileNames = antigravityTokenFileNames(authMethod);
+    const tokenFiles = (profile: string) =>
+      tokenFileNames.map((name) => path.join(profile, acp, name));
+    const setupError = (operation: string, detail: string) => (cause: unknown) =>
+      new ProviderSetupError({ instanceId, operation, detail, cause });
+    const logSetupError = (error: ProviderSetupError) =>
+      Effect.logError(error.detail, { instanceId, cause: error.cause });
     const stage = Effect.fn("AntigravityAuth.stageProfile")(
       function* (flowId: string) {
         const id = yield* decodeId(flowId);
@@ -246,7 +294,6 @@ export const makeAntigravityLoginProfiles = Effect.fn("AntigravityAuth.makeLogin
           ),
         );
         const previous = active;
-        const acp = "antigravity-acp";
         yield* fs.makeDirectory(path.join(home, acp), { mode: 0o700 });
         for (const name of ["conversations", "brain"]) {
           const target = path.join(base, acp, name);
@@ -267,42 +314,35 @@ export const makeAntigravityLoginProfiles = Effect.fn("AntigravityAuth.makeLogin
             }
           }
         }
-        const tokenFiles = (profile: string) =>
-          antigravityTokenFileNames(authMethod).map((name) => path.join(profile, acp, name));
         // The first stored credential decides, so a fault on a file the runtime never writes cannot
         // discard a completed sign-in.
-        const persist = Effect.findFirst(tokenFiles(home), (file) =>
-          fs.stat(file).pipe(
-            Effect.map((info) => info.type === "File" && info.size > 0n),
-            Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed(false)),
-          ),
-        ).pipe(
-          Effect.filterOrFail(
-            Option.isSome,
-            () => new Error("Native sign-in did not store a credential"),
-          ),
-          Effect.andThen(
-            writeFileStringAtomically({
-              filePath: selector,
-              contents: id,
-              mode: 0o600,
-            }),
-          ),
+        const persist = Effect.gen(function* () {
+          const stored = yield* Effect.findFirst(tokenFiles(home), (file) =>
+            fs.stat(file).pipe(
+              Effect.map((info) => info.type === "File" && info.size > 0n),
+              Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed(false)),
+            ),
+          );
+          if (Option.isNone(stored)) {
+            const found = yield* fs.readDirectory(path.join(home, acp));
+            // Retrying cannot help: the runtime keeps sign-ins where this version does not look.
+            return yield* setupError(
+              "save",
+              "Antigravity finished sign-in but did not save it where T3.CodeShip reads it. Update T3.CodeShip, then sign in again.",
+            )(new Error(`Expected ${tokenFileNames.join(" or ")}, found ${found.join(", ")}`));
+          }
+          yield* writeFileStringAtomically({ filePath: selector, contents: id, mode: 0o600 });
+          published = true;
+        }).pipe(
           Effect.provideService(FileSystem.FileSystem, fs),
           Effect.provideService(Path.Path, path),
-          Effect.tap(() =>
-            Effect.sync(() => {
-              published = true;
-            }),
-          ),
-          Effect.mapError(
-            () =>
-              new ProviderSetupError({
-                instanceId,
-                operation: "save",
-                detail: "Could not save the Antigravity sign-in. Try again.",
-              }),
-          ),
+          Effect.catchTags({
+            PlatformError: setupError(
+              "save",
+              "Could not save the Antigravity sign-in. Check free disk space and folder permissions, then try again.",
+            ),
+          }),
+          Effect.tapError(logSetupError),
         );
         return {
           home,
@@ -321,19 +361,28 @@ export const makeAntigravityLoginProfiles = Effect.fn("AntigravityAuth.makeLogin
         };
       },
       Effect.mapError(
-        () =>
-          new ProviderSetupError({
-            instanceId,
-            operation: "start",
-            detail: "Could not prepare a private Antigravity sign-in profile.",
-          }),
+        setupError("start", "Could not prepare a private Antigravity sign-in profile."),
       ),
+      Effect.tapError(logSetupError),
     );
     return {
       get active() {
         return active;
       },
       stage,
+      /** Native logout clears only the store it uses, and a later launch would restore the rest. */
+      removeSignIn: Effect.suspend(() =>
+        Effect.forEach(
+          antigravityAuthUsesBrowser(authMethod) ? tokenFiles(active) : [],
+          (file) => fs.remove(file, { force: true }),
+          { discard: true },
+        ),
+      ).pipe(
+        Effect.mapError(
+          setupError("logout", "Could not remove the saved Antigravity sign-in. Sign out again."),
+        ),
+        Effect.tapError(logSetupError),
+      ),
     };
   },
 );
@@ -370,13 +419,13 @@ function antigravityEnvironment(
     baseEnv.SSL_CERT_DIR === undefined
       ? { SSL_CERT_FILE: profile.caBundlePath }
       : {}),
-    // The 1.5 CLI ignores AGY_ACP_FORCE_FILE_STORAGE and keeps Google sign-ins in one OS keyring
-    // entry for every profile, unless it believes it runs over SSH. Sign-in then uses `--login`.
+    // Earlier 1.5 runtimes obey neither storage switch and use the file only when they believe they
+    // run over SSH. It also keeps a signed-out runtime from opening a browser. Sign-in uses `--login`.
     ...(auth.authMethod === "oauth-personal"
       ? { SSH_CONNECTION: baseEnv.SSH_CONNECTION || "127.0.0.1 0 127.0.0.1 0" }
       : {}),
     GEMINI_HOME: profile.geminiHome,
-    AGY_ACP_FORCE_FILE_STORAGE: "1",
+    ...fileStorageEnvironment,
     // agy's troubleshooting docs specify "true"; the interactive CLI keeps self-updating with "1".
     AGY_CLI_DISABLE_AUTO_UPDATE: "true",
     BROWSER: profile.browserCommand,
@@ -434,9 +483,9 @@ export function antigravityUsageEnvironment(
       : {}),
     HOME: home,
     USERPROFILE: home,
-    // Keeps the CLI on the copied token file instead of the keyring entry every profile shares.
+    // Like the storage switches, keeps earlier 1.5 runtimes on the copied token file.
     SSH_CONNECTION: baseEnv.SSH_CONNECTION || "127.0.0.1 0 127.0.0.1 0",
-    AGY_ACP_FORCE_FILE_STORAGE: "1",
+    ...fileStorageEnvironment,
     AGY_CLI_DISABLE_AUTO_UPDATE: "true",
   };
 }
@@ -622,6 +671,44 @@ const linkAntigravityUserMcpServers = Effect.fn("linkAntigravityUserMcpServers")
   );
 });
 
+/**
+ * Runtime 1.5.25 does not read the token file earlier runtimes saved, so that Google sign-in is
+ * copied into the file it does read. The old file stays for an earlier custom executable.
+ */
+const carryOverAntigravitySignIn = Effect.fn("carryOverAntigravitySignIn")(function* (
+  acpDirectory: string,
+): Effect.fn.Return<void, never, FileSystem.FileSystem | Path.Path> {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const [current, legacy] = antigravityTokenFileNames("oauth-personal");
+  const filePath = path.join(acpDirectory, current);
+  yield* Effect.gen(function* () {
+    // The runtime refreshes its own file in place.
+    if (yield* fs.exists(filePath)) return;
+    const saved = yield* fs.readFileString(path.join(acpDirectory, legacy)).pipe(
+      Effect.flatMap(decodeLegacyToken),
+      Effect.catchIf(
+        (error) => error._tag === "PlatformError" && error.reason._tag === "NotFound",
+        () => Effect.undefined,
+      ),
+    );
+    if (saved?.refresh_token === undefined) return;
+    yield* writeFileStringAtomically({
+      filePath,
+      contents: encodeAntigravityCliToken(saved.refresh_token),
+      mode: 0o600,
+    });
+  }).pipe(
+    Effect.catch((error) =>
+      // A decode error can quote the token, so only its kind is logged.
+      Effect.logWarning("The saved Antigravity sign-in could not be carried over.", {
+        acpDirectory,
+        reason: error._tag,
+      }),
+    ),
+  );
+});
+
 export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(function* (input: {
   readonly profileDirectory: string;
   readonly baseEnv?: NodeJS.ProcessEnv;
@@ -747,6 +834,7 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
         authSupportError("The Antigravity profile settings could not be written."),
       ),
     );
+  if (auth.authMethod === "oauth-personal") yield* carryOverAntigravitySignIn(acpDirectory);
   yield* linkAntigravityUserConfig({ profileDirectory: geminiHome, userHome, platform });
   if (platform === "win32") {
     yield* copyAntigravityUserConfigFiles({ profileDirectory: geminiHome, userHome });

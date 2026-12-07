@@ -168,8 +168,13 @@ accounts needs the same refusal.
 See [the check](../../apps/server/src/orchestration-v2/Adapters/ClaudeThinkingAccount.ts).
 
 Antigravity separates account profiles per instance while sharing installed executables across the
-environment. It forces file-based credential storage because the native macOS keychain entry would
-otherwise be shared across instances. The launch environment removes ambient Google credentials,
+environment. It forces file-based credential storage because the native OS keyring entry would
+otherwise be shared across instances. The switch for that is the runtime's own and has changed
+between releases: 1.5.25 obeys only `AGY_CLI_FORCE_FILE_TOKEN_STORAGE`. Runtime updates arrive between
+T3.CodeShip releases, so on macOS and Linux the installer starts a downloaded runtime in an empty
+profile and rejects it if it signs in there. That shows the fault only while the keyring holds an
+Antigravity sign-in. Before each launch a Google sign-in saved by an earlier runtime is copied into
+the file 1.5.25 reads, so sign-out removes both files. The launch environment removes ambient Google credentials,
 so an instance cannot silently use another account or billing project. The agent also resolves
 its user-global skill directories and global MCP config (`config/mcp_config.json`) under that
 profile, so the profile links those back to the user's real `~/.gemini`, giving every account the

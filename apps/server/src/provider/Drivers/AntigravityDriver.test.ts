@@ -240,7 +240,7 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
         extendEnv: command.options.extendEnv,
         environment: Object.fromEntries(Object.keys(environment).map((name) => [name, env(name)])),
         profileDirectory: env("GEMINI_HOME"),
-        forceFileStorage: env("AGY_ACP_FORCE_FILE_STORAGE"),
+        forceFileStorage: env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE"),
         credentialKeys: Object.keys(environment).filter((key) =>
           blockedCredentialKeys.has(key.toUpperCase()),
         ),
@@ -409,7 +409,7 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
             "antigravity-acp",
           ]);
           expect(launch.profileDirectory).toBe(h.profileDirectory);
-          expect(launch.forceFileStorage).toBe("1");
+          expect(launch.forceFileStorage).toBe("true");
           expect(launch.extendEnv).toBe(false);
         }
         for (const launch of h.launches) expect(launch.credentialKeys).toEqual([]);
@@ -1401,6 +1401,48 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
         const resolvedSnap = yield* driverTransient.snapshot.getSnapshot;
         expect(resolvedSnap.usageLimits?.credentialFingerprint).toBeDefined();
         expect(resolvedSnap.usageLimits?.credentialFingerprint).not.toBe(fallbackFingerprint);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect.each([
+    ["oauth-personal", "acp_token.json"],
+    ["oauth-business", "acp_business_token.json"],
+  ] as const)(
+    "sign-out of %s leaves no sign-in a later launch could restore",
+    ([authMethod, name]) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const config = yield* ServerConfig.ServerConfig;
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-sign-out-" });
+        const installation = yield* makeManagedAntigravityInstallation(baseDir);
+        const instanceId = ProviderInstanceId.make(`agy-sign-out-${authMethod}`);
+        yield* writeTokenFile(instanceId, "refresh-sign-out", name);
+        const driver = yield* AntigravityDriver.create({
+          instanceId,
+          displayName: "Signing out",
+          enabled: true,
+          config: {
+            ...AntigravityDriver.defaultConfig(),
+            authMethod,
+            gcpProject: "project",
+            gcpLocation: "us-central1",
+          },
+          environment: [],
+        }).pipe(
+          Effect.provideService(AntigravityInstallation.AntigravityInstallation, installation),
+          Effect.provideService(
+            ChildProcessSpawner.ChildProcessSpawner,
+            makeUsageSpawner(() => ({})).spawner,
+          ),
+        );
+        yield* driver.auth!.logout!(Effect.void);
+        const { profile } = yield* resolveAntigravityInstanceDirectories(
+          config.stateDir,
+          instanceId,
+        );
+        const left = yield* fs.readDirectory(path.join(profile, "antigravity-acp"));
+        expect(left.filter((entry) => entry.includes("token"))).toEqual([]);
       }).pipe(Effect.scoped),
   );
 

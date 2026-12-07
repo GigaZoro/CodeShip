@@ -48,6 +48,7 @@ import {
 import { makeAntigravityAcpRuntime } from "./acp/AntigravityAcpSupport.ts";
 import {
   buildAntigravityAcpSpawnInput,
+  isAntigravitySignInRequiredError,
   prepareAntigravityProfile,
 } from "./antigravityAuthSupport.ts";
 
@@ -157,6 +158,33 @@ export interface AntigravityInstallationOptions {
     expectedVersion: string,
   ) => Effect.Effect<void, AntigravityInstallationError, Scope.Scope>;
 }
+
+/**
+ * A runtime that signs in from an empty profile took the sign-in from the OS keyring, so every
+ * account would run as that one. It can be seen only while the keyring holds an Antigravity sign-in,
+ * so any other answer lets the install continue.
+ */
+export const rejectSharedSignIn = (
+  authenticate: Effect.Effect<void, EffectAcpErrors.AcpError>,
+): Effect.Effect<void, AntigravityInstallationError> =>
+  authenticate.pipe(
+    Effect.timeout("20 seconds"),
+    Effect.matchEffect({
+      onSuccess: () =>
+        Effect.fail(
+          installationError(
+            "verify",
+            "This Antigravity release keeps one Google sign-in for every account, so T3.CodeShip did not install it. Update T3.CodeShip, then retry.",
+          ),
+        ),
+      onFailure: (error) =>
+        isAntigravitySignInRequiredError(error)
+          ? Effect.void
+          : Effect.logWarning("Could not check where this Antigravity release keeps sign-ins.", {
+              reason: error._tag,
+            }),
+    }),
+  );
 
 const installationError = (operation: string, detail: string, cause?: unknown) =>
   new AntigravityInstallationError({
@@ -765,12 +793,14 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
           // A shallow scoped profile cleans up unpacked files within Windows' path limit.
           tempDirectory: profileDirectory,
         });
+        // Without a display a signed-out runtime says so instead of opening a browser.
+        const { DISPLAY: _display, WAYLAND_DISPLAY: _wayland, ...baseEnv } = environment;
         const runtime = yield* makeAntigravityAcpRuntime({
           spawn: buildAntigravityAcpSpawnInput({
             installation: executable,
             profile,
             cwd: profileDirectory,
-            baseEnv: environment,
+            baseEnv,
           }),
           cwd: profileDirectory,
           // PyInstaller's launcher can exit before the children holding its DLLs open.
@@ -790,6 +820,10 @@ export const makeAntigravityInstallation = Effect.fn("AntigravityInstallation.ma
             "verify",
             "The downloaded runtime did not identify as the expected Google Antigravity release.",
           );
+        }
+        // Nothing is known to keep a signed-out runtime from opening a browser on Windows.
+        if (platform !== "win32" && runtime.authenticate) {
+          yield* rejectSharedSignIn(runtime.authenticate("oauth-personal"));
         }
       },
       Effect.provideService(FileSystem.FileSystem, fs),

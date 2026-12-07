@@ -21,6 +21,7 @@ import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientError, HttpClientResponse } from "effect/http";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as AcpErrors from "effect-acp/errors";
 
 import * as AntigravityInstallation from "./AntigravityInstallation.ts";
 import * as ModelManifest from "./ModelManifest.ts";
@@ -312,6 +313,34 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("Antigravity inst
       expect(requests).toHaveLength(2);
       expect(requests.every((url) => url.includes("/manifests/"))).toBe(true);
       yield* expectPreviousRelease(installation);
+    }),
+  );
+
+  it.effect("rejects a runtime that signs in from an empty profile", () =>
+    Effect.gen(function* () {
+      const shared = yield* AntigravityInstallation.rejectSharedSignIn(Effect.void).pipe(
+        Effect.flip,
+      );
+      expect(shared.operation).toBe("verify");
+      expect(shared.detail).toContain("one Google sign-in for every account");
+
+      yield* AntigravityInstallation.rejectSharedSignIn(
+        Effect.fail(
+          new AcpErrors.AcpRequestError({
+            code: -32603,
+            errorMessage: "No browser is available here. Run `agy acp --login`.",
+          }),
+        ),
+      );
+      // An answer that proves nothing, or none at all, must not block an install.
+      yield* AntigravityInstallation.rejectSharedSignIn(
+        Effect.fail(new AcpErrors.AcpTransportError({ detail: "offline", cause: undefined })),
+      );
+      const silent = yield* Effect.forkChild(
+        AntigravityInstallation.rejectSharedSignIn(Effect.never),
+      );
+      yield* TestClock.adjust("20 seconds");
+      yield* Fiber.join(silent);
     }),
   );
 

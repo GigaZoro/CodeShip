@@ -71,6 +71,7 @@ const USAGE_OUTPUT = {
 
 // Like agy 1.5.25, the fake reads only its own token shape: a sign-in's refresh token with the
 // consumer auth method. Anything else, the ACP token copied as is included, asks for sign-in.
+// Without the storage switch the real CLI may read the OS keyring instead of this file.
 const FAKE_AGY = String.raw`
 import fs from "node:fs";
 import path from "node:path";
@@ -83,6 +84,7 @@ let signedIn = false;
 try {
   const token = JSON.parse(fs.readFileSync(tokenPath, "utf8"));
   signedIn =
+    process.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE === "true" &&
     (fs.statSync(tokenPath).mode & 0o077) === 0 &&
     token.auth_method === "consumer" &&
     typeof token.token?.refresh_token === "string" &&

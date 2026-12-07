@@ -228,7 +228,11 @@ export const AntigravityDriver: ProviderDriver<
           }),
       ),
     );
-    const profiles = yield* makeAntigravityLoginProfiles(directories.profile, instanceId).pipe(
+    const profiles = yield* makeAntigravityLoginProfiles(
+      directories.profile,
+      instanceId,
+      auth.authMethod,
+    ).pipe(
       Effect.mapError(
         (cause) =>
           new ProviderDriverError({
@@ -599,7 +603,9 @@ export const AntigravityDriver: ProviderDriver<
         Effect.suspend(() => provider.onSignedIn).pipe(
           Effect.andThen(publishCatalog(started, runtime)),
         ),
-      onSignedOut: Effect.suspend(() => provider.onSignedOut),
+      onSignedOut: profiles.removeSignIn.pipe(
+        Effect.andThen(Effect.suspend(() => provider.onSignedOut)),
+      ),
       codeLogin,
     });
 

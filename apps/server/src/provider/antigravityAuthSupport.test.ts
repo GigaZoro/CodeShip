@@ -75,6 +75,7 @@ describe("Antigravity process environment", () => {
       GEMINI_HOME: "/shared-gemini-home",
       gemini_home: "/alias-shared-home",
       AGY_ACP_FORCE_FILE_STORAGE: "0",
+      agy_cli_force_file_token_storage: "false",
       agy_cli_disable_auto_update: "0",
       BROWSER: "open-real-browser",
       browser: "another-real-browser",
@@ -105,6 +106,7 @@ describe("Antigravity process environment", () => {
         SSH_CONNECTION: "127.0.0.1 0 127.0.0.1 0",
         GEMINI_HOME: profile.geminiHome,
         AGY_ACP_FORCE_FILE_STORAGE: "1",
+        AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "true",
         AGY_CLI_DISABLE_AUTO_UPDATE: "true",
         BROWSER: profile.browserCommand,
         PYTHONUNBUFFERED: "1",
@@ -154,7 +156,10 @@ describe("Antigravity process environment", () => {
     expect(business.GOOGLE_API_KEY).toBeUndefined();
 
     // Only the Google account method has the `--login` sign-in that works without the keyring.
-    for (const env of [geminiKey, vertexKey, business]) expect(env.SSH_CONNECTION).toBeUndefined();
+    for (const env of [geminiKey, vertexKey, business]) {
+      expect(env.SSH_CONNECTION).toBeUndefined();
+      expect(env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe("true");
+    }
     expect(
       spawnFor({ authMethod: "oauth-personal", apiKey: "", gcpProject: "", gcpLocation: "" })
         .SSH_CONNECTION,
@@ -296,6 +301,69 @@ describe("Antigravity process environment", () => {
         expect(yield* fs.readFileString(businessToken(profiles.active))).toBe("new-enterprise");
         expect(yield* fs.exists(businessToken(root))).toBe(false);
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("tells a sign-in the runtime stored elsewhere from one that could not be written", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = path.join(yield* fs.makeTempDirectoryScoped(), "profile");
+      const id = ProviderInstanceId.make("save-test");
+      const profiles = yield* makeAntigravityLoginProfiles(root, id);
+      const elsewhere = yield* profiles.stage("00000000-0000-4000-8000-000000000005");
+      yield* fs.writeFileString(path.join(elsewhere.home, "antigravity-acp", "renamed"), "secret");
+      const missing = yield* elsewhere.persist.pipe(Effect.flip);
+      expect(missing.detail).toBe(
+        "Antigravity finished sign-in but did not save it where T3.CodeShip reads it. Update T3.CodeShip, then sign in again.",
+      );
+      expect(String(missing.cause)).toContain("antigravity-oauth-token");
+      expect(String(missing.cause)).toContain("renamed");
+      expect(String(missing.cause)).not.toContain("secret");
+
+      const unwritable = yield* profiles.stage("00000000-0000-4000-8000-000000000006");
+      yield* fs.writeFileString(
+        path.join(unwritable.home, "antigravity-acp", "antigravity-oauth-token"),
+        "new",
+      );
+      // A folder in the selector's place makes its atomic rename fail.
+      yield* fs.makeDirectory(path.join(path.dirname(unwritable.home), "active-login", "x"), {
+        recursive: true,
+      });
+      const failed = yield* unwritable.persist.pipe(Effect.flip);
+      expect(failed.detail).toBe(
+        "Could not save the Antigravity sign-in. Check free disk space and folder permissions, then try again.",
+      );
+      expect(failed.cause).toBeDefined();
+
+      const invalid = yield* profiles.stage("not-a-flow-id").pipe(Effect.flip);
+      expect(invalid.operation).toBe("start");
+      expect(invalid.cause).toBeDefined();
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect.each([
+    ["oauth-personal", ["antigravity-oauth-token", "acp_token.json"]],
+    ["oauth-business", ["antigravity-oauth-token", "acp_business_token.json"]],
+    ["gemini-api-key", []],
+  ] as const)("sign-out of %s removes only that method's saved sign-ins", ([authMethod, removed]) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = path.join(yield* fs.makeTempDirectoryScoped(), "profile");
+      const acp = path.join(root, "antigravity-acp");
+      const names = ["antigravity-oauth-token", "acp_token.json", "acp_business_token.json"];
+      yield* fs.makeDirectory(acp, { recursive: true });
+      for (const name of names) yield* fs.writeFileString(path.join(acp, name), "token");
+      const profiles = yield* makeAntigravityLoginProfiles(
+        root,
+        ProviderInstanceId.make("sign-out-test"),
+        authMethod,
+      );
+      yield* profiles.removeSignIn;
+      expect((yield* fs.readDirectory(acp)).toSorted()).toEqual(
+        names.filter((name) => !(removed as ReadonlyArray<string>).includes(name)).toSorted(),
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
   it.effect("keeps accounts separate even when instance IDs differ only by case", () =>
@@ -702,6 +770,52 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
       Effect.provideService(HostProcess.IsExecutable, true),
       Effect.provideService(HostProcess.ExecutablePath, "/packaged/t3"),
     ),
+  );
+
+  it.effect("moves a saved Google sign-in into the file runtime 1.5.25 reads", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const directory = yield* fs.makeTempDirectoryScoped();
+      const prepare = (name: string, authMethod: AntigravityAuthConfig["authMethod"]) =>
+        prepareAntigravityProfile({
+          profileDirectory: path.join(directory, name),
+          userHome: path.join(directory, "home"),
+          auth: { authMethod, apiKey: "", gcpProject: "", gcpLocation: "" },
+        });
+      const save = Effect.fn("saveLegacySignIn")(function* (name: string, contents: string) {
+        const acp = path.join(directory, name, "antigravity-acp");
+        yield* fs.makeDirectory(acp, { recursive: true });
+        yield* fs.writeFileString(path.join(acp, "acp_token.json"), contents);
+        return path.join(acp, "antigravity-oauth-token");
+      });
+      const legacy = encodeUnknownJson({ client_id: "client", refresh_token: "saved-refresh" });
+
+      const current = yield* save("personal", legacy);
+      yield* prepare("personal", "oauth-personal");
+      expect(decodeJson(yield* fs.readFileString(current))).toEqual({
+        token: {
+          access_token: "",
+          token_type: "Bearer",
+          refresh_token: "saved-refresh",
+          expiry: "2000-01-01T00:00:00Z",
+        },
+        auth_method: "consumer",
+      });
+      if (!isWindowsHost) expect((yield* fs.stat(current)).mode & 0o777).toBe(0o600);
+
+      // The runtime refreshes this file in place, so a later launch must not overwrite it.
+      yield* fs.writeFileString(current, "refreshed");
+      yield* prepare("personal", "oauth-personal");
+      expect(yield* fs.readFileString(current)).toBe("refreshed");
+
+      const business = yield* save("business", legacy);
+      yield* prepare("business", "oauth-business");
+      expect(yield* fs.exists(business)).toBe(false);
+      const unreadable = yield* save("unreadable", "not json");
+      yield* prepare("unreadable", "oauth-personal");
+      expect(yield* fs.exists(unreadable)).toBe(false);
+    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
 
   it.effect("reports missing Node before creating the standalone sign-in profile", () =>
