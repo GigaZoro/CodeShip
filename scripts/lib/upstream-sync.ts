@@ -124,11 +124,11 @@ interface SyncStatus {
   readonly lease?: SyncLeaseReport;
 }
 
-function run(cwd: string, args: ReadonlyArray<string>, maxBuffer = GIT_OUTPUT_MAX_BYTES) {
+function run(cwd: string, args: ReadonlyArray<string>) {
   const result = NodeChildProcess.spawnSync("git", args, {
     cwd,
     env: { ...process.env, ...REAL_HISTORY_ENV },
-    maxBuffer,
+    maxBuffer: GIT_OUTPUT_MAX_BYTES,
   });
   if (result.error) throw result.error;
   return {
@@ -627,10 +627,7 @@ export function recordCheck(worktree: string, covers: CheckedCommit): void {
 /** A commit's lockfile, or empty text when that commit has none. */
 function lockfileAt(worktree: string, commit: string): string {
   if (gitOrThrow(worktree, "ls-tree", commit, "--", LOCKFILE) === "") return "";
-  const blob = `${commit}:${LOCKFILE}`;
-  const read = run(worktree, ["cat-file", "blob", blob], Infinity);
-  if (!read.ok) throw new Error(`git cat-file blob ${blob} failed: ${read.stderr}`);
-  return read.stdout.toString("utf8");
+  return gitBytesOrThrow(worktree, "cat-file", "blob", `${commit}:${LOCKFILE}`).toString("utf8");
 }
 
 function importerRenames(worktree: string, parent: string) {

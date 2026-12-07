@@ -995,6 +995,23 @@ describe("upstream sync lockfile", () => {
     // A resumed branch names its upstream merge, with the run's own commits on top.
     expect(lockfileCheck(root, merge)).toMatchObject({ ours, theirs, mergeBase, reverted: [] });
     expect(() => lockfileCheck(root, ours)).toThrow(`${ours} is not a merge commit.`);
+
+    // When a resumed branch also merges a moved main that locked a newer fix, checking only the
+    // upstream merge misses a downgrade of main's fix; checking the main merge catches it.
+    git(root, "branch", "moved-main", ours);
+    git(root, "switch", "-q", "moved-main");
+    commitFiles(root, { "pnpm-lock.yaml": lock("a@1.0.1", "b@1.1.0") }, "main security fix");
+    git(root, "switch", "-q", "main");
+    git(root, "merge", "-q", "--no-ff", "-s", "ours", "moved-main");
+    const mainMerge = git(root, "rev-parse", "HEAD");
+    expect(lockfileCheck(root, merge).reverted).toEqual([]);
+    expect(lockfileCheck(root).reverted).toEqual([
+      { id: "a@1.0.1", side: "theirs", result: ["a@1.0.0"] },
+    ]);
+    commitFiles(root, { "after-main.txt": "y\n" }, "commit on top of main merge");
+    expect(lockfileCheck(root, mainMerge).reverted).toEqual([
+      { id: "a@1.0.1", side: "theirs", result: ["a@1.0.0"] },
+    ]);
   });
 
   it("reads parent blobs over 1 MiB through the CLI", () => {
@@ -1092,6 +1109,10 @@ it("requires a trusted checkout and an install-input review for every held sync"
     prompt.indexOf("\n3. In the worktree"),
     prompt.indexOf("\n4. Resolve"),
   );
+  const accounting = prompt.slice(
+    prompt.indexOf("5. Account for the lockfile"),
+    prompt.indexOf("6. Last, after the final resolution"),
+  );
   const launch = prompt.split("\n").find((line) => line.includes("t3_thread_launch"));
   expect(launch).toContain(
     '`workspaceStrategy: {type: "worktree", baseRef: "<trusted fork base>"}`',
@@ -1099,4 +1120,8 @@ it("requires a trusted checkout and an install-input review for every held sync"
   expect(launch).toContain("before checking out the held tip");
   expect(resume).toMatch(/every held sync.*before its first install/i);
   expect(resume).toContain("sub-steps 3 to 6");
+  expect(resume).toMatch(/both merges.*main merge.*upstream merge/i);
+  expect(resume).toContain("--allow");
+  expect(accounting).toMatch(/both checks.*main merge.*upstream merge/i);
+  expect(accounting).toContain("--allow");
 });
