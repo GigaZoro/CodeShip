@@ -2377,7 +2377,13 @@ describe("RepoConcurrencyAdmission landing units", () => {
             }),
         );
         assert.isTrue(starting.admitted);
-        if (starting.admitted) assert.isFalse(starting.value.admitted);
+        if (starting.admitted) {
+          assert.isFalse(starting.value.admitted);
+          // The idle landing chat is not what refuses another slot holder.
+          if (next === "wake") {
+            assert.deepEqual(starting.value.decision.breakdown[0]?.holders, []);
+          }
+        }
         assert.isTrue((yield* admission.check(other)).allowed);
       }).pipe(Effect.provide(layer));
     }),

@@ -1221,8 +1221,12 @@ describe("orchestrator MCP toolkit", () => {
                 }
                 parent = Option.getOrUndefined(parent.parent);
               }
-              for (const [, table] of query.matchAll(/FROM orchestration_v2_projection_(\w+)/gi)) {
-                projectionTableReads.push(table!);
+              for (const [, table, alias] of query.matchAll(
+                /(?:FROM|JOIN) orchestration_v2_projection_(\w+)(?: (\w+))?/gi,
+              )) {
+                const errorsOnly =
+                  table === "turn_items" && query.includes(`${alias}.type = 'error'`);
+                projectionTableReads.push(errorsOnly ? "turn_items: errors" : table!);
               }
               if (/SELECT[\s\S]*FROM orchestration_v2_projection_context_transfers/i.test(query)) {
                 transferReads.push(query);
@@ -1424,9 +1428,10 @@ describe("orchestrator MCP toolkit", () => {
         );
         expect(capabilities.isError).not.toBe(true);
         expect(messageReads).toHaveLength(messageReadsBeforeCapabilities);
-        // Capacity reads lifecycle projections without loading provider rosters or message history.
+        // Capacity reads lifecycle projections, and the errors that hold a thread on a usage limit,
+        // without loading provider rosters or message history.
         expect(new Set(projectionTableReads.slice(tableReadsBeforeCapabilities))).toEqual(
-          new Set(["threads", "runs", "subagents"]),
+          new Set(["threads", "runs", "subagents", "turn_items: errors"]),
         );
         const runReadsBeforeStatus = runReads.length;
         const transferReadsBeforeStatus = transferReads.length;
