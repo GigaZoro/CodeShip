@@ -63,6 +63,28 @@ describe("AdmissionJournal", () => {
     }).pipe(Effect.provide(AdmissionJournal.layer.pipe(Layer.provide(testServices)))),
   );
 
+  it.effect("keeps no copy of a decision JSON cannot hold, and reports it at close", () =>
+    Effect.gen(function* () {
+      const logged: Array<string> = [];
+      const recent = yield* Effect.gen(function* () {
+        const journal = yield* AdmissionJournal.AdmissionJournal;
+        yield* journal.record({ occupied: 1n });
+        yield* journal.record({ time: 123, occupied: 2 });
+        return yield* journal.recent;
+      }).pipe(
+        Effect.provide(
+          AdmissionJournal.layer.pipe(
+            Layer.provideMerge(
+              Logger.layer([Logger.make(({ message }) => logged.push(String(message)))]),
+            ),
+          ),
+        ),
+      );
+      assert.deepEqual(recent, [{ time: "1970-01-01T00:00:00.000Z", occupied: 2 }]);
+      assert.include(logged.join("\n"), "repository admission journal dropped decisions");
+    }).pipe(Effect.provide(testServices)),
+  );
+
   it.effect("returns before a stalled disk takes the line, and writes it before closing", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

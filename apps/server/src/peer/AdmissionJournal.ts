@@ -76,6 +76,8 @@ export const layer = Layer.unwrap(
         count,
       });
     });
+    // Added first so it runs last: drops the writer never reported, or with no writer at all, still get logged.
+    yield* Effect.addFinalizer(() => reportDropped);
     if (sink !== undefined) {
       const writer = yield* Queue.take(queue).pipe(
         Effect.flatMap((line) => sink.write(line).pipe(Effect.catch(writeFailed))),
@@ -94,7 +96,7 @@ export const layer = Layer.unwrap(
         record: Effect.fn("AdmissionJournal.record")(function* (decision) {
           const time = DateTime.formatIso(yield* DateTime.now);
           // The status copy is the line the file holds, so a field left undefined is dropped from both.
-          const encoded = yield* encodeLine({ time, ...decision }).pipe(
+          const encoded = yield* encodeLine({ ...decision, time }).pipe(
             Effect.flatMap((line) =>
               decodeLine(line).pipe(Effect.map((fields) => ({ line, fields }))),
             ),
