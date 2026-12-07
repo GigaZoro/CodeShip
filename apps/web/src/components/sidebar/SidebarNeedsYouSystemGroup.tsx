@@ -279,7 +279,12 @@ export function SidebarNeedsYouSystemGroup(props: {
       role="group"
       aria-label={t("System items")}
       data-testid="sidebar-needs-you-system"
-      className="mt-1 shrink-0 border-t border-border/60 pt-1"
+      // When the box runs out of height this group gives way first, down to its heading and one
+      // row (border, pt-1, h-7 heading, min-h-9 row), so the threads waiting on an answer stay in view.
+      className={cn(
+        "mt-1 flex shrink-[100] flex-col border-t border-border/60 pt-1",
+        open && "min-h-[calc(--spacing(17)+1px)]",
+      )}
       onFocus={(event) => {
         const row = (event.target as HTMLElement).closest<HTMLElement>("[data-system-row]");
         focusedRow.current = row ? Number(row.dataset.systemRow) : null;
@@ -291,20 +296,23 @@ export function SidebarNeedsYouSystemGroup(props: {
         aria-expanded={open}
         aria-controls={listId}
         onClick={() => setOpen((current) => !current)}
-        className="flex h-7 w-full cursor-pointer items-center gap-1.5 rounded-md px-2 text-xs text-muted-foreground outline-none select-none hover:bg-sidebar-row-hover hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+        className="flex h-7 w-full shrink-0 cursor-pointer items-center gap-1.5 rounded-md px-2 text-xs text-muted-foreground outline-none select-none hover:bg-sidebar-row-hover hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
       >
         <ChevronRightIcon aria-hidden className={cn("size-3.5 shrink-0", open && "rotate-90")} />
         <span className="min-w-0 flex-1 truncate text-left">{t("System items")}</span>
         <span className="tabular-nums">{blockers.length}</span>
       </button>
-      <div id={listId} hidden={!open}>
+      <div
+        id={listId}
+        hidden={!open}
+        className="flex max-h-72 min-h-0 flex-col overflow-y-auto overscroll-contain"
+      >
         {batches.length > 0 ? (
-          <div className="flex flex-wrap gap-1.5 px-2 pb-1">{batches.map(batchAction)}</div>
+          <div className="flex shrink-0 flex-wrap gap-1.5 px-2 pb-1">
+            {batches.map(batchAction)}
+          </div>
         ) : null}
-        <ul
-          aria-label={t("Blocked by the system")}
-          className="flex max-h-72 flex-col gap-px overflow-y-auto"
-        >
+        <ul aria-label={t("Blocked by the system")} className="flex shrink-0 flex-col gap-px">
           {shown.map((blocker, index) => (
             <BlockerRow
               key={blocker.key}
@@ -317,7 +325,7 @@ export function SidebarNeedsYouSystemGroup(props: {
         {hidden > 0 ? (
           <InlineButton
             tone="muted"
-            className="ms-2 mt-0.5"
+            className="ms-2 mt-0.5 shrink-0 self-start"
             aria-expanded={showAll}
             onClick={() => setShowAll((current) => !current)}
           >

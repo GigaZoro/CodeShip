@@ -294,3 +294,64 @@ it("sits below the approval rows in the Needs you box", async () => {
   const system = screen.getByRole("group", { name: "System items" }).element();
   expect(approval.compareDocumentPosition(system) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 });
+
+it("gives way to the threads waiting on an answer when the box runs out of height", async () => {
+  const holds = Array.from({ length: 27 }, (_, index) => hold(`account-${index}`));
+  const selection = selectOperatorBlockers({
+    threads: [],
+    manualSteps: null,
+    usageHolds: holds,
+    canRetryHold: () => true,
+  });
+  const threads = ["First", "Second", "Third", "Fourth"];
+  // The chat's details column caps the box at 40% of the chat's height; this is a short window.
+  await using screen = await render(
+    <div style={{ display: "flex", flexDirection: "column", maxHeight: 330, width: 320 }}>
+      <SidebarNeedsYouPanel
+        rows={threads.map((name) => (
+          <li key={name} role="none">
+            <div role="treeitem" aria-selected="false" style={{ height: 36 }}>
+              {name} thread
+            </div>
+          </li>
+        ))}
+        laterRows={[]}
+        system={<SidebarNeedsYouSystemGroup selection={selection} onSignIn={() => {}} />}
+        systemCount={selection.blockers.length}
+        finishedRows={[]}
+        onSettleAllFinished={() => {}}
+        whileAway={null}
+        onCaughtUp={() => {}}
+      />
+    </div>,
+    { router: "/" },
+  );
+  const tree = screen
+    .getByRole("tree", { name: "Threads needing you" })
+    .element()
+    .getBoundingClientRect();
+  const shown = threads.filter((name) => {
+    const row = screen.getByText(`${name} thread`).element().getBoundingClientRect();
+    return row.top >= tree.top - 0.5 && row.bottom <= tree.bottom + 0.5;
+  });
+  // At least two whole rows stay readable, the first of them on top.
+  expect(shown.slice(0, 2)).toEqual(["First", "Second"]);
+  // The group keeps its heading and its batch action in view, and nothing spills out of the box.
+  const box = screen.container.querySelector("section")!.getBoundingClientRect();
+  const toggle = screen.getByRole("button", { name: /^System items/ });
+  const items = document.getElementById(toggle.element().getAttribute("aria-controls")!)!;
+  const retryAll = screen
+    .getByRole("button", { name: "Retry all 27 held accounts" })
+    .element()
+    .getBoundingClientRect();
+  expect(retryAll.bottom).toBeLessThanOrEqual(items.getBoundingClientRect().bottom);
+  expect(toggle.element().getBoundingClientRect().top).toBeGreaterThanOrEqual(tree.bottom);
+  expect(box.height).toBeLessThanOrEqual(330);
+  // Collapsed, the group still shows its heading in full.
+  await toggle.click();
+  const group = screen
+    .getByRole("group", { name: "System items" })
+    .element()
+    .getBoundingClientRect();
+  expect(toggle.element().getBoundingClientRect().bottom).toBeLessThanOrEqual(group.bottom);
+});

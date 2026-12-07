@@ -60,7 +60,7 @@ export function SidebarNeedsYouPanel(props: {
           ref={attachTriageTree}
           role="tree"
           aria-label={t("Threads needing you")}
-          className="flex min-h-0 flex-col gap-px overflow-y-auto overscroll-contain"
+          className="flex min-h-7 flex-col gap-px overflow-y-auto overscroll-contain"
         >
           {props.rows}
           {props.laterRows.length > 0 ? (
