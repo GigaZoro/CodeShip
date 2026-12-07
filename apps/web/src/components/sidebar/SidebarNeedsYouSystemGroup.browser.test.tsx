@@ -305,7 +305,7 @@ const fakeRows = (names: ReadonlyArray<string>, height: number) =>
   ));
 
 /** The box in the chat's details column, which caps it at 40% of the chat's height. */
-function renderShortBox(props: {
+async function renderShortBox(props: {
   readonly height: number;
   readonly answers?: ReadonlyArray<string>;
   readonly finished?: ReadonlyArray<string>;
@@ -321,7 +321,7 @@ function renderShortBox(props: {
     ),
     canRetryHold: () => true,
   });
-  return render(
+  const screen = await render(
     <div
       style={{
         display: "flex",
@@ -344,6 +344,9 @@ function renderShortBox(props: {
     </div>,
     { router: "/" },
   );
+  // The panel's real width; without index.css the variable falls back to the page's width.
+  expect(screen.container.querySelector("section")!.getBoundingClientRect().width).toBe(280);
+  return screen;
 }
 
 const rect = (element: Element) => element.getBoundingClientRect();
@@ -386,9 +389,20 @@ it("keeps the threads waiting on an answer readable above many System items", as
   expect(box().scrollHeight).toBeLessThanOrEqual(box().clientHeight + 0.5);
 });
 
+it("threads waiting on an answer keep their full height while System items can still give way", async () => {
+  await using screen = await renderShortBox({
+    height: 340,
+    answers: ["First", "Second"],
+    holds: 3,
+  });
+  const tree = screen.getByRole("tree", { name: "Threads needing you" }).element();
+  expect(tree.scrollHeight).toBeLessThanOrEqual(tree.clientHeight);
+  expect(rect(systemList()).height).toBeGreaterThan(44);
+});
+
 it("in a very short box keeps a thread's title and one whole system row, scrolling the rest", async () => {
   await using screen = await renderShortBox({
-    height: 240,
+    height: 250,
     answers: ["First", "Second"],
     holds: 3,
     apiCreditFirst: true,

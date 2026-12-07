@@ -149,7 +149,8 @@ function BlockerRow(props: {
         note === null ? "items-center" : "items-start",
       )}
     >
-      {icon}
+      {/* Top-aligned, the icon centres on the 20px title line. */}
+      {note === null ? icon : <span className="mt-[3px] flex shrink-0">{icon}</span>}
       <span className="min-w-0 flex-1">
         <span className="block truncate text-sm">{title}</span>
         <span className="block truncate text-xs text-muted-foreground">{detail}</span>
@@ -316,7 +317,7 @@ export function SidebarNeedsYouSystemGroup(props: {
         ) : null}
         <ul
           aria-label={t("Blocked by the system")}
-          className="flex max-h-72 min-h-11 shrink-[100] flex-col gap-px overflow-y-auto overscroll-contain"
+          className="flex max-h-72 min-h-11 shrink-[10000] flex-col gap-px overflow-y-auto overscroll-contain"
         >
           {shown.map((blocker, index) => (
             <BlockerRow

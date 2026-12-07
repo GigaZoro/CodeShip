@@ -61,13 +61,13 @@ export function SidebarNeedsYouPanel(props: {
           ref={attachTriageTree}
           role="tree"
           aria-label={t("Threads needing you")}
-          // In a short box System items (shrink 100) give way before threads waiting on an answer,
-          // which keep their first title line. Finished threads give way first, with a factor big
-          // enough that factor-times-height sharing leaves System items whole. Keep factors >= 1: a
+          // In a short box System items (shrink 1e4) give way before threads waiting on an answer,
+          // and finished threads before System items. Shrink is shared by factor times height, so
+          // each step is 1e4 apart to leave the higher one whole to the pixel. Keep factors >= 1: a
           // sum below 1 shrinks only that share of the overflow.
           className={cn(
             "flex flex-col gap-px overflow-y-auto overscroll-contain",
-            props.rows.length > 0 ? "min-h-8" : "min-h-7 shrink-[1000000]",
+            props.rows.length > 0 ? "min-h-8" : "min-h-7 shrink-[100000000]",
           )}
         >
           {props.rows}
