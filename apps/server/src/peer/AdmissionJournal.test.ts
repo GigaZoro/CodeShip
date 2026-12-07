@@ -66,10 +66,10 @@ describe("AdmissionJournal", () => {
   it.effect("keeps no copy of a decision JSON cannot hold, and reports it at close", () =>
     Effect.gen(function* () {
       const logged: Array<string> = [];
+      // Only an unencodable decision: no line reaches the writer, so only the close can report it.
       const recent = yield* Effect.gen(function* () {
         const journal = yield* AdmissionJournal.AdmissionJournal;
         yield* journal.record({ occupied: 1n });
-        yield* journal.record({ time: 123, occupied: 2 });
         return yield* journal.recent;
       }).pipe(
         Effect.provide(
@@ -80,8 +80,26 @@ describe("AdmissionJournal", () => {
           ),
         ),
       );
-      assert.deepEqual(recent, [{ time: "1970-01-01T00:00:00.000Z", occupied: 2 }]);
+      assert.deepEqual(recent, []);
       assert.include(logged.join("\n"), "repository admission journal dropped decisions");
+    }).pipe(Effect.provide(testServices)),
+  );
+
+  it.effect("dates the file line and the status copy with the journal's own time", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { serverTracePath } = yield* ServerConfig.ServerConfig;
+      const recent = yield* Effect.gen(function* () {
+        const journal = yield* AdmissionJournal.AdmissionJournal;
+        yield* journal.record({ time: 123, occupied: 2 });
+        return yield* journal.recent;
+      }).pipe(Effect.provide(AdmissionJournal.layer));
+      const filePath = path.join(path.dirname(serverTracePath), AdmissionJournal.JOURNAL_FILE);
+      const line = yield* decodeLine((yield* fs.readFileString(filePath)).trim());
+      const expected = { time: "1970-01-01T00:00:00.000Z", occupied: 2 };
+      assert.deepEqual(line, expected);
+      assert.deepEqual(recent, [expected]);
     }).pipe(Effect.provide(testServices)),
   );
 
