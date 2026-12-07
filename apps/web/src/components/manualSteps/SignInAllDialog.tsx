@@ -76,6 +76,8 @@ function StepFrame(props: {
   readonly last: boolean;
   /** What Next records; null until the step has an answer. */
   readonly outcome: SignInOutcome | null;
+  /** The account state behind a success; the detected list is read again when it changes. */
+  readonly accountState?: string;
   readonly onResolve: (outcome: SignInOutcome) => void;
   readonly children: ReactNode;
 }) {
@@ -84,15 +86,17 @@ function StepFrame(props: {
   // The detected list is only polled, so a sign-in that worked would stay listed as a blocker
   // until the next poll; read it again the moment the step reports success.
   const { refresh } = useManualSteps();
-  const refreshedFor = useRef<SignInOutcome | null>(null);
+  // A finished flow is reported before the account's new state, and the list follows the latter,
+  // so each of the two reads it once.
+  const success = outcome?.status === "signed-in" ? (props.accountState ?? "") : null;
+  const refreshedFor = useRef<string | null>(null);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tells the server-backed list a sign-in just finished
   useEffect(() => {
-    // Once per success: StrictMode runs the effect twice, and a refresh whose identity changes
-    // would run it again.
-    if (outcome?.status !== "signed-in" || refreshedFor.current === outcome) return;
-    refreshedFor.current = outcome;
-    refresh();
-  }, [outcome, refresh]);
+    // StrictMode runs the effect twice, and a refresh whose identity changes would run it again.
+    if (refreshedFor.current === success) return;
+    refreshedFor.current = success;
+    if (success !== null) refresh();
+  }, [success, refresh]);
   return (
     <>
       <DialogHeader>
@@ -181,7 +185,11 @@ function ProviderStep(props: StepProps) {
 
   const outcome = outcomeOfProgress(progress);
   return (
-    <StepFrame {...props} outcome={outcome}>
+    <StepFrame
+      {...props}
+      outcome={outcome}
+      accountState={`${provider?.auth.status} ${provider?.auth.loginExpiresAt}`}
+    >
       <DialogPanel>
         {provider ? (
           <SettingsGroup variant="plain">

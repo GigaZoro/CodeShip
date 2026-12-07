@@ -239,7 +239,9 @@ export function providerSignInProgress(input: {
     }
   }
   // A login that is only ending or has lapsed still reads as signed in, so its end date decides.
-  const done = input.kind === "signed-out" || input.loginExpiry === "valid";
+  // A login without one is not listed by the server either, as after switching to a token.
+  const done =
+    input.kind === "signed-out" || input.loginExpiry === undefined || input.loginExpiry === "valid";
   return input.signedIn && done ? { state: "signed-in" } : { state: "pending" };
 }
 

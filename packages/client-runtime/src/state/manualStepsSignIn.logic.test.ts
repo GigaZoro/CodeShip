@@ -265,7 +265,8 @@ describe("providerSignInProgress", () => {
 
   it.each([
     ["login-expired", "expired", true, "pending"],
-    ["login-expired", undefined, true, "pending"],
+    ["login-expired", undefined, true, "signed-in"],
+    ["login-expired", undefined, false, "pending"],
     ["login-expiring", "expiring", true, "pending"],
     ["login-expired", "valid", false, "pending"],
     ["login-expired", "valid", true, "signed-in"],
