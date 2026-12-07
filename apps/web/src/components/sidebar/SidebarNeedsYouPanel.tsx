@@ -23,7 +23,7 @@ import { SidebarNeedsYouHeader } from "./SidebarListMarkers";
 export function SidebarNeedsYouPanel(props: {
   rows: readonly ReactNode[];
   laterRows: readonly ReactNode[];
-  /** Blockers that are not threads, below the threads that wait on an answer. */
+  /** Blockers that are not threads: below the threads that wait, above the finished ones. */
   system: ReactNode;
   systemCount: number;
   finishedRows: readonly ReactNode[];
@@ -35,8 +35,9 @@ export function SidebarNeedsYouPanel(props: {
 }) {
   const [laterOpen, setLaterOpen] = useState(false);
   const [finishedOpen, setFinishedOpen] = useState(true);
-  const needsYou = props.rows.length + props.laterRows.length + props.systemCount > 0;
-  const hasRows = props.rows.length + props.laterRows.length + props.finishedRows.length > 0;
+  const waitingCount = props.rows.length + props.laterRows.length;
+  const needsYou = waitingCount + props.systemCount > 0;
+  const hasRows = waitingCount + props.finishedRows.length > 0;
   return (
     <section
       // Its lists give way first; past their floors, on a very short chat, the whole box scrolls.
@@ -52,80 +53,89 @@ export function SidebarNeedsYouPanel(props: {
         <WhileAwayStrip summary={props.whileAway} onCaughtUp={props.onCaughtUp} />
       ) : null}
       {needsYou ? (
-        <ul className="shrink-0">
+        <ul role="none" className="shrink-0">
           <SidebarNeedsYouHeader count={props.rows.length + props.systemCount} />
         </ul>
       ) : null}
-      {hasRows ? (
-        <ul
-          ref={attachTriageTree}
-          role="tree"
-          aria-label={t("Threads needing you")}
-          // In a short box System items (shrink 1e4) give way before threads waiting on an answer,
-          // and finished threads before System items. Shrink is shared by factor times height, so
-          // each step is 1e4 apart to leave the higher one whole to the pixel. Keep factors >= 1: a
-          // sum below 1 shrinks only that share of the overflow.
-          className={cn(
-            "flex flex-col gap-px overflow-y-auto overscroll-contain",
-            props.rows.length > 0 ? "min-h-8" : "min-h-7 shrink-[100000000]",
-          )}
-        >
-          {props.rows}
-          {props.laterRows.length > 0 ? (
-            <>
-              <GroupRow
-                id={NEEDS_YOU_LATER_ROW_ID}
-                divided={props.rows.length > 0}
-                open={laterOpen}
-                onToggle={() => setLaterOpen((open) => !open)}
-                label={t("Later")}
-                count={props.laterRows.length}
-              />
-              {laterOpen ? props.laterRows : null}
-            </>
-          ) : null}
-          {props.finishedRows.length > 0 ? (
-            <>
-              <GroupRow
-                id={FINISHED_NOT_SEEN_ROW_ID}
-                divided={needsYou}
-                open={finishedOpen}
-                onToggle={() => setFinishedOpen((open) => !open)}
-                onSettle={props.onSettleAllFinished}
-                label={t("Finished, not seen")}
-                count={props.finishedRows.length}
-                action={
-                  <InlineButton
-                    tone="muted"
-                    aria-label={tn(
-                      props.finishedRows.length,
-                      "Settle all, {count} finished thread",
-                      "Settle all, {count} finished threads",
-                    )}
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      props.onSettleAllFinished();
-                    }}
-                  >
-                    {t("Settle all")}
-                  </InlineButton>
-                }
-              />
-              {finishedOpen ? props.finishedRows : null}
-            </>
-          ) : null}
-        </ul>
-      ) : null}
-      {props.system}
+      {/* Takes no space of its own: the keyboard covers both trees, and lets go when no thread is
+          left to return to. */}
+      <div ref={hasRows ? attachTriageTree : undefined} className="contents">
+        {waitingCount > 0 ? (
+          <ul
+            role="tree"
+            aria-label={t("Threads needing you")}
+            // Finished threads (shrink 1e8, as this list with only put-off ones) give way first, then
+            // System items (1e4). Shrink is shared by factor times height, so steps of 1e4 leave the
+            // higher list whole to the pixel. Keep factors >= 1: a sum below 1 shrinks only that
+            // share of the overflow.
+            className={cn(
+              "flex flex-col gap-px overflow-y-auto overscroll-contain",
+              props.rows.length > 0 ? "min-h-8" : "min-h-7 shrink-[100000000]",
+            )}
+          >
+            {props.rows}
+            {props.laterRows.length > 0 ? (
+              <>
+                <GroupRow
+                  id={NEEDS_YOU_LATER_ROW_ID}
+                  divided={props.rows.length > 0}
+                  open={laterOpen}
+                  onToggle={() => setLaterOpen((open) => !open)}
+                  label={t("Later")}
+                  count={props.laterRows.length}
+                />
+                {laterOpen ? props.laterRows : null}
+              </>
+            ) : null}
+          </ul>
+        ) : null}
+        {props.system}
+        {props.finishedRows.length > 0 && needsYou ? (
+          <div aria-hidden className="mt-1 shrink-0 border-t border-border/60" />
+        ) : null}
+        {props.finishedRows.length > 0 ? (
+          <ul
+            role="tree"
+            aria-label={t("Finished, not seen")}
+            className="flex min-h-7 shrink-[100000000] flex-col gap-px overflow-y-auto overscroll-contain"
+          >
+            <GroupRow
+              id={FINISHED_NOT_SEEN_ROW_ID}
+              open={finishedOpen}
+              onToggle={() => setFinishedOpen((open) => !open)}
+              onSettle={props.onSettleAllFinished}
+              label={t("Finished, not seen")}
+              count={props.finishedRows.length}
+              action={
+                <InlineButton
+                  tone="muted"
+                  aria-label={tn(
+                    props.finishedRows.length,
+                    "Settle all, {count} finished thread",
+                    "Settle all, {count} finished threads",
+                  )}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    props.onSettleAllFinished();
+                  }}
+                >
+                  {t("Settle all")}
+                </InlineButton>
+              }
+            />
+            {finishedOpen ? props.finishedRows : null}
+          </ul>
+        ) : null}
+      </div>
       <TriageHint />
     </section>
   );
 }
 
-/** A collapsible group heading inside the box's tree. */
+/** A collapsible group heading inside the box's tree, and the Tab stop its rows are reached from. */
 function GroupRow(props: {
   id: string;
-  divided: boolean;
+  divided?: boolean;
   open: boolean;
   onToggle: () => void;
   onSettle?: () => void;
@@ -136,10 +146,13 @@ function GroupRow(props: {
   const handleKeyDown = (event: KeyboardEvent) =>
     handleTriageKeyDown(event, { open: props.onToggle, settle: props.onSettle });
   return (
-    <li className={cn("list-none", props.divided && "mt-1 border-t border-border/60 pt-1")}>
+    <li
+      role="none"
+      className={cn("list-none", props.divided && "mt-1 border-t border-border/60 pt-1")}
+    >
       <div
         role="treeitem"
-        tabIndex={-1}
+        tabIndex={0}
         data-sidebar-row={props.id}
         aria-label={t("{label} ({count})", { label: props.label, count: props.count })}
         aria-expanded={props.open}

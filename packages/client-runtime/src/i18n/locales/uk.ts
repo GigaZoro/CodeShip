@@ -106,7 +106,6 @@ const catalog: MessageCatalog = {
   "(last known)": "(останні відомі)",
   "(no prompt)": "(без запиту)",
   "{access}. {reachable} of {count} reachable": "{access}. Доступно: {reachable} із {count}",
-  "{account} is on hold": "{account}: призупинено",
   "{account} is out of usage": "{account}: ліміт вичерпано",
   "{account} is out of usage · resets {time}": "{account}: ліміт вичерпано · оновиться {time}",
   "{account} is spent first, expires in {duration}":
@@ -4106,6 +4105,7 @@ const catalog: MessageCatalog = {
   "Chats settled": "Завершено чатів",
   "Chats show up here once they settle and have been analyzed.":
     "Чати з’являються тут, щойно їх завершено й проаналізовано.",
+  Check: "Перевірити",
   "Check {label}": "Перевірити {label}",
   "Check {provider}'s MCP servers again": "Перевірити MCP-сервери {provider} знову",
   "Check access before saving": "Перевірте доступ перед збереженням",
@@ -16750,6 +16750,7 @@ const catalog: MessageCatalog = {
   "The check found work for {unit}: {detail}": "Перевірка виявила роботу для {unit}: {detail}",
   "The check found work for {unit}.": "Перевірка виявила роботу для {unit}.",
   "The check found work: {detail}": "Перевірка виявила роботу: {detail}",
+  "The check may be billed": "Може бути платною",
   "The chosen login is no longer signed in, so the active {cli} login is used.":
     "Вибраний вхід більше не активний, тому використовується активний вхід {cli}.",
   "The citation does not refer to an assistant response":

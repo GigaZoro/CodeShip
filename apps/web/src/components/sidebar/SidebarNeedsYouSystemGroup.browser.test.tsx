@@ -12,7 +12,8 @@ import type {
   ManualStep,
   ProviderInstanceId,
 } from "@t3tools/contracts";
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
+import { flushSync } from "react-dom";
 import { expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
@@ -27,6 +28,8 @@ const environmentId = "environment-mac" as EnvironmentId;
 
 const state = vi.hoisted(() => ({
   retried: [] as string[],
+  /** Holds a retry until it settles, then answers that the account is still limited. */
+  stillLimited: null as Promise<void> | null,
   refreshed: 0,
   /** The sign-ins the server lists as done once it is asked again. */
   signedIn: [] as string[],
@@ -40,6 +43,10 @@ const state = vi.hoisted(() => ({
 vi.mock("../../state/use-atom-command", () => ({
   useAtomCommand: () => async (input: { input: { instanceId: string } }) => {
     state.retried.push(input.input.instanceId);
+    if (state.stillLimited) {
+      await state.stillLimited;
+      return { _tag: "Success", value: { limitedUntil: null } };
+    }
     state.lift([input.input.instanceId]);
     return { _tag: "Success", value: {} };
   },
@@ -122,6 +129,8 @@ const view = (
 function Harness(props: {
   readonly detected?: ReadonlyArray<DetectedManualStepEntry>;
   readonly holds?: ReadonlyArray<OperatorUsageHold>;
+  /** Shows the group inside a Needs you box as short as a small window makes it. */
+  readonly box?: { readonly waiting: readonly string[]; readonly finished?: readonly string[] };
 }) {
   const [holds, setHolds] = useState(props.holds ?? []);
   const [signIns, setSignIns] = useState(props.detected ?? []);
@@ -133,6 +142,7 @@ function Harness(props: {
   });
   useEffect(() => {
     state.retried.length = 0;
+    state.stillLimited = null;
     state.refreshed = 0;
     state.signedIn = [];
     state.lift = (ids) => {
@@ -143,13 +153,40 @@ function Harness(props: {
   }, []);
   // The sidebar owns the walk, so it outlives the group when the last blocker leaves.
   const walk = useSignInWalk();
+  const group = <SidebarNeedsYouSystemGroup selection={selection} onSignIn={walk.start} />;
   return (
     <>
-      <SidebarNeedsYouSystemGroup selection={selection} onSignIn={walk.start} />
+      {props.box ? (
+        <div className="flex flex-col" style={{ width: 280, maxHeight: 240 }}>
+          <SidebarNeedsYouPanel
+            rows={props.box.waiting.map(threadRow)}
+            laterRows={[]}
+            system={group}
+            systemCount={selection.blockers.length}
+            finishedRows={(props.box.finished ?? []).map(threadRow)}
+            onSettleAllFinished={() => {}}
+            whileAway={null}
+            onCaughtUp={() => {}}
+          />
+        </div>
+      ) : (
+        group
+      )}
       {walk.dialog}
     </>
   );
 }
+
+const threadRow = (title: string): ReactNode => (
+  <li key={title} role="none">
+    <div role="treeitem" tabIndex={-1} aria-selected="false" data-sidebar-row={title}>
+      {title}
+    </div>
+  </li>
+);
+
+const numbered = (label: string, count: number) =>
+  Array.from({ length: count }, (_, index) => `${label} ${index + 1}`);
 
 it("Retry lifts a held account in place and keeps focus in the group", async () => {
   await using screen = await render(<Harness holds={[hold("codex"), hold("claude")]} />, {
@@ -237,7 +274,7 @@ it("an API-credit hold says a check can bill before the click and never joins Re
     { router: "/" },
   );
   const credit = screen.getByRole("button", { name: "Check API credit: a (Mac)" });
-  await expect.element(credit).toHaveAccessibleDescription(/billable/);
+  await expect.element(credit).toHaveAccessibleDescription(/billed/);
   await screen.getByRole("button", { name: "Retry all 2 held accounts" }).click();
   await expect.poll(() => state.retried.toSorted()).toEqual(["c", "d"]);
 });
@@ -247,8 +284,7 @@ it("collapses to three rows, and and-more lists the rest in place with their act
     <Harness holds={["a", "b", "c", "d"].map((id) => hold(id))} />,
     { router: "/" },
   );
-  const rows = screen.getByRole("list", { name: "Blocked by the system" });
-  expect(rows.getByRole("listitem").elements()).toHaveLength(3);
+  expect(systemRows()).toHaveLength(3);
   expect(screen.getByRole("button", { name: "Try again: d (Mac)" }).elements()).toHaveLength(0);
   const more = screen.getByRole("button", { name: /^(and 1 more|Show fewer)$/ });
   await expect.element(more).toHaveTextContent("and 1 more");
@@ -261,38 +297,153 @@ it("collapses to three rows, and and-more lists the rest in place with their act
   const toggle = screen.getByRole("button", { name: /^System items/ });
   await toggle.click();
   await expect.element(toggle).toHaveAttribute("aria-expanded", "false");
-  await expect.element(screen.getByText("a is on hold")).not.toBeVisible();
+  await expect.element(screen.getByText("a Mac", { exact: true })).not.toBeVisible();
 });
 
-it("sits below the approval rows in the Needs you box", async () => {
-  const selection = selectOperatorBlockers({
-    threads: ["approval"],
-    manualSteps: view([detected("login-expired", "claude")], []),
-    usageHolds: [],
-    canRetryHold: () => true,
-  });
+it("a short box keeps its threads in view and its system rows apart", async () => {
   await using screen = await render(
-    <SidebarNeedsYouPanel
-      rows={[
-        <li key="approval" role="none">
-          <div role="treeitem" aria-selected="false" data-sidebar-row="approval">
-            Approve the command
-          </div>
-        </li>,
-      ]}
-      laterRows={[]}
-      system={<SidebarNeedsYouSystemGroup selection={selection} onSignIn={() => {}} />}
-      systemCount={selection.blockers.length}
-      finishedRows={[]}
-      onSettleAllFinished={() => {}}
-      whileAway={null}
-      onCaughtUp={() => {}}
+    <Harness
+      box={{ waiting: ["Approve the command"] }}
+      holds={numbered("API credits for account", 8).map((id) => hold(id, true))}
     />,
     { router: "/" },
   );
-  const approval = screen.getByText("Approve the command").element();
-  const system = screen.getByRole("group", { name: "System items" }).element();
-  expect(approval.compareDocumentPosition(system) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  await expect.element(screen.getByText("Approve the command")).toBeInViewport({ ratio: 1 });
+  await screen.getByRole("button", { name: "and 5 more" }).click();
+  await expect.poll(() => document.querySelectorAll("[data-system-row]").length).toBe(8);
+  for (const row of document.querySelectorAll("[data-system-row]")) {
+    expect(row.scrollHeight).toBeLessThanOrEqual(row.clientHeight);
+  }
+  const last = screen.getByRole("button", { name: /^Check API credit: API credits for account 8/ });
+  last.element().scrollIntoView({ block: "nearest" });
+  await expect.element(last).toBeInViewport({ ratio: 1 });
+  const box = document.querySelector("section")!.getBoundingClientRect();
+  expect(last.element().getBoundingClientRect().bottom).toBeLessThanOrEqual(box.bottom);
+});
+
+it("finished threads never push a blocker out of view, and J and K cross it", async () => {
+  await using screen = await render(
+    <Harness
+      box={{ waiting: ["Approve the command"], finished: numbered("Finished", 12) }}
+      detected={[detected("login-expired", "claude")]}
+    />,
+    { router: "/" },
+  );
+  const approval = screen.getByRole("treeitem", { name: "Approve the command" });
+  const blocker = screen
+    .getByRole("list", { name: "Blocked by the system" })
+    .getByRole("button", { name: /^Sign in/ });
+  await expect.element(approval).toBeInViewport({ ratio: 1 });
+  await expect.element(blocker).toBeInViewport({ ratio: 1 });
+  expect(
+    approval.element().compareDocumentPosition(blocker.element()) &
+      Node.DOCUMENT_POSITION_FOLLOWING,
+  ).toBeTruthy();
+  (approval.element() as HTMLElement).focus();
+  await userEvent.keyboard("j");
+  const finished = screen.getByRole("treeitem", { name: "Finished, not seen (12)" });
+  await expect.element(finished).toHaveFocus();
+  await expect.element(finished).toBeInViewport({ ratio: 1 });
+  await userEvent.keyboard("k");
+  await expect.element(approval).toHaveFocus();
+});
+
+it("resolving blockers by keyboard keeps focus in the group, then on a thread in view", async () => {
+  await using screen = await render(
+    <Harness box={{ waiting: numbered("Approval", 12) }} holds={[hold("codex"), hold("claude")]} />,
+    { router: "/" },
+  );
+  // A thread the keyboard visited earlier must not take focus back from the group.
+  (screen.getByRole("treeitem", { name: "Approval 5" }).element() as HTMLElement).focus();
+  (
+    screen.getByRole("button", { name: "Try again: claude (Mac)" }).element() as HTMLElement
+  ).focus();
+  await userEvent.keyboard("{Enter}");
+  await expect
+    .element(screen.getByRole("button", { name: "Try again: codex (Mac)" }))
+    .toHaveFocus();
+  await userEvent.keyboard("{Enter}");
+  const first = screen.getByRole("treeitem", { name: "Approval 1", exact: true });
+  await expect.element(first).toHaveFocus();
+  await expect.element(first).toBeInViewport({ ratio: 1 });
+});
+
+it("a blocker that arrives after the user left the group does not take focus", async () => {
+  await using screen = await render(
+    <>
+      <p>Chat text</p>
+      <Harness box={{ waiting: ["Approve the command"] }} holds={[hold("codex")]} />
+    </>,
+    { router: "/" },
+  );
+  const retry = screen.getByRole("button", { name: "Try again: codex (Mac)" });
+  const arrive = async (server: string) => {
+    await screen.getByText("Chat text").click();
+    expect(document.activeElement).toBe(document.body);
+    // Runs the effect that moves focus before the check below, not some time after it.
+    flushSync(() => state.add(detected("mcp-needs-auth", server, server)));
+    await expect
+      .element(screen.getByRole("button", { name: new RegExp(`^Sign in to ${server}`) }))
+      .toBeInTheDocument();
+    expect(document.activeElement).toBe(document.body);
+  };
+  (retry.element() as HTMLElement).focus();
+  await arrive("linear");
+  state.lift(["mcp-needs-auth:linear"]);
+  await expect.poll(() => document.querySelectorAll("[data-system-row]").length).toBe(1);
+  (retry.element() as HTMLElement).focus();
+  await userEvent.keyboard("{Enter}");
+  await expect.element(screen.getByRole("treeitem", { name: "Approve the command" })).toHaveFocus();
+  await arrive("notion");
+});
+
+it("a blocker that arrives after a retry that did not help leaves focus where the user went", async () => {
+  await using screen = await render(
+    <>
+      <p>Chat text</p>
+      <Harness holds={[hold("codex")]} />
+    </>,
+    { router: "/" },
+  );
+  const answer = Promise.withResolvers<void>();
+  state.stillLimited = answer.promise;
+  const retry = screen.getByRole("button", { name: "Try again: codex (Mac)" });
+  (retry.element() as HTMLElement).focus();
+  await userEvent.keyboard("{Enter}");
+  // The browser drops focus from the busy button, and it does not come back.
+  await expect.element(retry).toBeDisabled();
+  await expect.poll(() => document.activeElement).toBe(document.body);
+  answer.resolve();
+  await expect.element(retry).toBeEnabled();
+  await screen.getByText("Chat text").click();
+  flushSync(() => state.add(detected("mcp-needs-auth", "linear", "linear")));
+  await expect.element(screen.getByRole("button", { name: /^Sign in to linear/ })).toBeVisible();
+  expect(document.activeElement).toBe(document.body);
+});
+
+it("Tab reaches the finished threads when no thread waits", async () => {
+  await using screen = await render(
+    <Harness
+      box={{ waiting: [], finished: numbered("Finished", 2) }}
+      holds={[hold("api", true), hold("codex")]}
+    />,
+    { router: "/" },
+  );
+  // The rule counts "Settle all", a button inside this heading, as the heading's own text.
+  const isSettleAllHeading = (rule: string, node: string) =>
+    rule === "label-content-name-mismatch" &&
+    node.includes('data-sidebar-row="needs-you:finished"');
+  const violations = (await axeViolations(screen.container)).flatMap(({ id, nodes }) =>
+    nodes.filter((node) => !isSettleAllHeading(id, node)).map((node) => `${id}: ${node}`),
+  );
+  expect(violations).toEqual([]);
+  (screen.getByRole("button", { name: "Try again: codex (Mac)" }).element() as HTMLElement).focus();
+  await userEvent.keyboard("{Tab}");
+  await expect
+    .element(screen.getByRole("treeitem", { name: "Finished, not seen (2)" }))
+    .toHaveFocus();
+  await userEvent.keyboard("j");
+  await expect.element(screen.getByRole("treeitem", { name: "Finished 1" })).toHaveFocus();
 });
 
 const fakeRows = (names: ReadonlyArray<string>, height: number) =>
@@ -308,16 +459,19 @@ const fakeRows = (names: ReadonlyArray<string>, height: number) =>
 async function renderShortBox(props: {
   readonly height: number;
   readonly answers?: ReadonlyArray<string>;
+  readonly answerHeight?: number;
   readonly finished?: ReadonlyArray<string>;
   readonly holds: number;
-  /** The first held account checks API credit, so its row carries the long cost note. */
-  readonly apiCreditFirst?: boolean;
+  /** Puts an account that checks API credit first, so its row carries the cost note. */
+  readonly apiCreditAccount?: string;
 }) {
   const selection = selectOperatorBlockers({
     threads: [],
     manualSteps: null,
     usageHolds: Array.from({ length: props.holds }, (_, index) =>
-      hold(`account-${index}`, index === 0 && props.apiCreditFirst === true),
+      index === 0 && props.apiCreditAccount !== undefined
+        ? hold(props.apiCreditAccount, true)
+        : hold(`account-${index}`),
     ),
     canRetryHold: () => true,
   });
@@ -332,7 +486,7 @@ async function renderShortBox(props: {
     >
       <SidebarNeedsYouPanel
         // An approval row: title line, request line and its buttons.
-        rows={fakeRows(props.answers ?? [], 56)}
+        rows={fakeRows(props.answers ?? [], props.answerHeight ?? 56)}
         laterRows={[]}
         system={<SidebarNeedsYouSystemGroup selection={selection} onSignIn={() => {}} />}
         systemCount={selection.blockers.length}
@@ -389,6 +543,21 @@ it("keeps the threads waiting on an answer readable above many System items", as
   expect(box().scrollHeight).toBeLessThanOrEqual(box().clientHeight + 0.5);
 });
 
+it("at laptop height shows a whole approval with every other group present", async () => {
+  // 40% of an 850px window, and an approval row as the app draws it.
+  await using screen = await renderShortBox({
+    height: 317,
+    answers: ["First", "Second"],
+    answerHeight: 78,
+    finished: Array.from({ length: 12 }, (_, index) => `Finished ${index}`),
+    holds: 6,
+  });
+  const tree = screen.getByRole("tree", { name: "Threads needing you" }).element();
+  expect(whollyInside(screen.getByText("First").element(), tree)).toBe(true);
+  expect(whollyInside(systemRows()[0]!, systemList())).toBe(true);
+  expect(box().scrollHeight).toBeLessThanOrEqual(box().clientHeight + 0.5);
+});
+
 it("threads waiting on an answer keep their full height while System items can still give way", async () => {
   await using screen = await renderShortBox({
     height: 340,
@@ -405,7 +574,7 @@ it("in a very short box keeps a thread's title and one whole system row, scrolli
     height: 250,
     answers: ["First", "Second"],
     holds: 3,
-    apiCreditFirst: true,
+    apiCreditAccount: "A company account that pays for API credits",
   });
   const tree = screen.getByRole("tree", { name: "Threads needing you" }).element();
   // The first approval's title line (its top 32px) stays in view.
@@ -413,18 +582,24 @@ it("in a very short box keeps a thread's title and one whole system row, scrolli
   expect(rect(screen.getByText("First").element()).top).toBeGreaterThanOrEqual(
     rect(tree).top - 0.5,
   );
-  // A row with the API-credit cost note runs taller than the list's floor, but its icon and
-  // Retry sit in the part that shows.
+  // A row with the API-credit cost note runs taller than the list's floor, but its icon, Check
+  // and the note that the click can bill sit in the part that shows.
   const [first] = systemRows();
   expect(whollyInside(first!.querySelector("svg")!, systemList())).toBe(true);
   expect(whollyInside(first!.querySelector("button")!, systemList())).toBe(true);
+  expect(whollyInside(screen.getByText("The check may be billed").element(), systemList())).toBe(
+    true,
+  );
   expectWholeSystemRows();
   expect(box().scrollHeight).toBeLessThanOrEqual(box().clientHeight + 0.5);
 });
 
-it("without threads waiting on an answer, finished threads give way to System items", async () => {
+it.each([
+  { answers: [], height: 330 },
+  { answers: ["First"], height: 420 },
+])("finished threads give way to System items with answers $answers", async (short) => {
   await using screen = await renderShortBox({
-    height: 330,
+    ...short,
     finished: Array.from({ length: 30 }, (_, index) => `Finished ${index}`),
     holds: 3,
   });

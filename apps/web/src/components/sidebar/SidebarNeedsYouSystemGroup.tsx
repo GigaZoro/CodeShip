@@ -7,7 +7,7 @@ import type {
 } from "@t3tools/client-runtime/state/operator-blockers";
 import { signInWalkEntries } from "@t3tools/client-runtime/state/manualStepsSignIn.logic";
 import type { DetectedManualStepEntry } from "@t3tools/client-runtime/state/manualSteps";
-import { apiCreditCheckDescription, describeUsageHold } from "@t3tools/client-runtime/usage-holds";
+import { describeUsageHold } from "@t3tools/client-runtime/usage-holds";
 import { Link } from "@tanstack/react-router";
 import {
   ChevronRightIcon,
@@ -26,6 +26,7 @@ import { formatUpcomingTimestamp } from "../../timestampFormat";
 import { RetryAccountButton } from "../chat/RetryAccountButton";
 import { detectedStepText } from "../manualSteps/detectedManualStep";
 import { Button, InlineButton } from "../ui/button";
+import { MiddleTruncate } from "../ui/middle-truncate";
 import { toastManager } from "../ui/toast";
 import { t, tn } from "~/i18n";
 
@@ -48,7 +49,7 @@ function useRetryUsageHold() {
 
 function HoldRetryButton(props: {
   readonly blocker: UsageHoldBlocker;
-  /** The cost note an API-credit check carries, as the Usage page shows beside its button. */
+  /** The id of the row's note that an API-credit check can bill. */
   readonly describedBy?: string;
 }) {
   const { hold } = props.blocker;
@@ -62,6 +63,7 @@ function HoldRetryButton(props: {
     <RetryAccountButton
       apiCredit={hold.hold.apiCredit === true}
       variant="outline"
+      compact
       accountName={`${hold.accountName} (${hold.machine})`}
       {...(props.describedBy === undefined ? {} : { describedBy: props.describedBy })}
       formatTime={(isoDate) => formatUpcomingTimestamp(isoDate, timestampFormat)}
@@ -81,6 +83,7 @@ function BlockerRow(props: {
   let note: string | null = null;
   let icon = <HandIcon aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />;
   let title: string;
+  let machineName: string | null = null;
   let detail: string;
   let action: ReactNode;
   switch (blocker.kind) {
@@ -102,18 +105,27 @@ function BlockerRow(props: {
       );
       break;
     }
-    case "usage-hold":
+    case "usage-hold": {
+      const { accountName, hold, machine } = blocker.hold;
       icon = <PauseCircleIcon aria-hidden className="size-3.5 shrink-0 text-warning-foreground" />;
-      title = t("{account} is on hold", { account: blocker.hold.accountName });
-      detail = `${blocker.hold.machine}: ${describeUsageHold(blocker.hold.hold, (isoDate) =>
-        formatUpcomingTimestamp(isoDate, timestampFormat),
-      )}`;
-      // Checking API credit can issue a billable request, so the row says so before the click.
-      note = blocker.hold.hold.apiCredit === true ? apiCreditCheckDescription() : null;
+      title = accountName;
+      if (hold.apiCredit === true) {
+        detail = `${machine}: ${t("API credit exhausted")}`;
+        // Checking API credit can issue a billable request, so the row says so before the click.
+        // The Usage page explains the check in full; this column has room for one line.
+        note = t("The check may be billed");
+      } else {
+        // Beside the account, so the usual reason fits on one line and the row keeps to 44px.
+        machineName = machine;
+        detail = describeUsageHold(hold, (isoDate) =>
+          formatUpcomingTimestamp(isoDate, timestampFormat),
+        );
+      }
       action = (
         <HoldRetryButton blocker={blocker} {...(note === null ? {} : { describedBy: noteId })} />
       );
       break;
+    }
     case "manual-step": {
       const first = blocker.steps[0];
       if (blocker.moneyDecision) {
@@ -141,24 +153,32 @@ function BlockerRow(props: {
     <li
       data-system-row={props.index}
       data-ui-usage={`system-blocker:${blocker.kind}`}
-      // The list scrolls its rows rather than squeezing them, and a row is as tall as the list's floor.
-      // With the cost note the row runs tall, so its icon and button sit by the title, in view in a
-      // short list.
-      className={cn(
-        "flex min-h-11 shrink-0 list-none gap-1.5 rounded-md px-2 py-1",
-        note === null ? "items-center" : "items-start",
-      )}
+      // The list scrolls its rows rather than squeezing them. A row can wrap past the list's
+      // one-row floor, so its icon and button sit by the title, in view in a short list.
+      className="flex min-h-11 shrink-0 list-none items-start gap-1.5 rounded-md px-2 py-1"
     >
-      {/* Top-aligned, the icon centres on the 20px title line. */}
-      {note === null ? icon : <span className="mt-[3px] flex shrink-0">{icon}</span>}
+      {/* Centres the icon on the 20px title line. */}
+      <span className="mt-[3px] flex shrink-0">{icon}</span>
       <span className="min-w-0 flex-1">
-        <span className="block truncate text-sm">{title}</span>
-        <span className="block truncate text-xs text-muted-foreground">{detail}</span>
-        {note === null ? null : (
-          <span id={noteId} className="block text-xs text-muted-foreground">
-            {note}
+        {note === null ? (
+          <span className="line-clamp-2 text-sm wrap-anywhere">
+            {title}
+            {machineName === null ? null : (
+              <span className="text-xs text-muted-foreground"> {machineName}</span>
+            )}
           </span>
+        ) : (
+          // A one-line title keeps what the click costs in view when the list shows a single row.
+          <>
+            <span className="flex text-sm">
+              <MiddleTruncate value={title} />
+            </span>
+            <span id={noteId} className="block text-xs text-muted-foreground">
+              {note}
+            </span>
+          </>
         )}
+        <span className="line-clamp-3 text-xs wrap-anywhere text-muted-foreground">{detail}</span>
       </span>
       <span className="shrink-0">{action}</span>
     </li>
@@ -232,10 +252,27 @@ export function SidebarNeedsYouSystemGroup(props: {
       target ??
       root.querySelector<HTMLElement>("[data-system-toggle]") ??
       root.closest("section")?.querySelector<HTMLElement>("[data-sidebar-row]");
+    // Focusing a row of this group records it again.
+    focusedRow.current = null;
     // The rows scroll in a short box, so the next one may sit out of view.
     next?.scrollIntoView({ block: "nearest" });
     next?.focus({ preventScroll: true });
   }, [rowKeys]);
+
+  // A busy button drops focus without a blur that says where the user went next, so a click or
+  // focus outside the group is what tells that they left.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- listens to the document
+  useEffect(() => {
+    const forgetRow = (event: Event) => {
+      if (!rootRef.current?.contains(event.target as Node)) focusedRow.current = null;
+    };
+    document.addEventListener("pointerdown", forgetRow, true);
+    document.addEventListener("focusin", forgetRow, true);
+    return () => {
+      document.removeEventListener("pointerdown", forgetRow, true);
+      document.removeEventListener("focusin", forgetRow, true);
+    };
+  }, []);
 
   // Stays mounted while empty, so the effect above can still move focus when the last row goes.
   if (blockers.length === 0) return <div ref={rootRef} />;
@@ -288,12 +325,28 @@ export function SidebarNeedsYouSystemGroup(props: {
       role="group"
       aria-label={t("System items")}
       data-testid="sidebar-needs-you-system"
+      data-sidebar-tree-exempt=""
       // Its parts size as the box's own rows: the heading and batch actions keep their height and
       // only the blocker list gives way, down to one whole row, when the box runs short.
       className="contents"
       onFocus={(event) => {
         const row = (event.target as HTMLElement).closest<HTMLElement>("[data-system-row]");
         focusedRow.current = row ? Number(row.dataset.systemRow) : null;
+      }}
+      onBlur={({ relatedTarget, target }) => {
+        // The document listeners above see focus that goes somewhere else.
+        if (relatedTarget !== null) return;
+        // With no destination the user left, unless the button went away, is busy, or the
+        // whole window lost focus. A removal finishes after this handler, so look then.
+        queueMicrotask(() => {
+          if (
+            target.isConnected &&
+            !target.matches(":disabled") &&
+            document.activeElement !== target
+          ) {
+            focusedRow.current = null;
+          }
+        });
       }}
     >
       <div aria-hidden className="mt-1 shrink-0 border-t border-border/60 pt-1" />
@@ -327,17 +380,19 @@ export function SidebarNeedsYouSystemGroup(props: {
               onSignIn={props.onSignIn}
             />
           ))}
+          {/* Scrolls with the rows, so a short box spends its height on the thread above. */}
+          {hidden > 0 ? (
+            <li className="shrink-0 list-none px-2 pt-0.5">
+              <InlineButton
+                tone="muted"
+                aria-expanded={showAll}
+                onClick={() => setShowAll((current) => !current)}
+              >
+                {showAll ? t("Show fewer") : tn(hidden, "and {count} more", "and {count} more")}
+              </InlineButton>
+            </li>
+          ) : null}
         </ul>
-        {hidden > 0 ? (
-          <InlineButton
-            tone="muted"
-            className="ms-2 mt-0.5 shrink-0 self-start"
-            aria-expanded={showAll}
-            onClick={() => setShowAll((current) => !current)}
-          >
-            {showAll ? t("Show fewer") : tn(hidden, "and {count} more", "and {count} more")}
-          </InlineButton>
-        ) : null}
       </div>
     </div>
   );

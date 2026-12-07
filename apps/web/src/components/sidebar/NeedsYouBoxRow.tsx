@@ -347,7 +347,7 @@ export const NeedsYouBoxRow = memo(function NeedsYouBoxRow(props: {
       settle: failure && props.settlementSupported ? () => props.onSettle(threadRef) : undefined,
     });
   return (
-    <li className="list-none">
+    <li role="none" className="list-none">
       <div
         role="button"
         tabIndex={0}
@@ -472,7 +472,7 @@ export const FinishedNotSeenRow = memo(function FinishedNotSeenRow(props: {
   });
   const completedAt = Date.parse(thread.latestRun?.completedAt ?? thread.updatedAt);
   return (
-    <li className="list-none">
+    <li role="none" className="list-none">
       <div
         role="treeitem"
         tabIndex={-1}

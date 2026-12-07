@@ -13,6 +13,7 @@ export function RetryAccountButton({
   variant = "ghost",
   resumes = false,
   apiCredit = false,
+  compact = false,
   accountName,
   describedBy,
 }: {
@@ -22,6 +23,8 @@ export function RetryAccountButton({
   /** The chat is set to resume, so the server continues it once the account has room. */
   readonly resumes?: boolean;
   readonly apiCredit?: boolean;
+  /** Shortens the API-credit label for a narrow row; pair it with accountName, which says what is checked. */
+  readonly compact?: boolean;
   /** Names the account in the button's label when several share one list. */
   readonly accountName?: string;
   /** The id of the text that says what the click costs. */
@@ -69,7 +72,9 @@ export function RetryAccountButton({
           ? t("Checking...")
           : t("Saving...")
         : apiCredit
-          ? t("Check API credit")
+          ? compact
+            ? t("Check")
+            : t("Check API credit")
           : t("Try again")}
     </Button>
   );

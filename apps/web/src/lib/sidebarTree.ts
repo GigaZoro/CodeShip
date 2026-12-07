@@ -21,15 +21,20 @@ export function latinLetterOf(event: Pick<KeyboardEvent, "key" | "code">): strin
   return event.key;
 }
 
-/** The Needs you box's tree, where J and K also move, since its rows take no typing. */
+/**
+ * The Needs you box's rows, where J and K also move, since they take no typing. Other content
+ * sits between its lists, so the row that inherits focus can be out of view and is revealed.
+ */
 export function attachTriageTree(element: HTMLElement | null) {
-  return element ? installSidebarTree(element, { letterKeys: true }) : undefined;
+  return element
+    ? installSidebarTree(element, { letterKeys: true, revealRestored: true })
+    : undefined;
 }
 
 /** A roving DOM focus, separate from thread activation, as in VS Code's list commands. */
 export function installSidebarTree(
   root: HTMLElement,
-  options: { readonly letterKeys?: boolean } = {},
+  options: { readonly letterKeys?: boolean; readonly revealRestored?: boolean } = {},
 ) {
   let focusedId: string | undefined;
   let focusedParent: string | undefined;
@@ -55,6 +60,10 @@ export function installSidebarTree(
       : null;
   };
 
+  // Content that restores its own focus marks itself, so the rows do not take it back.
+  const tracksFocusOn = (element: Element) =>
+    root.contains(element) && element.closest("[data-sidebar-tree-exempt]") === null;
+
   const focusRow = (row: HTMLElement) => {
     // Revealing before focusing also materializes content-visibility:auto descendants.
     row.scrollIntoView({ block: "nearest" });
@@ -77,8 +86,10 @@ export function installSidebarTree(
       rows.find((row) => row.dataset.sidebarRow === focusedId) ??
       rows.find((row) => row.dataset.sidebarRow === focusedParent) ??
       rows[Math.min(Math.max(focusedIndex, 0), rows.length - 1)];
+    if (!target) return;
+    if (options.revealRestored) focusRow(target);
     // A settled row moves to the bottom shelf; scrolling after it fights the route reveal.
-    target?.focus({ preventScroll: true });
+    else target.focus({ preventScroll: true });
   };
 
   // Clicking non-focusable content, including empty list space, drops focus to the body
@@ -88,10 +99,10 @@ export function installSidebarTree(
       event.target instanceof Element
         ? event.target.closest(`${ROW}, button, a[href], input, [tabindex]`)
         : null;
-    ownsFocus = focusable !== null && root.contains(focusable);
+    ownsFocus = focusable !== null && tracksFocusOn(focusable);
   };
   const onFocus = (event: FocusEvent) => {
-    ownsFocus = root.contains(event.target as Node);
+    ownsFocus = event.target instanceof Element && tracksFocusOn(event.target);
     if (!ownsFocus || !(event.target instanceof HTMLElement)) return;
     const row = ownerRow(event.target);
     if (!row) return;

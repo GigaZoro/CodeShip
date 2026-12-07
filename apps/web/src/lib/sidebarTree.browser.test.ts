@@ -186,6 +186,21 @@ describe("sidebar keyboard navigation", () => {
     expect(tree.root.scrollTop).toBe(0);
   });
 
+  it("reveals the row that inherits focus where other content separates the lists", async () => {
+    using tree = setup();
+    Object.assign(tree.root.style, { height: "100px", overflow: "auto" });
+    const answered = tree.row("answered");
+    const between = document.createElement("div");
+    between.style.height = "400px";
+    tree.root.append(between);
+    const next = tree.row("next");
+    tree.install({ revealRestored: true });
+    answered.focus();
+    answered.remove();
+    await vi.waitFor(() => expect(document.activeElement).toBe(next));
+    expect(tree.root.scrollTop).toBeGreaterThan(0);
+  });
+
   it("does not pull focus back after a click outside the rows", async () => {
     using tree = setup();
     const first = tree.row("first");
