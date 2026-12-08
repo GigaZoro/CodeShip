@@ -2,6 +2,7 @@ import type { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { DEFAULT_MODEL_BY_PROVIDER, type ServerProviderFunding } from "@t3tools/contracts/model";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
+import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import {
   type ProviderInstanceConfig,
   type ProviderInstanceConfigMap,
@@ -1152,6 +1153,214 @@ export function failoverLimitedLaunch(
       };
 }
 
+function supportsRuntimeMode(
+  provider: ServerProvider | undefined,
+  runtimeMode: RuntimeMode | undefined,
+): boolean {
+  return (
+    runtimeMode === undefined ||
+    !provider?.supportedRuntimeModes?.length ||
+    provider.supportedRuntimeModes.includes(runtimeMode)
+  );
+}
+
+/**
+ * Failover target for a started Auto thread whose current account/model hit a usage limit.
+ * Prefers subscription plan allowance (same-provider account, same-provider Auto model, then
+ * another provider's Auto model) over prepaid credits, and never selects a pay-per-use account.
+ */
+export function autoLimitFailoverTarget(
+  input: AccountRoutingContext &
+    McpSignIns & {
+      readonly projectId: ProjectId;
+      readonly selection: ModelSelection;
+      readonly runtimeMode?: RuntimeMode | undefined;
+      readonly fallbackModelSelections?: ReadonlyArray<ModelSelection>;
+    },
+  sameProvider:
+    | {
+        readonly instanceId: ProviderInstanceId;
+        readonly model: string;
+        readonly onCredits: boolean;
+      }
+    | undefined,
+): ModelSelection | undefined {
+  if (sameProvider !== undefined && !sameProvider.onCredits) {
+    return {
+      ...input.selection,
+      instanceId: sameProvider.instanceId,
+      model: sameProvider.model,
+      quotaAwareAuto: true,
+    };
+  }
+  const current = input.providers.find(
+    (provider) => provider.instanceId === input.selection.instanceId,
+  );
+  let sameProviderAlternateCredit: ModelSelection | undefined;
+  if (current !== undefined) {
+    const currentCanonical = canonicalModel(current, input.selection.model);
+    for (const candidate of driverFailoverModels(input.settings, input.providers, current.driver)) {
+      if (canonicalModel(current, candidate.model) === currentCanonical) continue;
+      const accounts = accountsWithRoom({
+        ...input,
+        background: true,
+        driver: current.driver,
+        model: candidate.model,
+      }).filter((account) =>
+        supportsRuntimeMode(
+          input.providers.find((provider) => provider.instanceId === account.instanceId),
+          input.runtimeMode,
+        ),
+      );
+      const plan = accounts.find((account) => !account.onCredits);
+      if (plan !== undefined) {
+        const provider = input.providers.find((entry) => entry.instanceId === plan.instanceId);
+        const descriptors = provider?.models.find((entry) => entry.slug === plan.model)
+          ?.capabilities?.optionDescriptors;
+        const base = withModelSelectionOptions(
+          { instanceId: plan.instanceId, model: plan.model },
+          acceptedOptionSelections(descriptors, candidate.options),
+        );
+        return { ...base, quotaAwareAuto: true };
+      }
+      if (sameProviderAlternateCredit === undefined && accounts[0] !== undefined) {
+        const provider = input.providers.find(
+          (entry) => entry.instanceId === accounts[0]!.instanceId,
+        );
+        const descriptors = provider?.models.find((entry) => entry.slug === accounts[0]!.model)
+          ?.capabilities?.optionDescriptors;
+        const base = withModelSelectionOptions(
+          { instanceId: accounts[0]!.instanceId, model: accounts[0]!.model },
+          acceptedOptionSelections(descriptors, candidate.options),
+        );
+        sameProviderAlternateCredit = { ...base, quotaAwareAuto: true };
+      }
+    }
+  }
+  const cross =
+    current === undefined
+      ? []
+      : crossProviderRoutes(
+          {
+            ...input,
+            selection: pinnedModelSelection(input.selection),
+            background: true,
+          },
+          current.driver,
+          { allowWhenFailoverOff: true },
+        ).filter((route) =>
+          supportsRuntimeMode(
+            input.providers.find((provider) => provider.instanceId === route.selection.instanceId),
+            input.runtimeMode,
+          ),
+        );
+  const crossPlan = cross.find((route) => !route.onCredits);
+  if (crossPlan !== undefined) {
+    return { ...crossPlan.selection, quotaAwareAuto: true };
+  }
+  if (sameProvider !== undefined) {
+    return {
+      ...input.selection,
+      instanceId: sameProvider.instanceId,
+      model: sameProvider.model,
+      quotaAwareAuto: true,
+    };
+  }
+  if (sameProviderAlternateCredit !== undefined) {
+    return sameProviderAlternateCredit;
+  }
+  return cross[0] === undefined ? undefined : { ...cross[0].selection, quotaAwareAuto: true };
+}
+
+/**
+ * Earliest known reset time at which another Auto-eligible model or provider gets room for a
+ * started Auto thread waiting on limits.
+ */
+export function nextAutoFailoverRoomAt(
+  input: AccountRoutingContext & {
+    readonly projectId: ProjectId;
+    readonly selection: ModelSelection;
+    readonly runtimeMode?: RuntimeMode | undefined;
+    readonly fallbackModelSelections?: ReadonlyArray<ModelSelection>;
+  },
+): number | null {
+  const current = input.providers.find(
+    (provider) => provider.instanceId === input.selection.instanceId,
+  );
+  if (current === undefined) return null;
+  let earliest = Infinity;
+  const recordEnds = (driver: ProviderDriverKind, model: string) => {
+    for (const account of accountsByLimitEnd({
+      ...input,
+      background: true,
+      driver,
+      model,
+    })) {
+      if (account.end === null || !Number.isFinite(account.end)) continue;
+      const provider = input.providers.find((entry) => entry.instanceId === account.instanceId);
+      if (!supportsRuntimeMode(provider, input.runtimeMode)) continue;
+      earliest = Math.min(earliest, account.end);
+    }
+  };
+  const currentCanonical = canonicalModel(current, input.selection.model);
+  for (const candidate of driverFailoverModels(input.settings, input.providers, current.driver)) {
+    if (canonicalModel(current, candidate.model) === currentCanonical) continue;
+    recordEnds(current.driver, candidate.model);
+  }
+  for (const { selection: alternate, driver } of alternateLaunches(
+    { ...input, selection: pinnedModelSelection(input.selection), background: true },
+    current.driver,
+    { allowWhenFailoverOff: true },
+  )) {
+    recordEnds(driver, alternate.model);
+  }
+  return Number.isFinite(earliest) ? earliest : null;
+}
+
+export type StartedAutoRoute =
+  | { readonly kind: "stay"; readonly selection: ModelSelection }
+  | { readonly kind: "same_provider"; readonly selection: ModelSelection }
+  | { readonly kind: "reroute" };
+
+/**
+ * Decides whether a started Auto thread's next message can stay on its current account/model,
+ * move to another subscription account of the same provider, or needs full quota-aware Auto
+ * re-routing across models/providers.
+ */
+export function startedAutoRoute(
+  input: AccountRoutingContext & McpSignIns & LaunchInput,
+): StartedAutoRoute {
+  const owner = pinnedModelSelection(input.selection);
+  const current = input.providers.find((provider) => provider.instanceId === owner.instanceId);
+  if (current === undefined) return { kind: "reroute" };
+  const model = runnableModel(current, { ...input, model: owner.model });
+  const limited = model === null || accountLimitEnd(current, input, model) !== null;
+  const onCredits = !limited && runsOnCredits(current, input, canonicalModel(current, model));
+  const payPerUse = isPayPerUseAccount(current);
+  const mcpPending = pendingSignIns(input, current.instanceId).length > 0;
+  if (!limited && !onCredits && !payPerUse && !mcpPending) {
+    return { kind: "stay", selection: owner };
+  }
+  const others = accountsWithRoom({
+    ...input,
+    background: true,
+    driver: current.driver,
+    model: owner.model,
+    preferEarliestReset: input.scheduled === true,
+  }).filter((account) => account.instanceId !== current.instanceId && !account.onCredits);
+  const signedInOther = others.find(
+    (account) => pendingSignIns(input, account.instanceId).length === 0,
+  );
+  const target = signedInOther ?? (limited || payPerUse ? others[0] : undefined);
+  if (target !== undefined) {
+    return {
+      kind: "same_provider",
+      selection: { ...owner, instanceId: target.instanceId, model: target.model },
+    };
+  }
+  return { kind: "reroute" };
+}
+
 /** The fallback model selection, when it is another account that can take the launch now. */
 function fallbackLaunch(
   input: AccountRoutingContext & { readonly projectId: ProjectId; readonly background?: boolean },
@@ -1565,6 +1774,13 @@ export class AccountRouting extends Context.Service<
           readonly discoverMcpSignIns?: boolean;
         },
     ) => Effect.Effect<LaunchRoute>;
+    /**
+     * Checks whether a started Auto thread's current account still has subscription plan room,
+     * can move to another account of the same provider, or needs Auto to re-route it elsewhere.
+     */
+    readonly routeStartedAuto?: (
+      input: LaunchInput & CreditRequest,
+    ) => Effect.Effect<StartedAutoRoute>;
     /**
      * `usageBlock` for a scheduled occurrence. The usage of each account in the way is read again
      * first, at most once an hour per account, and a reading that shows room lifts its recorded
@@ -2654,6 +2870,37 @@ export const layer = Layer.effect(
             Effect.catchCause((cause) =>
               Effect.logWarning("orchestration-v2.account-routing.launch-failed", { cause }).pipe(
                 Effect.as({ selection: input.selection, failover: null } satisfies LaunchRoute),
+              ),
+            ),
+          ),
+      ),
+      routeStartedAuto: Effect.fn("AccountRouting.routeStartedAuto")(
+        function* (input) {
+          const settings = yield* serverSettings.getSettings;
+          const now = yield* DateTime.now;
+          const providers = yield* providerRegistry.getProviders;
+          const nowMs = DateTime.toEpochMillis(now);
+          const context = {
+            ...input,
+            settings,
+            providers,
+            recordedLimits: yield* readLimits(now, providers),
+            nowMs,
+            creditAccess: yield* readCreditAccess(settings, providers, input.requesterThreadId),
+          };
+          const mcpSignInsNeeded = yield* readMcpSignIns(mcp, { ...context, mode: "loaded" });
+          return startedAutoRoute({ ...context, mcpSignInsNeeded });
+        },
+        (effect, input) =>
+          effect.pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("orchestration-v2.account-routing.started-auto-failed", {
+                cause,
+              }).pipe(
+                Effect.as({
+                  kind: "stay",
+                  selection: pinnedModelSelection(input.selection),
+                } satisfies StartedAutoRoute),
               ),
             ),
           ),

@@ -12,6 +12,7 @@ import { DEFAULT_SERVER_SETTINGS, ProviderInstanceId } from "@t3tools/contracts"
 import {
   isAutoModePickSelected,
   autoModePick,
+  autoModeTarget,
   modelPreferencesMigrationPatch,
   resolveModelPreferences,
 } from "@t3tools/shared/serverSettings";
@@ -1520,12 +1521,14 @@ type AutoSwitch = {
   readonly onCheckedChange: (checked: boolean) => void;
 };
 
-/** The sheet's Auto switch, where the server runs Auto. A started Auto thread shows it on. */
+/** The sheet's Auto switch, where the server runs Auto. */
 export function withAutoSwitch(input: {
   readonly serverConfig: Pick<ServerConfig, "environment" | "settings" | "providers"> | null;
   readonly selection: ModelSelection | null;
   readonly projectId: ProjectId | null;
   readonly started: boolean;
+  /** True when the thread cannot switch providers (e.g. older server without handoff). */
+  readonly locked?: boolean;
   /** The route Auto last chose for this thread, once it has run. */
   readonly routed?: AutoRouteDecision | undefined;
   readonly onChange: (selection: ModelSelection) => void;
@@ -1533,20 +1536,28 @@ export function withAutoSwitch(input: {
   const { serverConfig, selection } = input;
   if (!serverConfig || serverConfig.environment.capabilities.quotaAwareAuto !== true) return {};
   const checked = isAutoModePickSelected(selection);
-  if (input.started && !checked) return {};
-  const pick = autoModePick({
-    settings: serverConfig.settings,
-    accounts: serverConfig.providers,
-    projectId: input.projectId,
-  });
+  const locked = input.locked === true;
+  if (locked && !checked) return {};
+  const pick =
+    input.started && selection
+      ? autoModeTarget({ selection })
+      : autoModePick({
+          settings: serverConfig.settings,
+          accounts: serverConfig.providers,
+          projectId: input.projectId,
+        });
   const routedModel = input.routed
     ? autoRouteModel(input.routed, serverConfig.providers)
-    : undefined;
+    : input.started && selection
+      ? serverConfig.providers
+          .find((provider) => provider.instanceId === selection.instanceId)
+          ?.models.find((model) => model.slug === selection.model)
+      : undefined;
   return {
     auto: {
       modelLabel: routedModel?.name ?? null,
       checked,
-      disabled: input.started,
+      disabled: locked,
       onCheckedChange: (value) => {
         if (value) input.onChange(pick);
         else if (selection) input.onChange(pinnedModelSelection(selection));
@@ -1592,12 +1603,21 @@ export function ExistingThreadSettingsRouteScreen({
     selectedEnvironmentRuntime?.serverConfig ?? null,
     selectedThreadCwd,
   );
-  const started = !threadAllowsProviderSwitch({
+  const providerLocked = !threadAllowsProviderSwitch({
     thread: selectedThread,
     projection: structure?.projection,
   });
-  const modelSelection = draftSettings.modelSelection ?? selectedThread.modelSelection;
-  const lockedProviderInstanceId = started ? modelSelection.instanceId : undefined;
+  const threadStarted = Boolean(
+    selectedThread.latestRun !== null ||
+    selectedThread.latestUserMessageAt !== null ||
+    selectedThread.runtime !== null,
+  );
+  const modelSelection =
+    draftSettings.modelSelection ??
+    (selectedThread.autoRouteOwnerRunId !== undefined
+      ? { ...selectedThread.modelSelection, quotaAwareAuto: true }
+      : selectedThread.modelSelection);
+  const lockedProviderInstanceId = providerLocked ? modelSelection.instanceId : undefined;
   const modelOptions = buildModelOptions(
     serverConfig,
     modelSelection,
@@ -1639,7 +1659,8 @@ export function ExistingThreadSettingsRouteScreen({
         serverConfig,
         selection: modelSelection,
         projectId: selectedThread.projectId,
-        started,
+        started: threadStarted,
+        locked: providerLocked,
         routed: threadAutoRouteDecision(structure?.projection),
         onChange: updateModelSelection,
       })}

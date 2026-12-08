@@ -1235,18 +1235,19 @@ describe("Auto mode", () => {
     ).toEqual({ instanceId: "auto", model: "auto", quotaAwareAuto: true });
   });
 
-  it("turns Auto on only before the thread has run", () => {
+  it("turns Auto on both before and after the thread has run", () => {
     const selection = {
       instanceId: ProviderInstanceId.make("claude_main"),
       model: "claude-sonnet-5-5",
       options: [{ id: "effort", value: "max" }],
     };
-    expect(autoModeTarget({ selection, started: false })).toEqual({
+    const expected = {
       instanceId: selection.instanceId,
       model: selection.model,
       quotaAwareAuto: true,
-    });
-    expect(autoModeTarget({ selection, started: true })).toBeNull();
+    };
+    expect(autoModeTarget({ selection, started: false })).toEqual(expected);
+    expect(autoModeTarget({ selection, started: true })).toEqual(expected);
   });
 
   it("round-trips an Auto default through a settings patch", () => {

@@ -250,6 +250,7 @@ export type ProjectionLimitRecoveryCandidate = Pick<
   | "projectId"
   | "providerInstanceId"
   | "modelSelection"
+  | "autoRouteOwnerRunId"
   | "status"
   | "lastErrorClass"
   | "latestRunId"
@@ -263,6 +264,8 @@ export type ProjectionLimitRecoveryCandidate = Pick<
   | "snoozedUntil"
 > & {
   readonly observationOnly?: true;
+  /** The thread's runtime mode, used to filter cross-provider Auto failover targets. */
+  readonly runtimeMode?: OrchestrationV2ThreadShell["runtimeMode"];
   /** The account the limited run used; the thread may point elsewhere since. */
   readonly latestRunProviderInstanceId?: ProviderInstanceId | null;
   /** The model the limited run used; an Auto thread may run another one next. */
@@ -6036,6 +6039,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           projectId: thread.projectId,
           providerInstanceId: thread.providerInstanceId,
           modelSelection: thread.modelSelection,
+          ...(thread.autoRouteOwnerRunId
+            ? { autoRouteOwnerRunId: thread.autoRouteOwnerRunId }
+            : {}),
+          runtimeMode: thread.runtimeMode,
           latestRunProviderInstanceId:
             row.provider_instance_id === null
               ? null

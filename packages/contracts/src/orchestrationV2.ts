@@ -5056,6 +5056,8 @@ export type OrchestrationV2ServerCommand =
       readonly crossProviderFailoverFrom?: ProviderInstanceId;
       readonly requestedModelSelection?: ModelSelection;
       readonly autoRoute?: AutoRouteDecision;
+      /** Server-only: the latest run when Auto re-routed a started thread, to fence concurrent runs. */
+      readonly autoRoutePreviousRunId?: RunId;
       readonly launchAlreadyRouted?: true;
       /** Server-only: only the delegate tool pins a reviewer's checkout, so no client can claim it. */
       readonly reviewEvidence?: Pick<OrchestrationV2SubagentReview, "subject" | "serverNote">;

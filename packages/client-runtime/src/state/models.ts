@@ -161,6 +161,7 @@ export interface EnvironmentThreadShell {
   readonly createdBy: OrchestrationV2ThreadShell["createdBy"];
   readonly providerInstanceId: ProviderInstanceId;
   readonly modelSelection: OrchestrationV2ThreadShell["modelSelection"];
+  readonly autoRouteOwnerRunId?: OrchestrationV2ThreadShell["autoRouteOwnerRunId"];
   readonly runtimeMode: OrchestrationV2ThreadShell["runtimeMode"];
   readonly interactionMode: OrchestrationV2ThreadShell["interactionMode"];
   readonly branch: string | null;
@@ -327,6 +328,7 @@ export function presentThreadShell(
     createdBy: thread.createdBy,
     providerInstanceId: thread.providerInstanceId,
     modelSelection: thread.modelSelection,
+    ...(thread.autoRouteOwnerRunId ? { autoRouteOwnerRunId: thread.autoRouteOwnerRunId } : {}),
     runtimeMode: thread.runtimeMode,
     interactionMode: thread.interactionMode,
     branch: thread.branch,

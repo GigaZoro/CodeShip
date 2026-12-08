@@ -142,7 +142,10 @@ export function useComposerSelection(input: ComposerSelectionInput) {
   ) => {
     if (!activeThread) return;
     cancelHeldComposerSend(composerTargetKey(composerDraftTarget));
-    if (options?.quotaAwareAuto && lockedProvider === null) {
+    if (
+      options?.quotaAwareAuto &&
+      (supportsProviderSwitchingViaHandoff || lockedProvider === null)
+    ) {
       const selection = { instanceId, model, quotaAwareAuto: true };
       setComposerDraftModelSelection(composerDraftTarget, selection, {
         explicit: true,
@@ -199,11 +202,19 @@ export function useComposerSelection(input: ComposerSelectionInput) {
       activeThread.modelSelection.instanceId;
     const shownSelection =
       draft?.modelSelectionByProvider[shownInstanceId] ?? activeThread.modelSelection;
+    const threadSelectionIsAuto =
+      activeThread.modelSelection.quotaAwareAuto === true ||
+      activeThread.autoRouteOwnerRunId !== undefined;
+    const shownIsAuto =
+      draft?.activeProvider !== undefined && draft.modelSelectionByProvider[shownInstanceId]
+        ? shownSelection.quotaAwareAuto === true
+        : threadSelectionIsAuto;
     if (
       !resolvedModel ||
       (instanceId === shownInstanceId &&
         shownSelection.instanceId === instanceId &&
-        shownSelection.model === resolvedModel)
+        shownSelection.model === resolvedModel &&
+        shownIsAuto === Boolean(options?.quotaAwareAuto))
     ) {
       // Re-picking the shown model keeps its options and saves it again if that save failed.
       if (resolvedModel && !isLocalDraftThread) applyThreadModelPick(composerDraftTarget);

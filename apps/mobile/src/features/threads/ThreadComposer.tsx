@@ -346,17 +346,27 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
       states: uploadStates,
     });
   const currentModelSelection = props.selectedThread.modelSelection;
+  const isAutoSelected =
+    isAutoModePickSelected(currentModelSelection) ||
+    (!props.isDraft && props.selectedThread.autoRouteOwnerRunId !== undefined);
   const autoRouted =
     props.autoRoute && props.serverConfig
       ? autoRouteModel(props.autoRoute, props.serverConfig.providers)
       : undefined;
+  const currentProvider = props.serverConfig?.providers.find(
+    (p) => p.instanceId === currentModelSelection.instanceId,
+  );
+  const currentModel = currentProvider?.models.find(
+    (model) => model.slug === currentModelSelection.model,
+  );
+  const autoShownModel = autoRouted ?? (!props.isDraft ? currentModel : undefined);
+  const autoShownDriver = autoRouted ? props.autoRoute?.driver : currentProvider?.driver;
   // Auto picks model and effort per turn, so the chip names the model Auto chose and no effort.
   const auto =
-    props.serverConfig?.environment.capabilities.quotaAwareAuto === true &&
-    isAutoModePickSelected(currentModelSelection)
+    props.serverConfig?.environment.capabilities.quotaAwareAuto === true && isAutoSelected
       ? {
-          modelLabel: autoRouted
-            ? (resolveModelShortName(autoRouted, props.autoRoute?.driver) ?? autoRouted.name)
+          modelLabel: autoShownModel
+            ? (resolveModelShortName(autoShownModel, autoShownDriver) ?? autoShownModel.name)
             : null,
         }
       : undefined;

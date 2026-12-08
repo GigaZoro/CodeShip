@@ -29,7 +29,9 @@ import {
   type AccountRoutingContext,
   type AccountEligibility,
   accountsWithRoom,
+  autoLimitFailoverTarget,
   type McpSignIns,
+  nextAutoFailoverRoomAt,
   readMcpSignIns,
   runLiftsScope,
   modelWithRoom,
@@ -330,9 +332,19 @@ function failoverSearch({ thread, ...input }: FailoverInput) {
   return current === undefined ? null : { ...otherAccountSearch(input, thread, current), runId };
 }
 
+function isAutoThread(
+  thread: Pick<
+    ProjectionStore.ProjectionLimitRecoveryCandidate,
+    "modelSelection" | "autoRouteOwnerRunId"
+  >,
+): boolean {
+  return thread.modelSelection.quotaAwareAuto === true || thread.autoRouteOwnerRunId !== undefined;
+}
+
 /**
  * Moves a thread stopped by a usage limit, or held by its provider until the reset, to the first
- * account of its driver with plan usage left, else to one on credits.
+ * account of its driver with plan usage left, else (for an Auto thread) another Auto-eligible
+ * model or provider with plan usage, else prepaid credits.
  */
 export function limitFailoverCommand(input: FailoverInput): DispatchCommand | null {
   return limitFailoverDecision(input).command;
@@ -353,14 +365,29 @@ export function limitFailoverDecision(input: FailoverInput, switching = true) {
       : accountsWithRoom(search, observe).find(
           (account) => account.instanceId !== search.exceptInstanceId,
         );
+  const autoThread = isAutoThread(input.thread);
   const target: ModelSelection | undefined =
-    sameProvider === undefined
+    search === null
       ? undefined
-      : {
-          ...input.thread.modelSelection,
-          instanceId: sameProvider.instanceId,
-          model: sameProvider.model,
-        };
+      : autoThread
+        ? autoLimitFailoverTarget(
+            {
+              ...input,
+              projectId: input.thread.projectId,
+              selection: input.thread.modelSelection,
+              ...(input.thread.runtimeMode === undefined
+                ? {}
+                : { runtimeMode: input.thread.runtimeMode }),
+            },
+            sameProvider,
+          )
+        : sameProvider === undefined
+          ? undefined
+          : {
+              ...input.thread.modelSelection,
+              instanceId: sameProvider.instanceId,
+              model: sameProvider.model,
+            };
   const command =
     search === null || target === undefined
       ? null
@@ -785,6 +812,17 @@ const makeSweep = Effect.gen(function* () {
             targetRoomAt,
             Number.isFinite(target.roomAtMs) ? target.roomAtMs : nowMs + LIFT_RECHECK_MS,
           );
+        if (switching && isAutoThread(thread) && waitingRunId(thread, nowMs) !== null) {
+          const nextAutoRoom = nextAutoFailoverRoomAt({
+            ...routed,
+            projectId: thread.projectId,
+            selection: thread.modelSelection,
+            ...(thread.runtimeMode === undefined ? {} : { runtimeMode: thread.runtimeMode }),
+          });
+          if (nextAutoRoom !== null && nextAutoRoom > nowMs) {
+            targetRoomAt = Math.min(targetRoomAt, nextAutoRoom);
+          }
+        }
         continue;
       }
       acted = true;

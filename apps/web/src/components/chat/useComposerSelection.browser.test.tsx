@@ -84,6 +84,8 @@ function Picker(props: {
   runtime: Parameters<typeof useComposerSelection>[0]["activeRuntime"];
   model?: string;
   draftTarget?: Parameters<typeof useComposerSelection>[0]["composerDraftTarget"];
+  lockedProvider?: Parameters<typeof useComposerSelection>[0]["lockedProvider"];
+  quotaAwareAuto?: boolean;
 }) {
   const { onProviderModelSelectStable } = useComposerSelection({
     environmentId,
@@ -94,7 +96,7 @@ function Picker(props: {
     activeProjectSettings: { settings: { newWorktreesStartFromOrigin: false } },
     settings: DEFAULT_UNIFIED_SETTINGS,
     providerStatuses: providers,
-    lockedProvider: null,
+    lockedProvider: props.lockedProvider ?? null,
     supportsProviderSwitchingViaHandoff: true,
     multipleModelSelections: null,
     runtimeMode: "full-access",
@@ -107,7 +109,13 @@ function Picker(props: {
   return (
     <button
       type="button"
-      onClick={() => onProviderModelSelectStable(cursor, props.model ?? stored.model)}
+      onClick={() =>
+        onProviderModelSelectStable(
+          cursor,
+          props.model ?? stored.model,
+          props.quotaAwareAuto === undefined ? undefined : { quotaAwareAuto: props.quotaAwareAuto },
+        )
+      }
     >
       Pick the model
     </button>
@@ -232,4 +240,75 @@ it("keeps a queued edit's model pick in its own draft", async () => {
   );
   expect(store.getComposerDraft(threadRef)).toBeNull();
   expect(setModelSelection).not.toHaveBeenCalled();
+});
+
+it("turns Auto on and back off on a started thread when provider handoff is supported", async () => {
+  const { setModelSelection } = setup();
+  setModelSelection.mockResolvedValue(AsyncResult.success(undefined));
+  const thread = {
+    ...cursorThread("thread-cursor-started-auto"),
+    latestUserMessageAt: "2026-01-01T00:00:00.000Z",
+  } as EnvironmentThreadShell;
+  appAtomRegistry.set(shellAtom(thread.id), thread);
+  {
+    await using _screen = await render(
+      <AppAtomRegistryProvider>
+        <Picker
+          thread={thread}
+          runtime={{ providerInstanceId: cursor } as never}
+          lockedProvider={ProviderDriverKind.make("cursor")}
+          quotaAwareAuto
+        />
+      </AppAtomRegistryProvider>,
+    );
+    await page.getByRole("button", { name: "Pick the model" }).click();
+    await vi.waitFor(() =>
+      expect(setModelSelection).toHaveBeenCalledWith(
+        expect.objectContaining({
+          input: {
+            threadId: thread.id,
+            modelSelection: {
+              instanceId: cursor,
+              model: stored.model,
+              quotaAwareAuto: true,
+            },
+          },
+        }),
+      ),
+    );
+  }
+
+  // Picking the same concrete model turns Auto off and saves the pinned selection.
+  setModelSelection.mockClear();
+  const autoThread = {
+    ...thread,
+    modelSelection: { instanceId: cursor, model: "auto-smart", quotaAwareAuto: true },
+  } as EnvironmentThreadShell;
+  appAtomRegistry.set(shellAtom(autoThread.id), autoThread);
+  {
+    await using _screen = await render(
+      <AppAtomRegistryProvider>
+        <Picker
+          thread={autoThread}
+          runtime={{ providerInstanceId: cursor } as never}
+          lockedProvider={ProviderDriverKind.make("cursor")}
+          model="auto-smart"
+        />
+      </AppAtomRegistryProvider>,
+    );
+    await page.getByRole("button", { name: "Pick the model" }).click();
+    await vi.waitFor(() =>
+      expect(setModelSelection).toHaveBeenCalledWith(
+        expect.objectContaining({
+          input: {
+            threadId: autoThread.id,
+            modelSelection: {
+              instanceId: cursor,
+              model: "auto-smart",
+            },
+          },
+        }),
+      ),
+    );
+  }
 });

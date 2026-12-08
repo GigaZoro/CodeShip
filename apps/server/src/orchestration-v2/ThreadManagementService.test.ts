@@ -1125,6 +1125,89 @@ it.effect(
         { instanceId: codexSpare, model: "test" },
         { instanceId: codexWork, model: "test" },
       ]);
+      expect(
+        dispatched.map(
+          (command) =>
+            (command as { readonly requestedModelSelection?: ModelSelection })
+              .requestedModelSelection?.quotaAwareAuto,
+        ),
+      ).toEqual([true, true]);
+    }).pipe(Effect.provide(layerTest));
+  },
+);
+
+it.effect(
+  "a started Auto thread switches to another provider via Auto when its current provider has no plan room",
+  () => {
+    const claudeMain = ProviderInstanceId.make("claude_main");
+    const codexMain = ProviderInstanceId.make("codex_main");
+    const ranOn = { instanceId: claudeMain, model: "claude-opus-5-5", quotaAwareAuto: true };
+    const reroutedSelection = { instanceId: codexMain, model: "gpt-6.2-astra" };
+    const dispatched: Array<OrchestrationV2ServerCommand> = [];
+    const layerTest = layerDispatchChokepointTest(
+      ServerSettings.layerTest({
+        providerInstances: {
+          [claudeMain]: { driver: "claudeAgent", enabled: true },
+          [codexMain]: { driver: "codex", enabled: true },
+        },
+      }),
+      {
+        started: true,
+        modelSelection: ranOn,
+        latestRunModelSelection: { instanceId: claudeMain, model: "claude-opus-5-5" },
+        quotaRouting: Layer.mock(AutoQuotaRouting.AutoQuotaRouting)({
+          withAdmission: (effect) => effect,
+          select: () =>
+            Effect.succeed({
+              version: 1,
+              selection: reroutedSelection,
+              driver: ProviderDriverKind.make("codex"),
+              entitlement: "codex-plan",
+              decidedAt: "2026-12-08T12:00:00Z",
+              workClass: "interactive",
+              reason: "upcoming_reset",
+              alternative: null,
+              observedAt: "2026-12-08T12:00:00Z",
+              resetsAt: "2026-12-09T00:00:00Z",
+              inventory: "measured",
+            }),
+        }),
+        accountRouting: Layer.mock(AccountRouting.AccountRouting)({
+          routeStartedAuto: () => Effect.succeed({ kind: "reroute" }),
+          accountsWithRoom: () => Effect.succeed([]),
+          scheduledRunBlock: () => Effect.succeed(null),
+          releaseAllowedHolds: Effect.succeed(false),
+          threadLimitStand: () => Effect.succeed(null),
+          launchLimit: () => Effect.succeed(null),
+          creditRefusal: () => Effect.succeed(null),
+          creditAccess: () => Effect.succeed({ spent: new Map(), requesters: [] }),
+        }),
+      },
+    )(dispatched);
+
+    return Effect.gen(function* () {
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      yield* threads.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("command:thread-management:started-auto-reroute"),
+        threadId: ThreadId.make("thread:thread-management:chokepoint"),
+        messageId: MessageId.make("message:thread-management:started-auto-reroute"),
+        text: "Continue on another provider",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+
+      expect(dispatched).toMatchObject([
+        {
+          type: "message.dispatch",
+          modelSelection: reroutedSelection,
+          requestedModelSelection: { quotaAwareAuto: true },
+          autoRoute: { selection: reroutedSelection },
+          autoRoutePreviousRunId: RunId.make("run:thread-management:started"),
+        },
+      ]);
     }).pipe(Effect.provide(layerTest));
   },
 );

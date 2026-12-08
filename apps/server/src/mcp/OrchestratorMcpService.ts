@@ -5036,7 +5036,7 @@ const make = Effect.gen(function* () {
                 if (Option.isSome(accountRouting)) {
                   const routed = yield* accountRouting.value.failoverLaunch({
                     selection: {
-                      ...inherited,
+                      ...pinnedModelSelection(inherited),
                       ...(input.target?.model === undefined ? {} : { model: input.target.model }),
                     },
                     projectId,

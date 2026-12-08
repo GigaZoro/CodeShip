@@ -1000,6 +1000,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   ]);
 
   const threadStarted = threadHasStarted(activeThread);
+  const effectiveThreadModelSelection =
+    activeThreadModelSelection && activeThread?.autoRouteOwnerRunId !== undefined
+      ? { ...activeThreadModelSelection, quotaAwareAuto: true }
+      : activeThreadModelSelection;
   const {
     providerInstanceEntries,
     selectedProviderEntry,
@@ -1017,7 +1021,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     settings,
     activeProjectId,
     threadRef: composerDraftTarget,
-    threadModelSelection: activeThreadModelSelection,
+    threadModelSelection: effectiveThreadModelSelection,
     projectModelSelection: activeProjectDefaultModelSelection,
     promptInjectionState: getComposerPromptInjectionState(prompt),
     threadStarted,
@@ -1142,9 +1146,15 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     ...createModelSelection(selectedInstanceId, selectedModel, selectedModelOptionsForDispatch),
     ...(quotaAwareAutoSelection ? { quotaAwareAuto: true } : {}),
   };
-  const autoPick = supportsQuotaAwareAuto
-    ? autoModeTarget({ selection: selectedModelSelection, started: threadStarted })
-    : null;
+  const autoPick =
+    supportsQuotaAwareAuto && lockedProvider === null
+      ? autoModeTarget({ selection: selectedModelSelection })
+      : null;
+  const effectiveAutoChosen =
+    autoChosenSelection ??
+    (threadStarted && quotaAwareAutoSelection !== null
+      ? { instanceId: selectedInstanceId, model: selectedModel }
+      : null);
   const selectedModelForPicker = selectedModel;
   const modelOptionsByInstance = new Map<ProviderInstanceId, ReadonlyArray<AppModelOption>>();
   for (const entry of providerInstanceEntries) {
@@ -2802,7 +2812,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         selectedModelSelection={selectedModelSelection}
         supportsAuto={supportsQuotaAwareAuto}
         autoPick={autoPick}
-        autoChosen={autoChosenSelection}
+        autoChosen={effectiveAutoChosen}
         onProviderModelSelect={onProviderModelSelect}
         activeThreadModelSelection={activeThreadModelSelection}
         selectedModelForPickerWithCustomFallback={selectedModelForPickerWithCustomFallback}

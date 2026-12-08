@@ -1225,7 +1225,11 @@ const make = Effect.gen(function* () {
     }) {
       const thread = yield* orchestrator.getThreadShell(input.threadId);
       if (thread === null) return command;
-      const selection = input.selection ?? thread.modelSelection;
+      const threadIsAuto =
+        thread.modelSelection.quotaAwareAuto === true || thread.autoRouteOwnerRunId !== undefined;
+      const selection =
+        input.selection ??
+        (threadIsAuto ? { ...thread.modelSelection, quotaAwareAuto: true } : thread.modelSelection);
       const background =
         input.background ||
         thread.delegatedFrom !== undefined ||
@@ -1292,25 +1296,81 @@ const make = Effect.gen(function* () {
             provider.supportedRuntimeModes.includes(runtimeMode)),
       };
       if (selection.quotaAwareAuto === true) {
-        if (!quotaRouting || (yield* hasReceipt(command.commandId))) return command;
-        if (
+        if (yield* hasReceipt(command.commandId)) return command;
+        const started =
           !input.newThread &&
-          (thread.activeProviderThreadId !== null || thread.latestRunId !== null)
-        ) {
-          const owner = thread.modelSelection.quotaAwareAuto
-            ? (thread.latestRunModelSelection ?? thread.modelSelection)
-            : thread.modelSelection;
-          // A started thread is never routed again: it stays where it ran unless limit recovery
-          // names the account it moves the thread to.
+          (thread.activeProviderThreadId !== null || thread.latestRunId !== null);
+        if (started) {
+          const owner = pinnedModelSelection(
+            thread.modelSelection.quotaAwareAuto
+              ? (thread.latestRunModelSelection ?? thread.modelSelection)
+              : thread.modelSelection,
+          );
+          const autoRequest: ModelSelection = { ...selection, quotaAwareAuto: true };
           const movedByLimitRecovery =
             command.type === "message.dispatch" &&
             command.automaticContinuationOfRunId !== undefined &&
-            selection.instanceId !== owner.instanceId;
+            !modelSelectionsEqual(selection, owner);
+          if (movedByLimitRecovery) {
+            return {
+              ...command,
+              modelSelection: pinnedModelSelection(selection),
+              requestedModelSelection: autoRequest,
+            };
+          }
+          const checked =
+            Object.hasOwn(routing, "routeStartedAuto") && routing.routeStartedAuto !== undefined
+              ? yield* routing.routeStartedAuto({
+                  selection: owner,
+                  projectId,
+                  scheduled: input.scheduled,
+                  background,
+                  requesterThreadId: input.threadId,
+                })
+              : ({ kind: "stay", selection: owner } as const);
+          if (checked.kind !== "reroute") {
+            return {
+              ...command,
+              modelSelection: pinnedModelSelection(checked.selection),
+              requestedModelSelection: autoRequest,
+            };
+          }
+          if (quotaRouting) {
+            const rerouted = yield* quotaRouting.select(destination).pipe(
+              Effect.tapError((cause) =>
+                isQuotaRouteUnavailable(cause)
+                  ? Effect.void
+                  : Effect.logWarning("Auto routing could not read the destination state", cause),
+              ),
+              Effect.option,
+            );
+            if (Option.isSome(rerouted)) {
+              const autoRoute = rerouted.value;
+              return {
+                ...command,
+                modelSelection: autoRoute.selection,
+                requestedModelSelection: autoRequest,
+                ...(excludesQuotaVendor(
+                  input.routingConstraints,
+                  autoRoute.driver,
+                  autoRoute.selection.model,
+                )
+                  ? { degradedReason: "no-dissimilar-provider-available" as const }
+                  : {}),
+                autoRoute,
+                ...(thread.latestRunId === null
+                  ? {}
+                  : { autoRoutePreviousRunId: thread.latestRunId }),
+              };
+            }
+          }
           return {
             ...command,
-            modelSelection: pinnedModelSelection(movedByLimitRecovery ? selection : owner),
+            modelSelection: owner,
+            requestedModelSelection: autoRequest,
           };
         }
+        if (!quotaRouting) return command;
         const autoRoute = yield* quotaRouting.select(destination).pipe(
           Effect.tapError((cause) =>
             isQuotaRouteUnavailable(cause)
@@ -1527,12 +1587,16 @@ const make = Effect.gen(function* () {
     if (sent.type !== "message.dispatch" && sent.type !== "delegated_task.request")
       return yield* run;
     if (sent.creationSource === "provider" && sent.createdBy === "agent") return yield* run;
-    const selection =
-      sent.modelSelection ??
-      (sent.type === "message.dispatch"
-        ? (yield* orchestrator.getThreadShell(sent.threadId))?.modelSelection
-        : undefined);
-    return yield* selection?.quotaAwareAuto === true ? quotaRouting.withAdmission(run) : run;
+    const threadShell =
+      sent.modelSelection === undefined && sent.type === "message.dispatch"
+        ? yield* orchestrator.getThreadShell(sent.threadId)
+        : null;
+    const isAuto =
+      sent.modelSelection?.quotaAwareAuto === true ||
+      (sent.modelSelection === undefined &&
+        (threadShell?.modelSelection.quotaAwareAuto === true ||
+          threadShell?.autoRouteOwnerRunId !== undefined));
+    return yield* isAuto ? quotaRouting.withAdmission(run) : run;
   });
 
   const getProjectThreadRecords: ThreadManagementServiceShape["getProjectThreadRecords"] = (

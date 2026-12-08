@@ -40,9 +40,11 @@ import {
 import {
   type AccountRoutingContext,
   accountsWithRoom,
+  autoLimitFailoverTarget,
   automaticAccountEligibility,
   failoverLimitedLaunch,
   routeAccount,
+  startedAutoRoute,
   threadLimitStand,
   usageBlock,
 } from "./AccountRouting.ts";
@@ -4516,4 +4518,136 @@ describe("Operator Quota Firewall (allowBackground: false)", () => {
         }).pipe(Effect.provide(layerHealthy));
       }),
   );
+});
+
+describe("startedAutoRoute and autoLimitFailoverTarget", () => {
+  const limitedUntil = "2026-11-03T18:00:00.000Z";
+  const limitedReading = {
+    checkedAt: "2026-11-03T11:59:00.000Z",
+    windows: [
+      {
+        id: "weekly",
+        kind: "weekly" as const,
+        label: "Weekly",
+        usedPercent: 100,
+        resetsAt: limitedUntil,
+      },
+    ],
+  };
+  const healthyReading = {
+    checkedAt: "2026-11-03T11:59:00.000Z",
+    windows: [
+      {
+        id: "weekly",
+        kind: "weekly" as const,
+        label: "Weekly",
+        usedPercent: 15,
+        resetsAt: limitedUntil,
+      },
+    ],
+  };
+
+  it("stays on the current account while it has plan room, moves within the provider when limited, and requests reroute when every account of the provider is limited", () => {
+    const base = {
+      settings: settings([primary, second]),
+      recordedLimits: new Map(),
+      mcpSignInsNeeded: new Map(),
+      nowMs,
+      projectId,
+      selection: { instanceId: primary, model: "claude-opus-5-5", quotaAwareAuto: true },
+    };
+
+    assert.deepEqual(
+      startedAutoRoute({
+        ...base,
+        providers: [
+          provider(primary, { usageLimits: healthyReading }),
+          provider(second, { usageLimits: healthyReading }),
+        ],
+      }),
+      { kind: "stay", selection: { instanceId: primary, model: "claude-opus-5-5" } },
+    );
+
+    assert.deepEqual(
+      startedAutoRoute({
+        ...base,
+        providers: [
+          provider(primary, { usageLimits: limitedReading }),
+          provider(second, { usageLimits: healthyReading }),
+        ],
+      }),
+      { kind: "same_provider", selection: { instanceId: second, model: "claude-opus-5-5" } },
+    );
+
+    assert.deepEqual(
+      startedAutoRoute({
+        ...base,
+        providers: [
+          provider(primary, { usageLimits: limitedReading }),
+          provider(second, { usageLimits: limitedReading }),
+        ],
+      }),
+      { kind: "reroute" },
+    );
+  });
+
+  it("skips pay-per-use accounts and respects runtimeMode during cross-provider Auto limit failover", () => {
+    const codexId = ProviderInstanceId.make("codex_plan");
+    const apiId = ProviderInstanceId.make("claude_api");
+    const codexAccount = provider(codexId, {
+      driver: ProviderDriverKind.make("codex"),
+      models: [
+        {
+          slug: "gpt-6.2-astra",
+          name: "GPT-6.2 Astra",
+          isCustom: false,
+          capabilities: {
+            optionDescriptors: [
+              {
+                id: "reasoningEffort",
+                label: "Reasoning effort",
+                type: "select",
+                options: [{ id: "xhigh", label: "Extra high" }],
+              },
+            ],
+          },
+        },
+      ],
+      supportedRuntimeModes: ["approval-required"],
+      usageLimits: healthyReading,
+    });
+    const apiAccount = provider(apiId, {
+      billingKind: "payPerUse",
+      auth: { status: "authenticated", type: "apiKey" },
+    });
+    const ctx = {
+      settings: {
+        ...settings([primary, apiId, codexId]),
+        providerInstances: {
+          [primary]: { driver: claude },
+          [apiId]: { driver: claude },
+          [codexId]: { driver: ProviderDriverKind.make("codex") },
+        },
+      },
+      providers: [provider(primary, { usageLimits: limitedReading }), apiAccount, codexAccount],
+      recordedLimits: new Map(),
+      mcpSignInsNeeded: new Map(),
+      nowMs,
+      projectId,
+      selection: { instanceId: primary, model: "claude-opus-5-5", quotaAwareAuto: true },
+    };
+
+    // Full-access thread does not fail over onto a provider that only supports approval-required.
+    assert.isUndefined(autoLimitFailoverTarget({ ...ctx, runtimeMode: "full-access" }, undefined));
+    // Compatible runtimeMode moves onto Codex plan allowance and never onto the pay-per-use Claude account.
+    assert.deepEqual(
+      autoLimitFailoverTarget({ ...ctx, runtimeMode: "approval-required" }, undefined),
+      {
+        instanceId: codexId,
+        model: "gpt-6.2-astra",
+        options: [{ id: "reasoningEffort", value: "xhigh" }],
+        quotaAwareAuto: true,
+      },
+    );
+  });
 });

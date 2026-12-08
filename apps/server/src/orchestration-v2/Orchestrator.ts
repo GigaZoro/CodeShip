@@ -121,6 +121,7 @@ import {
   composerModelPicksEqual,
   modelPicksEqual,
   modelSelectionsEqual,
+  pinnedModelSelection,
 } from "@t3tools/shared/model";
 import { expandAssistantCitationsForProvider } from "@t3tools/shared/assistantCitations";
 import { modelSwitchSince } from "./modelSwitch.ts";
@@ -870,6 +871,40 @@ function withThreadModelSelection(
     modelSelection,
     ...(autoRouteOwnerRunId === undefined ? {} : { autoRouteOwnerRunId }),
   };
+}
+
+function threadSelectionWithAuto(
+  modelSelection: ModelSelection,
+  keepAuto: boolean,
+): ModelSelection {
+  const pinned = pinnedModelSelection(modelSelection);
+  return keepAuto ? { ...pinned, quotaAwareAuto: true } : pinned;
+}
+
+function dispatchKeepsAuto(
+  thread: Pick<OrchestrationV2AppThread, "modelSelection" | "autoRouteOwnerRunId">,
+  command:
+    | Pick<
+        Extract<OrchestrationV2ServerCommand, { readonly type: "message.dispatch" }>,
+        "type" | "modelSelection" | "requestedModelSelection" | "automaticContinuationOfRunId"
+      >
+    | { readonly type: "queued-message.promote-to-steer" },
+  autoRoute: OrchestrationV2Run["autoRoute"],
+): boolean {
+  if (autoRoute !== undefined) return true;
+  const threadIsAuto =
+    thread.modelSelection.quotaAwareAuto === true || thread.autoRouteOwnerRunId !== undefined;
+  if (command.type !== "message.dispatch") return threadIsAuto;
+  if (
+    command.modelSelection?.quotaAwareAuto === true ||
+    command.requestedModelSelection?.quotaAwareAuto === true
+  ) {
+    return true;
+  }
+  return (
+    threadIsAuto &&
+    (command.modelSelection === undefined || command.automaticContinuationOfRunId !== undefined)
+  );
 }
 
 const threadPullRequestLinksEqual = Schema.toEquivalence(Schema.NullOr(ThreadLinkedPullRequest));
@@ -4412,9 +4447,25 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         const detachReason = freshContext
           ? FRESH_CONTEXT_DETACH_REASON
           : "Provider or model selection changed.";
+        const queuedKeepAuto =
+          queuedRun.autoRoute !== undefined ||
+          (projection.thread.modelSelection.quotaAwareAuto === true &&
+            modelSelectionsEqual(projection.thread.modelSelection, queuedRun.modelSelection));
+        const nextQueuedThreadSelection = threadSelectionWithAuto(
+          queuedRun.modelSelection,
+          queuedKeepAuto,
+        );
+        const nextQueuedAutoOwner =
+          queuedRun.autoRoute !== undefined
+            ? queuedRun.id
+            : queuedKeepAuto &&
+                modelSelectionsEqual(projection.thread.modelSelection, queuedRun.modelSelection)
+              ? projection.thread.autoRouteOwnerRunId
+              : undefined;
         yield* writeSystemEvents(
           [
-            ...(!modelPicksEqual(projection.thread.modelSelection, queuedRun.modelSelection)
+            ...(!modelPicksEqual(projection.thread.modelSelection, nextQueuedThreadSelection) ||
+            projection.thread.autoRouteOwnerRunId !== nextQueuedAutoOwner
               ? [
                   {
                     type:
@@ -4425,7 +4476,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                     providerInstanceId: queuedRun.providerInstanceId,
                     occurredAt: now,
                     payload: {
-                      ...withThreadModelSelection(projection.thread, queuedRun.modelSelection),
+                      ...withThreadModelSelection(
+                        projection.thread,
+                        nextQueuedThreadSelection,
+                        nextQueuedAutoOwner,
+                      ),
                       updatedAt: now,
                     },
                   },
@@ -7341,11 +7396,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         case "thread.interaction-mode.set":
           return { ...thread, interactionMode: command.interactionMode, updatedAt: now };
         case "thread.model-selection.set":
-        case "provider.switch":
+        case "provider.switch": {
+          const preservedOwner =
+            command.modelSelection.quotaAwareAuto === true &&
+            modelSelectionsEqual(thread.modelSelection, command.modelSelection)
+              ? thread.autoRouteOwnerRunId
+              : undefined;
           return {
-            ...withThreadModelSelection(thread, command.modelSelection),
+            ...withThreadModelSelection(thread, command.modelSelection, preservedOwner),
             updatedAt: now,
           };
+        }
       }
     })();
     if (command.type === "thread.pull-request-watch.checks-reopen") {
@@ -8539,10 +8600,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       // Only a user's steer carries the picker's selection; the adapter applies it to the live turn.
       const steerCarriesSelection =
         input.delegatedCompletion === undefined && input.notification === undefined;
+      const steerKeepAuto = dispatchKeepsAuto(input.projection.thread, input.command, undefined);
+      const nextSteerThreadSelection = threadSelectionWithAuto(input.modelSelection, steerKeepAuto);
+      const nextSteerAutoOwner =
+        steerKeepAuto &&
+        modelSelectionsEqual(input.projection.thread.modelSelection, input.modelSelection)
+          ? input.projection.thread.autoRouteOwnerRunId
+          : undefined;
       if (
         steerCarriesSelection &&
         (instanceChanged ||
-          !modelPicksEqual(input.projection.thread.modelSelection, input.modelSelection))
+          !modelPicksEqual(input.projection.thread.modelSelection, nextSteerThreadSelection) ||
+          input.projection.thread.autoRouteOwnerRunId !== nextSteerAutoOwner)
       ) {
         yield* emitEvent({
           type: instanceChanged ? "thread.provider-switched" : "thread.model-selection-updated",
@@ -8550,7 +8619,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           providerInstanceId: input.modelSelection.instanceId,
           occurredAt: now,
           payload: {
-            ...withThreadModelSelection(input.projection.thread, input.modelSelection),
+            ...withThreadModelSelection(
+              input.projection.thread,
+              nextSteerThreadSelection,
+              nextSteerAutoOwner,
+            ),
             updatedAt: now,
           },
         });
@@ -8881,7 +8954,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         payload: { ...currentRootNode, status: "interrupted", completedAt: now },
       });
     }
-    if (selectionChanged) {
+    const restartKeepAuto = dispatchKeepsAuto(input.projection.thread, input.command, undefined);
+    const nextRestartThreadSelection = threadSelectionWithAuto(
+      input.modelSelection,
+      restartKeepAuto,
+    );
+    const nextRestartAutoOwner =
+      restartKeepAuto &&
+      modelSelectionsEqual(input.projection.thread.modelSelection, input.modelSelection)
+        ? input.projection.thread.autoRouteOwnerRunId
+        : undefined;
+    if (
+      selectionChanged ||
+      !modelPicksEqual(input.projection.thread.modelSelection, nextRestartThreadSelection) ||
+      input.projection.thread.autoRouteOwnerRunId !== nextRestartAutoOwner
+    ) {
       yield* emitEvent({
         type: providerInstanceChanged
           ? "thread.provider-switched"
@@ -8890,7 +8977,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         providerInstanceId: input.modelSelection.instanceId,
         occurredAt: now,
         payload: {
-          ...withThreadModelSelection(input.projection.thread, input.modelSelection),
+          ...withThreadModelSelection(
+            input.projection.thread,
+            nextRestartThreadSelection,
+            nextRestartAutoOwner,
+          ),
           updatedAt: now,
         },
       });
@@ -9821,8 +9912,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     const staleLaunchRoute =
       command.crossProviderFailoverFrom !== undefined && projection.runs.length > 0;
-    // A concurrent first message may already have bound this thread since Auto read its shell.
-    const boundRun = command.autoRoute === undefined ? undefined : projection.runs.at(-1);
+    // A concurrent first message (or concurrent turn during started-Auto re-route) may already have
+    // moved this thread since Auto read its shell.
+    const previousRun = projection.runs.at(-1);
+    const boundRun =
+      command.autoRoute === undefined ||
+      (command.autoRoutePreviousRunId !== undefined &&
+        previousRun?.id === command.autoRoutePreviousRunId)
+        ? undefined
+        : previousRun;
     const autoRoute = boundRun === undefined ? command.autoRoute : undefined;
     const crossProviderFailoverFrom = staleLaunchRoute
       ? undefined
@@ -10931,27 +11029,36 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const now = yield* DateTime.now;
     const ordinal = nextRunOrdinal(projection);
     const runId = idAllocator.derive.run({ threadId: command.threadId, ordinal });
+    const keepAuto = dispatchKeepsAuto(projection.thread, command, autoRoute);
+    const nextThreadModelSelection = threadSelectionWithAuto(modelSelection, keepAuto);
+    const nextAutoRouteOwnerRunId =
+      autoRoute !== undefined
+        ? runId
+        : keepAuto && modelSelectionsEqual(projection.thread.modelSelection, modelSelection)
+          ? projection.thread.autoRouteOwnerRunId
+          : undefined;
     if (
       autoRoute !== undefined ||
-      !modelPicksEqual(projection.thread.modelSelection, modelSelection) ||
-      projection.thread.providerInstanceId !== modelSelection.instanceId
+      !modelPicksEqual(projection.thread.modelSelection, nextThreadModelSelection) ||
+      projection.thread.providerInstanceId !== nextThreadModelSelection.instanceId ||
+      projection.thread.autoRouteOwnerRunId !== nextAutoRouteOwnerRunId
     ) {
       yield* emit(
         events,
         command,
       )({
         type:
-          projection.thread.providerInstanceId === modelSelection.instanceId
+          projection.thread.providerInstanceId === nextThreadModelSelection.instanceId
             ? "thread.model-selection-updated"
             : "thread.provider-switched",
         threadId: command.threadId,
-        providerInstanceId: modelSelection.instanceId,
+        providerInstanceId: nextThreadModelSelection.instanceId,
         occurredAt: now,
         payload: {
           ...withThreadModelSelection(
             projection.thread,
-            modelSelection,
-            autoRoute ? runId : undefined,
+            nextThreadModelSelection,
+            nextAutoRouteOwnerRunId,
           ),
           updatedAt: now,
         },

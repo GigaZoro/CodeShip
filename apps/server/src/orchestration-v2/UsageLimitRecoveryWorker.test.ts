@@ -307,6 +307,79 @@ describe("limitFailoverCommand", () => {
     assert.isNull(failover({ thread: { ...thread, ...overrides } }));
   });
 
+  it("moves a started Auto thread to another provider when all accounts of its provider are limited, while keeping pinned threads on their provider", () => {
+    const codexAccount = provider("codex", {
+      driver: ProviderDriverKind.make("codex"),
+      models: [
+        {
+          slug: "gpt-6.2-astra",
+          name: "GPT-6.2 Astra",
+          isCustom: false,
+          capabilities: {
+            optionDescriptors: [
+              {
+                id: "reasoningEffort",
+                label: "Reasoning effort",
+                type: "select",
+                options: [{ id: "xhigh", label: "Extra high" }],
+              },
+            ],
+          },
+        },
+      ],
+      usageLimits: {
+        checkedAt: "2026-10-29T11:59:00.000Z",
+        windows: [
+          { id: "weekly", kind: "weekly", label: "Weekly", usedPercent: 20, resetsAt: resetAt },
+        ],
+      },
+    });
+    const limitedProviders = [provider("claudeAgent"), codexAccount];
+    // Pinned thread does not cross providers.
+    assert.isNull(failover({ providers: limitedProviders }));
+    // Started Auto thread (via quotaAwareAuto) moves to Codex and keeps Auto enabled.
+    const autoMoved = failover({
+      providers: limitedProviders,
+      thread: {
+        ...thread,
+        modelSelection: { ...thread.modelSelection, quotaAwareAuto: true },
+      },
+    });
+    assert.deepEqual(autoMoved?.modelSelection, {
+      instanceId: ProviderInstanceId.make("codex"),
+      model: "gpt-6.2-astra",
+      options: [{ id: "reasoningEffort", value: "xhigh" }],
+      quotaAwareAuto: true,
+    });
+    // Legacy started Auto thread (via autoRouteOwnerRunId) also moves across providers.
+    const ownerMoved = failover({
+      providers: limitedProviders,
+      thread: {
+        ...thread,
+        autoRouteOwnerRunId: runId,
+      },
+    });
+    assert.deepEqual(ownerMoved?.modelSelection, {
+      instanceId: ProviderInstanceId.make("codex"),
+      model: "gpt-6.2-astra",
+      options: [{ id: "reasoningEffort", value: "xhigh" }],
+      quotaAwareAuto: true,
+    });
+    // Same-provider plan account still comes before crossing providers.
+    const sameProviderPlan = failover({
+      providers: [provider("claudeAgent"), provider("claude_first"), codexAccount],
+      thread: {
+        ...thread,
+        modelSelection: { ...thread.modelSelection, quotaAwareAuto: true },
+      },
+    });
+    assert.equal(
+      sameProviderPlan?.modelSelection?.instanceId,
+      ProviderInstanceId.make("claude_first"),
+    );
+    assert.isTrue(sameProviderPlan?.modelSelection?.quotaAwareAuto);
+  });
+
   it("restarts a held turn on the first account that can still run", () => {
     const command = failover({ thread: heldThread });
     assert.deepEqual(command?.dispatchMode, { type: "restart_active", targetRunId: runId });

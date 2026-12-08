@@ -454,18 +454,16 @@ export function autoModePick(input: AutoModeInput): ModelSelection {
   };
 }
 
-/** What turning Auto on for `selection` stores, or null once the thread has run. */
+/** What turning Auto on for `selection` stores, keeping the thread's current model as its anchor. */
 export function autoModeTarget(input: {
   readonly selection: ModelSelection;
-  readonly started: boolean;
-}): ModelSelection | null {
-  return input.started
-    ? null
-    : {
-        instanceId: input.selection.instanceId,
-        model: input.selection.model,
-        quotaAwareAuto: true,
-      };
+  readonly started?: boolean;
+}): ModelSelection {
+  return {
+    instanceId: input.selection.instanceId,
+    model: input.selection.model,
+    quotaAwareAuto: true,
+  };
 }
 
 /**
