@@ -1052,7 +1052,8 @@ export const make = Effect.gen(function* () {
   const statOption = (target: string) =>
     fileSystem.stat(target).pipe(Effect.asSome, Effect.orElseSucceed(Option.none));
 
-  const transcriptChunkReader = Effect.fn("AgentSessionScanner.transcriptChunkReader")(function* (
+  // Untraced: runs once per directory or transcript inside the scan's span.
+  const transcriptChunkReader = Effect.fnUntraced(function* (
     file: FileSystem.File,
     filePath: string,
   ) {
@@ -1079,7 +1080,8 @@ export const make = Effect.gen(function* () {
     });
   });
 
-  const directoryIdentity = Effect.fn("AgentSessionScanner.directoryIdentity")(function* (
+  // Untraced: runs once per directory or transcript inside the scan's span.
+  const directoryIdentity = Effect.fnUntraced(function* (
     target: string,
     knownStats?: FileSystem.File.Info,
   ) {
@@ -1095,9 +1097,8 @@ export const make = Effect.gen(function* () {
   });
 
   /** Stats a directory that may be offered as a project, or none when it is missing or excluded. */
-  const projectDirectoryStats = Effect.fn("AgentSessionScanner.projectDirectoryStats")(function* (
-    directory: string,
-  ) {
+  // Untraced: runs once per directory or transcript inside the scan's span.
+  const projectDirectoryStats = Effect.fnUntraced(function* (directory: string) {
     if (isExcludedProjectPath(directory)) return Option.none<FileSystem.File.Info>();
     const stats = yield* statOption(directory);
     if (Option.isNone(stats) || stats.value.type !== "Directory") return Option.none();
@@ -1297,7 +1298,8 @@ export const make = Effect.gen(function* () {
     },
   );
 
-  const readCwd = Effect.fn("AgentSessionScanner.readCwd")(function* (
+  // Untraced: runs once per directory or transcript inside the scan's span.
+  const readCwd = Effect.fnUntraced(function* (
     source: AgentSessionSource,
     transcript: TranscriptCandidate,
     budget: MetadataReadBudget,
@@ -2264,9 +2266,8 @@ export const make = Effect.gen(function* () {
       return path.isAbsolute(expanded) ? [path.resolve(expanded)] : [];
     });
     const directoryProjects = yield* resolveDirectoryProjects(candidateDirectories);
-    const belongsToRoot = Effect.fn("AgentSessionScanner.belongsToRoot")(function* (
-      resolved: string,
-    ) {
+    // Untraced: runs once per transcript.
+    const belongsToRoot = Effect.fnUntraced(function* (resolved: string) {
       if ((yield* directoryIdentity(resolved)) === rootIdentity) return true;
       if (!directoryProjects.has(resolved)) {
         const project = (yield* resolveDirectoryProjects([resolved])).get(resolved) ?? null;

@@ -58,6 +58,7 @@ import { compactLegacyIdsInJson } from "@t3tools/provider-core/server/compactId"
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as ServerConfig from "./config.ts";
+import { countSpans } from "./observability/spanCounts.testkit.ts";
 import * as SqlitePersistence from "./persistence/Sqlite.ts";
 import { observeWorkspaceStarts, withWorkspaceProcessStart } from "./workspace/workspaceLease.ts";
 import * as ParkedWork from "./orchestration-v2/ParkedWork.ts";
@@ -113,6 +114,8 @@ import {
 } from "./storageCleanup.ts";
 
 const NOW_MS = Date.parse("2026-06-10T12:00:00.000Z");
+// Above what one sweep repeats for its own steps, so only a span per row can reach it.
+const PER_ROW_PROBE = 200;
 const DAY_MS = 24 * 60 * 60 * 1_000;
 
 function at(offsetMs: number): DateTime.Utc {
@@ -3433,7 +3436,16 @@ it.effect.each(["private delegate", "background command", "foreign background co
       Effect.gen(function* () {
         yield* TestClock.setTime(NOW_MS);
         const sql = yield* SqlClient.SqlClient;
-        const fixture = yield* cleanupFixture(undefined, true, sql);
+        const spans = yield* countSpans;
+        const fixture = yield* cleanupFixture(undefined, true, sql).pipe(spans.trace);
+        for (let row = 0; row < PER_ROW_PROBE; row++) {
+          yield* sql`INSERT INTO command_runs
+            (task_id, thread_id, run_id, command, cwd, directory, status, exit_code, started_at, deadline_at, ended_at, delivered_at)
+            VALUES (${`unrelated-${row}`}, 'unrelated-thread', 'unrelated-run', 'echo hi',
+              ${NodePath.join(fixture.config.stateDir, `unrelated-${row}`)}, ${fixture.config.stateDir},
+              'exited', 0, ${DateTime.formatIso(at(0))}, ${DateTime.formatIso(at(DAY_MS))},
+              ${DateTime.formatIso(at(0))}, ${DateTime.formatIso(at(0))})`;
+        }
         fixture.disable();
         const child = kind === "private delegate";
         const foreign = kind === "foreign background command";
@@ -3613,12 +3625,14 @@ it.effect.each(["private delegate", "background command", "foreign background co
               NULL, 'app_owned', 'completed', ${reportedAt}, ${reportedAt},
               ${JSON.stringify({ result, command, completionDelivery: { state: "delivered", observedByRunId: null } })}, 'delivered')`;
         }
-        const entry = (yield* fixture.service.runNow).entries.find(
+        const entry = (yield* fixture.service.runNow.pipe(spans.trace)).entries.find(
           (row) => row.threadId === ownerId,
         );
         expect(entry?.outcome, entry?.reason).toBe("removed");
         expect(yield* fixture.fs.exists(file + ".released")).toBe(true);
         expect(yield* fixture.fs.exists(fixture.worktree)).toBe(false);
+        // A span per command row once filled the whole server trace ring.
+        expect(spans.repeated(PER_ROW_PROBE)).toEqual([]);
       }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
     ),
 );

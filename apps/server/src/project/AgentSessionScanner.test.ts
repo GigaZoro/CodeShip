@@ -28,6 +28,7 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerConfig from "../config.ts";
+import { countSpans } from "../observability/spanCounts.testkit.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ProviderSessionRuntime from "../persistence/ProviderSessionRuntime.ts";
@@ -428,6 +429,29 @@ const makeReportingReads = Effect.fn("AgentSessionScanner.test.makeReportingRead
 
 it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
   describe("scan", () => {
+    it.effect("records no span for each transcript or directory it reads", () =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const claudeHomePath = yield* makeTempDir("t3code-claude-home-");
+        const codexHomePath = yield* makeTempDir("t3code-codex-home-");
+        const transcripts = 30;
+        for (let index = 0; index < transcripts; index++) {
+          const workspace = yield* makeTempDir("t3code-workspace-");
+          yield* writeTranscript({
+            filePath: path.join(claudeHomePath, "projects", `-slug-${index}`, "a.jsonl"),
+            contents: claudeSessionLine(workspace),
+            mtimeMs: Date.parse("2026-01-01T00:00:00.000Z"),
+          });
+        }
+        const spans = yield* countSpans;
+
+        const result = yield* runScan({ claudeHomePath, codexHomePath }).pipe(spans.trace);
+
+        expect(result.candidates).toHaveLength(transcripts);
+        expect(spans.repeated(transcripts)).toEqual([]);
+      }),
+    );
+
     it.effect("reads Claude project cwds from transcripts, newest first", () =>
       Effect.gen(function* () {
         const path = yield* Path.Path;

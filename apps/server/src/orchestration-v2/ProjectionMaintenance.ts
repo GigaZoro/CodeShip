@@ -315,9 +315,6 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           SELECT
             event.sequence,
             CASE
-              WHEN event.application_event_version = 1 THEN 0
-              -- The legacy importer treats a thread without thread.created as not yet imported.
-              WHEN event.event_type = 'thread.created' THEN 0
               -- Codex usage history reads the selection a run attempt started with.
               WHEN event.event_type = 'run.updated'
                 AND json_extract(event.payload_json, '$.status') = 'running' THEN 0
@@ -330,8 +327,11 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
               ELSE 1
             END AS prunable
           FROM orchestration_events AS event
-          WHERE event.sequence > ${cursor}
+          WHERE event.application_event_version = 2
+            AND event.sequence > ${cursor}
             AND event.sequence <= ${throughSequence}
+            -- The legacy importer treats a thread without thread.created as not yet imported.
+            AND event.event_type <> 'thread.created'
           ORDER BY event.sequence ASC
           LIMIT ${PAGE_SIZE}
         `.pipe(NodeSqliteClient.readOnly, NodeSqliteClient.inBackground);

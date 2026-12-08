@@ -677,10 +677,8 @@ const make = Effect.gen(function* () {
       !path.isAbsolute(relative)
     );
   };
-  const usesReleasePath = Effect.fn("StorageCleanup.usesReleasePath")(function* (
-    root: string,
-    candidate: string,
-  ) {
+  // Untraced like the other per-row helpers: a span for each filled the server trace.
+  const usesReleasePath = Effect.fnUntraced(function* (root: string, candidate: string) {
     const cwd = path.resolve(candidate);
     if (pathKey(cwd) === pathKey(root) || inside(root, cwd)) return true;
     const real = yield* observedCheckoutPath(cwd);
@@ -1671,7 +1669,7 @@ const make = Effect.gen(function* () {
     activityFloor: string | null,
   ) {
     const overlapsByCwd = new Map<string, boolean>();
-    const overlaps = Effect.fn("StorageCleanup.commandOverlapsCheckout")(function* (cwd: string) {
+    const overlaps = Effect.fnUntraced(function* (cwd: string) {
       const prior = overlapsByCwd.get(cwd);
       if (prior !== undefined) return prior;
       const matches = yield* usesReleasePath(checkout, cwd);

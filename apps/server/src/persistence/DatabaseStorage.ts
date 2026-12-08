@@ -47,6 +47,13 @@ export const ServerRestart = Context.Reference<Effect.Effect<void> | null>(
   { defaultValue: () => null },
 );
 
+// Above this size, scanning every page via dbstat online takes minutes and pins the WAL;
+// `t3 doctor` still measures fragmentation offline.
+export const OnlineFragmentationScanMaxBytes = Context.Reference<number>(
+  "t3/persistence/DatabaseStorage/OnlineFragmentationScanMaxBytes",
+  { defaultValue: () => 512 * 1024 * 1024 },
+);
+
 const formatGiB = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(1)} GiB`;
 
 const make = Effect.gen(function* () {
@@ -58,6 +65,7 @@ const make = Effect.gen(function* () {
   const path = yield* Path.Path;
   const statusRef = yield* SubscriptionRef.make<DatabaseStorageStatus | null>(null);
   const restart = yield* ServerRestart;
+  const maxFragmentationScanBytes = yield* OnlineFragmentationScanMaxBytes;
   const reclaimFiles = DatabaseMaintenance.reclaimFiles(path, config.dbPath);
   let reclaimFailure = Option.getOrUndefined(
     yield* fs.readFileString(reclaimFiles.failure).pipe(Effect.option),
@@ -223,9 +231,9 @@ const make = Effect.gen(function* () {
       yield* Effect.sleep((Number(elapsed) / 1_000_000) * 9);
       sliceStarted = yield* Clock.monotonicTimeNanos;
     });
+    const result = yield* maintenance.pruneEventStore(betweenPages);
     yield* compactIdleHistory(betweenPages);
     yield* pruneToolOutput(betweenPages);
-    const result = yield* maintenance.pruneEventStore(betweenPages);
     const completedAt = yield* Clock.currentTimeMillis;
     yield* fs.writeFileString(compactedAtPath, String(completedAt)).pipe(Effect.ignore);
     if (
@@ -235,13 +243,16 @@ const make = Effect.gen(function* () {
     ) {
       yield* Effect.logInfo("Compacted orchestration history", result);
     }
-    fragmentedBytes = yield* readFragmentedBytes.pipe(NodeSqliteClient.readOnly);
-    const { pageSize } = yield* readLayout;
-    const pages = yield* sql<{ readonly page_count: number }>`PRAGMA page_count`;
+    const { databaseBytes, reclaimableBytes } = yield* readPages;
+    const fragmentationScanSkipped = databaseBytes > maxFragmentationScanBytes;
+    fragmentedBytes = fragmentationScanSkipped
+      ? 0
+      : yield* readFragmentedBytes.pipe(NodeSqliteClient.readOnly, NodeSqliteClient.inBackground);
     yield* Effect.logInfo("Database size", {
-      databaseBytes: (pages[0]?.page_count ?? 0) * pageSize,
-      reclaimableBytes: result.reclaimableBytes,
+      databaseBytes,
+      reclaimableBytes,
       fragmentedBytes,
+      ...(fragmentationScanSkipped ? { fragmentationScanSkipped: true } : {}),
     });
   }).pipe(
     Effect.catch((cause) =>

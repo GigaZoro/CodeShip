@@ -37,6 +37,12 @@ export interface SqliteClientConfig {
   readonly readerWorker?: boolean | undefined;
   /** Runs the writer and WAL checkpoints off the event loop. Ignored for in-memory databases. */
   readonly writerWorker?: boolean | undefined;
+  /** Uncheckpointed WAL frame cap that triggers an immediate passive checkpoint. */
+  readonly checkpointFrames?: number | undefined;
+  /** Minimum interval between background WAL checkpoints unless `checkpointFrames` is reached. */
+  readonly checkpointMinIntervalMs?: number | undefined;
+  /** Idle debounce before flushing remaining WAL frames once the minimum interval has elapsed. */
+  readonly checkpointIdleMs?: number | undefined;
   /**
    * Pre-populated SQLite image to deserialize into an in-memory database on open.
    * Ignored for file-backed databases.
@@ -702,12 +708,14 @@ const makeReader = Effect.fnUntraced(function* (filename: string, pool: { unavai
   );
 });
 
-// A checkpoint copies WAL pages into the database and syncs it. On the writer's thread every
-// write would wait for that sync, so a second connection checkpoints beside the writes.
-const CHECKPOINT_FRAMES = 1000;
-const CHECKPOINT_IDLE_MS = 100;
-// If checkpoints fall behind constant writes, the writer checkpoints itself, delaying writes only.
-const WRITER_BACKSTOP_FRAMES = 10_000;
+// A checkpoint copies WAL pages into the database and syncs it (F_FULLFSYNC on macOS).
+// Pace checkpoints by a minimum interval and bypass it only when the WAL hits its frame cap.
+const CHECKPOINT_FRAMES = 16_000;
+const CHECKPOINT_INTERVAL_FRAMES = 1_000;
+const CHECKPOINT_MIN_INTERVAL_MS = 30_000;
+const CHECKPOINT_IDLE_MS = 1_000;
+// Kept above CHECKPOINT_FRAMES so the background worker, not the writer, runs the full sync.
+const WRITER_BACKSTOP_FRAMES = 32_000;
 
 const checkpointWorkerSource = `
 const { parentPort, workerData } = require("node:worker_threads");
@@ -716,6 +724,7 @@ let db;
 let frames;
 let passive;
 let idle;
+let lastCheckpointAt = -Infinity;
 const check = (force) => {
   if (db === undefined) {
     db = new DatabaseSync(workerData.filename);
@@ -727,17 +736,28 @@ const check = (force) => {
   }
   const before = frames.get();
   let state = before;
-  if (state.log - state.checkpointed >= workerData.frames || (force && state.log > state.checkpointed)) {
+  const uncheckpointed = state.log - state.checkpointed;
+  const now = performance.now();
+  const intervalReady = now - lastCheckpointAt >= workerData.minIntervalMs;
+  const shouldRun =
+    uncheckpointed >= workerData.frames ||
+    (intervalReady &&
+      (uncheckpointed >= workerData.intervalFrames || (force && uncheckpointed > 0)));
+  let ran = false;
+  if (shouldRun) {
     passive.get();
+    ran = true;
+    lastCheckpointAt = performance.now();
     state = frames.get();
   }
   // The WAL restarts only once every frame is checkpointed, so catch up when writes pause.
   // A reader pinning the WAL stops progress; the next write retries instead of a timer loop.
-  const progressed = !force || state.checkpointed > before.checkpointed;
+  const progressed = !ran || state.checkpointed > before.checkpointed;
   if (state.log > state.checkpointed && progressed) {
-    idle = setTimeout(() => run(true), workerData.idleMs);
+    const waitForInterval = Math.max(0, workerData.minIntervalMs - (performance.now() - lastCheckpointAt));
+    idle = setTimeout(() => run(true), Math.max(workerData.idleMs, waitForInterval));
   }
-  parentPort.postMessage({ type: "checked", log: state.log, checkpointed: state.checkpointed });
+  parentPort.postMessage({ type: "checked", log: state.log, checkpointed: state.checkpointed, ran });
 };
 const run = (force) => {
   clearTimeout(idle);
@@ -760,7 +780,15 @@ const sqliteVersion = () => {
 };
 
 // Returns the writer's per-statement notification, or undefined when the writer checkpoints alone.
-const startCheckpointWorker = Effect.fnUntraced(function* (filename: string) {
+const startCheckpointWorker = Effect.fnUntraced(function* (
+  filename: string,
+  options: {
+    readonly frames: number;
+    readonly intervalFrames: number;
+    readonly minIntervalMs: number;
+    readonly idleMs: number;
+  },
+) {
   const warn = (reason: string) =>
     Effect.logWarning("SQLite checkpoint worker unavailable; the writer checkpoints its own WAL", {
       reason,
@@ -776,7 +804,13 @@ const startCheckpointWorker = Effect.fnUntraced(function* (filename: string) {
     () =>
       new NodeWorkerThreads.Worker(checkpointWorkerSource, {
         eval: true,
-        workerData: { filename, frames: CHECKPOINT_FRAMES, idleMs: CHECKPOINT_IDLE_MS },
+        workerData: {
+          filename,
+          frames: options.frames,
+          intervalFrames: options.intervalFrames,
+          minIntervalMs: options.minIntervalMs,
+          idleMs: options.idleMs,
+        },
       }),
   );
   if (Result.isFailure(started)) {
@@ -1016,10 +1050,19 @@ const make = Effect.fn("makeWithDatabase")(function* (
   const opened = yield* writerConnection;
   // Started after the writer, so it stops first and the writer's close can checkpoint.
   if (writerWorker && options.readonly !== true) {
-    checkpointAfterWrite = yield* startCheckpointWorker(options.filename);
+    const positiveInt = (value: number | undefined, fallback: number, min: number) =>
+      value !== undefined && Number.isFinite(value) ? Math.max(min, Math.trunc(value)) : fallback;
+    const checkpointFrames = positiveInt(options.checkpointFrames, CHECKPOINT_FRAMES, 1);
+    checkpointAfterWrite = yield* startCheckpointWorker(options.filename, {
+      frames: checkpointFrames,
+      intervalFrames: Math.min(CHECKPOINT_INTERVAL_FRAMES, checkpointFrames),
+      minIntervalMs: positiveInt(options.checkpointMinIntervalMs, CHECKPOINT_MIN_INTERVAL_MS, 0),
+      idleMs: positiveInt(options.checkpointIdleMs, CHECKPOINT_IDLE_MS, 1),
+    });
     if (checkpointAfterWrite !== undefined) {
+      const backstopFrames = Math.max(WRITER_BACKSTOP_FRAMES, checkpointFrames * 2);
       yield* opened.executeUnprepared(
-        `PRAGMA wal_autocheckpoint = ${WRITER_BACKSTOP_FRAMES}`,
+        `PRAGMA wal_autocheckpoint = ${backstopFrames}`,
         [],
         undefined,
       );

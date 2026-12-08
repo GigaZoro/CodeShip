@@ -12,4 +12,4 @@ export const readFragmentedBytes = Effect.gen(function* () {
     readonly unused: number;
   }>`SELECT COALESCE(SUM(unused), 0) AS unused FROM dbstat`;
   return rows[0]?.unused ?? 0;
-});
+}).pipe(Effect.withSpan("DatabaseStorage.readFragmentedBytes"));

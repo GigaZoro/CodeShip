@@ -274,9 +274,9 @@ const make = Effect.gen(function* () {
         yield* lockExclusively(databasePath);
         const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
         yield* onStep("prune-events");
+        const store = yield* maintenance.pruneEventStore();
         const history = yield* ProjectionMaintenance.compactIdleThreadHistory();
         yield* ProjectionMaintenance.pruneToolOutputAfterDays(toolOutputAfterDays);
-        const store = yield* maintenance.pruneEventStore();
         const summary = {
           ...store,
           deletedEventCount: store.deletedEventCount + history.deletedEventCount,

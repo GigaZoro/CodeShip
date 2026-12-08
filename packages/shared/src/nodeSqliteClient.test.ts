@@ -1102,7 +1102,17 @@ it.effect.each([0, 38])(
         yield* sql`DELETE FROM blobs WHERE rowid = 2`;
         assert.isAtMost(yield* walSize, limit);
         assert.deepEqual(yield* sql`SELECT COUNT(*) FROM blobs`.values, [[63]]);
-      }).pipe(Effect.provide(SqliteClient.layer({ filename, writerWorker: true })));
+      }).pipe(
+        Effect.provide(
+          SqliteClient.layer({
+            filename,
+            writerWorker: true,
+            checkpointFrames: 1_000,
+            checkpointMinIntervalMs: 0,
+            checkpointIdleMs: 100,
+          }),
+        ),
+      );
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
@@ -1263,4 +1273,110 @@ it.effect("closes the database handle when deserialize fails or onDatabaseOpen t
     }
     assert.equal(closeSpy.mock.calls.length, 1);
   }),
+);
+
+it.effect("raises the writer autocheckpoint backstop above the paced checkpoint frame cap", () =>
+  Effect.gen(function* () {
+    const { filename } = yield* makeTempDatabase;
+    yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<{ readonly wal_autocheckpoint: number }>`PRAGMA wal_autocheckpoint`;
+      assert.isAtLeast(rows[0]?.wal_autocheckpoint ?? 0, 32_000);
+    }).pipe(Effect.provide(SqliteClient.layer({ filename, writerWorker: true })));
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("paces WAL checkpoints by minimum interval while still honoring the frame cap", () =>
+  Effect.gen(function* () {
+    const { filename } = yield* makeTempDatabase;
+    yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`CREATE TABLE blobs(data BLOB NOT NULL)`;
+      const checkpointer = checkpointWorkers.at(-1)!;
+      const nextCheck = (
+        predicate: (message: {
+          readonly type?: unknown;
+          readonly log?: unknown;
+          readonly checkpointed?: unknown;
+          readonly ran?: unknown;
+        }) => boolean,
+      ) =>
+        Effect.callback<{
+          readonly log: number;
+          readonly checkpointed: number;
+          readonly ran: boolean;
+        }>((resume) => {
+          const onMessage = (message: {
+            readonly type?: unknown;
+            readonly log?: unknown;
+            readonly checkpointed?: unknown;
+            readonly ran?: unknown;
+          }) => {
+            if (message?.type !== "checked" || !predicate(message)) return;
+            resume(
+              Effect.succeed({
+                log: Number(message.log),
+                checkpointed: Number(message.checkpointed),
+                ran: Boolean(message.ran),
+              }),
+            );
+          };
+          checkpointer.on("message", onMessage);
+          checkpointer.ref();
+          return Effect.sync(() => {
+            checkpointer.off("message", onMessage);
+            checkpointer.unref();
+          });
+        });
+
+      // Burst 1: once writes pause for idleMs, the first checkpoint runs and clears the WAL.
+      const [first] = yield* Effect.all(
+        [
+          nextCheck((message) => message.ran === true),
+          sql`UPDATE counters SET value = 1 WHERE id = 1`,
+        ],
+        { concurrency: 2 },
+      );
+      assert.equal(first.log, first.checkpointed);
+
+      // Burst 2: inside minIntervalMs and below the frame cap, the worker skips checkpointing.
+      const [paced] = yield* Effect.all(
+        [
+          nextCheck((message) => typeof message.log === "number" && message.log > 0),
+          sql`UPDATE counters SET value = 2 WHERE id = 1`,
+        ],
+        { concurrency: 2 },
+      );
+      assert.isFalse(paced.ran);
+      assert.isAbove(paced.log, paced.checkpointed);
+
+      // Burst 3: exceeding the frame cap bypasses minIntervalMs so WAL growth stays bounded.
+      const chunk = new Uint8Array(64 * 1024).fill(3);
+      const [capped] = yield* Effect.all(
+        [
+          nextCheck((message) => message.ran === true),
+          Effect.forEach(
+            Array.from({ length: 12 }),
+            () => sql`INSERT INTO blobs VALUES (${chunk})`,
+            {
+              discard: true,
+            },
+          ),
+        ],
+        { concurrency: 2 },
+      );
+      assert.isTrue(capped.ran);
+      assert.isAbove(capped.checkpointed, 0);
+    }).pipe(
+      Effect.provide(
+        SqliteClient.layer({
+          filename,
+          writerWorker: true,
+          checkpointFrames: 64,
+          checkpointMinIntervalMs: 60_000,
+          checkpointIdleMs: 1,
+        }),
+      ),
+    );
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

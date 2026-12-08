@@ -11,6 +11,8 @@ import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
 import * as TestClock from "effect/testing/TestClock";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Statement from "effect/sql/Statement";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 
 import * as ServerConfig from "../config.ts";
 import * as ProjectionMaintenance from "../orchestration-v2/ProjectionMaintenance.ts";
@@ -353,4 +355,114 @@ it.effect(
         ),
       ),
     ),
+);
+
+it.effect(
+  "runs event-store pruning before per-thread passes and traces background dbstat reads",
+  () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(startupTime);
+      const fs = yield* FileSystem.FileSystem;
+      const order: Array<string> = [];
+      const dbstatInBackground: Array<boolean> = [];
+      const spans: Array<string> = [];
+      const statusPublished = yield* Deferred.make<void>();
+      const tracer = Tracer.make({
+        span(options) {
+          spans.push(options.name);
+          return new Tracer.NativeSpan(options);
+        },
+      });
+      const observeDbstat: Statement.Transformer = (statement, _sql, fiber) => {
+        const [query] = statement.compile();
+        if (query.includes("FROM dbstat")) {
+          dbstatInBackground.push(fiber.getRef(NodeSqliteClient.Background));
+        }
+        return Effect.succeed(statement);
+      };
+      const timestampWritten = yield* Deferred.make<void>();
+      const layer = DatabaseStorage.layer.pipe(
+        Layer.provide(
+          Layer.succeed(ProjectionMaintenance.ProjectionMaintenanceV2, {
+            pruneEventStore: () =>
+              Effect.sync(() => {
+                order.push("pruneEventStore");
+                return emptyCompaction;
+              }),
+            compactColdThreadHistory: () =>
+              Effect.sync(() => {
+                order.push("compactColdThreadHistory");
+                return { threadCount: 0, deletedEventCount: 0 };
+              }),
+            pruneColdThreadToolOutput: () =>
+              Effect.sync(() => {
+                order.push("pruneColdThreadToolOutput");
+                return emptyRetention;
+              }),
+            purgeDeletedThread: () => Effect.succeed(0),
+          }),
+        ),
+        Layer.provide(ServerSettings.layerTest()),
+        Layer.provide(Sqlite.layerMemory),
+      );
+      yield* Effect.gen(function* () {
+        const storage = yield* DatabaseStorage.DatabaseStorage;
+        yield* TestClock.adjust(minute);
+        yield* Deferred.await(timestampWritten);
+        yield* storage.status.pipe(
+          Stream.filter((status) => status !== null),
+          Stream.runHead,
+          Effect.andThen(Deferred.succeed(statusPublished, undefined)),
+        );
+        yield* Deferred.await(statusPublished);
+      }).pipe(
+        Effect.provide(layer),
+        Effect.provideService(Statement.CurrentTransformer, observeDbstat),
+        Effect.withTracer(tracer),
+        Effect.withTracerEnabled(true),
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fs,
+          writeFileString: (file, content, options) =>
+            fs
+              .writeFileString(file, content, options)
+              .pipe(Effect.ensuring(Deferred.succeed(timestampWritten, undefined))),
+        }),
+      );
+
+      assert.deepEqual(order, [
+        "pruneEventStore",
+        "compactColdThreadHistory",
+        "pruneColdThreadToolOutput",
+      ]);
+      assert.deepEqual(dbstatInBackground, [true]);
+      assert.include(spans, "DatabaseStorage.readFragmentedBytes");
+
+      // Above the online scan cap, compaction skips the full-file dbstat scan.
+      const path = yield* Path.Path;
+      const config = yield* ServerConfig.ServerConfig;
+      yield* fs.remove(path.join(path.dirname(config.dbPath), "compacted-at-v2"), { force: true });
+      dbstatInBackground.length = 0;
+      spans.length = 0;
+      const skippedTimestampWritten = yield* Deferred.make<void>();
+      yield* Effect.gen(function* () {
+        yield* DatabaseStorage.DatabaseStorage;
+        yield* TestClock.adjust(minute);
+        yield* Deferred.await(skippedTimestampWritten);
+      }).pipe(
+        Effect.provide(layer),
+        Effect.provideService(DatabaseStorage.OnlineFragmentationScanMaxBytes, 1),
+        Effect.provideService(Statement.CurrentTransformer, observeDbstat),
+        Effect.withTracer(tracer),
+        Effect.withTracerEnabled(true),
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fs,
+          writeFileString: (file, content, options) =>
+            fs
+              .writeFileString(file, content, options)
+              .pipe(Effect.ensuring(Deferred.succeed(skippedTimestampWritten, undefined))),
+        }),
+      );
+      assert.deepEqual(dbstatInBackground, []);
+      assert.notInclude(spans, "DatabaseStorage.readFragmentedBytes");
+    }).pipe(Effect.provide(testConfig.pipe(Layer.provideMerge(NodeServices.layer)))),
 );

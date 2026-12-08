@@ -692,3 +692,42 @@ it.effect("an interrupted purge leaves a stream that still decodes", () =>
     assert.equal(Array.from(stream).at(-1)?.event.type, "thread.deleted");
   }).pipe(Effect.provide(layerTest)),
 );
+
+it.effect(
+  "skips permanently kept thread.created rows without paging empty slices during event pruning",
+  () =>
+    Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+      const now = yield* DateTime.now;
+      const createdEvents: Array<OrchestrationV2DomainEvent> = [];
+      for (let index = 0; index < 120; index++) {
+        const threadId = ThreadId.make(`thread:prune-skip-${index}`);
+        createdEvents.push({
+          ...threadCreated(makeThread(threadId, now), now),
+          id: EventId.make(`event:prune-skip:created:${index}`),
+        });
+      }
+      yield* sink.write({ events: createdEvents });
+      const activeThreadId = ThreadId.make("thread:prune-skip-0");
+      yield* sink.write({
+        events: [
+          itemEvent(activeThreadId, now, itemSpecs[0], 0, "event:prune-skip:item:0"),
+          itemEvent(activeThreadId, now, itemSpecs[0], 1, "event:prune-skip:item:1"),
+        ],
+      });
+      yield* maintenance.pruneEventStore();
+      yield* TestClock.adjust("1 day");
+
+      let prunePagePauses = 0;
+      const result = yield* maintenance.pruneEventStore(
+        Effect.sync(() => {
+          prunePagePauses += 1;
+        }),
+      );
+      assert.equal(result.deletedEventCount, 1);
+      // 1 reference-scan window + 1 kept-heads pause + 1 pruneEvents page + 2 legacy-prune empty pages = 5.
+      // Without filtering thread.created out of the pruneEvents scan, 120 kept rows add 2+ extra pages.
+      assert.isAtMost(prunePagePauses, 5);
+    }).pipe(Effect.provide(layerTest)),
+);
