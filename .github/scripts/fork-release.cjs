@@ -28,6 +28,23 @@ const MACOS_RUNNERS = ["macos-26", "macos-15"];
 const MACOS_ALERT_THRESHOLD = 3;
 const RELEASE_TAG = /^v[0-9]+\.[0-9]+\.[0-9]+$/;
 const macosTitle = (tag) => `Release (fork) macOS ${tag}`;
+const MACOS_STAGES = {
+  "Desktop macOS arm64 / Sign macOS arm64": {
+    startStage: "sign",
+    uploadStep: "Upload staged build output",
+    preflightUploadStep: "Upload staged macOS build",
+    artifacts: ["desktop-stage-mac-arm64"],
+  },
+  "Desktop macOS arm64 / Verify": {
+    startStage: "verify",
+    uploadStep: "Upload build artifacts",
+    preflightUploadStep: "Upload signed macOS build",
+    artifacts: ["desktop-mac-arm64"],
+  },
+};
+const MACOS_STAGE_ARTIFACTS = Object.fromEntries(
+  Object.entries(MACOS_STAGES).map(([jobName, { artifacts }]) => [jobName, artifacts]),
+);
 
 /**
  * The public T3 Connect identifiers that development builds read, as
@@ -223,6 +240,16 @@ function readPreflightLog(repository, job) {
 function copiedPublishersBundle(preflight, publisher, repository, readLog) {
   const passed = (name) =>
     preflight.steps.some((step) => step.name === name && step.conclusion === "success");
+  if (
+    passed("Upload staged macOS build") &&
+    passed(`Download staged macOS build for publisher ${publisher}`)
+  )
+    return true;
+  if (
+    passed("Upload signed macOS build") &&
+    passed(`Download signed macOS build for publisher ${publisher}`)
+  )
+    return true;
   if (!passed("Upload JS bundle")) return false;
   if (passed(`Download JS bundle from publisher ${publisher}`)) return true;
 
@@ -286,32 +313,155 @@ function macosRunnerFailure(jobs) {
   return runner && `${runner}: no hosted runner was acquired`;
 }
 
+function failedOnRunner(job) {
+  return job.conclusion === "failure" && (Boolean(job.runner_id) || (job.steps ?? []).length > 0);
+}
+
+function supportsStageResume(preflight) {
+  return Boolean(
+    preflight?.steps?.some(
+      (step) => step.name === "Select build stage" && step.conclusion === "success",
+    ),
+  );
+}
+
 function reusableMacosStage(jobs, missed, history = jobs) {
   if (!macosRunnerLabel(missed) || !gotNoRunner([missed])) return undefined;
-  const stages = {
-    "Desktop macOS arm64 / Sign macOS arm64": [
-      "Upload staged build output",
-      ["desktop-stage-mac-arm64"],
-    ],
-    "Desktop macOS arm64 / Verify": [
-      "Upload build artifacts",
-      ["desktop-mac-arm64", "verify-unpacked-mac-arm64", "verify-scripts-mac-arm64"],
-    ],
-  };
-  const stage = stages[missed.name];
+  const stage = MACOS_STAGES[missed.name];
   if (!stage) return undefined;
-  const [upload, artifacts] = stage;
   const uploaded = jobs.find(
     (job) =>
       job.conclusion === "success" &&
-      job.steps?.some((step) => step.name === upload && step.conclusion === "success"),
+      job.steps?.some(
+        (step) =>
+          (step.name === stage.uploadStep || step.name === stage.preflightUploadStep) &&
+          step.conclusion === "success",
+      ),
   );
   if (!uploaded) return undefined;
+  // GitHub assigns new higher job IDs to carried-forward jobs on reruns, so comparing against
+  // uploaded.id breaks on attempt >= 2. A downstream job only queues after its upstream passes.
   const alreadyRetried = history.some(
-    (job) =>
-      job.name === missed.name && job.id > uploaded.id && job.id < missed.id && gotNoRunner([job]),
+    (job) => job.name === missed.name && job.id < missed.id && gotNoRunner([job]),
   );
-  return alreadyRetried ? undefined : artifacts;
+  return alreadyRetried ? undefined : stage.artifacts;
+}
+
+/**
+ * Picks the furthest verified macOS build stage (`verify`, `sign`, or `build`) that a fresh
+ * dispatch for `(tag, sha)` can resume from without discarding completed work when switching
+ * hosted runner images.
+ */
+function macosStagePlan(tag, sha, options) {
+  const {
+    repository,
+    defaultBranch,
+    api = githubApi,
+    now = Date.now(),
+    readLog = readPreflightLog,
+    currentRunId,
+  } = options;
+  const publisher = macosPublisherRun(tag, sha, { repository, defaultBranch, api });
+  const repo = `repos/${repository}`;
+  const title = macosTitle(tag);
+  const completedRuns = listPages(
+    api,
+    `${repo}/actions/workflows/${MACOS_WORKFLOW}/runs?event=workflow_dispatch&head_sha=${sha}`,
+    "workflow_runs",
+  )
+    .filter(
+      (r) =>
+        r.repository?.full_name === repository &&
+        r.head_repository?.full_name === repository &&
+        r.event === "workflow_dispatch" &&
+        r.head_branch === tag &&
+        r.head_sha === sha &&
+        r.display_title === title &&
+        r.status === "completed" &&
+        String(r.id) !== String(currentRunId),
+    )
+    .sort((a, b) => b.id - a.id);
+
+  let verifyDisqualified = false;
+  let signDisqualified = false;
+  let signCandidate;
+
+  for (const run of completedRuns) {
+    const jobs = listPages(api, `${repo}/actions/runs/${run.id}/jobs?filter=all`, "jobs");
+    const latest = new Map();
+    for (const job of jobs) {
+      if (!latest.has(job.name) || latest.get(job.name).id < job.id) latest.set(job.name, job);
+      if (job.name === "Desktop macOS arm64 / Verify" && failedOnRunner(job)) {
+        verifyDisqualified = true;
+      }
+      if (job.name === "Desktop macOS arm64 / Sign macOS arm64" && failedOnRunner(job)) {
+        signDisqualified = true;
+      }
+    }
+    const preflight = latest.get("Preflight");
+    if (preflight?.conclusion !== "success") continue;
+    const latestJobs = [...latest.values()];
+    const hasUpload = (stage) =>
+      latestJobs.some(
+        (job) =>
+          job.conclusion === "success" &&
+          job.steps?.some(
+            (step) =>
+              (step.name === stage.uploadStep || step.name === stage.preflightUploadStep) &&
+              step.conclusion === "success",
+          ),
+      );
+    let verified;
+    const isVerified = () => {
+      verified ??= copiedPublishersBundle(preflight, publisher, repository, readLog);
+      return verified;
+    };
+
+    const verifyStage = MACOS_STAGES["Desktop macOS arm64 / Verify"];
+    if (
+      !verifyDisqualified &&
+      hasUpload(verifyStage) &&
+      verifyStage.artifacts.every((name) => availableArtifact(repo, run.id, name, api, now)) &&
+      isVerified()
+    ) {
+      return {
+        startStage: verifyStage.startStage,
+        publisher,
+        sourceRun: run.id,
+        artifact: verifyStage.artifacts[0],
+      };
+    }
+
+    const signStage = MACOS_STAGES["Desktop macOS arm64 / Sign macOS arm64"];
+    if (
+      !signDisqualified &&
+      !signCandidate &&
+      hasUpload(signStage) &&
+      signStage.artifacts.every((name) => availableArtifact(repo, run.id, name, api, now)) &&
+      isVerified()
+    ) {
+      signCandidate = {
+        startStage: signStage.startStage,
+        publisher,
+        sourceRun: run.id,
+        artifact: signStage.artifacts[0],
+      };
+      if (verifyDisqualified) break;
+    }
+  }
+
+  if (signCandidate) return signCandidate;
+  if (!availableArtifact(repo, publisher, "js-bundle", api, now)) {
+    throw new Error(
+      `Publisher ${publisher} for ${tag} has no unique available js-bundle artifact.`,
+    );
+  }
+  return {
+    startStage: "build",
+    publisher,
+    sourceRun: publisher,
+    artifact: "js-bundle",
+  };
 }
 
 function macosAttemptJobs(repository, id, attempt, api) {
@@ -424,6 +574,7 @@ function recoverMacosRun(tag, sha, options) {
   if (attempts >= MACOS_MAX_ATTEMPTS)
     throw new Error(`${tag} reached its ${MACOS_MAX_ATTEMPTS}-attempt limit across macOS runs.`);
   let alternateRunner;
+  let canResumeOnAlternate = false;
   if (current) {
     const currentJobs =
       options.currentJobs ?? macosAttemptJobs(repository, current.id, current.run_attempt, api);
@@ -434,11 +585,25 @@ function recoverMacosRun(tag, sha, options) {
     );
     if (cancelledOnRunner) return { action: "wait" };
     alternateRunner = alternateMacosRunner(currentJobs);
+    const currentPreflight = currentJobs.find((job) => job.name === "Preflight");
     const missed = currentJobs.find((job) => macosRunnerLabel(job) && gotNoRunner([job]));
-    const reusableStage = missed && reusableMacosStage(currentJobs, missed);
-    // The active run cannot rerun itself. Hand recovery off before this job exits.
-    if (reusableStage?.every((name) => availableArtifact(repo, current.id, name, api, now))) {
-      return { action: "handoff", id: current.id };
+    if (missed && MACOS_STAGES[missed.name]) {
+      if (supportsStageResume(currentPreflight)) {
+        const reusableStage = reusableMacosStage(currentJobs, missed, currentJobs);
+        canResumeOnAlternate = Boolean(
+          reusableStage?.every((name) => availableArtifact(repo, current.id, name, api, now)),
+        );
+      } else {
+        const history =
+          current.run_attempt > 1
+            ? listPages(api, `${repo}/actions/runs/${current.id}/jobs?filter=all`, "jobs")
+            : currentJobs;
+        const reusableStage = reusableMacosStage(currentJobs, missed, history);
+        // The active run cannot rerun itself. Hand recovery off before this job exits.
+        if (reusableStage?.every((name) => availableArtifact(repo, current.id, name, api, now))) {
+          return { action: "handoff", id: current.id };
+        }
+      }
     }
     if (attempts >= MACOS_IMMEDIATE_ATTEMPTS && !alternateRunner && !gotNoRunner(currentJobs)) {
       return { action: "wait" };
@@ -467,12 +632,24 @@ function recoverMacosRun(tag, sha, options) {
     );
     if (!failed.length) continue;
     if (!current && run === others[0] && failed.length === 1) {
-      const reusableStage = reusableMacosStage([...latest.values()], failed[0], jobs);
-      if (
-        reusableStage?.every((name) => availableArtifact(repo, run.id, name, api, now)) &&
-        copiedPublishersBundle(preflight, publisher, repository, readLog)
-      ) {
-        return { action: "rerun", id: run.id };
+      if (supportsStageResume(preflight)) {
+        const reusableStage = reusableMacosStage([...latest.values()], failed[0], [
+          ...latest.values(),
+        ]);
+        if (
+          reusableStage?.every((name) => availableArtifact(repo, run.id, name, api, now)) &&
+          copiedPublishersBundle(preflight, publisher, repository, readLog)
+        ) {
+          canResumeOnAlternate = true;
+        }
+      } else {
+        const reusableStage = reusableMacosStage([...latest.values()], failed[0], jobs);
+        if (
+          reusableStage?.every((name) => availableArtifact(repo, run.id, name, api, now)) &&
+          copiedPublishersBundle(preflight, publisher, repository, readLog)
+        ) {
+          return { action: "rerun", id: run.id };
+        }
       }
     }
     // Older tags cannot accept the runner input. This step identifies the preflight that supports it.
@@ -486,20 +663,28 @@ function recoverMacosRun(tag, sha, options) {
     )
       alternateRunner = alternateMacosRunner(failed);
     if (failed.length === 1 && failed[0].name === "Attach to the release") {
-      const signedBuild = [...latest.values()].some(
-        (job) =>
-          job.conclusion === "success" &&
-          job.steps?.some(
-            (step) => step.name === "Upload build artifacts" && step.conclusion === "success",
-          ),
-      );
+      const signedBuild =
+        [...latest.values()].some(
+          (job) =>
+            job.conclusion === "success" &&
+            job.steps?.some(
+              (step) => step.name === "Upload build artifacts" && step.conclusion === "success",
+            ),
+        ) ||
+        (preflight.steps?.some(
+          (step) => step.name === "Upload signed macOS build" && step.conclusion === "success",
+        ) &&
+          latest.get("Desktop macOS arm64 / Verify")?.conclusion === "success");
       if (signedBuild && canReuse(run.id, "desktop-mac-arm64", preflight))
         return { action: "rerun", id: run.id };
     } else {
       packagingRuns.push({ id: run.id, preflight });
     }
   }
-  if (alternateRunner && availableArtifact(repo, publisher, "js-bundle", api, now)) {
+  if (
+    alternateRunner &&
+    (canResumeOnAlternate || availableArtifact(repo, publisher, "js-bundle", api, now))
+  ) {
     return { action: "dispatch", id: publisher, runner: alternateRunner };
   }
   // Rerun packaging only after every candidate for attaching an existing signed build has been checked.
@@ -614,6 +799,17 @@ function main(argv) {
     process.stdout.write(`${run}\n`);
     return;
   }
+  if (command === "macos-stage" && args.length === 2) {
+    const plan = macosStagePlan(args[0], args[1], {
+      repository: process.env.GITHUB_REPOSITORY,
+      defaultBranch: process.env.DEFAULT_BRANCH,
+      currentRunId: process.env.RUN_ID || undefined,
+    });
+    process.stdout.write(
+      `run_id=${plan.publisher}\nstart_stage=${plan.startStage}\nsource_run=${plan.sourceRun}\nartifact=${plan.artifact}\n`,
+    );
+    return;
+  }
   if (command === "macos-runner" && args.length === 1) {
     const repository = process.env.GITHUB_REPOSITORY;
     if (!repository) throw new Error("GITHUB_REPOSITORY is required.");
@@ -663,7 +859,7 @@ function main(argv) {
     return;
   }
   throw new Error(
-    "Usage: fork-release.cjs public-config [.env.example] | carry-macos-feed <tag> <latest-mac.yml> | macos-bundle <tag> <sha> | macos-runner <runner> | recover-macos | alert-macos-failures",
+    "Usage: fork-release.cjs public-config [.env.example] | carry-macos-feed <tag> <latest-mac.yml> | macos-bundle <tag> <sha> | macos-stage <tag> <sha> | macos-runner <runner> | recover-macos | alert-macos-failures",
   );
 }
 
@@ -677,11 +873,13 @@ if (require.main === module) {
 }
 
 module.exports = {
+  MACOS_STAGE_ARTIFACTS,
   carryMacosFeed,
   macosBundleRun,
   macosFailureStreak,
   macosRecoveryCommand,
   macosRunnerFailure,
+  macosStagePlan,
   selectMacosRunner,
   publicConfig,
   recoverLatestMacos,

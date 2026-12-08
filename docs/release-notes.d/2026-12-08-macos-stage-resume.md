@@ -1,0 +1,3 @@
+## 2026-12-08 — macOS fork releases resume completed stages across hosted runner images
+
+- Maintainers: when a macOS `Sign` or `Verify` job misses its hosted runner, **Release (fork) macOS** now switches to the alternate ARM64 image (`macos-26` or `macos-15`) and resumes from the verified `desktop-stage-mac-arm64` or `desktop-mac-arm64` artifact while keeping `Build`, `Sign`, and `Verify` isolated in separate jobs. Also fixed legacy `Verify` recovery requiring unused `verify-unpacked`/`verify-scripts` artifacts and fixed rerun attempt detection when GitHub re-mints higher job IDs for carried-forward upstream jobs.

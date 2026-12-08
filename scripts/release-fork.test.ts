@@ -8,7 +8,11 @@ import { ElectronHttpExecutor } from "electron-updater/out/electronHttpExecutor.
 import { GitHubProvider } from "electron-updater/out/providers/GitHubProvider.js";
 import { describe, expect, it } from "vite-plus/test";
 
-import { carryMacosFeed, publicConfig } from "../.github/scripts/fork-release.cjs";
+import {
+  carryMacosFeed,
+  MACOS_STAGE_ARTIFACTS,
+  publicConfig,
+} from "../.github/scripts/fork-release.cjs";
 
 const Steps = Schema.Array(
   Schema.Struct({
@@ -299,7 +303,76 @@ describe("fork release", () => {
     expect(preflight).toContain(
       "name: Download JS bundle from publisher ${{ steps.bundle.outputs.run_id }}",
     );
+    expect(preflight).toContain('fork-release.cjs macos-stage "$TAG" "$SHA"');
+    expect(preflight).toContain(
+      "name: Download staged macOS build for publisher ${{ steps.bundle.outputs.run_id }}",
+    );
+    expect(preflight).toContain(
+      "name: Download signed macOS build for publisher ${{ steps.bundle.outputs.run_id }}",
+    );
+    expect(readWorkflow("release-fork-macos.yml").jobs.desktop_mac_arm64?.with?.start_stage).toBe(
+      "${{ needs.preflight.outputs.start_stage }}",
+    );
     expect(workflowSource("release-fork-macos.yml")).toMatch(/^run-name:.*github\.ref_type/m);
+  });
+
+  it("matches fork-release macOS stage artifacts against what release-desktop.yml uploads and downloads", () => {
+    const macInputs = readWorkflow("release-fork-macos.yml").jobs.desktop_mac_arm64!.with!;
+    const desktop = readWorkflow("release-desktop.yml");
+    const evaluateDesktopCondition = (condition: string | undefined): boolean => {
+      if (!condition) return true;
+      const normalized = condition.replaceAll(/\s+/g, " ").trim();
+      const vars: Record<string, boolean | string> = {
+        "inputs.launch_check": Boolean(macInputs.launch_check),
+        "inputs.cli_archive": Boolean(macInputs.cli_archive),
+        "inputs.verify_runner": String(macInputs.verify_runner ?? ""),
+        "inputs.platform": String(macInputs.platform ?? ""),
+      };
+      if (normalized === "inputs.launch_check") return Boolean(vars["inputs.launch_check"]);
+      if (normalized === "inputs.cli_archive") return Boolean(vars["inputs.cli_archive"]);
+      if (normalized === "inputs.verify_runner != ''") return vars["inputs.verify_runner"] !== "";
+      if (normalized === "inputs.verify_runner != '' || inputs.cli_archive") {
+        return vars["inputs.verify_runner"] !== "" || Boolean(vars["inputs.cli_archive"]);
+      }
+      if (normalized === "inputs.cli_archive && inputs.platform == 'linux'") {
+        return Boolean(vars["inputs.cli_archive"]) && vars["inputs.platform"] === "linux";
+      }
+      if (
+        normalized ===
+        "inputs.cli_archive && inputs.platform != 'linux' && inputs.platform != 'mac'"
+      ) {
+        return (
+          Boolean(vars["inputs.cli_archive"]) &&
+          vars["inputs.platform"] !== "linux" &&
+          vars["inputs.platform"] !== "mac"
+        );
+      }
+      if (normalized === "inputs.cli_archive && inputs.platform == 'mac'") {
+        return Boolean(vars["inputs.cli_archive"]) && vars["inputs.platform"] === "mac";
+      }
+      if (normalized === "failure() && inputs.launch_check") return false;
+      throw new Error(`Unhandled artifact condition in release-desktop.yml: ${normalized}`);
+    };
+    const resolveArtifactName = (template: string) =>
+      template
+        .replaceAll("${{ inputs.platform }}", String(macInputs.platform))
+        .replaceAll("${{ inputs.arch }}", String(macInputs.arch))
+        .replaceAll("${{ inputs.resource_key }}", String(macInputs.resource_key));
+    const artifactsFor = (jobName: "build" | "sign" | "verify", actionPrefix: string) =>
+      (desktop.jobs[jobName]?.steps ?? [])
+        .filter((step) => step.uses?.startsWith(actionPrefix) && evaluateDesktopCondition(step.if))
+        .map((step) => resolveArtifactName(String(step.with?.name ?? "")))
+        .filter((name) => name !== "release-dependency-verification");
+
+    const buildUploads = artifactsFor("build", "actions/upload-artifact@");
+    const signDownloads = artifactsFor("sign", "actions/download-artifact@");
+    const signUploads = artifactsFor("sign", "actions/upload-artifact@");
+    const verifyDownloads = artifactsFor("verify", "actions/download-artifact@");
+
+    expect(MACOS_STAGE_ARTIFACTS["Desktop macOS arm64 / Sign macOS arm64"]).toEqual(signDownloads);
+    for (const name of signDownloads) expect(buildUploads).toContain(name);
+    expect(MACOS_STAGE_ARTIFACTS["Desktop macOS arm64 / Verify"]).toEqual(verifyDownloads);
+    for (const name of verifyDownloads) expect(signUploads).toContain(name);
   });
 
   it("uses the preflight's allow-listed ARM64 image across the macOS release", () => {

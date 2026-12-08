@@ -45,13 +45,15 @@ immediate retries followed by the half-hourly schedule. The schedule also starts
 A **Release (fork) macOS** run with an unsuccessful or skipped attachment runs recovery on Linux.
 It reruns failed jobs from another build of the same release when it can reuse its artifacts,
 or dispatches a replacement from the published tag. This works even when GitHub delivers no
-`workflow_run` event and delays the scheduled catch-up for hours. When GitHub gives the build
-no runner, recovery records the failed label and tries the other hosted ARM64 image
-(`macos-26` or `macos-15`). When signing or verification misses its runner after the
-preceding stage uploaded its artifact, recovery dispatches the retry workflow on the default branch.
-It waits for the failed run to finish and can retry the failed job once with that artifact before
-switching images. Scheduled catch-up covers missed handoffs. The recovery job stays red for that attempt even when it queues
-a replacement. Recovery continues up to 24 total attempts across all reruns and replacements.
+`workflow_run` event and delays the scheduled catch-up for hours. When GitHub gives the build no runner, recovery records the failed label and tries the other hosted
+ARM64 image (`macos-26` or `macos-15`). A replacement run checks earlier runs of the same release
+tag and commit and resumes from the furthest verified completed stage (`Sign` from
+`desktop-stage-mac-arm64`, or `Verify` from `desktop-mac-arm64`) while keeping `Build`, `Sign`, and
+`Verify` as separate jobs so signing secrets stay isolated from build scripts and packaged code. For
+older tags without stage resume, recovery hands off to the retry workflow to retry a blocked `Sign`
+or `Verify` job once before switching images. Scheduled catch-up covers missed handoffs. The
+recovery job stays red for that attempt even when it queues a replacement. Recovery continues up to
+24 total attempts across all reruns and replacements.
 Other failures get two immediate retries, then wait for scheduled catch-up. Before reusing a run,
 recovery checks that its JS bundle came from the publishing run. If only attachment failed and the signed app artifact
 is available, it retries attachment even after the JS bundle expires. When it cannot verify an

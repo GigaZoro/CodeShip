@@ -4,6 +4,7 @@ const {
   macosBundleRun,
   macosFailureStreak,
   macosRecoveryCommand,
+  macosStagePlan,
   selectMacosRunner,
   macosRunnerFailure,
   recoverLatestMacos,
@@ -566,11 +567,7 @@ test("runner-acquisition recovery tries the other ARM64 image instead of rerunni
 test("recovery gives each blocked downstream job one retry with its existing macOS artifact", () => {
   for (const [jobName, uploadStep, artifactNames] of [
     ["Sign macOS arm64", "Upload staged build output", ["desktop-stage-mac-arm64"]],
-    [
-      "Verify",
-      "Upload build artifacts",
-      ["desktop-mac-arm64", "verify-unpacked-mac-arm64", "verify-scripts-mac-arm64"],
-    ],
+    ["Verify", "Upload build artifacts", ["desktop-mac-arm64"]],
   ]) {
     const copiedBundle = preflight(publisherDownload);
     const prepared = {
@@ -603,15 +600,238 @@ test("recovery gives each blocked downstream job one retry with its existing mac
       recovery({ jobs, responses: { ...responses, ...missing(502, artifactNames.at(-1)) } }),
       dispatch,
     );
+    // On reruns GitHub mints new higher job IDs for carried-forward upstream jobs (run 47840038434).
+    const carriedUpstream = { ...upstream, id: missed.id + 20, run_attempt: 2 };
+    const retriedMissed = { ...missed, id: missed.id + 10, run_attempt: 2 };
+    const rerunJobs = [...jobs, carriedUpstream, retriedMissed];
     assert.deepEqual(
       recovery({
         runs: [{ ...firstMac, run_attempt: 2 }],
-        jobs: [...jobs, { ...missed, id: missed.id + 1 }],
+        jobs: rerunJobs,
+        responses,
+      }),
+      dispatch,
+    );
+    assert.deepEqual(
+      recovery({
+        runs: [{ ...asking, run_attempt: 2 }],
+        fromRun: true,
+        currentAttempt: 2,
+        currentJobs: [prepared, carriedUpstream, retriedMissed],
+        jobs: rerunJobs,
         responses,
       }),
       dispatch,
     );
   }
+});
+
+test("tags with stage resume switch runner images immediately without discarding completed stages", () => {
+  const stagePreflight = {
+    ...preflight(publisherDownload),
+    steps: [
+      ...preflight(publisherDownload).steps,
+      ok("Identify the published tag and runner"),
+      ok("Select build stage"),
+    ],
+  };
+  const built = {
+    ...failedBuild,
+    name: "Desktop macOS arm64 / Build macOS arm64",
+    conclusion: "success",
+    steps: [ok("Upload staged build output")],
+    labels: ["macos-26"],
+  };
+  const missedSign = {
+    ...noRunner,
+    name: "Desktop macOS arm64 / Sign macOS arm64",
+    labels: ["macos-26"],
+  };
+  const jobs = [stagePreflight, built, missedSign];
+  const responses = { ...missing(42, "js-bundle"), ...ready(502, "desktop-stage-mac-arm64") };
+  const dispatch = { action: "dispatch", id: 42, runner: "macos-15" };
+  assert.deepEqual(
+    recovery({ runs: [asking], fromRun: true, currentJobs: jobs, responses }),
+    dispatch,
+  );
+  assert.deepEqual(recovery({ jobs, responses }), dispatch);
+
+  // If a resumed verify run passes Verify and fails only Attach, recovery still reruns Attach.
+  const resumedVerifyPreflight = {
+    id: 101,
+    run_attempt: 1,
+    name: "Preflight",
+    conclusion: "success",
+    steps: [
+      ok("Identify the published tag and runner"),
+      ok("Select build stage"),
+      ok("Download signed macOS build for publisher 42"),
+      ok("Upload signed macOS build"),
+    ],
+  };
+  const passedVerify = {
+    id: 102,
+    name: "Desktop macOS arm64 / Verify",
+    conclusion: "success",
+    runner_id: 9,
+    steps: [ok("Launch check")],
+    labels: ["macos-15"],
+  };
+  assert.deepEqual(
+    recovery({
+      jobs: [resumedVerifyPreflight, passedVerify, failedAttach],
+      responses: { ...missing(42, "js-bundle"), ...ready(502, "desktop-mac-arm64") },
+    }),
+    { action: "rerun", id: 502 },
+  );
+});
+
+test("macosStagePlan resumes the furthest verified macOS stage across runner switches", () => {
+  const planFor = ({
+    runs = [],
+    responses = {},
+    currentRunId = "999",
+    readLog = () => "",
+  } = {}) => {
+    const apiInputs = {
+      [releasePath]: marked,
+      "actions/runs/42": run,
+      [macRunsPath]: page("workflow_runs", runs),
+      ...responses,
+    };
+    return macosStagePlan(tag, sha, {
+      repository,
+      defaultBranch,
+      now,
+      currentRunId,
+      readLog,
+      api: (endpoint) => {
+        const path = endpoint.replace(`repos/${repository}/`, "");
+        assert.ok(Object.hasOwn(apiInputs, path), `Unexpected API request ${path}`);
+        return apiInputs[path];
+      },
+    });
+  };
+  const stagePlan = (startStage, sourceRun, artifact) => ({
+    startStage,
+    publisher: 42,
+    sourceRun,
+    artifact,
+  });
+  const macJob = (id, name, conclusion, step, extra = {}) => ({
+    id,
+    name: `Desktop macOS arm64 / ${name}`,
+    conclusion,
+    runner_id: 5,
+    steps: step ? [{ name: step, conclusion }] : [],
+    labels: ["macos-26"],
+    ...extra,
+  });
+
+  assert.deepEqual(
+    planFor({ responses: ready(42, "js-bundle") }),
+    stagePlan("build", 42, "js-bundle"),
+  );
+
+  const run502Jobs = [
+    preflight(publisherDownload),
+    macJob(201, "Build macOS arm64", "success", "Upload staged build output", {
+      labels: ["macos-15"],
+    }),
+    { ...noRunner, id: 202, name: "Desktop macOS arm64 / Sign macOS arm64", labels: ["macos-15"] },
+  ];
+  assert.deepEqual(
+    planFor({
+      runs: [firstMac],
+      responses: {
+        [jobsPath(502) + "1"]: page("jobs", run502Jobs),
+        ...ready(502, "desktop-stage-mac-arm64"),
+      },
+    }),
+    stagePlan("sign", 502, "desktop-stage-mac-arm64"),
+  );
+
+  // A resumed sign run that succeeded before Verify missed its runner hands off to Verify
+  // even if the original js-bundle has already expired.
+  const run503 = { ...firstMac, id: 503 };
+  const resumedSignPreflight = {
+    id: 300,
+    run_attempt: 1,
+    name: "Preflight",
+    conclusion: "success",
+    steps: [ok("Download staged macOS build for publisher 42"), ok("Upload staged macOS build")],
+  };
+  const signed503 = macJob(302, "Sign macOS arm64", "success", "Upload build artifacts");
+  const run503Jobs = [
+    resumedSignPreflight,
+    { id: 301, name: "Desktop macOS arm64 / Build macOS arm64", conclusion: "skipped", steps: [] },
+    signed503,
+    { ...noRunner, id: 303, name: "Desktop macOS arm64 / Verify", labels: ["macos-26"] },
+  ];
+  assert.deepEqual(
+    planFor({
+      runs: [run503, firstMac],
+      responses: {
+        [jobsPath(503) + "1"]: page("jobs", run503Jobs),
+        ...ready(503, "desktop-mac-arm64"),
+      },
+    }),
+    stagePlan("verify", 503, "desktop-mac-arm64"),
+  );
+
+  // A real-runner Sign failure disqualifies reusing an older desktop-stage-mac-arm64.
+  const failedSignOnRunner = macJob(304, "Sign macOS arm64", "failure", "Package desktop artifact");
+  assert.deepEqual(
+    planFor({
+      runs: [run503, firstMac],
+      responses: {
+        [jobsPath(503) + "1"]: page("jobs", [resumedSignPreflight, failedSignOnRunner]),
+        [jobsPath(502) + "1"]: page("jobs", run502Jobs),
+        ...ready(42, "js-bundle"),
+      },
+    }),
+    stagePlan("build", 42, "js-bundle"),
+  );
+
+  // A real-runner Verify failure disqualifies reusing desktop-mac-arm64, falling back to Sign
+  // (reusing the newest available staged build, or falling back to an older run if expired).
+  const failedVerifyOnRunner = macJob(305, "Verify", "failure", "Launch check");
+  const failedVerifyJobs = page("jobs", [resumedSignPreflight, signed503, failedVerifyOnRunner]);
+  assert.deepEqual(
+    planFor({
+      runs: [run503, firstMac],
+      responses: {
+        [jobsPath(503) + "1"]: failedVerifyJobs,
+        ...ready(503, "desktop-stage-mac-arm64"),
+      },
+    }),
+    stagePlan("sign", 503, "desktop-stage-mac-arm64"),
+  );
+  assert.deepEqual(
+    planFor({
+      runs: [run503, firstMac],
+      responses: {
+        [jobsPath(503) + "1"]: failedVerifyJobs,
+        ...missing(503, "desktop-stage-mac-arm64"),
+        [jobsPath(502) + "1"]: page("jobs", run502Jobs),
+        ...ready(502, "desktop-stage-mac-arm64"),
+      },
+    }),
+    stagePlan("sign", 502, "desktop-stage-mac-arm64"),
+  );
+
+  // A run whose Preflight cannot be verified against the publisher is never reused.
+  assert.deepEqual(
+    planFor({
+      runs: [firstMac],
+      responses: {
+        [jobsPath(502) + "1"]: page("jobs", [preflight(oldDownload), run502Jobs[1], run502Jobs[2]]),
+        ...ready(502, "desktop-stage-mac-arm64"),
+        ...ready(42, "js-bundle"),
+      },
+    }),
+    stagePlan("build", 42, "js-bundle"),
+  );
 });
 
 test("scheduled recovery tries the other ARM64 image only on tags that accept the input", () => {

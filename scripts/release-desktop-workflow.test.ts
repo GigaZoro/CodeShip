@@ -11,11 +11,23 @@ import { describe, expect, it } from "vite-plus/test";
 
 const Step = Schema.Record(Schema.String, Schema.Unknown);
 const Job = Schema.Struct({
+  if: Schema.optional(Schema.String),
   needs: Schema.optional(Schema.Union([Schema.String, Schema.Array(Schema.String)])),
   env: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
   steps: Schema.Array(Step),
 });
 const Workflow = Schema.Struct({
+  on: Schema.optional(
+    Schema.Struct({
+      workflow_call: Schema.optional(
+        Schema.Struct({
+          inputs: Schema.optional(
+            Schema.Record(Schema.String, Schema.Record(Schema.String, Schema.Unknown)),
+          ),
+        }),
+      ),
+    }),
+  ),
   env: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
   jobs: Schema.Record(Schema.String, Job),
 });
@@ -266,6 +278,23 @@ describe("desktop release build", () => {
     expect(verifyNames).toContain("Smoke-test CLI archive");
     expect(verifyNames).toContain("Smoke-test resource monitor");
     expect(verifyNames).toContain("Launch check");
+  });
+
+  it("gates resumed stages on start_stage without bypassing signing isolation or untrusted-bundle guards", () => {
+    expect(workflow.on?.workflow_call?.inputs?.start_stage?.default).toBe("build");
+    expect(build.if).toBe("inputs.start_stage == 'build'");
+    expect(sign.if).toContain("always() && !cancelled()");
+    expect(sign.if).toContain("inputs.start_stage == 'build' && needs.build.result == 'success'");
+    expect(sign.if).toContain(
+      "inputs.start_stage == 'sign' && !inputs.untrusted_bundle && !inputs.cli_archive && inputs.verify_runner == '' && needs.build.result == 'skipped'",
+    );
+    expect(verify.if).toContain("always() && !cancelled()");
+    expect(verify.if).toContain(
+      "(inputs.start_stage == 'build' || inputs.start_stage == 'sign') && needs.sign.result == 'success'",
+    );
+    expect(verify.if).toContain(
+      "inputs.start_stage == 'verify' && !inputs.untrusted_bundle && !inputs.cli_archive && inputs.verify_runner == '' && needs.sign.result == 'skipped'",
+    );
   });
 
   it("removes the signing material a step wrote before the next step runs", () => {

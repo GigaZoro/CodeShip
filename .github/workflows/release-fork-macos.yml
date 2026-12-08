@@ -47,6 +47,7 @@ jobs:
     outputs:
       sha: ${{ steps.release.outputs.sha }}
       runner: ${{ steps.runner.outputs.runner }}
+      start_stage: ${{ steps.bundle.outputs.start_stage }}
       clerk_publishable_key: ${{ steps.public_config.outputs.clerk_publishable_key }}
       clerk_jwt_template: ${{ steps.public_config.outputs.clerk_jwt_template }}
       clerk_cli_oauth_client_id: ${{ steps.public_config.outputs.clerk_cli_oauth_client_id }}
@@ -104,16 +105,17 @@ jobs:
           echo "runner=$runner" >> "$GITHUB_OUTPUT"
 
       - id: bundle
-        name: Find the publishing run's JS bundle
+        name: Select build stage
         env:
           GH_TOKEN: ${{ github.token }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           TAG: v${{ inputs.version }}
           SHA: ${{ steps.release.outputs.sha }}
+          RUN_ID: ${{ github.run_id }}
         run: |
           set -euo pipefail
-          run_id="$(node .github/scripts/fork-release.cjs macos-bundle "$TAG" "$SHA")"
-          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+          node .github/scripts/fork-release.cjs macos-stage "$TAG" "$SHA" > "$RUNNER_TEMP/macos-stage"
+          cat "$RUNNER_TEMP/macos-stage" >> "$GITHUB_OUTPUT"
 
       - id: public_config
         name: Read public T3 Connect configuration
@@ -122,8 +124,9 @@ jobs:
           node .github/scripts/fork-release.cjs public-config > "$RUNNER_TEMP/public-config"
           cat "$RUNNER_TEMP/public-config" >> "$GITHUB_OUTPUT"
 
-      # release-desktop.yml reads the bundle from its own run.
+      # release-desktop.yml reads its input artifact from its own run.
       - name: Download JS bundle from publisher ${{ steps.bundle.outputs.run_id }}
+        if: steps.bundle.outputs.start_stage == 'build'
         uses: actions/download-artifact@v8
         with:
           name: js-bundle
@@ -132,12 +135,51 @@ jobs:
           github-token: ${{ github.token }}
 
       - name: Upload JS bundle
+        if: steps.bundle.outputs.start_stage == 'build'
         uses: actions/upload-artifact@v7
         with:
           name: js-bundle
           path: js-bundle/
           if-no-files-found: error
           retention-days: 3
+
+      - name: Download staged macOS build for publisher ${{ steps.bundle.outputs.run_id }}
+        if: steps.bundle.outputs.start_stage == 'sign'
+        uses: actions/download-artifact@v8
+        with:
+          name: desktop-stage-mac-arm64
+          path: resumed-stage
+          run-id: ${{ steps.bundle.outputs.source_run }}
+          github-token: ${{ github.token }}
+
+      - name: Upload staged macOS build
+        if: steps.bundle.outputs.start_stage == 'sign'
+        uses: actions/upload-artifact@v7
+        with:
+          name: desktop-stage-mac-arm64
+          path: resumed-stage/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 1
+
+      - name: Download signed macOS build for publisher ${{ steps.bundle.outputs.run_id }}
+        if: steps.bundle.outputs.start_stage == 'verify'
+        uses: actions/download-artifact@v8
+        with:
+          name: desktop-mac-arm64
+          path: resumed-desktop
+          run-id: ${{ steps.bundle.outputs.source_run }}
+          github-token: ${{ github.token }}
+
+      - name: Upload signed macOS build
+        if: steps.bundle.outputs.start_stage == 'verify'
+        uses: actions/upload-artifact@v7
+        with:
+          name: desktop-mac-arm64
+          path: resumed-desktop/
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
 
   metadata_mac:
     needs: preflight
@@ -171,6 +213,7 @@ jobs:
       resource_key: darwin-arm64
       launch_check: true
       timeout_minutes: 60
+      start_stage: ${{ needs.preflight.outputs.start_stage }}
 
   attach:
     name: Attach to the release

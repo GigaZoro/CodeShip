@@ -141,6 +141,13 @@ on:
         required: false
         default: 0
         type: number
+      # Stage to start from: build (default), sign, or verify. Resuming at sign
+      # or verify requires the caller to copy the verified prior artifact into
+      # this run and is only allowed for trusted desktop-only builds.
+      start_stage:
+        required: false
+        default: build
+        type: string
 
 # electron-builder leaves the default arch (x64) out of the unpacked app's
 # directory name.
@@ -155,6 +162,7 @@ permissions:
 jobs:
   build:
     name: Build ${{ inputs.label }}
+    if: inputs.start_stage == 'build'
     runs-on: ${{ inputs.runner }}
     outputs:
       deferred_notarization: ${{ steps.stage_cli.outputs.deferred_notarization }}
@@ -749,6 +757,11 @@ jobs:
   sign:
     name: Sign ${{ inputs.label }}
     needs: [build]
+    if: >-
+      always() && !cancelled() && (
+        (inputs.start_stage == 'build' && needs.build.result == 'success') ||
+        (inputs.start_stage == 'sign' && !inputs.untrusted_bundle && !inputs.cli_archive && inputs.verify_runner == '' && needs.build.result == 'skipped')
+      )
     runs-on: ${{ inputs.runner }}
     timeout-minutes: ${{ inputs.timeout_minutes || 30 }}
     env:
@@ -1167,7 +1180,11 @@ jobs:
   verify:
     name: Verify
     needs: [sign]
-    if: inputs.verify_runner != '' || inputs.launch_check || inputs.cli_archive
+    if: >-
+      always() && !cancelled() && (inputs.verify_runner != '' || inputs.launch_check || inputs.cli_archive) && (
+        ((inputs.start_stage == 'build' || inputs.start_stage == 'sign') && needs.sign.result == 'success') ||
+        (inputs.start_stage == 'verify' && !inputs.untrusted_bundle && !inputs.cli_archive && inputs.verify_runner == '' && needs.sign.result == 'skipped')
+      )
     runs-on: ${{ inputs.verify_runner != '' && inputs.verify_runner || inputs.runner }}
     timeout-minutes: 20
     steps:
