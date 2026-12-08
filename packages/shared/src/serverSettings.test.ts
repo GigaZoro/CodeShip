@@ -1283,6 +1283,7 @@ describe("quotaAwareAutoProfiles", () => {
     models,
   });
   const nativeFamilies = [
+    ["antigravity", "thought_level", "gemini-4-neon", "gemini-4.1-neon"],
     ["antigravity", "thinking_level", "neon-5.9", "neon-5.10"],
     ["antigravity", "thinking_level", "gemini-4-neon", "gemini-4.1-neon"],
     ["claudeAgent", "effort", "claude-opus-5-9", "claude-opus-5-10"],
@@ -1304,6 +1305,13 @@ describe("quotaAwareAutoProfiles", () => {
         instanceId: destination.instanceId,
         model: older,
         options: [{ id, value: "xhigh" }],
+      });
+      expect(
+        resolveQuotaAwareAutoProfile(destination, () => true, [{ id, value: "medium" }]),
+      ).toEqual({
+        instanceId: destination.instanceId,
+        model: newer,
+        options: [{ id, value: "medium" }],
       });
     },
   );

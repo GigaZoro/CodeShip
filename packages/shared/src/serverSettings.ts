@@ -231,10 +231,13 @@ const CLAUDE_OPUS_FAMILY =
 
 interface NativeAutoProfile {
   readonly family: RegExp;
-  readonly optionId: string;
+  readonly optionIds: readonly [string, ...string[]];
   /** "required" skips a model without xhigh; "offered" sets xhigh only where the model lists it. */
   readonly xhigh: "required" | "offered";
 }
+
+// Antigravity ACP 1.4+ advertises `thought_level`; older runtimes and fixtures use `thinking_level`.
+const ANTIGRAVITY_THINKING_OPTION_IDS = ["thought_level", "thinking_level"] as const;
 
 /** Each driver's Auto profiles, best first. */
 const NATIVE_AUTO_PROFILES = new Map<string, ReadonlyArray<NativeAutoProfile>>([
@@ -243,20 +246,20 @@ const NATIVE_AUTO_PROFILES = new Map<string, ReadonlyArray<NativeAutoProfile>>([
     [
       {
         family: /^gemini-(?:(\d+(?:[.-]\d+)*)-)?neon\b(?:[.-]+(\d+(?:[.-]\d+)*))?/i,
-        optionId: "thinking_level",
+        optionIds: ANTIGRAVITY_THINKING_OPTION_IDS,
         xhigh: "required",
       },
       // Claude draws on Antigravity's third-party quota, apart from Gemini's, and may list no xhigh.
-      { family: CLAUDE_OPUS_FAMILY, optionId: "thinking_level", xhigh: "offered" },
+      { family: CLAUDE_OPUS_FAMILY, optionIds: ANTIGRAVITY_THINKING_OPTION_IDS, xhigh: "offered" },
     ],
   ],
-  ["claudeAgent", [{ family: CLAUDE_OPUS_FAMILY, optionId: "effort", xhigh: "required" }]],
+  ["claudeAgent", [{ family: CLAUDE_OPUS_FAMILY, optionIds: ["effort"], xhigh: "required" }]],
   [
     "codex",
     [
       {
         family: /^(?:openai\.)?gpt[ -](\d+(?:\.\d+)*)[ -]astra\b/i,
-        optionId: "reasoningEffort",
+        optionIds: ["reasoningEffort"],
         xhigh: "required",
       },
     ],
@@ -325,7 +328,7 @@ function nativeAutoProfile(
   acceptsModel: (slug: string) => boolean,
   required: NonNullable<ModelSelection["options"]> = [],
 ): ModelSelection | null {
-  const requested = required.find((o) => o.id === profile.optionId);
+  const requested = required.find((o) => profile.optionIds.includes(o.id));
   if (requested !== undefined && typeof requested.value !== "string") return null;
   const eligible = account.models.flatMap((model) => {
     if (model.isCustom || !acceptsModel(model.slug)) return [];
@@ -337,16 +340,19 @@ function nativeAutoProfile(
     if (match === null || !supportsNativeAutoOptions(model, required)) return [];
     const version = (match[1] ?? match[2] ?? "").replaceAll("-", ".");
     if (requested !== undefined) {
-      return [{ model, xhigh: false, version }];
+      return [{ model, optionId: undefined, xhigh: false, version }];
     }
-    const option = model.capabilities?.optionDescriptors?.find(
-      (option) => option.id === profile.optionId,
-    );
+    const descriptors = model.capabilities?.optionDescriptors;
+    const option = profile.optionIds
+      .map((id) => descriptors?.find((descriptor) => descriptor.id === id))
+      .find((descriptor) => descriptor !== undefined);
     const xhigh =
       option?.type === "select" &&
       option.options.some((choice) => choice.id === "xhigh") &&
       !option.promptInjectedValues?.includes("xhigh");
-    return xhigh || profile.xhigh === "offered" ? [{ model, xhigh, version }] : [];
+    return xhigh || profile.xhigh === "offered"
+      ? [{ model, optionId: option?.id, xhigh, version }]
+      : [];
   });
   const [preferred] = eligible.sort(
     (left, right) =>
@@ -358,8 +364,8 @@ function nativeAutoProfile(
   const options =
     requested !== undefined
       ? required
-      : preferred.xhigh
-        ? [{ id: profile.optionId, value: "xhigh" }, ...required]
+      : preferred.xhigh && preferred.optionId !== undefined
+        ? [{ id: preferred.optionId, value: "xhigh" }, ...required]
         : required.length > 0
           ? required
           : undefined;

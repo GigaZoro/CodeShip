@@ -16,6 +16,8 @@ import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as AccountRouting from "./AccountRouting.ts";
+import { buildAntigravityModelsFromSession } from "../provider/AntigravityProvider.ts";
+import { resolveQuotaAwareAutoProfiles } from "@t3tools/shared/serverSettings";
 import * as ServerSettings from "../serverSettings.ts";
 import { ProjectionStoreV2 } from "./ProjectionStore.ts";
 import { ProviderMcp } from "../provider/ProviderMcp.ts";
@@ -805,4 +807,152 @@ it.effect("rotates a burst on committed decisions before any native turn starts"
     }
     expect(picks).toEqual(["a", "b", "c", "a", "b", "c"]);
   }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect(
+  "routes Auto to Antigravity Gemini Neon built from ACP thought_level options when Claude and Antigravity third-party pools are exhausted",
+  () =>
+    Effect.gen(function* () {
+      yield* runMigrations();
+      const thoughtLevel = (values: ReadonlyArray<string>, currentValue: string) => ({
+        id: "thought_level",
+        name: "Thinking Level",
+        category: "thought_level" as const,
+        type: "select" as const,
+        currentValue,
+        options: values.map((value) => ({ value, name: value })),
+      });
+      const agModels = buildAntigravityModelsFromSession(
+        {
+          configOptions: [
+            {
+              id: "model",
+              name: "Model",
+              category: "model",
+              type: "select",
+              currentValue: "gemini-4-neon",
+              options: [
+                { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+                { value: "claude-opus-5-5", name: "Claude Opus 5.5" },
+              ],
+            },
+            thoughtLevel(["low", "medium", "high", "xhigh"], "high"),
+          ],
+        },
+        new Map([
+          ["gemini-4-neon", thoughtLevel(["low", "medium", "high", "xhigh"], "high")],
+          ["claude-opus-5-5", thoughtLevel(["low", "medium", "high"], "medium")],
+        ]),
+      );
+      const claudeId = ProviderInstanceId.make("claude_exhausted");
+      const agId = ProviderInstanceId.make("antigravity_ready");
+      const claudeAccount: ServerProvider = {
+        ...provider("claudeAgent"),
+        driver: ProviderDriverKind.make("claudeAgent"),
+        instanceId: claudeId,
+        models: [
+          {
+            slug: "claude-opus-5-5",
+            name: "Claude Opus 5.5",
+            isCustom: false,
+            capabilities: {
+              optionDescriptors: [
+                {
+                  id: "effort",
+                  label: "Effort",
+                  type: "select",
+                  options: [
+                    { id: "high", label: "High" },
+                    { id: "xhigh", label: "Extra high" },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+        usageLimits: {
+          checkedAt: time(0),
+          accountKey: "claude-exhausted",
+          usageAllowed: false,
+          windows: [
+            {
+              id: "weekly_all",
+              label: "Weekly",
+              scope: "account",
+              kind: "weekly",
+              windowDurationMins: 10_080,
+              usedPercent: 100,
+              resetsAt: time(1_440),
+            },
+          ],
+        },
+      };
+      const agAccount: ServerProvider = {
+        ...provider("antigravity"),
+        driver: ProviderDriverKind.make("antigravity"),
+        instanceId: agId,
+        models: agModels,
+        usageLimits: {
+          checkedAt: time(0),
+          accountKey: "ag-ready",
+          windows: [
+            {
+              id: "gemini-5h",
+              label: "Gemini 5h",
+              scope: "gemini-default",
+              kind: "session",
+              windowDurationMins: 300,
+              usedPercent: 18,
+              resetsAt: time(120),
+            },
+            {
+              id: "gemini-weekly",
+              label: "Gemini Weekly",
+              scope: "gemini-default",
+              kind: "weekly",
+              windowDurationMins: 10_080,
+              usedPercent: 22,
+              resetsAt: time(4_000),
+            },
+            {
+              id: "3p-weekly",
+              label: "Third-party Weekly",
+              scope: "third-party",
+              kind: "weekly",
+              windowDurationMins: 10_080,
+              usedPercent: 100,
+              resetsAt: time(3_000),
+            },
+          ],
+        },
+      };
+      const autoProviders = [claudeAccount, agAccount];
+      const baseSelections = autoProviders.flatMap((account) => {
+        const first = resolveQuotaAwareAutoProfiles(account)[0];
+        return first ? [first] : [];
+      });
+      const chosen = yield* chooseQuotaDestination(
+        {
+          ...context,
+          providers: autoProviders,
+          selections: baseSelections,
+          executableInstanceIds: new Set([claudeId, agId]),
+          settings: {
+            ...DEFAULT_SERVER_SETTINGS,
+            providerInstances: {
+              [claudeId]: { driver: claudeAccount.driver, enabled: true },
+              [agId]: { driver: agAccount.driver, enabled: true },
+            },
+          },
+        },
+        "interactive",
+      );
+      expect(chosen.kind).toBe("selected");
+      if (chosen.kind !== "selected") return;
+      expect(chosen.decision.selection).toEqual({
+        instanceId: agId,
+        model: "gemini-4-neon",
+        options: [{ id: "thought_level", value: "xhigh" }],
+      });
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );
