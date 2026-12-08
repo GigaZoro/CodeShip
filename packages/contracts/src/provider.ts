@@ -1,4 +1,6 @@
 import * as Schema from "effect/Schema";
+import * as HttpServerRespondable from "effect/http/HttpServerRespondable";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import { IsoDateTime, ProviderThreadId, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
 import {
   getProviderAttachmentLimitError,
@@ -176,5 +178,112 @@ export class ProviderUploadFeedbackError extends Schema.TaggedError<ProviderUplo
 ) {
   override get message(): string {
     return `Failed to upload feedback for thread ${this.threadId}.`;
+  }
+}
+
+export const CLAUDE_OAUTH_TOKEN_PREFIX = "sk-ant-oat01-";
+export const CLAUDE_OAUTH_TOKEN_MAX_LENGTH = 8192;
+export const CLAUDE_OAUTH_TOKEN_PATTERN = /^sk-ant-oat01-[A-Za-z0-9_-]+$/;
+
+export const SetClaudeOAuthTokenRequest = Schema.Struct({
+  instanceId: Schema.String,
+  token: Schema.RedactedFromValue(Schema.String),
+  expiresAt: Schema.optionalKey(Schema.String),
+});
+export type SetClaudeOAuthTokenRequest = typeof SetClaudeOAuthTokenRequest.Type;
+
+const SetClaudeOAuthTokenStatus = Schema.Literals(["installed", "unchanged"]);
+
+export const SetClaudeOAuthTokenResult = Schema.Struct({
+  instanceId: ProviderInstanceId,
+  status: SetClaudeOAuthTokenStatus,
+});
+export type SetClaudeOAuthTokenResult = typeof SetClaudeOAuthTokenResult.Type;
+
+export const ClaudeOAuthTokenInstanceStatus = Schema.Struct({
+  instanceId: ProviderInstanceId,
+  tokenSet: Schema.Boolean,
+  fingerprintPrefix: Schema.NullOr(Schema.String),
+  expiresAt: Schema.NullOr(Schema.String),
+});
+export type ClaudeOAuthTokenInstanceStatus = typeof ClaudeOAuthTokenInstanceStatus.Type;
+
+export const ClaudeOAuthTokenStatusResult = Schema.Struct({
+  instances: Schema.Array(ClaudeOAuthTokenInstanceStatus),
+});
+export type ClaudeOAuthTokenStatusResult = typeof ClaudeOAuthTokenStatusResult.Type;
+
+export class ClaudeOAuthTokenUnknownInstanceError extends Schema.TaggedError<ClaudeOAuthTokenUnknownInstanceError>()(
+  "ClaudeOAuthTokenUnknownInstanceError",
+  {
+    instanceId: Schema.String,
+  },
+  { httpApiStatus: 404 },
+) {
+  [HttpServerRespondable.symbol]() {
+    return HttpServerResponse.schemaJson(ClaudeOAuthTokenUnknownInstanceError)(this, {
+      status: 404,
+    });
+  }
+
+  override get message(): string {
+    return `Unknown provider instance '${this.instanceId}'.`;
+  }
+}
+
+export class ClaudeOAuthTokenNotClaudeInstanceError extends Schema.TaggedError<ClaudeOAuthTokenNotClaudeInstanceError>()(
+  "ClaudeOAuthTokenNotClaudeInstanceError",
+  {
+    instanceId: Schema.String,
+    driver: ProviderDriverKind,
+  },
+  { httpApiStatus: 400 },
+) {
+  [HttpServerRespondable.symbol]() {
+    return HttpServerResponse.schemaJson(ClaudeOAuthTokenNotClaudeInstanceError)(this, {
+      status: 400,
+    });
+  }
+
+  override get message(): string {
+    return `Provider instance '${this.instanceId}' uses driver '${this.driver}', not Claude.`;
+  }
+}
+
+export class ClaudeOAuthTokenInvalidTokenError extends Schema.TaggedError<ClaudeOAuthTokenInvalidTokenError>()(
+  "ClaudeOAuthTokenInvalidTokenError",
+  {
+    reason: Schema.Literals(["invalid_format", "too_long"]),
+  },
+  { httpApiStatus: 400 },
+) {
+  [HttpServerRespondable.symbol]() {
+    return HttpServerResponse.schemaJson(ClaudeOAuthTokenInvalidTokenError)(this, { status: 400 });
+  }
+
+  override get message(): string {
+    return this.reason === "too_long"
+      ? `Invalid Claude OAuth token: exceeds ${CLAUDE_OAUTH_TOKEN_MAX_LENGTH} characters.`
+      : `Invalid Claude OAuth token: expected a token starting with '${CLAUDE_OAUTH_TOKEN_PREFIX}'.`;
+  }
+}
+
+export class ClaudeOAuthTokenInvalidExpiresAtError extends Schema.TaggedError<ClaudeOAuthTokenInvalidExpiresAtError>()(
+  "ClaudeOAuthTokenInvalidExpiresAtError",
+  {
+    reason: Schema.Literals(["malformed", "in_past"]),
+  },
+  { httpApiStatus: 400 },
+) {
+  [HttpServerRespondable.symbol]() {
+    return HttpServerResponse.schemaJson(ClaudeOAuthTokenInvalidExpiresAtError)(this, {
+      status: 400,
+    });
+  }
+
+  override get message(): string {
+    return this.reason === "in_past"
+      ? "Invalid expiresAt value: expiry date must be in the future."
+      : "Invalid expiresAt value: expected an ISO-8601 date (YYYY-MM-DD) or timestamp.";
   }
 }

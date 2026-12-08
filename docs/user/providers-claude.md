@@ -99,6 +99,34 @@ place. For added accounts, **Sign out** also removes the saved token and the CLI
 A machine-wide token is ignored for this provider when switching back, without changing
 other accounts.
 
+To install or rotate a one-year token from a script or secret manager (such as 1Password)
+without editing `settings.json`, pipe the token to the running server over stdin:
+
+```bash
+printf '%s' "$CLAUDE_TOKEN" | t3 provider claude-token set --instance claudeAgent --expires 2027-06-15
+```
+
+`t3 provider claude-token set` reads the token from stdin only (it refuses interactive
+terminals and accepts no token argument or flag), writes through the running server's
+serialized settings store, and prints one JSON line:
+`{"instance":"<id>","status":"installed"|"unchanged"}`. It returns `unchanged` without
+writing when the stored fingerprint already matches, and never falls back to writing
+`settings.json` when no server is running.
+
+Exit codes for `t3 provider claude-token`:
+
+| Code | Meaning                                                          |
+| ---- | ---------------------------------------------------------------- |
+| `0`  | Success (`installed` or `unchanged` for `set`; status printed).  |
+| `1`  | Running server was unreachable or returned an unexpected error.  |
+| `2`  | No running T3.CodeShip server was found for this home directory. |
+| `3`  | Unknown provider instance or the instance is not a Claude one.   |
+| `4`  | Invalid token, TTY stdin, or malformed/past `--expires` date.    |
+
+Run `t3 provider claude-token status` (or `--json`) to list each Claude instance with
+whether a token is set, its SHA-256 fingerprint prefix, and its expiry date, without
+printing tokens or account emails.
+
 ## Compact long conversations
 
 Set **Auto-compact after** in the Claude provider settings to an integer between
