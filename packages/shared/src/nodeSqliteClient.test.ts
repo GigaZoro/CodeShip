@@ -1346,7 +1346,13 @@ it.effect("paces WAL checkpoints by minimum interval while still honoring the fr
       // Burst 2: inside minIntervalMs and below the frame cap, the worker skips checkpointing.
       const [paced] = yield* Effect.all(
         [
-          nextCheck((message) => typeof message.log === "number" && message.log > 0),
+          nextCheck(
+            (message) =>
+              message.ran === true ||
+              (typeof message.log === "number" &&
+                typeof message.checkpointed === "number" &&
+                message.log > message.checkpointed),
+          ),
           sql`UPDATE counters SET value = 2 WHERE id = 1`,
         ],
         { concurrency: 2 },
