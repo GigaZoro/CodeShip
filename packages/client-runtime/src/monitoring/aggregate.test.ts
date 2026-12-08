@@ -36,6 +36,7 @@ import {
   median,
   mergeMonitoringChats,
   mergeMonitoringFixChats,
+  mergeMonitoringFixOutcomes,
   mergeMonitoringOverviews,
   missingEnvironments,
   monitoringChatKey,
@@ -1452,5 +1453,80 @@ describe("mergeMonitoringFixChats", () => {
       unready: null,
       supportsHistory: false,
     });
+  });
+});
+
+describe("mergeMonitoringFixOutcomes", () => {
+  it("sums baseline, after, buckets, and integrity counts across environments", () => {
+    const primary = {
+      status: "ready" as const,
+      code: "slow_command" as const,
+      fixMoment: "2026-11-10T00:00:00.000Z",
+      multiEnvironment: true,
+      baseline: {
+        chats: 100,
+        chatsHit: 10,
+        days: 28,
+        since: "2026-10-06T00:00:00.000Z",
+        until: "2026-11-03T00:00:00.000Z",
+      },
+      baselineTooEarly: false,
+      baselineHistoryDays: 28,
+      after: {
+        chats: 80,
+        chatsHit: 2,
+        days: 14,
+        since: "2026-11-10T00:00:00.000Z",
+        until: "2026-11-24T00:00:00.000Z",
+      },
+      afterBuckets: [
+        {
+          since: "2026-11-10T00:00:00.000Z",
+          until: "2026-11-17T00:00:00.000Z",
+          chats: 40,
+          chatsHit: 1,
+        },
+        {
+          since: "2026-11-17T00:00:00.000Z",
+          until: "2026-11-24T00:00:00.000Z",
+          chats: 40,
+          chatsHit: 1,
+        },
+      ],
+      integrity: { unanalyzed: 0, reopened: 1, deleted: 2 },
+      analyzerVersionChanged: false,
+      scopeFilters: {},
+    };
+    const sibling = {
+      ...primary,
+      baseline: { ...primary.baseline, chats: 50, chatsHit: 5 },
+      after: { ...primary.after, chats: 20, chatsHit: 1 },
+      afterBuckets: [
+        {
+          since: "2026-11-10T00:00:00.000Z",
+          until: "2026-11-17T00:00:00.000Z",
+          chats: 10,
+          chatsHit: 0,
+        },
+        {
+          since: "2026-11-17T00:00:00.000Z",
+          until: "2026-11-24T00:00:00.000Z",
+          chats: 10,
+          chatsHit: 1,
+        },
+      ],
+      integrity: { unanalyzed: 1, reopened: 0, deleted: 1 },
+    };
+    const merged = mergeMonitoringFixOutcomes(primary, [sibling]);
+    expect(merged).toMatchObject({
+      status: "held_unanalyzed",
+      baseline: { chats: 150, chatsHit: 15 },
+      after: { chats: 100, chatsHit: 3 },
+      integrity: { unanalyzed: 1, reopened: 1, deleted: 3 },
+    });
+    expect(merged.afterBuckets.map((b) => [b.chats, b.chatsHit])).toEqual([
+      [50, 1],
+      [50, 2],
+    ]);
   });
 });

@@ -1875,6 +1875,11 @@ export function createServerEnvironmentAtoms<R, E>(
     label: "environment-data:server:monitoring:list-fix-chats",
     tag: WS_METHODS.monitoringListFixChats,
   });
+  const monitoringFixOutcome = createEnvironmentRpcQueryAtomFamily(runtime, {
+    ...monitoringQueryOptions,
+    label: "environment-data:server:monitoring:fix-outcome",
+    tag: WS_METHODS.monitoringFixOutcome,
+  });
   const sessionTokens = new WeakMap<RpcSession, symbol>();
   const sessionToken = (session: RpcSession) => {
     const existing = sessionTokens.get(session);
@@ -2061,6 +2066,7 @@ export function createServerEnvironmentAtoms<R, E>(
     monitoringThread,
     monitoringThreadView,
     monitoringListFixChats,
+    monitoringFixOutcome,
     startMonitoringFixChat,
     setMonitoringFixChatDismissed,
     monitoringFixChatsAvailable,

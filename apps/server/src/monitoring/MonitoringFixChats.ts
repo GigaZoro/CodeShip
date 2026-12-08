@@ -10,6 +10,8 @@ import {
   type MonitoringFixChatLiveStatus,
   type MonitoringFixChatRecord,
   type MonitoringFixChatSnapshot,
+  type MonitoringFixOutcomeInput,
+  type MonitoringFixOutcomeResult,
   type MonitoringListFixChatsInput,
   type MonitoringListFixChatsResult,
   type MonitoringSetFixChatDismissedInput,
@@ -38,6 +40,7 @@ import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.t
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as Project from "../project/ProjectService.ts";
 import * as Monitoring from "./MonitoringService.ts";
+import { computeFixOutcome } from "./MonitoringFixOutcome.ts";
 import {
   ANALYZER_VERSION,
   APPROVAL_WAIT_MS,
@@ -71,6 +74,10 @@ export class MonitoringFixChats extends Context.Service<
     readonly setDismissed: (
       input: MonitoringSetFixChatDismissedInput,
     ) => Effect.Effect<MonitoringSetFixChatDismissedResult, MonitoringError>;
+    /** Recomputes excluded 28-day baseline and post-fix counts for a fix chat on read. */
+    readonly fixOutcome: (
+      input: MonitoringFixOutcomeInput,
+    ) => Effect.Effect<MonitoringFixOutcomeResult, MonitoringError>;
   }
 >()("t3/monitoring/MonitoringFixChats") {}
 
@@ -571,7 +578,11 @@ const make = Effect.gen(function* () {
     return { threadId: input.threadId, dismissedAt };
   });
 
-  return MonitoringFixChats.of({ start, list, setDismissed });
+  const fixOutcome: MonitoringFixChats["Service"]["fixOutcome"] = Effect.fn(
+    "MonitoringFixChats.fixOutcome",
+  )((input) => computeFixOutcome(sql, threads, input));
+
+  return MonitoringFixChats.of({ start, list, setDismissed, fixOutcome });
 });
 
 export const layer = Layer.effect(MonitoringFixChats, make);

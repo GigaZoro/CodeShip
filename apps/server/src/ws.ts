@@ -2564,6 +2564,7 @@ export const layerWsRpc = (
         [WS_METHODS.monitoringListFixChats]: (input) => monitoringFixChats.list(input),
         [WS_METHODS.monitoringSetFixChatDismissed]: (input) =>
           monitoringFixChats.setDismissed(input),
+        [WS_METHODS.monitoringFixOutcome]: (input) => monitoringFixChats.fixOutcome(input),
         [WS_METHODS.monitoringStartFixChat]: (input) =>
           startup.enqueueCommand(monitoringFixChats.start(input)).pipe(
             // A resumed start is a retry of one already counted.

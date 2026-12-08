@@ -571,6 +571,80 @@ export const MonitoringSetFixChatDismissedResult = Schema.Struct({
 });
 export type MonitoringSetFixChatDismissedResult = typeof MonitoringSetFixChatDismissedResult.Type;
 
+/** Counts for one window (baseline or after) of a fix chat's outcome, recomputed on every read. */
+export const MonitoringFixOutcomeWindow = Schema.Struct({
+  chats: NonNegativeInt,
+  chatsHit: NonNegativeInt,
+  days: Schema.Number,
+  since: IsoDateTime,
+  until: IsoDateTime,
+});
+export type MonitoringFixOutcomeWindow = typeof MonitoringFixOutcomeWindow.Type;
+
+/** Integrity counts of in-scope chats across the fix outcome's windows. */
+export const MonitoringFixOutcomeIntegrity = Schema.Struct({
+  /** Settled listed in-scope chats missing a current analysis. */
+  unanalyzed: NonNegativeInt,
+  /** In-scope chats that were reopened after settling. */
+  reopened: NonNegativeInt,
+  /** Deleted in-scope chats in the windows. */
+  deleted: NonNegativeInt,
+});
+export type MonitoringFixOutcomeIntegrity = typeof MonitoringFixOutcomeIntegrity.Type;
+
+/** One consecutive sub-window after a fix, used to detect regressions ("Back"). */
+export const MonitoringFixOutcomeBucket = Schema.Struct({
+  since: IsoDateTime,
+  until: IsoDateTime,
+  chats: NonNegativeInt,
+  chatsHit: NonNegativeInt,
+});
+export type MonitoringFixOutcomeBucket = typeof MonitoringFixOutcomeBucket.Type;
+
+export const MonitoringFixOutcomeStatus = Schema.Literals([
+  "ready",
+  "not_settled",
+  "too_early",
+  "held_unanalyzed",
+  "not_found",
+]);
+export type MonitoringFixOutcomeStatus = typeof MonitoringFixOutcomeStatus.Type;
+
+export const MonitoringFixOutcomeInput = Schema.Union([
+  Schema.Struct({ threadId: ThreadId }),
+  Schema.Struct({
+    code: MonitoringFindingCode,
+    baselineSince: IsoDateTime,
+    baselineUntil: IsoDateTime,
+    afterSince: IsoDateTime,
+    afterUntil: IsoDateTime,
+    kind: Schema.optional(MonitoringThreadKind),
+    model: Schema.optional(Schema.String),
+  }),
+]);
+export type MonitoringFixOutcomeInput = typeof MonitoringFixOutcomeInput.Type;
+
+export const MonitoringFixOutcomeResult = Schema.Struct({
+  status: MonitoringFixOutcomeStatus,
+  code: Schema.NullOr(MonitoringFindingCode),
+  fixMoment: Schema.NullOr(IsoDateTime),
+  multiEnvironment: Schema.Boolean,
+  baseline: Schema.NullOr(MonitoringFixOutcomeWindow),
+  baselineTooEarly: Schema.Boolean,
+  baselineHistoryDays: Schema.Number,
+  after: Schema.NullOr(MonitoringFixOutcomeWindow),
+  afterBuckets: Schema.Array(MonitoringFixOutcomeBucket),
+  integrity: MonitoringFixOutcomeIntegrity,
+  analyzerVersionChanged: Schema.Boolean,
+  scopeFilters: Schema.NullOr(
+    Schema.Struct({
+      kind: Schema.optional(MonitoringThreadKind),
+      model: Schema.optional(Schema.String),
+    }),
+  ),
+});
+export type MonitoringFixOutcomeResult = typeof MonitoringFixOutcomeResult.Type;
+
 /**
  * Starts a chat that traces one weak point to its root cause and fixes it. The chats are this
  * environment's; the server reads their analyses, so the chat sees what Monitoring saw.

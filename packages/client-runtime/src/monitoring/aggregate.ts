@@ -15,6 +15,8 @@ import {
   type MonitoringFixChatLiveStatus,
   type MonitoringFixChatRecord,
   type MonitoringFixChatView,
+  type MonitoringFixOutcomeBucket,
+  type MonitoringFixOutcomeResult,
   type MonitoringListFixChatsResult,
   type MonitoringDay,
   type MonitoringGroup,
@@ -217,6 +219,89 @@ export function activeFixChatCount(entries: ReadonlyArray<MonitoringFixChatEntry
     if (entry.fixChat.dismissedAt === null) count += 1;
   }
   return count;
+}
+
+/**
+ * Sums per-environment `fixOutcome` answers into one combined outcome across environments.
+ * `primary` is the outcome from the environment that owns the fix chat record; `siblings` are
+ * optional outcomes queried on other environments when the fix chat's scope spanned all projects.
+ */
+export function mergeMonitoringFixOutcomes(
+  primary: MonitoringFixOutcomeResult,
+  siblings: ReadonlyArray<MonitoringFixOutcomeResult> = [],
+): MonitoringFixOutcomeResult {
+  if (
+    siblings.length === 0 ||
+    primary.baseline === null ||
+    primary.after === null ||
+    primary.status === "not_found" ||
+    primary.status === "not_settled"
+  ) {
+    return primary;
+  }
+  let baselineChats = primary.baseline.chats;
+  let baselineHits = primary.baseline.chatsHit;
+  let afterChats = primary.after.chats;
+  let afterHits = primary.after.chatsHit;
+  let unanalyzed = primary.integrity.unanalyzed;
+  let reopened = primary.integrity.reopened;
+  let deleted = primary.integrity.deleted;
+  let maxHistoryDays = primary.baselineHistoryDays;
+  let analyzerVersionChanged = primary.analyzerVersionChanged;
+
+  const buckets: Array<{ since: string; until: string; chats: number; chatsHit: number }> =
+    primary.afterBuckets.map((bucket) => ({ ...bucket }));
+
+  for (const sibling of siblings) {
+    if (sibling.baseline !== null) {
+      baselineChats += sibling.baseline.chats;
+      baselineHits += sibling.baseline.chatsHit;
+    }
+    if (sibling.after !== null) {
+      afterChats += sibling.after.chats;
+      afterHits += sibling.after.chatsHit;
+    }
+    unanalyzed += sibling.integrity.unanalyzed;
+    reopened += sibling.integrity.reopened;
+    deleted += sibling.integrity.deleted;
+    if (sibling.baselineHistoryDays > maxHistoryDays) {
+      maxHistoryDays = sibling.baselineHistoryDays;
+    }
+    analyzerVersionChanged ||= sibling.analyzerVersionChanged;
+    for (let index = 0; index < sibling.afterBuckets.length; index += 1) {
+      const incoming = sibling.afterBuckets[index]!;
+      const existing = buckets[index];
+      if (existing !== undefined) {
+        existing.chats += incoming.chats;
+        existing.chatsHit += incoming.chatsHit;
+      } else {
+        buckets.push({ ...incoming });
+      }
+    }
+  }
+
+  const baselineTooEarly = primary.baseline.days < 14 || maxHistoryDays < 14;
+  const status = unanalyzed > 0 ? "held_unanalyzed" : baselineTooEarly ? "too_early" : "ready";
+
+  return {
+    ...primary,
+    status,
+    baseline: {
+      ...primary.baseline,
+      chats: baselineChats,
+      chatsHit: baselineHits,
+    },
+    baselineTooEarly,
+    baselineHistoryDays: maxHistoryDays,
+    after: {
+      ...primary.after,
+      chats: afterChats,
+      chatsHit: afterHits,
+    },
+    afterBuckets: buckets as ReadonlyArray<MonitoringFixOutcomeBucket>,
+    integrity: { unanalyzed, reopened, deleted },
+    analyzerVersionChanged,
+  };
 }
 
 /** The last answer stays visible when this environment temporarily cannot answer. */

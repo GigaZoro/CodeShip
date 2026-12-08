@@ -481,6 +481,8 @@ import {
   MonitoringFixChatError,
   MonitoringFixChatInput,
   MonitoringFixChatResult,
+  MonitoringFixOutcomeInput,
+  MonitoringFixOutcomeResult,
   MonitoringListFixChatsInput,
   MonitoringListFixChatsResult,
   MonitoringSetFixChatDismissedInput,
@@ -2598,6 +2600,12 @@ const WsMonitoringSetFixChatDismissedRpc = Rpc.make(WS_METHODS.monitoringSetFixC
   error: Schema.Union([MonitoringError, EnvironmentAuthorizationError]),
 });
 
+const WsMonitoringFixOutcomeRpc = Rpc.make(WS_METHODS.monitoringFixOutcome, {
+  payload: MonitoringFixOutcomeInput,
+  success: MonitoringFixOutcomeResult,
+  error: Schema.Union([MonitoringError, EnvironmentAuthorizationError]),
+});
+
 const WsMonitoringSubscribeChangesRpc = Rpc.make(WS_METHODS.monitoringSubscribeChanges, {
   payload: Schema.Struct({}),
   success: MonitoringChange,
@@ -2859,6 +2867,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsMonitoringStartFixChatRpc,
   WsMonitoringListFixChatsRpc,
   WsMonitoringSetFixChatDismissedRpc,
+  WsMonitoringFixOutcomeRpc,
   WsScheduledTasksReorderPinnedRpc,
   WsScheduledTasksSetFollowsDefaultModelRpc,
   WsScheduledTasksDeleteRpc,
