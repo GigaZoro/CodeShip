@@ -1,12 +1,17 @@
 import type { OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Queue from "effect/Queue";
+import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
+import { forkParked } from "../serverActivation.ts";
 import { AutoDecisionRecord } from "./AutoDecisionRecord.ts";
+import * as EventSink from "./EventSink.ts";
 
 type DemandClass = "scheduled" | "delegated" | "interactive";
 
@@ -29,11 +34,21 @@ const HISTORY_MINIMUM = 50;
 /** A demand untouched this long counts as finished. */
 const FINISHED_AFTER = Duration.hours(6);
 const ENVELOPE_TTL_NANOS = Duration.toNanosUnsafe(Duration.hours(1));
+const WORKER_QUEUE_CAPACITY = 256;
+
+// Matches RunMetrics.ts: rolled_back rewrites already-finished runs and is not a new outcome.
+const TERMINAL_RUN_STATUSES: ReadonlySet<OrchestrationV2Run["status"]> = new Set([
+  "completed",
+  "failed",
+  "cancelled",
+  "interrupted",
+]);
 
 // The demand filter and the provider-turn WHERE repeat their partial indexes exactly.
 export const DEMAND_TOTALS_SQL = `
   WITH demand_runs AS MATERIALIZED (
-    SELECT run_id, thread_id, requested_at
+    SELECT run_id, thread_id, requested_at,
+      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.userMessageId') END AS user_message_id
     FROM orchestration_v2_projection_runs
       INDEXED BY orchestration_v2_projection_runs_demand_runs_idx
     WHERE status != 'queued'
@@ -50,20 +65,35 @@ export const DEMAND_TOTALS_SQL = `
     WHERE json_valid(t.payload_json) AND json_extract(t.payload_json, '$.tokenUsage') IS NOT NULL
   ),
   root AS (
-    SELECT thread_id FROM demand_runs ORDER BY requested_at, run_id LIMIT 1
+    SELECT thread_id, user_message_id FROM demand_runs ORDER BY requested_at, run_id LIMIT 1
   )
   SELECT spend.tokens, spend.turns,
     (SELECT COUNT(DISTINCT thread_id) - 1 FROM demand_runs) AS children,
     (SELECT MIN(requested_at) FROM demand_runs) AS first_at,
     CASE
+      WHEN CASE WHEN json_valid(message.payload_json)
+        THEN json_extract(message.payload_json, '$.scheduledTaskId') END IS NOT NULL THEN 'scheduled'
+      WHEN CASE WHEN json_valid(message.payload_json)
+        THEN json_extract(message.payload_json, '$.senderThreadId') END IS NOT NULL
+        OR CASE WHEN json_valid(message.payload_json)
+          THEN json_extract(message.payload_json, '$.linkedSender') END IS NOT NULL
+        OR CASE WHEN json_valid(message.payload_json)
+          THEN json_extract(message.payload_json, '$.createdBy') END = 'agent' THEN 'delegated'
+      WHEN CASE WHEN json_valid(message.payload_json)
+        THEN json_extract(message.payload_json, '$.createdBy') END = 'user' THEN 'interactive'
       WHEN CASE WHEN json_valid(thread.payload_json)
-        THEN json_extract(thread.payload_json, '$.scheduledTaskId') END IS NOT NULL THEN 'scheduled'
-      WHEN CASE WHEN json_valid(thread.payload_json)
-        THEN json_extract(thread.payload_json, '$.launchedFrom.threadId') END IS NOT NULL THEN 'delegated'
+        THEN json_extract(thread.payload_json, '$.delegatedFrom') END IS NOT NULL
+        OR CASE WHEN json_valid(thread.payload_json)
+          THEN json_extract(thread.payload_json, '$.launchedFrom.threadId') END IS NOT NULL
+        OR CASE WHEN json_valid(thread.payload_json)
+          THEN json_extract(thread.payload_json, '$.lineage.relationshipToParent') END = 'subagent'
+        OR CASE WHEN json_valid(thread.payload_json)
+          THEN json_extract(thread.payload_json, '$.workflowRun') END IS NOT NULL THEN 'delegated'
       ELSE 'interactive'
     END AS class
   FROM root
   CROSS JOIN spend
+  LEFT JOIN orchestration_v2_projection_messages message ON message.message_id = root.user_message_id
   LEFT JOIN orchestration_v2_projection_threads thread ON thread.thread_id = root.thread_id
 `;
 
@@ -168,9 +198,36 @@ const make = Effect.gen(function* () {
 
 export const layer = Layer.effect(DemandBudget, make);
 
-/** The budget check when the layer provides it; a no-op where it does not (tests, tools). */
-export const demandBudgetObserver = Effect.map(
-  Effect.serviceOption(DemandBudget),
-  (budget): DemandBudget["Service"]["observeRunEnded"] =>
-    budget._tag === "Some" ? budget.value.observeRunEnded : () => Effect.void,
+/**
+ * Observes every live terminal `run.updated` across all settlement paths (run execution,
+ * pre-start failures, restart recovery) without blocking EventSink publication or SQLite writers.
+ */
+export const layerWorker = Layer.effectDiscard(
+  Effect.gen(function* () {
+    const sink = yield* EventSink.EventSinkV2;
+    const budget = yield* DemandBudget;
+    const afterSequence = yield* sink.latestSequence().pipe(Effect.orDie);
+    const pending = yield* Queue.dropping<RunIdentity>(WORKER_QUEUE_CAPACITY);
+    yield* forkParked(
+      Queue.take(pending).pipe(
+        Effect.flatMap((run) => budget.observeRunEnded(run).pipe(NodeSqliteClient.inBackground)),
+        Effect.forever,
+      ),
+    );
+    yield* forkParked(
+      sink.stream({ afterSequence }).pipe(
+        Stream.runForEachArray((events) =>
+          Effect.forEach(
+            events,
+            ({ event }) => {
+              if (event.type !== "run.updated" || !TERMINAL_RUN_STATUSES.has(event.payload.status))
+                return Effect.void;
+              return Queue.offer(pending, event.payload).pipe(Effect.asVoid);
+            },
+            { discard: true },
+          ),
+        ),
+      ),
+    );
+  }),
 );

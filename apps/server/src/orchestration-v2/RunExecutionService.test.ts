@@ -53,7 +53,6 @@ import { SqlError, classifySqliteError } from "effect/sql/SqlError";
 import { toPersistenceSqlError } from "../persistence/Errors.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as CheckpointService from "./CheckpointService.ts";
-import * as DemandBudget from "./DemandBudget.ts";
 import type { PendingOrchestrationEffectV2 } from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -1446,7 +1445,6 @@ it.effect("fails the run when its ownership check cannot be read before calling 
     const guardCalls = yield* Ref.make(0);
     const providerStarts = yield* Ref.make(0);
     const writes = yield* Ref.make<ReadonlyArray<OrchestrationV2DomainEvent>>([]);
-    const budgetChecked = yield* Deferred.make<string>();
     const threadId = ThreadId.make("thread:run-execution-start-guard-read");
     const runId = RunId.make("run:run-execution-start-guard-read");
     const attemptId = RunAttemptId.make("attempt:run-execution-start-guard-read");
@@ -1470,11 +1468,6 @@ it.effect("fails the run when its ownership check cannot be read before calling 
             ingestNormalized: () => Effect.succeed([]),
           }),
           ServerSettings.layerTest(),
-          // A budget check that never returns must not hold finalization back.
-          Layer.succeed(DemandBudget.DemandBudget, {
-            observeRunEnded: (run) =>
-              Deferred.succeed(budgetChecked, run.id).pipe(Effect.andThen(Effect.never)),
-          }),
         ),
       ),
     );
@@ -1544,7 +1537,6 @@ it.effect("fails the run when its ownership check cannot be read before calling 
           },
         },
       });
-      assert.equal(yield* Deferred.await(budgetChecked), runId);
     }).pipe(Effect.provide(layerTest));
 
     assert.equal(yield* Ref.get(guardCalls), 2);

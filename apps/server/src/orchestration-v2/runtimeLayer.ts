@@ -189,7 +189,6 @@ const layerProviderAuthServiceProvided = ProviderAuthService.layer.pipe(
 const layerRunExecutionServiceProvided = RunExecutionService.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
-      DemandBudget.layer.pipe(Layer.provide(AutoDecisionRecord.layer)),
       McpAppModelContext.layer,
       PreviewAgentActivity.layer,
       ThreadCommandExecutor.layer,
@@ -524,6 +523,14 @@ export const layerProduction = Layer.mergeAll(
   ),
   RepoCapWakeQueue.layer.pipe(
     Layer.provide(Layer.mergeAll(ProjectionStore.layer, layerOrchestratorProvided, layerEventSink)),
+  ),
+  DemandBudget.layerWorker.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        DemandBudget.layer.pipe(Layer.provide(AutoDecisionRecord.layer)),
+        layerEventSink,
+      ),
+    ),
   ),
   layerProviderContinuationWorkerProvided,
   layerAgentSessionScannerProvided,
