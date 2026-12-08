@@ -95,20 +95,10 @@ const saved: ModelSelection = {
   instanceId,
   model: "sonnet",
   options: [{ id: "effort", value: "medium" }],
-  autoAccount: true,
 };
-const autoPick: ModelSelection = {
-  instanceId,
-  model: "opus",
-  options: [{ id: "effort", value: "xhigh" }],
-  autoAccount: true,
-};
-const config = {
-  environment: { capabilities: { autoMode: true } },
-  settings: { ...DEFAULT_SERVER_SETTINGS, autoModeProvider: driver },
-};
+const startedAuto: ModelSelection = { ...saved, quotaAwareAuto: true };
 function Controls({
-  quotaAware = false,
+  quotaAware = true,
   ...overrides
 }: Partial<ComponentProps<typeof ComposerControlsBar>> & { quotaAware?: boolean }) {
   const [open, setOpen] = useState(false);
@@ -117,9 +107,10 @@ function Controls({
       initialValues={[
         [
           serverEnvironment.configValueAtom(environmentId),
-          quotaAware
-            ? { ...config, environment: { capabilities: { quotaAwareAuto: true } } }
-            : config,
+          {
+            environment: { capabilities: quotaAware ? { quotaAwareAuto: true } : {} },
+            settings: DEFAULT_SERVER_SETTINGS,
+          },
         ],
       ]}
     >
@@ -153,7 +144,9 @@ function Controls({
         multipleModelSelections={null}
         onMultipleModelSelectionsChange={() => {}}
         selectedModelSelection={saved}
-        autoPick={autoPick}
+        supportsAuto={quotaAware}
+        autoPick={null}
+        autoChosen={null}
         onProviderModelSelect={() => {}}
         activeThreadModelSelection={saved}
         selectedModelForPickerWithCustomFallback={saved.model}
@@ -180,54 +173,54 @@ function Controls({
   );
 }
 
-it("keeps Auto's displayed model and effort in sync with its settings instead of the chat", async () => {
-  await using screen = await render(<Controls />);
-  const trigger = screen.getByRole("button", { name: /Claude .*Auto/ });
-  await expect.element(trigger).toHaveTextContent("AutoExtra High");
-  await expect
-    .element(trigger)
-    .toHaveAccessibleName("Claude opus, Auto, Extra High, Permissions: Auto");
+it("names the model a started Auto chat runs, without effort, and only where Auto runs", async () => {
+  await using screen = await render(
+    <Controls selectedModelSelection={startedAuto} autoChosen={{ instanceId, model: "opus" }} />,
+  );
+  const trigger = screen.getByRole("button", {
+    name: "Auto, Claude opus, Permissions: Auto",
+    exact: true,
+  });
+  await expect.element(trigger).toHaveTextContent("Auto · opus");
+  expect(trigger.element().textContent).toBe("Auto · opus");
   await trigger.click();
-  await expect
-    .element(page.getByRole("option", { name: /Auto Claude opus · Extra High/ }))
-    .toBeVisible();
-
-  await screen.rerender(
-    <Controls
-      autoPick={{ ...autoPick, options: [] }}
-      selectedModel="opus"
-      composerModelOptions={null}
-      reportedModelSelection={{ ...saved, model: "opus" }}
-    />,
-  );
-  await expect.element(trigger).toHaveTextContent("AutoHigh");
-  await expect.element(trigger).toHaveAccessibleName("Claude opus, Auto, High, Permissions: Auto");
-  await expect.element(page.getByRole("option", { name: /Auto Claude opus · High/ })).toBeVisible();
-
-  await screen.rerender(
-    <Controls
-      autoPick={{
-        instanceId: codexInstanceId,
-        model: "gpt-test",
-        options: [{ id: "reasoningEffort", value: "ultra" }],
-        autoAccount: true,
-      }}
-      lockedProvider={null}
-    />,
-  );
+  await expect.element(page.getByRole("option", { name: /Auto Claude opus/ })).toBeVisible();
   await expect
     .element(
-      screen.getByRole("button", { name: "GPT Test, Auto, Ultra, Permissions: Auto", exact: true }),
+      page.getByText(
+        "Auto chooses a provider when work starts, using available allowance and reset times.",
+      ),
     )
-    .toHaveTextContent("AutoUltra");
-  await expect.element(page.getByRole("option", { name: /Auto GPT Test · Ultra/ })).toBeVisible();
+    .toBeVisible();
 
-  await screen.rerender(<Controls selectedModelSelection={{ ...saved, autoAccount: false }} />);
+  // Before Auto's first choice the trigger names only Auto.
+  await screen.rerender(<Controls selectedModelSelection={startedAuto} />);
+  const unchosen = screen.getByRole("button", { name: "Auto, Permissions: Auto", exact: true });
+  await expect.element(unchosen).toBeVisible();
+  expect(unchosen.element().textContent).toBe("Auto");
+
+  // A server too old for Auto shows the chat's model.
+  await screen.rerender(
+    <Controls
+      key="old-server"
+      quotaAware={false}
+      selectedModelSelection={startedAuto}
+      autoChosen={{ instanceId, model: "opus" }}
+    />,
+  );
   await expect
     .element(
       screen.getByRole("button", { name: "Claude sonnet, Medium, Permissions: Auto", exact: true }),
     )
     .toHaveTextContent("sonnetMedium");
+
+  await screen.rerender(<Controls key="pinned" />);
+  const pinned = screen.getByRole("button", {
+    name: "Claude sonnet, Medium, Permissions: Auto",
+    exact: true,
+  });
+  await expect.element(pinned).toHaveTextContent("sonnetMedium");
+  await pinned.click();
   await expect
     .element(page.getByRole("radio", { name: "Medium" }))
     .toHaveAttribute("aria-checked", "true");
@@ -240,7 +233,6 @@ it("keeps Auto's displayed model and effort in sync with its settings instead of
   await screen.rerender(
     <Controls
       key="fresh-auto"
-      quotaAware
       providerCatalogPending
       selectedModelSelection={placeholder}
       autoPick={placeholder}
@@ -263,7 +255,8 @@ it("offers Auto as the first Favorites row instead of a tab of its own", async (
   const onProviderModelSelect = vi.fn();
   await using screen = await render(
     <Controls
-      selectedModelSelection={{ ...saved, autoAccount: false }}
+      selectedModelSelection={saved}
+      autoPick={startedAuto}
       onProviderModelSelect={onProviderModelSelect}
     />,
   );
@@ -276,7 +269,9 @@ it("offers Auto as the first Favorites row instead of a tab of its own", async (
 
   await rail.getByRole("button", { name: "Favorites" }).click();
   const options = page.getByRole("option");
-  await expect.element(options.first()).toHaveAccessibleName(/^Auto Claude opus · Extra High/);
+  await expect
+    .element(options.first())
+    .toHaveAccessibleName(/^Auto Choose a provider automatically/);
   await expect.element(page.getByText("No favorites yet")).toBeVisible();
 
   await page.getByRole("combobox").fill("au");
@@ -284,8 +279,8 @@ it("offers Auto as the first Favorites row instead of a tab of its own", async (
 
   await options.first().click();
   expect(onProviderModelSelect).toHaveBeenCalledWith(
-    autoPick.instanceId,
-    autoPick.model,
+    startedAuto.instanceId,
+    startedAuto.model,
     expect.anything(),
   );
 });
@@ -301,7 +296,6 @@ function RunChip(props: {
   return (
     <div data-slot="composer-shell">
       <Controls
-        selectedModelSelection={{ ...saved, autoAccount: false }}
         compatibleRuntimeMode={mode}
         defaultRuntimeMode={props.defaultRuntimeMode}
         compatibleRuntimeModeOptions={props.options ?? permissionOptions}

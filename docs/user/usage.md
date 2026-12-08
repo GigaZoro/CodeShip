@@ -158,19 +158,19 @@ credits beyond the plan.
 See [Claude's credit coverage](https://support.claude.com/en/articles/17154008) and
 [OpenAI's credit coverage](https://help.openai.com/en/articles/20001626-api-credits-benefit-for-eligible-chatgpt-subscriptions).
 
-CodeShip spends usable capacity in expiry order: a plan window comes before API credit when
-it resets first; API credit comes first when its billing cycle ends sooner. Ties and unknown
-plan reset times favor the plan. Banked resets and extra usage come after both. The account must
-support the requested model and be enabled for the project. This also applies to scheduled work.
+Automatic routing — Auto, switching accounts at usage limits, scheduled-task failover,
+driver-only delegation and text-generation fallback — uses only subscription plan allowance and
+never picks a pay-per-use account on its own. A pay-per-use account runs only when you or a
+caller explicitly name it.
 
-This order chooses the account for Auto and for switching accounts at usage limits. When a new
-turn or delegated task names a plan account without Auto, expiry order never moves it to another
-account or changes its model or options. One that names a pay-per-use account still moves to
-plan capacity when a plan comes first in this order, and keeps its model and options. With
-**Switch accounts at usage limits** off, a thread on a plan account you picked waits for that
-account's reset. A pay-per-use account that cannot take the work, because it is signed out,
-disabled, turned off for the project or barred from background work, does not change the order of
-your plan accounts.
+When a turn explicitly names a pay-per-use account, CodeShip still spends usable capacity in
+expiry order: it moves the turn to a subscription plan account when a plan window resets first
+(or ties, or has an unknown reset), and keeps its model and options. When a new turn or
+delegated task names a plan account, expiry order never moves it to another account or changes
+its model or options. With **Switch accounts at usage limits** off, a thread on a plan account
+you picked waits for that account's reset. A pay-per-use account that cannot take the work,
+because it is signed out, disabled, turned off for the project or barred from background work,
+does not change the order of your plan accounts.
 
 CodeShip stops a pay-per-use account once its estimated spend this cycle reaches the grant less
 a 10% safety margin, even while Anthropic still accepts calls, and routes nothing more to it

@@ -615,7 +615,6 @@ export function pickedScheduledTaskModel(
 ): ModelSelection | null {
   return active?.instanceId === instanceId &&
     active.model === model &&
-    !active.autoAccount &&
     active.quotaAwareAuto !== true
     ? null
     : createModelSelection(instanceId, model);

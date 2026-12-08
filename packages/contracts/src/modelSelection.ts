@@ -17,12 +17,6 @@ const ModelSelectionWire = Schema.Struct({
   instanceId: ProviderInstanceId,
   model: TrimmedNonEmptyString,
   options: Schema.optionalKey(ProviderOptionSelections),
-  /**
-   * Auto: runs the `autoModeModels` entry for Auto's provider (see `resolveAutoModelSelection`)
-   * on the first account in the saved account order with usage left. `instanceId` names the
-   * account the selection last ran on.
-   */
-  autoAccount: Schema.optionalKey(Schema.Boolean),
   /** The destination resolves the account and profile for fresh Auto work. */
   quotaAwareAuto: Schema.optionalKey(Schema.Boolean),
   /** The linked parent has accepted this exact Auto profile; the destination must admit it again. */
@@ -34,48 +28,57 @@ const ModelSelectionSource = Schema.Struct({
   instanceId: Schema.optional(Schema.Unknown),
   model: Schema.Unknown,
   options: Schema.optional(Schema.Unknown),
-  autoAccount: Schema.optional(Schema.Unknown),
+  autoAccount: Schema.optional(Schema.Boolean),
   quotaAwareAuto: Schema.optional(Schema.Unknown),
   quotaBinding: Schema.optionalKey(Schema.Unknown).annotateKey({ readOnly: true }),
 });
 
-export const ModelSelection = ModelSelectionSource.pipe(
-  Schema.decodeTo(
-    ModelSelectionWire,
-    SchemaTransformation.transform({
-      decode: (raw) => {
-        const instanceIdSource =
-          raw.instanceId !== undefined
-            ? raw.instanceId
-            : typeof raw.provider === "string"
-              ? raw.provider
-              : undefined;
-        const base: Record<string, unknown> = {
-          instanceId: instanceIdSource,
-          model: raw.model,
-        };
-        if (raw.options !== undefined && raw.options !== null) base.options = raw.options;
-        if (raw.autoAccount !== undefined) base.autoAccount = raw.autoAccount;
-        if (raw.quotaAwareAuto !== undefined) base.quotaAwareAuto = raw.quotaAwareAuto;
-        if (raw.quotaAwareAuto === true && raw.quotaBinding !== undefined)
-          base.quotaBinding = raw.quotaBinding;
-        return base as typeof ModelSelectionWire.Encoded;
-      },
-      encode: (value) => {
-        const base: Record<string, unknown> = {
-          instanceId: value.instanceId,
-          model: value.model,
-        };
-        if (value.options !== undefined) base.options = value.options;
-        if (value.autoAccount !== undefined) base.autoAccount = value.autoAccount;
-        if (value.quotaAwareAuto !== undefined) base.quotaAwareAuto = value.quotaAwareAuto;
-        if (value.quotaAwareAuto === true && value.quotaBinding !== undefined)
-          base.quotaBinding = value.quotaBinding;
-        return base as typeof ModelSelectionSource.Encoded;
-      },
-    }),
-  ),
-);
+/**
+ * `legacyAuto` is what a selection saved by the retired Auto (`autoAccount: true`) becomes. It
+ * always named the account and model that Auto chose, so it is that pinned selection, except
+ * where the field holds the user's pick (`ModelPick`).
+ */
+const modelSelectionSchema = (legacyAuto: "pinned" | "auto") =>
+  ModelSelectionSource.pipe(
+    Schema.decodeTo(
+      ModelSelectionWire,
+      SchemaTransformation.transform({
+        decode: (raw) => {
+          const instanceIdSource =
+            raw.instanceId !== undefined
+              ? raw.instanceId
+              : typeof raw.provider === "string"
+                ? raw.provider
+                : undefined;
+          const base: Record<string, unknown> = {
+            instanceId: instanceIdSource,
+            model: raw.model,
+          };
+          if (raw.options !== undefined && raw.options !== null) base.options = raw.options;
+          if (legacyAuto === "auto" && raw.autoAccount === true) base.quotaAwareAuto = true;
+          else if (raw.quotaAwareAuto !== undefined) base.quotaAwareAuto = raw.quotaAwareAuto;
+          if (raw.quotaAwareAuto === true && raw.quotaBinding !== undefined)
+            base.quotaBinding = raw.quotaBinding;
+          return base as typeof ModelSelectionWire.Encoded;
+        },
+        encode: (value) => {
+          const base: Record<string, unknown> = {
+            instanceId: value.instanceId,
+            model: value.model,
+          };
+          if (value.options !== undefined) base.options = value.options;
+          if (value.quotaAwareAuto !== undefined) base.quotaAwareAuto = value.quotaAwareAuto;
+          if (value.quotaAwareAuto === true && value.quotaBinding !== undefined)
+            base.quotaBinding = value.quotaBinding;
+          return base as typeof ModelSelectionSource.Encoded;
+        },
+      }),
+    ),
+  );
+
+export const ModelSelection = modelSelectionSchema("pinned");
+/** A model the user picked as a default (settings, delegated roles, scheduled tasks), where the retired Auto becomes Auto. */
+export const ModelPick = modelSelectionSchema("auto");
 export type ModelSelection = typeof ModelSelection.Type;
 
 /**
@@ -90,7 +93,6 @@ export const CanonicalModelSelection = Schema.Struct({
   instanceId: ProviderInstanceId,
   model: AdvertisedNonEmptyString,
   options: Schema.optionalKey(Schema.Array(ProviderOptionSelection)),
-  autoAccount: ModelSelectionWire.fields.autoAccount,
   quotaAwareAuto: ModelSelectionWire.fields.quotaAwareAuto,
   quotaBinding: ModelSelectionWire.fields.quotaBinding,
 });

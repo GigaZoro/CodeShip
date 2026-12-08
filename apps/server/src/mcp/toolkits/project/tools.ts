@@ -181,7 +181,7 @@ const ThreadLaunchTool = Tool.make("t3_thread_launch", {
     title: TrimmedNonEmptyString,
     generateTitle: Schema.optional(Schema.Boolean),
     modelSelection: Schema.optional(ModelSelection).annotate({
-      description: "Explicit model and options; autoAccount is ignored.",
+      description: "Explicit model and options.",
     }),
     auto: Schema.optional(
       Schema.Union([

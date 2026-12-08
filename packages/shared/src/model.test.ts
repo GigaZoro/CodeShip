@@ -20,7 +20,7 @@ import {
   pickModelSelection,
   withImplicitFastModeDefault,
   offeredOptionSelections,
-  withAutoAccount,
+  pinnedModelSelection,
   withModelSelectionOptions,
 } from "./model.ts";
 
@@ -122,14 +122,11 @@ describe("descriptor helpers", () => {
       }),
     ).toBe(false);
     expect(modelSelectionsEqual(left, { ...reordered, model: "gpt-5.5" })).toBe(false);
-    // The account choice is not part of the run, but it is part of the pick.
-    expect(modelSelectionsEqual(left, { ...reordered, autoAccount: true })).toBe(true);
-    expect(modelPicksEqual(left, { ...reordered, autoAccount: true })).toBe(false);
+    // Auto is not part of the run, but it is part of the pick.
     const quotaAware = { ...left, quotaAwareAuto: true };
     expect(modelSelectionsEqual(left, quotaAware)).toBe(true);
     expect(modelPicksEqual(left, quotaAware)).toBe(false);
-    expect(modelPicksEqual({ ...left, autoAccount: true }, quotaAware)).toBe(false);
-    expect(withAutoAccount(quotaAware, false)).toEqual(left);
+    expect(pinnedModelSelection(quotaAware)).toEqual(left);
     expect(withModelSelectionOptions(quotaAware, reordered.options)).toEqual({
       ...reordered,
       quotaAwareAuto: true,
@@ -145,13 +142,8 @@ describe("descriptor helpers", () => {
       options: [{ id: "reasoningEffort", value: "xhigh" }],
     };
     expect(draftModelPickMatchesThread(pick, thread)).toBe(false);
-    expect(
-      draftModelPickMatchesThread({ ...pick, autoAccount: true }, { ...thread, autoAccount: true }),
-    ).toBe(true);
-    expect(draftModelPickMatchesThread({ ...pick, autoAccount: true }, pick)).toBe(false);
     const quotaAware = { ...pick, quotaAwareAuto: true };
     expect(draftModelPickMatchesThread(quotaAware, { ...thread, quotaAwareAuto: true })).toBe(true);
-    expect(draftModelPickMatchesThread(quotaAware, { ...thread, autoAccount: true })).toBe(false);
     expect(draftModelPickMatchesThread(quotaAware, pick)).toBe(false);
   });
 

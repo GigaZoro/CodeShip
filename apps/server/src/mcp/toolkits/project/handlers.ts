@@ -30,7 +30,6 @@ import {
   OrchestratorRuntimeModeAboveCeilingError,
 } from "../../../orchestration-v2/Orchestrator.ts";
 import * as AccountRouting from "../../../orchestration-v2/AccountRouting.ts";
-import { autoQuotaRollout } from "../../../orchestration-v2/autoQuotaRollout.ts";
 import * as HostResources from "../../../resourceTelemetry/HostResources.ts";
 import * as MemoryAdmission from "../../../resourceTelemetry/MemoryAdmission.ts";
 import { outputRequestProblem } from "../../../orchestration-v2/runOutput.ts";
@@ -58,7 +57,8 @@ import { findProjectWorktree } from "../../../vcs/projectWorktree.ts";
 import { makeKeyedGate } from "../../../keyedGate.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
 import * as DateTime from "effect/DateTime";
-import { withAutoAccount } from "@t3tools/shared/model";
+import { pinnedModelSelection } from "@t3tools/shared/model";
+import { autoModePick } from "@t3tools/shared/serverSettings";
 import { resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";
 import {
   resolveProjectFileBackedSetting,
@@ -698,10 +698,9 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             : runtimeMode;
         const strictAuto = typeof input.auto === "object" ? input.auto : undefined;
         const useAuto = input.auto === true || strictAuto !== undefined;
-        const quotaAware = (yield* autoQuotaRollout) === "canary";
         if (phase?.quotaAware === "preview") {
           const preview = context.threads.previewQuotaRoute;
-          if (!quotaAware || !preview)
+          if (!preview)
             return yield* new OrchestratorMcpFailure({
               code: "auto_mode_unavailable",
               message: "The destination cannot preview quota-aware Auto.",
@@ -743,11 +742,6 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             },
           };
         }
-        if (!replaying && strictAuto && !quotaAware)
-          return yield* new OrchestratorMcpFailure({
-            code: "auto_mode_unavailable",
-            message: "Quota-aware Auto is unavailable on this environment.",
-          });
         if (useAuto && input.modelSelection !== undefined)
           return yield* new OrchestratorMcpFailure({
             code: "invalid_request",
@@ -778,7 +772,6 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 providers: yield* (yield* ProviderRegistry.ProviderRegistry).getProviders,
                 adapterIds:
                   yield* (yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2).list(),
-                quotaAware,
               });
         let namedSelection =
           replaying || roleSelection !== undefined ? undefined : input.modelSelection;
@@ -844,15 +837,14 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
         const autoPick =
           replaying || roleSelection !== undefined || !useAuto || phase?.quotaAware === "confirm"
             ? undefined
-            : yield* OrchestrationMcp.requireAutoModePick(
-                yield* ServerSettings.ServerSettingsService.pipe(
+            : autoModePick({
+                settings: yield* ServerSettings.ServerSettingsService.pipe(
                   Effect.flatMap((settings) => settings.getSettings),
                   Effect.mapError(unavailable),
                 ),
-                yield* (yield* ProviderRegistry.ProviderRegistry).getProviders,
+                accounts: yield* (yield* ProviderRegistry.ProviderRegistry).getProviders,
                 projectId,
-                quotaAware,
-              );
+              });
         // An outside caller that names no workspace follows the new-threads-in-a-worktree
         // default, as the composer does.
         const requestedStrategy =
@@ -933,7 +925,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
           !replaying &&
           (input.auto === false || namedSelection !== undefined) &&
           startingSelection !== undefined
-            ? withAutoAccount(startingSelection, false)
+            ? pinnedModelSelection(startingSelection)
             : startingSelection;
         if (modelSelection === undefined)
           return yield* new OrchestratorMcpFailure({

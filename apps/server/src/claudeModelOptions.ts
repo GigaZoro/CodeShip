@@ -62,7 +62,6 @@ export function verifyClaudeModelSelection(
     const legacyCarriedUltrathinkOnEffortlessModel =
       rawEffort === "ultrathink" &&
       effortDescriptor === undefined &&
-      selection.autoAccount !== true &&
       selection.quotaAwareAuto !== true;
     if (
       !allowedValues.includes(rawEffort) &&

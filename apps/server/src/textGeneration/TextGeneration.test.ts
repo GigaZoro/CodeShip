@@ -27,6 +27,7 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as TextGenerationUsageRepository from "../persistence/TextGenerationUsage.ts";
 import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
 import * as TextGeneration from "./TextGeneration.ts";
@@ -530,5 +531,90 @@ describe("TextGeneration usage limits", () => {
     }).pipe(
       Effect.provide(ProjectionStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory))),
     ),
+  );
+
+  it.effect(
+    "never falls back to a pay-per-use Claude account when the selected account hits a limit",
+    () =>
+      Effect.gen(function* () {
+        const paidId = ProviderInstanceId.make("claude_api");
+        const calls: Array<ProviderInstanceId> = [];
+        const runner = (instanceId: ProviderInstanceId, fail?: TextGenerationError) =>
+          ({
+            generateBranchName: (input) =>
+              Effect.suspend(() => {
+                calls.push(instanceId);
+                return fail
+                  ? Effect.fail(fail)
+                  : Effect.succeed({ branch: `from-${input.modelSelection.instanceId}` });
+              }),
+          }) as ProviderInstance["textGeneration"];
+        const instances = [
+          instanceOf(FAKE, ProviderDriverKind.make("claudeAgent"), runner(FAKE, WEEKLY_LIMIT)),
+          instanceOf(paidId, ProviderDriverKind.make("claudeAgent"), runner(paidId)),
+        ];
+        const paidSnapshot = {
+          ...(yield* instances[1]!.snapshot.getSnapshot),
+          billingKind: "payPerUse" as const,
+          payPerUse: {
+            balanceState: "available" as const,
+            linkedPlanInstanceId: FAKE,
+            grantUsd: 200,
+            meteringStartedAt: "2026-11-01T00:00:00.000Z",
+            unpricedUsage: false,
+            cycleStart: "2026-11-01T00:00:00.000Z",
+            cycleEnd: "2026-12-01T00:00:00.000Z",
+            estimatedRemainingUsd: 200,
+            checkedAt: "2026-11-08T00:00:00.000Z",
+            spendUsd: 0,
+            spendSource: "metered" as const,
+          },
+        };
+        const fakeSnapshot = yield* instances[0]!.snapshot.getSnapshot;
+        const service = yield* TextGeneration.make.pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
+                listInstances: Effect.succeed(instances),
+                getInstance: (id) =>
+                  Effect.succeed(instances.find((instance) => instance.instanceId === id)),
+              }),
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed([fakeSnapshot, paidSnapshot]),
+              }),
+              ServerSettings.layerTest({
+                providerInstances: {
+                  [FAKE]: { driver: ProviderDriverKind.make("claudeAgent"), config: {} },
+                  [paidId]: {
+                    driver: ProviderDriverKind.make("claudeAgent"),
+                    config: { billingKind: "payPerUse" },
+                  },
+                },
+              }),
+              Layer.mock(SourceControlProviderRegistry.SourceControlProviderRegistry)({
+                resolveLink: () => Effect.die("unused"),
+              }),
+              ProviderInstallationGate.layer,
+              Layer.mock(TextGenerators.TextGenerators)({ runner: () => Effect.undefined }),
+              Layer.mock(TextGenerationUsageRepository.TextGenerationUsageRepository)({
+                record: () => Effect.void,
+              }),
+            ),
+          ),
+        );
+        const err = yield* Effect.flip(
+          service.generateBranchName({
+            cwd: "/workspace",
+            message: "Add usage routing",
+            modelSelection: { instanceId: FAKE, model: "claude-haiku" },
+          }),
+        );
+        expect(err).toBe(WEEKLY_LIMIT);
+        expect(calls).toEqual([FAKE]);
+      }).pipe(
+        Effect.provide(
+          ProjectionStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory)),
+        ),
+      ),
   );
 });

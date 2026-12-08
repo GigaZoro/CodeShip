@@ -788,8 +788,6 @@ interface ComposerDraftStoreState {
 export interface EffectiveComposerModelState {
   selectedModel: string;
   modelOptions: ProviderOptionSelectionsByProvider | null;
-  /** The server picks the account; see `ModelSelection.autoAccount`. */
-  autoAccount: boolean;
   quotaAwareAutoSelection: ModelSelection | null;
 }
 
@@ -1167,10 +1165,11 @@ function normalizeModelSelection(
   if (!model) {
     return null;
   }
-  const routing = {
-    ...(candidate?.autoAccount === true ? { autoAccount: true } : {}),
-    ...(candidate?.quotaAwareAuto === true ? { quotaAwareAuto: true } : {}),
-  };
+  // Drafts saved before Auto chose providers itself (`autoAccount`) now run as Auto.
+  const routing =
+    candidate?.quotaAwareAuto === true || candidate?.autoAccount === true
+      ? { quotaAwareAuto: true }
+      : {};
   if (Array.isArray(candidate?.options)) {
     const selections = coerceProviderOptionSelections(candidate.options);
     return {
@@ -1404,7 +1403,6 @@ export function deriveEffectiveComposerModelState(input: {
   return {
     selectedModel,
     modelOptions: draftOptions || storedOptions ? { ...storedOptions, ...draftOptions } : null,
-    autoAccount: selection?.autoAccount === true,
     quotaAwareAutoSelection: routing?.quotaAwareAuto === true ? routing : null,
   };
 }

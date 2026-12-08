@@ -8,7 +8,7 @@ import {
   ThreadId,
   type TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
-import { modelSelectionsEqual } from "@t3tools/shared/model";
+import { modelSelectionsEqual, pinnedModelSelection } from "@t3tools/shared/model";
 import {
   isDelegatedAppThread,
   isListedThreadLineage,
@@ -49,7 +49,7 @@ import {
   type ChatAttachment,
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
 } from "@t3tools/contracts/chatAttachment";
-import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { AutoRoutingConstraints, ModelSelection } from "@t3tools/contracts/modelSelection";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
   isProviderInstanceBackgroundAllowed,
@@ -220,7 +220,7 @@ export interface ThreadManagementSendInput {
   readonly text: string;
   readonly attachments: ReadonlyArray<ChatAttachment>;
   readonly modelSelection?: ModelSelection;
-  readonly routingConstraints?: AccountRouting.AutoRoutingConstraints;
+  readonly routingConstraints?: AutoRoutingConstraints;
   readonly mode: ThreadManagementSendMode;
   /** Starts only while this stopped run is still the thread's latest (see the Orchestrator). */
   readonly manualContinuationOfRunId?: RunId;
@@ -1157,6 +1157,7 @@ const make = Effect.gen(function* () {
     const message = command.initialMessage;
     if (
       message === undefined ||
+      command.modelSelection.quotaAwareAuto === true ||
       message.launchAlreadyRouted === true ||
       message.crossProviderFailoverFrom !== undefined ||
       command.delegatedFrom !== undefined ||
@@ -1174,6 +1175,7 @@ const make = Effect.gen(function* () {
       projectId: command.projectId,
       scheduled,
       discoverMcpSignIns: false,
+      requesterThreadId: command.threadId,
     });
     if (launch.failover?.reason === "usageLimit") {
       const from = launch.failover.crossProviderFrom;
@@ -1185,17 +1187,14 @@ const make = Effect.gen(function* () {
           : { initialMessage: { ...message, crossProviderFailoverFrom: from } }),
       };
     }
-    if (command.modelSelection.autoAccount !== true) return command;
-    const routeResult = yield* routing.route({
+    const routed = yield* routing.route({
       selection: command.modelSelection,
       projectId: command.projectId,
       currentInstanceId: null,
-      started: false,
       scheduled,
+      requesterThreadId: command.threadId,
     });
-    return routeResult.selection === command.modelSelection
-      ? command
-      : { ...command, modelSelection: routeResult.selection };
+    return routed === command.modelSelection ? command : { ...command, modelSelection: routed };
   });
 
   /** Routes the first turn or an Auto turn before anything checks its target. */
@@ -1209,9 +1208,7 @@ const make = Effect.gen(function* () {
     if (command.type === "thread.create") return routeCreatedThread(routing, command);
     if (
       (command.type !== "message.dispatch" && command.type !== "delegated_task.request") ||
-      (command.crossProviderFailoverFrom !== undefined &&
-        command.requestedModelSelection?.autoAccount !== true) ||
-      command.usageLimitMove !== undefined
+      command.crossProviderFailoverFrom !== undefined
     ) {
       return Effect.succeed(command);
     }
@@ -1224,23 +1221,11 @@ const make = Effect.gen(function* () {
       readonly projectId?: ProjectId | undefined;
       readonly scheduled: boolean;
       readonly background: boolean;
-      readonly requestPrompt?: AccountRouting.AutoRequestPrompt | undefined;
-      readonly routingConstraints?: AccountRouting.AutoRoutingConstraints | undefined;
-      readonly preservePreviousSelection?: boolean | undefined;
-      readonly steersActiveRun?: boolean | undefined;
+      readonly routingConstraints?: AutoRoutingConstraints | undefined;
     }) {
       const thread = yield* orchestrator.getThreadShell(input.threadId);
       if (thread === null) return command;
-      const started = !input.newThread && thread.latestRunId !== null;
-      // Auto is one pick, so a started Auto thread runs where its own Auto routing settled. An
-      // older Auto pick from a composer cannot pull it back to a provider it left for usage.
-      const selection =
-        input.selection === undefined ||
-        (started &&
-          input.selection.autoAccount === true &&
-          thread.modelSelection.autoAccount === true)
-          ? thread.modelSelection
-          : input.selection;
+      const selection = input.selection ?? thread.modelSelection;
       const background =
         input.background ||
         thread.delegatedFrom !== undefined ||
@@ -1315,7 +1300,16 @@ const make = Effect.gen(function* () {
           const owner = thread.modelSelection.quotaAwareAuto
             ? (thread.latestRunModelSelection ?? thread.modelSelection)
             : thread.modelSelection;
-          return owner.quotaAwareAuto === true ? command : { ...command, modelSelection: owner };
+          // A started thread is never routed again: it stays where it ran unless limit recovery
+          // names the account it moves the thread to.
+          const movedByLimitRecovery =
+            command.type === "message.dispatch" &&
+            command.automaticContinuationOfRunId !== undefined &&
+            selection.instanceId !== owner.instanceId;
+          return {
+            ...command,
+            modelSelection: pinnedModelSelection(movedByLimitRecovery ? selection : owner),
+          };
         }
         const autoRoute = yield* quotaRouting.select(destination).pipe(
           Effect.tapError((cause) =>
@@ -1363,17 +1357,9 @@ const make = Effect.gen(function* () {
         thread.delegatedFrom === undefined &&
         thread.latestRunId === null &&
         thread.activeProviderThreadId === null;
-      const shadow = (chosen: ModelSelection) =>
-        quotaRouting && requested.autoAccount === true && (fresh || input.newThread)
-          ? quotaRouting.shadow(destination, chosen)
-          : Effect.void;
       const checkLaunch = fresh && command.launchAlreadyRouted !== true;
       // A retried command keeps the account its first attempt chose.
       if (yield* hasReceipt(command.commandId)) return command;
-      if (command.crossProviderFailoverFrom !== undefined) {
-        yield* shadow(selection);
-        return command;
-      }
       if (checkLaunch) {
         const launch = yield* routing.failoverLaunch({
           selection,
@@ -1383,22 +1369,12 @@ const make = Effect.gen(function* () {
           discoverMcpSignIns: false,
           // The thread itself, or the parent a delegated task is for.
           requesterThreadId: input.threadId,
-          ...(selection.autoAccount === true && input.requestPrompt !== undefined
-            ? { requestPrompt: input.requestPrompt }
-            : {}),
-          ...(selection.autoAccount === true && input.routingConstraints !== undefined
-            ? { routingConstraints: input.routingConstraints }
-            : {}),
         });
         if (launch.failover?.reason === "usageLimit") {
-          yield* shadow(launch.selection);
           const from = launch.failover.crossProviderFrom;
           return {
             ...command,
             modelSelection: launch.selection,
-            ...(launch.degradedReason === undefined
-              ? {}
-              : { degradedReason: launch.degradedReason }),
             ...(from === undefined
               ? {}
               : {
@@ -1410,36 +1386,14 @@ const make = Effect.gen(function* () {
           };
         }
       }
-      let previousSelection = started ? thread.modelSelection : undefined;
-      const readsQueue =
-        started &&
-        input.steersActiveRun !== true &&
-        (thread.activeRunId != null || thread.queueHeld === true);
-      const records =
-        readsQueue || (!input.newThread && thread.activeProviderThreadId !== null)
-          ? yield* orchestrator
-              .getThreadRecords(
-                input.threadId,
-                readsQueue ? ["providerThreads", "runs"] : ["providerThreads"],
-              )
-              .pipe(Effect.orElseSucceed(() => null))
-          : null;
-      const activeProviderThread = records?.providerThreads?.find(
-        (candidate) => candidate.id === thread.activeProviderThreadId,
-      );
-      if (readsQueue) {
-        const latestQueued = records?.runs
-          ?.filter((run) => run.status === "queued")
-          .toSorted(
-            (left, right) =>
-              (left.queuePosition ?? left.ordinal) - (right.queuePosition ?? right.ordinal) ||
-              left.ordinal - right.ordinal,
-          )
-          .at(-1);
-        if (latestQueued !== undefined) {
-          previousSelection = latestQueued.modelSelection;
-        }
-      }
+      const activeProviderThread =
+        !input.newThread && thread.activeProviderThreadId !== null
+          ? (yield* orchestrator
+              .getThreadRecords(input.threadId, ["providerThreads"])
+              .pipe(Effect.orElseSucceed(() => null)))?.providerThreads?.find(
+              (candidate) => candidate.id === thread.activeProviderThreadId,
+            )
+          : undefined;
       const routeInput = {
         ...(observe && { observe }),
         selection,
@@ -1449,7 +1403,6 @@ const make = Effect.gen(function* () {
           input.newThread || thread.activeProviderThreadId === null
             ? null
             : thread.providerInstanceId,
-        started,
         ...(activeProviderThread?.nativeMetadata?.claudeThinkingInstanceId !== undefined &&
         activeProviderThread.providerInstanceId === thread.providerInstanceId
           ? { currentHoldsThinking: true }
@@ -1457,45 +1410,16 @@ const make = Effect.gen(function* () {
         scheduled: input.scheduled,
         ...(background && !input.scheduled ? { background: true } : {}),
         requesterThreadId: input.threadId,
-        ...(previousSelection !== undefined ? { previousSelection } : {}),
-        ...(input.preservePreviousSelection === true ? { preservePreviousSelection: true } : {}),
-        ...(input.requestPrompt !== undefined ? { requestPrompt: input.requestPrompt } : {}),
-        ...(input.routingConstraints !== undefined
-          ? { routingConstraints: input.routingConstraints }
-          : {}),
       };
-      const routeResult =
-        input.routingConstraints !== undefined && routing.routeWithDetails
-          ? yield* routing.routeWithDetails(routeInput)
-          : yield* routing.route(routeInput);
-      const routed = routeResult.selection;
-      const degradedReason = routeResult.degradedReason ?? command.degradedReason;
-      yield* shadow(routed);
-      if (routeResult.move !== null) {
-        return {
-          ...command,
-          modelSelection: routed,
-          ...(degradedReason === undefined ? {} : { degradedReason }),
-          usageLimitMove: {
-            from: routeResult.move.from,
-            expectedSourceSelection: thread.modelSelection,
-            notice: routeResult.move.notice,
-          },
-        };
-      }
+      const routed = yield* routing.route(routeInput);
       // A recorded continuation pins the account it was routed to, so the evidence names where it ran.
       if (
         routed === (input.selection ?? selection) &&
-        !(observe && input.selection === undefined) &&
-        degradedReason === command.degradedReason
+        !(observe && input.selection === undefined)
       ) {
         return command;
       }
-      return {
-        ...command,
-        modelSelection: routed,
-        ...(degradedReason === undefined ? {} : { degradedReason }),
-      };
+      return { ...command, modelSelection: routed };
     });
     switch (command.type) {
       case "message.dispatch": {
@@ -1504,11 +1428,6 @@ const make = Effect.gen(function* () {
         if (command.createdBy === "agent" && command.creationSource === "provider") {
           return Effect.succeed(command);
         }
-        const isServerContinuationOrWake =
-          command.restartContinuationOfRunId !== undefined ||
-          command.usageLimitContinuationOfRunId !== undefined ||
-          command.automaticContinuationOfRunId !== undefined ||
-          (command.creationSource === "server" && command.scheduledTaskId === undefined);
         return route({
           threadId: command.threadId,
           selection: command.modelSelection,
@@ -1518,22 +1437,9 @@ const make = Effect.gen(function* () {
             command.scheduledTaskId !== undefined ||
             command.demandSourceRunId !== undefined ||
             command.createdBy === "agent",
-          steersActiveRun:
-            command.dispatchMode.type === "steer_active" ||
-            command.dispatchMode.type === "restart_active" ||
-            (command.dispatchMode.type === "start_immediately" &&
-              (command.deliveryIntent === "steer" || command.deliveryIntent === "restart")),
           ...(command.routingConstraints === undefined
             ? {}
             : { routingConstraints: command.routingConstraints }),
-          ...(isServerContinuationOrWake
-            ? { preservePreviousSelection: true }
-            : {
-                requestPrompt: {
-                  text: command.text,
-                  attachmentCount: command.attachments.length,
-                },
-              }),
         });
       }
       case "delegated_task.request":
@@ -1547,13 +1453,6 @@ const make = Effect.gen(function* () {
           ...(command.routingConstraints === undefined
             ? {}
             : { routingConstraints: command.routingConstraints }),
-          ...(command.modelSelection.autoAccount === true
-            ? {
-                requestPrompt: {
-                  text: command.task,
-                },
-              }
-            : {}),
         });
     }
   };

@@ -36,7 +36,7 @@ import { UsageService } from "../usage/UsageService.ts";
 import { TokenPricing } from "../usage/TokenPricing.ts";
 import {
   recordedLimitHolds,
-  routeAutoAccount,
+  routeAccount,
   runLiftsScope,
 } from "../orchestration-v2/AccountRouting.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
@@ -364,14 +364,13 @@ export const make = Effect.gen(function* () {
       exhaustedUsageWindow(provider, now, model) ||
       (provider !== undefined && recordedLimitHolds(provider, recordedLimits, now, model));
     const route = (candidate: ModelSelection) =>
-      routeAutoAccount({
+      routeAccount({
         selection: candidate,
         settings,
         providers: snapshots,
         nowMs: now,
         projectId: ProjectId.make("text-generation"),
         currentInstanceId: candidate.instanceId,
-        started: true,
         recordedLimits,
         mcpSignInsNeeded: new Map(),
       });
@@ -398,6 +397,7 @@ export const make = Effect.gen(function* () {
             return (
               (sameInstance ? model !== rejected.model : instanceId !== rejected.instanceId) &&
               provider?.enabled === true &&
+              !isPayPerUseAccount(provider) &&
               resolveProjectProviderInstanceEnabled(settings, projectId ?? null, instanceId) &&
               isProviderInstanceBackgroundAllowed(settings, instanceId) &&
               provider.installed &&

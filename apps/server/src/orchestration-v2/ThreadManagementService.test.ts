@@ -21,7 +21,6 @@ import type {
 } from "@t3tools/contracts/orchestrationV2";
 import { USER_STOP_REASON } from "./runInterruptResult.ts";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
-import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import * as Deferred from "effect/Deferred";
@@ -152,8 +151,7 @@ const layerDispatchChokepointTest =
   (
     settingsLayer: ReturnType<typeof ServerSettings.layerTest>,
     options: {
-      readonly autoAccount?: boolean;
-      /** The thread already ran, so Auto routing keeps it on its provider unless every account is out. */
+      /** The thread already ran, so Auto keeps it on the account it last ran on. */
       readonly started?: boolean;
       readonly latestRunModelSelection?: OrchestrationV2ThreadShell["modelSelection"];
       readonly quotaRouting?: Layer.Layer<AutoQuotaRouting.AutoQuotaRouting>;
@@ -168,7 +166,6 @@ const layerDispatchChokepointTest =
     const modelSelection = options.modelSelection ?? {
       instanceId: ProviderInstanceId.make("codex_work"),
       model: "test",
-      ...(options.autoAccount ? { autoAccount: true } : {}),
     };
     const thread = {
       id: ThreadId.make("thread:thread-management:chokepoint"),
@@ -370,7 +367,7 @@ it.effect.each([
           route: (input) =>
             Effect.sync(() => {
               routedIn.push(input.projectId);
-              return { selection: input.selection, move: null };
+              return input.selection;
             }),
           limits: () =>
             Effect.succeed({
@@ -403,7 +400,7 @@ it.effect.each([
           parentRunId: RunId.make("run:thread-management:chokepoint"),
           parentNodeId: NodeId.make("node:thread-management:chokepoint"),
           task: "Fix the bug there.",
-          modelSelection: { instanceId, model: "test", autoAccount: true },
+          modelSelection: { instanceId, model: "test" },
           runtimeMode: "full-access",
           interactionMode: "default",
           projectId: destination,
@@ -426,129 +423,125 @@ it.effect.each([
   },
 );
 
-it.effect.each([true, false])(
-  "a delegated task keeps the Claude account, model and options it names (API account enabled: %s)",
-  (apiEnabled) => {
-    const claude = ProviderDriverKind.make("claudeAgent");
-    const paid = ProviderInstanceId.make("claude_paid");
-    const first = ProviderInstanceId.make("claude_first");
-    const named = ProviderInstanceId.make("claude_named");
-    const accounts = [paid, first, named].map((instanceId): ServerProvider => ({
-      instanceId,
-      driver: claude,
-      enabled: instanceId !== paid || apiEnabled,
-      installed: true,
-      version: null,
-      status: "ready",
-      auth: { status: "authenticated", ...(instanceId === paid ? { type: "apiKey" } : {}) },
-      checkedAt: "2026-11-08T00:00:00.000Z",
-      models: ["claude-opus-5-5", "claude-sonnet-5-5"].map((slug) => ({
-        slug,
-        name: slug,
-        isCustom: false,
-        capabilities: null,
-      })),
-      slashCommands: [],
-      skills: [],
-      ...(instanceId === paid
-        ? {
-            billingKind: "payPerUse" as const,
-            payPerUse: {
-              balanceState: "available" as const,
-              linkedPlanInstanceId: first,
-              grantUsd: 50,
-              meteringStartedAt: "2026-11-01T00:00:00.000Z",
-              unpricedUsage: false,
-              cycleStart: "2026-11-01T00:00:00.000Z",
-              cycleEnd: "2026-12-01T00:00:00.000Z",
-              estimatedRemainingUsd: 40,
-              checkedAt: "2026-11-08T00:00:00.000Z",
-              spendUsd: 10,
-              spendSource: "metered" as const,
-            },
-          }
-        : {
-            usageLimits: {
-              checkedAt: "2026-11-08T00:00:00.000Z",
-              windows: [
-                {
-                  id: "seven_day",
-                  label: "Weekly",
-                  kind: "weekly" as const,
-                  usedPercent: 20,
-                  // The account the task does not name resets first, so it ranks higher.
-                  resetsAt:
-                    instanceId === first ? "2026-11-09T00:00:00.000Z" : "2026-11-12T00:00:00.000Z",
-                },
-              ],
-            },
-          }),
-    }));
-    const settingsLayer = ServerSettings.layerTest({
-      providerInstances: {
-        [ProviderInstanceId.make("codex_work")]: { driver: "codex", enabled: true },
-        ...Object.fromEntries(
-          accounts.map((account) => [account.instanceId, { driver: claude, enabled: true }]),
-        ),
-      },
-      providerInstanceFailoverOrder: [paid, first, named],
-      failoverLimitedThreads: true,
-      autoModeProvider: claude,
-    });
-    const modelSelection = {
-      instanceId: named,
-      model: "claude-sonnet-5-5",
-      options: [{ id: "effort", value: "high" }],
-    };
-    const dispatched: Array<OrchestrationV2ServerCommand> = [];
-    const layerTest = layerDispatchChokepointTest(settingsLayer, {
-      accountRouting: AccountRouting.layer.pipe(
-        Layer.provide(
-          Layer.mergeAll(
-            settingsLayer,
-            // Routing keeps the selection when it fails, so every read it makes must answer.
-            Layer.mock(ProviderMcp.ProviderMcp)({ listLoaded: () => Effect.succeedNone }),
-            Layer.mock(ProjectionStore.ProjectionStoreV2)({
-              getUsageLimitedProviderInstances: () => Effect.succeed(new Map()),
-            }),
-            Layer.mock(ProviderRegistry.ProviderRegistry)({
-              getProviders: Effect.succeed(accounts),
-            }),
-          ),
-        ),
-        Layer.orDie,
+it.effect("a delegated task keeps the Claude plan account, model and options it names", () => {
+  const claude = ProviderDriverKind.make("claudeAgent");
+  const paid = ProviderInstanceId.make("claude_paid");
+  const first = ProviderInstanceId.make("claude_first");
+  const named = ProviderInstanceId.make("claude_named");
+  const accounts = [paid, first, named].map((instanceId): ServerProvider => ({
+    instanceId,
+    driver: claude,
+    enabled: true,
+    installed: true,
+    version: null,
+    status: "ready",
+    auth: { status: "authenticated", ...(instanceId === paid ? { type: "apiKey" } : {}) },
+    checkedAt: "2026-11-08T00:00:00.000Z",
+    models: ["claude-opus-5-5", "claude-sonnet-5-5"].map((slug) => ({
+      slug,
+      name: slug,
+      isCustom: false,
+      capabilities: null,
+    })),
+    slashCommands: [],
+    skills: [],
+    ...(instanceId === paid
+      ? {
+          billingKind: "payPerUse" as const,
+          payPerUse: {
+            balanceState: "available" as const,
+            linkedPlanInstanceId: first,
+            grantUsd: 50,
+            meteringStartedAt: "2026-11-01T00:00:00.000Z",
+            unpricedUsage: false,
+            cycleStart: "2026-11-01T00:00:00.000Z",
+            cycleEnd: "2026-12-01T00:00:00.000Z",
+            estimatedRemainingUsd: 40,
+            checkedAt: "2026-11-08T00:00:00.000Z",
+            spendUsd: 10,
+            spendSource: "metered" as const,
+          },
+        }
+      : {
+          usageLimits: {
+            checkedAt: "2026-11-08T00:00:00.000Z",
+            windows: [
+              {
+                id: "seven_day",
+                label: "Weekly",
+                kind: "weekly" as const,
+                usedPercent: 20,
+                // The account the task does not name resets first, so it ranks higher.
+                resetsAt:
+                  instanceId === first ? "2026-11-09T00:00:00.000Z" : "2026-11-12T00:00:00.000Z",
+              },
+            ],
+          },
+        }),
+  }));
+  const settingsLayer = ServerSettings.layerTest({
+    providerInstances: {
+      [ProviderInstanceId.make("codex_work")]: { driver: "codex", enabled: true },
+      ...Object.fromEntries(
+        accounts.map((account) => [account.instanceId, { driver: claude, enabled: true }]),
       ),
-    })(dispatched);
+    },
+    providerInstanceFailoverOrder: [paid, first, named],
+    failoverLimitedThreads: true,
+  });
+  const modelSelection = {
+    instanceId: named,
+    model: "claude-sonnet-5-5",
+    options: [{ id: "effort", value: "high" }],
+  };
+  const dispatched: Array<OrchestrationV2ServerCommand> = [];
+  const layerTest = layerDispatchChokepointTest(settingsLayer, {
+    accountRouting: AccountRouting.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          settingsLayer,
+          // Routing keeps the selection when it fails, so every read it makes must answer.
+          Layer.mock(ProviderMcp.ProviderMcp)({ listLoaded: () => Effect.succeedNone }),
+          Layer.mock(ProjectionStore.ProjectionStoreV2)({
+            getUsageLimitedProviderInstances: () => Effect.succeed(new Map()),
+          }),
+          Layer.mock(ProviderRegistry.ProviderRegistry)({
+            getProviders: Effect.succeed(accounts),
+          }),
+        ),
+      ),
+      Layer.orDie,
+    ),
+  })(dispatched);
 
-    return Effect.gen(function* () {
-      yield* TestClock.setTime(Date.parse("2026-11-08T00:03:00.000Z"));
-      const threads = yield* ThreadManagementService.ThreadManagementService;
-      const delegate = (id: string, selection: ModelSelection) =>
-        threads.dispatch({
-          type: "delegated_task.request",
-          createdBy: "agent",
-          creationSource: "mcp",
-          commandId: CommandId.make(`command:thread-management:account-delegate-${id}`),
-          parentThreadId: ThreadId.make("thread:thread-management:chokepoint"),
-          parentRunId: RunId.make("run:thread-management:chokepoint"),
-          parentNodeId: NodeId.make("node:thread-management:chokepoint"),
-          task: "Review the change.",
-          modelSelection: selection,
-          runtimeMode: "full-access",
-          interactionMode: "default",
-        });
-      yield* delegate("named", modelSelection);
-      // Auto still picks the higher account, so routing did run for the named one.
-      yield* delegate("auto", { ...modelSelection, autoAccount: true });
+  return Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse("2026-11-08T00:03:00.000Z"));
+    const threads = yield* ThreadManagementService.ThreadManagementService;
+    const delegate = (id: string, selection: ModelSelection) =>
+      threads.dispatch({
+        type: "delegated_task.request",
+        createdBy: "agent",
+        creationSource: "mcp",
+        commandId: CommandId.make(`command:thread-management:account-delegate-${id}`),
+        parentThreadId: ThreadId.make("thread:thread-management:chokepoint"),
+        parentRunId: RunId.make("run:thread-management:chokepoint"),
+        parentNodeId: NodeId.make("node:thread-management:chokepoint"),
+        task: "Review the change.",
+        modelSelection: selection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+      });
+    yield* delegate("named", modelSelection);
+    // A named API account still moves to the higher plan account, so routing did run.
+    yield* delegate("paid", { ...modelSelection, instanceId: paid });
 
-      expect(dispatched).toMatchObject([
-        { modelSelection },
-        { modelSelection: { instanceId: first } },
-      ]);
-      expect(dispatched[0]).toHaveProperty("modelSelection", modelSelection);
-    }).pipe(Effect.provide(layerTest));
-  },
-);
+    expect(dispatched).toMatchObject([
+      { modelSelection },
+      { modelSelection: { instanceId: first } },
+    ]);
+    expect(dispatched[0]).toHaveProperty("modelSelection", modelSelection);
+  }).pipe(Effect.provide(layerTest));
+});
 
 it.effect(
   "a replay of an already-accepted command id dispatches despite the instance now being disabled",
@@ -646,7 +639,7 @@ it.effect.each([
 });
 
 it.effect.each([{ scheduled: false }, { scheduled: true }])(
-  "checks an Auto dispatch against the selected account (scheduled: $scheduled)",
+  "checks a first dispatch against the routed account and routes Auto by quota (scheduled: $scheduled)",
   ({ scheduled }) => {
     const projectId = ProjectId.make("project:thread-management:chokepoint");
     const threadId = ThreadId.make("thread:thread-management:chokepoint");
@@ -656,7 +649,6 @@ it.effect.each([{ scheduled: false }, { scheduled: true }])(
     const routeInputs: Array<unknown> = [];
     const firstLaunchChecks: Array<unknown> = [];
     const destinationRequests: AutoQuotaRouting.QuotaDestinationRequest[] = [];
-    const shadowRoutes: Array<{ workClass: string; model: string }> = [];
     const layerTest = layerDispatchChokepointTest(
       ServerSettings.layerTest({
         providerInstances: {
@@ -669,13 +661,8 @@ it.effect.each([{ scheduled: false }, { scheduled: true }])(
         },
       }),
       {
-        autoAccount: true,
         quotaRouting: Layer.mock(AutoQuotaRouting.AutoQuotaRouting)({
           withAdmission: (effect) => effect,
-          shadow: (request, actual) =>
-            Effect.sync(() => {
-              shadowRoutes.push({ workClass: request.workClass, model: actual.model });
-            }),
           select: (request) =>
             Effect.sync(() => {
               destinationRequests.push(request);
@@ -702,7 +689,7 @@ it.effect.each([{ scheduled: false }, { scheduled: true }])(
           route: (input) =>
             Effect.sync(() => {
               routeInputs.push(input);
-              return { selection: { ...input.selection, instanceId: routed }, move: null };
+              return { ...input.selection, instanceId: routed };
             }),
           limits: () =>
             Effect.succeed({
@@ -756,43 +743,16 @@ it.effect.each([{ scheduled: false }, { scheduled: true }])(
       // A thread that never ran has no account of its own to stay on.
       expect(routeInputs).toEqual([
         {
-          selection: { instanceId: limited, model: "test", autoAccount: true },
+          selection: { instanceId: limited, model: "test" },
           projectId,
           currentInstanceId: null,
-          started: false,
           scheduled,
           requesterThreadId: threadId,
-          requestPrompt: { text: "First message", attachmentCount: 0 },
         },
       ]);
       expect(firstLaunchChecks).toHaveLength(scheduled ? 0 : 1);
       expect(dispatched).toMatchObject([
-        { type: "message.dispatch", modelSelection: { instanceId: routed, autoAccount: true } },
-      ]);
-      const workClass = scheduled ? "scheduled" : "interactive";
-      expect(shadowRoutes).toEqual([{ workClass, model: "test" }]);
-      for (const autoAccount of [true, false]) {
-        yield* threads.dispatch({
-          type: "message.dispatch",
-          commandId: CommandId.make("legacy-failover:" + autoAccount),
-          threadId,
-          messageId: MessageId.make("legacy-failover:" + autoAccount),
-          text: "First message after failover",
-          attachments: [],
-          ...(scheduled
-            ? { scheduledTaskId: ScheduledTaskId.make("scheduled-task:failover") }
-            : {}),
-          modelSelection: { instanceId: routed, model: "fallback" },
-          requestedModelSelection: { instanceId: limited, model: "test", autoAccount },
-          crossProviderFailoverFrom: limited,
-          dispatchMode: { type: "start_immediately" },
-          createdBy: "user",
-          creationSource: "web",
-        });
-      }
-      expect(shadowRoutes).toEqual([
-        { workClass, model: "test" },
-        { workClass, model: "fallback" },
+        { type: "message.dispatch", modelSelection: { instanceId: routed, model: "test" } },
       ]);
       const unresolved = { instanceId: routed, model: "placeholder", quotaAwareAuto: true };
       yield* threads.dispatch({
@@ -888,56 +848,6 @@ it.effect.each([{ scheduled: false }, { scheduled: true }])(
   },
 );
 
-it.effect("a started Auto thread that routing moves to another provider carries the reason", () => {
-  const threadId = ThreadId.make("thread:thread-management:chokepoint");
-  const from = ProviderInstanceId.make("codex_work");
-  const to = ProviderInstanceId.make("claude_spare");
-  const moved = { instanceId: to, model: "claude-opus-5-5", autoAccount: true } as const;
-  const dispatched: Array<OrchestrationV2ServerCommand> = [];
-  const layerTest = layerDispatchChokepointTest(
-    ServerSettings.layerTest({
-      providerInstances: {
-        [from]: { driver: "codex", enabled: true },
-        [to]: { driver: "claudeAgent", enabled: true },
-      },
-    }),
-    {
-      autoAccount: true,
-      started: true,
-      accountRouting: Layer.mock(AccountRouting.AccountRouting)({
-        route: () =>
-          Effect.succeed({
-            selection: moved,
-            move: { from, until: "2026-11-28T08:59:00.000Z", notice: "Codex is out." },
-          }),
-      }),
-    },
-  )(dispatched);
-
-  return Effect.gen(function* () {
-    const threads = yield* ThreadManagementService.ThreadManagementService;
-    yield* threads.dispatch({
-      type: "message.dispatch",
-      commandId: CommandId.make("command:thread-management:usage-move"),
-      threadId,
-      messageId: MessageId.make("message:thread-management:usage-move"),
-      text: "Carry on",
-      attachments: [],
-      dispatchMode: { type: "start_immediately" },
-      createdBy: "user",
-      creationSource: "web",
-    });
-
-    expect(dispatched).toMatchObject([
-      {
-        type: "message.dispatch",
-        modelSelection: moved,
-        usageLimitMove: { from, notice: "Codex is out." },
-      },
-    ]);
-  }).pipe(Effect.provide(layerTest));
-});
-
 it.effect.each([
   { history: "thinking this account produced", recorded: true },
   { history: "no saved thinking", recorded: false },
@@ -950,7 +860,6 @@ it.effect.each([
       providerInstances: { [current]: { driver: "claudeAgent", enabled: true } },
     }),
     {
-      autoAccount: true,
       started: true,
       providerThreads: [
         {
@@ -963,7 +872,7 @@ it.effect.each([
         route: (input) =>
           Effect.sync(() => {
             held.push(input.currentHoldsThinking);
-            return { selection: input.selection, move: null };
+            return input.selection;
           }),
       }),
     },
@@ -987,54 +896,6 @@ it.effect.each([
   }).pipe(Effect.provide(layerTest));
 });
 
-it.effect("a composer's older Auto pick does not pull a moved Auto thread back", () => {
-  const threadId = ThreadId.make("thread:thread-management:chokepoint");
-  const left = ProviderInstanceId.make("codex_work");
-  const movedTo = ProviderInstanceId.make("claude_spare");
-  const threadPick = { instanceId: movedTo, model: "claude-opus-5-5", autoAccount: true } as const;
-  const dispatched: Array<OrchestrationV2ServerCommand> = [];
-  const routed: Array<ModelSelection> = [];
-  const layerTest = layerDispatchChokepointTest(
-    ServerSettings.layerTest({
-      providerInstances: {
-        [left]: { driver: "codex", enabled: true },
-        [movedTo]: { driver: "claudeAgent", enabled: true },
-      },
-    }),
-    {
-      started: true,
-      modelSelection: threadPick,
-      // The left provider has room again, so routing keeps whatever pick it is given.
-      accountRouting: Layer.mock(AccountRouting.AccountRouting)({
-        route: (input) =>
-          Effect.sync(() => {
-            routed.push(input.selection);
-            return { selection: input.selection, move: null };
-          }),
-      }),
-    },
-  )(dispatched);
-
-  return Effect.gen(function* () {
-    const threads = yield* ThreadManagementService.ThreadManagementService;
-    yield* threads.dispatch({
-      type: "message.dispatch",
-      commandId: CommandId.make("command:thread-management:stale-auto"),
-      threadId,
-      messageId: MessageId.make("message:thread-management:stale-auto"),
-      text: "Carry on",
-      attachments: [],
-      modelSelection: { instanceId: left, model: "test", autoAccount: true },
-      dispatchMode: { type: "start_immediately" },
-      createdBy: "user",
-      creationSource: "web",
-    });
-
-    expect(routed).toEqual([threadPick]);
-    expect(dispatched).toMatchObject([{ type: "message.dispatch", modelSelection: threadPick }]);
-  }).pipe(Effect.provide(layerTest));
-});
-
 it.effect("a buffered provider wake-up stays on its account when routing would move it", () => {
   const threadId = ThreadId.make("thread:thread-management:chokepoint");
   const current = ProviderInstanceId.make("codex_work");
@@ -1049,7 +910,6 @@ it.effect("a buffered provider wake-up stays on its account when routing would m
       },
     }),
     {
-      autoAccount: true,
       accountRouting: Layer.mock(AccountRouting.AccountRouting)({
         accountsWithRoom: () => Effect.succeed([]),
         scheduledRunBlock: () => Effect.succeed(null),
@@ -1058,7 +918,7 @@ it.effect("a buffered provider wake-up stays on its account when routing would m
         route: (input) =>
           Effect.sync(() => {
             routeInputs.push(input);
-            return { selection: { ...input.selection, instanceId: routed }, move: null };
+            return { ...input.selection, instanceId: routed };
           }),
         limits: () =>
           Effect.succeed({
@@ -1194,6 +1054,80 @@ it.effect.each([
     expect(dispatched).toEqual(running ? ["message.dispatch"] : []);
   }).pipe(Effect.provide(layerTest));
 });
+
+it.effect(
+  "a started Auto thread stays on the account it last ran on until limit recovery moves it",
+  () => {
+    const codexWork = ProviderInstanceId.make("codex_work");
+    const codexSpare = ProviderInstanceId.make("codex_spare");
+    const ranOn = { instanceId: codexSpare, model: "test", quotaAwareAuto: true };
+    const dispatched: Array<OrchestrationV2ServerCommand> = [];
+    const layerTest = layerDispatchChokepointTest(
+      ServerSettings.layerTest({
+        providerInstances: {
+          [codexWork]: { driver: "codex", enabled: true },
+          [codexSpare]: { driver: "codex", enabled: true },
+        },
+      }),
+      {
+        started: true,
+        modelSelection: { ...ranOn, instanceId: codexWork },
+        latestRunModelSelection: ranOn,
+        quotaRouting: Layer.mock(AutoQuotaRouting.AutoQuotaRouting)({
+          withAdmission: (effect) => effect,
+          select: () => Effect.die("a started thread is not routed again"),
+        }),
+        accountRouting: Layer.mock(AccountRouting.AccountRouting)({
+          accountsWithRoom: () => Effect.succeed([]),
+          scheduledRunBlock: () => Effect.succeed(null),
+          releaseAllowedHolds: Effect.succeed(false),
+          threadLimitStand: () => Effect.succeed(null),
+          launchLimit: () => Effect.succeed(null),
+          creditRefusal: () => Effect.succeed(null),
+          creditAccess: () => Effect.succeed({ spent: new Map(), requesters: [] }),
+        }),
+      },
+    )(dispatched);
+
+    return Effect.gen(function* () {
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      yield* threads.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("command:thread-management:legacy-auto"),
+        threadId: ThreadId.make("thread:thread-management:chokepoint"),
+        messageId: MessageId.make("message:thread-management:legacy-auto"),
+        text: "Carry on",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+
+      yield* threads.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("command:thread-management:legacy-auto-failover"),
+        threadId: ThreadId.make("thread:thread-management:chokepoint"),
+        messageId: MessageId.make("message:thread-management:legacy-auto-failover"),
+        automaticContinuationOfRunId: RunId.make("run:thread-management:started"),
+        modelSelection: { ...ranOn, instanceId: codexWork },
+        text: "Continue where you left off.",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "server",
+      });
+
+      expect(
+        dispatched.map(
+          (command) => (command as { readonly modelSelection?: ModelSelection }).modelSelection,
+        ),
+      ).toEqual([
+        { instanceId: codexSpare, model: "test" },
+        { instanceId: codexWork, model: "test" },
+      ]);
+    }).pipe(Effect.provide(layerTest));
+  },
+);
 
 it.effect("waitForThread follows a restart continuation instead of the cut run", () =>
   Effect.gen(function* () {
@@ -2413,352 +2347,6 @@ it.effect(
         expect(yield* Queue.size(started)).toBe(0);
       }).pipe(Effect.provide(layerTest));
     }),
-);
-
-it.effect.each([
-  { firstRun: "running", activeProviderThreadId: "provider-thread:sonnet" },
-  { firstRun: "still starting", activeProviderThreadId: null },
-])(
-  "routes web follow-ups, continuations, and server wakes through real routeAutoAccount without losing Sonnet or effort, the first run $firstRun",
-  ({ activeProviderThreadId }) => {
-    const claude = ProviderDriverKind.make("claudeAgent");
-    const claudeMain = ProviderInstanceId.make("claude_main");
-    const projectId = ProjectId.make("project:thread-management:chokepoint");
-    const threadId = ThreadId.make("thread:thread-management:chokepoint");
-    const effortCaps = {
-      optionDescriptors: [
-        {
-          id: "effort",
-          label: "Effort",
-          type: "select" as const,
-          options: [
-            { id: "low", label: "Low" },
-            { id: "medium", label: "Medium" },
-            { id: "high", label: "High" },
-          ],
-        },
-      ],
-    };
-    const providers = [
-      {
-        instanceId: claudeMain,
-        driver: claude,
-        enabled: true,
-        installed: true,
-        version: null,
-        status: "ready" as const,
-        auth: { status: "authenticated" as const },
-        checkedAt: "2026-11-26T00:00:00.000Z",
-        models: [
-          {
-            slug: "claude-opus-5-5",
-            name: "Claude Opus 5.5",
-            aliases: ["opus", "primary"],
-            isCustom: false,
-            capabilities: effortCaps,
-          },
-          {
-            slug: "claude-sonnet-5-5",
-            name: "Claude Sonnet 5.5",
-            aliases: ["sonnet"],
-            isCustom: false,
-            capabilities: effortCaps,
-          },
-        ],
-        slashCommands: [],
-        skills: [],
-      },
-    ];
-    const routingSettings = {
-      ...DEFAULT_SERVER_SETTINGS,
-      providerInstances: { [claudeMain]: { driver: claude, enabled: true } },
-      providerInstanceFailoverOrder: [claudeMain],
-      failoverLimitedThreads: true,
-      autoModeProvider: claude,
-      autoModeModels: {
-        [claude]: { model: "claude-opus-5-5", options: [{ id: "effort", value: "high" }] },
-      },
-    };
-    const sonnetRunning = {
-      instanceId: claudeMain,
-      model: "claude-sonnet-5-5",
-      autoAccount: true as const,
-      options: [{ id: "effort", value: "low" }],
-    };
-    const webOpusSelection = {
-      instanceId: claudeMain,
-      model: "claude-opus-5-5",
-      autoAccount: true as const,
-      options: [{ id: "effort", value: "high" }],
-    };
-    const thread: {
-      id: ThreadId;
-      projectId: ProjectId;
-      providerInstanceId: ProviderInstanceId;
-      activeProviderThreadId: string | null;
-      latestRunId: RunId;
-      activeRunId: RunId | null;
-      queueHeld?: boolean;
-      deletedAt: null;
-      modelSelection: typeof sonnetRunning;
-    } = {
-      id: threadId,
-      projectId,
-      providerInstanceId: claudeMain,
-      activeProviderThreadId,
-      latestRunId: RunId.make("run:initial-sonnet"),
-      activeRunId: RunId.make("run:initial-sonnet"),
-      deletedAt: null,
-      modelSelection: sonnetRunning,
-    };
-    const queuedRuns: Array<{
-      readonly id: RunId;
-      readonly ordinal: number;
-      readonly queuePosition?: number | null;
-      readonly status: "queued";
-      readonly modelSelection: typeof webOpusSelection;
-    }> = [];
-    const dispatched: Array<OrchestrationV2ServerCommand> = [];
-    const layerTest = ThreadManagementService.layer.pipe(
-      Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
-      Layer.provide(
-        Layer.mock(Orchestrator.OrchestratorV2)({
-          getThreadRecords: (_threadId, fields) =>
-            Effect.sync(() => {
-              const requested = new Set<string>(fields.map((field) => field));
-              return {
-                thread,
-                ...(requested.has("runs") ? { runs: queuedRuns } : {}),
-              } as unknown as OrchestrationV2ThreadProjection;
-            }),
-          getThreadShell: () => Effect.succeed(thread as unknown as OrchestrationV2ThreadShell),
-          dispatch: (command) =>
-            Effect.sync(() => {
-              dispatched.push(command);
-              return { sequence: 1, storedEvents: [] } as never;
-            }),
-        }),
-      ),
-      Layer.provide(
-        Layer.mock(AccountRouting.AccountRouting)({
-          accountsWithRoom: () => Effect.succeed([]),
-          scheduledRunBlock: () => Effect.succeed(null),
-          releaseAllowedHolds: Effect.succeed(false),
-          route: (input) =>
-            Effect.succeed(
-              AccountRouting.autoRoute({
-                ...input,
-                settings: routingSettings,
-                providers,
-                recordedLimits: new Map(),
-                mcpSignInsNeeded: new Map(),
-                nowMs: Date.parse("2026-11-26T00:01:00.000Z"),
-              }),
-            ),
-          limits: () =>
-            Effect.succeed({
-              accounts: new Map(),
-              estimated: new Set<never>(),
-              models: new Map(),
-              credits: new Map(),
-              grants: new Map(),
-            }),
-          retryAccount: () => Effect.succeed({}),
-          creditRefusal: () => Effect.succeed(null),
-          creditAccess: () => Effect.succeed({ spent: new Map(), requesters: [] }),
-          creditOverruns: Effect.succeed([]),
-          holds: Effect.succeed([]),
-          launchLimit: () => Effect.succeed(null),
-          failoverLaunch: (input) => Effect.succeed({ selection: input.selection, failover: null }),
-          threadLimitStand: () => Effect.succeed(null),
-        }),
-      ),
-      Layer.provide(ServerSettings.layerTest(routingSettings)),
-      Layer.provide(layerReceiptsTest),
-    );
-
-    return Effect.gen(function* () {
-      const threads = yield* ThreadManagementService.ThreadManagementService;
-      // 1. Web composer sends primary Opus with closing "thanks" -> stays on Sonnet + low
-      yield* threads.dispatch({
-        type: "message.dispatch",
-        commandId: CommandId.make("command:tms:e2e-web-thanks"),
-        threadId,
-        messageId: MessageId.make("message:e2e-web-thanks"),
-        text: "thanks!",
-        attachments: [],
-        modelSelection: webOpusSelection,
-        dispatchMode: { type: "queue_after_active" },
-        createdBy: "user",
-        creationSource: "web",
-      });
-      // 2. Restart continuation -> stays on Sonnet + low
-      yield* threads.dispatch({
-        type: "message.dispatch",
-        commandId: CommandId.make("command:tms:e2e-restart-cont"),
-        threadId,
-        messageId: MessageId.make("message:e2e-restart-cont"),
-        text: "Continue where you left off.",
-        attachments: [],
-        modelSelection: sonnetRunning,
-        dispatchMode: { type: "queue_after_active" },
-        createdBy: "user",
-        creationSource: "server",
-        restartContinuationOfRunId: RunId.make("run:initial-sonnet"),
-      });
-      // 3. Usage-limit continuation -> stays on Sonnet + low
-      yield* threads.dispatch({
-        type: "message.dispatch",
-        commandId: CommandId.make("command:tms:e2e-limit-cont"),
-        threadId,
-        messageId: MessageId.make("message:e2e-limit-cont"),
-        text: "Continue where you left off.",
-        attachments: [],
-        modelSelection: sonnetRunning,
-        dispatchMode: { type: "queue_after_active" },
-        createdBy: "user",
-        creationSource: "server",
-        usageLimitContinuationOfRunId: RunId.make("run:initial-sonnet"),
-      });
-      // 4. Delegated-task completion wake (creationSource: "server", no continuation flags) -> stays on Sonnet + low
-      yield* threads.dispatch({
-        type: "message.dispatch",
-        commandId: CommandId.make("command:tms:e2e-delegate-wake"),
-        threadId,
-        messageId: MessageId.make("message:e2e-delegate-wake"),
-        text: "Delegated task finished with summary of changes across two files.",
-        attachments: [],
-        dispatchMode: { type: "queue_after_active" },
-        createdBy: "agent",
-        creationSource: "server",
-      });
-      // 5. Web approval ("go ahead") -> upgrades to Opus + medium (never low effort)
-      yield* threads.dispatch({
-        type: "message.dispatch",
-        commandId: CommandId.make("command:tms:e2e-web-go-ahead"),
-        threadId,
-        messageId: MessageId.make("message:e2e-web-go-ahead"),
-        text: "go ahead",
-        attachments: [],
-        modelSelection: webOpusSelection,
-        dispatchMode: { type: "queue_after_active" },
-        createdBy: "user",
-        creationSource: "web",
-      });
-      // Simulate run 5 entering the queue at queuePosition 2 (Opus), plus a higher-ordinal
-      // redispatched Sonnet run moved ahead of it at queuePosition 1:
-      queuedRuns.push(
-        {
-          id: RunId.make("run:queued-opus"),
-          ordinal: 2,
-          queuePosition: 2,
-          status: "queued",
-          modelSelection: {
-            instanceId: claudeMain,
-            model: "claude-opus-5-5",
-            autoAccount: true,
-            options: [{ id: "effort", value: "medium" }],
-          },
-        },
-        {
-          id: RunId.make("run:reordered-earlier-sonnet"),
-          ordinal: 3,
-          queuePosition: 1,
-          status: "queued",
-          modelSelection: sonnetRunning,
-        },
-      );
-      // 6. Queued closing "thanks!" behind the reordered queue follows delivery order (queuePosition 2 = Opus)
-      yield* threads.dispatch({
-        type: "message.dispatch",
-        commandId: CommandId.make("command:tms:e2e-queued-thanks-after-opus"),
-        threadId,
-        messageId: MessageId.make("message:e2e-queued-thanks-after-opus"),
-        text: "thanks!",
-        attachments: [],
-        modelSelection: webOpusSelection,
-        dispatchMode: { type: "queue_after_active" },
-        createdBy: "user",
-        creationSource: "web",
-      });
-      // 7. Steered closing "thanks!" joins the active Sonnet run instead of inheriting queued Opus
-      yield* threads.dispatch({
-        type: "message.dispatch",
-        commandId: CommandId.make("command:tms:e2e-steered-thanks"),
-        threadId,
-        messageId: MessageId.make("message:e2e-steered-thanks"),
-        text: "thanks!",
-        attachments: [],
-        modelSelection: webOpusSelection,
-        dispatchMode: { type: "steer_active", targetRunId: RunId.make("run:initial-sonnet") },
-        createdBy: "user",
-        creationSource: "web",
-      });
-      // 7b. Client steer via start_immediately + deliveryIntent: "steer" also stays on active Sonnet
-      yield* threads.dispatch({
-        type: "message.dispatch",
-        commandId: CommandId.make("command:tms:e2e-client-steered-thanks"),
-        threadId,
-        messageId: MessageId.make("message:e2e-client-steered-thanks"),
-        text: "thanks!",
-        attachments: [],
-        modelSelection: webOpusSelection,
-        dispatchMode: { type: "start_immediately" },
-        deliveryIntent: "steer",
-        createdBy: "user",
-        creationSource: "web",
-      });
-      // 8. Held queue with no active run still uses the last queued Opus run as previousSelection
-      thread.activeRunId = null;
-      thread.queueHeld = true;
-      yield* threads.dispatch({
-        type: "message.dispatch",
-        commandId: CommandId.make("command:tms:e2e-held-queue-thanks"),
-        threadId,
-        messageId: MessageId.make("message:e2e-held-queue-thanks"),
-        text: "thanks!",
-        attachments: [],
-        modelSelection: webOpusSelection,
-        dispatchMode: { type: "queue_after_active" },
-        createdBy: "user",
-        creationSource: "web",
-      });
-
-      // Case 4 omitted modelSelection on the wake, and routing left it untouched (preserving thread.modelSelection).
-      expect(
-        dispatched[3]?.type === "message.dispatch" ? dispatched[3].modelSelection : "unexpected",
-      ).toBeUndefined();
-      const selections = dispatched.map((cmd) =>
-        cmd.type === "message.dispatch" ? (cmd.modelSelection ?? thread.modelSelection) : undefined,
-      );
-      expect(selections).toEqual([
-        sonnetRunning,
-        sonnetRunning,
-        sonnetRunning,
-        sonnetRunning,
-        {
-          instanceId: claudeMain,
-          model: "claude-opus-5-5",
-          autoAccount: true,
-          options: [{ id: "effort", value: "medium" }],
-        },
-        {
-          instanceId: claudeMain,
-          model: "claude-opus-5-5",
-          autoAccount: true,
-          options: [{ id: "effort", value: "low" }],
-        },
-        sonnetRunning,
-        sonnetRunning,
-        {
-          instanceId: claudeMain,
-          model: "claude-opus-5-5",
-          autoAccount: true,
-          options: [{ id: "effort", value: "low" }],
-        },
-      ]);
-    }).pipe(Effect.provide(layerTest));
-  },
 );
 
 describe("organizing a parent with running child chats", () => {

@@ -1,7 +1,7 @@
 import { ProjectId } from "@t3tools/contracts/baseSchemas";
 import { RETIRED_SHARED_SETTING_KEYS } from "@t3tools/contracts/sharedSettings";
 import type { ManagedPolicySummary } from "@t3tools/contracts/managedPolicy";
-import { ModelSelection } from "@t3tools/contracts/modelSelection";
+import { ModelPick } from "@t3tools/contracts/modelSelection";
 import { ProjectScript } from "@t3tools/contracts/project";
 import {
   type ProviderInstanceConfig,
@@ -820,7 +820,7 @@ const decodeProjectScriptsJson = Schema.decodeUnknownOption(
   Schema.fromJsonString(Schema.Array(ProjectScript)),
 );
 const decodeModelSelectionJson = Schema.decodeUnknownOption(
-  Schema.fromJsonString(Schema.NullOr(ModelSelection)),
+  Schema.fromJsonString(Schema.NullOr(ModelPick)),
 );
 
 interface LegacyProjectSettingsRow {

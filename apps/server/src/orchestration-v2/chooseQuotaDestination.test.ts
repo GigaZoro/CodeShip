@@ -22,7 +22,11 @@ import { ProviderMcp } from "../provider/ProviderMcp.ts";
 import { ProviderRegistry } from "../provider/ProviderRegistry.ts";
 import { runMigrations } from "../persistence/Migrations.ts";
 import { autoQuotaCapacities } from "./autoQuotaCapacity.ts";
-import { chooseQuotaDestination, quotaWorkflowSeats } from "./chooseQuotaDestination.ts";
+import {
+  chooseQuotaDestination,
+  excludesQuotaVendor,
+  quotaWorkflowSeats,
+} from "./chooseQuotaDestination.ts";
 
 const storedDecision = Schema.fromJsonString(AutoRouteDecision);
 const encodeDecision = Schema.encodeSync(storedDecision);
@@ -739,6 +743,18 @@ it.effect.each(["profile", "generation"] as const)(
       expect((yield* verify(admitted, legacy))._tag).toBe("Failure");
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );
+
+it("reads vendor families across driver kinds and multi-vendor model slugs", () => {
+  const excludes = (family: string, driver: string, model: string) =>
+    excludesQuotaVendor({ excludeVendorFamily: family }, ProviderDriverKind.make(driver), model);
+  expect(excludes("claude", "claudeAgent", "claude-opus-5-5")).toBe(true);
+  expect(excludes("codex", "codex", "gpt-6.2-astra")).toBe(true);
+  expect(excludes("anthropic", "antigravity", "claude-opus-4-6-thinking")).toBe(true);
+  expect(excludes("google", "antigravity", "claude-opus-4-6-thinking")).toBe(false);
+  expect(excludes("openai", "antigravity", "gpt-oss-120b")).toBe(true);
+  expect(excludes("anthropic", "opencode", "anthropic/claude-sonnet-4-5")).toBe(true);
+  expect(excludes("grok", "opencode", "xai/grok-4")).toBe(true);
+});
 
 it.effect("routes around an excluded vendor family and falls back when no other has room", () =>
   Effect.gen(function* () {

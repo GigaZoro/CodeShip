@@ -30,7 +30,6 @@ import {
   canAccountRun,
   isAccountReady,
   orderProviderInstancesForFailover,
-  resolveAutoModelSelection,
   supportsAccountFailover,
 } from "./serverSettings.ts";
 import { msg, t, tn } from "./i18n.ts";
@@ -543,31 +542,6 @@ export function codexCreditStanding(
   return Number.isFinite(balance) && balance <= 0 ? "used_up" : "usable";
 }
 
-/**
- * Like `exhaustedUsageWindow`, counting only windows that leave the account's other models
- * usable, such as Claude's weekly Opus cap. Cursor's two pools back each other up, so neither counts.
- */
-export function exhaustedModelUsageWindow(
-  provider: ServerProvider | undefined,
-  now: number,
-  model: string,
-) {
-  const used = usedUpWindows(provider, now);
-  if (provider === undefined || used === null) return undefined;
-  return latestEnding(
-    used.windows.filter((window) => {
-      const scope = usageWindowScope(provider.driver, window);
-      return (
-        scope !== "cursor-auto" &&
-        scope !== "cursor-api" &&
-        scope !== "account" &&
-        usageWindowAppliesToModel(provider, window, model)
-      );
-    }),
-    used.end,
-  );
-}
-
 export function resolveNewThreadModelSelection(input: {
   readonly defaultSelection: ModelSelection | null;
   readonly explicitSelection?: ModelSelection | null;
@@ -602,7 +576,7 @@ export function resolveNewThreadModelSelection(input: {
     (entry.driver === "claudeAgent"
       ? accountUsageTier(entry, input.now, model) !== null
       : !exhaustedUsageWindow(entry, input.now, model));
-  // As account switching does, an account takes an Auto thread only when it lists the model.
+  // As account switching does, an account takes the thread only when it lists the model.
   const anyAccountUsable = (driver: ServerProvider["driver"], model: string) =>
     input.providers.some((entry) => {
       const listed =
@@ -614,9 +588,7 @@ export function resolveNewThreadModelSelection(input: {
     (!window && !apiSpent && !disallowedForBackground) ||
     (!disallowedForBackground &&
       // A named API account moves to plan capacity even with account switching off.
-      (selection.autoAccount === true ||
-        input.settings?.failoverLimitedThreads === true ||
-        isPayPerUseAccount(provider)) &&
+      (input.settings?.failoverLimitedThreads === true || isPayPerUseAccount(provider)) &&
       anyAccountUsable(provider.driver, selection.model))
   )
     return unchanged;
@@ -624,32 +596,13 @@ export function resolveNewThreadModelSelection(input: {
   if (input.fallbackSelection.quotaAwareAuto) {
     return { selection: input.fallbackSelection, fallback: fallbackReason };
   }
-  const fallbackSelection = input.settings
-    ? resolveAutoModelSelection({
-        selection: input.fallbackSelection,
-        settings: input.settings,
-        accounts: input.providers,
-        projectId: input.projectId ?? null,
-        started: false,
-        background: input.background,
-      })
-    : input.fallbackSelection;
-  const autoFallback = fallbackSelection.autoAccount === true;
+  const fallbackSelection = input.fallbackSelection;
   const fallback = input.providers.find(
     (entry) => entry.instanceId === fallbackSelection.instanceId,
   );
-  if (
-    !fallback ||
-    !(autoFallback
-      ? anyAccountUsable(fallback.driver, fallbackSelection.model)
-      : usable(fallback, fallbackSelection.model))
-  )
-    return unchanged;
+  if (!fallback || !usable(fallback, fallbackSelection.model)) return unchanged;
   return {
-    // Auto runs the model and effort set for Auto mode.
-    selection: autoFallback
-      ? fallbackSelection
-      : withEffortOf(fallbackSelection, selection, fallback),
+    selection: withEffortOf(fallbackSelection, selection, fallback),
     fallback: fallbackReason,
   };
 }
@@ -2183,7 +2136,7 @@ export function compareAccountUsagePriority(
 }
 
 export type AccountFailoverStatus =
-  /** `expiryOrder`: an API account can run, so Auto and API turns still follow billing order. */
+  /** `expiryOrder`: an API account can run, so turns that name it still follow billing order. */
   | { readonly kind: "off"; readonly expiryOrder: boolean }
   /** No account above `active` is limited, so a limited thread moves no further than it. */
   | { readonly kind: "ready"; readonly active: ServerProvider }
@@ -2255,27 +2208,28 @@ export function accountFailoverStatus(input: {
   readonly now: number;
 }): AccountFailoverStatus | null {
   if (!supportsAccountFailover(input.driver)) return null;
-  const accounts = [
+  const enabled = input.providers.filter(
+    (provider) => provider.driver === input.driver && provider.enabled,
+  );
+  const planAccounts = [
     ...orderProviderInstancesForFailover(
       input.settings.providerInstanceFailoverOrder,
-      input.providers.filter(
-        (provider) =>
-          provider.driver === input.driver &&
-          provider.enabled &&
-          (isSubscriptionAccount(provider) || isPayPerUseAccount(provider)),
-      ),
+      enabled.filter(isSubscriptionAccount),
     ),
   ];
-  if (accounts.length < 2) return null;
   // The server ranks by billing only while an API account can take the work.
-  const expiryOrder = accounts.some(
+  const expiryOrder = enabled.some(
     (account) => isPayPerUseAccount(account) && isAccountReady(account),
   );
-  if (!input.settings.failoverLimitedThreads) return { kind: "off", expiryOrder };
-  if (expiryOrder) accounts.sort((a, b) => compareAccountUsagePriority(a, b, input.now));
+  if (!input.settings.failoverLimitedThreads) {
+    if (planAccounts.length < 2 && !(expiryOrder && planAccounts.length >= 1)) return null;
+    return { kind: "off", expiryOrder: expiryOrder && planAccounts.length >= 1 };
+  }
+  if (planAccounts.length < 2) return null;
+  if (expiryOrder) planAccounts.sort((a, b) => compareAccountUsagePriority(a, b, input.now));
   const limited: ServerProvider[] = [];
   const returns: Array<string | null> = [];
-  for (const account of accounts) {
+  for (const account of planAccounts) {
     if (!isAccountReady(account)) continue;
     const until = limitedUntil(account, input.now);
     if (until === undefined) {
@@ -2346,7 +2300,7 @@ export function describeAccountFailover(
     case "off":
       return status.expiryOrder
         ? t(
-            "Switching accounts at usage limits is off, so a thread on a plan account you picked waits for its reset. New turns on Auto or on a pay-per-use account still use the plan limit or API credit that expires first.",
+            "Switching accounts at usage limits is off, so a thread on a plan account you picked waits for its reset. New turns on a pay-per-use account still use the plan limit or API credit that expires first.",
           )
         : t("Switching accounts at usage limits is off, so a limited thread waits for its reset.");
     case "ready":

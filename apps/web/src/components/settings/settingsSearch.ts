@@ -1325,22 +1325,12 @@ export const SETTINGS_SEARCH_ITEMS = [
     ],
   },
   {
-    id: "auto-mode",
-    title: msg("Auto mode"),
-    to: "/settings/providers",
-    scope: "environment",
-    searchTerms: [
-      "auto model coordinator cheaper model subagent primary provider default model effort models role",
-    ],
-    providerSettingsOnly: true,
-  },
-  {
     id: "account-failover",
     title: msg("Account order"),
     to: "/settings/providers",
     scope: "environment",
     searchTerms: [
-      "account order failover switch accounts usage limit quota multiple accounts priority second account auto mode",
+      "account order failover switch accounts usage limit quota multiple accounts priority second account",
     ],
     providerSettingsOnly: true,
   },

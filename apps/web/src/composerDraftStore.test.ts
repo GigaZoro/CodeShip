@@ -1747,40 +1747,40 @@ describe("composerDraftStore modelSelection", () => {
     expect(draftFor(threadId, TEST_ENVIRONMENT_ID)?.modelSelectionByProvider).toEqual({});
   });
 
-  it.each(["autoAccount", "quotaAwareAuto"] as const)(
-    "releases a %s pick on the account the thread runs it",
-    (intent) => {
-      const store = useComposerDraftStore.getState();
-      const pick = { ...createModelSelection(CODEX_INSTANCE, "gpt-5.5"), [intent]: true };
-      store.setModelSelection(threadRef, pick, { explicit: true });
-      expect(
-        draftFor(threadId, TEST_ENVIRONMENT_ID)?.modelSelectionByProvider[CODEX_INSTANCE],
-      ).toEqual(pick);
-      const h = modelReconciliationHarness(TEST_ENVIRONMENT_ID, threadId);
-      h.update({
-        status: "running",
-        modelSelection: { ...pick, instanceId: CODEX_SECONDARY_INSTANCE },
-      });
-      expect(draftFor(threadId, TEST_ENVIRONMENT_ID)).toBeUndefined();
+  it.each([
+    ["an Auto", "quotaAwareAuto"],
+    ["a pre-quota-aware Auto", "autoAccount"],
+  ] as const)("releases %s pick on the account the thread runs it", (_label, intent) => {
+    const store = useComposerDraftStore.getState();
+    const plain = createModelSelection(CODEX_INSTANCE, "gpt-5.5");
+    store.setModelSelection(threadRef, { ...plain, [intent]: true }, { explicit: true });
+    const pick = { ...plain, quotaAwareAuto: true };
+    expect(
+      draftFor(threadId, TEST_ENVIRONMENT_ID)?.modelSelectionByProvider[CODEX_INSTANCE],
+    ).toEqual(pick);
+    const h = modelReconciliationHarness(TEST_ENVIRONMENT_ID, threadId);
+    h.update({
+      status: "running",
+      modelSelection: { ...pick, instanceId: CODEX_SECONDARY_INSTANCE },
+    });
+    expect(draftFor(threadId, TEST_ENVIRONMENT_ID)).toBeUndefined();
 
-      // A pick on one account pins the thread even though it ran on auto.
-      store.setModelSelection(threadRef, createModelSelection(CODEX_INSTANCE, "gpt-5.5"), {
-        explicit: true,
-      });
-      const pinned = deriveEffectiveComposerModelState({
-        threadStarted: true,
-        draft: draftFor(threadId, TEST_ENVIRONMENT_ID),
-        providers: [],
-        selectedProvider: CODEX_DRIVER,
-        selectedInstanceId: CODEX_INSTANCE,
-        threadModelSelection: h.model(),
-        projectModelSelection: null,
-        settings: DEFAULT_UNIFIED_SETTINGS,
-      });
-      expect(pinned.autoAccount).toBe(false);
-      expect(pinned.quotaAwareAutoSelection).toBeNull();
-    },
-  );
+    // A pick on one account pins the thread even though it ran on auto.
+    store.setModelSelection(threadRef, createModelSelection(CODEX_INSTANCE, "gpt-5.5"), {
+      explicit: true,
+    });
+    const pinned = deriveEffectiveComposerModelState({
+      threadStarted: true,
+      draft: draftFor(threadId, TEST_ENVIRONMENT_ID),
+      providers: [],
+      selectedProvider: CODEX_DRIVER,
+      selectedInstanceId: CODEX_INSTANCE,
+      threadModelSelection: h.model(),
+      projectModelSelection: null,
+      settings: DEFAULT_UNIFIED_SETTINGS,
+    });
+    expect(pinned.quotaAwareAutoSelection).toBeNull();
+  });
 
   it("retains an unavailable provider pick through differing durable model updates", () => {
     const store = useComposerDraftStore.getState();

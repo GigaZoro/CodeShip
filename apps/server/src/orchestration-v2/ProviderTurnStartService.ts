@@ -28,12 +28,8 @@ import {
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { isProviderInstanceBackgroundAllowed } from "@t3tools/contracts/settings";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
-import { AccountRouting, creditRefusalMessage, runLiftsScope } from "./AccountRouting.ts";
-import {
-  autoCoordinatorBriefInput,
-  ownedQuotaRoute,
-  readQuotaCoordinatorBrief,
-} from "./autoCoordinatorAccount.ts";
+import { AccountRouting, creditRefusalMessage } from "./AccountRouting.ts";
+import { ownedQuotaRoute, readQuotaCoordinatorBrief } from "./autoCoordinatorAccount.ts";
 import {
   AutoQuotaFundingUnverified,
   verifyInitializedAutoRoute,
@@ -133,7 +129,6 @@ import {
   withInlineContext,
 } from "./ContextHandoffDelivery.ts";
 import { isProviderCommand, outputInstructions } from "./runOutput.ts";
-import { autoCoordinatorInstructions } from "@t3tools/provider-core/server/orchestrationInstructions";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { randomUuidV4 } from "@t3tools/provider-core/server/randomUuid";
@@ -2826,150 +2821,6 @@ export const layer: Layer.Layer<
               ),
             );
 
-      const tryFailoverOnPreSendRejection = Effect.fn(
-        "ProviderTurnStartService.tryFailoverOnPreSendRejection",
-      )(function* (failoverInput: {
-        readonly error: unknown;
-        readonly detachPreviousSession: boolean;
-      }) {
-        // Only fresh Auto launches retry on confirmed pre-send option/model rejections;
-        // manual named efforts stay binding and ambiguous sends never risk duplicate execution.
-        if (activeRun.modelSelection.autoAccount !== true) return false;
-        const hasPriorConversation =
-          providerThread.nativeThreadRef !== null ||
-          projection.runs.some((source) => source.ordinal < run.ordinal);
-        if (hasPriorConversation) return false;
-        if (!isConfirmedPreSendOptionOrModelRejection(failoverInput.error)) return false;
-        if (Option.isNone(accountRouting)) return false;
-        if (failoverState.failoverRetries >= MAX_IN_RUN_USAGE_LIMIT_FAILOVERS) return false;
-        if (!(yield* isCurrentAttemptInStatus("starting"))) return false;
-
-        failoverState.triedInstanceIds.add(activeRun.providerInstanceId);
-        const route = yield* Effect.suspend(() =>
-          accountRouting.value.failoverLaunch({
-            selection: activeRun.modelSelection,
-            projectId: projection.thread.projectId,
-            requesterThreadId: projection.thread.id,
-            background: true,
-            excludedInstanceIds: [...failoverState.triedInstanceIds],
-            discoverMcpSignIns: false,
-          }),
-        ).pipe(
-          catchNonInterrupt((cause) =>
-            Effect.logWarning("orchestration-v2.provider-turn-start.presend-auto-failover-failed", {
-              threadId: projection.thread.id,
-              runId: run.id,
-              cause,
-            }).pipe(Effect.as({ selection: activeRun.modelSelection, failover: null })),
-          ),
-        );
-
-        const candidate = route.selection;
-        if (
-          candidate.instanceId === activeRun.providerInstanceId ||
-          failoverState.triedInstanceIds.has(candidate.instanceId)
-        ) {
-          return false;
-        }
-
-        const targetMetadata = Option.getOrUndefined(
-          yield* getAdapterMetadata(candidate.instanceId),
-        );
-        const supportsMultipleThreads =
-          targetMetadata?.capabilities.sessions.supportsMultipleProviderThreadsPerSession === true;
-        const nextProviderSessionId = supportsMultipleThreads
-          ? idAllocator.derive.providerSession({ providerInstanceId: candidate.instanceId })
-          : yield* idAllocator.allocate
-              .providerSession({
-                providerInstanceId: candidate.instanceId,
-                threadId: projection.thread.id,
-              })
-              .pipe(Effect.orElseSucceed(() => activeProviderSessionId));
-
-        const nowFailover = yield* DateTime.now;
-        const targetDriver = targetMetadata?.driver ?? activeProviderThread.driver;
-        const nextProviderThread: OrchestrationV2ProviderThread = {
-          id: idAllocator.derive.providerThread({
-            driver: targetDriver,
-            nativeThreadId: `pending:${run.id}:presend-auto:${candidate.instanceId}`,
-          }),
-          driver: targetDriver,
-          providerInstanceId: candidate.instanceId,
-          providerSessionId: nextProviderSessionId,
-          appThreadId: projection.thread.id,
-          ownerNodeId: null,
-          nativeThreadRef: null,
-          nativeConversationHeadRef: null,
-          status: "not_loaded",
-          firstRunOrdinal: run.ordinal,
-          lastRunOrdinal: run.ordinal,
-          handoffIds: [],
-          forkedFrom: null,
-          createdAt: nowFailover,
-          updatedAt: nowFailover,
-        };
-        const nextModelSelection: OrchestrationV2Run["modelSelection"] = {
-          ...candidate,
-          autoAccount: true,
-        };
-        const nextRun: OrchestrationV2Run = {
-          ...run,
-          providerInstanceId: candidate.instanceId,
-          providerThreadId: nextProviderThread.id,
-          modelSelection: nextModelSelection,
-        };
-        const nextPolicy = yield* runtimePolicy
-          .resolve({
-            thread: {
-              ...basePolicyThread,
-              providerInstanceId: candidate.instanceId,
-              modelSelection: nextModelSelection,
-            },
-            modelSelection: nextModelSelection,
-            run: nextRun,
-          })
-          .pipe(Effect.result);
-        if (nextPolicy._tag === "Failure") {
-          failoverState.triedInstanceIds.add(candidate.instanceId);
-          return false;
-        }
-
-        if (failoverInput.detachPreviousSession) {
-          const previousSessionId = activeProviderSessionId;
-          if (openedAlternateSessionId === previousSessionId) {
-            openedAlternateSessionId = null;
-          }
-          yield* detachSupersededSession(
-            previousSessionId,
-            `Switched fresh Auto target after confirmed pre-send rejection on ${activeRun.providerInstanceId}.`,
-          );
-        }
-
-        const failedFrom = activeRun.providerInstanceId;
-        failoverState.triedInstanceIds.add(candidate.instanceId);
-        failoverState.failoverRetries += 1;
-        activeRun = nextRun;
-        activeAttempt = {
-          ...attempt,
-          providerInstanceId: candidate.instanceId,
-          providerThreadId: nextProviderThread.id,
-        };
-        activeProviderSessionId = nextProviderSessionId;
-        activeProviderThread = nextProviderThread;
-        activeRuntimePolicy = nextPolicy.success;
-        activeCanResumeNatively = false;
-
-        yield* Effect.logInfo("orchestration-v2.provider-turn-start.presend-auto-failover", {
-          threadId: projection.thread.id,
-          runId: run.id,
-          fromProviderInstanceId: failedFrom,
-          toProviderInstanceId: candidate.instanceId,
-          model: candidate.model,
-          attempt: failoverState.failoverRetries,
-        });
-        return true;
-      });
-
       const startAttempt = Effect.fn("ProviderTurnStartService.startAttempt")(function* () {
         const quotaOwnerRoute = ownedQuotaRoute(
           projection.thread.autoRouteOwnerRunId,
@@ -3067,14 +2918,6 @@ export const layer: Layer.Layer<
           const refusal = yield* recoverSetupRefusal(failure);
           if (refusal === "replaced") return { _tag: "stop" as const };
           if (refusal === "unproven" && failure._tag !== "ProviderStartStepTimeoutError") {
-            if (
-              yield* tryFailoverOnPreSendRejection({
-                error: failure,
-                detachPreviousSession: false,
-              })
-            ) {
-              return { _tag: "retry_failover" as const };
-            }
             if (
               yield* tryFailoverOnUsageLimit({
                 signal: "provider-session-open-failure",
@@ -3214,14 +3057,6 @@ export const layer: Layer.Layer<
           const refusal = yield* recoverSetupRefusal(loaded.failure);
           if (refusal === "replaced") return { _tag: "stop" as const };
           if (refusal === "unproven" && loaded.failure._tag !== "ProviderStartStepTimeoutError") {
-            if (
-              yield* tryFailoverOnPreSendRejection({
-                error: loaded.failure,
-                detachPreviousSession: true,
-              })
-            ) {
-              return { _tag: "retry_failover" as const };
-            }
             if (
               yield* tryFailoverOnUsageLimit({
                 signal: "provider-thread-load-failure",
@@ -3399,7 +3234,7 @@ export const layer: Layer.Layer<
           .join("\n\n");
         // Every top-level Auto turn carries the brief; adapters also restore it after native compaction.
         const autoBriefed =
-          (activeRun.modelSelection.autoAccount === true || quotaOwnerRoute !== null) &&
+          quotaOwnerRoute !== null &&
           !goalCommand &&
           !userText.trimStart().startsWith("/") &&
           isListedThreadLineage(projection.thread.lineage) &&
@@ -4490,7 +4325,6 @@ export const layer: Layer.Layer<
           backgroundWorkNote,
           restartNote,
           autoBriefed,
-          quotaOwnerRoute,
           expectedRoute,
           expectedExecutionProfile,
           effectiveHandoffs,
@@ -4524,7 +4358,6 @@ export const layer: Layer.Layer<
           backgroundWorkNote,
           restartNote,
           autoBriefed,
-          quotaOwnerRoute,
           expectedRoute,
           expectedExecutionProfile,
           effectiveHandoffs,
@@ -4804,7 +4637,6 @@ export const layer: Layer.Layer<
           noteContinuation,
           restartNote,
           autoBriefed,
-          quotaOwnerRoute,
           expectedRoute,
           expectedExecutionProfile,
           effectiveHandoffs,
@@ -4836,7 +4668,6 @@ export const layer: Layer.Layer<
         noteContinuation,
         restartNote,
         autoBriefed,
-        quotaOwnerRoute,
         expectedRoute,
         expectedExecutionProfile,
         effectiveHandoffs,
@@ -4914,52 +4745,23 @@ export const layer: Layer.Layer<
           const canBrief =
             autoBriefed &&
             !compact &&
-            (quotaOwnerRoute === null ||
-              (Option.isSome(mcpSessions) &&
-                (yield* mcpSessions.value.read(projection.thread.id))?.capabilities?.has(
-                  "orchestration",
-                ) === true));
+            Option.isSome(mcpSessions) &&
+            (yield* mcpSessions.value.read(projection.thread.id))?.capabilities?.has(
+              "orchestration",
+            ) === true;
           if (canBrief) {
-            const registered = new Set(
-              Option.isNone(providerAdapters) ? [] : yield* providerAdapters.value.list(),
-            );
-            if (quotaOwnerRoute !== null) {
-              autoBrief = yield* readQuotaCoordinatorBrief({
-                routing: Option.getOrNull(accountRouting),
-                projectId: projection.thread.projectId,
-                requesterThreadId: projection.thread.id,
-                cwd: activeRuntimePolicy.cwd,
-                registered,
-                runtimeMode: activeRuntimePolicy.runtimeMode,
-                driver: session.driver,
-                selection,
-              });
-            } else {
-              const now = yield* DateTime.now;
-              const providers = Option.isNone(providerRegistry)
-                ? []
-                : yield* providerRegistry.value.getProviders;
-              autoBrief = autoCoordinatorInstructions(
-                autoCoordinatorBriefInput({
-                  providers,
-                  settings: yield* serverSettings.getSettings,
-                  recordedLimits: yield* projectionStore
-                    .getUsageLimitedProviderInstances(now, runLiftsScope(providers))
-                    .pipe(
-                      Effect.catchCause((cause) =>
-                        Effect.logWarning("orchestration-v2.auto-brief.limits-unavailable", {
-                          cause,
-                        }).pipe(Effect.as(new Map())),
-                      ),
-                    ),
-                  projectId: projection.thread.projectId,
-                  orchestrationCapableInstanceIds: registered,
-                  nowMs: DateTime.toEpochMillis(now),
-                  driver: session.driver,
-                  selection,
-                }),
-              );
-            }
+            autoBrief = yield* readQuotaCoordinatorBrief({
+              routing: Option.getOrNull(accountRouting),
+              projectId: projection.thread.projectId,
+              requesterThreadId: projection.thread.id,
+              cwd: activeRuntimePolicy.cwd,
+              registered: new Set(
+                Option.isNone(providerAdapters) ? [] : yield* providerAdapters.value.list(),
+              ),
+              runtimeMode: activeRuntimePolicy.runtimeMode,
+              driver: session.driver,
+              selection,
+            });
           }
           // Record inline handoffs before startTurn so an immediate dropped terminal can restore them.
           inlineDeliveredHandoffs = [

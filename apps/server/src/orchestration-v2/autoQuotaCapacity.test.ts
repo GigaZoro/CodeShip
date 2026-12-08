@@ -347,11 +347,11 @@ describe("autoQuotaCapacities", () => {
       "custom-d",
       "claudeAgent",
       "claudeAgent",
-      "claudeAgent",
     ]);
-    // A refusal or lapsed grant with no known end is unknown, not a recovery at a scoped reset or never.
+    // Pay-per-use API-credit accounts are metered and never enter Auto quota capacities.
+    expect(accounts.map((account) => account.instanceId)).not.toContain(lapsedCredit.instanceId);
+    // A refusal with no known end is unknown, not a recovery at a scoped reset or never.
     expect(accounts.slice(4).map((account) => account.routes[0]?.recovery)).toEqual([
-      { kind: "unknown" },
       { kind: "unknown" },
       { kind: "unknown" },
     ]);

@@ -130,7 +130,7 @@ it("advertises the model selection the scheduled-task decoder requires", () => {
       instanceId: { type: "string" },
       model: { type: "string", minLength: 1 },
       options: { type: "array" },
-      autoAccount: { type: "boolean" },
+      quotaAwareAuto: { type: "boolean" },
     },
   });
 });

@@ -148,7 +148,6 @@ import {
   scopeThreadRef,
 } from "@t3tools/client-runtime/environment";
 import { formatModelSlugName, resolveSelectableModel } from "@t3tools/shared/model";
-import { resolveAutoModelSelection } from "@t3tools/shared/serverSettings";
 import { describeAutoRoute, threadAutoRouteDecision } from "@t3tools/client-runtime/model-traits";
 import { projectScriptCwd, resolveProjectScripts } from "@t3tools/shared/projectScripts";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
@@ -876,24 +875,13 @@ export default function ChatView(props: ChatViewProps) {
     draftThread?.environmentId ?? null,
     draftThread?.projectId ?? null,
   );
-  const draftDefaultSelection = draftThread
+  const draftDefaultModelSelection = draftThread
     ? (resolveProjectSettings(
         settings,
         fallbackDraftProject?.id ?? null,
         fallbackDraftProject ?? undefined,
       ).settings.defaultModelSelection ?? inheritedDraftModelSelection)
     : null;
-  // An Auto default shows the Auto model the server will start the thread on.
-  const draftDefaultModelSelection =
-    draftThread && draftDefaultSelection
-      ? resolveAutoModelSelection({
-          selection: draftDefaultSelection,
-          settings,
-          accounts: providersByEnvironment.get(draftThread.environmentId) ?? [],
-          projectId: draftThread.projectId,
-          started: false,
-        })
-      : draftDefaultSelection;
   const draftModelResolution = draftThread
     ? resolveNewThreadModelSelection({
         defaultSelection:
@@ -2912,7 +2900,7 @@ export default function ChatView(props: ChatViewProps) {
         ? [
             modelFallbackBannerItem({
               fallbackModelName:
-                fallbackSelection.autoAccount === true || fallbackSelection.quotaAwareAuto === true
+                fallbackSelection.quotaAwareAuto === true
                   ? "Auto"
                   : (providerStatuses
                       .find((provider) => provider.instanceId === fallbackSelection.instanceId)
@@ -2932,11 +2920,7 @@ export default function ChatView(props: ChatViewProps) {
               timestampFormat,
               onUseDefault: () =>
                 onProviderModelSelectStable(defaultSelection.instanceId, defaultSelection.model, {
-                  autoAccount: defaultSelection.autoAccount === true,
-                  ...(defaultSelection.quotaAwareAuto ? { quotaAwareAuto: true } : {}),
-                  ...(defaultSelection.autoAccount === true
-                    ? { modelOptions: defaultSelection.options }
-                    : {}),
+                  quotaAwareAuto: defaultSelection.quotaAwareAuto === true,
                 }),
               onDismiss: () => setDismissedFallbackWindow(fallbackWindow),
             }),
@@ -3328,10 +3312,7 @@ export default function ChatView(props: ChatViewProps) {
             providers: providerStatuses,
             timestampFormat,
             onContinueOn: async (alternative) => {
-              const modelSelection = limitAlternativeSelection(
-                alternative,
-                activeThreadShell.modelSelection,
-              );
+              const modelSelection = limitAlternativeSelection(alternative);
               const switched = await updateThreadMetadata({
                 environmentId,
                 input: {
@@ -3342,7 +3323,6 @@ export default function ChatView(props: ChatViewProps) {
               });
               if (switched._tag === "Failure") throw squashAtomCommandFailure(switched);
               onProviderModelSelectStable(alternative.instanceId, alternative.model, {
-                autoAccount: modelSelection.autoAccount === true,
                 focusComposer: false,
               });
               refreshLimitStand();
@@ -4240,6 +4220,7 @@ export default function ChatView(props: ChatViewProps) {
                                 supportsQuotaAwareAuto={
                                   serverConfig?.environment.capabilities.quotaAwareAuto === true
                                 }
+                                autoChosenSelection={autoReceipt?.selection ?? null}
                                 supportsAttachmentUploads={supportsAttachmentUploads}
                                 supportsQuestionAttachments={supportsQuestionAttachments}
                                 maxFileAttachmentBytes={maxFileAttachmentBytes}

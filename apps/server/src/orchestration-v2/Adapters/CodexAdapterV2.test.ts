@@ -5747,12 +5747,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
 
   it.effect("preserves T3 context on the wire and restores it after compaction", () =>
     Effect.gen(function* () {
-      const brief = autoCoordinatorInstructions({
-        driver: ProviderDriverKind.make("codex"),
-        model: "gpt-6-astra",
-        primary: { model: "gpt-6-astra" },
-        models: [{ slug: "gpt-6-astra", name: "Astra" }],
-      })!;
+      const brief = autoCoordinatorInstructions({ model: "gpt-6-astra", quotaPeers: [] });
       const nativeThreadId = "context-thread";
       const nativeTurnId = "context-turn";
       // An explicit Standard must reach Codex, or Codex falls back to Daybreak.

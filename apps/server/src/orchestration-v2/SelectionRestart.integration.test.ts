@@ -108,19 +108,14 @@ function makeRestartAdapter(
   sessionCapabilities: OrchestrationV2ProviderCapabilities = pooledCapabilities,
   providerInstanceId = initialSelection.instanceId,
   {
-    driver = codexDriver,
     heldUntil,
-    completeHeldTurn,
-    liftHold,
     lostOnInterrupt,
   }: {
-    readonly driver?: ProviderDriverKind;
     readonly heldUntil?: DateTime.Utc;
-    readonly completeHeldTurn?: Deferred.Deferred<Effect.Effect<void>>;
-    readonly liftHold?: Deferred.Deferred<Effect.Effect<void>>;
     readonly lostOnInterrupt?: ReadonlyArray<OrchestrationV2PendingBackgroundTask>;
   } = {},
 ): ProviderAdapter.ProviderAdapterV2["Service"] {
+  const driver = codexDriver;
   return {
     instanceId: providerInstanceId,
     driver,
@@ -318,27 +313,6 @@ function makeRestartAdapter(
                     driver,
                     turnItem: retryItem,
                   });
-                  if (liftHold !== undefined) {
-                    yield* Deferred.succeed(
-                      liftHold,
-                      Effect.gen(function* () {
-                        const updatedAt = yield* DateTime.now;
-                        yield* Queue.offer(events, {
-                          type: "turn_item.updated",
-                          driver,
-                          turnItem: {
-                            ...retryItem,
-                            status: "completed",
-                            completedAt: updatedAt,
-                            updatedAt,
-                          },
-                        });
-                      }),
-                    );
-                  }
-                  if (completeHeldTurn !== undefined) {
-                    yield* Deferred.succeed(completeHeldTurn, publishTerminal(active, "completed"));
-                  }
                 }
                 return;
               }
@@ -1484,26 +1458,15 @@ it.live.each(["earlier-run", "first-run"] as const)(
     ),
 );
 
-it.live.each([
-  [codexDriver, "held"],
-  [ProviderDriverKind.make("claudeAgent"), "held"],
-  [ProviderDriverKind.make("claudeAgent"), "completed"],
-  [ProviderDriverKind.make("claudeAgent"), "hold lifted"],
-  [ProviderDriverKind.make("claudeAgent"), "healthy replacement"],
-] as const)(
-  "moves a turn its provider holds for a usage limit to an account with room on %s (source before dispatch: %s)",
-  ([targetDriver, sourceState]) =>
+it.live(
+  "moves a turn its provider holds for a usage limit to another of its provider's accounts with room",
+  () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const crossProvider = targetDriver !== codexDriver;
-        const name = `held-limit-failover-${targetDriver}-${sourceState.replaceAll(" ", "-")}`;
+        const name = "held-limit-failover";
         const cwd = yield* checkpointWorkspace(name);
         const threadId = ThreadId.make(`thread:${name}`);
-        const targetId = ProviderInstanceId.make(`${targetDriver}-account-with-room`);
-        const selection = crossProvider
-          ? { ...initialSelection, autoAccount: true }
-          : initialSelection;
-        const targetModel = crossProvider ? "claude-sonnet-4-6" : initialSelection.model;
+        const targetId = ProviderInstanceId.make("codex-account-with-room");
         const state = yield* Ref.make<RestartAdapterState>({
           activeTurn: null,
           opened: [],
@@ -1512,32 +1475,27 @@ it.live.each([
           failedReplacementOpen: true,
         });
         const now = yield* DateTime.now;
-        const completeHeldTurn = yield* Deferred.make<Effect.Effect<void>>();
-        const liftHold = yield* Deferred.make<Effect.Effect<void>>();
         const adapters = [
           makeRestartAdapter(state, exclusiveCapabilities, providerInstanceId, {
             heldUntil: DateTime.add(now, { hours: 2 }),
-            completeHeldTurn,
-            liftHold,
           }),
-          makeRestartAdapter(state, exclusiveCapabilities, targetId, { driver: targetDriver }),
+          makeRestartAdapter(state, exclusiveCapabilities, targetId),
         ];
         const layerRegistry = Layer.succeed(ProviderAdapterRegistry.ProviderAdapterRegistryV2, {
           get: (instanceId) =>
             Effect.succeed(adapters.find((adapter) => adapter.instanceId === instanceId)!),
           list: () => Effect.succeed([providerInstanceId, targetId]),
-          getMetadata: (instanceId) =>
+          getMetadata: () =>
             Effect.succeed({
-              driver: instanceId === targetId ? targetDriver : codexDriver,
-              continuationKey:
-                instanceId === targetId && crossProvider ? "claude:test" : "codex:home:/shared",
+              driver: codexDriver,
+              continuationKey: "codex:home:/shared",
               enabled: true,
               capabilities: exclusiveCapabilities,
             }),
         });
         const providers = [providerInstanceId, targetId].map((instanceId): ServerProvider => ({
           instanceId,
-          driver: instanceId === targetId ? targetDriver : codexDriver,
+          driver: codexDriver,
           enabled: true,
           installed: true,
           version: null,
@@ -1546,7 +1504,7 @@ it.live.each([
           checkedAt: DateTime.formatIso(now),
           models: [
             {
-              slug: instanceId === targetId ? targetModel : initialSelection.model,
+              slug: initialSelection.model,
               name: "Test model",
               isCustom: false,
               capabilities: null,
@@ -1576,7 +1534,7 @@ it.live.each([
             threadId,
             projectId: ProjectId.make(`project:${name}`),
             title: name,
-            modelSelection: selection,
+            modelSelection: initialSelection,
             runtimeMode: "full-access",
             interactionMode: "default",
             branch: null,
@@ -1598,20 +1556,6 @@ it.live.each([
           yield* worker.drain();
           yield* Fiber.join(held);
 
-          const queuedMessageId = MessageId.make(`${name}:queued`);
-          if (crossProvider) {
-            yield* orchestrator.dispatch({
-              type: "message.dispatch",
-              commandId: CommandId.make(queuedMessageId),
-              threadId,
-              messageId: queuedMessageId,
-              text: "Also check the tests.",
-              attachments: [],
-              dispatchMode: { type: "queue_after_active" },
-              createdBy: "user",
-              creationSource: "web",
-            });
-          }
           const candidates = (failover: boolean) =>
             projections
               .getLimitRecoveryCandidates({
@@ -1639,14 +1583,9 @@ it.live.each([
                   settings: {
                     ...DEFAULT_SERVER_SETTINGS,
                     failoverLimitedThreads: true,
-                    autoModeProvider: codexDriver,
-                    autoModeModels: {
-                      [codexDriver]: { model: initialSelection.model },
-                      [targetDriver]: { model: targetModel },
-                    },
                     providerInstances: {
                       [providerInstanceId]: { driver: codexDriver },
-                      [targetId]: { driver: targetDriver },
+                      [targetId]: { driver: codexDriver },
                     },
                   },
                   providers,
@@ -1654,177 +1593,14 @@ it.live.each([
                   nowMs: DateTime.toEpochMillis(now),
                 });
           assert.isNotNull(failover);
-          if (sourceState !== "held") {
-            assert(failover?.dispatchMode.type === "restart_active");
-            const sourceId = failover.dispatchMode.targetRunId;
-            const queued = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
-              (run) => run.userMessageId === queuedMessageId,
-            );
-            assert.isDefined(queued);
-            // A person's held message stays queued when the original turn finishes.
-            const sink = yield* EventSink.EventSinkV2;
-            yield* sink.write({
-              events: [
-                {
-                  id: EventId.make(`${name}:queue-held`),
-                  type: "run.updated",
-                  threadId,
-                  runId: queued.id,
-                  occurredAt: yield* DateTime.now,
-                  payload: { ...queued, queueHeld: true },
-                },
-              ],
-            });
-            if (sourceState === "completed") {
-              const complete = yield* Deferred.await(completeHeldTurn);
-              yield* complete;
-              yield* orchestrator.streamStoredEvents.pipe(
-                Stream.filter(
-                  ({ event }) =>
-                    event.type === "run.updated" &&
-                    event.runId === sourceId &&
-                    event.payload.status === "completed",
-                ),
-                Stream.runHead,
-              );
-            } else if (sourceState === "hold lifted") {
-              const lift = yield* Deferred.await(liftHold);
-              yield* lift;
-              yield* orchestrator.streamStoredEvents.pipe(
-                Stream.filter(
-                  ({ event }) =>
-                    event.type === "turn-item.updated" &&
-                    event.runId === sourceId &&
-                    event.payload.type === "error" &&
-                    event.payload.status === "completed",
-                ),
-                Stream.runHead,
-              );
-            } else {
-              yield* orchestrator.dispatch({
-                type: "message.dispatch",
-                commandId: CommandId.make(`${name}:replace`),
-                threadId,
-                messageId: MessageId.make(`${name}:replace`),
-                text: "Restart here.",
-                attachments: [],
-                modelSelection: selection,
-                dispatchMode: { type: "restart_active", targetRunId: sourceId },
-                createdBy: "user",
-                creationSource: "web",
-              });
-              yield* worker.drain();
-              yield* orchestrator.streamStoredEvents.pipe(
-                Stream.filter(
-                  ({ event }) =>
-                    event.type === "provider-turn.updated" &&
-                    event.payload.status === "running" &&
-                    event.payload.runAttemptId !== candidate?.heldAttemptId,
-                ),
-                Stream.runHead,
-              );
-            }
-            yield* worker.drain();
-            const before = yield* orchestrator.getThreadProjection(threadId);
-            const source = before.runs.find((run) => run.id === sourceId);
-            assert.isDefined(source);
-            assert.equal(source.status, sourceState === "completed" ? "completed" : "running");
-            if (sourceState === "healthy replacement") {
-              assert.notEqual(source.activeAttemptId, candidate?.heldAttemptId);
-              const replacement = before.providerTurns.find(
-                (turn) => turn.runAttemptId === source.activeAttemptId && turn.status === "running",
-              );
-              assert.isDefined(replacement);
-              assert.isFalse(
-                before.turnItems.some(
-                  (item) =>
-                    item.providerTurnId === replacement.id &&
-                    item.nodeId === source.rootNodeId &&
-                    item.type === "error" &&
-                    item.status === "running" &&
-                    item.failure.class === "usage_limit",
-                ),
-              );
-            }
-            assert.equal(before.runs.find((run) => run.id === queued.id)?.status, "queued");
-            assert.deepEqual(before.thread.modelSelection, selection);
-            const result = yield* orchestrator
-              .dispatch(failover)
-              .pipe(Effect.catchIf(Orchestrator.isStaleDispatchError, () => Effect.succeed(null)));
-            yield* worker.drain();
-            const after = yield* orchestrator.getThreadProjection(threadId);
-            const events = result?.storedEvents.map(({ event }) => event) ?? [];
-            assert.deepEqual(
-              {
-                targetStarts: (yield* Ref.get(state)).started.filter(
-                  (turn) => turn.model === targetModel,
-                ).length,
-                newRuns: after.runs.length - before.runs.length,
-                providerSwitches: events.filter(
-                  (event) => event.type === "thread.provider-switched",
-                ).length,
-                moveNotices: after.turnItems.filter(
-                  (item) =>
-                    item.type === "system_notice" &&
-                    item.message === failover.usageLimitMove?.notice,
-                ).length,
-                queueRewrites: events.filter(
-                  (event) =>
-                    event.type === "run.updated" &&
-                    event.runId === queued.id &&
-                    event.payload.providerInstanceId !== queued.providerInstanceId,
-                ).length,
-              },
-              {
-                targetStarts: 0,
-                newRuns: 0,
-                providerSwitches: 0,
-                moveNotices: 0,
-                queueRewrites: 0,
-              },
-            );
-            assert.isNull(result);
-            assert.deepEqual(after.runs, before.runs);
-            assert.deepEqual(after.attempts, before.attempts);
-            assert.deepEqual(after.thread.modelSelection, selection);
-            return;
-          }
           yield* orchestrator.dispatch(failover!);
           yield* worker.drain();
-          if (crossProvider) {
-            const moved = yield* orchestrator.getThreadProjection(threadId);
-            const restarted = moved.runs[0];
-            assert.isDefined(restarted);
-            assert.equal(restarted.crossProviderFailoverFrom, providerInstanceId);
-            assert.deepInclude(
-              moved.contextHandoffs.find((handoff) => handoff.id === restarted.contextHandoffId),
-              {
-                targetRunId: restarted.id,
-                coveredRunOrdinals: { from: 1, to: 1 },
-                strategy: "full_thread_summary",
-              },
-            );
-            assert.isTrue(
-              moved.turnItems.some(
-                (item) =>
-                  item.type === "system_notice" &&
-                  item.message === failover!.usageLimitMove?.notice,
-              ),
-            );
-            assert.equal(
-              moved.runs.find((run) => run.userMessageId === queuedMessageId)?.providerInstanceId,
-              targetId,
-            );
-          }
           yield* orchestrator.streamStoredEvents.pipe(
-            Stream.filter(({ event }) =>
-              crossProvider
-                ? event.type === "run.updated" &&
-                  event.payload.userMessageId === queuedMessageId &&
-                  event.payload.status === "completed"
-                : event.type === "provider-turn.updated" &&
-                  event.providerInstanceId === targetId &&
-                  event.payload.status === "running",
+            Stream.filter(
+              ({ event }) =>
+                event.type === "provider-turn.updated" &&
+                event.providerInstanceId === targetId &&
+                event.payload.status === "running",
             ),
             Stream.runHead,
           );
@@ -1833,26 +1609,16 @@ it.live.each([
           assert.equal(projection.thread.providerInstanceId, targetId);
           assert.deepEqual(
             projection.runs.map((run) => [run.providerInstanceId, run.status]),
-            crossProvider
-              ? [
-                  [targetId, "completed"],
-                  [targetId, "completed"],
-                ]
-              : [[targetId, "running"]],
+            [[targetId, "running"]],
           );
           assert.deepEqual(
             projection.messages.map((message) => message.text),
-            crossProvider
-              ? ["first", "Continue where you left off.", "Also check the tests."]
-              : ["first", "Continue where you left off."],
+            ["first", "Continue where you left off."],
           );
           const { started } = yield* Ref.get(state);
-          if (crossProvider) assert.include(started.at(-1)!.text, "Also check the tests.");
           assert.deepEqual(
             started.map((turn) => turn.model),
-            crossProvider
-              ? [initialSelection.model, targetModel, targetModel]
-              : [initialSelection.model, initialSelection.model],
+            [initialSelection.model, initialSelection.model],
           );
           // The account that held the turn stays skipped until its reset.
           assert.isUndefined(yield* candidates(true));

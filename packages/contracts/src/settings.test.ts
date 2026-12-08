@@ -64,6 +64,28 @@ it("round trips fresh Auto in the partial text generation model patch", () => {
   const patch = { textGenerationModelSelection: auto };
   expect(decodeServerSettingsPatch(encodeServerSettingsPatch(patch))).toEqual(patch);
 });
+
+it("opens picks saved by the retired Auto on Auto and keeps background models on their account", () => {
+  const ranOn = { instanceId: ProviderInstanceId.make("codex_work"), model: "gpt-5" };
+  const saved = { ...ranOn, autoAccount: true };
+  const settings = decodeServerSettings({
+    defaultModelSelection: saved,
+    scheduledTaskModelSelection: saved,
+    delegatedTaskModelSelections: { implementation: saved },
+    fallbackModelSelection: saved,
+    textGenerationModelSelection: saved,
+    sourceControlWriterModelSelection: saved,
+    reviewGuideModelSelection: saved,
+  });
+  const auto = { ...ranOn, quotaAwareAuto: true };
+  expect(settings.defaultModelSelection).toEqual(auto);
+  expect(settings.scheduledTaskModelSelection).toEqual(auto);
+  expect(settings.delegatedTaskModelSelections.implementation).toEqual(auto);
+  expect(settings.fallbackModelSelection).toEqual(ranOn);
+  expect(settings.textGenerationModelSelection).toEqual(ranOn);
+  expect(settings.sourceControlWriterModelSelection).toEqual(ranOn);
+  expect(settings.reviewGuideModelSelection).toEqual(ranOn);
+});
 const decodeClaudeSettings = Schema.decodeUnknownSync(ClaudeSettings);
 
 it("drops theme defaults from a client's settings patch", () => {

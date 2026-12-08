@@ -476,10 +476,6 @@ export function EnvironmentProviderSettings({
     serverEnvironment.configValueAtom(environmentId),
     (config) => config?.environment.capabilities.usageLimitAccountFailover === true,
   );
-  const serverSupportsAutoMode = useAtomValue(
-    serverEnvironment.configValueAtom(environmentId),
-    (config) => config?.environment.capabilities.autoMode === true,
-  );
   // Hide overrides on older servers that silently ignore providerInstances patches.
   const supportsProjectProviderOverrides = useAtomValue(
     serverEnvironment.configValueAtom(environmentId),
@@ -1043,7 +1039,6 @@ export function EnvironmentProviderSettings({
           settings={settings}
           providers={serverProviders}
           readOnly={readOnly || !canWriteSettings}
-          supportsAutoMode={serverSupportsAutoMode}
         />
       ) : null}
 

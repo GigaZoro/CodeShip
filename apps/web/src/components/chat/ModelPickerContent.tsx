@@ -275,46 +275,6 @@ function ModelPickerProviderNotices({
   );
 }
 
-/** What the chosen Auto does here, under Favorites while Auto is on. */
-function AutoModeNote(props: {
-  auto: {
-    readonly quotaAware?: boolean;
-    readonly providerName: string;
-    readonly coordinates: boolean;
-    readonly switchesAccounts: boolean;
-  };
-  onOpenSettings: () => void;
-}) {
-  if (props.auto.quotaAware)
-    return (
-      <p className="shrink-0 border-t border-border/70 px-3 py-2 text-xs leading-snug text-muted-foreground">
-        {t("Auto chooses a provider when work starts, using available allowance and reset times.")}
-      </p>
-    );
-  return (
-    <p className="shrink-0 border-t border-border/70 px-3 py-2 text-xs leading-snug text-muted-foreground">
-      {[
-        props.auto.coordinates
-          ? t("Hands routine work to cheaper {provider} models and checks the result.", {
-              provider: props.auto.providerName,
-            })
-          : null,
-        props.auto.switchesAccounts
-          ? t(
-              "Starts on the first {provider} account with usage left and switches accounts at usage limits.",
-              { provider: props.auto.providerName },
-            )
-          : t("Starts on the first {provider} account.", {
-              provider: props.auto.providerName,
-            }),
-      ]
-        .filter((sentence) => sentence !== null)
-        .join(" ")}{" "}
-      <InlineButton onClick={props.onOpenSettings}>{t("Change in Settings")}</InlineButton>
-    </p>
-  );
-}
-
 function ModelPickerList({
   listRef,
   itemKeys,
@@ -411,21 +371,13 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
   onFocusEffort?: () => void;
   /** Closes the list column, inside the popup's fixed height. */
   listFooter?: ReactNode;
-  /** Auto, pinned first in Favorites: runs Auto's model from Settings on an account it picks. */
+  /** Auto, pinned first in Favorites: the system picks provider, account and model per turn. */
   auto?: {
-    /** What Auto runs here, such as "Claude Opus 5.5 · Max". */
+    /** What the Auto row says under its name, such as the model it chose. */
     readonly detail: string;
-    readonly quotaAware?: boolean;
-    readonly providerName: string;
-    /** Its coordinator hands routine work to cheaper models of the provider. */
-    readonly coordinates: boolean;
-    /** Switch accounts at usage limits is on, so Auto moves limited threads to another account. */
-    readonly switchesAccounts: boolean;
     readonly checked: boolean;
     readonly onSelect: () => void;
   };
-  /** Auto mode is off here: its Favorites row opens Settings to turn it on instead of picking Auto. */
-  autoSetup?: boolean;
 }) {
   const locale = getFormattingLocale() ?? "en";
   const {
@@ -439,7 +391,6 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     onRequestClose,
     onOpenProviderSetup,
   } = props;
-  const navigate = useNavigate();
   const [searchQuery, setSearchQuery] = useState("");
   const modelListRef = useRef<LegendListRef | null>(null);
   const pickerContentRef = useRef<HTMLDivElement>(null);
@@ -709,20 +660,15 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
   );
   const isLocked = lockedProvider !== null;
   const isSearching = searchQuery.trim().length > 0;
-  const offersAuto = props.auto !== undefined || props.autoSetup === true;
+  const offersAuto = props.auto !== undefined;
   // Auto leads Favorites, and a search for its name finds it from any tab.
   const showAutoRow =
     offersAuto &&
     (isSearching
       ? t("Auto").toLocaleLowerCase(locale).startsWith(searchQuery.trim().toLocaleLowerCase(locale))
       : selectedInstanceId === "favorites");
-  const openAutoSettings = () => {
-    onRequestClose?.();
-    void navigate({ to: "/settings/providers", hash: "auto-mode" });
-  };
   const selectAuto = () => {
-    if (props.auto) props.auto.onSelect();
-    else openAutoSettings();
+    props.auto?.onSelect();
   };
   // Fit the tallest tab so switching tabs never resizes the popup and moves the rail under the cursor.
   const tallestTabUnits = (() => {
@@ -1264,7 +1210,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                       <RouteIcon className="size-4 shrink-0" aria-hidden />
                       <span className="shrink-0 text-sm leading-snug">{t("Auto")}</span>
                       <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">
-                        {props.auto ? props.auto.detail : t("Turn on in Settings")}
+                        {props.auto?.detail}
                       </span>
                       <CheckIcon
                         className={cn("size-3.5 shrink-0", !props.auto?.checked && "invisible")}
@@ -1386,7 +1332,11 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
               </p>
             ) : null}
             {showFavoritesTab && props.auto?.checked ? (
-              <AutoModeNote auto={props.auto} onOpenSettings={openAutoSettings} />
+              <p className="shrink-0 border-t border-border/70 px-3 py-2 text-xs leading-snug text-muted-foreground">
+                {t(
+                  "Auto chooses a provider when work starts, using available allowance and reset times.",
+                )}
+              </p>
             ) : null}
             {props.listFooter}
           </div>

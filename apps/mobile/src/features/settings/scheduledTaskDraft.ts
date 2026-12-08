@@ -241,7 +241,6 @@ function draftSignature(draft: ScheduledTaskDraft): string {
     draft.threadId,
     draft.modelSelection?.instanceId,
     draft.modelSelection?.model,
-    draft.modelSelection?.autoAccount === true,
     draft.modelSelection?.quotaAwareAuto === true,
     [...(draft.modelSelection?.options ?? [])]
       .sort((a, b) => a.id.localeCompare(b.id))

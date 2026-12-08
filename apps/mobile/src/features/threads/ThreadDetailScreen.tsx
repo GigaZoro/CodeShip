@@ -16,6 +16,7 @@ import { mobilePreferencesAtom } from "../../state/preferences";
 import { parseThreadKey, threadKey } from "@t3tools/client-runtime/state/entities";
 import { createThreadVisitTracker } from "@t3tools/client-runtime/state/thread-visits";
 import { useChildThreadInputs, useThreadReportedModelSelection } from "../../state/entities";
+import { useThreadAutoRouteDecision } from "../../state/use-thread-detail";
 import { ProviderLimitStandCard } from "./ProviderLimitStandCard";
 import { UsageLimitRecoveryCard } from "./UsageLimitRecoveryCard";
 import { StackActions, useFocusEffect, useNavigation } from "@react-navigation/native";
@@ -27,7 +28,7 @@ import {
   snoozeWakeLabel,
 } from "@t3tools/client-runtime/state/thread-settled";
 import type { WorktreeSetupCardProps } from "./worktree-setup-card";
-import { describeAutoRoute, threadAutoRouteDecision } from "@t3tools/client-runtime/model-traits";
+import { describeAutoRoute } from "@t3tools/client-runtime/model-traits";
 import type { ComposerTextPaste } from "../../native/T3ComposerEditor.types";
 import { type EnvironmentConnectionPhase } from "@t3tools/client-runtime/connection";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
@@ -412,23 +413,6 @@ const NO_RUN_STOP_ATOM = Atom.make<RunStopPresentation | null>(null).pipe(
   Atom.withLabel("mobile-thread-run-stop:empty"),
 );
 
-function AutoRouteReceipt({
-  threadRef,
-  config,
-}: {
-  readonly threadRef: NonNullable<ThreadDetailScreenProps["selectedThreadDetailRef"]>;
-  readonly config: T3ServerConfig;
-}) {
-  const decision = useAtomValue(environmentThreadDetails.quietThreadAtom(threadRef), (thread) =>
-    threadAutoRouteDecision(thread?.projection),
-  );
-  return decision ? (
-    <Text className="px-3 pb-1 text-xs text-foreground-muted">
-      {describeAutoRoute(decision, config.providers)}
-    </Text>
-  ) : null;
-}
-
 // Anchors, the submitted message, follow state and pending scrolls belong to
 // one thread, so the body remounts when the thread changes.
 export function ThreadDetailScreen(props: ThreadDetailScreenProps) {
@@ -468,6 +452,7 @@ function ThreadDetailBody(
   const openInspector = useOpenThreadInspector();
   const { session: voiceInputSession } = useGlobalVoiceInput();
   const reportedModelSelection = useThreadReportedModelSelection(props.selectedThreadDetailRef);
+  const autoRoute = useThreadAutoRouteDecision(props.selectedThreadDetailRef);
   const devicePreviewCount = useThreadDevicePreviewCount(
     props.environmentId,
     props.selectedThread.id,
@@ -2014,13 +1999,10 @@ function ThreadDetailBody(
                 </View>
 
                 <View style={composerSlotHidden ? { display: "none" } : undefined}>
-                  {props.serverConfig &&
-                  props.selectedThreadDetailRef &&
-                  props.selectedThread.latestRun ? (
-                    <AutoRouteReceipt
-                      threadRef={props.selectedThreadDetailRef}
-                      config={props.serverConfig}
-                    />
+                  {props.serverConfig && autoRoute && props.selectedThread.latestRun ? (
+                    <Text className="px-3 pb-1 text-xs text-foreground-muted">
+                      {describeAutoRoute(autoRoute, props.serverConfig.providers)}
+                    </Text>
                   ) : null}
                   {archivedAt !== null || isProviderSubagent ? (
                     <View
@@ -2072,6 +2054,7 @@ function ThreadDetailBody(
                         isDraft={Boolean(props.draftMode)}
                         canOperateThread={props.canOperateThread}
                         reportedModelSelection={reportedModelSelection}
+                        autoRoute={autoRoute}
                         editorRef={composerEditorRef}
                         placeholder={
                           props.activePendingApproval

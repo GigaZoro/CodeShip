@@ -1443,9 +1443,6 @@ function worktreeSetupPending(
 
 const skippedRecoveryItemId = (runId: RunId) => TurnItemId.make(`scheduled-recovery-skip:${runId}`);
 
-const usageLimitMoveItemId = (messageId: MessageId) =>
-  TurnItemId.make(`usage-limit-move:${messageId}`);
-
 const MEMORY_WAIT_NOTICE_PREFIX = "memory-wait:";
 // Chat Doctor matches this text to stop retrying a recovery the run has moved past.
 const RUN_NOT_RESUMABLE = "This thread can no longer be resumed from that run.";
@@ -2933,75 +2930,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         },
       });
     }
-  });
-
-  /**
-   * After a thread that already ran moves provider for usage: says why, and moves its waiting
-   * Auto messages off the provider it left, so starting them later does not switch it back.
-   */
-  const recordUsageLimitMove = Effect.fn("Orchestrator.recordUsageLimitMove")(function* (
-    command: Extract<OrchestrationV2ServerCommand, { readonly type: "message.dispatch" }>,
-    move: { readonly from: ProviderInstanceId; readonly notice: string },
-    events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
-  ) {
-    const projection = yield* getProjectionWithPendingEvents(command.threadId, events);
-    const run = projection.runs.findLast(
-      (candidate) => candidate.userMessageId === command.messageId,
-    );
-    if (run === undefined || run.providerInstanceId === move.from) return;
-    const now = yield* DateTime.now;
-    yield* emit(
-      events,
-      command,
-    )({
-      type: "turn-item.updated",
-      threadId: run.threadId,
-      runId: run.id,
-      ...(run.rootNodeId === null ? {} : { nodeId: run.rootNodeId }),
-      providerInstanceId: run.providerInstanceId,
-      occurredAt: now,
-      payload: {
-        id: usageLimitMoveItemId(command.messageId),
-        type: "system_notice",
-        threadId: run.threadId,
-        runId: run.id,
-        nodeId: run.rootNodeId,
-        providerThreadId: run.providerThreadId,
-        providerTurnId: null,
-        nativeItemRef: null,
-        parentItemId: null,
-        ordinal: yield* nextTurnItemOrdinal(projection),
-        status: "completed",
-        title: "Continued on another provider",
-        message: move.notice,
-        startedAt: now,
-        completedAt: now,
-        updatedAt: now,
-      },
-    });
-    const driverOf = (providerThreadId: OrchestrationV2Run["providerThreadId"]) =>
-      projection.providerThreads.find((thread) => thread.id === providerThreadId)?.driver;
-    const fromDriver = projection.providerThreads.find(
-      (thread) => thread.providerInstanceId === move.from,
-    )?.driver;
-    // Every account of the old provider is out of usage, so its Auto messages go where this one
-    // went. Pinned messages stay: a pinned pick never crosses providers.
-    const left = projection.runs.filter(
-      (queued) =>
-        queued.status === "queued" &&
-        queued.id !== run.id &&
-        queued.modelSelection.autoAccount === true &&
-        (queued.providerInstanceId === move.from ||
-          (fromDriver !== undefined && driverOf(queued.providerThreadId) === fromDriver)),
-    );
-    yield* retargetQueuedMessages({
-      command,
-      events,
-      now,
-      runs: left,
-      selection: run.modelSelection,
-      providerThreadId: run.providerThreadId,
-    });
   });
 
   const makeSystemEvent =
@@ -9475,20 +9403,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         : undefined,
     );
     if (
-      command.usageLimitMove !== undefined &&
-      !modelPicksEqual(
-        projection.thread.modelSelection,
-        command.usageLimitMove.expectedSourceSelection,
-      )
-    ) {
-      return yield* new OrchestratorDispatchError({
-        commandId: command.commandId,
-        commandType: command.type,
-        stale: true,
-        cause: "The thread's account selection changed before the usage-limit switch.",
-      });
-    }
-    if (
       command.expectedHeldAttemptId !== undefined &&
       (command.dispatchMode.type !== "restart_active" ||
         !attemptStillHeldForUsage(
@@ -9899,9 +9813,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const autoRoute = boundRun === undefined ? command.autoRoute : undefined;
     const crossProviderFailoverFrom = staleLaunchRoute
       ? undefined
-      : (command.crossProviderFailoverFrom ?? command.usageLimitMove?.from);
+      : command.crossProviderFailoverFrom;
     const explicitRequest =
-      command.requestedModelSelection?.autoAccount === true
+      command.requestedModelSelection?.quotaAwareAuto === true
         ? undefined
         : command.requestedModelSelection;
     let modelSelection =
@@ -12556,11 +12470,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
     options?: { readonly bypassUpdateDrain?: boolean },
   ) {
-    const cancelUnsettledEffects = yield* dispatchMessageRun(command, events, effects, options);
-    if (command.usageLimitMove !== undefined) {
-      yield* recordUsageLimitMove(command, command.usageLimitMove, events);
-    }
-    return cancelUnsettledEffects;
+    return yield* dispatchMessageRun(command, events, effects, options);
   });
 
   // A native background subagent keeps working, and delegating, after the latest run settles.
@@ -20647,8 +20557,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             cause._tag === "OrchestratorRepoCapAdmissionRequiredError" ||
             cause._tag === "OrchestratorRepoCapQueueHeldError" ||
             (command.type === "message.dispatch" &&
-              (command.usageLimitMove !== undefined ||
-                command.expectedHeldAttemptId !== undefined) &&
+              command.expectedHeldAttemptId !== undefined &&
               isStaleDispatchError(cause))
           ) {
             return yield* cause;

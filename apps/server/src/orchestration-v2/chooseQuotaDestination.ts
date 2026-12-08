@@ -22,7 +22,6 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type { AutoQuotaCandidateContext } from "./AccountRouting.ts";
-import { excludedVendorFamilies, vendorFamilyOfDriver } from "./AutoComplexityRouting.ts";
 import {
   autoQuotaAccountBinding,
   autoQuotaCapacities,
@@ -354,6 +353,108 @@ function protectQuotaCandidates(
 const decodeSelection = Schema.decodeUnknownOption(Schema.fromJsonString(ModelSelection));
 const hourMs = 3_600_000;
 
+function matchesToken(value: string, token: string): boolean {
+  return new RegExp(`(?:^|[-_. ])${token}(?:$|[-_. \\[])`, "i").test(value);
+}
+
+function normalizeVendorFamily(raw: string): string {
+  const normalized = raw.trim().toLowerCase();
+  if (normalized.length === 0) return "";
+  switch (normalized) {
+    case "anthropic":
+    case "claude":
+    case "claudeagent":
+    case "claude-agent":
+    case "claude_agent":
+    case "claude-code":
+    case "claudecode":
+      return "anthropic";
+    case "openai":
+    case "codex":
+    case "gpt":
+    case "chatgpt":
+      return "openai";
+    case "google":
+    case "gemini":
+    case "antigravity":
+      return "google";
+    case "xai":
+    case "x-ai":
+    case "x.ai":
+    case "grok":
+      return "xai";
+    case "muse":
+    case "musecode":
+    case "muse-code":
+      return "muse";
+    default:
+      return normalized;
+  }
+}
+
+const KNOWN_SLICE_VENDORS = new Set(["anthropic", "openai", "google", "xai"]);
+
+function vendorFamilyOfDriver(driver: string, modelSlug?: string | null | undefined): string {
+  const trimmedModel = modelSlug?.trim();
+  if (trimmedModel !== undefined && trimmedModel.length > 0) {
+    const slashIndex = trimmedModel.indexOf("/");
+    if (slashIndex > 0) {
+      const prefixVendor = normalizeVendorFamily(trimmedModel.slice(0, slashIndex));
+      if (KNOWN_SLICE_VENDORS.has(prefixVendor)) {
+        return prefixVendor;
+      }
+    }
+    if (
+      matchesToken(trimmedModel, "claude") ||
+      matchesToken(trimmedModel, "opus") ||
+      matchesToken(trimmedModel, "sonnet") ||
+      matchesToken(trimmedModel, "haiku")
+    ) {
+      return "anthropic";
+    }
+    if (
+      matchesToken(trimmedModel, "gpt") ||
+      matchesToken(trimmedModel, "codex") ||
+      matchesToken(trimmedModel, "astra") ||
+      matchesToken(trimmedModel, "sol") ||
+      matchesToken(trimmedModel, "terra") ||
+      matchesToken(trimmedModel, "luna") ||
+      /^(?:openai\.)?(?:o1|o3|o4)(?:$|[-_.])/i.test(trimmedModel)
+    ) {
+      return "openai";
+    }
+    if (
+      matchesToken(trimmedModel, "gemini") ||
+      matchesToken(trimmedModel, "neon") ||
+      matchesToken(trimmedModel, "argon")
+    ) {
+      return "google";
+    }
+    if (matchesToken(trimmedModel, "grok")) {
+      return "xai";
+    }
+  }
+  return normalizeVendorFamily(String(driver));
+}
+
+function excludedVendorFamilies(
+  constraints: AutoRoutingConstraints | undefined,
+): ReadonlySet<string> {
+  if (constraints?.excludeVendorFamily === undefined) return new Set();
+  const values =
+    typeof constraints.excludeVendorFamily === "string"
+      ? [constraints.excludeVendorFamily]
+      : constraints.excludeVendorFamily;
+  const result = new Set<string>();
+  for (const value of values) {
+    const normalized = normalizeVendorFamily(value);
+    if (normalized.length > 0) {
+      result.add(normalized);
+    }
+  }
+  return result;
+}
+
 /** Whether `constraints` exclude the vendor family of `model` on `driver`. */
 export function excludesQuotaVendor(
   constraints: AutoRoutingConstraints | undefined,
@@ -364,8 +465,8 @@ export function excludesQuotaVendor(
 }
 
 /**
- * Chooses among routes outside excluded vendor families first. Like classic Auto, an excluded
- * family still runs the work when no other family has room.
+ * Chooses among routes outside excluded vendor families first. An excluded family still runs
+ * the work when no other family has room.
  */
 export const chooseQuotaDestination = Effect.fn("AutoQuota.chooseDestination")(function* (
   context: AutoQuotaCandidateContext,
@@ -405,7 +506,7 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
   const defaults = context.settings.delegatedTaskModelSelections;
   const applyRolePin = (member: ProviderWorkflowParticipant): ProviderWorkflowParticipant => {
     const pin = defaults[member.role ?? "general"];
-    if (!pin || pin.autoAccount || pin.quotaAwareAuto || member.targets) return member;
+    if (!pin || pin.quotaAwareAuto || member.targets) return member;
     return {
       ...member,
       targets: [{ providerInstanceId: pin.instanceId, model: pin.model, options: pin.options }],

@@ -4,18 +4,10 @@ import {
   type DelegatedTaskRole,
   type EnvironmentId,
   type ModelSelection,
-  PROVIDER_DISPLAY_NAMES,
-  type ProviderDriverKind,
   type ServerProvider,
   type UnifiedSettings,
 } from "@t3tools/contracts";
-import {
-  autoModePick,
-  isAutoModePickSelected,
-  effectiveAutoModeModelFor,
-  resolveAutoModelSelection,
-  supportsAutoCoordinator,
-} from "@t3tools/shared/serverSettings";
+import { autoModePick, isAutoModePickSelected } from "@t3tools/shared/serverSettings";
 import { createModelSelection } from "@t3tools/shared/model";
 import { createContext, use, type ComponentProps, type ReactNode } from "react";
 
@@ -28,14 +20,8 @@ import {
   serverEnvironment,
 } from "../../state/server";
 import { useEnvironmentScope } from "../../state/session";
-import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { ModelSelectionControl } from "./ModelSelectionControl";
 import { ModelSubRow } from "./ModelSubRow";
-import {
-  accountGroups,
-  autoModeModelChoices,
-  type AutoModeModelChoices,
-} from "./modelsSettings.logic";
 import { SettingScope } from "./SettingScope";
 import { useSettingsScope } from "./SettingsScopeContext";
 import { searchableSetting, type SettingsSearchItemId } from "./settingsSearch";
@@ -54,17 +40,11 @@ const DELEGATED_ROLES: ReadonlyArray<{
   { role: "general", title: msg("Other tasks") },
 ];
 
-const AUTO_MODE_OFF = "off";
-
-const providerName = (driver: ProviderDriverKind) => PROVIDER_DISPLAY_NAMES[driver] ?? driver;
-
 interface MachineModels {
   readonly environmentId: EnvironmentId;
   readonly settings: UnifiedSettings;
   readonly providers: ReadonlyArray<ServerProvider>;
   readonly readOnly: boolean;
-  readonly supportsAccountFailover: boolean;
-  readonly supportsAutoMode: boolean;
   readonly supportsQuotaAwareAuto: boolean;
   readonly supportsDelegatedTaskModels: boolean;
 }
@@ -74,7 +54,7 @@ const MachineModelsContext = createContext<MachineModels | null>(null);
 
 function useCapability(
   environmentId: EnvironmentId,
-  key: "usageLimitAccountFailover" | "autoMode" | "quotaAwareAuto" | "delegatedTaskModels",
+  key: "quotaAwareAuto" | "delegatedTaskModels",
 ) {
   return useAtomValue(
     serverEnvironment.configValueAtom(environmentId),
@@ -98,8 +78,6 @@ function ConnectedMachineModels({
     settings,
     providers,
     readOnly: !canWriteSettings,
-    supportsAccountFailover: useCapability(environmentId, "usageLimitAccountFailover"),
-    supportsAutoMode: useCapability(environmentId, "autoMode"),
     supportsQuotaAwareAuto: useCapability(environmentId, "quotaAwareAuto"),
     supportsDelegatedTaskModels: useCapability(environmentId, "delegatedTaskModels"),
   };
@@ -155,47 +133,19 @@ function MachineModelControl({
   label,
   selection,
   emptyLabel,
-  autoModeModel,
   onChange,
 }: {
   readonly machine: MachineModels;
   readonly label: string;
   readonly selection: ModelSelection | null;
   readonly emptyLabel?: string;
-  /** A provider's Auto model choices: no Auto option, and no account, since Auto picks that. */
-  readonly autoModeModel?: AutoModeModelChoices;
   readonly onChange: (selection: ModelSelection) => void;
 }) {
   const { settings, providers } = machine;
-  const entries = autoModeModel
-    ? [
-        {
-          ...autoModeModel.entry,
-          displayName: providerName(autoModeModel.entry.driverKind),
-          accentColor: undefined,
-        },
-      ]
-    : providerInstanceEntriesFor(providers, settings, null);
+  const entries = providerInstanceEntriesFor(providers, settings, null);
   const fallbackEntry = entries.find(isProviderInstancePickerReady);
-  const autoPick = autoModeModel
-    ? null
-    : autoModePick({
-        settings,
-        accounts: providers,
-        projectId: null,
-        quotaAwareAuto: machine.supportsQuotaAwareAuto,
-      });
-  const resolved =
-    selection &&
-    resolveAutoModelSelection({
-      selection,
-      settings,
-      accounts: providers,
-      projectId: null,
-      started: false,
-    });
   const shown =
-    resolved ??
+    selection ??
     (fallbackEntry === undefined
       ? null
       : createModelSelection(fallbackEntry.instanceId, fallbackEntry.models[0]?.slug ?? ""));
@@ -209,139 +159,24 @@ function MachineModelControl({
       label={label}
       shown={shown}
       entries={entries}
-      modelOptionsByInstance={
-        autoModeModel
-          ? new Map([[autoModeModel.entry.instanceId, autoModeModel.options]])
-          : getCustomModelOptionsByInstance(settings, providers, shown.instanceId, shown.model)
-      }
+      modelOptionsByInstance={getCustomModelOptionsByInstance(
+        settings,
+        providers,
+        shown.instanceId,
+        shown.model,
+      )}
       showEffort={selection !== null}
       {...(selection === null && emptyLabel !== undefined ? { triggerLabel: emptyLabel } : {})}
-      {...(autoModeModel
-        ? {}
-        : {
-            auto: { pick: autoPick, checked: isAutoModePickSelected(selection, autoPick) },
-          })}
+      {...(machine.supportsQuotaAwareAuto
+        ? {
+            auto: {
+              pick: autoModePick({ settings, accounts: providers, projectId: null }),
+              checked: isAutoModePickSelected(selection),
+            },
+          }
+        : {})}
       onChange={onChange}
     />
-  );
-}
-
-/** Auto mode: the primary provider, and the coordinator model each provider runs. */
-export function AutoModeModelRow() {
-  const machine = use(MachineModelsContext);
-  const updateSettings = useUpdateEnvironmentSettings(machine?.environmentId ?? null);
-  if (machine?.supportsQuotaAwareAuto)
-    return (
-      <SettingsRow
-        {...searchableSetting("auto-mode")}
-        title={t("Auto")}
-        description={t(
-          "Auto chooses a provider when work starts, using available allowance and reset times.",
-        )}
-      />
-    );
-  if (!machine || !machine.supportsAccountFailover || !machine.supportsAutoMode) return null;
-  const { settings, providers, readOnly } = machine;
-  const groups = accountGroups(settings.providerInstanceFailoverOrder, providers);
-  const autoProviders = groups.map((accounts) => accounts[0]!.driver);
-  const autoProvider = settings.autoModeProvider;
-
-  return (
-    <SettingsRow
-      {...searchableSetting("auto-mode")}
-      description={
-        settings.failoverLimitedThreads
-          ? t(
-              "Pick a primary provider to enable Auto mode. Auto starts new chats on that provider's healthy account with the most remaining headroom that can run its coordinator model, set below, avoiding accounts near their limit. Pick Auto in the model picker to use it.",
-            )
-          : t(
-              "Pick a primary provider to enable Auto mode. Auto starts new chats on that provider's first account that can run its coordinator model, set below. Pick Auto in the model picker to use it.",
-            )
-      }
-      control={
-        <Select
-          value={autoProvider ?? AUTO_MODE_OFF}
-          disabled={readOnly}
-          onValueChange={(value) => {
-            const driver = autoProviders.find((candidate) => candidate === value) ?? null;
-            if (value === AUTO_MODE_OFF || driver !== null)
-              updateSettings({ autoModeProvider: driver });
-          }}
-        >
-          <SelectTrigger
-            size="sm"
-            className="w-full sm:w-44"
-            aria-label={t("Auto mode primary provider")}
-          >
-            <SelectValue>
-              {autoProvider === null ? t("Off") : providerName(autoProvider)}
-            </SelectValue>
-          </SelectTrigger>
-          <SelectPopup align="end" alignItemWithTrigger={false}>
-            <SelectItem hideIndicator value={AUTO_MODE_OFF}>
-              {t("Off")}
-            </SelectItem>
-            {autoProviders.map((driver) => (
-              <SelectItem key={driver} hideIndicator value={driver}>
-                {providerName(driver)}
-              </SelectItem>
-            ))}
-          </SelectPopup>
-        </Select>
-      }
-    >
-      {groups.map((accounts) => {
-        const driver = accounts[0]!.driver;
-        const name = providerName(driver);
-        const autoModel = effectiveAutoModeModelFor(settings, driver, accounts);
-        const choices = autoModeModelChoices(accounts, settings);
-        const stored = settings.autoModeModels[driver];
-        return (
-          <ModelSubRow
-            key={driver}
-            title={t("{provider} coordinator", { provider: name })}
-            description={
-              supportsAutoCoordinator(driver)
-                ? t(
-                    "Auto's coordinator: it does small requests itself, chooses models from available providers for larger work, and checks the result.",
-                  )
-                : t("Auto runs this model.")
-            }
-            reset={
-              stored !== undefined && !readOnly ? (
-                <SettingResetButton
-                  label={t("{provider} coordinator model", { provider: name })}
-                  tooltip={t("Use the default model")}
-                  onClick={() => updateSettings({ autoModeModels: { [driver]: null } })}
-                />
-              ) : null
-            }
-            control={
-              <MachineModelControl
-                machine={machine}
-                label={t("{provider} coordinator model", { provider: name })}
-                selection={
-                  autoModel &&
-                  createModelSelection(choices.entry.instanceId, autoModel.model, autoModel.options)
-                }
-                emptyLabel={t("Choose a model")}
-                autoModeModel={choices}
-                onChange={(selection) =>
-                  updateSettings({
-                    autoModeModels: {
-                      [driver]: {
-                        model: selection.model,
-                        ...(selection.options?.length ? { options: selection.options } : {}),
-                      },
-                    },
-                  })
-                }
-              />
-            }
-          />
-        );
-      })}
-    </SettingsRow>
   );
 }
 

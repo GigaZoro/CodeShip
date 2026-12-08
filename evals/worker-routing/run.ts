@@ -8,7 +8,6 @@ import * as NodeURL from "node:url";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import type * as CodexSchema from "../../packages/effect-codex-app-server/src/_generated/schema.gen.ts";
-import { ProviderDriverKind } from "@t3tools/contracts";
 import { autoCoordinatorInstructions } from "@t3tools/provider-core/server/orchestrationInstructions";
 import { GIT_OUTPUT_MAX_BYTES } from "../../.github/scripts/git-history.cjs";
 import { parseCommandLine, positiveInteger } from "../../scripts/lib/command-line.ts";
@@ -206,36 +205,8 @@ function trialArms(parent: Target, workers: readonly Target[]): readonly Arm[] {
   ];
 }
 
-function policyFor(
-  parent: Target,
-  models: readonly CodexSchema.V2ModelListResponse__Model[],
-  workerPolicy?: "task-aware",
-) {
-  const brief = autoCoordinatorInstructions({
-    ...(workerPolicy === undefined ? {} : { workerPolicy }),
-    driver: ProviderDriverKind.make("codex"),
-    model: parent.model,
-    primary: { model: parent.model, options: [{ id: "reasoningEffort", value: parent.effort }] },
-    models: models.map((model) => ({
-      slug: model.model,
-      name: model.displayName,
-      capabilities: {
-        optionDescriptors: [
-          {
-            id: "reasoningEffort",
-            label: "Reasoning effort",
-            type: "select",
-            options: model.supportedReasoningEfforts.map(({ reasoningEffort }) => ({
-              id: reasoningEffort,
-              label: reasoningEffort,
-            })),
-          },
-        ],
-      },
-    })),
-  });
-  if (brief === null) throw new Error("Current Auto does not supply a native Codex briefing.");
-  return brief;
+function policyFor(parent: Target) {
+  return autoCoordinatorInstructions({ model: parent.model, quotaPeers: [] });
 }
 
 type NativeTrial = Effect.Success<ReturnType<typeof executeTrial>>;
@@ -536,14 +507,12 @@ async function run(
   }
   const baseline =
     values.baseline === undefined
-      ? policyFor(parent, catalog)
+      ? policyFor(parent)
       : NodeFS.readFileSync(values.baseline, "utf8").trim();
   const candidate =
     values.candidate === undefined
       ? undefined
-      : values.candidate === "task-aware"
-        ? policyFor(parent, catalog, "task-aware")
-        : NodeFS.readFileSync(values.candidate, "utf8").trim();
+      : NodeFS.readFileSync(values.candidate, "utf8").trim();
   if (baseline.length === 0 || candidate?.length === 0)
     throw new Error("Auto policy files must contain a briefing.");
   const directory = NodePath.resolve(out);

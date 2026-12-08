@@ -1,7 +1,8 @@
 import { getActiveLanguage } from "@t3tools/shared/i18n";
 import {
-  describeModelPick,
   getPromptControlledTraits,
+  autoRouteModel,
+  threadAutoRouteDecision,
   getTraitSelectChange,
 } from "@t3tools/client-runtime/model-traits";
 import * as Dialog from "../../components/ui/Dialog";
@@ -10,13 +11,12 @@ import { useSheetStackOptions } from "../layout/nested-stacks";
 import { DEFAULT_SERVER_SETTINGS, ProviderInstanceId } from "@t3tools/contracts";
 import {
   isAutoModePickSelected,
-  autoModeTarget,
   autoModePick,
   modelPreferencesMigrationPatch,
-  resolveAutoModelSelection,
   resolveModelPreferences,
 } from "@t3tools/shared/serverSettings";
 import type {
+  AutoRouteDecision,
   EnvironmentId,
   ModelSelection,
   ServerConfig,
@@ -33,7 +33,7 @@ import { AnimatedLegendList } from "@legendapp/list/reanimated";
 import {
   getProviderOptionCurrentLabel,
   getProviderOptionCurrentValue,
-  withAutoAccount,
+  pinnedModelSelection,
 } from "@t3tools/shared/model";
 import {
   useNavigation,
@@ -311,7 +311,7 @@ type ThreadSettingsSessionProps = {
   readonly onUpdateOptionSelections: (selections: ReadonlyArray<ProviderOptionSelection>) => void;
   readonly runtimeMode: RuntimeMode;
   readonly onUpdateRuntimeMode: (mode: RuntimeMode) => void;
-  /** Auto: runs its provider's Auto model from settings, on an account the server picks. */
+  /** Auto: the server picks provider, account and model for each run. */
   readonly auto?: AutoSwitch;
 };
 
@@ -1520,48 +1520,36 @@ type AutoSwitch = {
   readonly onCheckedChange: (checked: boolean) => void;
 };
 
-/** The sheet's Auto switch, where the server runs Auto and Auto can run this thread. */
+/** The sheet's Auto switch, where the server runs Auto. A started Auto thread shows it on. */
 export function withAutoSwitch(input: {
   readonly serverConfig: Pick<ServerConfig, "environment" | "settings" | "providers"> | null;
   readonly selection: ModelSelection | null;
   readonly projectId: ProjectId | null;
   readonly started: boolean;
+  /** The route Auto last chose for this thread, once it has run. */
+  readonly routed?: AutoRouteDecision | undefined;
   readonly onChange: (selection: ModelSelection) => void;
 }): { readonly auto?: AutoSwitch } {
   const { serverConfig, selection } = input;
-  if (!serverConfig) return {};
-  const quotaAwareAuto = serverConfig.environment.capabilities.quotaAwareAuto === true;
-  if (!quotaAwareAuto && serverConfig.environment.capabilities.autoMode !== true) return {};
-  const context = {
+  if (!serverConfig || serverConfig.environment.capabilities.quotaAwareAuto !== true) return {};
+  const checked = isAutoModePickSelected(selection);
+  if (input.started && !checked) return {};
+  const pick = autoModePick({
     settings: serverConfig.settings,
     accounts: serverConfig.providers,
     projectId: input.projectId,
-    quotaAwareAuto,
-  };
-  const pick = selection
-    ? autoModeTarget({ ...context, selection, started: input.started })
-    : quotaAwareAuto && !input.started
-      ? autoModePick(context)
-      : null;
-  if (pick === null) return {};
-  const models =
-    serverConfig.providers.find((provider) => provider.instanceId === pick.instanceId)?.models ??
-    [];
+  });
+  const routedModel = input.routed
+    ? autoRouteModel(input.routed, serverConfig.providers)
+    : undefined;
   return {
     auto: {
-      modelLabel: quotaAwareAuto ? null : describeModelPick(pick, models),
-      checked: isAutoModePickSelected(selection, pick),
-      disabled:
-        selection?.quotaAwareAuto === true &&
-        !serverConfig.providers.some(
-          (provider) =>
-            provider.instanceId === selection.instanceId &&
-            provider.enabled &&
-            provider.models.some((model) => model.slug === selection.model),
-        ),
+      modelLabel: routedModel?.name ?? null,
+      checked,
+      disabled: input.started,
       onCheckedChange: (value) => {
         if (value) input.onChange(pick);
-        else if (selection) input.onChange(withAutoAccount(selection, false));
+        else if (selection) input.onChange(pinnedModelSelection(selection));
       },
     },
   };
@@ -1608,17 +1596,7 @@ export function ExistingThreadSettingsRouteScreen({
     thread: selectedThread,
     projection: structure?.projection,
   });
-  // An Auto thread shows the model and account its next turn runs, as the server resolves it.
-  const storedModelSelection = draftSettings.modelSelection ?? selectedThread.modelSelection;
-  const modelSelection = serverConfig
-    ? resolveAutoModelSelection({
-        selection: storedModelSelection,
-        settings: serverConfig.settings,
-        accounts: serverConfig.providers,
-        projectId: selectedThread.projectId,
-        started,
-      })
-    : storedModelSelection;
+  const modelSelection = draftSettings.modelSelection ?? selectedThread.modelSelection;
   const lockedProviderInstanceId = started ? modelSelection.instanceId : undefined;
   const modelOptions = buildModelOptions(
     serverConfig,
@@ -1662,6 +1640,7 @@ export function ExistingThreadSettingsRouteScreen({
         selection: modelSelection,
         projectId: selectedThread.projectId,
         started,
+        routed: threadAutoRouteDecision(structure?.projection),
         onChange: updateModelSelection,
       })}
       restoreSelection={withRememberedModelOptions}
