@@ -179,30 +179,34 @@ const acceptedDemand = Effect.fn("AutoQuota.acceptedDemand")(function* (
   };
 });
 
+export const quotaWorkflowDemand = Effect.fn("AutoQuota.workflowDemand")(function* (
+  projectId: ProjectId,
+  options: DestinationOptions,
+) {
+  const demand = yield* acceptedDemand(projectId, options);
+  const localSeats = demand
+    ? demand.plans.flatMap((plan) =>
+        plan.rounds.flatMap((round) =>
+          round.participants.filter((member) => !plan.assignments.has(member.id)),
+        ),
+      )
+    : [];
+  const currentSeat = options.linkedSeat?.participant ?? demand?.seat;
+  const seatRole = options.role ?? currentSeat?.role;
+  return { localSeats, currentSeat, seatRole };
+});
+
 export const quotaWorkflowSeats = Effect.fn("AutoQuota.workflowSeats")(function* (
   projectId: ProjectId,
   options: DestinationOptions,
 ) {
-  const demand = yield* acceptedDemand(projectId, options);
-  if (!demand) return [];
-  const local = demand.plans.flatMap((plan) =>
-    plan.rounds.flatMap((round) =>
-      round.participants.filter((member) => !plan.assignments.has(member.id)),
-    ),
-  );
+  const { localSeats, currentSeat } = yield* quotaWorkflowDemand(projectId, options);
   // A parent may explicitly delegate across projects. Only this seat is being priced in the destination.
-  return demand.seat && demand.plan?.projectId !== projectId ? [...local, demand.seat] : local;
-});
-
-export const quotaWorkflowSeatRole = Effect.fn("AutoQuota.workflowSeatRole")(function* (
-  projectId: ProjectId,
-  options: DestinationOptions,
-) {
-  if (options.role !== undefined) return options.role;
-  if (options.linkedSeat?.participant.role !== undefined)
-    return options.linkedSeat.participant.role;
-  const demand = yield* acceptedDemand(projectId, options);
-  return demand?.seat?.role;
+  return currentSeat &&
+    !options.linkedSeat &&
+    !localSeats.some((seat) => seat.id === currentSeat.id)
+    ? [...localSeats, currentSeat]
+    : localSeats;
 });
 
 function mapNonEmpty<A, B>(items: readonly [A, ...A[]], map: (item: A) => B): readonly [B, ...B[]] {

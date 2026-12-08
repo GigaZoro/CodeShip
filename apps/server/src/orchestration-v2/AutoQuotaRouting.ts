@@ -30,11 +30,7 @@ import * as AccountRouting from "./AccountRouting.ts";
 import type { ProjectionStoreV2Error } from "./ProjectionStore.ts";
 import { recordQuotaShadow } from "./AutoQuotaShadow.ts";
 import type { WorkflowAssignmentRetry } from "./AutoWorkflowDemand.ts";
-import {
-  chooseQuotaDestination,
-  quotaWorkflowSeatRole,
-  quotaWorkflowSeats,
-} from "./chooseQuotaDestination.ts";
+import { chooseQuotaDestination, quotaWorkflowDemand } from "./chooseQuotaDestination.ts";
 
 const encodeLinkedAllowance = Schema.encodeSync(
   Schema.fromJsonString(
@@ -167,8 +163,10 @@ export const layer = Layer.effect(
             .filter((account) => account.enabled)
             .map((account) => account.instanceId),
         );
-        const seats = yield* quotaWorkflowSeats(input.projectId, input);
-        const seatRole = yield* quotaWorkflowSeatRole(input.projectId, input);
+        const { localSeats, currentSeat, seatRole } = yield* quotaWorkflowDemand(
+          input.projectId,
+          input,
+        );
         const background = input.background ?? input.workClass !== "interactive";
         const capabilityTier = effectiveCapabilityTierForRequest({
           workClass: input.workClass,
@@ -184,7 +182,8 @@ export const layer = Layer.effect(
           registered,
           ...(input.accepts ? { acceptsSelection: input.accepts } : {}),
           ...(input.requiredOptions?.length ? { requiredOptions: input.requiredOptions } : {}),
-          seats: input.linkedSeat ? [...seats, input.linkedSeat.participant] : seats,
+          seats: localSeats,
+          ...(currentSeat ? { currentSeat } : {}),
           cachedOnly,
           ...(background ? { background: true } : {}),
           ...(capabilityTier === undefined ? {} : { capabilityTier }),

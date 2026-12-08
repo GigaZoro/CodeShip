@@ -536,6 +536,7 @@ export interface AutoQuotaCandidateRequest {
   readonly requiredOptions?: ModelSelection["options"];
   readonly acceptsSelection?: (provider: ServerProvider, selection: ModelSelection) => boolean;
   readonly seats: readonly ProviderWorkflowParticipant[];
+  readonly currentSeat?: ProviderWorkflowParticipant | undefined;
   /** A pending first prompt re-probes its own destination while using cached observations for peers. */
   readonly refreshWorkspaceInstanceId?: ProviderInstanceId;
   readonly cachedOnly?: boolean;
@@ -2062,13 +2063,22 @@ export const layer = Layer.effect(
       ),
       quotaCandidateContext: Effect.fn("AccountRouting.quotaCandidateContext")(function* (input) {
         const settings = yield* serverSettings.getSettings;
-        const targets = input.seats.flatMap((seat) => {
-          if (seat.targets) return Array.from(seat.targets);
+        const seatTargetsFor = (
+          seat: ProviderWorkflowParticipant,
+          tier: AutoCapabilityTier | undefined,
+        ) => {
+          if (seat.targets) return Array.from(seat.targets, (target) => ({ target, tier }));
           const pin = settings.delegatedTaskModelSelections[seat.role ?? "general"];
           return pin && !pin.quotaAwareAuto
-            ? [{ providerInstanceId: pin.instanceId, model: pin.model }]
+            ? [{ target: { providerInstanceId: pin.instanceId, model: pin.model }, tier }]
             : [];
-        });
+        };
+        const seatTargets = [
+          ...input.seats.flatMap((seat) =>
+            seatTargetsFor(seat, defaultDelegatedCapabilityTier(seat.role)),
+          ),
+          ...(input.currentSeat ? seatTargetsFor(input.currentSeat, input.capabilityTier) : []),
+        ];
         const catalog = (provider: ServerProvider) => {
           const bySlug = new Map(provider.models.map((model) => [model.slug, model]));
           const allowed = (slug: string) => {
@@ -2141,7 +2151,7 @@ export const layer = Layer.effect(
           }
           const base = required ?? fallbackBase;
           const named = new Set<string>();
-          for (const target of targets) {
+          for (const { target, tier } of seatTargets) {
             if (
               target.environmentId ||
               (target.driverKind && target.driverKind !== provider.driver) ||
@@ -2154,13 +2164,17 @@ export const layer = Layer.effect(
                 named.add(target.model);
               }
             } else if (target.options?.length) {
-              addProfiles(target.options);
+              addProfiles(target.options, undefined, tier);
               if (input.requiredOptions?.length) {
-                addProfiles([
-                  ...new Map(
-                    [...target.options, ...input.requiredOptions].map((o) => [o.id, o]),
-                  ).values(),
-                ]);
+                addProfiles(
+                  [
+                    ...new Map(
+                      [...target.options, ...input.requiredOptions].map((o) => [o.id, o]),
+                    ).values(),
+                  ],
+                  undefined,
+                  tier,
+                );
               }
             }
           }

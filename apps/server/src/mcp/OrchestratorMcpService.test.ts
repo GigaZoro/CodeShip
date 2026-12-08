@@ -10146,6 +10146,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           readonly routingConstraints?: unknown;
         }> = [];
         const recordedDecisions: AutoDecisionRecord.AutoDecisionEvent[] = [];
+        const seenRemoteKeys = new Map<string, typeof taskId>();
         let parentAuto = false;
         const claudeModels: ServerProvider["models"] = [
           {
@@ -10332,9 +10333,18 @@ describe("OrchestratorMcpService provider resolution", () => {
               }),
           }),
           Layer.mock(RemoteDelegation.RemoteDelegation)({
-            delegate: (_scope, _parent, remoteInput) =>
+            delegate: (_scope, parentArg, remoteInput, req) =>
               Effect.sync(() => {
+                const quotaAuto = RemoteDelegation.isRemoteQuotaAutoDelegation(
+                  remoteInput,
+                  parentArg.thread.modelSelection,
+                );
+                const existing = seenRemoteKeys.get(req.key);
+                if (existing !== undefined) {
+                  return { taskId: existing, quotaAuto, replayed: true };
+                }
                 const taskId = NodeId.make(`node:remote-${dispatchedTasks.length + 1}`);
+                seenRemoteKeys.set(req.key, taskId);
                 dispatchedTasks.push({
                   id: taskId,
                   threadId: parentThreadId,
@@ -10355,7 +10365,7 @@ describe("OrchestratorMcpService provider resolution", () => {
                     ? {}
                     : { routingConstraints: remoteInput.routing }),
                 });
-                return { taskId };
+                return { taskId, quotaAuto, replayed: false };
               }),
           }),
           Layer.mock(CommandRunner.CommandRunner)({}),
@@ -10439,6 +10449,18 @@ describe("OrchestratorMcpService provider resolution", () => {
             recordedDecisions.slice(remoteFloorBefore).map((event) => [event.kind, event.detail]),
             [["risk_floor", { requested: "fast", floor: "deep" }]],
           );
+
+          // Concurrent replay returning replayed: true must not write duplicate AutoDecisionRecord rows.
+          const remoteReplayBefore = recordedDecisions.length;
+          yield* service.delegateTask(scope, {
+            task: "Fix the refund ledger rounding bug.",
+            auto: true,
+            routing: { capabilityTier: "fast" },
+            target: yield* decodeTarget({ environmentId: "env:linked-peer" }),
+            mode: "async",
+            clientRequestId: "routing-auto-remote-floor",
+          });
+          assert.equal(recordedDecisions.length, remoteReplayBefore);
 
           // Auto parent delegating remotely with target.driverKind or auto: false never records Auto decisions.
           parentAuto = true;

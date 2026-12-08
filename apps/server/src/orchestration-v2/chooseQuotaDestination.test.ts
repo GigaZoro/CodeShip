@@ -1184,6 +1184,7 @@ it.effect(
         const deepSel = isClaude ? claudeDeepSel : codexDeepSel;
         const series = [
           { selection: standardSel, workClass: "delegated" as const, role: "general" as const },
+          { selection: deepSel, workClass: "delegated" as const, role: "review" as const },
           { selection: deepSel, workClass: "interactive" as const, role: undefined },
         ];
         for (const [seriesIdx, entry] of series.entries()) {
@@ -1272,7 +1273,7 @@ it.effect(
           streamChanges: Stream.empty,
         }),
       );
-      const [wsDelegated, wsInteractive] = yield* Effect.gen(function* () {
+      const [wsDelegated, wsInteractive, wsLinkedReview] = yield* Effect.gen(function* () {
         const accounts = yield* AccountRouting.AccountRouting;
         const registered = new Set([claudeWorkspace.instanceId, codexWorkspace.instanceId]);
         const delegatedCtx = yield* accounts.quotaCandidateContext({
@@ -1288,9 +1289,25 @@ it.effect(
           registered,
           seats: [],
         });
+        const linkedReviewSeat = {
+          participant: { id: "delegate", role: "review" as const },
+          excludedDrivers: [],
+          assignments: [],
+        };
+        const linkedReviewCtx = yield* accounts.quotaCandidateContext({
+          projectId,
+          cwd: "/project",
+          registered,
+          seats: [],
+          currentSeat: linkedReviewSeat.participant,
+          capabilityTier: "deep",
+        });
         return [
           yield* chooseQuotaDestination(delegatedCtx, "delegated"),
           yield* chooseQuotaDestination(interactiveCtx, "interactive"),
+          yield* chooseQuotaDestination(linkedReviewCtx, "delegated", {
+            linkedSeat: linkedReviewSeat,
+          }),
         ] as const;
       }).pipe(Effect.provide(AccountRouting.layer.pipe(Layer.provide(wsDeps))));
 
@@ -1313,5 +1330,91 @@ it.effect(
           protectedTurns: 1,
         },
       });
+      expect(wsLinkedReview).toMatchObject({
+        kind: "selected",
+        decision: {
+          driver: "codex",
+          role: "review",
+          selection: { model: "gpt-6.2-astra" },
+          capabilityTier: "deep",
+          reason: "workflow_headroom",
+          protectedTurns: 1,
+        },
+      });
+
+      // Option-constrained standard future seat probes the option-matching standard model even when the current request is deep.
+      const probedForOptions: string[] = [];
+      const fastModeDescriptor = {
+        id: "fastMode",
+        label: "Fast Mode",
+        type: "select" as const,
+        options: [{ id: "on", label: "On" }],
+      };
+      const optionWorkspace: ServerProvider = {
+        ...claudeWorkspace,
+        models: [
+          {
+            ...claudeWorkspace.models[0]!,
+            capabilities: {
+              optionDescriptors: [
+                ...(claudeWorkspace.models[0]!.capabilities?.optionDescriptors ?? []),
+                fastModeDescriptor,
+              ],
+            },
+          },
+          claudeWorkspace.models[1]!,
+          {
+            slug: "claude-sonnet-5-4",
+            name: "claude-sonnet-5-4",
+            isCustom: false,
+            capabilities: {
+              optionDescriptors: [
+                ...(claudeWorkspace.models[1]!.capabilities?.optionDescriptors ?? []),
+                fastModeDescriptor,
+              ],
+            },
+          },
+        ],
+      };
+      const optionSeatDeps = Layer.mergeAll(
+        ServerSettings.layerTest({
+          ...DEFAULT_SERVER_SETTINGS,
+          providerInstances: {
+            [optionWorkspace.instanceId]: { driver: optionWorkspace.driver, enabled: true },
+          },
+        }),
+        Layer.mock(ProjectionStoreV2)({
+          getUsageLimitedProviderInstances: () => Effect.succeed(new Map()),
+        }),
+        Layer.mock(ProviderMcp)({ listLoaded: () => Effect.succeedNone }),
+        Layer.mock(ProviderRegistry)({
+          getProviders: Effect.succeed([optionWorkspace]),
+          refreshUsageIfStale: () => Effect.succeed([optionWorkspace]),
+          autoWorkspaceModels: ({ provider: p }) => Effect.succeed(p.models),
+          fundingForWorkspace: ({ model }) =>
+            Effect.sync(() => {
+              probedForOptions.push(model);
+              return "included" as const;
+            }),
+          streamChanges: Stream.empty,
+        }),
+      );
+      yield* Effect.gen(function* () {
+        const accounts = yield* AccountRouting.AccountRouting;
+        yield* accounts.quotaCandidateContext({
+          projectId,
+          cwd: "/project",
+          registered: new Set([optionWorkspace.instanceId]),
+          seats: [
+            {
+              id: "impl-1",
+              role: "implementation",
+              targets: [{ options: [{ id: "fastMode", value: "on" }] }],
+            },
+          ],
+          capabilityTier: "deep",
+        });
+      }).pipe(Effect.provide(AccountRouting.layer.pipe(Layer.provide(optionSeatDeps))));
+      expect(probedForOptions).toContain("claude-sonnet-5-4");
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );
