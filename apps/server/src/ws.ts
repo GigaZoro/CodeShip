@@ -301,6 +301,7 @@ import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
 import { requiredScopeForDeviceList, rpcAuthorizationError } from "./auth/RpcAuthorization.ts";
 import * as RpcAuthorization from "./auth/RpcAuthorization.ts";
 import * as ClientConnectionLog from "./observability/ClientConnectionLog.ts";
+import * as CrashRecorder from "./observability/CrashRecorder.ts";
 import { RpcInstrumentation, rpcInstrumentationLayer } from "./observability/RpcInstrumentation.ts";
 import * as ProcessDiagnostics from "./diagnostics/ProcessDiagnostics.ts";
 import * as ProcessResourceMonitor from "./diagnostics/ProcessResourceMonitor.ts";
@@ -1534,6 +1535,7 @@ export const layerWsRpc = (
       const scratchThreadPromotion = yield* ScratchThreadPromotion.ScratchThreadPromotion;
       const threadFolders = yield* ThreadFolderService.ThreadFolderService;
       const eventLoopMonitor = yield* EventLoopMonitor.EventLoopMonitor;
+      const crashRecorder = yield* CrashRecorder.CrashRecorder;
       const threadSearch = yield* ThreadSearch.ThreadSearch;
       const htmlRenderLibrary = yield* HtmlRenderLibrary.HtmlRenderLibrary;
 
@@ -3136,6 +3138,7 @@ export const layerWsRpc = (
         [WS_METHODS.serverGetHostResources]: (_input) => hostResources.read,
         [WS_METHODS.serverGetProcessResourceHistory]: (input) =>
           processResourceMonitor.readHistory(input),
+        [WS_METHODS.serverGetCrashSummary]: ({ limit }) => crashRecorder.summary(limit),
         [WS_METHODS.serverGetResourceTelemetryHistory]: (input) =>
           resourceTelemetry.readHistory(input),
         [WS_METHODS.serverGetApiCreditUsage]: () =>
@@ -4139,17 +4142,20 @@ export const layer = Layer.unwrap(
         const clientAnalyticsProps = readClientAnalyticsProps(request);
         yield* analytics.recordOwners(readClientOwners(request), "client");
         const connectionLog = yield* ClientConnectionLog.ClientConnectionLog;
+        const crashRecorder = yield* CrashRecorder.CrashRecorder;
+        const snapshots = CrashRecorder.observeSnapshots(crashRecorder.snapshotSent);
         const connectionId = NodeCrypto.randomUUID();
         const connectedAt = yield* Clock.currentTimeNanos;
         let socketEnd: ClientConnectionLog.SocketEnd | undefined;
         const reportProfiles = yield* serverBrowser.profileReporter;
         const rpcWebSocketHttpEffect = yield* Effect.gen(function* () {
           const { protocol, httpEffect } = yield* RpcServer.makeProtocolWithHttpEffectWebsocket;
+          const timeCall = timeSlowCalls((call) =>
+            connectionLog.recordSlowCall({ connectionId, ...call }),
+          );
           yield* RpcServer.make(ServerWsRpcGroup, {
             ...WS_RPC_SERVER_OPTIONS,
-            onRequest: timeSlowCalls((call) =>
-              connectionLog.recordSlowCall({ connectionId, ...call }),
-            ),
+            onRequest: (effect, request) => snapshots.onRequest(timeCall(effect, request), request),
           }).pipe(
             Effect.provideService(RpcServer.Protocol, withOutputWindow(protocol)),
             Effect.provide(
@@ -4261,7 +4267,9 @@ export const layer = Layer.unwrap(
               upgrade: {
                 value: Effect.map(request.upgrade, (socket) =>
                   ClientConnectionLog.observeSocketEnd(
-                    withSocketHeartbeat(splitFrames ? splitLargeSocketFrames(socket) : socket),
+                    withSocketHeartbeat(
+                      snapshots.observe(splitFrames ? splitLargeSocketFrames(socket) : socket),
+                    ),
                     (end) => {
                       socketEnd ??= end;
                     },
@@ -4273,7 +4281,9 @@ export const layer = Layer.unwrap(
         );
         let sessionInvalidated = false;
         return yield* Effect.acquireUseRelease(
-          sessions.markConnected(session.sessionId),
+          sessions
+            .markConnected(session.sessionId)
+            .pipe(Effect.andThen(crashRecorder.connectionOpened)),
           () =>
             Effect.raceFirst(
               framedRpcWebSocketHttpEffect,
@@ -4293,16 +4303,19 @@ export const layer = Layer.unwrap(
           () =>
             sessions.markDisconnected(session.sessionId).pipe(
               Effect.andThen(Clock.currentTimeNanos),
-              Effect.flatMap((disconnectedAt) =>
-                connectionLog.recordDisconnect({
-                  connectionId,
-                  surface: clientAnalyticsProps.surface,
-                  connectedMs: Math.round(Number(disconnectedAt - connectedAt) / 1e6),
-                  end: socketEnd ?? {
-                    endedBy: sessionInvalidated ? "session-invalidated" : "unobserved",
-                  },
-                }),
-              ),
+              Effect.flatMap((disconnectedAt) => {
+                const end: ClientConnectionLog.ClientDisconnect["end"] = socketEnd ?? {
+                  endedBy: sessionInvalidated ? "session-invalidated" : "unobserved",
+                };
+                return connectionLog
+                  .recordDisconnect({
+                    connectionId,
+                    surface: clientAnalyticsProps.surface,
+                    connectedMs: Math.round(Number(disconnectedAt - connectedAt) / 1e6),
+                    end,
+                  })
+                  .pipe(Effect.andThen(crashRecorder.connectionClosed(end)));
+              }),
             ),
         );
       }).pipe(

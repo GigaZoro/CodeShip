@@ -215,6 +215,7 @@ import * as WorktreeSetupTracker from "./project/WorktreeSetupTracker.ts";
 import * as Observability from "./observability/Observability.ts";
 import * as HeapSnapshot from "./observability/HeapSnapshot.ts";
 import * as ClientConnectionLog from "./observability/ClientConnectionLog.ts";
+import * as CrashRecorder from "./observability/CrashRecorder.ts";
 import * as EventLoopMonitor from "./observability/EventLoopMonitor.ts";
 import * as ServerEnvironment from "./environment/ServerEnvironment.ts";
 import * as DirectEndpoints from "./environment/DirectEndpoints.ts";
@@ -334,9 +335,10 @@ const UPDATE_RECEIPT_ADOPTION_RETRIES = 5;
 // Node's 5 s default closes idle sockets just as agents send their next MCP call, which the
 // agent then sees as ECONNRESET. Most calls follow a pause of seconds, rarely of a minute.
 const layerResourceAttribution = ResourceAttribution.layer;
-const layerApplicationObservability = Layer.merge(
+const layerApplicationObservability = Layer.mergeAll(
   EventLoopMonitor.layer,
   ClientConnectionLog.layer,
+  CrashRecorder.layer,
 ).pipe(Layer.provideMerge(Observability.layer), Layer.provideMerge(layerResourceAttribution));
 
 // Share rotation state so driver loggers cannot race.

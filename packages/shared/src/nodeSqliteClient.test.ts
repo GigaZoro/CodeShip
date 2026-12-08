@@ -1116,6 +1116,36 @@ it.effect.each([0, 38])(
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
+it.effect("names the statement a database thread is running, without its literals", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-sqlite-in-flight-" });
+    yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const query = sql.unsafe("SELECT 'secret' AS name, 42 AS total");
+      yield* query;
+      const seen: Array<string> = [];
+      // What the recorder would read while a thread holds the statement.
+      for (const worker of startedWorkers) {
+        const post = worker.postMessage.bind(worker);
+        worker.postMessage = (message, transfer) => {
+          seen.push(...SqliteClient.sqliteInFlight().map((entry) => entry.statement));
+          post(message, transfer);
+        };
+      }
+      yield* query;
+
+      assert.include(seen, "SELECT ? AS name, ? AS total");
+      assert.deepEqual(SqliteClient.sqliteInFlight(), []);
+    }).pipe(
+      Effect.provide(
+        SqliteClient.layer({ filename: path.join(directory, "db.sqlite"), writerWorker: true }),
+      ),
+    );
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
 it.effect("roundtrips an in-memory database via onDatabaseOpen and initialSnapshot", () =>
   Effect.gen(function* () {
     let serialize: (() => Uint8Array | undefined) | undefined;

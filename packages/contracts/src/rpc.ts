@@ -449,6 +449,8 @@ import {
   ServerNpmReleaseInput,
   ServerTraceDiagnosticsResult,
   ServerProcessDiagnosticsResult,
+  ServerCrashSummary,
+  ServerCrashSummaryInput,
   ServerProcessResourceHistoryInput,
   ServerProcessResourceHistoryResult,
   ServerSignalProcessInput,
@@ -1230,6 +1232,12 @@ const WsServerGetProcessDiagnosticsRpc = Rpc.make(WS_METHODS.serverGetProcessDia
 const WsServerGetHostResourcesRpc = Rpc.make(WS_METHODS.serverGetHostResources, {
   payload: Schema.Struct({}),
   success: HostResourcesSnapshot,
+  error: EnvironmentAuthorizationError,
+});
+
+const WsServerGetCrashSummaryRpc = Rpc.make(WS_METHODS.serverGetCrashSummary, {
+  payload: ServerCrashSummaryInput,
+  success: ServerCrashSummary,
   error: EnvironmentAuthorizationError,
 });
 
@@ -2833,6 +2841,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsServerGetProcessDiagnosticsRpc,
   WsServerGetHostResourcesRpc,
   WsServerGetProcessResourceHistoryRpc,
+  WsServerGetCrashSummaryRpc,
   WsServerGetResourceTelemetryHistoryRpc,
   WsServerRetryResourceTelemetryRpc,
   WsServerCheckOtlpEndpointRpc,

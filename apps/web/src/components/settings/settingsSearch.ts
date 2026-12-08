@@ -1238,6 +1238,13 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: ["logs traces processes resource history failures spans cpu memory"],
   },
   {
+    id: "why-did-it-die",
+    title: msg("Why did it die?"),
+    to: "/settings/diagnostics",
+    targetId: "why-did-it-die",
+    searchTerms: ["crash stall freeze oom out of memory kill disconnect restart incident"],
+  },
+  {
     id: "agent-feedback",
     title: msg("Agent feedback"),
     to: "/settings/maintenance",

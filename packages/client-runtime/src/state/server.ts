@@ -2347,6 +2347,13 @@ export function createServerEnvironmentAtoms<R, E>(
       execute: (input: EnvironmentRpcInput<typeof WS_METHODS.serverGetHostResources>) =>
         request(WS_METHODS.serverGetHostResources, input).pipe(Effect.timeout("5 seconds")),
     }),
+    crashSummary: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "environment-data:server:crash-summary",
+      tag: WS_METHODS.serverGetCrashSummary,
+      staleTimeMs: 5_000,
+      refreshIntervalMs: 30_000,
+      idleTtlMs: 0,
+    }),
     processResourceHistory: createEnvironmentRpcQueryAtomFamily(runtime, {
       label: "environment-data:server:process-resource-history",
       tag: WS_METHODS.serverGetProcessResourceHistory,

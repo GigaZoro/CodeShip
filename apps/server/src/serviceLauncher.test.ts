@@ -42,6 +42,7 @@ import {
   isExactServiceVersion,
   decodeServiceUnit,
   disabledServiceTask,
+  SERVER_EXIT_FILE,
   SERVICE_ENV_FILE,
   SERVICE_LAUNCHER_PROTOCOL,
   SERVICE_RESTART_PENDING_FILE,
@@ -1475,6 +1476,50 @@ setInterval(() => {}, 1_000);
       const state = yield* Effect.promise(() => readServiceState(statePath));
       assert.strictEqual(state.activeVersion, "1.0.0");
       assert.strictEqual(state.update?.status, "failed");
+    }),
+  );
+
+  fakeRuntimeIt("records how the server ended, for the next start to attribute", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-launcher-exit-" });
+      yield* writeFakeRuntime(
+        fs,
+        path,
+        path.join(root, "runtime", "versions", "1.0.0"),
+        ['process.send("up");', "setInterval(() => {}, 1_000);"].join("\n"),
+      );
+      const statePath = path.join(root, "runtime", "state.json");
+      yield* Effect.promise(() =>
+        writeServiceState(statePath, {
+          protocol: SERVICE_LAUNCHER_PROTOCOL,
+          activeVersion: "1.0.0",
+        }),
+      );
+      const killed = Promise.withResolvers<number | undefined>();
+      const listener = (child: NodeChildProcess.ChildProcess) =>
+        void child.once("message", () => {
+          // The launcher listened first, so the record is written by now.
+          child.once("exit", () => killed.resolve(child.pid));
+          child.kill("SIGKILL");
+        });
+      spawnListeners.add(listener);
+      yield* Effect.addFinalizer(() => Effect.sync(() => spawnListeners.delete(listener)));
+      const launcher = new Launcher(root, yield* Effect.promise(() => readServiceState(statePath)));
+      const running = launcher.run().catch(() => undefined);
+      const pid = yield* Effect.promise(() => killed.promise);
+      spawnListeners.delete(listener);
+      const record = yield* fs.readFileString(path.join(root, SERVER_EXIT_FILE));
+      yield* Effect.promise(() => launcher.stop("SIGTERM"));
+      yield* Effect.promise(() => running);
+
+      assert.deepEqual(JSON.parse(record), {
+        pid,
+        code: null,
+        signal: "SIGKILL",
+        stopRequested: false,
+      });
     }),
   );
 

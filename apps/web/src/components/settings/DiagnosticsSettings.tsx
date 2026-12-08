@@ -5,7 +5,6 @@ import { environmentSession } from "../../state/session";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
 import { readEnvironmentScope, useEnvironmentScope } from "../../state/session";
 import { AuthEnvironmentMaintainScope } from "@t3tools/contracts";
-import { RefreshIcon } from "~/components/ui/refresh-icon";
 import {
   AlertTriangleIcon,
   CopyIcon,
@@ -44,6 +43,8 @@ import {
   formatProcessName,
   formatShortProcessName,
 } from "./DiagnosticsSettings.logic";
+import { CrashDiagnostics } from "./CrashDiagnostics";
+import { DiagnosticsRefreshButton } from "./DiagnosticsRefreshButton";
 import { ExpandableText } from "./ExpandableText";
 import { RecentNoticesDiagnostics } from "./RecentNoticesDiagnostics";
 import { ResourceTelemetryDiagnostics } from "./ResourceTelemetryDiagnostics";
@@ -660,33 +661,6 @@ function DiagnosticsLastChecked({ checkedAt }: { checkedAt: DateTime.Utc | null 
   );
 }
 
-function DiagnosticsRefreshButton({
-  isPending,
-  label,
-  onClick,
-}: {
-  isPending: boolean;
-  label: string;
-  onClick: () => void;
-}) {
-  return (
-    <SharedTooltipTrigger
-      render={
-        <Button
-          size="icon-xs"
-          variant="ghost-muted"
-          disabled={isPending}
-          onClick={onClick}
-          aria-label={label}
-        >
-          <RefreshIcon refreshing={isPending} />
-        </Button>
-      }
-      label={label}
-    />
-  );
-}
-
 export function DiagnosticsSettingsPanel() {
   const { environment } = useSettingsScope();
   // Signals and pending UI state belong to one environment, so a scope switch starts fresh.
@@ -913,6 +887,9 @@ function DiagnosticsSettingsBody() {
       className="gap-10"
       scopeLead={t("Showing diagnostics for")}
     >
+      {environment?.serverConfig?.environment.capabilities.crashSummary ? (
+        <CrashDiagnostics environmentId={environmentId} />
+      ) : null}
       <ResourceTelemetryDiagnostics environmentId={environmentId} />
       <RecentNoticesDiagnostics />
 

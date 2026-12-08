@@ -1,0 +1,446 @@
+// @effect-diagnostics nodeBuiltinImport:off -- Injects faults into real files the recorder reads.
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+
+import { assert, describe, it } from "@effect/vitest";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as TestClock from "effect/testing/TestClock";
+import * as Socket from "effect/socket/Socket";
+
+import * as CrashRecorder from "./CrashRecorder.ts";
+import { makeCrashStore } from "./crashRecorderStore.ts";
+
+const MIB = 1024 * 1024;
+
+const write = (file: string, text: string) => {
+  NodeFS.mkdirSync(NodePath.dirname(file), { recursive: true });
+  NodeFS.writeFileSync(file, text);
+};
+
+const memoryStat = (anon: number, file: number, slab: number) =>
+  `anon ${anon * MIB}\nfile ${file * MIB}\nslab_reclaimable ${slab * MIB}\n`;
+
+/** A Linux host running the server as a user service, as plain files. */
+const makeHost = Effect.acquireRelease(
+  Effect.sync(() => {
+    const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-crash-recorder-"));
+    const proc = NodePath.join(root, "proc");
+    const cgroup = NodePath.join(root, "cgroup");
+    const app = "user.slice/app.slice";
+    const service = NodePath.join(cgroup, app, "t3code.service");
+    const scope = NodePath.join(cgroup, app, "app-t3code.slice", "t3code-command-1a2b3c4d.scope");
+    write(
+      NodePath.join(proc, "meminfo"),
+      "MemAvailable:    2048 kB\nAnonPages:    1024 kB\nCached:    512 kB\nSReclaimable:    256 kB\n",
+    );
+    write(NodePath.join(proc, "self", "cgroup"), `0::/${app}/t3code.service\n`);
+    write(NodePath.join(proc, "sys", "kernel", "random", "boot_id"), "boot-1\n");
+    write(NodePath.join(service, "memory.stat"), memoryStat(300, 200, 100));
+    return {
+      root,
+      proc,
+      cgroup,
+      service,
+      scope,
+      directory: NodePath.join(root, "recorder"),
+      exitFile: NodePath.join(root, "server-exit.json"),
+    };
+  }),
+  ({ root }) => Effect.sync(() => NodeFS.rmSync(root, { recursive: true, force: true })),
+);
+
+type Host = Effect.Success<typeof makeHost>;
+
+const start = (host: Host, options: Partial<CrashRecorder.CrashRecorderOptions> = {}) =>
+  Layer.build(
+    CrashRecorder.layerWith({
+      directory: host.directory,
+      exitFile: host.exitFile,
+      ownedSlice: "app-t3code-agents-000000000000.slice",
+      roots: { proc: host.proc, cgroup: host.cgroup },
+      version: "1.0.0",
+      pid: 100,
+      managed: true,
+      ...options,
+    }),
+  ).pipe(Effect.map((context) => Context.get(context, CrashRecorder.CrashRecorder)));
+
+const events = (host: Host, type: string): Array<Record<string, any>> =>
+  makeCrashStore(host.directory)
+    .recent("events", 1000)
+    .filter((record) => (record as { type: string }).type === type) as Array<Record<string, any>>;
+
+const split = { anonBytes: 300 * MIB, fileBytes: 200 * MIB, slabBytes: 100 * MIB };
+
+describe("CrashRecorder", () => {
+  it.effect("attributes a killed server to its signal, with the last memory split", () =>
+    Effect.gen(function* () {
+      const host = yield* makeHost;
+      // Never closed before the next start, as a killed process runs no finalizer.
+      yield* start(host);
+      write(
+        host.exitFile,
+        JSON.stringify({ pid: 100, code: null, signal: "SIGKILL", stopRequested: false }),
+      );
+      const recorder = yield* start(host, { pid: 101 });
+
+      assert.lengthOf(events(host, "server_start"), 2);
+      const { incidents } = yield* recorder.summary(1);
+      assert.deepInclude(incidents[0], {
+        type: "server_start",
+        reason: "crash",
+        signal: "SIGKILL",
+        ...split,
+      });
+    }),
+  );
+
+  it.effect("tells an update apart from a crash after a clean stop", () =>
+    Effect.gen(function* () {
+      const host = yield* makeHost;
+      yield* Effect.scoped(start(host));
+      const recorder = yield* start(host, { pid: 101, version: "1.1.0" });
+
+      const { incidents } = yield* recorder.summary(1);
+      assert.strictEqual(incidents[0]?.reason, "update");
+    }),
+  );
+
+  it.effect("records a 3 s main-thread stall once, with the memory split from during it", () =>
+    Effect.gen(function* () {
+      const host = yield* makeHost;
+      const watching = Promise.withResolvers<void>();
+      const stalled = Promise.withResolvers<void>();
+      const recorder = yield* start(host, {
+        onEvent: (type) => {
+          if (type === "watching") watching.resolve();
+          if (type === "stall") stalled.resolve();
+        },
+      });
+      yield* Effect.promise(() => watching.promise);
+      // Blocks this thread as a runaway synchronous call would.
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 3_000);
+      yield* Effect.promise(() => stalled.promise);
+
+      assert.lengthOf(events(host, "stall"), 1);
+      const { incidents } = yield* recorder.summary(1);
+      assert.deepInclude(incidents[0], { type: "stall", ...split });
+      assert.isAtLeast(incidents[0]!.durationMs!, 2_900);
+    }),
+  );
+
+  it.effect("records a scope the kernel stopped for memory once, with its anonymous peak", () =>
+    Effect.gen(function* () {
+      const host = yield* makeHost;
+      write(NodePath.join(host.scope, "memory.stat"), memoryStat(900, 50, 20));
+      write(NodePath.join(host.scope, "memory.events"), "oom_kill 0\n");
+      write(NodePath.join(host.scope, "memory.peak"), `${1_200 * MIB}\n`);
+      const recorder = yield* start(host);
+      write(NodePath.join(host.scope, "memory.stat"), memoryStat(1, 1, 1));
+      write(NodePath.join(host.scope, "memory.events"), "oom_kill 1\n");
+      yield* recorder.sample;
+      NodeFS.rmSync(host.scope, { recursive: true });
+      yield* recorder.sample;
+
+      const exits = events(host, "scope_exit");
+      assert.lengthOf(exits, 1);
+      assert.deepInclude(exits[0], {
+        subject: "command",
+        reason: "out-of-memory",
+        signal: "SIGKILL",
+        anonPeakBytes: 900 * MIB,
+        peakBytes: 1_200 * MIB,
+      });
+      const { incidents } = yield* recorder.summary(1);
+      assert.deepInclude(incidents[0], {
+        type: "scope_exit",
+        anonBytes: 900 * MIB,
+        fileBytes: 50 * MIB,
+        slabBytes: 20 * MIB,
+      });
+    }),
+  );
+
+  it.effect("records one disconnect per window and flags a mass one", () =>
+    Effect.gen(function* () {
+      const host = yield* makeHost;
+      const recorder = yield* start(host);
+      const closed = { endedBy: "socket-close", closeCode: 1006 };
+      for (let client = 0; client < 4; client++) yield* recorder.connectionOpened;
+      yield* recorder.connectionClosed(closed);
+      yield* TestClock.adjust(CrashRecorder.DISCONNECT_WINDOW);
+      for (let client = 0; client < 3; client++) yield* recorder.connectionClosed(closed);
+      yield* TestClock.adjust(CrashRecorder.DISCONNECT_WINDOW);
+
+      assert.deepEqual(
+        events(host, "ws_disconnect").map(({ reason, count, ends }) => ({ reason, count, ends })),
+        [
+          { reason: "mass", count: 3, ends: { "socket-close 1006": 3 } },
+          { reason: "single", count: 1, ends: { "socket-close 1006": 1 } },
+        ],
+      );
+      const { incidents } = yield* recorder.summary(2);
+      assert.deepInclude(incidents[0], { type: "ws_disconnect", count: 3, ...split });
+      assert.strictEqual(incidents[1]?.type, "server_start");
+    }),
+  );
+
+  it.effect("reports a process that settles in the service beside the server", () =>
+    Effect.gen(function* () {
+      const host = yield* makeHost;
+      const stat = (pid: number, comm: string, parent: number) =>
+        write(NodePath.join(host.proc, String(pid), "stat"), `${pid} (${comm}) S ${parent} 1 1\n`);
+      stat(50, "launcher", 1);
+      stat(100, "node", 50);
+      stat(101, "t3-resource-mon", 100);
+      stat(102, "cloudflared", 100);
+      stat(103, "systemd-inhibit", 100);
+      stat(104, "tail", 103);
+      stat(200, "leftover tool", 1);
+      write(NodePath.join(host.service, "cgroup.procs"), "50\n100\n101\n102\n103\n104\n200\n");
+      const recorder = yield* start(host);
+      yield* TestClock.adjust("60 seconds");
+      yield* recorder.sample;
+
+      assert.deepEqual(
+        events(host, "service_membership").map((record) => record.processes),
+        [[{ pid: 200, comm: "leftover tool" }]],
+      );
+    }),
+  );
+
+  it.effect("ranks the large frames a connection sends by the method that asked", () =>
+    Effect.gen(function* () {
+      const sent: Array<[string, number]> = [];
+      const observer = CrashRecorder.observeSnapshots((method, bytes) =>
+        sent.push([method, bytes]),
+      );
+      const numericFrame = `{"_tag":"Chunk","requestId":7,"values":["${"é".repeat(300_000)}"]}`;
+      const stringFrame = `{"_tag":"Exit","requestId":"req-8","exit":{"_tag":"Success","value":"${"a".repeat(300_000)}"}}`;
+      yield* observer.onRequest(
+        Effect.gen(function* () {
+          const writer = yield* observer.observe(
+            Socket.make({
+              reader: Effect.never,
+              writer: Effect.succeed({ write: () => Effect.void, writeAll: () => Effect.void }),
+            }),
+          ).writer;
+          yield* writer.write(numericFrame);
+        }).pipe(Effect.scoped),
+        { id: 7, tag: "orchestration.subscribeThread" },
+      );
+      yield* observer.onRequest(
+        Effect.gen(function* () {
+          const writer = yield* observer.observe(
+            Socket.make({
+              reader: Effect.never,
+              writer: Effect.succeed({ write: () => Effect.void, writeAll: () => Effect.void }),
+            }),
+          ).writer;
+          yield* writer.write(stringFrame);
+        }).pipe(Effect.scoped),
+        { id: "req-8", tag: "orchestration.getSnapshot" },
+      );
+
+      assert.deepEqual(sent, [
+        ["orchestration.subscribeThread", Buffer.byteLength(numericFrame)],
+        ["orchestration.getSnapshot", Buffer.byteLength(stringFrame)],
+      ]);
+    }),
+  );
+
+  it.effect("uses stall.json memory evidence when a server is killed mid-stall", () =>
+    Effect.gen(function* () {
+      const host = yield* makeHost;
+      yield* start(host);
+      const memStatPath = NodePath.join(host.service, "memory.stat");
+      const memInfoPath = NodePath.join(host.proc, "meminfo");
+      write(
+        NodePath.join(host.directory, "stall.json"),
+        JSON.stringify({
+          detectedAtMs: 1_700_000_000_000,
+          files: {
+            [memStatPath]: memoryStat(777, 88, 99),
+            [memInfoPath]: "MemAvailable: 1024 kB\n",
+          },
+        }),
+      );
+      write(
+        host.exitFile,
+        JSON.stringify({ pid: 100, code: 137, signal: null, stopRequested: false }),
+      );
+      const recorder = yield* start(host, { pid: 101 });
+
+      const { incidents } = yield* recorder.summary(1);
+      assert.deepInclude(incidents[0], {
+        type: "server_start",
+        reason: "crash",
+        exitCode: 137,
+        stalledAtExit: true,
+        anonBytes: 777 * MIB,
+        fileBytes: 88 * MIB,
+        slabBytes: 99 * MIB,
+      });
+    }),
+  );
+
+  it.effect("records each OOM kill in a continuing scope and ignores shutdown disconnects", () =>
+    Effect.gen(function* () {
+      const host = yield* makeHost;
+      write(NodePath.join(host.scope, "memory.stat"), memoryStat(600, 40, 10));
+      write(NodePath.join(host.scope, "memory.events"), "oom_kill 0\n");
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const recorder = yield* start(host);
+          write(NodePath.join(host.scope, "memory.events"), "oom_kill 1\n");
+          yield* recorder.sample;
+          write(NodePath.join(host.scope, "memory.stat"), memoryStat(750, 40, 10));
+          write(NodePath.join(host.scope, "memory.events"), "oom_kill 2\n");
+          yield* recorder.sample;
+
+          // Closing >= 3 sockets right before clean shutdown must not log a mass disconnect.
+          for (let client = 0; client < 4; client++) yield* recorder.connectionOpened;
+          for (let client = 0; client < 4; client++) {
+            yield* recorder.connectionClosed({ endedBy: "unobserved" });
+          }
+        }),
+      );
+
+      assert.lengthOf(
+        events(host, "scope_exit").filter((event) => event.reason === "out-of-memory"),
+        2,
+      );
+      assert.lengthOf(events(host, "ws_disconnect"), 0);
+    }),
+  );
+
+  it.effect("keeps summary incidents visible even behind thousands of routine events", () =>
+    Effect.gen(function* () {
+      const host = yield* makeHost;
+      const store = makeCrashStore(host.directory);
+      const initial = yield* start(host);
+      // Flood the shared events stream with > 5,000 routine snapshot events.
+      for (let i = 0; i < 5_100; i++) {
+        store.append(
+          "events",
+          { at: "2026-12-09T00:00:00Z", type: "snapshot_largest", memory: null },
+          i,
+        );
+      }
+      const { incidents } = yield* initial.summary(5);
+      assert.strictEqual(incidents[0]?.type, "server_start");
+      const restarted = yield* start(host, { pid: 101 });
+      const afterRestart = yield* restarted.summary(5);
+      assert.lengthOf(afterRestart.incidents, 2);
+      assert.strictEqual(afterRestart.incidents[0]?.type, "server_start");
+    }),
+  );
+
+  it.effect(
+    "records fine-resolution loop delay, memory events, PSI, and scope metrics per sample",
+    () =>
+      Effect.gen(function* () {
+        const host = yield* makeHost;
+        write(NodePath.join(host.service, "memory.events"), "high 2\nmax 1\noom 0\noom_kill 0\n");
+        write(
+          NodePath.join(host.service, "memory.pressure"),
+          "some avg10=1.25 avg60=0.50 avg300=0.10 total=100\nfull avg10=0.40 avg60=0.10 avg300=0.00 total=20\n",
+        );
+        write(
+          NodePath.join(host.service, "cgroup.stat"),
+          "nr_descendants 3\nnr_dying_descendants 2\n",
+        );
+        write(NodePath.join(host.scope, "memory.stat"), memoryStat(400, 30, 10));
+        write(NodePath.join(host.scope, "memory.events"), "high 4\nmax 2\noom 1\noom_kill 0\n");
+        write(
+          NodePath.join(host.scope, "memory.pressure"),
+          "some avg10=3.50 avg60=1.00 avg300=0.20 total=50\n",
+        );
+        yield* start(host);
+
+        const sample = makeCrashStore(host.directory).recent("samples", 1)[0] as Record<
+          string,
+          any
+        >;
+        assert.isNumber(sample.loopDelayP99Ms);
+        assert.isAtLeast(sample.loopDelayP99Ms, 0);
+        assert.deepInclude(sample.server, {
+          ...split,
+          oomEvents: 0,
+          oomKills: 0,
+          memoryHighEvents: 2,
+          memoryMaxEvents: 1,
+          dyingDescendants: 2,
+          pressure: { some: 1.25, full: 0.4 },
+        });
+        assert.deepInclude(sample.scopes[0], {
+          unit: "t3code-command-1a2b3c4d.scope",
+          anonBytes: 400 * MIB,
+          fileBytes: 30 * MIB,
+          slabBytes: 10 * MIB,
+          oomKills: 0,
+          oomEvents: 1,
+          memoryHighEvents: 4,
+          memoryMaxEvents: 2,
+          pressure: { some: 3.5 },
+        });
+      }),
+  );
+});
+
+describe("startReason", () => {
+  const previous = { pid: 1, version: "1.0.0", bootId: "a", stoppedAt: "2026-01-01T00:00:00Z" };
+  const input = { previous, exit: undefined, version: "1.0.0", bootId: "a", managed: true };
+  const exit = { pid: 1, code: 1, signal: null, stopRequested: false };
+
+  it.each([
+    ["unknown", { previous: undefined }],
+    ["restart", {}],
+    ["manual", { managed: false }],
+    ["update", { version: "1.1.0" }],
+    // A fatal error still runs finalizers.
+    ["crash", { exit }],
+    ["restart", { exit: { ...exit, stopRequested: true } }],
+    ["crash", { previous: { ...previous, stoppedAt: undefined } }],
+    ["host-restart", { previous: { ...previous, stoppedAt: undefined }, bootId: "b" }],
+  ] as const)("is %s", (reason, change) => {
+    assert.strictEqual(CrashRecorder.startReason({ ...input, ...change }), reason);
+  });
+});
+
+describe("crash recorder store", () => {
+  const directorySize = (directory: string) =>
+    NodeFS.readdirSync(directory).reduce(
+      (total, name) => total + NodeFS.statSync(NodePath.join(directory, name)).size,
+      0,
+    );
+
+  it.effect("stays under its size cap and drops records older than its age limit", () =>
+    Effect.gen(function* () {
+      const { directory } = yield* makeHost;
+      const day = 86_400_000;
+      const limits = {
+        maxBytes: { samples: 3_000, events: 1_000, incidents: 1_000 },
+        segmentBytes: 1_000,
+        segmentMs: 3_600_000,
+        maxAgeMs: 7 * day,
+      };
+      const store = makeCrashStore(directory, limits);
+      for (let index = 0; index < 200; index++) {
+        store.append("samples", { index, text: "é".repeat(100) }, index);
+        store.append("events", { index }, index);
+        store.append("incidents", { index }, index);
+        assert.isAtMost(directorySize(directory), 5_000);
+      }
+      assert.deepInclude(store.recent("samples", 1)[0], { index: 199 });
+
+      // A restart counts what is already there, and a week later only new records remain.
+      const reopened = makeCrashStore(directory, limits);
+      reopened.append("samples", { index: 200 }, 8 * day);
+      assert.deepEqual(reopened.recent("samples", 10), [{ index: 200 }]);
+    }),
+  );
+});

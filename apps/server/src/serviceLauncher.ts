@@ -16,6 +16,7 @@ import { isNoCopyOnWrite, markNoCopyOnWrite } from "./noCopyOnWrite.ts";
 
 import type {
   PendingServiceUpdate,
+  ServerExitRecord,
   ServiceLauncherChildMessage,
   ServiceLauncherContext,
   ServiceLauncherParentMessage,
@@ -34,6 +35,7 @@ import {
   serviceTaskIsDisabled,
   serviceUnitBaseDirOf,
   serviceUnitLogPathOf,
+  SERVER_EXIT_FILE,
   SERVICE_ENV_FILE,
   SERVICE_LAUNCHER_LOCK_FILE,
   SERVICE_SERVING_LOCK_FILE,
@@ -1442,11 +1444,25 @@ export class Launcher {
       const message = decodeServiceLauncherChildMessage(value);
       if (message !== undefined) this.#enqueue(() => this.#handleMessage(managed, message));
     });
-    child.once("exit", (code, signal) =>
-      this.#enqueue(() => this.#handleExit(managed, code, signal)),
-    );
+    child.once("exit", (code, signal) => {
+      this.#recordExit(child.pid, code, signal);
+      this.#enqueue(() => this.#handleExit(managed, code, signal));
+    });
 
     if (role === "trial") this.#armPreparedTimeout(managed);
+  }
+
+  // Synchronous and before any queued transition, which may end this process.
+  #recordExit(pid: number | undefined, code: number | null, signal: NodeJS.Signals | null): void {
+    if (pid === undefined) return;
+    const record: ServerExitRecord = { pid, code, signal, stopRequested: this.#stopRequested };
+    try {
+      NodeFS.writeFileSync(NodePath.join(this.#baseDir, SERVER_EXIT_FILE), JSON.stringify(record), {
+        mode: 0o600,
+      });
+    } catch {
+      // The next server then reports an unknown signal.
+    }
   }
 
   #armPreparedTimeout(child: ManagedChild): void {

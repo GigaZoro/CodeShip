@@ -582,6 +582,42 @@ export const ServerProcessDiagnosticsResult = Schema.Struct({
 });
 export type ServerProcessDiagnosticsResult = typeof ServerProcessDiagnosticsResult.Type;
 
+/** One thing the server recorded that can explain a crash or a hang. */
+export const ServerCrashIncident = Schema.Struct({
+  at: Schema.String,
+  type: Schema.Literals([
+    "server_start",
+    "stall",
+    "scope_exit",
+    "ws_disconnect",
+    "service_membership",
+  ]),
+  /** Why a server started, how a scope ended, or whether many clients dropped together. */
+  reason: Schema.optional(Schema.String),
+  signal: Schema.optional(Schema.String),
+  exitCode: Schema.optional(Schema.Number),
+  stalledAtExit: Schema.optional(Schema.Boolean),
+  /** The version started, the kind of scope, or how the sockets closed. */
+  subject: Schema.optional(Schema.String),
+  durationMs: Schema.optional(Schema.Number),
+  count: Schema.optional(Schema.Number),
+  /** Memory a process holds, apart from page cache and reclaimable slab. Linux only. */
+  anonBytes: Schema.optional(Schema.Number),
+  fileBytes: Schema.optional(Schema.Number),
+  slabBytes: Schema.optional(Schema.Number),
+});
+export type ServerCrashIncident = typeof ServerCrashIncident.Type;
+
+export const ServerCrashSummaryInput = Schema.Struct({
+  limit: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 20 })),
+});
+
+export const ServerCrashSummary = Schema.Struct({
+  /** Newest first. */
+  incidents: Schema.Array(ServerCrashIncident),
+});
+export type ServerCrashSummary = typeof ServerCrashSummary.Type;
+
 export const ServerProcessResourceHistoryInput = Schema.Struct({
   windowMs: NonNegativeInt,
   bucketMs: NonNegativeInt,

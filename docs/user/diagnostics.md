@@ -16,6 +16,7 @@ Configure under **Settings → Maintenance** (per environment):
 
 Open **Settings → Maintenance → Diagnostics** (select an environment) to inspect:
 
+- **Why did it die?** The newest server restarts, freezes of 2 seconds or more, processes stopped for running out of memory, and times many clients disconnected at once, each with the memory in use then. The server keeps these records for up to 7 days, in at most 200 MB. Memory details and per-agent process checks need a Linux server.
 - Live server logs and recent failures
 - Trace spans and CPU/memory resource history
 - Running child processes (with controls to signal or stop them)

@@ -14,6 +14,8 @@ export const isSupportedLauncherProtocol = (
 export const SERVICE_LAUNCHER_CONTEXT_ENV = "T3_SERVICE_LAUNCHER_CONTEXT";
 export const SERVICE_ENV_FILE = "service.env";
 export const SERVICE_STATE_FILE = "service-state.json";
+/** How the launcher saw the last server child end; a killed server cannot say so itself. */
+export const SERVER_EXIT_FILE = "server-exit.json";
 /** Set by the unit or launch agent to its own file name, so the launcher can
     find the definition that started it. */
 export const SERVICE_UNIT_ENV = "T3_BOOT_SERVICE_UNIT";
@@ -126,6 +128,14 @@ export interface ServiceState {
   readonly protocol: typeof SERVICE_LAUNCHER_PROTOCOL;
   readonly activeVersion: string;
   readonly update?: ServiceUpdateRecord;
+}
+
+export interface ServerExitRecord {
+  readonly pid: number;
+  readonly code: number | null;
+  readonly signal: string | null;
+  /** Someone asked the launcher to stop, so this end was not a crash. */
+  readonly stopRequested: boolean;
 }
 
 export interface ServiceLauncherContext {

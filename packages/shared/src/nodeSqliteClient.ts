@@ -395,6 +395,26 @@ const READER_STARTUP_TIMEOUT = Duration.seconds(10);
 const READER_RETRY_DELAY = Duration.seconds(1);
 const READER_RETRY_MAX_DELAY = Duration.minutes(1);
 
+// Statements sent to a database thread and not yet answered, for a crash recorder to read.
+const inFlight = new Map<object, { lane: string; sql: string; startedAt: number }>();
+
+/** What the database threads are running now. Literals are removed; bindings are never kept. */
+export function sqliteInFlight(limit = 5) {
+  const now = performance.now();
+  return Array.from(inFlight.values(), ({ lane, sql, startedAt }) => ({
+    lane,
+    statement: sql
+      .replace(/'(?:[^']|'')*'/g, "?")
+      .replace(/\b\d+\b/g, "?")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 120),
+    elapsedMs: Math.round(now - startedAt),
+  }))
+    .sort((a, b) => b.elapsedMs - a.elapsedMs)
+    .slice(0, limit);
+}
+
 // Bind transactions to one worker; fail after its exit instead of resuming outside the transaction on a replacement.
 const makeWorkerConnection = Effect.fnUntraced(function* (options: {
   readonly filename: string;
@@ -444,6 +464,7 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
     >();
     const stop = (message: string) => {
       stoppedMessage = message;
+      for (const request of pending.values()) inFlight.delete(request);
       if (options.role === "writer") writerStopped = message;
       announce({ type: "unavailable", message });
       if (current?.worker === worker) current = undefined;
@@ -471,6 +492,7 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
         return;
       }
       pending.delete(reply.id);
+      inFlight.delete(request);
       if (pending.size === 0) worker.unref();
       options.onReply?.();
       if ("rows" in reply && request.rows.length > 0) {
@@ -498,17 +520,22 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
         const reply = Effect.callback<ReadonlyArray<any>, SqlError>((resume) => {
           const id = nextRequestId++;
           const received = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
-          pending.set(id, {
+          const entry = {
+            lane: options.role,
+            sql: input.sql,
+            startedAt: performance.now(),
             endsTransaction,
             received,
             rows: [],
-            resume: (reply) =>
+            resume: (reply: WorkerReply) =>
               resume(
                 "rows" in reply
                   ? Effect.succeed(reply.rows)
                   : Effect.fail(failedWith(reply.error, reply.error.operation)),
               ),
-          });
+          };
+          pending.set(id, entry);
+          inFlight.set(entry, entry);
           if (pending.size === 1) worker.ref();
           const cached = input.cached && !hasLargeBinding(input.params);
           const message = {
@@ -745,6 +772,7 @@ const check = (force) => {
       (uncheckpointed >= workerData.intervalFrames || (force && uncheckpointed > 0)));
   let ran = false;
   if (shouldRun) {
+    parentPort.postMessage({ type: "checking" });
     passive.get();
     ran = true;
     lastCheckpointAt = performance.now();
@@ -820,14 +848,23 @@ const startCheckpointWorker = Effect.fnUntraced(function* (
   const worker = started.success;
   worker.unref();
   const runFork = Effect.runForkWith(yield* Effect.context<never>());
+  const checkpoint = { lane: "checkpoint", sql: "PRAGMA wal_checkpoint(PASSIVE)", startedAt: 0 };
   let stopped = false;
   const stop = (reason: string) => {
     if (stopped) return;
     stopped = true;
+    inFlight.delete(checkpoint);
     void worker.terminate();
     runFork(warn(reason));
   };
   worker.on("message", (message: { readonly type?: unknown; readonly message?: unknown }) => {
+    if (message?.type === "checking") {
+      if (stopped) return;
+      checkpoint.startedAt = performance.now();
+      inFlight.set(checkpoint, checkpoint);
+      return;
+    }
+    inFlight.delete(checkpoint);
     if (message?.type === "failed") stop(String(message.message));
   });
   worker.on("error", (cause) => stop(cause.message));
@@ -835,6 +872,7 @@ const startCheckpointWorker = Effect.fnUntraced(function* (
   yield* Effect.addFinalizer(() =>
     Effect.promise(() => {
       stopped = true;
+      inFlight.delete(checkpoint);
       return worker.terminate();
     }),
   );
