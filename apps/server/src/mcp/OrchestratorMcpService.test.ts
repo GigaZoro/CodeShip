@@ -10325,6 +10325,20 @@ describe("OrchestratorMcpService provider resolution", () => {
           const service = yield* OrchestratorMcpService.OrchestratorMcpService;
           const routing = { capabilityTier: "fast" as const, excludeVendorFamily: "anthropic" };
           yield* service.delegateTask(scope, {
+            task: "Summarize the changelog entry.",
+            auto: true,
+            routing,
+            mode: "async",
+            clientRequestId: "routing-auto-ordinary",
+          });
+          const ordinaryAuto = commands.at(-1);
+          assert.strictEqual(
+            (ordinaryAuto?.modelSelection as ModelSelection | undefined)?.quotaAwareAuto,
+            true,
+          );
+          assert.deepEqual(ordinaryAuto?.routingConstraints, routing);
+
+          yield* service.delegateTask(scope, {
             task: "Review the authentication change.",
             auto: true,
             routing,
@@ -10336,7 +10350,7 @@ describe("OrchestratorMcpService provider resolution", () => {
             (auto?.modelSelection as ModelSelection | undefined)?.quotaAwareAuto,
             true,
           );
-          assert.deepEqual(auto?.routingConstraints, routing);
+          assert.deepEqual(auto?.routingConstraints, { ...routing, minTier: "deep" });
 
           const pinnedRes = yield* service.delegateTask(scope, {
             task: "git status",
