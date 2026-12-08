@@ -5,6 +5,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Path from "effect/Path";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
@@ -363,10 +364,11 @@ it.effect(
     Effect.gen(function* () {
       yield* TestClock.setTime(startupTime);
       const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const config = yield* ServerConfig.ServerConfig;
       const order: Array<string> = [];
       const dbstatInBackground: Array<boolean> = [];
       const spans: Array<string> = [];
-      const statusPublished = yield* Deferred.make<void>();
       const tracer = Tracer.make({
         span(options) {
           spans.push(options.name);
@@ -380,7 +382,6 @@ it.effect(
         }
         return Effect.succeed(statement);
       };
-      const timestampWritten = yield* Deferred.make<void>();
       const layer = DatabaseStorage.layer.pipe(
         Layer.provide(
           Layer.succeed(ProjectionMaintenance.ProjectionMaintenanceV2, {
@@ -405,30 +406,46 @@ it.effect(
         Layer.provide(ServerSettings.layerTest()),
         Layer.provide(Sqlite.layerMemory),
       );
-      yield* Effect.gen(function* () {
-        const storage = yield* DatabaseStorage.DatabaseStorage;
-        yield* TestClock.adjust(minute);
-        yield* Deferred.await(timestampWritten);
-        yield* storage.status.pipe(
-          Stream.filter((status) => status !== null),
-          Stream.runHead,
-          Effect.andThen(Deferred.succeed(statusPublished, undefined)),
-        );
-        yield* Deferred.await(statusPublished);
-      }).pipe(
-        Effect.provide(layer),
-        Effect.provideService(Statement.CurrentTransformer, observeDbstat),
-        Effect.withTracer(tracer),
-        Effect.withTracerEnabled(true),
-        Effect.provideService(FileSystem.FileSystem, {
-          ...fs,
-          writeFileString: (file, content, options) =>
-            fs
-              .writeFileString(file, content, options)
-              .pipe(Effect.ensuring(Deferred.succeed(timestampWritten, undefined))),
-        }),
-      );
+      const runPass = (maxFragmentationScanBytes?: number) =>
+        Effect.gen(function* () {
+          const sizeLogged = Deferred.makeUnsafe<Record<string, unknown>>();
+          const captureLogger = Logger.make(({ message }) => {
+            if (
+              Array.isArray(message) &&
+              message[0] === "Database size" &&
+              typeof message[1] === "object" &&
+              message[1] !== null
+            ) {
+              Deferred.doneUnsafe(
+                sizeLogged,
+                Effect.succeed(message[1] as Record<string, unknown>),
+              );
+            }
+          });
+          const run = Effect.gen(function* () {
+            yield* DatabaseStorage.DatabaseStorage;
+            yield* TestClock.adjust(minute);
+            return yield* Deferred.await(sizeLogged);
+          }).pipe(
+            Effect.provide(
+              layer.pipe(
+                Layer.provide(Logger.layer([captureLogger], { mergeWithExisting: false })),
+              ),
+            ),
+            Effect.provideService(Statement.CurrentTransformer, observeDbstat),
+            Effect.withTracer(tracer),
+            Effect.withTracerEnabled(true),
+          );
+          return yield* maxFragmentationScanBytes === undefined
+            ? run
+            : Effect.provideService(
+                run,
+                DatabaseStorage.OnlineFragmentationScanMaxBytes,
+                maxFragmentationScanBytes,
+              );
+        });
 
+      const scannedLog = yield* runPass();
       assert.deepEqual(order, [
         "pruneEventStore",
         "compactColdThreadHistory",
@@ -436,33 +453,15 @@ it.effect(
       ]);
       assert.deepEqual(dbstatInBackground, [true]);
       assert.include(spans, "DatabaseStorage.readFragmentedBytes");
+      assert.isUndefined(scannedLog.fragmentationScanSkipped);
 
       // Above the online scan cap, compaction skips the full-file dbstat scan.
-      const path = yield* Path.Path;
-      const config = yield* ServerConfig.ServerConfig;
       yield* fs.remove(path.join(path.dirname(config.dbPath), "compacted-at-v2"), { force: true });
       dbstatInBackground.length = 0;
       spans.length = 0;
-      const skippedTimestampWritten = yield* Deferred.make<void>();
-      yield* Effect.gen(function* () {
-        yield* DatabaseStorage.DatabaseStorage;
-        yield* TestClock.adjust(minute);
-        yield* Deferred.await(skippedTimestampWritten);
-      }).pipe(
-        Effect.provide(layer),
-        Effect.provideService(DatabaseStorage.OnlineFragmentationScanMaxBytes, 1),
-        Effect.provideService(Statement.CurrentTransformer, observeDbstat),
-        Effect.withTracer(tracer),
-        Effect.withTracerEnabled(true),
-        Effect.provideService(FileSystem.FileSystem, {
-          ...fs,
-          writeFileString: (file, content, options) =>
-            fs
-              .writeFileString(file, content, options)
-              .pipe(Effect.ensuring(Deferred.succeed(skippedTimestampWritten, undefined))),
-        }),
-      );
+      const skippedLog = yield* runPass(1);
       assert.deepEqual(dbstatInBackground, []);
       assert.notInclude(spans, "DatabaseStorage.readFragmentedBytes");
+      assert.isTrue(skippedLog.fragmentationScanSkipped);
     }).pipe(Effect.provide(testConfig.pipe(Layer.provideMerge(NodeServices.layer)))),
 );

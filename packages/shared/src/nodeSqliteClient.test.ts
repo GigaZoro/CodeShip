@@ -1288,10 +1288,14 @@ it.effect("raises the writer autocheckpoint backstop above the paced checkpoint 
 
 it.effect("paces WAL checkpoints by minimum interval while still honoring the frame cap", () =>
   Effect.gen(function* () {
-    const { filename } = yield* makeTempDatabase;
+    const { filename, other } = yield* makeTempDatabase;
+    // Create the table and flush setup WAL frames before the checkpoint worker opens so
+    // `checkpointIdleMs: 1` cannot fire a premature checkpoint before Burst 1 runs.
+    yield* Effect.sync(() => {
+      other.exec("CREATE TABLE blobs(data BLOB NOT NULL); PRAGMA wal_checkpoint(TRUNCATE);");
+    });
     yield* Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
-      yield* sql`CREATE TABLE blobs(data BLOB NOT NULL)`;
       const checkpointer = checkpointWorkers.at(-1)!;
       const nextCheck = (
         predicate: (message: {
