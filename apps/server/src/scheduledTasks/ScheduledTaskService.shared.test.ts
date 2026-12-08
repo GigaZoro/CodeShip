@@ -140,6 +140,7 @@ const withService = <A, E>(
     restart: <B, E2>(
       next: (service: ScheduledTaskService.ScheduledTaskService["Service"]) => Effect.Effect<B, E2>,
     ) => Effect.Effect<B, E2>,
+    settings: ServerSettings.ServerSettingsService["Service"],
   ) => Effect.Effect<A, E>,
   projects: ReadonlyArray<TestSharedProject> = [repoProject, plainProject],
   extras: {
@@ -172,7 +173,6 @@ const withService = <A, E>(
             : extras.asleep === undefined
               ? Scheduler.layer
               : layerSleepingScheduler(extras.asleep),
-          ServerSettings.layerTest(extras.settings),
           MemoryAdmission.layerTest(),
           ManagedPolicy.layerTest(),
           layerSharedTaskDependencies(projects, extras.peerCheck, extras.runConditionCheck),
@@ -191,6 +191,7 @@ const withService = <A, E>(
           extras.repoAdmission ?? Layer.empty,
         ),
       ),
+      Layer.provideMerge(ServerSettings.layerTest(extras.settings)),
       // Reaches the scheduler too, so its poll also waits for it.
       Layer.provide(
         extras.activation === undefined
@@ -207,7 +208,12 @@ const withService = <A, E>(
         Effect.orDie,
       );
     return yield* Effect.gen(function* () {
-      return yield* body(yield* ScheduledTaskService.ScheduledTaskService, sql, restart);
+      return yield* body(
+        yield* ScheduledTaskService.ScheduledTaskService,
+        sql,
+        restart,
+        yield* ServerSettings.ServerSettingsService,
+      );
     }).pipe(Effect.provide(layer));
   }).pipe(Effect.provide(SqlitePersistence.layerMemory));
 
@@ -3050,4 +3056,58 @@ it.effect(
         ),
       );
     }),
+);
+
+it.effect(
+  "ignores incoming shared tasks, serves none to peers, and refuses new shared saves when followSharedScheduledTasks is off",
+  () =>
+    withService(
+      (service, _sql, _restart, settings) =>
+        Effect.gen(function* () {
+          // Seed a shared task before turning off followSharedScheduledTasks, so we verify
+          // sharedCopies stops serving it and upsert still allows unsharing or local tasks.
+          const seeded = yield* service.upsert(upsertInput(), ScheduledTaskService.CHANGED_IN_APP);
+          yield* settings.updateSettings({ followSharedScheduledTasks: false });
+
+          expect(yield* service.applyShared(copy("2026-09-10T00:00:00.000Z"))).toEqual({
+            outcome: "stale",
+          });
+          expect(yield* service.applyShared(deletion("2026-09-10T00:00:00.000Z"))).toEqual({
+            outcome: "stale",
+          });
+          expect(yield* service.applyShared(order("2026-09-10T00:00:00.000Z", [OTHER]))).toEqual({
+            outcome: "stale",
+          });
+
+          const listed = yield* service.list();
+          expect(listed.tasks.map((task) => task.id)).toEqual([seeded.task.id]);
+          expect(listed.sharedDeletions).toEqual([]);
+          expect(listed.projectMachineOrders).toEqual([]);
+
+          const pulled = yield* service.sharedCopies(OTHER as never, { recordPuller: true });
+          expect(pulled).toEqual({ tasks: [], deletions: [], projectMachineOrders: [] });
+          expect(yield* service.knownMachineIds(seeded.task.projectId)).toEqual([]);
+
+          const refused = yield* Effect.flip(
+            service.upsert(
+              upsertInput({ id: "scheduled-task:new-shared", title: "Shared" }),
+              ScheduledTaskService.CHANGED_IN_APP,
+            ),
+          );
+          expect(refused.message).toContain("does not follow shared scheduled tasks");
+
+          // Local tasks and unsharing an existing task still work.
+          const local = yield* service.upsert(
+            upsertInput({ id: "scheduled-task:local", title: "Local", shared: null }),
+            ScheduledTaskService.CHANGED_IN_APP,
+          );
+          expect(local.task.shared).toBeNull();
+          const unshared = yield* service.upsert(
+            upsertInput({ id: seeded.task.id, title: "Unshared", shared: null }),
+            ScheduledTaskService.CHANGED_IN_APP,
+          );
+          expect(unshared.task.shared).toBeNull();
+        }),
+      [repoProject],
+    ),
 );

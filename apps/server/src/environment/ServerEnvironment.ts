@@ -265,6 +265,7 @@ export const make = Effect.gen(function* () {
       providerSkillCopy: true,
       scheduledTaskDefaultModel: true,
       sharedScheduledTasks: true,
+      sharedScheduledTasksOptOut: true,
       sharedSettings: true,
       shareSettings: true,
       deviceSettingsProfile: true,

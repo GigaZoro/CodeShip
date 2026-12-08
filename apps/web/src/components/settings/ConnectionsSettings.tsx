@@ -44,6 +44,7 @@ import { SettingsPageContainer, SettingsRow, SettingsSection } from "./settingsL
 import { ManagedByOrganization } from "../ManagedPolicy";
 import { LocalEnvironmentSetting } from "./LocalEnvironmentSetting";
 import {
+  FollowSharedScheduledTasksRow,
   FollowSharedSettingsRow,
   GuestLinksSetting,
   LinkedEnvironmentsRow,
@@ -1907,6 +1908,7 @@ function ConnectionsSettingsContent({
         <SettingsSection id="linked-environments-toggle" title={t("Linked environments")}>
           <LinkedEnvironmentsRow />
           <FollowSharedSettingsRow />
+          <FollowSharedScheduledTasksRow />
         </SettingsSection>
       ) : null}
       {peerLinkHosts.map((environment, index) => (
@@ -1920,6 +1922,7 @@ function ConnectionsSettingsContent({
               <>
                 <LinkedEnvironmentsRow />
                 <FollowSharedSettingsRow />
+                <FollowSharedScheduledTasksRow />
               </>
             ) : null
           }

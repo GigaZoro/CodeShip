@@ -33,6 +33,14 @@ browser link and a short code. Open the link on any device, confirm the code
 matches, and approve. The CLI continues on its own, so you do not need to forward
 an OAuth callback port.
 
+For one-way access (other devices can reach this machine, while this machine
+sees none of your other T3 Connect machines), enable **T3 Connect** on the host
+and then sign out of T3 Connect in that desktop app. Signing out clears remote
+T3 Connect machines from that app while the host server stays linked and
+reachable; **Settings → Machines & access** still shows its live status and
+lets you turn T3 Connect off or adjust host-side preferences without signing
+back in.
+
 T3 Connect renews access credentials when needed without disconnecting a healthy
 connection. Pull request diffs and provider settings keep working after the
 previous credential expires. A failed renewal affects that request; it does not
@@ -606,8 +614,12 @@ separate, such as a work machine: it neither gives nor takes shared settings.
 
 - Only settings people keep the same everywhere are shared, such as models, thread, worktree,
   source-control and review defaults. Paths, devices, secrets, project actions and project
-  overrides stay on one machine, and so do **Allow linked environments**, **Guest links** and
-  **Follow shared settings** itself.
+  overrides stay on one machine, and so do **Allow linked environments**, **Guest links**,
+  **Follow shared settings**, and **Follow shared scheduled tasks** itself.
+- To keep a machine isolated from shared scheduled tasks without excluding it on every task, turn
+  off **Settings → Machines & access → Follow shared scheduled tasks** on that machine (on mobile,
+  **Settings → Maintenance & about**). It stops receiving, pulling, or serving shared scheduled
+  tasks while keeping its own local tasks.
 - Provider accounts follow too. Add, rename, turn off or remove an account in **Settings →
   Providers & models** on a following machine, and within a few minutes every other following
   machine has the same account, marked **From** the machine it came from, with its account order.

@@ -1152,10 +1152,16 @@ function TaskForm({
   const boundThread = useScheduledTaskThread(environmentId, draft.threadId);
   const modelOptions = buildModelOptions(config, null, undefined, draft.projectId);
   // A task bound to a thread runs that thread's model, so the default does not apply to it.
-  const offersShared = config?.environment.capabilities.sharedScheduledTasks === true;
+  const offersShared =
+    config?.environment.capabilities.sharedScheduledTasks === true &&
+    config.settings?.followSharedScheduledTasks !== false;
   const sharing = offersShared && draft.shared;
   const sharingTargetIds = availableTargets
-    .filter((target) => target.serverConfig.environment.capabilities.sharedScheduledTasks === true)
+    .filter(
+      (target) =>
+        target.serverConfig.environment.capabilities.sharedScheduledTasks === true &&
+        target.serverConfig.settings?.followSharedScheduledTasks !== false,
+    )
     .map((target) => target.environmentId);
   const sharedSnapshots = useSharedScheduledTaskSnapshots();
   const draftProject = projects.find((project) => project.id === draft.projectId);

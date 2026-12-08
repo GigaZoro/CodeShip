@@ -55,7 +55,10 @@ import {
 } from "./settings-scoped-server";
 import { PullRequestGlyph } from "../pull-requests/pullRequestGlyphs";
 import { AutoSettleSettingsRows } from "./ThreadSettingsSections";
-import { FollowSharedSettingsSection } from "./FollowSharedSettingsSection";
+import {
+  FollowSharedScheduledTasksSection,
+  FollowSharedSettingsSection,
+} from "./FollowSharedSettingsSection";
 import { hasSharedSettingsGroup } from "@t3tools/client-runtime/state/shared-settings";
 import { useEnvironments } from "../../state/environments";
 
@@ -807,7 +810,12 @@ function ServerSettingsDetail(props: { readonly page: SettingsPage }) {
             ) : null}
           </>
         )}
-        {props.page === "maintenance" ? <FollowSharedSettingsSection /> : null}
+        {props.page === "maintenance" ? (
+          <>
+            <FollowSharedSettingsSection />
+            <FollowSharedScheduledTasksSection />
+          </>
+        ) : null}
       </ScrollView>
     </SettingsScreen>
   );

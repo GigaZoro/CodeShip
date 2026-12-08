@@ -152,6 +152,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   scheduledTaskDefaultModel: Schema.optionalKey(Schema.Boolean),
   /** Serves `scheduledTasks.applyShared` and stores `shared`; clients sync shared tasks only here. */
   sharedScheduledTasks: Schema.optionalKey(Schema.Boolean),
+  /** Stores `followSharedScheduledTasks` and enforces it on shared-task sync; hide that setting where absent. */
+  sharedScheduledTasksOptOut: Schema.optionalKey(Schema.Boolean),
   /** Stores `followSharedSettings` and serves `t3_shared_settings` to linked machines; hide that setting where absent. */
   sharedSettings: Schema.optionalKey(Schema.Boolean),
   /**

@@ -118,6 +118,10 @@ export function useCloudLinkController(environmentId: EnvironmentId | null) {
     !canConfigureRelay &&
     linkData !== null &&
     cloudChangeReplacesLink(linkData, relayProviderKind, desired);
+  const needsSignIn = (desired: CloudLinkDesiredState) =>
+    isSignedIn === false &&
+    linkData !== null &&
+    cloudChangeReplacesLink(linkData, relayProviderKind, desired);
 
   const reconcileCloudState = async (desired: CloudLinkDesiredState): Promise<boolean> => {
     setOperationError(null);
@@ -183,16 +187,16 @@ export function useCloudLinkController(environmentId: EnvironmentId | null) {
     } else {
       const currentLinkState = readLinkState();
       if (currentLinkState === null) return false;
-      if (tokenResult._tag === "Failure") {
-        reportUpdateFailure(squashAtomCommandFailure(tokenResult));
-        return false;
-      }
-      const clerkToken = tokenResult.value;
-      if (!clerkToken) {
-        reportUpdateFailure(new Error(t("Sign in to T3 Connect before enabling this.")));
-        return false;
-      }
       if (cloudChangeReplacesLink(currentLinkState, relayProviderKind, desired)) {
+        if (tokenResult._tag === "Failure") {
+          reportUpdateFailure(squashAtomCommandFailure(tokenResult));
+          return false;
+        }
+        const clerkToken = tokenResult.value;
+        if (!clerkToken) {
+          reportUpdateFailure(new Error(t("Sign in to T3 Connect before enabling this.")));
+          return false;
+        }
         if (!readEnvironmentCanConfigureRelay(environmentId)) {
           reportUpdateFailure(
             new Error(
@@ -263,6 +267,7 @@ export function useCloudLinkController(environmentId: EnvironmentId | null) {
     operationError,
     tunnelLimit,
     needsRelayConfiguration,
+    needsSignIn,
     reconcileCloudState,
   };
 }

@@ -41,8 +41,12 @@ export function supportsSharedScheduledTasks(
   environment: {
     readonly serverConfig: {
       readonly environment: { readonly capabilities: { readonly sharedScheduledTasks?: boolean } };
+      readonly settings?: { readonly followSharedScheduledTasks?: boolean };
     } | null;
   } | null,
 ): boolean {
-  return environment?.serverConfig?.environment.capabilities.sharedScheduledTasks === true;
+  return (
+    environment?.serverConfig?.environment.capabilities.sharedScheduledTasks === true &&
+    environment.serverConfig.settings?.followSharedScheduledTasks !== false
+  );
 }

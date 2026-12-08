@@ -17,7 +17,12 @@ const sharedSnapshotsAtom = Atom.make((get) => {
   const snapshots: SharedScheduledTaskSnapshot[] = [];
   for (const environmentId of get(connectedEnvironmentIdsAtom)) {
     const config = get(serverEnvironment.configValueAtom(environmentId));
-    if (config?.environment.capabilities.sharedScheduledTasks !== true) continue;
+    if (
+      config?.environment.capabilities.sharedScheduledTasks !== true ||
+      config.settings.followSharedScheduledTasks === false
+    ) {
+      continue;
+    }
     if (get(serverEnvironment.applySharedScheduledTask.permissionAtom(environmentId)) !== true) {
       continue;
     }

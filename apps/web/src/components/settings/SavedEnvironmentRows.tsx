@@ -557,6 +557,7 @@ function ConfiguredCloudLinkRow({
   const {
     isSignedIn,
     linkState: cloudLinkState,
+    linked,
     linkRevoked,
     managedTunnelActive,
     managedTunnelOutOfSync,
@@ -565,6 +566,7 @@ function ConfiguredCloudLinkRow({
     operationError,
     tunnelLimit,
     needsRelayConfiguration,
+    needsSignIn,
     reconcileCloudState,
   } = useCloudLinkController(environmentId);
   const { openAuthPrompt } = useT3ConnectAuthPrompt();
@@ -580,9 +582,10 @@ function ConfiguredCloudLinkRow({
     ? null
     : t("Your session does not have permission to manage T3 Connect access.");
   const isBusy = isUpdating || isUpdatingPreference;
+  const signedOut = isSignedIn === false;
   const switchDisabled =
     !canManageRelay ||
-    !isSignedIn ||
+    isSignedIn === undefined ||
     cloudLinkState.data === null ||
     cloudLinkState.isPending ||
     isBusy;
@@ -597,10 +600,17 @@ function ConfiguredCloudLinkRow({
     managedTunnel: managedTunnelActive,
     publish: !publishAgentActivity,
   });
-  // `isSignedIn` is undefined until Clerk loads. Signed out, one row shows a
-  // sign-in button instead of its switch; the onboarding dialog that opens after
-  // a fresh sign-in offers both linking and publishing.
-  const signedOut = isSignedIn === false;
+  const tunnelNeedsSignIn = needsSignIn({
+    managedTunnel: !managedTunnelActive,
+    publish: publishAgentActivity,
+  });
+  const publishNeedsSignIn = needsSignIn({
+    managedTunnel: managedTunnelActive,
+    publish: !publishAgentActivity,
+  });
+  // `isSignedIn` is undefined until Clerk loads. Signed out without an active link,
+  // one row shows a sign-in button; an already-linked host still shows its live state
+  // and lets the user turn it off or adjust host-side preferences without signing in.
   const signInButton = (
     <Button size="sm" variant="outline" onClick={openAuthPrompt}>
       {t("Sign in")}
@@ -650,7 +660,11 @@ function ConfiguredCloudLinkRow({
           ? t("This environment is available through T3 Connect.")
           : publishAgentActivity
             ? t("The managed tunnel was removed. Agent activity publishing stays on.")
-            : t("This environment is no longer available through T3 Connect."),
+            : signedOut
+              ? t(
+                  "This environment is no longer available through T3 Connect. To free its host space, deregister it from Account on another signed-in device.",
+                )
+              : t("This environment is no longer available through T3 Connect."),
       });
     }
     setIsUpdating(false);
@@ -703,20 +717,22 @@ function ConfiguredCloudLinkRow({
           description={
             connectDenial !== undefined && !managedTunnelActive
               ? connectDenial
-              : signedOut
-                ? t(
-                    "Sign in to make this environment available to your other devices through T3 Connect.",
-                  )
-                : linkRevoked
-                  ? t("This environment was removed from T3 Connect. Turn it on to link it again.")
-                  : managedTunnelActive
-                    ? reachability?.status === "unreachable"
-                      ? t("T3 Connect is on, but other devices cannot reach this environment.")
-                      : reachability?.status === "reachable"
-                        ? t(
-                            "This environment is available to your other devices through T3 Connect.",
-                          )
-                        : t("T3 Connect is on. Reachability has not been checked yet.")
+              : managedTunnelActive
+                ? reachability?.status === "unreachable"
+                  ? t("T3 Connect is on, but other devices cannot reach this environment.")
+                  : reachability?.status === "reachable"
+                    ? t("This environment is available to your other devices through T3 Connect.")
+                    : t("T3 Connect is on. Reachability has not been checked yet.")
+                : signedOut
+                  ? linkRevoked
+                    ? t("This environment was removed from T3 Connect. Sign in to link it again.")
+                    : t(
+                        "Sign in to make this environment available to your other devices through T3 Connect.",
+                      )
+                  : linkRevoked
+                    ? t(
+                        "This environment was removed from T3 Connect. Turn it on to link it again.",
+                      )
                     : managedTunnelOutOfSync
                       ? t(
                           "T3 Connect is out of sync. This environment is linked only to publish agent activity, so other devices cannot connect. Turn T3 Connect on to repair it.",
@@ -728,13 +744,20 @@ function ConfiguredCloudLinkRow({
           status={operationError ?? cloudLinkState.error ?? reachabilityStatus}
           managed={managedTunnelActive ? undefined : connectDenial}
           control={
-            signedOut ? (
+            signedOut && !managedTunnelActive ? (
               signInButton
             ) : (
               <CloudLinkSwitch
                 checked={managedTunnelActive}
-                disabled={switchDisabled || tunnelNeedsConfigure}
-                disabledReason={disabledReason ?? (tunnelNeedsConfigure ? configureReason : null)}
+                disabled={switchDisabled || tunnelNeedsConfigure || tunnelNeedsSignIn}
+                disabledReason={
+                  disabledReason ??
+                  (tunnelNeedsSignIn
+                    ? t("Turn off Publish agent activity first, or sign in to T3 Connect.")
+                    : tunnelNeedsConfigure
+                      ? configureReason
+                      : null)
+                }
                 onCheckedChange={(enabled) => void updateManagedTunnel(enabled)}
               />
             )
@@ -757,31 +780,38 @@ function ConfiguredCloudLinkRow({
           description={t("Run `t3 connect link` on the host, then restart T3.CodeShip there.")}
         />
       )}
-      {signedOut && showSwitch ? null : (
+      {signedOut && !linked && showSwitch ? null : (
         <SettingsRow
           title={searchableSetting("publish-agent-activity").title}
           description={
-            signedOut
+            signedOut && !linked
               ? t("Sign in to send activity to mobile notifications and Live Activities.")
               : t("Send activity to mobile notifications and Live Activities without T3 Connect.")
           }
           managed={connectDenial}
           control={
-            signedOut ? (
+            signedOut && !linked ? (
               signInButton
             ) : (
               <CloudLinkSwitch
                 ariaLabel={t("Publish agent activity to mobile clients")}
                 checked={publishAgentActivity}
-                disabled={switchDisabled || publishNeedsConfigure}
-                disabledReason={disabledReason ?? (publishNeedsConfigure ? configureReason : null)}
+                disabled={switchDisabled || publishNeedsConfigure || publishNeedsSignIn}
+                disabledReason={
+                  disabledReason ??
+                  (publishNeedsSignIn
+                    ? t("Sign in to T3 Connect before enabling this.")
+                    : publishNeedsConfigure
+                      ? configureReason
+                      : null)
+                }
                 onCheckedChange={(enabled) => void updatePublishAgentActivity(enabled)}
               />
             )
           }
         />
       )}
-      {managedTunnelActive && !signedOut ? (
+      {managedTunnelActive ? (
         <SettingsRow
           title={searchableSetting("hold-webhooks-while-offline").title}
           description={t(

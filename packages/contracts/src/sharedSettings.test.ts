@@ -21,6 +21,7 @@ const OTHER = EnvironmentId.make("environment-zeta");
 describe("MACHINE_SHARED_SETTING_KEYS", () => {
   it.each([
     "followSharedSettings",
+    "followSharedScheduledTasks",
     "linkedEnvironmentsEnabled",
     "guestSharingEnabled",
     "worktreesDirectory",

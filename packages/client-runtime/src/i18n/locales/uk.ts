@@ -8390,6 +8390,7 @@ const catalog: MessageCatalog = {
   Follow: "Стежити",
   "Follow pull request templates": "Дотримуватися шаблонів пул-реквестів",
   "Follow settings": "За налаштуваннями",
+  "Follow shared scheduled tasks": "Приймати спільні заплановані завдання",
   "Follow shared settings": "Приймати спільні налаштування",
   "Follow system": "Як у системі",
   "Follow the system appearance": "Як у системі",
@@ -16276,6 +16277,10 @@ const catalog: MessageCatalog = {
     "Перемикання використовує інший обліковий запис із підпискою того самого провайдера. Умови деяких провайдерів забороняють використовувати додаткові облікові записи для обходу лімітів. Власний варіант зберігає перемикання облікових записів без автоматичного відновлення, доки ви не виберете дію.",
   "Switching...": "Перемикаємо...",
   "Sync ref": "Синхронізувати посилання",
+  "Sync scheduled tasks shared across machines with a machine. Turn off on a machine that should stay isolated from other machines' tasks.":
+    "Синхронізувати заплановані завдання, спільні для комп’ютерів, із комп’ютером. Вимкніть на комп’ютері, який має залишатися ізольованим від завдань інших комп’ютерів.",
+  "Sync scheduled tasks shared across machines with this machine. Turn off on a machine that should stay isolated from other machines' tasks.":
+    "Синхронізувати заплановані завдання, спільні для комп’ютерів, із цим комп’ютером. Вимкніть на комп’ютері, який має залишатися ізольованим від завдань інших комп’ютерів.",
   "Syncing messages...": "Синхронізація повідомлень…",
   "Syncing messages…": "Синхронізація повідомлень…",
   "Syncing threads...": "Синхронізація чатів...",
@@ -17818,6 +17823,8 @@ const catalog: MessageCatalog = {
     "Це середовище керується організацією {organization}. Деякі налаштування й функції підпорядковуються її політиці.",
   "This environment is no longer available through T3 Connect.":
     "Це середовище більше не доступне через T3 Connect.",
+  "This environment is no longer available through T3 Connect. To free its host space, deregister it from Account on another signed-in device.":
+    "Це середовище більше не доступне через T3 Connect. Щоб звільнити місце хоста, скасуйте його реєстрацію в розділі «Обліковий запис» на іншому пристрої, де виконано вхід.",
   "This environment is no longer available.": "Це середовище більше недоступне.",
   "This environment is no longer saved on this device.":
     "Це середовище більше не збережено на цьому пристрої.",
@@ -17834,6 +17841,8 @@ const catalog: MessageCatalog = {
     "Сеанс цього середовища більше не дійсний (invalid_credential). Оновіть сторінку або закрийте й знову відкрийте T3.CodeShip.",
   "This environment was removed from T3 Connect. Run `t3 connect link` on the host to link it again.":
     "Це середовище видалено з T3 Connect. Виконайте `t3 connect link` на хості, щоб пов’язати його знову.",
+  "This environment was removed from T3 Connect. Sign in to link it again.":
+    "Це середовище видалено з T3 Connect. Увійдіть, щоб пов’язати його знову.",
   "This environment was removed from T3 Connect. Turn it on to link it again.":
     "Це середовище видалено з T3 Connect. Увімкніть його, щоб пов’язати знову.",
   "This environment will stop publishing agent activity.":
@@ -19230,6 +19239,8 @@ const catalog: MessageCatalog = {
   "Turn off instead": "Вимкнути замість цього",
   "Turn off Live Activity preference": "Вимкнути параметр Live Activity",
   "Turn off local environment?": "Вимкнути локальне середовище?",
+  "Turn off Publish agent activity first, or sign in to T3 Connect.":
+    "Спочатку вимкніть «Публікувати активність агентів» або увійдіть у T3 Connect.",
   "Turn off WSL and switch back to Windows?": "Вимкнути WSL і повернутися на Windows?",
   "Turn off; its settings are kept": "Вимкнути, зберігши налаштування",
   "Turn on": "Увімкнути",

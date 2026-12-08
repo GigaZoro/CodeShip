@@ -2032,6 +2032,11 @@ export const ServerSettings = Schema.Struct({
    */
   followSharedSettings: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /**
+   * Whether this machine participates in shared scheduled tasks. Off ignores incoming shared tasks,
+   * stops pulling from linked machines, and serves none to peers. Never shared itself.
+   */
+  followSharedScheduledTasks: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  /**
    * What the user's devices that follow the profile apply. Shared with the other machines as one
    * whole value; empty until a device publishes it.
    */
@@ -2566,6 +2571,7 @@ export const ServerSettingsPatch = Schema.Struct({
   guestSharingEnabled: Schema.optionalKey(Schema.Boolean),
   linkedEnvironmentsEnabled: Schema.optionalKey(Schema.Boolean),
   followSharedSettings: Schema.optionalKey(Schema.Boolean),
+  followSharedScheduledTasks: Schema.optionalKey(Schema.Boolean),
   /** Replaces the whole profile. */
   deviceSettingsProfile: Schema.optionalKey(DeviceSettingsProfile),
   workflowsEnabled: Schema.optionalKey(Schema.Boolean),

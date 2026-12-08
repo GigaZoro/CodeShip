@@ -5724,6 +5724,9 @@ export const layer = Layer.effect(
       "ScheduledTaskService.sharedCopies",
     )(
       function* (forEnvironmentId, { recordPuller, supportsDrainCapExemption }) {
+        if (!(yield* serverSettings.getSettings).followSharedScheduledTasks) {
+          return { tasks: [], deletions: [], projectMachineOrders: [] };
+        }
         if (recordPuller && forEnvironmentId !== hereEnvironmentId) {
           const now = yield* DateTime.now;
           const pulledAt = DateTime.formatIso(now);
@@ -6064,6 +6067,12 @@ export const layer = Layer.effect(
         input.shared === undefined
           ? existingTask?.shared?.excludedEnvironmentIds
           : input.shared?.excludedEnvironmentIds;
+      if (input.shared != null && !(yield* readSettings).followSharedScheduledTasks) {
+        return yield* taskError(
+          "This machine does not follow shared scheduled tasks. Turn on Follow shared scheduled tasks in Settings → Machines & access, or save it for this machine only.",
+          { taskId: id },
+        );
+      }
       if (sharedExclusions !== undefined) {
         if (threadId !== null || threadMode !== "new_thread") {
           return yield* taskError(
@@ -6424,6 +6433,10 @@ export const layer = Layer.effect(
     const applyShared: ScheduledTaskService["Service"]["applyShared"] = Effect.fn(
       "ScheduledTaskService.applyShared",
     )(function* (input) {
+      // Return `stale` (a literal older clients already decode) so opted-out machines stay silent.
+      if (!(yield* readSettings).followSharedScheduledTasks) {
+        return { outcome: "stale" as const };
+      }
       if (input.type === "projectMachineOrder") {
         const order = input.order;
         return yield* sql

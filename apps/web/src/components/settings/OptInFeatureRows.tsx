@@ -188,6 +188,51 @@ function FollowSharedSettingsRowBody() {
   );
 }
 
+export function FollowSharedScheduledTasksRow() {
+  return (
+    <SettingScope setting="follow-shared-scheduled-tasks" requires={SHARED_SCHEDULED_TASKS_OPT_OUT}>
+      <FollowSharedScheduledTasksRowBody />
+    </SettingScope>
+  );
+}
+
+const SHARED_SCHEDULED_TASKS_OPT_OUT = ["sharedScheduledTasksOptOut"] as const;
+
+/** Shown only where every machine in scope can opt out of shared scheduled tasks. */
+function FollowSharedScheduledTasksRowBody() {
+  const settings = useScopedSettings();
+  const updateSettings = useUpdateScopedSettings();
+  const { connectedEnvironments } = useSettingsScope();
+  if (
+    connectedEnvironments.length === 0 ||
+    !connectedEnvironments.every((environment) =>
+      supportsCapabilities(environment, SHARED_SCHEDULED_TASKS_OPT_OUT),
+    )
+  ) {
+    return null;
+  }
+  return (
+    <SettingsRow
+      serverScoped
+      {...searchableSetting("follow-shared-scheduled-tasks")}
+      settingKeys={["followSharedScheduledTasks"]}
+      description={t(
+        "Sync scheduled tasks shared across machines with this machine. Turn off on a machine that should stay isolated from other machines' tasks.",
+      )}
+      control={
+        <ScopedSwitch
+          settingKeys={["followSharedScheduledTasks"]}
+          checked={settings.followSharedScheduledTasks}
+          onCheckedChange={(checked) =>
+            updateSettings({ followSharedScheduledTasks: Boolean(checked) })
+          }
+          aria-label={t("Follow shared scheduled tasks")}
+        />
+      }
+    />
+  );
+}
+
 export function PromptSuggestionsRow() {
   const settings = useScopedSettings();
   const updateSettings = useUpdateScopedSettings();

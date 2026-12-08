@@ -19,6 +19,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import { act, render } from "../../test/render";
 
 const testState = vi.hoisted(() => ({
+  isSignedIn: true as boolean | undefined,
   scopes: new Set<string>(),
   snapshot: null as EnvironmentCloudLinkStateResult | null,
   renderedSnapshot: null as EnvironmentCloudLinkStateResult | null,
@@ -49,7 +50,7 @@ vi.mock(import("@effect/atom-react"), async (original) => ({
 }));
 vi.mock(import("@clerk/react"), async (original) => ({
   ...(await original()),
-  useAuth: (() => ({ getToken: testState.getToken, isSignedIn: true })) as never,
+  useAuth: (() => ({ getToken: testState.getToken, isSignedIn: testState.isSignedIn })) as never,
 }));
 vi.mock(import("../components/ui/toast"), async (original) => {
   const actual = await original();
@@ -149,6 +150,7 @@ function expectNoMutations() {
 }
 
 function setup() {
+  testState.isSignedIn = true;
   testState.scopes = new Set(AuthAdministrativeClientScopes);
   testState.snapshot = linkedState;
   testState.renderedSnapshot = linkedState;
@@ -291,5 +293,39 @@ describe("useCloudLinkController", () => {
         },
       }),
     );
+  });
+
+  it("lets a signed-out user unlink or update host preferences on an active link, while requiring sign-in to replace it", async () => {
+    using _setup = setup();
+    testState.isSignedIn = false;
+    testState.getToken.mockResolvedValue(null);
+    await using screen = await mountController();
+
+    expect(screen.controller()?.needsSignIn({ managedTunnel: false, publish: false })).toBe(false);
+    expect(screen.controller()?.needsSignIn({ managedTunnel: true, publish: true })).toBe(false);
+    expect(screen.controller()?.needsSignIn({ managedTunnel: false, publish: true })).toBe(true);
+
+    // Host-side preferences on an active tunnel need no Clerk sign-in.
+    expect(
+      await screen.reconcile({
+        managedTunnel: true,
+        publish: true,
+        holdWebhooksWhileOffline: true,
+      }),
+    ).toBe(true);
+    expect(testState.link).not.toHaveBeenCalled();
+    expect(testState.preferences).toHaveBeenCalledExactlyOnceWith({
+      target,
+      publishAgentActivity: true,
+      holdWebhooksWhileOffline: true,
+    });
+
+    // Switching from managed tunnel to publish-only replaces the link and still requires sign-in.
+    expect(await screen.reconcile({ managedTunnel: false, publish: true })).toBe(false);
+    expect(testState.link).not.toHaveBeenCalled();
+
+    // Turning T3 Connect off completely unlinks locally without signing in.
+    expect(await screen.reconcile({ managedTunnel: false, publish: false })).toBe(true);
+    expect(testState.unlink).toHaveBeenCalledExactlyOnceWith({ target, clerkToken: null });
   });
 });

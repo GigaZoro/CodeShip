@@ -664,6 +664,13 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: ["sync all machines catch up offline same settings every machine global default"],
   },
   {
+    id: "follow-shared-scheduled-tasks",
+    title: msg("Follow shared scheduled tasks"),
+    to: "/settings/connections",
+    scope: "environment-defaults",
+    searchTerms: ["sync shared scheduled tasks automations isolate work machine opt out exclude"],
+  },
+  {
     id: "workflows-beta",
     title: msg("Workflows"),
     to: "/settings/maintenance",

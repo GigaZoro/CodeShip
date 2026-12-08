@@ -14,6 +14,7 @@ import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
 import { forkParked } from "../serverActivation.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as ScheduledTaskService from "./ScheduledTaskService.ts";
 
 const PULL_INTERVAL = Duration.minutes(5);
@@ -31,6 +32,7 @@ export class SharedTaskPull extends Context.Service<
 const make = Effect.gen(function* () {
   const links = yield* PeerLinks.PeerLinks;
   const client = yield* PeerMcpClient.PeerMcpClient;
+  const settings = yield* ServerSettings.ServerSettingsService;
   const tasks = yield* ScheduledTaskService.ScheduledTaskService;
   const hereId = yield* ServerEnvironment.ServerEnvironmentIdentity.pipe(
     Effect.flatMap((identity) => identity.getEnvironmentId),
@@ -91,6 +93,7 @@ const make = Effect.gen(function* () {
 
   const pullOnce = Effect.gen(function* () {
     if (!(yield* links.enabled)) return;
+    if (!(yield* settings.getSettings).followSharedScheduledTasks) return;
     const stored = yield* links.listStored;
     const now = yield* DateTime.now;
     yield* Effect.forEach(

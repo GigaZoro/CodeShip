@@ -12,6 +12,7 @@ import * as TestClock from "effect/testing/TestClock";
 
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as ScheduledTaskService from "./ScheduledTaskService.ts";
 import * as SharedTaskPull from "./SharedTaskPull.ts";
 import { HERE_ENVIRONMENT_ID, layerSharedTaskIdentities } from "./sharedTaskTestLayers.ts";
@@ -53,6 +54,7 @@ const answer = (title: string, at: string): OrchestratorMcpSharedScheduledTasksR
 
 const pull = (input: {
   readonly enabled?: boolean;
+  readonly followSharedScheduledTasks?: boolean;
   readonly answers: Record<string, OrchestratorMcpSharedScheduledTasksResult | "fail">;
   readonly calls: Ref.Ref<ReadonlyArray<{ environmentId: string; arguments: unknown }>>;
   readonly applied: Ref.Ref<ReadonlyArray<string>>;
@@ -66,6 +68,9 @@ const pull = (input: {
         Layer.provide(
           Layer.mergeAll(
             layerSharedTaskIdentities(),
+            ServerSettings.layerTest({
+              followSharedScheduledTasks: input.followSharedScheduledTasks ?? true,
+            }),
             Layer.mock(PeerLinks.PeerLinks)({
               enabled: Effect.succeed(input.enabled ?? true),
               listStored: Effect.succeed([
@@ -130,5 +135,20 @@ it.effect("pulls nothing while linked environments is off", () =>
     const applied = yield* Ref.make<ReadonlyArray<string>>([]);
     yield* pull({ enabled: false, answers: {}, calls, applied });
     expect(yield* Ref.get(calls)).toEqual([]);
+  }),
+);
+
+it.effect("pulls nothing while followSharedScheduledTasks is off", () =>
+  Effect.gen(function* () {
+    const calls = yield* Ref.make<ReadonlyArray<{ environmentId: string; arguments: unknown }>>([]);
+    const applied = yield* Ref.make<ReadonlyArray<string>>([]);
+    yield* pull({
+      followSharedScheduledTasks: false,
+      answers: { [GOOD]: answer("Good", "2026-09-10T00:00:00.000Z") },
+      calls,
+      applied,
+    });
+    expect(yield* Ref.get(calls)).toEqual([]);
+    expect(yield* Ref.get(applied)).toEqual([]);
   }),
 );

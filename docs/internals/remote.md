@@ -198,6 +198,13 @@ it asks for is recorded; otherwise anyone could add a machine that a task may th
   the delete would bring the task back.
 - **A machine left out drops its copy without a deletion record**, which would
   otherwise delete the task everywhere.
+- **A machine with `followSharedScheduledTasks` off stays out of shared-task
+  sync.** `ScheduledTaskService.applyShared` returns `stale` (a literal older
+  clients already decode, so they record no sync error) without writing tasks,
+  deletions, or machine orders; `sharedCopies` returns empty without recording
+  the caller; `SharedTaskPull` skips pulling; and new shared saves on that
+  machine are refused. Clients leave it out of shared-task sync and machine
+  lists. The setting defaults to `true` and is never shared itself.
 - **A client never plans from a list it has not loaded.** An unloaded list
   would read as a machine with no tasks.
 - **Projects travel as references:** No project, or a repository's canonical
