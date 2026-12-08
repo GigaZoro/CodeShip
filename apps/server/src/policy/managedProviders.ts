@@ -85,6 +85,18 @@ const KNOWN_DRIVERS: ReadonlyMap<ProviderDriverKind, KnownDriver> = new Map([
 export const knownDriverLabels = () =>
   Array.from(KNOWN_DRIVERS, ([driver, { label }]) => ({ driver, label }));
 
+/** The built-in driver whose default instance uses `instanceId`, when one exists. */
+export function defaultInstanceDriver(
+  instanceId: ProviderInstanceId,
+): ProviderDriverKind | undefined {
+  for (const [driver, info] of KNOWN_DRIVERS) {
+    if (info.hasDefaultInstance && defaultInstanceIdForDriver(driver) === instanceId) {
+      return driver;
+    }
+  }
+  return undefined;
+}
+
 const PINNED_CONFIG_FIELDS = ["binaryPath", "launchArgs"] as const;
 type PinnedConfigField = (typeof PINNED_CONFIG_FIELDS)[number];
 

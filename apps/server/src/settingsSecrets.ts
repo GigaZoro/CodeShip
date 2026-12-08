@@ -61,6 +61,9 @@ const simlockDeviceHostSecretFields = secretSettingsFields(SimlockDeviceHostConf
 const threadPageSecretFields = secretSettingsFields(ThreadPageSettings);
 const encode = (value: string) => Buffer.from(value, "utf8").toString("base64url");
 
+export const providerEnvironmentSecretName = (instanceId: string, variableName: string): string =>
+  `provider-env-${encode(instanceId)}-${encode(variableName)}`;
+
 export interface SettingsSecret {
   readonly secretName: string;
   readonly kind: "field" | "environment";
@@ -111,7 +114,7 @@ export function mapSettingsSecrets(
       // A secret reference is not itself secret; storage sees the value cleared.
       const reference = typeof variable.value === "string" ? undefined : variable.value;
       const result = map({
-        secretName: `provider-env-${encode(instanceId)}-${encode(variable.name)}`,
+        secretName: providerEnvironmentSecretName(instanceId, variable.name),
         kind: "environment",
         value: typeof variable.value === "string" ? variable.value : "",
         redacted: reference === undefined && variable.valueRedacted === true,

@@ -84,6 +84,15 @@ import {
 } from "./orchestrationV2.ts";
 import { Project, ProjectMutation, ProjectSnapshot } from "./project.ts";
 import {
+  ClaudeOAuthTokenInvalidExpiresAtError,
+  ClaudeOAuthTokenInvalidTokenError,
+  ClaudeOAuthTokenNotClaudeInstanceError,
+  ClaudeOAuthTokenStatusResult,
+  ClaudeOAuthTokenUnknownInstanceError,
+  SetClaudeOAuthTokenRequest,
+  SetClaudeOAuthTokenResult,
+} from "./provider.ts";
+import {
   PullRequestDiffInput,
   PullRequestDiffResult,
   PullRequestOperationError,
@@ -1101,6 +1110,29 @@ class EnvironmentWebhooksHttpApi extends HttpApiGroup.make("webhooks")
   .add(HttpApiEndpoint.get("webhookGet", WEBHOOK_PATH, webhookEndpoint))
   .annotate(HttpApi.RedactedNames, { params: ["token"] }) {}
 
+export class EnvironmentProvidersHttpApi extends HttpApiGroup.make("providers")
+  .add(
+    HttpApiEndpoint.post("setClaudeToken", "/api/providers/claude-token", {
+      headers: OptionalBearerHeaders,
+      payload: SetClaudeOAuthTokenRequest,
+      success: SetClaudeOAuthTokenResult,
+      error: [
+        ClaudeOAuthTokenUnknownInstanceError,
+        ClaudeOAuthTokenNotClaudeInstanceError,
+        ClaudeOAuthTokenInvalidTokenError,
+        ClaudeOAuthTokenInvalidExpiresAtError,
+        ...EnvironmentScopedOperationErrors,
+      ],
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.get("claudeTokenStatus", "/api/providers/claude-token/status", {
+      headers: OptionalBearerHeaders,
+      success: ClaudeOAuthTokenStatusResult,
+      error: EnvironmentScopedOperationErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  ) {}
+
 export class EnvironmentHttpApi extends HttpApi.make("environment")
   .add(EnvironmentMetadataHttpApi)
   .add(EnvironmentAuthHttpApi)
@@ -1108,6 +1140,7 @@ export class EnvironmentHttpApi extends HttpApi.make("environment")
   .add(EnvironmentOrchestrationHttpApi)
   .add(EnvironmentPullRequestsHttpApi)
   .add(EnvironmentProjectsHttpApi)
+  .add(EnvironmentProvidersHttpApi)
   .add(EnvironmentVoiceHttpApi)
   .add(EnvironmentConnectHttpApi)
   .add(EnvironmentWebhooksHttpApi)
