@@ -207,6 +207,18 @@ export function mergeMonitoringFixChats(
   };
 }
 
+export const fixChatEntryKey = (entry: Pick<MonitoringFixChatEntry, "environmentId" | "fixChat">) =>
+  `${entry.environmentId}:${entry.fixChat.threadId}`;
+
+/** Count of non-dismissed fix chats; dismissed rows stop counting for badges, buttons, and verdicts. */
+export function activeFixChatCount(entries: ReadonlyArray<MonitoringFixChatEntry>): number {
+  let count = 0;
+  for (const entry of entries) {
+    if (entry.fixChat.dismissedAt === null) count += 1;
+  }
+  return count;
+}
+
 /** The last answer stays visible when this environment temporarily cannot answer. */
 export function environmentReport<A>(
   { environmentId, label, unready }: MonitoringEnvironment,

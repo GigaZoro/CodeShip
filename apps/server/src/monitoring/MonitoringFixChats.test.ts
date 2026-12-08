@@ -669,4 +669,56 @@ describe("MonitoringFixChats", () => {
       expect(result.fixChats.at(-1)?.threadId).toBe("monitoring-fix:005");
     }),
   );
+
+  it.effect("marks and unmarks a fix chat as dismissed without modifying the chat itself", () =>
+    Effect.gen(function* () {
+      const seen: Seen = {
+        launches: yield* Ref.make<ReadonlyArray<ThreadLaunch.ThreadLaunchInput>>([]),
+        prepared: yield* Ref.make<ReadonlyArray<ThreadLaunch.ThreadLaunchPreparationInput>>([]),
+      };
+      const fixId = ThreadId.make("thread:fix");
+      const shells = new Map<ThreadId, ExistingChat>([
+        [
+          fixId,
+          {
+            id: fixId,
+            projectId: site,
+            latestUserMessageAt: "2026-11-20T10:00:00.000Z",
+            firstMessageId: fixMessageId,
+            status: "idle",
+            settledOverride: "settled",
+            settledAt: DateTime.makeUnsafe("2026-11-20T12:00:00.000Z"),
+          },
+        ],
+      ]);
+
+      yield* Effect.gen(function* () {
+        const service = yield* MonitoringFixChats.MonitoringFixChats;
+        yield* service.start(input);
+
+        const dismissed = yield* service.setDismissed({ threadId: fixId, dismissed: true });
+        expect(dismissed.threadId).toBe(fixId);
+        expect(dismissed.dismissedAt).not.toBeNull();
+        expect((yield* service.list()).fixChats[0]).toMatchObject({
+          threadId: fixId,
+          dismissedAt: dismissed.dismissedAt,
+          status: "settled",
+        });
+
+        const restored = yield* service.setDismissed({ threadId: fixId, dismissed: false });
+        expect(restored).toEqual({ threadId: fixId, dismissedAt: null });
+        expect((yield* service.list()).fixChats[0]).toMatchObject({
+          threadId: fixId,
+          dismissedAt: null,
+          status: "settled",
+        });
+      }).pipe(
+        Effect.provide(
+          layerFor({ existingProjects: [projectRecord(site, "Site")], shells }, seen).pipe(
+            Layer.orDie,
+          ),
+        ),
+      );
+    }),
+  );
 });

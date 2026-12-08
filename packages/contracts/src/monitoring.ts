@@ -559,6 +559,18 @@ export const MonitoringListFixChatsResult = Schema.Struct({
 });
 export type MonitoringListFixChatsResult = typeof MonitoringListFixChatsResult.Type;
 
+export const MonitoringSetFixChatDismissedInput = Schema.Struct({
+  threadId: ThreadId,
+  dismissed: Schema.Boolean,
+});
+export type MonitoringSetFixChatDismissedInput = typeof MonitoringSetFixChatDismissedInput.Type;
+
+export const MonitoringSetFixChatDismissedResult = Schema.Struct({
+  threadId: ThreadId,
+  dismissedAt: Schema.NullOr(IsoDateTime),
+});
+export type MonitoringSetFixChatDismissedResult = typeof MonitoringSetFixChatDismissedResult.Type;
+
 /**
  * Starts a chat that traces one weak point to its root cause and fixes it. The chats are this
  * environment's; the server reads their analyses, so the chat sees what Monitoring saw.

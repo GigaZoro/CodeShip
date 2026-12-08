@@ -211,6 +211,7 @@ export const WS_METHODS = {
   monitoringSubscribeChanges: "monitoring.subscribeChanges",
   monitoringStartFixChat: "monitoring.startFixChat",
   monitoringListFixChats: "monitoring.listFixChats",
+  monitoringSetFixChatDismissed: "monitoring.setFixChatDismissed",
   scheduledTasksReorderPinned: "scheduledTasks.reorderPinned",
   scheduledTasksSetFollowsDefaultModel: "scheduledTasks.setFollowsDefaultModel",
   scheduledTasksDelete: "scheduledTasks.delete",

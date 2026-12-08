@@ -2562,6 +2562,8 @@ export const layerWsRpc = (
             .pipe(Effect.map((answer) => (input.withRevision ? answer : answer.detail))),
         [WS_METHODS.monitoringSubscribeChanges]: (_input) => monitoring.subscribeChanges,
         [WS_METHODS.monitoringListFixChats]: (input) => monitoringFixChats.list(input),
+        [WS_METHODS.monitoringSetFixChatDismissed]: (input) =>
+          monitoringFixChats.setDismissed(input),
         [WS_METHODS.monitoringStartFixChat]: (input) =>
           startup.enqueueCommand(monitoringFixChats.start(input)).pipe(
             // A resumed start is a retry of one already counted.

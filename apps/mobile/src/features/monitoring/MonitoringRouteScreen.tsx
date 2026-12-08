@@ -63,6 +63,7 @@ import {
 import { SettingsScreen } from "../settings/components/SettingsScreen";
 import { SettingsSection } from "../settings/components/SettingsSection";
 import { MonitoringFixChatAction } from "./MonitoringFixChat";
+import { MonitoringFixChatsSection } from "./MonitoringFixChatsSection";
 import { MonitoringKpi } from "./MonitoringKpi";
 import { MonitoringNote } from "./MonitoringNote";
 import { MonitoringTimeBar } from "./MonitoringTimeBar";
@@ -352,6 +353,7 @@ export function MonitoringRouteScreen(props: { readonly workspace?: boolean }) {
             })
           )}
         </SettingsSection>
+        <MonitoringFixChatsSection projectTitleOfKey={projectTitleOfKey} />
         <SettingsSection title={t("Steps")} footer={t("Shell commands by what they were for.")}>
           {phases.length === 0 ? (
             <Text className="p-4 text-foreground-muted">{t("No commands ran.")}</Text>

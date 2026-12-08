@@ -2029,6 +2029,14 @@ export function createServerEnvironmentAtoms<R, E>(
     tag: WS_METHODS.monitoringStartFixChat,
     concurrency: { mode: "singleFlight", key: ({ input }) => input.commandId },
   });
+  const setMonitoringFixChatDismissed = createEnvironmentRpcCommand(runtime, {
+    label: "environment-data:server:monitoring:set-fix-chat-dismissed",
+    tag: WS_METHODS.monitoringSetFixChatDismissed,
+    concurrency: {
+      mode: "singleFlight",
+      key: ({ environmentId, input }) => `${environmentId}:${input.threadId}`,
+    },
+  });
   /** Whether the environment serves fix chats and this client may start them there. */
   const monitoringFixChatsAvailable = Atom.family((environmentId: EnvironmentId | null) =>
     Atom.make(
@@ -2036,6 +2044,14 @@ export function createServerEnvironmentAtoms<R, E>(
         get(configValueAtom(environmentId))?.environment.capabilities.monitoringFixChats === true &&
         get(startMonitoringFixChat.permissionAtom(environmentId)),
     ).pipe(Atom.withLabel(`environment-data:server:monitoring:fix-chats:${environmentId}`)),
+  );
+  /** Whether this client may dismiss or restore fix-chat records on the environment. */
+  const monitoringFixChatDismissAvailable = Atom.family((environmentId: EnvironmentId | null) =>
+    Atom.make(
+      (get) =>
+        get(configValueAtom(environmentId))?.environment.capabilities.monitoringFixChatHistory ===
+          true && get(setMonitoringFixChatDismissed.permissionAtom(environmentId)),
+    ).pipe(Atom.withLabel(`environment-data:server:monitoring:fix-chat-dismiss:${environmentId}`)),
   );
 
   return {
@@ -2046,7 +2062,9 @@ export function createServerEnvironmentAtoms<R, E>(
     monitoringThreadView,
     monitoringListFixChats,
     startMonitoringFixChat,
+    setMonitoringFixChatDismissed,
     monitoringFixChatsAvailable,
+    monitoringFixChatDismissAvailable,
     configValueAtom,
     threadPreferenceCapabilitiesAtom,
     runStorageCleanup: createEnvironmentRpcCommand(runtime, {

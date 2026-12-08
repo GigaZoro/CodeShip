@@ -12,6 +12,8 @@ import {
   type MonitoringFixChatSnapshot,
   type MonitoringListFixChatsInput,
   type MonitoringListFixChatsResult,
+  type MonitoringSetFixChatDismissedInput,
+  type MonitoringSetFixChatDismissedResult,
   type MonitoringThreadSummary,
 } from "@t3tools/contracts/monitoring";
 import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
@@ -65,6 +67,10 @@ export class MonitoringFixChats extends Context.Service<
     readonly list: (
       input?: MonitoringListFixChatsInput,
     ) => Effect.Effect<MonitoringListFixChatsResult, MonitoringError>;
+    /** Marks or unmarks a fix-chat record as "Not a fix"; never modifies the underlying chat. */
+    readonly setDismissed: (
+      input: MonitoringSetFixChatDismissedInput,
+    ) => Effect.Effect<MonitoringSetFixChatDismissedResult, MonitoringError>;
   }
 >()("t3/monitoring/MonitoringFixChats") {}
 
@@ -545,7 +551,27 @@ const make = Effect.gen(function* () {
     },
   );
 
-  return MonitoringFixChats.of({ start, list });
+  const setDismissed: MonitoringFixChats["Service"]["setDismissed"] = Effect.fn(
+    "MonitoringFixChats.setDismissed",
+  )(function* (input) {
+    const dismissedAt = input.dismissed ? DateTime.formatIso(yield* DateTime.now) : null;
+    yield* sql`
+      UPDATE monitoring_fix_chats
+      SET dismissed_at = ${dismissedAt}
+      WHERE thread_id = ${input.threadId}
+    `.pipe(
+      Effect.mapError(
+        (cause) =>
+          new MonitoringError({
+            message: "Could not update the fix chat record.",
+            cause,
+          }),
+      ),
+    );
+    return { threadId: input.threadId, dismissedAt };
+  });
+
+  return MonitoringFixChats.of({ start, list, setDismissed });
 });
 
 export const layer = Layer.effect(MonitoringFixChats, make);

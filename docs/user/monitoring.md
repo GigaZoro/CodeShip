@@ -31,7 +31,10 @@ Below the totals, on the web:
   it. The chat runs on the machine and in the project that lost the most time to it, and starts
   the way a new chat there would, in a worktree when the project uses them. The button shows
   only when that machine runs a version that can start these chats and your connection may start
-  chats there.
+  chats there. Expand **Fix chats** below the list to see chats started from this button across
+  devices, with their start date, scope, live status, and an **Open chat** link. Choose **Not a
+  fix** on a row (and **Undo** if needed) to exclude it from counts and verdicts without touching
+  the chat itself.
 - **Chats** sits beside the weak points on a wide window, and below them otherwise. Select a
   column heading to sort the list. **Show more** reaches every chat of the period. Select a chat
   to open its deep dive.

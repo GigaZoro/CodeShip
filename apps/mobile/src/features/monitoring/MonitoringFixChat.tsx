@@ -20,6 +20,7 @@ import { AppText as Text } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
 import { t } from "../../lib/i18n";
 import { uuidv4 } from "../../lib/uuid";
+import { refreshMonitoringFixChats } from "../../state/monitoring";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useOpenScheduledTaskThread } from "../settings/ScheduledTaskRunsRouteScreen";
@@ -97,6 +98,7 @@ export function MonitoringFixChatAction({
       if (result._tag === "Success") {
         const started = { environmentId, threadId: result.value.threadId };
         setStored({ ...state, pending: false, started, failure: null });
+        void refreshMonitoringFixChats();
         open(environmentId, result.value.threadId);
       } else {
         setStored({
@@ -129,18 +131,6 @@ export function MonitoringFixChatAction({
         <Text textRole="footnote" accessibilityRole="alert" className="text-danger-foreground">
           {failure}
         </Text>
-      )}
-      {started === null ? null : (
-        <>
-          <Text textRole="footnote" className="text-foreground-muted">
-            {t("A chat is fixing this weak point.")}
-          </Text>
-          <Button
-            label={t("Open that chat")}
-            tone="text"
-            onPress={() => open(started.environmentId, started.threadId)}
-          />
-        </>
       )}
     </View>
   );

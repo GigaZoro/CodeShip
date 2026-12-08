@@ -2383,7 +2383,6 @@ const catalog: MessageCatalog = {
   "A bearer token variable requires an HTTPS endpoint.":
     "Для змінної токена доступу потрібна адреса HTTPS.",
   "A chat is carrying out your decision.": "Чат виконує ваше рішення.",
-  "A chat is fixing this weak point.": "Чат усуває це слабке місце.",
   "A comment is anchored to the whole change, so switch to All commits to write one.":
     "Коментар прив’язується до всіх змін, тому перемкніться на «Усі коміти», щоб його написати.",
   "A community color theme for your editor.": "Колірна тема від спільноти для вашого редактора.",
@@ -4067,6 +4066,7 @@ const catalog: MessageCatalog = {
   "Chat & diffs": "Чат і зміни",
   "Chat analysis": "Аналіз чату",
   "Chat code block": "Блок коду з чату",
+  "Chat deleted": "Чат видалено",
   "chat width": "ширина чату",
   "Chat width": "Ширина чату",
   "ChatGPT account": "Обліковий запис ChatGPT",
@@ -8319,6 +8319,8 @@ const catalog: MessageCatalog = {
   "Fit width": "За шириною",
   Fix: "Виправити",
   "Fix all": "Виправити все",
+  "Fix chats": "Чати виправлень",
+  "Fix chats ({count})": "Чати виправлень ({count})",
   "Fix checks in a thread": "Виправити перевірки в чаті",
   "Fix contrast of {pair}": "Виправити контраст: {pair}",
   "Fix failing checks": "Виправити перевірки, що не пройдені",
@@ -10941,6 +10943,7 @@ const catalog: MessageCatalog = {
   "No files match “{query}”": "Немає файлів за запитом «{query}»",
   "No finished threads are waiting for you to read them.":
     "Немає завершених чатів, які чекають на ваш перегляд.",
+  "No fix chats started yet.": "Чатів виправлень ще не запускали.",
   "No fonts found.": "Шрифтів не знайдено.",
   "No group": "Без групи",
   'No hosts match "{query}".': "Немає хостів за запитом «{query}».",
@@ -11239,6 +11242,7 @@ const catalog: MessageCatalog = {
   "None reachable": "Жоден не доступний",
   Normal: "Звичайний",
   Not: "Не",
+  "Not a fix": "Не виправлення",
   "Not a git repository": "Не git-репозиторій",
   "Not a Git repository": "Це не репозиторій Git",
   "Not a repo": "Не репозиторій",
@@ -20398,6 +20402,7 @@ const catalog: MessageCatalog = {
   "Waiting on a subagent": "Очікування субагента",
   "Waiting on approvals": "Очікування підтверджень",
   "Waiting on helpers": "Очікування помічників",
+  "Waiting on you": "Очікує на вас",
   "Waiting to sync": "Очікування синхронізації",
   "Waiting to sync with its environment": "Очікування синхронізації із середовищем",
   "Waits for background work": "Очікує фонові завдання",

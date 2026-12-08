@@ -1,17 +1,29 @@
 import {
+  type EnvironmentId,
   type MonitoringCommandPhase,
   type MonitoringFinding,
   type MonitoringFindingCode,
   type MonitoringFindingSeverity,
+  type MonitoringFixChatRecord,
   type MonitoringLaneKind,
   type MonitoringMarkerKind,
   type MonitoringSegmentStatus,
   type MonitoringThreadKind,
+  type ThreadId,
 } from "@t3tools/contracts";
-import { msg, t, type Message } from "@t3tools/shared/i18n";
+import { msg, t, tn, type Message } from "@t3tools/shared/i18n";
+import { formatDuration } from "@t3tools/shared/orchestrationTiming";
 import type * as Cause from "effect/Cause";
 
-import { fixChatFailureReason, type TimeBucketKey } from "./aggregate.ts";
+import {
+  fixChatFailureReason,
+  formatMonitoringTime,
+  NO_MODEL,
+  projectKey,
+  type MonitoringFixChatDisplayStatus,
+  type MonitoringFixChatEntry,
+  type TimeBucketKey,
+} from "./aggregate.ts";
 
 export interface FindingText {
   readonly title: Message;
@@ -286,4 +298,90 @@ export function findingExplanation(finding: Pick<MonitoringFinding, "code" | "de
   return t(FINDING_TEXT[finding.code].explanation, {
     detail: FINDING_DETAIL_INLINE.has(finding.code) ? (finding.detail ?? "") : "",
   });
+}
+
+export const FIX_CHAT_STATUS_LABEL: Readonly<Record<MonitoringFixChatDisplayStatus, Message>> = {
+  running: msg("Running"),
+  waiting_on_you: msg("Waiting on you"),
+  settled: msg("Settled"),
+  deleted: msg("Chat deleted"),
+  unknown: msg("Unknown"),
+};
+
+export interface MonitoringFixChatRow {
+  readonly key: string;
+  readonly environmentId: EnvironmentId;
+  readonly environmentLabel: string;
+  readonly threadId: ThreadId;
+  readonly code: MonitoringFindingCode;
+  readonly startedAt: string;
+  readonly startDate: string;
+  readonly weakPointTitle: string;
+  readonly scopeSummary: string | null;
+  readonly liveStatus: MonitoringFixChatDisplayStatus;
+  readonly statusLabel: string;
+  readonly canOpen: boolean;
+  readonly dismissed: boolean;
+  readonly fixChat: MonitoringFixChatRecord;
+}
+
+const DAY_MS = 86_400_000;
+
+/**
+ * Formats one persisted fix chat for the web and mobile Fix chats section. Keeps every string
+ * derived from live shell status, recorded scope, and display-only snapshot.
+ */
+export function monitoringFixChatRow(
+  entry: MonitoringFixChatEntry,
+  projectTitleOfKey: (key: string) => string,
+  options: { readonly hour12?: boolean } = {},
+): MonitoringFixChatRow {
+  const { fixChat, environmentId, environmentLabel, liveStatus } = entry;
+  const parts: string[] = [];
+  if (fixChat.snapshot !== null) {
+    parts.push(tn(fixChat.snapshot.hitChats, "{count} chat", "{count} chats"));
+    if (fixChat.snapshot.wastedMs > 0) {
+      parts.push(t("{duration} lost", { duration: formatDuration(fixChat.snapshot.wastedMs) }));
+    }
+  }
+  if (fixChat.scope !== null) {
+    if ("view" in fixChat.scope) {
+      const { view } = fixChat.scope;
+      const spanMs = Date.parse(view.until) - Date.parse(view.since);
+      if (Number.isFinite(spanMs) && spanMs > 0) {
+        const days = Math.max(1, Math.round(spanMs / DAY_MS));
+        parts.push(tn(days, "{count} day", "{count} days"));
+      }
+      if (view.projectId !== undefined) {
+        parts.push(projectTitleOfKey(projectKey(environmentId, view.projectId)));
+      }
+      if (view.kind !== undefined) {
+        parts.push(t(KIND_LABEL[view.kind]));
+      }
+      if (view.model !== undefined) {
+        parts.push(view.model === NO_MODEL ? t("No model") : view.model);
+      }
+    } else if (fixChat.snapshot === null && fixChat.scope.threadIds.length > 0) {
+      parts.push(tn(fixChat.scope.threadIds.length, "{count} chat", "{count} chats"));
+    }
+  } else if (fixChat.projectId !== null) {
+    parts.push(projectTitleOfKey(projectKey(environmentId, fixChat.projectId)));
+  }
+
+  return {
+    key: `${environmentId}:${fixChat.threadId}`,
+    environmentId,
+    environmentLabel,
+    threadId: fixChat.threadId,
+    code: fixChat.code,
+    startedAt: fixChat.startedAt,
+    startDate: formatMonitoringTime(fixChat.startedAt, options.hour12),
+    weakPointTitle: t(FINDING_TEXT[fixChat.code].title),
+    scopeSummary: parts.length > 0 ? parts.join(", ") : null,
+    liveStatus,
+    statusLabel: t(FIX_CHAT_STATUS_LABEL[liveStatus]),
+    canOpen: liveStatus !== "deleted",
+    dismissed: fixChat.dismissedAt !== null,
+    fixChat,
+  };
 }

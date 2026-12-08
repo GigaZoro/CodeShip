@@ -3,6 +3,7 @@ import { useNavigate, useRouter } from "@tanstack/react-router";
 import type {
   EnvironmentId,
   MonitoringFindingCode,
+  MonitoringListFixChatsInput,
   MonitoringOverviewInput,
   MonitoringThreadDetail,
   ThreadId,
@@ -65,6 +66,50 @@ export function useMonitoringChats(request: MonitoringChatsRequest) {
 }
 
 export const refreshMonitoring = monitoring.refresh;
+export const refreshMonitoringFixChats = monitoring.refreshFixChats;
+
+export function useMonitoringFixChats(input: MonitoringListFixChatsInput = {}) {
+  return useAtomValue(monitoring.fixChatsAtom(JSON.stringify(input)));
+}
+
+export function useMonitoringFixChatDismiss(environmentId: EnvironmentId) {
+  const available = useAtomValue(
+    serverEnvironment.monitoringFixChatDismissAvailable(environmentId),
+  );
+  const run = useAtomCommand(serverEnvironment.setMonitoringFixChatDismissed, {
+    label: "monitoring set fix chat dismissed",
+    reportFailure: false,
+  });
+  const [pendingIds, setPendingIds] = useState<ReadonlySet<ThreadId>>(() => new Set());
+  const [error, setError] = useState<string | null>(null);
+
+  const toggle = async (threadId: ThreadId, dismissed: boolean) => {
+    if (!available || pendingIds.has(threadId)) return;
+    setError(null);
+    setPendingIds((current) => new Set(current).add(threadId));
+    try {
+      const result = await run({ environmentId, input: { threadId, dismissed } });
+      if (result._tag === "Success") {
+        await monitoring.refreshFixChats();
+      } else if (!isAtomCommandInterrupted(result)) {
+        setError(formatEnvironmentQueryError(result.cause));
+      }
+    } finally {
+      setPendingIds((current) => {
+        const next = new Set(current);
+        next.delete(threadId);
+        return next;
+      });
+    }
+  };
+
+  return {
+    available,
+    error,
+    isPending: (threadId: ThreadId) => pendingIds.has(threadId),
+    toggle,
+  };
+}
 
 export function useMonitoringRefresh(key: string | null = null) {
   const registry = useContext(RegistryContext);
@@ -194,6 +239,7 @@ export function useMonitoringFixChat(
       if (result._tag === "Success") {
         const chat = { environmentId: request.environmentId, threadId: result.value.threadId };
         setStored({ ...state, pending: false, started: chat, failure: null });
+        void monitoring.refreshFixChats();
         void navigate({ to: "/$environmentId/$threadId", params: chat }).catch((error) => {
           console.error("Could not open the monitoring fix chat", error);
         });

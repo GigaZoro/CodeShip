@@ -111,7 +111,11 @@ export const CLAUDE_PROVIDER = {
 const decodeServerConfig = Schema.decodeUnknownSync(ServerConfig);
 const makeServerConfig = (
   providers: ReadonlyArray<unknown>,
-  capabilities: { readonly issues?: boolean; readonly monitoringPages?: boolean } = {},
+  capabilities: {
+    readonly issues?: boolean;
+    readonly monitoringPages?: boolean;
+    readonly monitoringFixChatHistory?: boolean;
+  } = {},
 ): ServerConfig => ({
   ...decodeServerConfig({
     environment: {
@@ -647,6 +651,7 @@ export function installFakeEnvironment(
     ...makeServerConfig(options?.providers ?? [CODEX_PROVIDER], {
       issues: fixtures.some((thread) => (thread.issues?.length ?? 0) > 0),
       monitoringPages: options?.monitoring === true,
+      monitoringFixChatHistory: options?.monitoring === true,
     }),
     keybindings: options?.keybindings ?? DEFAULT_RESOLVED_KEYBINDINGS,
   };

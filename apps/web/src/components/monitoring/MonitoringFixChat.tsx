@@ -1,9 +1,8 @@
-import { Link } from "@tanstack/react-router";
 import { FINDING_TEXT } from "@t3tools/client-runtime/monitoring-text";
 import { WrenchIcon } from "lucide-react";
 
 import type { MonitoringFixChat } from "../../state/monitoring";
-import { Button, InlineButton } from "../ui/button";
+import { Button } from "../ui/button";
 import { t } from "~/i18n";
 
 /** Starts a chat that traces a weak point to its root cause and fixes it. */
@@ -29,37 +28,12 @@ export function MonitoringFixChatButton({ fixChat }: { readonly fixChat: Monitor
   );
 }
 
-/** Why the last start failed, or a link to the chat if opening it fails. */
+/** Why the last start failed. Started fix chats appear in the persistent Fix chats section. */
 export function MonitoringFixChatStatus({ fixChat }: { readonly fixChat: MonitoringFixChat }) {
+  if (fixChat.failure === null) return null;
   return (
-    <>
-      {fixChat.failure === null ? null : (
-        <p role="alert" className="text-xs text-destructive-foreground">
-          {fixChat.failure}
-        </p>
-      )}
-      {fixChat.started === null ? null : (
-        <p
-          role="status"
-          className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground"
-        >
-          {t("A chat is fixing this weak point.")}
-          <InlineButton
-            tone="muted"
-            render={
-              <Link
-                to="/$environmentId/$threadId"
-                params={{
-                  environmentId: fixChat.started.environmentId,
-                  threadId: fixChat.started.threadId,
-                }}
-              />
-            }
-          >
-            {t("Open that chat")}
-          </InlineButton>
-        </p>
-      )}
-    </>
+    <p role="alert" className="text-xs text-destructive-foreground">
+      {fixChat.failure}
+    </p>
   );
 }

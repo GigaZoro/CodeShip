@@ -68,6 +68,7 @@ import {
   RetryButton,
 } from "./MonitoringChatList";
 import { MonitoringFindingRanking } from "./MonitoringFindings";
+import { MonitoringFixChatsSection } from "./MonitoringFixChatsSection";
 import {
   CollapsibleMonitoringSection,
   MonitoringAnalysisNotes,
@@ -459,6 +460,7 @@ function MonitoringOverview({
                   activeCode={filters.finding}
                   onSelect={(finding) => onFiltersChange({ ...filters, finding })}
                 />
+                <MonitoringFixChatsSection projectTitleOfKey={projectTitleOfKey} />
               </MonitoringSection>
 
               <MonitoringSection

@@ -102,7 +102,7 @@ function FindingRankRow({
           </div>
         ) : null}
       </div>
-      {fixChat.failure !== null || fixChat.started !== null ? (
+      {fixChat.failure !== null ? (
         <div className="flex flex-col gap-1 px-3 pb-2.5">
           <MonitoringFixChatStatus fixChat={fixChat} />
         </div>

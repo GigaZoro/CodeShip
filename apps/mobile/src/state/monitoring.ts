@@ -1,5 +1,10 @@
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
-import type { MonitoringOverviewInput } from "@t3tools/contracts";
+import type {
+  EnvironmentId,
+  MonitoringListFixChatsInput,
+  MonitoringOverviewInput,
+  ThreadId,
+} from "@t3tools/contracts";
 import {
   presentMonitoringChats,
   presentMonitoringOverview,
@@ -11,7 +16,7 @@ import {
   executeMonitoringQuery,
   monitoringRefreshTimedOut,
 } from "@t3tools/client-runtime/monitoring/atoms";
-import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { isAtomCommandInterrupted } from "@t3tools/client-runtime/state/runtime";
 import { useContext, useState } from "react";
 
 import { environmentCatalog } from "../connection/catalog";
@@ -19,6 +24,7 @@ import { appAtomRegistry } from "./atom-registry";
 import { environmentPresentations } from "./presentation";
 import { formatEnvironmentQueryError } from "./query";
 import { serverEnvironment } from "./server";
+import { useAtomCommand } from "./use-atom-command";
 
 const monitoring = createMonitoringAtoms({
   label: "mobile-monitoring",
@@ -49,6 +55,50 @@ export function useMonitoringChats(request: MonitoringChatsRequest) {
 }
 
 export const refreshMonitoring = monitoring.refresh;
+export const refreshMonitoringFixChats = monitoring.refreshFixChats;
+
+export function useMonitoringFixChats(input: MonitoringListFixChatsInput = {}) {
+  return useAtomValue(monitoring.fixChatsAtom(JSON.stringify(input)));
+}
+
+export function useMonitoringFixChatDismiss(environmentId: EnvironmentId) {
+  const available = useAtomValue(
+    serverEnvironment.monitoringFixChatDismissAvailable(environmentId),
+  );
+  const run = useAtomCommand(serverEnvironment.setMonitoringFixChatDismissed, {
+    label: "monitoring set fix chat dismissed",
+    reportFailure: false,
+  });
+  const [pendingIds, setPendingIds] = useState<ReadonlySet<ThreadId>>(() => new Set());
+  const [error, setError] = useState<string | null>(null);
+
+  const toggle = async (threadId: ThreadId, dismissed: boolean) => {
+    if (!available || pendingIds.has(threadId)) return;
+    setError(null);
+    setPendingIds((current) => new Set(current).add(threadId));
+    try {
+      const result = await run({ environmentId, input: { threadId, dismissed } });
+      if (result._tag === "Success") {
+        await monitoring.refreshFixChats();
+      } else if (!isAtomCommandInterrupted(result)) {
+        setError(formatEnvironmentQueryError(result.cause));
+      }
+    } finally {
+      setPendingIds((current) => {
+        const next = new Set(current);
+        next.delete(threadId);
+        return next;
+      });
+    }
+  };
+
+  return {
+    available,
+    error,
+    isPending: (threadId: ThreadId) => pendingIds.has(threadId),
+    toggle,
+  };
+}
 
 export function useMonitoringRefresh() {
   const registry = useContext(RegistryContext);
