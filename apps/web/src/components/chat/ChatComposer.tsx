@@ -1030,7 +1030,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       activeThread?.runtime?.providerInstanceId ?? activeThreadModelSelection?.instanceId,
   });
   const freshAuto =
-    routeKind === "draft" && multipleModelSelections === null ? quotaAwareAutoSelection : null;
+    lockedProvider === null && multipleModelSelections === null ? quotaAwareAutoSelection : null;
   const noProviderAvailable = freshAuto
     ? !supportsQuotaAwareAuto
     : selectedProviderEntry === undefined && multipleModelSelections === null;

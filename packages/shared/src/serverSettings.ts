@@ -169,8 +169,13 @@ type RunnableAccount = Pick<
   "instanceId" | "enabled" | "installed" | "status" | "auth" | "availability"
 >;
 
+const isPayPerUseAccountSnapshot = (account: {
+  readonly billingKind?: ServerProvider["billingKind"] | undefined;
+}): boolean => account.billingKind === "payPerUse";
+
 type AutoModeAccount = RunnableAccount & {
   readonly driver: ProviderDriverKind;
+  readonly billingKind?: ServerProvider["billingKind"] | undefined;
   readonly models: ReadonlyArray<
     SelectableModelOption & {
       readonly capabilities?: ModelCapabilities | null | undefined;
@@ -431,7 +436,10 @@ interface AutoModeInput {
 export function autoModePick(input: AutoModeInput): ModelSelection {
   const first = input.accounts.find(
     (account) =>
-      isAccountEnabledIn(account, input.settings, input.projectId) && account.models.length > 0,
+      !isPayPerUseAccountSnapshot(account) &&
+      !isPayPerUseConfig(input.settings.providerInstances[account.instanceId]?.config) &&
+      isAccountEnabledIn(account, input.settings, input.projectId) &&
+      account.models.length > 0,
   );
   return {
     instanceId: first?.instanceId ?? ProviderInstanceId.make("auto"),
@@ -487,13 +495,23 @@ export function resolveInheritedDefaultModelSelection(input: {
       if (target.environment?.capabilities.quotaAwareAuto === true) return selection;
       continue;
     }
-    const driver = source.providers.find(
+    const sourceProvider = source.providers.find(
       (provider) => provider.instanceId === selection.instanceId,
-    )?.driver;
-    if (driver === undefined) continue;
+    );
+    if (sourceProvider === undefined) continue;
+    const driver = sourceProvider.driver;
+    const sourceIsPayPerUse =
+      isPayPerUseAccountSnapshot(sourceProvider) ||
+      isPayPerUseConfig(source.settings.providerInstances[selection.instanceId]?.config);
     const runnable = target.providers.flatMap((provider) => {
+      const targetIsPayPerUse =
+        isPayPerUseAccountSnapshot(provider) ||
+        isPayPerUseConfig(target.settings.providerInstances[provider.instanceId]?.config);
       const ready =
-        provider.driver === driver && canAccountRun(provider, target.settings, input.projectId);
+        provider.driver === driver &&
+        (!targetIsPayPerUse ||
+          (sourceIsPayPerUse && provider.instanceId === selection.instanceId)) &&
+        canAccountRun(provider, target.settings, input.projectId);
       const model = ready ? resolveSelectableModel(driver, selection.model, provider.models) : null;
       return model === null ? [] : [{ instanceId: provider.instanceId, model }];
     });

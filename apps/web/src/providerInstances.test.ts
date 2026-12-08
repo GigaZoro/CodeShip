@@ -26,12 +26,14 @@ function provider(input: {
   displayName?: string;
   accentColor?: string;
   status?: ServerProvider["status"];
+  billingKind?: ServerProvider["billingKind"];
   models?: ServerProvider["models"];
   supportsTextGeneration?: boolean;
 }): ServerProvider {
   return {
     instanceId: ProviderInstanceId.make(input.instanceId),
     driver: input.provider,
+    ...(input.billingKind ? { billingKind: input.billingKind } : {}),
     ...(input.supportsTextGeneration === undefined
       ? {}
       : { supportsTextGeneration: input.supportsTextGeneration }),
@@ -429,6 +431,33 @@ describe("resolveSelectableProviderInstance", () => {
     expect(resolveSelectableProviderInstance(providers, disabled)).toBeUndefined();
     expect(resolveSelectableProviderInstance(providers, unavailable)).toBeUndefined();
     expect(resolveSelectableProviderInstance(providers, unknown)).toBeUndefined();
+  });
+
+  it("skips pay-per-use accounts on automatic fallback while allowing explicit selection", () => {
+    const paid = ProviderInstanceId.make("claude_api");
+    const plan = ProviderInstanceId.make("claude_plan");
+    const disabled = ProviderInstanceId.make("codex");
+    const providers = [
+      provider({
+        provider: ProviderDriverKind.make("codex"),
+        instanceId: disabled,
+        enabled: false,
+      }),
+      provider({
+        provider: ProviderDriverKind.make("claudeAgent"),
+        instanceId: paid,
+        billingKind: "payPerUse",
+      }),
+      provider({
+        provider: ProviderDriverKind.make("claudeAgent"),
+        instanceId: plan,
+      }),
+    ];
+
+    expect(resolveSelectableProviderInstance(providers, undefined)).toBe(plan);
+    expect(resolveSelectableProviderInstance(providers, disabled)).toBe(plan);
+    expect(resolveSelectableProviderInstance(providers, paid)).toBe(paid);
+    expect(resolveSelectableProviderInstance([providers[1]!], undefined)).toBeUndefined();
   });
 });
 

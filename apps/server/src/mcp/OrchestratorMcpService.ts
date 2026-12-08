@@ -5066,6 +5066,7 @@ const make = Effect.gen(function* () {
                       settings.providerInstanceFailoverOrder,
                       providers.filter(
                         (candidate) =>
+                          !isPayPerUseAccount(candidate) &&
                           candidate.instanceId !== inherited.instanceId &&
                           candidate.driver === inheritedProvider.driver &&
                           isProviderInstanceBackgroundAllowed(settings, candidate.instanceId) &&

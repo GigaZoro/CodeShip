@@ -250,6 +250,30 @@ describe("resolveInheritedDefaultModelSelection", () => {
       ]),
     ).toBeNull();
   });
+
+  it("never inherits another machine's plan default onto a pay-per-use account", () => {
+    const paid = provider("claude_api", { billingKind: "payPerUse" });
+    const plan = provider("claude_plan");
+    expect(
+      resolve([
+        [mac, machine(opus, [provider("claudeAgent")])],
+        [pc, machine(null, [paid])],
+      ]),
+    ).toBeNull();
+    expect(
+      resolve([
+        [mac, machine(opus, [provider("claudeAgent")])],
+        [pc, machine(null, [paid, plan])],
+      ]),
+    ).toEqual({ ...opus, instanceId: plan.instanceId });
+    const explicitPaid = { instanceId: paid.instanceId, model: opus.model };
+    expect(
+      resolve([
+        [mac, machine(explicitPaid, [paid])],
+        [pc, machine(null, [paid])],
+      ]),
+    ).toEqual(explicitPaid);
+  });
 });
 
 describe("serverSettings helpers", () => {
@@ -1173,6 +1197,42 @@ describe("Auto mode", () => {
     expect(pick).toEqual({ instanceId: "auto", model: "auto", quotaAwareAuto: true });
     expect(isAutoModePickSelected(pick)).toBe(true);
     expect(isAutoModePickSelected({ instanceId: pick.instanceId, model: pick.model })).toBe(false);
+
+    const paidBySnapshot = {
+      ...account("claude_paid_snap", ["claude-opus-5-5"]),
+      billingKind: "payPerUse" as const,
+    };
+    const paidByConfig = account("claude_paid_cfg", ["claude-opus-5-5"]);
+    const paidSettings = {
+      ...settings,
+      providerInstances: {
+        ...settings.providerInstances,
+        [paidBySnapshot.instanceId]: { driver: claude, enabled: true },
+        [paidByConfig.instanceId]: {
+          driver: claude,
+          enabled: true,
+          config: { billingKind: "payPerUse" },
+        },
+      },
+    };
+    expect(
+      autoModePick({
+        settings: paidSettings,
+        accounts: [paidBySnapshot, paidByConfig, account("claude_main", ["claude-opus-5-5"])],
+        projectId: null,
+      }),
+    ).toEqual({
+      instanceId: "claude_main",
+      model: "claude-opus-5-5",
+      quotaAwareAuto: true,
+    });
+    expect(
+      autoModePick({
+        settings: paidSettings,
+        accounts: [paidBySnapshot, paidByConfig],
+        projectId: null,
+      }),
+    ).toEqual({ instanceId: "auto", model: "auto", quotaAwareAuto: true });
   });
 
   it("turns Auto on only before the thread has run", () => {

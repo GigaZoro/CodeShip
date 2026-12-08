@@ -1165,17 +1165,17 @@ function normalizeModelSelection(
   if (!model) {
     return null;
   }
-  // Drafts saved before Auto chose providers itself (`autoAccount`) now run as Auto.
-  const routing =
-    candidate?.quotaAwareAuto === true || candidate?.autoAccount === true
-      ? { quotaAwareAuto: true }
-      : {};
+  // Drafts saved before Auto chose providers itself (`autoAccount`) now run as Auto without
+  // provider-specific placeholder options that would narrow quota-aware routing to one driver.
+  if (candidate?.quotaAwareAuto === true || candidate?.autoAccount === true) {
+    return {
+      ...createModelSelection(instanceId, model),
+      quotaAwareAuto: true,
+    } as NormalizedModelSelection;
+  }
   if (Array.isArray(candidate?.options)) {
     const selections = coerceProviderOptionSelections(candidate.options);
-    return {
-      ...createModelSelection(instanceId, model, selections),
-      ...routing,
-    } as NormalizedModelSelection;
+    return createModelSelection(instanceId, model, selections) as NormalizedModelSelection;
   }
   const kindForLegacyOptions = normalizeProviderDriverKind(instanceId);
   const modelOptions = kindForLegacyOptions
@@ -1186,10 +1186,7 @@ function normalizeModelSelection(
       )
     : null;
   const options = kindForLegacyOptions ? modelOptions?.[kindForLegacyOptions] : undefined;
-  return {
-    ...createModelSelection(instanceId, model, options),
-    ...routing,
-  } as NormalizedModelSelection;
+  return createModelSelection(instanceId, model, options) as NormalizedModelSelection;
 }
 
 type NormalizedModelSelection = Omit<ModelSelection, "instanceId"> & {

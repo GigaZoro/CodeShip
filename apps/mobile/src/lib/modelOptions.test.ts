@@ -724,6 +724,62 @@ describe("mobile model options", () => {
         modelOptions: [unavailable],
       }),
     ).toBeNull();
+
+    const paidOption = {
+      selection: { instanceId: ProviderInstanceId.make("claude_api"), model: "claude-opus" },
+      isDefault: true,
+      isPayPerUse: true,
+    } as ModelOption;
+    expect(
+      resolveNewTaskModelSelection({
+        draftSelection: null,
+        projectDefaultSelection: null,
+        stickySelection: null,
+        modelOptions: [paidOption, providerDefault],
+      }),
+    ).toBe(providerDefault.selection);
+    expect(
+      resolveNewTaskModelSelection({
+        draftSelection: null,
+        projectDefaultSelection: null,
+        stickySelection: null,
+        modelOptions: [paidOption],
+      }),
+    ).toBeNull();
+    expect(
+      resolveNewTaskModelSelection({
+        draftSelection: paidOption.selection,
+        projectDefaultSelection: null,
+        stickySelection: null,
+        modelOptions: [paidOption, providerDefault],
+      }),
+    ).toBe(paidOption.selection);
+
+    const paidConfig = {
+      providers: [
+        {
+          instanceId: ProviderInstanceId.make("claude_api"),
+          driver: "claudeAgent",
+          billingKind: "payPerUse",
+          enabled: true,
+          installed: true,
+          status: "ready",
+          auth: { status: "authenticated" },
+          models: [
+            {
+              slug: "claude-opus",
+              name: "Claude Opus",
+              isDefault: true,
+              isCustom: false,
+              capabilities: null,
+            },
+          ],
+        },
+      ],
+    } as unknown as ServerConfig;
+    const builtPaid = buildModelOptions(paidConfig, null, undefined, null);
+    expect(builtPaid).toHaveLength(1);
+    expect(builtPaid[0]?.isPayPerUse).toBe(true);
   });
 
   describe("project-aware enablement", () => {

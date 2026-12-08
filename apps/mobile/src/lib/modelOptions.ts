@@ -22,6 +22,7 @@ import {
   buildExplicitProviderOptionSelectionsFromDescriptors,
   getProviderOptionDescriptors,
 } from "@t3tools/shared/model";
+import { isPayPerUseAccount } from "@t3tools/shared/usageLimits";
 import { resolveModelShortName } from "@t3tools/client-runtime/provider-clients";
 import { resolveProvidersForCwd } from "@t3tools/client-runtime/providerSkills";
 import { t } from "./i18n";
@@ -43,6 +44,7 @@ export type ModelOption = {
   };
   readonly isDefault: boolean;
   readonly isLegacy: boolean;
+  readonly isPayPerUse?: boolean;
   readonly isUnavailable?: boolean;
   readonly isHidden?: boolean;
   readonly canHide?: boolean;
@@ -294,8 +296,10 @@ export function resolveNewTaskModelSelection(input: {
     input.draftSelection ??
     input.projectDefaultSelection ??
     input.stickySelection ??
-    input.modelOptions.find((option) => option.isDefault && !option.isUnavailable)?.selection ??
-    input.modelOptions.find((option) => !option.isUnavailable)?.selection ??
+    input.modelOptions.find(
+      (option) => option.isDefault && !option.isUnavailable && !option.isPayPerUse,
+    )?.selection ??
+    input.modelOptions.find((option) => !option.isUnavailable && !option.isPayPerUse)?.selection ??
     null
   );
 }
@@ -425,6 +429,7 @@ export function buildModelOptions(
         canHide: !model.isCustom,
         isDefault: model.isDefault === true,
         isLegacy: model.isLegacy === true,
+        ...(isPayPerUseAccount(provider) ? { isPayPerUse: true } : {}),
         ...(provider.status === "error" || provider.status === "warning"
           ? { isUnavailable: true }
           : {}),

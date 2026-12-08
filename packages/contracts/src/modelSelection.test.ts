@@ -22,15 +22,20 @@ it.effect(
         instanceId: ProviderInstanceId.make("custom_account"),
         model: "custom-model",
       };
+      const options = [{ id: "effort", value: "xhigh" }];
       const quotaAware = { ...concrete, quotaAwareAuto: true };
 
       assert.deepStrictEqual(
-        yield* decodeModelSelection({ ...concrete, autoAccount: true }),
-        concrete,
+        yield* decodeModelSelection({ ...concrete, options, autoAccount: true }),
+        { ...concrete, options },
       );
       assert.deepStrictEqual(
-        yield* decodeModelPick({ ...concrete, autoAccount: true }),
+        yield* decodeModelPick({ ...concrete, options, autoAccount: true }),
         quotaAware,
+      );
+      assert.deepStrictEqual(
+        yield* decodeModelPick({ ...concrete, options, quotaAwareAuto: true }),
+        { ...quotaAware, options },
       );
       assert.deepStrictEqual(yield* decodeModelPick({ ...concrete, autoAccount: false }), concrete);
       const encoded = yield* encodeModelSelection(yield* decodeModelSelection(quotaAware));

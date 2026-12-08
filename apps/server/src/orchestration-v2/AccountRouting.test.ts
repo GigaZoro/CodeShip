@@ -305,7 +305,7 @@ describe("pay-per-use account priority", () => {
                   Layer.mock(ProviderRegistry.ProviderRegistry)({
                     getProviders: Effect.succeed(providers),
                     refreshUsageIfStale: () => Effect.succeed(providers),
-                    autoWorkspaceModels: undefined,
+                    autoWorkspaceModels: ({ provider }) => Effect.succeed(provider.models),
                   }),
                   Layer.mock(ProjectionStore.ProjectionStoreV2)({
                     getUsageLimitedProviderInstances: () => Effect.succeed(new Map()),

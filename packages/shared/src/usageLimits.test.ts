@@ -102,7 +102,7 @@ describe("new thread model fallback", () => {
     now,
   };
   it.each(["available", "exhausted"] as const)(
-    "uses cross-provider fallback only after API credit is %s",
+    "never uses pay-per-use as failover for a limited plan default when API credit is %s, while keeping an explicit pay-per-use default until exhausted",
     (balanceState) => {
       const claudePlan = {
         ...limited,
@@ -131,28 +131,39 @@ describe("new thread model fallback", () => {
           spendSource: "metered",
         },
       });
+      const explicitApiSelection = { instanceId: api.instanceId, model: fallback.model };
       for (const failoverLimitedThreads of [false, true]) {
+        const settings = {
+          ...DEFAULT_SERVER_SETTINGS,
+          failoverLimitedThreads,
+          providerInstances: Object.fromEntries(
+            [claudePlan, api, codexFallback].map((entry) => [
+              entry.instanceId,
+              { driver: entry.driver, enabled: true, config: {} },
+            ]),
+          ),
+        };
+        // A limited plan default falls back to the cross-provider plan fallback rather than counting
+        // a pay-per-use account as a same-driver failover target.
         expect(
           resolveNewThreadModelSelection({
             ...defaults,
             defaultSelection: fallback,
             fallbackSelection: selection,
-            settings: {
-              ...DEFAULT_SERVER_SETTINGS,
-              failoverLimitedThreads,
-              providerInstances: Object.fromEntries(
-                [claudePlan, api, codexFallback].map((entry) => [
-                  entry.instanceId,
-                  { driver: entry.driver, enabled: true, config: {} },
-                ]),
-              ),
-            },
+            settings,
             providers: [claudePlan, api, codexFallback],
           }).selection,
-        ).toEqual(
-          // A named plan account moves only through account switching.
-          balanceState === "available" && failoverLimitedThreads ? fallback : selection,
-        );
+        ).toEqual(selection);
+        // An explicit pay-per-use default stays while API credit is available and falls back once exhausted.
+        expect(
+          resolveNewThreadModelSelection({
+            ...defaults,
+            defaultSelection: explicitApiSelection,
+            fallbackSelection: selection,
+            settings,
+            providers: [claudePlan, api, codexFallback],
+          }).selection,
+        ).toEqual(balanceState === "available" ? explicitApiSelection : selection);
       }
     },
   );

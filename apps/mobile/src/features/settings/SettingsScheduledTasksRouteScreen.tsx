@@ -1807,7 +1807,7 @@ function TaskForm({
             label={t("Model")}
             borderTop
             value={
-              taskModel?.quotaAwareAuto && config?.environment.capabilities.quotaAwareAuto
+              shownModel?.quotaAwareAuto && config?.environment.capabilities.quotaAwareAuto
                 ? t("Auto")
                 : modelLabel === undefined
                   ? modelOptions.length

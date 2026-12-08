@@ -146,6 +146,21 @@ describe("resolveProjectSettings", () => {
     },
   );
 
+  it("keeps a project Auto default even when its placeholder model is hidden", () => {
+    const codex = ProviderInstanceId.make("codex");
+    const autoDefault = { ...createModelSelection(codex, "gpt-5.6-sol"), quotaAwareAuto: true };
+    const settings = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+      defaultModelSelection: createModelSelection(codex, "gpt-6.1-sol"),
+      providerModelPreferences: { [codex]: { hiddenModels: ["gpt-5.6-sol"], modelOrder: [] } },
+      projectSettingsOverrides: {
+        [projectId]: { defaultModelSelection: autoDefault },
+      },
+    });
+    const resolved = resolveProjectSettings(settings, projectId);
+    expect(resolved.settings.defaultModelSelection).toEqual(autoDefault);
+    expect(resolved.sources.defaultModelSelection).toBe("project");
+  });
+
   it("moves text generation off an instance the project turned off", () => {
     const codex = ProviderInstanceId.make("codex");
     const settings = {

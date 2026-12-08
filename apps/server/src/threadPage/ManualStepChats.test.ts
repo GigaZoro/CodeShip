@@ -223,6 +223,32 @@ describe("ManualStepChats", () => {
     }),
   );
 
+  it.effect("never falls back to a pay-per-use account when no default model is configured", () =>
+    Effect.gen(function* () {
+      const paid = ProviderInstanceId.make("claude_api");
+      const paidProvider = provider(paid, { billingKind: "payPerUse" });
+      const { launches } = yield* start([paidProvider, provider(signedIn)], {
+        settings: {
+          providerInstances: {
+            [paid]: { driver: claude, config: { billingKind: "payPerUse" } },
+            [signedIn]: { driver: claude },
+          },
+        },
+      });
+      expect(launches[0]?.modelSelection).toEqual({ instanceId: signedIn, model: "large" });
+
+      const paidOnly = yield* start([paidProvider], {
+        settings: {
+          providerInstances: {
+            [paid]: { driver: claude, config: { billingKind: "payPerUse" } },
+          },
+        },
+      });
+      expect(paidOnly.result._tag).toBe("Failure");
+      expect(paidOnly.launches).toHaveLength(0);
+    }),
+  );
+
   it.effect.each([
     ["is turned off", { enabled: false }, provider(signedOut)],
     ["is signed out", {}, provider(signedOut, { auth: { status: "unauthenticated" } })],

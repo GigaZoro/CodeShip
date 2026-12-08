@@ -190,7 +190,11 @@ function resolveProjectOverrides(
     // Clients resolve a hidden model to the catalog's first visible one, so a
     // hidden project default would silently pick a model nobody chose.
     // Custom models stay visible even when listed as hidden, as in the clients.
-    if (key === "defaultModelSelection" && value !== null) {
+    if (
+      key === "defaultModelSelection" &&
+      value !== null &&
+      (value as ModelSelection).quotaAwareAuto !== true
+    ) {
       const { instanceId, model } = value as ModelSelection;
       const config = settings.providerInstances[instanceId]?.config as
         | { customModels?: unknown }

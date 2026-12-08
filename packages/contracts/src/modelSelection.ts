@@ -54,8 +54,11 @@ const modelSelectionSchema = (legacyAuto: "pinned" | "auto") =>
             instanceId: instanceIdSource,
             model: raw.model,
           };
-          if (raw.options !== undefined && raw.options !== null) base.options = raw.options;
-          if (legacyAuto === "auto" && raw.autoAccount === true) base.quotaAwareAuto = true;
+          const migratedLegacyAuto =
+            legacyAuto === "auto" && raw.autoAccount === true && raw.quotaAwareAuto !== true;
+          if (!migratedLegacyAuto && raw.options !== undefined && raw.options !== null)
+            base.options = raw.options;
+          if (migratedLegacyAuto) base.quotaAwareAuto = true;
           else if (raw.quotaAwareAuto !== undefined) base.quotaAwareAuto = raw.quotaAwareAuto;
           if (raw.quotaAwareAuto === true && raw.quotaBinding !== undefined)
             base.quotaBinding = raw.quotaBinding;

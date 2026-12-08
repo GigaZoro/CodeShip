@@ -12,6 +12,7 @@ import {
   type ServerSettings,
   type ServerProviderState,
 } from "@t3tools/contracts";
+import { isPayPerUseAccount } from "@t3tools/shared/usageLimits";
 import {
   normalizeProviderAccentColor,
   resolveProviderInstanceDisplayName,
@@ -267,7 +268,11 @@ export function resolveSelectableProviderInstanceEntry(
       return requested;
     }
   }
-  return entries.find(isProviderInstanceHealthy) ?? entries.find(isProviderInstancePickerReady);
+  const automaticEntries = entries.filter((entry) => !isPayPerUseAccount(entry.snapshot));
+  return (
+    automaticEntries.find(isProviderInstanceHealthy) ??
+    automaticEntries.find(isProviderInstancePickerReady)
+  );
 }
 
 export function resolveSelectableProviderInstance(

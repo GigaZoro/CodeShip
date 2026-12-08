@@ -10,7 +10,7 @@ import type { ServerProvider } from "@t3tools/contracts/server";
 import type { ServerSettings as ServerSettingsValue } from "@t3tools/contracts/settings";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { canAccountRun } from "@t3tools/shared/serverSettings";
-import { resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";
+import { isPayPerUseAccount, resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -81,13 +81,14 @@ function runnableSelection(
   return canAccountRun(own, settings, projectId) ? selection : null;
 }
 
-/** The first account that can run a turn, on its default model. */
+/** The first non-pay-per-use account that can run a turn, on its default model. */
 function firstRunnableSelection(
   providers: Providers,
   settings: ServerSettingsValue,
   projectId: ProjectId,
 ): ModelSelection | null {
   for (const provider of providers) {
+    if (isPayPerUseAccount(provider)) continue;
     const model =
       provider.models.find((candidate) => candidate.isDefault)?.slug ?? provider.models[0]?.slug;
     if (model !== undefined && canAccountRun(provider, settings, projectId)) {

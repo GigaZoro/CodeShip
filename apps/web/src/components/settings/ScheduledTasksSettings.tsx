@@ -2637,7 +2637,10 @@ function ScheduledTaskEditorForm({
                     }
                   : {})}
               />
-              {!draft.threadId && activeSelection && activeEntry ? (
+              {!draft.threadId &&
+              activeSelection &&
+              activeEntry &&
+              !isAutoModePickSelected(activeSelection) ? (
                 <TraitsPicker
                   provider={activeEntry.driverKind}
                   models={activeEntry.models}

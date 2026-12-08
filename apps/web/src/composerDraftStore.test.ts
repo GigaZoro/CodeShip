@@ -1753,7 +1753,11 @@ describe("composerDraftStore modelSelection", () => {
   ] as const)("releases %s pick on the account the thread runs it", (_label, intent) => {
     const store = useComposerDraftStore.getState();
     const plain = createModelSelection(CODEX_INSTANCE, "gpt-5.5");
-    store.setModelSelection(threadRef, { ...plain, [intent]: true }, { explicit: true });
+    store.setModelSelection(
+      threadRef,
+      { ...plain, options: [{ id: "reasoningEffort", value: "high" }], [intent]: true },
+      { explicit: true },
+    );
     const pick = { ...plain, quotaAwareAuto: true };
     expect(
       draftFor(threadId, TEST_ENVIRONMENT_ID)?.modelSelectionByProvider[CODEX_INSTANCE],

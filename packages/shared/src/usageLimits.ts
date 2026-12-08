@@ -576,9 +576,10 @@ export function resolveNewThreadModelSelection(input: {
     (entry.driver === "claudeAgent"
       ? accountUsageTier(entry, input.now, model) !== null
       : !exhaustedUsageWindow(entry, input.now, model));
-  // As account switching does, an account takes the thread only when it lists the model.
+  // As account switching does, an account takes the thread only when it lists the model and is not pay-per-use.
   const anyAccountUsable = (driver: ServerProvider["driver"], model: string) =>
     input.providers.some((entry) => {
+      if (isPayPerUseAccount(entry)) return false;
       const listed =
         entry.driver === driver ? resolveSelectableModel(driver, model, entry.models) : null;
       return listed !== null && usable(entry, listed);
