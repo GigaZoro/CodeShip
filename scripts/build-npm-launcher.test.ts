@@ -950,7 +950,7 @@ if (process.env.T3CODE_VERIFY_INSTALL === "1" && process.argv[2] === "--version"
 const provider = require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(provider)}], { stdio: "inherit" });
 process.on("SIGTERM", () => setTimeout(() => { console.log(${JSON.stringify(stuck)}); process.exit(0); }, 30_000));
 setInterval(() => {}, 1 << 30);
-console.log(process.pid, provider.pid);
+process.stdout.write(\`\${process.pid} \${provider.pid}\\n\`);
 `,
         );
         yield* fs.chmod(path.join(versionDir, "t3"), 0o755);

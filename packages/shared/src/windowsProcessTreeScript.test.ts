@@ -409,9 +409,13 @@ describe.runIf(isWindowsHost)("a Windows process tree", () => {
       process.execPath,
       [
         "-e",
-        "console.log(require('child_process').spawn(process.execPath, ['-e', 'setTimeout(Object, 600000)'], { stdio: 'ignore' }).pid); setTimeout(Object, 600000)",
+        "process.stdout.write(`${require('child_process').spawn(process.execPath, ['-e', 'setTimeout(Object, 600000)'], { stdio: 'ignore' }).pid}\\n`); setTimeout(Object, 600000)",
       ],
-      { stdio: ["ignore", "pipe", "ignore"], windowsHide: true },
+      {
+        env: { ...process.env, FORCE_COLOR: "1" },
+        stdio: ["ignore", "pipe", "ignore"],
+        windowsHide: true,
+      },
     );
     let report: string;
     try {
@@ -424,6 +428,7 @@ describe.runIf(isWindowsHost)("a Windows process tree", () => {
         root.once("error", reject);
         root.once("exit", () => reject(new Error(`The root exited first, printing ${printed}`)));
       });
+      assert.match(child, /^\d+$/, `expected numeric child pid, got ${JSON.stringify(child)}`);
       report = runPowerShell(
         `$root = Get-Process -Id ${root.pid}; $child = Get-Process -Id ${child}`,
         "try {",

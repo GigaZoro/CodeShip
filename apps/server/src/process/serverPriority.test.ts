@@ -16,11 +16,12 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "win32")("raiseAboveChil
       yield* raiseAboveChildren();
       const child = NodeChildProcess.spawnSync(
         process.execPath,
-        ["-p", "require('node:os').getPriority()"],
-        { encoding: "utf8" },
+        ["-e", "process.stdout.write(String(require('node:os').getPriority()))"],
+        { encoding: "utf8", env: { ...process.env, FORCE_COLOR: "1" } },
       );
       const server = NodeOS.getPriority();
       expect(server).toBe(NodeOS.constants.priority.PRIORITY_ABOVE_NORMAL);
+      expect(child.stdout.trim()).toMatch(/^-?\d+$/);
       expect(Number(child.stdout.trim())).toBeGreaterThan(server);
     }).pipe(Effect.scoped),
   );
