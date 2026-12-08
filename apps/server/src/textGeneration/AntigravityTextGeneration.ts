@@ -300,7 +300,10 @@ export const makeAntigravityTextGeneration = Effect.fn("makeAntigravityTextGener
               mapError: (cause) =>
                 new TextGenerationError({
                   operation,
-                  detail: "Could not select the Antigravity model for text generation.",
+                  detail:
+                    cause._tag === "AcpCatalogUnavailableError"
+                      ? cause.message
+                      : "Could not select the Antigravity model for text generation.",
                   ...(isNonRetryableAntigravityCause(cause) ? { retryable: false } : {}),
                   cause,
                 }),

@@ -62,6 +62,7 @@ const makeFixture = Effect.fn("makeAntigravityTextGenerationFixture")(function* 
     readonly startupSkills?: boolean;
     readonly initialModel?: string;
     readonly rejectThinkingUpdate?: boolean;
+    readonly emptyCatalog?: boolean;
   } = {},
 ) {
   const fs = yield* FileSystem.FileSystem;
@@ -169,6 +170,7 @@ const makeFixture = Effect.fn("makeAntigravityTextGenerationFixture")(function* 
             return {};
           }),
         getConfigOptions: Effect.sync(() => {
+          if (options.emptyCatalog) return [];
           const config: Array<AcpSchema.SessionConfigOption> = [
             {
               id: "model",
@@ -679,6 +681,20 @@ it.layer(NodeServices.layer)("AntigravityTextGeneration", (it) => {
       expect(fixture.state.prompts).toEqual([]);
       expect(yield* fixture.fs.readFileString(`${fixture.sessionBase}.db`)).toBe("helper session");
       expect(fixture.state.closed).toEqual(fixture.state.workspaces);
+    }),
+  );
+
+  it.effect("keeps empty model catalog failures retryable", () =>
+    Effect.gen(function* () {
+      const fixture = yield* makeFixture({ emptyCatalog: true });
+      const error = yield* fixture.textGeneration
+        .generateThreadTitle(fixture.titleInput)
+        .pipe(Effect.flip);
+      expect(error._tag).toBe("TextGenerationError");
+      expect(error.retryable).not.toBe(false);
+      expect(error.detail).toContain("model catalog");
+      expect(fixture.state.prompts).toEqual([]);
+      yield* fixture.assertCleaned;
     }),
   );
 

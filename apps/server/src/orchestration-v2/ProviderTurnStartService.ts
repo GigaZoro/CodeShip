@@ -503,6 +503,9 @@ interface StartWait extends AwakeWait {
 const isAfterWakeTimeout = (cause: object) =>
   Predicate.isTagged(cause, "ClaudeMcpRegistrationTimeoutError");
 
+const isAcpCatalogUnavailableError = (cause: object) =>
+  Predicate.isTagged(cause, "AcpCatalogUnavailableError");
+
 /**
  * The agent never got the message, so a sleep, stall, lost connection or timeout (provider
  * deadlines expire meanwhile) retries it, and so does an unexplained failure right after a wake,
@@ -521,6 +524,7 @@ function unstartedTurnFailure(
       (wait?.afterWake === true && (!explained || causedBy(error, isAfterWakeTimeout))) ||
       isProviderStartStepTimeoutError(error) ||
       causedBy(error, isClaudeSettingsTimeout) ||
+      causedBy(error, isAcpCatalogUnavailableError) ||
       [shown?.message, providerFailureDiagnostic(error)].some(
         (text) => providerErrorClass(text) === "transport_error",
       ));
@@ -2889,6 +2893,7 @@ export const layer: Layer.Layer<
                 (cause) =>
                   PROMPT_REFUSAL_TAGS.some((tag) => Predicate.isTagged(cause, tag)) ||
                   Predicate.isTagged(cause, "AcpModelSelectionError") ||
+                  Predicate.isTagged(cause, "AcpCatalogUnavailableError") ||
                   Predicate.isTagged(cause, "CursorModelUnavailableError") ||
                   (Predicate.isTagged(cause, "ProviderSetupError") &&
                     "instanceId" in cause &&

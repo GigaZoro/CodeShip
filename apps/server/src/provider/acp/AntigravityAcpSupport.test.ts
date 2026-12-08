@@ -335,6 +335,36 @@ describe("applyAntigravityAcpModelSelection", () => {
       expect(selections).toEqual(["model=gemini-3.8-flash-low (unlisted)"]);
     }),
   );
+
+  it.effect.each([
+    {
+      label: "empty configOptions",
+      options: [] as ReadonlyArray<EffectAcpSchema.SessionConfigOption>,
+    },
+    {
+      label: "model option with zero choices",
+      options: [
+        { ...modelConfig, currentValue: "", options: [] },
+      ] as ReadonlyArray<EffectAcpSchema.SessionConfigOption>,
+    },
+  ])(
+    "reports AcpCatalogUnavailableError instead of invalidParams when session has $label",
+    ({ options }) =>
+      Effect.gen(function* () {
+        const { runtime, selections } = makeModelRuntime(options);
+        const error = yield* applyAntigravityAcpModelSelection({
+          runtime,
+          model: "gemini-4-neon",
+          mapError: (cause) => cause,
+        }).pipe(Effect.flip);
+
+        expect(error).toMatchObject({
+          _tag: "AcpCatalogUnavailableError",
+          model: "gemini-4-neon",
+        });
+        expect(selections).toEqual([]);
+      }),
+  );
 });
 
 const imageAttachment = {

@@ -292,16 +292,27 @@ const shouldRetainMissingProviderModels = (provider: ServerProvider): boolean =>
     return false;
   }
 
-  // Antigravity's local health check does not authenticate or discover models.
+  // Antigravity's local health check does not authenticate or discover models, and an empty
+  // authenticated catalog is degraded (never an authoritative wipe).
   const isPendingAntigravityAuthentication =
     isAntigravity && provider.status === "warning" && provider.auth.status === "unknown";
+  const isEmptyAntigravityCatalog =
+    isAntigravity &&
+    provider.installed &&
+    (provider.status === "warning" ||
+      (provider.status === "ready" && provider.models.length === 0));
   const isPendingInitialProbe =
     provider.enabled && !provider.installed && provider.status === "warning";
   // A cold OpenCode server can finish its probe as a warning before it lists any models.
   const isIncompleteInstalledProbe =
     provider.installed &&
     (provider.status === "error" || ((isCodex || isOpenCode) && provider.status === "warning"));
-  return isPendingAntigravityAuthentication || isPendingInitialProbe || isIncompleteInstalledProbe;
+  return (
+    isPendingAntigravityAuthentication ||
+    isEmptyAntigravityCatalog ||
+    isPendingInitialProbe ||
+    isIncompleteInstalledProbe
+  );
 };
 
 const shouldRetainMissingOpenCodeMetadata = (provider: ServerProvider): boolean =>
@@ -423,9 +434,13 @@ const retainsReadyCatalog = (
   nextProvider.auth.status !== "unauthenticated" &&
   models.length > 0 &&
   (previousProvider.status === "ready" ||
-    // Usage and metadata updates republish the same check.
+    // Usage and metadata updates republish the same check; an authenticated Antigravity
+    // degraded-catalog warning stays retained across local health checks that never fetch models.
     (previousProvider.modelsRetained === true &&
-      previousProvider.checkedAt === nextProvider.checkedAt));
+      (previousProvider.checkedAt === nextProvider.checkedAt ||
+        (nextProvider.driver === ProviderDriverKind.make("antigravity") &&
+          status === "warning" &&
+          nextProvider.auth.status === "authenticated"))));
 
 export const mergeProviderSnapshot = (
   previousProvider: ServerProvider | undefined,

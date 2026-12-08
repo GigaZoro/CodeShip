@@ -86,7 +86,10 @@ import { threadFolderKeyOf } from "@t3tools/contracts/threadFolders";
 import type { ProjectThreadAwarenessV2Input } from "@t3tools/shared/agentAwareness";
 import { provenTaskResultReadsSql } from "./taskResultReadEvidence.ts";
 import { applyThreadPullRequestLinkUpdate } from "../sourceControl/threadPullRequests.ts";
-import { MODEL_NOT_SUPPORTED_FAILURE_CODE } from "@t3tools/provider-core/server/failure";
+import {
+  ACP_CATALOG_UNAVAILABLE_FAILURE_DETAIL,
+  MODEL_NOT_SUPPORTED_FAILURE_CODE,
+} from "@t3tools/provider-core/server/failure";
 import { nodePayloadSql, stripNodePayloadColumns } from "./NodePayloadColumns.ts";
 import { TURN_ITEM_PAYLOAD_REMOVE_PATHS, turnItemPayloadSql } from "./TurnItemPayloadColumns.ts";
 import { projectTurnItemForWire } from "./WireProjection.ts";
@@ -6403,6 +6406,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               julianday(silent.reset_at),
               julianday(silent.refused_at, '+5 hours')
             ) > julianday(${nowIso})
+              AND (
+                silent.code IS NOT ${MODEL_NOT_SUPPORTED_FAILURE_CODE}
+                OR NULLIF(silent.model_scope, '') IS NOT NULL
+              )
           `
           : sql.literal("");
         const rows = yield* sql<{
@@ -6427,11 +6434,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               ) > julianday(${nowIso})
             UNION ALL
             -- A model this account's login cannot run holds that model like a model-scoped limit
-            -- with no reset: the account's own model list still offers it.
+            -- with no reset: the account's own model list still offers it. Unscoped rows are
+            -- ignored so a missing modelScope never locks out the entire account for 5 hours.
             SELECT refused.thread_id, refused.run_id, refused.node_id, ${sql.literal(turnItemPayloadSql("refused"))} AS payload_json
             FROM orchestration_v2_projection_turn_items refused
             WHERE refused.type = 'error' AND refused.status = 'failed'
               AND json_extract(refused.payload_json, '$.failure.code') = ${MODEL_NOT_SUPPORTED_FAILURE_CODE}
+              AND NULLIF(json_extract(refused.payload_json, '$.failure.modelScope'), '') IS NOT NULL
               AND julianday(refused.updated_at, '+5 hours') > julianday(${nowIso})
             UNION ALL
             -- A turn the provider holds until the reset; the first status term matches the
@@ -6581,11 +6590,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           readonly run_payload_json: string;
           readonly failure_class: OrchestrationV2ProviderFailure["class"];
           readonly failure_code: string | null;
+          readonly failure_detail: string | null;
           readonly last_work_at: string | null;
         }>`
           SELECT t.thread_id, r.payload_json AS run_payload_json,
             json_extract(item.payload_json, '$.failure.class') AS failure_class,
             json_extract(item.payload_json, '$.failure.code') AS failure_code,
+            json_extract(item.payload_json, '$.failure.detail') AS failure_detail,
             -- By run alone: the thread's index would walk every earlier run of one that did nothing.
             (
               SELECT work.updated_at FROM orchestration_v2_projection_turn_items work
@@ -6657,10 +6668,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           candidates.push({
             threadId: ThreadId.make(row.thread_id),
             run: yield* decodeRunPayload(row.run_payload_json),
-            overloaded: isProviderOverloadFailure({
-              class: row.failure_class,
-              code: row.failure_code,
-            }),
+            overloaded:
+              isProviderOverloadFailure({
+                class: row.failure_class,
+                code: row.failure_code,
+              }) || row.failure_detail === ACP_CATALOG_UNAVAILABLE_FAILURE_DETAIL,
             lastWorkAt: row.last_work_at === null ? null : DateTime.makeUnsafe(row.last_work_at),
             undelivered: isUndeliveredFailure({ code: row.failure_code }),
           });

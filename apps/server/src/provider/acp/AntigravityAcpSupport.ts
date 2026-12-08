@@ -30,6 +30,7 @@ import {
   type AcpRuntimePolicy,
 } from "@t3tools/provider-acp/server/clientPolicy";
 import type { AcpSessionModeState } from "@t3tools/provider-acp/server/runtimeModel";
+import { AcpCatalogUnavailableError } from "@t3tools/provider-core/server/failure";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { T3_MCP_TOOL_NAMES } from "@t3tools/shared/t3McpToolPresentation";
 import packageJson from "../../../package.json" with { type: "json" };
@@ -322,9 +323,21 @@ export const applyAntigravityAcpModelSelection = Effect.fn("applyAntigravityAcpM
     >;
     readonly model: string | null | undefined;
     readonly defaultModel?: string | undefined;
-    readonly mapError: (cause: EffectAcpErrors.AcpError) => E;
+    readonly mapError: (cause: EffectAcpErrors.AcpError | AcpCatalogUnavailableError) => E;
   }): Effect.fn.Return<string | undefined, E> {
     const configOptions = yield* input.runtime.getConfigOptions;
+    const options = antigravityModelOptions(configOptions);
+    if (options.length === 0) {
+      const requestedModel =
+        input.model && input.model !== ANTIGRAVITY_DEFAULT_MODEL ? input.model : undefined;
+      return yield* Effect.fail(
+        input.mapError(
+          new AcpCatalogUnavailableError(
+            requestedModel === undefined ? {} : { model: requestedModel },
+          ),
+        ),
+      );
+    }
     const modelConfig = configOptions.find((option) => option.id === "model");
     const current = modelConfig?.type === "select" ? modelConfig.currentValue : undefined;
     const resolved = resolveAntigravityModel({
@@ -334,7 +347,6 @@ export const applyAntigravityAcpModelSelection = Effect.fn("applyAntigravityAcpM
     });
     const explicit = Boolean(input.model) && input.model !== ANTIGRAVITY_DEFAULT_MODEL;
     if (resolved === undefined || (!explicit && resolved === current)) return current;
-    const options = antigravityModelOptions(configOptions);
     const legacyFamily = options.some((option) => option.value === resolved)
       ? undefined
       : legacyAntigravityFamily(configOptions, resolved);

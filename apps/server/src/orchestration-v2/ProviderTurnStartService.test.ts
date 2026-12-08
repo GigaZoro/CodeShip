@@ -5739,6 +5739,8 @@ effectIt.effect.each([
   { step: "open", known: true, tag: "CursorModelUnavailableError" },
   { step: "load", known: true, tag: "CursorModelUnavailableError" },
   { step: "open", known: true, tag: "ProviderOptionSelectionError" },
+  { step: "open", known: true, tag: "AcpCatalogUnavailableError" },
+  { step: "load", known: true, tag: "AcpCatalogUnavailableError" },
   { step: "open", known: false, tag: undefined },
 ])(
   "records a native $step initialization refusal only when the provider identifies it ($tag)",
@@ -5796,6 +5798,44 @@ effectIt.effect("leaves the run starting when a session-open failure will be ret
     expect(harness.writeIfRunCurrent).not.toHaveBeenCalled();
     expect(harness.projection().runs.at(-1)?.status).toBe("starting");
   }),
+);
+
+effectIt.effect(
+  "retries pinned AcpCatalogUnavailableError starts and settles them as retryable transport prompt_not_sent",
+  () =>
+    Effect.gen(function* () {
+      const catalogError = {
+        _tag: "AcpCatalogUnavailableError",
+        model: "gemini-4-neon",
+        message:
+          'The provider did not return its model catalog to verify "gemini-4-neon". This is usually a transient backend or connectivity issue; retry shortly.',
+      };
+      const retryingHarness = makeLocalCommandHarness({
+        text: "Continue",
+        openFailure: catalogError,
+      });
+      const retryError = yield* retryingHarness.startWithRetry.pipe(Effect.flip);
+      expect(retryError._tag).toBe("ProviderTurnStartError");
+      expect(retryingHarness.writeIfRunCurrent).not.toHaveBeenCalled();
+      expect(retryingHarness.projection().runs.at(-1)?.status).toBe("starting");
+
+      const finalHarness = makeLocalCommandHarness({
+        text: "Continue",
+        openFailure: catalogError,
+      });
+      yield* finalHarness.start;
+      expect(finalHarness.settledRuns).toEqual(["failed"]);
+      const errorItem = finalHarness.projection().turnItems.find((item) => item.type === "error");
+      expect(errorItem).toMatchObject({
+        type: "error",
+        failure: {
+          class: "transport_error",
+          code: ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
+          retryable: true,
+          detail: "AcpCatalogUnavailableError",
+        },
+      });
+    }),
 );
 
 effectIt.effect(

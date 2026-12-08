@@ -119,6 +119,12 @@ export interface ProviderInstance {
   /** A private catalog from a session opened in this cwd, used only for quota-aware admission. */
   readonly autoCatalogForCwd?: ProviderInstance["snapshotForCwd"];
   readonly refreshModels?: () => Effect.Effect<void, ProviderDriverError>;
+  /**
+   * Hostnames (TCP port 443) this instance's control plane depends on. Network recovery probes
+   * these instead of generic hosts before retrying a failed run on this instance, unless an
+   * HTTPS proxy overrides targets.
+   */
+  readonly reachabilityProbeHosts?: ReadonlyArray<string>;
   readonly invalidateCaches?: Effect.Effect<void>;
   /** Moves a long-lived service onto a newly updated binary before its version is read back. */
   readonly afterUpdate?: Effect.Effect<void, ProviderDriverError>;

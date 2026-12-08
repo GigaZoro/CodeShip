@@ -18,6 +18,7 @@ import * as DueHint from "../scheduling/DueHint.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { CONTINUE_PROMPT } from "./RestartContinuation.ts";
@@ -49,6 +50,7 @@ const PROBE_HOSTS = ["api.anthropic.com", "chatgpt.com"];
 /** Where a probe connects: the HTTPS proxy when one is set, since providers go through it. */
 export function probeTargets(
   env: Readonly<Record<string, string | undefined>>,
+  hosts: ReadonlyArray<string> = PROBE_HOSTS,
 ): ReadonlyArray<{ readonly host: string; readonly port: number }> {
   const proxy = env.HTTPS_PROXY ?? env.https_proxy ?? env.ALL_PROXY ?? env.all_proxy;
   if (proxy !== undefined && URL.canParse(proxy)) {
@@ -59,20 +61,26 @@ export function probeTargets(
       ];
     }
   }
-  return PROBE_HOSTS.map((host) => ({ host, port: 443 }));
+  return (hosts.length > 0 ? hosts : PROBE_HOSTS).map((host) => ({ host, port: 443 }));
 }
 
-const canReachProviders = Effect.forEach(
-  probeTargets(process.env),
-  ({ host, port }) => canOpenTcp(host, port),
-  { concurrency: "unbounded" },
-).pipe(Effect.map((reached) => reached.some(Boolean)));
+const canReachTargets = (hosts?: ReadonlyArray<string>) =>
+  Effect.forEach(probeTargets(process.env, hosts), ({ host, port }) => canOpenTcp(host, port), {
+    concurrency: "unbounded",
+  }).pipe(Effect.map((reached) => reached.some(Boolean)));
 
 /** Whether the internet answers now. Tests replace it. */
 export class NetworkProbe extends Context.Reference<Effect.Effect<boolean>>(
   "t3/orchestration-v2/NetworkProbe",
-  { defaultValue: () => canReachProviders },
+  { defaultValue: () => canReachTargets() },
 ) {}
+
+/** Whether a driver's declared control-plane hosts answer now. Tests replace it. */
+export class DriverNetworkProbe extends Context.Reference<
+  (hosts: ReadonlyArray<string>) => Effect.Effect<boolean>
+>("t3/orchestration-v2/DriverNetworkProbe", {
+  defaultValue: () => (hosts) => canReachTargets(hosts),
+}) {}
 
 // Counted in probes, not wall time: a wait that spans a sleep still gets this many probes awake.
 const MAX_OFFLINE_RECHECKS = 10;
@@ -172,14 +180,19 @@ export function networkRecoveryPlan(
   if (candidate.undelivered) {
     // The agent never saw the message, so run the same run again. A retry
     // reuses the run, so the run cannot carry the count the way a resume's message does.
-    const delayMs = RESUME_DELAYS_MS[runRetries];
+    const delays = candidate.overloaded ? OVERLOAD_RESUME_DELAYS_MS : RESUME_DELAYS_MS;
+    const delayMs = delays[runRetries];
     if (delayMs === undefined) return null;
+    const jitterMs = candidate.overloaded
+      ? Math.floor(delayMs * OVERLOAD_JITTER * hashUnit(run.id))
+      : 0;
+    const prefix = candidate.overloaded ? "overload-retry-run" : "network-retry-run";
     return {
-      dueAtMs: failedAtMs + delayMs,
+      dueAtMs: failedAtMs + delayMs + jitterMs,
       command: {
         type: "prepared-run.retry",
         automatic: true,
-        commandId: CommandId.make(`network-retry-run:${runRetries + 1}:${run.id}`),
+        commandId: CommandId.make(`${prefix}:${runRetries + 1}:${run.id}`),
         threadId: candidate.threadId,
         runId: run.id,
       },
@@ -225,7 +238,9 @@ const makeSweep = Effect.gen(function* () {
   const launches = yield* ThreadLaunch.ThreadLaunchService;
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   const settings = yield* ServerSettings.ServerSettingsService;
+  const instances = yield* Effect.serviceOption(ProviderInstanceRegistry.ProviderInstanceRegistry);
   const isOnline = yield* NetworkProbe;
+  const probeDriver = yield* DriverNetworkProbe;
   const due = DueHint.make();
   // Resumes the orchestrator refused: the thread moved on, so it stays refused.
   const refused = new Set<string>();
@@ -263,10 +278,12 @@ const makeSweep = Effect.gen(function* () {
         since: DateTime.makeUnsafe(nowMs - MAX_NETWORK_FAILURE_AGE_MS),
       })
       .pipe(NodeSqliteClient.inBackground))
-      .flatMap(
-        (candidate) =>
-          networkRecoveryPlan(candidate, nowMs, runRetries.get(candidate.run.id) ?? 0) ?? [],
-      )
+      .flatMap((candidate) => {
+        const plan = networkRecoveryPlan(candidate, nowMs, runRetries.get(candidate.run.id) ?? 0);
+        return plan === null
+          ? []
+          : [{ ...plan, providerInstanceId: candidate.run.providerInstanceId }];
+      })
       .filter((plan) => !refused.has(plan.command.commandId));
     const ready = plans.filter((plan) => plan.dueAtMs <= nowMs);
     let wakeAtMs = Math.min(
@@ -274,41 +291,71 @@ const makeSweep = Effect.gen(function* () {
       ...plans.filter((plan) => plan.dueAtMs > nowMs).map((plan) => plan.dueAtMs),
     );
     if (ready.length > 0) {
-      if (yield* isOnline) {
-        for (const plan of ready) {
-          const { command } = plan;
-          const dispatch =
-            command.type === "prepared-run.retry"
-              ? Effect.scoped(
-                  Effect.gen(function* () {
-                    if (!(yield* UpdateDrain.tryAdmitStart)) return;
-                    yield* launches.retryPreparation(command);
-                    runRetries.set(command.runId, (runRetries.get(command.runId) ?? 0) + 1);
-                  }),
-                )
-              : threads.dispatch(command);
-          yield* dispatch.pipe(
-            // The thread moved on since this tick read it: a person resumed it, or another run started.
-            Effect.catchTags({
-              OrchestratorCommandPreviouslyRejectedError: () =>
-                Effect.sync(() => refused.add(plan.command.commandId)),
-              OrchestratorDispatchError: () =>
-                Effect.sync(() => refused.add(plan.command.commandId)),
-              // Not refused for good: the thread is a candidate again once its snooze ends.
-              OrchestratorContinuationSnoozedError: () => Effect.void,
-            }),
-            Effect.catchCause((cause) =>
-              Effect.logWarning("orchestration-v2.network-recovery.dispatch-failed", {
-                threadId: plan.command.threadId,
-                cause,
-              }),
-            ),
-          );
+      let defaultOnline: boolean | undefined;
+      const driverOnline = new Map<string, boolean>();
+      const checkReady = Effect.fnUntraced(function* (
+        providerInstanceId: OrchestrationV2Run["providerInstanceId"],
+      ) {
+        const instance = Option.isSome(instances)
+          ? yield* instances.value.getInstance(providerInstanceId)
+          : undefined;
+        const hosts = instance?.reachabilityProbeHosts;
+        if (hosts !== undefined && hosts.length > 0) {
+          const key = hosts.join("\0");
+          const cached = driverOnline.get(key);
+          if (cached !== undefined) return cached;
+          const reached = yield* probeDriver(hosts);
+          driverOnline.set(key, reached);
+          return reached;
         }
+        if (defaultOnline === undefined) {
+          defaultOnline = yield* isOnline;
+        }
+        return defaultOnline;
+      });
+      let dispatchedAny = false;
+      let anyOffline = false;
+      for (const plan of ready) {
+        if (!(yield* checkReady(plan.providerInstanceId))) {
+          anyOffline = true;
+          continue;
+        }
+        dispatchedAny = true;
+        const { command } = plan;
+        const dispatch =
+          command.type === "prepared-run.retry"
+            ? Effect.scoped(
+                Effect.gen(function* () {
+                  if (!(yield* UpdateDrain.tryAdmitStart)) return;
+                  yield* launches.retryPreparation(command);
+                  runRetries.set(command.runId, (runRetries.get(command.runId) ?? 0) + 1);
+                }),
+              )
+            : threads.dispatch(command);
+        yield* dispatch.pipe(
+          // The thread moved on since this tick read it: a person resumed it, or another run started.
+          Effect.catchTags({
+            OrchestratorCommandPreviouslyRejectedError: () =>
+              Effect.sync(() => refused.add(plan.command.commandId)),
+            OrchestratorDispatchError: () => Effect.sync(() => refused.add(plan.command.commandId)),
+            // Not refused for good: the thread is a candidate again once its snooze ends.
+            OrchestratorContinuationSnoozedError: () => Effect.void,
+          }),
+          Effect.catchCause((cause) =>
+            Effect.logWarning("orchestration-v2.network-recovery.dispatch-failed", {
+              threadId: plan.command.threadId,
+              cause,
+            }),
+          ),
+        );
+      }
+      if (anyOffline) {
+        wakeAtMs = Math.min(wakeAtMs, nowMs + OFFLINE_RECHECK_MS);
+      }
+      if (dispatchedAny && !anyOffline) {
         // The resumed threads stop being candidates; the next tick reads what is left.
         return;
       }
-      wakeAtMs = Math.min(wakeAtMs, nowMs + OFFLINE_RECHECK_MS);
     }
     yield* due.record(readVersion, wakeAtMs, nowMs);
   });

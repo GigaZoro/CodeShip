@@ -15,6 +15,7 @@ import * as TestClock from "effect/testing/TestClock";
 
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as NetworkRecoveryWorker from "./NetworkRecoveryWorker.ts";
 import {
   MAX_NETWORK_FAILURE_AGE_MS,
@@ -248,6 +249,27 @@ describe("networkRecoveryPlan for a run whose agent never received the message",
   it("leaves the run failed after three retries", () => {
     assert.isNull(networkRecoveryPlan(stopped(setupRun, { undelivered: true }), nowMs, 3));
   });
+
+  it("uses overload cadence and jitter for undelivered catalog-unavailable runs", () => {
+    const waits: Array<number> = [];
+    for (let retries = 0; ; retries++) {
+      const retry = networkRecoveryPlan(
+        stopped(setupRun, { undelivered: true, overloaded: true }),
+        nowMs,
+        retries,
+      );
+      if (retry === null) break;
+      assert.equal(retry.command.type, "prepared-run.retry");
+      assert.equal(retry.command.commandId, `overload-retry-run:${retries + 1}:run:s`);
+      waits.push((retry.dueAtMs - nowMs) / 60_000);
+    }
+    const shortest = [2, 5, 10, 20, 40, 60, 60, 60];
+    assert.lengthOf(waits, shortest.length);
+    for (const [index, minutes] of shortest.entries()) {
+      assert.isAtLeast(waits[index]!, minutes);
+      assert.isBelow(waits[index]!, minutes * 1.5);
+    }
+  });
 });
 
 describe("probeTargets", () => {
@@ -255,9 +277,18 @@ describe("probeTargets", () => {
     assert.deepEqual(probeTargets({ HTTPS_PROXY: "http://proxy.corp:3128" }), [
       { host: "proxy.corp", port: 3128 },
     ]);
+    assert.deepEqual(
+      probeTargets({ HTTPS_PROXY: "http://proxy.corp:3128" }, [
+        "daily-cloudcode-pa.googleapis.com",
+      ]),
+      [{ host: "proxy.corp", port: 3128 }],
+    );
     assert.deepEqual(probeTargets({ HTTPS_PROXY: "not a url" }), [
       { host: "api.anthropic.com", port: 443 },
       { host: "chatgpt.com", port: 443 },
+    ]);
+    assert.deepEqual(probeTargets({}, ["daily-cloudcode-pa.googleapis.com"]), [
+      { host: "daily-cloudcode-pa.googleapis.com", port: 443 },
     ]);
   });
 });
@@ -351,4 +382,73 @@ it.effect("retries an undelivered run again a minute after it fails again", () =
       assert.equal(yield* Queue.take(retried), "network-retry-run:2:run:s");
     }).pipe(Effect.provide(layer));
   }),
+);
+
+it.effect(
+  "waits on a driver-specific reachability probe before retrying a catalog-unavailable run",
+  () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(nowMs);
+      const antigravityId = ProviderInstanceId.make("antigravity_personal");
+      const driverOnline = yield* Ref.make(false);
+      const probedHosts = yield* Queue.unbounded<ReadonlyArray<string>>();
+      const retried = yield* Queue.unbounded<string>();
+      const candidate = stopped(
+        {
+          ...failedRun({
+            id: "run:ag-cat",
+            userMessageId: "m:user",
+            ranMs: 0,
+            failedAgoMs: 5 * 60_000,
+          }),
+          providerInstanceId: antigravityId,
+          modelSelection: { instanceId: antigravityId, model: "gemini-4-neon" },
+        },
+        { undelivered: true, overloaded: true },
+      );
+      const layer = NetworkRecoveryWorker.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Scheduler.layer,
+            // Global internet (Anthropic/OpenAI) is up, while Antigravity's control plane is down.
+            Layer.succeed(NetworkRecoveryWorker.NetworkProbe, Effect.succeed(true)),
+            Layer.succeed(NetworkRecoveryWorker.DriverNetworkProbe, (hosts) =>
+              Queue.offer(probedHosts, hosts).pipe(Effect.andThen(Ref.get(driverOnline))),
+            ),
+            Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
+              getInstance: (id) =>
+                Effect.succeed(
+                  id === antigravityId
+                    ? ({
+                        reachabilityProbeHosts: ["daily-cloudcode-pa.googleapis.com"],
+                      } as never)
+                    : undefined,
+                ),
+            }),
+            Layer.mock(ProjectionStore.ProjectionStoreV2)({
+              getNetworkRecoveryCandidates: () =>
+                Queue.size(retried).pipe(Effect.map((count) => (count === 0 ? [candidate] : []))),
+            }),
+            Layer.mock(ThreadManagement.ThreadManagementService)({}),
+            Layer.mock(ThreadLaunch.ThreadLaunchService)({
+              retryPreparation: (input) =>
+                Queue.offer(retried, input.commandId).pipe(Effect.as({} as never)),
+            }),
+            Layer.mock(Orchestrator.OrchestratorV2)({ streamDomainEvents: Stream.never }),
+            Layer.mock(ServerSettings.ServerSettingsService)({
+              getSettings: Effect.succeed({ retryThreadsAfterNetworkErrors: true } as never),
+              streamChanges: Stream.never,
+            }),
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        assert.deepEqual(yield* Queue.take(probedHosts), ["daily-cloudcode-pa.googleapis.com"]);
+        assert.equal(yield* Queue.size(retried), 0);
+        yield* Ref.set(driverOnline, true);
+        yield* TestClock.adjust("30 seconds");
+        assert.deepEqual(yield* Queue.take(probedHosts), ["daily-cloudcode-pa.googleapis.com"]);
+        assert.equal(yield* Queue.take(retried), "overload-retry-run:1:run:ag-cat");
+      }).pipe(Effect.provide(layer));
+    }),
 );

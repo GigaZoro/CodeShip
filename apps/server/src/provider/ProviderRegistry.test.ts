@@ -2728,7 +2728,7 @@ it.layer(
         assert.deepStrictEqual(refreshed(noThinking), noThinking);
       });
 
-      it("clears models after sign-out, disable, uninstall, or an empty successful refresh", () => {
+      it("clears models after sign-out, disable, or uninstall, and retains cached models on an empty catalog", () => {
         const emptyProvider = {
           ...previousProvider,
           checkedAt: "2026-09-02T00:01:00.000Z",
@@ -2740,7 +2740,6 @@ it.layer(
           { ...emptyProvider, status: "disabled", enabled: false },
           { ...emptyProvider, status: "error", enabled: false },
           { ...emptyProvider, status: "error", installed: false, auth: { status: "unknown" } },
-          emptyProvider,
         ] satisfies ReadonlyArray<ServerProvider>;
 
         for (const provider of clearedProviders) {
@@ -2754,6 +2753,49 @@ it.layer(
           });
           assert.deepStrictEqual(afterFailure.models, []);
         }
+
+        const retainedOnEmptyReady = ProviderRegistry.mergeProviderSnapshot(
+          previousProvider,
+          emptyProvider,
+        );
+        assert.deepStrictEqual(retainedOnEmptyReady.models, [...previousProvider.models]);
+      });
+
+      it("retains cached models and modelsRetained across local health checks while degraded", () => {
+        const degraded = {
+          ...previousProvider,
+          status: "warning",
+          checkedAt: "2026-09-02T00:01:00.000Z",
+          message:
+            "Antigravity could not load its model catalog. Using cached models until a refresh succeeds.",
+          models: [],
+        } satisfies ServerProvider;
+
+        const firstDegraded = ProviderRegistry.mergeProviderSnapshot(previousProvider, degraded);
+        assert.deepStrictEqual(firstDegraded.models, [...previousProvider.models]);
+        assert.strictEqual(firstDegraded.modelsRetained, true);
+
+        const secondTick = ProviderRegistry.mergeProviderSnapshot(firstDegraded, {
+          ...degraded,
+          checkedAt: "2026-09-02T00:02:00.000Z",
+        });
+        assert.deepStrictEqual(secondTick.models, [...previousProvider.models]);
+        assert.strictEqual(secondTick.modelsRetained, true);
+
+        const thirdTick = ProviderRegistry.mergeProviderSnapshot(secondTick, {
+          ...degraded,
+          checkedAt: "2026-09-02T00:03:00.000Z",
+        });
+        assert.deepStrictEqual(thirdTick.models, [...previousProvider.models]);
+        assert.strictEqual(thirdTick.modelsRetained, true);
+
+        const recovered = ProviderRegistry.mergeProviderSnapshot(thirdTick, {
+          ...previousProvider,
+          checkedAt: "2026-09-02T00:04:00.000Z",
+          models: [previousProvider.models[0]!],
+        });
+        assert.deepStrictEqual(recovered.models, [previousProvider.models[0]!]);
+        assert.strictEqual(recovered.modelsRetained, undefined);
       });
     });
 

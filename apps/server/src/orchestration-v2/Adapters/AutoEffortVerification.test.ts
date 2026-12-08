@@ -771,4 +771,182 @@ describe("AB#7416 pre-send model and effort verification", () => {
     );
     assert.isFalse(isConfirmedPreSendOptionOrModelRejection(new Error("ECONNRESET mid-stream")));
   });
+
+  it.effect(
+    "splits empty-catalog AcpCatalogUnavailableError from non-empty witness AcpModelSelectionError while preserving late model options",
+    () =>
+      Effect.gen(function* () {
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: process.cwd(),
+        });
+
+        // 1. Empty model select option -> AcpCatalogUnavailableError (SERVFAIL, transport_error + prompt_not_sent)
+        const emptyModelTranscript: Array<TranscriptEntry> = [];
+        const emptyModelId = ProviderInstanceId.make("acp_empty_catalog");
+        const emptyModelAdapter = yield* makeAcpAdapterV2({
+          instanceId: emptyModelId,
+          selfInvocation: yield* resolveSelfInvocation(),
+          flavor: {
+            driver: NEON_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            makeRuntime: () =>
+              Effect.succeed(
+                makeFakeAcpRuntime({
+                  transcript: emptyModelTranscript,
+                  initialOptions: [
+                    {
+                      id: "model",
+                      name: "Model",
+                      category: "model",
+                      type: "select",
+                      currentValue: "",
+                      options: [],
+                    },
+                  ],
+                }),
+              ),
+          },
+        });
+        const emptyModelExit = yield* Effect.exit(
+          emptyModelAdapter.openSession({
+            threadId: ThreadId.make("thread-empty-catalog"),
+            providerSessionId: ProviderSessionId.make("ps-empty-catalog"),
+            modelSelection: {
+              instanceId: emptyModelId,
+              model: "gemini-4-neon",
+              options: [{ id: "thought_level", value: "xhigh" }],
+            },
+            runtimePolicy,
+          }),
+        );
+        if (!Exit.isFailure(emptyModelExit)) {
+          throw new Error("expected empty catalog openSession to fail");
+        }
+        const emptyModelFailure = makeProviderFailure({ cause: emptyModelExit.cause });
+        assert.equal(emptyModelFailure.class, "transport_error");
+        assert.equal(emptyModelFailure.code, "prompt_not_sent");
+        assert.equal(emptyModelFailure.detail, "AcpCatalogUnavailableError");
+        assert.isFalse(isConfirmedPreSendOptionOrModelRejection(emptyModelExit.cause));
+
+        // 2. Completely empty configOptions with binding effort -> AcpCatalogUnavailableError (not ProviderOptionSelectionError)
+        const emptyOptsId = ProviderInstanceId.make("acp_empty_config_options");
+        const emptyOptsAdapter = yield* makeAcpAdapterV2({
+          instanceId: emptyOptsId,
+          selfInvocation: yield* resolveSelfInvocation(),
+          flavor: {
+            driver: NEON_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            makeRuntime: () =>
+              Effect.succeed(
+                makeFakeAcpRuntime({
+                  transcript: [],
+                  initialOptions: [],
+                }),
+              ),
+          },
+        });
+        const emptyOptsExit = yield* Effect.exit(
+          emptyOptsAdapter.openSession({
+            threadId: ThreadId.make("thread-empty-opts"),
+            providerSessionId: ProviderSessionId.make("ps-empty-opts"),
+            modelSelection: {
+              instanceId: emptyOptsId,
+              model: "default",
+              options: [{ id: "thought_level", value: "xhigh" }],
+            },
+            runtimePolicy,
+          }),
+        );
+        if (!Exit.isFailure(emptyOptsExit)) {
+          throw new Error("expected empty configOptions with binding effort to fail");
+        }
+        const emptyOptsFailure = makeProviderFailure({ cause: emptyOptsExit.cause });
+        assert.equal(emptyOptsFailure.class, "transport_error");
+        assert.equal(emptyOptsFailure.code, "prompt_not_sent");
+        assert.equal(emptyOptsFailure.detail, "AcpCatalogUnavailableError");
+
+        // 3. Non-empty witness catalog excluding requested model -> AcpModelSelectionError with modelScope
+        const witnessId = ProviderInstanceId.make("acp_witness_catalog");
+        const witnessAdapter = yield* makeAcpAdapterV2({
+          instanceId: witnessId,
+          selfInvocation: yield* resolveSelfInvocation(),
+          flavor: {
+            driver: NEON_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            makeRuntime: () =>
+              Effect.succeed(
+                makeFakeAcpRuntime({
+                  transcript: [],
+                  initialOptions: [
+                    {
+                      id: "model",
+                      name: "Model",
+                      category: "model",
+                      type: "select",
+                      currentValue: "gemini-3.8-flash",
+                      options: [{ value: "gemini-3.8-flash", name: "Flash" }],
+                    },
+                  ],
+                }),
+              ),
+          },
+        });
+        const witnessExit = yield* Effect.exit(
+          witnessAdapter.openSession({
+            threadId: ThreadId.make("thread-witness-missing"),
+            providerSessionId: ProviderSessionId.make("ps-witness-missing"),
+            modelSelection: {
+              instanceId: witnessId,
+              model: "gemini-4-neon",
+            },
+            runtimePolicy,
+          }),
+        );
+        if (!Exit.isFailure(witnessExit)) {
+          throw new Error("expected witness catalog exclusion to fail");
+        }
+        const witnessFailure = makeProviderFailure({ cause: witnessExit.cause });
+        assert.equal(witnessFailure.class, "provider_error");
+        assert.equal(witnessFailure.code, "model_not_supported");
+        assert.equal(witnessFailure.modelScope, "gemini_4_neon");
+        assert.isTrue(isConfirmedPreSendOptionOrModelRejection(witnessExit.cause));
+
+        // 4. Late model option (Kiro: modelOptionArrivesLate: true) still opens when initial options are empty
+        const lateId = ProviderInstanceId.make("kiro_late_options");
+        const lateAdapter = yield* makeAcpAdapterV2({
+          instanceId: lateId,
+          selfInvocation: yield* resolveSelfInvocation(),
+          flavor: {
+            driver: CUSTOM_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            modelOptionArrivesLate: true,
+            makeRuntime: () =>
+              Effect.succeed(
+                makeFakeAcpRuntime({
+                  transcript: [],
+                  initialOptions: [
+                    {
+                      id: "model",
+                      name: "Model",
+                      category: "model",
+                      type: "select",
+                      currentValue: "",
+                      options: [],
+                    },
+                  ],
+                }),
+              ),
+          },
+        });
+        const lateSession = yield* lateAdapter.openSession({
+          threadId: ThreadId.make("thread-kiro-late"),
+          providerSessionId: ProviderSessionId.make("ps-kiro-late"),
+          modelSelection: { instanceId: lateId, model: "claude-sonnet-4" },
+          runtimePolicy,
+        });
+        assert.equal(lateSession.providerSession.status, "ready");
+      }).pipe(Effect.provide(adapterTestLayer)),
+  );
 });

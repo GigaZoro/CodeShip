@@ -49,6 +49,28 @@ export const MODEL_NOT_SUPPORTED_FAILURE_CODE = "model_not_supported";
 /** The failure code when a provider rejects or cannot apply a binding model option (e.g. effort) before sending a prompt. */
 export const OPTION_NOT_SUPPORTED_FAILURE_CODE = "option_not_supported";
 
+/** Stored on `failure.detail` when an ACP session opened with an empty model catalog. */
+export const ACP_CATALOG_UNAVAILABLE_FAILURE_DETAIL = "AcpCatalogUnavailableError";
+
+/**
+ * Raised before any prompt is sent when an ACP session opens with an empty model catalog
+ * (for example during a transient backend or DNS outage). Distinct from `AcpModelSelectionError`,
+ * which requires a non-empty witness catalog or an authoritative agent refusal.
+ */
+export class AcpCatalogUnavailableError extends Schema.TaggedError<AcpCatalogUnavailableError>()(
+  "AcpCatalogUnavailableError",
+  {
+    model: Schema.optional(Schema.String),
+    cause: Schema.optional(Schema.Defect()),
+  },
+) {
+  override get message(): string {
+    return this.model
+      ? `The provider did not return its model catalog to verify "${this.model}". This is usually a transient backend or connectivity issue; retry shortly.`
+      : "The provider did not return its model catalog. This is usually a transient backend or connectivity issue; retry shortly.";
+  }
+}
+
 /**
  * Raised before any prompt is sent when a provider does not expose, rejects, or fails to apply
  * a binding option selection (such as an explicitly requested effort level like `xhigh`).
@@ -274,11 +296,24 @@ function curatedCauseMessages(cause: unknown): {
           return { known: failure.message, category: categoryMessage(), failure };
         }
         case "AcpModelSelectionError": {
+          const model = stringField(cause, "model");
+          const scope = model ? modelHoldScope(model) : "";
           const failure = makeProviderFailure({
             message: stringField(cause, "message"),
             class: "provider_error",
             code: MODEL_NOT_SUPPORTED_FAILURE_CODE,
             retryable: false,
+            ...(scope.length > 0 ? { modelScope: scope } : {}),
+          });
+          return { known: failure.message, category: categoryMessage(), failure };
+        }
+        case "AcpCatalogUnavailableError": {
+          const failure = makeProviderFailure({
+            message: stringField(cause, "message"),
+            class: "transport_error",
+            code: ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
+            retryable: true,
+            detail: ACP_CATALOG_UNAVAILABLE_FAILURE_DETAIL,
           });
           return { known: failure.message, category: categoryMessage(), failure };
         }
@@ -499,7 +534,7 @@ export function providerFailureDiagnostic(cause: unknown): string | undefined {
   return boundedDetail([links.join(" > "), message].filter(Boolean).join(": "));
 }
 
-function stringField(value: unknown, key: "message" | "code"): string | undefined {
+function stringField(value: unknown, key: "message" | "code" | "model"): string | undefined {
   if (typeof value !== "object" || value === null) return undefined;
   try {
     const candidate = (value as Record<string, unknown>)[key];

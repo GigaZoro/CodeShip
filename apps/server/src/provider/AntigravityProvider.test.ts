@@ -576,38 +576,175 @@ it.layer(layerTest)("Antigravity provider snapshots", (it) => {
     }),
   );
 
-  it.effect("replaces live model choices and accepts an empty catalog", () =>
-    Effect.gen(function* () {
-      const harness = yield* makeHarness();
-      yield* harness.initialize;
-      yield* harness.provider.onSessionStarted(started, "/workspace");
-      yield* harness.provider.onAvailableCommands(commands, "/workspace");
-      const before = yield* harness.provider.snapshot.getSnapshot;
-      const configOptions = [
-        {
-          ...modelConfig,
-          currentValue: "gemini-3.8-flash-high",
-          options: modelOptions.slice(0, 3),
-        },
-      ];
-      const nextSnapshot = yield* Stream.toPull(
-        harness.provider.snapshot.streamChanges.pipe(
-          Stream.filter((snapshot) => snapshot.models.length === 3),
-        ),
-      );
-      yield* harness.provider.onConfigOptionsUpdated(configOptions);
-      expect((yield* nextSnapshot)[0]).toMatchObject({
-        models: buildAntigravityModelsFromSession({ configOptions }, undefined, {
-          defaultModel: "gemini-3.8-flash-high",
-          authoritative: false,
-        }),
-        auth: before.auth,
-        workspaceSnapshots: before.workspaceSnapshots,
-        slashCommands: expectedCommands,
-      });
-      yield* harness.provider.onConfigOptionsUpdated([]);
-      expect((yield* harness.provider.snapshot.getSnapshot).models).toEqual([]);
-    }),
+  it.effect(
+    "replaces live model choices and preserves cached catalog on empty config updates",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness();
+        yield* harness.initialize;
+        yield* harness.provider.onSessionStarted(started, "/workspace");
+        yield* harness.provider.onAvailableCommands(commands, "/workspace");
+        const before = yield* harness.provider.snapshot.getSnapshot;
+        const configOptions = [
+          {
+            ...modelConfig,
+            currentValue: "gemini-3.8-flash-high",
+            options: modelOptions.slice(0, 3),
+          },
+        ];
+        const nextSnapshot = yield* Stream.toPull(
+          harness.provider.snapshot.streamChanges.pipe(
+            Stream.filter((snapshot) => snapshot.models.length === 3),
+          ),
+        );
+        yield* harness.provider.onConfigOptionsUpdated(configOptions);
+        const updated = (yield* nextSnapshot)[0]!;
+        expect(updated).toMatchObject({
+          models: buildAntigravityModelsFromSession({ configOptions }, undefined, {
+            defaultModel: "gemini-3.8-flash-high",
+            authoritative: false,
+          }),
+          auth: before.auth,
+          workspaceSnapshots: before.workspaceSnapshots,
+          slashCommands: expectedCommands,
+        });
+        yield* harness.provider.onConfigOptionsUpdated([]);
+        const degraded = yield* harness.provider.snapshot.getSnapshot;
+        expect(degraded.models).toEqual(updated.models);
+        expect(degraded.status).toBe("warning");
+        expect(degraded.message).toBeDefined();
+
+        // A periodic local health check preserves the warning status and cached models.
+        const checked = yield* harness.provider.snapshot.refresh;
+        expect(checked.models).toEqual(updated.models);
+        expect(checked.status).toBe("warning");
+        expect(checked.message).toBe(degraded.message);
+
+        // A subsequent non-empty config update clears the degraded warning back to ready.
+        yield* harness.provider.onConfigOptionsUpdated(configOptions);
+        const recovered = yield* harness.provider.snapshot.getSnapshot;
+        expect(recovered.status).toBe("ready");
+        expect(recovered.message).toBeUndefined();
+        expect(recovered.models).toEqual(updated.models);
+      }),
+  );
+
+  it.effect(
+    "preserves models, auto runtime mode, and thinking levels when session/new returns an empty catalog",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness();
+        yield* harness.initialize;
+        const thinking = {
+          id: "thought_level",
+          name: "Thinking Level",
+          category: "thought_level",
+          type: "select",
+          currentValue: "high",
+          options: [
+            { value: "low", name: "Low" },
+            { value: "high", name: "High" },
+            { value: "xhigh", name: "Extra High" },
+          ],
+        } satisfies EffectAcpSchema.SessionConfigOption;
+        const startedHealthy = {
+          ...started,
+          sessionSetupResult: {
+            sessionId: "session-healthy",
+            configOptions: [modelConfig, thinking],
+            modes: {
+              currentModeId: "default",
+              availableModes: [
+                { id: "default", name: "Default" },
+                { id: "auto", name: "Auto" },
+              ],
+            },
+          },
+        };
+        yield* harness.provider.onSessionStarted(startedHealthy, "/workspace");
+        const healthy = yield* harness.provider.snapshot.getSnapshot;
+        expect(healthy.status).toBe("ready");
+        expect(healthy.models.length).toBeGreaterThan(0);
+        expect(healthy.supportedRuntimeModes).toContain("auto");
+        const savedBefore = (yield* Ref.get(harness.savedRuntimeModes)).length;
+
+        // Transient loadCodeAssist failure: session/new succeeds with empty configOptions and no auto mode.
+        yield* harness.provider.onSessionStarted(
+          {
+            ...started,
+            sessionSetupResult: {
+              sessionId: "session-empty-catalog",
+              configOptions: [],
+            },
+          },
+          "/workspace",
+        );
+        const degraded = yield* harness.provider.snapshot.getSnapshot;
+        expect(degraded.status).toBe("warning");
+        expect(degraded.auth.status).toBe("authenticated");
+        expect(degraded.models).toEqual(healthy.models);
+        expect(degraded.supportedRuntimeModes).toEqual(healthy.supportedRuntimeModes);
+        expect((yield* Ref.get(harness.savedRuntimeModes)).length).toBe(savedBefore);
+
+        // Periodic local health check ticks must not erase status:"warning" or cached models.
+        for (let tick = 0; tick < 2; tick++) {
+          const checked = yield* harness.provider.snapshot.refresh;
+          expect(checked.status).toBe("warning");
+          expect(checked.models).toEqual(healthy.models);
+          expect(checked.supportedRuntimeModes).toEqual(healthy.supportedRuntimeModes);
+        }
+
+        // Learned thinking levels remain intact when the catalog later recovers.
+        yield* harness.provider.onSessionStarted(
+          {
+            ...started,
+            sessionSetupResult: {
+              sessionId: "session-recovered",
+              configOptions: [
+                {
+                  ...modelConfig,
+                  currentValue: "gemini-3.8-flash-high",
+                },
+              ],
+              modes: startedHealthy.sessionSetupResult.modes,
+            },
+          },
+          "/workspace",
+          { resumed: true },
+        );
+        const recovered = yield* harness.provider.snapshot.getSnapshot;
+        expect(recovered.status).toBe("ready");
+        expect(recovered.message).toBeUndefined();
+        const learnedDefaultModel = recovered.models.find(
+          (model) => model.slug === modelConfig.currentValue,
+        );
+        expect(learnedDefaultModel?.capabilities?.optionDescriptors?.[0]).toMatchObject({
+          id: "thought_level",
+          currentValue: "high",
+        });
+      }),
+  );
+
+  it.effect(
+    "surfaces a retryable warning instead of ready when cold-start session/new returns an empty catalog",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness();
+        yield* harness.initialize;
+        yield* harness.provider.onSessionStarted({
+          ...started,
+          sessionSetupResult: { sessionId: "session-cold-empty", configOptions: [] },
+        });
+        const coldDegraded = yield* harness.provider.snapshot.getSnapshot;
+        expect(coldDegraded.status).toBe("warning");
+        expect(coldDegraded.auth.status).toBe("authenticated");
+        expect(coldDegraded.models).toEqual([]);
+        expect(coldDegraded.message).toBeDefined();
+
+        const checked = yield* harness.provider.snapshot.refresh;
+        expect(checked.status).toBe("warning");
+        expect(checked.message).toBe(coldDegraded.message);
+      }),
   );
 
   it.effect(

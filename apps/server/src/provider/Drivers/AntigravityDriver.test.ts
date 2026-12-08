@@ -126,6 +126,7 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
       readonly newSessionErrorData?: unknown;
       readonly initialMode?: string;
       readonly agentVersion?: string;
+      readonly omitModelOptions?: boolean;
     } = {},
   ) {
     const directory = path.join(root, name);
@@ -148,6 +149,7 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
         ...(options.initialMode === undefined
           ? []
           : [`export T3_ACP_INITIAL_MODE=${shellQuote(options.initialMode)}`]),
+        ...(options.omitModelOptions === true ? ["export T3_ACP_OMIT_MODEL_OPTIONS=1"] : []),
         `export T3_ACP_AGENT_VERSION=${shellQuote(options.agentVersion ?? "1.5.12")}`,
         `exec ${shellQuote(nodePath)} ${shellQuote(mockAgentPath)} "$@"`,
         "",
@@ -1590,5 +1592,32 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
         expect(signedInSnap.usageLimits?.credentialFingerprint).toBeDefined();
         expect(fake.getAttempts()).toBe(0);
       }).pipe(Effect.scoped),
+  );
+
+  it.effect.skipIf(windowsHost)(
+    "fails manual refreshModels loudly on an empty catalog while preserving cached models and exposes control-plane probe hosts",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness();
+        expect(h.instance.reachabilityProbeHosts).toEqual(["daily-cloudcode-pa.googleapis.com"]);
+
+        // First populate models via a healthy refresh.
+        yield* h.refresh();
+        const before = yield* h.instance.snapshot.getSnapshot;
+        expect(before.status).toBe("ready");
+        expect(before.models.length).toBeGreaterThan(0);
+
+        // Next refresh hits an empty catalog (loadCodeAssist failure).
+        h.controls.selected = yield* h.makeExecutable("empty-catalog", {
+          omitModelOptions: true,
+        });
+        const error = yield* h.refresh().pipe(Effect.flip);
+        expect(error._tag).toBe("ProviderDriverError");
+        expect(error.detail).toContain("returned no models");
+
+        const after = yield* h.instance.snapshot.getSnapshot;
+        expect(after.status).toBe("warning");
+        expect(after.models).toEqual(before.models);
+      }),
   );
 });

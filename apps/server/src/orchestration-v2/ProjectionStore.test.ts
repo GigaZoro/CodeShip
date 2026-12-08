@@ -308,6 +308,7 @@ const failCandidateRun = Effect.fn("failCandidateRun")(function* (
   suffix: string,
   failureClass: "transport_error" | "provider_error",
   code = "api_error",
+  detail?: string,
 ) {
   const store = yield* ProjectionStore.ProjectionStoreV2;
   const now = yield* DateTime.now;
@@ -339,6 +340,7 @@ const failCandidateRun = Effect.fn("failCandidateRun")(function* (
         message: "API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)",
         code,
         retryable: null,
+        ...(detail === undefined ? {} : { detail }),
       },
     },
   });
@@ -10310,6 +10312,12 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         "transport_error",
         ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
       );
+      const catalog = yield* failCandidateRun(
+        "network-catalog",
+        "transport_error",
+        ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
+        "AcpCatalogUnavailableError",
+      );
       const stopped = yield* failCandidateRun("network-stopped", "transport_error");
       yield* store.apply({
         id: EventId.make("event:network-stopped:stop"),
@@ -10339,13 +10347,16 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         store
           .getNetworkRecoveryCandidates({ now, since })
           .pipe(
-            Effect.map((rows) => rows.map((row) => [row.threadId, row.run.id, row.undelivered])),
+            Effect.map((rows) =>
+              rows.map((row) => [row.threadId, row.run.id, row.undelivered, row.overloaded]),
+            ),
           );
       const dayAgo = DateTime.add(now, { hours: -24 });
       assert.deepEqual(yield* listed(dayAgo), [
-        [offline.threadId, offline.run.id, false],
-        [setup.threadId, setup.run.id, true],
-        [start.threadId, start.run.id, true],
+        [catalog.threadId, catalog.run.id, true, true],
+        [offline.threadId, offline.run.id, false, false],
+        [setup.threadId, setup.run.id, true, false],
+        [start.threadId, start.run.id, true, false],
       ]);
       assert.deepEqual(yield* listed(DateTime.add(now, { minutes: 1 })), []);
       // A queued message starts on its own once the failed run ends.
@@ -10371,8 +10382,9 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         },
       });
       assert.deepEqual(yield* listed(dayAgo), [
-        [setup.threadId, setup.run.id, true],
-        [start.threadId, start.run.id, true],
+        [catalog.threadId, catalog.run.id, true, true],
+        [setup.threadId, setup.run.id, true, false],
+        [start.threadId, start.run.id, true, false],
       ]);
     }),
   );
@@ -11219,6 +11231,27 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           },
         ],
       );
+      // An unscoped model_not_supported row (e.g. legacy DB row) must never latch a 5h account-wide hold.
+      yield* store.apply({
+        id: EventId.make("event:limit-shell:model-not-supported-unscoped"),
+        type: "turn-item.updated",
+        threadId,
+        runId: original.id,
+        nodeId: original.rootNodeId!,
+        driver,
+        providerInstanceId,
+        occurredAt: now,
+        payload: {
+          ...limitItem,
+          failure: {
+            class: "provider_error",
+            message: 'The agent did not accept the model "gemini-4-neon".',
+            code: MODEL_NOT_SUPPORTED_FAILURE_CODE,
+            retryable: false,
+          },
+        },
+      });
+      assert.deepEqual([...(yield* store.getUsageLimitedProviderInstances(now, coversScope))], []);
       yield* store.apply({
         id: EventId.make("event:limit-shell:model-scoped"),
         type: "turn-item.updated",

@@ -536,3 +536,38 @@ it.each([
 ] as const)("classifies %j as %s", (message, expected) => {
   assert.equal(providerErrorClass(message), expected);
 });
+
+it("stamps modelScope on AcpModelSelectionError and classifies AcpCatalogUnavailableError as retryable transport prompt_not_sent", () => {
+  const modelRejected = makeProviderFailure({
+    cause: {
+      _tag: "ProviderAdapterOpenSessionError",
+      cause: {
+        _tag: "AcpModelSelectionError",
+        model: "gemini-4-neon",
+        message:
+          'The agent did not accept the model "gemini-4-neon". Choose another model for this provider, then retry.',
+      },
+    },
+  });
+  assert.equal(modelRejected.class, "provider_error");
+  assert.equal(modelRejected.code, "model_not_supported");
+  assert.equal(modelRejected.retryable, false);
+  assert.equal(modelRejected.modelScope, "gemini_4_neon");
+
+  const catalogUnavailable = makeProviderFailure({
+    cause: {
+      _tag: "ProviderAdapterOpenSessionError",
+      cause: {
+        _tag: "AcpCatalogUnavailableError",
+        model: "gemini-4-neon",
+        message:
+          'The provider did not return its model catalog to verify "gemini-4-neon". This is usually a transient backend or connectivity issue; retry shortly.',
+      },
+    },
+  });
+  assert.equal(catalogUnavailable.class, "transport_error");
+  assert.equal(catalogUnavailable.code, "prompt_not_sent");
+  assert.equal(catalogUnavailable.retryable, true);
+  assert.equal(catalogUnavailable.detail, "AcpCatalogUnavailableError");
+  assert.isUndefined(catalogUnavailable.modelScope);
+});

@@ -72,7 +72,10 @@ import {
 } from "../../orchestration-v2/Adapters/AntigravityAdapterV2.ts";
 import { makeAcpNativeLoggerFactory } from "@t3tools/provider-acp/server/nativeLogging";
 import { ProviderDriverError } from "../Errors.ts";
-import { makeAntigravityProvider } from "../AntigravityProvider.ts";
+import {
+  buildAntigravityModelsFromSession,
+  makeAntigravityProvider,
+} from "../AntigravityProvider.ts";
 import { makeAntigravityUsageProbe } from "../antigravityUsageLimits.ts";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import * as ModelCatalog from "@t3tools/provider-core/server/ModelCatalog";
@@ -104,7 +107,22 @@ const decodeRememberedRuntimeModes = Schema.decodeUnknownOption(RememberedRuntim
 const encodeRememberedRuntimeModes = Schema.encodeSync(RememberedRuntimeModes);
 const REFRESH_FAILED =
   "Could not refresh Antigravity models. The previous model list is unchanged.";
+const REFRESH_EMPTY_CATALOG =
+  "Antigravity returned no models. Check connectivity and try refreshing again; the previous model list is unchanged.";
 const PYTHON_SOCKS_REQUIRED = "python-socks is required to use a SOCKS proxy";
+
+function antigravityProbeHosts(auth: AntigravityAuthConfig): ReadonlyArray<string> {
+  if (auth.authMethod === "gemini-api-key") return ["generativelanguage.googleapis.com"];
+  if (auth.authMethod === "agent-platform") {
+    const location = auth.gcpLocation?.trim();
+    return [
+      location && location !== "global"
+        ? `${location}-aiplatform.googleapis.com`
+        : "aiplatform.googleapis.com",
+    ];
+  }
+  return ["daily-cloudcode-pa.googleapis.com"];
+}
 
 // Keep upstream diagnostics in cause; only recognized, fixed text reaches clients.
 function refreshFailureDetail(cause: unknown) {
@@ -573,6 +591,7 @@ export const AntigravityDriver: ProviderDriver<
         "getEvents" | "drainEvents" | "setModel"
       >,
     ) {
+      let sawModels = buildAntigravityModelsFromSession(started.sessionSetupResult).length > 0;
       yield* provider.onSessionStarted(started);
       yield* authFlow.onSignedInElsewhere;
       yield* Stream.runForEach(runtime.getEvents(), (event) => {
@@ -580,6 +599,11 @@ export const AntigravityDriver: ProviderDriver<
           return Deferred.succeed(event.acknowledge, undefined).pipe(Effect.asVoid);
         }
         if (event._tag === "ConfigOptionsUpdated") {
+          if (
+            buildAntigravityModelsFromSession({ configOptions: event.configOptions }).length > 0
+          ) {
+            sawModels = true;
+          }
           return provider.onConfigOptionsUpdated(event.configOptions, { fromCatalogProbe: true });
         }
         return event._tag === "AvailableCommandsUpdated"
@@ -597,6 +621,7 @@ export const AntigravityDriver: ProviderDriver<
         if (alternatives.length > 0) yield* runtime.setModel(current).pipe(Effect.ignore);
       }
       yield* runtime.drainEvents;
+      return sawModels;
     }, Effect.scoped);
 
     const authFlow: AntigravityAuth = yield* makeAntigravityAuth({
@@ -607,6 +632,7 @@ export const AntigravityDriver: ProviderDriver<
       onAuthenticated: (started, runtime) =>
         Effect.suspend(() => provider.onSignedIn).pipe(
           Effect.andThen(publishCatalog(started, runtime)),
+          Effect.asVoid,
         ),
       onSignedOut: profiles.removeSignIn.pipe(
         Effect.andThen(Effect.suspend(() => provider.onSignedOut)),
@@ -779,7 +805,20 @@ export const AntigravityDriver: ProviderDriver<
     const refreshModels = Effect.fn("AntigravityDriver.refreshModels")(
       () =>
         withDisposableRuntime((runtime) =>
-          runtime.start().pipe(Effect.flatMap((started) => publishCatalog(started, runtime))),
+          runtime.start().pipe(
+            Effect.flatMap((started) => publishCatalog(started, runtime)),
+            Effect.flatMap((sawModels) =>
+              sawModels
+                ? Effect.void
+                : Effect.fail(
+                    new ProviderDriverError({
+                      driver: DRIVER,
+                      instanceId,
+                      detail: REFRESH_EMPTY_CATALOG,
+                    }),
+                  ),
+            ),
+          ),
         ),
       Effect.timeoutOrElse({
         duration: "90 seconds",
@@ -851,6 +890,7 @@ export const AntigravityDriver: ProviderDriver<
       textGeneration,
       auth: authFlow.controller,
       refreshModels,
+      reachabilityProbeHosts: antigravityProbeHosts(auth),
     } satisfies ProviderInstance;
   }),
 };

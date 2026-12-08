@@ -156,11 +156,14 @@ import {
   backgroundWorkNotification,
 } from "@t3tools/provider-core/server/notification";
 import {
+  AcpCatalogUnavailableError,
   makeProviderFailure,
   makeProviderRetryTurnItem,
   providerErrorClass,
   ProviderOptionSelectionError,
 } from "@t3tools/provider-core/server/failure";
+
+export { AcpCatalogUnavailableError };
 import { acpSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
 import {
   isProviderNativeImageAttachment,
@@ -370,6 +373,7 @@ class AcpModelSelectionError extends Schema.TaggedError<AcpModelSelectionError>(
 }
 
 const isAcpModelSelectionError = Schema.is(AcpModelSelectionError);
+const isAcpCatalogUnavailableError = Schema.is(AcpCatalogUnavailableError);
 const isProviderCompactionUnsupportedError = Schema.is(
   ProviderAdapter.ProviderCompactionUnsupportedError,
 );
@@ -564,7 +568,7 @@ export interface AcpAdapterV2Flavor {
     readonly runtime: AcpSessionRuntime.AcpSessionRuntime["Service"];
     readonly startResult: AcpSessionRuntime.AcpSessionRuntimeStartResult;
     readonly modelSelection: ModelSelection;
-  }) => Effect.Effect<string | undefined, EffectAcpErrors.AcpError>;
+  }) => Effect.Effect<string | undefined, EffectAcpErrors.AcpError | AcpCatalogUnavailableError>;
   /**
    * Model-selection option ids `applyModelSelection` sets itself under a
    * native id, which the generic option loop then skips (Kiro's
@@ -9418,17 +9422,35 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             return;
           const option = findModelConfigOption(yield* runtime.getConfigOptions);
           const models = (yield* Ref.get(activeSessionSetup))?.sessionSetupResult.models;
-          const available =
-            option?.type === "select"
-              ? flattenSelectChoices(option.options).some((choice) => choice.value === model)
-              : models?.availableModels.some((choice) => choice.modelId === model);
-          if (available === false) {
-            return yield* new AcpModelSelectionError({
-              model: modelSelection.model,
-              cause: EffectAcpErrors.AcpRequestError.invalidParams(
-                "The requested model is not available in this session.",
-              ),
-            });
+          if (option?.type === "select") {
+            const choices = flattenSelectChoices(option.options);
+            if (choices.length === 0) {
+              if (flavor.modelOptionArrivesLate === true) return;
+              return yield* new AcpCatalogUnavailableError({ model: modelSelection.model });
+            }
+            if (!choices.some((choice) => choice.value === model)) {
+              return yield* new AcpModelSelectionError({
+                model: modelSelection.model,
+                cause: EffectAcpErrors.AcpRequestError.invalidParams(
+                  "The requested model is not available in this session.",
+                ),
+              });
+            }
+            return;
+          }
+          if (models != null) {
+            if (models.availableModels.length === 0) {
+              if (flavor.modelOptionArrivesLate === true) return;
+              return yield* new AcpCatalogUnavailableError({ model: modelSelection.model });
+            }
+            if (!models.availableModels.some((choice) => choice.modelId === model)) {
+              return yield* new AcpModelSelectionError({
+                model: modelSelection.model,
+                cause: EffectAcpErrors.AcpRequestError.invalidParams(
+                  "The requested model is not available in this session.",
+                ),
+              });
+            }
           }
         });
 
@@ -9443,9 +9465,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           const requestedModel = flavor.resolveModelId?.(modelSelection) ?? modelSelection.model;
           // Invalid params is the agent refusing the value, and the runtime
           // raises the same code when the session's model option does not offer
-          // it. Other failures, such as sign-in or a lost connection, keep their
-          // own error.
-          const rejectedModel = (error: EffectAcpErrors.AcpError) =>
+          // it. Other failures, such as sign-in, an empty catalog, or a lost
+          // connection, keep their own error.
+          const rejectedModel = (error: EffectAcpErrors.AcpError | AcpCatalogUnavailableError) =>
             error._tag === "AcpRequestError" && error.code === -32602
               ? new AcpModelSelectionError({ model: modelSelection.model, cause: error })
               : error;
@@ -9612,6 +9634,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               },
             );
           }
+          const hasNoSessionCatalog =
+            configOptions.length === 0 &&
+            (startResult.sessionSetupResult.models?.availableModels.length ?? 0) === 0;
           for (const selection of configSelections) {
             const bindingEffort =
               isBindingEffortOption(selection.id) &&
@@ -9619,6 +9644,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               selection.value.trim().length > 0;
             if (!availableConfigIds.has(selection.id)) {
               if (bindingEffort && typeof selection.value === "string") {
+                if (hasNoSessionCatalog && flavor.modelOptionArrivesLate !== true) {
+                  return yield* new AcpCatalogUnavailableError({
+                    model: modelSelection.model,
+                  });
+                }
                 return yield* new ProviderOptionSelectionError({
                   model: modelSelection.model,
                   optionId: selection.id,
@@ -11413,6 +11443,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       // The prompt is sent from a forked fiber, and its failures settle the turn
                       // instead of reaching here, so no prompt was sent when this fails.
                       ...(refusedWithSessionIntact(cause) ? { refusedBeforePrompt: true } : {}),
+                      ...(isAcpCatalogUnavailableError(cause) ? { beforePrompt: true } : {}),
                     }),
               ),
             ),

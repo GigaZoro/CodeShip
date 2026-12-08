@@ -180,6 +180,10 @@ its user-global skill directories and global MCP config (`config/mcp_config.json
 profile, so the profile links those back to the user's real `~/.gemini`, giving every account the
 user's skills and MCP servers as Claude and Codex accounts get theirs. Hooks and rules there stay
 out of the profile.
+An authenticated Antigravity session can return zero model choices during a transient `loadCodeAssist`
+or DNS outage; that payload is degraded rather than an authoritative empty catalog, so the provider
+retains cached models, learned thinking levels, and runtime modes under `status: "warning"` across
+local health checks until a non-empty catalog arrives (only sign-out, disable, or uninstall clears them).
 See [profile isolation](../../apps/server/src/provider/antigravityAuthSupport.ts).
 
 ## Provider updates run only through the owning installer
