@@ -32,6 +32,7 @@ import {
   usageObservationFresh,
 } from "@t3tools/provider-core/server/usageLimits";
 import { mergedProviderInstanceEnvironmentName } from "@t3tools/provider-core/server/instanceEnvironment";
+import { defaultDelegatedCapabilityTier } from "@t3tools/shared/autoTierRouting";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { usageHistoryForRoutingMs } from "./AutoQuotaHistory.ts";
@@ -2124,8 +2125,21 @@ export const layer = Layer.effect(
             input.acceptsSelection,
             input.capabilityTier,
           );
-          const standard = input.seats.length ? addProfiles([], undefined, undefined) : undefined;
-          const base = required ?? standard;
+          const futureTiers = new Set<AutoCapabilityTier>(
+            input.seats.length
+              ? input.seats.map((seat) => defaultDelegatedCapabilityTier(seat.role))
+              : ["standard"],
+          );
+          const primaryTier = input.capabilityTier ?? "deep";
+          let fallbackBase: ModelSelection | undefined;
+          for (const tier of futureTiers) {
+            if (tier === primaryTier && !input.requiredOptions?.length && !input.acceptsSelection) {
+              continue;
+            }
+            const first = addProfiles([], undefined, tier);
+            if (fallbackBase === undefined) fallbackBase = first;
+          }
+          const base = required ?? fallbackBase;
           const named = new Set<string>();
           for (const target of targets) {
             if (

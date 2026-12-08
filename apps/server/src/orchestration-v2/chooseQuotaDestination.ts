@@ -15,7 +15,10 @@ import {
   workflowTargetRank,
 } from "@t3tools/contracts/providerWorkflow";
 import type { ServerProvider } from "@t3tools/contracts/server";
-import { effectiveCapabilityTierForRequest } from "@t3tools/shared/autoTierRouting";
+import {
+  defaultDelegatedCapabilityTier,
+  effectiveCapabilityTierForRequest,
+} from "@t3tools/shared/autoTierRouting";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import {
   resolveQuotaAwareAutoProfiles,
@@ -189,6 +192,17 @@ export const quotaWorkflowSeats = Effect.fn("AutoQuota.workflowSeats")(function*
   );
   // A parent may explicitly delegate across projects. Only this seat is being priced in the destination.
   return demand.seat && demand.plan?.projectId !== projectId ? [...local, demand.seat] : local;
+});
+
+export const quotaWorkflowSeatRole = Effect.fn("AutoQuota.workflowSeatRole")(function* (
+  projectId: ProjectId,
+  options: DestinationOptions,
+) {
+  if (options.role !== undefined) return options.role;
+  if (options.linkedSeat?.participant.role !== undefined)
+    return options.linkedSeat.participant.role;
+  const demand = yield* acceptedDemand(projectId, options);
+  return demand?.seat?.role;
 });
 
 function mapNonEmpty<A, B>(items: readonly [A, ...A[]], map: (item: A) => B): readonly [B, ...B[]] {
@@ -488,34 +502,23 @@ export const chooseQuotaDestination = Effect.fn("AutoQuota.chooseDestination")(f
   workClass: AutoRouteDecision["workClass"],
   options: DestinationOptions = {},
 ) {
-  const { routingConstraints, ...rest } = options;
-  const capabilityTier = effectiveCapabilityTierForRequest({
-    workClass,
-    role: options.role,
-    routingConstraints,
-  });
-  const unconstrained = {
-    ...rest,
-    ...(capabilityTier === undefined ? {} : { capabilityTier }),
-  };
+  const { routingConstraints } = options;
   if (excludedVendorFamilies(routingConstraints).size > 0) {
     const dissimilar = yield* chooseRoute(context, workClass, {
-      ...unconstrained,
+      ...options,
       accepts: (provider, selection) =>
         !excludesQuotaVendor(routingConstraints, provider.driver, selection.model) &&
         (!options.accepts || options.accepts(provider, selection)),
     });
     if (dissimilar.kind === "selected") return dissimilar;
   }
-  return yield* chooseRoute(context, workClass, unconstrained);
+  return yield* chooseRoute(context, workClass, options);
 });
 
 const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
   context: AutoQuotaCandidateContext,
   workClass: AutoRouteDecision["workClass"],
-  options: Omit<DestinationOptions, "routingConstraints"> & {
-    readonly capabilityTier?: AutoCapabilityTier;
-  },
+  options: DestinationOptions,
 ) {
   const demand = yield* acceptedDemand(context.projectId, options);
   const unavailable = {
@@ -529,6 +532,11 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
     options.linkedSeat?.participant.role ??
     demand.seat?.role ??
     (workClass === "delegated" ? "general" : undefined);
+  const capabilityTier = effectiveCapabilityTierForRequest({
+    workClass,
+    role,
+    routingConstraints: options.routingConstraints,
+  });
   const defaults = context.settings.delegatedTaskModelSelections;
   const applyRolePin = (member: ProviderWorkflowParticipant): ProviderWorkflowParticipant => {
     const pin = defaults[member.role ?? "general"];
@@ -560,7 +568,7 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
     context,
     seat,
     options.requiredOptions,
-    options.capabilityTier,
+    capabilityTier,
   ).filter(({ selection }) => {
     const provider = context.providers.find((p) => p.instanceId === selection.instanceId)!;
     return !options.accepts || options.accepts(provider, selection);
@@ -572,9 +580,12 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
   const futureChoices = future.flatMap((member) =>
     (member.targets ?? [undefined]).map((target) => ({
       role: member.role ?? "general",
-      profiles: selectionsForSeat(context, target ? { ...member, targets: [target] } : member).map(
-        ({ selection }) => selection,
-      ),
+      profiles: selectionsForSeat(
+        context,
+        target ? { ...member, targets: [target] } : member,
+        [],
+        defaultDelegatedCapabilityTier(member.role),
+      ).map(({ selection }) => selection),
     })),
   );
   const selections = [...currentSelections];
@@ -836,7 +847,7 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
           : undefined;
   const resolvedCapabilityTier =
     currentEntries.find(({ selection }) => modelSelectionsEqual(selection, winner.route.selection))
-      ?.tier ?? options.capabilityTier;
+      ?.tier ?? capabilityTier;
   const decision: AutoRouteDecision = {
     version: 1,
     selection: winner.route.selection,

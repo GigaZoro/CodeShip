@@ -10146,6 +10146,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           readonly routingConstraints?: unknown;
         }> = [];
         const recordedDecisions: AutoDecisionRecord.AutoDecisionEvent[] = [];
+        let parentAuto = false;
         const claudeModels: ServerProvider["models"] = [
           {
             slug: "claude-opus-5-5",
@@ -10276,7 +10277,12 @@ describe("OrchestratorMcpService provider resolution", () => {
             getThreadRecords: (threadId) =>
               Effect.succeed(
                 threadId === parentThreadId
-                  ? parentProjection(dispatchedTasks.slice(-1))
+                  ? parentProjection(
+                      dispatchedTasks.slice(-1),
+                      parentAuto
+                        ? { instanceId: codexInstanceId, model: "gpt-5.4", quotaAwareAuto: true }
+                        : undefined,
+                    )
                   : childProjection,
               ),
             dispatch: (command) =>
@@ -10433,6 +10439,28 @@ describe("OrchestratorMcpService provider resolution", () => {
             recordedDecisions.slice(remoteFloorBefore).map((event) => [event.kind, event.detail]),
             [["risk_floor", { requested: "fast", floor: "deep" }]],
           );
+
+          // Auto parent delegating remotely with target.driverKind or auto: false never records Auto decisions.
+          parentAuto = true;
+          const remotePinnedBefore = recordedDecisions.length;
+          yield* service.delegateTask(scope, {
+            task: "Fix auth token refresh.",
+            target: yield* decodeTarget({
+              environmentId: "env:linked-peer",
+              driverKind: "codex",
+            }),
+            mode: "async",
+            clientRequestId: "routing-remote-pinned-driver",
+          });
+          yield* service.delegateTask(scope, {
+            task: "Fix auth token refresh.",
+            auto: false,
+            target: yield* decodeTarget({ environmentId: "env:linked-peer" }),
+            mode: "async",
+            clientRequestId: "routing-remote-auto-false",
+          });
+          assert.equal(recordedDecisions.length, remotePinnedBefore);
+          parentAuto = false;
 
           const pinnedRes = yield* service.delegateTask(scope, {
             task: "git status",

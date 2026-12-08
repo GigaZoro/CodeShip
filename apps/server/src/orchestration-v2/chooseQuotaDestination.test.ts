@@ -1024,5 +1024,294 @@ it.effect(
         expect(scheduledFast.decision.selection.options?.[0]?.value).toBe("low");
         expect(scheduledFast.decision.capabilityTier).toBe("fast");
       }
+
+      // LinkedSeat with role: "review" (and no options.role) resolves deep (Opus), not standard.
+      const linkedReview = yield* runWithAccount(
+        full,
+        () => Effect.succeed("included"),
+        "deep",
+      ).pipe(
+        Effect.flatMap(() => {
+          const dependencies = Layer.mergeAll(
+            ServerSettings.layerTest({
+              ...DEFAULT_SERVER_SETTINGS,
+              providerInstances: { [full.instanceId]: { driver: full.driver, enabled: true } },
+            }),
+            Layer.mock(ProjectionStoreV2)({
+              getUsageLimitedProviderInstances: () => Effect.succeed(new Map()),
+            }),
+            Layer.mock(ProviderMcp)({ listLoaded: () => Effect.succeedNone }),
+            Layer.mock(ProviderRegistry)({
+              getProviders: Effect.succeed([full]),
+              refreshUsageIfStale: () => Effect.succeed([full]),
+              autoWorkspaceModels: ({ provider: p }) => Effect.succeed(p.models),
+              fundingForWorkspace: () => Effect.succeed("included"),
+              streamChanges: Stream.empty,
+            }),
+          );
+          return Effect.gen(function* () {
+            const accounts = yield* AccountRouting.AccountRouting;
+            const linkedSeat = {
+              participant: { id: "rev-1", role: "review" as const },
+              excludedDrivers: [],
+              assignments: [],
+            };
+            const candidates = yield* accounts.quotaCandidateContext({
+              projectId,
+              cwd: "/project",
+              registered: new Set([full.instanceId]),
+              seats: [linkedSeat.participant],
+              capabilityTier: "deep",
+            });
+            return yield* chooseQuotaDestination(candidates, "delegated", { linkedSeat });
+          }).pipe(Effect.provide(AccountRouting.layer.pipe(Layer.provide(dependencies))));
+        }),
+      );
+      expect(linkedReview.kind).toBe("selected");
+      if (linkedReview.kind === "selected") {
+        expect(linkedReview.decision.role).toBe("review");
+        expect(linkedReview.decision.selection.model).toBe("claude-opus-5-5");
+        expect(linkedReview.decision.capabilityTier).toBe("deep");
+      }
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect(
+  "preserves workflow_headroom and prospective protectedTurns under split-tier calibration on both account-scoped and workspace-scoped accounts",
+  () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(now);
+      yield* runMigrations();
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`INSERT INTO orchestration_v2_projection_threads(thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,payload_json)
+      VALUES ('thread','local','test','claudeAgent','full-access','default','today','today','{}')`;
+      const effortChoices = ["low", "medium", "high", "xhigh", "max"].map((id) => ({
+        id,
+        label: id,
+      }));
+      const makeTieredProvider = (
+        driver: "claudeAgent" | "codex",
+        slugs: ReadonlyArray<string>,
+        usedPercent: number,
+        fundingScope: "account" | "workspace",
+      ): ServerProvider => {
+        const baseProvider = provider(driver);
+        return {
+          ...baseProvider,
+          usageLimits: {
+            ...baseProvider.usageLimits!,
+            windows: baseProvider.usageLimits!.windows.map((window) => ({
+              ...window,
+              usedPercent,
+            })),
+          },
+          auth:
+            fundingScope === "workspace"
+              ? { status: "authenticated", funding: "unknown", fundingScope: "workspace" }
+              : { status: "authenticated", funding: "included" },
+          models: slugs.map((slug) => ({
+            slug,
+            name: slug,
+            isCustom: false,
+            capabilities: {
+              optionDescriptors: [
+                {
+                  id: driver === "claudeAgent" ? "effort" : "reasoningEffort",
+                  label: "Effort",
+                  type: "select" as const,
+                  options: effortChoices,
+                },
+              ],
+            },
+          })),
+        };
+      };
+
+      const claudeAccount = makeTieredProvider(
+        "claudeAgent",
+        ["claude-opus-5-5", "claude-sonnet-5-5"],
+        88,
+        "account",
+      );
+      const codexAccount = makeTieredProvider(
+        "codex",
+        ["gpt-6.2-astra", "gpt-6.2-sol"],
+        20,
+        "account",
+      );
+
+      // Seed split-tier calibration: delegated/general on standard (@medium), interactive on deep (@xhigh).
+      const claudeStandardSel: ModelSelection = {
+        instanceId: claudeAccount.instanceId,
+        model: "claude-sonnet-5-5",
+        options: [{ id: "effort", value: "medium" }],
+      };
+      const claudeDeepSel: ModelSelection = {
+        instanceId: claudeAccount.instanceId,
+        model: "claude-opus-5-5",
+        options: [{ id: "effort", value: "xhigh" }],
+      };
+      const codexStandardSel: ModelSelection = {
+        instanceId: codexAccount.instanceId,
+        model: "gpt-6.2-sol",
+        options: [{ id: "reasoningEffort", value: "medium" }],
+      };
+      const codexDeepSel: ModelSelection = {
+        instanceId: codexAccount.instanceId,
+        model: "gpt-6.2-astra",
+        options: [{ id: "reasoningEffort", value: "xhigh" }],
+      };
+      const splitContext = {
+        ...context,
+        providers: [claudeAccount, codexAccount],
+        selections: [claudeDeepSel, claudeStandardSel, codexDeepSel, codexStandardSel],
+        executableInstanceIds: new Set([claudeAccount.instanceId, codexAccount.instanceId]),
+        settings: {
+          ...context.settings,
+          providerInstances: {
+            [claudeAccount.instanceId]: { driver: claudeAccount.driver, enabled: true },
+            [codexAccount.instanceId]: { driver: codexAccount.driver, enabled: true },
+          },
+        },
+      };
+
+      const capacities = autoQuotaCapacities(splitContext);
+      let ordinal = 0;
+      for (const account of capacities) {
+        const meter = account.routes[0]!.windows[0]!.definitionKey!;
+        const isClaude = account.driver === "claudeAgent";
+        const standardSel = isClaude ? claudeStandardSel : codexStandardSel;
+        const deepSel = isClaude ? claudeDeepSel : codexDeepSel;
+        const series = [
+          { selection: standardSel, workClass: "delegated" as const, role: "general" as const },
+          { selection: deepSel, workClass: "interactive" as const, role: undefined },
+        ];
+        for (const [seriesIdx, entry] of series.entries()) {
+          const cycle = -1_440 * (seriesIdx + 1);
+          for (let step = 0; step <= 4; step++) {
+            const age = cycle - 100 + step * 10;
+            const used = 10 + step * 10;
+            yield* sql`INSERT INTO auto_quota_samples VALUES (${account.key},${meter},${Date.parse(time(age))},${Date.parse(time(600 + cycle))},${used})`;
+            if (step === 0) continue;
+            const id = `split-${account.driver}-${seriesIdx}-${step}`;
+            const start = time(age - 8);
+            const end = time(age - 7);
+            const payload = {
+              modelSelection: entry.selection,
+              autoRoute: {
+                driver: account.driver,
+                entitlement: account.key,
+                decidedAt: start,
+                workClass: entry.workClass,
+                ...(entry.role ? { role: entry.role } : {}),
+              },
+            };
+            yield* sql`INSERT INTO orchestration_v2_projection_runs(run_id,thread_id,ordinal,provider,provider_instance_id,status,requested_at,completed_at,payload_json)
+              VALUES (${id},'thread',${++ordinal},${account.driver},${entry.selection.instanceId},'completed',${start},${end},${JSON.stringify(payload)})`;
+            yield* sql`INSERT INTO orchestration_v2_projection_run_attempts(attempt_id,thread_id,run_id,attempt_ordinal,root_node_id,provider,provider_thread_id,status,payload_json)
+              VALUES (${id},'thread',${id},1,${id},${account.driver},${id},'completed','{}')`;
+            yield* sql`INSERT INTO orchestration_v2_projection_provider_turns(provider_turn_id,thread_id,provider_thread_id,node_id,run_attempt_id,ordinal,status,started_at,completed_at,payload_json)
+              VALUES (${id},'thread',${id},${id},${id},1,'completed',${start},${end},'{}')`;
+          }
+        }
+      }
+
+      // Account-scoped: both delegated/standard and interactive/deep prefer 20%-used codex with workflow_headroom & protectedTurns: 1.
+      const accountDelegated = yield* chooseQuotaDestination(splitContext, "delegated");
+      expect(accountDelegated).toMatchObject({
+        kind: "selected",
+        decision: {
+          driver: "codex",
+          selection: { model: "gpt-6.2-sol" },
+          capabilityTier: "standard",
+          reason: "workflow_headroom",
+          protectedTurns: 1,
+        },
+      });
+      const accountInteractive = yield* chooseQuotaDestination(splitContext, "interactive");
+      expect(accountInteractive).toMatchObject({
+        kind: "selected",
+        decision: {
+          driver: "codex",
+          selection: { model: "gpt-6.2-astra" },
+          reason: "workflow_headroom",
+          protectedTurns: 1,
+        },
+      });
+
+      // Workspace-scoped through AccountRouting.layer: proves standard for prospective seat on both delegated and interactive.
+      const claudeWorkspace = makeTieredProvider(
+        "claudeAgent",
+        ["claude-opus-5-5", "claude-sonnet-5-5"],
+        88,
+        "workspace",
+      );
+      const codexWorkspace = makeTieredProvider(
+        "codex",
+        ["gpt-6.2-astra", "gpt-6.2-sol"],
+        20,
+        "workspace",
+      );
+      const wsDeps = Layer.mergeAll(
+        ServerSettings.layerTest({
+          ...DEFAULT_SERVER_SETTINGS,
+          providerInstances: {
+            [claudeWorkspace.instanceId]: { driver: claudeWorkspace.driver, enabled: true },
+            [codexWorkspace.instanceId]: { driver: codexWorkspace.driver, enabled: true },
+          },
+        }),
+        Layer.mock(ProjectionStoreV2)({
+          getUsageLimitedProviderInstances: () => Effect.succeed(new Map()),
+        }),
+        Layer.mock(ProviderMcp)({ listLoaded: () => Effect.succeedNone }),
+        Layer.mock(ProviderRegistry)({
+          getProviders: Effect.succeed([claudeWorkspace, codexWorkspace]),
+          refreshUsageIfStale: () => Effect.succeed([claudeWorkspace, codexWorkspace]),
+          autoWorkspaceModels: ({ provider: p }) => Effect.succeed(p.models),
+          fundingForWorkspace: () => Effect.succeed("included"),
+          streamChanges: Stream.empty,
+        }),
+      );
+      const [wsDelegated, wsInteractive] = yield* Effect.gen(function* () {
+        const accounts = yield* AccountRouting.AccountRouting;
+        const registered = new Set([claudeWorkspace.instanceId, codexWorkspace.instanceId]);
+        const delegatedCtx = yield* accounts.quotaCandidateContext({
+          projectId,
+          cwd: "/project",
+          registered,
+          seats: [],
+          capabilityTier: "standard",
+        });
+        const interactiveCtx = yield* accounts.quotaCandidateContext({
+          projectId,
+          cwd: "/project",
+          registered,
+          seats: [],
+        });
+        return [
+          yield* chooseQuotaDestination(delegatedCtx, "delegated"),
+          yield* chooseQuotaDestination(interactiveCtx, "interactive"),
+        ] as const;
+      }).pipe(Effect.provide(AccountRouting.layer.pipe(Layer.provide(wsDeps))));
+
+      expect(wsDelegated).toMatchObject({
+        kind: "selected",
+        decision: {
+          driver: "codex",
+          selection: { model: "gpt-6.2-sol" },
+          capabilityTier: "standard",
+          reason: "workflow_headroom",
+          protectedTurns: 1,
+        },
+      });
+      expect(wsInteractive).toMatchObject({
+        kind: "selected",
+        decision: {
+          driver: "codex",
+          selection: { model: "gpt-6.2-astra" },
+          reason: "workflow_headroom",
+          protectedTurns: 1,
+        },
+      });
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );

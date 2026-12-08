@@ -30,7 +30,11 @@ import * as AccountRouting from "./AccountRouting.ts";
 import type { ProjectionStoreV2Error } from "./ProjectionStore.ts";
 import { recordQuotaShadow } from "./AutoQuotaShadow.ts";
 import type { WorkflowAssignmentRetry } from "./AutoWorkflowDemand.ts";
-import { chooseQuotaDestination, quotaWorkflowSeats } from "./chooseQuotaDestination.ts";
+import {
+  chooseQuotaDestination,
+  quotaWorkflowSeatRole,
+  quotaWorkflowSeats,
+} from "./chooseQuotaDestination.ts";
 
 const encodeLinkedAllowance = Schema.encodeSync(
   Schema.fromJsonString(
@@ -164,10 +168,11 @@ export const layer = Layer.effect(
             .map((account) => account.instanceId),
         );
         const seats = yield* quotaWorkflowSeats(input.projectId, input);
+        const seatRole = yield* quotaWorkflowSeatRole(input.projectId, input);
         const background = input.background ?? input.workClass !== "interactive";
         const capabilityTier = effectiveCapabilityTierForRequest({
           workClass: input.workClass,
-          role: input.role,
+          role: seatRole,
           routingConstraints: input.routingConstraints,
         });
         const context = yield* accounts.quotaCandidateContext({

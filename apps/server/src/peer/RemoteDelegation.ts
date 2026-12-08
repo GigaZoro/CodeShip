@@ -121,6 +121,21 @@ function matchedRemoteName(
   return candidate.origin && key === theirs[0] ? "origin" : candidate.locator.remoteName;
 }
 
+export function isRemoteQuotaAutoDelegation(
+  input: Pick<OrchestratorMcpDelegateTaskInput, "auto" | "target">,
+  inherited: Pick<ModelSelection, "quotaAwareAuto">,
+): boolean {
+  const namedDestinationModel =
+    input.target?.providerInstanceId !== undefined ||
+    input.target?.driverKind !== undefined ||
+    input.target?.model !== undefined;
+  return (
+    !namedDestinationModel &&
+    input.auto !== false &&
+    (input.auto === true || inherited.quotaAwareAuto === true)
+  );
+}
+
 type ThreadScope = McpInvocationContext.McpThreadInvocationScope;
 
 /**
@@ -145,7 +160,14 @@ export class RemoteDelegation extends Context.Service<
         };
       },
       request: { readonly key: string; readonly commandId: CommandId },
-    ) => Effect.Effect<{ readonly taskId: NodeId }, OrchestratorMcpFailure>;
+    ) => Effect.Effect<
+      {
+        readonly taskId: NodeId;
+        readonly quotaAuto?: boolean;
+        readonly replayed?: boolean;
+      },
+      OrchestratorMcpFailure
+    >;
     /**
      * A `t3_thread_send` there that started or queued a run on the thread of
      * one of this thread's tasks that has its result: like a follow-up to a
@@ -441,14 +463,7 @@ const make = Effect.gen(function* () {
       // The provider and model inherit as they do for a task here. Another
       // provider there has no model to inherit, so the caller names one.
       const inherited = parent.thread.modelSelection;
-      const namedDestinationModel =
-        target.providerInstanceId !== undefined ||
-        target.driverKind !== undefined ||
-        target.model !== undefined;
-      const quotaAuto =
-        !namedDestinationModel &&
-        input.auto !== false &&
-        (input.auto === true || inherited.quotaAwareAuto === true);
+      const quotaAuto = isRemoteQuotaAutoDelegation(input, inherited);
       const instanceId =
         target.driverKind === undefined
           ? (target.providerInstanceId ?? inherited.instanceId)
@@ -790,7 +805,7 @@ const make = Effect.gen(function* () {
         record,
         (recorded) =>
           Effect.gen(function* () {
-            if (recorded.replayed) return { taskId };
+            if (recorded.replayed) return { taskId, quotaAuto, replayed: true };
             const stored = recorded.storedEvents.find(
               ({ event }) => event.type === "subagent.updated" && event.payload.id === taskId,
             );
@@ -927,7 +942,7 @@ const make = Effect.gen(function* () {
             const first = yield* Effect.result(launch);
             if (Result.isSuccess(first)) {
               yield* started(first.success);
-              return { taskId };
+              return { taskId, quotaAuto, replayed: false };
             }
             // This request just recorded the task, so an unreachable link means nothing was sent
             // there, and nothing there needs a stop.
@@ -950,7 +965,7 @@ const make = Effect.gen(function* () {
                 Effect.matchEffect({ onSuccess: started, onFailure: notStarted }),
               ),
             );
-            return { taskId };
+            return { taskId, quotaAuto, replayed: false };
           }),
         (recorded) =>
           recorded.replayed

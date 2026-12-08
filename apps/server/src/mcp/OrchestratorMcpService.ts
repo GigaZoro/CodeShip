@@ -4884,11 +4884,6 @@ const make = Effect.gen(function* () {
           input.routing,
           [input.title, input.task].filter(Boolean).join("\n"),
         );
-        const remoteAutoRouted =
-          input.auto === true ||
-          (input.target?.providerInstanceId === undefined &&
-            input.target?.model === undefined &&
-            parent.thread.modelSelection.quotaAwareAuto === true);
         // The destination routes with the same floor and escalation as a local launch would.
         const delegateToEnvironment = (environmentId: EnvironmentId) =>
           remoteDelegation
@@ -4903,8 +4898,11 @@ const make = Effect.gen(function* () {
               { key, commandId },
             )
             .pipe(
-              Effect.tap(() =>
-                !isRetryOfAcceptedDelegation && remoteAutoRouted
+              Effect.tap(({ quotaAuto, replayed }) =>
+                !isRetryOfAcceptedDelegation &&
+                replayed !== true &&
+                (quotaAuto ??
+                  RemoteDelegation.isRemoteQuotaAutoDelegation(input, parent.thread.modelSelection))
                   ? Effect.suspend(() =>
                       Effect.forEach(
                         routingDecisionEvents({
