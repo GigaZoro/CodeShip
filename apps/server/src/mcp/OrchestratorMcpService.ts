@@ -241,7 +241,15 @@ import {
 } from "./delegatedLaunchRefusal.ts";
 import { probeReviewedCheckout } from "./reviewProbe.ts";
 import { decideReviewCarry, supersededReviews } from "./reviewCarryForward.ts";
-import { PUSH_POLL_INTERVAL, pushedPast, supersededHeadReason } from "../git/supersededHead.ts";
+import {
+  captureCheckoutPushWatch,
+  isStrictAncestor,
+  PUSH_POLL_INTERVAL,
+  pushedPast,
+  type PushWatch,
+  type SupersededHeadGit,
+  supersededHeadReason,
+} from "../git/supersededHead.ts";
 import { assertTargetWithinLimits, isLiveCallerShell, threadNotFound } from "./threadAccess.ts";
 import {
   providerUsageFields,
@@ -4786,17 +4794,23 @@ const make = Effect.gen(function* () {
         const reviewsThisCheckout =
           input.target?.projectId === undefined ||
           input.target.projectId === parent.thread.projectId;
+        const isRemoteTarget =
+          PeerForwarding.remoteTarget(scope, input.target?.environmentId) !== undefined;
         // A record claims its reviewer read the whole commit, and no comparison of commits proves
         // what an earlier round covered, so one that can be recorded is never narrowed or refused.
-        const canBeRecorded =
-          input.isolation === "worktree" &&
-          PeerForwarding.remoteTarget(scope, input.target?.environmentId) === undefined;
-        if (review !== undefined && original === undefined && reviewsThisCheckout) {
+        const canBeRecorded = input.isolation === "worktree" && !isRemoteTarget;
+        if (
+          review !== undefined &&
+          original === undefined &&
+          !isRemoteTarget &&
+          (reviewsThisCheckout || input.isolation === "worktree")
+        ) {
           // Best effort: a checkout that cannot be read reviews as it always did.
           const probed = yield* Effect.gen(function* () {
-            const cwd =
-              parent.thread.worktreePath ??
-              (yield* requireProject(parent.thread.projectId)).workspaceRoot;
+            const cwd = reviewsThisCheckout
+              ? (parent.thread.worktreePath ??
+                (yield* requireProject(parent.thread.projectId)).workspaceRoot)
+              : (yield* requireProject(input.target!.projectId!)).workspaceRoot;
             const git = (args: ReadonlyArray<string>) =>
               gitDriver
                 .execute({
@@ -4809,12 +4823,33 @@ const make = Effect.gen(function* () {
                   Effect.map((result) => (result.exitCode === 0 ? result.stdout : null)),
                   Effect.orElseSucceed(() => null),
                 );
-            const baseRef = (yield* defaultWorktreeStrategy(gitDriver, cwd).pipe(
-              Effect.catchCause(() => Effect.undefined),
-            ))?.baseRef;
+            const watchGit: SupersededHeadGit = (args) =>
+              gitDriver
+                .execute({
+                  operation: "OrchestratorMcpService.reviewWatchCapture",
+                  cwd,
+                  args,
+                  timeoutMs: 15_000,
+                })
+                .pipe(
+                  Effect.map((result) => ({ exitCode: result.exitCode, stdout: result.stdout })),
+                  Effect.catchCause(() => Effect.succeed(null)),
+                );
+            const baseRef = reviewsThisCheckout
+              ? (yield* defaultWorktreeStrategy(gitDriver, cwd).pipe(
+                  Effect.catchCause(() => Effect.undefined),
+                ))?.baseRef
+              : undefined;
             const checkout = yield* probeReviewedCheckout(git, baseRef);
             if (checkout === undefined) return undefined;
+            const identity = yield* captureCheckoutPushWatch(watchGit, {
+              normalizePath: (value) => value.trim(),
+              expectedHead: checkout.head,
+            }).pipe(Effect.catchCause(() => Effect.undefined));
             const { head } = checkout;
+            if (!reviewsThisCheckout) {
+              return { checkout, identity, previous: undefined };
+            }
             // A review of a new part starts fresh, so only a later round of the same part compares.
             const previous =
               canBeRecorded || review.newPartReason !== undefined
@@ -4830,7 +4865,9 @@ const make = Effect.gen(function* () {
                         (b.review?.part ?? 0) - (a.review?.part ?? 0) ||
                         (b.review?.round ?? 0) - (a.review?.round ?? 0),
                     )[0];
-            if (previous?.review?.head === undefined) return { checkout, previous: undefined };
+            if (previous?.review?.head === undefined) {
+              return { checkout, identity, previous: undefined };
+            }
             const decision =
               baseRef === undefined
                 ? ({ kind: "full" } as const)
@@ -4842,13 +4879,19 @@ const make = Effect.gen(function* () {
                   });
             return {
               checkout,
+              identity,
               previous: { task: previous, reviewed: previous.review.head, decision },
             };
           }).pipe(Effect.catchCause(() => Effect.undefined));
           if (probed !== undefined) {
-            const { checkout, previous } = probed;
-            reviewedCheckout = checkout;
-            reviewForDispatch = { ...review, head: checkout.head };
+            const { checkout, identity, previous } = probed;
+            if (reviewsThisCheckout) reviewedCheckout = checkout;
+            reviewForDispatch = {
+              ...review,
+              head: checkout.head,
+              ...(identity?.worktree === undefined ? {} : { worktree: identity.worktree }),
+              ...(identity?.pushWatch === undefined ? {} : { pushWatch: identity.pushWatch }),
+            };
             if (previous?.decision.kind === "carry") {
               return yield* reviewUnchangedFailure({
                 round: previous.task.review?.round ?? 1,
@@ -6615,7 +6658,22 @@ const make = Effect.gen(function* () {
   const scopedDelegationGate = makeKeyedGate();
   const { admitDelegation, ...methods } = service;
 
-  /** A review of a newer HEAD stops the same part's reviews still running on an older one. */
+  const gitForWatch =
+    (cwd: string, operation: string): SupersededHeadGit =>
+    (args) =>
+      gitDriver
+        .execute({
+          operation,
+          cwd,
+          args,
+          timeoutMs: 15_000,
+        })
+        .pipe(
+          Effect.map((result) => ({ exitCode: result.exitCode, stdout: result.stdout })),
+          Effect.catchCause(() => Effect.succeed(null)),
+        );
+
+  /** A review of a strictly newer descendant HEAD stops the same part's reviews still running on an older ancestor. */
   const cancelSupersededReviews = Effect.fn("OrchestratorMcpService.cancelSupersededReviews")(
     function* (scope: McpThreadInvocationScope, taskId: NodeId) {
       const { subagents } = yield* threadManagement
@@ -6625,9 +6683,37 @@ const make = Effect.gen(function* () {
         .pipe(Effect.mapError(threadManagementFailure));
       const fresh = subagents.find((task) => task.id === taskId);
       if (fresh?.review?.head === undefined) return;
+      const candidates = supersededReviews(subagents, fresh);
+      if (candidates.length === 0) return;
       const newHead = fresh.review.head;
+      let cwd = fresh.review.worktree ?? fresh.review.pushWatch?.worktree;
+      if (cwd === undefined) {
+        const shell = yield* threadManagement
+          .getThreadShell(scope.thread.threadId)
+          .pipe(Effect.orElseSucceed(() => null));
+        if (shell !== null) {
+          cwd =
+            shell.worktreePath ??
+            Option.getOrUndefined(
+              yield* projects.getById(shell.projectId).pipe(Effect.orElseSucceed(Option.none)),
+            )?.workspaceRoot;
+        }
+      }
+      if (cwd === undefined) return;
+      const git = gitForWatch(cwd, "OrchestratorMcpService.supersededReviewCheck");
+      const ancestorCache = new Map<string, boolean>();
+      const staleToCancel: Array<(typeof candidates)[number]> = [];
+      for (const stale of candidates) {
+        const oldHead = stale.review.head;
+        let supersedes = ancestorCache.get(oldHead);
+        if (supersedes === undefined) {
+          supersedes = yield* isStrictAncestor(git, oldHead, newHead);
+          ancestorCache.set(oldHead, supersedes);
+        }
+        if (supersedes) staleToCancel.push(stale);
+      }
       yield* Effect.forEach(
-        supersededReviews(subagents, fresh),
+        staleToCancel,
         (stale) =>
           Effect.logInfo("orchestrator-mcp.superseded-review-cancelled", {
             taskId: stale.id,
@@ -6696,9 +6782,10 @@ const make = Effect.gen(function* () {
   });
 
   /**
-   * A review still at work on a HEAD its parent's branch was pushed past judges a commit nobody
-   * lands, and holds a reviewer meanwhile; it is stopped even when no newer review starts. The
-   * branch is the parent thread's, read in the parent's checkout, so a push from a shell counts.
+   * A review still at work on a HEAD whose exact push-tracking ref subsequently advanced past its
+   * persisted baseline judges a commit nobody lands, and holds a reviewer meanwhile; it is stopped
+   * even when no newer review starts. Uses the checkout, branch, tracking ref and baseline tip
+   * saved with the review at start (never re-reading mutable parent thread state).
    */
   const cancelPushedPastReviews = Effect.gen(function* () {
     const active = (yield* threadManagement.listActiveReviewTasks()).filter(
@@ -6706,52 +6793,37 @@ const make = Effect.gen(function* () {
     );
     const groups = new Map<
       string,
-      { cwd: string; branch: string; head: string; tasks: Array<ProjectionStore.ActiveReviewTask> }
-    >();
-    for (const parentThreadId of new Set(active.map((task) => task.parentThreadId))) {
-      // One unreadable parent leaves the others' reviews watched.
-      const shell = yield* threadManagement
-        .getThreadShell(parentThreadId)
-        .pipe(Effect.orElseSucceed(() => null));
-      if (shell === null || shell.deletedAt !== null || shell.branch === null) continue;
-      const cwd =
-        shell.worktreePath ??
-        Option.getOrUndefined(
-          yield* projects.getById(shell.projectId).pipe(Effect.orElseSucceed(Option.none)),
-        )?.workspaceRoot;
-      if (cwd === undefined) continue;
-      for (const task of active) {
-        if (task.parentThreadId !== parentThreadId) continue;
-        const key = `${cwd}\0${shell.branch}\0${task.head}`;
-        const group = groups.get(key) ?? { cwd, branch: shell.branch, head: task.head, tasks: [] };
-        group.tasks.push(task);
-        groups.set(key, group);
+      {
+        readonly pushWatch: PushWatch;
+        readonly head: string;
+        readonly tasks: Array<ProjectionStore.ActiveReviewTask>;
       }
+    >();
+    for (const task of active) {
+      const { pushWatch, head } = task;
+      const key = `${pushWatch.worktree}\0${pushWatch.trackingRef}\0${pushWatch.baselineTip ?? ""}\0${head}`;
+      const group = groups.get(key) ?? { pushWatch, head, tasks: [] };
+      group.tasks.push(task);
+      groups.set(key, group);
     }
     yield* Effect.forEach(
       groups.values(),
-      ({ cwd, branch, head, tasks }) =>
+      ({ pushWatch, head, tasks }) =>
         Effect.gen(function* () {
-          const git = (args: ReadonlyArray<string>) =>
-            gitDriver
-              .execute({
-                operation: "OrchestratorMcpService.pushedPastReview",
-                cwd,
-                args,
-                timeoutMs: 15_000,
-              })
-              .pipe(
-                Effect.map((result) => (result.exitCode === 0 ? result.stdout : null)),
-                Effect.orElseSucceed(() => null),
-              );
-          const tip = yield* pushedPast(git, { branch, head });
+          const git = gitForWatch(pushWatch.worktree, "OrchestratorMcpService.pushedPastReview");
+          const tip = yield* pushedPast(git, {
+            head,
+            trackingRef: pushWatch.trackingRef,
+            baselineTip: pushWatch.baselineTip,
+          });
           if (tip === undefined) return;
           for (const task of tasks) {
             if (pushCancelling.has(task.taskId)) continue;
             pushCancelling.add(task.taskId);
             yield* Effect.logInfo("orchestrator-mcp.pushed-past-review-cancelled", {
               taskId: task.taskId,
-              branch,
+              branch: pushWatch.branch,
+              trackingRef: pushWatch.trackingRef,
               oldHead: head,
               newHead: tip,
             });
@@ -6761,7 +6833,7 @@ const make = Effect.gen(function* () {
                 kind: "review",
                 oldHead: head,
                 newHead: tip,
-                pushedBranch: branch,
+                pushedBranch: pushWatch.branch,
               }),
             ).pipe(
               Effect.ignoreCause({ log: true }),

@@ -187,4 +187,24 @@ describe("supersededReviews", () => {
 
     assert.deepStrictEqual(supersededReviews(tasks, tasks[1]!), []);
   });
+
+  it("ignores reviews recorded against a different checkout worktree", () => {
+    const fresh = {
+      ...review("fresh", newHead),
+      review: { part: 1, round: 1, head: newHead, worktree: "/repo-a" },
+    };
+    const otherCheckout = {
+      ...review("other-checkout", oldHead),
+      review: { part: 1, round: 1, head: oldHead, worktree: "/repo-b" },
+    };
+    const sameCheckout = {
+      ...review("same-checkout", oldHead),
+      review: { part: 1, round: 1, head: oldHead, worktree: "/repo-a" },
+    };
+
+    assert.deepStrictEqual(
+      supersededReviews([otherCheckout, sameCheckout, fresh], fresh).map((task) => task.id),
+      ["same-checkout"],
+    );
+  });
 });

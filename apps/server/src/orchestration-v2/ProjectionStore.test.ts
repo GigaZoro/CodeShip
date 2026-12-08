@@ -4862,56 +4862,89 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       }),
   );
 
-  it.effect("lists only active app-owned reviews with a child thread and a recorded HEAD", () =>
-    Effect.gen(function* () {
-      const store = yield* ProjectionStore.ProjectionStoreV2;
-      const sql = yield* SqlClient.SqlClient;
-      const threadId = yield* addRolledBackRecoveryCandidate("active-reviews");
-      const head = "a".repeat(40);
-      const reviewed = JSON.stringify({ review: { part: 1, round: 1, head } });
-      const rows = [
-        ["subagent:review-running", "running", "app_owned", "thread:review-child", reviewed],
-        ["subagent:review-done", "completed", "app_owned", "thread:review-done", reviewed],
-        ["subagent:review-native", "running", "provider_native", "thread:review-native", reviewed],
-        ["subagent:review-remote", "running", "app_owned", null, reviewed],
-        ["subagent:not-review", "running", "app_owned", "thread:plain", "{}"],
-        ["subagent:broken", "running", "app_owned", "thread:broken", "{broken"],
-      ] as const;
-      yield* Effect.forEach(
-        rows,
-        ([
-          id,
-          status,
-          origin,
-          child,
-          payload,
-        ]) => sql`INSERT INTO orchestration_v2_projection_subagents
+  it.effect(
+    "lists only active app-owned reviews with a child thread, HEAD, and valid pushWatch",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const sql = yield* SqlClient.SqlClient;
+        const threadId = yield* addRolledBackRecoveryCandidate("active-reviews");
+        const head = "a".repeat(40);
+        const pushWatch = {
+          worktree: "/work/repo",
+          branch: "cs/work",
+          trackingRef: "refs/remotes/origin/cs/work",
+          baselineTip: head,
+        };
+        const reviewed = JSON.stringify({ review: { part: 1, round: 1, head, pushWatch } });
+        const withoutWatch = JSON.stringify({ review: { part: 1, round: 1, head } });
+        const badWatch = JSON.stringify({
+          review: { part: 1, round: 1, head, pushWatch: { worktree: "/work/repo" } },
+        });
+        const rows = [
+          ["subagent:review-running", "running", "app_owned", "thread:review-child", reviewed],
+          [
+            "subagent:review-no-watch",
+            "running",
+            "app_owned",
+            "thread:review-no-watch",
+            withoutWatch,
+          ],
+          [
+            "subagent:review-bad-watch",
+            "running",
+            "app_owned",
+            "thread:review-bad-watch",
+            badWatch,
+          ],
+          ["subagent:review-done", "completed", "app_owned", "thread:review-done", reviewed],
+          [
+            "subagent:review-native",
+            "running",
+            "provider_native",
+            "thread:review-native",
+            reviewed,
+          ],
+          ["subagent:review-remote", "running", "app_owned", null, reviewed],
+          ["subagent:not-review", "running", "app_owned", "thread:plain", "{}"],
+          ["subagent:broken", "running", "app_owned", "thread:broken", "{broken"],
+        ] as const;
+        yield* Effect.forEach(
+          rows,
+          ([
+            id,
+            status,
+            origin,
+            child,
+            payload,
+          ]) => sql`INSERT INTO orchestration_v2_projection_subagents
           (subagent_id, thread_id, run_id, parent_node_id, provider, driver, child_thread_id, origin,
             status, updated_at, completion_delivery_state, payload_json)
           VALUES (${id}, ${threadId}, NULL, 'node:active-reviews', 'custom', 'custom', ${child},
             ${origin}, ${status}, 'today', 'pending', ${payload})`,
-        { discard: true },
-      );
-
-      const active = yield* store
-        .listActiveReviewTasks()
-        .pipe(
-          Effect.ensuring(
-            Effect.orDie(
-              sql`DELETE FROM orchestration_v2_projection_subagents WHERE thread_id = ${threadId}`,
-            ),
-          ),
+          { discard: true },
         );
 
-      assert.deepStrictEqual(active, [
-        {
-          parentThreadId: threadId,
-          taskId: NodeId.make("subagent:review-running"),
-          childThreadId: ThreadId.make("thread:review-child"),
-          head,
-        },
-      ]);
-    }),
+        const active = yield* store
+          .listActiveReviewTasks()
+          .pipe(
+            Effect.ensuring(
+              Effect.orDie(
+                sql`DELETE FROM orchestration_v2_projection_subagents WHERE thread_id = ${threadId}`,
+              ),
+            ),
+          );
+
+        assert.deepStrictEqual(active, [
+          {
+            parentThreadId: threadId,
+            taskId: NodeId.make("subagent:review-running"),
+            childThreadId: ThreadId.make("thread:review-child"),
+            head,
+            pushWatch,
+          },
+        ]);
+      }),
   );
 
   it.effect("skips a malformed thread payload when resuming organize-after-run requests", () =>

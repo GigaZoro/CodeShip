@@ -1409,11 +1409,25 @@ export const DelegatedReviewNewPartReason = TrimmedNonEmptyString.check(
 
 const GitCommitSha = Schema.String.check(Schema.isPattern(/^[0-9a-f]{40,64}$/));
 
+/** The checkout, owned branch, tracking ref and starting tip watched for a push past HEAD. */
+export const OrchestrationV2PushWatch = Schema.Struct({
+  worktree: Schema.String,
+  branch: Schema.String,
+  trackingRef: Schema.String,
+  /** Observed tip of `trackingRef` when work started, or null when the ref was verified absent. */
+  baselineTip: Schema.NullOr(GitCommitSha),
+});
+export type OrchestrationV2PushWatch = typeof OrchestrationV2PushWatch.Type;
+
 /** What a `delegated_task.request` asks of the parent's review count. */
 export const OrchestrationV2DelegatedReviewRequest = Schema.Struct({
   newPartReason: Schema.optional(DelegatedReviewNewPartReason),
-  /** The parent checkout's HEAD when the review was requested, recorded by the server. */
+  /** The reviewed checkout's HEAD when the review was requested, recorded by the server. */
   head: Schema.optional(GitCommitSha),
+  /** The reviewed checkout root captured when the review was requested. */
+  worktree: Schema.optional(Schema.String),
+  /** Push-tracking baseline captured at review start; absent for detached, default, or unverifiable checkouts. */
+  pushWatch: Schema.optional(OrchestrationV2PushWatch),
 });
 export type OrchestrationV2DelegatedReviewRequest =
   typeof OrchestrationV2DelegatedReviewRequest.Type;
@@ -1460,6 +1474,10 @@ export const OrchestrationV2SubagentReview = Schema.Struct({
   newPartReason: Schema.optional(Schema.String),
   /** The commit the reviewer was asked to review, so a later round can tell what changed since. */
   head: Schema.optional(GitCommitSha),
+  /** The reviewed checkout root captured when the review was requested. */
+  worktree: Schema.optional(Schema.String),
+  /** Push-tracking baseline captured at review start; absent for detached, default, or unverifiable checkouts. */
+  pushWatch: Schema.optional(OrchestrationV2PushWatch),
   subject: Schema.optional(OrchestrationV2ReviewSubject),
   /** What the server appended to the caller's task, so a retry of the same call still matches. */
   serverNote: Schema.optional(Schema.String),

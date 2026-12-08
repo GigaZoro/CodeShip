@@ -43,6 +43,7 @@ import {
   type OrchestrationV2ConversationMessage,
   OrchestrationV2ConversationMessageJson as OrchestrationV2ConversationMessageJsonSchema,
   type OrchestrationV2DomainEvent,
+  OrchestrationV2PushWatch,
   type OrchestrationV2ExecutionNode,
   OrchestrationV2ExecutionNodeJson as OrchestrationV2ExecutionNodeJsonSchema,
   type OrchestrationV2OlderSettledCount,
@@ -90,6 +91,7 @@ import { nodePayloadSql, stripNodePayloadColumns } from "./NodePayloadColumns.ts
 import { TURN_ITEM_PAYLOAD_REMOVE_PATHS, turnItemPayloadSql } from "./TurnItemPayloadColumns.ts";
 import { projectTurnItemForWire } from "./WireProjection.ts";
 import * as Hash from "effect/Hash";
+import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { makeThreadFind } from "./ThreadFind.ts";
@@ -670,12 +672,13 @@ export interface ShellSnapshotOptions {
   readonly threadIds?: ReadonlyArray<ThreadId>;
 }
 
-/** A review task still at work, and the commit it was asked to review. */
+/** A review task still at work, with the commit and persisted push watch captured at start. */
 export interface ActiveReviewTask {
   readonly parentThreadId: ThreadId;
   readonly taskId: NodeId;
   readonly childThreadId: ThreadId;
   readonly head: string;
+  readonly pushWatch: OrchestrationV2PushWatch;
 }
 
 /** What a shell subscriber's trims read from an active thread, without building its shell. */
@@ -12067,14 +12070,23 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       Effect.mapError(shellSnapshotReadError),
     );
 
+    const decodePushWatch = Schema.decodeUnknownOption(
+      Schema.fromJsonString(OrchestrationV2PushWatch),
+    );
     const listActiveReviewTasks = Effect.fn("ProjectionStore.listActiveReviewTasks")(function* () {
       const rows = yield* sql<{
         readonly thread_id: string;
         readonly subagent_id: string;
         readonly child_thread_id: string;
         readonly head: string;
+        readonly push_watch_json: string;
       }>`
-        SELECT thread_id, subagent_id, child_thread_id, json_extract(payload_json, '$.review.head') AS head
+        SELECT
+          thread_id,
+          subagent_id,
+          child_thread_id,
+          json_extract(payload_json, '$.review.head') AS head,
+          json_extract(payload_json, '$.review.pushWatch') AS push_watch_json
         FROM orchestration_v2_projection_subagents
           INDEXED BY orchestration_v2_projection_subagents_active_idx
         WHERE status IN ('pending', 'running', 'waiting')
@@ -12083,13 +12095,23 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           AND CASE WHEN json_valid(payload_json)
             THEN json_extract(payload_json, '$.review.head')
           END IS NOT NULL
+          AND CASE WHEN json_valid(payload_json)
+            THEN json_extract(payload_json, '$.review.pushWatch')
+          END IS NOT NULL
       `;
-      return rows.map((row) => ({
-        parentThreadId: ThreadId.make(row.thread_id),
-        taskId: NodeId.make(row.subagent_id),
-        childThreadId: ThreadId.make(row.child_thread_id),
-        head: row.head,
-      }));
+      const active: Array<ActiveReviewTask> = [];
+      for (const row of rows) {
+        const pushWatch = decodePushWatch(row.push_watch_json);
+        if (Option.isNone(pushWatch)) continue;
+        active.push({
+          parentThreadId: ThreadId.make(row.thread_id),
+          taskId: NodeId.make(row.subagent_id),
+          childThreadId: ThreadId.make(row.child_thread_id),
+          head: row.head,
+          pushWatch: pushWatch.value,
+        });
+      }
+      return active;
     }, Effect.mapError(shellSnapshotReadError));
 
     const listThreadsOrganizingAfterRun = Effect.fn(

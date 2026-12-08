@@ -63,6 +63,9 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ServerConfig from "../config.ts";
 import {
+  capturePushWatch,
+  isCancellablePureCheckCommand,
+  isStrictAncestor,
   PUSH_POLL_INTERVAL,
   pushedPast,
   type SupersededHeadGit,
@@ -293,10 +296,12 @@ interface CommandRunRow {
    * lines name them. The next stop starts from them, since their parents may have ended.
    */
   readonly stop_leftovers: string | null;
-  /** The git checkout its folder was in as it started, and the commit and branch checked out there. */
+  /** The git checkout its folder was in as it started, and the commit, branch and push watch there. */
   readonly worktree: string | null;
   readonly head_commit: string | null;
   readonly head_branch: string | null;
+  readonly push_tracking_ref: string | null;
+  readonly push_baseline_tip: string | null;
   /** SHA-256 of the output tail its end reported, set with `reported_at`. */
   readonly output_tail_sha256: string | null;
   /** CPU seconds its cgroup had used at the last sample: while it ran, or as it was stopped. */
@@ -1358,6 +1363,7 @@ const make = Effect.gen(function* () {
         windows_created_at = ${row.windows_created_at}, exit_status_error = ${row.exit_status_error},
         stop_leftovers = ${row.stop_leftovers}, worktree = ${row.worktree},
         head_commit = ${row.head_commit}, head_branch = ${row.head_branch},
+        push_tracking_ref = ${row.push_tracking_ref}, push_baseline_tip = ${row.push_baseline_tip},
         output_tail_sha256 = ${row.output_tail_sha256},
         cpu_seconds = ${row.cpu_seconds}
       WHERE task_id = ${row.task_id}
@@ -2764,28 +2770,67 @@ const make = Effect.gen(function* () {
   const openLaunchGate = (directory: string) =>
     fs.makeDirectory(path.join(directory, LAUNCH_PENDING), { recursive: true });
 
+  const gitIn =
+    (worktree: string): SupersededHeadGit =>
+    (args) =>
+      processRunner
+        .run({
+          command: "git",
+          args,
+          cwd: worktree,
+          env: checkoutGitEnv,
+          timeout: CHECKOUT_READ_TIMEOUT,
+          maxOutputBytes: 65_536,
+          detached: false,
+        })
+        .pipe(
+          Effect.map((read) =>
+            read.code === null ? null : { exitCode: read.code, stdout: read.stdout },
+          ),
+          Effect.catchCause((cause) =>
+            Effect.logWarning("command-runner.push-read-failed", { worktree, cause }).pipe(
+              Effect.as(null),
+            ),
+          ),
+        );
+
   /**
-   * A check rerun on a newer HEAD of its checkout ends the same check its thread still runs on an
-   * older one: that result answers for a commit nobody lands, and it holds a check slot meanwhile.
-   * Landings and other commands are left alone, since stopping one midway can leave half its work.
+   * A pure check rerun on a strictly newer descendant HEAD of its checkout ends the same check its
+   * thread still runs on an older ancestor: that result answers for a commit nobody lands, and it
+   * holds a check slot meanwhile. Compound commands, landings, pushes, and reverse/reset reruns on
+   * older commits are left alone.
    */
   const cancelSupersededChecks = Effect.fn("CommandRunner.cancelSupersededChecks")(function* (
     row: CommandRunRow,
   ) {
     const head = row.head_commit;
-    if (row.worktree === null || head === null || !isCheckOrTestCommand(row.command)) return;
-    const stale = [...watched.values()].filter(
+    const worktree = row.worktree;
+    if (worktree === null || head === null || !isCancellablePureCheckCommand(row.command)) return;
+    const candidates = [...watched.values()].filter(
       (other) =>
         other.task_id !== row.task_id &&
         other.thread_id === row.thread_id &&
         other.status === "running" &&
         other.reported_at === null &&
-        other.worktree === row.worktree &&
+        other.worktree === worktree &&
         other.cwd === row.cwd &&
         other.command === row.command &&
         other.head_commit !== null &&
         other.head_commit !== head,
     );
+    if (candidates.length === 0) return;
+    const git = gitIn(worktree);
+    const ancestorCache = new Map<string, boolean>();
+    const stale: Array<CommandRunRow> = [];
+    for (const other of candidates) {
+      const oldHead = other.head_commit!;
+      let supersedes = ancestorCache.get(oldHead);
+      if (supersedes === undefined) {
+        supersedes = yield* isStrictAncestor(git, oldHead, head);
+        ancestorCache.set(oldHead, supersedes);
+      }
+      if (supersedes) stale.push(other);
+    }
     yield* Effect.forEach(
       stale,
       (other) =>
@@ -2815,36 +2860,12 @@ const make = Effect.gen(function* () {
     );
   });
 
-  const gitIn =
-    (worktree: string): SupersededHeadGit =>
-    (args) =>
-      processRunner
-        .run({
-          command: "git",
-          args,
-          cwd: worktree,
-          env: checkoutGitEnv,
-          timeout: CHECKOUT_READ_TIMEOUT,
-          maxOutputBytes: 65_536,
-          detached: false,
-        })
-        .pipe(
-          Effect.map((read) => (read.code === 0 ? read.stdout : null)),
-          Effect.catchCause((cause) =>
-            Effect.logWarning("command-runner.push-read-failed", { worktree, cause }).pipe(
-              Effect.as(null),
-            ),
-          ),
-        );
-
   // Checks whose cancel for a push is under way, so a slow stop is not asked for again.
   const pushCancelling = new Set<string>();
 
   /**
-   * A running check whose branch was pushed past the HEAD it started on answers for a commit
-   * nobody lands, and holds a check slot meanwhile; it is cancelled even when nothing reruns it.
-   * Read from git, not from server calls, so a push from a shell or another machine's (once fetched)
-   * counts; each checkout and branch is read once per pass, and only while such a check runs.
+   * Cancels running pure checks whose saved push-tracking ref subsequently advanced past its
+   * baseline to a descendant of HEAD, reading git once per distinct watch only while checks run.
    */
   const cancelPushedPastChecks = Effect.gen(function* () {
     const groups = new Map<string, Array<CommandRunRow>>();
@@ -2855,19 +2876,30 @@ const make = Effect.gen(function* () {
         row.worktree === null ||
         row.head_commit === null ||
         row.head_branch === null ||
+        row.push_tracking_ref === null ||
         pushCancelling.has(row.task_id) ||
-        !isCheckOrTestCommand(row.command)
+        !isCancellablePureCheckCommand(row.command)
       )
         continue;
-      const key = `${row.worktree}\0${row.head_branch}\0${row.head_commit}`;
+      const key = `${row.worktree}\0${row.push_tracking_ref}\0${row.push_baseline_tip ?? ""}\0${row.head_commit}`;
       groups.set(key, [...(groups.get(key) ?? []), row]);
     }
     yield* Effect.forEach(
       groups.values(),
       (rows) =>
         Effect.gen(function* () {
-          const { worktree, head_branch: branch, head_commit: head } = rows[0]!;
-          const tip = yield* pushedPast(gitIn(worktree!), { branch: branch!, head: head! });
+          const {
+            worktree,
+            head_branch: branch,
+            head_commit: head,
+            push_tracking_ref: trackingRef,
+            push_baseline_tip: baselineTip,
+          } = rows[0]!;
+          const tip = yield* pushedPast(gitIn(worktree!), {
+            head: head!,
+            trackingRef: trackingRef!,
+            baselineTip,
+          });
           if (tip === undefined) return;
           for (const row of rows) {
             if (pushCancelling.has(row.task_id)) continue;
@@ -2875,6 +2907,7 @@ const make = Effect.gen(function* () {
             yield* Effect.logInfo("command-runner.pushed-past-check-cancelled", {
               taskId: row.task_id,
               branch,
+              trackingRef,
               oldHead: head,
               newHead: tip,
             });
@@ -2913,12 +2946,27 @@ const make = Effect.gen(function* () {
       // Read before the command can change it, as a build or a landing does, and saved before it
       // starts, so a restart or stop during the launch keeps it.
       const checkout = yield* checkoutOf(row.cwd);
+      const pushWatch =
+        checkout.worktree !== null &&
+        checkout.head_commit !== null &&
+        checkout.head_branch !== null &&
+        isCancellablePureCheckCommand(row.command)
+          ? yield* capturePushWatch(gitIn(checkout.worktree), {
+              worktree: checkout.worktree,
+              branch: checkout.head_branch,
+            })
+          : null;
+      const checkoutColumns = {
+        ...checkout,
+        push_tracking_ref: pushWatch?.trackingRef ?? null,
+        push_baseline_tip: pushWatch?.baselineTip ?? null,
+      };
       yield* lock
         .withPermits(1)(
           Effect.gen(function* () {
             const current = watched.get(taskId);
             if (current === undefined) return;
-            const next = { ...current, ...checkout };
+            const next = { ...current, ...checkoutColumns };
             watched.set(taskId, next);
             yield* writeRow(next);
           }),
@@ -2928,7 +2976,6 @@ const make = Effect.gen(function* () {
             Effect.logWarning("command-runner.checkout-save-failed", { taskId, cause }),
           ),
         );
-      yield* cancelSupersededChecks({ ...row, ...checkout });
       const launched = yield* launch(row, commandEnv).pipe(
         Effect.catchCause((cause) => {
           const error = Cause.squash(cause);
@@ -2970,6 +3017,10 @@ const make = Effect.gen(function* () {
             Effect.logWarning("command-runner.launch-reconcile-failed", { taskId, cause }),
           ),
         );
+      // Cancel older checks only after the replacement has actually launched and is still running.
+      if (launched._tag === "Success" && watched.get(taskId)?.status === "running") {
+        yield* cancelSupersededChecks({ ...row, ...checkoutColumns });
+      }
       return launched;
     }).pipe(Effect.ensuring(Effect.sync(() => launching.delete(taskId))));
     if (started._tag === "Failure" || watched.get(taskId)?.status === "stopped") {
@@ -3314,6 +3365,8 @@ const make = Effect.gen(function* () {
                       worktree: null,
                       head_commit: null,
                       head_branch: null,
+                      push_tracking_ref: null,
+                      push_baseline_tip: null,
                       output_tail_sha256: null,
                       cpu_seconds: null,
                     };

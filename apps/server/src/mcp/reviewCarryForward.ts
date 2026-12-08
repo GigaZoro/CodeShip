@@ -101,13 +101,20 @@ interface ReviewTask {
   readonly id: string;
   readonly origin: "provider_native" | "app_owned";
   readonly status: OrchestrationV2Subagent["status"];
-  readonly review?: { readonly part: number; readonly head?: string | undefined } | undefined;
+  readonly review?:
+    | {
+        readonly part: number;
+        readonly head?: string | undefined;
+        readonly worktree?: string | undefined;
+      }
+    | undefined;
 }
 
 /**
- * The reviews of the same part still running on an older HEAD once `fresh` reviews a newer one:
- * their verdict is for a commit nobody lands, and each holds a reviewer meanwhile. Another part's
- * reviews, and reviews whose HEAD was never read, are left alone.
+ * Candidate active reviews of the same part on another HEAD once `fresh` reviews a new commit.
+ * Callers verify `merge-base --is-ancestor stale.head fresh.head` before cancelling so a reset
+ * or rewrite never cancels a newer review. Another part, another checkout, or an unread HEAD are
+ * left alone.
  */
 export function supersededReviews<Task extends ReviewTask>(
   tasks: ReadonlyArray<Task>,
@@ -115,6 +122,7 @@ export function supersededReviews<Task extends ReviewTask>(
 ): ReadonlyArray<Task & { readonly review: { readonly head: string } }> {
   const head = fresh.review?.head;
   if (head === undefined) return [];
+  const freshWorktree = fresh.review?.worktree;
   return tasks.filter(
     (task): task is Task & { readonly review: { readonly head: string } } =>
       task.id !== fresh.id &&
@@ -122,6 +130,9 @@ export function supersededReviews<Task extends ReviewTask>(
       isOrchestrationV2WorkActive(task.status) &&
       task.review?.part === fresh.review?.part &&
       task.review?.head !== undefined &&
-      task.review.head !== head,
+      task.review.head !== head &&
+      (freshWorktree === undefined ||
+        task.review.worktree === undefined ||
+        task.review.worktree === freshWorktree),
   );
 }

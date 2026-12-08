@@ -16084,6 +16084,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ...place,
       ...(reason === undefined ? {} : { newPartReason: reason }),
       ...(command.review.head === undefined ? {} : { head: command.review.head }),
+      ...(command.review.worktree === undefined ? {} : { worktree: command.review.worktree }),
+      ...(command.review.pushWatch === undefined ? {} : { pushWatch: command.review.pushWatch }),
     };
   });
 

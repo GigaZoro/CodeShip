@@ -11111,99 +11111,304 @@ describe("OrchestratorMcpService provider resolution", () => {
       }),
   );
 
-  it.effect("a push of its parent's branch past a review's HEAD stops that review alone", () =>
-    Effect.gen(function* () {
-      const root = NodeFS.realpathSync(
-        NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "mcp-pushed-past-")),
-      );
-      yield* Effect.addFinalizer(() =>
-        Effect.sync(() => NodeFS.rmSync(root, { recursive: true, force: true })),
-      );
-      const work = NodePath.join(root, "work");
-      const run = (cwd: string, ...args: ReadonlyArray<string>) =>
-        NodeChildProcess.execFileSync(
-          "git",
-          ["-c", "user.name=Test", "-c", "user.email=test@example.test", ...args],
-          { cwd, encoding: "utf8" },
+  it.effect(
+    "a push of the saved tracking ref past a review's HEAD stops only that review, ignoring already-ahead unchanged refs and other remotes",
+    () =>
+      Effect.gen(function* () {
+        const root = NodeFS.realpathSync(
+          NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "mcp-pushed-past-")),
         );
-      run(root, "init", "-q", "--bare", "remote.git");
-      run(root, "init", "-q", "-b", "cs/work", work);
-      run(work, "commit", "-q", "--allow-empty", "-m", "first");
-      run(work, "remote", "add", "origin", NodePath.join(root, "remote.git"));
-      run(work, "push", "-q", "origin", "cs/work");
-      const oldHead = run(work, "rev-parse", "HEAD").trim();
-      const otherParentId = ThreadId.make("thread:mcp-pushed-past-other-parent");
-      const review = (id: string, parent: ThreadId) => ({
-        parentThreadId: parent,
-        taskId: NodeId.make(`node:${id}`),
-        childThreadId: ThreadId.make(`thread:${id}`),
-        head: oldHead,
-      });
-      const stale = review("mcp-pushed-past", parentThreadId);
-      // Same commit, but its parent is on a branch nobody pushed.
-      const elsewhere = review("mcp-pushed-past-elsewhere", otherParentId);
-      const stops: Array<{ readonly taskId: NodeId; readonly reason: string | undefined }> = [];
-      const stopped = yield* Deferred.make<void>();
-      const dependencies = Layer.mergeAll(
-        NodeServices.layer,
-        NodeCrypto.layer,
-        Layer.mock(ThreadManagementService.ThreadManagementService)({
-          listActiveReviewTasks: () => Effect.succeed([stale, elsewhere]),
-          getThreadShell: (threadId) =>
-            Effect.succeed({
-              ...liveThreadShell(threadId),
-              branch: threadId === parentThreadId ? "cs/work" : "cs/other",
-              worktreePath: work,
-            }),
-          cancelDelegatedTask: ({ taskId, command }) =>
-            Effect.sync(() => void stops.push({ taskId, reason: command.reason })).pipe(
-              Effect.andThen(Deferred.succeed(stopped, undefined)),
-            ),
-          stopDelegatedTasks: () => Effect.void,
-          getThreadRecords: () =>
-            Effect.succeed({ runs: [] } as unknown as OrchestrationV2ThreadProjection),
-        }),
-        ServerSettings.layerTest(),
-        providerRegistryLayer([]),
-        adapterRegistryLayer([]),
-        Layer.mock(ProjectService.ProjectService)({}),
-        Layer.mock(SecretRequests.SecretRequests)({}),
-        Layer.mock(RemoteDelegation.RemoteDelegation)({}),
-        Layer.mock(CommandRunner.CommandRunner)({}),
-        Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
-      );
-      const layer = layerOrchestratorServiceWithGit({
-        execute: ({ cwd, args }) =>
-          Effect.sync(() => {
-            try {
-              return { exitCode: 0, stdout: run(cwd, ...args), stderr: "" } as never;
-            } catch {
-              return { exitCode: 1, stdout: "", stderr: "" } as never;
-            }
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => NodeFS.rmSync(root, { recursive: true, force: true })),
+        );
+        const work = NodePath.join(root, "work");
+        const run = (cwd: string, ...args: ReadonlyArray<string>) =>
+          NodeChildProcess.execFileSync(
+            "git",
+            ["-c", "user.name=Test", "-c", "user.email=test@example.test", ...args],
+            { cwd, encoding: "utf8" },
+          );
+        run(root, "init", "-q", "--bare", "origin.git");
+        run(root, "init", "-q", "--bare", "fork.git");
+        run(root, "init", "-q", "-b", "cs/work", work);
+        run(work, "commit", "-q", "--allow-empty", "-m", "first");
+        run(work, "remote", "add", "origin", NodePath.join(root, "origin.git"));
+        run(work, "remote", "add", "fork", NodePath.join(root, "fork.git"));
+        run(work, "push", "-q", "-u", "origin", "cs/work");
+        const oldHead = run(work, "rev-parse", "HEAD").trim();
+
+        // Branch whose remote is ALREADY ahead before the review starts (unchanged must NOT cancel).
+        run(work, "checkout", "-q", "-b", "cs/ahead");
+        run(work, "commit", "-q", "--allow-empty", "-m", "already-pushed");
+        const alreadyAheadTip = run(work, "rev-parse", "HEAD").trim();
+        run(work, "push", "-q", "-u", "origin", "cs/ahead");
+
+        // Branch whose wrong remote (`fork`) will be pushed ahead (must NOT cancel).
+        run(work, "checkout", "-q", "-b", "cs/wrong-remote", oldHead);
+        run(work, "push", "-q", "-u", "origin", "cs/wrong-remote");
+        run(work, "commit", "-q", "--allow-empty", "-m", "fork-only");
+        run(work, "push", "-q", "fork", "cs/wrong-remote");
+
+        run(work, "checkout", "-q", "cs/work");
+        const otherParentId = ThreadId.make("thread:mcp-pushed-past-other-parent");
+        const review = (
+          id: string,
+          parent: ThreadId,
+          branch: string,
+          baselineTip: string | null,
+        ) => ({
+          parentThreadId: parent,
+          taskId: NodeId.make(`node:${id}`),
+          childThreadId: ThreadId.make(`thread:${id}`),
+          head: oldHead,
+          pushWatch: {
+            worktree: work,
+            branch,
+            trackingRef: `refs/remotes/origin/${branch}`,
+            baselineTip,
+          },
+        });
+        const stale = review("mcp-pushed-past", parentThreadId, "cs/work", oldHead);
+        const alreadyAhead = review(
+          "mcp-pushed-past-already-ahead",
+          otherParentId,
+          "cs/ahead",
+          alreadyAheadTip,
+        );
+        const wrongRemote = review(
+          "mcp-pushed-past-wrong-remote",
+          otherParentId,
+          "cs/wrong-remote",
+          oldHead,
+        );
+        const unpushed = review("mcp-pushed-past-elsewhere", otherParentId, "cs/other", null);
+        const stops: Array<{ readonly taskId: NodeId; readonly reason: string | undefined }> = [];
+        const stopped = yield* Deferred.make<void>();
+        const dependencies = Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            listActiveReviewTasks: () =>
+              Effect.succeed([stale, alreadyAhead, wrongRemote, unpushed]),
+            // Uses persisted pushWatch directly without reading mutable parent thread state.
+            cancelDelegatedTask: ({ taskId, command }) =>
+              Effect.sync(() => void stops.push({ taskId, reason: command.reason })).pipe(
+                Effect.andThen(Deferred.succeed(stopped, undefined)),
+              ),
+            stopDelegatedTasks: () => Effect.void,
+            getThreadRecords: () =>
+              Effect.succeed({ runs: [] } as unknown as OrchestrationV2ThreadProjection),
           }),
-      }).pipe(Layer.provide(dependencies));
+          ServerSettings.layerTest(),
+          providerRegistryLayer([]),
+          adapterRegistryLayer([]),
+          Layer.mock(ProjectService.ProjectService)({}),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+          Layer.mock(CommandRunner.CommandRunner)({}),
+          Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+        );
+        const layer = layerOrchestratorServiceWithGit({
+          execute: ({ cwd, args }) =>
+            Effect.sync(() => {
+              const res = NodeChildProcess.spawnSync(
+                "git",
+                ["-c", "user.name=Test", "-c", "user.email=test@example.test", ...args],
+                { cwd, encoding: "utf8" },
+              );
+              return { exitCode: res.status ?? 1, stdout: res.stdout ?? "", stderr: "" } as never;
+            }),
+        }).pipe(Layer.provide(dependencies));
 
-      yield* Effect.gen(function* () {
-        yield* OrchestratorMcpService.OrchestratorMcpService;
-        // Made and pushed from a shell: no server call, no newer review, no client watching.
-        run(work, "commit", "-q", "--allow-empty", "-m", "second");
-        run(work, "push", "-q", "origin", "cs/work");
-        yield* TestClock.adjust(PUSH_POLL_INTERVAL);
-        yield* Deferred.await(stopped);
-      }).pipe(Effect.provide(layer));
+        yield* Effect.gen(function* () {
+          yield* OrchestratorMcpService.OrchestratorMcpService;
+          // Made and pushed from a shell: no server call, no newer review, no client watching.
+          run(work, "commit", "-q", "--allow-empty", "-m", "second");
+          run(work, "push", "-q", "origin", "cs/work");
+          yield* TestClock.adjust(PUSH_POLL_INTERVAL);
+          yield* Deferred.await(stopped);
+        }).pipe(Effect.provide(layer));
 
-      const newHead = run(work, "rev-parse", "HEAD").trim();
-      assert.deepStrictEqual(stops, [
-        {
-          taskId: stale.taskId,
-          reason: `Superseded: HEAD moved from ${oldHead.slice(0, 12)} to ${newHead.slice(0, 12)} when cs/work was pushed, so this review no longer answers for the branch.`,
-        },
-      ]);
-    }),
+        const newHead = run(work, "rev-parse", "HEAD").trim();
+        assert.deepStrictEqual(stops, [
+          {
+            taskId: stale.taskId,
+            reason: `Superseded: HEAD moved from ${oldHead.slice(0, 12)} to ${newHead.slice(0, 12)} when cs/work was pushed, so this review no longer answers for the branch.`,
+          },
+        ]);
+      }),
   );
 
   it.effect(
-    "a review of a newer HEAD stops the same part's review still running on an older one",
+    "review start persists checkout and pushWatch for feature branches and target.projectId, and skips default branches",
+    () =>
+      Effect.gen(function* () {
+        const root = NodeFS.realpathSync(
+          NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "mcp-review-watch-capture-")),
+        );
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => NodeFS.rmSync(root, { recursive: true, force: true })),
+        );
+        const run = (cwd: string, ...args: ReadonlyArray<string>) =>
+          NodeChildProcess.execFileSync(
+            "git",
+            ["-c", "user.name=Test", "-c", "user.email=test@example.test", ...args],
+            { cwd, encoding: "utf8" },
+          ).trim();
+        const setupRepo = (name: string, branch: string) => {
+          const remote = NodePath.join(root, `${name}.git`);
+          const dir = NodePath.join(root, name);
+          run(root, "init", "-q", "--bare", "-b", "main", remote);
+          run(root, "init", "-q", "-b", "main", dir);
+          run(dir, "commit", "-q", "--allow-empty", "-m", "base");
+          run(dir, "remote", "add", "origin", remote);
+          run(dir, "push", "-q", "-u", "origin", "main");
+          run(dir, "remote", "set-head", "origin", "-a");
+          if (branch !== "main") {
+            run(dir, "checkout", "-q", "-b", branch);
+            run(dir, "commit", "-q", "--allow-empty", "-m", "work");
+            run(dir, "push", "-q", "-u", "origin", branch);
+          }
+          return { dir, head: run(dir, "rev-parse", "HEAD") };
+        };
+        const mainRepo = setupRepo("main-repo", "main");
+        const foreignRepo = setupRepo("foreign-repo", "cs/foreign");
+        const foreignProjectId = ProjectId.make("project:foreign-review");
+        const commands: Array<OrchestrationV2ServerCommand> = [];
+        let createdSubagents: Array<Record<string, unknown>> = [];
+        const dependencies = Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            getThreadEventSequence: () => Effect.succeed(0),
+            hasReceipt: () => Effect.succeed(false),
+            assertProviderInstanceEnabled: () => Effect.void,
+            isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+            getThreadRecords: (threadId) =>
+              Effect.succeed(
+                threadId === parentThreadId ? parentProjection(createdSubagents) : childProjection,
+              ),
+            getThreadShell: (threadId) =>
+              Effect.succeed({
+                ...liveThreadShell(threadId),
+                worktreePath: mainRepo.dir,
+                branch: "main",
+              }),
+            listAppOwnedChildThreadIds: () => Effect.succeed([]),
+            delegatedTaskResultPending: () => Effect.succeed(false),
+            dispatch: (command) =>
+              Effect.sync(() => {
+                commands.push(command);
+                const subagentId = NodeId.make(`node:mcp-review-watch-${commands.length}`);
+                const subagent = {
+                  id: subagentId,
+                  threadId: parentThreadId,
+                  origin: "app_owned",
+                  childThreadId,
+                  providerInstanceId: codexInstanceId,
+                  model: "gpt-5.4",
+                  status: "running",
+                  result: null,
+                  completionDelivery: { state: "pending" },
+                  ...(command.type === "delegated_task.request" && command.review
+                    ? { review: { part: 1, round: 1, ...command.review } }
+                    : {}),
+                };
+                if (command.type === "delegated_task.request") {
+                  createdSubagents = [...createdSubagents, subagent];
+                }
+                return {
+                  sequence: 1,
+                  storedEvents:
+                    command.type === "delegated_task.request"
+                      ? [{ event: { type: "subagent.updated", payload: subagent } }]
+                      : [],
+                } as never;
+              }),
+          }),
+          ServerSettings.layerTest(),
+          providerRegistryLayer([
+            providerSnapshot({
+              instanceId: codexInstanceId,
+              driver: ProviderDriverKind.make("codex"),
+            }),
+          ]),
+          adapterRegistryLayer([codexInstanceId]),
+          Layer.mock(ProjectService.ProjectService)({
+            getById: (id) =>
+              Effect.succeedSome({
+                id,
+                title: id === foreignProjectId ? "Foreign" : "Main",
+                workspaceRoot: id === foreignProjectId ? foreignRepo.dir : mainRepo.dir,
+              } as never),
+          }),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+          Layer.mock(CommandRunner.CommandRunner)({}),
+          Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+        );
+        const layer = layerOrchestratorServiceWithGit({
+          execute: ({ cwd, args }) =>
+            Effect.sync(() => {
+              const res = NodeChildProcess.spawnSync(
+                "git",
+                ["-c", "user.name=Test", "-c", "user.email=test@example.test", ...args],
+                { cwd, encoding: "utf8" },
+              );
+              return { exitCode: res.status ?? 1, stdout: res.stdout ?? "", stderr: "" } as never;
+            }),
+          resolveCommit: ({ cwd, revision }) =>
+            Effect.succeed({ commitSha: run(cwd, "rev-parse", revision) }),
+          resolvePrimaryRemoteName: () => Effect.succeed("origin"),
+          resolveDefaultBranchName: () => Effect.succeed("main"),
+        }).pipe(Layer.provide(dependencies));
+
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          // On default branch `main`: worktree and head are recorded, but NO pushWatch.
+          yield* service.delegateTask(scope, {
+            task: "Review main.",
+            role: "review",
+            mode: "async",
+            clientRequestId: "review-default-branch",
+          });
+          // On foreign target.projectId on feature branch `cs/foreign`: records foreign repo's pushWatch.
+          yield* service.delegateTask(scope, {
+            task: "Review foreign.",
+            role: "review",
+            mode: "async",
+            isolation: "worktree",
+            target: { projectId: foreignProjectId },
+            clientRequestId: "review-foreign-project",
+          });
+        }).pipe(Effect.provide(layer));
+
+        const requests = commands.filter(
+          (
+            command,
+          ): command is Extract<OrchestrationV2ServerCommand, { type: "delegated_task.request" }> =>
+            command.type === "delegated_task.request",
+        );
+        assert.equal(requests.length, 2);
+        assert.deepStrictEqual(requests[0]!.review, {
+          head: mainRepo.head,
+          worktree: mainRepo.dir,
+        });
+        assert.deepStrictEqual(requests[1]!.review, {
+          head: foreignRepo.head,
+          worktree: foreignRepo.dir,
+          pushWatch: {
+            worktree: foreignRepo.dir,
+            branch: "cs/foreign",
+            trackingRef: "refs/remotes/origin/cs/foreign",
+            baselineTip: foreignRepo.head,
+          },
+        });
+      }),
+  );
+
+  it.effect(
+    "a review of a newer descendant HEAD stops the same part's review on an older ancestor, but a reset to an older commit does not",
     () =>
       Effect.gen(function* () {
         const oldHead = "a".repeat(40);
@@ -11221,16 +11426,15 @@ describe("OrchestratorMcpService provider resolution", () => {
           status: "running",
           result: null,
           completionDelivery: { state: "pending" },
-          review: { part: 1, round: 1, head },
+          review: { part: 1, round: 1, head, worktree: "/work" },
         });
         const stale = reviewTask(staleId, staleChildId, oldHead);
         const fresh = reviewTask(taskId, childThreadId, newHead);
-        const parent = () =>
-          parentProjection(
-            commands.some((command) => command.type === "delegated_task.request")
-              ? [stale, fresh]
-              : [stale],
-          );
+        const reverseId = NodeId.make("node:mcp-reverse-review");
+        const reverseChildId = ThreadId.make("thread:mcp-reverse-review-child");
+        const reverse = reviewTask(reverseId, reverseChildId, oldHead);
+        let currentHead = newHead;
+        let dispatchedSubagents: Array<Record<string, unknown>> = [stale];
         const staleChild = {
           ...childProjection,
           thread: { id: staleChildId, title: "Old review" },
@@ -11247,7 +11451,7 @@ describe("OrchestratorMcpService provider resolution", () => {
             getThreadRecords: (threadId) =>
               Effect.succeed(
                 threadId === parentThreadId
-                  ? parent()
+                  ? parentProjection(dispatchedSubagents)
                   : threadId === staleChildId
                     ? staleChild
                     : childProjection,
@@ -11260,11 +11464,15 @@ describe("OrchestratorMcpService provider resolution", () => {
             dispatch: (command) =>
               Effect.sync(() => {
                 commands.push(command);
+                const created = currentHead === newHead ? fresh : reverse;
+                if (command.type === "delegated_task.request") {
+                  dispatchedSubagents = [...dispatchedSubagents, created];
+                }
                 return {
                   sequence: 1,
                   storedEvents:
                     command.type === "delegated_task.request"
-                      ? [{ event: { type: "subagent.updated", payload: fresh } }]
+                      ? [{ event: { type: "subagent.updated", payload: created } }]
                       : [],
                 } as never;
               }),
@@ -11286,19 +11494,42 @@ describe("OrchestratorMcpService provider resolution", () => {
           Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
         );
         const layer = layerOrchestratorServiceWithGit({
-          execute: ({ args }) =>
-            args.join(" ") === "rev-parse HEAD"
-              ? Effect.succeed({ exitCode: 0, stdout: `${newHead}\n`, stderr: "" } as never)
-              : Effect.die(`Unexpected git args: ${args.join(" ")}`),
+          execute: ({ args }) => {
+            const joined = args.join(" ");
+            if (joined === "rev-parse HEAD") {
+              return Effect.succeed({
+                exitCode: 0,
+                stdout: `${currentHead}\n`,
+                stderr: "",
+              } as never);
+            }
+            if (joined === `merge-base --is-ancestor ${oldHead} ${newHead}`) {
+              return Effect.succeed({ exitCode: 0, stdout: "", stderr: "" } as never);
+            }
+            if (joined === `merge-base --is-ancestor ${newHead} ${oldHead}`) {
+              return Effect.succeed({ exitCode: 1, stdout: "", stderr: "" } as never);
+            }
+            return Effect.succeed({ exitCode: 1, stdout: "", stderr: "" } as never);
+          },
         }).pipe(Layer.provide(dependencies));
 
         yield* Effect.gen(function* () {
           const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          // Forward review on descendant newHead cancels stale review on oldHead.
           yield* service.delegateTask(scope, {
             task: "Review the diff.",
             role: "review",
             mode: "async",
             clientRequestId: "review-new-head",
+          });
+          // Mark stale cancelled, keep fresh running, then reset checkout back to oldHead.
+          dispatchedSubagents = [fresh];
+          currentHead = oldHead;
+          yield* service.delegateTask(scope, {
+            task: "Review older reset commit.",
+            role: "review",
+            mode: "async",
+            clientRequestId: "review-old-head",
           });
         }).pipe(Effect.provide(layer));
 

@@ -1102,18 +1102,24 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
             ["-c", "user.name=Test", "-c", "user.email=test@example.test", ...args],
             { cwd: chat.workspace, encoding: "utf8" },
           ).trim();
+        const writeWaitTest = (dir: string, name: string) => {
+          NodeFS.writeFileSync(
+            NodePath.join(dir, name),
+            `const fs = require("node:fs");\nconst test = require("node:test");\ntest("wait", async () => { while (!fs.existsSync("go")) await new Promise((r) => setTimeout(r, 25)); });\n`,
+          );
+          return `node --test ${name}`;
+        };
         git("init", "-q", "--bare", remote);
         git("init", "-q", "-b", "cs/work");
-        git("commit", "-q", "--allow-empty", "-m", "first");
+        const checkCmd = writeWaitTest(chat.workspace, "wait-check.test.cjs");
+        git("add", "wait-check.test.cjs");
+        git("commit", "-q", "-m", "first");
         git("remote", "add", "origin", remote);
         git("push", "-q", "origin", "cs/work");
         const oldHead = git("rev-parse", "HEAD");
         yield* withServer((runner) =>
           Effect.gen(function* () {
-            const stale = yield* runner.run(
-              callerOf(chat.threadId),
-              keyed({ command: `${WAIT_FOR_GO} || vp run check:changed` }),
-            );
+            const stale = yield* runner.run(callerOf(chat.threadId), keyed({ command: checkCmd }));
             const landing = yield* runner.run(
               callerOf(chat.threadId),
               keyed({ command: `${WAIT_FOR_GO} || node .github/scripts/landing-turn.cjs land` }),
@@ -1143,7 +1149,279 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
   );
 
   it.effect.skipIf(isWindowsHost)(
-    "cancels a check still running on an older HEAD once the same check starts on a newer one",
+    "cancels a check on push after a server restart with no replacement task",
+    () =>
+      Effect.gen(function* () {
+        const chat = yield* liveChat("command-pushed-past-restart");
+        const remote = `${chat.workspace}.git`;
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => NodeFS.rmSync(remote, { recursive: true, force: true })),
+        );
+        const git = (...args: ReadonlyArray<string>) =>
+          NodeChildProcess.execFileSync(
+            "git",
+            ["-c", "user.name=Test", "-c", "user.email=test@example.test", ...args],
+            { cwd: chat.workspace, encoding: "utf8" },
+          ).trim();
+        NodeFS.writeFileSync(
+          NodePath.join(chat.workspace, "wait-restart.test.cjs"),
+          `const fs = require("node:fs");\nconst test = require("node:test");\ntest("wait", async () => { while (!fs.existsSync("go")) await new Promise((r) => setTimeout(r, 25)); });\n`,
+        );
+        git("init", "-q", "--bare", remote);
+        git("init", "-q", "-b", "cs/restart");
+        git("add", "wait-restart.test.cjs");
+        git("commit", "-q", "-m", "first");
+        git("remote", "add", "origin", remote);
+        git("push", "-q", "origin", "cs/restart");
+        const oldHead = git("rev-parse", "HEAD");
+        const stale = yield* withServer((runner) =>
+          runner.run(
+            callerOf(chat.threadId),
+            keyed({ command: "node --test wait-restart.test.cjs" }),
+          ),
+        );
+        // Server restarted; push happens without any replacement task.
+        git("commit", "-q", "--allow-empty", "-m", "second");
+        git("push", "-q", "origin", "cs/restart");
+        const newHead = git("rev-parse", "HEAD");
+        yield* withServer(() =>
+          Effect.gen(function* () {
+            yield* nextWake(chat.threadId);
+            const cancelled = yield* taskOf(chat.threadId, stale.taskId);
+            assert.equal(cancelled?.status, "cancelled");
+            assert.include(
+              cancelled?.result ?? "",
+              `Reason: Superseded: HEAD moved from ${oldHead.slice(0, 12)} to ${newHead.slice(0, 12)} when cs/restart was pushed, so this check no longer answers for the branch.`,
+            );
+          }),
+        );
+      }),
+  );
+
+  it.effect.skipIf(isWindowsHost)(
+    "keeps a check running when remote is already ahead unchanged, a different remote moves, or origin/main lands",
+    () =>
+      Effect.gen(function* () {
+        const aheadChat = yield* liveChat("command-already-ahead");
+        const wrongRemoteChat = yield* liveChat("command-wrong-remote");
+        const mainChat = yield* liveChat("command-default-main");
+        const controlChat = yield* liveChat("command-push-control");
+        const makeGit =
+          (cwd: string) =>
+          (...args: ReadonlyArray<string>) =>
+            NodeChildProcess.execFileSync(
+              "git",
+              ["-c", "user.name=Test", "-c", "user.email=test@example.test", ...args],
+              { cwd, encoding: "utf8" },
+            ).trim();
+        const writeWait = (cwd: string) => {
+          NodeFS.writeFileSync(
+            NodePath.join(cwd, "wait.test.cjs"),
+            `const fs = require("node:fs");\nconst test = require("node:test");\ntest("wait", async () => { while (!fs.existsSync("go")) await new Promise((r) => setTimeout(r, 25)); });\n`,
+          );
+        };
+        const remotes: Array<string> = [];
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            for (const dir of remotes) NodeFS.rmSync(dir, { recursive: true, force: true });
+          }),
+        );
+
+        // 1. Remote already ahead when check starts (unchanged remote must NOT cancel).
+        const aheadRemote = `${aheadChat.workspace}.git`;
+        remotes.push(aheadRemote);
+        const aheadGit = makeGit(aheadChat.workspace);
+        writeWait(aheadChat.workspace);
+        aheadGit("init", "-q", "--bare", aheadRemote);
+        aheadGit("init", "-q", "-b", "cs/ahead");
+        aheadGit("add", "wait.test.cjs");
+        aheadGit("commit", "-q", "-m", "first");
+        const aheadOld = aheadGit("rev-parse", "HEAD");
+        aheadGit("commit", "-q", "--allow-empty", "-m", "already-pushed");
+        aheadGit("remote", "add", "origin", aheadRemote);
+        aheadGit("push", "-q", "-u", "origin", "cs/ahead");
+        // Checkout older commit on local branch while origin/cs/ahead is already ahead.
+        aheadGit("reset", "-q", "--hard", aheadOld);
+
+        // 2. Wrong remote with same-name branch pushed ahead of HEAD (must NOT cancel).
+        const originRemote = `${wrongRemoteChat.workspace}-origin.git`;
+        const forkRemote = `${wrongRemoteChat.workspace}-fork.git`;
+        remotes.push(originRemote, forkRemote);
+        const wrongGit = makeGit(wrongRemoteChat.workspace);
+        writeWait(wrongRemoteChat.workspace);
+        wrongGit("init", "-q", "--bare", originRemote);
+        wrongGit("init", "-q", "--bare", forkRemote);
+        wrongGit("init", "-q", "-b", "cs/same");
+        wrongGit("add", "wait.test.cjs");
+        wrongGit("commit", "-q", "-m", "first");
+        wrongGit("remote", "add", "origin", originRemote);
+        wrongGit("remote", "add", "fork", forkRemote);
+        wrongGit("push", "-q", "-u", "origin", "cs/same");
+        wrongGit("push", "-q", "fork", "cs/same");
+
+        // 3. Unrelated landing moving origin/main past HEAD (must NOT cancel).
+        const mainRemote = `${mainChat.workspace}.git`;
+        remotes.push(mainRemote);
+        const mainGit = makeGit(mainChat.workspace);
+        writeWait(mainChat.workspace);
+        mainGit("init", "-q", "--bare", "-b", "main", mainRemote);
+        mainGit("init", "-q", "-b", "main");
+        mainGit("add", "wait.test.cjs");
+        mainGit("commit", "-q", "-m", "first");
+        mainGit("remote", "add", "origin", mainRemote);
+        mainGit("push", "-q", "-u", "origin", "main");
+        mainGit("remote", "set-head", "origin", "-a");
+
+        // 4. Positive control: pushing origin/cs/control proves the push poller ran a full pass.
+        const controlRemote = `${controlChat.workspace}.git`;
+        remotes.push(controlRemote);
+        const controlGit = makeGit(controlChat.workspace);
+        writeWait(controlChat.workspace);
+        controlGit("init", "-q", "--bare", controlRemote);
+        controlGit("init", "-q", "-b", "cs/control");
+        controlGit("add", "wait.test.cjs");
+        controlGit("commit", "-q", "-m", "first");
+        controlGit("remote", "add", "origin", controlRemote);
+        controlGit("push", "-q", "-u", "origin", "cs/control");
+
+        yield* withServer((runner) =>
+          Effect.gen(function* () {
+            const aheadTask = yield* runner.run(
+              callerOf(aheadChat.threadId),
+              keyed({ command: "node --test wait.test.cjs" }),
+            );
+            const wrongTask = yield* runner.run(
+              callerOf(wrongRemoteChat.threadId),
+              keyed({ command: "node --test wait.test.cjs" }),
+            );
+            const mainTask = yield* runner.run(
+              callerOf(mainChat.threadId),
+              keyed({ command: "node --test wait.test.cjs" }),
+            );
+            const controlTask = yield* runner.run(
+              callerOf(controlChat.threadId),
+              keyed({ command: "node --test wait.test.cjs" }),
+            );
+
+            // Move the wrong remote (fork) on cs/same, land on origin/main, and push control.
+            wrongGit("commit", "-q", "--allow-empty", "-m", "fork-only");
+            wrongGit("push", "-q", "fork", "cs/same");
+            mainGit("commit", "-q", "--allow-empty", "-m", "landed-on-main");
+            mainGit("push", "-q", "origin", "main");
+            controlGit("commit", "-q", "--allow-empty", "-m", "control-pushed");
+            controlGit("push", "-q", "origin", "cs/control");
+
+            yield* nextWake(controlChat.threadId);
+            assert.equal(
+              (yield* taskOf(controlChat.threadId, controlTask.taskId))?.status,
+              "cancelled",
+            );
+            assert.equal((yield* taskOf(aheadChat.threadId, aheadTask.taskId))?.status, "running");
+            assert.equal(
+              (yield* taskOf(wrongRemoteChat.threadId, wrongTask.taskId))?.status,
+              "running",
+            );
+            assert.equal((yield* taskOf(mainChat.threadId, mainTask.taskId))?.status, "running");
+          }),
+        );
+      }),
+  );
+
+  it.effect.skipIf(isWindowsHost)(
+    "never cancels combined check-and-land or check-and-push commands on rerun or push",
+    () =>
+      Effect.gen(function* () {
+        const chat = yield* liveChat("command-compound-safe");
+        const controlChat = yield* liveChat("command-compound-control");
+        const remote = `${chat.workspace}.git`;
+        const controlRemote = `${controlChat.workspace}.git`;
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            NodeFS.rmSync(remote, { recursive: true, force: true });
+            NodeFS.rmSync(controlRemote, { recursive: true, force: true });
+          }),
+        );
+        const makeGit =
+          (cwd: string) =>
+          (...args: ReadonlyArray<string>) =>
+            NodeChildProcess.execFileSync(
+              "git",
+              ["-c", "user.name=Test", "-c", "user.email=test@example.test", ...args],
+              { cwd, encoding: "utf8" },
+            ).trim();
+        const writeWait = (cwd: string) =>
+          NodeFS.writeFileSync(
+            NodePath.join(cwd, "wait.test.cjs"),
+            `const fs = require("node:fs");\nconst test = require("node:test");\ntest("wait", async () => { while (!fs.existsSync("go")) await new Promise((r) => setTimeout(r, 25)); });\n`,
+          );
+        const git = makeGit(chat.workspace);
+        writeWait(chat.workspace);
+        git("init", "-q", "--bare", remote);
+        git("init", "-q", "-b", "cs/compound");
+        git("add", "wait.test.cjs");
+        git("commit", "-q", "-m", "first");
+        git("remote", "add", "origin", remote);
+        git("push", "-q", "-u", "origin", "cs/compound");
+
+        const controlGit = makeGit(controlChat.workspace);
+        writeWait(controlChat.workspace);
+        controlGit("init", "-q", "--bare", controlRemote);
+        controlGit("init", "-q", "-b", "cs/compound-control");
+        controlGit("add", "wait.test.cjs");
+        controlGit("commit", "-q", "-m", "first");
+        controlGit("remote", "add", "origin", controlRemote);
+        controlGit("push", "-q", "-u", "origin", "cs/compound-control");
+
+        const checkAndLand =
+          "node --test wait.test.cjs && node .github/scripts/landing-turn.cjs land";
+        const checkAndPush = "node --test wait.test.cjs && git push origin cs/compound";
+        yield* withServer((runner) =>
+          Effect.gen(function* () {
+            const firstLand = yield* runner.run(
+              callerOf(chat.threadId),
+              keyed({ command: checkAndLand }),
+            );
+            const firstPush = yield* runner.run(
+              callerOf(chat.threadId),
+              keyed({ command: checkAndPush }),
+            );
+            const controlTask = yield* runner.run(
+              callerOf(controlChat.threadId),
+              keyed({ command: "node --test wait.test.cjs" }),
+            );
+
+            // Advance commit, rerun the same compound commands, AND push the branch.
+            git("commit", "-q", "--allow-empty", "-m", "second");
+            const secondLand = yield* runner.run(
+              callerOf(chat.threadId),
+              keyed({ command: checkAndLand }),
+            );
+            const secondPush = yield* runner.run(
+              callerOf(chat.threadId),
+              keyed({ command: checkAndPush }),
+            );
+            git("push", "-q", "origin", "cs/compound");
+
+            // Push control so we know the push poller ran a full cycle after the push above.
+            controlGit("commit", "-q", "--allow-empty", "-m", "second");
+            controlGit("push", "-q", "origin", "cs/compound-control");
+            yield* nextWake(controlChat.threadId);
+
+            assert.equal(
+              (yield* taskOf(controlChat.threadId, controlTask.taskId))?.status,
+              "cancelled",
+            );
+            assert.equal((yield* taskOf(chat.threadId, firstLand.taskId))?.status, "running");
+            assert.equal((yield* taskOf(chat.threadId, firstPush.taskId))?.status, "running");
+            assert.equal((yield* taskOf(chat.threadId, secondLand.taskId))?.status, "running");
+            assert.equal((yield* taskOf(chat.threadId, secondPush.taskId))?.status, "running");
+          }),
+        );
+      }),
+  );
+
+  it.effect.skipIf(isWindowsHost)(
+    "cancels a check still running on an older HEAD once the same check starts on a newer one, but not on reset to an older commit",
     () =>
       Effect.gen(function* () {
         const chat = yield* liveChat("command-superseded-head");
@@ -1153,11 +1431,20 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
             ["-c", "user.name=Test", "-c", "user.email=test@example.test", ...args],
             { cwd: chat.workspace, encoding: "utf8" },
           ).trim();
+        NodeFS.writeFileSync(
+          NodePath.join(chat.workspace, "wait-a.test.cjs"),
+          `const fs = require("node:fs");\nconst test = require("node:test");\ntest("wait", async () => { while (!fs.existsSync("go")) await new Promise((r) => setTimeout(r, 25)); });\n`,
+        );
+        NodeFS.writeFileSync(
+          NodePath.join(chat.workspace, "wait-b.test.cjs"),
+          `const fs = require("node:fs");\nconst test = require("node:test");\ntest("wait", async () => { while (!fs.existsSync("go")) await new Promise((r) => setTimeout(r, 25)); });\n`,
+        );
         git("init", "-q");
-        git("commit", "-q", "--allow-empty", "-m", "first");
+        git("add", "wait-a.test.cjs", "wait-b.test.cjs");
+        git("commit", "-q", "-m", "first");
         const oldHead = git("rev-parse", "HEAD");
-        const check = `${WAIT_FOR_GO} || vp test`;
-        const otherCheck = `${WAIT_FOR_GO} || vp run typecheck`;
+        const check = "node --test wait-a.test.cjs";
+        const otherCheck = "node --test wait-b.test.cjs";
         yield* withServer((runner) =>
           Effect.gen(function* () {
             const stale = yield* runner.run(callerOf(chat.threadId), keyed({ command: check }));
@@ -1177,6 +1464,82 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
             );
             assert.equal((yield* taskOf(chat.threadId, unrelated.taskId))?.status, "running");
             assert.equal((yield* taskOf(chat.threadId, fresh.taskId))?.status, "running");
+
+            // Reverse/reset rerun on an older commit must NOT cancel the newer running check.
+            git("reset", "-q", "--hard", oldHead);
+            const olderRerun = yield* runner.run(
+              callerOf(chat.threadId),
+              keyed({ command: check }),
+            );
+            // Trigger a real cancellation of `unrelated` (oldHead -> thirdHead) to drain async cancel fibers.
+            git("commit", "-q", "--allow-empty", "-m", "third");
+            yield* runner.run(callerOf(chat.threadId), keyed({ command: otherCheck }));
+            yield* nextWake(chat.threadId);
+            assert.equal((yield* taskOf(chat.threadId, unrelated.taskId))?.status, "cancelled");
+            assert.equal((yield* commandRow(fresh.taskId))?.status, "running");
+            assert.equal((yield* taskOf(chat.threadId, fresh.taskId))?.status, "running");
+            assert.equal((yield* taskOf(chat.threadId, olderRerun.taskId))?.status, "running");
+          }),
+        );
+      }),
+  );
+
+  it.effect.skipIf(isWindowsHost)(
+    "leaves a running check alive when its replacement fails to launch",
+    () =>
+      Effect.gen(function* () {
+        const chat = yield* liveChat("command-failed-replacement-launch");
+        const git = (...args: ReadonlyArray<string>) =>
+          NodeChildProcess.execFileSync(
+            "git",
+            ["-c", "user.name=Test", "-c", "user.email=test@example.test", ...args],
+            { cwd: chat.workspace, encoding: "utf8" },
+          ).trim();
+        NodeFS.writeFileSync(
+          NodePath.join(chat.workspace, "wait-launch.test.cjs"),
+          `const fs = require("node:fs");\nconst test = require("node:test");\ntest("wait", async () => { while (!fs.existsSync("go")) await new Promise((r) => setTimeout(r, 25)); });\n`,
+        );
+        NodeFS.writeFileSync(
+          NodePath.join(chat.workspace, "wait-drain.test.cjs"),
+          `const fs = require("node:fs");\nconst test = require("node:test");\ntest("wait", async () => { while (!fs.existsSync("go")) await new Promise((r) => setTimeout(r, 25)); });\n`,
+        );
+        git("init", "-q");
+        git("add", "wait-launch.test.cjs", "wait-drain.test.cjs");
+        git("commit", "-q", "-m", "first");
+        const agentScope = yield* AgentScope;
+        let failNextLaunch = false;
+        const check = "node --test wait-launch.test.cjs";
+        const drainCheck = "node --test wait-drain.test.cjs";
+        yield* withServer((runner) =>
+          Effect.gen(function* () {
+            const first = yield* runner.run(callerOf(chat.threadId), keyed({ command: check }));
+            const drain = yield* runner.run(
+              callerOf(chat.threadId),
+              keyed({ command: drainCheck }),
+            );
+            git("commit", "-q", "--allow-empty", "-m", "second");
+            failNextLaunch = true;
+            const failedReplacement = yield* runner.run(
+              callerOf(chat.threadId),
+              keyed({ command: check }),
+            );
+            yield* nextWake(chat.threadId);
+            failNextLaunch = false;
+            // Drain any asynchronous cancellation fiber by completing a real supersession on drainCheck.
+            yield* runner.run(callerOf(chat.threadId), keyed({ command: drainCheck }));
+            yield* nextWake(chat.threadId);
+            assert.equal((yield* commandRow(failedReplacement.taskId))?.status, "unstarted");
+            assert.equal((yield* taskOf(chat.threadId, drain.taskId))?.status, "cancelled");
+            assert.equal((yield* commandRow(first.taskId))?.status, "running");
+            assert.equal((yield* taskOf(chat.threadId, first.taskId))?.status, "running");
+          }),
+        ).pipe(
+          Effect.provideService(AgentScope, {
+            ...agentScope,
+            wrap: (input) =>
+              failNextLaunch
+                ? Effect.die(new Error("injected launch failure"))
+                : agentScope.wrap(input),
           }),
         );
       }),
