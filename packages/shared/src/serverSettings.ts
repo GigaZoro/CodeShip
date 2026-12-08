@@ -162,6 +162,32 @@ export function orderProviderInstancesForFailover<
     .map(({ instance }) => instance);
 }
 
+/**
+ * Resolves the provider driver a saved `instanceId` belongs to, even when that account is disabled,
+ * signed out, or removed from this machine's provider list.
+ */
+export function resolveFallbackProviderDriver(input: {
+  readonly instanceId: ProviderInstanceId;
+  readonly providers: ReadonlyArray<Pick<ServerProvider, "instanceId" | "driver">>;
+  readonly providerInstances?: ServerSettings["providerInstances"] | undefined;
+}): ProviderDriverKind | undefined {
+  const listed = input.providers.find((candidate) => candidate.instanceId === input.instanceId);
+  if (listed !== undefined) return listed.driver;
+  const configured = input.providerInstances?.[input.instanceId];
+  if (configured !== undefined) return configured.driver;
+  const drivers = [
+    ...new Set([
+      ...input.providers.map((candidate) => candidate.driver),
+      ...Object.values(input.providerInstances ?? {}).map((candidate) => candidate.driver),
+    ]),
+  ].sort((left, right) => right.length - left.length);
+  return drivers.find(
+    (driver) =>
+      input.instanceId === defaultInstanceIdForDriver(driver) ||
+      input.instanceId.startsWith(`${driver}_`),
+  );
+}
+
 type AutoModeSettings = Pick<ServerSettings, "providerInstances" | "projectSettingsOverrides">;
 
 type RunnableAccount = Pick<

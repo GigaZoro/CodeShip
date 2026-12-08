@@ -6,6 +6,7 @@ import {
   memorySkipText,
   peerNoWorkText,
   runCheckText,
+  unresolvedFallbackText,
   usageLimitSkipText,
 } from "@t3tools/client-runtime/scheduled-task-run-condition";
 import { mergeScheduledTaskRuns } from "@t3tools/client-runtime/scheduled-task-sharing";
@@ -154,6 +155,33 @@ function FailoverNote({
   return <p className="text-muted-foreground">{failoverText(failover, accountName)}</p>;
 }
 
+function UnresolvedFallbacksNote({
+  environmentId,
+  fallbacks,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly fallbacks: NonNullable<ScheduledTaskRunRecord["unresolvedFallbacks"]>;
+}) {
+  const providers =
+    useAtomValue(serverEnvironment.providersValueAtom(environmentId)) ?? EMPTY_SERVER_PROVIDERS;
+  const accountName = (instanceId: string) => {
+    const provider = providers.find((candidate) => candidate.instanceId === instanceId);
+    return provider ? resolveProviderInstanceDisplayName(provider) : instanceId;
+  };
+  return (
+    <>
+      {fallbacks.map((fallback) => (
+        <p
+          key={`${fallback.instanceId}:${fallback.model}:${fallback.reason}`}
+          className="text-muted-foreground"
+        >
+          {unresolvedFallbackText(fallback, accountName)}
+        </p>
+      ))}
+    </>
+  );
+}
+
 /**
  * The task's recent runs, including fires that failed before a thread existed or were skipped.
  * A shared task passes every machine holding it, and their runs read as one history.
@@ -283,6 +311,12 @@ export function ScheduledTaskRunsDialog({
                     ) : null}
                     {run.failover !== null ? (
                       <FailoverNote environmentId={ranOn} failover={run.failover} />
+                    ) : null}
+                    {run.unresolvedFallbacks?.length ? (
+                      <UnresolvedFallbacksNote
+                        environmentId={ranOn}
+                        fallbacks={run.unresolvedFallbacks}
+                      />
                     ) : null}
                     {run.error !== null ? (
                       <pre className="max-h-32 overflow-auto rounded-md bg-muted p-2 text-xs whitespace-pre-wrap break-words text-destructive-foreground">

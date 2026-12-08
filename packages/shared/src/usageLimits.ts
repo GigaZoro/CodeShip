@@ -30,11 +30,17 @@ import {
   canAccountRun,
   isAccountReady,
   orderProviderInstancesForFailover,
+  resolveFallbackProviderDriver,
   supportsAccountFailover,
 } from "./serverSettings.ts";
 import { msg, t, tn } from "./i18n.ts";
 import { isLocalLoopbackHost, isWildcardHost } from "./hostClassification.ts";
-import { antigravityModelFamily, resolveSelectableModel } from "./model.ts";
+import {
+  acceptedOptionSelections,
+  antigravityModelFamily,
+  resolveSelectableModel,
+  withModelSelectionOptions,
+} from "./model.ts";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -598,14 +604,50 @@ export function resolveNewThreadModelSelection(input: {
     return { selection: input.fallbackSelection, fallback: fallbackReason };
   }
   const fallbackSelection = input.fallbackSelection;
-  const fallback = input.providers.find(
+  const namedFallback = input.providers.find(
     (entry) => entry.instanceId === fallbackSelection.instanceId,
   );
-  if (!fallback || !usable(fallback, fallbackSelection.model)) return unchanged;
-  return {
-    selection: withEffortOf(fallbackSelection, selection, fallback),
-    fallback: fallbackReason,
-  };
+  if (namedFallback && usable(namedFallback, fallbackSelection.model)) {
+    return {
+      selection: withEffortOf(fallbackSelection, selection, namedFallback),
+      fallback: fallbackReason,
+    };
+  }
+  const fallbackDriver = resolveFallbackProviderDriver({
+    instanceId: fallbackSelection.instanceId,
+    providers: input.providers,
+    providerInstances: input.settings?.providerInstances,
+  });
+  if (fallbackDriver === undefined) return unchanged;
+  const peers = input.providers.filter(
+    (entry) =>
+      entry.driver === fallbackDriver &&
+      entry.instanceId !== fallbackSelection.instanceId &&
+      entry.instanceId !== provider.instanceId &&
+      !isPayPerUseAccount(entry),
+  );
+  const orderedPeers = input.settings
+    ? orderProviderInstancesForFailover(input.settings.providerInstanceFailoverOrder, peers)
+    : peers;
+  for (const candidate of orderedPeers) {
+    const model = resolveSelectableModel(
+      candidate.driver,
+      fallbackSelection.model,
+      candidate.models,
+    );
+    if (model === null || !usable(candidate, model)) continue;
+    const descriptors = candidate.models.find((entry) => entry.slug === model)?.capabilities
+      ?.optionDescriptors;
+    const adapted = withModelSelectionOptions(
+      { ...fallbackSelection, instanceId: candidate.instanceId, model },
+      acceptedOptionSelections(descriptors, fallbackSelection.options),
+    );
+    return {
+      selection: withEffortOf(adapted, selection, candidate),
+      fallback: fallbackReason,
+    };
+  }
+  return unchanged;
 }
 
 /** The fallback keeps the default's effort level when its own model offers that level. */

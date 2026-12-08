@@ -1391,6 +1391,300 @@ it.effect.each([
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
+it.effect(
+  "a scheduled run resolves a disabled fallback account to an enabled Antigravity Gemini account and records unresolved fallbacks on both started and skipped runs (AB#10747)",
+  () =>
+    Effect.gen(function* () {
+      const start = "2026-11-10T12:00:00.000Z";
+      yield* TestClock.setTime(Date.parse(start));
+      const claude = ProviderInstanceId.make("claudeAgent");
+      const codex = ProviderInstanceId.make("codex");
+      const agDisabled = ProviderInstanceId.make("antigravity");
+      const agEnabled = ProviderInstanceId.make("antigravity_akucheri");
+      const missingFallback = ProviderInstanceId.make("removed_provider");
+      const claudeReset = "2026-11-10T18:00:00.000Z";
+      const codexReset = "2026-11-10T16:00:00.000Z";
+      const tpReset = "2026-11-12T00:00:00.000Z";
+      const geminiReset = "2026-11-11T00:00:00.000Z";
+      const thoughtDescriptors = [
+        {
+          id: "thought_level",
+          label: "Thinking Level",
+          type: "select" as const,
+          options: [
+            { id: "high", label: "High" },
+            { id: "xhigh", label: "Extra high" },
+          ],
+        },
+      ];
+      const makeProvider = (
+        instanceId: ProviderInstanceId,
+        driver: ProviderDriverKind,
+        models: ReadonlyArray<{
+          readonly slug: string;
+          readonly capabilities?: { readonly optionDescriptors: typeof thoughtDescriptors } | null;
+        }>,
+        extra: Partial<ServerProvider> = {},
+      ): ServerProvider => ({
+        instanceId,
+        driver,
+        enabled: true,
+        installed: true,
+        version: "1.0.0",
+        status: "ready",
+        auth: { status: "authenticated" },
+        checkedAt: start,
+        models: models.map((model, index) => ({
+          slug: model.slug,
+          name: model.slug,
+          isCustom: false,
+          isDefault: index === 0,
+          capabilities: model.capabilities ?? null,
+        })),
+        slashCommands: [],
+        skills: [],
+        ...extra,
+      });
+
+      const refusalsRef = yield* Ref.make(
+        new Map([
+          [claude, [{ resetAt: claudeReset, refusedAt: start }]],
+          [codex, [{ resetAt: codexReset, refusedAt: start }]],
+        ]),
+      );
+      const providersRef = yield* Ref.make<ReadonlyArray<ServerProvider>>([
+        makeProvider(claude, ProviderDriverKind.make("claudeAgent"), [{ slug: "claude-opus-5-5" }]),
+        makeProvider(codex, ProviderDriverKind.make("codex"), [{ slug: "gpt-6.2-sol" }]),
+        makeProvider(agDisabled, ProviderDriverKind.make("antigravity"), [], { enabled: false }),
+        makeProvider(
+          agEnabled,
+          ProviderDriverKind.make("antigravity"),
+          [
+            { slug: "claude-opus-5-5" },
+            { slug: "gemini-4-neon", capabilities: { optionDescriptors: thoughtDescriptors } },
+          ],
+          {
+            usageLimits: {
+              checkedAt: start,
+              windows: [
+                {
+                  id: "gemini-5h",
+                  kind: "session",
+                  label: "Gemini · 5-hour",
+                  scope: "gemini-default",
+                  usedPercent: 35,
+                  resetsAt: geminiReset,
+                },
+                {
+                  id: "3p-weekly",
+                  kind: "weekly",
+                  label: "Claude & GPT · Weekly",
+                  scope: "third-party",
+                  usedPercent: 100,
+                  resetsAt: tpReset,
+                },
+              ],
+            },
+          },
+        ),
+      ]);
+      const routing = AccountRouting.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            ServerSettings.layerTest({
+              failoverLimitedThreads: true,
+              providerInstances: {
+                [claude]: { driver: ProviderDriverKind.make("claudeAgent"), enabled: true },
+                [codex]: { driver: ProviderDriverKind.make("codex"), enabled: true },
+                [agDisabled]: { driver: ProviderDriverKind.make("antigravity"), enabled: false },
+                [agEnabled]: { driver: ProviderDriverKind.make("antigravity"), enabled: true },
+              },
+            }).pipe(Layer.orDie),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Ref.get(providersRef),
+              refreshInstance: () => Ref.get(providersRef),
+            }),
+            Layer.mock(ProjectionStore.ProjectionStoreV2)({
+              getUsageLimitedProviderInstances: () => Ref.get(refusalsRef),
+            }),
+            Layer.mock(ProviderMcp.ProviderMcp)({
+              listLoaded: () => Effect.succeedNone,
+              discover: () => Effect.succeedNone,
+            }),
+          ),
+        ),
+      );
+      const launches = yield* Ref.make<ReadonlyArray<ThreadLaunchService.ThreadLaunchInput>>([]);
+      const layer = runHistoryLayer(
+        (input) =>
+          Ref.update(launches, (seen) => [...seen, input]).pipe(
+            Effect.as({ threadId: ThreadId.make("thread-gemini"), resumed: false } as never),
+          ),
+        routing,
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const { task } = yield* service.upsert(
+          yield* historyTask("Antigravity fallback recovery", {
+            schedule: { type: "once", runAt: "2026-11-10T12:00:30.000Z" },
+            modelSelection: { instanceId: claude, model: "claude-opus-5-5" },
+            fallbackModelSelections: [
+              { instanceId: codex, model: "gpt-6.2-sol" },
+              {
+                instanceId: agDisabled,
+                model: "gemini-4-neon",
+                options: [{ id: "thinking_level", value: "xhigh" }],
+              },
+              { instanceId: missingFallback, model: "stale-model" },
+            ],
+          }),
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        const done = yield* service.subscribeList().pipe(
+          Stream.filter(({ tasks }) =>
+            tasks.some((row) => row.id === task.id && row.lastRunStatus === "succeeded"),
+          ),
+          Stream.runHead,
+          Effect.forkChild,
+        );
+        yield* TestClock.adjust("35 seconds");
+        yield* Fiber.join(done);
+
+        expect(yield* Ref.get(launches)).toMatchObject([
+          {
+            modelSelection: {
+              instanceId: agEnabled,
+              model: "gemini-4-neon",
+              options: [{ id: "thought_level", value: "xhigh" }],
+            },
+            initialMessage: { crossProviderFailoverFrom: claude },
+          },
+        ]);
+        const { runs } = yield* service.listRuns({ id: task.id });
+        expect(runs).toMatchObject([
+          {
+            outcome: "succeeded",
+            failover: { from: claude, to: agEnabled, reason: "usageLimit" },
+            unresolvedFallbacks: [
+              {
+                instanceId: missingFallback,
+                model: "stale-model",
+                reason: "account_not_found",
+              },
+            ],
+          },
+        ]);
+
+        // Also record unresolved fallbacks on a usage_limited skipped run when no fallback has room.
+        yield* Ref.update(providersRef, (rows) =>
+          rows.map((row) =>
+            row.instanceId === agEnabled
+              ? {
+                  ...row,
+                  usageLimits: {
+                    checkedAt: start,
+                    windows: [
+                      {
+                        id: "gemini-5h",
+                        kind: "session" as const,
+                        label: "Gemini · 5-hour",
+                        scope: "gemini-default" as const,
+                        usedPercent: 100,
+                        resetsAt: geminiReset,
+                      },
+                      {
+                        id: "3p-weekly",
+                        kind: "weekly" as const,
+                        label: "Claude & GPT · Weekly",
+                        scope: "third-party" as const,
+                        usedPercent: 100,
+                        resetsAt: tpReset,
+                      },
+                    ],
+                  },
+                }
+              : row,
+          ),
+        );
+        const { task: skippedTask } = yield* service.upsert(
+          yield* historyTask("Skipped unresolved fallback", {
+            schedule: { type: "once", runAt: "2026-11-10T12:01:00.000Z" },
+            modelSelection: { instanceId: claude, model: "claude-opus-5-5" },
+            fallbackModelSelections: [
+              { instanceId: agDisabled, model: "gemini-4-argon" },
+              { instanceId: missingFallback, model: "stale-model" },
+            ],
+          }),
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        const skippedDone = yield* service.subscribeList().pipe(
+          Stream.filter(({ tasks }) =>
+            tasks.some((row) => row.id === skippedTask.id && row.nextRunAt === claudeReset),
+          ),
+          Stream.runHead,
+          Effect.forkChild,
+        );
+        yield* TestClock.adjust("30 seconds");
+        yield* Fiber.join(skippedDone);
+        const { runs: skippedRuns } = yield* service.listRuns({ id: skippedTask.id });
+        expect(skippedRuns).toMatchObject([
+          {
+            outcome: "skipped",
+            skipReason: "usage_limited",
+            usageLimit: { driver: "claudeAgent", until: claudeReset },
+            unresolvedFallbacks: [
+              {
+                instanceId: agDisabled,
+                driver: "antigravity",
+                model: "gemini-4-argon",
+                reason: "model_unavailable",
+              },
+              {
+                instanceId: missingFallback,
+                model: "stale-model",
+                reason: "account_not_found",
+              },
+            ],
+          },
+        ]);
+
+        // Even when the primary account has room (no failover), record broken fallbacks immediately.
+        yield* Ref.set(refusalsRef, new Map());
+        const { task: healthyTask } = yield* service.upsert(
+          yield* historyTask("Healthy primary with broken fallback", {
+            schedule: { type: "once", runAt: "2026-11-10T12:01:30.000Z" },
+            modelSelection: { instanceId: claude, model: "claude-opus-5-5" },
+            fallbackModelSelections: [{ instanceId: missingFallback, model: "stale-model" }],
+          }),
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        const healthyDone = yield* service.subscribeList().pipe(
+          Stream.filter(({ tasks }) =>
+            tasks.some((row) => row.id === healthyTask.id && row.lastRunStatus === "succeeded"),
+          ),
+          Stream.runHead,
+          Effect.forkChild,
+        );
+        yield* TestClock.adjust("30 seconds");
+        yield* Fiber.join(healthyDone);
+        const { runs: healthyRuns } = yield* service.listRuns({ id: healthyTask.id });
+        expect(healthyRuns).toMatchObject([
+          {
+            outcome: "succeeded",
+            failover: null,
+            unresolvedFallbacks: [
+              {
+                instanceId: missingFallback,
+                model: "stale-model",
+                reason: "account_not_found",
+              },
+            ],
+          },
+        ]);
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
 it.effect.each([
   { why: "returns before its next time", untilAt: [10, 12], nextAt: [10, 12] },
   { why: "returns after its next time", untilAt: [11, 9], nextAt: [11, 7] },

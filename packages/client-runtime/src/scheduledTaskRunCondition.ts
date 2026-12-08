@@ -12,6 +12,7 @@ import {
   type ScheduledTaskRunCheck,
   type ScheduledTaskRunConditionInput,
   type ScheduledTaskRunFailover,
+  type ScheduledTaskRunUnresolvedFallback,
   type ScheduledTaskRunUsageLimit,
 } from "@t3tools/contracts";
 import { t } from "@t3tools/shared/i18n";
@@ -245,6 +246,48 @@ export function failoverText(
     }
     default:
       return t("Started on {to} instead of {from}.", { to, from });
+  }
+}
+
+/** Run history's line for a saved fallback selection that could not resolve to any eligible account. */
+export function unresolvedFallbackText(
+  fallback: ScheduledTaskRunUnresolvedFallback,
+  accountName: (instanceId: string) => string,
+): string {
+  const account = accountName(fallback.instanceId);
+  const model = fallback.model;
+  const provider =
+    fallback.driver === undefined ? account : providerDriverDisplayName(fallback.driver);
+  switch (fallback.reason) {
+    case "account_not_found":
+      return t(
+        "Fallback {account} ({model}) could not be used: no account of that provider exists here.",
+        {
+          account,
+          model,
+        },
+      );
+    case "no_eligible_account":
+      return t(
+        "Fallback {account} ({model}) could not be used: no {provider} account is enabled for scheduled runs here.",
+        { account, model, provider },
+      );
+    case "model_unavailable":
+      return t(
+        "Fallback {account} ({model}) could not be used: no enabled {provider} account supports {model}.",
+        { account, model, provider },
+      );
+    case "unsupported_driver":
+      return t(
+        "Fallback {account} ({model}) could not be used: {provider} does not report usage limits for automatic failover.",
+        { account, model, provider },
+      );
+    default:
+      return t("Fallback {account} ({model}) could not be used ({reason}).", {
+        account,
+        model,
+        reason: fallback.reason,
+      });
   }
 }
 

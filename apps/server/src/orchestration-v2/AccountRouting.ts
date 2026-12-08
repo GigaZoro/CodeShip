@@ -19,6 +19,7 @@ import {
   scheduledWorkflowParticipants,
   type ProviderWorkflowParticipant,
 } from "@t3tools/contracts/providerWorkflow";
+import type { ScheduledTaskRunUnresolvedFallback } from "@t3tools/contracts/scheduledTask";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import {
   CodexSettings,
@@ -48,6 +49,7 @@ import {
   canAccountRun,
   orderProviderInstancesForFailover,
   quotaAwareAutoProfiles,
+  resolveFallbackProviderDriver,
   resolveQuotaAwareAutoProfiles,
   supportsAccountFailover,
 } from "@t3tools/shared/serverSettings";
@@ -989,6 +991,96 @@ function alternateLaunches(
   return crossProviderSearches(input, primaryDriver, { background: true });
 }
 
+/**
+ * Saved fallbacks that cannot resolve to any eligible subscription account on this machine,
+ * with why each was dropped. Evaluated regardless of current usage limits so broken fallbacks
+ * surface on runs before every other provider runs out of usage.
+ */
+export function unresolvedFallbackSelections(
+  input: AccountRoutingContext & {
+    readonly projectId: ProjectId;
+    readonly fallbackModelSelections?: ReadonlyArray<ModelSelection>;
+    readonly background?: boolean | undefined;
+    readonly scheduled?: boolean | undefined;
+  },
+): ReadonlyArray<ScheduledTaskRunUnresolvedFallback> {
+  const fallbacks = input.fallbackModelSelections;
+  if (!fallbacks?.length) return [];
+  const background = isBackgroundContext(input);
+  const unresolved: Array<ScheduledTaskRunUnresolvedFallback> = [];
+  const seen = new Set<string>();
+  const push = (entry: ScheduledTaskRunUnresolvedFallback) => {
+    const key = `${entry.instanceId}\0${entry.model}\0${entry.reason}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    unresolved.push(entry);
+  };
+  for (const selection of fallbacks) {
+    const driver = resolveFallbackProviderDriver({
+      instanceId: selection.instanceId,
+      providers: input.providers,
+      providerInstances: input.settings.providerInstances,
+    });
+    if (driver === undefined) {
+      push({
+        instanceId: selection.instanceId,
+        model: selection.model,
+        reason: "account_not_found",
+      });
+      continue;
+    }
+    const driverProviders = input.providers.filter((provider) => provider.driver === driver);
+    if (driverProviders.length === 0) {
+      push({
+        instanceId: selection.instanceId,
+        driver,
+        model: selection.model,
+        reason: "account_not_found",
+      });
+      continue;
+    }
+    const eligibleOfDriver = driverProviders.filter(
+      (provider) =>
+        isSubscriptionAccount(provider) &&
+        canAccountRun(provider, input.settings, input.projectId, { background }),
+    );
+    if (eligibleOfDriver.length === 0) {
+      push({
+        instanceId: selection.instanceId,
+        driver,
+        model: selection.model,
+        reason: "no_eligible_account",
+      });
+      continue;
+    }
+    const observable = eligibleOfDriver.filter((provider) =>
+      providerKnowsModelRoom(provider, input, selection.model),
+    );
+    if (!driverKnowsModelRoom(input, driver, selection.model) || observable.length === 0) {
+      push({
+        instanceId: selection.instanceId,
+        driver,
+        model: selection.model,
+        reason: "unsupported_driver",
+      });
+      continue;
+    }
+    const supportsModel = observable.some(
+      (provider) =>
+        resolveSelectableModel(provider.driver, selection.model, provider.models) !== null,
+    );
+    if (!supportsModel) {
+      push({
+        instanceId: selection.instanceId,
+        driver,
+        model: selection.model,
+        reason: "model_unavailable",
+      });
+    }
+  }
+  return unresolved;
+}
+
 /** The other providers a launch could run on, each with the model it would search for. */
 function crossProviderSearches(
   input: AccountRoutingContext & LaunchInput,
@@ -1002,7 +1094,28 @@ function crossProviderSearches(
   );
   const searches = (input.fallbackModelSelections ?? []).flatMap((selection) => {
     const named = eligible.find((provider) => provider.instanceId === selection.instanceId);
-    return named === undefined ? [] : [{ selection, driver: named.driver, preferNamed: true }];
+    if (named !== undefined) {
+      return [{ selection, driver: named.driver, preferNamed: true }];
+    }
+    const driver = resolveFallbackProviderDriver({
+      instanceId: selection.instanceId,
+      providers: input.providers,
+      providerInstances: input.settings.providerInstances,
+    });
+    if (driver === undefined || driver === primaryDriver) return [];
+    const fallbackAccount = orderProviderInstancesForFailover(
+      input.settings.providerInstanceFailoverOrder,
+      eligible.filter((provider) => provider.driver === driver),
+    )[0];
+    return fallbackAccount === undefined
+      ? []
+      : [
+          {
+            selection: { ...selection, instanceId: fallbackAccount.instanceId },
+            driver,
+            preferNamed: false,
+          },
+        ];
   });
   const drivers = new Set<ProviderDriverKind>();
   for (const provider of orderProviderInstancesForFailover(
@@ -1075,12 +1188,13 @@ function crossProviderRoutes(
         instanceId: account.instanceId,
         model: account.model,
       });
-      const routedSelection = preferNamed
-        ? routedBase
-        : withModelSelectionOptions(
-            routedBase,
-            acceptedOptionSelections(targetDescriptors, selection.options),
-          );
+      const routedSelection =
+        preferNamed && account.instanceId === selection.instanceId
+          ? routedBase
+          : withModelSelectionOptions(
+              routedBase,
+              acceptedOptionSelections(targetDescriptors, selection.options),
+            );
       return [
         {
           selection: routedSelection,
@@ -1361,27 +1475,44 @@ export function startedAutoRoute(
   return { kind: "reroute" };
 }
 
-/** The fallback model selection, when it is another account that can take the launch now. */
+/** The fallback model selection, when it or another account of its provider can take the launch now. */
 function fallbackLaunch(
   input: AccountRoutingContext & { readonly projectId: ProjectId; readonly background?: boolean },
   signedOut: ServerProvider,
 ): ModelSelection | null {
   const fallback = input.settings.fallbackModelSelection;
-  const provider = fallback
-    ? input.providers.find((candidate) => candidate.instanceId === fallback.instanceId)
-    : undefined;
-  if (
-    !fallback ||
-    provider === undefined ||
-    provider.instanceId === signedOut.instanceId ||
-    isPayPerUseAccount(provider)
-  ) {
-    return null;
+  if (!fallback) return null;
+  const driver = resolveFallbackProviderDriver({
+    instanceId: fallback.instanceId,
+    providers: input.providers,
+    providerInstances: input.settings.providerInstances,
+  });
+  if (driver === undefined) return null;
+  const named = input.providers.find((candidate) => candidate.instanceId === fallback.instanceId);
+  const ordered = orderProviderInstancesForFailover(
+    input.settings.providerInstanceFailoverOrder,
+    input.providers.filter(
+      (candidate) =>
+        candidate.driver === driver &&
+        candidate.instanceId !== signedOut.instanceId &&
+        candidate.instanceId !== fallback.instanceId &&
+        !isPayPerUseAccount(candidate),
+    ),
+  );
+  const candidates =
+    named !== undefined && named.instanceId !== signedOut.instanceId && !isPayPerUseAccount(named)
+      ? [named, ...ordered]
+      : ordered;
+  for (const provider of candidates) {
+    const model = runnableModel(provider, { ...input, model: fallback.model });
+    if (model === null || accountLimitEnd(provider, input, model) !== null) continue;
+    const base = { ...fallback, instanceId: provider.instanceId, model };
+    if (provider.instanceId === fallback.instanceId) return base;
+    const descriptors = provider.models.find((entry) => entry.slug === model)?.capabilities
+      ?.optionDescriptors;
+    return withModelSelectionOptions(base, acceptedOptionSelections(descriptors, fallback.options));
   }
-  const model = runnableModel(provider, { ...input, model: fallback.model });
-  return model === null || accountLimitEnd(provider, input, model) !== null
-    ? null
-    : { ...fallback, model };
+  return null;
 }
 
 export interface LaunchLimit {
@@ -1563,6 +1694,8 @@ export interface UsageBlock {
   readonly until: string | null;
   /** Every out-of-usage account that keeps the run from starting. */
   readonly accounts: ReadonlyArray<ProviderInstanceId>;
+  /** Saved fallbacks that resolved to no eligible account for this check, with why. */
+  readonly unresolvedFallbacks?: ReadonlyArray<ScheduledTaskRunUnresolvedFallback>;
 }
 
 /**
@@ -1591,10 +1724,12 @@ export function usageBlock(
   ].filter((wait) => wait !== null);
   if (waits.length === 0) return null;
   const last = waits.reduce((latest, wait) => (wait.end > latest.end ? wait : latest));
+  const unresolvedFallbacks = unresolvedFallbackSelections(input);
   return {
     driver: last.driver,
     until: limitEndIso(last.end),
     accounts: [...new Set(waits.flatMap((wait) => wait.accounts))],
+    ...(unresolvedFallbacks.length > 0 ? { unresolvedFallbacks } : {}),
   };
 }
 
@@ -1792,6 +1927,13 @@ export class AccountRouting extends Context.Service<
       readonly delegates: ReadonlyArray<ProviderDriverKind>;
       readonly fallbackModelSelections?: ReadonlyArray<ModelSelection>;
     }) => Effect.Effect<UsageBlock | null>;
+    /** Saved fallbacks that resolve to no eligible subscription account on this machine, with why. */
+    readonly unresolvedFallbacks?: (input: {
+      readonly projectId: ProjectId;
+      readonly fallbackModelSelections?: ReadonlyArray<ModelSelection>;
+      readonly background?: boolean | undefined;
+      readonly scheduled?: boolean | undefined;
+    }) => Effect.Effect<ReadonlyArray<ScheduledTaskRunUnresolvedFallback>>;
     /**
      * Reads the usage of each held Codex account at most every 10 minutes, and lifts its holds as
      * soon as Codex says the account may be used again. True when it lifted one. A failed read
@@ -2271,6 +2413,29 @@ export const layer = Layer.effect(
               Effect.logWarning("orchestration-v2.account-routing.scheduled-run-block-failed", {
                 cause,
               }).pipe(Effect.as(null)),
+            ),
+          ),
+      ),
+      unresolvedFallbacks: Effect.fn("AccountRouting.unresolvedFallbacks")(
+        function* (input) {
+          if (!input.fallbackModelSelections?.length) return [];
+          const now = yield* DateTime.now;
+          const providers = yield* providerRegistry.getProviders;
+          const settings = yield* serverSettings.getSettings;
+          return unresolvedFallbackSelections({
+            ...input,
+            settings,
+            providers,
+            recordedLimits: yield* readLimits(now, providers),
+            nowMs: DateTime.toEpochMillis(now),
+          });
+        },
+        (effect) =>
+          effect.pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("orchestration-v2.account-routing.unresolved-fallbacks-failed", {
+                cause,
+              }).pipe(Effect.as([] as ReadonlyArray<ScheduledTaskRunUnresolvedFallback>)),
             ),
           ),
       ),

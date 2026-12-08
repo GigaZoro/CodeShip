@@ -320,6 +320,31 @@ function firstOfEachId(
   });
 }
 
+// Antigravity ACP 1.4+ advertises `thought_level`; older saved selections used `thinking_level`.
+function withLegacyThinkingLevelOption<
+  Selections extends ReadonlyArray<ProviderOptionSelection> | null | undefined,
+>(
+  descriptors: ReadonlyArray<ProviderOptionDescriptor> | null | undefined,
+  selections: Selections,
+): Selections | Array<ProviderOptionSelection> {
+  if (!selections?.length || !descriptors?.length) return selections;
+  const hasThought = descriptors.some((descriptor) => descriptor.id === "thought_level");
+  const hasThinking = descriptors.some((descriptor) => descriptor.id === "thinking_level");
+  if (hasThought === hasThinking) return selections;
+  const [fromId, toId] = hasThought
+    ? (["thinking_level", "thought_level"] as const)
+    : (["thought_level", "thinking_level"] as const);
+  if (
+    !selections.some((selection) => selection.id === fromId) ||
+    selections.some((selection) => selection.id === toId)
+  ) {
+    return selections;
+  }
+  return selections.map((selection) =>
+    selection.id === fromId ? { ...selection, id: toId } : selection,
+  );
+}
+
 /**
  * The saved `selections` a model with `descriptors` still accepts, the first of each id, so a
  * target built from them passes `delegate_task`; none while the model's options are unknown.
@@ -329,8 +354,12 @@ export function offeredOptionSelections(
   selections: ReadonlyArray<ProviderOptionSelection> | null | undefined,
 ): ReadonlyArray<ProviderOptionSelection> {
   if (descriptors === undefined) return [];
+  const normalized = withLegacyThinkingLevelOption(
+    descriptors,
+    withLegacyUltracodeEffort(descriptors, selections),
+  );
   return firstOfEachId(
-    (withLegacyUltracodeEffort(descriptors, selections) ?? []).filter(
+    (normalized ?? []).filter(
       (selection) => optionSelectionProblem(selection, descriptors) === undefined,
     ),
   );

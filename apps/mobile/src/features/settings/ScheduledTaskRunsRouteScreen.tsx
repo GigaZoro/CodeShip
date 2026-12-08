@@ -6,6 +6,7 @@ import {
   memorySkipText,
   peerNoWorkText,
   runCheckText,
+  unresolvedFallbackText,
   usageLimitSkipText,
 } from "@t3tools/client-runtime/scheduled-task-run-condition";
 import { resolveProviderInstanceDisplayName } from "@t3tools/client-runtime/state/provider-instance-display";
@@ -228,6 +229,15 @@ export function ScheduledTaskRunsRouteScreen({
                         {failoverText(run.failover, accountName)}
                       </Text>
                     ) : null}
+                    {run.unresolvedFallbacks?.map((fallback) => (
+                      <Text
+                        key={`${fallback.instanceId}:${fallback.model}:${fallback.reason}`}
+                        textRole="footnote"
+                        className="text-foreground-muted"
+                      >
+                        {unresolvedFallbackText(fallback, accountName)}
+                      </Text>
+                    ))}
                     {run.error !== null ? (
                       <Text
                         selectable

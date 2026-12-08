@@ -1,8 +1,13 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { ProviderInstanceId } from "@t3tools/contracts";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts";
 
-import { failoverText, runConditionInput, shownNoWorkSkip } from "./scheduledTaskRunCondition.ts";
+import {
+  failoverText,
+  runConditionInput,
+  shownNoWorkSkip,
+  unresolvedFallbackText,
+} from "./scheduledTaskRunCondition.ts";
 
 describe("runConditionInput", () => {
   it.each([
@@ -98,5 +103,56 @@ describe("failoverText", () => {
     },
   ])("says $name", ({ extra, expected }) => {
     expect(text(extra)).toBe(expected);
+  });
+});
+
+describe("unresolvedFallbackText", () => {
+  const antigravity = ProviderInstanceId.make("antigravity");
+  const driver = ProviderDriverKind.make("antigravity");
+  const accountName = (instanceId: string) =>
+    instanceId === antigravity ? "Antigravity" : instanceId;
+
+  it.each([
+    {
+      name: "account_not_found",
+      fallback: { instanceId: antigravity, model: "gemini-4-neon", reason: "account_not_found" },
+      expected:
+        "Fallback Antigravity (gemini-4-neon) could not be used: no account of that provider exists here.",
+    },
+    {
+      name: "no_eligible_account",
+      fallback: {
+        instanceId: antigravity,
+        driver,
+        model: "gemini-4-neon",
+        reason: "no_eligible_account",
+      },
+      expected:
+        "Fallback Antigravity (gemini-4-neon) could not be used: no Antigravity account is enabled for scheduled runs here.",
+    },
+    {
+      name: "model_unavailable",
+      fallback: {
+        instanceId: antigravity,
+        driver,
+        model: "gemini-4-argon",
+        reason: "model_unavailable",
+      },
+      expected:
+        "Fallback Antigravity (gemini-4-argon) could not be used: no enabled Antigravity account supports gemini-4-argon.",
+    },
+    {
+      name: "unsupported_driver",
+      fallback: {
+        instanceId: antigravity,
+        driver,
+        model: "gemini-4-neon",
+        reason: "unsupported_driver",
+      },
+      expected:
+        "Fallback Antigravity (gemini-4-neon) could not be used: Antigravity does not report usage limits for automatic failover.",
+    },
+  ])("formats $name", ({ fallback, expected }) => {
+    expect(unresolvedFallbackText(fallback, accountName)).toBe(expected);
   });
 });

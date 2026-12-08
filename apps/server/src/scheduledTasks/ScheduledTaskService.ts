@@ -61,6 +61,7 @@ import {
   ScheduledTaskRunRecord,
   type ScheduledTaskRunSkipReason,
   type ScheduledTaskRunTrigger,
+  ScheduledTaskRunUnresolvedFallback,
   ScheduledTaskRunUsageLimit,
   type ScheduledTaskSetEnabledInput,
   type ScheduledTaskSetFollowsDefaultModelInput,
@@ -446,6 +447,11 @@ const encodeRunUsageLimitJson = Schema.encodeSync(RunUsageLimitJson);
 const RunMemoryJson = Schema.fromJsonString(MemoryShortage);
 const decodeRunMemoryJson = Schema.decodeUnknownOption(RunMemoryJson);
 const encodeRunMemoryJson = Schema.encodeSync(RunMemoryJson);
+const RunUnresolvedFallbacksJson = Schema.fromJsonString(
+  Schema.Array(ScheduledTaskRunUnresolvedFallback),
+);
+const decodeRunUnresolvedFallbacksJson = Schema.decodeUnknownOption(RunUnresolvedFallbacksJson);
+const encodeRunUnresolvedFallbacksJson = Schema.encodeSync(RunUnresolvedFallbacksJson);
 // A one-time task keeps its only occurrence and tries again this much later.
 const ONCE_MEMORY_RETRY = Duration.minutes(5);
 // An automated scheduled occurrence deferred by the per-repo cap retries once a slot can open.
@@ -629,6 +635,7 @@ interface RunRecordRow {
   readonly check_json: string | null;
   readonly usage_limit_json: string | null;
   readonly memory_json: string | null;
+  readonly unresolved_fallbacks_json: string | null;
 }
 
 /** What a scheduled run is for: the time it serves, and whether it catches up a missed one. */
@@ -1594,6 +1601,9 @@ export const layer = Layer.effect(
     // The folder a run started its chat in, so a run a restart cut files the chat as its launch did.
     if (!runColumns.some((column) => column.name === "chat_folder")) {
       yield* sql`ALTER TABLE scheduled_task_runs ADD COLUMN chat_folder TEXT`;
+    }
+    if (!runColumns.some((column) => column.name === "unresolved_fallbacks_json")) {
+      yield* sql`ALTER TABLE scheduled_task_runs ADD COLUMN unresolved_fallbacks_json TEXT`;
     }
     yield* sql`
       UPDATE scheduled_task_runs SET skip_reason = 'live_run_limit'
@@ -2571,12 +2581,13 @@ export const layer = Layer.effect(
       readonly check?: ScheduledTaskRunCheck | undefined;
       readonly usageLimit?: ScheduledTaskRunUsageLimit | undefined;
       readonly memory?: MemoryShortage | undefined;
+      readonly unresolvedFallbacks?: ReadonlyArray<ScheduledTaskRunUnresolvedFallback> | undefined;
     }) =>
       sql`
         INSERT INTO scheduled_task_runs (
           run_id, task_id, trigger, scheduled_for, started_at, completed_at, outcome,
           error, skip_reason, ran_on, failover_from, failover_to, failover_reason, failover_mcp_servers_json,
-          check_json, usage_limit_json, memory_json
+          check_json, usage_limit_json, memory_json, unresolved_fallbacks_json
         )
         SELECT ${record.id}, ${record.taskId}, ${record.trigger}, ${record.scheduledFor},
           ${record.startedAt}, ${record.completedAt}, ${record.outcome},
@@ -2586,13 +2597,15 @@ export const layer = Layer.effect(
           ${record.failover?.mcpServers === undefined ? null : encodeMcpServersJson(record.failover.mcpServers)},
           ${record.check === undefined ? null : JSON.stringify(record.check)},
           ${record.usageLimit === undefined ? null : encodeRunUsageLimitJson(record.usageLimit)},
-          ${record.memory === undefined ? null : encodeRunMemoryJson(record.memory)}
+          ${record.memory === undefined ? null : encodeRunMemoryJson(record.memory)},
+          ${record.unresolvedFallbacks?.length ? encodeRunUnresolvedFallbacksJson(record.unresolvedFallbacks) : null}
         WHERE EXISTS (SELECT 1 FROM scheduled_tasks WHERE task_id = ${record.taskId})
         -- A retry reopens only an attempt that kept no chat. A failed run keeps its chat only once its
         -- prompt arrived (its chat reported it incomplete, or it stalled), and that result stays.
         ON CONFLICT (run_id) DO UPDATE SET
           outcome = 'running', started_at = excluded.started_at, completed_at = NULL,
-          error = NULL, chat_folder = NULL, check_json = excluded.check_json
+          error = NULL, chat_folder = NULL, check_json = excluded.check_json,
+          unresolved_fallbacks_json = excluded.unresolved_fallbacks_json
         WHERE scheduled_task_runs.outcome = 'failed' AND scheduled_task_runs.thread_id IS NULL
           AND excluded.outcome = 'running'
       `.pipe(
@@ -2635,6 +2648,9 @@ export const layer = Layer.effect(
         readonly threadId: ThreadId | null;
         readonly error: string | null;
         readonly failover?: ScheduledTaskRunFailover | null;
+        readonly unresolvedFallbacks?:
+          | ReadonlyArray<ScheduledTaskRunUnresolvedFallback>
+          | undefined;
       },
     ) =>
       keepRunHistory(
@@ -2647,7 +2663,8 @@ export const layer = Layer.effect(
               failover_from = ${result.failover?.from ?? null},
               failover_to = ${result.failover?.to ?? null},
               failover_reason = ${result.failover?.reason ?? null},
-              failover_mcp_servers_json = ${result.failover?.mcpServers === undefined ? null : encodeMcpServersJson(result.failover.mcpServers)}
+              failover_mcp_servers_json = ${result.failover?.mcpServers === undefined ? null : encodeMcpServersJson(result.failover.mcpServers)},
+              unresolved_fallbacks_json = ${result.unresolvedFallbacks?.length ? encodeRunUnresolvedFallbacksJson(result.unresolvedFallbacks) : null}
           WHERE run_id = ${id} AND outcome = 'running'
         `,
         taskId,
@@ -2723,6 +2740,17 @@ export const layer = Layer.effect(
         ),
     );
 
+    const unresolvedFallbacksFor = (task: ScheduledTask) =>
+      Option.isNone(accountRouting) ||
+      !accountRouting.value.unresolvedFallbacks ||
+      !task.fallbackModelSelections?.length
+        ? Effect.succeed([] as ReadonlyArray<ScheduledTaskRunUnresolvedFallback>)
+        : accountRouting.value.unresolvedFallbacks({
+            projectId: task.projectId,
+            fallbackModelSelections: task.fallbackModelSelections,
+            scheduled: true,
+          });
+
     // Settings decide the launch model, and a limited account can hand the launch to another.
     const launchSelectionFor = Effect.fn("ScheduledTaskService.launchSelectionFor")(function* (
       task: ScheduledTask,
@@ -2738,6 +2766,16 @@ export const layer = Layer.effect(
               ? {}
               : { fallbackModelSelections: task.fallbackModelSelections }),
           });
+      const unresolvedFallbacks = yield* unresolvedFallbacksFor(task);
+      if (unresolvedFallbacks.length > 0) {
+        yield* Effect.logWarning(
+          "Scheduled task has saved fallbacks that resolved to no eligible account",
+          {
+            taskId: task.id,
+            unresolvedFallbacks,
+          },
+        );
+      }
       return {
         selection: route.selection,
         crossProviderFailoverFrom:
@@ -2753,6 +2791,7 @@ export const layer = Layer.effect(
                 to: route.selection.instanceId,
                 ...route.failover,
               },
+        unresolvedFallbacks,
       };
     });
 
@@ -3472,6 +3511,7 @@ export const layer = Layer.effect(
             threadId,
             error: lastRunError,
             failover: target.type === "launch" && Result.isSuccess(prompt) ? target.failover : null,
+            unresolvedFallbacks: target.type === "launch" ? target.unresolvedFallbacks : undefined,
           });
           // startedAtIso in the guard ensures this writes only to the row this
           // run marked as running — a task deleted mid-run and recreated with
@@ -3699,6 +3739,7 @@ export const layer = Layer.effect(
         readonly check?: ScheduledTaskRunCheck;
         readonly usageLimit?: ScheduledTaskRunUsageLimit;
         readonly memory?: MemoryShortage;
+        readonly unresolvedFallbacks?: ReadonlyArray<ScheduledTaskRunUnresolvedFallback>;
       },
     ) {
       const { reason, next, now, startedAt = now, usageHold, ...details } = skip;
@@ -4037,15 +4078,21 @@ export const layer = Layer.effect(
           provider.supportedRuntimeModes.includes(task.runtimeMode),
         cachedOnly: options.cachedOnly,
       });
-      return (recovery.kind === "measured" || recovery.kind === "estimated") &&
+      if (
+        (recovery.kind === "measured" || recovery.kind === "estimated") &&
         // An unknown end outlasts any measured recovery.
         (!block || (block.until !== null && Date.parse(block.until) < recovery.atMs))
-        ? {
-            driver: recovery.driver,
-            until: DateTime.formatIso(DateTime.makeUnsafe(recovery.atMs)),
-            accounts: [recovery.selection.instanceId],
-          }
-        : block;
+      ) {
+        const unresolvedFallbacks =
+          block?.unresolvedFallbacks ?? (yield* unresolvedFallbacksFor(task));
+        return {
+          driver: recovery.driver,
+          until: DateTime.formatIso(DateTime.makeUnsafe(recovery.atMs)),
+          accounts: [recovery.selection.instanceId],
+          ...(unresolvedFallbacks.length > 0 ? { unresolvedFallbacks } : {}),
+        };
+      }
+      return block;
     });
 
     /**
@@ -4098,6 +4145,9 @@ export const layer = Layer.effect(
           next: waitsForRoom ? block.until : following,
           now,
           usageLimit: { driver: block.driver, until: block.until },
+          ...(block.unresolvedFallbacks?.length
+            ? { unresolvedFallbacks: block.unresolvedFallbacks }
+            : {}),
         });
         if (skipped) {
           yield* Effect.logInfo(
@@ -4107,6 +4157,9 @@ export const layer = Layer.effect(
               scheduledFor: fire.scheduledFor ?? task.nextRunAt,
               driver: block.driver,
               until: block.until,
+              ...(block.unresolvedFallbacks?.length
+                ? { unresolvedFallbacks: block.unresolvedFallbacks }
+                : {}),
             },
           );
           yield* notifyChanged;
@@ -7406,15 +7459,22 @@ export const layer = Layer.effect(
       sql<RunRecordRow>`
         SELECT run_id, trigger, scheduled_for, started_at, completed_at, outcome, thread_id,
           error, skip_reason, ran_on, failover_from, failover_to, failover_reason,
-          failover_mcp_servers_json, check_json, usage_limit_json, memory_json
+          failover_mcp_servers_json, check_json, usage_limit_json, memory_json,
+          unresolved_fallbacks_json
         FROM scheduled_task_runs WHERE task_id = ${input.id}
         ORDER BY started_at DESC, run_id DESC
         LIMIT ${RUN_HISTORY_RETENTION + QUIET_SKIP_REASONS.length * QUIET_SKIP_RETENTION}
       `.pipe(
         NodeSqliteClient.readOnly,
         Effect.map((rows) => ({
-          runs: rows.flatMap((row) =>
-            Option.toArray(
+          runs: rows.flatMap((row) => {
+            const unresolvedFallbacks =
+              row.unresolved_fallbacks_json === null
+                ? undefined
+                : Option.getOrUndefined(
+                    decodeRunUnresolvedFallbacksJson(row.unresolved_fallbacks_json),
+                  );
+            return Option.toArray(
               decodeRunRecord({
                 id: row.run_id,
                 trigger: row.trigger,
@@ -7453,9 +7513,10 @@ export const layer = Layer.effect(
                   row.memory_json === null
                     ? null
                     : Option.getOrNull(decodeRunMemoryJson(row.memory_json)),
+                ...(unresolvedFallbacks?.length ? { unresolvedFallbacks } : {}),
               }),
-            ),
-          ),
+            );
+          }),
         })),
         Effect.mapError((cause) =>
           taskError("Could not list schedule task runs.", { taskId: input.id, cause }),

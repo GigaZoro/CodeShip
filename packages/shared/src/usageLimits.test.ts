@@ -214,6 +214,50 @@ describe("new thread model fallback", () => {
       }).selection,
     ).toEqual(selection);
   });
+  it("resolves a disabled or removed fallback account to another usable account of the same provider", () => {
+    const antigravity = ProviderDriverKind.make("antigravity");
+    const agDisabled = ProviderInstanceId.make("antigravity");
+    const agEnabled = ProviderInstanceId.make("antigravity_akucheri");
+    const agModel = {
+      slug: "gemini-4-neon",
+      name: "Gemini 4 Neon",
+      isCustom: false,
+      capabilities: {
+        optionDescriptors: [
+          {
+            id: "thought_level",
+            label: "Thinking Level",
+            type: "select" as const,
+            options: [{ id: "xhigh", label: "Extra high" }],
+          },
+        ],
+      },
+    };
+    expect(
+      resolveNewThreadModelSelection({
+        ...defaults,
+        fallbackSelection: {
+          instanceId: agDisabled,
+          model: "gemini-4-neon",
+          options: [{ id: "thinking_level", value: "xhigh" }],
+        },
+        providers: [
+          limited,
+          provider({ instanceId: agDisabled, driver: antigravity, enabled: false }),
+          provider({
+            instanceId: agEnabled,
+            driver: antigravity,
+            enabled: true,
+            models: [agModel],
+          }),
+        ],
+      }).selection,
+    ).toEqual({
+      instanceId: agEnabled,
+      model: "gemini-4-neon",
+      options: [{ id: "thought_level", value: "xhigh" }],
+    });
+  });
   it("excludes allowBackground: false instances for background thread launches while keeping them for interactive launches", () => {
     const reservedSettings = {
       ...DEFAULT_SERVER_SETTINGS,

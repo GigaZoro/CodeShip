@@ -235,6 +235,25 @@ describe("offeredOptionSelections", () => {
       { id: "ultracode", value: true },
     ]);
   });
+
+  it("maps legacy Antigravity thinking_level selections to thought_level when advertised", () => {
+    expect(
+      offeredOptionSelections(
+        [
+          {
+            id: "thought_level",
+            label: "Thinking Level",
+            type: "select",
+            options: [
+              { id: "high", label: "High" },
+              { id: "xhigh", label: "Extra High" },
+            ],
+          },
+        ],
+        [{ id: "thinking_level", value: "xhigh" }],
+      ),
+    ).toEqual([{ id: "thought_level", value: "xhigh" }]);
+  });
 });
 
 describe("acceptedOptionSelections", () => {

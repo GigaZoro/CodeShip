@@ -46,6 +46,7 @@ import {
   routeAccount,
   startedAutoRoute,
   threadLimitStand,
+  unresolvedFallbackSelections,
   usageBlock,
 } from "./AccountRouting.ts";
 
@@ -1628,6 +1629,264 @@ describe("cross-provider launch routing", () => {
       1,
       "antigravity accounts should not be duplicated across profile ranks",
     );
+  });
+
+  it("resolves a saved fallback whose named account is disabled, removed, or signed out to another eligible account of the same provider and translates legacy thinking_level to thought_level (AB#10747)", () => {
+    const antigravity = ProviderDriverKind.make("antigravity");
+    const agDisabled = ProviderInstanceId.make("antigravity");
+    const agSignedOut = ProviderInstanceId.make("antigravity_signed_out");
+    const agRemoved = ProviderInstanceId.make("antigravity_removed");
+    const agAkucheri = ProviderInstanceId.make("antigravity_akucheri");
+    const agAsd = ProviderInstanceId.make("antigravity_asd");
+    const neonReset = "2026-11-04T06:00:00.000Z";
+    const thirdPartyReset = "2026-11-04T12:00:00.000Z";
+    const thoughtLevelXhigh = {
+      optionDescriptors: [
+        {
+          id: "thought_level",
+          label: "Thinking Level",
+          type: "select" as const,
+          options: [
+            { id: "low", label: "Low" },
+            { id: "medium", label: "Medium" },
+            { id: "high", label: "High" },
+            { id: "xhigh", label: "Extra high" },
+          ],
+        },
+      ],
+    };
+    const agModels = [
+      {
+        slug: "claude-opus-5-5",
+        name: "Claude Opus 5.5",
+        aliases: ["antigravity-default"],
+        isDefault: true,
+        isCustom: false,
+        capabilities: null,
+      },
+      {
+        slug: "gemini-4-neon",
+        name: "Gemini 4 Neon",
+        aliases: [],
+        isDefault: false,
+        isCustom: false,
+        capabilities: thoughtLevelXhigh,
+      },
+    ];
+    const agAccount = (
+      id: ProviderInstanceId,
+      overrides: Partial<ServerProvider> & {
+        readonly geminiUsed?: number;
+        readonly tpUsed?: number;
+      },
+    ): ServerProvider =>
+      provider(id, {
+        driver: antigravity,
+        models: agModels,
+        usageLimits: {
+          checkedAt: "2026-11-03T11:59:00.000Z",
+          windows: [
+            {
+              id: "gemini-5h",
+              kind: "session",
+              label: "Gemini · 5-hour",
+              scope: "gemini-default",
+              usedPercent: overrides.geminiUsed ?? 35,
+              resetsAt: neonReset,
+            },
+            {
+              id: "3p-weekly",
+              kind: "weekly",
+              label: "Claude & GPT · Weekly",
+              scope: "third-party",
+              usedPercent: overrides.tpUsed ?? 100,
+              resetsAt: thirdPartyReset,
+            },
+          ],
+        },
+        ...overrides,
+      });
+
+    const base = input([primary, second, codexMain, codexSpare, museMain]);
+    for (const staleId of [agDisabled, agSignedOut, agRemoved]) {
+      const savedFallback: ModelSelection = {
+        instanceId: staleId,
+        model: "gemini-4-neon",
+        options: [{ id: "thinking_level", value: "xhigh" }],
+      };
+      const context = {
+        ...base,
+        providers: [
+          ...base.providers,
+          agAccount(agDisabled, { enabled: false }),
+          agAccount(agSignedOut, { auth: { status: "unauthenticated" } }),
+          agAccount(agAkucheri, { geminiUsed: 40, tpUsed: 100 }),
+          agAccount(agAsd, { geminiUsed: 30, tpUsed: 100 }),
+        ],
+        settings: {
+          ...base.settings,
+          providerInstanceFailoverOrder: [
+            primary,
+            second,
+            codexMain,
+            codexSpare,
+            museMain,
+            agAsd,
+            agAkucheri,
+          ],
+          providerInstances: {
+            ...base.settings.providerInstances,
+            [agDisabled]: { driver: antigravity, enabled: false },
+            [agSignedOut]: { driver: antigravity, enabled: true },
+            [agAkucheri]: { driver: antigravity, enabled: true },
+            [agAsd]: { driver: antigravity, enabled: true },
+          },
+        },
+        fallbackModelSelections: [savedFallback],
+      };
+
+      const route = failoverLimitedLaunch(context);
+      assert.deepEqual(route.failover, {
+        reason: "usageLimit",
+        crossProviderFrom: primary,
+      });
+      assert.include(route.selection, {
+        instanceId: agAsd,
+        model: "gemini-4-neon",
+      });
+      assert.deepEqual(route.selection.options, [{ id: "thought_level", value: "xhigh" }]);
+      assert.isNull(usageBlock({ ...context, delegates: [] }));
+      assert.deepEqual(unresolvedFallbackSelections(context), []);
+    }
+  });
+
+  it("reports saved fallbacks that resolve to no eligible account with their exact reason (AB#10747)", () => {
+    const antigravity = ProviderDriverKind.make("antigravity");
+    const grok = ProviderDriverKind.make("grok");
+    const agDisabled = ProviderInstanceId.make("antigravity");
+    const agAkucheri = ProviderInstanceId.make("antigravity_akucheri");
+    const grokId = ProviderInstanceId.make("grok");
+    const missingId = ProviderInstanceId.make("removed_unknown");
+    const base = input([]);
+    const context = {
+      ...base,
+      providers: [
+        ...base.providers,
+        provider(agDisabled, { driver: antigravity, enabled: false, models: [] }),
+        provider(agAkucheri, {
+          driver: antigravity,
+          models: [{ ...provider(primary).models[0]!, slug: "gemini-4-neon", aliases: [] }],
+        }),
+        provider(grokId, {
+          driver: grok,
+          models: [{ ...provider(primary).models[0]!, slug: "grok-build", aliases: [] }],
+        }),
+      ],
+      settings: {
+        ...base.settings,
+        projectSettingsOverrides: {
+          [projectId]: { providerInstances: { [museMain]: { enabled: false } } },
+        },
+        providerInstances: {
+          ...base.settings.providerInstances,
+          [agDisabled]: { driver: antigravity, enabled: false },
+          [agAkucheri]: { driver: antigravity, enabled: true },
+          [grokId]: { driver: grok, enabled: true },
+        },
+      },
+      fallbackModelSelections: [
+        // Resolves via driver to agAkucheri (no warning).
+        { instanceId: agDisabled, model: "gemini-4-neon" },
+        // Driver has eligible account agAkucheri, but none offers gemini-4-argon.
+        { instanceId: agDisabled, model: "gemini-4-argon" },
+        // Only muse account is disabled in this project.
+        { instanceId: museMain, model: musePick.model },
+        // Grok is enabled but does not report usage limits for automatic failover.
+        { instanceId: grokId, model: "grok-build" },
+        // Completely unknown removed account with no matching provider driver.
+        { instanceId: missingId, model: "mystery-model" },
+      ],
+    };
+
+    assert.deepEqual(unresolvedFallbackSelections(context), [
+      {
+        instanceId: agDisabled,
+        driver: antigravity,
+        model: "gemini-4-argon",
+        reason: "model_unavailable",
+      },
+      {
+        instanceId: museMain,
+        driver: muse,
+        model: musePick.model,
+        reason: "no_eligible_account",
+      },
+      {
+        instanceId: grokId,
+        driver: grok,
+        model: "grok-build",
+        reason: "unsupported_driver",
+      },
+      {
+        instanceId: missingId,
+        model: "mystery-model",
+        reason: "account_not_found",
+      },
+    ]);
+  });
+
+  it("resolves settings.fallbackModelSelection to another eligible account of the same provider when its named account is disabled", () => {
+    const antigravity = ProviderDriverKind.make("antigravity");
+    const agDisabled = ProviderInstanceId.make("antigravity");
+    const agAkucheri = ProviderInstanceId.make("antigravity_akucheri");
+    const base = input([]);
+    const route = failoverLimitedLaunch({
+      ...base,
+      providers: [
+        provider(primary, { auth: { status: "unauthenticated" } }),
+        provider(agDisabled, { driver: antigravity, enabled: false, models: [] }),
+        provider(agAkucheri, {
+          driver: antigravity,
+          models: [
+            {
+              slug: "gemini-4-neon",
+              name: "Gemini 4 Neon",
+              aliases: [],
+              isCustom: false,
+              capabilities: {
+                optionDescriptors: [
+                  {
+                    id: "thought_level",
+                    label: "Thinking Level",
+                    type: "select",
+                    options: [{ id: "xhigh", label: "Extra high" }],
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+      ],
+      settings: {
+        ...base.settings,
+        providerInstances: {
+          [primary]: { driver: ProviderDriverKind.make("claudeAgent"), enabled: true },
+          [agDisabled]: { driver: antigravity, enabled: false },
+          [agAkucheri]: { driver: antigravity, enabled: true },
+        },
+        fallbackModelSelection: {
+          instanceId: agDisabled,
+          model: "gemini-4-neon",
+          options: [{ id: "thinking_level", value: "xhigh" }],
+        },
+      },
+    });
+    assert.deepEqual(route.failover, { reason: "signedOut" });
+    assert.deepEqual(route.selection, {
+      instanceId: agAkucheri,
+      model: "gemini-4-neon",
+      options: [{ id: "thought_level", value: "xhigh" }],
+    });
   });
 });
 

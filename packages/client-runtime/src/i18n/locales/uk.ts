@@ -8150,6 +8150,16 @@ const catalog: MessageCatalog = {
   "Failure rate": "Частка збоїв",
   failures: "збої",
   Failures: "Збої",
+  "Fallback {account} ({model}) could not be used ({reason}).":
+    "Запасний варіант {account} ({model}) не вдалося використати ({reason}).",
+  "Fallback {account} ({model}) could not be used: {provider} does not report usage limits for automatic failover.":
+    "Запасний варіант {account} ({model}) не вдалося використати: {provider} не повідомляє ліміти використання для автоматичного перемикання.",
+  "Fallback {account} ({model}) could not be used: no {provider} account is enabled for scheduled runs here.":
+    "Запасний варіант {account} ({model}) не вдалося використати: тут не увімкнено жодного облікового запису {provider} для запланованих запусків.",
+  "Fallback {account} ({model}) could not be used: no account of that provider exists here.":
+    "Запасний варіант {account} ({model}) не вдалося використати: тут немає жодного облікового запису цього провайдера.",
+  "Fallback {account} ({model}) could not be used: no enabled {provider} account supports {model}.":
+    "Запасний варіант {account} ({model}) не вдалося використати: жоден увімкнений обліковий запис {provider} не підтримує {model}.",
   "fallback model": "резервна модель",
   "Fallback model": "Резервна модель",
   "Fallback model not saved": "Резервну модель не збережено",

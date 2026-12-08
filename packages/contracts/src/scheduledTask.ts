@@ -418,6 +418,29 @@ export const ScheduledTaskRunFailover = Schema.Struct({
 });
 export type ScheduledTaskRunFailover = typeof ScheduledTaskRunFailover.Type;
 
+export const ScheduledTaskRunUnresolvedFallbackReason = Schema.Literals([
+  /** No account of the fallback's provider exists on this machine. */
+  "account_not_found",
+  /** Accounts exist for the fallback's provider, but none is enabled and allowed for scheduled runs here. */
+  "no_eligible_account",
+  /** Eligible accounts exist for the fallback's provider, but none offers the requested model. */
+  "model_unavailable",
+  /** The fallback's provider does not report usage room for automatic failover. */
+  "unsupported_driver",
+]);
+export type ScheduledTaskRunUnresolvedFallbackReason =
+  typeof ScheduledTaskRunUnresolvedFallbackReason.Type;
+
+/** A saved fallback selection that could not resolve to any eligible account for this run. */
+export const ScheduledTaskRunUnresolvedFallback = Schema.Struct({
+  instanceId: ProviderInstanceId,
+  driver: Schema.optional(ProviderDriverKind),
+  model: TrimmedNonEmptyString,
+  // Any string, so a reason added later doesn't break a client's whole list.
+  reason: Schema.Union([ScheduledTaskRunUnresolvedFallbackReason, Schema.String]),
+});
+export type ScheduledTaskRunUnresolvedFallback = typeof ScheduledTaskRunUnresolvedFallback.Type;
+
 /** One time a task fired, including fires that failed before a thread existed or were skipped. */
 export const ScheduledTaskRunRecord = Schema.Struct({
   id: TrimmedNonEmptyString,
@@ -448,6 +471,8 @@ export const ScheduledTaskRunRecord = Schema.Struct({
   usageLimit: Schema.optional(Schema.NullOr(ScheduledTaskRunUsageLimit)),
   /** Set on a `memory` skip. Absent from servers without it. */
   memory: Schema.optional(Schema.NullOr(MemoryShortage)),
+  /** Saved fallbacks that resolved to no eligible account for this run, with why. */
+  unresolvedFallbacks: Schema.optional(Schema.Array(ScheduledTaskRunUnresolvedFallback)),
 });
 export type ScheduledTaskRunRecord = typeof ScheduledTaskRunRecord.Type;
 
