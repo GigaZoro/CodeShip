@@ -4746,7 +4746,9 @@ const make = Effect.gen(function* () {
           !(yield* threadManagement.hasReceipt(commandId))
         ) {
           const { subagents } = yield* threadManagement
-            .getThreadRecords(scope.thread.threadId, ["subagents"], { omitSettledSubagents: true })
+            .getThreadRecords(scope.thread.threadId, ["subagents"], {
+              subagentScopeKey: input.scopeKey,
+            })
             .pipe(Effect.mapError(threadManagementFailure));
           const running = runningTaskForScopeKey(subagents, input.scopeKey);
           if (running !== undefined) {

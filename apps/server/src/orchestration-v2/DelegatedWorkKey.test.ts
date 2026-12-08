@@ -1,5 +1,5 @@
 import { assert, describe, it } from "@effect/vitest";
-import { NodeId } from "@t3tools/contracts/baseSchemas";
+import { NodeId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2Subagent } from "@t3tools/contracts/orchestrationV2";
 import * as DateTime from "effect/DateTime";
 
@@ -7,7 +7,7 @@ import { runningTaskForScopeKey, supersedingTaskId, tasksReplacedBy } from "./De
 
 type Task = Pick<
   OrchestrationV2Subagent,
-  "id" | "origin" | "scopeKey" | "status" | "replacedByTaskId" | "startedAt"
+  "id" | "origin" | "scopeKey" | "status" | "replacedByTaskId" | "startedAt" | "childThreadId"
 >;
 
 const t0 = DateTime.makeUnsafe("2026-12-06T00:00:00.000Z");
@@ -18,6 +18,7 @@ const task = (id: string, status: Task["status"], extra: Partial<Task> = {}): Ta
   scopeKey: "work",
   status,
   startedAt: t0,
+  childThreadId: ThreadId.make(`thread:${id}`),
   ...extra,
 });
 
@@ -64,6 +65,40 @@ describe("DelegatedWorkKey", () => {
     assert.equal(
       supersedingTaskId([], task("marked", "failed", { replacedByTaskId: NodeId.make("next") })),
       "next",
+    );
+  });
+
+  it("orders active tasks strictly above stopped tasks and ignores pre-upgrade follow-ups", () => {
+    const t1 = DateTime.add(t0, { minutes: 1 });
+    const t2 = DateTime.add(t0, { minutes: 2 });
+
+    // An active earlier task supersedes a newer stopped task, never the reverse.
+    const activeEarlier = task("active-earlier", "running", { startedAt: t0 });
+    const stoppedNewer = task("stopped-newer", "failed", { startedAt: t1 });
+    assert.equal(
+      runningTaskForScopeKey([activeEarlier, stoppedNewer], "work")?.id,
+      "active-earlier",
+    );
+    assert.equal(supersedingTaskId([activeEarlier, stoppedNewer], stoppedNewer), "active-earlier");
+    assert.isUndefined(supersedingTaskId([activeEarlier, stoppedNewer], activeEarlier));
+
+    // A pre-upgrade follow-up sharing childA's childThreadId is not a keyed epoch.
+    const childA = ThreadId.make("thread:child-a");
+    const taskA = task("task-a", "completed", { startedAt: t0, childThreadId: childA });
+    const taskB = task("task-b", "failed", { startedAt: t1 });
+    const preUpgradeFollowup = task("task-f", "running", { startedAt: t2, childThreadId: childA });
+    const all = [taskA, taskB, preUpgradeFollowup];
+    assert.isUndefined(runningTaskForScopeKey(all, "work"));
+    assert.isUndefined(supersedingTaskId(all, taskB));
+    assert.isUndefined(supersedingTaskId(all, preUpgradeFollowup));
+    assert.equal(supersedingTaskId(all, taskA), "task-b");
+    assert.deepEqual(
+      tasksReplacedBy(
+        [taskA, taskB, task("task-f-done", "completed", { startedAt: t2, childThreadId: childA })],
+        "work",
+        NodeId.make("task-c"),
+      ).map((entry) => entry.id),
+      ["task-a", "task-b"],
     );
   });
 

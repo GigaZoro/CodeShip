@@ -5458,6 +5458,243 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
         }),
     );
 
+    it.effect(
+      "pre-upgrade follow-ups that inherited scopeKey neither fence a newer keyed delegation nor get fenced by it",
+      () =>
+        Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const eventSink = yield* EventSink.EventSinkV2;
+          const t0 = yield* DateTime.now;
+          const t1 = DateTime.add(t0, { minutes: 1 });
+          const t2 = DateTime.add(t0, { minutes: 2 });
+          const parentThreadId = ThreadId.make("thread:pre-upgrade-followup-parent");
+          const projectId = ProjectId.make("project:pre-upgrade-followup");
+          const parentRunId = RunId.make("run:pre-upgrade-followup-parent");
+          const rootNodeId = NodeId.make("node:pre-upgrade-followup-parent");
+          const scopeKey = "implement:pre-upgrade-followup";
+
+          yield* seedParentWithTerminalTask({
+            threadId: parentThreadId,
+            projectId,
+            runId: parentRunId,
+            rootNodeId,
+            taskId: NodeId.make("node:pre-upgrade-followup-seed"),
+            deliveryState: "acknowledged",
+            now: t0,
+          });
+          const taskA = yield* seedRestartCancelledChild({
+            parentThreadId,
+            projectId,
+            parentRunId,
+            rootNodeId,
+            name: "pre-upgrade-fu-a",
+            completionWake: "always",
+            continuationPending: false,
+            runStatus: "completed",
+            now: t0,
+          });
+          const taskB = yield* seedRestartCancelledChild({
+            parentThreadId,
+            projectId,
+            parentRunId,
+            rootNodeId,
+            name: "pre-upgrade-fu-b",
+            completionWake: "always",
+            continuationPending: false,
+            runStatus: "completed",
+            now: t1,
+          });
+          const seededParent = yield* orchestrator.getThreadProjection(parentThreadId);
+          const subagentA = seededParent.subagents.find((task) => task.id === taskA.taskId)!;
+          const subagentB = seededParent.subagents.find((task) => task.id === taskB.taskId)!;
+          // Pre-upgrade: taskA finished, taskB started at t1, and a pre-upgrade follow-up taskF
+          // ran on taskA's child at t2 inheriting scopeKey (without replacedByTaskId).
+          const followupTaskId = NodeId.make("node:pre-upgrade-fu-f");
+          const followupRunId = RunId.make("run:pre-upgrade-fu-a:2");
+          const followupMessageId = MessageId.make("message:pre-upgrade-fu-f");
+          yield* eventSink.write({
+            commandId: CommandId.make("command:pre-upgrade-fu:seed"),
+            events: [
+              {
+                id: EventId.make("event:pre-upgrade-fu:a"),
+                type: "subagent.updated",
+                threadId: parentThreadId,
+                runId: parentRunId,
+                nodeId: subagentA.id,
+                driver,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: t0,
+                payload: {
+                  ...subagentA,
+                  scopeKey,
+                  status: "completed",
+                  result: "done",
+                  startedAt: t0,
+                  completedAt: t0,
+                },
+              },
+              {
+                id: EventId.make("event:pre-upgrade-fu:b"),
+                type: "subagent.updated",
+                threadId: parentThreadId,
+                runId: parentRunId,
+                nodeId: subagentB.id,
+                driver,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: t1,
+                payload: { ...subagentB, scopeKey, status: "failed", result: null, startedAt: t1 },
+              },
+              {
+                id: EventId.make("event:pre-upgrade-fu:f"),
+                type: "subagent.updated",
+                threadId: parentThreadId,
+                runId: parentRunId,
+                nodeId: followupTaskId,
+                driver,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: t2,
+                payload: {
+                  ...subagentA,
+                  id: followupTaskId,
+                  scopeKey,
+                  status: "failed",
+                  result: null,
+                  startedAt: t2,
+                  completedAt: null,
+                  updatedAt: t2,
+                },
+              },
+              {
+                id: EventId.make("event:pre-upgrade-fu:f-msg"),
+                type: "message.updated",
+                threadId: taskA.childThreadId,
+                runId: followupRunId,
+                occurredAt: t2,
+                payload: {
+                  id: followupMessageId,
+                  threadId: taskA.childThreadId,
+                  runId: followupRunId,
+                  nodeId: null,
+                  role: "user",
+                  text: "Follow up on child A.",
+                  attachments: [],
+                  streaming: false,
+                  createdBy: "agent",
+                  creationSource: "mcp",
+                  senderThreadId: parentThreadId,
+                  createdAt: t2,
+                  updatedAt: t2,
+                },
+              },
+              {
+                ...runEvent({
+                  threadId: taskA.childThreadId,
+                  runId: followupRunId,
+                  ordinal: 2,
+                  status: "completed",
+                  now: t2,
+                }),
+                payload: {
+                  ...runEvent({
+                    threadId: taskA.childThreadId,
+                    runId: followupRunId,
+                    ordinal: 2,
+                    status: "completed",
+                    now: t2,
+                  }).payload,
+                  userMessageId: followupMessageId,
+                  delegatedTaskId: followupTaskId,
+                },
+              },
+            ],
+          });
+          yield* failWithUsageLimit({
+            threadId: taskB.childThreadId,
+            runId: taskB.childRunId,
+            name: "pre-upgrade-fu-b",
+            now: t1,
+          });
+          yield* failWithUsageLimit({
+            threadId: taskA.childThreadId,
+            runId: followupRunId,
+            name: "pre-upgrade-fu-f",
+            now: t2,
+          });
+
+          // taskB (newest keyed delegation) must NOT be fenced by taskF on childA.
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            threadId: taskB.childThreadId,
+            commandId: CommandId.make("command:pre-upgrade-fu:resume-b"),
+            messageId: MessageId.make("message:pre-upgrade-fu:resume-b"),
+            text: "Continue from where you stopped.",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            manualContinuationOfRunId: taskB.childRunId,
+            senderThreadId: ThreadId.make("thread:doctor"),
+            createdBy: "agent",
+            creationSource: "mcp",
+          });
+          assert.isTrue(
+            (yield* orchestrator.getThreadProjection(taskB.childThreadId)).runs.some(
+              (run) => run.userMessageId === MessageId.make("message:pre-upgrade-fu:resume-b"),
+            ),
+          );
+
+          // And taskF (pre-upgrade follow-up on childA) must NOT be fenced even if a newer keyed
+          // delegation taskC starts at t3.
+          const t3 = DateTime.add(t0, { minutes: 3 });
+          const taskC = yield* seedRestartCancelledChild({
+            parentThreadId,
+            projectId,
+            parentRunId,
+            rootNodeId,
+            name: "pre-upgrade-fu-c",
+            completionWake: "always",
+            continuationPending: false,
+            runStatus: "completed",
+            now: t3,
+          });
+          const subagentC = (yield* orchestrator.getThreadProjection(
+            parentThreadId,
+          )).subagents.find((task) => task.id === taskC.taskId)!;
+          yield* eventSink.write({
+            commandId: CommandId.make("command:pre-upgrade-fu:c"),
+            events: [
+              {
+                id: EventId.make("event:pre-upgrade-fu:c"),
+                type: "subagent.updated",
+                threadId: parentThreadId,
+                runId: parentRunId,
+                nodeId: subagentC.id,
+                driver,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: t3,
+                payload: { ...subagentC, scopeKey, status: "running", result: null, startedAt: t3 },
+              },
+            ],
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            threadId: taskA.childThreadId,
+            commandId: CommandId.make("command:pre-upgrade-fu:resume-f"),
+            messageId: MessageId.make("message:pre-upgrade-fu:resume-f"),
+            text: "Continue from where you stopped.",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            manualContinuationOfRunId: followupRunId,
+            senderThreadId: ThreadId.make("thread:doctor"),
+            createdBy: "agent",
+            creationSource: "mcp",
+          });
+          assert.isTrue(
+            (yield* orchestrator.getThreadProjection(taskA.childThreadId)).runs.some(
+              (run) => run.userMessageId === MessageId.make("message:pre-upgrade-fu:resume-f"),
+            ),
+          );
+        }),
+    );
+
     // Only the parent's machine knows whether it still waits; its follower settles the chat once it does not.
     it.effect(
       "auto-resumes a chat another machine delegated while that machine leaves it active",

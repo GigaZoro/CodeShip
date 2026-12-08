@@ -9121,11 +9121,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
     const task = parent.subagents.find((candidate) => candidate.id === taskId);
     if (task === undefined) return null;
+    const isFollowupTask = forkedFrom?.type === "node" && task.id !== forkedFrom.nodeId;
     if (task.cancelledRunId !== undefined)
       return "Not resumed: the chat that delegated this work cancelled it.";
-    if (task.replacedByTaskId !== undefined)
+    if (!isFollowupTask && task.replacedByTaskId !== undefined)
       return "Not resumed: the chat that delegated this work started a newer task for it.";
-    if (task.scopeKey !== undefined) {
+    if (!isFollowupTask && task.scopeKey !== undefined) {
       const sameKey = yield* projectionStore
         .getThreadRecords(lineage.parentThreadId, ["subagents"], {
           subagentScopeKey: task.scopeKey,
