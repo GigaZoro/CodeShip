@@ -299,6 +299,7 @@ export const make = Effect.gen(function* () {
       manualStepReviews: true,
       manualStepChats: true,
       monitoringFixChats: true,
+      monitoringFixChatHistory: true,
       threadProjectFromScratch: true,
       threadTitleRegeneration: true,
       commandOutputStreaming: true,

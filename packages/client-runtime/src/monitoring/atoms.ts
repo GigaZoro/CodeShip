@@ -2,6 +2,7 @@ import type {
   EnvironmentId,
   MonitoringChange,
   MonitoringChatsInput,
+  MonitoringListFixChatsInput,
   MonitoringOverviewInput,
   MonitoringThreadDetail,
   ThreadId,
@@ -20,14 +21,17 @@ import type { createServerEnvironmentAtoms } from "../state/server.ts";
 import {
   environmentReport,
   mergeMonitoringChats,
+  mergeMonitoringFixChats,
   mergeMonitoringOverviews,
   monitoringChatsInput,
   monitoringEnvironment,
+  monitoringFixChatEnvironment,
   queryRead,
   type MonitoringChatsRequest,
   type MonitoringChatsSource,
   type MonitoringChatsView,
   type MonitoringEnvironment,
+  type MonitoringFixChatsView,
   type MonitoringOverviewView,
   type MonitoringQueryRead,
   type MonitoringRetry,
@@ -228,7 +232,8 @@ export function createMonitoringAtoms(input: {
   readonly server: Pick<
     ReturnType<typeof createServerEnvironmentAtoms>,
     "monitoringOverview" | "monitoringChats"
-  >;
+  > &
+    Partial<Pick<ReturnType<typeof createServerEnvironmentAtoms>, "monitoringListFixChats">>;
   readonly presentations: Pick<
     ReturnType<typeof createEnvironmentPresentationAtoms>,
     "presentationsAtom"
@@ -244,6 +249,8 @@ export function createMonitoringAtoms(input: {
     server.monitoringOverview({ environmentId, input });
   const chatsQuery = (environmentId: EnvironmentId, input: MonitoringChatsInput) =>
     server.monitoringChats({ environmentId, input });
+  const fixChatsQuery = (environmentId: EnvironmentId, input: MonitoringListFixChatsInput) =>
+    server.monitoringListFixChats?.({ environmentId, input }) ?? null;
 
   type FailedRead = {
     readonly environmentId: EnvironmentId;
@@ -425,5 +432,73 @@ export function createMonitoringAtoms(input: {
     return Promise.all(pending);
   };
 
-  return { overviewAtom, chatsAtom, refresh };
+  const fixChatsAtom = Atom.family((inputKey: string) =>
+    Atom.make((get): MonitoringFixChatsView => {
+      const listInput = JSON.parse(inputKey) as MonitoringListFixChatsInput;
+      const previous = Option.getOrNull(get.self<MonitoringFixChatsView>());
+      const reports = [];
+      for (const [environmentId, presentation] of get(presentations.presentationsAtom)) {
+        const environment = monitoringFixChatEnvironment(environmentId, presentation);
+        if (environment === null) continue;
+        const previousReport = previous?.environments.find(
+          (report) => report.environmentId === environmentId,
+        );
+        if (!environment.supportsHistory) {
+          reports.push(
+            environmentReport(
+              environment,
+              () => ({ isPending: false, error: null, result: { fixChats: [] } }),
+              null,
+              previousReport,
+            ),
+          );
+          continue;
+        }
+        const query = fixChatsQuery(environmentId, listInput);
+        if (query === null) {
+          reports.push(
+            environmentReport(
+              environment,
+              () => ({ isPending: false, error: null, result: { fixChats: [] } }),
+              null,
+              previousReport,
+            ),
+          );
+          continue;
+        }
+        reports.push(
+          environmentReport(
+            environment,
+            () =>
+              noteRead(
+                get(query),
+                environmentId,
+                queryKey(environmentId, { fixChats: listInput }),
+                query,
+              ),
+            previousReport?.result,
+            previousReport,
+          ),
+        );
+      }
+      return mergeMonitoringFixChats(reports);
+    }).pipe(Atom.withLabel(`${input.label}:fix-chats:${inputKey}`)),
+  );
+
+  const refreshFixChats = (listInput: MonitoringListFixChatsInput = {}) => {
+    const pending = [];
+    for (const [environmentId, presentation] of registry.get(presentations.presentationsAtom)) {
+      const environment = monitoringFixChatEnvironment(environmentId, presentation);
+      if (environment === null || !environment.supportsHistory || environment.unready !== null) {
+        continue;
+      }
+      const query = fixChatsQuery(environmentId, listInput);
+      if (query === null) continue;
+      registry.refresh(query);
+      pending.push(executeMonitoringQuery(registry, query, environmentId));
+    }
+    return Promise.all(pending);
+  };
+
+  return { overviewAtom, chatsAtom, fixChatsAtom, refresh, refreshFixChats };
 }

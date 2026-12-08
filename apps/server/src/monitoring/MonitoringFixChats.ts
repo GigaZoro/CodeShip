@@ -1,18 +1,32 @@
 import { CommandId, MessageId, type ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  type MonitoringFindingCode,
+  MONITORING_FIX_CHATS_LIMIT,
+  MonitoringError,
+  MonitoringFindingCode,
   MonitoringFixChatError,
+  MonitoringFixChatScope,
   type MonitoringFixChatFailure,
   type MonitoringFixChatInput,
+  type MonitoringFixChatLiveStatus,
+  type MonitoringFixChatRecord,
+  type MonitoringFixChatSnapshot,
+  type MonitoringListFixChatsInput,
+  type MonitoringListFixChatsResult,
   type MonitoringThreadSummary,
 } from "@t3tools/contracts/monitoring";
+import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { formatDuration } from "@t3tools/shared/orchestrationTiming";
 import { redactSensitiveText } from "@t3tools/shared/redaction";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
 
+import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import {
   makeResumeChatAsUser,
   makeStartChatAsUser,
@@ -23,6 +37,7 @@ import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as Project from "../project/ProjectService.ts";
 import * as Monitoring from "./MonitoringService.ts";
 import {
+  ANALYZER_VERSION,
   APPROVAL_WAIT_MS,
   CONTEXT_PRESSURE_RATIO,
   DELEGATE_WAIT_MS,
@@ -46,6 +61,10 @@ export class MonitoringFixChats extends Context.Service<
     readonly start: (
       input: MonitoringFixChatInput,
     ) => Effect.Effect<StartChatAsUserResult, MonitoringFixChatError>;
+    /** Persisted fix chats, newest first, joined with each chat's live status from its shell. */
+    readonly list: (
+      input?: MonitoringListFixChatsInput,
+    ) => Effect.Effect<MonitoringListFixChatsResult, MonitoringError>;
   }
 >()("t3/monitoring/MonitoringFixChats") {}
 
@@ -222,7 +241,56 @@ function monitoringFixChatMessage(
   ].join("\n");
 }
 
+const isFindingCode = Schema.is(MonitoringFindingCode);
+const ScopeJson = Schema.fromJsonString(MonitoringFixChatScope);
+const decodeScope = Schema.decodeUnknownEffect(ScopeJson);
+const encodeScope = Schema.encodeEffect(ScopeJson);
+
+const RUNNING_SHELL_STATUSES: ReadonlySet<OrchestrationV2ThreadShell["status"]> = new Set([
+  "queued",
+  "preparing",
+  "starting",
+  "running",
+  "waiting",
+]);
+
+function deriveLiveStatus(shell: OrchestrationV2ThreadShell | null): MonitoringFixChatLiveStatus {
+  if (shell === null || shell.deletedAt !== null) return "deleted";
+  if (shell.settledOverride === "settled" && shell.settledAt !== null) return "settled";
+  if (shell.pendingRuntimeRequest !== null || shell.hasActionableProposedPlan) {
+    return "waiting_on_you";
+  }
+  if (
+    (shell.activityRunStatus ?? null) !== null ||
+    RUNNING_SHELL_STATUSES.has(shell.status) ||
+    (shell.pendingBackgroundTasks?.length ?? 0) > 0
+  ) {
+    return "running";
+  }
+  return "waiting_on_you";
+}
+
+function formatShellDate(value: DateTime.Utc | string | null | undefined): string | null {
+  if (value == null) return null;
+  return DateTime.isDateTime(value) ? DateTime.formatIso(value) : value;
+}
+
+interface StoredFixChatRow {
+  readonly thread_id: string;
+  readonly code: string;
+  readonly started_at: string;
+  readonly scope_json: string | null;
+  readonly environment_id: string;
+  readonly analyzer_version: number | null;
+  readonly dismissed_at: string | null;
+  readonly snapshot_hit_chats: number | null;
+  readonly snapshot_scope_chats: number | null;
+  readonly snapshot_wasted_ms: number | null;
+}
+
 const make = Effect.gen(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  const serverEnvironment = yield* ServerEnvironment.ServerEnvironment;
   const monitoring = yield* Monitoring.MonitoringService;
   const projects = yield* Project.ProjectService;
   const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders;
@@ -235,11 +303,52 @@ const make = Effect.gen(function* () {
     Effect.mapError((error) => failure("launch-failed", error.message)),
   );
 
+  const recordFixChat = Effect.fn("MonitoringFixChats.recordFixChat")(function* (record: {
+    readonly threadId: ThreadId;
+    readonly code: MonitoringFindingCode;
+    readonly startedAt: string;
+    readonly scope: MonitoringFixChatScope | null;
+    readonly snapshot: MonitoringFixChatSnapshot | null;
+  }) {
+    const environmentId = yield* serverEnvironment.getEnvironmentId;
+    const scopeJson =
+      record.scope === null ? null : yield* encodeScope(record.scope).pipe(Effect.orDie);
+    yield* sql`
+      INSERT INTO monitoring_fix_chats (
+        thread_id,
+        code,
+        started_at,
+        scope_json,
+        environment_id,
+        analyzer_version,
+        dismissed_at,
+        snapshot_hit_chats,
+        snapshot_scope_chats,
+        snapshot_wasted_ms
+      )
+      VALUES (
+        ${record.threadId},
+        ${record.code},
+        ${record.startedAt},
+        ${scopeJson},
+        ${environmentId},
+        ${ANALYZER_VERSION},
+        NULL,
+        ${record.snapshot?.hitChats ?? null},
+        ${record.snapshot?.scopeChats ?? null},
+        ${record.snapshot?.wastedMs ?? null}
+      )
+      ON CONFLICT (thread_id) DO NOTHING
+    `.pipe(Effect.mapError(() => failure("launch-failed", "Could not record the fix chat.")));
+  });
+
   const start: MonitoringFixChats["Service"]["start"] = Effect.fn("MonitoringFixChats.start")(
     function* (input) {
       const commandId = CommandId.make(`monitoring-fix:${input.commandId}`);
       const firstMessageId = MessageId.make(`monitoring-fix-message:${input.commandId}`);
       const threadId = ThreadId.make(commandId);
+      const scope: MonitoringFixChatScope =
+        "view" in input ? { view: input.view } : { threadIds: [...new Set(input.threadIds)] };
       const shell = yield* threads
         .getThreadShell(threadId)
         .pipe(Effect.mapError(() => failure("launch-failed", "Could not read the chat.")));
@@ -248,17 +357,36 @@ const make = Effect.gen(function* () {
       // the user, went in, even after its chats were analyzed again. Before that the chat has
       // nothing to work from, so the start goes on and the launch sends the message.
       if (started !== null && started.latestUserMessageAt !== null) {
-        return yield* resumeChatAsUser({ commandId, firstMessageId }).pipe(
+        const resumed = yield* resumeChatAsUser({ commandId, firstMessageId }).pipe(
           Effect.mapError((error) => failure(error.reason, error.detail)),
         );
+        const now = DateTime.formatIso(yield* DateTime.now);
+        yield* recordFixChat({
+          threadId: resumed.threadId,
+          code: input.code,
+          startedAt: formatShellDate(started.createdAt) ?? now,
+          scope,
+          snapshot: null,
+        });
+        return resumed;
       }
-      const summaries =
-        "view" in input
-          ? monitoring.findingExamples({ ...input.view, findingCode: input.code })
-          : monitoring.summaries([...new Set(input.threadIds)]);
-      const chats = yield* summaries.pipe(
-        Effect.mapError((error) => failure("launch-failed", error.message)),
-      );
+      let chats: ReadonlyArray<MonitoringThreadSummary>;
+      let viewSnapshot: MonitoringFixChatSnapshot | null = null;
+      if ("view" in input) {
+        const scoped = yield* monitoring
+          .findingScope({ ...input.view, findingCode: input.code })
+          .pipe(Effect.mapError((error) => failure("launch-failed", error.message)));
+        chats = scoped.examples;
+        viewSnapshot = {
+          hitChats: scoped.hitChats,
+          scopeChats: scoped.scopeChats,
+          wastedMs: scoped.wastedMs,
+        };
+      } else {
+        chats = yield* monitoring
+          .summaries([...new Set(input.threadIds)])
+          .pipe(Effect.mapError((error) => failure("launch-failed", error.message)));
+      }
       const hits = chats
         .flatMap((chat): ReadonlyArray<Hit> => {
           const [finding, ...duplicates] = chat.findings.filter(
@@ -284,6 +412,11 @@ const make = Effect.gen(function* () {
           "None of these chats still shows this weak point. Monitoring may have analyzed them again.",
         );
       }
+      const snapshot: MonitoringFixChatSnapshot = viewSnapshot ?? {
+        hitChats: hits.length,
+        scopeChats: "threadIds" in input ? new Set(input.threadIds).size : null,
+        wastedMs: hits.reduce((sum, hit) => sum + hit.wastedMs, 0),
+      };
       const projectTitles = new Map<ProjectId, string>();
       for (const projectId of new Set([
         input.projectId,
@@ -299,7 +432,7 @@ const make = Effect.gen(function* () {
       const projectId =
         started?.projectId ??
         (projectTitles.has(input.projectId) ? input.projectId : yield* scratchProject);
-      return yield* startChatAsUser({
+      const launched = yield* startChatAsUser({
         commandId,
         firstMessageId,
         projectId,
@@ -319,6 +452,14 @@ const make = Effect.gen(function* () {
             }),
         ),
       );
+      yield* recordFixChat({
+        threadId: launched.threadId,
+        code: input.code,
+        startedAt: DateTime.formatIso(yield* DateTime.now),
+        scope,
+        snapshot,
+      });
+      return launched;
     },
     (effect, input) =>
       effect.pipe(
@@ -331,7 +472,80 @@ const make = Effect.gen(function* () {
       ),
   );
 
-  return MonitoringFixChats.of({ start });
+  const list: MonitoringFixChats["Service"]["list"] = Effect.fn("MonitoringFixChats.list")(
+    function* (input = {}) {
+      const currentEnvironmentId = yield* serverEnvironment.getEnvironmentId;
+      const rows = yield* sql<StoredFixChatRow>`
+        SELECT
+          thread_id,
+          code,
+          started_at,
+          scope_json,
+          environment_id,
+          analyzer_version,
+          dismissed_at,
+          snapshot_hit_chats,
+          snapshot_scope_chats,
+          snapshot_wasted_ms
+        FROM monitoring_fix_chats
+        ${input.code === undefined ? sql`` : sql`WHERE code = ${input.code}`}
+        ORDER BY started_at DESC, thread_id DESC
+        LIMIT ${MONITORING_FIX_CHATS_LIMIT}
+      `.pipe(
+        NodeSqliteClient.readOnly,
+        Effect.mapError(
+          (cause) =>
+            new MonitoringError({ message: "Could not read monitoring fix chats.", cause }),
+        ),
+      );
+      const fixChats: Array<MonitoringFixChatRecord> = [];
+      for (const row of rows) {
+        if (!isFindingCode(row.code)) continue;
+        const threadId = ThreadId.make(row.thread_id);
+        const shell = yield* threads
+          .getThreadShell(threadId)
+          .pipe(
+            Effect.mapError(
+              (cause) =>
+                new MonitoringError({ message: "Could not read a fix chat's status.", cause }),
+            ),
+          );
+        const status = deriveLiveStatus(shell);
+        const scope =
+          row.scope_json === null
+            ? null
+            : Option.getOrNull(yield* decodeScope(row.scope_json).pipe(Effect.option));
+        const snapshot: MonitoringFixChatSnapshot | null =
+          row.snapshot_hit_chats === null || row.snapshot_wasted_ms === null
+            ? null
+            : {
+                hitChats: row.snapshot_hit_chats,
+                scopeChats: row.snapshot_scope_chats,
+                wastedMs: row.snapshot_wasted_ms,
+              };
+        const settledAt =
+          status === "settled" && shell?.settledAt != null
+            ? formatShellDate(shell.settledAt)
+            : null;
+        fixChats.push({
+          threadId,
+          code: row.code,
+          startedAt: row.started_at,
+          scope,
+          environmentId: row.environment_id || currentEnvironmentId,
+          analyzerVersion: row.analyzer_version,
+          dismissedAt: row.dismissed_at,
+          snapshot,
+          status,
+          settledAt,
+          projectId: shell !== null && shell.deletedAt === null ? shell.projectId : null,
+        });
+      }
+      return { fixChats };
+    },
+  );
+
+  return MonitoringFixChats.of({ start, list });
 });
 
 export const layer = Layer.effect(MonitoringFixChats, make);

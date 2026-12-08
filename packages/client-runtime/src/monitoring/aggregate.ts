@@ -2,6 +2,7 @@ import {
   CommandId,
   EnvironmentAuthorizationError,
   EnvironmentId,
+  MONITORING_FIX_CHATS_LIMIT,
   type MonitoringChatSort,
   type MonitoringChatsInput,
   type MonitoringChatsResult,
@@ -11,7 +12,10 @@ import {
   MonitoringFixChatError,
   type MonitoringFixChatFailure,
   type MonitoringFixChatInput,
+  type MonitoringFixChatLiveStatus,
+  type MonitoringFixChatRecord,
   type MonitoringFixChatView,
+  type MonitoringListFixChatsResult,
   type MonitoringDay,
   type MonitoringGroup,
   type MonitoringOverviewInput,
@@ -122,6 +126,85 @@ export function monitoringEnvironment(
     case "error":
       return unready(connectionStatusText(connection));
   }
+}
+
+/**
+ * How fix-chat history sees an environment: an older server without `monitoringFixChatHistory`
+ * counts as having none rather than failing.
+ */
+export function monitoringFixChatEnvironment(
+  environmentId: EnvironmentId,
+  presentation: EnvironmentPresentation,
+): (MonitoringEnvironment & { readonly supportsHistory: boolean }) | null {
+  const base = monitoringEnvironment(environmentId, presentation);
+  if (base === null) return null;
+  if (presentation.connection.phase === "connected" && presentation.serverConfig !== null) {
+    const supportsHistory =
+      presentation.serverConfig.environment.capabilities.monitoringFixChatHistory === true;
+    return supportsHistory
+      ? { ...base, unready: null, supportsHistory: true }
+      : { environmentId, label: base.label, unready: null, supportsHistory: false };
+  }
+  return { ...base, supportsHistory: true };
+}
+
+export type MonitoringFixChatDisplayStatus = MonitoringFixChatLiveStatus | "unknown";
+
+export interface MonitoringFixChatEntry {
+  readonly environmentId: EnvironmentId;
+  readonly environmentLabel: string;
+  readonly fixChat: MonitoringFixChatRecord;
+  /** Live status from the thread shell, or "unknown" when its environment does not answer. */
+  readonly liveStatus: MonitoringFixChatDisplayStatus;
+}
+
+export interface MonitoringFixChatsView extends MonitoringReportStatus<MonitoringListFixChatsResult> {
+  readonly fixChats: ReadonlyArray<MonitoringFixChatEntry>;
+}
+
+/**
+ * Merges persisted fix chats across connected environments, newest first, capped at
+ * MONITORING_FIX_CHATS_LIMIT. Rows from a stale/unreachable environment keep their data with
+ * `liveStatus: "unknown"`.
+ */
+export function mergeMonitoringFixChats(
+  reports: ReadonlyArray<MonitoringEnvironmentReport<MonitoringListFixChatsResult>>,
+): MonitoringFixChatsView {
+  const entries: MonitoringFixChatEntry[] = [];
+  for (const report of reports) {
+    if (report.result === null) continue;
+    const unknown = report.stale === true || report.error !== null;
+    for (const fixChat of report.result.fixChats) {
+      entries.push({
+        environmentId: report.environmentId,
+        environmentLabel: report.label,
+        fixChat,
+        liveStatus: unknown ? "unknown" : fixChat.status,
+      });
+    }
+  }
+  entries.sort(
+    (left, right) =>
+      (right.fixChat.startedAt < left.fixChat.startedAt
+        ? -1
+        : right.fixChat.startedAt > left.fixChat.startedAt
+          ? 1
+          : 0) ||
+      (right.fixChat.threadId < left.fixChat.threadId
+        ? -1
+        : right.fixChat.threadId > left.fixChat.threadId
+          ? 1
+          : 0) ||
+      (left.environmentId < right.environmentId
+        ? -1
+        : left.environmentId > right.environmentId
+          ? 1
+          : 0),
+  );
+  return {
+    ...reportStatus(reports),
+    fixChats: entries.slice(0, MONITORING_FIX_CHATS_LIMIT),
+  };
 }
 
 /** The last answer stays visible when this environment temporarily cannot answer. */

@@ -183,6 +183,18 @@ export class MonitoringService extends Context.Service<
     readonly findingExamples: (
       input: MonitoringFixChatView & { readonly findingCode: MonitoringFindingCode },
     ) => Effect.Effect<ReadonlyArray<MonitoringThreadSummary>, MonitoringError>;
+    /** The top chats that lost time to the finding plus the full filtered view's snapshot totals. */
+    readonly findingScope: (
+      input: MonitoringFixChatView & { readonly findingCode: MonitoringFindingCode },
+    ) => Effect.Effect<
+      {
+        readonly examples: ReadonlyArray<MonitoringThreadSummary>;
+        readonly hitChats: number;
+        readonly scopeChats: number;
+        readonly wastedMs: number;
+      },
+      MonitoringError
+    >;
     readonly subscribeChanges: Stream.Stream<MonitoringChange>;
     /** Analyzes every settled chat that has no current analysis, then each chat as it settles. */
     readonly start: () => Effect.Effect<void, never, Scope.Scope>;
@@ -674,21 +686,27 @@ const make = Effect.gen(function* () {
     },
   );
 
-  const findingExamples: MonitoringService["Service"]["findingExamples"] = Effect.fn(
-    "MonitoringService.findingExamples",
+  const findingScope: MonitoringService["Service"]["findingScope"] = Effect.fn(
+    "MonitoringService.findingScope",
   )(function* (input) {
     const window = yield* resolveWindow(input);
     const read = Effect.gen(function* () {
       const examples: Array<{ summary: MonitoringThreadSummary; wastedMs: number }> = [];
+      let scopeChats = 0;
+      let hitChats = 0;
+      let totalWastedMs = 0;
       const consider = (summary: MonitoringThreadSummary) => {
         if (input.kind !== undefined && summary.kind !== input.kind) return;
         if (input.model !== undefined && (summary.models[0] ?? "") !== input.model) return;
+        scopeChats += 1;
         const wastedMs = summary.findings.reduce<number | null>(
           (total, finding) =>
             finding.code === input.findingCode ? (total ?? 0) + finding.wastedMs : total,
           null,
         );
         if (wastedMs === null) return;
+        hitChats += 1;
+        totalWastedMs += wastedMs;
         const index = examples.findIndex(
           (example) =>
             wastedMs > example.wastedMs ||
@@ -699,7 +717,15 @@ const make = Effect.gen(function* () {
         if (examples.length > MONITORING_FIX_CHAT_MAX_CHATS) examples.pop();
       };
       const unreadable = yield* readWindowSummaries(window, consider, input.projectId);
-      return { result: examples.map(({ summary }) => summary), unreadable };
+      return {
+        result: {
+          examples: examples.map(({ summary }) => summary),
+          hitChats,
+          scopeChats,
+          wastedMs: totalWastedMs,
+        },
+        unreadable,
+      };
     }).pipe(
       sql.withTransaction,
       NodeSqliteClient.readOnly,
@@ -708,6 +734,10 @@ const make = Effect.gen(function* () {
     );
     return yield* readDecoded(read);
   });
+
+  const findingExamples: MonitoringService["Service"]["findingExamples"] = Effect.fn(
+    "MonitoringService.findingExamples",
+  )((input) => findingScope(input).pipe(Effect.map(({ examples }) => examples)));
 
   const thread: MonitoringService["Service"]["thread"] = Effect.fn("MonitoringService.thread")(
     function* ({ threadId }) {
@@ -963,6 +993,7 @@ const make = Effect.gen(function* () {
     thread,
     summaries,
     findingExamples,
+    findingScope,
     subscribeChanges: Stream.unwrap(
       PubSub.subscribe(changes).pipe(Effect.map(Stream.fromSubscription)),
     ),

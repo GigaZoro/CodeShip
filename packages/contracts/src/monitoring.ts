@@ -488,6 +488,9 @@ export type MonitoringChange = typeof MonitoringChange.Type;
 /** A fix chat reads at most this many of the chats a weak point hit, most time lost first. */
 export const MONITORING_FIX_CHAT_MAX_CHATS = 20;
 
+/** The most fix-chat history rows returned per environment. */
+export const MONITORING_FIX_CHATS_LIMIT = 50;
+
 /** The period and filters whose matching chats the overview button draws evidence from. */
 export const MonitoringFixChatView = Schema.Struct({
   since: IsoDateTime,
@@ -497,6 +500,64 @@ export const MonitoringFixChatView = Schema.Struct({
   model: Schema.optional(Schema.String),
 });
 export type MonitoringFixChatView = typeof MonitoringFixChatView.Type;
+
+/** The scope recorded when a fix chat started: either the filtered view or explicit chats. */
+export const MonitoringFixChatScope = Schema.Union([
+  Schema.Struct({ view: MonitoringFixChatView }),
+  Schema.Struct({ threadIds: Schema.Array(ThreadId) }),
+]);
+export type MonitoringFixChatScope = typeof MonitoringFixChatScope.Type;
+
+/**
+ * Display-only snapshot of what the user saw when starting a fix chat. Verdicts never read it;
+ * they always recompute both windows from current analyses.
+ */
+export const MonitoringFixChatSnapshot = Schema.Struct({
+  hitChats: NonNegativeInt,
+  scopeChats: Schema.NullOr(NonNegativeInt),
+  wastedMs: NonNegativeInt,
+});
+export type MonitoringFixChatSnapshot = typeof MonitoringFixChatSnapshot.Type;
+
+/** Live status of a fix chat, joined from the thread shell on read and never stored. */
+export const MonitoringFixChatLiveStatus = Schema.Literals([
+  "running",
+  "waiting_on_you",
+  "settled",
+  "deleted",
+]);
+export type MonitoringFixChatLiveStatus = typeof MonitoringFixChatLiveStatus.Type;
+
+/** One persisted fix chat record joined with its live thread status. */
+export const MonitoringFixChatRecord = Schema.Struct({
+  threadId: ThreadId,
+  code: MonitoringFindingCode,
+  startedAt: IsoDateTime,
+  scope: Schema.NullOr(MonitoringFixChatScope),
+  environmentId: Schema.String,
+  /** ANALYZER_VERSION when started; null for backfilled pre-ledger rows. */
+  analyzerVersion: Schema.NullOr(NonNegativeInt),
+  dismissedAt: Schema.NullOr(IsoDateTime),
+  /** Display-only snapshot of what the user saw when starting the chat; verdicts never read it. */
+  snapshot: Schema.NullOr(MonitoringFixChatSnapshot),
+  /** Live status read from the thread shell; never stored in monitoring_fix_chats. */
+  status: MonitoringFixChatLiveStatus,
+  /** Live settle timestamp read from the thread shell when settled; never stored. */
+  settledAt: Schema.NullOr(IsoDateTime),
+  /** Live project id from the thread shell, or null when deleted. */
+  projectId: Schema.NullOr(ProjectId),
+});
+export type MonitoringFixChatRecord = typeof MonitoringFixChatRecord.Type;
+
+export const MonitoringListFixChatsInput = Schema.Struct({
+  code: Schema.optional(MonitoringFindingCode),
+});
+export type MonitoringListFixChatsInput = typeof MonitoringListFixChatsInput.Type;
+
+export const MonitoringListFixChatsResult = Schema.Struct({
+  fixChats: Schema.Array(MonitoringFixChatRecord),
+});
+export type MonitoringListFixChatsResult = typeof MonitoringListFixChatsResult.Type;
 
 /**
  * Starts a chat that traces one weak point to its root cause and fixes it. The chats are this

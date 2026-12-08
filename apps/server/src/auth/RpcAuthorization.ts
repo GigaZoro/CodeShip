@@ -160,6 +160,7 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.monitoringChats]: AuthOrchestrationReadScope,
   [WS_METHODS.monitoringThread]: AuthOrchestrationReadScope,
   [WS_METHODS.monitoringSubscribeChanges]: AuthOrchestrationReadScope,
+  [WS_METHODS.monitoringListFixChats]: AuthOrchestrationReadScope,
   [WS_METHODS.workflowsSubscribe]: AuthOrchestrationReadScope,
   [WS_METHODS.workflowsCounts]: AuthOrchestrationReadScope,
   [WS_METHODS.workflowsGet]: AuthOrchestrationReadScope,

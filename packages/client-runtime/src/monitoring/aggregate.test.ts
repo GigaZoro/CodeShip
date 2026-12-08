@@ -35,11 +35,13 @@ import {
   fixChatTarget,
   median,
   mergeMonitoringChats,
+  mergeMonitoringFixChats,
   mergeMonitoringOverviews,
   missingEnvironments,
   monitoringChatKey,
   monitoringChatsInput,
   monitoringEnvironment,
+  monitoringFixChatEnvironment,
   monitoringFacets,
   monitoringWindow,
   percentile,
@@ -1369,5 +1371,86 @@ describe("keepsShownChats", () => {
       source("env-b", {}, [], { error: null, reconnects: true }),
     );
     expect(keepsShownChats(shown, next)).toBe(false);
+  });
+});
+
+describe("mergeMonitoringFixChats", () => {
+  const fixRecord = (
+    threadId: string,
+    startedAt: string,
+    status: "running" | "waiting_on_you" | "settled" | "deleted" = "running",
+  ) => ({
+    threadId: ThreadId.make(threadId),
+    code: "slow_command" as const,
+    startedAt,
+    scope: null,
+    environmentId: "env-a",
+    analyzerVersion: 8,
+    dismissedAt: null,
+    snapshot: null,
+    status,
+    settledAt: null,
+    projectId: ProjectId.make("project-1"),
+  });
+
+  it("merges environments newest first, caps at 50, and marks stale environments unknown", () => {
+    const envA = EnvironmentId.make("env-a");
+    const envB = EnvironmentId.make("env-b");
+    const many = Array.from({ length: 40 }, (_, i) =>
+      fixRecord(
+        `monitoring-fix:a-${String(i).padStart(2, "0")}`,
+        `2026-11-${String(1 + Math.floor(i / 24)).padStart(2, "0")}T${String(i % 24).padStart(2, "0")}:00:00.000Z`,
+        "settled",
+      ),
+    );
+    const staleB = Array.from({ length: 15 }, (_, i) =>
+      fixRecord(
+        `monitoring-fix:b-${String(i).padStart(2, "0")}`,
+        `2026-11-10T${String(i).padStart(2, "0")}:00:00.000Z`,
+        "running",
+      ),
+    );
+    const merged = mergeMonitoringFixChats([
+      {
+        environmentId: envA,
+        label: "A",
+        isPending: false,
+        error: null,
+        retryable: true,
+        result: { fixChats: many },
+      },
+      {
+        environmentId: envB,
+        label: "B",
+        isPending: false,
+        error: "Offline",
+        retryable: true,
+        stale: true,
+        result: { fixChats: staleB },
+      },
+    ]);
+    expect(merged.fixChats).toHaveLength(50);
+    expect(merged.fixChats[0]?.fixChat.threadId).toBe("monitoring-fix:b-14");
+    expect(merged.fixChats[0]?.liveStatus).toBe("unknown");
+    expect(merged.fixChats[15]?.environmentId).toBe(envA);
+    expect(merged.fixChats[15]?.liveStatus).toBe("settled");
+  });
+
+  it("treats older servers without monitoringFixChatHistory as having no history rather than an error", () => {
+    const env = EnvironmentId.make("env-old");
+    const presentation = {
+      entry: { enabled: true, target: { label: "Old server" } },
+      connection: { phase: "connected", error: null },
+      serverConfig: {
+        environment: { capabilities: { monitoringPages: true } },
+      },
+    } as never;
+    const result = monitoringFixChatEnvironment(env, presentation);
+    expect(result).toEqual({
+      environmentId: env,
+      label: "Old server",
+      unready: null,
+      supportsHistory: false,
+    });
   });
 });

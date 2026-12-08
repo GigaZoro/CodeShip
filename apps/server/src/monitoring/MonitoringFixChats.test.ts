@@ -1,11 +1,19 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { CommandId, MessageId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import {
+  CommandId,
+  EnvironmentId,
+  MessageId,
+  ProjectId,
+  RunId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
 import { GitCommandError } from "@t3tools/contracts/git";
-import type {
-  MonitoringFinding,
-  MonitoringFixChatInput,
-  MonitoringThreadSummary,
+import {
+  MONITORING_FIX_CHATS_LIMIT,
+  type MonitoringFinding,
+  type MonitoringFixChatInput,
+  type MonitoringThreadSummary,
 } from "@t3tools/contracts/monitoring";
 import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
 import type { Project as ProjectRecord } from "@t3tools/contracts/project";
@@ -13,14 +21,17 @@ import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/provi
 import type { ServerProvider } from "@t3tools/contracts/server";
 import type { ServerSettings as ServerSettingsValue } from "@t3tools/contracts/settings";
 import type { T3ProjectFile } from "@t3tools/contracts/t3ProjectFile";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
+import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as Project from "../project/ProjectService.ts";
 import * as T3ProjectFileLoader from "../project/T3ProjectFileLoader.ts";
@@ -30,6 +41,7 @@ import * as ManualStepChats from "../threadPage/ManualStepChats.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as MonitoringFixChats from "./MonitoringFixChats.ts";
 import * as Monitoring from "./MonitoringService.ts";
+import { ANALYZER_VERSION } from "./ThreadAnalyzer.ts";
 
 const MINUTE = 60_000;
 const scratchProjectId = ProjectId.make("project:scratch");
@@ -110,20 +122,32 @@ const fixMessageId = MessageId.make("monitoring-fix-message:command:fix");
 const projectRecord = (id: ProjectId, title: string) =>
   ({ id, title, workspaceRoot: `/projects/${title}` }) as ProjectRecord;
 
+const testEnvId = EnvironmentId.make("env:test");
+
+interface ExistingChat {
+  readonly id: ThreadId;
+  readonly projectId: ProjectId;
+  readonly latestUserMessageAt: string | null;
+  readonly firstMessageId: MessageId | null;
+  readonly status?: OrchestrationV2ThreadShell["status"];
+  readonly settledOverride?: "settled" | "active" | null;
+  readonly settledAt?: DateTime.Utc | null;
+  readonly deletedAt?: DateTime.Utc | null;
+  readonly pendingRuntimeRequest?: OrchestrationV2ThreadShell["pendingRuntimeRequest"];
+  readonly hasActionableProposedPlan?: boolean;
+}
+
 interface Setup {
   readonly existingProjects: ReadonlyArray<ProjectRecord>;
   /** Chats that already exist, such as one an earlier attempt of the same request started. */
-  readonly existingChats?: ReadonlyArray<{
-    readonly id: ThreadId;
-    readonly projectId: ProjectId;
-    readonly latestUserMessageAt: string | null;
-    readonly firstMessageId: MessageId | null;
-  }>;
+  readonly existingChats?: ReadonlyArray<ExistingChat>;
   readonly settings?: Partial<ServerSettingsValue>;
   /** Every project's t3.json. */
   readonly projectFile?: T3ProjectFile;
   /** Whether the projects are git repositories; `unreadable` fails their git status. */
   readonly repositories?: boolean | "unreadable";
+  /** Optional mutable shell lookup used by lifecycle tests. */
+  readonly shells?: Map<ThreadId, ExistingChat>;
 }
 
 interface Seen {
@@ -132,15 +156,45 @@ interface Seen {
 }
 
 const layerFor = (
-  { existingProjects, existingChats = [], settings = {}, projectFile, repositories = true }: Setup,
+  {
+    existingProjects,
+    existingChats = [],
+    settings = {},
+    projectFile,
+    repositories = true,
+    shells,
+  }: Setup,
   { launches, prepared }: Seen,
 ) =>
   Layer.merge(MonitoringFixChats.layer, ManualStepChats.layer).pipe(
-    Layer.provide(Layer.mock(ServerEnvironment.ServerEnvironment)({})),
+    Layer.provide(
+      Layer.mock(ServerEnvironment.ServerEnvironment)({
+        getEnvironmentId: Effect.succeed(testEnvId),
+      }),
+    ),
     Layer.provide(
       Layer.mock(Monitoring.MonitoringService)({
         summaries: (threadIds) =>
           Effect.succeed(chats.filter((summary) => threadIds.includes(summary.threadId))),
+        findingScope: ({ findingCode }) => {
+          const matching = chats.filter((summary) =>
+            summary.findings.some((finding) => finding.code === findingCode),
+          );
+          const wastedMs = matching.reduce(
+            (sum, summary) =>
+              sum +
+              summary.findings
+                .filter((finding) => finding.code === findingCode)
+                .reduce((inner, finding) => inner + finding.wastedMs, 0),
+            0,
+          );
+          return Effect.succeed({
+            examples: matching,
+            hitChats: matching.length,
+            scopeChats: chats.length,
+            wastedMs,
+          });
+        },
       }),
     ),
     Layer.provide(
@@ -163,20 +217,27 @@ const layerFor = (
     Layer.provide(
       Layer.mock(ThreadManagement.ThreadManagementService)({
         getThreadShell: (threadId) => {
-          const existing = existingChats.find((candidate) => candidate.id === threadId);
+          const existing =
+            shells?.get(threadId) ?? existingChats.find((candidate) => candidate.id === threadId);
           return Effect.succeed(
             existing === undefined
               ? null
               : ({
                   ...existing,
-                  deletedAt: null,
+                  status: existing.status ?? "idle",
+                  settledOverride: existing.settledOverride ?? null,
+                  settledAt: existing.settledAt ?? null,
+                  deletedAt: existing.deletedAt ?? null,
+                  pendingRuntimeRequest: existing.pendingRuntimeRequest ?? null,
+                  hasActionableProposedPlan: existing.hasActionableProposedPlan ?? false,
                   modelSelection: { instanceId, model: "large" },
                 } as unknown as OrchestrationV2ThreadShell),
           );
         },
         // A chat's first message, once it went in, started its first run.
         getThreadRecords: (threadId, _, filter) => {
-          const existing = existingChats.find((candidate) => candidate.id === threadId);
+          const existing =
+            shells?.get(threadId) ?? existingChats.find((candidate) => candidate.id === threadId);
           return Effect.succeed({
             messages:
               existing?.firstMessageId != null &&
@@ -229,6 +290,7 @@ const layerFor = (
         ...settings,
       }),
     ),
+    Layer.provideMerge(SqlitePersistence.layerMemory),
     Layer.provide(NodeServices.layer),
   );
 
@@ -463,6 +525,148 @@ describe("MonitoringFixChats", () => {
       expect(launches).toHaveLength(1);
       expect(launches[0]?.threadId).not.toBe(manual.threadId);
       expect(prepared).toEqual([]);
+    }),
+  );
+
+  it.effect(
+    "persists scope and snapshot on start, keeps them after input re-settle and analyzer bump, and joins live status on list",
+    () =>
+      Effect.gen(function* () {
+        const seen: Seen = {
+          launches: yield* Ref.make<ReadonlyArray<ThreadLaunch.ThreadLaunchInput>>([]),
+          prepared: yield* Ref.make<ReadonlyArray<ThreadLaunch.ThreadLaunchPreparationInput>>([]),
+        };
+        const fixId = ThreadId.make("thread:fix");
+        const shells = new Map<ThreadId, ExistingChat>([
+          [
+            fixId,
+            {
+              id: fixId,
+              projectId: site,
+              latestUserMessageAt: "2026-11-20T10:00:00.000Z",
+              firstMessageId: fixMessageId,
+              status: "running",
+            },
+          ],
+        ]);
+        const viewRequest: MonitoringFixChatInput = {
+          commandId: CommandId.make("command:view-fix"),
+          code: "slow_command",
+          projectId: site,
+          view: {
+            since: "2026-11-12T00:00:00.000Z",
+            until: "2026-11-20T00:00:00.000Z",
+            projectId: site,
+            kind: "interactive",
+          },
+        };
+
+        const runWithSharedDb = Effect.gen(function* () {
+          const service = yield* MonitoringFixChats.MonitoringFixChats;
+          const sql = yield* SqlClient.SqlClient;
+          yield* service.start(viewRequest);
+
+          // Simulate reopening and re-settling an input chat and bumping the analyzer version in
+          // monitoring_thread_analyses; the fix-chat row must keep its original scope, snapshot,
+          // and recorded analyzer version.
+          yield* sql`
+            INSERT INTO monitoring_thread_analyses
+              (thread_id, settled_at, analyzer_version, analyzed_at, summary_json)
+            VALUES
+              ('thread:a', '2026-11-21T00:00:00.000Z', ${ANALYZER_VERSION + 1}, '2026-11-21T00:00:01.000Z', '{}')
+          `;
+
+          const runningList = yield* service.list();
+          expect(runningList.fixChats).toHaveLength(1);
+          expect(runningList.fixChats[0]).toMatchObject({
+            threadId: fixId,
+            code: "slow_command",
+            environmentId: testEnvId,
+            analyzerVersion: ANALYZER_VERSION,
+            dismissedAt: null,
+            status: "running",
+            settledAt: null,
+            projectId: site,
+            scope: { view: viewRequest.view },
+            snapshot: {
+              hitChats: 3,
+              scopeChats: 4,
+              wastedMs: 85 * MINUTE,
+            },
+          });
+
+          // Live status follows shell transitions without modifying the stored row.
+          shells.set(fixId, {
+            ...shells.get(fixId)!,
+            status: "idle",
+            settledOverride: "settled",
+            settledAt: DateTime.makeUnsafe("2026-11-20T12:00:00.000Z"),
+          });
+          const settledList = yield* service.list({ code: "slow_command" });
+          expect(settledList.fixChats[0]).toMatchObject({
+            status: "settled",
+            settledAt: "2026-11-20T12:00:00.000Z",
+          });
+
+          // Deleted chat stays in history with live status "deleted".
+          shells.set(fixId, {
+            ...shells.get(fixId)!,
+            deletedAt: DateTime.makeUnsafe("2026-11-20T13:00:00.000Z"),
+          });
+          const deletedList = yield* service.list();
+          expect(deletedList.fixChats[0]).toMatchObject({
+            status: "deleted",
+            settledAt: null,
+            projectId: null,
+          });
+        }).pipe(
+          Effect.provide(
+            layerFor({ existingProjects: [projectRecord(site, "Site")], shells }, seen).pipe(
+              Layer.orDie,
+            ),
+          ),
+        );
+
+        yield* runWithSharedDb;
+      }),
+  );
+
+  it.effect("caps list at 50 newest fix chats", () =>
+    Effect.gen(function* () {
+      const seen: Seen = {
+        launches: yield* Ref.make<ReadonlyArray<ThreadLaunch.ThreadLaunchInput>>([]),
+        prepared: yield* Ref.make<ReadonlyArray<ThreadLaunch.ThreadLaunchPreparationInput>>([]),
+      };
+      const result = yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const service = yield* MonitoringFixChats.MonitoringFixChats;
+        for (let i = 0; i < MONITORING_FIX_CHATS_LIMIT + 5; i++) {
+          const day = String(1 + Math.floor(i / 24)).padStart(2, "0");
+          const hour = String(i % 24).padStart(2, "0");
+          yield* sql`
+            INSERT INTO monitoring_fix_chats
+              (thread_id, code, started_at, scope_json, environment_id, analyzer_version)
+            VALUES (
+              ${`monitoring-fix:${String(i).padStart(3, "0")}`},
+              'slow_command',
+              ${`2026-11-${day}T${hour}:00:00.000Z`},
+              NULL,
+              ${testEnvId},
+              ${ANALYZER_VERSION}
+            )
+          `;
+        }
+        return yield* service.list();
+      }).pipe(
+        Effect.provide(
+          layerFor({ existingProjects: [projectRecord(site, "Site")] }, seen).pipe(Layer.orDie),
+        ),
+      );
+      expect(result.fixChats).toHaveLength(MONITORING_FIX_CHATS_LIMIT);
+      expect(result.fixChats[0]?.threadId).toBe(
+        `monitoring-fix:${String(MONITORING_FIX_CHATS_LIMIT + 4).padStart(3, "0")}`,
+      );
+      expect(result.fixChats.at(-1)?.threadId).toBe("monitoring-fix:005");
     }),
   );
 });
