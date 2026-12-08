@@ -14,7 +14,7 @@ import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
-import { Tool, Toolkit } from "effect/ai";
+import { McpServer, Tool, Toolkit } from "effect/ai";
 import { HttpClient, HttpClientError, HttpClientResponse } from "effect/http";
 import * as TestClock from "effect/testing/TestClock";
 import packageJson from "../../package.json" with { type: "json" };
@@ -1058,6 +1058,269 @@ it.effect("keeps a link healthy when the peer refuses a call", () =>
       expect(refused).toMatchObject({ code: refusal.code, message: refusal.message });
       const link = yield* links.get(box.environmentId);
       expect(link._tag === "Some" ? link.value.lastError : "missing").toBeNull();
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "reads the response from an SSE stream with interleaved notifications on tools/list and tools/call",
+  () =>
+    Effect.gen(function* () {
+      const notice = JSON.stringify({
+        jsonrpc: "2.0",
+        method: "notifications/tools/list_changed",
+      });
+      const serverPing = JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "ping",
+      });
+      const sse = (...events: ReadonlyArray<string>) => `${events.join("\r\n\r\n")}\r\n\r\n`;
+      const unreadableCalls: Array<string> = [];
+      const http = HttpClient.make((request) =>
+        Effect.sync(() => {
+          const body = JSON.parse(
+            request.body._tag === "Uint8Array" ? new TextDecoder().decode(request.body.body) : "{}",
+          ) as { readonly id?: number; readonly method: string };
+          if (body.method === "initialize") {
+            return HttpClientResponse.fromWeb(
+              request,
+              new Response("", { status: 200, headers: { "mcp-session-id": "session-sse" } }),
+            );
+          }
+          if (body.method === "notifications/initialized") {
+            return HttpClientResponse.fromWeb(request, new Response("", { status: 202 }));
+          }
+          if (body.method === "tools/list") {
+            const listAnswer = JSON.stringify({
+              jsonrpc: "2.0",
+              id: body.id,
+              result: {
+                tools: [
+                  {
+                    name: "probe",
+                    inputSchema: { type: "object", properties: { check: { type: "boolean" } } },
+                  },
+                ],
+              },
+            });
+            return HttpClientResponse.fromWeb(
+              request,
+              new Response(
+                sse(
+                  ": keep-alive",
+                  `event: message\r\ndata: ${notice}`,
+                  `event: message\r\ndata: ${listAnswer}`,
+                  `event: message\r\ndata: ${notice}`,
+                ),
+                { status: 200, headers: { "content-type": "Text/Event-Stream; charset=utf-8" } },
+              ),
+            );
+          }
+          const callAnswer = JSON.stringify({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: { content: [{ type: "text", text: '{"modes":"sse-ok"}' }] },
+          });
+          const splitAt = callAnswer.indexOf(',"result":') + 1;
+          return HttpClientResponse.fromWeb(
+            request,
+            new Response(
+              sse(
+                ": keep-alive",
+                `event: message\r\ndata: ${notice}`,
+                `event: message\r\ndata: ${serverPing}`,
+                `event: message\r\ndata: ${callAnswer.slice(0, splitAt)}\r\ndata: ${callAnswer.slice(splitAt)}`,
+                `event: message\r\ndata: ${notice}`,
+              ),
+              { status: 200, headers: { "content-type": "text/event-stream; charset=utf-8" } },
+            ),
+          );
+        }),
+      );
+      const box = descriptorOf("environment-box", "Box");
+      const context = yield* Layer.build(
+        PeerMcpClient.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.succeed(HttpClient.HttpClient, http),
+              Layer.mock(PeerLinks.PeerLinks)({
+                resolve: () =>
+                  Effect.succeed({
+                    link: {
+                      environmentId: box.environmentId,
+                      label: box.label,
+                      urls: ["https://peer.example"],
+                      access: "auto",
+                      linkedAt: DateTime.makeUnsafe(0),
+                      expiresAt: DateTime.makeUnsafe(1),
+                      lastReachedAt: null,
+                      lastError: null,
+                    },
+                    url: "https://peer.example",
+                    token: "fixture",
+                    serverVersion: "0.0.0-test",
+                    capabilities: box.capabilities,
+                  }),
+                recordOutcome: () => Effect.void,
+                recordUnreadable: (_id, version) =>
+                  Effect.sync(() => {
+                    unreadableCalls.push(version);
+                  }),
+              }),
+            ),
+          ),
+        ),
+      );
+      const client = Context.get(context, PeerMcpClient.PeerMcpClient);
+      expect(
+        yield* client.call({
+          environmentId: box.environmentId,
+          tool: "probe",
+          arguments: { check: true },
+          limits: PeerMcpClient.READ_ONLY_PEER_LIMITS,
+          success: Result,
+        }),
+      ).toEqual({ modes: "sse-ok" });
+      expect(unreadableCalls).toEqual([]);
+    }).pipe(Effect.scoped),
+);
+
+it.effect.each([
+  {
+    name: "only notifications without a matching response",
+    body: 'event: message\ndata: {"jsonrpc":"2.0","method":"notifications/tools/list_changed"}\n\n',
+  },
+  {
+    name: "a response for another JSON-RPC id",
+    body: 'event: message\ndata: {"jsonrpc":"2.0","id":99,"result":{"content":[{"type":"text","text":"{\\"modes\\":\\"wrong\\"}"}]}}\n\n',
+  },
+  {
+    name: "malformed JSON in the SSE payload",
+    body: "event: message\ndata: {not-json}\n\n",
+  },
+  {
+    name: "a response whose result shape does not match",
+    body: 'event: message\ndata: {"jsonrpc":"2.0","id":1,"result":{"unexpected":true}}\n\n',
+  },
+])("still reports version_mismatch when an SSE stream carries $name", ({ body }) =>
+  Effect.gen(function* () {
+    const unreadableVersions: Array<string> = [];
+    const http = HttpClient.make((request) =>
+      Effect.sync(() => {
+        const parsed = JSON.parse(
+          request.body._tag === "Uint8Array" ? new TextDecoder().decode(request.body.body) : "{}",
+        ) as { readonly method: string };
+        if (parsed.method === "initialize") {
+          return HttpClientResponse.fromWeb(
+            request,
+            new Response("", { status: 200, headers: { "mcp-session-id": "session-bad" } }),
+          );
+        }
+        if (parsed.method === "notifications/initialized") {
+          return HttpClientResponse.fromWeb(request, new Response("", { status: 202 }));
+        }
+        return HttpClientResponse.fromWeb(
+          request,
+          new Response(body, {
+            status: 200,
+            headers: { "content-type": "text/event-stream" },
+          }),
+        );
+      }),
+    );
+    const box = descriptorOf("environment-box", "Box");
+    const context = yield* Layer.build(
+      PeerMcpClient.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.succeed(HttpClient.HttpClient, http),
+            Layer.mock(PeerLinks.PeerLinks)({
+              resolve: () =>
+                Effect.succeed({
+                  link: {
+                    environmentId: box.environmentId,
+                    label: box.label,
+                    urls: ["https://peer.example"],
+                    access: "auto",
+                    linkedAt: DateTime.makeUnsafe(0),
+                    expiresAt: DateTime.makeUnsafe(1),
+                    lastReachedAt: null,
+                    lastError: null,
+                  },
+                  url: "https://peer.example",
+                  token: "fixture",
+                  serverVersion: "0.0.0-test",
+                  capabilities: box.capabilities,
+                }),
+              recordOutcome: () => Effect.void,
+              recordUnreadable: (_id, version) =>
+                Effect.sync(() => {
+                  unreadableVersions.push(version);
+                }),
+            }),
+          ),
+        ),
+      ),
+    );
+    const client = Context.get(context, PeerMcpClient.PeerMcpClient);
+    const failure = yield* client
+      .call({
+        environmentId: box.environmentId,
+        tool: "probe",
+        arguments: {},
+        limits: PeerMcpClient.READ_ONLY_PEER_LIMITS,
+        success: Result,
+      })
+      .pipe(Effect.flip);
+    expect(failure.code).toBe("version_mismatch");
+    expect(unreadableVersions).toEqual(["0.0.0-test"]);
+  }).pipe(Effect.scoped),
+);
+
+it.effect("reads the peer's answer when the server broadcasts tools/list_changed mid-call", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const mcpServer = yield* Deferred.make<McpServer.McpServer["Service"]>();
+      const handlers = McpToolAccess.toLayer(toolkit, {
+        probe: McpToolAccess.reads(() => Effect.succeed({ modes: "probe" })),
+        refuse: McpToolAccess.reads(() => Effect.fail(refusal)),
+        hold: McpToolAccess.reads(() =>
+          Deferred.await(mcpServer).pipe(
+            Effect.flatMap((server) =>
+              server.notifications["notifications/tools/list_changed"]({}),
+            ),
+            Effect.as({ modes: "survived-list-changed" }),
+          ),
+        ),
+      });
+      const captureServer = Layer.effectDiscard(
+        Effect.flatMap(McpServer.McpServer, (server) => Deferred.succeed(mcpServer, server)),
+      );
+      const box = descriptorOf("environment-box", "Box");
+      const b = yield* servePeer(
+        box,
+        Layer.mergeAll(McpHttpServer.toolkitRegistration(toolkit, handlers), captureServer),
+      );
+      const context = yield* Layer.build(
+        layerLinkingEnvironment(descriptorOf("environment-a", "A")),
+      );
+      const links = Context.get(context, PeerLinks.PeerLinks);
+      const client = Context.get(context, PeerMcpClient.PeerMcpClient);
+      yield* linkTo(links, b);
+
+      expect(
+        yield* client.call({
+          environmentId: box.environmentId,
+          tool: "hold",
+          arguments: {},
+          limits: PeerMcpClient.READ_ONLY_PEER_LIMITS,
+          success: Result,
+        }),
+      ).toEqual({ modes: "survived-list-changed" });
+      const listed = (yield* links.list).find((link) => link.environmentId === box.environmentId);
+      expect(listed?.lastError).toBeNull();
+      expect(listed?.versionWarning).toBeUndefined();
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

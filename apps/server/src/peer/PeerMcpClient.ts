@@ -111,6 +111,7 @@ export class PeerMcpClient extends Context.Service<
 
 /** JSON-RPC's invalid params, which an MCP server answers for a tool it does not have. */
 const INVALID_PARAMS = -32602;
+const JSON_RPC_REQUEST_ID = 1;
 
 const ToolCallResponse = Schema.Struct({
   result: Schema.optional(
@@ -124,19 +125,17 @@ const ToolCallResponse = Schema.Struct({
   ),
   error: Schema.optional(Schema.Struct({ code: Schema.Number, message: Schema.String })),
 });
-const decodeToolCallResponse = Schema.decodeUnknownEffect(Schema.fromJsonString(ToolCallResponse));
-const decodeToolsListResponse = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(
+const ToolsListResponse = Schema.Struct({
+  result: Schema.optional(
     Schema.Struct({
-      result: Schema.optional(
-        Schema.Struct({
-          tools: Schema.Array(Schema.Struct({ name: Schema.String, inputSchema: Schema.Unknown })),
-        }),
-      ),
-      error: Schema.optional(Schema.Struct({ message: Schema.String })),
+      tools: Schema.Array(Schema.Struct({ name: Schema.String, inputSchema: Schema.Unknown })),
     }),
   ),
-);
+  error: Schema.optional(Schema.Struct({ message: Schema.String })),
+});
+const decodeToolCallResponse = Schema.decodeUnknownEffect(ToolCallResponse);
+const decodeToolsListResponse = Schema.decodeUnknownEffect(ToolsListResponse);
+const decodeJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
 const decodeFailure = Schema.decodeUnknownOption(
   Schema.fromJsonString(
     Schema.Struct({ code: OrchestratorMcpFailure.fields.code, message: Schema.String }),
@@ -203,15 +202,52 @@ const readBody = (response: HttpClientResponse.HttpClientResponse, maxResultByte
   ).pipe(Effect.map(({ chunks }) => Buffer.concat(chunks).toString("utf8")));
 };
 
-/** The body of an MCP response: JSON, or a single server-sent event carrying JSON. */
-const responseJson = (contentType: string | undefined, text: string) =>
-  contentType?.includes("text/event-stream") === true
-    ? text
-        .split("\n")
-        .filter((line) => line.startsWith("data:"))
-        .map((line) => line.slice("data:".length).trim())
-        .join("")
-    : text;
+const isEventStream = (contentType: string | undefined) =>
+  (contentType ?? "").split(";", 1)[0]!.trim().toLowerCase() === "text/event-stream";
+
+const sseEventPayloads = (text: string): ReadonlyArray<string> => {
+  const payloads: Array<string> = [];
+  let dataLines: Array<string> = [];
+  const flush = () => {
+    if (dataLines.length === 0) return;
+    payloads.push(dataLines.join("\n"));
+    dataLines = [];
+  };
+  for (const line of text.split(/\r\n|\r|\n/u)) {
+    if (line.length === 0) {
+      flush();
+    } else if (line.startsWith("data:")) {
+      const value = line.slice("data:".length);
+      dataLines.push(value.startsWith(" ") ? value.slice(1) : value);
+    }
+  }
+  flush();
+  return payloads;
+};
+
+const isJsonRpcResponseFor = (value: unknown, requestId: number): boolean =>
+  typeof value === "object" &&
+  value !== null &&
+  !Array.isArray(value) &&
+  "id" in value &&
+  value.id === requestId &&
+  !("method" in value);
+
+/** The response matching `requestId` from a JSON body or an SSE stream carrying server notices. */
+const responsePayload = (
+  contentType: string | undefined,
+  text: string,
+  requestId: number,
+): Option.Option<unknown> => {
+  if (!isEventStream(contentType)) return decodeJson(text);
+  for (const payload of sseEventPayloads(text)) {
+    const parsed = decodeJson(payload);
+    if (Option.isSome(parsed) && isJsonRpcResponseFor(parsed.value, requestId)) {
+      return parsed;
+    }
+  }
+  return Option.none();
+};
 
 const make = Effect.gen(function* () {
   const links = yield* PeerLinks.PeerLinks;
@@ -421,17 +457,34 @@ const make = Effect.gen(function* () {
     return sent;
   });
 
+  const decodeResponse = <A>(
+    peer: Peer,
+    response: {
+      readonly headers: Readonly<Record<string, string | undefined>>;
+      readonly body: string;
+    },
+    requestId: number,
+    decode: (input: unknown) => Effect.Effect<A, Schema.SchemaError>,
+  ) =>
+    Option.match(responsePayload(response.headers["content-type"], response.body, requestId), {
+      onNone: () => unreadable(peer),
+      onSome: (payload) => decode(payload).pipe(Effect.catch(() => unreadable(peer))),
+    });
+
   const listInputSchemas = Effect.fnUntraced(function* (peer: Peer) {
     const { sessionId, response } = yield* send(
       peer,
       Effect.map(currentSession(peer), (sessionId) => ({
         sessionId,
-        body: { jsonrpc: "2.0", id: 1, method: "tools/list" },
+        body: { jsonrpc: "2.0", id: JSON_RPC_REQUEST_ID, method: "tools/list" },
       })),
     );
-    const listed = yield* decodeToolsListResponse(
-      responseJson(response.headers["content-type"], response.body),
-    ).pipe(Effect.catch(() => unreadable(peer)));
+    const listed = yield* decodeResponse(
+      peer,
+      response,
+      JSON_RPC_REQUEST_ID,
+      decodeToolsListResponse,
+    );
     if (listed.error !== undefined) {
       return yield* new OrchestratorMcpFailure({
         code: "orchestration_error",
@@ -541,16 +594,14 @@ const make = Effect.gen(function* () {
         sessionId,
         body: {
           jsonrpc: "2.0",
-          id: 1,
+          id: JSON_RPC_REQUEST_ID,
           method: "tools/call",
           params: { name: input.tool, arguments: toolArguments },
         },
       })),
       input,
     );
-    const body = yield* decodeToolCallResponse(
-      responseJson(response.headers["content-type"], response.body),
-    ).pipe(Effect.catch(() => unreadable(peer)));
+    const body = yield* decodeResponse(peer, response, JSON_RPC_REQUEST_ID, decodeToolCallResponse);
     if (
       body.error?.code === INVALID_PARAMS &&
       body.error.message === `Tool '${input.tool}' not found`
