@@ -3,15 +3,18 @@ import { useNavigate, useRouter } from "@tanstack/react-router";
 import type {
   EnvironmentId,
   MonitoringFindingCode,
+  MonitoringFixChatRecord,
   MonitoringListFixChatsInput,
   MonitoringOverviewInput,
   MonitoringThreadDetail,
   ThreadId,
 } from "@t3tools/contracts";
+import { CommandId, ProjectId } from "@t3tools/contracts";
 import {
   createFixChatView,
   fixChatRequest,
   fixChatViewKey,
+  monitoringWindow,
   presentMonitoringChats,
   presentMonitoringOverview,
   settleFixChat,
@@ -70,6 +73,77 @@ export const refreshMonitoringFixChats = monitoring.refreshFixChats;
 
 export function useMonitoringFixChats(input: MonitoringListFixChatsInput = {}) {
   return useAtomValue(monitoring.fixChatsAtom(JSON.stringify(input)));
+}
+
+export function useMonitoringFixOutcome(environmentId: EnvironmentId, threadId: ThreadId) {
+  return useAtomValue(monitoring.fixOutcomeAtom(JSON.stringify([environmentId, threadId])));
+}
+
+/** Starts a new fix chat referencing a previous fix chat whose weak point came back. */
+export function useMonitoringFixAgain(
+  environmentId: EnvironmentId,
+  fixChat: MonitoringFixChatRecord,
+) {
+  const available = useAtomValue(serverEnvironment.monitoringFixChatsAvailable(environmentId));
+  const run = useAtomCommand(serverEnvironment.startMonitoringFixChat, {
+    label: "monitoring fix again",
+    reportFailure: false,
+  });
+  const navigate = useNavigate();
+  const [pending, setPending] = useState(false);
+  const [failure, setFailure] = useState<string | null>(null);
+
+  const projectId =
+    fixChat.projectId ??
+    (fixChat.scope !== null && "view" in fixChat.scope
+      ? (fixChat.scope.view.projectId ?? null)
+      : null);
+
+  const start = () => {
+    if (!available || pending || projectId === null) return;
+    setPending(true);
+    setFailure(null);
+    const period = monitoringWindow(30, Date.now());
+    const scopeView =
+      fixChat.scope !== null && "view" in fixChat.scope ? fixChat.scope.view : undefined;
+    void run({
+      environmentId,
+      input: {
+        commandId: CommandId.make(randomUUID()),
+        creationSource: "web",
+        code: fixChat.code,
+        projectId: ProjectId.make(projectId),
+        previousFixThreadId: fixChat.threadId,
+        view: {
+          since: period.since,
+          until: period.until,
+          ...(scopeView?.projectId === undefined ? {} : { projectId: scopeView.projectId }),
+          ...(scopeView?.kind === undefined ? {} : { kind: scopeView.kind }),
+          ...(scopeView?.model === undefined ? {} : { model: scopeView.model }),
+        },
+      },
+    }).then((result) => {
+      setPending(false);
+      if (result._tag === "Success") {
+        void monitoring.refreshFixChats();
+        void navigate({
+          to: "/$environmentId/$threadId",
+          params: { environmentId, threadId: result.value.threadId },
+        }).catch((error) => {
+          console.error("Could not open the monitoring fix chat", error);
+        });
+      } else if (!isAtomCommandInterrupted(result)) {
+        setFailure(monitoringFixChatFailureMessage(result.cause));
+      }
+    });
+  };
+
+  return {
+    available: available && projectId !== null,
+    pending,
+    failure,
+    start,
+  };
 }
 
 export function useMonitoringFixChatDismiss(environmentId: EnvironmentId) {

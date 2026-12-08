@@ -11,15 +11,17 @@ import {
   type MonitoringThreadKind,
   type ThreadId,
 } from "@t3tools/contracts";
-import { msg, t, tn, type Message } from "@t3tools/shared/i18n";
+import { getFormattingLocale, msg, t, tn, type Message } from "@t3tools/shared/i18n";
 import { formatDuration } from "@t3tools/shared/orchestrationTiming";
 import type * as Cause from "effect/Cause";
 
 import {
   fixChatFailureReason,
+  formatMonitoringDate,
   formatMonitoringTime,
   NO_MODEL,
   projectKey,
+  type FixVerdict,
   type MonitoringFixChatDisplayStatus,
   type MonitoringFixChatEntry,
   type TimeBucketKey,
@@ -384,4 +386,150 @@ export function monitoringFixChatRow(
     dismissed: fixChat.dismissedAt !== null,
     fixChat,
   };
+}
+
+export interface FormattedFixVerdict {
+  readonly label: string;
+  readonly tone: "muted" | "positive" | "warning";
+  readonly showFixAgain: boolean;
+  readonly analyzerNote: string | null;
+}
+
+/**
+ * Formats a pure FixVerdict for web and mobile. Never uses the word "fixed" and says "since",
+ * never "because".
+ */
+export function formatFixVerdict(
+  verdict: FixVerdict,
+  fixMoment: string | null,
+): FormattedFixVerdict | null {
+  const analyzerNote = verdict.analyzerVersionChanged
+    ? t("Monitoring counts differently since this fix.")
+    : null;
+  const sinceDate = fixMoment !== null ? formatMonitoringDate(fixMoment) : null;
+
+  switch (verdict.kind) {
+    case "not_settled":
+      return null;
+    case "not_measurable":
+      return {
+        label: t("Not measurable"),
+        tone: "muted",
+        showFixAgain: false,
+        analyzerNote,
+      };
+    case "held_unanalyzed":
+      return {
+        label: tn(
+          verdict.unanalyzed,
+          "Waiting on {count} unanalyzed chat",
+          "Waiting on {count} unanalyzed chats",
+        ),
+        tone: "muted",
+        showFixAgain: false,
+        analyzerNote,
+      };
+    case "too_rare":
+      return {
+        label: t("Too rare to measure by trend"),
+        tone: "muted",
+        showFixAgain: false,
+        analyzerNote,
+      };
+    case "too_early":
+      return {
+        label:
+          verdict.checkDueAt !== null
+            ? t("Too early, check due about {date}", {
+                date: formatMonitoringDate(verdict.checkDueAt),
+              })
+            : t("Too early to tell"),
+        tone: "muted",
+        showFixAgain: false,
+        analyzerNote,
+      };
+    case "not_seen":
+      return {
+        label: tn(
+          verdict.afterChats,
+          "Not seen in {count} chat since",
+          "Not seen in {count} chats since",
+        ),
+        tone: "positive",
+        showFixAgain: false,
+        analyzerNote,
+      };
+    case "lower":
+      return {
+        label:
+          sinceDate !== null
+            ? t(
+                "Lower since {date} ({afterHit} of {afterChats}, was {beforeHit} of {beforeChats})",
+                {
+                  date: sinceDate,
+                  afterHit: verdict.afterHit.toLocaleString(getFormattingLocale()),
+                  afterChats: verdict.afterChats.toLocaleString(getFormattingLocale()),
+                  beforeHit: verdict.baselineHit.toLocaleString(getFormattingLocale()),
+                  beforeChats: verdict.baselineChats.toLocaleString(getFormattingLocale()),
+                },
+              )
+            : t("Lower ({afterHit} of {afterChats}, was {beforeHit} of {beforeChats})", {
+                afterHit: verdict.afterHit.toLocaleString(getFormattingLocale()),
+                afterChats: verdict.afterChats.toLocaleString(getFormattingLocale()),
+                beforeHit: verdict.baselineHit.toLocaleString(getFormattingLocale()),
+                beforeChats: verdict.baselineChats.toLocaleString(getFormattingLocale()),
+              }),
+        tone: "positive",
+        showFixAgain: false,
+        analyzerNote,
+      };
+    case "no_change":
+      return {
+        label:
+          sinceDate !== null
+            ? t(
+                "No change since {date} ({afterHit} of {afterChats}, was {beforeHit} of {beforeChats})",
+                {
+                  date: sinceDate,
+                  afterHit: verdict.afterHit.toLocaleString(getFormattingLocale()),
+                  afterChats: verdict.afterChats.toLocaleString(getFormattingLocale()),
+                  beforeHit: verdict.baselineHit.toLocaleString(getFormattingLocale()),
+                  beforeChats: verdict.baselineChats.toLocaleString(getFormattingLocale()),
+                },
+              )
+            : t("No change ({afterHit} of {afterChats}, was {beforeHit} of {beforeChats})", {
+                afterHit: verdict.afterHit.toLocaleString(getFormattingLocale()),
+                afterChats: verdict.afterChats.toLocaleString(getFormattingLocale()),
+                beforeHit: verdict.baselineHit.toLocaleString(getFormattingLocale()),
+                beforeChats: verdict.baselineChats.toLocaleString(getFormattingLocale()),
+              }),
+        tone: "muted",
+        showFixAgain: false,
+        analyzerNote,
+      };
+    case "back":
+      return {
+        label:
+          sinceDate !== null
+            ? t(
+                "Back since {date} ({afterHit} of {afterChats}, was {beforeHit} of {beforeChats})",
+                {
+                  date: sinceDate,
+                  afterHit: verdict.afterHit.toLocaleString(getFormattingLocale()),
+                  afterChats: verdict.afterChats.toLocaleString(getFormattingLocale()),
+                  beforeHit: verdict.baselineHit.toLocaleString(getFormattingLocale()),
+                  beforeChats: verdict.baselineChats.toLocaleString(getFormattingLocale()),
+                },
+              )
+            : t("Back ({afterHit} of {afterChats}, was {beforeHit} of {beforeChats})", {
+                afterHit: verdict.afterHit.toLocaleString(getFormattingLocale()),
+                afterChats: verdict.afterChats.toLocaleString(getFormattingLocale()),
+                beforeHit: verdict.baselineHit.toLocaleString(getFormattingLocale()),
+                beforeChats: verdict.baselineChats.toLocaleString(getFormattingLocale()),
+              }),
+        tone: "warning",
+        showFixAgain: true,
+        analyzerNote,
+      };
+  }
 }

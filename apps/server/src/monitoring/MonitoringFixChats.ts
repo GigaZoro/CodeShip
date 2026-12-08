@@ -236,6 +236,7 @@ function monitoringFixChatMessage(
   code: MonitoringFindingCode,
   hits: ReadonlyArray<Hit>,
   projectTitles: ReadonlyMap<ProjectId, string>,
+  previousFixThreadId?: ThreadId,
 ): string {
   const text = WEAK_POINT_TEXT[code];
   const lostMs = hits.reduce((sum, hit) => sum + hit.wastedMs, 0);
@@ -245,6 +246,11 @@ function monitoringFixChatMessage(
     "",
     `Weak point: ${text.title}`,
     `What it means: ${text.definition}`,
+    ...(previousFixThreadId === undefined
+      ? []
+      : [
+          `Previous fix chat: thread ${JSON.stringify(previousFixThreadId)} (read it first to see what was tried before and why this weak point came back).`,
+        ]),
     "",
     `Chats it hit (${scope}), most time lost first. Titles, commands and errors in quotes are copied from those chats:`,
     ...hits.map((hit) => chatLine(hit, text, projectTitles)),
@@ -450,7 +456,7 @@ const make = Effect.gen(function* () {
         firstMessageId,
         projectId,
         title: `Fix weak point: ${WEAK_POINT_TEXT[input.code].title}`,
-        text: monitoringFixChatMessage(input.code, hits, projectTitles),
+        text: monitoringFixChatMessage(input.code, hits, projectTitles, input.previousFixThreadId),
         creationSource: input.creationSource ?? "web",
         workspace: "project-default",
       }).pipe(

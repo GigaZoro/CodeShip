@@ -114,6 +114,7 @@ const makeServerConfig = (
   capabilities: {
     readonly issues?: boolean;
     readonly monitoringPages?: boolean;
+    readonly monitoringFixChats?: boolean;
     readonly monitoringFixChatHistory?: boolean;
   } = {},
 ): ServerConfig => ({
@@ -651,6 +652,7 @@ export function installFakeEnvironment(
     ...makeServerConfig(options?.providers ?? [CODEX_PROVIDER], {
       issues: fixtures.some((thread) => (thread.issues?.length ?? 0) > 0),
       monitoringPages: options?.monitoring === true,
+      monitoringFixChats: options?.monitoring === true,
       monitoringFixChatHistory: options?.monitoring === true,
     }),
     keybindings: options?.keybindings ?? DEFAULT_RESOLVED_KEYBINDINGS,

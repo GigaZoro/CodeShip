@@ -2,6 +2,8 @@ import type {
   EnvironmentId,
   MonitoringChange,
   MonitoringChatsInput,
+  MonitoringFixOutcomeInput,
+  MonitoringFixOutcomeResult,
   MonitoringListFixChatsInput,
   MonitoringOverviewInput,
   MonitoringThreadDetail,
@@ -22,6 +24,7 @@ import {
   environmentReport,
   mergeMonitoringChats,
   mergeMonitoringFixChats,
+  mergeMonitoringFixOutcomes,
   mergeMonitoringOverviews,
   monitoringChatsInput,
   monitoringEnvironment,
@@ -233,7 +236,12 @@ export function createMonitoringAtoms(input: {
     ReturnType<typeof createServerEnvironmentAtoms>,
     "monitoringOverview" | "monitoringChats"
   > &
-    Partial<Pick<ReturnType<typeof createServerEnvironmentAtoms>, "monitoringListFixChats">>;
+    Partial<
+      Pick<
+        ReturnType<typeof createServerEnvironmentAtoms>,
+        "monitoringListFixChats" | "monitoringFixOutcome"
+      >
+    >;
   readonly presentations: Pick<
     ReturnType<typeof createEnvironmentPresentationAtoms>,
     "presentationsAtom"
@@ -251,6 +259,8 @@ export function createMonitoringAtoms(input: {
     server.monitoringChats({ environmentId, input });
   const fixChatsQuery = (environmentId: EnvironmentId, input: MonitoringListFixChatsInput) =>
     server.monitoringListFixChats?.({ environmentId, input }) ?? null;
+  const fixOutcomeQuery = (environmentId: EnvironmentId, input: MonitoringFixOutcomeInput) =>
+    server.monitoringFixOutcome?.({ environmentId, input }) ?? null;
 
   type FailedRead = {
     readonly environmentId: EnvironmentId;
@@ -500,5 +510,51 @@ export function createMonitoringAtoms(input: {
     return Promise.all(pending);
   };
 
-  return { overviewAtom, chatsAtom, fixChatsAtom, refresh, refreshFixChats };
+  const fixOutcomeAtom = Atom.family((key: string) =>
+    Atom.make((get): MonitoringQueryRead<MonitoringFixOutcomeResult> => {
+      const [environmentId, threadId] = JSON.parse(key) as [EnvironmentId, ThreadId];
+      const primaryQuery = fixOutcomeQuery(environmentId, { threadId });
+      if (primaryQuery === null) return { isPending: false, error: null, result: null };
+      const primaryRead = queryRead(get(primaryQuery), describeFailure);
+      const primary = primaryRead.result;
+      if (
+        primary === null ||
+        !primary.multiEnvironment ||
+        primary.code === null ||
+        primary.baseline === null ||
+        primary.after === null
+      ) {
+        return primaryRead;
+      }
+      const siblings: MonitoringFixOutcomeResult[] = [];
+      let isPending = primaryRead.isPending;
+      for (const [otherId, presentation] of get(presentations.presentationsAtom)) {
+        if (otherId === environmentId) continue;
+        const env = monitoringFixChatEnvironment(otherId, presentation);
+        if (env === null || !env.supportsHistory || env.unready !== null) continue;
+        const siblingQuery = fixOutcomeQuery(otherId, {
+          code: primary.code,
+          baselineSince: primary.baseline.since,
+          baselineUntil: primary.baseline.until,
+          afterSince: primary.after.since,
+          afterUntil: primary.after.until,
+          ...(primary.scopeFilters?.kind === undefined ? {} : { kind: primary.scopeFilters.kind }),
+          ...(primary.scopeFilters?.model === undefined
+            ? {}
+            : { model: primary.scopeFilters.model }),
+        });
+        if (siblingQuery === null) continue;
+        const siblingRead = queryRead(get(siblingQuery), describeFailure);
+        if (siblingRead.isPending) isPending = true;
+        if (siblingRead.result !== null) siblings.push(siblingRead.result);
+      }
+      return {
+        isPending,
+        error: primaryRead.error,
+        result: mergeMonitoringFixOutcomes(primary, siblings),
+      };
+    }).pipe(Atom.withLabel(`${input.label}:fix-outcome:${key}`)),
+  );
+
+  return { overviewAtom, chatsAtom, fixChatsAtom, fixOutcomeAtom, refresh, refreshFixChats };
 }

@@ -2,11 +2,13 @@ import { Link } from "@tanstack/react-router";
 import {
   activeFixChatCount,
   failureRetry,
+  fixVerdict,
   missingEnvironments,
   type MonitoringFixChatDisplayStatus,
   type MonitoringFixChatsView,
 } from "@t3tools/client-runtime/monitoring";
 import {
+  formatFixVerdict,
   monitoringFixChatRow,
   type MonitoringFixChatRow,
 } from "@t3tools/client-runtime/monitoring-text";
@@ -16,8 +18,10 @@ import { useState, type ReactNode } from "react";
 import { cn } from "../../lib/utils";
 import {
   refreshMonitoringFixChats,
+  useMonitoringFixAgain,
   useMonitoringFixChatDismiss,
   useMonitoringFixChats,
+  useMonitoringFixOutcome,
 } from "../../state/monitoring";
 import { Badge } from "../ui/badge";
 import { Button, InlineButton } from "../ui/button";
@@ -238,6 +242,7 @@ function FixChatListRow({
           ) : null}
         </div>
       </div>
+      {!row.dismissed && row.liveStatus === "settled" ? <FixChatVerdict row={row} /> : null}
       {extra}
       {dismiss.error !== null ? (
         <p role="alert" className="text-xs text-destructive-foreground">
@@ -245,5 +250,49 @@ function FixChatListRow({
         </p>
       ) : null}
     </li>
+  );
+}
+
+function FixChatVerdict({ row }: { readonly row: MonitoringFixChatRow }) {
+  const read = useMonitoringFixOutcome(row.environmentId, row.threadId);
+  const fixAgain = useMonitoringFixAgain(row.environmentId, row.fixChat);
+  if (read.result === null) return null;
+  const verdict = fixVerdict(read.result);
+  if (verdict === null) return null;
+  const formatted = formatFixVerdict(verdict, read.result.fixMoment);
+  if (formatted === null) return null;
+
+  const toneClass =
+    formatted.tone === "positive"
+      ? "text-success-foreground"
+      : formatted.tone === "warning"
+        ? "text-warning-foreground"
+        : "text-muted-foreground";
+
+  return (
+    <div className="flex flex-col gap-1">
+      <div className="flex flex-wrap items-center gap-2 text-xs">
+        <span className={toneClass}>{formatted.label}</span>
+        {formatted.showFixAgain && fixAgain.available ? (
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            disabled={fixAgain.pending}
+            onClick={fixAgain.start}
+          >
+            {fixAgain.pending ? t("Starting chat…") : t("Fix again")}
+          </Button>
+        ) : null}
+      </div>
+      {formatted.analyzerNote !== null ? (
+        <p className="text-xs text-muted-foreground">{formatted.analyzerNote}</p>
+      ) : null}
+      {fixAgain.failure !== null ? (
+        <p role="alert" className="text-xs text-destructive-foreground">
+          {fixAgain.failure}
+        </p>
+      ) : null}
+    </div>
   );
 }

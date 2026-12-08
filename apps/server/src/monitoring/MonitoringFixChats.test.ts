@@ -670,6 +670,21 @@ describe("MonitoringFixChats", () => {
     }),
   );
 
+  it.effect(
+    "links the previous fix chat in the first message when previousFixThreadId is set",
+    () =>
+      Effect.gen(function* () {
+        const previousFixThreadId = ThreadId.make("monitoring-fix:prev-attempt");
+        const { launches } = yield* start(
+          { existingProjects: [projectRecord(site, "Site")] },
+          { ...input, previousFixThreadId },
+        );
+        expect(launches[0]?.initialMessage?.text).toContain(
+          `Previous fix chat: thread ${JSON.stringify(previousFixThreadId)}`,
+        );
+      }),
+  );
+
   it.effect("marks and unmarks a fix chat as dismissed without modifying the chat itself", () =>
     Effect.gen(function* () {
       const seen: Seen = {

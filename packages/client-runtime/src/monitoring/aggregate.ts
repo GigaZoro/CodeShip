@@ -1588,6 +1588,30 @@ export function presentMonitoringChats(shown: MonitoringChatsShown, next: Monito
  * Where a chat's timeline starts and how long it is. Loops instead of spreading into
  * Math.min/max: a very long chat has more instants than a call takes.
  */
+export {
+  fixVerdict,
+  NOT_MEASURABLE_CODES,
+  requiredChatsForDrop,
+  twoSidedFisherExactPValue,
+  type FixVerdict,
+} from "./fixVerdict.ts";
+
+/** Formats a Monitoring timestamp as a short calendar date ("Nov 12") on the viewer's clock. */
+export function formatMonitoringDate(instant: string): string {
+  const ms = Date.parse(instant);
+  if (Number.isNaN(ms)) return instant;
+  const wall = ms + offsetAt(ms);
+  const locale = getFormattingLocale() ?? "en-US";
+  return new Intl.DateTimeFormat(locale, {
+    timeZone: "UTC",
+    month: "short",
+    day: "numeric",
+  }).format(
+    // @effect-diagnostics-next-line globalDate:off - Pure calendar math for a client outside Effect runtime.
+    new Date(wall),
+  );
+}
+
 export function detailExtent({ summary, lanes, markers }: MonitoringThreadDetail) {
   let min = Infinity;
   let max = -Infinity;

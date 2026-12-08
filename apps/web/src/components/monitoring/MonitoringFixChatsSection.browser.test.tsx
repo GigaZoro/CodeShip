@@ -2,6 +2,7 @@ import { RegistryContext } from "@effect/atom-react";
 import {
   ThreadId,
   WS_METHODS,
+  type MonitoringFixChatInput,
   type MonitoringFixChatRecord,
   type MonitoringSetFixChatDismissedInput,
 } from "@t3tools/contracts";
@@ -10,6 +11,7 @@ import * as Effect from "effect/Effect";
 import { expect, it, vi } from "vite-plus/test";
 
 import { appAtomRegistry } from "~/rpc/atomRegistry";
+import { serverEnvironment } from "~/state/server";
 import {
   ENVIRONMENT_ID,
   PROJECT_ID,
@@ -127,4 +129,99 @@ it("loads fix chats only when opened, shows deleted status, and round-trips Not 
 
   await undo.click();
   await expect.element(screen.getByRole("button", { name: "Fix chats (2)" })).toBeVisible();
+});
+
+it("renders honest verdicts for settled fix chats and lets Fix again link the previous fix chat", async () => {
+  const previousId = ThreadId.make("monitoring-fix:settled-back");
+  const startedPayloads: MonitoringFixChatInput[] = [];
+  const records: MonitoringFixChatRecord[] = [
+    {
+      threadId: previousId,
+      code: "slow_command",
+      startedAt: "2026-11-10T10:00:00.000Z",
+      scope: {
+        view: {
+          since: "2026-11-03T00:00:00.000Z",
+          until: "2026-11-10T00:00:00.000Z",
+          projectId: PROJECT_ID,
+        },
+      },
+      environmentId: ENVIRONMENT_ID,
+      analyzerVersion: 7,
+      dismissedAt: null,
+      snapshot: { hitChats: 20, scopeChats: 200, wastedMs: 60_000 },
+      status: "settled",
+      settledAt: "2026-11-12T00:00:00.000Z",
+      projectId: PROJECT_ID,
+    },
+  ];
+
+  using _env = installFakeEnvironment([], { monitoring: true });
+  using _list = answerRpc(WS_METHODS.monitoringListFixChats, () =>
+    Effect.succeed({ fixChats: records }),
+  );
+  using _outcome = answerRpc(WS_METHODS.monitoringFixOutcome, () =>
+    Effect.succeed({
+      status: "ready",
+      code: "slow_command",
+      fixMoment: "2026-11-12T00:00:00.000Z",
+      multiEnvironment: false,
+      baseline: {
+        chats: 1_120,
+        chatsHit: 112,
+        days: 28,
+        since: "2026-10-06T00:00:00.000Z",
+        until: "2026-11-03T00:00:00.000Z",
+      },
+      baselineTooEarly: false,
+      baselineHistoryDays: 28,
+      after: {
+        chats: 400,
+        chatsHit: 64,
+        days: 14,
+        since: "2026-11-12T00:00:00.000Z",
+        until: "2026-11-26T00:00:00.000Z",
+      },
+      afterBuckets: [
+        {
+          since: "2026-11-12T00:00:00.000Z",
+          until: "2026-11-19T00:00:00.000Z",
+          chats: 200,
+          chatsHit: 30,
+        },
+        {
+          since: "2026-11-19T00:00:00.000Z",
+          until: "2026-11-26T00:00:00.000Z",
+          chats: 200,
+          chatsHit: 34,
+        },
+      ],
+      integrity: { unanalyzed: 0, reopened: 0, deleted: 0 },
+      analyzerVersionChanged: true,
+      scopeFilters: {},
+    }),
+  );
+  using _start = answerRpc(WS_METHODS.monitoringStartFixChat, (payload) => {
+    startedPayloads.push(payload as MonitoringFixChatInput);
+    return Effect.succeed({ threadId: ThreadId.make("monitoring-fix:retry-2") });
+  });
+  appAtomRegistry.refresh(
+    serverEnvironment.monitoringListFixChats({ environmentId: ENVIRONMENT_ID, input: {} }),
+  );
+
+  await using screen = await render(
+    <RegistryContext.Provider value={appAtomRegistry}>
+      <MonitoringFixChatsSection projectTitleOfKey={() => "CodeShip"} />
+    </RegistryContext.Provider>,
+  );
+
+  await screen.getByRole("button", { name: "Fix chats" }).click();
+  await expect.element(screen.getByText(/Back since/)).toBeVisible();
+  await expect
+    .element(screen.getByText("Monitoring counts differently since this fix."))
+    .toBeVisible();
+
+  await screen.getByRole("button", { name: "Fix again" }).click();
+  await expect.poll(() => startedPayloads.length).toBe(1);
+  expect(startedPayloads[0]?.previousFixThreadId).toBe(previousId);
 });

@@ -34,7 +34,10 @@ Below the totals, on the web:
   chats there. Expand **Fix chats** below the list to see chats started from this button across
   devices, with their start date, scope, live status, and an **Open chat** link. Choose **Not a
   fix** on a row (and **Undo** if needed) to exclude it from counts and verdicts without touching
-  the chat itself.
+  the chat itself. Once a fix chat settles, Monitoring compares chats created afterwards against an
+  excluded 28-day baseline and shows an honest trend verdict (too early with an estimated check-due
+  date, not seen since, lower, no change, back with a **Fix again** button, too rare to measure by
+  trend, or not measurable).
 - **Chats** sits beside the weak points on a wide window, and below them otherwise. Select a
   column heading to sort the list. **Show more** reaches every chat of the period. Select a chat
   to open its deep dive.

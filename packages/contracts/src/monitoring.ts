@@ -660,6 +660,8 @@ const fixChatFields = {
    * only the ones sent. The chat starts in No project when it no longer exists.
    */
   projectId: ProjectId,
+  /** When retrying a weak point that came back, links the previous fix chat in the first message. */
+  previousFixThreadId: Schema.optional(ThreadId),
 };
 export const MonitoringFixChatInput = Schema.Union([
   Schema.Struct({

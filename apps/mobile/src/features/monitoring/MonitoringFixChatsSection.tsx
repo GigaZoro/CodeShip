@@ -1,10 +1,12 @@
 import {
   activeFixChatCount,
   failureRetry,
+  fixVerdict,
   missingEnvironments,
   type MonitoringFixChatsView,
 } from "@t3tools/client-runtime/monitoring";
 import {
+  formatFixVerdict,
   monitoringFixChatRow,
   type MonitoringFixChatRow,
 } from "@t3tools/client-runtime/monitoring-text";
@@ -18,8 +20,10 @@ import { Button } from "../../components/ui/Button";
 import { t } from "../../lib/i18n";
 import {
   refreshMonitoringFixChats,
+  useMonitoringFixAgain,
   useMonitoringFixChatDismiss,
   useMonitoringFixChats,
+  useMonitoringFixOutcome,
 } from "../../state/monitoring";
 import { useOpenScheduledTaskThread } from "../settings/ScheduledTaskRunsRouteScreen";
 import { SettingsSection } from "../settings/components/SettingsSection";
@@ -216,6 +220,9 @@ function MobileFixChatRow({
       <Text textRole="footnote" className="text-foreground-muted" numberOfLines={2}>
         {secondary}
       </Text>
+      {!row.dismissed && row.liveStatus === "settled" ? (
+        <MobileFixChatVerdict row={row} onOpened={openThread} />
+      ) : null}
       {extra}
       <View className="flex-row flex-wrap items-center gap-3 pt-1">
         {row.canOpen ? (
@@ -239,6 +246,58 @@ function MobileFixChatRow({
       {dismiss.error !== null ? (
         <Text textRole="footnote" accessibilityRole="alert" className="text-danger-foreground">
           {dismiss.error}
+        </Text>
+      ) : null}
+    </View>
+  );
+}
+
+function MobileFixChatVerdict({
+  row,
+  onOpened,
+}: {
+  readonly row: MonitoringFixChatRow;
+  readonly onOpened: (
+    environmentId: MonitoringFixChatRow["environmentId"],
+    threadId: MonitoringFixChatRow["threadId"],
+  ) => void;
+}) {
+  const read = useMonitoringFixOutcome(row.environmentId, row.threadId);
+  const fixAgain = useMonitoringFixAgain(row.environmentId, row.fixChat, onOpened);
+  if (read.result === null) return null;
+  const verdict = fixVerdict(read.result);
+  if (verdict === null) return null;
+  const formatted = formatFixVerdict(verdict, read.result.fixMoment);
+  if (formatted === null) return null;
+
+  return (
+    <View className="gap-1 pt-0.5">
+      <Text
+        textRole="footnote"
+        className={
+          formatted.tone === "warning" ? "text-warning-foreground" : "text-foreground-muted"
+        }
+      >
+        {formatted.label}
+      </Text>
+      {formatted.analyzerNote !== null ? (
+        <Text textRole="footnote" className="text-foreground-muted">
+          {formatted.analyzerNote}
+        </Text>
+      ) : null}
+      {formatted.showFixAgain && fixAgain.available ? (
+        <View className="items-start pt-0.5">
+          <Button
+            tone="secondary"
+            label={fixAgain.pending ? t("Starting chat…") : t("Fix again")}
+            loading={fixAgain.pending}
+            onPress={fixAgain.start}
+          />
+        </View>
+      ) : null}
+      {fixAgain.failure !== null ? (
+        <Text textRole="footnote" accessibilityRole="alert" className="text-danger-foreground">
+          {fixAgain.failure}
         </Text>
       ) : null}
     </View>
