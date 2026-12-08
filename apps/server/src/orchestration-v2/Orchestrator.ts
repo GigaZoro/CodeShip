@@ -198,7 +198,7 @@ import {
   visibleDeltaRunOrdinals,
 } from "./ContextHandoffService.ts";
 import { continuesAfterRestart } from "./RestartContinuation.ts";
-import { runningTaskForScopeKey, tasksReplacedBy } from "./DelegatedWorkKey.ts";
+import { runningTaskForScopeKey, supersedingTaskId, tasksReplacedBy } from "./DelegatedWorkKey.ts";
 import { commonSource, notificationTurnItem } from "@t3tools/provider-core/server/notification";
 import {
   backgroundWorkStoppedNoticeId,
@@ -9125,6 +9125,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return "Not resumed: the chat that delegated this work cancelled it.";
     if (task.replacedByTaskId !== undefined)
       return "Not resumed: the chat that delegated this work started a newer task for it.";
+    if (task.scopeKey !== undefined) {
+      const sameKey = yield* projectionStore
+        .getThreadRecords(lineage.parentThreadId, ["subagents"], {
+          subagentScopeKey: task.scopeKey,
+        })
+        .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
+      if (supersedingTaskId(sameKey.subagents, task) !== undefined)
+        return "Not resumed: the chat that delegated this work started a newer task for it.";
+    }
     return task.result === null
       ? null
       : "Not resumed: the chat that delegated this work has its result.";
@@ -12975,6 +12984,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       status: run.status === "queued" ? (run.queueHeld === true ? "idle" : "pending") : "running",
       progress: undefined,
       cancelledRunId: undefined,
+      // A follow-up is unkeyed work of its own, never a second live task for the original key.
+      scopeKey: undefined,
+      replacedByTaskId: undefined,
       // A message to a reviewer is not a review round of its own.
       review: undefined,
       result: null,

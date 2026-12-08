@@ -497,7 +497,8 @@ it.effect("a task its parent delegated again stays stopped whoever resumes it", 
       );
       yield* Fiber.join(childFailed);
       yield* worker.drain();
-      // The sweep arms the child to continue at the reset before the parent reacts.
+      // The parent receives the usage-limit failure as the task's result (AB#7835), so the task
+      // has ended and can be replaced under the same key even though the sweep armed recovery.
       yield* sweep;
       yield* orchestrator.recoverDelegatedTasks;
       assert.equal((yield* parent).subagents[0]?.status, "failed");
@@ -544,6 +545,171 @@ it.effect("a task its parent delegated again stays stopped whoever resumes it", 
           ),
         },
         { providerTurns: 0, runs: [child.turn.runId], notice: true },
+      );
+    }).pipe(Effect.provide(layerTest));
+  }),
+);
+
+it.effect("a live keyed task blocks replacement until cancelled, then fences stale resumes", () =>
+  Effect.gen(function* () {
+    const { cwd, control, turns, layerTest } = yield* usageLimitHarness("live-keyed-cancel");
+
+    yield* Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+      const projectId = ProjectId.make("project:live-keyed-cancel");
+      const parentThreadId = ThreadId.make("thread:live-keyed-cancel-parent");
+      const scopeKey = "implement:live-cancel";
+      const watch = (predicate: (event: OrchestrationV2DomainEvent) => boolean) =>
+        orchestrator.streamDomainEvents.pipe(
+          Stream.filter(predicate),
+          Stream.take(1),
+          Stream.runDrain,
+          Effect.forkScoped,
+        );
+      const turnRunning = () =>
+        watch(
+          (event) => event.type === "provider-turn.updated" && event.payload.status === "running",
+        );
+      const parent = orchestrator.getThreadProjection(parentThreadId);
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create-parent"),
+        threadId: parentThreadId,
+        projectId,
+        title: "Parent",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: cwd,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const parentRunning = yield* turnRunning();
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("start-parent"),
+        threadId: parentThreadId,
+        messageId: MessageId.make("message:start-parent"),
+        text: "Run keyed work",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* worker.drain();
+      yield* Fiber.join(parentRunning);
+      const parentRun = (yield* parent).runs[0]!;
+      const delegate = (name: string) =>
+        orchestrator.dispatch({
+          type: "delegated_task.request",
+          commandId: CommandId.make(name),
+          parentThreadId,
+          parentRunId: parentRun.id,
+          parentNodeId: parentRun.rootNodeId!,
+          task: "Implement keyed work",
+          scopeKey,
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          completionWake: "always",
+          createdBy: "agent",
+          creationSource: "mcp",
+        });
+
+      const childRunning = yield* turnRunning();
+      yield* delegate("delegate-first");
+      yield* worker.drain();
+      yield* Fiber.join(childRunning);
+      const first = (yield* parent).subagents[0]!;
+      const childThreadId = first.childThreadId!;
+      const child = turns.find((entry) => entry.turn.threadId === childThreadId)!;
+      const childTurn = (yield* orchestrator.getThreadProjection(childThreadId)).providerTurns[0]!;
+
+      // While live, a second delegation for the same key is refused.
+      const blocked = yield* delegate("delegate-while-live").pipe(Effect.flip);
+      assert.include(String(blocked.cause), "still running");
+
+      // Cancelling the live task ends it so a replacement can acquire the key.
+      const now = yield* DateTime.now;
+      const childInterrupted = yield* watch(
+        (event) =>
+          event.type === "run.updated" &&
+          event.payload.id === child.turn.runId &&
+          event.payload.status === "interrupted",
+      );
+      control.limitInFlight = Effect.forEach(
+        [
+          {
+            type: "provider_turn.updated",
+            driver,
+            providerTurn: { ...childTurn, status: "interrupted", completedAt: now },
+          },
+          {
+            type: "turn.terminal",
+            driver,
+            providerThreadId: childTurn.providerThreadId,
+            providerTurnId: childTurn.id,
+            runOrdinal: child.turn.runOrdinal,
+            status: "interrupted",
+            failure: null,
+            threadDisposition: "reusable",
+          },
+        ] satisfies ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>,
+        (event) => Queue.offer(child.events, event),
+        { discard: true },
+      );
+      const scope: McpInvocationScope = {
+        environmentId: EnvironmentId.make("environment:live-keyed-cancel"),
+        requestNamespace: "provider-session:live-keyed-cancel",
+        thread: {
+          threadId: parentThreadId,
+          providerSessionId: "provider-session:live-keyed-cancel",
+          providerInstanceId: instanceId,
+        },
+        client: undefined,
+        capabilities: new Set(["orchestration"]),
+        issuedAt: 1,
+      };
+      const cancelResult = yield* service.cancelTask(scope, {
+        taskId: first.id,
+        clientRequestId: "cancel-live-task",
+      });
+      yield* worker.drain();
+      assert.equal(cancelResult.status, "cancel_requested");
+      yield* Fiber.join(childInterrupted);
+      yield* worker.drain();
+      yield* orchestrator.recoverDelegatedTasks;
+
+      yield* delegate("delegate-replacement");
+      yield* worker.drain();
+      const replacement = (yield* parent).subagents.find((task) => task.id !== first.id)!;
+      assert.equal(
+        (yield* parent).subagents.find((task) => task.id === first.id)?.replacedByTaskId,
+        replacement.id,
+      );
+
+      // A stale resume of the cancelled-and-replaced task runs zero provider turns.
+      const turnsBefore = turns.filter((entry) => entry.turn.threadId === childThreadId).length;
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("resume-cancelled"),
+        threadId: childThreadId,
+        messageId: MessageId.make("message:resume-cancelled"),
+        senderThreadId: ThreadId.make("thread:chat-doctor"),
+        text: "Continue where you left off.",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        manualContinuationOfRunId: child.turn.runId,
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      yield* worker.drain();
+      assert.equal(
+        turns.filter((entry) => entry.turn.threadId === childThreadId).length - turnsBefore,
+        0,
       );
     }).pipe(Effect.provide(layerTest));
   }),

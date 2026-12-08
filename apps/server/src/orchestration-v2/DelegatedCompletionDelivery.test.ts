@@ -17,10 +17,11 @@ import {
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
-import type {
-  OrchestrationV2Run,
-  OrchestrationV2SubagentReview,
-  OrchestrationV2LinkedSender,
+import {
+  isOrchestrationV2WorkActive,
+  type OrchestrationV2Run,
+  type OrchestrationV2SubagentReview,
+  type OrchestrationV2LinkedSender,
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as ProviderSkillsTestkit from "../provider/ProviderSkills.testkit.ts";
@@ -5136,6 +5137,325 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
           ),
         );
       }),
+    );
+
+    it.effect(
+      "a follow-up on a replaced keyed child clears the work key and replacement marker so it stays resumable",
+      () =>
+        Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const eventSink = yield* EventSink.EventSinkV2;
+          const now = yield* DateTime.now;
+          const parentThreadId = ThreadId.make("thread:followup-key-parent");
+          const projectId = ProjectId.make("project:followup-key");
+          const parentRunId = RunId.make("run:followup-key-parent");
+          const rootNodeId = NodeId.make("node:followup-key-parent");
+          const scopeKey = "implement:followup-key";
+
+          yield* seedParentWithTerminalTask({
+            threadId: parentThreadId,
+            projectId,
+            runId: parentRunId,
+            rootNodeId,
+            taskId: NodeId.make("node:followup-key-seed"),
+            deliveryState: "acknowledged",
+            now,
+          });
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make("event:followup-key-parent-root"),
+                type: "node.updated",
+                threadId: parentThreadId,
+                runId: parentRunId,
+                nodeId: rootNodeId,
+                occurredAt: now,
+                payload: {
+                  id: rootNodeId,
+                  threadId: parentThreadId,
+                  runId: parentRunId,
+                  parentNodeId: null,
+                  rootNodeId,
+                  kind: "root_turn",
+                  status: "running",
+                  countsForRun: true,
+                  providerThreadId: null,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  runtimeRequestId: null,
+                  checkpointScopeId: null,
+                  startedAt: now,
+                  completedAt: null,
+                },
+              },
+            ],
+          });
+          yield* orchestrator.dispatch({
+            type: "delegated_task.request",
+            createdBy: "agent",
+            creationSource: "mcp",
+            commandId: CommandId.make("command:followup-key:task-a"),
+            parentThreadId,
+            parentRunId,
+            parentNodeId: rootNodeId,
+            task: "First keyed run",
+            scopeKey,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            completionWake: "always",
+          });
+          const taskA = (yield* orchestrator.getThreadProjection(parentThreadId)).subagents.find(
+            (task) => task.scopeKey === scopeKey,
+          )!;
+          const childAThreadId = taskA.childThreadId!;
+          const childARun = (yield* orchestrator.getThreadProjection(childAThreadId)).runs[0]!;
+          yield* eventSink.write({
+            commandId: reconcileCommandId("followup-key-a-done"),
+            events: [
+              {
+                id: EventId.make("event:followup-key-a-done"),
+                type: "run.updated",
+                threadId: childAThreadId,
+                runId: childARun.id,
+                occurredAt: now,
+                payload: { ...childARun, status: "completed", startedAt: now, completedAt: now },
+              },
+            ],
+          });
+          yield* orchestrator.recoverDelegatedTasks;
+
+          // Replace task A under the same scopeKey while B stays live.
+          yield* orchestrator.dispatch({
+            type: "delegated_task.request",
+            createdBy: "agent",
+            creationSource: "mcp",
+            commandId: CommandId.make("command:followup-key:task-b"),
+            parentThreadId,
+            parentRunId,
+            parentNodeId: rootNodeId,
+            task: "Second keyed run",
+            scopeKey,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            completionWake: "always",
+          });
+          const afterB = yield* orchestrator.getThreadProjection(parentThreadId);
+          const taskB = afterB.subagents.find(
+            (task) => task.scopeKey === scopeKey && task.id !== taskA.id,
+          )!;
+          assert.equal(
+            afterB.subagents.find((task) => task.id === taskA.id)?.replacedByTaskId,
+            taskB.id,
+          );
+
+          // Send fresh unkeyed follow-up work to A's child while B is live.
+          const followupMessageId = MessageId.make("message:followup-key:fresh");
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "agent",
+            creationSource: "mcp",
+            commandId: CommandId.make("command:followup-key:fresh"),
+            threadId: childAThreadId,
+            senderThreadId: parentThreadId,
+            messageId: followupMessageId,
+            text: "Do an unrelated follow-up check.",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+          });
+          const followupRun = (yield* orchestrator.getThreadProjection(childAThreadId)).runs.find(
+            (run) => run.userMessageId === followupMessageId,
+          )!;
+          const afterFollowup = yield* orchestrator.getThreadProjection(parentThreadId);
+          const followupTask = afterFollowup.subagents.find(
+            (task) => task.id === followupRun.delegatedTaskId,
+          )!;
+          assert.isUndefined(followupTask.scopeKey);
+          assert.isUndefined(followupTask.replacedByTaskId);
+          assert.deepEqual(
+            afterFollowup.subagents
+              .filter(
+                (task) => task.scopeKey === scopeKey && isOrchestrationV2WorkActive(task.status),
+              )
+              .map((task) => task.id),
+            [taskB.id],
+          );
+
+          // If the follow-up stops before reporting back, recovery can still resume it.
+          yield* failWithUsageLimit({
+            threadId: childAThreadId,
+            runId: followupRun.id,
+            name: "followup-key-fresh",
+            now,
+          });
+          const resumeMessageId = MessageId.make("message:followup-key:resume");
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            createdBy: "agent",
+            creationSource: "mcp",
+            commandId: CommandId.make("command:followup-key:resume"),
+            threadId: childAThreadId,
+            senderThreadId: ThreadId.make("thread:doctor"),
+            messageId: resumeMessageId,
+            text: "Continue where you left off.",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            manualContinuationOfRunId: followupRun.id,
+          });
+          const childAfterResume = yield* orchestrator.getThreadProjection(childAThreadId);
+          assert.isTrue(childAfterResume.runs.some((run) => run.userMessageId === resumeMessageId));
+        }),
+    );
+
+    it.effect(
+      "refuses resuming a pre-upgrade keyed task superseded by a newer task before any new delegation",
+      () =>
+        Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const eventSink = yield* EventSink.EventSinkV2;
+          const t0 = yield* DateTime.now;
+          const t1 = DateTime.add(t0, { minutes: 1 });
+          const parentThreadId = ThreadId.make("thread:pre-upgrade-key-parent");
+          const projectId = ProjectId.make("project:pre-upgrade-key");
+          const parentRunId = RunId.make("run:pre-upgrade-key-parent");
+          const rootNodeId = NodeId.make("node:pre-upgrade-key-parent");
+          const scopeKey = "implement:pre-upgrade";
+
+          yield* seedParentWithTerminalTask({
+            threadId: parentThreadId,
+            projectId,
+            runId: parentRunId,
+            rootNodeId,
+            taskId: NodeId.make("node:pre-upgrade-key-seed"),
+            deliveryState: "acknowledged",
+            now: t0,
+          });
+          const taskA = yield* seedRestartCancelledChild({
+            parentThreadId,
+            projectId,
+            parentRunId,
+            rootNodeId,
+            name: "pre-upgrade-a",
+            completionWake: "always",
+            continuationPending: false,
+            runStatus: "completed",
+            now: t0,
+          });
+          const taskB = yield* seedRestartCancelledChild({
+            parentThreadId,
+            projectId,
+            parentRunId,
+            rootNodeId,
+            name: "pre-upgrade-b",
+            completionWake: "always",
+            continuationPending: false,
+            runStatus: "completed",
+            now: t1,
+          });
+          // Simulate pre-upgrade records: both share scopeKey, neither has replacedByTaskId,
+          // and task A failed without its result delivered yet.
+          const seededParent = yield* orchestrator.getThreadProjection(parentThreadId);
+          const subagentA = seededParent.subagents.find((task) => task.id === taskA.taskId)!;
+          const subagentB = seededParent.subagents.find((task) => task.id === taskB.taskId)!;
+          yield* eventSink.write({
+            commandId: CommandId.make("command:pre-upgrade:stamp-keys"),
+            events: [
+              {
+                id: EventId.make("event:pre-upgrade:a-key"),
+                type: "subagent.updated",
+                threadId: parentThreadId,
+                runId: parentRunId,
+                nodeId: subagentA.id,
+                driver,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: t0,
+                payload: { ...subagentA, scopeKey, status: "failed", result: null, startedAt: t0 },
+              },
+              {
+                id: EventId.make("event:pre-upgrade:b-key"),
+                type: "subagent.updated",
+                threadId: parentThreadId,
+                runId: parentRunId,
+                nodeId: subagentB.id,
+                driver,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: t1,
+                payload: {
+                  ...subagentB,
+                  scopeKey,
+                  status: "failed",
+                  result: null,
+                  startedAt: t1,
+                },
+              },
+            ],
+          });
+          yield* failWithUsageLimit({
+            threadId: taskA.childThreadId,
+            runId: taskA.childRunId,
+            name: "pre-upgrade-a",
+            now: t0,
+          });
+          yield* failWithUsageLimit({
+            threadId: taskB.childThreadId,
+            runId: taskB.childRunId,
+            name: "pre-upgrade-b",
+            now: t1,
+          });
+
+          // Before any new delegation, resuming superseded task A is refused.
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            threadId: taskA.childThreadId,
+            commandId: CommandId.make("command:pre-upgrade:resume-a"),
+            messageId: MessageId.make("message:pre-upgrade:resume-a"),
+            text: "Continue from where you stopped.",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            manualContinuationOfRunId: taskA.childRunId,
+            senderThreadId: ThreadId.make("thread:doctor"),
+            createdBy: "agent",
+            creationSource: "mcp",
+          });
+          const childAAfter = yield* orchestrator.getThreadProjection(taskA.childThreadId);
+          assert.deepEqual(
+            {
+              resumed: childAAfter.runs.some(
+                (run) => run.userMessageId === MessageId.make("message:pre-upgrade:resume-a"),
+              ),
+              settled: childAAfter.thread.settledOverride,
+              notice: childAAfter.turnItems.some(
+                (item) =>
+                  item.type === "system_notice" &&
+                  item.message ===
+                    "Not resumed: the chat that delegated this work started a newer task for it.",
+              ),
+            },
+            { resumed: false, settled: "settled", notice: true },
+          );
+
+          // Meanwhile, task B (the newest epoch for the key, still without a result) stays resumable.
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            threadId: taskB.childThreadId,
+            commandId: CommandId.make("command:pre-upgrade:resume-b"),
+            messageId: MessageId.make("message:pre-upgrade:resume-b"),
+            text: "Continue from where you stopped.",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            manualContinuationOfRunId: taskB.childRunId,
+            senderThreadId: ThreadId.make("thread:doctor"),
+            createdBy: "agent",
+            creationSource: "mcp",
+          });
+          const childBAfter = yield* orchestrator.getThreadProjection(taskB.childThreadId);
+          assert.isTrue(
+            childBAfter.runs.some(
+              (run) => run.userMessageId === MessageId.make("message:pre-upgrade:resume-b"),
+            ),
+          );
+        }),
     );
 
     // Only the parent's machine knows whether it still waits; its follower settles the chat once it does not.

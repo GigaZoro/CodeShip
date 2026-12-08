@@ -1,19 +1,23 @@
 import { assert, describe, it } from "@effect/vitest";
 import { NodeId } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2Subagent } from "@t3tools/contracts/orchestrationV2";
+import * as DateTime from "effect/DateTime";
 
-import { runningTaskForScopeKey, tasksReplacedBy } from "./DelegatedWorkKey.ts";
+import { runningTaskForScopeKey, supersedingTaskId, tasksReplacedBy } from "./DelegatedWorkKey.ts";
 
 type Task = Pick<
   OrchestrationV2Subagent,
-  "id" | "origin" | "scopeKey" | "status" | "replacedByTaskId"
+  "id" | "origin" | "scopeKey" | "status" | "replacedByTaskId" | "startedAt"
 >;
+
+const t0 = DateTime.makeUnsafe("2026-12-06T00:00:00.000Z");
 
 const task = (id: string, status: Task["status"], extra: Partial<Task> = {}): Task => ({
   id: NodeId.make(id),
   origin: "app_owned",
   scopeKey: "work",
   status,
+  startedAt: t0,
   ...extra,
 });
 
@@ -41,6 +45,25 @@ describe("DelegatedWorkKey", () => {
     assert.deepEqual(
       tasksReplacedBy(tasks, "work", NodeId.make("new")).map((entry) => entry.id),
       ["failed", "cancelled"],
+    );
+  });
+
+  it("derives supersession from same-key history when replacedByTaskId is absent", () => {
+    const t1 = DateTime.add(t0, { minutes: 1 });
+    const earlier = task("earlier", "failed", { startedAt: t0 });
+    const newerStopped = task("newer-stopped", "completed", { startedAt: t1 });
+    const sameTimeActive = task("same-time-active", "running", { startedAt: t0 });
+    const otherKey = task("other-key", "completed", { scopeKey: "other", startedAt: t1 });
+    const native = task("native", "completed", { origin: "provider_native", startedAt: t1 });
+
+    assert.equal(supersedingTaskId([earlier, newerStopped], earlier), "newer-stopped");
+    assert.isUndefined(supersedingTaskId([earlier, newerStopped], newerStopped));
+    assert.equal(supersedingTaskId([earlier, sameTimeActive], earlier), "same-time-active");
+    assert.isUndefined(supersedingTaskId([earlier, sameTimeActive], sameTimeActive));
+    assert.isUndefined(supersedingTaskId([earlier, otherKey, native], earlier));
+    assert.equal(
+      supersedingTaskId([], task("marked", "failed", { replacedByTaskId: NodeId.make("next") })),
+      "next",
     );
   });
 
