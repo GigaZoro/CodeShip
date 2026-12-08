@@ -4617,6 +4617,41 @@ const make = Effect.gen(function* () {
         const review = yield* reviewRequest(input);
         yield* requireCapability(callerScope);
         const scope = yield* requireThreadScope(callerScope, "delegate_task");
+        if (input.workflowParticipation?.rounds !== undefined) {
+          let changed = false;
+          const mapNonEmpty = <A, B>(
+            items: readonly [A, ...ReadonlyArray<A>],
+            fn: (item: A) => B,
+          ): readonly [B, ...ReadonlyArray<B>] => [fn(items[0]), ...items.slice(1).map(fn)];
+          const rounds = mapNonEmpty(input.workflowParticipation.rounds, (round) => ({
+            ...round,
+            participants: mapNonEmpty(round.participants, (participant) => {
+              if (!participant.targets) return participant;
+              return {
+                ...participant,
+                targets: mapNonEmpty(participant.targets, (target) => {
+                  if (target.environmentId !== scope.environmentId) return target;
+                  changed = true;
+                  const { environmentId: _local, ...rest } = target;
+                  const hasConstraint =
+                    rest.anyCompatible === true ||
+                    rest.driverKind !== undefined ||
+                    rest.providerInstanceId !== undefined ||
+                    rest.model !== undefined ||
+                    (rest.options?.length ?? 0) > 0 ||
+                    (rest.differentDriverFrom?.length ?? 0) > 0;
+                  return hasConstraint ? rest : { ...rest, anyCompatible: true as const };
+                }),
+              };
+            }),
+          }));
+          if (changed) {
+            input = {
+              ...input,
+              workflowParticipation: { ...input.workflowParticipation, rounds },
+            };
+          }
+        }
         // Refuse before receipt reuse or peer forwarding can turn a restricted request into ordinary work.
         const reviewAssignment =
           typeof input.isolation === "object" ? { handle: input.isolation.handle } : undefined;

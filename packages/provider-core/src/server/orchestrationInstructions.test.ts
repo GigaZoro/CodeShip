@@ -53,6 +53,18 @@ it("sends a command the agent waits on to t3_command_run, which outlives a resta
   expect(T3_CODE_ORCHESTRATION_INSTRUCTIONS).not.toContain("t3_background_wait");
 });
 
+it("tells agents to wait for the declaring taskId before passing declaredBy and keeps Codex section budgets", () => {
+  const line = T3_CODE_ORCHESTRATION_INSTRUCTIONS.split("\n").find((entry) =>
+    entry.includes("workflowParticipation"),
+  );
+  expect(line).toContain("returned `taskId`");
+  expect(line).toContain("never guess `declaredBy`");
+  expect(line).toContain("`rounds`");
+  expect(Buffer.byteLength(T3_CODE_ORCHESTRATION_INSTRUCTIONS.split("\n\n")[0] ?? "")).toBeLessThan(
+    4_000,
+  );
+});
+
 describe("T3 device instructions", () => {
   it("route device work through device_open and give Claude the line that loads the tools", () => {
     for (const intent of ["`device_list`", "`device_open`", "`agent-device`", "ssh", "`hostId`"]) {

@@ -5127,6 +5127,56 @@ describe("OrchestratorMcpService provider resolution", () => {
           if (declared?.type !== "delegated_task.request") return;
           assert.isUndefined(declared.review);
           assert.isUndefined(declared.reviewEvidence);
+          // A workflow target naming this local environmentId is normalized to a local target.
+          yield* service.delegateTask(
+            scope,
+            yield* decodeDelegateInput({
+              task: "Local workflow target.",
+              mode: "async" as const,
+              clientRequestId: "local-env-workflow-target",
+              workflowParticipation: {
+                participant: "builder",
+                rounds: [
+                  {
+                    id: "r1",
+                    participants: [
+                      {
+                        id: "builder",
+                        targets: [
+                          {
+                            environmentId: scope.environmentId,
+                            providerInstanceId: "codex",
+                            model: "gpt-5.3-codex",
+                          },
+                          {
+                            environmentId: scope.environmentId,
+                          },
+                          {
+                            environmentId: "env-remote-peer",
+                            providerInstanceId: "codex",
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+            }),
+          );
+          const localWorkflow = (yield* Ref.get(dispatched))[2];
+          assert.equal(localWorkflow?.type, "delegated_task.request");
+          if (localWorkflow?.type !== "delegated_task.request") return;
+          assert.deepEqual(
+            localWorkflow.workflowParticipation?.rounds?.[0]?.participants[0]?.targets,
+            [
+              { providerInstanceId: ProviderInstanceId.make("codex"), model: "gpt-5.3-codex" },
+              { anyCompatible: true },
+              {
+                environmentId: EnvironmentId.make("env-remote-peer"),
+                providerInstanceId: ProviderInstanceId.make("codex"),
+              },
+            ],
+          );
         }).pipe(
           Effect.provide(
             layerOrchestratorServiceWithGit({

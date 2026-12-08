@@ -745,6 +745,48 @@ it.effect("accepts a nested key the merged advertised schema shows", () => {
 });
 
 it.effect(
+  "rejects unknown nested arguments with their path and accepted keys instead of stripping them",
+  () => {
+    const calls: Array<unknown> = [];
+    return Effect.gen(function* () {
+      const guessedRounds = yield* Effect.flip(
+        callTool("delegate_task", {
+          task: "Brainstorm round 1",
+          workflowParticipation: {
+            participant: "critical-path-scheduler",
+            declaredRounds: [{ name: "r1", participants: [{ model: "gemini-4-neon" }] }],
+          },
+        }),
+      );
+      const guessedParticipantModel = yield* Effect.flip(
+        callTool("delegate_task", {
+          task: "Brainstorm round 1",
+          workflowParticipation: {
+            participant: "p1",
+            rounds: [{ id: "r1", participants: [{ id: "p1", model: "gemini-4-neon" }] }],
+          },
+        }),
+      );
+
+      expect(calls).toEqual([]);
+      expect(guessedRounds.message).toContain(
+        'Unknown argument "workflowParticipation.declaredRounds"',
+      );
+      expect(guessedRounds.message).toContain('Accepted arguments for "workflowParticipation":');
+      expect(guessedRounds.message).toContain("rounds");
+      expect(guessedRounds.message).toContain("declaredBy");
+      expect(guessedParticipantModel.message).toContain(
+        'Unknown argument "workflowParticipation.rounds[0].participants[0].model"',
+      );
+      expect(guessedParticipantModel.message).toContain(
+        'Accepted arguments for "workflowParticipation.rounds[0].participants[0]":',
+      );
+      expect(guessedParticipantModel.message).toContain("targets");
+    }).pipe(Effect.provide(layerRecordingTools(calls)));
+  },
+);
+
+it.effect(
   "clamps t3_thread_read page sizes above their maximum instead of rejecting the call",
   () => {
     const calls: Array<unknown> = [];

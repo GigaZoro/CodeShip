@@ -912,6 +912,42 @@ describe("orchestrator MCP toolkit", () => {
           clientRequestId: "review-on-same-driver",
         });
         expect(wrongReviewer.isError).toBe(true);
+        const missingDeclaration = yield* invoke("delegate_task", {
+          task: "Join nonexistent workflow",
+          role: "review",
+          target: { providerInstanceId: codexInstanceId, model: codexModel },
+          workflowParticipation: {
+            declaredBy: "node:delegated-task:command:mcp:missing",
+            participant: "critic",
+          },
+          clientRequestId: "join-missing-declaration",
+        });
+        expect(missingDeclaration.isError).toBe(true);
+        expect(missingDeclaration.content).toEqual([
+          expect.objectContaining({
+            text: expect.stringMatching(
+              /Workflow declaration \\"node:delegated-task:command:mcp:missing\\" does not exist in this parent thread[\s\S]*returned taskId as declaredBy/,
+            ),
+          }),
+        ]);
+        const unknownParticipant = yield* invoke("delegate_task", {
+          task: "Join unknown participant slot",
+          role: "review",
+          target: { providerInstanceId: codexInstanceId, model: codexModel },
+          workflowParticipation: {
+            declaredBy: delegatedStart.taskId,
+            participant: "not-in-rounds",
+          },
+          clientRequestId: "join-unknown-participant",
+        });
+        expect(unknownParticipant.isError).toBe(true);
+        expect(unknownParticipant.content).toEqual([
+          expect.objectContaining({
+            text: expect.stringMatching(
+              /Workflow participant \\"not-in-rounds\\" does not exist in the declared rounds[\s\S]*investigator, critic/,
+            ),
+          }),
+        ]);
         expect((yield* orchestrator.getThreadProjection(parentThreadId)).subagents).toHaveLength(1);
         // Nor a task accepted in another environment, where no read broker holds the assignment.
         const remoteCall = yield* invoke("delegate_task", {

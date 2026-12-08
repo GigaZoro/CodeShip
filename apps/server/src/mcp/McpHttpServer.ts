@@ -50,7 +50,7 @@ import {
   MAX_REPORTED_DEPTH,
   toolOutcome,
 } from "../telemetry/ProviderDimensions.ts";
-import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
+import { advertisedJsonSchema, unknownArgumentDetails } from "./advertisedJsonSchema.ts";
 import * as McpClientInput from "./McpClientInput.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
@@ -656,26 +656,40 @@ const saveScreenshot = Effect.fn("McpHttpServer.saveScreenshot")(function* (
 });
 
 const MAX_NAMED_ARGUMENTS = 5;
-const MAX_ARGUMENT_NAME_CHARS = 64;
+const MAX_ARGUMENT_NAME_CHARS = 128;
 
 /**
- * Rejects top-level arguments the advertised schema does not list, naming them. Nested objects stay lenient:
- * the advertised schema merges tagged unions, so strict decoding would reject keys agents were shown.
+ * Rejects top-level and nested arguments the advertised schema does not list, naming them.
+ * Checking the advertised schema preserves keys from merged tagged unions and open records.
  */
 const advertisedArgumentsOnly = (tool: Tool.Any) => {
-  const { properties } = advertisedJsonSchema(tool);
-  const accepted = new Set(Predicate.isObject(properties) ? Object.keys(properties) : []);
-  const acceptedText = [...accepted].join(", ") || "none";
+  const schema = advertisedJsonSchema(tool);
+  const topAcceptedText =
+    Predicate.isObject(schema.properties) && Object.keys(schema.properties).length > 0
+      ? Object.keys(schema.properties).join(", ")
+      : "none";
   return Schema.Record(Schema.String, Schema.Unknown).check(
     Schema.makeFilter((input) => {
-      const unknown = Object.keys(input).filter((key) => !accepted.has(key));
+      const unknown = unknownArgumentDetails(schema, input);
       if (unknown.length === 0) return undefined;
+      const topLevel = unknown.filter((entry) => entry.parentPath === "");
+      if (topLevel.length > 0) {
+        const named = topLevel
+          .slice(0, MAX_NAMED_ARGUMENTS)
+          .map((entry) => JSON.stringify(cutText(entry.path, MAX_ARGUMENT_NAME_CHARS)));
+        const more =
+          topLevel.length > named.length ? ` and ${topLevel.length - named.length} more` : "";
+        return `Unknown argument${topLevel.length === 1 ? "" : "s"} ${named.join(", ")}${more}. Accepted arguments: ${topAcceptedText}.`;
+      }
       const named = unknown
         .slice(0, MAX_NAMED_ARGUMENTS)
-        .map((key) => JSON.stringify(cutText(key, MAX_ARGUMENT_NAME_CHARS)));
+        .map((entry) => JSON.stringify(cutText(entry.path, MAX_ARGUMENT_NAME_CHARS)));
       const more =
         unknown.length > named.length ? ` and ${unknown.length - named.length} more` : "";
-      return `Unknown argument${unknown.length === 1 ? "" : "s"} ${named.join(", ")}${more}. Accepted arguments: ${acceptedText}.`;
+      const first = unknown[0]!;
+      const acceptedText = first.accepted.join(", ") || "none";
+      const parentName = JSON.stringify(cutText(first.parentPath, MAX_ARGUMENT_NAME_CHARS));
+      return `Unknown argument${unknown.length === 1 ? "" : "s"} ${named.join(", ")}${more}. Accepted arguments for ${parentName}: ${acceptedText}.`;
     }),
   );
 };

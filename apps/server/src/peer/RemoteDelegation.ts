@@ -1,6 +1,7 @@
 import type { QuotaProfileBinding, ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   linkedWorkflowSeat,
+  workflowParticipant,
   workflowTargetRank,
   type LinkedWorkflowSeat,
 } from "@t3tools/contracts/providerWorkflow";
@@ -628,6 +629,24 @@ const make = Effect.gen(function* () {
           const rounds =
             membership.rounds ??
             members.find((m) => m.id === membership.declaredBy)?.workflowParticipation?.rounds;
+          if (membership.declaredBy !== undefined && !rounds)
+            return yield* new OrchestratorMcpFailure({
+              code: "orchestration_error",
+              message: `Workflow declaration "${membership.declaredBy}" does not exist in this parent thread. Create the declaring task with rounds first and pass its returned taskId as declaredBy.`,
+            });
+          if (!rounds || !workflowParticipant(rounds, membership.participant)) {
+            const declaredParticipants = (rounds ?? [])
+              .flatMap((candidate) => candidate.participants.map((p) => p.id))
+              .slice(0, 16);
+            const known =
+              declaredParticipants.length > 0
+                ? ` Declared participants: ${declaredParticipants.join(", ")}.`
+                : "";
+            return yield* new OrchestratorMcpFailure({
+              code: "orchestration_error",
+              message: `Workflow participant "${membership.participant}" does not exist in the declared rounds.${known}`,
+            });
+          }
           const assigned = new Map(
             members.flatMap((m) =>
               m.workflowParticipation && !["failed", "cancelled", "interrupted"].includes(m.status)
@@ -635,9 +654,12 @@ const make = Effect.gen(function* () {
                 : [],
             ),
           );
-          const permitted =
-            rounds &&
-            linkedWorkflowSeat(rounds, membership.participant, assigned, target.environmentId);
+          const permitted = linkedWorkflowSeat(
+            rounds,
+            membership.participant,
+            assigned,
+            target.environmentId,
+          );
           if (
             !permitted ||
             (input.role && permitted.participant.role && input.role !== permitted.participant.role)

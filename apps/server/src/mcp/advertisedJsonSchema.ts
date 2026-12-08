@@ -204,19 +204,29 @@ const closedProperties = (shape: JsonObject): JsonObject | undefined => {
     : undefined;
 };
 
+interface UnknownArgument {
+  readonly path: string;
+  readonly parentPath: string;
+  readonly accepted: ReadonlyArray<string>;
+}
+
 /**
- * The paths in `value` that `schema`, an advertised input schema, has no property for, such as
- * `providerAccounts` or `workspaceStrategy.startFromOrigin`. A server drops them while decoding.
- * Nothing is reported under a shape that may keep other keys or that this cannot read.
+ * The paths in `value` that `schema`, an advertised input schema, has no property for, along with
+ * their parent path and the keys accepted there. Nothing is reported under a shape that may keep
+ * other keys or that this cannot read.
  */
-export const unknownArguments = (schema: Json, value: unknown, path = ""): Array<string> => {
+export const unknownArgumentDetails = (
+  schema: Json,
+  value: unknown,
+  path = "",
+): Array<UnknownArgument> => {
   if (Array.isArray(value)) {
     const items = alternatives(schema)
       .filter((shape) => takes(shape, "array"))
       .map((shape) => shape.items);
     if (!items.every(Predicate.isObject)) return [];
     return value.flatMap((item, index) =>
-      unknownArguments({ anyOf: items }, item, `${path}[${index}]`),
+      unknownArgumentDetails({ anyOf: items }, item, `${path}[${index}]`),
     );
   }
   if (!Predicate.isObject(value)) return [];
@@ -224,12 +234,25 @@ export const unknownArguments = (schema: Json, value: unknown, path = ""): Array
     .filter((shape) => takes(shape, "object"))
     .map(closedProperties);
   if (shapes.length === 0 || shapes.includes(undefined)) return [];
+  const accepted = [
+    ...new Set(shapes.flatMap((kept) => (kept === undefined ? [] : Object.keys(kept)))),
+  ];
   return Object.entries(value).flatMap(([key, item]) => {
     if (item === undefined) return [];
     const at = path === "" ? key : `${path}.${key}`;
     const properties = shapes.flatMap((kept) =>
       kept !== undefined && Object.hasOwn(kept, key) ? [kept[key]] : [],
     );
-    return properties.length === 0 ? [at] : unknownArguments({ anyOf: properties }, item, at);
+    return properties.length === 0
+      ? [{ path: at, parentPath: path, accepted }]
+      : unknownArgumentDetails({ anyOf: properties }, item, at);
   });
 };
+
+/**
+ * The paths in `value` that `schema`, an advertised input schema, has no property for, such as
+ * `providerAccounts` or `workspaceStrategy.startFromOrigin`. A server drops them while decoding.
+ * Nothing is reported under a shape that may keep other keys or that this cannot read.
+ */
+export const unknownArguments = (schema: Json, value: unknown, path = ""): Array<string> =>
+  unknownArgumentDetails(schema, value, path).map((entry) => entry.path);

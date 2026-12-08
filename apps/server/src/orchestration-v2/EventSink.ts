@@ -1206,12 +1206,22 @@ const layerBase: Layer.Layer<
           ? membership.rounds
           : members.find((member) => member.id === membership.declaredBy)?.workflowParticipation
               ?.rounds;
+      if (membership.declaredBy !== undefined && !rounds)
+        return `Workflow declaration "${membership.declaredBy}" does not exist in this parent thread. Create the declaring task with rounds first and pass its returned taskId as declaredBy.`;
       const round = rounds?.find((candidate) =>
         candidate.participants.some((p) => p.id === membership.participant),
       );
       const slot = round?.participants.find((p) => p.id === membership.participant);
-      if (!round || !slot)
-        return "The workflow declaration or participant does not exist in this parent thread.";
+      if (!round || !slot) {
+        const declaredParticipants = (rounds ?? [])
+          .flatMap((candidate) => candidate.participants.map((p) => p.id))
+          .slice(0, 16);
+        const known =
+          declaredParticipants.length > 0
+            ? ` Declared participants: ${declaredParticipants.join(", ")}.`
+            : "";
+        return `Workflow participant "${membership.participant}" does not exist in the declared rounds.${known}`;
+      }
       if (slot.role !== undefined && slot.role !== (task.workflowRole ?? "general"))
         return "The delegated role does not match the workflow participant.";
       const drivers = new Map<string, ProviderDriverKind>();
