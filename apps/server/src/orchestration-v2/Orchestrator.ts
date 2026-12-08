@@ -12503,19 +12503,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     );
 
   /**
-   * Fences a new task's work key in the commit that creates it: refuses the task while an
-   * earlier one for its `scopeKey` still runs, and marks the stopped ones replaced.
+   * Validates that no task is still active for `command.scopeKey` and returns the earlier stopped
+   * tasks that the new task `taskId` will mark replaced after emitting the new task's own events.
    */
-  const replaceScopeKeyTasks = Effect.fnUntraced(function* (
+  const planScopeKeyReplacements = Effect.fnUntraced(function* (
     command: Extract<
       OrchestrationV2ServerCommand,
       { readonly type: "delegated_task.request" | "delegated_task.remote.request" }
     >,
     taskId: NodeId,
-    now: DateTime.Utc,
-    events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
   ) {
-    if (command.scopeKey === undefined) return;
+    if (command.scopeKey === undefined) return [] as ReadonlyArray<OrchestrationV2Subagent>;
     const { subagents } = yield* projectionStore
       .getThreadRecords(command.parentThreadId, ["subagents"], {
         subagentScopeKey: command.scopeKey,
@@ -12533,8 +12531,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: `Task ${running.id} is still running for scopeKey "${command.scopeKey}".`,
       });
     }
+    return tasksReplacedBy(subagents, command.scopeKey, taskId);
+  });
+
+  const emitReplacedScopeKeyTasks = Effect.fnUntraced(function* (
+    command: Extract<
+      OrchestrationV2ServerCommand,
+      { readonly type: "delegated_task.request" | "delegated_task.remote.request" }
+    >,
+    replaced: ReadonlyArray<OrchestrationV2Subagent>,
+    taskId: NodeId,
+    now: DateTime.Utc,
+    events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+  ) {
+    if (replaced.length === 0) return;
     const emitEvent = emit(events, command);
-    for (const task of tasksReplacedBy(subagents, command.scopeKey, taskId)) {
+    for (const task of replaced) {
       yield* emitEvent({
         type: "subagent.updated",
         threadId: command.parentThreadId,
@@ -12624,7 +12636,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const taskNodeId = idAllocator.derive.delegatedTaskNode({
         commandId: command.commandId,
       });
-      yield* replaceScopeKeyTasks(command, taskNodeId, now, events);
+      const replacedScopeKeyTasks = yield* planScopeKeyReplacements(command, taskNodeId);
       const childThreadId = idAllocator.derive.delegatedTaskThread({
         commandId: command.commandId,
       });
@@ -12785,6 +12797,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         occurredAt: now,
         payload: taskTurnItem,
       });
+      yield* emitReplacedScopeKeyTasks(command, replacedScopeKeyTasks, taskNodeId, now, events);
 
       const childMessageCommand = {
         type: "message.dispatch",
@@ -13145,7 +13158,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const review = yield* reviewRound(command);
     const now = yield* DateTime.now;
     const taskNodeId = idAllocator.derive.delegatedTaskNode({ commandId: command.commandId });
-    yield* replaceScopeKeyTasks(command, taskNodeId, now, events);
+    const replacedScopeKeyTasks = yield* planScopeKeyReplacements(command, taskNodeId);
     const taskTurnItemId = idAllocator.derive.delegatedTaskTurnItem({
       commandId: command.commandId,
     });
@@ -13252,6 +13265,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         result: null,
       },
     });
+    yield* emitReplacedScopeKeyTasks(command, replacedScopeKeyTasks, taskNodeId, now, events);
   });
 
   /**

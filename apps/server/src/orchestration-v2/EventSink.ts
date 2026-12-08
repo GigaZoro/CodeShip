@@ -1334,7 +1334,11 @@ const layerBase: Layer.Layer<
             input.commandType === "delegated_task.remote.request"
           ) {
             for (const event of input.events) {
-              if (event.type !== "subagent.updated" || !event.payload.workflowParticipation)
+              if (
+                event.type !== "subagent.updated" ||
+                !event.payload.workflowParticipation ||
+                event.payload.replacedByTaskId !== undefined
+              )
                 continue;
               const error = yield* workflowParticipantRefusal(event.payload);
               if (error !== undefined) {

@@ -206,7 +206,7 @@ const readReport = Effect.fn("AutoQuotaShadow.report")(function* (sinceMs: numbe
       SELECT sequence, command_id, event_type,
         COALESCE(CASE event_type WHEN 'run.created' THEN json_extract(metadata_json,'$.runId') ELSE json_extract(metadata_json,'$.nodeId') END, json_extract(payload_json,'$.id')) AS subject
       FROM orchestration_events WHERE application_event_version=2 AND aggregate_kind='thread' AND sequence > ${cursor} AND command_id IS NOT NULL
-        AND event_type IN ('run.created','subagent.updated') ORDER BY sequence LIMIT 512`;
+        AND (event_type = 'run.created' OR (event_type = 'subagent.updated' AND json_extract(payload_json,'$.replacedByTaskId') IS NULL)) ORDER BY sequence LIMIT 512`;
     for (const e of page) {
       const sample = requests.get(quotaEvidenceKey("request", e.command_id));
       if (sample && e.sequence > sample.event_cursor && e.subject)

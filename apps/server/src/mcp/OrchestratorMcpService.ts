@@ -5423,7 +5423,8 @@ const make = Effect.gen(function* () {
             const taskEvent = result.storedEvents.find(
               (stored) =>
                 stored.event.type === "subagent.updated" &&
-                stored.event.payload.origin === "app_owned",
+                stored.event.payload.origin === "app_owned" &&
+                stored.event.payload.replacedByTaskId === undefined,
             );
             if (taskEvent?.event.type !== "subagent.updated") {
               return yield* failure(

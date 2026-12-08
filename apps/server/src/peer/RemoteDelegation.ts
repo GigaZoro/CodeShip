@@ -1030,7 +1030,9 @@ const make = Effect.gen(function* () {
           ),
         );
       const taskEvent = recorded.storedEvents.find(
-        (stored) => stored.event.type === "subagent.updated",
+        (stored) =>
+          stored.event.type === "subagent.updated" &&
+          stored.event.payload.replacedByTaskId === undefined,
       );
       const taskId =
         taskEvent?.event.type === "subagent.updated"

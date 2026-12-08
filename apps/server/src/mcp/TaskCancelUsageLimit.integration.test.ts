@@ -8,8 +8,10 @@ import {
   ProjectId,
   ProviderThreadId,
   ProviderTurnId,
+  type RunId,
   ThreadId,
 } from "@t3tools/contracts/baseSchemas";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import type { OrchestrationV2DomainEvent } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as DateTime from "effect/DateTime";
@@ -172,10 +174,49 @@ const usageLimitHarness = (name: string) =>
         ),
       ),
     );
+    const preparedRuns = yield* Queue.unbounded<{
+      readonly threadId: ThreadId;
+      readonly runId: RunId;
+    }>();
+    const testProvider: ServerProvider = {
+      instanceId,
+      driver,
+      enabled: true,
+      installed: true,
+      version: "test",
+      status: "ready",
+      auth: { status: "authenticated" },
+      checkedAt: "2026-12-06T00:00:00.000Z",
+      models: [
+        {
+          slug: modelSelection.model,
+          name: modelSelection.model,
+          isCustom: false,
+          capabilities: null,
+        },
+      ],
+      slashCommands: [],
+      skills: [],
+    };
     const layerTest = Layer.merge(
       OrchestratorMcpService.layer.pipe(
-        Layer.provide(Layer.mock(ThreadLaunchService.ThreadLaunchService)({})),
-        Layer.provide(Layer.mock(GitVcsDriver.GitVcsDriver)({})),
+        Layer.provide(
+          Layer.mock(ThreadLaunchService.ThreadLaunchService)({
+            isNonGitProject: () => Effect.succeed(false),
+            prepareRun: (input) =>
+              Queue.offer(preparedRuns, { threadId: input.threadId, runId: input.runId }).pipe(
+                Effect.asVoid,
+              ),
+          }),
+        ),
+        Layer.provide(
+          Layer.mock(GitVcsDriver.GitVcsDriver)({
+            execute: () => Effect.succeed({ exitCode: 0, stdout: "", stderr: "" } as never),
+            listWorktreePaths: () => Effect.succeed([cwd]),
+            resolveCommit: () =>
+              Effect.succeed({ commitSha: "1111111111111111111111111111111111111111" } as never),
+          }),
+        ),
         Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
         Layer.provide(MemoryAdmission.layerTest()),
       ),
@@ -187,10 +228,12 @@ const usageLimitHarness = (name: string) =>
           layerAdapters,
           Layer.mock(ProviderMcp.ProviderMcp)({}),
           Layer.mock(ProviderRegistry.ProviderRegistry)({
-            getProviders: Effect.succeed([]),
+            getProviders: Effect.succeed([testProvider]),
             streamChanges: Stream.never,
           }),
-          Layer.mock(ProjectService.ProjectService)({}),
+          Layer.mock(ProjectService.ProjectService)({
+            getById: (id) => Effect.succeedSome({ id, title: "Repo", workspaceRoot: cwd } as never),
+          }),
           Layer.mock(SecretRequests.SecretRequests)({}),
           Layer.mock(RemoteDelegation.RemoteDelegation)({}),
           Layer.mock(CommandRunner.CommandRunner)({}),
@@ -201,7 +244,7 @@ const usageLimitHarness = (name: string) =>
         ),
       ),
     );
-    return { cwd, control, turns, sweeps, layerTest };
+    return { cwd, control, turns, sweeps, preparedRuns, layerTest };
   });
 
 // A delegated child that fails on a usage limit is armed to continue at the reset. Its parent
@@ -713,4 +756,342 @@ it.effect("a live keyed task blocks replacement until cancelled, then fences sta
       );
     }).pipe(Effect.provide(layerTest));
   }),
+);
+
+it.effect(
+  "MCP delegateTask returns the replacement task and prepares its worktree when replacing a stopped keyed task",
+  () =>
+    Effect.gen(function* () {
+      const { cwd, turns, preparedRuns, layerTest } = yield* usageLimitHarness("mcp-replace-keyed");
+
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const projectId = ProjectId.make("project:mcp-replace-keyed");
+        const parentThreadId = ThreadId.make("thread:mcp-replace-keyed-parent");
+        const scopeKey = "implement:mcp-replace";
+        const watch = (predicate: (event: OrchestrationV2DomainEvent) => boolean) =>
+          orchestrator.streamDomainEvents.pipe(
+            Stream.filter(predicate),
+            Stream.take(1),
+            Stream.runDrain,
+            Effect.forkScoped,
+          );
+        const turnRunning = () =>
+          watch(
+            (event) => event.type === "provider-turn.updated" && event.payload.status === "running",
+          );
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("create-parent"),
+          threadId: parentThreadId,
+          projectId,
+          title: "Parent",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: cwd,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const parentRunning = yield* turnRunning();
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("start-parent"),
+          threadId: parentThreadId,
+          messageId: MessageId.make("message:start-parent"),
+          text: "Delegate keyed work through MCP",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* worker.drain();
+        yield* Fiber.join(parentRunning);
+
+        const scope: McpInvocationScope = {
+          environmentId: EnvironmentId.make("environment:mcp-replace-keyed"),
+          requestNamespace: "provider-session:mcp-replace-keyed",
+          thread: {
+            threadId: parentThreadId,
+            providerSessionId: "provider-session:mcp-replace-keyed",
+            providerInstanceId: instanceId,
+          },
+          client: undefined,
+          capabilities: new Set(["orchestration"]),
+          issuedAt: 1,
+        };
+
+        const committedFirst = yield* watch((event) => event.type === "subagent.updated");
+        const childRunning = yield* turnRunning();
+        const firstFiber = yield* service
+          .delegateTask(scope, {
+            task: "First keyed attempt",
+            mode: "async",
+            scopeKey,
+            clientRequestId: "mcp-replace-first",
+          })
+          .pipe(Effect.forkChild);
+        yield* Fiber.join(committedFirst);
+        yield* worker.drain();
+        yield* Fiber.join(childRunning);
+        const first = yield* Fiber.join(firstFiber);
+
+        const childThreadId = first.childThreadId!;
+        const child = turns.find((entry) => entry.turn.threadId === childThreadId)!;
+        const childTurn = (yield* orchestrator.getThreadProjection(childThreadId))
+          .providerTurns[0]!;
+        const now = yield* DateTime.now;
+        const childFailed = yield* watch(
+          (event) =>
+            event.type === "run.updated" &&
+            event.payload.id === child.turn.runId &&
+            event.payload.status === "failed",
+        );
+        yield* Effect.forEach(
+          [
+            {
+              type: "provider_turn.updated",
+              driver,
+              providerTurn: { ...childTurn, status: "failed", completedAt: now },
+            },
+            {
+              type: "turn.terminal",
+              driver,
+              providerThreadId: childTurn.providerThreadId,
+              providerTurnId: childTurn.id,
+              runOrdinal: child.turn.runOrdinal,
+              failureItemOrdinal: 1,
+              status: "failed",
+              failure: {
+                class: "usage_limit",
+                message: "Claude usage limit reached.",
+                code: null,
+                retryable: null,
+                resetAt: DateTime.formatIso(DateTime.add(now, { minutes: 1 })),
+              },
+              threadDisposition: "reusable",
+            },
+          ] satisfies ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>,
+          (event) => Queue.offer(child.events, event),
+          { discard: true },
+        );
+        yield* Fiber.join(childFailed);
+        yield* worker.drain();
+        yield* orchestrator.recoverDelegatedTasks;
+
+        // Replacing the failed keyed task through MCP with isolation: "worktree" must return
+        // the new task handle and trigger worktree preparation for the new child run.
+        const secondFiber = yield* service
+          .delegateTask(scope, {
+            task: "Replacement keyed attempt",
+            mode: "async",
+            scopeKey,
+            isolation: "worktree",
+            clientRequestId: "mcp-replace-second",
+          })
+          .pipe(Effect.forkChild);
+        const prepared = yield* Queue.take(preparedRuns);
+        yield* orchestrator.dispatch({
+          type: "prepared-run.release",
+          commandId: CommandId.make("release-replacement-worktree"),
+          threadId: prepared.threadId,
+          runId: prepared.runId,
+        });
+        yield* worker.drain();
+        const second = yield* Fiber.join(secondFiber);
+        assert.notEqual(second.taskId, first.taskId);
+        assert.notEqual(second.childThreadId, first.childThreadId);
+        assert.equal(second.status, "running");
+        assert.equal(second.workState, "working");
+        assert.equal(prepared.threadId, second.childThreadId);
+        const parentAfter = yield* orchestrator.getThreadProjection(parentThreadId);
+        assert.equal(
+          parentAfter.subagents.find((task) => task.id === first.taskId)?.replacedByTaskId,
+          second.taskId,
+        );
+      }).pipe(Effect.provide(layerTest));
+    }),
+);
+
+it.effect(
+  "replacing a completed keyed workflow participant is not rejected by EventSink's participant guard",
+  () =>
+    Effect.gen(function* () {
+      const { cwd, turns, layerTest } = yield* usageLimitHarness("workflow-replace-keyed");
+
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const projectId = ProjectId.make("project:workflow-replace-keyed");
+        const parentThreadId = ThreadId.make("thread:workflow-replace-keyed-parent");
+        const scopeKey = "workflow:round-1:p1";
+        const watch = (predicate: (event: OrchestrationV2DomainEvent) => boolean) =>
+          orchestrator.streamDomainEvents.pipe(
+            Stream.filter(predicate),
+            Stream.take(1),
+            Stream.runDrain,
+            Effect.forkScoped,
+          );
+        const turnRunning = () =>
+          watch(
+            (event) => event.type === "provider-turn.updated" && event.payload.status === "running",
+          );
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("create-parent"),
+          threadId: parentThreadId,
+          projectId,
+          title: "Parent",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: cwd,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const parentRunning = yield* turnRunning();
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("start-parent"),
+          threadId: parentThreadId,
+          messageId: MessageId.make("message:start-parent"),
+          text: "Run workflow participant",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* worker.drain();
+        yield* Fiber.join(parentRunning);
+        const parentRun = (yield* orchestrator.getThreadProjection(parentThreadId)).runs[0]!;
+
+        const declarerRunning = yield* turnRunning();
+        yield* orchestrator.dispatch({
+          type: "delegated_task.request",
+          commandId: CommandId.make("wf-declarer"),
+          parentThreadId,
+          parentRunId: parentRun.id,
+          parentNodeId: parentRun.rootNodeId!,
+          task: "Round 1 declarer",
+          workflowParticipation: {
+            participant: "p1",
+            rounds: [
+              {
+                id: "round-1",
+                participants: [
+                  {
+                    id: "p1",
+                    targets: [{ driverKind: driver, model: modelSelection.model }],
+                  },
+                  {
+                    id: "p2",
+                    targets: [{ driverKind: driver, model: modelSelection.model }],
+                  },
+                ],
+              },
+            ],
+          },
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          completionWake: "always",
+          createdBy: "agent",
+          creationSource: "mcp",
+        });
+        yield* worker.drain();
+        yield* Fiber.join(declarerRunning);
+        const declarer = (yield* orchestrator.getThreadProjection(parentThreadId)).subagents[0]!;
+
+        const childRunning = yield* turnRunning();
+        yield* orchestrator.dispatch({
+          type: "delegated_task.request",
+          commandId: CommandId.make("wf-first"),
+          parentThreadId,
+          parentRunId: parentRun.id,
+          parentNodeId: parentRun.rootNodeId!,
+          task: "Round 1 participant p2",
+          scopeKey,
+          workflowParticipation: {
+            declaredBy: declarer.id,
+            participant: "p2",
+          },
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          completionWake: "always",
+          createdBy: "agent",
+          creationSource: "mcp",
+        });
+        yield* worker.drain();
+        yield* Fiber.join(childRunning);
+        const first = (yield* orchestrator.getThreadProjection(parentThreadId)).subagents.find(
+          (task) => task.id !== declarer.id,
+        )!;
+        const childThreadId = first.childThreadId!;
+        const child = turns.find((entry) => entry.turn.threadId === childThreadId)!;
+        const childTurn = (yield* orchestrator.getThreadProjection(childThreadId))
+          .providerTurns[0]!;
+        const now = yield* DateTime.now;
+        const childCompleted = yield* watch(
+          (event) =>
+            event.type === "run.updated" &&
+            event.payload.id === child.turn.runId &&
+            event.payload.status === "completed",
+        );
+        yield* Effect.forEach(
+          [
+            {
+              type: "provider_turn.updated",
+              driver,
+              providerTurn: { ...childTurn, status: "completed", completedAt: now },
+            },
+            {
+              type: "turn.terminal",
+              driver,
+              providerThreadId: childTurn.providerThreadId,
+              providerTurnId: childTurn.id,
+              runOrdinal: child.turn.runOrdinal,
+              status: "completed",
+              failure: null,
+              threadDisposition: "reusable",
+            },
+          ] satisfies ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>,
+          (event) => Queue.offer(child.events, event),
+          { discard: true },
+        );
+        yield* Fiber.join(childCompleted);
+        yield* worker.drain();
+        yield* orchestrator.recoverDelegatedTasks;
+
+        // Re-delegating the same scopeKey without workflowParticipation must succeed rather than
+        // re-validating the replaced task's workflowParticipation inside EventSink.
+        yield* orchestrator.dispatch({
+          type: "delegated_task.request",
+          commandId: CommandId.make("wf-replacement"),
+          parentThreadId,
+          parentRunId: parentRun.id,
+          parentNodeId: parentRun.rootNodeId!,
+          task: "Redo work under same scopeKey",
+          scopeKey,
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          completionWake: "always",
+          createdBy: "agent",
+          creationSource: "mcp",
+        });
+        const parentAfter = yield* orchestrator.getThreadProjection(parentThreadId);
+        const replacement = parentAfter.subagents.find(
+          (task) => task.id !== declarer.id && task.id !== first.id,
+        )!;
+        assert.equal(
+          parentAfter.subagents.find((task) => task.id === first.id)?.replacedByTaskId,
+          replacement.id,
+        );
+      }).pipe(Effect.provide(layerTest));
+    }),
 );
