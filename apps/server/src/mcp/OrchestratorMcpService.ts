@@ -148,6 +148,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
@@ -1892,6 +1893,7 @@ const make = Effect.gen(function* () {
   const threadLaunch = yield* ThreadLaunchService.ThreadLaunchService;
   const gitDriver = yield* GitVcsDriver.GitVcsDriver;
   const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const remoteDelegation = yield* RemoteDelegation.RemoteDelegation;
   const commandRunner = yield* CommandRunner.CommandRunner;
@@ -4803,14 +4805,13 @@ const make = Effect.gen(function* () {
           review !== undefined &&
           original === undefined &&
           !isRemoteTarget &&
-          (reviewsThisCheckout || input.isolation === "worktree")
+          reviewsThisCheckout
         ) {
           // Best effort: a checkout that cannot be read reviews as it always did.
           const probed = yield* Effect.gen(function* () {
-            const cwd = reviewsThisCheckout
-              ? (parent.thread.worktreePath ??
-                (yield* requireProject(parent.thread.projectId)).workspaceRoot)
-              : (yield* requireProject(input.target!.projectId!)).workspaceRoot;
+            const cwd =
+              parent.thread.worktreePath ??
+              (yield* requireProject(parent.thread.projectId)).workspaceRoot;
             const git = (args: ReadonlyArray<string>) =>
               gitDriver
                 .execute({
@@ -4835,21 +4836,16 @@ const make = Effect.gen(function* () {
                   Effect.map((result) => ({ exitCode: result.exitCode, stdout: result.stdout })),
                   Effect.catchCause(() => Effect.succeed(null)),
                 );
-            const baseRef = reviewsThisCheckout
-              ? (yield* defaultWorktreeStrategy(gitDriver, cwd).pipe(
-                  Effect.catchCause(() => Effect.undefined),
-                ))?.baseRef
-              : undefined;
+            const baseRef = (yield* defaultWorktreeStrategy(gitDriver, cwd).pipe(
+              Effect.catchCause(() => Effect.undefined),
+            ))?.baseRef;
             const checkout = yield* probeReviewedCheckout(git, baseRef);
             if (checkout === undefined) return undefined;
             const identity = yield* captureCheckoutPushWatch(watchGit, {
-              normalizePath: (value) => value.trim(),
+              normalizePath: (value) => path.normalize(value),
               expectedHead: checkout.head,
             }).pipe(Effect.catchCause(() => Effect.undefined));
             const { head } = checkout;
-            if (!reviewsThisCheckout) {
-              return { checkout, identity, previous: undefined };
-            }
             // A review of a new part starts fresh, so only a later round of the same part compares.
             const previous =
               canBeRecorded || review.newPartReason !== undefined
@@ -4885,7 +4881,7 @@ const make = Effect.gen(function* () {
           }).pipe(Effect.catchCause(() => Effect.undefined));
           if (probed !== undefined) {
             const { checkout, identity, previous } = probed;
-            if (reviewsThisCheckout) reviewedCheckout = checkout;
+            reviewedCheckout = checkout;
             reviewForDispatch = {
               ...review,
               head: checkout.head,
@@ -6833,7 +6829,7 @@ const make = Effect.gen(function* () {
                 kind: "review",
                 oldHead: head,
                 newHead: tip,
-                pushedBranch: pushWatch.branch,
+                pushedRef: pushWatch.trackingRef,
               }),
             ).pipe(
               Effect.ignoreCause({ log: true }),
@@ -6920,6 +6916,7 @@ export const layer: Layer.Layer<
   | ThreadLaunchService.ThreadLaunchService
   | GitVcsDriver.GitVcsDriver
   | FileSystem.FileSystem
+  | Path.Path
   | ProviderRegistry.ProviderRegistry
   | ProviderAdapterRegistry.ProviderAdapterRegistryV2
   | ScheduledTaskService.ScheduledTaskService

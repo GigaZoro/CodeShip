@@ -290,6 +290,61 @@ describe("capturePushWatch & pushedPast", () => {
     }),
   );
 
+  it.effect(
+    "never watches a differently named upstream base branch (stacked PR, trunk without origin/HEAD, or t3-merge-base)",
+    () =>
+      Effect.gen(function* () {
+        using checkout = makeCheckout();
+        // Stacked PR: cs/part-2 branches from origin/cs/work (its upstream is a different branch).
+        checkout.git("checkout", "-q", "-b", "cs/part-2", "--track", "origin/cs/work");
+        assert.isNull(
+          yield* capturePushWatch(checkout.read, {
+            worktree: checkout.work,
+            branch: "cs/part-2",
+          }),
+        );
+
+        // Even with push.default = upstream, a branch's recorded t3-merge-base-ref / t3-merge-base is never watched.
+        checkout.git("config", "push.default", "upstream");
+        checkout.git("config", "branch.cs/part-2.t3-merge-base-ref", "refs/remotes/origin/cs/work");
+        assert.isNull(
+          yield* capturePushWatch(checkout.read, {
+            worktree: checkout.work,
+            branch: "cs/part-2",
+          }),
+        );
+        checkout.git("config", "--unset", "branch.cs/part-2.t3-merge-base-ref");
+        checkout.git("config", "branch.cs/part-2.t3-merge-base", "cs/work");
+        assert.isNull(
+          yield* capturePushWatch(checkout.read, {
+            worktree: checkout.work,
+            branch: "cs/part-2",
+          }),
+        );
+        checkout.git("config", "--unset", "push.default");
+        checkout.git("config", "--unset", "branch.cs/part-2.t3-merge-base");
+
+        // Once cs/part-2 tracks its own remote branch, watching it succeeds.
+        checkout.git("push", "-q", "-u", "origin", "cs/part-2");
+        const ownWatch = yield* capturePushWatch(checkout.read, {
+          worktree: checkout.work,
+          branch: "cs/part-2",
+        });
+        assert.equal(ownWatch?.trackingRef, "refs/remotes/origin/cs/part-2");
+
+        // Custom default branch `trunk` without refs/remotes/origin/HEAD: a child tracking origin/trunk is excluded.
+        using trunkCheckout = makeCheckout({ defaultBranch: "trunk" });
+        trunkCheckout.git("symbolic-ref", "-d", "refs/remotes/origin/HEAD");
+        trunkCheckout.git("checkout", "-q", "-b", "cs/from-trunk", "--track", "origin/trunk");
+        assert.isNull(
+          yield* capturePushWatch(trunkCheckout.read, {
+            worktree: trunkCheckout.work,
+            branch: "cs/from-trunk",
+          }),
+        );
+      }),
+  );
+
   it.effect("ignores a force push that dropped HEAD and ignores a commit made but not pushed", () =>
     Effect.gen(function* () {
       using checkout = makeCheckout();

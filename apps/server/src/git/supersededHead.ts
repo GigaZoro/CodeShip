@@ -89,10 +89,25 @@ const readExactRefField = Effect.fn("supersededHead.readExactRefField")(function
   return { kind: "absent" };
 });
 
+const readBranchConfigValues = Effect.fn("supersededHead.readBranchConfigValues")(function* (
+  git: SupersededHeadGit,
+  key: string,
+): Effect.fn.Return<ReadonlyArray<string> | null> {
+  const result = yield* git(["config", "--get-all", key]);
+  if (result === null) return null;
+  if (result.exitCode === 1) return [];
+  if (result.exitCode !== 0) return null;
+  return result.stdout
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+});
+
 /**
  * Captures the exact push-tracking ref and starting tip for a local branch at task/review start.
- * Returns null for shared/default branches (`main`, `master`, remote `HEAD`), missing/ambiguous
- * remotes, or any failed git lookup so we never fabricate a baseline or watch the wrong ref.
+ * Returns null for shared/default branches (`main`, `master`, remote `HEAD`), differently named
+ * upstream/merge-base refs, missing/ambiguous remotes, or any failed git lookup so we never
+ * fabricate a baseline or watch the wrong ref.
  */
 export const capturePushWatch = Effect.fn("supersededHead.capturePushWatch")(function* (
   git: SupersededHeadGit,
@@ -115,12 +130,14 @@ export const capturePushWatch = Effect.fn("supersededHead.capturePushWatch")(fun
   const [pushRef = "", upstreamRef = ""] = branchInfo.value.split("\t");
 
   let trackingRef: string;
+  let fromUpstream = false;
   if (pushRef !== "") {
     if (!pushRef.startsWith("refs/remotes/")) return null;
     trackingRef = pushRef;
   } else if (upstreamRef !== "") {
     if (!upstreamRef.startsWith("refs/remotes/")) return null;
     trackingRef = upstreamRef;
+    fromUpstream = true;
   } else if (remotes.includes("origin")) {
     trackingRef = `refs/remotes/origin/${branch}`;
   } else {
@@ -135,6 +152,28 @@ export const capturePushWatch = Effect.fn("supersededHead.capturePushWatch")(fun
 
   const remoteBranch = trackingRef.slice(`refs/remotes/${matchedRemote}/`.length);
   if (!remoteBranch || remoteBranch === "HEAD" || DEFAULT_BRANCH_NAMES.has(remoteBranch)) {
+    return null;
+  }
+  // Under Git's default push.default=simple, %(push) is empty while %(upstream) points to a
+  // differently named base branch (e.g., stacked PR or origin/develop); never watch that base.
+  if (fromUpstream && remoteBranch !== branch) return null;
+
+  // Never watch a branch's recorded merge-base ref even if push.default=upstream points %(push) there.
+  const mergeBaseRefs = yield* readBranchConfigValues(git, `branch.${branch}.t3-merge-base-ref`);
+  if (
+    mergeBaseRefs === null ||
+    mergeBaseRefs.includes(trackingRef) ||
+    mergeBaseRefs.includes(`refs/heads/${remoteBranch}`)
+  ) {
+    return null;
+  }
+  const mergeBases = yield* readBranchConfigValues(git, `branch.${branch}.t3-merge-base`);
+  if (
+    mergeBases === null ||
+    mergeBases.includes(remoteBranch) ||
+    mergeBases.includes(`${matchedRemote}/${remoteBranch}`) ||
+    mergeBases.includes(trackingRef)
+  ) {
     return null;
   }
 
@@ -438,10 +477,12 @@ export function supersededHeadReason(
     readonly kind: "check" | "review";
     readonly oldHead: string;
     readonly newHead: string;
-  } & ({ readonly supersededBy: string } | { readonly pushedBranch: string }),
+  } & ({ readonly supersededBy: string } | { readonly pushedRef: string }),
 ): string {
   const moved = `HEAD moved from ${input.oldHead.slice(0, 12)} to ${input.newHead.slice(0, 12)}`;
-  return "supersededBy" in input
-    ? `Superseded: ${moved}, and task ${input.supersededBy} runs this ${input.kind} on the new HEAD.`
-    : `Superseded: ${moved} when ${input.pushedBranch} was pushed, so this ${input.kind} no longer answers for the branch.`;
+  if ("supersededBy" in input) {
+    return `Superseded: ${moved}, and task ${input.supersededBy} runs this ${input.kind} on the new HEAD.`;
+  }
+  const refLabel = input.pushedRef.replace(/^refs\/remotes\//, "");
+  return `Superseded: ${moved} when ${refLabel} was pushed, so this ${input.kind} no longer answers for the branch.`;
 }

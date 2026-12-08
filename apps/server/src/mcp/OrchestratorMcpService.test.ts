@@ -11233,14 +11233,14 @@ describe("OrchestratorMcpService provider resolution", () => {
         assert.deepStrictEqual(stops, [
           {
             taskId: stale.taskId,
-            reason: `Superseded: HEAD moved from ${oldHead.slice(0, 12)} to ${newHead.slice(0, 12)} when cs/work was pushed, so this review no longer answers for the branch.`,
+            reason: `Superseded: HEAD moved from ${oldHead.slice(0, 12)} to ${newHead.slice(0, 12)} when origin/cs/work was pushed, so this review no longer answers for the branch.`,
           },
         ]);
       }),
   );
 
   it.effect(
-    "review start persists checkout and pushWatch for feature branches and target.projectId, and skips default branches",
+    "review start persists normalized checkout and pushWatch on own feature branch, skips default branches, and leaves foreign target.projectId unset",
     () =>
       Effect.gen(function* () {
         const root = NodeFS.realpathSync(
@@ -11272,10 +11272,13 @@ describe("OrchestratorMcpService provider resolution", () => {
           return { dir, head: run(dir, "rev-parse", "HEAD") };
         };
         const mainRepo = setupRepo("main-repo", "main");
+        const featureRepo = setupRepo("feature-repo", "cs/feature");
         const foreignRepo = setupRepo("foreign-repo", "cs/foreign");
         const foreignProjectId = ProjectId.make("project:foreign-review");
         const commands: Array<OrchestrationV2ServerCommand> = [];
         let createdSubagents: Array<Record<string, unknown>> = [];
+        let activeParentRepo = mainRepo;
+        let activeParentBranch = "main";
         const dependencies = Layer.mergeAll(
           NodeServices.layer,
           NodeCrypto.layer,
@@ -11286,13 +11289,22 @@ describe("OrchestratorMcpService provider resolution", () => {
             isProviderInstanceEnabledForProject: () => Effect.succeed(true),
             getThreadRecords: (threadId) =>
               Effect.succeed(
-                threadId === parentThreadId ? parentProjection(createdSubagents) : childProjection,
+                threadId === parentThreadId
+                  ? {
+                      ...parentProjection(createdSubagents),
+                      thread: {
+                        ...parentProjection(createdSubagents).thread,
+                        worktreePath: activeParentRepo.dir,
+                        branch: activeParentBranch,
+                      },
+                    }
+                  : childProjection,
               ),
             getThreadShell: (threadId) =>
               Effect.succeed({
                 ...liveThreadShell(threadId),
-                worktreePath: mainRepo.dir,
-                branch: "main",
+                worktreePath: activeParentRepo.dir,
+                branch: activeParentBranch,
               }),
             listAppOwnedChildThreadIds: () => Effect.succeed([]),
             delegatedTaskResultPending: () => Effect.succeed(false),
@@ -11339,7 +11351,7 @@ describe("OrchestratorMcpService provider resolution", () => {
               Effect.succeedSome({
                 id,
                 title: id === foreignProjectId ? "Foreign" : "Main",
-                workspaceRoot: id === foreignProjectId ? foreignRepo.dir : mainRepo.dir,
+                workspaceRoot: id === foreignProjectId ? foreignRepo.dir : activeParentRepo.dir,
               } as never),
           }),
           Layer.mock(SecretRequests.SecretRequests)({}),
@@ -11355,7 +11367,14 @@ describe("OrchestratorMcpService provider resolution", () => {
                 ["-c", "user.name=Test", "-c", "user.email=test@example.test", ...args],
                 { cwd, encoding: "utf8" },
               );
-              return { exitCode: res.status ?? 1, stdout: res.stdout ?? "", stderr: "" } as never;
+              let stdout = res.stdout ?? "";
+              // Simulate unnormalized --show-toplevel output (e.g., redundant `.` segment or forward slashes on Windows).
+              if (args[0] === "rev-parse" && args[1] === "--show-toplevel") {
+                const lines = stdout.split(/\r?\n/);
+                if (lines[0]) lines[0] = `${lines[0]}/.`;
+                stdout = lines.join("\n");
+              }
+              return { exitCode: res.status ?? 1, stdout, stderr: "" } as never;
             }),
           resolveCommit: ({ cwd, revision }) =>
             Effect.succeed({ commitSha: run(cwd, "rev-parse", revision) }),
@@ -11365,14 +11384,25 @@ describe("OrchestratorMcpService provider resolution", () => {
 
         yield* Effect.gen(function* () {
           const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-          // On default branch `main`: worktree and head are recorded, but NO pushWatch.
+          // 1. Parent on default branch `main`: normalized worktree & head recorded, NO pushWatch.
           yield* service.delegateTask(scope, {
             task: "Review main.",
             role: "review",
             mode: "async",
             clientRequestId: "review-default-branch",
           });
-          // On foreign target.projectId on feature branch `cs/foreign`: records foreign repo's pushWatch.
+          // 2. Parent on feature branch `cs/feature`: normalized worktree, head & pushWatch recorded.
+          activeParentRepo = featureRepo;
+          activeParentBranch = "cs/feature";
+          yield* service.delegateTask(scope, {
+            task: "Review own feature branch.",
+            role: "review",
+            mode: "async",
+            isolation: "worktree",
+            clientRequestId: "review-own-feature-branch",
+          });
+          // 3. Foreign target.projectId whose workspaceRoot happens to have `cs/foreign` checked out:
+          // must NOT bind head, worktree, or pushWatch to the unowned foreign workspaceRoot.
           yield* service.delegateTask(scope, {
             task: "Review foreign.",
             role: "review",
@@ -11389,21 +11419,24 @@ describe("OrchestratorMcpService provider resolution", () => {
           ): command is Extract<OrchestrationV2ServerCommand, { type: "delegated_task.request" }> =>
             command.type === "delegated_task.request",
         );
-        assert.equal(requests.length, 2);
+        assert.equal(requests.length, 3);
         assert.deepStrictEqual(requests[0]!.review, {
           head: mainRepo.head,
-          worktree: mainRepo.dir,
+          worktree: NodePath.normalize(mainRepo.dir),
         });
         assert.deepStrictEqual(requests[1]!.review, {
-          head: foreignRepo.head,
-          worktree: foreignRepo.dir,
+          head: featureRepo.head,
+          worktree: NodePath.normalize(featureRepo.dir),
           pushWatch: {
-            worktree: foreignRepo.dir,
-            branch: "cs/foreign",
-            trackingRef: "refs/remotes/origin/cs/foreign",
-            baselineTip: foreignRepo.head,
+            worktree: NodePath.normalize(featureRepo.dir),
+            branch: "cs/feature",
+            trackingRef: "refs/remotes/origin/cs/feature",
+            baselineTip: featureRepo.head,
           },
         });
+        assert.isUndefined(requests[2]!.review?.head);
+        assert.isUndefined(requests[2]!.review?.worktree);
+        assert.isUndefined(requests[2]!.review?.pushWatch);
       }),
   );
 

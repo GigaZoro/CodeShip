@@ -2918,7 +2918,7 @@ const make = Effect.gen(function* () {
                 kind: "check",
                 oldHead: head!,
                 newHead: tip,
-                pushedBranch: branch!,
+                pushedRef: trackingRef!,
               }),
             }).pipe(
               Effect.ignore({ log: true }),

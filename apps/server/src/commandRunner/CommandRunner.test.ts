@@ -1139,7 +1139,7 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
             assert.equal(cancelled?.status, "cancelled");
             assert.include(
               cancelled?.result ?? "",
-              `Reason: Superseded: HEAD moved from ${oldHead.slice(0, 12)} to ${newHead.slice(0, 12)} when cs/work was pushed, so this check no longer answers for the branch.`,
+              `Reason: Superseded: HEAD moved from ${oldHead.slice(0, 12)} to ${newHead.slice(0, 12)} when origin/cs/work was pushed, so this check no longer answers for the branch.`,
             );
             assert.equal((yield* taskOf(chat.threadId, landing.taskId))?.status, "running");
             assert.equal((yield* taskOf(chat.threadId, other.taskId))?.status, "running");
@@ -1191,7 +1191,7 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
             assert.equal(cancelled?.status, "cancelled");
             assert.include(
               cancelled?.result ?? "",
-              `Reason: Superseded: HEAD moved from ${oldHead.slice(0, 12)} to ${newHead.slice(0, 12)} when cs/restart was pushed, so this check no longer answers for the branch.`,
+              `Reason: Superseded: HEAD moved from ${oldHead.slice(0, 12)} to ${newHead.slice(0, 12)} when origin/cs/restart was pushed, so this check no longer answers for the branch.`,
             );
           }),
         );
