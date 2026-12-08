@@ -506,17 +506,31 @@ function assertWorkspaceSandbox() {
     Effect.runSync(HostProcess.Platform) as string
   ];
   if (platform === undefined) return;
-  const probe = NodeChildProcess.spawnSync(executable, ["sandbox", platform, "--", "true"], {
-    encoding: "utf8",
-    timeout: 30_000,
-    windowsHide: true,
-  });
+  const runProbe = (args: ReadonlyArray<string>) =>
+    NodeChildProcess.spawnSync(executable, args, {
+      encoding: "utf8",
+      timeout: 30_000,
+      windowsHide: true,
+    });
+  let probe = runProbe(["sandbox", "--", "true"]);
   if (probe.status === 0) return;
-  const detail = (probe.error?.message ?? probe.stderr).trim().split("\n").at(-1);
+  if (
+    /unrecognized subcommand|requires a subcommand|unexpected argument/i.test(probe.stderr ?? "")
+  ) {
+    probe = runProbe(["sandbox", platform, "--", "true"]);
+    if (probe.status === 0) return;
+  }
+  const raw = probe.error?.message ?? probe.stderr ?? "";
+  const detail =
+    raw
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0 && !line.startsWith("note: run with `RUST_BACKTRACE=1`"))
+      .at(-1) ?? raw.trim();
   throw new Error(
     `Codex's workspace sandbox cannot start a command here (${detail}). ${
-      detail?.includes("RTM_NEWADDR")
-        ? "This host restricts unprivileged user namespaces: run `sudo t3 browser setup` (docs/operations/codex-metadata/README.md)."
+      raw.includes("RTM_NEWADDR")
+        ? "This host restricts unprivileged user namespaces: run `t3 browser setup` to print the root command for this host (docs/operations/codex-metadata/README.md)."
         : ""
     }`.trim(),
   );

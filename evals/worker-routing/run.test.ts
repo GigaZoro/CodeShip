@@ -102,9 +102,106 @@ it.skipIf(isWindowsHost)("stops a run before any trial when the Codex sandbox ca
     );
     expect(result.status).not.toBe(0);
     expect(result.stderr).toContain("workspace sandbox cannot start a command here");
+    expect(result.stderr).toContain("t3 browser setup");
+    expect(result.stderr).not.toContain("`sudo t3 browser setup`");
     expect(result.stderr).toContain("docs/operations/codex-metadata/README.md");
     expect(NodeFS.existsSync(NodePath.join(dir, "out"))).toBe(false);
   } finally {
     NodeFS.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+it.skipIf(isWindowsHost)(
+  "probes `codex sandbox -- true` without passing a platform subcommand on current codex-cli",
+  () => {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "routing-sandbox-current-"));
+    try {
+      const codex = NodePath.join(dir, "codex");
+      NodeFS.writeFileSync(
+        codex,
+        [
+          "#!/bin/sh",
+          'if [ "$1" = "sandbox" ]; then',
+          '  if [ "$2" = "--" ] && [ "$3" = "true" ]; then exit 0; fi',
+          '  echo "Failed to execvp $2: No such file or directory (os error 2)" >&2',
+          '  echo "note: run with \\`RUST_BACKTRACE=1\\` environment variable to display a backtrace" >&2',
+          "  exit 101",
+          "fi",
+          "exit 1",
+          "",
+        ].join("\n"),
+        { mode: 0o755 },
+      );
+      const result = NodeChildProcess.spawnSync(
+        process.execPath,
+        [
+          runScript,
+          "run",
+          "--out",
+          NodePath.join(dir, "out"),
+          "--model",
+          "m",
+          "--effort",
+          "e",
+          "--case",
+          "mechanical",
+        ],
+        { encoding: "utf8", env: { ...process.env, CODEX_BIN: codex }, windowsHide: true },
+      );
+      expect(result.status).not.toBe(0);
+      expect(result.stderr).not.toContain("workspace sandbox cannot start a command here");
+      expect(result.stderr).toContain(
+        "Could not read an existing native ChatGPT subscription login",
+      );
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
+
+it.skipIf(isWindowsHost)(
+  "falls back to `codex sandbox <platform> -- true` on legacy codex-cli",
+  () => {
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "routing-sandbox-legacy-"));
+    try {
+      const codex = NodePath.join(dir, "codex");
+      NodeFS.writeFileSync(
+        codex,
+        [
+          "#!/bin/sh",
+          'if [ "$1" = "sandbox" ]; then',
+          '  if [ "$2" = "linux" ] || [ "$2" = "macos" ]; then exit 0; fi',
+          "  echo \"error: unrecognized subcommand 'true'\" >&2",
+          "  exit 2",
+          "fi",
+          "exit 1",
+          "",
+        ].join("\n"),
+        { mode: 0o755 },
+      );
+      const result = NodeChildProcess.spawnSync(
+        process.execPath,
+        [
+          runScript,
+          "run",
+          "--out",
+          NodePath.join(dir, "out"),
+          "--model",
+          "m",
+          "--effort",
+          "e",
+          "--case",
+          "mechanical",
+        ],
+        { encoding: "utf8", env: { ...process.env, CODEX_BIN: codex }, windowsHide: true },
+      );
+      expect(result.status).not.toBe(0);
+      expect(result.stderr).not.toContain("workspace sandbox cannot start a command here");
+      expect(result.stderr).toContain(
+        "Could not read an existing native ChatGPT subscription login",
+      );
+    } finally {
+      NodeFS.rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
