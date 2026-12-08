@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  commandIndicatesFailure,
   compactDynamicToolOutput,
   compactT3McpToolOutput,
   countOutputLines,
@@ -236,6 +237,93 @@ describe("toolOutputIndicatesFailure", () => {
     ]) {
       expect(toolOutputIndicatesFailure(text)).toBe(false);
     }
+  });
+});
+
+describe("commandIndicatesFailure", () => {
+  it.each([
+    ["rg no matches (empty)", { input: 'rg -n "needle" src/', exitCode: 1, output: "" }],
+    [
+      "rg no matches (harness wrapper)",
+      {
+        input: 'rg -n "RepoConcurrencyAdmission" apps/',
+        exitCode: 1,
+        output: "Command exited with code 1.\n\nNo output from the command.",
+      },
+    ],
+    ["grep no matches", { input: 'grep -rn "needle" src/', exitCode: 1, output: "" }],
+    ["egrep no matches", { input: 'egrep "a|b" file.txt', exitCode: 1, output: "" }],
+    ["fgrep no matches", { input: 'fgrep "literal" file.txt', exitCode: 1, output: "" }],
+    ["git grep no matches", { input: 'git -C /repo grep -n "needle"', exitCode: 1, output: "" }],
+    [
+      "pipeline ending in grep",
+      {
+        input: "git ls-tree -r --name-only origin/main | grep -E 'foo|bar'",
+        exitCode: 1,
+        output: "",
+      },
+    ],
+    ["cd followed by rg", { input: 'cd /repo && rg -n "needle" src/', exitCode: 1, output: "" }],
+    ["shell-wrapped rg", { input: `/bin/bash -lc 'rg -n "needle" src/'`, exitCode: 1, output: "" }],
+    [
+      "wire-projected rg with no outputIndicatesFailure",
+      { input: 'rg -n "needle" src/', exitCode: 1 },
+    ],
+  ])("treats clean search no-match exit 1 as non-failure: %s", (_name, command) => {
+    expect(commandIndicatesFailure(command)).toBe(false);
+  });
+
+  it.each([
+    ["non-search command exit 1", { input: "vp test run", exitCode: 1, output: "FAIL" }],
+    [
+      "rg exit 2 error",
+      {
+        input: 'rg "needle" /missing',
+        exitCode: 2,
+        output: "rg: /missing: No such file or directory",
+      },
+    ],
+    [
+      "rg exit 1 with stderr error",
+      { input: 'rg "[bad" src/', exitCode: 1, output: "rg: regex parse error" },
+    ],
+    [
+      "rg exit 1 with wire outputIndicatesFailure",
+      { input: 'rg "needle" src/', exitCode: 1, outputIndicatesFailure: true },
+    ],
+    [
+      "cd failure before rg",
+      {
+        input: 'cd /missing && rg "needle" src/',
+        exitCode: 1,
+        output: "zsh: cd: no such file or directory: /missing",
+      },
+    ],
+    [
+      "search followed by non-search command",
+      { input: 'rg "needle" src/ && vp test run', exitCode: 1, output: "" },
+    ],
+    [
+      "arbitrary command && search",
+      { input: 'test -f missing && rg "needle" src/', exitCode: 1, output: "" },
+    ],
+    [
+      "multi-statement script ending in rg",
+      { input: 'false; rg "needle" src/', exitCode: 1, output: "" },
+    ],
+  ])("still treats real failures as failed: %s", (_name, command) => {
+    expect(commandIndicatesFailure(command)).toBe(true);
+  });
+
+  it("trusts exit code 0 over failure text", () => {
+    expect(
+      commandIndicatesFailure({
+        input: 'rg "ENOENT" logs/',
+        exitCode: 0,
+        output: "logs/app.log:1: ENOENT: no such file",
+        outputIndicatesFailure: true,
+      }),
+    ).toBe(false);
   });
 });
 

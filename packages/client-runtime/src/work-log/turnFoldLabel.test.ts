@@ -75,6 +75,90 @@ describe("tallyTurnFoldWork", () => {
       ]).commandMs,
     ).toBe(90_000);
   });
+
+  it("does not count benign rg no-match exit 1 or search queries as failed tools", () => {
+    const rgNoMatch = entry({
+      id: "rg",
+      itemType: "command_execution",
+      toolLifecycleStatus: "completed",
+      structuredPayload: {
+        id: TurnItemId.make("rg"),
+        threadId: ThreadId.make("thread"),
+        runId: null,
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 1,
+        status: "completed",
+        title: null,
+        startedAt: null,
+        completedAt: null,
+        updatedAt: DateTime.makeUnsafe("2026-01-01T00:00:00Z"),
+        type: "command_execution",
+        input: 'rg -n "missing" src/',
+        exitCode: 1,
+        output: "Command exited with code 1.\n\nNo output from the command.",
+      },
+    });
+    const searchQuery = entry({
+      id: "search",
+      itemType: "file_search",
+      toolLifecycleStatus: "completed",
+      detail: "ENOENT",
+      structuredPayload: {
+        id: TurnItemId.make("search"),
+        threadId: ThreadId.make("thread"),
+        runId: null,
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 2,
+        status: "completed",
+        title: null,
+        startedAt: null,
+        completedAt: null,
+        updatedAt: DateTime.makeUnsafe("2026-01-01T00:00:00Z"),
+        type: "file_search",
+        pattern: "ENOENT",
+      },
+    });
+    const realFailure = entry({
+      id: "real-fail",
+      itemType: "command_execution",
+      toolLifecycleStatus: "completed",
+      structuredPayload: {
+        id: TurnItemId.make("real-fail"),
+        threadId: ThreadId.make("thread"),
+        runId: null,
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 3,
+        status: "completed",
+        title: null,
+        startedAt: null,
+        completedAt: null,
+        updatedAt: DateTime.makeUnsafe("2026-01-01T00:00:00Z"),
+        type: "command_execution",
+        input: "vp test run",
+        exitCode: 1,
+        output: "FAIL src/a.test.ts",
+      },
+    });
+    expect(tallyTurnFoldWork([rgNoMatch, searchQuery])).toEqual({
+      tools: 2,
+      files: 0,
+      failed: 0,
+      commandMs: 0,
+    });
+    expect(tallyTurnFoldWork([rgNoMatch, searchQuery, realFailure]).failed).toBe(1);
+  });
 });
 
 describe("turnFoldLabel", () => {

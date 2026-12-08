@@ -79,6 +79,37 @@ describe("commandReceipt", () => {
     ).toBe("succeeded");
   });
 
+  it("treats a clean rg/grep no-match exit 1 as succeeded, but fails on exit 2 or error output", () => {
+    expect(
+      commandReceipt(
+        commandItem({
+          input: 'rg -n "missing" src/',
+          exitCode: 1,
+          output: "Command exited with code 1.\n\nNo output from the command.",
+        }),
+      )?.status,
+    ).toBe("succeeded");
+    expect(
+      commandReceipt(
+        commandItem({
+          input: 'rg -n "missing" /nope',
+          exitCode: 2,
+          output: "rg: /nope: No such file or directory",
+        }),
+      )?.status,
+    ).toBe("failed");
+    expect(
+      commandReceipt(
+        commandItem({
+          input: 'rg -n "[bad" src/',
+          exitCode: 1,
+          outputOmitted: true,
+          outputIndicatesFailure: true,
+        }),
+      )?.status,
+    ).toBe("failed");
+  });
+
   it.each([
     ["the wire's line count", { outputOmitted: true, outputLineCount: 3 }, 3],
     ["the fetched output", { output: "a\nb\n" }, 2],

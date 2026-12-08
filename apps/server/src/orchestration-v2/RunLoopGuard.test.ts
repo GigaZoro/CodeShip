@@ -39,7 +39,7 @@ function makeCommandItem(input: {
   readonly output?: string;
   readonly exitCode?: number;
   readonly outputIndicatesFailure?: boolean;
-}): ProviderAdapter.ProviderAdapterV2Event {
+}): Extract<ProviderAdapter.ProviderAdapterV2Event, { readonly type: "turn_item.updated" }> {
   return {
     type: "turn_item.updated",
     driver,
@@ -703,5 +703,23 @@ describe("RunLoopGuard", () => {
       );
     }
     assert.strictEqual(state.consecutiveErrorCount, 1);
+  });
+
+  it("does not extract an error signature for clean rg/grep no-match exit 1", () => {
+    const cleanSearch = makeCommandItem({
+      id: "rg-no-match",
+      command: 'rg -n "missing" src/',
+      exitCode: 1,
+      output: "Command exited with code 1.\n\nNo output from the command.",
+    });
+    assert.isUndefined(extractToolItemErrorSignature(cleanSearch.turnItem));
+
+    const brokenSearch = makeCommandItem({
+      id: "rg-error",
+      command: 'rg -n "[bad" src/',
+      exitCode: 1,
+      output: "rg: regex parse error",
+    });
+    assert.isDefined(extractToolItemErrorSignature(brokenSearch.turnItem));
   });
 });

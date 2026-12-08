@@ -17,7 +17,7 @@ import {
   type RunLoopRoleLimit,
 } from "@t3tools/contracts/runLoopGuard";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
-import { compactDynamicToolOutput, toolOutputIndicatesFailure } from "@t3tools/shared/toolOutput";
+import { commandIndicatesFailure, compactDynamicToolOutput } from "@t3tools/shared/toolOutput";
 import * as Predicate from "effect/Predicate";
 
 export type RunLoopAbortReasonCode =
@@ -233,13 +233,7 @@ export function extractToolItemErrorSignature(item: OrchestrationV2TurnItem): st
   switch (item.type) {
     case "command_execution": {
       const outputHead = item.output?.slice(0, MAX_OUTPUT_SCAN_CHARS);
-      const failed =
-        item.status === "failed" ||
-        item.outputIndicatesFailure === true ||
-        (item.exitCode !== undefined && item.exitCode !== 0) ||
-        (item.exitCode === undefined &&
-          outputHead !== undefined &&
-          toolOutputIndicatesFailure(outputHead));
+      const failed = item.status === "failed" || commandIndicatesFailure(item);
       if (!failed) return undefined;
       const prefix =
         item.exitCode !== undefined && item.exitCode !== 0

@@ -345,9 +345,42 @@ function t3ToolResultFailed(toolName: string | null | undefined, output: unknown
 
 /** Whether the item's own result marks its tool failed: a command's exit code or a T3 tool's error. */
 export function turnItemResultIndicatesFailure(item: OrchestrationV2TurnItem): boolean | undefined {
-  if (item.type === "dynamic_tool")
-    return t3ToolResultFailed(item.toolName, item.output) || undefined;
-  return item.type === "command_execution" ? commandResultIndicatesFailure(item) : undefined;
+  switch (item.type) {
+    case "dynamic_tool":
+      return t3ToolResultFailed(item.toolName, item.output) || undefined;
+    case "command_execution":
+      return commandResultIndicatesFailure(item);
+    case "file_search":
+    case "web_search":
+    case "approval_request":
+    case "user_input_request":
+    case "secret_request":
+    case "link_request":
+    case "feedback_request":
+    case "file_change":
+    case "subagent":
+    case "reasoning":
+    case "proposed_plan":
+    case "todo_list":
+    case "checkpoint":
+    case "run_interrupt_request":
+    case "run_interrupt_result":
+    case "error":
+    case "compaction":
+    case "handoff":
+    case "fork":
+    case "thread_created":
+    case "system_notice":
+    case "notification":
+    case "user_message":
+    case "assistant_message":
+      // Status/tone failure was already checked; never scan query/prompt/body detail as tool error text.
+      return false;
+    default: {
+      const unhandled: never = item;
+      return unhandled;
+    }
+  }
 }
 
 function workEntryIndicatesToolFailureFromOutput(

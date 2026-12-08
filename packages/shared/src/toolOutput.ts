@@ -340,13 +340,174 @@ export function toolOutputIndicatesFailure(text: string): boolean {
   );
 }
 
+const SEARCH_COMMANDS = new Set(["rg", "grep", "egrep", "fgrep"]);
+const SHELL_WRAPPER_RE = /^(?:\/[^\s'"]+\/)?(?:ba|z|da)?sh\s+-[a-zA-Z]*c\s+([\s\S]+)$/;
+const SEARCH_ERROR_OUTPUT_RE =
+  /^\s*(?:rg|grep|egrep|fgrep|git|fatal|error|zsh|bash|sh):|\b(?:invalid regex|regex parse error|permission denied|unrecognized option|unknown flag|unexpected argument)\b/im;
+const HARNESS_EXIT_HEADER_RE =
+  /^(?:command\s+exited\s+with\s+(?:exit\s+)?code\s+\d+\.?|exited\s+with\s+exit\s+code\s+\d+\.?|no\s+output\s+from\s+the\s+command\.?|command\s+output:)\s*$/gim;
+const GIT_GLOBAL_VALUE_FLAGS = new Set([
+  "-C",
+  "-c",
+  "--git-dir",
+  "--work-tree",
+  "--namespace",
+  "--super-prefix",
+  "--config-env",
+]);
+
+function unwrapShellCommand(raw: string): string {
+  const trimmed = raw.trim();
+  const match = SHELL_WRAPPER_RE.exec(trimmed);
+  if (!match?.[1]) return trimmed;
+  const arg = match[1].trim();
+  if (arg.length >= 2 && arg.startsWith("'") && arg.endsWith("'")) {
+    return arg.slice(1, -1).replaceAll("'\\''", "'").trim();
+  }
+  if (arg.length >= 2 && arg.startsWith('"') && arg.endsWith('"')) {
+    return arg
+      .slice(1, -1)
+      .replace(/\\(["\\$`])/g, "$1")
+      .trim();
+  }
+  return trimmed;
+}
+
+/** Tokenize a shell line while tracking whether unquoted compound operators appear. */
+function splitShellStageForSearchNoMatch(raw: string): ReadonlyArray<string> | null {
+  const input = unwrapShellCommand(raw);
+  if (input.length === 0) return null;
+
+  const stages: string[][] = [[]];
+  let current = "";
+  let quote: "'" | '"' | null = null;
+  let sawAnd = false;
+  let inToken = false;
+
+  const pushToken = () => {
+    if (!inToken) return;
+    stages.at(-1)!.push(current);
+    current = "";
+    inToken = false;
+  };
+
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i]!;
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      else current += ch;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\\" && i + 1 < input.length) {
+        current += input[++i]!;
+      } else if (ch === '"') {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === "\\" && i + 1 < input.length) {
+      inToken = true;
+      current += input[++i]!;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      inToken = true;
+      quote = ch;
+      continue;
+    }
+    if (ch === ";" || ch === "\n" || ch === "\r") return null;
+    if (ch === "|" && input[i + 1] === "|") return null;
+    if (ch === "&" && input[i + 1] === "&") {
+      pushToken();
+      // Only allow a single leading `cd <dir> && <search>` prefix; arbitrary `a && rg` may fail in `a`.
+      if (sawAnd || stages.length !== 1 || stages[0]![0] !== "cd") return null;
+      sawAnd = true;
+      stages[0] = [];
+      i++;
+      continue;
+    }
+    if (ch === "|") {
+      pushToken();
+      if (stages.at(-1)!.length === 0) return null;
+      stages.push([]);
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      pushToken();
+      continue;
+    }
+    inToken = true;
+    current += ch;
+  }
+  if (quote !== null) return null;
+  pushToken();
+  const lastStage = stages.at(-1);
+  return lastStage && lastStage.length > 0 ? lastStage : null;
+}
+
+function isSearchNoMatchCommand(input: string | undefined): boolean {
+  if (!input) return false;
+  const tokens = splitShellStageForSearchNoMatch(input);
+  if (!tokens) return false;
+
+  let index = 0;
+  while (index < tokens.length) {
+    const token = tokens[index]!;
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(token)) {
+      index++;
+      continue;
+    }
+    if (token === "env" || token === "command" || token === "nice") {
+      index++;
+      continue;
+    }
+    break;
+  }
+
+  const executable = tokens[index]?.split("/").at(-1);
+  if (!executable) return false;
+  if (SEARCH_COMMANDS.has(executable)) return true;
+  if (executable !== "git") return false;
+
+  for (let i = index + 1; i < tokens.length; i++) {
+    const token = tokens[i]!;
+    if (token === "--") return false;
+    if (GIT_GLOBAL_VALUE_FLAGS.has(token)) {
+      i++;
+      continue;
+    }
+    if (token.startsWith("-")) continue;
+    return token === "grep";
+  }
+  return false;
+}
+
+function searchOutputIndicatesError(output: string | undefined): boolean {
+  if (!output) return false;
+  const body = output.slice(0, 32_768).replace(HARNESS_EXIT_HEADER_RE, "").trim();
+  if (body.length === 0) return false;
+  return toolOutputIndicatesFailure(body) || SEARCH_ERROR_OUTPUT_RE.test(body);
+}
+
 /** Whether a command failed. A reported exit code outranks text in its output. */
 export function commandIndicatesFailure(command: {
+  readonly input?: string | undefined;
   readonly exitCode?: number | undefined;
   readonly outputIndicatesFailure?: boolean | undefined;
+  readonly failureSummary?: string | undefined;
   readonly output?: string | undefined;
 }): boolean {
-  if (command.exitCode !== undefined) return command.exitCode !== 0;
+  if (command.exitCode !== undefined) {
+    if (command.exitCode === 0) return false;
+    if (command.exitCode === 1 && isSearchNoMatchCommand(command.input)) {
+      if (command.output !== undefined) return searchOutputIndicatesError(command.output);
+      return command.outputIndicatesFailure === true || command.failureSummary !== undefined;
+    }
+    return true;
+  }
   return (
     command.outputIndicatesFailure === true ||
     (command.output !== undefined && toolOutputIndicatesFailure(command.output.slice(0, 32_768)))

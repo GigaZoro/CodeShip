@@ -1,7 +1,11 @@
 import type { OrchestrationV2TurnItem } from "@t3tools/contracts";
 import { t, tn } from "@t3tools/shared/i18n";
 import { formatDuration } from "@t3tools/shared/orchestrationTiming";
-import { countOutputLines, toolOutputIndicatesFailure } from "@t3tools/shared/toolOutput";
+import {
+  commandIndicatesFailure,
+  countOutputLines,
+  toolOutputIndicatesFailure,
+} from "@t3tools/shared/toolOutput";
 import * as DateTime from "effect/DateTime";
 
 type CommandItem = Extract<OrchestrationV2TurnItem, { type: "command_execution" }>;
@@ -21,7 +25,7 @@ const FAILURE_SCAN_BYTES = 32_768;
 /** Whether a command's own result marks it failed; undefined when nothing it reported says so. */
 export function commandResultIndicatesFailure(item: CommandItem): boolean | undefined {
   // An exit code settles the result; without one, the output text can still show a failure.
-  if (item.exitCode !== undefined) return item.exitCode !== 0;
+  if (item.exitCode !== undefined) return commandIndicatesFailure(item);
   if (
     item.outputIndicatesFailure ||
     (item.output && toolOutputIndicatesFailure(item.output.slice(0, FAILURE_SCAN_BYTES)))

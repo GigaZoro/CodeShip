@@ -112,6 +112,66 @@ describe("workEntryIndicatesToolFailure", () => {
     expect(workEntryIndicatesToolFailure(entry)).toBe(true);
     expect(workEntryDisplayIndicatesToolFailure({ ...entry, detail: "File not found" })).toBe(true);
   });
+
+  it("does not misread search queries or approval prompts as tool failures", () => {
+    const fileSearch: WorkLogPresentationEntry = {
+      ...base,
+      label: "Searched files",
+      tone: "tool",
+      itemType: "file_search",
+      toolLifecycleStatus: "completed",
+      detail: "ENOENT|file not found",
+      structuredPayload: {
+        id: TurnItemId.make("search-1"),
+        threadId: ThreadId.make("thread"),
+        runId: null,
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 1,
+        status: "completed",
+        title: null,
+        startedAt: null,
+        completedAt: null,
+        updatedAt: DateTime.makeUnsafe("2026-09-08T00:00:00.000Z"),
+        type: "file_search",
+        pattern: "ENOENT|file not found",
+      },
+    };
+    const webSearch: WorkLogPresentationEntry = {
+      ...base,
+      label: "Searched the web",
+      tone: "tool",
+      itemType: "web_search",
+      toolLifecycleStatus: "completed",
+      detail: "exit code 1 command not found",
+      structuredPayload: {
+        id: TurnItemId.make("search-2"),
+        threadId: ThreadId.make("thread"),
+        runId: null,
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 2,
+        status: "completed",
+        title: null,
+        startedAt: null,
+        completedAt: null,
+        updatedAt: DateTime.makeUnsafe("2026-09-08T00:00:00.000Z"),
+        type: "web_search",
+        patterns: ["exit code 1 command not found"],
+      },
+    };
+    expect(workEntryDisplayIndicatesToolFailure(fileSearch)).toBe(false);
+    expect(workEntryDisplayIndicatesToolFailure(webSearch)).toBe(false);
+    expect(
+      workEntryDisplayIndicatesToolFailure({ ...fileSearch, toolLifecycleStatus: "failed" }),
+    ).toBe(true);
+  });
 });
 
 describe("workEntryFailureSummary", () => {

@@ -433,6 +433,32 @@ describe("orchestration V2 wire projection", () => {
     expect(projected).not.toHaveProperty("failureSummary");
   });
 
+  it("does not flag clean rg/grep no-match exit 1 as failed, while preserving error output", () => {
+    const clean = projectTurnItemForWire({
+      ...base,
+      type: "command_execution" as const,
+      input: 'rg -n "missing" src/',
+      output: "Command exited with code 1.\n\nNo output from the command.",
+      exitCode: 1,
+    });
+    expect(clean).not.toHaveProperty("outputIndicatesFailure");
+    expect(clean).not.toHaveProperty("failureSummary");
+    expect(projectTurnItemForWire(clean)).toEqual(clean);
+
+    const broken = projectTurnItemForWire({
+      ...base,
+      type: "command_execution" as const,
+      input: 'rg -n "[bad" src/',
+      output: "rg: regex parse error: unclosed character class\n",
+      exitCode: 1,
+    });
+    expect(broken).toMatchObject({
+      outputIndicatesFailure: true,
+      failureSummary: "rg: regex parse error: unclosed character class",
+    });
+    expect(projectTurnItemForWire(broken)).toEqual(broken);
+  });
+
   it("drops a stale failure summary from a tool call that succeeded", () => {
     const projected = projectTurnItemForWire({
       ...base,
