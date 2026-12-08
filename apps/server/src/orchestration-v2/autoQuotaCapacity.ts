@@ -11,7 +11,12 @@ import {
   usageWindowCapacity,
 } from "@t3tools/provider-core/server/usageLimits";
 import * as Schema from "effect/Schema";
-import { usageWindowAppliesToModel, usageWindowScope } from "@t3tools/shared/usageLimits";
+import {
+  refusalScopeCoversModel,
+  shouldUseClaudeApiCredits,
+  usageWindowAppliesToModel,
+  usageWindowScope,
+} from "@t3tools/shared/usageLimits";
 import { automaticAccountEligibility, type AccountRoutingContext } from "./AccountRouting.ts";
 
 export type AutoQuotaRecovery =
@@ -203,45 +208,94 @@ export function autoQuotaCapacities(
           model: selection.model,
         });
         if (admission.kind !== "eligible" && admission.kind !== "usage_limited") continue;
+        const planRefused = (context.recordedLimits.get(observed.instanceId) ?? []).some(
+          (refusal) =>
+            refusal.apiCredit !== true &&
+            (refusal.modelScope === undefined ||
+              refusalScopeCoversModel(observed, refusal.modelScope, admission.model)),
+        );
+        const usingIncludedApiCredits =
+          observed.payPerUse !== undefined &&
+          shouldUseClaudeApiCredits(observed, input.nowMs, admission.model, planRefused);
         const limits = observed.usageLimits;
-        const windows =
-          !limits || limits.unavailable?.reason === "unsupported"
-            ? []
-            : limits.windows
-                .filter((window) => usageWindowAppliesToModel(provider, window, admission.model))
-                .map((window) => {
-                  const scope = usageWindowScope(provider.driver, window);
-                  const membership = typeof scope === "object" ? [...scope.models].sort() : scope;
-                  const definitionKey =
-                    key === null
-                      ? null
-                      : usageAccountKey(
-                          JSON.stringify([
-                            provider.driver,
-                            key,
-                            limits.plan ?? null,
-                            window.id,
-                            window.kind,
-                            membership,
-                            window.model ?? null,
-                            window.windowDurationMins ?? null,
-                          ]),
-                        )!;
-                  return {
-                    ...usageWindowCapacity(limits, window, input.nowMs),
-                    ...(window.windowDurationMins === undefined
-                      ? {}
-                      : { windowDurationMins: window.windowDurationMins }),
-                    scope,
-                    definitionKey,
-                  };
-                });
-        const fresh = windows.filter((window) => window.evidence === "measured").length;
-        const inventory = !fresh
-          ? "unknown"
-          : fresh === windows.length && usageObservationFresh(fullReadAt(limits), input.nowMs)
-            ? "measured"
-            : "partial";
+        let windows: AutoQuotaRoute["windows"];
+        let inventory: AutoQuotaRoute["inventory"];
+        if (usingIncludedApiCredits && observed.payPerUse !== undefined) {
+          const credit = observed.payPerUse;
+          const remainingPercent =
+            credit.estimatedRemainingUsd !== null && credit.grantUsd > 0
+              ? Math.max(0, Math.min(100, (credit.estimatedRemainingUsd / credit.grantUsd) * 100))
+              : null;
+          const cycleEndMs = Date.parse(credit.cycleEnd);
+          const cycleStartMs = Date.parse(credit.cycleStart);
+          const windowDurationMins =
+            Number.isFinite(cycleEndMs) &&
+            Number.isFinite(cycleStartMs) &&
+            cycleEndMs > cycleStartMs
+              ? Math.round((cycleEndMs - cycleStartMs) / 60_000)
+              : undefined;
+          const definitionKey =
+            key === null
+              ? null
+              : usageAccountKey(
+                  JSON.stringify([provider.driver, key, "api_credit", credit.cycleEnd]),
+                )!;
+          windows = [
+            {
+              id: "api_credit",
+              evidence: remainingPercent !== null ? "measured" : "unknown",
+              remainingPercent,
+              timeToResetMs: Number.isFinite(cycleEndMs)
+                ? Math.max(0, cycleEndMs - input.nowMs)
+                : null,
+              resetsAt: credit.cycleEnd,
+              observedAt: credit.checkedAt,
+              ...(windowDurationMins === undefined ? {} : { windowDurationMins }),
+              scope: "account",
+              definitionKey,
+            },
+          ];
+          inventory = remainingPercent !== null ? "measured" : "unknown";
+        } else {
+          windows =
+            !limits || limits.unavailable?.reason === "unsupported"
+              ? []
+              : limits.windows
+                  .filter((window) => usageWindowAppliesToModel(provider, window, admission.model))
+                  .map((window) => {
+                    const scope = usageWindowScope(provider.driver, window);
+                    const membership = typeof scope === "object" ? [...scope.models].sort() : scope;
+                    const definitionKey =
+                      key === null
+                        ? null
+                        : usageAccountKey(
+                            JSON.stringify([
+                              provider.driver,
+                              key,
+                              limits.plan ?? null,
+                              window.id,
+                              window.kind,
+                              membership,
+                              window.model ?? null,
+                              window.windowDurationMins ?? null,
+                            ]),
+                          )!;
+                    return {
+                      ...usageWindowCapacity(limits, window, input.nowMs),
+                      ...(window.windowDurationMins === undefined
+                        ? {}
+                        : { windowDurationMins: window.windowDurationMins }),
+                      scope,
+                      definitionKey,
+                    };
+                  });
+          const fresh = windows.filter((window) => window.evidence === "measured").length;
+          inventory = !fresh
+            ? "unknown"
+            : fresh === windows.length && usageObservationFresh(fullReadAt(limits), input.nowMs)
+              ? "measured"
+              : "partial";
+        }
         routes.push({
           selection: { ...selection, model: admission.model },
           onCredits: admission.onCredits,

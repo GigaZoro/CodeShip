@@ -1,9 +1,14 @@
 import type { ServerProviderApiCredit } from "@t3tools/contracts/provider";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import type { ClaudeSettings } from "@t3tools/contracts/settings";
+import { settingsSecretLiteral } from "@t3tools/contracts/settingsSecretValue";
+import { refusalScopeCoversModel, shouldUseClaudeApiCredits } from "@t3tools/shared/usageLimits";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
 import * as Semaphore from "effect/Semaphore";
 import * as Schema from "effect/Schema";
@@ -51,7 +56,7 @@ const API_CREDIT_GRANT_SAFETY_MARGIN = 0.1;
 export const API_CREDIT_GRANT_USED_REASON = `Grant used: stopped by CodeShip. Estimated spend this cycle reached the grant less a ${API_CREDIT_GRANT_SAFETY_MARGIN * 100}% safety margin, or could not be fully priced. It resumes next cycle.`;
 
 export const API_CREDIT_CHARGE_REASON =
-  "Anthropic reported a payment or charge for this account, so CodeShip disabled it. Turn off automatic reload in Anthropic Console billing, enable the account again, then use Check API credit.";
+  "Anthropic reported a payment or charge for this account's API credits, so CodeShip turned off Use included API credits. Turn off automatic reload in Anthropic Console billing, turn Use included API credits back on, then use Check API credit.";
 
 function grantCapUsd(grantUsd: number): number {
   return grantUsd * (1 - API_CREDIT_GRANT_SAFETY_MARGIN);
@@ -223,11 +228,31 @@ export const make = Effect.gen(function* () {
     config: ApiCreditConfiguration,
   ) {
     yield* snapshot(instanceId);
-    const rows =
+    let rows =
       yield* sql<BalanceRow>`SELECT * FROM api_credit_balances WHERE instance_id = ${instanceId}`.pipe(
         Effect.orDie,
       );
-    const row = rows[0];
+    let row = rows[0];
+    if (row === undefined && config.linkedPlanInstanceId === instanceId) {
+      const legacyRows =
+        yield* sql<BalanceRow>`SELECT * FROM api_credit_balances WHERE linked_plan_instance_id = ${instanceId} AND instance_id != ${instanceId} ORDER BY checked_at DESC`.pipe(
+          Effect.orDie,
+        );
+      const legacy = legacyRows[0];
+      if (legacy !== undefined) {
+        yield* sql`UPDATE api_credit_balances SET instance_id = ${instanceId}
+          WHERE instance_id = ${legacy.instance_id}`.pipe(Effect.orDie);
+        yield* sql`DELETE FROM api_credit_balances
+          WHERE linked_plan_instance_id = ${instanceId} AND instance_id != ${instanceId}`.pipe(
+          Effect.orDie,
+        );
+        rows =
+          yield* sql<BalanceRow>`SELECT * FROM api_credit_balances WHERE instance_id = ${instanceId}`.pipe(
+            Effect.orDie,
+          );
+        row = rows[0];
+      }
+    }
     if (
       row?.linked_plan_instance_id === config.linkedPlanInstanceId &&
       row.grant_usd === config.grantUsd &&
@@ -339,14 +364,33 @@ export const make = Effect.gen(function* () {
     yield* settings
       .updateProviderInstance((current) => {
         const instance = current.providerInstances[instanceId];
-        return instance === undefined || instance.enabled === false
+        if (instance === undefined) return undefined;
+        const config =
+          instance.config !== null &&
+          typeof instance.config === "object" &&
+          !Array.isArray(instance.config)
+            ? (instance.config as Record<string, unknown>)
+            : {};
+        if (config.billingKind === "payPerUse") {
+          return instance.enabled === false
+            ? undefined
+            : { operation: "upsert", instanceId, instance: { ...instance, enabled: false } };
+        }
+        return config.apiCreditsEnabled === false
           ? undefined
-          : { operation: "upsert", instanceId, instance: { ...instance, enabled: false } };
+          : {
+              operation: "upsert",
+              instanceId,
+              instance: {
+                ...instance,
+                config: { ...config, apiCreditsEnabled: false },
+              },
+            };
       })
       .pipe(
         Effect.catchCause((cause) =>
           // The balance below still stops routing; only the settings switch failed.
-          Effect.logError("Could not disable a Claude API account Anthropic reported charging", {
+          Effect.logError("Could not disable Claude API credits Anthropic reported charging", {
             instanceId,
             cause,
           }),
@@ -407,3 +451,66 @@ export const make = Effect.gen(function* () {
   });
 });
 export const layer = Layer.effect(ApiCreditBalance, make);
+
+export interface ResolveClaudeUseApiCreditsInput {
+  readonly instanceId: ProviderInstanceId;
+  readonly settings: Pick<
+    ClaudeSettings,
+    "billingKind" | "apiCreditsEnabled" | "apiKey" | "apiCreditGrantUsd" | "apiCreditCycleEnd"
+  >;
+  readonly model: string | null;
+  readonly apiCreditBalance: Option.Option<ApiCreditBalance["Service"]>;
+  readonly getProviderSnapshot?: Effect.Effect<ServerProvider>;
+  readonly readRefusals?: (
+    now: DateTime.Utc,
+  ) => Effect.Effect<ReadonlyArray<{ readonly apiCredit?: true; readonly modelScope?: string }>>;
+}
+
+/**
+ * Decides whether a Claude run on `instanceId` should authenticate with its included API credits
+ * key instead of its subscription OAuth login.
+ */
+export const resolveClaudeUseApiCredits = Effect.fn("ApiCreditBalance.resolveUseApiCredits")(
+  function* (input: ResolveClaudeUseApiCreditsInput): Effect.fn.Return<boolean> {
+    if (input.settings.billingKind === "payPerUse") return true;
+    if (!input.settings.apiCreditsEnabled) return false;
+    if (
+      !settingsSecretLiteral(input.settings.apiKey).trim() ||
+      !(input.settings.apiCreditGrantUsd > 0) ||
+      !/^\d{4}-\d{2}-\d{2}T/.test(input.settings.apiCreditCycleEnd) ||
+      !Number.isFinite(Date.parse(input.settings.apiCreditCycleEnd))
+    ) {
+      return false;
+    }
+    if (Option.isNone(input.apiCreditBalance)) return false;
+    const now = yield* DateTime.now;
+    const nowMs = DateTime.toEpochMillis(now);
+    let credit = yield* input.apiCreditBalance.value.snapshot(input.instanceId);
+    if (credit === undefined) {
+      yield* input.apiCreditBalance.value.configure(input.instanceId, {
+        linkedPlanInstanceId: input.instanceId,
+        grantUsd: input.settings.apiCreditGrantUsd,
+        cycleEnd: input.settings.apiCreditCycleEnd,
+      });
+      credit = yield* input.apiCreditBalance.value.snapshot(input.instanceId);
+    }
+    if (!credit || credit.balanceState !== "available" || !(Date.parse(credit.cycleEnd) > nowMs)) {
+      return false;
+    }
+    if (input.getProviderSnapshot === undefined) return false;
+    const provider = yield* input.getProviderSnapshot;
+    const refusals = input.readRefusals ? yield* input.readRefusals(now) : [];
+    const planRefused = refusals.some(
+      (refusal) =>
+        refusal.apiCredit !== true &&
+        (refusal.modelScope === undefined ||
+          refusalScopeCoversModel(provider, refusal.modelScope, input.model)),
+    );
+    return shouldUseClaudeApiCredits(
+      { ...provider, payPerUse: { ...credit, enabled: true } },
+      nowMs,
+      input.model,
+      planRefused,
+    );
+  },
+);

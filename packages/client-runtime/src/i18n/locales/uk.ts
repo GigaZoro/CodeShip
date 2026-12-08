@@ -3172,6 +3172,7 @@ const catalog: MessageCatalog = {
   "API credit exhausted": "Кредити API вичерпано",
   "API credit spent; waits for the next billing cycle or a successful credit check":
     "Кредити API вичерпано; очікування наступного платіжного циклу або успішної перевірки кредитів",
+  "API credits": "Кредити API",
   "API estimate": "Оцінка за API",
   "API estimate excludes {percent} unpriced records.":
     "Оцінка за API не враховує записи без ціни ({percent}).",
@@ -5047,8 +5048,7 @@ const catalog: MessageCatalog = {
   "Configure relay (admin)": "Налаштувати ретранслятор (адміністратор)",
   "Configure the capture shortcut in your Niri config, not in T3.CodeShip.":
     "Налаштуйте скорочення захоплення в конфігурації Niri, а не в T3.CodeShip.",
-  "Configure this account's API key, linked plan, and monthly credit grant in Providers & models on web or desktop.":
-    "Налаштуйте ключ API, прив’язаний план і щомісячні кредити цього облікового запису в розділі Провайдери й моделі у вебверсії або настільному застосунку.",
+  "Configure these accounts: {accounts}.": "Налаштуйте ці облікові записи: {accounts}.",
   "Configure, install, sign in to, and update providers and usage sources.":
     "Налаштування, встановлення, вхід і оновлення провайдерів та джерел використання.",
   Configured: "Налаштовано",
@@ -6399,8 +6399,8 @@ const catalog: MessageCatalog = {
   "Create a task to start a new coding session.":
     "Створіть завдання, щоб почати новий сеанс кодування.",
   "Create a token": "Створити токен",
-  "Create an API key in that organization. In Settings → Providers & models, add a Claude account with Billing set to Pay per use, save the API key, and link this plan.":
-    "Створіть ключ API в цій організації. У Налаштування → Провайдери й моделі додайте обліковий запис Claude з оплатою за використання, збережіть ключ API та прив’яжіть цей план.",
+  "Create an API key in that organization. In Settings → Providers & models, open the Claude account, save the API credits key, and enter the monthly grant and cycle end shown in Billing. Included API credits are enabled by default.":
+    "Створіть ключ API у цій організації. У Налаштування → Провайдери й моделі відкрийте обліковий запис Claude, збережіть ключ кредитів API та вкажіть щомісячний грант і кінець циклу з розділу Billing. Включені кредити API увімкнено за замовчуванням.",
   "Create and checkout a ref before pushing or opening a {kind}.":
     "Створіть посилання та перейдіть на нього, перш ніж надсилати або відкривати {kind}.",
   "Create command": "Команда створення",
@@ -7525,8 +7525,6 @@ const catalog: MessageCatalog = {
   "Enter the full owner/repository name.": "Введіть повну назву у форматі власник/репозиторій.",
   "Enter the gateway's origin, such as https://gateway.example.ts.net:4700.":
     "Введіть origin шлюзу, наприклад https://gateway.example.ts.net:4700.",
-  "Enter the grant amount and cycle end shown in Billing. Set Linked plan account to {instanceId}.":
-    "Введіть суму кредитів і кінець циклу з розділу оплати. У полі прив’язаного облікового запису плану вкажіть {instanceId}.",
   "Enter the password or verification code required by {target}. T3.CodeShip passes your response to the local SSH process and keeps it in memory to reuse for this host. T3.CodeShip does not write it to disk.":
     "Введіть пароль або код підтвердження, який вимагає {target}. T3.CodeShip передає вашу відповідь локальному процесу SSH і зберігає її в пам’яті для повторного використання з цим хостом. T3.CodeShip не записує її на диск.",
   "Enter the path of the checkout to run in.":
@@ -9022,6 +9020,9 @@ const catalog: MessageCatalog = {
   "Include text and controls when the app makes them available.":
     "Включати текст і елементи керування, коли застосунок їх надає.",
   "Include the conversation": "Додати чат",
+  "Included API credits": "Включені кредити API",
+  "Included API credits are turned off for this account.":
+    "Включені кредити API вимкнено для цього облікового запису.",
   "Included with T3.CodeShip. No download needed.":
     "Входить до складу T3.CodeShip. Завантаження не потрібне.",
   "Includes a 1.2 MB silence detector.": "Містить детектор тиші на 1,2 МБ.",
@@ -10618,6 +10619,8 @@ const catalog: MessageCatalog = {
   "Move long or scheduled work to another account or a cheaper model.":
     "Перенесіть тривалу або планову роботу на інший обліковий запис чи дешевшу модель.",
   "Move task": "Перенести завдання",
+  "Move this account's API credits key, monthly grant, and cycle end into its Claude subscription account in Providers & models on web or desktop.":
+    "Перенесіть ключ кредитів API, щомісячний грант і кінець циклу цього облікового запису до його облікового запису підписки Claude у розділі Провайдери й моделі у вебверсії або на комп’ютері.",
   "Move this command to the front of the queue": "Перемістити команду на початок черги",
   "Move this command to the front of the queue ({shortcut})":
     "Перемістити команду на початок черги ({shortcut})",
@@ -12204,6 +12207,7 @@ const catalog: MessageCatalog = {
   "Pause recording": "Призупинити запис",
   "Pause when host is locked": "Призупиняти, коли хост заблоковано",
   Paused: "Призупинено",
+  "Paused · {grant} grant": "Призупинено · грант {grant}",
   "Paused at {step}": "Призупинено на кроці {step}",
   "Pauses probes for idle clients, locked hosts, or low power mode.":
     "Призупиняє перевірки для неактивних клієнтів, заблокованих хостів або режиму низького енергоспоживання.",

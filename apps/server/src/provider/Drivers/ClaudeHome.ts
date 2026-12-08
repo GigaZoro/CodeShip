@@ -87,6 +87,7 @@ export const validateClaudeBillingSettings = Effect.fn("validateClaudeBillingSet
     readonly apiKeyHelper?: string;
   }>,
   baseEnvironment: NodeJS.ProcessEnv = {},
+  options?: { readonly useApiCredits?: boolean },
 ) {
   const environment = {
     ...baseEnvironment,
@@ -100,16 +101,17 @@ export const validateClaudeBillingSettings = Effect.fn("validateClaudeBillingSet
     const value = environment[key]?.trim().toLowerCase();
     return value !== undefined && value !== "" && value !== "0" && value !== "false";
   });
-  const apiKey = config.billingKind === "payPerUse" ? settingsSecretLiteral(config.apiKey) : "";
+  const usesApiKey = options?.useApiCredits ?? config.billingKind === "payPerUse";
+  const apiKey = usesApiKey ? settingsSecretLiteral(config.apiKey) : "";
   if (
     alternateBackend ||
     (environment.ANTHROPIC_BASE_URL &&
       environment.ANTHROPIC_BASE_URL.replace(/\/$/, "") !== "https://api.anthropic.com") ||
-    (config.billingKind === "payPerUse" && !apiKey.trim()) ||
+    (usesApiKey && !apiKey.trim()) ||
     tiers.some((tier) => Boolean(tier.apiKeyHelper)) ||
     (environment.ANTHROPIC_API_KEY && environment.ANTHROPIC_API_KEY !== apiKey) ||
     environment.ANTHROPIC_AUTH_TOKEN ||
-    (config.billingKind === "payPerUse" && environment.CLAUDE_CODE_OAUTH_TOKEN)
+    (usesApiKey && environment.CLAUDE_CODE_OAUTH_TOKEN)
   )
     return yield* new ClaudeBillingConfigurationError({});
 });
@@ -118,11 +120,13 @@ export const makeClaudeEnvironment = Effect.fn("makeClaudeEnvironment")(function
   config: Pick<ClaudeSettings, "homePath"> &
     Partial<Pick<ClaudeSettings, "billingKind" | "apiKey">>,
   baseEnv?: NodeJS.ProcessEnv,
+  options?: { readonly useApiCredits?: boolean },
 ): Effect.fn.Return<NodeJS.ProcessEnv, never, Path.Path> {
   const resolvedBaseEnv = { ...(baseEnv ?? process.env) };
   resolvedBaseEnv.ANTHROPIC_API_KEY = "";
   resolvedBaseEnv.ANTHROPIC_AUTH_TOKEN = "";
-  if (config.billingKind === "payPerUse") {
+  const usesApiKey = options?.useApiCredits ?? config.billingKind === "payPerUse";
+  if (usesApiKey) {
     resolvedBaseEnv.CLAUDE_CODE_OAUTH_TOKEN = "";
     const apiKey = settingsSecretLiteral(config.apiKey);
     if (apiKey) resolvedBaseEnv.ANTHROPIC_API_KEY = apiKey;

@@ -1361,6 +1361,8 @@ export interface RecordedUsageLimit {
   readonly refusedAt: string;
   /** ChatGPT's connected-app cap stopped it, so the plan's own room does not end the hold. */
   readonly appCap?: true;
+  /** The refusal happened while spending included Claude API credits, not the subscription plan. */
+  readonly apiCredit?: true;
   /** The model family the refusal limits, such as `opus`; absent when it limits the whole account. */
   readonly modelScope?: string;
 }
@@ -6532,6 +6534,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             resetAt: row.reset_at,
             refusedAt: row.refused_at,
             ...(row.code === CHATGPT_APP_CAP_CODE ? { appCap: true as const } : {}),
+            ...(row.code === "api_credit_exhausted" || row.code === "api_credit_rate_limited"
+              ? { apiCredit: true as const }
+              : {}),
             ...(row.model_scope === null ? {} : { modelScope: row.model_scope }),
           };
           limited.set(instanceId, [...(limited.get(instanceId) ?? []), refusal]);

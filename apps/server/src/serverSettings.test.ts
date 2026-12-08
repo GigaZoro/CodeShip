@@ -3932,3 +3932,103 @@ it.effect.skipIf(!symlinksSupported)(
       }).pipe(Effect.provide(settingsLayer));
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
+
+it.effect(
+  "consolidates legacy pay-per-use Claude API credit instances into their linked plans on load",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const tempDir = yield* fs.makeTempDirectoryScoped({
+        prefix: "t3code-consolidate-api-credits-",
+      });
+      const planId = ProviderInstanceId.make("claudeAgent_akucheri");
+      const legacyWorkId = ProviderInstanceId.make("claudeAgent_credits_akucheri");
+      const legacyDefaultId = ProviderInstanceId.make("claudeAgent_credits_zoro");
+      const defaultClaudeId = ProviderInstanceId.make("claudeAgent");
+      const configLayer = ServerConfig.layerTest(tempDir, { prefix: "t3code-consolidate-" });
+      const sqliteLayer = Layer.fresh(SqlitePersistence.layerMemory);
+      const secretStoreLayer = ServerSecretStore.layer.pipe(
+        Layer.provide(configLayer),
+        Layer.provide(NodeServices.layer),
+        Layer.provide(NodeCrypto.layer),
+      );
+      const baseLayer = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer);
+      const depsLayer = Layer.mergeAll(
+        configLayer,
+        sqliteLayer,
+        secretStoreLayer,
+        ManagedPolicy.layerTest(),
+      ).pipe(Layer.provideMerge(baseLayer));
+      yield* Effect.gen(function* () {
+        const config = yield* ServerConfig.ServerConfig;
+        const secretStore = yield* ServerSecretStore.ServerSecretStore;
+        const encoder = new TextEncoder();
+        yield* secretStore.set(
+          `provider-config-${Buffer.from(legacyWorkId, "utf8").toString("base64url")}-${Buffer.from("claudeAgent", "utf8").toString("base64url")}-${Buffer.from("apiKey", "utf8").toString("base64url")}`,
+          encoder.encode("sk-ant-work-secret"),
+        );
+        yield* secretStore.set(
+          `provider-config-${Buffer.from(legacyDefaultId, "utf8").toString("base64url")}-${Buffer.from("claudeAgent", "utf8").toString("base64url")}-${Buffer.from("apiKey", "utf8").toString("base64url")}`,
+          encoder.encode("sk-ant-default-secret"),
+        );
+        yield* fs.writeFileString(
+          config.settingsPath,
+          JSON.stringify({
+            defaultModelSelection: { instanceId: legacyWorkId, model: "claude-opus-5-5" },
+            providerInstanceFailoverOrder: [planId, legacyWorkId, defaultClaudeId],
+            providerInstances: {
+              [planId]: {
+                driver: "claudeAgent",
+                displayName: "akucheri",
+                enabled: true,
+                config: { autoCompactWindow: "250000" },
+              },
+              [legacyWorkId]: {
+                driver: "claudeAgent",
+                displayName: "API credits Andrii",
+                enabled: false,
+                config: {
+                  billingKind: "payPerUse",
+                  linkedPlanInstanceId: planId,
+                  apiKey: "••••••",
+                  apiCreditGrantUsd: 200,
+                  apiCreditCycleEnd: "2026-12-11T00:00:00Z",
+                },
+              },
+              [legacyDefaultId]: {
+                driver: "claudeAgent",
+                displayName: "API credits Zoro",
+                enabled: false,
+                config: {
+                  billingKind: "payPerUse",
+                  linkedPlanInstanceId: defaultClaudeId,
+                  apiKey: "••••••",
+                  apiCreditGrantUsd: 200,
+                  apiCreditCycleEnd: "2026-12-26T00:00:00Z",
+                },
+              },
+            },
+          }),
+        );
+        const settingsService = yield* ServerSettingsModule.ServerSettingsService.pipe(
+          Effect.provide(ServerSettingsModule.layer),
+        );
+        const loaded = yield* settingsService.getSettings;
+        assert.isUndefined(loaded.providerInstances[legacyWorkId]);
+        assert.isUndefined(loaded.providerInstances[legacyDefaultId]);
+        assert.deepEqual(loaded.providerInstances[planId]?.config, {
+          autoCompactWindow: "250000",
+          apiKey: "sk-ant-work-secret",
+          apiCreditGrantUsd: 200,
+          apiCreditCycleEnd: "2026-12-11T00:00:00Z",
+        });
+        assert.deepEqual(loaded.providerInstances[defaultClaudeId]?.config, {
+          apiKey: "sk-ant-default-secret",
+          apiCreditGrantUsd: 200,
+          apiCreditCycleEnd: "2026-12-26T00:00:00Z",
+        });
+        assert.equal(loaded.defaultModelSelection?.instanceId, planId);
+        assert.deepEqual(loaded.providerInstanceFailoverOrder, [planId, defaultClaudeId]);
+      }).pipe(Effect.provide(depsLayer));
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);

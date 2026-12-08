@@ -123,6 +123,7 @@ const makeClaudeConfig = (overrides: Partial<ClaudeSettings>): ClaudeSettings =>
   enabled: false,
   binaryPath: "claude",
   billingKind: "plan",
+  apiCreditsEnabled: true,
   apiKey: "",
   linkedPlanInstanceId: "",
   apiCreditGrantUsd: 0,

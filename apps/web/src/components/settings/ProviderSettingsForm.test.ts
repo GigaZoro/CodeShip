@@ -134,6 +134,22 @@ describe("ProviderSettingsForm helpers", () => {
 
     expect(next).toEqual({ experimental: false });
   });
+
+  it("exposes consolidated Claude API credits enabled by default and hides legacy billing fields", () => {
+    const claude = providerClients.get(ProviderDriverKind.make("claudeAgent"));
+    expect(claude).toBeDefined();
+    const fields = deriveProviderSettingsFields(claude!);
+    const keys = fields.map((field) => field.key);
+    expect(keys).not.toContain("billingKind");
+    expect(keys).not.toContain("linkedPlanInstanceId");
+    const toggle = fields.find((field) => field.key === "apiCreditsEnabled");
+    expect(toggle?.control).toBe("switch");
+    expect(toggle?.defaultBooleanValue).toBe(true);
+    expect(nextProviderConfigWithFieldValue({}, toggle!, true)).toBeUndefined();
+    expect(nextProviderConfigWithFieldValue({}, toggle!, false)).toEqual({
+      apiCreditsEnabled: false,
+    });
+  });
 });
 
 describe("reconcileRowsDraft", () => {

@@ -190,7 +190,7 @@ function EnvironmentProviders({
               </Text>
               <Text className="text-foreground-muted">
                 {t(
-                  "Configure this account's API key, linked plan, and monthly credit grant in Providers & models on web or desktop.",
+                  "Move this account's API credits key, monthly grant, and cycle end into its Claude subscription account in Providers & models on web or desktop.",
                 )}
               </Text>
             </View>

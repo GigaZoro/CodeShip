@@ -72,6 +72,10 @@ export const ServerProviderApiCredit = Schema.Struct({
   unpricedUsage: Schema.Boolean,
   /** CodeShip stopped the account at its grant cap, whatever Anthropic would still accept. */
   grantStopped: Schema.optional(Schema.Literal(true)),
+  /** Whether included API credits are enabled on this account; omitted means enabled. */
+  enabled: Schema.optional(Schema.Boolean),
+  /** Non-fatal configuration error for attached API credits; the subscription plan still runs. */
+  configurationError: Schema.optional(TrimmedNonEmptyString),
 });
 export type ServerProviderApiCredit = typeof ServerProviderApiCredit.Type;
 

@@ -513,6 +513,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
           Effect.flatMap((hadFailure) => (hadFailure ? republishAuth : Effect.void)),
         ),
         onSessionInit: (cwd) => Queue.offer(workspaceRescans, cwd).pipe(Effect.asVoid),
+        getProviderSnapshot: Effect.suspend(() => snapshot.getSnapshot),
         modelCatalog,
         routeModelCatalog: modelRoutes.route,
         prepareHome: loginHome ? materializeLoginHome(loginHome) : Effect.void,
@@ -537,6 +538,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       processEnv,
       modelCatalog,
       modelRoutes.route,
+      Effect.suspend(() => snapshot.getSnapshot),
     );
 
     // Per-instance capabilities cache: keyed on binary + resolved HOME so

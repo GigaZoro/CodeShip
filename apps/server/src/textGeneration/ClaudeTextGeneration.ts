@@ -18,7 +18,8 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import { deepMerge } from "@t3tools/shared/Struct";
 
-import { ApiCreditBalance } from "../provider/ApiCreditBalance.ts";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import { ApiCreditBalance, resolveClaudeUseApiCredits } from "../provider/ApiCreditBalance.ts";
 import * as TextGenerationOperations from "@t3tools/provider-core/server/textGenerationOperations";
 import {
   normalizeCliError,
@@ -240,6 +241,7 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
     catalog: ClaudeModelCatalog,
     cwd: string,
   ) => Effect.Effect<ClaudeModelCatalog> = Effect.succeed,
+  getProviderSnapshot?: Effect.Effect<ServerProvider>,
 ) {
   const commandSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const fileSystem = yield* FileSystem.FileSystem;
@@ -329,7 +331,13 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
     const reportUsage = yield* TextGenerationUsageSink;
     const balances = yield* Effect.serviceOption(ApiCreditBalance);
     const pricing = yield* Effect.serviceOption(TokenPricing);
-    const paid = claudeSettings.billingKind === "payPerUse";
+    const paid = yield* resolveClaudeUseApiCredits({
+      instanceId: modelSelection.instanceId,
+      settings: claudeSettings,
+      model: modelSelection.model,
+      apiCreditBalance: balances,
+      ...(getProviderSnapshot === undefined ? {} : { getProviderSnapshot }),
+    });
     if (paid && Option.isNone(balances))
       return yield* new TextGenerationError({
         operation,
@@ -343,6 +351,12 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
             (cause) => new TextGenerationError({ operation, detail: cause.message, cause }),
           ),
         );
+    const turnEnvironment =
+      paid === (claudeSettings.billingKind === "payPerUse")
+        ? claudeEnvironment
+        : yield* makeClaudeEnvironment(claudeSettings, environment, { useApiCredits: paid }).pipe(
+            Effect.provideService(Path.Path, path),
+          );
     const workingDirectory =
       operation === "generateThreadTitle"
         ? yield* fileSystem
@@ -456,7 +470,8 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
       yield* validateClaudeBillingSettings(
         claudeSettings,
         cascade.tiers.map((tier) => tier.settings),
-        claudeEnvironment,
+        turnEnvironment,
+        { useApiCredits: paid },
       ).pipe(
         Effect.mapError(
           (cause) => new TextGenerationError({ operation, detail: cause.message, cause }),
@@ -495,10 +510,10 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
           "--permission-mode",
           "dontAsk",
         ],
-        { cwd: workingDirectory, env: claudeEnvironment },
+        { cwd: workingDirectory, env: turnEnvironment },
       );
       const command = ChildProcess.make(spawnCommand.command, spawnCommand.args, {
-        env: claudeEnvironment,
+        env: turnEnvironment,
         cwd: workingDirectory,
         shell: spawnCommand.shell,
         stdin: {

@@ -8,7 +8,7 @@ import { formatDuration } from "./usageLimits.ts";
  * `spent` and `expired` mirror `accountUsageTier`: routing stops on Anthropic's refusal, CodeShip's
  * grant stop or the cycle end. `unknown` is a balance not yet metered.
  */
-export type ApiCreditAccountState = "available" | "unknown" | "spent" | "expired";
+export type ApiCreditAccountState = "available" | "unknown" | "spent" | "expired" | "disabled";
 
 export interface ApiCreditAccountView {
   readonly instanceId: ProviderInstanceId;
@@ -56,13 +56,15 @@ export function summarizeApiCredits(
     .flatMap((row) =>
       row.apiAccounts.map(({ instanceId, displayName, credit }): ApiCreditAccountView => {
         const state: ApiCreditAccountState =
-          expiryMillis(credit.cycleEnd) <= now
-            ? "expired"
-            : credit.balanceState === "exhausted"
-              ? "spent"
-              : credit.estimatedRemainingUsd === null
-                ? "unknown"
-                : "available";
+          credit.enabled === false
+            ? "disabled"
+            : expiryMillis(credit.cycleEnd) <= now
+              ? "expired"
+              : credit.balanceState === "exhausted"
+                ? "spent"
+                : credit.estimatedRemainingUsd === null
+                  ? "unknown"
+                  : "available";
         const remainingUsd =
           state === "spent" || state === "expired"
             ? 0
@@ -85,10 +87,13 @@ export function summarizeApiCredits(
                 : Math.max(1, Math.round(Math.min(100, (remainingUsd / credit.grantUsd) * 100))),
           expiresAt: credit.cycleEnd,
           note:
+            credit.configurationError ??
             credit.reason ??
-            (state !== "unknown"
-              ? null
-              : t("Some usage could not be priced; remaining credit is unknown.")),
+            (state === "disabled"
+              ? t("Included API credits are turned off for this account.")
+              : state !== "unknown"
+                ? null
+                : t("Some usage could not be priced; remaining credit is unknown.")),
         };
       }),
     )
@@ -133,6 +138,8 @@ export function formatApiCreditTotal(summary: ApiCreditSummary): string {
 export function formatApiCreditAmount(account: ApiCreditAccountView): string {
   const grant = formatUsd(account.grantUsd);
   switch (account.state) {
+    case "disabled":
+      return t("Paused · {grant} grant", { grant });
     case "spent":
       return t("Spent · {grant} grant", { grant });
     case "expired":
@@ -184,13 +191,14 @@ export function apiCreditClaimSteps(summary: ApiCreditSummary): ReadonlyArray<st
     t("Open claude.ai → Settings → Billing → API credits and claim the grant for this plan."),
     t("Link an Anthropic Console organization and turn off automatic reload in Console billing."),
     t(
-      "Create an API key in that organization. In Settings → Providers & models, add a Claude account with Billing set to Pay per use, save the API key, and link this plan.",
+      "Create an API key in that organization. In Settings → Providers & models, open the Claude account, save the API credits key, and enter the monthly grant and cycle end shown in Billing. Included API credits are enabled by default.",
     ),
-    ...summary.unlinkedPlans.map((plan) =>
-      t(
-        "Enter the grant amount and cycle end shown in Billing. Set Linked plan account to {instanceId}.",
-        { instanceId: plan.planInstanceId },
-      ),
-    ),
+    ...(summary.unlinkedPlans.length > 0
+      ? [
+          t("Configure these accounts: {accounts}.", {
+            accounts: summary.unlinkedPlans.map((plan) => plan.planName).join(", "),
+          }),
+        ]
+      : []),
   ];
 }

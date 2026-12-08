@@ -65,14 +65,20 @@ const make = Effect.gen(function* () {
     const metered = yield* balances.meter;
     const result = new Map<ProviderInstanceId, ServerProviderApiCredit>();
     for (const provider of providers) {
+      if (provider.driver !== "claudeAgent" || !provider.payPerUse) continue;
+      if (provider.payPerUse.configurationError !== undefined) {
+        result.set(provider.instanceId, provider.payPerUse);
+        continue;
+      }
       const credit = metered.get(provider.instanceId);
-      if (
-        provider.driver === "claudeAgent" &&
-        provider.billingKind === "payPerUse" &&
-        provider.payPerUse &&
-        credit !== undefined
-      )
-        result.set(provider.instanceId, credit);
+      if (credit !== undefined) {
+        result.set(provider.instanceId, {
+          ...credit,
+          ...(provider.payPerUse.enabled === undefined
+            ? {}
+            : { enabled: provider.payPerUse.enabled }),
+        });
+      }
     }
     return result;
   });

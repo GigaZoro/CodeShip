@@ -1367,8 +1367,7 @@ it.effect(
           displayName: "Claude - Work",
           sharedWithMachines: true,
           config: {
-            billingKind: "plan",
-            linkedPlanInstanceId: "",
+            apiCreditsEnabled: true,
             apiCreditGrantUsd: 0,
             apiCreditCycleEnd: "",
             customModels: ["claude-opus-5-5"],
@@ -1380,8 +1379,7 @@ it.effect(
           driver: CLAUDE,
           sharedWithMachines: false,
           config: {
-            billingKind: "plan",
-            linkedPlanInstanceId: "",
+            apiCreditsEnabled: true,
             apiCreditGrantUsd: 0,
             apiCreditCycleEnd: "",
             customModels: [],

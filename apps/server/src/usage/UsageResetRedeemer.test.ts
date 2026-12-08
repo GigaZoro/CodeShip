@@ -193,7 +193,8 @@ describe("UsageResetRedeemer", () => {
 
   it.effect.each([
     { billingKind: "plan", balanceState: "available", usedPercent: 20, expected: 0 },
-    { billingKind: "plan", balanceState: "available", usedPercent: 100, expected: 1 },
+    { billingKind: "plan", balanceState: "available", usedPercent: 100, expected: 0 },
+    { billingKind: "plan", balanceState: "exhausted", usedPercent: 100, expected: 1 },
     { billingKind: "payPerUse", balanceState: "available", usedPercent: 100, expected: 0 },
     { billingKind: "payPerUse", balanceState: "exhausted", usedPercent: 20, expected: 1 },
   ] as const)(

@@ -58,6 +58,7 @@ import {
   compareAccountsByHeadroom,
   accountUsageTier,
   compareAccountUsagePriority,
+  hasUsableApiCredit,
   isPayPerUseAccount,
   exhaustedUsageWindow,
   hasLiveUsageWindows,
@@ -259,10 +260,11 @@ function usedUpWindowEnd(provider: ServerProvider, input: LimitInput, model: str
 
 /**
  * `usedUpWindowEnd`, or null while the account can run on prepaid credits the user allowed and
- * has left, or on Claude extra usage.
+ * has left, on included Claude API credits, or on Claude extra usage.
  */
 function windowLimitEnd(provider: ServerProvider, input: LimitInput, model: string | null) {
   return runsOnCredits(provider, input, model) ||
+    hasUsableApiCredit(provider, input.nowMs) ||
     (provider.driver === "claudeAgent" && accountUsageTier(provider, input.nowMs, model) === 2)
     ? null
     : usedUpWindowEnd(provider, input, model);
@@ -291,21 +293,36 @@ function usageLimitDetail(
   windowEndFor = windowLimitEnd,
 ): LimitEnd | null {
   const canonical = model === undefined ? null : canonicalModel(provider, model);
-  const ends = refusalEnds(
+  const allRefusals = input.recordedLimits.get(provider.instanceId) ?? [];
+  const apiCreditAvailable = hasUsableApiCredit(provider, input.nowMs);
+  const planEnds = refusalEnds(
     provider,
-    input.recordedLimits.get(provider.instanceId) ?? [],
+    allRefusals.filter((refusal) => refusal.apiCredit !== true),
     input.nowMs,
     canonical,
   );
   const windowEnd = windowEndFor(provider, input, canonical);
-  if (windowEnd !== null) ends.push(windowEnd);
+  if (windowEnd !== null) planEnds.push(windowEnd);
+  if (apiCreditAvailable) {
+    const apiEnds = refusalEnds(
+      provider,
+      allRefusals.filter((refusal) => refusal.apiCredit === true),
+      input.nowMs,
+      canonical,
+    );
+    return apiEnds.length === 0
+      ? null
+      : apiEnds.reduce((last, end) => (end.end > last.end ? end : last));
+  }
   if (
-    ends.length === 0 &&
+    planEnds.length === 0 &&
     provider.driver === "claudeAgent" &&
     accountUsageTier(provider, input.nowMs, canonical) === null
   )
     return { end: Infinity, estimated: false };
-  return ends.length === 0 ? null : ends.reduce((last, end) => (end.end > last.end ? end : last));
+  return planEnds.length === 0
+    ? null
+    : planEnds.reduce((last, end) => (end.end > last.end ? end : last));
 }
 
 /** When the last refusal or used-up window holding `model` (omitted: account-wide) ends, or null if none does. */
@@ -359,7 +376,12 @@ function usageHolds(
   input: LimitInput,
 ): Array<ProviderUsageHold> {
   return providers.flatMap<ProviderUsageHold>((provider) => {
-    if (isPayPerUseAccount(provider) && provider.payPerUse?.balanceState === "exhausted")
+    if (
+      provider.payPerUse !== undefined &&
+      provider.payPerUse.enabled !== false &&
+      provider.payPerUse.configurationError === undefined &&
+      provider.payPerUse.balanceState === "exhausted"
+    )
       return [{ instanceId: provider.instanceId, apiCredit: true }];
     if (!isSubscriptionAccount(provider) || windowLimitEnd(provider, input, null) !== null)
       return [];
@@ -461,7 +483,10 @@ export function automaticAccountEligibility(
     return { kind: funding === "metered" ? "metered" : "funding_unverified" } as const;
   const limit = usageLimitDetail(provider, input, model);
   const onCredits = runsOnCredits(provider, input, model);
-  const usageAllowed = onCredits || provider.usageLimits?.usageAllowed !== false;
+  const usageAllowed =
+    onCredits ||
+    hasUsableApiCredit(provider, input.nowMs) ||
+    provider.usageLimits?.usageAllowed !== false;
   // A scoped reset cannot lift a separate account refusal whose end is unknown.
   const recovery =
     usageAllowed || knownLimitEnd(usageLimitDetail(provider, input)) !== null
@@ -509,6 +534,7 @@ export function recoveryRoomAt(
     model === canonicalModel(provider, input.stopped.model) &&
     (input.recordedLimits.get(provider.instanceId) ?? []).some(
       (refusal) =>
+        (!hasUsableApiCredit(provider, input.nowMs) || refusal.apiCredit === true) &&
         refusalHolds(provider, refusal) &&
         (refusal.modelScope === undefined ||
           refusalScopeCoversModel(provider, refusal.modelScope, model)),
@@ -627,12 +653,12 @@ function driverKnowsModelRoom(
 const hasRunnableApiAccount = (
   providers: ReadonlyArray<ServerProvider>,
   driver: ProviderDriverKind,
-  work: Omit<ModelAdmissionInput, "model">,
+  work: Omit<ModelAdmissionInput, "model"> & { readonly nowMs: number },
 ) =>
   providers.some(
     (provider) =>
       provider.driver === driver &&
-      isPayPerUseAccount(provider) &&
+      (isPayPerUseAccount(provider) || hasUsableApiCredit(provider, work.nowMs)) &&
       canAccountRun(provider, work.settings, work.projectId, {
         background: isBackgroundContext(work),
       }),
@@ -2831,7 +2857,10 @@ export const layer = Layer.effect(
         let providers = yield* providerRegistry.getProviders;
         let provider = providers.find((entry) => entry.instanceId === instanceId);
         if (provider === undefined) return yield* new UnknownAccountError({ instanceId });
-        if (isPayPerUseAccount(provider)) {
+        if (
+          isPayPerUseAccount(provider) ||
+          (provider.payPerUse !== undefined && provider.payPerUse.balanceState === "exhausted")
+        ) {
           if (Option.isNone(apiRecovery))
             return yield* new ApiCreditRecovery.ApiCreditRecoveryError({
               instanceId,

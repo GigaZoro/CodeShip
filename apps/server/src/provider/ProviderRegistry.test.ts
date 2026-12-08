@@ -1543,6 +1543,43 @@ it.layer(
             (yield* registry.getProviders).find((p) => p.instanceId === apiId)?.payPerUse,
             undefined,
           );
+          // Consolidated Claude subscription account: attaches API credits enabled by default,
+          // and keeps the subscription available even when API credit settings are incomplete.
+          yield* settings.updateSettings({
+            providerInstances: {
+              [planId]: {
+                driver,
+                enabled: true,
+                config: {
+                  ...defaultClaudeSettings,
+                  apiKey: "plan-only-key",
+                  apiCreditGrantUsd: 200,
+                  apiCreditCycleEnd: "2026-12-11T00:00:00Z",
+                },
+              },
+              [secondPlanId]: {
+                driver,
+                enabled: true,
+                config: {
+                  ...defaultClaudeSettings,
+                  apiKey: "partial-key",
+                  apiCreditGrantUsd: 0,
+                  apiCreditCycleEnd: "",
+                },
+              },
+            },
+          });
+          const consolidated = yield* registry.getProviders;
+          const validPlan = consolidated.find((p) => p.instanceId === planId);
+          assert.equal(validPlan?.status, "ready");
+          // Migrates the previously exhausted balance row from `apiId` onto `planId`.
+          assert.equal(validPlan?.payPerUse?.balanceState, "exhausted");
+          assert.equal(validPlan?.payPerUse?.enabled, true);
+          assert.equal(validPlan?.payPerUse?.linkedPlanInstanceId, planId);
+          const partialPlan = consolidated.find((p) => p.instanceId === secondPlanId);
+          assert.equal(partialPlan?.status, "ready");
+          assert.equal(partialPlan?.auth.status, "authenticated");
+          assert.isString(partialPlan?.payPerUse?.configurationError);
         }).pipe(
           Effect.provide(
             ProviderRegistry.layer.pipe(

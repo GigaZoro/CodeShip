@@ -129,7 +129,9 @@ function ApiCreditAccountRow({
           className={
             account.state === "spent" || account.state === "expired"
               ? "text-sm font-t3-medium tabular-nums text-danger-foreground"
-              : "text-sm font-t3-medium tabular-nums text-foreground"
+              : account.state === "disabled"
+                ? "text-sm font-t3-medium tabular-nums text-foreground-muted"
+                : "text-sm font-t3-medium tabular-nums text-foreground"
           }
         >
           {amount}
@@ -165,7 +167,7 @@ function ApiCreditAccountRow({
       </View>
       <View className="flex-row justify-between gap-3">
         <Text className="shrink text-xs text-foreground-tertiary" numberOfLines={1}>
-          {account.planName}
+          {account.planName === account.displayName ? t("Included API credits") : account.planName}
         </Text>
         <Text className="text-xs tabular-nums text-foreground-tertiary">
           {formatApiCreditExpiry(account.expiresAt, now)}

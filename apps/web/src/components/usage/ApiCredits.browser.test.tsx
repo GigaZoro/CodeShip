@@ -63,3 +63,48 @@ it("distinguishes unlinked plans from spent credits and exposes loading, retry, 
     .element(screen.getByText("Link an Anthropic Console organization", { exact: false }))
     .toBeVisible();
 });
+
+it("renders consolidated accounts without duplicating the plan name and shows paused credits", async () => {
+  const rows: ReadonlyArray<ApiCreditUsageRow> = [
+    {
+      planInstanceId: ProviderInstanceId.make("akucheri"),
+      planName: "akucheri",
+      suggestedGrantUsd: 200,
+      apiAccounts: [
+        {
+          instanceId: ProviderInstanceId.make("akucheri"),
+          displayName: "akucheri",
+          credit: {
+            linkedPlanInstanceId: ProviderInstanceId.make("akucheri"),
+            grantUsd: 200,
+            cycleStart: "2026-11-11T00:00:00.000Z",
+            cycleEnd: "2026-12-11T00:00:00.000Z",
+            checkedAt: "2026-12-08T00:00:00.000Z",
+            meteringStartedAt: "2026-11-11T00:00:00.000Z",
+            balanceState: "available",
+            spendUsd: 0,
+            estimatedRemainingUsd: 180,
+            spendSource: "metered",
+            unpricedUsage: false,
+            enabled: false,
+          },
+        },
+      ],
+    },
+  ];
+  await using screen = await render(
+    <ApiCreditRows
+      label="Desk"
+      rows={rows}
+      loading={false}
+      error={false}
+      now={Date.parse("2026-12-08T00:00:00.000Z")}
+      onRefresh={() => {}}
+    />,
+  );
+  await expect.element(screen.getByText("akucheri", { exact: true })).toBeVisible();
+  await expect.element(screen.getByText("Paused · $200.00 grant", { exact: true })).toBeVisible();
+  await expect
+    .element(screen.getByText("Included API credits are turned off for this account."))
+    .toBeVisible();
+});

@@ -145,7 +145,9 @@ function ApiCreditAccountRow({
     <li className="grid gap-x-4 gap-y-1.5 px-4 py-3 text-sm sm:grid-cols-[minmax(0,14rem)_minmax(0,1fr)_minmax(0,13rem)] sm:items-center">
       <div className="min-w-0">
         <p className="truncate font-medium">{account.displayName}</p>
-        <p className="truncate text-xs text-muted-foreground">{account.planName}</p>
+        {account.planName !== account.displayName ? (
+          <p className="truncate text-xs text-muted-foreground">{account.planName}</p>
+        ) : null}
       </div>
       <div
         role="img"
@@ -180,6 +182,8 @@ function ApiCreditAccountRow({
         <p className="tabular-nums">
           {account.state === "spent" || account.state === "expired" ? (
             <Badge variant="error">{amount}</Badge>
+          ) : account.state === "disabled" ? (
+            <Badge variant="outline">{amount}</Badge>
           ) : (
             amount
           )}

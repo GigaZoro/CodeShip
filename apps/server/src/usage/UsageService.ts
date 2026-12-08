@@ -2677,12 +2677,19 @@ export const make = Effect.gen(function* () {
       metered.push({ ...account, historyDirs: new Set([...ownDirs.keys(), ...ranIn.keys()]) });
     }
     if (transcriptDirs.size === 0) return result;
-    const meteredIds = new Set(metered.map(({ instanceId }) => instanceId));
+    const separateMeteredIds = new Set(
+      metered
+        .filter(({ instanceId, linkedPlanInstanceId }) => linkedPlanInstanceId !== instanceId)
+        .map(({ instanceId }) => instanceId),
+    );
     // Without an entry of its own in settings, the default Claude account is a plan account.
+    // Consolidated Claude accounts (linkedPlanInstanceId === instanceId) share their history
+    // folder between plan and API-credit launches, so they stay in planDirs and rely on the
+    // launch journal; legacy separate pay-per-use accounts remain excluded from planDirs.
     const plans = (yield* usageInstances(ClaudeDriver, settings)).filter(
       ({ instanceId, configured, config }) =>
         (configured || !Object.hasOwn(settings.providerInstances, instanceId)) &&
-        !meteredIds.has(instanceId) &&
+        !separateMeteredIds.has(instanceId) &&
         config?.billingKind !== "payPerUse",
     );
     const planHistory = yield* Effect.forEach(plans, (plan) =>

@@ -144,68 +144,25 @@ On claude.ai, open **Settings → Billing → API credits** (Team owners use **O
 only granted credit, so a missed estimate still cannot reach a card. Each plan links to one
 organization, and each organization receives credits from one plan.
 
-In **Settings → Providers & models** on web or desktop, add a separate Claude account with
-**Billing → Pay per use**. Enter that organization's **API key**, the **Linked plan account**,
-its **Monthly API credit grant (USD)** and **API credit cycle end**. Keep the original account
-on **Subscription plan**. Keys stay in the server's secret store. Repeat this for each plan and
-its linked organization; CodeShip never claims credits, creates keys or enables auto-reload.
+In **Settings → Providers & models** on web or desktop, open your existing Claude subscription account and fill in its **API credits key**, **Monthly API credit grant (USD)** and **API credit cycle end**. **Use included API credits** is enabled by default, so you do not need a separate account or extra toggle. Keys stay in the server's secret store. Existing separate pay-per-use Claude API credit accounts are consolidated automatically into their linked Claude subscription accounts on startup. CodeShip never claims credits, creates keys or enables auto-reload.
 
-CodeShip's Claude Agent SDK runs can spend these credits with an API key. The credits also cover
-`claude -p` with that key, but do not cover interactive Claude Code or extra usage. Codex stays
-plan-only because ChatGPT subscriber API credits do not cover Codex, including API-key runs.
-Codex and Antigravity have no pay-per-use billing, so CodeShip never uses their subscriber
-credits beyond the plan.
+CodeShip's Claude Agent SDK runs can spend these credits with an API key. The credits also cover `claude -p` with that key, but do not cover interactive Claude Code or extra usage. Codex stays plan-only because ChatGPT subscriber API credits do not cover Codex, including API-key runs. Codex and Antigravity have no pay-per-use billing, so CodeShip never uses their subscriber credits beyond the plan.
 See [Claude's credit coverage](https://support.claude.com/en/articles/17154008) and
 [OpenAI's credit coverage](https://help.openai.com/en/articles/20001626-api-credits-benefit-for-eligible-chatgpt-subscriptions).
 
-Automatic routing — Auto, switching accounts at usage limits, scheduled-task failover,
-driver-only delegation and text-generation fallback — uses only subscription plan allowance and
-never picks a pay-per-use account on its own. A pay-per-use account runs only when you or a
-caller explicitly name it.
+CodeShip spends each Claude account's subscription windows and included monthly API credits in expiry order: subscription plan windows that reset sooner run first, and once plan windows are limited (or when a monthly API credit grant expires sooner than remaining plan windows), turns automatically spend that account's included API credits across regular chats, Auto, account switching at usage limits, scheduled tasks and delegation. Turn off **Use included API credits** on an account to pause spending its API credits without disabling its subscription login.
 
-When a turn explicitly names a pay-per-use account, CodeShip still spends usable capacity in
-expiry order: it moves the turn to a subscription plan account when a plan window resets first
-(or ties, or has an unknown reset), and keeps its model and options. When a new turn or
-delegated task names a plan account, expiry order never moves it to another account or changes
-its model or options. With **Switch accounts at usage limits** off, a thread on a plan account
-you picked waits for that account's reset. A pay-per-use account that cannot take the work,
-because it is signed out, disabled, turned off for the project or barred from background work,
-does not change the order of your plan accounts.
+CodeShip stops spending an account's API credits once its estimated spend this cycle reaches the grant less a 10% safety margin, even while Anthropic still accepts calls, and does not use those credits again until the next cycle. Usage shows **Grant used: stopped by CodeShip**. Spend that cannot be fully estimated, such as a model without a price or incomplete history, counts as spent. Raising the grant lifts the stop when the estimate is back under the new cap.
 
-CodeShip stops a pay-per-use account once its estimated spend this cycle reaches the grant less
-a 10% safety margin, even while Anthropic still accepts calls, and routes nothing more to it
-until the next cycle. The account shows **Grant used: stopped by CodeShip**. Spend that cannot be
-fully estimated, such as a model without a price or incomplete history, counts as spent. Raising
-the grant lifts the stop when the estimate is back under the new cap.
-
-When Anthropic reports that the credit balance is too low, the account stays unavailable until its
-next monthly cycle or a successful call. After credits arrive early, **Check API credit** runs a
-tiny billable request when that credit is next in expiry order; it does not run for an account
-CodeShip stopped at its grant. When a failed call reports a payment or charge instead, CodeShip
-disables the account and shows why. Turn off auto-reload in Console billing, enable the account
-again, then use **Check API credit** to lift the stop. Restarting CodeShip or signing in again does not clear a spent balance.
+When Anthropic reports that the credit balance is too low, the account's API credits stay blocked until its next monthly cycle or a successful call. After credits arrive early, **Check API credit** runs a tiny billable request when that credit is next in expiry order; it does not run for an account CodeShip stopped at its grant. When a failed call reports a payment or charge instead, CodeShip turns off **Use included API credits** for that account (leaving its subscription plan enabled) and shows why. Turn off auto-reload in Console billing, turn **Use included API credits** back on, then use **Check API credit** to lift the stop. Restarting CodeShip or signing in again does not clear a spent balance.
 
 ## API credits on Usage
 
-In **Usage**, choose **Cost** or **Tokens** to see **Claude API credits**. It shows one row per
-Claude plan, with its linked grant, spend this cycle,
-estimated remaining credit, expiry and state: **Not linked**, **Has balance** or **Spent**.
-An unlinked row includes the claim and setup steps. Each connected environment reports its own
-configured accounts.
+In **Usage**, choose **Cost** or **Tokens** to see **Claude API credits**. It shows one row per Claude account with configured API credits, including its grant, spend this cycle, estimated remaining credit, expiry and state: **Has balance**, **Paused** or **Spent**, plus a collapsible **Not linked** block with setup steps for Claude plans without API credits configured. Each connected environment reports its own configured accounts.
 
-The page and agent capabilities use the same figures. Spend is estimated with model prices from
-the tokens of the Claude sessions each account ran in the current cycle, plus auxiliary generation
-and explicit credit checks. Your Claude accounts can share one history folder, as they do by
-default: plan usage in it does not count against a grant, and a thread moved between a plan and a
-pay-per-use account counts only for the part each one ran. Missing prices or incomplete history
-are marked and stop the account.
+The page and agent capabilities use the same figures. Spend is estimated with model prices from the tokens of the Claude sessions that ran on API credits in the current cycle, plus auxiliary generation and explicit credit checks. Subscription plan turns and API-credit turns share the same Claude account and history folder, and CodeShip's launch journal counts only API-credit sessions against the grant. Missing prices or incomplete history are marked and stop API credit spending.
 
-Other Claude usage on the machine, such as `claude` in a terminal, counts against a pay-per-use
-account only while one of its CodeShip sessions is open, because CodeShip cannot tell whose it is.
-In a Claude home folder that no plan account uses, all usage counts. These estimates cannot see
-the key used in a terminal at other times, in other apps or on other machines, so give each
-organization's key to one CodeShip machine and use it only there. Each pay-per-use account needs
-its own key.
+Other Claude usage on the machine, such as `claude` in a terminal, counts against an account's API credit grant only while one of its API-credit CodeShip sessions is open, because CodeShip cannot tell whose it is. These estimates cannot see the key used in a terminal at other times, in other apps or on other machines, so give each organization's key to one CodeShip machine and use it only there. Each Claude account needs its own API credits key.
 
 ## Track subscription limits
 

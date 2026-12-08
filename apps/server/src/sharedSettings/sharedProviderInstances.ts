@@ -30,8 +30,7 @@ type ProviderInstances = ServerSettings["providerInstances"];
  */
 const SHARED_CONFIG_FIELDS: Readonly<Record<string, ReadonlyArray<string>>> = {
   claudeAgent: [
-    "billingKind",
-    "linkedPlanInstanceId",
+    "apiCreditsEnabled",
     "apiCreditGrantUsd",
     "apiCreditCycleEnd",
     "customModels",

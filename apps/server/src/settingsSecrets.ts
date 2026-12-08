@@ -64,6 +64,15 @@ const encode = (value: string) => Buffer.from(value, "utf8").toString("base64url
 export const providerEnvironmentSecretName = (instanceId: string, variableName: string): string =>
   `provider-env-${encode(instanceId)}-${encode(variableName)}`;
 
+export const providerConfigSecretName = (
+  instanceId: string,
+  driver: string,
+  field: string,
+  serverHost: string | null = null,
+): string =>
+  `provider-config-${encode(instanceId)}-${encode(driver)}-${encode(field)}` +
+  (serverHost === null ? "" : `-${encode(serverHost)}`);
+
 export interface SettingsSecret {
   readonly secretName: string;
   readonly kind: "field" | "environment";
@@ -185,8 +194,7 @@ function mapSecretFieldGroups(
                   config as Record<string, unknown>,
                   providerSecretFields.get(instance.driver) ?? [],
                   (field, serverHost) =>
-                    `provider-config-${encode(instanceId)}-${encode(instance.driver)}-${encode(field)}` +
-                    (serverHost === null ? "" : `-${encode(serverHost)}`),
+                    providerConfigSecretName(instanceId, instance.driver, field, serverHost),
                 ),
               }
             : {}),

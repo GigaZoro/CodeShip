@@ -4049,6 +4049,61 @@ describe("UsageService", () => {
       }).pipe(Effect.scoped),
   );
 
+  it.live(
+    "keeps consolidated Claude plan history out of API credit spend unless a paid launch ran",
+    () =>
+      Effect.gen(function* () {
+        const { transcript, settings, home } = yield* setup;
+        yield* Effect.promise(() =>
+          NodeFSP.writeFile(
+            transcript,
+            claudeLine(1, 5, "example-model", "plan-sess", "2026-08-01T10:00:00Z") +
+              claudeLine(2, 5, "example-model", "paid-sess", "2026-08-01T11:00:00Z"),
+          ),
+        );
+        const primary = ProviderInstanceId.make("claudeAgent");
+        yield* Effect.gen(function* () {
+          const service = yield* UsageService.make;
+          const spend = yield* service.readAccountSpend(
+            [
+              {
+                instanceId: primary,
+                linkedPlanInstanceId: primary,
+                since: "2026-08-01T00:00:00Z",
+              },
+            ],
+            [
+              {
+                sessionId: "paid-sess",
+                instanceId: primary,
+                linkedPlanInstanceId: primary,
+                historyDir: NodePath.dirname(NodePath.dirname(transcript)),
+                startedAtMs: Date.parse("2026-08-01T10:59:00Z"),
+                endedAtMs: Date.parse("2026-08-01T11:01:00Z"),
+              },
+            ],
+          );
+          assert.closeTo(spend.get(primary)?.spendUsd ?? -1, 0.00006, 1e-12);
+          assert.strictEqual(spend.get(primary)?.unpricedUsage, false);
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(
+            layerService({
+              prefix: "usage-consolidated-api-spend",
+              home,
+              ratesResponse: () => Effect.never,
+              settings: {
+                ...settings,
+                usagePriceOverrides: {
+                  "example-model": { inputCostPerMillionTokens: 2, outputCostPerMillionTokens: 8 },
+                },
+              },
+            }),
+          ),
+        );
+      }).pipe(Effect.scoped),
+  );
+
   describe("API credit accounts on the default shared history", () => {
     const GRANT_USD = 10;
     const [apiA, apiB] = [ProviderInstanceId.make("api_a"), ProviderInstanceId.make("api_b")];

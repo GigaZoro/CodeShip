@@ -19,8 +19,10 @@ import * as DateTime from "effect/DateTime";
 import {
   CLAUDE_MODEL_FAMILIES,
   exhaustedUsageWindow,
+  hasUsableApiCredit,
   isPayPerUseAccount,
   isSubscriptionAccount,
+  shouldUseClaudeApiCredits,
 } from "@t3tools/shared/usageLimits";
 import { fallbackTextGenerationModelSelection } from "@t3tools/shared/serverSettings";
 import * as ServerSettings from "../serverSettings.ts";
@@ -361,8 +363,10 @@ export const make = Effect.gen(function* () {
       recordedLimits.set(instanceId, [...(recordedLimits.get(instanceId) ?? []), ...refusals]);
     }
     const outOfUsage = (provider: ServerProvider | undefined, model: string) =>
-      exhaustedUsageWindow(provider, now, model) ||
-      (provider !== undefined && recordedLimitHolds(provider, recordedLimits, now, model));
+      provider !== undefined && hasUsableApiCredit(provider, now)
+        ? false
+        : exhaustedUsageWindow(provider, now, model) ||
+          (provider !== undefined && recordedLimitHolds(provider, recordedLimits, now, model));
     const route = (candidate: ModelSelection) =>
       routeAccount({
         selection: candidate,
@@ -443,7 +447,14 @@ export const make = Effect.gen(function* () {
         detail: "The selected provider account is unavailable or not authenticated.",
       });
     }
-    const paid = provider !== undefined && isPayPerUseAccount(provider);
+    const paid =
+      provider !== undefined &&
+      shouldUseClaudeApiCredits(
+        provider,
+        now,
+        selection.model,
+        recordedLimitHolds(provider, recordedLimits, now, selection.model),
+      );
     if (paid && Option.isNone(balances)) {
       return yield* new TextGenerationError({
         operation,

@@ -177,7 +177,15 @@ it.effect("disables an account Anthropic reports charging and keeps it stopped",
       type: "billing_error",
       message: "Auto-reload charged your card.",
     });
-    assert.equal((yield* settings.getSettings).providerInstances[grantInstance]?.enabled, false);
+    assert.equal((yield* settings.getSettings).providerInstances[grantInstance]?.enabled, true);
+    assert.equal(
+      (
+        (yield* settings.getSettings).providerInstances[grantInstance]?.config as
+          | { apiCreditsEnabled?: boolean }
+          | undefined
+      )?.apiCreditsEnabled,
+      false,
+    );
     assert.equal(
       (yield* balance.snapshot(grantInstance))?.reason,
       ApiCreditBalance.API_CREDIT_CHARGE_REASON,
@@ -298,4 +306,33 @@ it.effect(
         assert.equal(renewed?.meteringStartedAt, first?.meteringStartedAt);
       }).pipe(Effect.scoped);
     }).pipe(Effect.provide(Layer.mergeAll(layerNoSpend(), SqlitePersistence.layerMemory))),
+);
+
+it.effect("migrates a legacy pay-per-use balance row onto its linked plan instance", () =>
+  Effect.gen(function* () {
+    const legacyId = ProviderInstanceId.make("claude_credits_work");
+    const planId = ProviderInstanceId.make("claude_work");
+    yield* TestClock.setTime(Date.parse("2026-11-19T12:00:00.000Z"));
+    const balance = yield* ApiCreditBalance.make;
+    yield* balance.configure(legacyId, {
+      linkedPlanInstanceId: planId,
+      grantUsd: 200,
+      cycleEnd: "2026-12-01T00:00:00.000Z",
+    });
+    yield* balance.recordCheckSpend(legacyId, 12.5);
+    yield* balance.recordFailure(legacyId, "claudeAgent", "Credit balance is too low.");
+    yield* balance.configure(planId, {
+      linkedPlanInstanceId: planId,
+      grantUsd: 200,
+      cycleEnd: "2026-12-01T00:00:00.000Z",
+    });
+    const migrated = yield* balance.snapshot(planId);
+    assert.equal(migrated?.linkedPlanInstanceId, planId);
+    assert.equal(migrated?.spendUsd, 12.5);
+    assert.equal(migrated?.balanceState, "exhausted");
+    assert.equal(yield* balance.snapshot(legacyId), undefined);
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(Layer.mergeAll(layerNoSpend(), SqlitePersistence.layerMemory)),
+  ),
 );

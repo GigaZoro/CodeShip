@@ -1,7 +1,7 @@
 import { ProjectId } from "@t3tools/contracts/baseSchemas";
 import { RETIRED_SHARED_SETTING_KEYS } from "@t3tools/contracts/sharedSettings";
 import type { ManagedPolicySummary } from "@t3tools/contracts/managedPolicy";
-import { ModelPick } from "@t3tools/contracts/modelSelection";
+import { ModelPick, type ModelSelection } from "@t3tools/contracts/modelSelection";
 import { ProjectScript } from "@t3tools/contracts/project";
 import {
   type ProviderInstanceConfig,
@@ -79,6 +79,7 @@ import {
 import {
   mapSettingsSecrets,
   mapSettingsSecretValues,
+  providerConfigSecretName,
   withoutRemovedSecretProviderReferences,
   withoutRedirectedSecrets,
   SECRET_REDACTED,
@@ -668,6 +669,146 @@ function migrateLegacySourceControlSettings(
   return { settings: { ...settings, sourceControlHosts }, secretMoves };
 }
 
+const isPlainConfigRecord = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === "object" && !Array.isArray(value);
+
+const hasConfiguredApiKeyValue = (value: unknown): boolean =>
+  isSecretReference(value) || (typeof value === "string" && value.trim().length > 0);
+
+/**
+ * Consolidates legacy separate pay-per-use Claude API credit instances into their linked Claude
+ * subscription accounts, enabling included API credits by default and preserving stored keys.
+ */
+function consolidateLegacyClaudeApiCreditInstances(settings: ServerSettings): {
+  readonly settings: ServerSettings;
+  readonly secretMoves: ReadonlyArray<{ readonly from: string; readonly to: string }>;
+  readonly consolidated: boolean;
+} {
+  const providerInstances: Record<ProviderInstanceId, ProviderInstanceConfig> = {
+    ...settings.providerInstances,
+  };
+  const secretMoves: Array<{ readonly from: string; readonly to: string }> = [];
+  const remapped = new Map<ProviderInstanceId, ProviderInstanceId>();
+
+  for (const [rawLegacyId, legacy] of Object.entries(settings.providerInstances)) {
+    const legacyId = ProviderInstanceId.make(rawLegacyId);
+    if (!isPlainConfigRecord(legacy.config) || legacy.config.billingKind !== "payPerUse") continue;
+    const rawPlanId =
+      typeof legacy.config.linkedPlanInstanceId === "string"
+        ? legacy.config.linkedPlanInstanceId.trim()
+        : "";
+    if (!rawPlanId || rawPlanId === legacyId) continue;
+    const planId = ProviderInstanceId.make(rawPlanId);
+    const existingPlan = providerInstances[planId];
+    const planConfigRaw = existingPlan?.config;
+    const targetIsValidPlan =
+      existingPlan !== undefined
+        ? existingPlan.driver === legacy.driver &&
+          (!isPlainConfigRecord(planConfigRaw) || planConfigRaw.billingKind !== "payPerUse")
+        : planId === defaultInstanceIdForDriver(legacy.driver);
+    if (!targetIsValidPlan) continue;
+
+    const planConfig: Record<string, unknown> = isPlainConfigRecord(planConfigRaw)
+      ? { ...planConfigRaw }
+      : {};
+    if (!hasConfiguredApiKeyValue(planConfig.apiKey)) {
+      const legacyKey = legacy.config.apiKey;
+      if (legacyKey === SECRET_REDACTED) {
+        planConfig.apiKey = SECRET_REDACTED;
+        secretMoves.push({
+          from: providerConfigSecretName(legacyId, legacy.driver, "apiKey"),
+          to: providerConfigSecretName(planId, legacy.driver, "apiKey"),
+        });
+      } else if (hasConfiguredApiKeyValue(legacyKey)) {
+        planConfig.apiKey = legacyKey;
+      }
+      if (
+        typeof legacy.config.apiCreditGrantUsd === "number" &&
+        legacy.config.apiCreditGrantUsd > 0 &&
+        !(typeof planConfig.apiCreditGrantUsd === "number" && planConfig.apiCreditGrantUsd > 0)
+      ) {
+        planConfig.apiCreditGrantUsd = legacy.config.apiCreditGrantUsd;
+      }
+      if (
+        typeof legacy.config.apiCreditCycleEnd === "string" &&
+        legacy.config.apiCreditCycleEnd.trim().length > 0 &&
+        !(
+          typeof planConfig.apiCreditCycleEnd === "string" &&
+          planConfig.apiCreditCycleEnd.trim().length > 0
+        )
+      ) {
+        planConfig.apiCreditCycleEnd = legacy.config.apiCreditCycleEnd;
+      }
+      delete planConfig.apiCreditsEnabled;
+    }
+
+    providerInstances[planId] = {
+      ...(existingPlan ?? { driver: legacy.driver }),
+      config: planConfig,
+    };
+    delete providerInstances[legacyId];
+    remapped.set(legacyId, planId);
+  }
+
+  if (remapped.size === 0) {
+    return { settings, secretMoves: [], consolidated: false };
+  }
+
+  const remapSelection = <T extends ModelSelection | null | undefined>(selection: T): T => {
+    if (!selection) return selection;
+    const mapped = remapped.get(selection.instanceId);
+    return mapped === undefined ? selection : ({ ...selection, instanceId: mapped } as T);
+  };
+
+  const providerInstanceFailoverOrder = settings.providerInstanceFailoverOrder.filter(
+    (id) => !remapped.has(id),
+  );
+  const projectSettingsOverrides = Object.fromEntries(
+    Object.entries(settings.projectSettingsOverrides).map(([projectId, override]) => {
+      const nextInstances = override.providerInstances
+        ? Object.fromEntries(
+            Object.entries(override.providerInstances).filter(
+              ([id]) => !remapped.has(ProviderInstanceId.make(id)),
+            ),
+          )
+        : undefined;
+      return [
+        projectId,
+        {
+          ...override,
+          ...(override.defaultModelSelection !== undefined
+            ? { defaultModelSelection: remapSelection(override.defaultModelSelection) }
+            : {}),
+          ...(nextInstances !== undefined ? { providerInstances: nextInstances } : {}),
+        },
+      ];
+    }),
+  ) as ServerSettings["projectSettingsOverrides"];
+
+  const delegatedTaskModelSelections = Object.fromEntries(
+    Object.entries(settings.delegatedTaskModelSelections).map(([role, selection]) => [
+      role,
+      remapSelection(selection),
+    ]),
+  ) as ServerSettings["delegatedTaskModelSelections"];
+
+  return {
+    settings: {
+      ...settings,
+      providerInstances,
+      providerInstanceFailoverOrder,
+      projectSettingsOverrides,
+      defaultModelSelection: remapSelection(settings.defaultModelSelection),
+      scheduledTaskModelSelection: remapSelection(settings.scheduledTaskModelSelection),
+      fallbackModelSelection: remapSelection(settings.fallbackModelSelection),
+      textGenerationModelSelection: remapSelection(settings.textGenerationModelSelection),
+      delegatedTaskModelSelections,
+    },
+    secretMoves,
+    consolidated: true,
+  };
+}
+
 const HISTORY_RESTORED_DRIVERS: ReadonlySet<ProviderDriverKind> = new Set(
   ["cursor", "grok", "opencode"].map((driver) => ProviderDriverKind.make(driver)),
 );
@@ -1123,16 +1264,40 @@ const make = Effect.gen(function* () {
     const sourceControlMigration = hasLegacySourceControl
       ? migrateLegacySourceControlSettings(folded, legacySourceControl)
       : { settings: folded, secretMoves: [] };
+    const apiCreditCandidate = settingsFileTrusted
+      ? consolidateLegacyClaudeApiCreditInstances(sourceControlMigration.settings)
+      : { settings: sourceControlMigration.settings, secretMoves: [], consolidated: false };
+    const apiCreditSecretsCopied = yield* Effect.forEach(apiCreditCandidate.secretMoves, (move) =>
+      secretStore.get(move.from).pipe(
+        Effect.flatMap((secret) =>
+          Option.isNone(secret) ? Effect.void : secretStore.set(move.to, secret.value),
+        ),
+        Effect.as(true),
+        Effect.catch(() =>
+          Effect.logWarning("failed to copy a Claude API credit key to its plan account", {
+            secretName: move.to,
+          }).pipe(Effect.as(false)),
+        ),
+      ),
+    ).pipe(Effect.map((copied) => copied.every(Boolean)));
+    const apiCreditConsolidated = apiCreditCandidate.consolidated && apiCreditSecretsCopied;
+    const afterApiCreditConsolidation = apiCreditConsolidated
+      ? apiCreditCandidate.settings
+      : sourceControlMigration.settings;
     const migrated = settingsFileTrusted
-      ? yield* moveInlineSettingsSecrets(sourceControlMigration.settings)
+      ? yield* moveInlineSettingsSecrets(afterApiCreditConsolidation)
       : folded;
     if (
       migrated !== loaded ||
       (settingsFileTrusted && legacyProviders !== undefined) ||
-      hasLegacySourceControl
+      hasLegacySourceControl ||
+      apiCreditConsolidated
     ) {
       yield* writeSettingsAtomically(migrated);
-      for (const move of sourceControlMigration.secretMoves) {
+      for (const move of [
+        ...sourceControlMigration.secretMoves,
+        ...(apiCreditConsolidated ? apiCreditCandidate.secretMoves : []),
+      ]) {
         yield* secretStore.remove(move.from).pipe(Effect.ignore);
       }
     }

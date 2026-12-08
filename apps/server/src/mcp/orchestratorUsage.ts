@@ -17,7 +17,7 @@ import type {
   ServerProviderUsageWindow,
 } from "@t3tools/contracts/providerUsageLimits";
 import type { ServerProvider } from "@t3tools/contracts/server";
-import { usageWindowScope } from "@t3tools/shared/usageLimits";
+import { hasUsableApiCredit, usageWindowScope } from "@t3tools/shared/usageLimits";
 
 import {
   fullReadAt,
@@ -252,11 +252,32 @@ export function providerUsageFields(
       },
     };
   }
+  const attachedCredit = credit ?? provider.payPerUse;
   const error = usageError(provider);
   const limits = provider.usageLimits;
   if (error !== undefined || limits === undefined) {
+    if (attachedCredit !== undefined) {
+      const creditAvailable = hasUsableApiCredit({ ...provider, payPerUse: attachedCredit }, nowMs);
+      return {
+        usage: {
+          accountKey: null,
+          plan: null,
+          measuredAt: attachedCredit.checkedAt,
+          meters: [],
+          credits: null,
+          bankedResets: null,
+          resetDecisions: [],
+          lastRedemption: null,
+          usageAllowed: !limited && creditAvailable,
+          payPerUse: attachedCredit,
+        },
+      };
+    }
     return { usage: null, usageError: error ?? "not_read" };
   }
+  const creditAvailable =
+    attachedCredit !== undefined &&
+    hasUsableApiCredit({ ...provider, payPerUse: attachedCredit }, nowMs);
   return {
     usage: {
       accountKey: limits.accountKey ?? null,
@@ -283,10 +304,12 @@ export function providerUsageFields(
               weeklySessionAvailableAt: limits.resetPrograms.weeklySessionAvailableAt ?? null,
             },
           }),
-      usageAllowed: !limited && (limits.usageAllowed !== false || credits === "spending"),
+      usageAllowed:
+        !limited && (limits.usageAllowed !== false || credits === "spending" || creditAvailable),
       resetDecisions: providerResetDecisions(provider, { nowMs, maxWaitHours }).map(resetDecision),
       lastRedemption:
         (limits.accountKey === undefined ? undefined : redemptions.get(limits.accountKey)) ?? null,
+      ...(attachedCredit ? { payPerUse: attachedCredit } : {}),
     },
   };
 }

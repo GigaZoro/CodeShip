@@ -3,7 +3,7 @@ import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { ClaudeSettings } from "@t3tools/contracts/settings";
 import { isSecretReference, settingsSecretLiteral } from "@t3tools/contracts/settingsSecretValue";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
-import { accountCapacityExpiresAt, accountUsageTier } from "@t3tools/shared/usageLimits";
+import { accountCapacityExpiresAt, hasUsablePlanCapacity } from "@t3tools/shared/usageLimits";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -48,7 +48,12 @@ export const layer = Layer.effect(
         return Effect.gen(function* () {
           const providers = yield* registry.getProviders;
           const provider = providers.find((entry) => entry.instanceId === instanceId);
-          if (provider?.driver !== "claudeAgent" || provider.billingKind !== "payPerUse") return;
+          const isLegacyPayPerUse = provider?.billingKind === "payPerUse";
+          if (
+            provider?.driver !== "claudeAgent" ||
+            (!isLegacyPayPerUse && provider.payPerUse === undefined)
+          )
+            return;
           // Spend may have crossed the cap since the last meter, and this check is a paid call.
           yield* balances.meter;
           const balance = yield* balances.snapshot(instanceId);
@@ -68,14 +73,17 @@ export const layer = Layer.effect(
           const linkedPlan = providers.find(
             (entry) => entry.instanceId === balance.linkedPlanInstanceId,
           );
+          const entry = (yield* settings.getSettings).providerInstances[instanceId];
+          const config = yield* decodeClaudeSettings(entry?.config ?? {});
           if (
             !provider.enabled ||
+            (!isLegacyPayPerUse && !config.apiCreditsEnabled) ||
             !provider.installed ||
             provider.auth.status !== "authenticated" ||
             linkedPlan?.driver !== "claudeAgent" ||
             !linkedPlan.enabled ||
             linkedPlan.billingKind === "payPerUse" ||
-            linkedPlan.instanceId === instanceId ||
+            (isLegacyPayPerUse && linkedPlan.instanceId === instanceId) ||
             !(balance.grantUsd > 0) ||
             !Number.isFinite(Date.parse(balance.cycleEnd)) ||
             Date.parse(balance.cycleEnd) <= now
@@ -83,7 +91,7 @@ export const layer = Layer.effect(
             return yield* new ApiCreditRecoveryError({
               instanceId,
               detail:
-                "Configure a valid Claude API account, linked plan and monthly grant before checking credit.",
+                "Configure a valid Claude API credits key, monthly grant, and cycle end before checking credit.",
             });
           if (
             providers.some(
@@ -94,7 +102,7 @@ export const layer = Layer.effect(
                 entry.auth.status === "authenticated" &&
                 isProviderAvailable(entry) &&
                 entry.billingKind !== "payPerUse" &&
-                accountUsageTier(entry, now) === 0 &&
+                hasUsablePlanCapacity(entry, now) &&
                 accountCapacityExpiresAt(entry, now) <= Date.parse(balance.cycleEnd),
             )
           )
@@ -102,8 +110,6 @@ export const layer = Layer.effect(
               instanceId,
               detail: "Plan capacity expires first. API credit checks wait until it is used.",
             });
-          const entry = (yield* settings.getSettings).providerInstances[instanceId];
-          const config = yield* decodeClaudeSettings(entry?.config ?? {});
           const apiKey = isSecretReference(config.apiKey)
             ? (yield* secrets.read([config.apiKey]))[0]
             : settingsSecretLiteral(config.apiKey);

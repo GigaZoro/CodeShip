@@ -4975,6 +4975,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     readonly onUsageLimits?: Effect.Success<
       NonNullable<ClaudeAdapterV2.ClaudeAdapterV2Options["bindUsageLimits"]>
     >;
+    readonly getProviderSnapshot?: ClaudeAdapterV2.ClaudeAdapterV2Options["getProviderSnapshot"];
     readonly onAuthenticationFailed?: ClaudeAdapterV2.ClaudeAdapterV2Options["onAuthenticationFailed"];
     readonly onAuthenticated?: ClaudeAdapterV2.ClaudeAdapterV2Options["onAuthenticated"];
     readonly scopedLimitNames?: ClaudeAdapterV2.ClaudeAdapterV2Options["scopedLimitNames"];
@@ -5078,6 +5079,9 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         ...(options?.modelCatalog === undefined ? {} : { modelCatalog: options.modelCatalog }),
         ...(options?.onUsageLimits
           ? { bindUsageLimits: Effect.succeed(options.onUsageLimits) }
+          : {}),
+        ...(options?.getProviderSnapshot
+          ? { getProviderSnapshot: options.getProviderSnapshot }
           : {}),
         ...(options?.onAuthenticationFailed
           ? { onAuthenticationFailed: options.onAuthenticationFailed }
@@ -6093,6 +6097,96 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         Effect.provide(layers),
       );
     });
+
+    it.effect(
+      "uses attached API credits and journals plan spend when a consolidated plan is limited",
+      () => {
+        const events: Array<unknown> = [];
+        const consolidatedSettings: ClaudeSettings = {
+          ...DEFAULT_CLAUDE_SETTINGS,
+          apiCreditsEnabled: true,
+          apiKey: "consolidated-api-key",
+          apiCreditGrantUsd: 200,
+          apiCreditCycleEnd: "2026-12-31T00:00:00.000Z",
+        };
+        const balanceService: ApiCreditBalance.ApiCreditBalance["Service"] = {
+          ...journaled(events),
+          snapshot: (instanceId) =>
+            Effect.succeed({
+              linkedPlanInstanceId: instanceId,
+              grantUsd: 200,
+              cycleStart: "2026-11-30T00:00:00.000Z",
+              cycleEnd: "2026-12-31T00:00:00.000Z",
+              balanceState: "available" as const,
+              checkedAt: "2026-12-08T00:00:00.000Z",
+              spendUsd: 0,
+              estimatedRemainingUsd: 180,
+              spendSource: "metered" as const,
+              meteringStartedAt: "2026-11-30T00:00:00.000Z",
+              unpricedUsage: false,
+              enabled: true,
+            }),
+        };
+        return Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse("2026-12-08T12:00:00.000Z"));
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const harness = yield* makeWakeHarnessWithOptions({
+                settings: consolidatedSettings,
+                getProviderSnapshot: Effect.succeed({
+                  instanceId: own,
+                  driver: ProviderDriverKind.make("claudeAgent"),
+                  enabled: true,
+                  installed: true,
+                  version: "2.1.0",
+                  status: "ready",
+                  auth: { status: "authenticated", funding: "included" },
+                  checkedAt: "2026-12-08T12:00:00.000Z",
+                  models: [],
+                  slashCommands: [],
+                  skills: [],
+                  usageLimits: {
+                    checkedAt: "2026-12-08T12:00:00.000Z",
+                    usageAllowed: false,
+                    windows: [
+                      {
+                        id: "seven_day",
+                        kind: "weekly",
+                        label: "Weekly",
+                        usedPercent: 100,
+                        resetsAt: "2026-12-14T00:00:00.000Z",
+                      },
+                    ],
+                  },
+                }),
+              });
+              yield* harness.runtime.startTurn(
+                makeClaudeTestTurnInput({
+                  threadId: harness.threadId,
+                  providerThread: harness.providerThread,
+                  now: yield* DateTime.now,
+                  attemptId: RunAttemptId.make("consolidated-credit-turn"),
+                  text: "Use API credits",
+                  attachments: [],
+                  nativeThreadHasTurns: false,
+                }),
+              );
+              assert.equal(
+                harness.getOpenedOptions()?.env?.ANTHROPIC_API_KEY,
+                "consolidated-api-key",
+              );
+            }),
+          );
+          assert.deepEqual(events, [
+            ["start", own, own, true, "projects"],
+            ["end", 7],
+          ]);
+        }).pipe(
+          Effect.provideService(ApiCreditBalance.ApiCreditBalance, balanceService),
+          Effect.provide(layers),
+        );
+      },
+    );
 
     it.effect.each([
       { name: "keeps a plan account working", settings: DEFAULT_CLAUDE_SETTINGS, starts: true },

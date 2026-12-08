@@ -1096,24 +1096,24 @@ export const ClaudeSettings = makeProviderSettingsSchema(
     billingKind: Schema.Literals(["plan", "payPerUse"]).pipe(
       Schema.withDecodingDefault(Effect.succeed("plan" as const)),
       Schema.annotateKey({
-        title: "Billing",
+        providerSettingsForm: { hidden: true },
+      }),
+    ),
+    apiCreditsEnabled: Schema.Boolean.pipe(
+      Schema.withDecodingDefault(Effect.succeed(true)),
+      Schema.annotateKey({
+        title: "Use included API credits",
         description:
-          "Use plan windows and monthly API credits in expiry order, then banked resets and extra usage. API credits cover Agent SDK usage and expire each cycle without rollover. CodeShip stops a pay-per-use account at its grant less a 10% safety margin; keep automatic reload off in Anthropic Console.",
-        providerSettingsForm: {
-          control: "select",
-          options: [
-            { value: "plan", label: "Subscription plan" },
-            { value: "payPerUse", label: "Pay per use" },
-          ],
-        },
+          "Use this plan's monthly API credits when its subscription windows are limited or the credit grant expires sooner. CodeShip stops at the grant less a 10% safety margin; keep automatic reload off in Anthropic Console.",
+        providerSettingsForm: { control: "switch", clearWhenEmpty: "omit" },
       }),
     ),
     apiKey: SettingsSecretValue.pipe(
       Schema.withDecodingDefault(Effect.succeed("")),
       Schema.annotateKey({
-        title: "API key",
+        title: "API credits key",
         description:
-          "Required Anthropic API key for Agent SDK pay-per-use usage. Stored in the secret store.",
+          "Optional Anthropic API key from this plan's linked Console organization to spend its monthly API credits. Stored in the secret store.",
         providerSettingsForm: { control: "password", clearWhenEmpty: "omit" },
       }),
     ),
@@ -1121,10 +1121,7 @@ export const ClaudeSettings = makeProviderSettingsSchema(
     linkedPlanInstanceId: Schema.String.pipe(
       Schema.withDecodingDefault(Effect.succeed("")),
       Schema.annotateKey({
-        title: "Linked plan account",
-        description:
-          "Instance ID of this organization's Claude subscription account. Each organization links to one plan account.",
-        providerSettingsForm: { control: "text" },
+        providerSettingsForm: { hidden: true },
       }),
     ),
     apiCreditGrantUsd: Schema.Number.pipe(
@@ -1133,8 +1130,8 @@ export const ClaudeSettings = makeProviderSettingsSchema(
       Schema.annotateKey({
         title: "Monthly API credit grant (USD)",
         description:
-          "Positive monthly credit grant for Agent SDK usage. CodeShip stops the account at this grant less a 10% safety margin. Unused credit does not roll over.",
-        providerSettingsForm: { control: "number" },
+          "Positive monthly credit grant for this plan's linked Console organization. CodeShip stops spending API credits at this grant less a 10% safety margin. Unused credit does not roll over.",
+        providerSettingsForm: { control: "number", clearWhenEmpty: "omit" },
       }),
     ),
     apiCreditCycleEnd: Schema.String.pipe(
@@ -1143,7 +1140,7 @@ export const ClaudeSettings = makeProviderSettingsSchema(
         title: "API credit cycle end",
         description:
           "Monthly grant expiry as an ISO timestamp, for example 2026-12-01T00:00:00Z. The grant renews monthly from this cycle boundary without rollover.",
-        providerSettingsForm: { control: "text" },
+        providerSettingsForm: { control: "text", clearWhenEmpty: "omit" },
       }),
     ),
 
@@ -1219,9 +1216,8 @@ export const ClaudeSettings = makeProviderSettingsSchema(
   },
   {
     order: [
-      "billingKind",
+      "apiCreditsEnabled",
       "apiKey",
-      "linkedPlanInstanceId",
       "apiCreditGrantUsd",
       "apiCreditCycleEnd",
       "binaryPath",

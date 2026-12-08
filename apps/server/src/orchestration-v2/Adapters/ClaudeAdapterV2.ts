@@ -6982,6 +6982,7 @@ interface ClaudeLiveQueryContext {
   discardedIdleWake: "after_current" | ReturnType<typeof queuedClaudeDiscardedWake> | null;
   readonly fallbackTaskNotifications: Set<string>;
   readonly queryPolicyKey: string;
+  readonly usingApiCredits: boolean;
   selection: CompiledClaudeModelSelection;
   readonly program: string | undefined;
   readonly startedWithApiModelId: string;
@@ -7434,6 +7435,7 @@ export interface ClaudeAdapterV2Options {
   readonly queryRunner: ClaudeAgentSdkQueryRunnerShape;
   readonly scopedLimitNames?: Ref.Ref<ClaudeScopedLimitNames>;
   readonly bindUsageLimits?: ManagedServerProvider["bindUsageLimits"];
+  readonly getProviderSnapshot?: ManagedServerProvider["getSnapshot"];
   /** A turn ended because Claude rejected this account's login; the account stops taking runs. */
   readonly onAuthenticationFailed?: Effect.Effect<void>;
   /** A turn ran on this account without a login failure, so a recorded failure no longer holds. */
@@ -7480,26 +7482,28 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
 ) {
   const apiCreditBalance = yield* Effect.serviceOption(ApiCreditBalance.ApiCreditBalance);
   const paid = adapterOptions.settings.billingKind === "payPerUse";
-  const assertApiCredit: Effect.Effect<
+  const assertApiCredit = (
+    useApiCredits: boolean,
+  ): Effect.Effect<
     void,
     ApiCreditBalance.ApiCreditExhausted | ProviderAdapter.ProviderAdapterProtocolError
-  > = !paid
-    ? Effect.void
-    : Option.isSome(apiCreditBalance)
-      ? apiCreditBalance.value.assertAvailable(adapterOptions.instanceId)
-      : Effect.fail(
-          new ProviderAdapter.ProviderAdapterProtocolError({
-            driver: CLAUDE_PROVIDER,
-            detail:
-              "API credit tracking is unavailable. This pay-per-use account cannot start work.",
-          }),
-        );
-  const recordApiFailure = (error: unknown) =>
-    paid && Option.isSome(apiCreditBalance)
+  > =>
+    !useApiCredits
+      ? Effect.void
+      : Option.isSome(apiCreditBalance)
+        ? apiCreditBalance.value.assertAvailable(adapterOptions.instanceId)
+        : Effect.fail(
+            new ProviderAdapter.ProviderAdapterProtocolError({
+              driver: CLAUDE_PROVIDER,
+              detail: "API credit tracking is unavailable. This account cannot spend API credits.",
+            }),
+          );
+  const recordApiFailure = (useApiCredits: boolean, error: unknown) =>
+    useApiCredits && Option.isSome(apiCreditBalance)
       ? apiCreditBalance.value.recordFailure(adapterOptions.instanceId, "claudeAgent", error)
       : Effect.void;
-  const recordApiSuccess =
-    paid && Option.isSome(apiCreditBalance)
+  const recordApiSuccess = (useApiCredits: boolean) =>
+    useApiCredits && Option.isSome(apiCreditBalance)
       ? apiCreditBalance.value.recordSuccess(adapterOptions.instanceId)
       : Effect.void;
   const updateLaunchJournal = (
@@ -7562,16 +7566,51 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
   ).pipe(Effect.provideService(Path.Path, path));
   const hostPlatform = yield* HostProcess.Platform;
   const hostEnvironment = yield* HostProcess.Environment;
-  const startLaunch = Effect.fn("ClaudeAdapterV2.startLaunch")(function* (sessionId: string) {
+  const resolveTurnUseApiCredits = (model: string | null): Effect.Effect<boolean> =>
+    ApiCreditBalance.resolveClaudeUseApiCredits({
+      instanceId: adapterOptions.instanceId,
+      settings: adapterOptions.settings,
+      model,
+      apiCreditBalance,
+      ...(adapterOptions.getProviderSnapshot === undefined
+        ? {}
+        : { getProviderSnapshot: adapterOptions.getProviderSnapshot }),
+      ...(Option.isSome(projections)
+        ? {
+            readRefusals: (now) =>
+              projections.value
+                .getUsageLimitedProviderInstances(now, () => false)
+                .pipe(
+                  Effect.map((limited) => limited.get(adapterOptions.instanceId) ?? []),
+                  Effect.orElseSucceed(() => []),
+                ),
+          }
+        : {}),
+    });
+  const environmentForTurn = (useApiCredits: boolean): Effect.Effect<NodeJS.ProcessEnv> =>
+    useApiCredits === paid
+      ? Effect.succeed(adapterOptions.environment)
+      : makeClaudeEnvironment(adapterOptions.settings, adapterOptions.environment, {
+          useApiCredits,
+        }).pipe(Effect.provideService(Path.Path, path));
+  const startLaunch = Effect.fn("ClaudeAdapterV2.startLaunch")(function* (
+    sessionId: string,
+    useApiCredits: boolean,
+  ) {
     if (Option.isNone(apiCreditBalance)) return undefined;
     const projects = path.join(homePath, "projects");
+    const linkedPlanInstanceId = useApiCredits
+      ? paid
+        ? adapterOptions.settings.linkedPlanInstanceId
+        : adapterOptions.instanceId
+      : null;
     const start = apiCreditBalance.value.launches.start({
       sessionId,
       instanceId: adapterOptions.instanceId,
-      linkedPlanInstanceId: paid ? adapterOptions.settings.linkedPlanInstanceId : null,
+      linkedPlanInstanceId,
       historyDir: yield* fileSystem.realPath(projects).pipe(Effect.orElseSucceed(() => projects)),
     });
-    if (!paid)
+    if (!useApiCredits)
       return yield* start.pipe(
         Effect.catch((cause) =>
           Effect.logWarning("Could not journal a Claude launch", { cause }).pipe(
@@ -7585,7 +7624,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           new ProviderAdapter.ProviderAdapterProtocolError({
             driver: CLAUDE_PROVIDER,
             detail:
-              "API credit tracking could not record this session. This pay-per-use account cannot start work.",
+              "API credit tracking could not record this session. This account cannot spend API credits.",
             cause,
           }),
       ),
@@ -7816,7 +7855,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         const onUsageLimits = adapterOptions.bindUsageLimits
           ? yield* adapterOptions.bindUsageLimits
           : undefined;
-        yield* assertApiCredit;
+        yield* assertApiCredit(yield* resolveTurnUseApiCredits(input.modelSelection.model));
         yield* verifyClaudeModelSelection(input.modelSelection).pipe(
           Effect.mapError(
             (cause) =>
@@ -13665,14 +13704,14 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               (message.type === "assistant" && message.error) ||
               (message.type === "result" && message.is_error)
             )
-              yield* recordApiFailure(claudeApiFailureText(message));
+              yield* recordApiFailure(liveQuery.usingApiCredits, claudeApiFailureText(message));
             if (
               message.type === "result" &&
               message.subtype === "success" &&
               !message.is_error &&
               message.usage.output_tokens > 0
             )
-              yield* recordApiSuccess;
+              yield* recordApiSuccess(liveQuery.usingApiCredits);
           }
 
           // Track before routing: idle-wake Monitors report tasks before replaying their tool calls.
@@ -15205,7 +15244,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 : { overageIncluded: undefined },
             );
             const creditBalance =
-              paid && Option.isSome(apiCreditBalance)
+              liveQuery.usingApiCredits && Option.isSome(apiCreditBalance)
                 ? yield* apiCreditBalance.value.snapshot(adapterOptions.instanceId)
                 : undefined;
             const creditFailure =
@@ -15259,6 +15298,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 ? {
                     ...resultFailure,
                     resetAt: blockedUsageLimitResetAt(context, resultFailure.resetAt),
+                    ...(liveQuery.usingApiCredits ? { code: "api_credit_rate_limited" } : {}),
                     ...(modelScope === undefined ? {} : { modelScope }),
                   }
                 : resultFailure;
@@ -16804,6 +16844,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             existing.startedWithApiModelId !== compiledSelection.apiModelId &&
             claudeProgramWasReplaced(existing.program, yield* readProgram) &&
             !(yield* liveProcessRunsBackgroundWork(existing));
+          const useApiCredits = yield* resolveTurnUseApiCredits(turnInput.modelSelection.model);
           if (
             !startsUpdatedProgram &&
             !turnInput.resume &&
@@ -16811,6 +16852,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             existing === reusable &&
             !reusable.stopping &&
             !replaceStaleProcess &&
+            reusable.usingApiCredits === useApiCredits &&
             reusable.queryPolicyKey === livePolicy.queryPolicyKey
           ) {
             const live = reusable;
@@ -16930,10 +16972,12 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                       }),
                     });
                   }
+                  const turnEnvironment = yield* environmentForTurn(useApiCredits);
                   yield* validateClaudeBillingSettings(
                     adapterOptions.settings,
                     cascade.tiers.map((tier) => tier.settings),
-                    adapterOptions.environment,
+                    turnEnvironment,
+                    { useApiCredits },
                   );
                   // Managed policy outranks --settings when Claude Code starts, though not a live switch.
                   const policyUltracode =
@@ -17045,7 +17089,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                       ? {}
                       : { launchArgSettings }),
                     environment: claudeQueryEnvironment(
-                      adapterOptions.environment,
+                      yield* environmentForTurn(useApiCredits),
                       turnInput.appThread,
                       launch.subagentPromptCacheTtl,
                       shouldResume,
@@ -17383,7 +17427,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 queryOptions.cwd,
               )
             : Effect.void;
-          yield* assertApiCredit;
+          yield* assertApiCredit(useApiCredits);
           let launchId: number | undefined;
           const endLaunch = Effect.suspend(() => {
             const id = launchId;
@@ -17394,7 +17438,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           const openQueryRuntime = Effect.gen(function* () {
             const program = yield* readProgram;
             const executable = yield* resolveExecutable;
-            launchId = yield* startLaunch(nativeThreadId);
+            launchId = yield* startLaunch(nativeThreadId, useApiCredits);
             const querySession = yield* queryRunner
               .open({
                 ...(turnInput.workspaceFundingAccount?.auth.workspaceId ||
@@ -17423,7 +17467,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     openQueryRuntime,
                   ),
             ),
-            Effect.tapError(recordApiFailure),
+            Effect.tapError((error) => recordApiFailure(useApiCredits, error)),
             Effect.catchTags({
               ClaudeAgentSdkQueryRunnerError: Effect.fn("ClaudeAdapterV2.queryOpenFailure")(
                 function* (cause) {
@@ -17494,6 +17538,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             discardedIdleWake: null,
             fallbackTaskNotifications: new Set(),
             queryPolicyKey,
+            usingApiCredits: useApiCredits,
             selection: compiledSelection,
             program,
             startedWithApiModelId: compiledSelection.apiModelId,
@@ -17651,7 +17696,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 }),
               ),
             ),
-            Effect.tapError(recordApiFailure),
+            Effect.tapError((error) => recordApiFailure(useApiCredits, error)),
             Effect.exit,
             Effect.flatMap(
               Effect.fnUntraced(function* (exit: ClaudeQueryStreamExit) {
@@ -17699,7 +17744,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             wakeQuery?: ClaudeLiveQueryContext,
           ) {
             modelCatalog = yield* loadModelCatalog;
-            yield* assertApiCredit;
+            yield* assertApiCredit(yield* resolveTurnUseApiCredits(turnInput.modelSelection.model));
             yield* verifyClaudeModelSelection(turnInput.modelSelection).pipe(
               Effect.mapError(
                 (cause) =>
@@ -18121,14 +18166,16 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     Effect.andThen(
                       Effect.uninterruptibleMask((restore) =>
                         restore(querySession.query.offer(userMessage, commitOffer)).pipe(
-                          Effect.tapError(recordApiFailure),
+                          Effect.tapError((error) =>
+                            recordApiFailure(querySession.usingApiCredits, error),
+                          ),
                           Effect.tap(() => Effect.sync(commitOffer)),
                         ),
                       ),
                     ),
                   );
             if (userMessage !== null && !turnInput.resume) {
-              yield* assertApiCredit;
+              yield* assertApiCredit(querySession.usingApiCredits);
               yield* attachTurn;
               yield* offerUserMessage.pipe(
                 // Only a close shuts the prompt queue, and whoever closed the query settles this turn.
@@ -18714,11 +18761,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               next.add(turnInput.providerTurnId);
               return next;
             });
-            yield* assertApiCredit;
+            yield* assertApiCredit(existing.usingApiCredits);
             yield* emitSteerStatus(currentTurn, messageId, "pending");
             yield* Effect.uninterruptibleMask((restore) =>
               restore(existing.query.offer(prompt, commitOffer)).pipe(
-                Effect.tapError(recordApiFailure),
+                Effect.tapError((error) => recordApiFailure(existing.usingApiCredits, error)),
                 Effect.tap(() => Effect.sync(commitOffer)),
                 Effect.ensuring(
                   Effect.sync(() => {
@@ -18886,11 +18933,14 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           return transcripts;
         });
 
-        const readThinkingOrganization = readClaudeThinkingOrganization({
-          environment: adapterOptions.environment,
-          cwd: session.cwd,
-          payPerUse: paid,
-        }).pipe(
+        const readThinkingOrganization = resolveTurnUseApiCredits(session.model).pipe(
+          Effect.flatMap((useApiCredits) =>
+            readClaudeThinkingOrganization({
+              environment: adapterOptions.environment,
+              cwd: session.cwd,
+              payPerUse: useApiCredits,
+            }),
+          ),
           Effect.provideService(Path.Path, path),
           Effect.provideService(FileSystem.FileSystem, fileSystem),
         );
@@ -19737,6 +19787,7 @@ export const createClaudeAdapterV2 = Effect.fn("ClaudeAdapterV2Driver.create")(
       ClaudeAdapterV2Options,
       | "scopedLimitNames"
       | "bindUsageLimits"
+      | "getProviderSnapshot"
       | "onAuthenticationFailed"
       | "onAuthenticated"
       | "prepareHome"

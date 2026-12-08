@@ -1248,6 +1248,13 @@ export function ProviderInstanceCard({
                   ) : (
                     <>
                       {summary.headline}
+                      {enabled &&
+                      liveProvider?.billingKind !== "payPerUse" &&
+                      liveProvider?.payPerUse &&
+                      liveProvider.payPerUse.enabled !== false &&
+                      liveProvider.payPerUse.configurationError === undefined
+                        ? ` · ${t("API credits")}`
+                        : null}
                       {needsAttention && inlineStatusDetail ? ` · ${inlineStatusDetail}` : null}
                     </>
                   )}
@@ -1331,6 +1338,11 @@ export function ProviderInstanceCard({
       {restartNotice ? (
         <p aria-live="polite" className="text-xs leading-snug [overflow-wrap:anywhere]">
           {restartNotice}
+        </p>
+      ) : null}
+      {enabled && liveProvider?.payPerUse?.configurationError ? (
+        <p role="alert" className="text-xs leading-snug text-warning [overflow-wrap:anywhere]">
+          {liveProvider.payPerUse.configurationError}
         </p>
       ) : null}
       {urlAuthAction && onAcceptUrlAuth ? (

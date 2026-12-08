@@ -594,15 +594,96 @@ export const layer = Layer.effect(
       providers: ReadonlyArray<ServerProvider>,
     ) {
       const settings = yield* settingsService.getSettings.pipe(Effect.option);
+      const hasConfiguredKey = (apiKey: ClaudeSettings["apiKey"]) =>
+        typeof apiKey === "string" ? apiKey.trim().length > 0 : apiKey.reference.trim().length > 0;
       return yield* Effect.forEach(providers, (provider) =>
         Effect.gen(function* () {
-          if (provider.driver !== "claudeAgent" || provider.billingKind !== "payPerUse")
-            return provider;
+          if (provider.driver !== "claudeAgent") return provider;
           const config = Option.isSome(settings)
             ? decodeClaudeSettings(
                 settings.value.providerInstances[provider.instanceId]?.config ?? {},
               )
             : Option.none();
+          const isLegacyPayPerUse = provider.billingKind === "payPerUse";
+          if (!isLegacyPayPerUse) {
+            if (Option.isNone(config)) {
+              const { payPerUse: _payPerUse, ...withoutCredit } = provider;
+              return withoutCredit;
+            }
+            const value = config.value;
+            const hasKey = hasConfiguredKey(value.apiKey);
+            const hasGrant = value.apiCreditGrantUsd > 0;
+            const hasCycleEnd = value.apiCreditCycleEnd.trim().length > 0;
+            if (!hasKey && !hasGrant && !hasCycleEnd) {
+              const { payPerUse: _payPerUse, ...withoutCredit } = provider;
+              return withoutCredit;
+            }
+            let configurationError: string | undefined;
+            if (!hasKey) {
+              configurationError = "Configure an API credits key for this Claude account.";
+            } else if (
+              providers.some((candidate) => {
+                if (
+                  candidate.instanceId === provider.instanceId ||
+                  candidate.driver !== provider.driver ||
+                  Option.isNone(settings)
+                )
+                  return false;
+                const other = decodeClaudeSettings(
+                  settings.value.providerInstances[candidate.instanceId]?.config ?? {},
+                );
+                return (
+                  Option.isSome(other) &&
+                  hasConfiguredKey(other.value.apiKey) &&
+                  Equal.equals(other.value.apiKey, value.apiKey)
+                );
+              })
+            ) {
+              configurationError = "Give each Claude account its own API credits key.";
+            } else if (
+              !(value.apiCreditGrantUsd > 0) ||
+              !/^\d{4}-\d{2}-\d{2}T/.test(value.apiCreditCycleEnd) ||
+              !Number.isFinite(Date.parse(value.apiCreditCycleEnd))
+            ) {
+              configurationError = "Set a positive API credit grant and a valid cycle end date.";
+            }
+            if (configurationError !== undefined || Option.isNone(apiCredit)) {
+              const errorMessage =
+                configurationError ?? "API credit balance tracking is unavailable.";
+              const fallbackIso = provider.checkedAt;
+              return {
+                ...provider,
+                payPerUse: {
+                  linkedPlanInstanceId: provider.instanceId,
+                  grantUsd: Math.max(0, value.apiCreditGrantUsd),
+                  cycleStart: fallbackIso,
+                  cycleEnd: fallbackIso,
+                  balanceState: "exhausted" as const,
+                  checkedAt: fallbackIso,
+                  reason: errorMessage,
+                  spendUsd: null,
+                  estimatedRemainingUsd: null,
+                  spendSource: "metered" as const,
+                  meteringStartedAt: fallbackIso,
+                  unpricedUsage: true,
+                  enabled: value.apiCreditsEnabled,
+                  configurationError: errorMessage,
+                },
+              };
+            }
+            yield* apiCredit.value.configure(provider.instanceId, {
+              linkedPlanInstanceId: provider.instanceId,
+              grantUsd: value.apiCreditGrantUsd,
+              cycleEnd: value.apiCreditCycleEnd,
+            });
+            const payPerUse = yield* apiCredit.value.snapshot(provider.instanceId);
+            return {
+              ...provider,
+              ...(payPerUse
+                ? { payPerUse: { ...payPerUse, enabled: value.apiCreditsEnabled } }
+                : {}),
+            };
+          }
           let reason: string | undefined;
           if (Option.isNone(config))
             reason = "Could not read this Claude API credit configuration.";
@@ -611,10 +692,7 @@ export const layer = Layer.effect(
             const linked = providers.find(
               (candidate) => candidate.instanceId === value.linkedPlanInstanceId,
             );
-            const hasKey =
-              typeof value.apiKey === "string"
-                ? value.apiKey.trim().length > 0
-                : value.apiKey.reference.trim().length > 0;
+            const hasKey = hasConfiguredKey(value.apiKey);
             if (!hasKey) reason = "Configure an API key for this Claude API credit account.";
             else if (
               !linked ||
@@ -627,18 +705,23 @@ export const layer = Layer.effect(
               providers.some((candidate) => {
                 if (
                   candidate.instanceId === provider.instanceId ||
-                  candidate.driver !== "claudeAgent" ||
-                  candidate.billingKind !== "payPerUse" ||
+                  candidate.driver !== provider.driver ||
                   Option.isNone(settings)
                 )
                   return false;
                 const other = decodeClaudeSettings(
                   settings.value.providerInstances[candidate.instanceId]?.config ?? {},
                 );
+                if (Option.isNone(other)) return false;
+                if (
+                  hasConfiguredKey(other.value.apiKey) &&
+                  Equal.equals(other.value.apiKey, value.apiKey)
+                ) {
+                  return true;
+                }
                 return (
-                  Option.isSome(other) &&
-                  (other.value.linkedPlanInstanceId === value.linkedPlanInstanceId ||
-                    Equal.equals(other.value.apiKey, value.apiKey))
+                  candidate.billingKind === "payPerUse" &&
+                  other.value.linkedPlanInstanceId === value.linkedPlanInstanceId
                 );
               })
             )
