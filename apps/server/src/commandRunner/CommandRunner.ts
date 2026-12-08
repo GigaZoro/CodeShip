@@ -8,7 +8,10 @@ import { admitWorkspaceProcess } from "../workspace/workspaceLease.ts";
 import { CommandId, NodeId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { clientRequestIdReusedMessage } from "../mcp/clientRequestReuse.ts";
-import type { OrchestrationV2TaskCommand } from "@t3tools/contracts/orchestrationV2";
+import {
+  isDelegatedAppThread,
+  type OrchestrationV2TaskCommand,
+} from "@t3tools/contracts/orchestrationV2";
 import {
   ORCHESTRATOR_MCP_COMMAND_DEFAULT_TIMEOUT_MINUTES,
   ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
@@ -63,7 +66,9 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ServerConfig from "../config.ts";
 import type * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
+import * as AutoDecisionRecord from "../orchestration-v2/AutoDecisionRecord.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import { commandCheck, stepCommandCheckStreak } from "../orchestration-v2/RunLoopGuard.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import {
   isCheckOrTestCommand,
@@ -708,6 +713,7 @@ const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const threads = yield* ThreadManagement.ThreadManagementService;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
+  const autoDecisionRecord = yield* Effect.serviceOption(AutoDecisionRecord.AutoDecisionRecord);
   const projects = yield* ProjectService.ProjectService;
   const providerInstances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
   const processRunner = yield* ProcessRunner.ProcessRunner;
@@ -1573,6 +1579,51 @@ const make = Effect.gen(function* () {
     // Recorded before the task wakes its agent, so a receipt read on that wake carries the hash.
     const hashed = { ...row, output_tail_sha256: report.outputTailSha256 };
     yield* settle(hashed);
+    if (
+      row.output_tail_sha256 === null &&
+      status === "failed" &&
+      Option.isSome(autoDecisionRecord) &&
+      commandCheck(hashed.command) !== undefined
+    ) {
+      yield* Effect.gen(function* () {
+        const parentThreadId = ThreadId.make(hashed.thread_id);
+        const thread = yield* projections.findThread(parentThreadId);
+        if (!thread || !isDelegatedAppThread(thread)) return;
+        const finished = yield* sql<{
+          readonly task_id: string;
+          readonly command: string;
+          readonly status: CommandRunStatus;
+          readonly exit_code: number | null;
+        }>`
+          SELECT task_id, command, status, exit_code
+          FROM command_runs
+          WHERE thread_id = ${hashed.thread_id} AND ended_at IS NOT NULL
+          ORDER BY started_at ASC, rowid ASC
+        `;
+        const counts = new Map<string, number>();
+        let trip: { readonly check: string; readonly failureCount: number } | null = null;
+        for (const entry of finished) {
+          if (entry.status === "stopped") continue;
+          const currentTrip = stepCommandCheckStreak(counts, {
+            command: entry.command,
+            failed: entry.exit_code !== 0,
+          });
+          if (entry.task_id === hashed.task_id) {
+            trip = currentTrip;
+            break;
+          }
+        }
+        if (trip === null) return;
+        const runId = RunId.make(hashed.run_id);
+        const run = yield* projections.getRun(parentThreadId, runId);
+        yield* autoDecisionRecord.value.record(
+          AutoDecisionRecord.failedCheckEvent(
+            { id: runId, threadId: parentThreadId, demandId: run?.demandId ?? null },
+            trip,
+          ),
+        );
+      }).pipe(Effect.ignoreCause({ log: true }));
+    }
     if (yield* completeTask(hashed, status, report.text)) {
       const now = yield* nowIso;
       yield* settle({

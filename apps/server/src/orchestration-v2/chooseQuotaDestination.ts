@@ -15,9 +15,11 @@ import {
   workflowTargetRank,
 } from "@t3tools/contracts/providerWorkflow";
 import type { ServerProvider } from "@t3tools/contracts/server";
+import { effectiveCapabilityTierForRequest } from "@t3tools/shared/autoTierRouting";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import {
   resolveQuotaAwareAutoProfiles,
+  resolveQuotaAwareAutoProfilesWithTier,
   supportsNativeAutoOptions,
 } from "@t3tools/shared/serverSettings";
 import { usageWindowAppliesToModel } from "@t3tools/shared/usageLimits";
@@ -26,7 +28,6 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type { AutoQuotaCandidateContext } from "./AccountRouting.ts";
-import { resolveEffectiveCapabilityTier } from "./AutoTierRouting.ts";
 import {
   autoQuotaAccountBinding,
   autoQuotaCapacities,
@@ -200,11 +201,16 @@ function selectionsForSeat(
   seat?: ProviderWorkflowParticipant,
   required: NonNullable<ModelSelection["options"]> = [],
   tier?: AutoCapabilityTier,
-) {
-  const selections: ModelSelection[] = [];
+): Array<{ readonly selection: ModelSelection; readonly tier: AutoCapabilityTier | undefined }> {
+  const selections: Array<{
+    readonly selection: ModelSelection;
+    readonly tier: AutoCapabilityTier | undefined;
+  }> = [];
   if (new Set(required.map((option) => option.id)).size !== required.length) return selections;
-  const append = (selection: ModelSelection) => {
-    if (!selections.some((s) => modelSelectionsEqual(s, selection))) selections.push(selection);
+  const append = (selection: ModelSelection, resolvedTier: AutoCapabilityTier | undefined) => {
+    if (!selections.some((entry) => modelSelectionsEqual(entry.selection, selection))) {
+      selections.push({ selection, tier: resolvedTier });
+    }
   };
   for (const account of context.providers) {
     if (!context.executableInstanceIds.has(account.instanceId)) continue;
@@ -232,8 +238,8 @@ function selectionsForSeat(
       const options = [...requested.values()];
       if (target.model === undefined) {
         if (!base && !options.length) continue;
-        for (const profile of resolveQuotaAwareAutoProfiles(account, funded, options, tier))
-          append(profile);
+        for (const profile of resolveQuotaAwareAutoProfilesWithTier(account, funded, options, tier))
+          append(profile.selection, tier === undefined ? undefined : profile.tier);
         continue;
       }
       const model = models.get(target.model);
@@ -244,11 +250,14 @@ function selectionsForSeat(
           : undefined;
       const merged = new Map((defaults ?? []).map((o) => [o.id, o]));
       for (const option of options) merged.set(option.id, option);
-      append({
-        instanceId: account.instanceId,
-        model: model.slug,
-        ...(merged.size ? { options: [...merged.values()] } : {}),
-      });
+      append(
+        {
+          instanceId: account.instanceId,
+          model: model.slug,
+          ...(merged.size ? { options: [...merged.values()] } : {}),
+        },
+        tier,
+      );
     }
   }
   return selections;
@@ -480,16 +489,14 @@ export const chooseQuotaDestination = Effect.fn("AutoQuota.chooseDestination")(f
   options: DestinationOptions = {},
 ) {
   const { routingConstraints, ...rest } = options;
+  const capabilityTier = effectiveCapabilityTierForRequest({
+    workClass,
+    role: options.role,
+    routingConstraints,
+  });
   const unconstrained = {
     ...rest,
-    ...(workClass === "delegated"
-      ? {
-          capabilityTier: resolveEffectiveCapabilityTier(
-            routingConstraints,
-            options.role === "review" ? "deep" : "standard",
-          ),
-        }
-      : {}),
+    ...(capabilityTier === undefined ? {} : { capabilityTier }),
   };
   if (excludedVendorFamilies(routingConstraints).size > 0) {
     const dissimilar = yield* chooseRoute(context, workClass, {
@@ -549,22 +556,25 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
   const futureSeats = futurePlans
     .flatMap((p) => p.rounds.flatMap((r) => r.participants.filter((s) => !p.assignments.has(s.id))))
     .slice(0, 128);
-  const currentSelections = selectionsForSeat(
+  const currentEntries = selectionsForSeat(
     context,
     seat,
     options.requiredOptions,
     options.capabilityTier,
-  ).filter((s) => {
-    const provider = context.providers.find((p) => p.instanceId === s.instanceId)!;
-    return !options.accepts || options.accepts(provider, s);
+  ).filter(({ selection }) => {
+    const provider = context.providers.find((p) => p.instanceId === selection.instanceId)!;
+    return !options.accepts || options.accepts(provider, selection);
   });
+  const currentSelections = currentEntries.map(({ selection }) => selection);
   const future: readonly ProviderWorkflowParticipant[] = futureSeats.length
     ? futureSeats
     : [{ id: "prospective" }];
   const futureChoices = future.flatMap((member) =>
     (member.targets ?? [undefined]).map((target) => ({
       role: member.role ?? "general",
-      profiles: selectionsForSeat(context, target ? { ...member, targets: [target] } : member),
+      profiles: selectionsForSeat(context, target ? { ...member, targets: [target] } : member).map(
+        ({ selection }) => selection,
+      ),
     })),
   );
   const selections = [...currentSelections];
@@ -824,6 +834,9 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
         : scope !== undefined && scope !== "unknown" && scope !== "spending-cap"
           ? "shared"
           : undefined;
+  const resolvedCapabilityTier =
+    currentEntries.find(({ selection }) => modelSelectionsEqual(selection, winner.route.selection))
+      ?.tier ?? options.capabilityTier;
   const decision: AutoRouteDecision = {
     version: 1,
     selection: winner.route.selection,
@@ -832,7 +845,7 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
     accountBinding: autoQuotaAccountBinding(winnerProvider!, context.settings),
     decidedAt: DateTime.formatIso(DateTime.makeUnsafe(now)),
     workClass,
-    ...(options.capabilityTier === undefined ? {} : { capabilityTier: options.capabilityTier }),
+    ...(resolvedCapabilityTier === undefined ? {} : { capabilityTier: resolvedCapabilityTier }),
     onCredits: winner.route.onCredits,
     ...(effort && effort.length <= 64 ? { effort } : {}),
     ...(poolScope ? { poolScope } : {}),

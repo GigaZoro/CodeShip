@@ -83,6 +83,7 @@ import * as ProcessRunner from "../processRunner.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import { readProcessStartedAt } from "../serverRuntimeState.ts";
+import * as AutoDecisionRecord from "../orchestration-v2/AutoDecisionRecord.ts";
 import * as CommandRunner from "./CommandRunner.ts";
 import { timeIdentity } from "./processIdentity.ts";
 
@@ -7404,6 +7405,73 @@ it.layer(layerTest, { excludeTestServices: true })("a command waiting for CPU", 
           two.taskId,
         ]);
         assert.equal((yield* taskOf(second.threadId, two.taskId))?.status, "completed");
+      }),
+  );
+
+  it.effect.skipIf(isWindowsHost)(
+    "records checks_failed_twice for a delegated thread after two consecutive failed objective checks and resets on pass",
+    () =>
+      Effect.gen(function* () {
+        const chat = yield* liveChat("command-checks-failed-twice");
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`
+          UPDATE orchestration_v2_projection_threads
+          SET payload_json = json_set(payload_json, '$.lineage.relationshipToParent', 'subagent')
+          WHERE thread_id = ${chat.threadId}
+        `;
+        const binDir = NodePath.join(chat.workspace, "bin");
+        NodeFS.mkdirSync(binDir, { recursive: true });
+        const fakePytest = NodePath.join(binDir, "pytest");
+        NodeFS.writeFileSync(
+          fakePytest,
+          '#!/bin/sh\nif [ -f "$PWD/pass" ]; then exit 0; fi\nexit 1\n',
+          { mode: 0o755 },
+        );
+        const cmd = `PATH="${binDir}:$PATH" pytest`;
+
+        yield* withServer((runner) =>
+          Effect.gen(function* () {
+            // Fail #1 -> no trip yet.
+            yield* runner.run(callerOf(chat.threadId), keyed({ command: cmd }));
+            yield* nextWake(chat.threadId);
+            // Pass -> resets consecutive streak.
+            NodeFS.writeFileSync(NodePath.join(chat.workspace, "pass"), "ok");
+            yield* runner.run(callerOf(chat.threadId), keyed({ command: cmd }));
+            yield* nextWake(chat.threadId);
+            // Fail #1 of new streak -> still no trip.
+            NodeFS.rmSync(NodePath.join(chat.workspace, "pass"));
+            yield* runner.run(callerOf(chat.threadId), keyed({ command: cmd }));
+            yield* nextWake(chat.threadId);
+            const midRows = yield* sql<{ readonly kind: string }>`
+              SELECT kind FROM auto_decision_events WHERE thread_id = ${chat.threadId}
+            `;
+            assert.equal(midRows.length, 0);
+            // Fail #2 of new streak -> records checks_failed_twice.
+            yield* runner.run(callerOf(chat.threadId), keyed({ command: cmd }));
+            yield* nextWake(chat.threadId);
+          }),
+        ).pipe(Effect.provide(AutoDecisionRecord.layer));
+
+        const commandRows = yield* sql<{
+          readonly status: string;
+          readonly exit_code: number | null;
+          readonly ended_at: string | null;
+        }>`
+          SELECT status, exit_code, ended_at FROM command_runs WHERE thread_id = ${chat.threadId} ORDER BY started_at ASC, rowid ASC
+        `;
+        assert.deepEqual(
+          commandRows.map((entry) => entry.exit_code),
+          [1, 0, 1, 1],
+        );
+        const rows = yield* sql<{ readonly kind: string; readonly detail_json: string }>`
+          SELECT kind, detail_json FROM auto_decision_events WHERE thread_id = ${chat.threadId}
+        `;
+        assert.equal(rows.length, 1);
+        assert.equal(rows[0]!.kind, "checks_failed_twice");
+        assert.deepEqual(JSON.parse(rows[0]!.detail_json), {
+          check: "pytest",
+          failureCount: 2,
+        });
       }),
   );
 });

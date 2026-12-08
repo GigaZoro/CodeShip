@@ -2825,6 +2825,20 @@ it.effect(
         );
         expect(cleared.routingConstraints).toBeNull();
 
+        const escalationConstraints = {
+          escalateFrom: "standard" as const,
+          escalationReason: "checks_failed" as const,
+        };
+        const { task: escalated } = yield* service.upsert(
+          yield* historyTask("EscalatedAuto", {
+            schedule: { type: "once", runAt: "2026-11-10T12:05:00.000Z" },
+            modelSelection: autoSelection,
+            routingConstraints: escalationConstraints,
+          }),
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        expect(escalated.routingConstraints).toEqual(escalationConstraints);
+
         const { task: plain } = yield* service.upsert(
           yield* historyTask("PlainAuto", {
             schedule: { type: "once", runAt: "2026-11-10T12:05:00.000Z" },

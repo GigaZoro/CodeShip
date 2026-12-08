@@ -172,6 +172,9 @@ it("audits duplicate targets in a model roster", () => {
 it("leaves the brief untagged and wraps it once for the prompt", () => {
   const brief = autoCoordinatorInstructions({ model: "neon", quotaPeers: [] });
   expect(brief).not.toContain("<t3_auto_mode>");
+  expect(brief).toContain("routing.escalateFrom");
+  expect(brief).toContain("autoRoute.capabilityTier");
+  expect(brief).toContain("instead of the prior transcript");
   const block = autoModePromptBlock(brief);
   expect(block.match(/<t3_auto_mode>/g)).toHaveLength(1);
   expect(block.startsWith("<t3_auto_mode>\nCoordinate this Auto turn on neon.")).toBe(true);

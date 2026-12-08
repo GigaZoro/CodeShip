@@ -25,6 +25,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import type { SqlError } from "effect/sql/SqlError";
 import * as ProjectService from "../project/ProjectService.ts";
 import { ProviderInstanceRegistry } from "../provider/ProviderInstanceRegistry.ts";
+import { effectiveCapabilityTierForRequest } from "@t3tools/shared/autoTierRouting";
 import * as AccountRouting from "./AccountRouting.ts";
 import type { ProjectionStoreV2Error } from "./ProjectionStore.ts";
 import { recordQuotaShadow } from "./AutoQuotaShadow.ts";
@@ -164,6 +165,11 @@ export const layer = Layer.effect(
         );
         const seats = yield* quotaWorkflowSeats(input.projectId, input);
         const background = input.background ?? input.workClass !== "interactive";
+        const capabilityTier = effectiveCapabilityTierForRequest({
+          workClass: input.workClass,
+          role: input.role,
+          routingConstraints: input.routingConstraints,
+        });
         const context = yield* accounts.quotaCandidateContext({
           projectId: input.projectId,
           ...(input.requesterThreadId === undefined
@@ -176,6 +182,7 @@ export const layer = Layer.effect(
           seats: input.linkedSeat ? [...seats, input.linkedSeat.participant] : seats,
           cachedOnly,
           ...(background ? { background: true } : {}),
+          ...(capabilityTier === undefined ? {} : { capabilityTier }),
         });
         const chosen = yield* chooseQuotaDestination(context, input.workClass, input);
         return { chosen, context };

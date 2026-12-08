@@ -14,6 +14,7 @@ import {
   managedRuntimeModeDenial,
 } from "@t3tools/contracts/managedPolicy";
 import { AutoRoutingConstraints, ModelSelection } from "@t3tools/contracts/modelSelection";
+import { hasTierConstraints } from "@t3tools/shared/autoTierRouting";
 import { isOrchestrationV2TerminalRunStatus } from "@t3tools/contracts/orchestrationV2";
 import type { OrchestratorMcpSharedScheduledTasksResult } from "@t3tools/contracts/orchestratorMcp";
 import type { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
@@ -455,8 +456,7 @@ const RoutingConstraintsJson = Schema.fromJsonString(AutoRoutingConstraints);
 const decodeRoutingConstraintsJson = Schema.decodeUnknownOption(RoutingConstraintsJson);
 const encodeRoutingConstraintsJson = Schema.encodeSync(RoutingConstraintsJson);
 const hasRoutingConstraints = (constraints: AutoRoutingConstraints): boolean =>
-  constraints.capabilityTier !== undefined ||
-  constraints.minTier !== undefined ||
+  hasTierConstraints(constraints) ||
   (constraints.excludeVendorFamily !== undefined &&
     (typeof constraints.excludeVendorFamily === "string" ||
       constraints.excludeVendorFamily.length > 0));

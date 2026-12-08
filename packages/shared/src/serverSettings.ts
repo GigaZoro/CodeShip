@@ -483,21 +483,28 @@ export function firstByRank<T>(ranked: ReadonlyArray<ReadonlyArray<() => T | nul
   return null;
 }
 
+export interface ResolvedQuotaAutoProfile {
+  readonly selection: ModelSelection;
+  readonly tier: AutoCapabilityTier;
+}
+
 /**
- * Each profile `account` offers for fresh work at `tier`, best first. `deep` is the driver's Auto
- * profile at xhigh. `frontier` is the same at the highest effort offered. `standard` and `fast` run
- * the driver's cheaper family at a lower effort, or its top profile at a lower effort when it has
- * none, and climb to the next tier up when the account offers no model of that family.
+ * Each profile `account` offers for fresh work at `tier`, paired with the actual tier after any
+ * climb. `deep`/`frontier` use the top profile (`xhigh`/highest effort); `standard`/`fast` use the
+ * cheaper family (or lower effort when none exists) and climb up when that family is absent.
  */
-export function resolveQuotaAwareAutoProfiles(
+export function resolveQuotaAwareAutoProfilesWithTier(
   account: AutoProfileAccount,
   acceptsModel: (slug: string) => boolean = () => true,
   required: NonNullable<ModelSelection["options"]> = [],
   tier: AutoCapabilityTier = "deep",
-): ModelSelection[] {
+): ResolvedQuotaAutoProfile[] {
   const native = NATIVE_AUTO_PROFILES.get(account.driver);
-  const topProfiles = (effortChoices?: ReadonlyArray<string>) =>
-    native === undefined
+  const topProfiles = (
+    resolvedTier: AutoCapabilityTier,
+    effortChoices?: ReadonlyArray<string>,
+  ): ResolvedQuotaAutoProfile[] =>
+    (native === undefined
       ? fallbackAutoProfiles(account, acceptsModel, required, effortChoices)
       : native.flatMap((profile) => {
           const selection = nativeAutoProfile(
@@ -508,11 +515,12 @@ export function resolveQuotaAwareAutoProfiles(
             effortChoices,
           );
           return selection === null ? [] : [selection];
-        });
-  if (tier === "deep") return topProfiles();
-  if (tier === "frontier") return topProfiles(TIER_EFFORT_CHOICES.frontier);
+        })
+    ).map((selection) => ({ selection, tier: resolvedTier }));
+  if (tier === "deep") return topProfiles("deep");
+  if (tier === "frontier") return topProfiles("frontier", TIER_EFFORT_CHOICES.frontier);
   const families = NATIVE_TIER_FAMILIES.get(account.driver);
-  if (families === undefined) return topProfiles(TIER_EFFORT_CHOICES.standard);
+  if (families === undefined) return topProfiles(tier, TIER_EFFORT_CHOICES[tier]);
   for (const step of tier === "fast" ? (["fast", "standard"] as const) : (["standard"] as const)) {
     const selection = nativeAutoProfile(
       account,
@@ -521,9 +529,23 @@ export function resolveQuotaAwareAutoProfiles(
       required,
       TIER_EFFORT_CHOICES[step],
     );
-    if (selection !== null) return [selection];
+    if (selection !== null) return [{ selection, tier: step }];
   }
-  return topProfiles();
+  return topProfiles("deep");
+}
+
+/**
+ * Each profile `account` offers for fresh work at `tier`, best first.
+ */
+export function resolveQuotaAwareAutoProfiles(
+  account: AutoProfileAccount,
+  acceptsModel: (slug: string) => boolean = () => true,
+  required: NonNullable<ModelSelection["options"]> = [],
+  tier: AutoCapabilityTier = "deep",
+): ModelSelection[] {
+  return resolveQuotaAwareAutoProfilesWithTier(account, acceptsModel, required, tier).map(
+    (entry) => entry.selection,
+  );
 }
 
 export function resolveQuotaAwareAutoProfile(

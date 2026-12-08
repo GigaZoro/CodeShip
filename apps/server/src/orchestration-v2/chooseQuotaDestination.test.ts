@@ -890,5 +890,139 @@ it.effect(
           tier: undefined,
         });
       }
+      expect(yield* route("scheduled", { capabilityTier: "standard" })).toEqual({
+        model: "claude-sonnet-5-5",
+        effort: "medium",
+        tier: "standard",
+      });
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect(
+  "verifies workspace funding for standard/fast models through AccountRouting and records climbed tiers truthfully",
+  () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(now);
+      yield* runMigrations();
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`INSERT INTO orchestration_v2_projection_threads(thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,payload_json)
+      VALUES ('thread','local','test','claudeAgent','full-access','default','today','today','{}')`;
+      const effortChoices = ["low", "medium", "high", "xhigh", "max"].map((id) => ({
+        id,
+        label: id,
+      }));
+      const makeWorkspaceAccount = (slugs: ReadonlyArray<string>): ServerProvider => ({
+        ...provider("claudeAgent"),
+        auth: { status: "authenticated", funding: "unknown", fundingScope: "workspace" },
+        models: slugs.map((slug) => ({
+          slug,
+          name: slug,
+          isCustom: false,
+          capabilities: {
+            optionDescriptors: [
+              { id: "effort", label: "Effort", type: "select" as const, options: effortChoices },
+            ],
+          },
+        })),
+      });
+
+      const runWithAccount = (
+        account: ServerProvider,
+        verify: (input: { readonly model: string }) => Effect.Effect<"included" | "metered">,
+        capabilityTier: "fast" | "standard" | "deep" | "frontier",
+        workClass: "delegated" | "scheduled" = "delegated",
+      ) => {
+        const dependencies = Layer.mergeAll(
+          ServerSettings.layerTest({
+            ...DEFAULT_SERVER_SETTINGS,
+            providerInstances: { [account.instanceId]: { driver: account.driver, enabled: true } },
+          }),
+          Layer.mock(ProjectionStoreV2)({
+            getUsageLimitedProviderInstances: () => Effect.succeed(new Map()),
+          }),
+          Layer.mock(ProviderMcp)({ listLoaded: () => Effect.succeedNone }),
+          Layer.mock(ProviderRegistry)({
+            getProviders: Effect.succeed([account]),
+            refreshUsageIfStale: () => Effect.succeed([account]),
+            autoWorkspaceModels: ({ provider: p }) => Effect.succeed(p.models),
+            fundingForWorkspace: ({ model }) => verify({ model }),
+            streamChanges: Stream.empty,
+          }),
+        );
+        return Effect.gen(function* () {
+          const accounts = yield* AccountRouting.AccountRouting;
+          const candidates = yield* accounts.quotaCandidateContext({
+            projectId,
+            cwd: "/project",
+            registered: new Set([account.instanceId]),
+            seats: [],
+            capabilityTier,
+          });
+          return yield* chooseQuotaDestination(candidates, workClass, {
+            routingConstraints: { capabilityTier },
+          });
+        }).pipe(Effect.provide(AccountRouting.layer.pipe(Layer.provide(dependencies))));
+      };
+
+      const full = makeWorkspaceAccount([
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
+        "claude-haiku-5-5",
+      ]);
+      const probed: string[] = [];
+      const standardChoice = yield* runWithAccount(
+        full,
+        ({ model }) =>
+          Effect.sync(() => {
+            probed.push(model);
+            return "included" as const;
+          }),
+        "standard",
+      );
+      expect(probed).toContain("claude-sonnet-5-5");
+      expect(standardChoice.kind).toBe("selected");
+      if (standardChoice.kind === "selected") {
+        expect(standardChoice.decision.selection.model).toBe("claude-sonnet-5-5");
+        expect(standardChoice.decision.capabilityTier).toBe("standard");
+      }
+
+      // When workspace funding rejects Sonnet and accepts Opus, routing climbs and reports "deep".
+      const climbedChoice = yield* runWithAccount(
+        full,
+        ({ model }) => Effect.succeed(model === "claude-opus-5-5" ? "included" : "metered"),
+        "standard",
+      );
+      expect(climbedChoice.kind).toBe("selected");
+      if (climbedChoice.kind === "selected") {
+        expect(climbedChoice.decision.selection.model).toBe("claude-opus-5-5");
+        expect(climbedChoice.decision.capabilityTier).toBe("deep");
+      }
+
+      // An account offering only Sonnet (no Opus) still routes at standard instead of being skipped.
+      const sonnetOnly = makeWorkspaceAccount(["claude-sonnet-5-5"]);
+      const sonnetOnlyChoice = yield* runWithAccount(
+        sonnetOnly,
+        () => Effect.succeed("included"),
+        "standard",
+      );
+      expect(sonnetOnlyChoice.kind).toBe("selected");
+      if (sonnetOnlyChoice.kind === "selected") {
+        expect(sonnetOnlyChoice.decision.selection.model).toBe("claude-sonnet-5-5");
+        expect(sonnetOnlyChoice.decision.capabilityTier).toBe("standard");
+      }
+
+      // Scheduled tasks with explicit fast tier verify and run Haiku at low effort.
+      const scheduledFast = yield* runWithAccount(
+        full,
+        () => Effect.succeed("included"),
+        "fast",
+        "scheduled",
+      );
+      expect(scheduledFast.kind).toBe("selected");
+      if (scheduledFast.kind === "selected") {
+        expect(scheduledFast.decision.selection.model).toBe("claude-haiku-5-5");
+        expect(scheduledFast.decision.selection.options?.[0]?.value).toBe("low");
+        expect(scheduledFast.decision.capabilityTier).toBe("fast");
+      }
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );

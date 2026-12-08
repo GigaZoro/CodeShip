@@ -450,7 +450,7 @@ function segmentCheck(segmentWords: ReadonlyArray<string>): CheckIdentity | unde
  * Only the last segment sets the status. A pipe or `||` hides it, and an earlier `&&` segment
  * other than setup (`cd`, `export`) could be the one that failed.
  */
-function commandCheck(command: string): CheckIdentity | undefined {
+export function commandCheck(command: string): CheckIdentity | undefined {
   const segments = shellSegments(command);
   const last = segments?.at(-1);
   if (segments === undefined || last === undefined) return undefined;
@@ -465,8 +465,27 @@ function commandCheck(command: string): CheckIdentity | undefined {
 }
 
 /**
- * Log-only: reports the second failure of the same objective check in a delegated run, once per
- * command. It never aborts the run; the record is evidence for escalating to a higher tier.
+ * Tracks consecutive failures of each objective check key, resetting the streak when that check
+ * passes so separate failing-first TDD cycles do not trip `checks_failed_twice`.
+ */
+export function stepCommandCheckStreak(
+  counts: Map<string, number>,
+  input: { readonly command: string; readonly failed: boolean },
+): FailedCheckTrip | null {
+  const check = commandCheck(input.command);
+  if (check === undefined) return null;
+  if (!input.failed) {
+    counts.delete(check.key);
+    return null;
+  }
+  const failureCount = (counts.get(check.key) ?? 0) + 1;
+  counts.set(check.key, failureCount);
+  return failureCount === 2 ? { check: check.label, failureCount } : null;
+}
+
+/**
+ * Log-only: reports the second consecutive failure of the same objective check in a delegated run,
+ * once per streak. It never aborts the run; the record is evidence for escalating to a higher tier.
  */
 export function stepFailedCheckDetector(
   state: RunLoopGuardState,
@@ -487,11 +506,10 @@ export function stepFailedCheckDetector(
     return null;
   }
   state.countedCheckCallIds.add(item.id);
-  const check = commandCheck(item.input);
-  if (check === undefined || !commandExecutionFailed(item)) return null;
-  const failureCount = (state.failedCheckCounts.get(check.key) ?? 0) + 1;
-  state.failedCheckCounts.set(check.key, failureCount);
-  return failureCount === 2 ? { check: check.label, failureCount } : null;
+  return stepCommandCheckStreak(state.failedCheckCounts, {
+    command: item.input,
+    failed: commandExecutionFailed(item),
+  });
 }
 
 function recordAbort(

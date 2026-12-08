@@ -30,6 +30,7 @@ import {
   parsePersistedServerObservabilitySettings,
   quotaAwareAutoProfiles,
   resolveQuotaAwareAutoProfiles,
+  resolveQuotaAwareAutoProfilesWithTier,
   resolveInheritedDefaultModelSelection,
   resolveReviewGuideModelSelection,
   resolveSourceControlWriterModelSelection,
@@ -1498,11 +1499,18 @@ describe("quotaAwareAutoProfiles", () => {
 
     it("runs other drivers' top profile at medium, or high when medium is not offered", () => {
       const thinking = (values: ReadonlyArray<string>) => [select("thinking_level", values)];
+      const withLow = account("antigravity", [
+        model("gemini-4-neon", thinking(["low", "medium", "high", "xhigh"])),
+      ]);
       const withMedium = account("antigravity", [
         model("gemini-4-neon", thinking(["medium", "high", "xhigh"])),
       ]);
       const withoutMedium = account("antigravity", [
         model("gemini-4-neon", thinking(["high", "xhigh"])),
+      ]);
+      expect(first(withLow, "fast")?.options).toEqual([{ id: "thinking_level", value: "low" }]);
+      expect(first(withLow, "standard")?.options).toEqual([
+        { id: "thinking_level", value: "medium" },
       ]);
       expect(first(withMedium, "standard")?.options).toEqual([
         { id: "thinking_level", value: "medium" },
@@ -1510,6 +1518,30 @@ describe("quotaAwareAutoProfiles", () => {
       expect(first(withoutMedium, "standard")?.options).toEqual([
         { id: "thinking_level", value: "high" },
       ]);
+    });
+
+    it("reports the actual resolved tier when standard climbs to deep", () => {
+      const destination = account("claudeAgent", claudeModels);
+      const [climbed] = resolveQuotaAwareAutoProfilesWithTier(
+        destination,
+        (slug) => slug === "claude-opus-5-5",
+        [],
+        "standard",
+      );
+      expect(climbed).toMatchObject({
+        tier: "deep",
+        selection: { model: "claude-opus-5-5" },
+      });
+      const [matched] = resolveQuotaAwareAutoProfilesWithTier(
+        destination,
+        () => true,
+        [],
+        "standard",
+      );
+      expect(matched).toMatchObject({
+        tier: "standard",
+        selection: { model: "claude-sonnet-5-5" },
+      });
     });
 
     it("lets a requested effort win over the tier's", () => {

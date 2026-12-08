@@ -832,6 +832,23 @@ describe("RunLoopGuard", () => {
       assert.equal(step(state, failing("a", "pytest")), null);
     });
 
+    it("resets the check streak when the check passes so separate TDD cycles do not false-trip", () => {
+      const state = makeRunLoopGuardState({ role: "delegated" });
+      assert.equal(step(state, failing("a", "pytest")), null);
+      assert.equal(
+        step(
+          state,
+          makeCommandItem({ id: "pass", command: "pytest", status: "completed", exitCode: 0 }),
+        ),
+        null,
+      );
+      assert.equal(step(state, failing("b", "pytest")), null);
+      assert.deepEqual(step(state, failing("c", "pytest")), {
+        check: "pytest",
+        failureCount: 2,
+      });
+    });
+
     it("only watches delegated runs", () => {
       const state = makeRunLoopGuardState({ role: "interactive" });
       assert.equal(step(state, failing("a", "pytest")), null);

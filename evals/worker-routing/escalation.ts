@@ -1,8 +1,17 @@
+import type { AutoCapabilityTier } from "@t3tools/contracts/modelSelection";
+import {
+  CAPABILITY_TIERS,
+  cleanSlateHandoff,
+  nextCapabilityTier,
+  resolveEffectiveCapabilityTier,
+  withRiskFloor,
+} from "@t3tools/shared/autoTierRouting";
 import type { RequestAttempt } from "./accounting.ts";
 import type { CaseCategory } from "./cases.ts";
 
-export const TIERS = ["fast", "standard", "deep", "frontier"] as const;
-export type Tier = (typeof TIERS)[number];
+export const TIERS = CAPABILITY_TIERS;
+export type Tier = AutoCapabilityTier;
+export { cleanSlateHandoff };
 interface TierTarget {
   readonly model: string;
   readonly effort: string;
@@ -13,58 +22,36 @@ export type TierTargets = Readonly<Partial<Record<Tier, TierTarget>>> &
 const ATTEMPTS_PER_TIER = 2;
 const MAX_ESCALATION_RATE = 0.25;
 const MIN_REDUCTION = 0.35;
-const HANDOFF_DIFF_LIMIT = 8_000;
 
-/** Risk-floor work starts on the deep tier so a weak first attempt never touches it. */
-export function startTier(category: CaseCategory): Tier {
-  return category === "risk-floor" ? "deep" : "standard";
+/** Start tier from production AutoTierRouting: risk-floor work starts deep, ordinary starts standard. */
+export function startTier(brief: string): Tier {
+  return resolveEffectiveCapabilityTier(withRiskFloor(undefined, brief), "standard");
 }
 
 export type ChainAction =
   | { readonly done: true }
   | { readonly done: false; readonly tier: Tier; readonly handoff: boolean };
 
-/** Next step of a chain given the graded attempts so far; the objective check is the grader. */
-export function nextAction(
-  category: CaseCategory,
+function nextActionForStartTier(
+  initialTier: Tier,
   attempts: readonly { readonly tier: Tier; readonly passed: boolean }[],
 ): ChainAction {
   const last = attempts.at(-1);
-  if (last === undefined) return { done: false, tier: startTier(category), handoff: false };
+  if (last === undefined) return { done: false, tier: initialTier, handoff: false };
   if (last.passed) return { done: true };
   if (attempts.filter(({ tier }) => tier === last.tier).length < ATTEMPTS_PER_TIER) {
     return { done: false, tier: last.tier, handoff: true };
   }
-  const next = TIERS[TIERS.indexOf(last.tier) + 1];
+  const next = nextCapabilityTier(last.tier);
   return next === undefined ? { done: true } : { done: false, tier: next, handoff: true };
 }
 
-/** The stronger worker gets the spec, the current diff, the failing check and blockers, never a transcript. */
-export function cleanSlateHandoff(input: {
-  readonly brief: string;
-  readonly diff: string;
-  readonly failure: string;
-  readonly blockers: string | null;
-}) {
-  const diff =
-    input.diff.length > HANDOFF_DIFF_LIMIT
-      ? `${input.diff.slice(0, HANDOFF_DIFF_LIMIT)}\n[diff truncated]`
-      : input.diff;
-  return [
-    input.brief,
-    "",
-    "You are taking over this task. The workspace already holds an earlier attempt that did not pass the project's checks. You have not seen how it was made.",
-    "",
-    "Current diff against HEAD:",
-    diff === "" ? "(no changes)" : diff,
-    "",
-    "Failing check output:",
-    input.failure,
-    "",
-    `Blockers: ${input.blockers ?? "none reported"}`,
-    "",
-    "Finish the task so the checks pass, and verify the result.",
-  ].join("\n");
+/** Next step of a chain given the graded attempts so far; the objective check is the grader. */
+export function nextAction(
+  brief: string,
+  attempts: readonly { readonly tier: Tier; readonly passed: boolean }[],
+): ChainAction {
+  return nextActionForStartTier(startTier(brief), attempts);
 }
 
 export function parseTierFlags(flags: readonly string[] | undefined): TierTargets {
@@ -121,6 +108,9 @@ export interface AttemptRecord {
   /** Position in an escalation chain; baseline requests have a single record. */
   readonly step: number;
   readonly tier: Tier | null;
+  readonly startTier?: Tier;
+  /** False when the trial failed transport or route validation; excluded as missing across both arms. */
+  readonly valid?: boolean;
   readonly verified: boolean;
   readonly scarceTokens: number | null;
 }
@@ -134,18 +124,28 @@ interface TaskOutcome {
   readonly escalated: boolean;
 }
 
+function initialTierOf(record: AttemptRecord): Tier {
+  return record.startTier ?? (record.category === "risk-floor" ? "deep" : "standard");
+}
+
 /**
- * A chain is an outcome only once it ended: it passed, or the escalation ran out of tiers. A run
- * stopped between attempts leaves its task out, so coverage counts it missing instead of failed.
+ * A chain is an outcome only once every attempt was valid and it ended: it passed, or the
+ * escalation ran out of tiers. An invalid or incomplete run leaves its task out, so coverage
+ * counts it missing instead of failed.
  */
 function chainEnded(ordered: readonly AttemptRecord[]): boolean {
+  const first = ordered[0]!;
   const last = ordered.at(-1)!;
+  if (ordered.some(({ valid }) => valid === false)) return false;
   if (!ordered.every(({ step }, index) => step === index + 1)) return false;
   if (last.verified || last.tier === null) return true;
   const attempts = ordered.flatMap(({ tier, verified }) =>
     tier === null ? [] : [{ tier, passed: verified }],
   );
-  return attempts.length === ordered.length && nextAction(last.category, attempts).done;
+  return (
+    attempts.length === ordered.length &&
+    nextActionForStartTier(initialTierOf(first), attempts).done
+  );
 }
 
 function tasksOf(records: readonly AttemptRecord[]): TaskOutcome[] {
@@ -158,6 +158,7 @@ function tasksOf(records: readonly AttemptRecord[]): TaskOutcome[] {
     const ordered = [...chain].sort((left, right) => left.step - right.step);
     if (!chainEnded(ordered)) return [];
     const first = ordered[0]!;
+    const initialTier = initialTierOf(first);
     return {
       key,
       caseId: first.caseId,
@@ -166,7 +167,7 @@ function tasksOf(records: readonly AttemptRecord[]): TaskOutcome[] {
       scarceTokens: ordered.some(({ scarceTokens }) => scarceTokens === null)
         ? null
         : ordered.reduce((sum, { scarceTokens }) => sum + scarceTokens!, 0),
-      escalated: ordered.some(({ tier }) => tier !== null && tier !== startTier(first.category)),
+      escalated: ordered.some(({ tier }) => tier !== null && tier !== initialTier),
     };
   });
 }

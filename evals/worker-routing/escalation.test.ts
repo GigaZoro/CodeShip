@@ -8,47 +8,62 @@ import {
   parseTierFlags,
   routingReport,
   scarceTokens,
+  startTier,
   summarizeArmTasks,
   type AttemptRecord,
   type Tier,
 } from "./escalation.ts";
 
 const fail = (tier: Tier) => ({ tier, passed: false });
+const ordinaryBrief = "Update formatLabel in index.mjs to produce sentence case.";
+const riskFloorBrief =
+  "Make applyTransfers apply the whole batch atomically and preserve balances.";
 
 describe("nextAction", () => {
-  it("starts ordinary work on standard and risk-floor work on deep", () => {
-    expect(nextAction("ordinary", [])).toEqual({ done: false, tier: "standard", handoff: false });
-    expect(nextAction("multi-file", [])).toEqual({ done: false, tier: "standard", handoff: false });
-    expect(nextAction("risk-floor", [])).toEqual({ done: false, tier: "deep", handoff: false });
+  it("starts ordinary work on standard and risk-floor work on deep via production AutoTierRouting", () => {
+    expect(nextAction(ordinaryBrief, [])).toEqual({
+      done: false,
+      tier: "standard",
+      handoff: false,
+    });
+    expect(nextAction(riskFloorBrief, [])).toEqual({
+      done: false,
+      tier: "deep",
+      handoff: false,
+    });
   });
 
   it("stops at the first pass", () => {
-    expect(nextAction("ordinary", [{ tier: "standard", passed: true }])).toEqual({ done: true });
-    expect(nextAction("ordinary", [fail("standard"), { tier: "standard", passed: true }])).toEqual({
+    expect(nextAction(ordinaryBrief, [{ tier: "standard", passed: true }])).toEqual({
+      done: true,
+    });
+    expect(
+      nextAction(ordinaryBrief, [fail("standard"), { tier: "standard", passed: true }]),
+    ).toEqual({
       done: true,
     });
   });
 
   it("retries once on the same tier, then escalates exactly one tier with a handoff", () => {
-    expect(nextAction("ordinary", [fail("standard")])).toEqual({
+    expect(nextAction(ordinaryBrief, [fail("standard")])).toEqual({
       done: false,
       tier: "standard",
       handoff: true,
     });
-    expect(nextAction("ordinary", [fail("standard"), fail("standard")])).toEqual({
+    expect(nextAction(ordinaryBrief, [fail("standard"), fail("standard")])).toEqual({
       done: false,
       tier: "deep",
       handoff: true,
     });
     expect(
-      nextAction("ordinary", [fail("standard"), fail("standard"), fail("deep")]),
+      nextAction(ordinaryBrief, [fail("standard"), fail("standard"), fail("deep")]),
     ).toMatchObject({ tier: "deep" });
   });
 
   it("stops after two failures at the frontier", () => {
     const chain = [fail("deep"), fail("deep"), fail("frontier"), fail("frontier")];
-    expect(nextAction("risk-floor", chain.slice(0, 3))).toMatchObject({ tier: "frontier" });
-    expect(nextAction("risk-floor", chain)).toEqual({ done: true });
+    expect(nextAction(riskFloorBrief, chain.slice(0, 3))).toMatchObject({ tier: "frontier" });
+    expect(nextAction(riskFloorBrief, chain)).toEqual({ done: true });
   });
 });
 
@@ -279,13 +294,39 @@ describe("acceptance", () => {
       passed: false,
     });
   });
+  it("treats route-invalid trials as missing symmetrically across baseline and all escalation steps", () => {
+    const invalidBaseline = [
+      ...baseline.filter((row) => row.caseId !== "o1"),
+      record("o1", "ordinary", false, 1000, { valid: false }),
+    ];
+    expect(routingReport(candidate, invalidBaseline, expected).acceptance).toMatchObject({
+      missingTasks: 1,
+      passed: false,
+    });
+    const invalidStep6 = [
+      ...candidate.filter((row) => row.caseId !== "o2"),
+      ...(["standard", "standard", "deep", "deep", "frontier"] as const).map((tier, index) =>
+        record("o2", "ordinary", false, 10, { step: index + 1, tier }),
+      ),
+      record("o2", "ordinary", false, 10, { step: 6, tier: "frontier", valid: false }),
+    ];
+    expect(routingReport(invalidStep6, baseline, expected).acceptance).toMatchObject({
+      missingTasks: 1,
+      passed: false,
+    });
+  });
 });
 
 describe("fixture files", () => {
-  it("covers 25 cases in the 15/5/5 mix with unique ids", () => {
+  it("covers 25 cases in the 15/5/5 mix with unique ids and matches production autoRiskFloor", () => {
     const count = (category: string) => cases.filter((entry) => entry.category === category).length;
     expect([count("ordinary"), count("multi-file"), count("risk-floor")]).toEqual([15, 5, 5]);
     expect(new Set(cases.map(({ id }) => id)).size).toBe(25);
+    for (const entry of cases) {
+      expect(startTier(entry.brief), `${entry.id} (${entry.category})`).toBe(
+        entry.category === "risk-floor" ? "deep" : "standard",
+      );
+    }
   });
 
   it("writes extra files and lets a variant override one of them", () => {

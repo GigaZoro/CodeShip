@@ -107,6 +107,7 @@ import * as CommandRunner from "../commandRunner/CommandRunner.ts";
 import * as MachinePlacement from "../peer/MachinePlacement.ts";
 import { withIsolatedMachineChecks } from "../peer/MachinePlacement.testkit.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
+import * as AutoDecisionRecord from "../orchestration-v2/AutoDecisionRecord.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 import * as AccountRouting from "../orchestration-v2/AccountRouting.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
@@ -10144,6 +10145,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           readonly degradedReason?: unknown;
           readonly routingConstraints?: unknown;
         }> = [];
+        const recordedDecisions: AutoDecisionRecord.AutoDecisionEvent[] = [];
         const claudeModels: ServerProvider["models"] = [
           {
             slug: "claude-opus-5-5",
@@ -10317,7 +10319,39 @@ describe("OrchestratorMcpService provider resolution", () => {
           adapterRegistryLayer([claudeInstanceId, codexInstanceId]),
           Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
           Layer.mock(SecretRequests.SecretRequests)({}),
-          Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+          Layer.mock(AutoDecisionRecord.AutoDecisionRecord)({
+            record: (event) =>
+              Effect.sync(() => {
+                recordedDecisions.push(event);
+              }),
+          }),
+          Layer.mock(RemoteDelegation.RemoteDelegation)({
+            delegate: (_scope, _parent, remoteInput) =>
+              Effect.sync(() => {
+                const taskId = NodeId.make(`node:remote-${dispatchedTasks.length + 1}`);
+                dispatchedTasks.push({
+                  id: taskId,
+                  threadId: parentThreadId,
+                  origin: "app_owned" as const,
+                  childThreadId,
+                  providerInstanceId: claudeInstanceId,
+                  model: "claude-sonnet-5-5",
+                  status: "running" as const,
+                  result: null,
+                });
+                commands.push({
+                  modelSelection: {
+                    instanceId: claudeInstanceId,
+                    model: "claude-sonnet-5-5",
+                    quotaAwareAuto: true,
+                  },
+                  ...(remoteInput.routing === undefined
+                    ? {}
+                    : { routingConstraints: remoteInput.routing }),
+                });
+                return { taskId };
+              }),
+          }),
           Layer.mock(CommandRunner.CommandRunner)({}),
           Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
         );
@@ -10351,6 +10385,54 @@ describe("OrchestratorMcpService provider resolution", () => {
             true,
           );
           assert.deepEqual(auto?.routingConstraints, { ...routing, minTier: "deep" });
+
+          yield* service.delegateTask(scope, {
+            title: "Fix auth token signing",
+            task: "Update index.ts and verify tests.",
+            auto: true,
+            routing,
+            mode: "async",
+            clientRequestId: "routing-auto-title-floor",
+          });
+          assert.deepEqual(commands.at(-1)?.routingConstraints, { ...routing, minTier: "deep" });
+
+          const remoteRecordedBefore = recordedDecisions.length;
+          yield* service.delegateTask(scope, {
+            task: "Fix the refund ledger rounding bug.",
+            auto: true,
+            routing: {
+              capabilityTier: "fast",
+              escalateFrom: "standard",
+              escalationReason: "checks_failed",
+            },
+            target: yield* decodeTarget({ environmentId: "env:linked-peer" }),
+            mode: "async",
+            clientRequestId: "routing-auto-remote",
+          });
+          assert.deepEqual(commands.at(-1)?.routingConstraints, {
+            capabilityTier: "fast",
+            escalateFrom: "standard",
+            escalationReason: "checks_failed",
+            minTier: "deep",
+          });
+          assert.deepEqual(
+            recordedDecisions.slice(remoteRecordedBefore).map((event) => event.kind),
+            ["escalation"],
+          );
+
+          const remoteFloorBefore = recordedDecisions.length;
+          yield* service.delegateTask(scope, {
+            task: "Fix the refund ledger rounding bug.",
+            auto: true,
+            routing: { capabilityTier: "fast" },
+            target: yield* decodeTarget({ environmentId: "env:linked-peer" }),
+            mode: "async",
+            clientRequestId: "routing-auto-remote-floor",
+          });
+          assert.deepEqual(
+            recordedDecisions.slice(remoteFloorBefore).map((event) => [event.kind, event.detail]),
+            [["risk_floor", { requested: "fast", floor: "deep" }]],
+          );
 
           const pinnedRes = yield* service.delegateTask(scope, {
             task: "git status",

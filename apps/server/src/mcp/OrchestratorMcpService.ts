@@ -159,7 +159,7 @@ import {
   routingDecisionEvents,
 } from "../orchestration-v2/AutoDecisionRecord.ts";
 import { acceptedLinkedSeat, linkedQuotaProof } from "../orchestration-v2/AutoQuotaRouting.ts";
-import { withRiskFloor } from "../orchestration-v2/AutoTierRouting.ts";
+import { withRiskFloor } from "@t3tools/shared/autoTierRouting";
 import * as ApiCreditUsage from "../provider/ApiCreditUsage.ts";
 import * as UsageResetRedeemer from "../usage/UsageResetRedeemer.ts";
 import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
@@ -4880,7 +4880,15 @@ const make = Effect.gen(function* () {
               workflowParticipant(declaration, input.workflowParticipation.participant)?.role);
           if (role !== undefined) input = { ...input, role };
         }
-        const routing = withRiskFloor(input.routing, input.task);
+        const routing = withRiskFloor(
+          input.routing,
+          [input.title, input.task].filter(Boolean).join("\n"),
+        );
+        const remoteAutoRouted =
+          input.auto === true ||
+          (input.target?.providerInstanceId === undefined &&
+            input.target?.model === undefined &&
+            parent.thread.modelSelection.quotaAwareAuto === true);
         // The destination routes with the same floor and escalation as a local launch would.
         const delegateToEnvironment = (environmentId: EnvironmentId) =>
           remoteDelegation
@@ -4894,7 +4902,34 @@ const make = Effect.gen(function* () {
               },
               { key, commandId },
             )
-            .pipe(Effect.map(({ taskId }) => taskId));
+            .pipe(
+              Effect.tap(() =>
+                !isRetryOfAcceptedDelegation && remoteAutoRouted
+                  ? Effect.suspend(() =>
+                      Effect.forEach(
+                        routingDecisionEvents({
+                          run: {
+                            id: parentRun.id,
+                            threadId: parent.thread.id,
+                            demandId: parentRun.demandId,
+                            modelSelection: {
+                              ...parent.thread.modelSelection,
+                              quotaAwareAuto: true,
+                            },
+                            autoRoute: undefined,
+                          },
+                          role: input.role,
+                          requested: input.routing,
+                          effective: routing,
+                        }),
+                        recordAutoDecision,
+                        { discard: true },
+                      ),
+                    ).pipe(Effect.ignoreCause({ log: true }))
+                  : Effect.void,
+              ),
+              Effect.map(({ taskId }) => taskId),
+            );
         const explicitEnvironmentId =
           original === undefined
             ? PeerForwarding.remoteTarget(scope, input.target?.environmentId)
@@ -5472,7 +5507,12 @@ const make = Effect.gen(function* () {
               // The run has committed: a record that cannot be built must not strand its child.
               yield* Effect.suspend(() =>
                 Effect.forEach(
-                  routingDecisionEvents({ run, requested: input.routing, effective: routing }),
+                  routingDecisionEvents({
+                    run,
+                    role: input.role,
+                    requested: input.routing,
+                    effective: routing,
+                  }),
                   recordAutoDecision,
                   { discard: true },
                 ),

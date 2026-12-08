@@ -342,7 +342,7 @@ export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
   auto: Schema.optional(OrchestratorMcpAuto),
   routing: Schema.optional(AutoRoutingConstraints).annotate({
     description:
-      "Auto routing constraints (`capabilityTier`, `minTier`, `escalateFrom`, `excludeVendorFamily`) when `auto: true` or inheriting Auto; ignored for explicit `target` pins.",
+      "Auto routing constraints (`capabilityTier`, `minTier`, `escalateFrom`, `escalationReason`, `excludeVendorFamily`) when `auto: true` or inheriting Auto; ignored for explicit `target` pins. Escalate one tier via `escalateFrom` (from `autoRoute.capabilityTier`) only after two failed checks, a thrash/turn-cap trip, or a reviewer blocker/major, passing a clean-slate handoff (task, diff, failing output, blockers; never the prior transcript).",
   }),
   isolation: Schema.optional(
     Schema.Union([Schema.Literals(["shared", "worktree"]), AssignmentIsolation]).annotate({
@@ -404,6 +404,7 @@ const autoRouteEvidenceFields = [
   "protectedTurns",
   "comparisonUnavailable",
   "role",
+  "capabilityTier",
 ] as const;
 const OrchestratorMcpAutoRoute = Schema.Struct({
   ...Struct.pick(AutoRouteDecision.fields, autoRouteEvidenceFields),

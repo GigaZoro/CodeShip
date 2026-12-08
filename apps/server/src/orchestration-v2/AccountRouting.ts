@@ -1,6 +1,6 @@
 import type { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { DEFAULT_MODEL_BY_PROVIDER, type ServerProviderFunding } from "@t3tools/contracts/model";
-import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { AutoCapabilityTier, ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
 import {
   type ProviderInstanceConfig,
@@ -539,6 +539,7 @@ export interface AutoQuotaCandidateRequest {
   readonly refreshWorkspaceInstanceId?: ProviderInstanceId;
   readonly cachedOnly?: boolean;
   readonly background?: boolean;
+  readonly capabilityTier?: AutoCapabilityTier | undefined;
 }
 
 export interface AutoQuotaCandidateContext extends AccountRoutingContext {
@@ -2080,20 +2081,51 @@ export const layer = Layer.effect(
           };
           const models = new Set<string>();
           const groups: ModelSelection[][] = [];
+          const tierClimb = (
+            tier: AutoCapabilityTier | undefined,
+          ): ReadonlyArray<AutoCapabilityTier> => {
+            switch (tier) {
+              case "fast":
+                return ["fast", "standard", "deep"];
+              case "standard":
+                return ["standard", "deep"];
+              case "frontier":
+                return ["frontier"];
+              default:
+                return ["deep"];
+            }
+          };
           const addProfiles = (
             options: ModelSelection["options"],
             accepts?: typeof input.acceptsSelection,
+            tier: AutoCapabilityTier | undefined = input.capabilityTier,
           ) => {
-            const profiles = resolveQuotaAwareAutoProfiles(provider, allowed, options).filter(
-              (profile) => !accepts || accepts(provider, profile),
-            );
+            const seen = new Set<string>();
+            const profiles: ModelSelection[] = [];
+            for (const step of tierClimb(tier)) {
+              for (const profile of resolveQuotaAwareAutoProfiles(
+                provider,
+                allowed,
+                options,
+                step,
+              )) {
+                if (accepts && !accepts(provider, profile)) continue;
+                if (seen.has(profile.model)) continue;
+                seen.add(profile.model);
+                profiles.push(profile);
+              }
+            }
             if (profiles.length) groups.push(profiles);
             for (const profile of profiles) models.add(profile.model);
             return profiles[0];
           };
-          const required = addProfiles(input.requiredOptions, input.acceptsSelection);
-          const standard = input.seats.length ? addProfiles([]) : undefined;
-          const base = standard ?? required;
+          const required = addProfiles(
+            input.requiredOptions,
+            input.acceptsSelection,
+            input.capabilityTier,
+          );
+          const standard = input.seats.length ? addProfiles([], undefined, undefined) : undefined;
+          const base = required ?? standard;
           const named = new Set<string>();
           for (const target of targets) {
             if (

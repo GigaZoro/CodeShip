@@ -6,7 +6,10 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
-import { resolveEffectiveCapabilityTier } from "./AutoTierRouting.ts";
+import {
+  defaultDelegatedCapabilityTier,
+  resolveEffectiveCapabilityTier,
+} from "@t3tools/shared/autoTierRouting";
 import type { FailedCheckTrip, RunLoopAbortDecision } from "./RunLoopGuard.ts";
 
 export type AutoDecisionEventKind =
@@ -93,6 +96,7 @@ export function routingDecisionEvents(input: {
     OrchestrationV2Run,
     "id" | "threadId" | "demandId" | "modelSelection" | "autoRoute"
   >;
+  readonly role?: string | undefined;
   readonly requested: AutoRoutingConstraints | undefined;
   readonly effective: AutoRoutingConstraints | undefined;
 }): ReadonlyArray<AutoDecisionEvent> {
@@ -100,10 +104,9 @@ export function routingDecisionEvents(input: {
   const autoRouted = run.autoRoute !== undefined || run.modelSelection.quotaAwareAuto === true;
   if (!autoRouted) return [];
   const identity = { threadId: run.threadId, runId: run.id, demandId: run.demandId };
-  const requestedTier = resolveEffectiveCapabilityTier(input.requested);
-  // Both sides from constraints alone: the applied tier also carries role defaults (a review
-  // starts deep), which are not the risk floor.
-  const flooredTier = resolveEffectiveCapabilityTier(input.effective);
+  const defaultTier = defaultDelegatedCapabilityTier(input.role);
+  const requestedTier = resolveEffectiveCapabilityTier(input.requested, defaultTier);
+  const flooredTier = resolveEffectiveCapabilityTier(input.effective, defaultTier);
   const events: AutoDecisionEvent[] = [];
   if (input.effective?.escalateFrom !== undefined) {
     events.push({

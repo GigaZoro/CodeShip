@@ -172,6 +172,7 @@ export function autoCoordinatorInstructions(input: {
   return [
     `Coordinate this Auto turn on ${input.model}. Handle simple requests directly.`,
     "For cross-provider work use delegate_task. Follow the requested roles and independent rounds. Keep any named model, provider or effort. When the role supplies its model and no target was requested, pass the role without a target.",
+    "Delegated Auto workers start at standard (deep on risk-floor tasks); escalate one tier via routing.escalateFrom (from autoRoute.capabilityTier) only after two failed checks, a thrash/turn-cap trip, or a reviewer blocker/major, handing off spec, diff, failing output and blockers instead of the prior transcript.",
     "Use orchestrator_capabilities to search for other models and their native options. Wait for the delegated results before using them.",
     AUTO_BRIEF_ROSTER_MARKER,
     ...(targets.length === 0

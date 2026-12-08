@@ -8,7 +8,7 @@ import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
 import { runMigrations } from "../persistence/Migrations.ts";
 import * as AutoDecisionRecord from "./AutoDecisionRecord.ts";
-import { withRiskFloor } from "./AutoTierRouting.ts";
+import { withRiskFloor } from "@t3tools/shared/autoTierRouting";
 
 const layerTest = AutoDecisionRecord.layer.pipe(
   Layer.provideMerge(NodeSqliteClient.layer({ filename: ":memory:" })),
@@ -87,10 +87,30 @@ describe("routingDecisionEvents", () => {
     assert.deepEqual(
       AutoDecisionRecord.routingDecisionEvents({
         run: { ...autoRun, autoRoute: reviewRoute },
+        role: "review",
         requested: undefined,
         effective: withRiskFloor(undefined, "Fix the typo in the README"),
       }),
       [],
+    );
+    assert.deepEqual(
+      AutoDecisionRecord.routingDecisionEvents({
+        run: { ...autoRun, autoRoute: reviewRoute },
+        role: "review",
+        requested: undefined,
+        effective: withRiskFloor(undefined, "Review the authentication change."),
+      }),
+      [],
+    );
+    const explicitFastReview = AutoDecisionRecord.routingDecisionEvents({
+      run: { ...autoRun, autoRoute: reviewRoute },
+      role: "review",
+      requested: { capabilityTier: "fast" },
+      effective: withRiskFloor({ capabilityTier: "fast" }, "Review the authentication change."),
+    });
+    assert.deepEqual(
+      explicitFastReview.map((event) => [event.kind, event.detail]),
+      [["risk_floor", { requested: "fast", floor: "deep" }]],
     );
   });
 

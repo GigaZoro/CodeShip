@@ -20,6 +20,7 @@ import {
   parseTierFlags,
   routingReport,
   scarceTokens,
+  startTier,
   type AttemptRecord,
   type Tier,
   type TierTargets,
@@ -38,24 +39,51 @@ type Arm = {
 const hash = (value: string) => NodeCrypto.createHash("sha256").update(value).digest("hex");
 const time = "2000-01-01T00:00:00Z";
 
+function gitEnv() {
+  return {
+    ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("GIT_"))),
+    GIT_CONFIG_GLOBAL: NodeOS.devNull,
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_AUTHOR_DATE: time,
+    GIT_COMMITTER_DATE: time,
+  };
+}
+
 function git(root: string, args: readonly string[]) {
   const result = NodeChildProcess.spawnSync("git", ["-c", "core.hooksPath=.", ...args], {
     cwd: root,
     encoding: "utf8",
-    env: {
-      ...Object.fromEntries(
-        Object.entries(process.env).filter(([name]) => !name.startsWith("GIT_")),
-      ),
-      GIT_CONFIG_GLOBAL: NodeOS.devNull,
-      GIT_CONFIG_NOSYSTEM: "1",
-      GIT_AUTHOR_DATE: time,
-      GIT_COMMITTER_DATE: time,
-    },
+    env: gitEnv(),
     maxBuffer: GIT_OUTPUT_MAX_BYTES,
     windowsHide: true,
   });
   if (result.status !== 0) throw new Error(result.stderr || result.error?.message || "Git failed.");
   return result.stdout.trimEnd();
+}
+
+function workspaceDiff(root: string): string {
+  const parts = [git(root, ["diff", "HEAD", "--"])].filter(Boolean);
+  const untracked = git(root, ["ls-files", "--others", "--exclude-standard"])
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean);
+  for (const file of untracked) {
+    // `git diff --no-index` exits 1 when differences exist, which is expected for new files.
+    const patch = NodeChildProcess.spawnSync(
+      "git",
+      ["-c", "core.hooksPath=.", "diff", "--no-index", "--", NodeOS.devNull, file],
+      {
+        cwd: root,
+        encoding: "utf8",
+        env: gitEnv(),
+        maxBuffer: GIT_OUTPUT_MAX_BYTES,
+        windowsHide: true,
+      },
+    );
+    const out = patch.stdout.trimEnd();
+    if (out) parts.push(out);
+  }
+  return parts.join("\n");
 }
 
 function writeFixture(root: string, entry: Case, variant: "initial" | "good" | "wrong") {
@@ -432,15 +460,17 @@ function routingRecords(
   const scarce = new Set(manifest.scarceModels);
   const frontier = manifest.tiers?.frontier;
   const record = (row: TrialRow, step: number, tier: Tier | null): AttemptRecord[] => {
-    const category = cases.find(({ id }) => id === row.caseId)?.category;
-    if (category === undefined) return [];
+    const entry = cases.find(({ id }) => id === row.caseId);
+    if (entry === undefined) return [];
     return [
       {
         caseId: row.caseId,
-        category,
+        category: entry.category,
         sample: row.sample,
         step,
         tier,
+        startTier: startTier(freshBrief(entry)),
+        valid: row.trial !== undefined && row.routeFailure === null,
         verified: row.accounting?.verified === true,
         scarceTokens: row.accounting === undefined ? null : scarceTokens(row.accounting, scarce),
       },
@@ -830,9 +860,10 @@ async function run(
         }
         // Each attempt is a fresh worker on the workspace the previous one left behind.
         const graded: { tier: Tier; passed: boolean }[] = [];
-        let handoff = freshBrief(entry);
+        const initialBrief = freshBrief(entry);
+        let handoff = initialBrief;
         for (;;) {
-          const action = nextAction(entry.category, graded);
+          const action = nextAction(initialBrief, graded);
           if (action.done) break;
           const target = tiers?.[action.tier];
           if (target === undefined) throw new Error(`No --tier ${action.tier} was given.`);
@@ -858,8 +889,8 @@ async function run(
           graded.push({ tier: action.tier, passed });
           if (!passed) {
             handoff = cleanSlateHandoff({
-              brief: freshBrief(entry),
-              diff: git(root, ["diff", "HEAD", "--"]),
+              brief: initialBrief,
+              diff: workspaceDiff(root),
               failure: row.gradeFailure ?? "",
               blockers: null,
             });

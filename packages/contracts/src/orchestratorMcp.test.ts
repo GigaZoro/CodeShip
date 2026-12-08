@@ -3,6 +3,7 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Schema from "effect/Schema";
 
 import {
+  mcpAutoRouteEvidence,
   OrchestratorMcpSaveScheduledTaskInput,
   OrchestratorMcpScheduledTask,
   OrchestratorMcpDelegateTaskInput,
@@ -311,5 +312,24 @@ describe("delegate_task declarative Auto routing constraints", () => {
       waitTimedOut: false,
     });
     expect(degraded.degradedReason).toBe("no-dissimilar-provider-available");
+
+    const evidence = mcpAutoRouteEvidence({
+      version: 1,
+      driver: ProviderDriverKind.make("claudeAgent"),
+      selection: {
+        instanceId: ProviderInstanceId.make("claudeAgent"),
+        model: "claude-sonnet-5-5",
+      },
+      entitlement: null,
+      decidedAt: "2026-12-08T00:00:00.000Z",
+      workClass: "delegated",
+      capabilityTier: "standard",
+      reason: "available_capacity",
+      alternative: null,
+      resetsAt: null,
+      observedAt: null,
+      inventory: "unknown",
+    });
+    expect(evidence.autoRoute?.capabilityTier).toBe("standard");
   });
 });
