@@ -342,7 +342,7 @@ export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
   auto: Schema.optional(OrchestratorMcpAuto),
   routing: Schema.optional(AutoRoutingConstraints).annotate({
     description:
-      "Auto routing constraints (`capabilityTier`, `minTier`, `excludeVendorFamily`) when `auto: true` or inheriting Auto; ignored for explicit `target` pins.",
+      "Auto routing constraints (`capabilityTier`, `minTier`, `escalateFrom`, `excludeVendorFamily`) when `auto: true` or inheriting Auto; ignored for explicit `target` pins.",
   }),
   isolation: Schema.optional(
     Schema.Union([Schema.Literals(["shared", "worktree"]), AssignmentIsolation]).annotate({

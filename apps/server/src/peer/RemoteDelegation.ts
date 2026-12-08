@@ -668,6 +668,7 @@ const make = Effect.gen(function* () {
               quotaAware: "preview",
               seat,
               ...(target.options ? { options: target.options } : {}),
+              ...(input.routing ? { routing: input.routing } : {}),
             },
           },
         );

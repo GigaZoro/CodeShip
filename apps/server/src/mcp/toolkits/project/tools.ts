@@ -1,4 +1,5 @@
 import {
+  AutoRoutingConstraints,
   QuotaProfileBinding,
   CanonicalModelSelection,
   ModelSelection,
@@ -193,6 +194,7 @@ const ThreadLaunchTool = Tool.make("t3_thread_launch", {
               quotaAware: Schema.Literal("preview"),
               seat: Schema.optional(LinkedWorkflowSeat),
               options: Schema.optional(Schema.Array(ProviderOptionSelection)),
+              routing: Schema.optional(AutoRoutingConstraints),
             }),
             Schema.Struct({
               quotaAware: Schema.Literal("confirm"),

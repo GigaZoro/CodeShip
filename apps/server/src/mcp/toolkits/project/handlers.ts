@@ -720,6 +720,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             },
             ...(phase.seat?.participant.role ? { role: phase.seat.participant.role } : {}),
             ...(phase.options ? { requiredOptions: phase.options } : {}),
+            ...(phase.routing ? { routingConstraints: phase.routing } : {}),
             accepts: (provider) =>
               !provider.supportedRuntimeModes?.length ||
               provider.supportedRuntimeModes.includes(mode),

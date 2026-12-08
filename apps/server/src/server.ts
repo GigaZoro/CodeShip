@@ -302,6 +302,7 @@ import * as ThreadPullRequestService from "./orchestration-v2/ThreadPullRequestS
 import * as ThreadIssueService from "./orchestration-v2/ThreadIssueService.ts";
 import * as RunFinalizationService from "./orchestration-v2/RunFinalizationService.ts";
 import * as ProjectionMaintenance from "./orchestration-v2/ProjectionMaintenance.ts";
+import * as AutoDecisionRecord from "./orchestration-v2/AutoDecisionRecord.ts";
 import * as AccountRouting from "./orchestration-v2/AccountRouting.ts";
 import * as ResetCreditRedemption from "./orchestration-v2/ResetCreditRedemption.ts";
 import * as ProjectionStoreV2 from "./orchestration-v2/ProjectionStore.ts";
@@ -1210,6 +1211,8 @@ const layerMakeRoutes = Layer.mergeAll(
     Layer.provide(CommandRunner.layer.pipe(Layer.provide(ProjectionStoreV2.layer))),
     // Agents see which accounts a usage limit stopped, and launches onto one fail before they start.
     Layer.provide(layerAccountRouting),
+    // Delegations record the escalations and risk floors Auto applied.
+    Layer.provide(AutoDecisionRecord.layer),
     // Links and settlement requests agents ask for: shown in a thread from /mcp, answered over WebSocket.
     Layer.provide(Layer.merge(PeerLinkRequests.layer, SettlementRequests.layer)),
     // Linking both ways: asked over WebSocket, and answered when a linked machine asks this one over /mcp.

@@ -1,6 +1,6 @@
 import { expect, it } from "@effect/vitest";
 import { NodeId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
-import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { AutoRoutingConstraints, ModelSelection } from "@t3tools/contracts/modelSelection";
 import { AutoRouteDecision } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ProviderWorkflowParticipant } from "@t3tools/contracts/providerWorkflow";
@@ -805,4 +805,90 @@ it.effect("rotates a burst on committed decisions before any native turn starts"
     }
     expect(picks).toEqual(["a", "b", "c", "a", "b", "c"]);
   }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect(
+  "starts delegated Auto workers at the standard tier and honors risk floor and escalation",
+  () =>
+    Effect.gen(function* () {
+      yield* runMigrations();
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`INSERT INTO orchestration_v2_projection_threads(thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,payload_json)
+      VALUES ('thread','local','test','claudeAgent','full-access','default','today','today','{}')`;
+      const claude = provider("claudeAgent");
+      const effortChoices = ["low", "medium", "high", "xhigh", "max"].map((id) => ({
+        id,
+        label: id,
+      }));
+      const tiered = {
+        ...claude,
+        models: ["claude-opus-5-5", "claude-sonnet-5-5"].map((slug) => ({
+          slug,
+          name: slug,
+          isCustom: false,
+          capabilities: {
+            optionDescriptors: [
+              { id: "effort", label: "Effort", type: "select" as const, options: effortChoices },
+            ],
+          },
+        })),
+      } satisfies ServerProvider;
+      const claudeContext = {
+        ...context,
+        providers: [tiered],
+        selections: [{ instanceId: tiered.instanceId, model: "claude-opus-5-5" }],
+        executableInstanceIds: new Set([tiered.instanceId]),
+        settings: {
+          ...context.settings,
+          providerInstances: { claudeAgent: { driver: tiered.driver, enabled: true } },
+        },
+      };
+      const route = (
+        workClass: "delegated" | "interactive" | "scheduled",
+        routingConstraints?: AutoRoutingConstraints,
+      ) =>
+        chooseQuotaDestination(
+          claudeContext,
+          workClass,
+          routingConstraints === undefined ? {} : { routingConstraints },
+        ).pipe(
+          Effect.map((chosen) =>
+            chosen.kind === "selected"
+              ? {
+                  model: chosen.decision.selection.model,
+                  effort: chosen.decision.selection.options?.[0]?.value,
+                  tier: chosen.decision.capabilityTier,
+                }
+              : null,
+          ),
+        );
+
+      expect(yield* route("delegated")).toEqual({
+        model: "claude-sonnet-5-5",
+        effort: "medium",
+        tier: "standard",
+      });
+      expect(yield* route("delegated", { minTier: "deep" })).toEqual({
+        model: "claude-opus-5-5",
+        effort: "xhigh",
+        tier: "deep",
+      });
+      expect(yield* route("delegated", { escalateFrom: "standard" })).toEqual({
+        model: "claude-opus-5-5",
+        effort: "xhigh",
+        tier: "deep",
+      });
+      expect(yield* route("delegated", { capabilityTier: "frontier" })).toEqual({
+        model: "claude-opus-5-5",
+        effort: "max",
+        tier: "frontier",
+      });
+      for (const undelegated of ["interactive", "scheduled"] as const) {
+        expect(yield* route(undelegated)).toEqual({
+          model: "claude-opus-5-5",
+          effort: "xhigh",
+          tier: undefined,
+        });
+      }
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );

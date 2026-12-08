@@ -70,6 +70,7 @@ import {
   OrchestrationGetTurnDiffResult,
 } from "./checkpointDiff.ts";
 import {
+  AutoCapabilityTier,
   AutoRoutingConstraints,
   AutoRoutingDegradationReason,
   ModelSelection,
@@ -1052,7 +1053,10 @@ export const AutoRouteDecision = Schema.Struct({
   requiredOptions: Schema.optional(Schema.Array(ProviderOptionSelection)),
   reviewOfInstanceId: Schema.optional(ProviderInstanceId),
   runtimeMode: Schema.optional(RuntimeMode),
+  /** The constraints that routed this work: the coordinator's, plus the risk floor and escalation. */
   routingConstraints: Schema.optional(AutoRoutingConstraints),
+  /** The tier a delegated quota-aware route ran at. */
+  capabilityTier: Schema.optional(AutoCapabilityTier),
   role: Schema.optional(DelegatedTaskRole),
   pool: Schema.optional(Schema.String),
   poolScope: Schema.optional(Schema.Literals(["account", "model", "shared"])),

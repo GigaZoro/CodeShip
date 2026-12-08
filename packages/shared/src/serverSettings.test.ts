@@ -29,6 +29,7 @@ import {
   isModelSelectionProviderEnabled,
   parsePersistedServerObservabilitySettings,
   quotaAwareAutoProfiles,
+  resolveQuotaAwareAutoProfiles,
   resolveInheritedDefaultModelSelection,
   resolveReviewGuideModelSelection,
   resolveSourceControlWriterModelSelection,
@@ -1412,6 +1413,118 @@ describe("quotaAwareAutoProfiles", () => {
     expect(ranked([opusOnly, withNeon])).toBe(withNeon.instanceId);
     expect(ranked([opusOnly])).toBe(opusOnly.instanceId);
     expect(ranked([])).toBeUndefined();
+  });
+
+  describe("capability tiers", () => {
+    const efforts = ["low", "medium", "high", "xhigh", "max"];
+    const claudeModels = [
+      model("claude-opus-5-5", [select("effort", efforts)]),
+      model("claude-sonnet-5-5", [select("effort", efforts)]),
+      model("claude-sonnet-5-4", [select("effort", efforts)]),
+      model("claude-haiku-5-5", [select("effort", efforts)]),
+    ];
+    const codexModels = [
+      model("gpt-6-astra", [select("reasoningEffort", efforts)]),
+      model("gpt-6-sol", [select("reasoningEffort", efforts)]),
+      model("gpt-5-sol", [select("reasoningEffort", efforts)]),
+      model("gpt-6-luna", [select("reasoningEffort", efforts)]),
+    ];
+    const first = (
+      destination: ReturnType<typeof account>,
+      tier: Parameters<typeof resolveQuotaAwareAutoProfiles>[3],
+      accepts: (slug: string) => boolean = () => true,
+    ) => resolveQuotaAwareAutoProfiles(destination, accepts, [], tier)[0];
+
+    it("runs a standard Claude worker on the newest Sonnet at medium", () => {
+      const destination = account("claudeAgent", claudeModels);
+      expect(first(destination, "standard")).toEqual({
+        instanceId: destination.instanceId,
+        model: "claude-sonnet-5-5",
+        options: [{ id: "effort", value: "medium" }],
+      });
+    });
+
+    it("runs a standard Codex worker on the newest Sol at medium", () => {
+      const destination = account("codex", codexModels);
+      expect(first(destination, "standard")).toEqual({
+        instanceId: destination.instanceId,
+        model: "gpt-6-sol",
+        options: [{ id: "reasoningEffort", value: "medium" }],
+      });
+    });
+
+    it("runs a fast worker on Haiku or Luna at low", () => {
+      const claude = account("claudeAgent", claudeModels);
+      const codex = account("codex", codexModels);
+      expect(first(claude, "fast")).toMatchObject({
+        model: "claude-haiku-5-5",
+        options: [{ id: "effort", value: "low" }],
+      });
+      expect(first(codex, "fast")).toMatchObject({
+        model: "gpt-6-luna",
+        options: [{ id: "reasoningEffort", value: "low" }],
+      });
+    });
+
+    it("keeps today's profile for deep and defaults to it", () => {
+      const destination = account("claudeAgent", claudeModels);
+      const deep = {
+        instanceId: destination.instanceId,
+        model: "claude-opus-5-5",
+        options: [{ id: "effort", value: "xhigh" }],
+      };
+      expect(first(destination, "deep")).toEqual(deep);
+      expect(first(destination, undefined)).toEqual(deep);
+    });
+
+    it("runs frontier on the top profile at the highest offered effort, never a prompt-injected one", () => {
+      const injected = { ...select("effort", efforts), promptInjectedValues: ["max"] };
+      const destination = account("claudeAgent", [model("claude-opus-5-5", [injected])]);
+      expect(first(destination, "frontier")).toMatchObject({
+        model: "claude-opus-5-5",
+        options: [{ id: "effort", value: "xhigh" }],
+      });
+      const open = account("claudeAgent", [model("claude-opus-5-5", [select("effort", efforts)])]);
+      expect(first(open, "frontier")?.options).toEqual([{ id: "effort", value: "max" }]);
+    });
+
+    it("falls up to the deep profile when no standard family is listed or accepted", () => {
+      const destination = account("claudeAgent", claudeModels);
+      expect(first(destination, "standard", (slug) => slug.includes("opus"))).toMatchObject({
+        model: "claude-opus-5-5",
+        options: [{ id: "effort", value: "xhigh" }],
+      });
+    });
+
+    it("runs other drivers' top profile at medium, or high when medium is not offered", () => {
+      const thinking = (values: ReadonlyArray<string>) => [select("thinking_level", values)];
+      const withMedium = account("antigravity", [
+        model("gemini-4-neon", thinking(["medium", "high", "xhigh"])),
+      ]);
+      const withoutMedium = account("antigravity", [
+        model("gemini-4-neon", thinking(["high", "xhigh"])),
+      ]);
+      expect(first(withMedium, "standard")?.options).toEqual([
+        { id: "thinking_level", value: "medium" },
+      ]);
+      expect(first(withoutMedium, "standard")?.options).toEqual([
+        { id: "thinking_level", value: "high" },
+      ]);
+    });
+
+    it("lets a requested effort win over the tier's", () => {
+      const destination = account("claudeAgent", claudeModels);
+      const [profile] = resolveQuotaAwareAutoProfiles(
+        destination,
+        () => true,
+        [{ id: "effort", value: "high" }],
+        "standard",
+      );
+      expect(profile).toMatchObject({
+        model: "claude-sonnet-5-5",
+        options: [{ id: "effort", value: "high" }],
+      });
+    });
   });
 });
 

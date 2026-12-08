@@ -20,6 +20,7 @@ import {
   extractToolItemErrorSignature,
   makeRunLoopGuardState,
   resolveRunLoopRole,
+  stepFailedCheckDetector,
   stepRunLoopGuard,
 } from "./RunLoopGuard.ts";
 
@@ -703,5 +704,138 @@ describe("RunLoopGuard", () => {
       );
     }
     assert.strictEqual(state.consecutiveErrorCount, 1);
+  });
+  describe("failed objective check detector", () => {
+    const step = (
+      state: ReturnType<typeof makeRunLoopGuardState>,
+      event: ReturnType<typeof makeCommandItem>,
+    ) => stepFailedCheckDetector(state, { event, rootThreadId: threadId });
+    const failing = (id: string, command: string) =>
+      makeCommandItem({ id, command, exitCode: 1, output: "1 failed" });
+
+    it("trips once on the second failure of the same check without aborting the run", () => {
+      const state = makeRunLoopGuardState({ role: "delegated" });
+      assert.equal(step(state, failing("a", "vp test run src/a.test.ts")), null);
+      assert.deepEqual(step(state, failing("b", "vp   test run src/b.test.ts")), {
+        check: "vp test",
+        failureCount: 2,
+      });
+      assert.equal(step(state, failing("c", "vp test run src/a.test.ts")), null);
+      assert.equal(state.abortedDecision, null);
+    });
+
+    it("counts each normalized command apart", () => {
+      const state = makeRunLoopGuardState({ role: "delegated" });
+      assert.equal(step(state, failing("a", "vp run typecheck")), null);
+      assert.equal(step(state, failing("b", "cargo test")), null);
+      assert.notEqual(step(state, failing("c", "cargo test")), null);
+    });
+
+    it("ignores passing checks, non-check commands, and running items", () => {
+      const state = makeRunLoopGuardState({ role: "delegated" });
+      assert.equal(step(state, makeCommandItem({ id: "a", command: "vitest", exitCode: 0 })), null);
+      assert.equal(step(state, makeCommandItem({ id: "b", command: "vitest", exitCode: 0 })), null);
+      assert.equal(step(state, failing("c", "git status")), null);
+      assert.equal(step(state, failing("d", "git status")), null);
+      assert.equal(
+        step(state, makeCommandItem({ id: "e", command: "vitest", status: "running" })),
+        null,
+      );
+      assert.equal(
+        step(state, makeCommandItem({ id: "f", command: "vitest", status: "running" })),
+        null,
+      );
+    });
+
+    it("names a check by its executable, never by the command's other text", () => {
+      const state = makeRunLoopGuardState({ role: "delegated" });
+      const canary = "API_TOKEN=canary-5f3a9 npm test -- --reporter=dot";
+      assert.equal(step(state, failing("a", canary)), null);
+      const trip = step(state, failing("b", canary));
+      assert.deepEqual(trip, { check: "npm test", failureCount: 2 });
+      assert.notInclude(JSON.stringify(trip), "canary");
+    });
+
+    it("keeps only the category of a check script, never its free-text suffix", () => {
+      const state = makeRunLoopGuardState({ role: "delegated" });
+      const canary = "npm run test:canary-5f3a9";
+      assert.equal(step(state, failing("a", canary)), null);
+      const trip = step(state, failing("b", canary));
+      assert.deepEqual(trip, { check: "npm run test", failureCount: 2 });
+      assert.notInclude(JSON.stringify(trip), "canary");
+    });
+
+    it("counts different scripts of one category apart", () => {
+      const state = makeRunLoopGuardState({ role: "delegated" });
+      assert.equal(step(state, failing("a", "npm run test:unit")), null);
+      assert.equal(step(state, failing("b", "npm run test:e2e")), null);
+      assert.deepEqual(step(state, failing("c", "npm run test:unit")), {
+        check: "npm run test",
+        failureCount: 2,
+      });
+    });
+
+    it.each([
+      ["cd apps/server && vp test run src/a.test.ts", "vp test"],
+      ["vp test run 2>&1", "vp test"],
+      ["npm test &> out.log", "npm test"],
+      [String.raw`npm test -- -t "a \"b\" c"`, "npm test"],
+      ["git stash list; npm test", "npm test"],
+      ["node ~/.agents/tools/test-slots.mjs run -- vp test run a.test.ts", "vp test"],
+      ["vp run check:changed", "vp run check"],
+      ["pnpm run typecheck", "pnpm run typecheck"],
+      ["python -m pytest tests/", "pytest"],
+      ["npx vitest run", "vitest"],
+      ["./node_modules/.bin/tsc --noEmit", "tsc"],
+    ])("recognizes %s as %s", (command, check) => {
+      const state = makeRunLoopGuardState({ role: "delegated" });
+      step(state, failing("a", command));
+      assert.deepEqual(step(state, failing("b", command)), { check, failureCount: 2 });
+    });
+
+    it.each([
+      "rg 'pytest' README.md",
+      "grep -rn vitest package.json",
+      "git log --grep 'cargo test'",
+      "npm install",
+      "rg 'unused; pytest' README.md",
+      'rg "a && vitest" src',
+    ])("ignores %s, which runs no check", (command) => {
+      const state = makeRunLoopGuardState({ role: "delegated" });
+      assert.equal(step(state, failing("a", command)), null);
+      assert.equal(step(state, failing("b", command)), null);
+    });
+
+    it.each([
+      "git pull && npm test",
+      "npm test; git status",
+      "npm test || true",
+      "vp test run 2>&1 | tail -20",
+      String.raw`false "a\"; npm test"`,
+      "npm test & false",
+      "false & npm test",
+      "(npm test)",
+      "cd x && (false; npm test)",
+      "echo $(false) && npm test",
+      "echo `false` && npm test",
+      "cat <<EOF\nnpm test\nEOF",
+      `npm test "unclosed`,
+    ])("ignores %s, whose exit status may not be the check's", (command) => {
+      const state = makeRunLoopGuardState({ role: "delegated" });
+      assert.equal(step(state, failing("a", command)), null);
+      assert.equal(step(state, failing("b", command)), null);
+    });
+
+    it("counts a repeated update of one tool call once", () => {
+      const state = makeRunLoopGuardState({ role: "delegated" });
+      assert.equal(step(state, failing("a", "pytest")), null);
+      assert.equal(step(state, failing("a", "pytest")), null);
+    });
+
+    it("only watches delegated runs", () => {
+      const state = makeRunLoopGuardState({ role: "interactive" });
+      assert.equal(step(state, failing("a", "pytest")), null);
+      assert.equal(step(state, failing("b", "pytest")), null);
+    });
   });
 });

@@ -47,6 +47,14 @@ export interface RunLoopGuardState {
   lastCountedErrorStepId: string | null;
   consecutiveErrorCount: number;
   abortedDecision: RunLoopAbortDecision | null;
+  readonly failedCheckCounts: Map<string, number>;
+  readonly countedCheckCallIds: Set<TurnItemId>;
+}
+
+export interface FailedCheckTrip {
+  /** A canonical check name such as `vp test`, built from known words only. */
+  readonly check: string;
+  readonly failureCount: number;
 }
 
 const COUNTED_TOOL_CALL_TYPES: ReadonlySet<OrchestrationV2TurnItem["type"]> = new Set([
@@ -138,6 +146,8 @@ export function makeRunLoopGuardState(input: {
     lastCountedErrorStepId: null,
     consecutiveErrorCount: 0,
     abortedDecision: null,
+    failedCheckCounts: new Map(),
+    countedCheckCallIds: new Set(),
   };
 }
 
@@ -229,18 +239,25 @@ function collectDynamicToolErrorText(
   return tag;
 }
 
+type CommandExecutionItem = Extract<OrchestrationV2TurnItem, { type: "command_execution" }>;
+
+function commandExecutionFailed(item: CommandExecutionItem): boolean {
+  const outputHead = item.output?.slice(0, MAX_OUTPUT_SCAN_CHARS);
+  return (
+    item.status === "failed" ||
+    item.outputIndicatesFailure === true ||
+    (item.exitCode !== undefined && item.exitCode !== 0) ||
+    (item.exitCode === undefined &&
+      outputHead !== undefined &&
+      toolOutputIndicatesFailure(outputHead))
+  );
+}
+
 export function extractToolItemErrorSignature(item: OrchestrationV2TurnItem): string | undefined {
   switch (item.type) {
     case "command_execution": {
       const outputHead = item.output?.slice(0, MAX_OUTPUT_SCAN_CHARS);
-      const failed =
-        item.status === "failed" ||
-        item.outputIndicatesFailure === true ||
-        (item.exitCode !== undefined && item.exitCode !== 0) ||
-        (item.exitCode === undefined &&
-          outputHead !== undefined &&
-          toolOutputIndicatesFailure(outputHead));
-      if (!failed) return undefined;
+      if (!commandExecutionFailed(item)) return undefined;
       const prefix =
         item.exitCode !== undefined && item.exitCode !== 0
           ? `command_execution(exit=${item.exitCode})`
@@ -300,6 +317,181 @@ export function extractToolItemErrorSignature(item: OrchestrationV2TurnItem): st
     default:
       return undefined;
   }
+}
+
+const SINGLE_WORD_CHECKS = new Set([
+  "vitest",
+  "jest",
+  "pytest",
+  "mocha",
+  "karma",
+  "tsc",
+  "tsgo",
+  "eslint",
+  "oxlint",
+  "mypy",
+  "ruff",
+]);
+const SUBCOMMAND_CHECKS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  ["playwright", new Set(["test"])],
+  ["go", new Set(["test", "vet", "build"])],
+  ["cargo", new Set(["test", "clippy", "check", "build"])],
+  ["dotnet", new Set(["test", "build"])],
+  ["make", new Set(["test", "check", "lint", "build"])],
+  ["vp", new Set(["test", "check", "lint", "build", "typecheck"])],
+  ["vpr", new Set(["test", "check", "lint", "build", "typecheck"])],
+]);
+const SCRIPT_RUNNERS = new Set(["npm", "pnpm", "yarn", "bun", "vp", "vpr"]);
+// Only the category is kept: a script's suffix is free text a command can carry anything in.
+const CHECK_SCRIPT = /^(test|typecheck|lint|build|check)(?:[:._-][a-z0-9:._-]{1,30})?$/;
+const ENV_ASSIGNMENT = /^[a-z_][a-z0-9_]*=/i;
+const COMMAND_PREFIXES = new Set(["env", "npx", "bunx", "exec", "time", "nice"]);
+const SETUP_COMMANDS = new Set(["cd", "pushd", "export"]);
+
+interface ShellSegment {
+  readonly words: ReadonlyArray<string>;
+  /** The operator after this segment; undefined for the last one. */
+  readonly next: "&&" | "||" | "|" | ";" | undefined;
+}
+
+// Forms whose exit status this parser cannot follow: substitutions and heredocs.
+const UNFOLLOWED_SYNTAX = /\$\(|`|<<|<\(|>\(/;
+
+/**
+ * Splits a command line at its top-level operators, keeping quoted and escaped text whole.
+ * Undefined for a line whose status it cannot follow: UNFOLLOWED_SYNTAX, a subshell, a background `&`.
+ */
+function shellSegments(command: string): ReadonlyArray<ShellSegment> | undefined {
+  if (UNFOLLOWED_SYNTAX.test(command)) return undefined;
+  const segments: ShellSegment[] = [];
+  let words: string[] = [];
+  let word = "";
+  let quote: string | undefined;
+  const endWord = () => {
+    if (word !== "") words.push(word.toLowerCase());
+    word = "";
+  };
+  const endSegment = (next: ShellSegment["next"]) => {
+    endWord();
+    if (words.length > 0) segments.push({ words, next });
+    words = [];
+  };
+  for (let index = 0; index < command.length; index++) {
+    const char = command[index]!;
+    const pair = command.slice(index, index + 2);
+    if (char === "\\" && quote !== "'") {
+      const escaped = command[index + 1];
+      if (escaped === undefined) return undefined;
+      if (quote === '"' && !/["\\$\n]/.test(escaped)) word += char;
+      if (escaped !== "\n") word += escaped;
+      index++;
+    } else if (quote !== undefined) {
+      if (char === quote) quote = undefined;
+      else word += char;
+    } else if (char === "'" || char === '"') quote = char;
+    else if (pair === "&&" || pair === "||") {
+      endSegment(pair);
+      index++;
+    } else if (char === "(") {
+      return undefined;
+    } else if (char === "&") {
+      // `2>&1` and `&>` redirect; any other lone `&` backgrounds a job.
+      if (command[index - 1] !== ">" && command[index + 1] !== ">") return undefined;
+      word += char;
+    } else if (char === "|" || char === ";" || char === "\n") {
+      endSegment(char === "|" ? "|" : ";");
+    } else if (/\s/.test(char)) endWord();
+    else word += char;
+  }
+  if (quote !== undefined) return undefined;
+  endSegment(undefined);
+  return segments;
+}
+
+interface CheckIdentity {
+  /** A fixed name for records, built from known words only. */
+  readonly label: string;
+  /** Kept in memory only: tells `test:unit` from `test:e2e`, which share a label. */
+  readonly key: string;
+}
+
+function segmentCheck(segmentWords: ReadonlyArray<string>): CheckIdentity | undefined {
+  let words = segmentWords;
+  for (;;) {
+    const [first = "", second = ""] = words;
+    if (ENV_ASSIGNMENT.test(first) || COMMAND_PREFIXES.has(first)) words = words.slice(1);
+    else if (/^(?:p?npm|yarn)$/.test(first) && (second === "exec" || second === "dlx"))
+      words = words.slice(2);
+    else if (/^python3?$/.test(first) && second === "-m") words = words.slice(2);
+    else if (first === "timeout" && /^\d/.test(second)) words = words.slice(2);
+    else if (first === "node" && second.endsWith("/test-slots.mjs"))
+      words = words.slice(words.indexOf("--") + 1 || words.length);
+    else break;
+  }
+  const executable = (words[0] ?? "").split("/").pop() ?? "";
+  const [sub = "", script = ""] = words.slice(1);
+  if (SINGLE_WORD_CHECKS.has(executable)) return { label: executable, key: executable };
+  if (SUBCOMMAND_CHECKS.get(executable)?.has(sub)) {
+    const label = `${executable} ${sub}`;
+    return { label, key: label };
+  }
+  if (!SCRIPT_RUNNERS.has(executable)) return undefined;
+  const runCategory = sub === "run" ? CHECK_SCRIPT.exec(script)?.[1] : undefined;
+  if (runCategory !== undefined)
+    return { label: `${executable} run ${runCategory}`, key: `${executable} run ${script}` };
+  const category = CHECK_SCRIPT.exec(sub)?.[1];
+  if (executable !== "vp" && executable !== "vpr" && category !== undefined)
+    return { label: `${executable} ${category}`, key: `${executable} ${sub}` };
+  return undefined;
+}
+
+/**
+ * The known check whose exit status is the command's.
+ * Only the last segment sets the status. A pipe or `||` hides it, and an earlier `&&` segment
+ * other than setup (`cd`, `export`) could be the one that failed.
+ */
+function commandCheck(command: string): CheckIdentity | undefined {
+  const segments = shellSegments(command);
+  const last = segments?.at(-1);
+  if (segments === undefined || last === undefined) return undefined;
+  for (const segment of segments.slice(0, -1)) {
+    if (segment.next === "|" || segment.next === "||") return undefined;
+    const setup =
+      SETUP_COMMANDS.has(segment.words[0] ?? "") ||
+      segment.words.every((word) => ENV_ASSIGNMENT.test(word));
+    if (segment.next === "&&" && !setup) return undefined;
+  }
+  return segmentCheck(last.words);
+}
+
+/**
+ * Log-only: reports the second failure of the same objective check in a delegated run, once per
+ * command. It never aborts the run; the record is evidence for escalating to a higher tier.
+ */
+export function stepFailedCheckDetector(
+  state: RunLoopGuardState,
+  input: {
+    readonly event: ProviderAdapter.ProviderAdapterV2Event;
+    readonly rootThreadId: ThreadId;
+  },
+): FailedCheckTrip | null {
+  const { event } = input;
+  if (state.role !== "delegated" || event.type !== "turn_item.updated") return null;
+  const item = event.turnItem;
+  if (
+    item.type !== "command_execution" ||
+    item.threadId !== input.rootThreadId ||
+    (item.status !== "completed" && item.status !== "failed") ||
+    state.countedCheckCallIds.has(item.id)
+  ) {
+    return null;
+  }
+  state.countedCheckCallIds.add(item.id);
+  const check = commandCheck(item.input);
+  if (check === undefined || !commandExecutionFailed(item)) return null;
+  const failureCount = (state.failedCheckCounts.get(check.key) ?? 0) + 1;
+  state.failedCheckCounts.set(check.key, failureCount);
+  return failureCount === 2 ? { check: check.label, failureCount } : null;
 }
 
 function recordAbort(

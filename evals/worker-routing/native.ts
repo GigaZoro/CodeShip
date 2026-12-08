@@ -8,6 +8,7 @@ import { codexSubscription } from "../shared/codexSubscription.ts";
 import type { RequestAttempt } from "./accounting.ts";
 import { makeNativeAttempts, matchNativeBrief, userBriefFromItems } from "./nativeAttempts.ts";
 
+export const executable = process.env.CODEX_BIN ?? "codex";
 export const nativeDialect = "multi_agent_v2";
 
 export const subscription = (cwd: string) =>

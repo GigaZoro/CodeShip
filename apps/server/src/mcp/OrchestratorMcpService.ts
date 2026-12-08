@@ -154,7 +154,12 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import * as AccountRouting from "../orchestration-v2/AccountRouting.ts";
+import {
+  autoDecisionRecorder,
+  routingDecisionEvents,
+} from "../orchestration-v2/AutoDecisionRecord.ts";
 import { acceptedLinkedSeat, linkedQuotaProof } from "../orchestration-v2/AutoQuotaRouting.ts";
+import { withRiskFloor } from "../orchestration-v2/AutoTierRouting.ts";
 import * as ApiCreditUsage from "../provider/ApiCreditUsage.ts";
 import * as UsageResetRedeemer from "../usage/UsageResetRedeemer.ts";
 import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
@@ -1872,6 +1877,7 @@ const make = Effect.gen(function* () {
   const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
   // Optional so test runtimes without provider state refuse no launch on a usage limit.
   const accountRouting = yield* Effect.serviceOption(AccountRouting.AccountRouting);
+  const recordAutoDecision = yield* autoDecisionRecorder;
   const apiCreditUsage = yield* Effect.serviceOption(ApiCreditUsage.ApiCreditUsage);
   const usageResetRedeemer = yield* Effect.serviceOption(UsageResetRedeemer.UsageResetRedeemer);
   const memoryAdmission = yield* MemoryAdmission.MemoryAdmission;
@@ -4874,12 +4880,18 @@ const make = Effect.gen(function* () {
               workflowParticipant(declaration, input.workflowParticipation.participant)?.role);
           if (role !== undefined) input = { ...input, role };
         }
+        const routing = withRiskFloor(input.routing, input.task);
+        // The destination routes with the same floor and escalation as a local launch would.
         const delegateToEnvironment = (environmentId: EnvironmentId) =>
           remoteDelegation
             .delegate(
               scope,
               { thread: parent.thread, runId: parentRun.id, nodeId: parentRootNodeId },
-              { ...input, target: { ...input.target, environmentId } },
+              {
+                ...input,
+                ...(routing === undefined ? {} : { routing }),
+                target: { ...input.target, environmentId },
+              },
               { key, commandId },
             )
             .pipe(Effect.map(({ taskId }) => taskId));
@@ -5138,7 +5150,7 @@ const make = Effect.gen(function* () {
                   requesterThreadId: parent.thread.id,
                   runtimeMode: RESTRICTED_REVIEW_RUNTIME_MODE,
                   ...(requiredOptions === undefined ? {} : { requiredOptions }),
-                  ...(input.routing === undefined ? {} : { routingConstraints: input.routing }),
+                  ...(routing === undefined ? {} : { routingConstraints: routing }),
                   accepts: (provider) =>
                     RESTRICTED_REVIEW_DRIVERS.has(provider.driver) &&
                     (!provider.supportedRuntimeModes?.length ||
@@ -5270,7 +5282,7 @@ const make = Effect.gen(function* () {
                   projectId,
                   background: true,
                   requesterThreadId: parent.thread.id,
-                  ...(input.routing === undefined ? {} : { routingConstraints: input.routing }),
+                  ...(routing === undefined ? {} : { routingConstraints: routing }),
                 },
                 accountRouting,
               );
@@ -5388,8 +5400,8 @@ const make = Effect.gen(function* () {
                 ...(input.title === undefined ? {} : { title: input.title }),
                 modelSelection: target.modelSelection,
                 ...(crossProviderFailoverFrom === undefined ? {} : { crossProviderFailoverFrom }),
-                ...(input.routing !== undefined && target.modelSelection.quotaAwareAuto === true
-                  ? { routingConstraints: input.routing }
+                ...(routing !== undefined && target.modelSelection.quotaAwareAuto === true
+                  ? { routingConstraints: routing }
                   : {}),
                 ...(foreignProjectId === undefined ? {} : { projectId: foreignProjectId }),
                 runtimeMode,
@@ -5451,6 +5463,21 @@ const make = Effect.gen(function* () {
                     runId: childRunEvent.event.payload.id,
                   })
                 : undefined;
+            if (
+              !isRetryOfAcceptedDelegation &&
+              childThreadId !== null &&
+              childRunEvent?.event.type === "run.created"
+            ) {
+              const run = childRunEvent.event.payload;
+              // The run has committed: a record that cannot be built must not strand its child.
+              yield* Effect.suspend(() =>
+                Effect.forEach(
+                  routingDecisionEvents({ run, requested: input.routing, effective: routing }),
+                  recordAutoDecision,
+                  { discard: true },
+                ),
+              ).pipe(Effect.ignoreCause({ log: true }));
+            }
             return { taskId, prepareChildRun };
           },
         );

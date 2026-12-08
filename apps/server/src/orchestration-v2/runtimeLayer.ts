@@ -189,6 +189,7 @@ const layerProviderAuthServiceProvided = ProviderAuthService.layer.pipe(
 const layerRunExecutionServiceProvided = RunExecutionService.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
+      AutoDecisionRecord.layer,
       McpAppModelContext.layer,
       PreviewAgentActivity.layer,
       ThreadCommandExecutor.layer,
