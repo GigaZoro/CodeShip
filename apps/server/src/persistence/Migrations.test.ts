@@ -249,6 +249,8 @@ describe("runMigrations", () => {
           [67, "PeerLinkRejected"],
           [68, "ReviewRecordIndexes"],
           [69, "McpToolCatalog"],
+          [70, "AutoDecisionEvents"],
+          [71, "DemandBudget"],
         ]);
         assert.deepEqual(yield* runMigrations(), []);
       }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
@@ -722,6 +724,7 @@ it.effect("runs the sync's own fork migrations that main's released history neve
       "orchestration_v2_projection_threads_active_launched_from_idx",
       "orchestration_v2_projection_provider_turns_answered_attempt_idx",
       "orchestration_v2_projection_runs_demand_idx",
+      "orchestration_v2_projection_runs_demand_runs_idx",
       "orchestration_v2_projection_threads_live_worktree_idx",
     ]) {
       assert.include(indexes.get(name), "json_valid(payload_json)", name);

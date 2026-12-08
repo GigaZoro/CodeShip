@@ -112,6 +112,15 @@ the completed run does not count. Review rounds do not read the verdict yet: a `
 defaults to the caller's, `limit` 1 to 100, default 20). A consumer that must not approve more than
 was reviewed also compares `base` or `tree`.
 
+## Auto decision events and demand budget envelopes
+
+Demands that outgrow their budget envelope are recorded as `budget_envelope` rows in
+`auto_decision_events` (bounded to the newest 16384 rows). The envelope is log-only and never
+parks work: when a run ends, its demand's tokens (p92), provider turns (p99), and child threads
+(p99) are compared with the last 500 demands of the same class (scheduled, delegated, or
+interactive) that have been idle for 6 hours, once at least 50 exist, and each demand is recorded
+at most once.
+
 ## `t3_command_run`
 
 Runs a shell command that ends (tests, a build, an install, a push, a deploy, a long script) as an app-owned task of

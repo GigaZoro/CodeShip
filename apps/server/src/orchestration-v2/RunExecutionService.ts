@@ -68,6 +68,7 @@ import {
 } from "@t3tools/provider-core/server/failure";
 import { makeInterruptResultTurnItem } from "./runInterruptResult.ts";
 import * as RunFinalizationService from "./RunFinalizationService.ts";
+import { demandBudgetObserver } from "./DemandBudget.ts";
 import {
   makeRunLoopGuardState,
   resolveRunLoopRole,
@@ -815,6 +816,7 @@ export const layer: Layer.Layer<
     const turnAnalytics = yield* ProviderUsageAnalytics.ProviderTurnAnalytics;
     const pendingRootTerminals = new Map<RunAttemptId, Deferred.Deferred<void>>();
     const threadCommands = yield* ThreadCommandExecutor.ThreadCommandExecutor;
+    const observeDemandBudget = yield* demandBudgetObserver;
 
     const commitFinalRunEvents = Effect.fn("RunExecutionService.commitFinalRunEvents")(
       function* (input: {
@@ -1181,7 +1183,12 @@ export const layer: Layer.Layer<
             completedAt,
             childrenRunning: hasOpenSubagentProjection && cascadedSubagentEvents.length === 0,
           })
-          .pipe(Effect.andThen(input.refreshAfterTurn), Effect.as(true));
+          .pipe(
+            // Forked: the budget check only logs, so the thread's next turn must not wait for it.
+            Effect.andThen(observeDemandBudget(finalizedRun).pipe(Effect.forkIn(scope))),
+            Effect.andThen(input.refreshAfterTurn),
+            Effect.as(true),
+          );
       },
     );
 
