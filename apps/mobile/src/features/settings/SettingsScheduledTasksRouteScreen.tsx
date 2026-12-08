@@ -1758,6 +1758,7 @@ function TaskForm({
                 const keepsExplicitModel =
                   current.modelSelectionIsExplicit &&
                   (current.modelSelection === null ||
+                    current.modelSelection.quotaAwareAuto === true ||
                     !config?.settings ||
                     resolveProjectProviderInstanceEnabled(
                       config.settings,

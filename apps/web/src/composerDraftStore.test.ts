@@ -1753,12 +1753,16 @@ describe("composerDraftStore modelSelection", () => {
   ] as const)("releases %s pick on the account the thread runs it", (_label, intent) => {
     const store = useComposerDraftStore.getState();
     const plain = createModelSelection(CODEX_INSTANCE, "gpt-5.5");
-    store.setModelSelection(
-      threadRef,
-      { ...plain, options: [{ id: "reasoningEffort", value: "high" }], [intent]: true },
-      { explicit: true },
-    );
+    const withEffort = { ...plain, options: [{ id: "reasoningEffort", value: "high" }] };
+    // Pre-populate remembered provider options in both draft and sticky state before switching to Auto.
+    store.setStickyModelSelection(withEffort);
+    store.setModelSelection(threadRef, withEffort, { explicit: true });
+    store.setStickyModelSelection({ ...plain, [intent]: true });
+    store.setModelSelection(threadRef, { ...withEffort, [intent]: true }, { explicit: true });
     const pick = { ...plain, quotaAwareAuto: true };
+    expect(useComposerDraftStore.getState().stickyModelSelectionByProvider[CODEX_INSTANCE]).toEqual(
+      pick,
+    );
     expect(
       draftFor(threadId, TEST_ENVIRONMENT_ID)?.modelSelectionByProvider[CODEX_INSTANCE],
     ).toEqual(pick);

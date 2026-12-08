@@ -1105,6 +1105,39 @@ describe("instance-scoped model selection", () => {
         ?.map((option) => option.slug),
     ).toEqual(["default", "demo/demo-model", "unknown/model"]);
   });
+
+  it("skips pay-per-use accounts on automatic text-generation fallback while keeping explicit picks", () => {
+    const paid: ServerProvider = {
+      ...provider({
+        provider: ProviderDriverKind.make("claudeAgent"),
+        instanceId: "claude_api",
+        models: ["claude-haiku-4-5"],
+      }),
+      billingKind: "payPerUse",
+    };
+    const plan = provider({
+      provider: ProviderDriverKind.make("claudeAgent"),
+      instanceId: "claude_plan",
+      models: ["claude-haiku-4-5"],
+    });
+    const unavailableDefault = createModelSelection(
+      ProviderInstanceId.make("codex"),
+      "gpt-5.4-mini",
+    );
+    const settings: UnifiedSettings = {
+      ...DEFAULT_UNIFIED_SETTINGS,
+      textGenerationModelSelection: unavailableDefault,
+    };
+    expect(resolveAppModelSelectionState(settings, [paid, plan]).instanceId).toBe(plan.instanceId);
+    expect(resolveAppModelSelectionState(settings, [paid])).toEqual(NO_PROVIDER_MODEL_SELECTION);
+    const explicitPaid = createModelSelection(paid.instanceId, "claude-haiku-4-5");
+    expect(
+      resolveAppModelSelectionState({ ...settings, textGenerationModelSelection: explicitPaid }, [
+        paid,
+        plan,
+      ]).instanceId,
+    ).toBe(paid.instanceId);
+  });
 });
 
 describe("resolveAppModelSelectionState with the opencode plan agent", () => {

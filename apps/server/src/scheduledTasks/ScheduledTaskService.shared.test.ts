@@ -2800,6 +2800,23 @@ it.effect(
               instanceId: "codex",
               model: "gpt-5.5",
             });
+
+            const sharedAutoSelection = {
+              instanceId: "auto",
+              model: "auto",
+              quotaAwareAuto: true,
+            };
+            const sharedAuto = yield* service.upsert(
+              upsertInput({
+                id: "scheduled-task:shared-auto",
+                modelSelection: sharedAutoSelection,
+              }),
+              ScheduledTaskService.CHANGED_IN_APP,
+            );
+            expect(sharedAuto.task.modelUnavailableHere).toBeUndefined();
+            yield* service.runNow({ id: sharedAuto.task.id });
+            const sharedAutoLaunch = yield* Queue.take(launches);
+            expect(sharedAutoLaunch.modelSelection).toEqual(sharedAutoSelection);
           }),
         [repoProject, plainProject],
         {

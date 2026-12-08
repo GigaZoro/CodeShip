@@ -258,6 +258,11 @@ export function getDefaultProviderInstanceModel(
 const isSelectableProviderInstanceEntry = (entry: ProviderInstanceEntry): boolean =>
   entry.enabled && entry.isAvailable;
 
+/** Automatic fallback selectors never materialize pay-per-use accounts. */
+export function isAutomaticFallbackProviderEntry(entry: ProviderInstanceEntry): boolean {
+  return !isPayPerUseAccount(entry.snapshot);
+}
+
 export function resolveSelectableProviderInstanceEntry(
   entries: ReadonlyArray<ProviderInstanceEntry>,
   instanceId: ProviderInstanceId | undefined,
@@ -268,7 +273,7 @@ export function resolveSelectableProviderInstanceEntry(
       return requested;
     }
   }
-  const automaticEntries = entries.filter((entry) => !isPayPerUseAccount(entry.snapshot));
+  const automaticEntries = entries.filter(isAutomaticFallbackProviderEntry);
   return (
     automaticEntries.find(isProviderInstanceHealthy) ??
     automaticEntries.find(isProviderInstancePickerReady)

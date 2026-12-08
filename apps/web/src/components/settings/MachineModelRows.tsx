@@ -13,7 +13,11 @@ import { createContext, use, type ComponentProps, type ReactNode } from "react";
 
 import { useEnvironmentSettings, useUpdateEnvironmentSettings } from "../../hooks/useSettings";
 import { getCustomModelOptionsByInstance } from "../../modelSelection";
-import { isProviderInstancePickerReady, providerInstanceEntriesFor } from "../../providerInstances";
+import {
+  isAutomaticFallbackProviderEntry,
+  isProviderInstancePickerReady,
+  providerInstanceEntriesFor,
+} from "../../providerInstances";
 import {
   EMPTY_SERVER_PROVIDERS,
   providersIgnoringCheckedAtAtom,
@@ -143,7 +147,10 @@ function MachineModelControl({
 }) {
   const { settings, providers } = machine;
   const entries = providerInstanceEntriesFor(providers, settings, null);
-  const fallbackEntry = entries.find(isProviderInstancePickerReady);
+  const fallbackEntry =
+    entries.find(
+      (entry) => isAutomaticFallbackProviderEntry(entry) && isProviderInstancePickerReady(entry),
+    ) ?? entries.find(isProviderInstancePickerReady);
   const shown =
     selection ??
     (fallbackEntry === undefined

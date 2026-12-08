@@ -33,6 +33,7 @@ import { ModelEsque } from "./components/chat/providerIconUtils";
 import {
   type ProviderInstanceEntry,
   deriveProviderInstanceEntries,
+  isAutomaticFallbackProviderEntry,
   NO_PROVIDER_MODEL_SELECTION,
   resolveDefaultProviderModelSelection,
   resolveProjectDefaultProviderModelSelection,
@@ -423,7 +424,11 @@ export function resolveAppModelSelectionState(
     (entry) => entry.instanceId === selection.instanceId && entry.enabled && entry.isAvailable,
   );
   const entry =
-    selectedEntry ?? entries.find((candidate) => candidate.enabled && candidate.isAvailable);
+    selectedEntry ??
+    entries.find(
+      (candidate) =>
+        isAutomaticFallbackProviderEntry(candidate) && candidate.enabled && candidate.isAvailable,
+    );
   if (entry) {
     const selectedModel = selectedEntry ? selection.model : null;
     // Use the cheap generation default; the catalog default is the expensive chat flagship.

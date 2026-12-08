@@ -1197,8 +1197,8 @@ function legacySyncModelSelectionOptions(
   modelSelection: NormalizedModelSelection | null,
   modelOptions: ProviderOptionSelectionsByProvider | null | undefined,
 ): NormalizedModelSelection | null {
-  if (modelSelection === null) {
-    return null;
+  if (modelSelection === null || modelSelection.quotaAwareAuto === true) {
+    return modelSelection;
   }
   const kind = normalizeProviderDriverKind(modelSelection.instanceId);
   const options = kind ? modelOptions?.[kind] : undefined;
@@ -3292,7 +3292,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
             const current = state.stickyModelSelectionByProvider[normalized.instanceId];
             // Model-only updates omit options; preserve sticky traits across model switches and new chats.
             const nextSelection =
-              normalized.options !== undefined
+              normalized.options !== undefined || normalized.quotaAwareAuto === true
                 ? normalized
                 : withModelSelectionOptions(normalized as ModelSelection, current?.options);
             const nextMap: Partial<Record<ProviderInstanceId, ModelSelection>> = {
@@ -3413,7 +3413,11 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
             const nextMap = { ...base.modelSelectionByProvider };
             if (normalized) {
               const current = nextMap[normalized.instanceId];
-              if (normalized.options !== undefined || opts?.replaceOptions) {
+              if (
+                normalized.options !== undefined ||
+                normalized.quotaAwareAuto === true ||
+                opts?.replaceOptions
+              ) {
                 nextMap[normalized.instanceId] = normalized as ModelSelection;
               } else {
                 nextMap[normalized.instanceId] = withModelSelectionOptions(

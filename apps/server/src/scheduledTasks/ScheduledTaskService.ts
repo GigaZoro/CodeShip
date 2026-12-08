@@ -1702,7 +1702,8 @@ export const layer = Layer.effect(
                 resolveScheduledTaskDefaultModelSelection(settings, task.projectId) ??
                 task.modelSelection,
             }
-          : task.shared != null &&
+          : task.modelSelection.quotaAwareAuto !== true &&
+              task.shared != null &&
               (!resolveProjectProviderInstanceEnabled(
                 settings,
                 task.projectId,

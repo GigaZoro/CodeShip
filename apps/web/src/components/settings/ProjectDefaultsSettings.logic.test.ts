@@ -109,4 +109,27 @@ describe("resolveDefaultModelSettingsPresentation", () => {
     expect(row.providerNote).toBeNull();
     expect(row.selection).toMatchObject({ instanceId: claudeId, model: "claude-sonnet-5" });
   });
+
+  it("never warns about a missing or disabled placeholder account on an Auto default", () => {
+    const placeholderAuto = {
+      instanceId: ProviderInstanceId.make("auto"),
+      model: "auto",
+      quotaAwareAuto: true,
+    };
+    expect(present(claudeAndCodex, { defaultModelSelection: placeholderAuto })).toEqual({
+      selection: placeholderAuto,
+      providerNote: null,
+    });
+    const disabledPlaceholderAuto = {
+      instanceId: claudeId,
+      model: "claude-opus-4-8",
+      quotaAwareAuto: true,
+    };
+    expect(
+      present(claudeAndCodex, { ...claudeOff, defaultModelSelection: disabledPlaceholderAuto }),
+    ).toEqual({
+      selection: disabledPlaceholderAuto,
+      providerNote: null,
+    });
+  });
 });

@@ -35,6 +35,9 @@ export function resolveDefaultModelSettingsPresentation(input: {
       providerNote: null,
     };
   }
+  if (saved.quotaAwareAuto === true) {
+    return { selection: saved, providerNote: null };
+  }
 
   const savedEntry = input.entries.find((entry) => entry.instanceId === saved.instanceId);
   const resolved = resolveDefaultProviderModelSelection(input.providers, saved);

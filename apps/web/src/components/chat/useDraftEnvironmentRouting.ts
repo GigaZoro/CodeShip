@@ -22,6 +22,7 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import { canAccountRun, isAccountReady } from "@t3tools/shared/serverSettings";
+import { isPayPerUseAccount } from "@t3tools/shared/usageLimits";
 import { isTriagePrompt, replaceTriagePlaybookLink } from "@t3tools/shared/triagePrompt";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
@@ -145,8 +146,9 @@ export function useDraftEnvironmentRouting(input: DraftEnvironmentRoutingInput) 
               .get(candidate.environmentId)
               ?.some(
                 (provider) =>
-                  (activeProviderInstanceId === null ||
-                    provider.instanceId === activeProviderInstanceId) &&
+                  (activeProviderInstanceId === null
+                    ? !isPayPerUseAccount(provider)
+                    : provider.instanceId === activeProviderInstanceId) &&
                   provider.driver === selectedProvider &&
                   (environment.serverConfig?.settings
                     ? canAccountRun(

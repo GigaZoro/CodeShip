@@ -3,6 +3,7 @@ import {
   EnvironmentId,
   ProjectId,
   DEFAULT_SERVER_SETTINGS,
+  ProviderDriverKind,
   type ServerConfig,
   ProviderInstanceId,
   ScheduledTaskId,
@@ -702,6 +703,65 @@ describe("pickedScheduledTaskModel", () => {
       instanceId,
       model: "gpt-5.5",
     });
+  });
+});
+
+describe("scheduledTaskDefaultModel", () => {
+  it("skips pay-per-use accounts on automatic fallback while keeping explicit defaults", () => {
+    const paidId = ProviderInstanceId.make("claude_api");
+    const planId = ProviderInstanceId.make("claude_plan");
+    const paid: ServerConfig["providers"][number] = {
+      instanceId: paidId,
+      driver: ProviderDriverKind.make("claudeAgent"),
+      billingKind: "payPerUse",
+      enabled: true,
+      installed: true,
+      version: null,
+      status: "ready",
+      auth: { status: "authenticated" },
+      checkedAt: "2026-12-08T00:00:00.000Z",
+      models: [
+        {
+          slug: "claude-opus-4-8",
+          name: "Opus",
+          isDefault: true,
+          isCustom: false,
+          capabilities: null,
+        },
+      ],
+      slashCommands: [],
+      skills: [],
+    };
+    const plan = {
+      ...paid,
+      instanceId: planId,
+      billingKind: "plan" as const,
+      models: [
+        {
+          slug: "claude-sonnet-4-8",
+          name: "Sonnet",
+          isDefault: true,
+          isCustom: false,
+          capabilities: null,
+        },
+      ],
+    };
+    const entries = deriveProviderInstanceEntries([paid, plan]);
+    const paidOnly = deriveProviderInstanceEntries([paid]);
+    expect(scheduledTaskDefaultModel(DEFAULT_SERVER_SETTINGS, null, entries, null)).toEqual({
+      instanceId: planId,
+      model: "claude-sonnet-4-8",
+    });
+    expect(scheduledTaskDefaultModel(DEFAULT_SERVER_SETTINGS, null, paidOnly, null)).toBeNull();
+    const explicitPaid = { instanceId: paidId, model: "claude-opus-4-8" };
+    expect(
+      scheduledTaskDefaultModel(
+        { ...DEFAULT_SERVER_SETTINGS, scheduledTaskModelSelection: explicitPaid },
+        null,
+        paidOnly,
+        null,
+      ),
+    ).toEqual(explicitPaid);
   });
 });
 

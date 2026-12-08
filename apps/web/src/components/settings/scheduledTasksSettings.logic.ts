@@ -47,7 +47,11 @@ import {
   resolveScheduledTaskDefaultModelSelection,
   type LegacyProjectSettingsFields,
 } from "@t3tools/shared/projectSettings";
-import { isProviderInstancePickerReady, type ProviderInstanceEntry } from "../../providerInstances";
+import {
+  isAutomaticFallbackProviderEntry,
+  isProviderInstancePickerReady,
+  type ProviderInstanceEntry,
+} from "../../providerInstances";
 import { formatDateTimeTimestamp, formatTimeOfDay } from "../../timestampFormat";
 
 import type { ResolvedSettingsScope } from "./settingsScope";
@@ -629,7 +633,9 @@ export function scheduledTaskDefaultModel(
   const configured =
     resolveScheduledTaskDefaultModelSelection(settings, project?.id ?? null, project) ?? inherited;
   if (configured) return configured;
-  const available = entries.filter(isProviderInstancePickerReady);
+  const available = entries.filter(
+    (entry) => isAutomaticFallbackProviderEntry(entry) && isProviderInstancePickerReady(entry),
+  );
   const models = available.flatMap((entry) =>
     entry.models
       .filter((model) => !model.isLegacy)

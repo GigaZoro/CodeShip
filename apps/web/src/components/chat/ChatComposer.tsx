@@ -999,6 +999,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     supportsAttachmentUploads,
   ]);
 
+  const threadStarted = threadHasStarted(activeThread);
   const {
     providerInstanceEntries,
     selectedProviderEntry,
@@ -1019,7 +1020,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     threadModelSelection: activeThreadModelSelection,
     projectModelSelection: activeProjectDefaultModelSelection,
     promptInjectionState: getComposerPromptInjectionState(prompt),
-    threadStarted: threadHasStarted(activeThread),
+    threadStarted,
     candidateInstanceIds: [
       activeThread?.runtime?.providerInstanceId,
       activeThreadModelSelection?.instanceId,
@@ -1030,7 +1031,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       activeThread?.runtime?.providerInstanceId ?? activeThreadModelSelection?.instanceId,
   });
   const freshAuto =
-    lockedProvider === null && multipleModelSelections === null ? quotaAwareAutoSelection : null;
+    !threadStarted && multipleModelSelections === null ? quotaAwareAutoSelection : null;
   const noProviderAvailable = freshAuto
     ? !supportsQuotaAwareAuto
     : selectedProviderEntry === undefined && multipleModelSelections === null;
@@ -1142,7 +1143,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     ...(quotaAwareAutoSelection ? { quotaAwareAuto: true } : {}),
   };
   const autoPick = supportsQuotaAwareAuto
-    ? autoModeTarget({ selection: selectedModelSelection, started: lockedProvider !== null })
+    ? autoModeTarget({ selection: selectedModelSelection, started: threadStarted })
     : null;
   const selectedModelForPicker = selectedModel;
   const modelOptionsByInstance = new Map<ProviderInstanceId, ReadonlyArray<AppModelOption>>();
