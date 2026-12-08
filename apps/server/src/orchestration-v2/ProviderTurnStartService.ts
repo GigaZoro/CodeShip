@@ -203,10 +203,12 @@ class WorktreeRecreateBlockedError extends Schema.TaggedError<WorktreeRecreateBl
 
 class WorktreeRecreateNoBaseError extends Schema.TaggedError<WorktreeRecreateNoBaseError>()(
   "WorktreeRecreateNoBaseError",
-  { worktreePath: Schema.String, branch: Schema.String },
+  { worktreePath: Schema.String, branch: Schema.NullOr(Schema.String) },
 ) {
   override get message(): string {
-    return `Could not recreate branch '${this.branch}' at ${this.worktreePath}: the project workspace has no commit to start it from.`;
+    return this.branch === null
+      ? `Could not recreate the worktree at ${this.worktreePath}: the project workspace has no commit to start it from.`
+      : `Could not recreate branch '${this.branch}' at ${this.worktreePath}: the project workspace has no commit to start it from.`;
   }
 }
 
@@ -1064,7 +1066,7 @@ export const layer: Layer.Layer<
       function* (input: {
         readonly thread: OrchestrationV2AppThread;
         readonly worktreePath: string;
-        readonly branch: string;
+        readonly branch: string | null;
         readonly readOnly: boolean;
         readonly followUpAt: number | undefined;
       }) {
@@ -1088,6 +1090,11 @@ export const layer: Layer.Layer<
               return yield* new WorktreeRecreateBlockedError({
                 worktreePath: canonical,
                 reason: "project",
+              });
+            if (branch === null)
+              return yield* new WorktreeRecreateBlockedError({
+                worktreePath: canonical,
+                reason: "occupied",
               });
             yield* gitWorkflow
               .recoverInterruptedWorktree(canonical, project.workspaceRoot, branch, {
@@ -1184,6 +1191,25 @@ export const layer: Layer.Layer<
           return;
         }
         const cwd = project.workspaceRoot;
+        if (branch === null) {
+          yield* Effect.logWarning("provider turn start recovering worktree", {
+            threadId: input.thread.id,
+            worktreePath,
+            branch,
+          });
+          yield* gitWorkflow.pruneWorktrees({ cwd });
+          const primaryRemoteName = yield* gitWorkflow
+            .resolvePrimaryRemoteName(cwd)
+            .pipe(Effect.orElseSucceed(() => null));
+          const base = yield* resolveRecreateBase(cwd, primaryRemoteName);
+          if (base === null) {
+            return yield* new WorktreeRecreateNoBaseError({ worktreePath, branch: null });
+          }
+          // Detached checkout avoids colliding with the project's checked-out branch.
+          const { commitSha } = yield* gitWorkflow.resolveCommit({ cwd, revision: base.refName });
+          yield* gitWorkflow.createWorktree({ cwd, refName: commitSha, path: worktreePath });
+          return { plainRecreated: { project, worktreePath } } as const;
+        }
         const retryHook = input.followUpAt === undefined ? {} : { followUpAt: input.followUpAt };
         const prepareSetup = Effect.fnUntraced(function* (
           current: NonNullable<typeof released>,
@@ -2003,6 +2029,10 @@ export const layer: Layer.Layer<
         worktreePath !== null && branch !== null
           ? yield* taskFolders.find(worktreePath).pipe(Effect.orElseSucceed(() => null))
           : null;
+      const isManagedWorktree =
+        worktreePath !== null && taskFolder === null
+          ? yield* isManagedWorktreePath(worktreePath)
+          : false;
       let plainRecreated:
         | {
             readonly project: NonNullable<
@@ -2013,7 +2043,10 @@ export const layer: Layer.Layer<
             readonly worktreePath: string;
           }
         | undefined;
-      if (worktreePath !== null && (branch === null || taskFolder !== null)) {
+      if (
+        worktreePath !== null &&
+        (taskFolder !== null || (branch === null && !isManagedWorktree))
+      ) {
         const recreateResult = yield* Effect.result(restoreMissingWorktree(projection.thread));
         if (recreateResult._tag === "Failure") {
           if (retriesLater(recreateResult.failure)) return yield* recreateResult.failure;
@@ -2026,11 +2059,7 @@ export const layer: Layer.Layer<
           return;
         }
         plainRecreated = recreateResult.success ?? undefined;
-      } else if (
-        worktreePath !== null &&
-        branch !== null &&
-        (yield* isManagedWorktreePath(worktreePath))
-      ) {
+      } else if (worktreePath !== null && isManagedWorktree) {
         const { thread, runs } = yield* projectionStore.getThreadRecords(
           projection.thread.id,
           ["runs"],

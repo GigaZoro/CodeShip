@@ -615,6 +615,8 @@ function makeLocalCommandHarness(input: {
   readonly exposesNativeTurnId?: boolean;
   readonly goalDriver?: "opencode" | "antigravity";
   readonly worktreePath?: string;
+  readonly branch?: string | null;
+  readonly requireWorkspaceOnOpen?: boolean;
   readonly worktreesDir?: string;
   readonly stateDir?: string;
   readonly workspaceRoot?: string;
@@ -772,7 +774,12 @@ function makeLocalCommandHarness(input: {
       projectId: ProjectId.make("project-native-account-command"),
       runtimeMode: "full-access",
       interactionMode: "default",
-      branch: input.worktreePath === undefined ? null : "feature/restore",
+      branch:
+        input.branch !== undefined
+          ? input.branch
+          : input.worktreePath === undefined
+            ? null
+            : "feature/restore",
       worktreePath: input.worktreePath ?? null,
       lineage: input.delegatedChild
         ? {
@@ -1436,48 +1443,79 @@ function makeLocalCommandHarness(input: {
   const releaseIfSilent = vi.fn<
     ProviderSessionManager.ProviderSessionManagerV2Shape["releaseIfSilent"]
   >(() => Effect.succeed(true));
-  const open = vi.fn(() =>
-    input.sideChat !== undefined
-      ? Effect.succeed(sideChatSession as never)
-      : input.nativeTurn === true
-        ? Effect.succeed({
-            driver: providerThread.driver,
-            providerSession,
-            ensureThread: () => Effect.succeed(providerThread),
-            resumeThread: (
-              input: Parameters<ProviderAdapter.ProviderAdapterV2SessionRuntime["resumeThread"]>[0],
-            ) => Effect.succeed(input.providerThread),
-            startTurn,
-          } as never)
-        : input.interruptOpen === true
-          ? Effect.interrupt
-          : resumesNativeThread
-            ? Effect.succeed(resumeFallbackSession as never)
-            : "ensureThreadFailure" in input
-              ? Effect.succeed({ driver: providerThread.driver, ensureThread } as never)
-              : "openFailure" in input
-                ? Effect.sync(() => {
-                    if (input.interruptRunBeforeOpenFailure === true) interruptRun();
-                    input.beforeOpenFailure?.();
-                  }).pipe(
-                    Effect.andThen(
-                      Effect.fail(
-                        new ProviderSessionManager.ProviderSessionOpenError({
-                          instanceId: newInstanceId,
-                          providerSessionId,
-                          cause: input.openFailure,
-                        }),
-                      ),
-                    ),
-                  )
-                : input.failReadsAfterRunning === true || input.previousTurn !== undefined
-                  ? Effect.succeed({
-                      driver: providerThread.driver,
-                      providerSession,
-                      ensureThread: () => Effect.succeed(providerThread),
-                      resumeThread: () => Effect.succeed(projection.providerThreads[0]),
-                    } as never)
-                  : Effect.die("A local command must not open a native session."),
+  const open = vi.fn(
+    (openInput?: { readonly runtimePolicy?: { readonly cwd?: string | null } }) => {
+      const baseOpen =
+        input.sideChat !== undefined
+          ? Effect.succeed(sideChatSession as never)
+          : input.nativeTurn === true
+            ? Effect.succeed({
+                driver: providerThread.driver,
+                providerSession,
+                ensureThread: () => Effect.succeed(providerThread),
+                resumeThread: (
+                  input: Parameters<
+                    ProviderAdapter.ProviderAdapterV2SessionRuntime["resumeThread"]
+                  >[0],
+                ) => Effect.succeed(input.providerThread),
+                startTurn,
+              } as never)
+            : input.interruptOpen === true
+              ? Effect.interrupt
+              : resumesNativeThread
+                ? Effect.succeed(resumeFallbackSession as never)
+                : "ensureThreadFailure" in input
+                  ? Effect.succeed({ driver: providerThread.driver, ensureThread } as never)
+                  : "openFailure" in input
+                    ? Effect.sync(() => {
+                        if (input.interruptRunBeforeOpenFailure === true) interruptRun();
+                        input.beforeOpenFailure?.();
+                      }).pipe(
+                        Effect.andThen(
+                          Effect.fail(
+                            new ProviderSessionManager.ProviderSessionOpenError({
+                              instanceId: newInstanceId,
+                              providerSessionId,
+                              cause: input.openFailure,
+                            }),
+                          ),
+                        ),
+                      )
+                    : input.failReadsAfterRunning === true || input.previousTurn !== undefined
+                      ? Effect.succeed({
+                          driver: providerThread.driver,
+                          providerSession,
+                          ensureThread: () => Effect.succeed(providerThread),
+                          resumeThread: () => Effect.succeed(projection.providerThreads[0]),
+                        } as never)
+                      : Effect.die("A local command must not open a native session.");
+      const cwd = openInput?.runtimePolicy?.cwd;
+      if (input.requireWorkspaceOnOpen !== true || input.fileSystem === undefined || cwd == null) {
+        return baseOpen;
+      }
+      return input.fileSystem.stat(cwd).pipe(
+        Effect.matchEffect({
+          onFailure: () =>
+            Effect.fail(
+              new ProviderSessionManager.ProviderSessionOpenError({
+                instanceId: newInstanceId,
+                providerSessionId,
+                cause: new ProviderWorkspaceMissingError({ threadId, cwd }),
+              }),
+            ),
+          onSuccess: (info) =>
+            info.type === "Directory"
+              ? baseOpen
+              : Effect.fail(
+                  new ProviderSessionManager.ProviderSessionOpenError({
+                    instanceId: newInstanceId,
+                    providerSessionId,
+                    cause: new ProviderWorkspaceMissingError({ threadId, cwd }),
+                  }),
+                ),
+        }),
+      );
+    },
   );
   const startRootRun = vi.fn<
     (
@@ -8391,4 +8429,253 @@ effectIt.effect("starts a pinned reviewer whose checkout is at the commit", () =
     expect(resolveCommit).toHaveBeenCalledWith({ cwd: "/tmp/review", revision: "HEAD" });
     expect(harness.startRootRun).toHaveBeenCalledTimes(1);
   }),
+);
+
+effectIt.effect.each(["missing", "leftover"] as const)(
+  "recovers a %s managed worktree with branch null from the project recreate base",
+  (state) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const gitWorkflow = yield* GitWorkflow.GitWorkflowService;
+      const root = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "t3-branchless-restore-" }),
+      );
+      const workspaceRoot = path.join(root, "project");
+      const worktreesDir = path.join(root, "worktrees");
+      const worktreePath = path.join(worktreesDir, "project", "feat-branchless");
+      const git = (cwd: string, args: string[]) =>
+        driver.execute({ operation: "test.branchlessRestore", cwd, args });
+
+      yield* fs.makeDirectory(workspaceRoot, { recursive: true });
+      yield* fs.makeDirectory(path.dirname(worktreePath), { recursive: true });
+      yield* git(workspaceRoot, ["init", "-b", "main"]);
+      yield* git(workspaceRoot, ["config", "user.name", "Test"]);
+      yield* git(workspaceRoot, ["config", "user.email", "test@example.test"]);
+      yield* fs.writeFileString(path.join(workspaceRoot, "tracked.txt"), "base content\n");
+      yield* git(workspaceRoot, ["add", "."]);
+      yield* git(workspaceRoot, ["commit", "-m", "base"]);
+      const baseSha = (yield* git(workspaceRoot, ["rev-parse", "HEAD"])).stdout.trim();
+
+      if (state === "leftover") {
+        yield* fs.makeDirectory(path.join(worktreePath, "node_modules"), { recursive: true });
+      }
+
+      const runSetup = vi.fn(() => Effect.succeed({ status: "no-script" as const }));
+      const harness = makeLocalCommandHarness({
+        text: "Continue",
+        nativeTurn: true,
+        requireWorkspaceOnOpen: true,
+        branch: null,
+        worktreesDir,
+        worktreePath,
+        workspaceRoot,
+        fileSystem: fs,
+        gitWorkflow,
+        runSetup,
+      });
+
+      yield* harness.start;
+
+      expect(yield* fs.exists(path.join(worktreePath, "tracked.txt"))).toBe(true);
+      expect((yield* git(worktreePath, ["rev-parse", "HEAD"])).stdout.trim()).toBe(baseSha);
+      expect(yield* gitWorkflow.currentBranch(worktreePath)).toBeNull();
+      expect(runSetup).toHaveBeenCalledTimes(1);
+      expect(harness.open).toHaveBeenCalledTimes(1);
+      expect(harness.startTurn).toHaveBeenCalledTimes(1);
+      expect(harness.settledRuns).toEqual([]);
+    }).pipe(Effect.provide(layerRealGit), Effect.scoped),
+);
+
+effectIt.effect(
+  "restores a missing branchless managed worktree directly through ThreadWorktreeRestore",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const gitWorkflow = yield* GitWorkflow.GitWorkflowService;
+      const root = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "t3-branchless-direct-" }),
+      );
+      const workspaceRoot = path.join(root, "project");
+      const worktreesDir = path.join(root, "worktrees");
+      const stateDir = path.join(root, "state");
+      const worktreePath = path.join(worktreesDir, "project", "feat-direct-branchless");
+      const git = (cwd: string, args: string[]) =>
+        driver.execute({ operation: "test.branchlessDirectRestore", cwd, args });
+
+      yield* fs.makeDirectory(workspaceRoot, { recursive: true });
+      yield* fs.makeDirectory(path.dirname(worktreePath), { recursive: true });
+      yield* git(workspaceRoot, ["init", "-b", "main"]);
+      yield* git(workspaceRoot, ["config", "user.name", "Test"]);
+      yield* git(workspaceRoot, ["config", "user.email", "test@example.test"]);
+      yield* fs.writeFileString(path.join(workspaceRoot, "README.md"), "direct\n");
+      yield* git(workspaceRoot, ["add", "."]);
+      yield* git(workspaceRoot, ["commit", "-m", "base"]);
+      const baseSha = (yield* git(workspaceRoot, ["rev-parse", "HEAD"])).stdout.trim();
+
+      const restoreLayer = layerThreadWorktreeRestore.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            layerNoTaskFolders,
+            Layer.succeed(FileSystem.FileSystem, fs),
+            Layer.succeed(Path.Path, path),
+            Layer.mock(ServerConfig.ServerConfig)({
+              baseDir: root,
+              worktreesDir,
+              stateDir,
+            } as ServerConfig.ServerConfig["Service"]),
+            ServerSettings.layerTest(),
+            Layer.succeed(GitWorkflow.GitWorkflowService, gitWorkflow),
+            Layer.mock(ProjectService.ProjectService)({
+              getById: () => Effect.succeedSome({ workspaceRoot } as never),
+            }),
+          ),
+        ),
+      );
+
+      yield* Effect.gen(function* () {
+        const { restore, takeRecreated } = yield* ThreadWorktreeRestore;
+        const threadId = ThreadId.make("thread_branchless_direct");
+        yield* restore({
+          id: threadId,
+          projectId: ProjectId.make("project_branchless_direct"),
+          worktreePath,
+          branch: null,
+        });
+        expect(yield* fs.exists(path.join(worktreePath, "README.md"))).toBe(true);
+        expect((yield* git(worktreePath, ["rev-parse", "HEAD"])).stdout.trim()).toBe(baseSha);
+        expect(yield* takeRecreated(threadId)).toMatchObject({ worktreePath });
+      }).pipe(Effect.provide(restoreLayer));
+    }).pipe(Effect.provide(layerRealGit), Effect.scoped),
+);
+
+effectIt.effect.each(["read-only", "release-receipt"] as const)(
+  "respects %s guard when a branchless managed worktree is missing",
+  (guard) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "t3-branchless-guard-" }),
+      );
+      const worktreesDir = path.join(root, "worktrees");
+      const stateDir = path.join(root, "state");
+      const worktreePath = path.join(worktreesDir, "project", "feat-guarded");
+      const directory = path.join(stateDir, ServerConfig.WORKTREE_RELEASE_DIRECTORY);
+      yield* fs.makeDirectory(path.dirname(worktreePath), { recursive: true });
+
+      const createWorktree = vi.fn(() => Effect.succeed({} as never));
+      const harness = makeLocalCommandHarness({
+        text: "Continue",
+        nativeTurn: true,
+        requireWorkspaceOnOpen: true,
+        branch: null,
+        worktreesDir,
+        stateDir,
+        worktreePath,
+        fileSystem: fs,
+        gitWorkflowMock: {
+          pruneWorktrees: () => Effect.void,
+          createWorktree,
+          currentBranch: () => Effect.succeed("main"),
+          hasCommit: () => Effect.succeed(true),
+          resolveCommit: () => Effect.succeed({ commitSha: "a".repeat(40) }),
+          resolvePrimaryRemoteName: () => Effect.succeed("origin"),
+        },
+      });
+
+      if (guard === "read-only") {
+        const projection = harness.projection();
+        harness.setProjection({
+          ...projection,
+          thread: {
+            ...projection.thread,
+            guestShare: {
+              id: GuestShareId.make("share-branchless-ro"),
+              host: "example.test",
+              access: "read-only",
+              createdAt: "2026-09-04T11:00:00Z",
+              expiresAt: "2026-09-04T13:00:00Z",
+              guestName: "Guest",
+              messages: [],
+            },
+          },
+        });
+      } else {
+        yield* fs.makeDirectory(directory, { recursive: true });
+        yield* fs.writeFileString(
+          path.join(directory, worktreeReleaseName(worktreePath) + ".released"),
+          JSON.stringify({
+            threadId: "other-owner",
+            runId: "finished",
+            worktreePath,
+            branch: "other-branch",
+            durableRef: "refs/heads/main",
+            head: "1".repeat(40),
+            identity: "1/2/3/4",
+          }),
+        );
+      }
+
+      yield* harness.start;
+
+      expect(createWorktree).not.toHaveBeenCalled();
+      expect(harness.open).not.toHaveBeenCalled();
+      expect(yield* fs.exists(worktreePath)).toBe(false);
+      expect(harness.settledRuns).toEqual(["failed"]);
+      const errorItem = harness.projection().turnItems.find((item) => item.type === "error");
+      expect(errorItem?.type).toBe("error");
+      if (guard === "read-only") {
+        expect(errorItem?.title).toBe("Workspace needs recovery");
+      } else {
+        expect(errorItem?.title).toBe("Couldn't recreate thread workspace");
+      }
+    }).pipe(Effect.provide(layerRealGit), Effect.scoped),
+);
+
+effectIt.effect(
+  "still fails with ProviderWorkspaceMissingError when a non-managed branchless directory is missing",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "t3-unmanaged-missing-" }),
+      );
+      const worktreesDir = path.join(root, "worktrees");
+      const missingUnmanagedPath = path.join(root, "outside", "deleted-folder");
+      const createWorktree = vi.fn(() => Effect.succeed({} as never));
+      const harness = makeLocalCommandHarness({
+        text: "Continue",
+        nativeTurn: true,
+        requireWorkspaceOnOpen: true,
+        branch: null,
+        worktreesDir,
+        worktreePath: missingUnmanagedPath,
+        workspaceRoot: path.join(root, "project"),
+        fileSystem: fs,
+        gitWorkflowMock: {
+          pruneWorktrees: () => Effect.void,
+          createWorktree,
+        },
+      });
+
+      yield* harness.start;
+
+      expect(createWorktree).not.toHaveBeenCalled();
+      expect(yield* fs.exists(missingUnmanagedPath)).toBe(false);
+      expect(harness.open).toHaveBeenCalledTimes(1);
+      expect(harness.startTurn).not.toHaveBeenCalled();
+      expect(harness.settledRuns).toEqual(["failed"]);
+      const errorItem = harness.projection().turnItems.find((item) => item.type === "error");
+      expect(errorItem).toMatchObject({
+        type: "error",
+        failure: {
+          message: `This thread's workspace folder no longer exists or is not a directory: ${missingUnmanagedPath}. Restore the folder at this path before retrying.`,
+        },
+      });
+    }).pipe(Effect.provide(layerRealGit), Effect.scoped),
 );

@@ -361,11 +361,15 @@ const make = Effect.gen(function* () {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  // A project-folder launch that names no branch records the folder's checkout, as the composer does.
+  // A project-folder or existing-worktree launch that names no branch records the folder's checkout.
   const launchBranch = (strategy: ThreadLaunchWorkspaceStrategy, workspaceRoot: string) =>
-    strategy.type === "root" && strategy.branch === undefined
-      ? git.currentBranch(workspaceRoot).pipe(Effect.orElseSucceed(() => null))
-      : Effect.succeed(strategy.branch ?? null);
+    strategy.branch !== undefined
+      ? Effect.succeed(strategy.branch)
+      : strategy.type === "root"
+        ? git.currentBranch(workspaceRoot).pipe(Effect.orElseSucceed(() => null))
+        : strategy.type === "existing_worktree"
+          ? git.currentBranch(strategy.worktreePath).pipe(Effect.orElseSucceed(() => null))
+          : Effect.succeed(null);
   const preparationScope = yield* Scope.make("sequential");
   // Preparation belongs to the run, so a replayed launch and a retry share one reservation.
   // The value is the command that owns it.

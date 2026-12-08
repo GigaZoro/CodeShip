@@ -83,6 +83,11 @@ import {
   type TaskFoldersTestState,
 } from "../workspace/TaskFolders.testkit.ts";
 import * as ThreadLaunch from "./ThreadLaunchService.ts";
+import { layerNoTaskFolders, layerRealGit } from "./ProviderTurnStartService.testkit.ts";
+import {
+  layerThreadWorktreeRestore,
+  ThreadWorktreeRestore,
+} from "../workspace/restoreMissingWorktree.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import {
   GIT_REMOTE_TIMED_OUT_DETAIL,
@@ -2120,6 +2125,126 @@ it.effect("records the checkout's branch on a root launch that names none", () =
     assert.equal(thread.branch, "fix/checkout-total");
   }).pipe(Effect.provide(harness.layer));
 });
+
+it.effect(
+  "records the checkout's branch on an existing_worktree launch that names none and survives worktree removal",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const gitWorkflow = yield* GitWorkflow.GitWorkflowService;
+      const root = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "t3-existing-wt-branch-" }),
+      );
+      const workspaceRoot = path.join(root, "project");
+      const worktreesDir = path.join(root, "worktrees");
+      const stateDir = path.join(root, "state");
+      const worktreePath = path.join(worktreesDir, "project", "feat-existing");
+      const detachedPath = path.join(worktreesDir, "project", "detached-existing");
+      const git = (cwd: string, args: string[]) =>
+        driver.execute({ operation: "test.existingWorktreeBranch", cwd, args });
+
+      yield* fs.makeDirectory(workspaceRoot, { recursive: true });
+      yield* fs.makeDirectory(path.dirname(worktreePath), { recursive: true });
+      yield* git(workspaceRoot, ["init", "-b", "main"]);
+      yield* git(workspaceRoot, ["config", "user.name", "Test"]);
+      yield* git(workspaceRoot, ["config", "user.email", "test@example.test"]);
+      yield* fs.writeFileString(path.join(workspaceRoot, "README.md"), "hello\n");
+      yield* git(workspaceRoot, ["add", "."]);
+      yield* git(workspaceRoot, ["commit", "-m", "initial"]);
+      yield* git(workspaceRoot, ["worktree", "add", "-b", "feat/existing-launch", worktreePath]);
+      yield* git(workspaceRoot, ["worktree", "add", "--detach", detachedPath, "HEAD"]);
+
+      const harness = makeHarness({
+        git: { currentBranch: (cwd) => gitWorkflow.currentBranch(cwd) },
+      });
+      const restoreLayer = layerThreadWorktreeRestore.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            layerNoTaskFolders,
+            Layer.succeed(FileSystem.FileSystem, fs),
+            Layer.succeed(Path.Path, path),
+            Layer.mock(ServerConfig.ServerConfig)({
+              baseDir: root,
+              worktreesDir,
+              stateDir,
+            } as ServerConfig.ServerConfig["Service"]),
+            ServerSettings.layerTest(),
+            Layer.succeed(GitWorkflow.GitWorkflowService, gitWorkflow),
+            Layer.mock(ProjectService.ProjectService)({
+              getById: () => Effect.succeedSome({ id: projectId, workspaceRoot } as never),
+            }),
+          ),
+        ),
+      );
+
+      yield* Effect.gen(function* () {
+        const launches = yield* ThreadLaunch.ThreadLaunchService;
+        const threads = yield* ThreadManagement.ThreadManagementService;
+        const worktreeRestore = yield* ThreadWorktreeRestore;
+
+        // Initial thread.create (no initialMessage) records the worktree's checked-out branch.
+        const createdOnly = yield* launches.launch(
+          launchInput({
+            command: "command:launch:existing-wt-create",
+            thread: "thread:launch:existing-wt-create",
+            workspace: { type: "existing_worktree", worktreePath },
+          }),
+        );
+        assert.equal(createdOnly.projection.thread.branch, "feat/existing-launch");
+
+        // Prepared launch (with initialMessage) persists the branch and recovers after removal.
+        const launched = yield* launches.launch(
+          launchInput({
+            command: "command:launch:existing-wt-prepare",
+            thread: "thread:launch:existing-wt-prepare",
+            message: "Continue work",
+            workspace: { type: "existing_worktree", worktreePath },
+          }),
+        );
+        const prepared = yield* preparationSettled(launched.threadId);
+        assert.equal(prepared.thread.branch, "feat/existing-launch");
+        assert.equal(prepared.thread.worktreePath, worktreePath);
+
+        // Removing the managed worktree and restoring on follow-up recreates the same branch.
+        yield* git(workspaceRoot, ["worktree", "remove", "--force", worktreePath]);
+        assert.isFalse(yield* fs.exists(worktreePath));
+        yield* worktreeRestore.restore(prepared.thread);
+        assert.isTrue(yield* fs.exists(worktreePath));
+        assert.equal(
+          (yield* git(worktreePath, ["symbolic-ref", "--short", "HEAD"])).stdout.trim(),
+          "feat/existing-launch",
+        );
+
+        // Detached-HEAD existing worktree records null, and explicit branch is respected.
+        const detached = yield* launches.launch(
+          launchInput({
+            command: "command:launch:existing-wt-detached",
+            thread: "thread:launch:existing-wt-detached",
+            workspace: { type: "existing_worktree", worktreePath: detachedPath },
+          }),
+        );
+        assert.isNull(detached.projection.thread.branch);
+
+        const explicit = yield* launches.launch(
+          launchInput({
+            command: "command:launch:existing-wt-explicit",
+            thread: "thread:launch:existing-wt-explicit",
+            workspace: {
+              type: "existing_worktree",
+              worktreePath: detachedPath,
+              branch: "custom/explicit-branch",
+            },
+          }),
+        );
+        assert.equal(
+          (yield* threads.getThreadProjection(explicit.threadId)).thread.branch,
+          "custom/explicit-branch",
+        );
+      }).pipe(Effect.provide(Layer.mergeAll(harness.layer, restoreLayer)));
+    }).pipe(Effect.provide(layerRealGit), Effect.scoped),
+);
 
 it.effect("launches a worktree request for Scratch at the root, in its own folder", () => {
   const harness = scratchHarness();
