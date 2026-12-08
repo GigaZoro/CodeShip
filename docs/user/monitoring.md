@@ -25,7 +25,9 @@ offline. An environment that runs an older T3.CodeShip server is named too until
 Below the totals, on the web:
 
 - **Weak points** ranks findings such as repeated or slow commands, failed runs and low cache
-  reuse. A run that a usage limit stopped counts under usage limits, not as a failed run. Select
+  reuse. A run that a usage limit stopped counts under usage limits, not as a failed run. Each row
+  includes a static rolling 7-day sparkline of the share of chats hit (by day settled, with gaps on
+  days under 5 chats, **Rare** for low-volume codes, and vertical ticks on fix-chat dates). Select
   one to list only the chats it hit. **Fix root cause** starts a chat that reads
   the chats it hit, up to 20 that lost the most time, traces the weak point to its cause and fixes
   it. The chat runs on the machine and in the project that lost the most time to it, and starts

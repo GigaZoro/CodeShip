@@ -21,9 +21,9 @@ import type * as ThreadManagement from "../orchestration-v2/ThreadManagementServ
 import { ANALYZER_VERSION } from "./ThreadAnalyzer.ts";
 
 const DAY_MS = 86_400_000;
-export const BASELINE_DAYS = 28;
-export const MIN_BASELINE_HISTORY_DAYS = 14;
-export const MAX_OUTCOME_DAYS = 120;
+const BASELINE_DAYS = 28;
+const MIN_BASELINE_HISTORY_DAYS = 14;
+const MAX_OUTCOME_DAYS = 120;
 const FALLBACK_CLICKED_WINDOW_DAYS = 7;
 const BUCKET_DAYS = 7;
 

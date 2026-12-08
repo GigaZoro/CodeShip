@@ -29,6 +29,7 @@ import {
   environmentReport,
   failureRetry,
   filterGroups,
+  findingShareSeries,
   formatMonitoringTime,
   keepsShownChats,
   fixChatRequest,
@@ -53,6 +54,7 @@ import {
   queryRead,
   rankFindings,
   settleFixChat,
+  sparklineGeometry,
   sumTimeBuckets,
   threadFixChatTarget,
   totalsOf,
@@ -1528,5 +1530,112 @@ describe("mergeMonitoringFixOutcomes", () => {
       [50, 1],
       [50, 2],
     ]);
+  });
+});
+
+describe("findingShareSeries", () => {
+  const dayGroup = (
+    day: string,
+    chats: number,
+    slowHits: number,
+  ): { readonly environmentId: string; readonly group: MonitoringGroup } => ({
+    environmentId: "env-a",
+    group: {
+      day,
+      projectId: ProjectId.make("project-1"),
+      kind: "interactive",
+      model: "claude",
+      lifetimesMs: Array.from({ length: chats }, () => 1_000),
+      activesMs: Array.from({ length: chats }, () => 500),
+      time: {
+        agentMs: 0,
+        commandMs: 0,
+        toolMs: 0,
+        approvalMs: 0,
+        queuedMs: 0,
+        usageLimitMs: 0,
+        delegateWaitMs: 0,
+        userResponseMs: 0,
+        idleMs: 0,
+        settleTailMs: 0,
+      },
+      tokens: {
+        inputTokens: 0,
+        cachedInputTokens: 0,
+        cacheCreationTokens: 0,
+        outputTokens: 0,
+        reasoningTokens: 0,
+      },
+      costUsd: 0,
+      unpricedTurns: 0,
+      runs: chats,
+      failedRuns: 0,
+      userPrompts: chats,
+      helpers: 0,
+      findings:
+        slowHits > 0
+          ? [
+              {
+                code: "slow_command",
+                severity: "high",
+                chats: slowHits,
+                occurrences: slowHits,
+                wastedMs: slowHits * 60_000,
+              },
+            ]
+          : [],
+      phases: [],
+    },
+  });
+
+  it("sums back to weak-point totals, smooths 7-day share vs raw daily swings, gaps <5-chat days, and marks fix ticks", () => {
+    const entries = [
+      dayGroup("2026-11-01", 10, 0),
+      dayGroup("2026-11-02", 10, 6),
+      dayGroup("2026-11-03", 10, 0),
+      dayGroup("2026-11-04", 3, 1), // <5 chats: gap!
+      dayGroup("2026-11-05", 10, 5),
+      dayGroup("2026-11-06", 10, 0),
+      dayGroup("2026-11-07", 10, 4),
+    ];
+    const days = entries.map(({ group }) => ({ day: group.day }));
+    const series = findingShareSeries(entries, "slow_command", {
+      days,
+      fixDates: ["2026-11-05"],
+    });
+
+    const ranked = rankFindings(entries).find((r) => r.code === "slow_command")!;
+    const totals = totalsOf(entries);
+    expect(series.points.reduce((sum, p) => sum + p.chatsHit, 0)).toBe(ranked.chats);
+    expect(series.points.reduce((sum, p) => sum + p.chats, 0)).toBe(totals.chats);
+    expect(series.rare).toBe(false);
+
+    // Day 4 (<5 chats) is gapped out.
+    expect(series.points[3]?.dailyShare).toBeNull();
+    expect(series.points[3]?.rollingShare).toBeNull();
+
+    // Rolling 7-day share swings strictly less than the raw daily share.
+    const rawShares = series.points.flatMap((p) => (p.dailyShare === null ? [] : [p.dailyShare]));
+    const rollingShares = series.points.flatMap((p) =>
+      p.rollingShare === null ? [] : [p.rollingShare],
+    );
+    const swing = (values: number[]) => Math.max(...values) - Math.min(...values);
+    expect(swing(rollingShares)).toBeLessThan(swing(rawShares));
+
+    // Geometry splits across the gap into 2 separate path segments and emits 1 tick on 2026-11-05.
+    const geometry = sparklineGeometry(series, 84, 24);
+    expect(geometry.paths).toHaveLength(2);
+    expect(geometry.ticks).toHaveLength(1);
+    expect(geometry.ticks[0]?.day).toBe("2026-11-05");
+  });
+
+  it("marks rare codes under the minimum hit count", () => {
+    const entries = [
+      dayGroup("2026-11-01", 10, 1),
+      dayGroup("2026-11-02", 10, 1),
+      dayGroup("2026-11-03", 10, 0),
+    ];
+    const series = findingShareSeries(entries, "slow_command");
+    expect(series.rare).toBe(true);
   });
 });

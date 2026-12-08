@@ -11,6 +11,8 @@ import {
 import {
   failureRetry,
   filterGroups,
+  findingShareSeries,
+  fixChatDatesByCode,
   fixChatTarget,
   formatMonitoringTime,
   mainModel,
@@ -58,6 +60,7 @@ import {
   refreshMonitoring,
   useMonitoringRefresh,
   useMonitoringChats,
+  useMonitoringFixChats,
   useMonitoringOverview,
 } from "../../state/monitoring";
 import { SettingsScreen } from "../settings/components/SettingsScreen";
@@ -66,6 +69,7 @@ import { MonitoringFixChatAction } from "./MonitoringFixChat";
 import { MonitoringFixChatsSection } from "./MonitoringFixChatsSection";
 import { MonitoringKpi } from "./MonitoringKpi";
 import { MonitoringNote } from "./MonitoringNote";
+import { MonitoringSparkline } from "./MonitoringSparkline";
 import { MonitoringTimeBar } from "./MonitoringTimeBar";
 
 export type MonitoringRoutes = {
@@ -104,9 +108,10 @@ export function MonitoringRouteScreen(props: { readonly workspace?: boolean }) {
   const [finding, setFinding] = useState<MonitoringFindingCode | null>(null);
   const [scope, setScope] = useState<Scope>(NO_SCOPE);
   const [shown, setShown] = useState(PAGE_SIZE);
+  const [fixChatsLoaded, setFixChatsLoaded] = useState(false);
   const period = monitoringWindow(windowChoice.days, windowChoice.now);
   const overviewInput = { days: period.days, until: period.until };
-  const { view: overview, retained } = useMonitoringOverview(overviewInput);
+  const { view: overview, days: overviewDays, retained } = useMonitoringOverview(overviewInput);
   const scopeFilters = useMemo(
     () => ({ projectKey: scope.project, kind: scope.kind, model: scope.model }),
     [scope],
@@ -297,63 +302,20 @@ export function MonitoringRouteScreen(props: { readonly workspace?: boolean }) {
             <MonitoringTimeBar buckets={buckets} />
           </View>
         </SettingsSection>
-        <SettingsSection
-          title={t("Weak points")}
-          footer={t("Choose one to list only the chats it hit.")}
-        >
-          {ranks.length === 0 ? (
-            <Text className="p-4 text-foreground-muted">{t("No weak points found.")}</Text>
-          ) : (
-            ranks.map((rank, index) => {
-              const text = FINDING_TEXT[rank.code];
-              const active = rank.code === finding;
-              const stats = [
-                tn(rank.chats, "{count} chat", "{count} chats"),
-                rank.wastedMs > 0
-                  ? t("{duration} lost", { duration: formatDuration(rank.wastedMs) })
-                  : t("No time counted"),
-              ].join(" · ");
-              return (
-                <View
-                  key={rank.code}
-                  className={`px-4 py-3 ${active ? "bg-secondary" : ""} ${index > 0 ? "border-t border-border-subtle" : ""}`}
-                >
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityState={{ selected: active }}
-                    accessibilityLabel={`${t(text.title)}, ${t(SEVERITY_LABEL[rank.severity])}, ${stats}`}
-                    accessibilityHint={t("Choose one to list only the chats it hit.")}
-                    className="min-h-11 gap-1 active:opacity-70"
-                    onPress={() => {
-                      setFinding(active ? null : rank.code);
-                      setShown(PAGE_SIZE);
-                    }}
-                  >
-                    <Text className="font-t3-medium text-foreground">
-                      {`${t(text.title)} · ${t(SEVERITY_LABEL[rank.severity])}`}
-                    </Text>
-                    <Text textRole="footnote" className="text-foreground-muted">
-                      {t(text.overview ?? text.explanation)}
-                    </Text>
-                    {text.advice ? (
-                      <Text textRole="footnote" className="text-foreground">
-                        {t(text.advice)}
-                      </Text>
-                    ) : null}
-                    <Text textRole="footnote" className="text-foreground-muted">
-                      {stats}
-                    </Text>
-                  </Pressable>
-                  <MonitoringFixChatAction
-                    target={fixScope === null ? null : fixChatTarget(scoped, rank.code, fixScope)}
-                    code={rank.code}
-                  />
-                </View>
-              );
-            })
-          )}
-        </SettingsSection>
-        <MonitoringFixChatsSection projectTitleOfKey={projectTitleOfKey} />
+        <MobileWeakPointsBlock
+          ranks={ranks}
+          scoped={scoped}
+          days={overviewDays}
+          fixScope={fixScope}
+          finding={finding}
+          fixChatsLoaded={fixChatsLoaded}
+          onSelectFinding={(next) => {
+            setFinding(next);
+            setShown(PAGE_SIZE);
+          }}
+          onFixChatsLoaded={() => setFixChatsLoaded(true)}
+          projectTitleOfKey={projectTitleOfKey}
+        />
         <SettingsSection title={t("Steps")} footer={t("Shell commands by what they were for.")}>
           {phases.length === 0 ? (
             <Text className="p-4 text-foreground-muted">{t("No commands ran.")}</Text>
@@ -541,6 +503,126 @@ export function MonitoringRouteScreen(props: { readonly workspace?: boolean }) {
         }
       />
     </SettingsScreen>
+  );
+}
+
+function MobileWeakPointsBlock(props: {
+  readonly ranks: ReturnType<typeof rankFindings>;
+  readonly scoped: ReturnType<typeof filterGroups>;
+  readonly days: ReadonlyArray<{ readonly day: string }>;
+  readonly fixScope: Parameters<typeof fixChatTarget>[2] | null;
+  readonly finding: MonitoringFindingCode | null;
+  readonly fixChatsLoaded: boolean;
+  readonly onSelectFinding: (next: MonitoringFindingCode | null) => void;
+  readonly onFixChatsLoaded: () => void;
+  readonly projectTitleOfKey: (key: string) => string;
+}) {
+  if (!props.fixChatsLoaded) {
+    return (
+      <>
+        <MobileWeakPointsList {...props} fixDatesByCode={undefined} />
+        <MonitoringFixChatsSection
+          projectTitleOfKey={props.projectTitleOfKey}
+          onLoaded={props.onFixChatsLoaded}
+        />
+      </>
+    );
+  }
+  return <LoadedMobileWeakPointsBlock {...props} />;
+}
+
+function LoadedMobileWeakPointsBlock(props: {
+  readonly ranks: ReturnType<typeof rankFindings>;
+  readonly scoped: ReturnType<typeof filterGroups>;
+  readonly days: ReadonlyArray<{ readonly day: string }>;
+  readonly fixScope: Parameters<typeof fixChatTarget>[2] | null;
+  readonly finding: MonitoringFindingCode | null;
+  readonly onSelectFinding: (next: MonitoringFindingCode | null) => void;
+  readonly projectTitleOfKey: (key: string) => string;
+}) {
+  const fixChats = useMonitoringFixChats();
+  const fixDatesByCode = fixChatDatesByCode(fixChats.fixChats);
+  return (
+    <>
+      <MobileWeakPointsList {...props} fixDatesByCode={fixDatesByCode} />
+      <MonitoringFixChatsSection projectTitleOfKey={props.projectTitleOfKey} initialOpen />
+    </>
+  );
+}
+
+function MobileWeakPointsList(props: {
+  readonly ranks: ReturnType<typeof rankFindings>;
+  readonly scoped: ReturnType<typeof filterGroups>;
+  readonly days: ReadonlyArray<{ readonly day: string }>;
+  readonly fixScope: Parameters<typeof fixChatTarget>[2] | null;
+  readonly finding: MonitoringFindingCode | null;
+  readonly fixDatesByCode: ReadonlyMap<MonitoringFindingCode, ReadonlyArray<string>> | undefined;
+  readonly onSelectFinding: (next: MonitoringFindingCode | null) => void;
+}) {
+  return (
+    <SettingsSection
+      title={t("Weak points")}
+      footer={t("Choose one to list only the chats it hit.")}
+    >
+      {props.ranks.length === 0 ? (
+        <Text className="p-4 text-foreground-muted">{t("No weak points found.")}</Text>
+      ) : (
+        props.ranks.map((rank, index) => {
+          const text = FINDING_TEXT[rank.code];
+          const active = rank.code === props.finding;
+          const stats = [
+            tn(rank.chats, "{count} chat", "{count} chats"),
+            rank.wastedMs > 0
+              ? t("{duration} lost", { duration: formatDuration(rank.wastedMs) })
+              : t("No time counted"),
+          ].join(" · ");
+          const fixDates = props.fixDatesByCode?.get(rank.code);
+          const sparkline = findingShareSeries(props.scoped, rank.code, {
+            days: props.days,
+            ...(fixDates === undefined ? {} : { fixDates }),
+          });
+          return (
+            <View
+              key={rank.code}
+              className={`px-4 py-3 ${active ? "bg-secondary" : ""} ${index > 0 ? "border-t border-border-subtle" : ""}`}
+            >
+              <Pressable
+                accessibilityRole="button"
+                accessibilityState={{ selected: active }}
+                accessibilityLabel={`${t(text.title)}, ${t(SEVERITY_LABEL[rank.severity])}, ${stats}`}
+                accessibilityHint={t("Choose one to list only the chats it hit.")}
+                className="min-h-11 gap-1 active:opacity-70"
+                onPress={() => props.onSelectFinding(active ? null : rank.code)}
+              >
+                <Text className="font-t3-medium text-foreground">
+                  {`${t(text.title)} · ${t(SEVERITY_LABEL[rank.severity])}`}
+                </Text>
+                <Text textRole="footnote" className="text-foreground-muted">
+                  {t(text.overview ?? text.explanation)}
+                </Text>
+                {text.advice ? (
+                  <Text textRole="footnote" className="text-foreground">
+                    {t(text.advice)}
+                  </Text>
+                ) : null}
+                <MonitoringSparkline sparkline={sparkline} />
+                <Text textRole="footnote" className="text-foreground-muted">
+                  {stats}
+                </Text>
+              </Pressable>
+              <MonitoringFixChatAction
+                target={
+                  props.fixScope === null
+                    ? null
+                    : fixChatTarget(props.scoped, rank.code, props.fixScope)
+                }
+                code={rank.code}
+              />
+            </View>
+          );
+        })
+      )}
+    </SettingsSection>
   );
 }
 

@@ -17,7 +17,7 @@ const BACK_MIN_BUCKET_CHATS = 5;
 const BACK_MIN_BUCKET_HITS = 2;
 
 /** Codes driven by external limits rather than our setup; trend verdicts are not meaningful. */
-export const NOT_MEASURABLE_CODES: ReadonlySet<MonitoringFindingCode> = new Set(["usage_limit"]);
+const NOT_MEASURABLE_CODES: ReadonlySet<MonitoringFindingCode> = new Set(["usage_limit"]);
 
 export type FixVerdict =
   | {

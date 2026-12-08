@@ -302,7 +302,7 @@ export function findingExplanation(finding: Pick<MonitoringFinding, "code" | "de
   });
 }
 
-export const FIX_CHAT_STATUS_LABEL: Readonly<Record<MonitoringFixChatDisplayStatus, Message>> = {
+const FIX_CHAT_STATUS_LABEL: Readonly<Record<MonitoringFixChatDisplayStatus, Message>> = {
   running: msg("Running"),
   waiting_on_you: msg("Waiting on you"),
   settled: msg("Settled"),

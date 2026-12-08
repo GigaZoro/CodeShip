@@ -1,4 +1,6 @@
+import type { MonitoringDay, MonitoringFindingCode } from "@t3tools/contracts";
 import {
+  findingShareSeries,
   fixChatTarget,
   type MonitoringFindingRank,
   type MonitoringFixChatScope,
@@ -11,6 +13,7 @@ import { useMonitoringFixChat } from "../../state/monitoring";
 import { Badge } from "../ui/badge";
 import { FINDING_TEXT, SEVERITY_LABEL } from "@t3tools/client-runtime/monitoring-text";
 import { MonitoringFixChatButton, MonitoringFixChatStatus } from "./MonitoringFixChat";
+import { MonitoringSparkline } from "./MonitoringSparkline";
 import { SEVERITY_BADGE_VARIANT } from "./monitoringText";
 import { t, tn } from "~/i18n";
 
@@ -21,14 +24,18 @@ import { t, tn } from "~/i18n";
 export function MonitoringFindingRanking({
   ranks,
   groups,
+  days,
   scope,
   activeCode,
+  fixDatesByCode,
   onSelect,
 }: {
   readonly ranks: ReadonlyArray<MonitoringFindingRank>;
   readonly groups: ReadonlyArray<MonitoringGroupEntry>;
+  readonly days?: ReadonlyArray<Pick<MonitoringDay, "day">> | undefined;
   readonly scope: MonitoringFixChatScope | null;
   readonly activeCode: MonitoringFindingRank["code"] | null;
+  readonly fixDatesByCode?: ReadonlyMap<MonitoringFindingCode, ReadonlyArray<string>> | undefined;
   readonly onSelect: (code: MonitoringFindingRank["code"] | null) => void;
 }) {
   if (ranks.length === 0) {
@@ -41,8 +48,10 @@ export function MonitoringFindingRanking({
           key={rank.code}
           rank={rank}
           groups={groups}
+          days={days}
           scope={scope}
           active={rank.code === activeCode}
+          fixDates={fixDatesByCode?.get(rank.code)}
           onSelect={onSelect}
         />
       ))}
@@ -53,19 +62,27 @@ export function MonitoringFindingRanking({
 function FindingRankRow({
   rank,
   groups,
+  days,
   scope,
   active,
+  fixDates,
   onSelect,
 }: {
   readonly rank: MonitoringFindingRank;
   readonly groups: ReadonlyArray<MonitoringGroupEntry>;
+  readonly days?: ReadonlyArray<Pick<MonitoringDay, "day">> | undefined;
   readonly scope: MonitoringFixChatScope | null;
   readonly active: boolean;
+  readonly fixDates?: ReadonlyArray<string> | undefined;
   readonly onSelect: (code: MonitoringFindingRank["code"] | null) => void;
 }) {
   const text = FINDING_TEXT[rank.code];
   const target = scope === null ? null : fixChatTarget(groups, rank.code, scope);
   const fixChat = useMonitoringFixChat(target, rank.code);
+  const sparkline = findingShareSeries(groups, rank.code, {
+    ...(days === undefined ? {} : { days }),
+    ...(fixDates === undefined ? {} : { fixDates }),
+  });
   return (
     <li className={cn("@container flex flex-col", active ? "bg-accent" : "hover:bg-accent/50")}>
       <div className="flex flex-col @lg:flex-row @lg:items-start">
@@ -87,12 +104,15 @@ function FindingRankRow({
             </span>
             {text.advice ? <span className="text-xs text-foreground">{t(text.advice)}</span> : null}
           </span>
-          <span className="flex shrink-0 gap-4 text-xs tabular-nums text-muted-foreground @lg:flex-col @lg:items-end @lg:gap-0.5">
-            <span>{tn(rank.chats, "{count} chat", "{count} chats")}</span>
-            <span>
-              {rank.wastedMs > 0
-                ? t("{duration} lost", { duration: formatDuration(rank.wastedMs) })
-                : t("No time counted")}
+          <span className="flex shrink-0 items-center gap-4 text-xs tabular-nums text-muted-foreground @lg:flex-col @lg:items-end @lg:gap-1">
+            <MonitoringSparkline sparkline={sparkline} />
+            <span className="flex gap-4 @lg:flex-col @lg:items-end @lg:gap-0.5">
+              <span>{tn(rank.chats, "{count} chat", "{count} chats")}</span>
+              <span>
+                {rank.wastedMs > 0
+                  ? t("{duration} lost", { duration: formatDuration(rank.wastedMs) })
+                  : t("No time counted")}
+              </span>
             </span>
           </span>
         </button>

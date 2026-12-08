@@ -143,24 +143,27 @@ export function useMonitoringFixChatDismiss(environmentId: EnvironmentId) {
   const [pendingIds, setPendingIds] = useState<ReadonlySet<ThreadId>>(() => new Set());
   const [error, setError] = useState<string | null>(null);
 
-  const toggle = async (threadId: ThreadId, dismissed: boolean) => {
-    if (!available || pendingIds.has(threadId)) return;
+  const toggle = (threadId: ThreadId, dismissed: boolean): Promise<void> => {
+    if (!available || pendingIds.has(threadId)) return Promise.resolve();
     setError(null);
     setPendingIds((current) => new Set(current).add(threadId));
-    try {
-      const result = await run({ environmentId, input: { threadId, dismissed } });
-      if (result._tag === "Success") {
-        await monitoring.refreshFixChats();
-      } else if (!isAtomCommandInterrupted(result)) {
-        setError(formatEnvironmentQueryError(result.cause));
-      }
-    } finally {
-      setPendingIds((current) => {
-        const next = new Set(current);
-        next.delete(threadId);
-        return next;
+    return run({ environmentId, input: { threadId, dismissed } })
+      .then((result) => {
+        if (result._tag === "Success") {
+          return monitoring.refreshFixChats().then(() => undefined);
+        }
+        if (!isAtomCommandInterrupted(result)) {
+          setError(formatEnvironmentQueryError(result.cause));
+        }
+        return undefined;
+      })
+      .finally(() => {
+        setPendingIds((current) => {
+          const next = new Set(current);
+          next.delete(threadId);
+          return next;
+        });
       });
-    }
   };
 
   return {

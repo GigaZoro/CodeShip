@@ -1,4 +1,5 @@
 import { RegistryContext } from "@effect/atom-react";
+import { findingShareSeries, type MonitoringGroupEntry } from "@t3tools/client-runtime/monitoring";
 import {
   ThreadId,
   WS_METHODS,
@@ -22,6 +23,7 @@ import {
 import { render } from "../../../test/render";
 import "../../index.css";
 import { MonitoringFixChatsSection } from "./MonitoringFixChatsSection";
+import { MonitoringSparkline } from "./MonitoringSparkline";
 
 vi.mock(
   "../../../../../packages/client-runtime/src/connection/driver.ts",
@@ -224,4 +226,81 @@ it("renders honest verdicts for settled fix chats and lets Fix again link the pr
   await screen.getByRole("button", { name: "Fix again" }).click();
   await expect.poll(() => startedPayloads.length).toBe(1);
   expect(startedPayloads[0]?.previousFixThreadId).toBe(previousId);
+});
+
+it("renders a static share-of-chats-hit sparkline with fix ticks and Rare for low-volume codes", async () => {
+  const zeroTime = {
+    agentMs: 0,
+    commandMs: 0,
+    toolMs: 0,
+    approvalMs: 0,
+    queuedMs: 0,
+    usageLimitMs: 0,
+    delegateWaitMs: 0,
+    userResponseMs: 0,
+    idleMs: 0,
+    settleTailMs: 0,
+  };
+  const zeroTokens = {
+    inputTokens: 0,
+    cachedInputTokens: 0,
+    cacheCreationTokens: 0,
+    outputTokens: 0,
+    reasoningTokens: 0,
+  };
+  const makeGroup = (day: string, chats: number, slowHits: number): MonitoringGroupEntry => ({
+    environmentId: ENVIRONMENT_ID,
+    group: {
+      day,
+      projectId: PROJECT_ID,
+      kind: "interactive",
+      model: "claude",
+      lifetimesMs: Array.from({ length: chats }, () => 1_000),
+      activesMs: Array.from({ length: chats }, () => 500),
+      time: zeroTime,
+      tokens: zeroTokens,
+      costUsd: 0,
+      unpricedTurns: 0,
+      runs: chats,
+      failedRuns: 0,
+      userPrompts: chats,
+      helpers: 0,
+      findings:
+        slowHits > 0
+          ? [
+              {
+                code: "slow_command",
+                severity: "high",
+                chats: slowHits,
+                occurrences: slowHits,
+                wastedMs: 60_000,
+              },
+            ]
+          : [],
+      phases: [],
+    },
+  });
+  const entries = [
+    makeGroup("2026-11-01", 10, 3),
+    makeGroup("2026-11-02", 10, 4),
+    makeGroup("2026-11-03", 10, 2),
+  ];
+  const activeSparkline = findingShareSeries(entries, "slow_command", {
+    fixDates: ["2026-11-02"],
+  });
+  const rareSparkline = findingShareSeries(entries, "reopened");
+
+  await using screen = await render(
+    <div>
+      <MonitoringSparkline sparkline={activeSparkline} />
+      <MonitoringSparkline sparkline={rareSparkline} />
+    </div>,
+    { router: false },
+  );
+
+  await expect
+    .element(screen.getByRole("img", { name: "Share of chats hit, 7-day rolling, by day settled" }))
+    .toBeVisible();
+  await expect.element(screen.getByText("by day settled")).toBeVisible();
+  await expect.element(screen.getByText("Rare")).toBeVisible();
 });

@@ -3836,6 +3836,7 @@ const catalog: MessageCatalog = {
   "Button name": "Назва кнопки",
   "by {answeredBy}, {value2}": "від {answeredBy}, {value2}",
   "by {author}": "від {author}",
+  "by day settled": "за днем завершення",
   "By kind": "За видом",
   "by machine": "за комп’ютером",
   "By machine": "За комп’ютером",
@@ -12787,6 +12788,7 @@ const catalog: MessageCatalog = {
   },
   "Ran {program}": "Виконано {program}",
   "Ran command": "Виконано команду",
+  Rare: "Рідко",
   "Rate limited": "Обмежено за частотою",
   "Raw token cost": "Сира вартість токенів",
   "Re-add them if you want that terminal output included.": {
@@ -15053,6 +15055,8 @@ const catalog: MessageCatalog = {
   Share: "Поділитися",
   "Share link": "Поділитися посиланням",
   "Share model reference": "Поділитися посиланням на модель",
+  "Share of chats hit, 7-day rolling, by day settled":
+    "Частка зачеплених чатів, ковзне вікно за 7 днів, за днем завершення",
   "Share PR data with other enabled environments.":
     "Ділитися даними PR з іншими ввімкненими середовищами.",
   "Share skills from enabled providers on this environment. Skills requiring tools the selected model cannot use may not work.":
@@ -18492,6 +18496,8 @@ const catalog: MessageCatalog = {
   "Too big to preview": "Завеликий для перегляду",
   "Too early to tell": "Зарано робити висновки",
   "Too early, check due about {date}": "Зарано, перевірка приблизно {date}",
+  "Too few hits to plot a 7-day trend (by day settled).":
+    "Замало випадків для 7-денного тренду (за днем завершення).",
   "Too large to browse here": "Завеликий для перегляду тут",
   "Too large to copy.": "Завеликий для копіювання.",
   "Too many attachments": "Забагато вкладень",

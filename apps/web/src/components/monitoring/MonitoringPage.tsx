@@ -13,6 +13,7 @@ import {
   dailyTrend,
   failureRetry,
   filterGroups,
+  fixChatDatesByCode,
   missingEnvironments,
   monitoringChatKey,
   monitoringFacets,
@@ -47,6 +48,7 @@ import {
   refreshMonitoringThread,
   useMonitoringRefresh,
   useMonitoringChats,
+  useMonitoringFixChats,
   useMonitoringOverview,
 } from "../../state/monitoring";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "../ui/alert";
@@ -449,19 +451,15 @@ function MonitoringOverview({
             />
 
             <div className="grid gap-8 xl:grid-cols-[minmax(0,2fr)_minmax(0,3fr)] xl:items-start xl:gap-6">
-              <MonitoringSection
-                title={t("Weak points")}
-                description={t("Choose one to list only the chats it hit.")}
-              >
-                <MonitoringFindingRanking
-                  ranks={ranks}
-                  groups={scoped}
-                  scope={retained ? null : requests.scope}
-                  activeCode={filters.finding}
-                  onSelect={(finding) => onFiltersChange({ ...filters, finding })}
-                />
-                <MonitoringFixChatsSection projectTitleOfKey={projectTitleOfKey} />
-              </MonitoringSection>
+              <MonitoringWeakPointsSection
+                ranks={ranks}
+                groups={scoped}
+                days={days}
+                scope={retained ? null : requests.scope}
+                activeCode={filters.finding}
+                onSelect={(finding) => onFiltersChange({ ...filters, finding })}
+                projectTitleOfKey={projectTitleOfKey}
+              />
 
               <MonitoringSection
                 title={t("Chats")}
@@ -548,6 +546,96 @@ function MonitoringOverview({
         )}
       </div>
     </div>
+  );
+}
+
+function MonitoringWeakPointsSection({
+  ranks,
+  groups,
+  days,
+  scope,
+  activeCode,
+  onSelect,
+  projectTitleOfKey,
+}: {
+  readonly ranks: ReturnType<typeof rankFindings>;
+  readonly groups: ReturnType<typeof filterGroups>;
+  readonly days: ReadonlyArray<MonitoringDay>;
+  readonly scope: ReturnType<typeof chatRequests>["scope"] | null;
+  readonly activeCode: TriageFilters["finding"];
+  readonly onSelect: (finding: TriageFilters["finding"]) => void;
+  readonly projectTitleOfKey: (key: string) => string;
+}) {
+  const [fixChatsLoaded, setFixChatsLoaded] = useState(false);
+  if (!fixChatsLoaded) {
+    return (
+      <MonitoringSection
+        title={t("Weak points")}
+        description={t("Choose one to list only the chats it hit.")}
+      >
+        <MonitoringFindingRanking
+          ranks={ranks}
+          groups={groups}
+          days={days}
+          scope={scope}
+          activeCode={activeCode}
+          onSelect={onSelect}
+        />
+        <MonitoringFixChatsSection
+          projectTitleOfKey={projectTitleOfKey}
+          onLoaded={() => setFixChatsLoaded(true)}
+        />
+      </MonitoringSection>
+    );
+  }
+  return (
+    <LoadedMonitoringWeakPointsSection
+      ranks={ranks}
+      groups={groups}
+      days={days}
+      scope={scope}
+      activeCode={activeCode}
+      onSelect={onSelect}
+      projectTitleOfKey={projectTitleOfKey}
+    />
+  );
+}
+
+function LoadedMonitoringWeakPointsSection({
+  ranks,
+  groups,
+  days,
+  scope,
+  activeCode,
+  onSelect,
+  projectTitleOfKey,
+}: {
+  readonly ranks: ReturnType<typeof rankFindings>;
+  readonly groups: ReturnType<typeof filterGroups>;
+  readonly days: ReadonlyArray<MonitoringDay>;
+  readonly scope: ReturnType<typeof chatRequests>["scope"] | null;
+  readonly activeCode: TriageFilters["finding"];
+  readonly onSelect: (finding: TriageFilters["finding"]) => void;
+  readonly projectTitleOfKey: (key: string) => string;
+}) {
+  const fixChats = useMonitoringFixChats();
+  const fixDatesByCode = fixChatDatesByCode(fixChats.fixChats);
+  return (
+    <MonitoringSection
+      title={t("Weak points")}
+      description={t("Choose one to list only the chats it hit.")}
+    >
+      <MonitoringFindingRanking
+        ranks={ranks}
+        groups={groups}
+        days={days}
+        scope={scope}
+        activeCode={activeCode}
+        fixDatesByCode={fixDatesByCode}
+        onSelect={onSelect}
+      />
+      <MonitoringFixChatsSection projectTitleOfKey={projectTitleOfKey} initialOpen />
+    </MonitoringSection>
   );
 }
 

@@ -36,17 +36,24 @@ import { MonitoringNote } from "./MonitoringNote";
 export function MonitoringFixChatsSection({
   projectTitleOfKey,
   renderRowExtra,
+  initialOpen = false,
+  onLoaded,
 }: {
   readonly projectTitleOfKey: (key: string) => string;
   readonly renderRowExtra?: ((row: MonitoringFixChatRow) => ReactNode) | undefined;
+  readonly initialOpen?: boolean | undefined;
+  readonly onLoaded?: (() => void) | undefined;
 }) {
-  const [open, setOpen] = useState(false);
-  const [loaded, setLoaded] = useState(false);
+  const [open, setOpen] = useState(initialOpen);
+  const [loaded, setLoaded] = useState(initialOpen);
 
   const toggle = () => {
     const next = !open;
     setOpen(next);
-    if (next && !loaded) setLoaded(true);
+    if (next && !loaded) {
+      setLoaded(true);
+      onLoaded?.();
+    }
   };
 
   if (!loaded) {

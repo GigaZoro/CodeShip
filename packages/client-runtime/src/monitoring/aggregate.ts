@@ -209,9 +209,6 @@ export function mergeMonitoringFixChats(
   };
 }
 
-export const fixChatEntryKey = (entry: Pick<MonitoringFixChatEntry, "environmentId" | "fixChat">) =>
-  `${entry.environmentId}:${entry.fixChat.threadId}`;
-
 /** Count of non-dismissed fix chats; dismissed rows stop counting for badges, buttons, and verdicts. */
 export function activeFixChatCount(entries: ReadonlyArray<MonitoringFixChatEntry>): number {
   let count = 0;
@@ -219,6 +216,20 @@ export function activeFixChatCount(entries: ReadonlyArray<MonitoringFixChatEntry
     if (entry.fixChat.dismissedAt === null) count += 1;
   }
   return count;
+}
+
+/** Non-dismissed fix-chat start timestamps grouped by weak-point code for sparkline ticks. */
+export function fixChatDatesByCode(
+  entries: ReadonlyArray<MonitoringFixChatEntry>,
+): ReadonlyMap<MonitoringFindingCode, ReadonlyArray<string>> {
+  const byCode = new Map<MonitoringFindingCode, string[]>();
+  for (const entry of entries) {
+    if (entry.fixChat.dismissedAt !== null) continue;
+    const list = byCode.get(entry.fixChat.code);
+    if (list === undefined) byCode.set(entry.fixChat.code, [entry.fixChat.startedAt]);
+    else list.push(entry.fixChat.startedAt);
+  }
+  return byCode;
 }
 
 /**
@@ -1584,17 +1595,7 @@ export function presentMonitoringChats(shown: MonitoringChatsShown, next: Monito
   };
 }
 
-/**
- * Where a chat's timeline starts and how long it is. Loops instead of spreading into
- * Math.min/max: a very long chat has more instants than a call takes.
- */
-export {
-  fixVerdict,
-  NOT_MEASURABLE_CODES,
-  requiredChatsForDrop,
-  twoSidedFisherExactPValue,
-  type FixVerdict,
-} from "./fixVerdict.ts";
+export { fixVerdict, type FixVerdict } from "./fixVerdict.ts";
 
 /** Formats a Monitoring timestamp as a short calendar date ("Nov 12") on the viewer's clock. */
 export function formatMonitoringDate(instant: string): string {
@@ -1610,6 +1611,176 @@ export function formatMonitoringDate(instant: string): string {
     // @effect-diagnostics-next-line globalDate:off - Pure calendar math for a client outside Effect runtime.
     new Date(wall),
   );
+}
+
+const SPARKLINE_MIN_DAY_CHATS = 5;
+const SPARKLINE_MIN_TOTAL_HITS = 5;
+const SPARKLINE_ROLLING_DAYS = 7;
+
+export interface MonitoringFindingDayPoint {
+  readonly day: string;
+  readonly chats: number;
+  readonly chatsHit: number;
+  /** Daily share of chats hit, or null when fewer than 5 chats settled on this day. */
+  readonly dailyShare: number | null;
+  /** Rolling 7-day share of chats hit ending on this day, or null on days with fewer than 5 chats. */
+  readonly rollingShare: number | null;
+  /** True when a non-dismissed fix chat for this code started on this day. */
+  readonly hasFixTick: boolean;
+}
+
+export interface MonitoringFindingSparkline {
+  readonly code: MonitoringFindingCode;
+  readonly totalChats: number;
+  readonly totalHits: number;
+  readonly rare: boolean;
+  readonly maxShare: number;
+  readonly points: ReadonlyArray<MonitoringFindingDayPoint>;
+}
+
+/** Local YYYY-MM-DD calendar day for an ISO timestamp on the viewer's clock. */
+function monitoringDayOf(instant: string): string | null {
+  const ms = Date.parse(instant);
+  if (Number.isNaN(ms)) return null;
+  // @effect-diagnostics-next-line globalDate:off - Pure calendar math for a client outside Effect runtime.
+  const local = new Date(ms);
+  return `${local.getFullYear()}-${twoDigits(local.getMonth() + 1)}-${twoDigits(local.getDate())}`;
+}
+
+/**
+ * Per-code daily share-of-chats-hit series (by settle day) from the filtered overview groups.
+ * Gaps days with fewer than 5 chats, smooths over a rolling 7-day window, and marks fix-chat dates.
+ */
+export function findingShareSeries(
+  entries: ReadonlyArray<MonitoringGroupEntry>,
+  code: MonitoringFindingCode,
+  options: {
+    readonly days?: ReadonlyArray<Pick<MonitoringDay, "day">>;
+    readonly fixDates?: ReadonlyArray<string>;
+  } = {},
+): MonitoringFindingSparkline {
+  const byDay = new Map<string, { chats: number; chatsHit: number }>();
+  for (const { day } of options.days ?? []) {
+    byDay.set(day, { chats: 0, chatsHit: 0 });
+  }
+  for (const { group } of entries) {
+    const bucket = byDay.get(group.day) ?? { chats: 0, chatsHit: 0 };
+    bucket.chats += group.lifetimesMs.length;
+    for (const finding of group.findings) {
+      if (finding.code === code) bucket.chatsHit += finding.chats;
+    }
+    byDay.set(group.day, bucket);
+  }
+
+  const fixDays = new Set<string>();
+  for (const raw of options.fixDates ?? []) {
+    const day = /^\d{4}-\d{2}-\d{2}$/.test(raw) ? raw : monitoringDayOf(raw);
+    if (day !== null) fixDays.add(day);
+  }
+
+  const sorted = [...byDay.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  let totalChats = 0;
+  let totalHits = 0;
+  let plottedCount = 0;
+  let maxShare = 0.05;
+
+  const points: MonitoringFindingDayPoint[] = sorted.map(([day, current], index) => {
+    totalChats += current.chats;
+    totalHits += current.chatsHit;
+    const enoughToday = current.chats >= SPARKLINE_MIN_DAY_CHATS;
+    const dailyShare = enoughToday ? current.chatsHit / current.chats : null;
+
+    let rollingShare: number | null = null;
+    if (enoughToday) {
+      let windowChats = 0;
+      let windowHits = 0;
+      const start = Math.max(0, index - (SPARKLINE_ROLLING_DAYS - 1));
+      for (let j = start; j <= index; j += 1) {
+        const entry = sorted[j]![1];
+        windowChats += entry.chats;
+        windowHits += entry.chatsHit;
+      }
+      if (windowChats > 0) {
+        rollingShare = windowHits / windowChats;
+        plottedCount += 1;
+        if (rollingShare > maxShare) maxShare = rollingShare;
+      }
+    }
+
+    return {
+      day,
+      chats: current.chats,
+      chatsHit: current.chatsHit,
+      dailyShare,
+      rollingShare,
+      hasFixTick: fixDays.has(day),
+    };
+  });
+
+  return {
+    code,
+    totalChats,
+    totalHits,
+    rare: totalHits < SPARKLINE_MIN_TOTAL_HITS || plottedCount < 2,
+    maxShare,
+    points,
+  };
+}
+
+export interface SparklineGeometry {
+  readonly paths: ReadonlyArray<string>;
+  readonly singleDots: ReadonlyArray<{ readonly x: number; readonly y: number }>;
+  readonly ticks: ReadonlyArray<{ readonly day: string; readonly x: number }>;
+}
+
+/** Static SVG paths, isolated dots, and fix-chat tick x-coordinates for a finding sparkline. */
+export function sparklineGeometry(
+  sparkline: MonitoringFindingSparkline,
+  width: number,
+  height: number,
+  padding = 2,
+): SparklineGeometry {
+  const { points, maxShare } = sparkline;
+  if (points.length === 0) return { paths: [], singleDots: [], ticks: [] };
+  const innerWidth = Math.max(1, width - padding * 2);
+  const innerHeight = Math.max(1, height - padding * 2);
+  const xOf = (index: number) =>
+    points.length === 1
+      ? padding + innerWidth / 2
+      : padding + (index / (points.length - 1)) * innerWidth;
+  const yOf = (share: number) =>
+    padding + innerHeight - (Math.min(maxShare, Math.max(0, share)) / maxShare) * innerHeight;
+
+  const paths: string[] = [];
+  const singleDots: Array<{ readonly x: number; readonly y: number }> = [];
+  const ticks: Array<{ readonly day: string; readonly x: number }> = [];
+  let segment: Array<{ readonly x: number; readonly y: number }> = [];
+
+  const flush = () => {
+    if (segment.length === 1) {
+      singleDots.push(segment[0]!);
+    } else if (segment.length > 1) {
+      const commands = segment.map(
+        (point, index) => `${index === 0 ? "M" : "L"}${point.x.toFixed(1)},${point.y.toFixed(1)}`,
+      );
+      paths.push(commands.join(" "));
+    }
+    segment = [];
+  };
+
+  for (let index = 0; index < points.length; index += 1) {
+    const point = points[index]!;
+    const x = xOf(index);
+    if (point.hasFixTick) ticks.push({ day: point.day, x });
+    if (point.rollingShare === null) {
+      flush();
+    } else {
+      segment.push({ x, y: yOf(point.rollingShare) });
+    }
+  }
+  flush();
+
+  return { paths, singleDots, ticks };
 }
 
 export function detailExtent({ summary, lanes, markers }: MonitoringThreadDetail) {
