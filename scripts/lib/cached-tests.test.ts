@@ -854,6 +854,118 @@ describe("cachedTestTasks", () => {
     }
   });
 
+  it("moves priority apps/server groups to the front of their chains without changing group membership, chain loads, commands, or cache keys", async () => {
+    const directory = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "cached-test-prio-"));
+    try {
+      const serverDir = NodePath.join(directory, "apps", "server");
+      await NodeFSP.mkdir(NodePath.join(serverDir, "src", "testUtils"), { recursive: true });
+      await NodeFSP.writeFile(
+        NodePath.join(serverDir, "package.json"),
+        JSON.stringify({ name: "server", scripts: { test: "vp test run" } }),
+      );
+      const weights: Record<string, number> = {
+        "src/a-heavy.test.ts": 25,
+        "src/b-heavy.test.ts": 20,
+        "src/c-medium.test.ts": 10,
+        "src/d-medium.test.ts": 8,
+        "src/e-small.test.ts": 2,
+        "src/f-small.test.ts": 2,
+        "src/g-small.test.ts": 2,
+      };
+      await NodeFSP.writeFile(
+        NodePath.join(serverDir, "src", "testUtils", "shardWeights.json"),
+        JSON.stringify(weights),
+      );
+      // AgentContextBudget.test.ts is unrecorded (0.6s fallback), so heaviest-first puts it last.
+      const agentContextBudget = "apps/server/src/provider/AgentContextBudget.test.ts";
+      const files = [
+        ...Object.keys(weights).map((file) => `apps/server/${file}`),
+        agentContextBudget,
+      ];
+      const request = NodePath.join(directory, "request.json");
+      vi.stubEnv("T3_CHECK_CHANGED_TEST_REQUEST", request);
+
+      await NodeFSP.writeFile(request, JSON.stringify({ files, groupSize: 1, serverChains: 2 }));
+      const baseline = cachedTestTasks(undefined, directory, "linux");
+
+      await NodeFSP.writeFile(
+        request,
+        JSON.stringify({
+          files,
+          groupSize: 1,
+          serverChains: 2,
+          priority: [agentContextBudget],
+        }),
+      );
+      const prioritized = cachedTestTasks(undefined, directory, "linux");
+
+      const keys = prioritized["test-cache"]!.dependsOn!;
+      expect(keys).toEqual(baseline["test-cache"]!.dependsOn!);
+      for (const key of keys) {
+        expect(prioritized[key]!.command).toBe(baseline[key]!.command);
+        expect(prioritized[key]!.cache).toEqual(baseline[key]!.cache);
+      }
+
+      const fileOf = (tasks: ReturnType<typeof cachedTestTasks>, key: string) => {
+        const match = tasks[key]!.command.match(/'\.\/([^']+\.test\.ts)'/);
+        if (match?.[1] === undefined) {
+          throw new Error(`Expected test file in command: ${tasks[key]!.command}`);
+        }
+        return match[1];
+      };
+      const weightOf = (file: string) => weights[file] ?? 0.6;
+      const chainsOf = (tasks: ReturnType<typeof cachedTestTasks>) => {
+        const taskKeys = tasks["test-cache"]!.dependsOn!;
+        const roots = taskKeys.filter((key) => tasks[key]!.dependsOn === undefined);
+        return roots.map((root) => {
+          const members: Array<string> = [];
+          let current: string | undefined = root;
+          while (current !== undefined) {
+            members.push(fileOf(tasks, current));
+            current = taskKeys.find((key) => tasks[key]!.dependsOn?.[0] === current);
+          }
+          return members;
+        });
+      };
+
+      const baselineChains = chainsOf(baseline);
+      const prioritizedChains = chainsOf(prioritized);
+
+      // Baseline places unrecorded AgentContextBudget.test.ts last in its chain.
+      const baselineAcbChain = baselineChains.find((chain) =>
+        chain.includes("src/provider/AgentContextBudget.test.ts"),
+      );
+      expect(baselineAcbChain?.at(-1)).toBe("src/provider/AgentContextBudget.test.ts");
+
+      // Prioritized moves AgentContextBudget.test.ts to first in its chain while keeping all other
+      // groups heaviest-first and preserving exact chain membership and loads (0% delta <= 1%).
+      const prioritizedAcbChain = prioritizedChains.find((chain) =>
+        chain.includes("src/provider/AgentContextBudget.test.ts"),
+      );
+      expect(prioritizedAcbChain?.[0]).toBe("src/provider/AgentContextBudget.test.ts");
+      const remainingWeights = prioritizedAcbChain!.slice(1).map(weightOf);
+      expect(remainingWeights).toEqual(remainingWeights.toSorted((a, b) => b - a));
+
+      const sortedLoads = (chains: ReadonlyArray<ReadonlyArray<string>>) =>
+        chains
+          .map((chain) => chain.reduce((sum, file) => sum + weightOf(file), 0))
+          .toSorted((a, b) => a - b);
+      expect(sortedLoads(prioritizedChains)).toEqual(sortedLoads(baselineChains));
+
+      // Rejects malformed priority entries.
+      await NodeFSP.writeFile(
+        request,
+        JSON.stringify({ files, groupSize: 1, serverChains: 2, priority: [123] }),
+      );
+      expect(() => cachedTestTasks(undefined, directory, "linux")).toThrow(
+        "Invalid priority test files",
+      );
+    } finally {
+      vi.unstubAllEnvs();
+      await NodeFSP.rm(directory, { recursive: true, force: true });
+    }
+  });
+
   // Vite+ 1.4's file tracker crashed MSYS programs, so groups once ran uncached on Windows;
   // 1.8 fixed that, and "pushes to a local repository from a test group" guards it.
   it("caches groups on Windows as on Linux", () => {

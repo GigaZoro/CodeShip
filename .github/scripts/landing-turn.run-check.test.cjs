@@ -226,3 +226,45 @@ test("runCheck isolates metrics in a private temp dir, sweeps *.tmp, guards call
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("runCheck sets CHECK_CHANGED_FAIL_FAST=1 for pre-wait and under-turn checks, keeps T3_LANDING_TURN under-turn only, and forwards checkMode", async () => {
+  const { root, dir } = checkoutFixture();
+  try {
+    const envLog = path.join(root, "check-env.log");
+    const helper = path.join(root, "capture-env.cjs");
+    fs.writeFileSync(
+      helper,
+      [
+        'const fs = require("node:fs");',
+        `const metricsPath = process.env[${JSON.stringify(CHECK_METRICS_FILE_ENV)}];`,
+        `fs.appendFileSync(${JSON.stringify(envLog)}, JSON.stringify({ failFast: process.env.CHECK_CHANGED_FAIL_FAST ?? null, turn: process.env.T3_LANDING_TURN ?? null, failFastKeys: Object.keys(process.env).filter((k) => k.toUpperCase() === "CHECK_CHANGED_FAIL_FAST") }) + "\\n");`,
+        'if (metricsPath) fs.writeFileSync(metricsPath, JSON.stringify({ schema: 1, slotWaitMs: 0, failedSteps: [], checkMode: "fail-fast" }));',
+      ].join("\n"),
+    );
+    const modes = [];
+    const run = (turn) =>
+      runCheck(dir, turn, "HEAD", undefined, undefined, {
+        installCommand: `"${process.execPath}" -e "process.exit(0)"`,
+        checkCommand: `"${process.execPath}" "${helper}"`,
+        stdio: "pipe",
+        env: { ...process.env, Check_Changed_Fail_Fast: "0" },
+        recordCheckMode: (mode) => modes.push(mode),
+      });
+
+    assert.equal(await run(null), true);
+    assert.equal(await run("turn-1"), true);
+
+    const seen = fs
+      .readFileSync(envLog, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    assert.deepEqual(seen, [
+      { failFast: "1", turn: null, failFastKeys: ["CHECK_CHANGED_FAIL_FAST"] },
+      { failFast: "1", turn: "turn-1", failFastKeys: ["CHECK_CHANGED_FAIL_FAST"] },
+    ]);
+    assert.deepEqual(modes, ["fail-fast", "fail-fast"]);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

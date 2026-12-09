@@ -175,16 +175,24 @@ export const defaultConcurrency = (cores: number, availableBytes: number) =>
 // Another run frees its slots without telling this one, so a run that found none looks again this often.
 const SLOT_POLL_INTERVAL = "1 second";
 const CHECK_METRICS_FILE_ENV = "CHECK_CHANGED_METRICS_FILE";
+const CHECK_FAIL_FAST_ENV = "CHECK_CHANGED_FAIL_FAST";
 const CHECK_METRICS_SCHEMA = 1;
 
-// Unsets CHECK_CHANGED_METRICS_FILE (in any case variant) in spawned child environments so a per-run
-// temp path never leaks into nested `vp run --cache` keys or child `check:changed` runs.
+// Unsets run-scoped control vars (in any case variant) in spawned child environments so per-run
+// paths or landing flags never leak into nested `vp run --cache` keys, tests, or child checks.
 const clearMetricsEnv = (
   source: Readonly<Record<string, string | undefined>> = process.env,
 ): Record<string, string | undefined> => {
-  const env: Record<string, string | undefined> = { [CHECK_METRICS_FILE_ENV]: undefined };
+  const env: Record<string, string | undefined> = {
+    [CHECK_METRICS_FILE_ENV]: undefined,
+    [CHECK_FAIL_FAST_ENV]: undefined,
+  };
   for (const key of Object.keys(source)) {
-    if ([CHECK_METRICS_FILE_ENV, "T3_WINDOWS_CHECK_PART"].includes(key.toUpperCase()))
+    if (
+      [CHECK_METRICS_FILE_ENV, CHECK_FAIL_FAST_ENV, "T3_WINDOWS_CHECK_PART"].includes(
+        key.toUpperCase(),
+      )
+    )
       env[key] = undefined;
   }
   return env;
@@ -657,6 +665,8 @@ export interface Step<R> {
 }
 
 // node --test runs each file in its own process, so a batch holds a slot for each file it runs at once.
+// Marking it serial keeps it ahead of the Vitest step without starving Vitest of slots or starting it
+// before a fast node:test failure stops the rest.
 export const nodeTestSteps = <R>(
   files: ReadonlyArray<string>,
   timeoutSeconds: (files: number) => number,
@@ -665,6 +675,7 @@ export const nodeTestSteps = <R>(
   batched(files, (batch, part) => ({
     name: `node --test (${batch.length} files)${part}`,
     workers: batch.length,
+    serial: true,
     slowTest: true,
     timeoutSeconds: timeoutSeconds(batch.length),
     run: run(batch),
@@ -672,7 +683,8 @@ export const nodeTestSteps = <R>(
 
 // Interrupting a step closes its process scopes, killing its process group (or tree on Windows).
 // Under the landing turn the first FAIL or TIMEOUT stops every remaining step; outside it, a
-// failing static check stops pending or in-flight slowTest steps while sibling static checks finish.
+// failing static check (or a failing slowTest step under failFast) stops pending or in-flight
+// slowTest steps while static checks still finish.
 export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
   steps: ReadonlyArray<Step<R>>,
   options: {
@@ -684,13 +696,17 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
     // Set for the run that holds main's landing turn: other runs start no step until it ends,
     // and its first failing step stops the rest.
     readonly landing?: boolean;
+    // Stops remaining slowTest steps on the first slowTest FAIL or TIMEOUT without claiming
+    // landing-turn slot priority or interrupting static checks.
+    readonly failFast?: boolean;
     // Called once when the run ends with cumulative milliseconds waited while holding zero slots.
     readonly onSlotWaitMs?: (ms: number) => void;
   },
 ) {
   const stopped = yield* Deferred.make<void>();
-  const staticFailed = yield* Deferred.make<void>();
-  let staticFailure: { readonly name: string; readonly outcome: "FAIL" | "TIMEOUT" } | undefined;
+  const slowStopped = yield* Deferred.make<void>();
+  let slowStopCause: { readonly name: string; readonly outcome: "FAIL" | "TIMEOUT" } | undefined;
+  const failFast = (options.landing ?? false) || (options.failFast ?? false);
   const budget = sharedBudget(
     options.slotDirectory,
     options.concurrency,
@@ -704,9 +720,9 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
   const workerLimit =
     options.maxWorkers === undefined ? undefined : yield* Semaphore.make(maxWorkers);
   const serial = yield* Semaphore.make(1);
-  const hasSlowTests = steps.some((candidate) => candidate.slowTest);
+  const slowTestCount = steps.filter((candidate) => candidate.slowTest).length;
   const stopSignalFor = (step: Step<R>) =>
-    options.landing ? stopped : step.slowTest ? staticFailed : undefined;
+    options.landing ? stopped : step.slowTest ? slowStopped : undefined;
   return yield* Effect.forEach(
     steps,
     (step) => {
@@ -725,8 +741,8 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
         outcome: "STOPPED" as const,
         time: "",
         note:
-          !options.landing && staticFailure !== undefined
-            ? [`stopped after ${staticFailure.name} ended ${staticFailure.outcome}`]
+          !options.landing && slowStopCause !== undefined
+            ? [`stopped after ${slowStopCause.name} ended ${slowStopCause.outcome}`]
             : [],
         slowTests: [] as ReadonlyArray<SlowPassingTest>,
       });
@@ -804,12 +820,14 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
                   `\ncheck:changed: ${step.name} ended ${result.outcome} under the landing turn; stopping the other steps.`,
                 );
               }
-            } else if (!step.slowTest && staticFailure === undefined) {
-              staticFailure = { name: step.name, outcome: result.outcome };
-              yield* Deferred.succeed(staticFailed, undefined);
-              if (hasSlowTests) {
+            } else if ((!step.slowTest || failFast) && slowStopCause === undefined) {
+              slowStopCause = { name: step.name, outcome: result.outcome };
+              yield* Deferred.succeed(slowStopped, undefined);
+              if (step.slowTest ? slowTestCount > 1 : slowTestCount > 0) {
                 yield* Console.log(
-                  `\ncheck:changed: ${step.name} ended ${result.outcome}; stopping slow test steps while the remaining static checks finish.`,
+                  step.slowTest
+                    ? `\ncheck:changed: ${step.name} ended ${result.outcome} in fail-fast mode; stopping remaining slow test steps while static checks finish.`
+                    : `\ncheck:changed: ${step.name} ended ${result.outcome}; stopping slow test steps while the remaining static checks finish.`,
                 );
               }
             }
@@ -861,12 +879,15 @@ const FailedStep = Schema.Struct({
   ),
 });
 type FailedStep = typeof FailedStep.Type;
+const CheckMode = Schema.Literals(["fail-fast", "full"]);
+type CheckMode = typeof CheckMode.Type;
 const encodeCheckMetrics = Schema.encodeEffect(
   Schema.fromJsonString(
     Schema.Struct({
       schema: Schema.Number,
       slotWaitMs: Schema.Number,
       failedSteps: Schema.Array(FailedStep),
+      checkMode: CheckMode,
     }),
   ),
 );
@@ -889,6 +910,7 @@ const TestRequest = Schema.Struct({
   uncached: Schema.Array(Schema.String),
   completed: Schema.optional(Schema.Array(Schema.String)),
   serverChains: Schema.optional(Schema.Number),
+  priority: Schema.optional(Schema.Array(Schema.String)),
 });
 const encodeTestRequest = Schema.encodeEffect(Schema.fromJsonString(TestRequest));
 const decodeTestSummary = Schema.decodeEffect(
@@ -1422,6 +1444,61 @@ export const testsReaching = (input: {
   return [...tests].sort();
 };
 
+/**
+ * Tests that belong directly to the change and should run first in their server chain:
+ * edited tests, tests beside an edited code file, and tests that name an edited file by
+ * non-module relative path (or non-code relative import) or `@test-input`.
+ */
+export const directTests = (input: {
+  readonly changed: ReadonlyArray<string>;
+  readonly files: ReadonlySet<string>;
+  readonly packages: ReadonlyArray<ImportedPackage>;
+  readonly read: (file: string) => string;
+}): Array<string> => {
+  const changedSet = new Set(input.changed.filter((file) => !isReferenceRepoPath(file)));
+  if (changedSet.size === 0) return [];
+  const changedCode = [...changedSet].filter((file) => CODE.test(file));
+  const tests = adjacentTests(input.files, changedCode);
+  const { resolvePath } = importResolver(input);
+  const testFiles = [...input.files].filter(
+    (file) => CODE.test(file) && TEST.test(file) && !isReferenceRepoPath(file),
+  );
+  for (const file of testFiles) {
+    if (tests.has(file)) continue;
+    const text = input.read(file);
+    let matched = false;
+    for (const [, pattern] of text.matchAll(TEST_INPUT)) {
+      const glob = NodePath.posix.join(NodePath.posix.dirname(file), pattern!);
+      if (input.changed.some((changed) => NodePath.posix.matchesGlob(changed, glob))) {
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) {
+      for (const match of text.matchAll(RELATIVE_REFERENCE)) {
+        const specifier = match[1]!;
+        const index = match.index ?? 0;
+        const prefix = text.slice(Math.max(0, index - 80), index);
+        const isModuleSpecifier = MODULE_SPECIFIER_PREFIX.test(prefix);
+        const joined = NodePath.posix.join(NodePath.posix.dirname(file), specifier);
+        const normalized = NodePath.posix.normalize(joined);
+        const resolved = resolvePath(joined);
+        if (
+          resolved.some(
+            (target) => changedSet.has(target) && (!isModuleSpecifier || !CODE.test(target)),
+          ) ||
+          (changedSet.has(normalized) && (!isModuleSpecifier || !CODE.test(normalized)))
+        ) {
+          matched = true;
+          break;
+        }
+      }
+    }
+    if (matched) tests.add(file);
+  }
+  return [...tests].filter((file) => input.files.has(file)).sort();
+};
+
 const packageName = (specifier: string) =>
   specifier
     .split("/")
@@ -1892,12 +1969,13 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
     readonly output: string;
     readonly slept?: boolean;
   }>,
-  // Under the landing turn the first real failure ends the step: Vite+ has already stopped the
-  // groups in flight, and resuming them would hold the turn only to report more failures.
-  options: { readonly landing?: boolean } = {},
+  // Under the landing turn or failFast mode the first real failure ends the step: Vite+ has
+  // already stopped the groups in flight, and resuming them would only report more failures.
+  options: { readonly landing?: boolean; readonly failFast?: boolean } = {},
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const failFast = (options.landing ?? false) || (options.failFast ?? false);
   const remaining = new Set(
     cachedTestTasks(yield* encodeTestRequest(request), undefined, platform)["test-cache"]
       ?.dependsOn,
@@ -1929,9 +2007,10 @@ export const runTestGroups = Effect.fn("checkChanged.runTestGroups")(function* (
         "\ncheck:changed: the Mac slept during the tests; retrying unfinished or failed groups.\n";
     } else {
       ok = false;
-      if (options.landing) {
-        output +=
-          "\ncheck:changed: a test group failed under the landing turn; the remaining groups were not run.\n";
+      if (failFast) {
+        output += options.landing
+          ? "\ncheck:changed: a test group failed under the landing turn; the remaining groups were not run.\n"
+          : "\ncheck:changed: a test group failed in fail-fast mode; the remaining groups were not run.\n";
         break;
       }
     }
@@ -2231,6 +2310,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     readonly onSlotWaitMs: (ms: number) => void;
     readonly slotWaitMs: () => number;
     readonly onFailedSteps: (steps: ReadonlyArray<FailedStep>) => void;
+    readonly onCheckMode: (mode: CheckMode) => void;
   },
 ) {
   const fs = yield* FileSystem.FileSystem;
@@ -2259,10 +2339,16 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
       sweepStaleTempDirs({ dir: POSIX_SHORT_TEMP_BASE });
     }
   });
-  // The landing command (.github/scripts/landing-turn.cjs) gives its checks the turn it holds.
+  // The landing command (.github/scripts/landing-turn.cjs) gives its checks the turn it holds,
+  // and sets CHECK_CHANGED_FAIL_FAST=1 for every landing check (including pre-wait and speculative).
   const shard = Option.getOrUndefined(yield* Config.option(Config.String("T3_WINDOWS_CHECK_PART")));
   const landing =
     shard !== undefined || Option.isSome(yield* Config.option(Config.String("T3_LANDING_TURN")));
+  const failFast =
+    landing ||
+    Option.getOrElse(yield* Config.option(Config.String(CHECK_FAIL_FAST_ENV)), () => "").trim() ===
+      "1";
+  metrics.onCheckMode(failFast ? "fail-fast" : "full");
   const concurrency = Option.getOrElse(
     yield* override("concurrency", input.concurrency, "CHECK_CHANGED_CONCURRENCY"),
     () =>
@@ -2318,6 +2404,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
         timeoutSeconds: explicitTimeout ? timeoutSeconds : testStepMaxSeconds,
         slotDirectory: yield* hostBudgetDirectory(),
         landing,
+        failFast,
         onSlotWaitMs: metrics.onSlotWaitMs,
       },
     );
@@ -2686,6 +2773,13 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
       : shard === "checks"
         ? []
         : shardFiles(selectedTests, Number(shard.split("/")[0]), Number(shard.split("/")[1]));
+  const vitestSet = new Set(vitestTests);
+  const priorityTests = directTests({
+    changed: files,
+    files: workspaceFiles,
+    packages,
+    read: (file) => contents.get(file) ?? "",
+  }).filter((file) => vitestSet.has(file));
   if (shard !== undefined)
     yield* Console.log(
       `Windows ${shard}: ${vitestTests.length} of ${selectedTests.length} selected Vitest files`,
@@ -2918,6 +3012,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
               groupSize: CHANGED_TEST_GROUP_SIZE,
               uncached: requestUncached,
               serverChains,
+              ...(priorityTests.length > 0 ? { priority: priorityTests } : {}),
             },
             concurrencyLimit,
             platform,
@@ -2939,7 +3034,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
               );
               return platform === "darwin" ? noticingSleep(run, macAwakeMs) : run;
             },
-            { landing },
+            { landing, failFast },
           );
           const changed = yield* finish;
           const { tests: slowTests, cleanedOutput } = extractSlowPassingTests(result.output);
@@ -2993,18 +3088,6 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     ...affected.map((name) =>
       command(`typecheck ${name}`, ["run", "--cache", "--filter", name, "typecheck"]),
     ),
-    ...(vitestTests.length > 0 ? [testStep] : []),
-    // CI's Test Web job runs the same check; the fork's CI skips it, so the gate runs it here too.
-    ...(files.some(movesRenderBudget)
-      ? [
-          {
-            ...command("render budget", ["exec", "node", "scripts/render-metrics.ts", "check"]),
-            serial: true,
-            slowTest: true,
-            timeoutSeconds: explicitTimeout ? timeoutSeconds : RENDER_BUDGET_SECONDS,
-          },
-        ]
-      : []),
     ...nodeTestSteps(
       nodeTests,
       testStepLimit,
@@ -3029,6 +3112,18 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
           collect,
         ),
     ),
+    ...(vitestTests.length > 0 ? [testStep] : []),
+    // CI's Test Web job runs the same check; the fork's CI skips it, so the gate runs it here too.
+    ...(files.some(movesRenderBudget)
+      ? [
+          {
+            ...command("render budget", ["exec", "node", "scripts/render-metrics.ts", "check"]),
+            serial: true,
+            slowTest: true,
+            timeoutSeconds: explicitTimeout ? timeoutSeconds : RENDER_BUDGET_SECONDS,
+          },
+        ]
+      : []),
     ...batched(
       compilerApps.flatMap((app) => app.pattern),
       (batch, part) => ({
@@ -3061,6 +3156,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     timeoutSeconds,
     slotDirectory,
     landing,
+    failFast,
     onSlotWaitMs: metrics.onSlotWaitMs,
   });
   metrics.onFailedSteps(failedStepsOf(results));
@@ -3080,12 +3176,23 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     );
   }
   if (results.some((result) => result.outcome === "STOPPED")) {
+    const slowStepNames = new Set(
+      stepsToRun.filter((step) => step.slowTest).map((step) => step.name),
+    );
+    const staticFailed = results.some(
+      (result) =>
+        !slowStepNames.has(result.name) &&
+        (result.outcome === "FAIL" || result.outcome === "TIMEOUT"),
+    );
     summary.push(
       landing
         ? "  STOPPED: the landing turn ends its checks at the first failure. " +
             "Run check:changed outside the landing to see every failure."
-        : "  STOPPED: a static check failed, so slow test steps were stopped. " +
-            "Fix the static check failure and run check:changed again.",
+        : staticFailed
+          ? "  STOPPED: a static check failed, so slow test steps were stopped. " +
+            "Fix the static check failure and run check:changed again."
+          : "  STOPPED: fail-fast mode stops remaining slow test steps after a failure while static checks finish. " +
+            "Run check:changed without CHECK_CHANGED_FAIL_FAST=1 to see every failure.",
     );
   }
   const ciOnly = Object.entries({
@@ -3170,6 +3277,7 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
   );
   let totalSlotWaitMs = 0;
   let failedSteps: ReadonlyArray<FailedStep> = [];
+  let checkMode: CheckMode = "full";
   const recordSlotWaitMs = (ms: number) => {
     if (Number.isFinite(ms) && ms > 0) totalSlotWaitMs += ms;
   };
@@ -3183,6 +3291,7 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
           schema: CHECK_METRICS_SCHEMA,
           slotWaitMs: Math.round(totalSlotWaitMs),
           failedSteps,
+          checkMode,
         });
         yield* fs.writeFileString(temp, payload);
         yield* fs.rename(temp, file);
@@ -3199,6 +3308,9 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
     slotWaitMs: () => totalSlotWaitMs,
     onFailedSteps: (steps) => {
       failedSteps = steps;
+    },
+    onCheckMode: (mode) => {
+      checkMode = mode;
     },
   }).pipe(Effect.ensuring(writeMetrics));
 });

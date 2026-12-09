@@ -275,6 +275,7 @@ function startLandingRecord({ now, clock, carried }) {
     failedStep: null,
     failedGroupHash: null,
     errorPhase: null,
+    checkMode: null,
   };
 
   /** Starts timing the phase `name`; the function it returns ends it. A phase that runs twice adds up. */
@@ -359,6 +360,7 @@ function startLandingRecord({ now, clock, carried }) {
           remote,
           tree,
           failedSteps,
+          checkMode,
         } = fields;
         const record = {
           schema: SCHEMA,
@@ -382,6 +384,7 @@ function startLandingRecord({ now, clock, carried }) {
             : {}),
           ...(Array.isArray(failedSteps) ? { failedSteps } : {}),
           ...failureOf(status, fields),
+          ...(typeof checkMode === "string" ? { checkMode } : {}),
           ...(fields.conflictFiles?.length ? { conflictFiles: fields.conflictFiles } : {}),
           ...tallies,
           durationMs: Math.round(elapsed()),

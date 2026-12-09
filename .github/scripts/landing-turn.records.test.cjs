@@ -760,3 +760,36 @@ test("a landing's record counts the installs its checks ran or skipped and the t
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("land() records checkMode from check:changed metrics in landings.jsonl", async () => {
+  const { root, origin, clone, commit } = setup();
+  try {
+    const dir = clone("lander");
+    commit(dir, "change.txt");
+    const helper = path.join(root, "emit-mode.cjs");
+    fs.writeFileSync(
+      helper,
+      [
+        'const fs = require("node:fs");',
+        `const metricsPath = process.env[${JSON.stringify(CHECK_METRICS_FILE_ENV)}];`,
+        'if (metricsPath) fs.writeFileSync(metricsPath, JSON.stringify({ schema: 1, slotWaitMs: 0, failedSteps: [], checkMode: process.env.CHECK_CHANGED_FAIL_FAST === "1" ? "fail-fast" : "full" }));',
+      ].join("\n"),
+    );
+    const result = await land({
+      cwd: dir,
+      remote: origin,
+      check: (turn, base, budgetSeconds, directory, signal, checkoutContext) =>
+        runCheck(directory, turn, base, budgetSeconds, signal, {
+          ...checkoutContext,
+          installCommand: `"${process.execPath}" -e "process.exit(0)"`,
+          checkCommand: `"${process.execPath}" "${helper}"`,
+          stdio: "pipe",
+        }),
+    });
+    assert.equal(result.status, "landed");
+    const [landRecord] = recordsOf(dir);
+    assert.equal(landRecord.checkMode, "fail-fast");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

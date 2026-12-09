@@ -72,9 +72,16 @@ write under the system temp folder or a gitignored folder instead. Test groups r
 budget. Server groups run in up to four independent serial chains alongside other packages, with each
 running group isolated in its own short temp folder (under `/dev/shm` on Linux when writable,
 executable, and with at least 2 GiB free, under `/tmp` on POSIX when the system temp path is long,
-otherwise the system temp folder) that is removed when the group ends. If Vite+ interrupts an in-flight
+otherwise the system temp folder) that is removed when the group ends.
+Within each balanced server chain, groups holding a test the change edits, a test beside an edited file, or a test naming an edited file by non-module relative path or `@test-input` run first.
+All other groups stay heaviest first without changing group membership or cache keys.
+Selected `node --test` suites run ahead of the Vitest step.
+If Vite+ interrupts an in-flight
 group after another group fails, the test step runs it again and reports failures across the full
-selection. A run under the landing turn stops at its first failure instead, since it can no longer pass: the first step to end
+selection.
+Set `CHECK_CHANGED_FAIL_FAST=1` (as every landing check does, including pre-wait and speculative checks) to stop remaining test groups and slow test steps at the first test failure while static checks still finish.
+Slot priority stays with the turn holder, and `CHECK_CHANGED_FAIL_FAST` is stripped from spawned step and test environments.
+A run under the landing turn stops every remaining step at its first failure instead, since it can no longer pass: the first step to end
 `FAIL` or `TIMEOUT` stops the others, which report `STOPPED`, and the first failing test group ends the test step. Each run uses a private copy of a cache that every commit with the same install shares;
 once that cache reaches 256 MiB, runs start a new one, and a cache is removed after three days
 without a run. When the test step ends, even after a timeout or interruption, it publishes passed
@@ -268,7 +275,7 @@ from its first step until it ends, other runs start no new step, while steps the
 ### Landing records
 
 Every `land` run, failed ones included, appends one JSON line to `t3-landing/landings.jsonl` in the clone's common Git folder (`git rev-parse --git-common-dir`):
-what it landed, the stage it ended in, its final status, the time of each phase and what failed.
+what it landed, the stage it ended in, its final status, the check mode (`checkMode`), the time of each phase and what failed.
 [landing-record.cjs](../../.github/scripts/landing-record.cjs) and [landing-turn.cjs](../../.github/scripts/landing-turn.cjs) write the fields.
 A record never names a host or an absolute path; the fleet metrics export uses aggregate counts and timings only.
 Every record that did not land names the step it failed at in `failedStep`, one of the fixed set in `FAILED_STEPS`.

@@ -96,6 +96,8 @@ const PROBE_OUTPUT_MAX_BYTES = 1024 * 1024;
 const TEST_STEP_MAX_ENV = "CHECK_CHANGED_TEST_STEP_MAX";
 const CHECK_TIMEOUT_ENV = "CHECK_CHANGED_TIMEOUT";
 const CHECK_METRICS_FILE_ENV = "CHECK_CHANGED_METRICS_FILE";
+const CHECK_FAIL_FAST_ENV = "CHECK_CHANGED_FAIL_FAST";
+const CHECK_MODES = new Set(["fail-fast", "full"]);
 const WORKTREE_LOCK_ACQUIRE_ATTEMPTS = 5;
 const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const PRE_TURN_TEST_STEP_MAX_SECONDS = Math.floor(TURN_MAX_MS / 1000);
@@ -3575,12 +3577,14 @@ async function runLanding(
       record.tally("testCache", "hits", hits);
       record.tally("testCache", "misses", misses);
     };
+    const recordCheckMode = (checkMode) => record.note({ checkMode });
     const checkRecorders = {
       recordSlotWait,
       recordFailedSteps,
       recordCheckFailure,
       recordInstall,
       recordTestCache,
+      recordCheckMode,
     };
     try {
       if (preSlot.waited) {
@@ -3834,6 +3838,7 @@ async function runLanding(
                     recordSlotWait,
                     recordInstall,
                     recordTestCache,
+                    recordCheckMode,
                   };
                   return await checkOnce("speculative", task.specTree, candidate, () =>
                     check(null, candidate, undefined, directory, specSignal, specCheckoutContext),
@@ -4391,6 +4396,7 @@ async function runTreeCommand(
 function withoutManagedCheckEnv(source = process.env) {
   return withoutEnvKeys(source, [
     CHECK_METRICS_FILE_ENV,
+    CHECK_FAIL_FAST_ENV,
     TEST_STEP_MAX_ENV,
     TURN_ENV,
     ACTIVE_TOKEN_ENV,
@@ -4416,8 +4422,8 @@ async function runCheck(
     checkCommand = `vp run check:changed ${base}`,
     stdio = "inherit",
     onSpawn = () => {},
-    // What check:changed's metrics file reports goes to the landing record: the time it waited for a test slot, and
-    // the steps that failed or timed out.
+    // What check:changed's metrics file reports goes to the landing record: the time it waited for a test slot,
+    // the steps that failed or timed out, and its check mode.
     recordSlotWait,
     recordFailedSteps,
     // Why a failed run failed, as `checkFailureOf` (landing-record.cjs) reports it.
@@ -4426,6 +4432,7 @@ async function runCheck(
     recordTestCache,
     // "ran" or "skipped", once per install this run needed.
     recordInstall,
+    recordCheckMode,
     reused = false,
     rebuild,
     trackChild,
@@ -4441,6 +4448,8 @@ async function runCheck(
     ...withoutManagedCheckEnv(sourceEnv),
     // Unset before the wait: only the holder's checks take slots ahead of other runs.
     [TURN_ENV]: turn ?? undefined,
+    // Every landing check fails fast at the first failed test group or slow step; slot priority stays with the turn.
+    [CHECK_FAIL_FAST_ENV]: "1",
     [TEST_STEP_MAX_ENV]: String(testStepMaxSeconds),
   };
   const runStep = (step, stepEnv = env) =>
@@ -4474,6 +4483,7 @@ async function runCheck(
       let slotWaitMs;
       let testCache;
       let failedSteps = [];
+      let checkMode;
       try {
         const parsed = JSON.parse(fs.readFileSync(metricsFile, "utf8"));
         if (
@@ -4485,6 +4495,9 @@ async function runCheck(
         }
         failedSteps = parseFailedSteps(parsed?.failedSteps);
         testCache = parseTestCache(parsed?.testCache);
+        if (typeof parsed?.checkMode === "string" && CHECK_MODES.has(parsed.checkMode)) {
+          checkMode = parsed.checkMode;
+        }
       } catch {
         // Best-effort: ENOENT, unreadable, or malformed JSON never changes check outcome.
       }
@@ -4498,6 +4511,7 @@ async function runCheck(
         if (slotWaitMs !== undefined) recordSlotWait?.(slotWaitMs);
         if (final && failedSteps.length > 0) recordFailedSteps?.(failedSteps);
         if (testCache) recordTestCache?.(testCache);
+        if (checkMode !== undefined) recordCheckMode?.(checkMode);
       } catch {
         // Best-effort: metrics callback errors must never mask the check result.
       }
@@ -4510,7 +4524,8 @@ async function runCheck(
     recordSlotWait !== undefined ||
     recordFailedSteps !== undefined ||
     recordCheckFailure !== undefined ||
-    recordTestCache !== undefined;
+    recordTestCache !== undefined ||
+    recordCheckMode !== undefined;
   const runChecked = (step, options) =>
     measured ? runMeasuredCheck(step, options) : runStep(step);
   if (command !== undefined) return (await runChecked(command)).ok;
@@ -6405,6 +6420,7 @@ module.exports = {
   TEST_STEP_MAX_ENV,
   CHECK_TIMEOUT_ENV,
   CHECK_METRICS_FILE_ENV,
+  CHECK_FAIL_FAST_ENV,
   PRE_TURN_TEST_STEP_MAX_SECONDS,
   REMOTE_HOST_ENV,
   REMOTE_DIR_ENV,

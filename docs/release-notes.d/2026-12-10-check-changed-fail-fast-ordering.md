@@ -1,0 +1,4 @@
+## 2026-12-10 — Landing checks fail fast outside the turn and run directly affected tests first
+
+- Maintainers: `scripts/check-changed.ts` now separates fail-fast mode (`CHECK_CHANGED_FAIL_FAST=1`) from `T3_LANDING_TURN` so pre-wait and speculative landing checks stop remaining test groups and slow steps at the first test failure while static checks still finish and slot priority stays with the turn holder. `CHECK_CHANGED_FAIL_FAST` is stripped from spawned step and test environments, and landing records in `t3-landing/landings.jsonl` record `checkMode`.
+- Maintainers: `scripts/check-changed.ts` and `scripts/lib/cached-tests.ts` now run `node --test` suites before the Vitest step and move server test groups holding an edited test, an adjacent test, or a test referencing an edited file by non-module relative path or `@test-input` to the front of their balanced server chain without changing group membership, chain loads, or cache keys.

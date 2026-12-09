@@ -31,6 +31,7 @@ export const darwinNativeProcessTests = [
   "apps/server/src/server.test.ts",
   "apps/server/src/storageCleanup.test.ts",
   "apps/server/src/vcs/GitVcsDriverCore.worktrees.test.ts",
+  "apps/server/src/workspace/WorktreeOwnershipStore.test.ts",
   "apps/server/src/workspace/worktreeRelease.test.ts",
   "apps/server/src/ws.test.ts",
   "packages/provider-opencode/src/server/OpenCodeServerLedger.test.ts",
@@ -520,6 +521,7 @@ function resolveTestPackages(
   files: ReadonlyArray<string>,
   uncached: ReadonlyArray<string>,
   platform: NodeJS.Platform,
+  priority: ReadonlyArray<string> = [],
 ) {
   // The group runner takes only the files Vitest reports, which it spells as the disk does, so each
   // test, and each uncached test, goes by that spelling. A deleted test keeps its own.
@@ -532,6 +534,7 @@ function resolveTestPackages(
         ? linuxNativeProcessTests
         : [];
   const uncachedFiles = new Set([...hostUncached, ...uncached].map(onDisk));
+  const priorityFiles = new Set(priority.map(onDisk));
   const sorted = [...new Set(files.map(onDisk))].sort();
   const testScripts = new Map<string, string | undefined>();
   const testScript = (directory: string) => {
@@ -571,7 +574,7 @@ function resolveTestPackages(
     entries.push(file);
     packages.set(directory, entries);
   }
-  return { packages, testScript, uncachedFiles };
+  return { packages, testScript, uncachedFiles, priorityFiles };
 }
 
 function groupPackageTestFiles(
@@ -818,6 +821,11 @@ export function cachedTestTasks(
   if (typeof serverChains !== "number" || !Number.isSafeInteger(serverChains) || serverChains < 1) {
     throw new Error("Invalid server test chain count");
   }
+  const priority: unknown =
+    changed && "priority" in request && request.priority !== undefined ? request.priority : [];
+  if (!Array.isArray(priority) || !priority.every((file) => typeof file === "string")) {
+    throw new Error("Invalid priority test files");
+  }
   const skip = new Set(completed);
   const files: Array<string> = [];
   for (const file of request.files) {
@@ -832,11 +840,12 @@ export function cachedTestTasks(
     files.push(file);
   }
   refuseBackslashNames(files);
-  const { packages, testScript, uncachedFiles } = resolveTestPackages(
+  const { packages, testScript, uncachedFiles, priorityFiles } = resolveTestPackages(
     normalizedRoot,
     files,
     uncached,
     platform,
+    priority,
   );
   const tasks: Record<string, CachedTestTask> = {};
   const nodeCommand = [
@@ -886,33 +895,42 @@ export function cachedTestTasks(
       .filter(({ task }) => !skip.has(task));
     const serverDependsOn = new Map<string, Array<string>>();
     if (server && activeGroups.length > 0) {
-      // Schedule server groups onto K serial chains using duration-weighted LPT so heavy suites
-      // start first on separate chains without changing group membership, commands, or cache keys.
+      // Balance server groups across K serial chains by duration-weighted LPT, then move each
+      // chain's directly affected groups to its front without changing group membership,
+      // chain loads, commands, or cache keys.
       const weightsMs = loadServerTestWeightsMs(normalizedRoot);
       const weightedGroups = activeGroups
         .map(({ group, task }, index) => ({
           task,
           index,
+          priority: group.some((file) => priorityFiles.has(file)),
           weight: group.reduce((total, file) => {
             const key = relativeTestPath(directory, NodePath.join(normalizedRoot, file));
             return total + (weightsMs.get(key) ?? UNRECORDED_SERVER_FILE_WEIGHT_MS);
           }, 0),
         }))
         .toSorted((left, right) => right.weight - left.weight || left.index - right.index);
-      const serverChainLast: Array<string | undefined> = Array.from(
+      const serverChainGroups: Array<Array<(typeof weightedGroups)[number]>> = Array.from(
         { length: serverChains },
-        () => undefined,
+        () => [],
       );
       const serverChainLoad: Array<number> = Array.from({ length: serverChains }, () => 0);
-      for (const { task, weight } of weightedGroups) {
+      for (const entry of weightedGroups) {
         let chain = 0;
         for (let index = 1; index < serverChains; index += 1) {
           if (serverChainLoad[index]! < serverChainLoad[chain]!) chain = index;
         }
-        const previous = serverChainLast[chain];
-        if (previous) serverDependsOn.set(task, [previous]);
-        serverChainLast[chain] = task;
-        serverChainLoad[chain]! += weight;
+        serverChainGroups[chain]!.push(entry);
+        serverChainLoad[chain]! += entry.weight;
+      }
+      for (const chainGroups of serverChainGroups) {
+        const ordered = [
+          ...chainGroups.filter((entry) => entry.priority),
+          ...chainGroups.filter((entry) => !entry.priority),
+        ];
+        for (let index = 1; index < ordered.length; index += 1) {
+          serverDependsOn.set(ordered[index]!.task, [ordered[index - 1]!.task]);
+        }
       }
     }
     for (const { group, task } of activeGroups) {

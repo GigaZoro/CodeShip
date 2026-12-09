@@ -40,6 +40,7 @@ import {
   comparisonBase,
   defaultConcurrency,
   dependencyChangeFiles,
+  directTests,
   docReaderTests,
   extractSlowPassingTests,
   formatErasedTypeOnlyMessage,
@@ -485,6 +486,82 @@ describe("check:changed", { timeout: CHECK_RUN_MS }, () => {
       assert.strictEqual(runs, 1);
       assert.isFalse(result.ok);
     }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "stops remaining test groups at the first real failure when failFast is enabled without a landing turn",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const directory = yield* slotDirectory;
+        const cache = NodePath.join(directory, "cache");
+        const version = NodePath.join(cache, "v18");
+        const requestFile = NodePath.join(directory, "request.json");
+        const summaryFile = NodePath.join(version, "last-summary.json");
+        yield* fs.makeDirectory(version, { recursive: true });
+
+        const request = {
+          files: [
+            "apps/server/a.test.ts",
+            "apps/server/b.test.ts",
+            "apps/server/c.test.ts",
+            "packages/client-runtime/d.test.ts",
+          ],
+          groupSize: 1,
+          uncached: [],
+        };
+        const [first, middle, , independent] = cachedTestTasks(
+          JSON.stringify(request),
+          undefined,
+          "linux",
+        )["test-cache"]!.dependsOn! as Keys;
+        let attempts = 0;
+        const result = yield* runTestGroups(
+          cache,
+          requestFile,
+          request,
+          2,
+          "linux",
+          () =>
+            Effect.gen(function* () {
+              attempts += 1;
+              yield* fs.writeFileString(
+                summaryFile,
+                JSON.stringify({
+                  tasks: [hit(first), failed(middle, 1), failed(independent, 137)],
+                }),
+              );
+              return { ok: false, output: `${middle} failed\n` };
+            }).pipe(Effect.orDie),
+          { failFast: true },
+        );
+        assert.strictEqual(attempts, 1);
+        assert.deepStrictEqual(result, {
+          ok: false,
+          output: `${middle} failed\n\ncheck:changed: a test group failed in fail-fast mode; the remaining groups were not run.\n`,
+        });
+
+        // A sleep-affected group still gets its one retry before failFast stops remaining groups.
+        let sleepRuns = 0;
+        const retried = yield* runTestGroups(
+          cache,
+          requestFile,
+          {
+            files: ["packages/shared/a.test.ts", "packages/shared/b.test.ts"],
+            groupSize: 1,
+            uncached: [],
+          },
+          1,
+          "darwin",
+          () =>
+            Effect.sync(() => {
+              sleepRuns += 1;
+              return { ok: sleepRuns > 1, output: "", slept: sleepRuns === 1 };
+            }),
+          { failFast: true },
+        );
+        assert.deepStrictEqual([sleepRuns, retried.ok], [2, true]);
+      }).pipe(Effect.provide(NodeServices.layer)),
   );
 
   it.effect.each([
@@ -1327,6 +1404,107 @@ describe("check:changed", { timeout: CHECK_RUN_MS }, () => {
               ],
         );
         assert.strictEqual(yield* Deferred.isDone(staticInterrupted), landing);
+      }),
+  );
+
+  it.effect(
+    "failFast without a landing turn stops remaining slowTest steps on slowTest failure while static checks finish and keeps normal slot priority",
+    () =>
+      Effect.gen(function* () {
+        const otherSlowStarted = yield* Deferred.make<void>();
+        const otherSlowInterrupted = yield* Deferred.make<void>();
+        const queuedSlowStarted = yield* Deferred.make<void>();
+        const staticStarted = yield* Deferred.make<void>();
+        const staticInterrupted = yield* Deferred.make<void>();
+        const releaseStatic = yield* Deferred.make<void>();
+        const fiber = yield* runSteps(
+          [
+            {
+              name: "typecheck @t3tools/web",
+              run: () =>
+                Deferred.succeed(staticStarted, undefined).pipe(
+                  Effect.andThen(Deferred.await(releaseStatic)),
+                  Effect.as({ ok: true, output: "" }),
+                  Effect.onInterrupt(() => Deferred.succeed(staticInterrupted, undefined)),
+                ),
+            },
+            {
+              name: "node --test (2 files)",
+              slowTest: true,
+              run: () =>
+                Deferred.await(otherSlowStarted).pipe(
+                  Effect.andThen(Deferred.await(staticStarted)),
+                  Effect.as({ ok: false, output: "node test failed" }),
+                ),
+            },
+            {
+              name: "test (8 files)",
+              slowTest: true,
+              run: () =>
+                Deferred.succeed(otherSlowStarted, undefined).pipe(
+                  Effect.andThen(Effect.never),
+                  Effect.onInterrupt(() => Deferred.succeed(otherSlowInterrupted, undefined)),
+                ),
+            },
+            {
+              name: "render budget",
+              serial: true,
+              slowTest: true,
+              run: () =>
+                Deferred.succeed(queuedSlowStarted, undefined).pipe(
+                  Effect.as({ ok: true, output: "" }),
+                ),
+            },
+          ],
+          {
+            concurrency: 3,
+            timeoutSeconds: 60,
+            slotDirectory: yield* slotDirectory,
+            landing: false,
+            failFast: true,
+          },
+        ).pipe(Effect.forkChild);
+
+        yield* Deferred.await(otherSlowInterrupted);
+        yield* Deferred.succeed(releaseStatic, undefined);
+        const results = yield* Fiber.join(fiber);
+
+        assert.deepStrictEqual(
+          results.map(({ name, outcome, note }) => [name, outcome, note]),
+          [
+            ["typecheck @t3tools/web", "pass", []],
+            ["node --test (2 files)", "FAIL", []],
+            ["test (8 files)", "STOPPED", ["stopped after node --test (2 files) ended FAIL"]],
+            ["render budget", "STOPPED", ["stopped after node --test (2 files) ended FAIL"]],
+          ],
+        );
+        assert.isFalse(yield* Deferred.isDone(staticInterrupted));
+        assert.isFalse(yield* Deferred.isDone(queuedSlowStarted));
+
+        // Slot priority stays with landing: true; failFast without landing waits behind earlier runs.
+        const priorityDir = yield* slotDirectory;
+        const started: Array<string> = [];
+        const step = (name: string, seconds: number): Step<never> => ({
+          name,
+          run: () =>
+            Effect.gen(function* () {
+              started.push(name);
+              yield* Effect.sleep(`${seconds} seconds`);
+              return { ok: true, output: "" };
+            }),
+        });
+        const baseOptions = { concurrency: 1, timeoutSeconds: 60, slotDirectory: priorityDir };
+        const holder = yield* runSteps([step("holder", 3)], baseOptions).pipe(Effect.forkChild);
+        yield* TestClock.adjust("1 second");
+        const earlier = yield* runSteps([step("earlier", 1)], baseOptions).pipe(Effect.forkChild);
+        yield* TestClock.adjust("1 second");
+        const failFastOnly = yield* runSteps([step("fail-fast", 1)], {
+          ...baseOptions,
+          failFast: true,
+        }).pipe(Effect.forkChild);
+        yield* TestClock.adjust("5 seconds");
+        yield* Effect.all([Fiber.join(holder), Fiber.join(earlier), Fiber.join(failFastOnly)]);
+        assert.deepStrictEqual(started, ["holder", "earlier", "fail-fast"]);
       }),
   );
 
@@ -2191,8 +2369,13 @@ describe("check:changed", { timeout: CHECK_RUN_MS }, () => {
       () => () => Effect.never,
     );
     assert.deepStrictEqual(
-      steps.map(({ name, workers, timeoutSeconds }) => ({ name, workers, timeoutSeconds })),
-      [{ name: "node --test (36 files)", workers: 36, timeoutSeconds: 3600 }],
+      steps.map(({ name, workers, serial, timeoutSeconds }) => ({
+        name,
+        workers,
+        serial,
+        timeoutSeconds,
+      })),
+      [{ name: "node --test (36 files)", workers: 36, serial: true, timeoutSeconds: 3600 }],
     );
   });
 
@@ -2486,14 +2669,19 @@ describe("check:changed", { timeout: CHECK_RUN_MS }, () => {
           Object.defineProperty(process.stdout, "isTTY", { value: isTTY, configurable: true });
           yield* spawnVp(spawner, "linux", ["lint"], "/repo", { STEP: "lint" }, () => {});
         }
-        const withoutMetrics = envs.map((env) =>
+        const withoutControlEnv = envs.map((env) =>
           Object.fromEntries(
             Object.entries(env ?? {}).filter(
-              ([key]) => key.toUpperCase() !== "CHECK_CHANGED_METRICS_FILE",
+              ([key]) =>
+                ![
+                  "CHECK_CHANGED_METRICS_FILE",
+                  "CHECK_CHANGED_FAIL_FAST",
+                  "T3_WINDOWS_CHECK_PART",
+                ].includes(key.toUpperCase()),
             ),
           ),
         );
-        assert.deepStrictEqual(withoutMetrics, [
+        assert.deepStrictEqual(withoutControlEnv, [
           { FORCE_COLOR: "1", STEP: "lint" },
           { NO_COLOR: "1", FORCE_COLOR: undefined, STEP: "lint" },
         ]);
@@ -3090,6 +3278,74 @@ describe("check:changed", { timeout: CHECK_RUN_MS }, () => {
       ]);
       assert.deepStrictEqual(run(["pnpm-lock.yaml"], before, before), []);
     });
+  });
+
+  it("directTests selects edited tests, adjacent tests, non-module relative path readers, and @test-input guards without module-import fan-out", () => {
+    const sources: Record<string, string> = {
+      "AGENTS.md": "# guide\n",
+      "apps/server/src/auth/SessionStore.ts": "export const store = 1;\n",
+      "apps/server/src/auth/SessionStore.test.ts": 'import { store } from "./SessionStore.ts";\n',
+      "apps/server/src/auth/OtherEdited.test.ts": "export const edited = 1;\n",
+      "apps/server/src/environment/ServerEnvironment.ts": "export const env = 1;\n",
+      "apps/server/src/environment/ServerEnvironment.test.ts":
+        'import { env } from "./ServerEnvironment.ts";\n',
+      "apps/server/src/provider/agentContextBudget.json": '{"agentsMdBytes": 1}\n',
+      "apps/server/src/provider/AgentContextBudget.test.ts": [
+        'import { ServerEnvironment } from "../environment/ServerEnvironment.ts";',
+        'import budget from "./agentContextBudget.json" with { type: "json" };',
+        'const p = new URL("../../../../AGENTS.md", import.meta.url);',
+      ].join("\n"),
+      "apps/server/src/mcp/McpHttpServer.test.ts":
+        'import { ServerEnvironment } from "../environment/ServerEnvironment.ts";\n',
+      "apps/server/src/docs/GlobGuard.test.ts":
+        "// @test-input ../../../../docs/*.md\nexport const guard = 1;\n",
+      "docs/guide.md": "# guide\n",
+    };
+    const files = new Set(Object.keys(sources));
+    const read = (file: string) => sources[file] ?? "";
+
+    assert.deepStrictEqual(
+      directTests({
+        changed: [
+          "AGENTS.md",
+          "apps/server/src/auth/SessionStore.ts",
+          "apps/server/src/auth/OtherEdited.test.ts",
+          "apps/server/src/environment/ServerEnvironment.ts",
+          "docs/guide.md",
+        ],
+        files,
+        packages: [],
+        read,
+      }),
+      [
+        "apps/server/src/auth/OtherEdited.test.ts",
+        "apps/server/src/auth/SessionStore.test.ts",
+        "apps/server/src/docs/GlobGuard.test.ts",
+        "apps/server/src/environment/ServerEnvironment.test.ts",
+        "apps/server/src/provider/AgentContextBudget.test.ts",
+      ],
+    );
+
+    // Editing a non-code JSON fixture imported relatively prioritizes its test, while editing only
+    // ServerEnvironment.ts does not mark unrelated module importers (including AgentContextBudget).
+    assert.deepStrictEqual(
+      directTests({
+        changed: ["apps/server/src/provider/agentContextBudget.json"],
+        files,
+        packages: [],
+        read,
+      }),
+      ["apps/server/src/provider/AgentContextBudget.test.ts"],
+    );
+    assert.deepStrictEqual(
+      directTests({
+        changed: ["apps/server/src/environment/ServerEnvironment.ts"],
+        files,
+        packages: [],
+        read,
+      }),
+      ["apps/server/src/environment/ServerEnvironment.test.ts"],
+    );
   });
 
   it.each([
@@ -4516,6 +4772,79 @@ it("reports the failing node:test case in check metrics", () => {
   ]);
 });
 
+it("runs node --test before Vitest, stops remaining slow steps under CHECK_CHANGED_FAIL_FAST=1 while keeping it out of step environments and recording checkMode", () => {
+  using project = launcherFixture();
+  const metricsFile = NodePath.join(project.root, ".git", "fail-fast-metrics.json");
+  project.write(project.source, "export const value = 2;\n");
+  project.write(
+    "packages/example/example.test.ts",
+    `import { expect, it } from "vite-plus/test";
+     it("never sees CHECK_CHANGED_FAIL_FAST", () => {
+       expect(process.env.CHECK_CHANGED_FAIL_FAST).toBeUndefined();
+     });`,
+  );
+  project.write(
+    ".github/scripts/passing.test.cjs",
+    `const { test } = require("node:test");
+     const assert = require("node:assert/strict");
+     test("strips fail-fast env", () => {
+       assert.equal(process.env.CHECK_CHANGED_FAIL_FAST, undefined);
+     });`,
+  );
+
+  // Under --concurrency 1, steps run and log one by one in list order: node --test before Vitest.
+  const passing = project.run("", "", project.source, ["--concurrency", "1"], {
+    CHECK_CHANGED_FAIL_FAST: "1",
+    CHECK_CHANGED_METRICS_FILE: metricsFile,
+    RUN_NODE_TESTS: "1",
+  });
+  expect(passing.status, passing.stdout + passing.stderr).toBe(0);
+  const nodeFinishedAt = passing.stdout.indexOf("> vp node --test (1 files)");
+  const vitestFinishedAt = passing.stdout.indexOf("> vp test (1 files)");
+  expect(nodeFinishedAt).toBeGreaterThanOrEqual(0);
+  expect(vitestFinishedAt).toBeGreaterThan(nodeFinishedAt);
+  expect(project.settings().every((settings) => !("CHECK_CHANGED_FAIL_FAST" in settings))).toBe(
+    true,
+  );
+  expect(JSON.parse(NodeFS.readFileSync(metricsFile, "utf8"))).toEqual({
+    schema: 1,
+    slotWaitMs: 0,
+    failedSteps: [],
+    checkMode: "fail-fast",
+  });
+
+  // With CHECK_CHANGED_FAIL_FAST=1 and no T3_LANDING_TURN, a failing node --test stops the Vitest
+  // step while static checks (format, lint, typecheck) still finish.
+  project.write(
+    ".github/scripts/passing.test.cjs",
+    `const { test } = require("node:test");
+     test("fails early", () => { throw new Error("boom"); });`,
+  );
+  const failedMetrics = NodePath.join(project.root, ".git", "fail-fast-failed-metrics.json");
+  const failed = project.run("", "", project.source, ["--concurrency", "1"], {
+    CHECK_CHANGED_FAIL_FAST: "1",
+    CHECK_CHANGED_METRICS_FILE: failedMetrics,
+    RUN_NODE_TESTS: "1",
+  });
+  expect(failed.status, failed.stdout + failed.stderr).toBe(1);
+  expect(failed.stdout).toContain("pass  lint");
+  expect(failed.stdout).toContain("FAIL  node --test (1 files)");
+  expect(failed.stdout).toContain("STOPPED  test (1 files)");
+  expect(failed.stdout).toContain("stopped after node --test (1 files) ended FAIL");
+  expect(JSON.parse(NodeFS.readFileSync(failedMetrics, "utf8"))).toEqual({
+    schema: 1,
+    slotWaitMs: 0,
+    failedSteps: [
+      {
+        name: "node --test (1 files)",
+        outcome: "FAIL",
+        failedTests: [{ file: ".github/scripts/passing.test.cjs", name: "fails early" }],
+      },
+    ],
+    checkMode: "fail-fast",
+  });
+});
+
 it("fails a run whose files changed while its checks ran", () => {
   using project = launcherFixture();
   project.write(project.source, "export const value = 2;\n");
@@ -5786,6 +6115,7 @@ it("writes CHECK_CHANGED_METRICS_FILE on pass and fail, excludes slot wait from 
       schema: 1,
       slotWaitMs: 0,
       failedSteps: [],
+      checkMode: "full",
     });
 
     // Failing runs still emit metrics, naming the steps that failed for the landing turn's back-off.
@@ -5799,6 +6129,7 @@ it("writes CHECK_CHANGED_METRICS_FILE on pass and fail, excludes slot wait from 
       schema: 1,
       slotWaitMs: 0,
       failedSteps: [{ name: "lint", outcome: "FAIL" }],
+      checkMode: "full",
     });
 
     // When rename fails (destination is an existing directory), warn without failing and remove the *.tmp file.
