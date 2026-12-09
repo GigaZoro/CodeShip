@@ -423,6 +423,51 @@ describe("DesktopRemoteUpdates", () => {
     );
   });
 
+  it.effect("installs a prepared update after a newer release supersedes it", () => {
+    let offline = false;
+    const harness = makeHarness({
+      checkForUpdates: Effect.suspend(() =>
+        offline
+          ? Effect.fail(
+              new ElectronUpdater.ElectronUpdaterCheckForUpdatesError({
+                channel: null,
+                cause: new Error("offline"),
+              }),
+            )
+          : Effect.void,
+      ),
+    });
+
+    return runRemoteUpdatesTest(harness, ({ reports, requests, commits }) =>
+      Effect.gen(function* () {
+        yield* Queue.offer(requests, request("req-superseded"));
+        yield* settle;
+        harness.emit("update-available", { version: "1.2.4" });
+        yield* settle;
+        harness.emit("update-downloaded", { version: "1.2.4" });
+        yield* settle;
+        assert.equal(terminalReports(reports)[0]?.outcome, "ready-to-install");
+
+        harness.emit("update-available", { version: "1.2.5" });
+        yield* settle;
+        offline = true;
+        yield* Queue.offer(commits, {
+          version: 1,
+          type: "commitDesktopUpdate",
+          requestId: "req-superseded",
+        });
+        yield* settle;
+
+        assert.equal(harness.quitAndInstalls(), 1);
+        assert.equal(harness.downloadCount(), 1);
+        assert.deepEqual(
+          terminalReports(reports).map((report) => report.outcome),
+          ["ready-to-install"],
+        );
+      }),
+    );
+  });
+
   it.effect("reports a failed outcome when quitAndInstall fails", () => {
     const harness = makeHarness({
       quitAndInstall: Effect.fail(

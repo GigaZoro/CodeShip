@@ -87,6 +87,7 @@ const layerDesktopUpdates = ({ checkResult }: MenuServices) =>
   Layer.succeed(DesktopUpdates.DesktopUpdates, {
     getState: Effect.die("unexpected getState"),
     isActionActive: Effect.succeed(false),
+    installableVersion: Effect.succeed(null),
     isInstallActive: Effect.succeed(false),
     subscribe: Effect.die("unexpected subscribe"),
     emitState: Effect.void,

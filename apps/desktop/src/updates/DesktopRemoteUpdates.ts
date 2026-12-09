@@ -181,7 +181,7 @@ export const listen: Effect.Effect<
             prepared.value.status === "prepared" &&
             prepared.value.channel === request.channel &&
             prepared.value.targetVersion === request.targetVersion &&
-            state.downloadedVersion === prepared.value.downloadedVersion
+            (yield* updates.installableVersion) === prepared.value.downloadedVersion
           ) {
             yield* publishReport(
               state,
@@ -507,7 +507,7 @@ export const listen: Effect.Effect<
         return;
       }
       yield* Ref.set(activeRequestIdRef, Option.some(commit.requestId));
-      if (current.downloadedVersion !== claim.prepared.downloadedVersion) {
+      if ((yield* updates.installableVersion) !== claim.prepared.downloadedVersion) {
         const reason = "This desktop update is no longer prepared.";
         if (yield* recordPreparedFailure(commit.requestId, reason)) {
           yield* publishReport(current, { outcome: "failed", reason }, commit.requestId);
@@ -517,7 +517,7 @@ export const listen: Effect.Effect<
       const result = yield* updates.installPrepared(claim.prepared.downloadedVersion);
       if (
         !result.accepted &&
-        result.state.downloadedVersion === claim.prepared.downloadedVersion &&
+        (yield* updates.installableVersion) === claim.prepared.downloadedVersion &&
         (yield* updates.isInstallActive)
       ) {
         // Join the existing install; reconnect and target-version checks prove its handoff.

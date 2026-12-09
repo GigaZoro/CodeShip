@@ -206,6 +206,8 @@ export class DesktopUpdates extends Context.Service<
   {
     readonly getState: Effect.Effect<DesktopUpdateState>;
     readonly isActionActive: Effect.Effect<boolean>;
+    /** The downloaded version an install would hand over, including one a newer offer superseded. */
+    readonly installableVersion: Effect.Effect<string | null>;
     readonly isInstallActive: Effect.Effect<boolean>;
     readonly subscribe: Effect.Effect<
       {
@@ -334,7 +336,7 @@ function createBaseUpdateState(
 /**
  * electron-updater keeps a finished download installable when a later check finds a newer
  * release, until it starts fetching another one. The published state offers only the newer
- * release, so the updater remembers the earlier download here.
+ * release, so the updater remembers the earlier download here while that offer stands.
  */
 function nextSupersededDownload(
   previous: DesktopUpdateState,
@@ -342,15 +344,13 @@ function nextSupersededDownload(
   current: Option.Option<string>,
 ): Option.Option<string> {
   if (
+    next.status !== "available" ||
     next.downloadedVersion !== null ||
-    next.status === "downloading" ||
     next.channel !== previous.channel
   ) {
     return Option.none();
   }
-  return previous.downloadedVersion !== null &&
-    next.status === "available" &&
-    next.availableVersion !== previous.downloadedVersion
+  return previous.downloadedVersion !== null && next.availableVersion !== previous.downloadedVersion
     ? Option.some(previous.downloadedVersion)
     : current;
 }
@@ -442,7 +442,6 @@ export const make = Effect.gen(function* () {
   const notAppliedVersionRef = yield* Ref.make(Option.none<string>());
   const downloadedFileRef = yield* Ref.make(Option.none<string>());
   const supersededDownloadRef = yield* Ref.make(Option.none<string>());
-  const lastCheckFailedRef = yield* Ref.make(false);
   // The release a track switch's database check cleared. A build crosses to another track only
   // through such a switch, and never below that release: version order alone cannot tell whether
   // a Stable knows a Nightly's migrations.
@@ -648,27 +647,29 @@ export const make = Effect.gen(function* () {
     );
   });
 
-  const checkForUpdates = Effect.fn("desktop.updates.checkForUpdates")(function* (
+  const runUpdateCheck = Effect.fn("desktop.updates.checkForUpdates")(function* (
     reason: string,
-    actionReservation: "acquire" | "held" = "acquire",
-    allowDowngrade = false,
+    actionReservation: "acquire" | "held",
+    allowDowngrade: boolean,
   ) {
     yield* Effect.annotateCurrentSpan({ reason });
-    if (yield* Ref.get(desktopState.quitting)) return false;
-    if (!(yield* Ref.get(updaterConfiguredRef))) return false;
+    if (yield* Ref.get(desktopState.quitting)) return "skipped" as const;
+    if (!(yield* Ref.get(updaterConfiguredRef))) return "skipped" as const;
 
     const state = yield* Ref.get(updateStateRef);
     // A configured updater is disabled only by a channel the managed policy blocks.
-    if (state.status === "disabled") return false;
+    if (state.status === "disabled") return "skipped" as const;
     if (state.status === "downloading") {
       yield* logUpdaterInfo("skipping update check while update is active", {
         reason,
         status: state.status,
       });
-      return false;
+      return "skipped" as const;
     }
 
-    if (actionReservation === "acquire" && !(yield* tryStartUpdateAction("check"))) return false;
+    if (actionReservation === "acquire" && !(yield* tryStartUpdateAction("check"))) {
+      return "skipped" as const;
+    }
 
     const check = Effect.gen(function* () {
       // An offer stays on screen while re-checking, so finding it again changes nothing.
@@ -678,13 +679,11 @@ export const make = Effect.gen(function* () {
       yield* logUpdaterInfo("checking for updates", { reason });
 
       return yield* runUpdaterCheck(allowDowngrade).pipe(
-        Effect.andThen(Ref.set(lastCheckFailedRef, false)),
-        Effect.as(true),
+        Effect.as("checked" as const),
         Effect.catchTags({
           ElectronUpdaterCheckForUpdatesError: Effect.fn(
             "desktop.updates.handleCheckForUpdatesFailure",
           )(function* (error) {
-            yield* Ref.set(lastCheckFailedRef, true);
             const failedAt = yield* currentIsoTimestamp;
             yield* updateState((current) =>
               reduceDesktopUpdateStateOnCheckFailure(current, error.message, failedAt),
@@ -694,7 +693,7 @@ export const make = Effect.gen(function* () {
               cause: describeUpdateErrorCause(error.cause),
               channel: error.channel,
             });
-            return true;
+            return "failed" as const;
           }),
         }),
       );
@@ -707,6 +706,24 @@ export const make = Effect.gen(function* () {
           Effect.ensuring(finishUpdateAction("check")),
         );
   });
+
+  /** Whether the check ran; a failed check counts, since it updated the state. */
+  const checkForUpdates = (
+    reason: string,
+    actionReservation: "acquire" | "held" = "acquire",
+    allowDowngrade = false,
+  ) =>
+    runUpdateCheck(reason, actionReservation, allowDowngrade).pipe(
+      Effect.map((outcome) => outcome !== "skipped"),
+    );
+
+  /** The download an install would hand to the installer, superseded or not. */
+  const installableVersion = stateMutex.withPermits(1)(
+    Effect.gen(function* () {
+      const state = yield* Ref.get(updateStateRef);
+      return state.downloadedVersion ?? Option.getOrNull(yield* Ref.get(supersededDownloadRef));
+    }),
+  );
 
   // Install refreshes before downloading, and a second check could pick a stale, older release.
   const downloadAvailableUpdate = Effect.fn("desktop.updates.downloadAvailableUpdate")(function* (
@@ -983,25 +1000,30 @@ export const make = Effect.gen(function* () {
   }: DesktopUpdateInstallOptions) =>
     Effect.scoped(
       Effect.gen(function* () {
-        // admitAfterCheck refuses without calling admit when the check it waits for never ends.
-        let refusal = "an update check did not finish in time";
+        let refusal = null as DesktopObservability.DesktopLogAnnotations | null;
         let installTarget = null as string | null;
         const admission = yield* admitAfterCheck(
           Effect.gen(function* () {
             const state = yield* Ref.get(updateStateRef);
             const activeAction = yield* Ref.get(activeUpdateActionRef);
+            const superseded =
+              state.downloadedVersion === null
+                ? Option.getOrNull(yield* Ref.get(supersededDownloadRef))
+                : null;
             const refuse = (reason: string) => {
-              refusal = reason;
+              refusal = {
+                reason,
+                status: state.status,
+                downloadedVersion: state.downloadedVersion ?? superseded,
+                expectedVersion: expectedVersion ?? null,
+                activeAction: Option.getOrNull(activeAction),
+              };
               return "refused" as const;
             };
             if (yield* Ref.get(desktopState.quitting)) return refuse("the app is quitting");
             if (!(yield* Ref.get(updaterConfiguredRef))) {
               return refuse("the updater is not configured");
             }
-            const superseded =
-              state.downloadedVersion === null
-                ? Option.getOrNull(yield* Ref.get(supersededDownloadRef))
-                : null;
             const downloaded = state.downloadedVersion ?? superseded;
             if (downloaded === null) return refuse("no update is downloaded");
             if (expectedVersion !== undefined && downloaded !== expectedVersion) {
@@ -1009,6 +1031,10 @@ export const make = Effect.gen(function* () {
             }
             if (superseded !== null && superseded === state.notAppliedVersion) {
               return refuse("the downloaded update did not apply before");
+            }
+            // A track switch can raise the release floor after the download finished.
+            if (superseded !== null && !(yield* offerable(superseded, state))) {
+              return refuse("the downloaded update is outside the selected track or its floor");
             }
             if (Option.isSome(activeAction)) {
               return activeAction.value === "check"
@@ -1029,7 +1055,10 @@ export const make = Effect.gen(function* () {
           }),
         );
         if (admission === "refused") {
-          yield* logInstallRefusal(refusal, expectedVersion);
+          // admitAfterCheck refuses without calling admit when the check it waits for never ends.
+          yield* refusal === null
+            ? logInstallRefusal("an update check did not finish in time", expectedVersion)
+            : logUpdaterWarning("refused the install", refusal);
           return { accepted: false, completed: false, failed: false };
         }
 
@@ -1141,7 +1170,7 @@ export const make = Effect.gen(function* () {
         version: retainedVersion,
       });
       yield* updateState(reduceDesktopUpdateStateOnDownloadLost);
-      yield* Ref.set(supersededDownloadRef, Option.none());
+      yield* stateMutex.withPermits(1)(Ref.set(supersededDownloadRef, Option.none()));
       const download = yield* downloadAvailableUpdate(true);
       if (!download.accepted) {
         yield* logInstallRefusal("the update could not start downloading again", expectedVersion);
@@ -1160,14 +1189,13 @@ export const make = Effect.gen(function* () {
     } else if (
       // A download can be hours old: a release published since replaces it before restarting.
       retainsExpectedDownload &&
-      (yield* checkForUpdates(
+      // After a failed check the newer offer cannot download either, and starting it would
+      // discard the download that can still install.
+      (yield* runUpdateCheck(
         "install",
         "acquire",
         retained.channel !== desktopUpdateChannelOf(environment.appVersion),
-      )) &&
-      // After a failed check the newer offer cannot download either, and starting it would
-      // discard the download that can still install.
-      !(yield* Ref.get(lastCheckFailedRef)) &&
+      )) === "checked" &&
       (yield* Ref.get(updateStateRef)).status === "available"
     ) {
       const refreshed = yield* Ref.get(updateStateRef);
@@ -1417,6 +1445,7 @@ export const make = Effect.gen(function* () {
   return DesktopUpdates.of({
     getState: Ref.get(updateStateRef),
     isActionActive: activeUpdateAction.pipe(Effect.map(Option.isSome)),
+    installableVersion,
     isInstallActive: activeUpdateAction.pipe(
       Effect.map((action) => Option.isSome(action) && action.value === "install"),
     ),
