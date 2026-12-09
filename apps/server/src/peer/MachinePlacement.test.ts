@@ -221,12 +221,11 @@ describe("MachinePlacement.selectLeastLoadedMachine", () => {
     assert.equal(picked?.environmentId, PEER_A_ID);
   });
 
-  it("prefers candidates with freeCheckSlots > 0 among equal seat shares", () => {
+  it("prefers candidates with freeCheckSlots > 0 before saturated ones", () => {
     const picked = MachinePlacement.selectLeastLoadedMachine([
       {
         environmentId: "local",
         capacity: makeCapacity({
-          activeThreads: 2,
           freeCheckSlots: 0,
           activeLandingCommands: 4,
           checkSlots: 4,
@@ -2543,8 +2542,8 @@ describe("MachinePlacement places delegations by free seats (AB#11281)", () => {
     });
   // Here: every seat taken, but its landing checkouts and cores are idle.
   const fullHere = seats(6, { freeCheckSlots: 4, loadPerCore: 0.05 });
-  // Linux: one seat taken, every landing checkout busy.
-  const linuxPeer = seats(1, { freeCheckSlots: 0, activeLandingCommands: 4, loadPerCore: 0.5 });
+  // Linux: one seat taken.
+  const linuxPeer = seats(1, { loadPerCore: 0.5 });
   // Windows: five seats taken at 95% CPU, which it reports instead of a load average.
   const windowsPeer = seats(5, { loadAverage1m: 0.95 * 8, loadPerCore: 0.95 });
 

@@ -1174,7 +1174,7 @@ export const readLocalCapacity = Effect.fn("MachinePlacement.readLocalCapacity")
   return { ...capacity, ...published };
 });
 
-/** Orders candidates least-loaded first: healthy memory, a free implementation seat, lower seat occupancy, free check slots, lower CPU load, then local/lexicographical tie-break. */
+/** Orders candidates least-loaded first: healthy memory, a free implementation seat, free check slots, lower seat occupancy, lower CPU load, then local/lexicographical tie-break. */
 function comparePlacementCandidates(
   a: MachinePlacementCandidate,
   b: MachinePlacementCandidate,
@@ -1186,14 +1186,13 @@ function comparePlacementCandidates(
   if (aHasFreeSeat !== hasFreeImplementationSeat(b.capacity)) {
     return aHasFreeSeat ? -1 : 1;
   }
-  // Seats are what the work takes; a landing checkout only matters once it lands.
-  const seatDelta = seatOccupancy(a.capacity) - seatOccupancy(b.capacity);
-  if (seatDelta !== 0) return seatDelta;
   const aHasFreeSlot = a.capacity.freeCheckSlots > 0;
   const bHasFreeSlot = b.capacity.freeCheckSlots > 0;
   if (aHasFreeSlot !== bHasFreeSlot) {
     return aHasFreeSlot ? -1 : 1;
   }
+  const seatDelta = seatOccupancy(a.capacity) - seatOccupancy(b.capacity);
+  if (seatDelta !== 0) return seatDelta;
   const loadDelta = a.capacity.loadPerCore - b.capacity.loadPerCore;
   if (loadDelta !== 0) return loadDelta;
   const aIsLocal = a.environmentId === "local";
