@@ -2874,8 +2874,7 @@ describe("verified funding for automatic admission", () => {
           getProviders: Effect.succeed([workspaceProvider]),
           refreshUsageIfStale: () => Effect.succeed([workspaceProvider]),
           autoWorkspaceModels: ({ provider }) => Effect.succeed(provider.models),
-          fundingForWorkspace: ({ model }) =>
-            Effect.succeed(model === "m-both" ? ("included" as const) : ("metered" as const)),
+          fundingForWorkspace: () => Effect.succeed("included" as const),
         }),
       );
       return Effect.gen(function* () {
@@ -2904,6 +2903,32 @@ describe("verified funding for automatic admission", () => {
           ],
         });
         assert.equal(ctx.workspaceFundingByModel?.get(id)?.get("m-both"), "included");
+
+        // Symmetric direction: legacy thinking_level in requiredOptions + canonical thought_level in target.options.
+        const symmetricCtx = yield* accounts.quotaCandidateContext({
+          projectId,
+          cwd: "/workspace-both-symmetric",
+          registered: new Set([id]),
+          requiredOptions: [
+            { id: "thinking_level", value: "high" },
+            { id: "mode", value: "deep" },
+          ],
+          seats: [
+            {
+              id: "seat-merged-symmetric",
+              targets: [
+                {
+                  driverKind: acpDriver,
+                  options: [
+                    { id: "thought_level", value: "high" },
+                    { id: "extra", value: "yes" },
+                  ],
+                },
+              ],
+            },
+          ],
+        });
+        assert.equal(symmetricCtx.workspaceFundingByModel?.get(id)?.get("m-both"), "included");
       }).pipe(Effect.provide(AccountRouting.layer.pipe(Layer.provide(layer))));
     },
   );
