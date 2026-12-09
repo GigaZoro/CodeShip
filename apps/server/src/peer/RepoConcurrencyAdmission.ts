@@ -1012,17 +1012,19 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
           const unit = head === undefined ? undefined : units.get(head);
           return unit !== undefined && countedHere(unit) ? unit : undefined;
         };
-        // A woken child joins its unit behind the children still starting there.
+        // A woken child, or a landing chat woken into its children's unit, joins that unit behind
+        // the members still starting there.
+        const wakeHead = wakeUnitHead ?? wake?.threadId;
         const joinSlots = (
           units: ReadonlyMap<ThreadId, MachinePlacement.CountedUnit>,
           uncounted: MachinePlacement.WakeDelta,
         ): MachinePlacement.WakeDelta => {
-          const unit = wakeUnitHead === undefined ? undefined : units.get(wakeUnitHead);
-          if (wakeUnitHead === undefined || unit === undefined || wakeMember === undefined) {
+          const unit = wakeHead === undefined ? undefined : units.get(wakeHead);
+          if (wakeHead === undefined || unit === undefined || wakeMember === undefined) {
             return uncounted;
           }
           return {
-            seats: seatsAdded(unit.members, pendingSeatsOf(wakeUnitHead), [wakeMember]),
+            seats: seatsAdded(unit.members, pendingSeatsOf(wakeHead), [wakeMember]),
             slots: countedHere(unit) ? 0 : uncounted.slots,
           };
         };
@@ -1034,8 +1036,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
           read.wakeRunning !== undefined &&
           (read.wakeHoldsSlot ||
             (newSlots.slots === 0 &&
-              (newSlots.seats === 0 ||
-                unitHere(unitsByHead, wakeUnitHead ?? wake?.threadId) !== undefined)));
+              (newSlots.seats === 0 || unitHere(unitsByHead, wakeHead) !== undefined)));
         const countedUnits = continues ? read.runningUnitsByHead : unitsByHead;
         // In-flight members take their seats, and slots of units not counted yet, before the
         // projections show them.
@@ -1069,12 +1070,12 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
             : joinSeats === undefined
               ? requested
               : { seats: joinSeats, slots: 0 };
-        // A landing chat woken into its children's unit adds a seat but no slot.
+        // A landing chat woken into its children's unit needs no slot beyond the one they hold.
         const joinsOwnChildren =
           read.wakeRunning !== undefined &&
           wake !== undefined &&
           wakeUnitHead === undefined &&
-          needed.slots === 0 &&
+          newSlots.slots === 0 &&
           unitsByHead.has(wake.threadId);
         const holderEnvironmentId = Option.getOrUndefined(hereEnvironmentId);
         return {

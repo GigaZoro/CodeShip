@@ -2931,6 +2931,66 @@ describe("RepoConcurrencyAdmission landing units", () => {
       }),
     );
 
+    // A landing chat `lander` with no worktree of its own, and children with worktrees: `idle`
+    // keeps unmerged commits, `clean` has landed its work.
+    const idleUnit = () => {
+      const fixture = makeUnitFixture();
+      const lander = fixture.addThread("lander");
+      const childWorktree = (name: string) => {
+        const threadId = fixture.addThread(name, { id: lander, relationship: "subagent" });
+        const thread = fixture.threads.get(threadId)!;
+        fixture.threads.set(threadId, { ...thread, worktreePath: `/worktrees/${name}` });
+        return { threadId, projectId: TARGET_PROJECT_ID, revision: "initial", wakeReason: null };
+      };
+      const worktrees = [childWorktree("idle"), childWorktree("clean")];
+      return { fixture, lander, worktrees, clean: worktrees[1]!.threadId };
+    };
+
+    it.effect("counts a landing chat waking into its idle unit's seat once while it starts", () =>
+      Effect.gen(function* () {
+        const { fixture, lander, worktrees, clean } = idleUnit();
+        // The idle unit takes one of two seats; the landing chat runs in it once woken.
+        const layer = makeAdmissionLayer({ ...fixture, worktrees }).pipe(
+          Layer.provide(gateSettings("enforce", 2)),
+          Layer.provide(layerUnlandedWork(new Set([clean]))),
+        );
+        yield* Effect.gen(function* () {
+          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+          const woken = yield* admission.withReservation(
+            { projectId: TARGET_PROJECT_ID, wakeThreadId: lander },
+            () => admission.check({ projectId: OTHER_PROJECT_ID }),
+          );
+          assert.isTrue(woken.admitted);
+          if (woken.admitted) assert.isTrue(woken.value.allowed);
+        }).pipe(Effect.provide(layer));
+      }),
+    );
+
+    it.effect("wakes a landing chat elsewhere behind a child of its unit still starting", () =>
+      Effect.gen(function* () {
+        const { fixture, lander, worktrees, clean } = idleUnit();
+        const layer = makeAdmissionLayer({ ...fixture, worktrees }).pipe(
+          Layer.provide(gateSettings("enforce", 1)),
+          Layer.provide(layerUnlandedWork(new Set([clean]))),
+        );
+        yield* Effect.gen(function* () {
+          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+          // The woken child runs in the idle unit's one seat, so its landing chat needs another.
+          const child = yield* admission.withReservation(
+            { projectId: TARGET_PROJECT_ID, wakeThreadId: clean },
+            () =>
+              admission.check({
+                projectId: TARGET_PROJECT_ID,
+                wakeThreadId: lander,
+                checkoutPath: "/wt/other-land",
+              }),
+          );
+          assert.isTrue(child.admitted);
+          if (child.admitted) assert.equal(child.value.gateFailure, "machine_full");
+        }).pipe(Effect.provide(layer));
+      }),
+    );
+
     it.effect("starts the children of six waiting parents on a full six-seat machine", () =>
       Effect.gen(function* () {
         const fixture = makeUnitFixture();
