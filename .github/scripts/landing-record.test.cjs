@@ -50,6 +50,21 @@ test("every landing that did not land names the step it failed at, from a fixed 
     record.note({ failedStep: "/home/someone/apps/server", failedGroupHash: "not a hash" }),
   );
   assert.deepEqual([forged.failedStep, forged.failedGroupHash], ["other", undefined]);
+  // A landing host's result line is untrusted: only a hash string reaches the line, and nothing else drops it.
+  for (const failedGroupHash of [
+    ["0123456789ab"],
+    123456789012,
+    { toString: null, valueOf: null },
+  ]) {
+    const remote = await written("check-failed", (record) =>
+      record.note({ failedStep: "lint", failedGroupHash }),
+    );
+    assert.deepEqual([remote.failedStep, remote.failedGroupHash], ["lint", undefined]);
+  }
+  assert.equal(
+    (await written("error", (record) => record.note({ errorPhase: ["push"] }))).failedStep,
+    "other",
+  );
 });
 
 /** Runs `run` on the record and ends the landing with the error it throws. */
@@ -95,6 +110,21 @@ test("an error caught earlier does not name the phase of the error that ends the
     });
   assert.equal((await caughtThenFatal("push")).failedStep, "push");
   assert.equal((await caughtThenFatal(null)).failedStep, "other");
+  // A best-effort phase stopped while the fatal error unwinds does not take its place.
+  const stoppedWhileUnwinding = await failedWith(async (record) => {
+    try {
+      await record.time("rebase", () => {
+        throw new Error("rebase broke");
+      });
+    } finally {
+      await record
+        .time("speculativeCheck", () => {
+          throw new Error("speculative check stopped");
+        })
+        .catch(() => {});
+    }
+  });
+  assert.equal(stoppedWhileUnwinding.failedStep, "rebase");
   // An untimed gate names itself only when no timed phase inside it threw first.
   const gated = (inner) =>
     failedWith(async (record) => {

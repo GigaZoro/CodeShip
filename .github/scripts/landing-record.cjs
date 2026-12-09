@@ -146,14 +146,17 @@ const PHASE_STEPS = Object.freeze({
   remoteLand: "remote",
 });
 
-const stepIn = (steps, key) => (Object.hasOwn(steps, key) ? steps[key] : "other");
+const stepIn = (steps, key) =>
+  typeof key === "string" && Object.hasOwn(steps, key) ? steps[key] : "other";
 
 /** The failed step of a landing that ended with `status`, and the hash of its failing checks. */
 function failureOf(status, fields) {
   const failedStep = failedStepOf(status, fields);
   return {
     ...(failedStep === undefined ? {} : { failedStep }),
-    ...(status === "check-failed" && /^[0-9a-f]{12}$/.test(fields.failedGroupHash ?? "")
+    ...(status === "check-failed" &&
+    typeof fields.failedGroupHash === "string" &&
+    /^[0-9a-f]{12}$/.test(fields.failedGroupHash)
       ? { failedGroupHash: fields.failedGroupHash }
       : {}),
   };
@@ -289,10 +292,10 @@ function startLandingRecord({ now, clock, carried }) {
     if (ms > 0) measure(name, ms);
   };
 
-  // The phase the latest error was first thrown in; a caught one does not name the phase of a later one.
-  let thrown = null;
+  // The phase each error was first thrown in, so an error caught while another unwinds does not rename its phase.
+  const thrown = new Map();
   const attribute = (error, phase) => {
-    if (thrown?.error !== error) thrown = { error, phase };
+    if (!thrown.has(error)) thrown.set(error, phase);
   };
 
   return {
@@ -321,7 +324,7 @@ function startLandingRecord({ now, clock, carried }) {
     attribute,
     /** Takes `error`, which ended the landing, as its failure: its phase if a timed one threw it, else none. */
     failedWith: (error) => {
-      fields.errorPhase = thrown?.error === error ? thrown.phase : null;
+      fields.errorPhase = thrown.get(error) ?? null;
     },
     /** The failed step and failing-check hash `write` records for `status`. */
     failure: (status) => failureOf(status, fields),
