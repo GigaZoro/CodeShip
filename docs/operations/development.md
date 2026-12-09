@@ -297,7 +297,9 @@ if all candidates match the current machine, the lander logs that and lands loca
 Pass `--local` to force local landing when `T3_LANDING_REMOTE_HOST` or `t3.landingRemoteHost` is set (`--local` cannot be combined with `--remote`).
 After running the same local worktree cleanliness checks first, the lander probes every remaining candidate host concurrently over batch-mode SSH,
 checks that its checkout matches this repository's `origin`, and picks the reachable host with the lowest normalized 1-minute load (`load1 / cpus`, preferring known load and preserving list order on ties).
-If no candidate host is reachable or ready (one more probe follows a moment later when the failure looks transient: unreachable or timed out), the landing is refused instead of running here: it exits 1 with `{"status":"remote-refused","remoteFallback":"<reason>"}`, prints how to fix the reason on stderr, and writes one landing record whose `remoteFallback` is `ssh-auth`, `host-key`, `unreachable`, `timeout`, `ssh-missing`, `node-missing`, `checkout-missing`, `origin-mismatch` or `invalid-output`.
+If no candidate host is reachable or ready, the landing is refused instead of running here; an unreachable or timed-out host is probed once more first.
+A refused landing exits 1 with `{"status":"remote-refused","remoteFallback":"<reason>"}` and prints how to fix the reason on stderr.
+It writes one landing record whose `remoteFallback` is `ssh-auth`, `host-key`, `unreachable`, `timeout`, `ssh-missing`, `node-missing`, `checkout-missing`, `origin-mismatch` or `invalid-output`.
 Run `land --local` to land on this machine anyway. `scripts/landing-metrics.ts` reports the share of attempts that ran on the landing host and the refusals by reason.
 Before staging an offloaded landing, the submitting clone lists files it shares with other unmerged local worktrees using its local tracking ref.
 Use the list to coordinate overlapping changes, especially when two branches are fixing the same behavior.
