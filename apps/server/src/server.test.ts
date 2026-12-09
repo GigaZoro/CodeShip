@@ -24,15 +24,33 @@ import { layerHttpServer, layerPlatformServices } from "./server.ts";
 
 // Holds a port on a second loopback address, which Linux routes to loopback like all of
 // 127.0.0.0/8, so a wildcard bind on that port fails with EADDRINUSE while 127.0.0.1 is free.
+const listenOn = (host: string, port: number) =>
+  Effect.callback<NodeNet.Server | null>((resume) => {
+    const server = NodeNet.createServer();
+    server.once("error", () => resume(Effect.succeed(null)));
+    server.listen(port, host, () => resume(Effect.succeed(server)));
+  });
+const closeServer = (server: NodeNet.Server) =>
+  Effect.callback<void>((resume) => void server.close(() => resume(Effect.void)));
+
+// The port the kernel picks on 127.0.0.2 can already be in use on 127.0.0.1 on a busy machine,
+// which would fail the server's own bind for a reason the test is not about.
 const occupyOtherLoopbackPort = Effect.acquireRelease(
-  Effect.callback<NodeNet.Server & { readonly port: number }>((resume) => {
-    const blocker = NodeNet.createServer();
-    blocker.listen(0, "127.0.0.2", () => {
-      const bound = blocker.address() as NodeNet.AddressInfo;
-      resume(Effect.succeed(Object.assign(blocker, { port: bound.port })));
-    });
+  Effect.gen(function* () {
+    for (let attempt = 0; attempt < 20; attempt++) {
+      const blocker = yield* listenOn("127.0.0.2", 0);
+      if (blocker === null) continue;
+      const port = (blocker.address() as NodeNet.AddressInfo).port;
+      const probe = yield* listenOn("127.0.0.1", port);
+      if (probe !== null) {
+        yield* closeServer(probe);
+        return Object.assign(blocker, { port });
+      }
+      yield* closeServer(blocker);
+    }
+    return yield* Effect.die(new Error("No port was free on both 127.0.0.1 and 127.0.0.2."));
   }),
-  (blocker) => Effect.callback<void>((resume) => void blocker.close(() => resume(Effect.void))),
+  closeServer,
 );
 
 // macOS SO_REUSEADDR lets a wildcard bind share a port held on one address; Linux refuses it.
