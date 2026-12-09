@@ -3274,6 +3274,113 @@ describe("RepoConcurrencyAdmission checks the repository the work runs in", () =
     }),
   );
 
+  const unmergedWorktrees = (threadIds: ReadonlyArray<ThreadId>) =>
+    threadIds.map((threadId) => ({
+      threadId,
+      projectId: TARGET_PROJECT_ID,
+      revision: "initial",
+      wakeReason: null,
+    }));
+  const everyWorktreeUnmerged = Layer.succeed(RepoWorktreeCapacity.RepoWorktreeCapacity, {
+    read: () => Effect.succeed("unmerged commits"),
+  });
+
+  it.effect("counts idle holders against a running chat taking a slot under another alias", () =>
+    Effect.gen(function* () {
+      // The runner holds a slot under the fork key only; the landing checkout answers to the
+      // upstream key too, where an idle holder already has the only slot.
+      const holder = thread("alias-idle-holder", { worktreePath: "/wt/upstream-only-held" });
+      const runner = thread("alias-runner-lands-both");
+      const [runnerId] = runner;
+      const decision = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission.use((admission) =>
+        admission.check({
+          projectId: TARGET_PROJECT_ID,
+          wakeThreadId: runnerId,
+          checkoutPath: "/wt/codeship-land",
+          scheduledPurpose: "drain",
+        }),
+      ).pipe(
+        Effect.provide(
+          makeAdmissionLayer({
+            threads: new Map([holder, runner]),
+            activeWorkspaces: turning([runner]),
+            turnCommands: [{ threadId: runnerId, cwd: "/wt/fork-only-run" }],
+            worktrees: unmergedWorktrees([holder[0]]),
+            options: { limit: 1 },
+          }).pipe(Layer.provide(everyWorktreeUnmerged)),
+        ),
+      );
+      assert.isFalse(decision.allowed);
+    }),
+  );
+
+  it.effect("counts a child still joining a unit counted only in another repository", () =>
+    Effect.gen(function* () {
+      // The landing chat is idle here; its only running child works in another repository, so
+      // the unit shares no running slot here with the child still joining it.
+      const lander = thread("elsewhere-lander", { worktreePath: "/wt/codeship-lander" });
+      const [landerId] = lander;
+      const away = thread("elsewhere-running-child", { parent: landerId });
+      const joining = thread("elsewhere-joining-child", {
+        worktreePath: "/wt/codeship-joining",
+        parent: landerId,
+      });
+      const idle = thread("elsewhere-idle", { worktreePath: "/wt/codeship-idle" });
+      const layer = makeAdmissionLayer({
+        threads: new Map([lander, away, joining, idle]),
+        activeWorkspaces: turning([away]),
+        turnCommands: [{ threadId: away[0], cwd: "/wt/other-away" }],
+        worktrees: unmergedWorktrees([landerId, joining[0], idle[0]]),
+        options: { limit: 1 },
+      }).pipe(Layer.provide(everyWorktreeUnmerged));
+      const result = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission.use((admission) =>
+        admission.withReservation({ projectId: TARGET_PROJECT_ID, wakeThreadId: joining[0] }, () =>
+          admission.withReservation(
+            { projectId: TARGET_PROJECT_ID, wakeThreadId: idle[0] },
+            () => Effect.void,
+          ),
+        ),
+      ).pipe(Effect.provide(layer));
+      assert.isTrue(result.admitted);
+      if (result.admitted) assert.isFalse(result.value.admitted);
+    }),
+  );
+
+  it.effect("counts idle holders against a child joining a unit counted under one alias", () =>
+    Effect.gen(function* () {
+      // The landing chat works in a fork-only clone; its child works in a checkout that answers
+      // to the upstream key too, where an idle holder already has the only slot.
+      const holder = thread("alias-unit-idle-holder", { worktreePath: "/wt/upstream-only-held" });
+      const lander = thread("alias-unit-lander");
+      const [landerId] = lander;
+      const child = thread("alias-unit-child", {
+        worktreePath: "/wt/codeship-child",
+        parent: landerId,
+      });
+      const decision = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission.use((admission) =>
+        admission.check({ projectId: TARGET_PROJECT_ID, wakeThreadId: child[0] }),
+      ).pipe(
+        Effect.provide(
+          makeAdmissionLayer({
+            threads: new Map([holder, lander, child]),
+            activeWorkspaces: turning([lander]),
+            turnCommands: [{ threadId: landerId, cwd: "/wt/fork-only-land" }],
+            worktrees: unmergedWorktrees([holder[0]]),
+            options: { limit: 1 },
+          }).pipe(
+            Layer.provide(
+              Layer.succeed(RepoWorktreeCapacity.RepoWorktreeCapacity, {
+                read: ({ threadId }) =>
+                  Effect.succeed(threadId === holder[0] ? "unmerged commits" : null),
+              }),
+            ),
+          ),
+        ),
+      );
+      assert.isFalse(decision.allowed);
+    }),
+  );
+
   it.effect("holds only the seats a wake adds while it starts in shadow mode", () =>
     Effect.gen(function* () {
       const lander = thread("shadow-lander");

@@ -912,7 +912,6 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
         );
         const everyKey = () => true;
         const running = (member: UnitMember) => member.running;
-        const runningInTarget = (member: UnitMember) => member.running && inTarget(member.keys);
         for (const entry of implementationThreads) {
           if (entry === null || entry.threadId === deps.wakeThreadId) continue;
           const { threadId, thread, head, reason, keys } = entry;
@@ -953,37 +952,46 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
         const runningSeats = unitSlots(units, running);
         idleSeats = occupiedImplementationSeats - runningSeats;
         targetSlots = unitSlots(units, (member) => inTarget(member.keys));
-        const runningTargetSlots = unitSlots(units, runningInTarget);
         // Counted after the others, so its slots are the difference it makes to its own unit. It
         // runs once started, so it is a running member too.
         if (woken != null) {
           wakeUnitHead = woken.head ?? undefined;
+          // Each key here is its own count: a unit counted under one alias takes a new slot under
+          // another one its new member answers to.
+          const slotsByKey = (counts: (member: UnitMember) => boolean) =>
+            (targetRepoKeys ?? []).map((key) =>
+              unitSlots(units, (member) => counts(member) && member.keys.includes(key)),
+            );
+          const targetBefore = slotsByKey(everyKey);
+          const runningBefore = slotsByKey(running);
+          const slotsAdded = (
+            counts: (member: UnitMember) => boolean,
+            before: ReadonlyArray<number>,
+          ) =>
+            Math.max(0, ...slotsByKey(counts).map((slots, index) => slots - (before[index] ?? 0)));
           addToUnits(woken, true);
           const seats = unitSlots(units, everyKey) - occupiedImplementationSeats;
           wake = {
             seats,
-            slots:
-              targetRepoKeys === undefined
-                ? seats
-                : unitSlots(units, (member) => inTarget(member.keys)) - targetSlots,
+            slots: targetRepoKeys === undefined ? seats : slotsAdded(everyKey, targetBefore),
           };
           const startedSeats = unitSlots(units, running) - runningSeats;
           wakeRunning = {
             seats: startedSeats,
-            slots:
-              targetRepoKeys === undefined
-                ? startedSeats
-                : unitSlots(units, runningInTarget) - runningTargetSlots,
+            slots: targetRepoKeys === undefined ? startedSeats : slotsAdded(running, runningBefore),
           };
           // An unanswered worktree check keeps a slot counted but does not prove this thread has one.
-          // It holds one only where it is counted already, not in a repository it is woken into,
-          // and not while it leaves a passive intent.
+          // It holds one only where it is counted already under every key, not in a repository or
+          // alias it is woken into, and not while it leaves a passive intent.
           wakeHoldsSlot =
             woken.reason !== null &&
             woken.reason !== RepoWorktreeCapacity.CHECK_PENDING &&
             (!isNonImplementationThread(woken.thread) || landingThreadIds.has(woken.threadId)) &&
             (targetRepoKeys === undefined ||
-              inTarget(yield* repositories.heldKeysOf({ ...woken.thread, id: woken.threadId })));
+              includesAll(
+                yield* repositories.heldKeysOf({ ...woken.thread, id: woken.threadId }),
+                targetRepoKeys,
+              ));
         }
       }
 

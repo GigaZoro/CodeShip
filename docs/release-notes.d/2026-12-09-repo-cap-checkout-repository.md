@@ -19,3 +19,4 @@
 - A running chat taking a slot in a second repository waits behind that repository's idle chats like any other start, instead of skipping them because it already holds a slot elsewhere. The same holds for a passive chat switched to implementation.
 - Subagent runs are looked up through an index, so slot counting stays fast with many runs.
 - A chat at a project's root whose command into another repository is refused because the machine ran short of memory while it waited is told memory is short, instead of being told the repository is full.
+- A chat or child that already counts under one key of a repository, such as a fork without its upstream remote, and starts work in a checkout that also answers to the upstream key now waits behind that key's idle chats, instead of being treated as already holding a slot there.

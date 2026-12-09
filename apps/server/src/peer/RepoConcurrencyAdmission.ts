@@ -940,12 +940,16 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       Effect.provideService(HostProcess.Platform, platform),
       Effect.map((read) => {
         const { capacity, unitsByHead, wakeUnitHead } = read;
+        // Only a unit counted under every key here holds a slot here to share: under a key it
+        // lacks, such as an alias its members do not answer to, joining it takes a new slot.
+        const countedHere = (unit: MachinePlacement.CountedUnit) =>
+          targetKeys.length > 0 && targetKeys.every((key) => unit.keys.has(key));
         const unitHere = (
           units: ReadonlyMap<ThreadId, MachinePlacement.CountedUnit>,
           head?: ThreadId,
         ) => {
           const unit = head === undefined ? undefined : units.get(head);
-          return unit !== undefined && inThisRepository(unit.keys) ? unit : undefined;
+          return unit !== undefined && countedHere(unit) ? unit : undefined;
         };
         // A woken child joins its unit behind the children still starting there.
         const joinSlots = (
@@ -956,7 +960,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
           if (wakeUnitHead === undefined || unit === undefined) return uncounted;
           const joined = unit.children + pendingChildrenOf(wakeUnitHead);
           const added = unitOverflow(joined + 1) - unitOverflow(joined);
-          return { seats: added, slots: inThisRepository(unit.keys) ? added : uncounted.slots };
+          return { seats: added, slots: countedHere(unit) ? added : uncounted.slots };
         };
         const newSlots = joinSlots(unitsByHead, read.wake);
         // A thread that holds a slot here already is in every full count. Were idle holders counted
@@ -970,22 +974,23 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
         let inFlightUnitOverflow = 0;
         let machineUnitOverflow = 0;
         for (const { head, everywhere, here } of pendingUnits) {
-          const counted = countedUnits.get(head)?.children;
-          const overflow = ({ children, headStarting }: ReturnType<typeof pendingOf>) => {
-            // A unit that is not counted (idle, or its landing chat was archived) has no slot to
-            // share, unless its landing chat is starting: that keeps the slot its children gave up.
+          // A unit that is not counted (idle, or its landing chat was archived) has no slot to
+          // share, unless its landing chat is starting: that keeps the slot its children gave up.
+          const overflow = (
+            counted: number | undefined,
+            { children, headStarting }: ReturnType<typeof pendingOf>,
+          ) => {
             if (counted === undefined) return headStarting ? 1 + unitOverflow(children) : children;
             return unitOverflow(counted + children) - unitOverflow(counted);
           };
-          machineUnitOverflow += overflow(everywhere);
-          inFlightUnitOverflow += overflow(here);
+          machineUnitOverflow += overflow(countedUnits.get(head)?.children, everywhere);
+          // Here only a unit counted in this repository has a slot to share.
+          inFlightUnitOverflow += overflow(unitHere(countedUnits, head)?.children, here);
         }
-        // Only a unit already counted under every key here holds a slot its children can share.
-        const unit = unitHead === undefined ? undefined : unitsByHead.get(unitHead);
+        const unit = unitHere(unitsByHead, unitHead);
         const unitHasRoom =
           unitHead !== undefined &&
           unit !== undefined &&
-          targetKeys.every((key) => unit.keys.has(key)) &&
           unit.children + pendingChildrenOf(unitHead) <
             MachinePlacement.LANDING_UNIT_SHARED_CHILDREN;
         const wakeNeeds =

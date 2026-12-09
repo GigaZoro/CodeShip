@@ -15,7 +15,7 @@ const activeRunTasksPlan = Effect.gen(function* () {
       ON thread.thread_id = run.thread_id AND thread.deleted_at IS NULL
     CROSS JOIN orchestration_v2_projection_subagents AS task
       ON task.thread_id = run.thread_id AND task.run_id = run.run_id
-        WHERE run.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+    WHERE run.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
       AND run.status <> 'queued'
       AND task.origin = 'app_owned'
   `;
