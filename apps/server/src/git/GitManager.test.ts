@@ -48,7 +48,7 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { ChildProcessSpawner } from "effect/process";
-import { expect } from "vite-plus/test";
+import { afterEach, beforeEach, expect } from "vite-plus/test";
 
 import * as DateTime from "effect/DateTime";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
@@ -238,6 +238,25 @@ function runGit(
   });
 }
 
+/**
+ * The git processes the running test starts, its fixtures' and the manager's. A start can take 200 ms on
+ * a Mac whose security software checks each one (AB#11344), so a test past this budget would near its
+ * 120 s limit there: split it or give it a smaller fixture.
+ */
+const GIT_STARTS_PER_TEST_BUDGET = 300;
+const gitStarts = { count: 0 };
+
+const layerCountedGitSpawner = Layer.effect(
+  ChildProcessSpawner.ChildProcessSpawner,
+  Effect.map(ChildProcessSpawner.ChildProcessSpawner, (spawner) =>
+    ChildProcessSpawner.make((command) =>
+      Effect.sync(() => {
+        gitStarts.count += 1;
+      }).pipe(Effect.andThen(spawner.spawn(command))),
+    ),
+  ),
+).pipe(Layer.provide(WorkerProcessSpawner.layerCommands));
+
 /** A committed repository and an empty bare remote, built once and copied into each test. */
 class GitFixtureTemplates extends Context.Service<
   GitFixtureTemplates,
@@ -260,6 +279,12 @@ const layerGitFixtureTemplates = Layer.effect(
     yield* runGit(repo, ["commit", "-m", "Initial commit"]);
     const bareRemote = yield* makeTempDir("t3code-git-remote-template-");
     yield* runGit(bareRemote, ["init", "--bare", "--template="]);
+    // Each push into a copy would otherwise start `git gc --auto` there once it has received.
+    const bareConfig = NodePath.join(bareRemote, "config");
+    yield* fs.writeFileString(
+      bareConfig,
+      `${yield* fs.readFileString(bareConfig)}[receive]\n\tautogc = false\n`,
+    );
     yield* fs.makeDirectory(NodePath.join(bareRemote, "hooks"), { recursive: true });
     return { repo, bareRemote };
   }),
@@ -730,10 +755,11 @@ function makeManager(input?: {
               );
           });
         }),
-      ).pipe(Layer.provide(WorkerProcessSpawner.layer))
-    : WorkerProcessSpawner.layer;
-  // On Windows `GitVcsDriver.layer` brings its own worker spawner; build from `make` so git starts through
-  // the spawner above, which records and gates its commands.
+      ).pipe(Layer.provide(layerCountedGitSpawner))
+    : layerCountedGitSpawner;
+  // Build from `make`, not `GitVcsDriver.layer`, so git starts through the spawner above, which records and
+  // gates its commands. It is the server's own (`layerCommands`): the general worker spawner would start
+  // each git through a process-group holder shell on macOS and Linux, two program starts for each.
   const gitVcsDriver = Layer.effect(
     GitVcsDriver.GitVcsDriver,
     input?.gitConfigReads
@@ -822,13 +848,26 @@ const layerEmptyStores = Layer.merge(ProjectionStore.layer, ProjectStore.layer).
 );
 
 const layerGitManagerTest = layerGitFixtureTemplates.pipe(
-  Layer.provideMerge(GitVcsDriver.layer),
+  Layer.provideMerge(
+    Layer.effect(GitVcsDriver.GitVcsDriver, GitVcsDriver.make).pipe(
+      Layer.provide(CheckoutCloner.layer),
+      Layer.provide(layerCountedGitSpawner),
+    ),
+  ),
   Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-git-manager-test-" })),
   Layer.provideMerge(VcsProcess.layer),
   Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
 );
 
 it.layer(layerGitManagerTest)("GitManager", (it) => {
+  beforeEach(() => {
+    gitStarts.count = 0;
+  });
+  afterEach(() => {
+    expect(gitStarts.count, "git processes started by this test").toBeLessThanOrEqual(
+      GIT_STARTS_PER_TEST_BUDGET,
+    );
+  });
   it.effect(
     "publishes local Git changes during a held PR lookup without caching its old branch",
     () =>
@@ -5852,186 +5891,178 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
     );
   });
 
-  it.effect("createPullRequest pushes the branch before opening its PR", () =>
-    Effect.gen(function* () {
+  describe("createPullRequest pushes the branch before opening its PR", () => {
+    /** A feature branch with one commit; published, it tracks its pushed copy on origin. */
+    const featureRepo = Effect.fn(function* (options: { readonly published: boolean }) {
       const repoDir = yield* makeTempDir("t3code-git-manager-");
       yield* initRepo(repoDir);
       const remoteDir = yield* createBareRemote();
       yield* runGit(repoDir, ["remote", "add", "origin", remoteDir]);
       yield* runGit(repoDir, ["push", "-u", "origin", "main"]);
       yield* runGit(repoDir, ["checkout", "-b", "feature/unpushed"]);
-      NodeFS.writeFileSync(NodePath.join(repoDir, "first.txt"), "first\n");
-      yield* runGit(repoDir, ["add", "first.txt"]);
-      yield* runGit(repoDir, ["commit", "-m", "First commit"]);
+      const commit = Effect.fn(function* (file: string, message: string) {
+        NodeFS.writeFileSync(NodePath.join(repoDir, file), `${file}\n`);
+        yield* runGit(repoDir, ["add", file]);
+        yield* runGit(repoDir, ["commit", "-m", message]);
+      });
+      yield* commit("first.txt", "First commit");
+      if (options.published) {
+        yield* runGit(repoDir, ["push", "-u", "origin", "feature/unpushed"]);
+      }
       const remoteHead = (branch: string) =>
         runGit(repoDir, ["ls-remote", "origin", `refs/heads/${branch}`]).pipe(
           Effect.map((result) => result.stdout.split("\t")[0]),
         );
       const localHead = () =>
         runGit(repoDir, ["rev-parse", "HEAD"]).pipe(Effect.map((result) => result.stdout.trim()));
-
-      // A branch without an upstream is published first.
-      const unpublished = yield* makeManager({ providerScenario: { prListSequence: [[], []] } });
-      yield* unpublished.manager.createPullRequest({
-        cwd: repoDir,
-        projectId: ProjectId.make("project-1"),
-        title: "Feature",
-        body: "Body",
-      });
-      expect(yield* remoteHead("feature/unpushed")).toBe(yield* localHead());
-      expect(created(unpublished.providerCalls)).toMatchObject([
-        { headSelector: "feature/unpushed" },
-      ]);
-
-      // Commits made after publishing are pushed too.
-      NodeFS.writeFileSync(NodePath.join(repoDir, "late.txt"), "late\n");
-      yield* runGit(repoDir, ["add", "late.txt"]);
-      yield* runGit(repoDir, ["commit", "-m", "Late commit"]);
-      const ahead = yield* makeManager({ providerScenario: { prListSequence: [[], []] } });
-      yield* ahead.manager.createPullRequest({
-        cwd: repoDir,
-        projectId: ProjectId.make("project-1"),
-        title: "Feature",
-        body: "Body",
-      });
-      expect(yield* remoteHead("feature/unpushed")).toBe(yield* localHead());
-      expect(created(ahead.providerCalls)).toHaveLength(1);
-
-      // A rejected push fails with git's reason and opens nothing; it never forces.
-      const otherDir = yield* makeTempDir("t3code-git-manager-other-");
-      yield* runGit(otherDir, ["clone", "--branch", "feature/unpushed", remoteDir, "."]);
-      yield* runGit(otherDir, ["config", "user.email", "other@example.com"]);
-      yield* runGit(otherDir, ["config", "user.name", "Other"]);
-      NodeFS.writeFileSync(NodePath.join(otherDir, "theirs.txt"), "theirs\n");
-      yield* runGit(otherDir, ["add", "theirs.txt"]);
-      yield* runGit(otherDir, ["commit", "-m", "Their commit"]);
-      yield* runGit(otherDir, ["push"]);
-      const theirHead = yield* remoteHead("feature/unpushed");
-      NodeFS.writeFileSync(NodePath.join(repoDir, "mine.txt"), "mine\n");
-      yield* runGit(repoDir, ["add", "mine.txt"]);
-      yield* runGit(repoDir, ["commit", "-m", "My commit"]);
-      const rejected = yield* makeManager({ providerScenario: { prListSequence: [[], []] } });
-      const error = yield* Effect.flip(
-        rejected.manager.createPullRequest({
+      const create = (
+        manager: GitManager.GitManager["Service"],
+        options: { readonly draft?: boolean } = {},
+      ) =>
+        manager.createPullRequest({
           cwd: repoDir,
           projectId: ProjectId.make("project-1"),
           title: "Feature",
           body: "Body",
-        }),
-      );
-      expect(error.message).toContain("Could not push feature/unpushed");
-      expect(error.message).toContain("Pull or rebase, then push again");
-      expect(yield* remoteHead("feature/unpushed")).toBe(theirHead);
-      expect(created(rejected.providerCalls)).toEqual([]);
-      yield* runGit(repoDir, ["fetch", "origin"]);
-      yield* runGit(repoDir, ["reset", "--hard", "origin/feature/unpushed"]);
+          ...options,
+        });
+      return { repoDir, remoteDir, commit, remoteHead, localHead, create };
+    });
 
-      // A publish whose upstream cannot be recorded says so instead of claiming nothing was pushed.
-      yield* runGit(repoDir, ["checkout", "-b", "feature/locked"]);
-      const lockPath = NodePath.join(repoDir, ".git", "config.lock");
-      NodeFS.writeFileSync(lockPath, "");
-      const locked = yield* makeManager({ providerScenario: { prListSequence: [[], []] } });
-      // The upstream write retries on the real clock before giving up.
-      const lockedError = yield* Effect.flip(
-        TestClock.withLive(
-          locked.manager.createPullRequest({
-            cwd: repoDir,
-            projectId: ProjectId.make("project-1"),
-            title: "Feature",
-            body: "Body",
-          }),
-        ),
-      );
-      NodeFS.rmSync(lockPath);
-      expect(lockedError.message).toContain("could not record it as the branch's upstream");
-      expect(yield* remoteHead("feature/locked")).toBe(yield* localHead());
-      expect(created(locked.providerCalls)).toEqual([]);
-      yield* runGit(repoDir, ["checkout", "feature/unpushed"]);
+    const open = {
+      number: 7,
+      title: "Feature",
+      url: "https://github.com/pingdotgg/codething-mvp/pull/7",
+      baseRefName: "main",
+      headRefName: "feature/unpushed",
+    };
 
-      const open = {
-        number: 7,
-        title: "Feature",
-        url: "https://github.com/pingdotgg/codething-mvp/pull/7",
-        baseRefName: "main",
-        headRefName: "feature/unpushed",
-      };
-      // Pushing into an open PR returns it, and status no longer reports the pushed commit.
-      NodeFS.writeFileSync(NodePath.join(repoDir, "into-open.txt"), "into open\n");
-      yield* runGit(repoDir, ["add", "into-open.txt"]);
-      yield* runGit(repoDir, ["commit", "-m", "Into open PR"]);
-      const existing = yield* makeManager({
-        providerScenario: { prListSequence: [[open], [open], [open], [open]] },
-      });
-      expect((yield* existing.manager.status({ cwd: repoDir })).aheadCount).toBe(1);
-      const found = yield* existing.manager.createPullRequest({
-        cwd: repoDir,
-        projectId: ProjectId.make("project-1"),
-        title: "Feature",
-        body: "Body",
-      });
-      expect(found).toMatchObject({ status: "opened_existing", number: 7 });
-      expect((yield* existing.manager.status({ cwd: repoDir })).aheadCount).toBe(0);
+    it.effect("publishes a branch without an upstream first", () =>
+      Effect.gen(function* () {
+        const repo = yield* featureRepo({ published: false });
+        const unpublished = yield* makeManager({ providerScenario: { prListSequence: [[], []] } });
+        yield* repo.create(unpublished.manager);
+        expect(yield* repo.remoteHead("feature/unpushed")).toBe(yield* repo.localHead());
+        expect(created(unpublished.providerCalls)).toMatchObject([
+          { headSelector: "feature/unpushed" },
+        ]);
+      }),
+    );
 
-      // A retry after a failed draft finds the open PR and still drafts it.
-      const actions: Array<PullRequestActionInput> = [];
-      const retried = yield* makeManager({
-        providerScenario: { prListSequence: [[open]] },
-        pullRequests: {
-          summary: () => Effect.succeed({ isDraft: false } as never),
-          runAction: (action) => Effect.sync(() => void actions.push(action)),
-        },
-      });
-      yield* retried.manager.createPullRequest({
-        cwd: repoDir,
-        projectId: ProjectId.make("project-1"),
-        title: "Feature",
-        body: "Body",
-        draft: true,
-      });
-      expect(actions).toMatchObject([
-        { repository: "pingdotgg/codething-mvp", number: 7, action: "draft" },
-      ]);
+    it.effect("pushes commits made after publishing too", () =>
+      Effect.gen(function* () {
+        const repo = yield* featureRepo({ published: true });
+        yield* repo.commit("late.txt", "Late commit");
+        const ahead = yield* makeManager({ providerScenario: { prListSequence: [[], []] } });
+        yield* repo.create(ahead.manager);
+        expect(yield* repo.remoteHead("feature/unpushed")).toBe(yield* repo.localHead());
+        expect(created(ahead.providerCalls)).toHaveLength(1);
+      }),
+    );
 
-      // A draft of a PR the host does not list yet fails, so a retry drafts it.
-      const unlisted = yield* makeManager({
-        providerScenario: { prListSequence: [[], []], createsDraftChangeRequests: false },
-      });
-      const notListed = yield* Effect.flip(
-        unlisted.manager.createPullRequest({
-          cwd: repoDir,
-          projectId: ProjectId.make("project-1"),
-          title: "Feature",
-          body: "Body",
-          draft: true,
-        }),
-      );
-      expect(notListed.message).toContain("does not list it yet");
-      expect(created(unlisted.providerCalls)).toHaveLength(1);
+    it.effect("fails a rejected push with git's reason and opens nothing; it never forces", () =>
+      Effect.gen(function* () {
+        const repo = yield* featureRepo({ published: true });
+        const otherDir = yield* makeTempDir("t3code-git-manager-other-");
+        yield* runGit(otherDir, ["clone", "--branch", "feature/unpushed", repo.remoteDir, "."]);
+        yield* runGit(otherDir, ["config", "user.email", "other@example.com"]);
+        yield* runGit(otherDir, ["config", "user.name", "Other"]);
+        NodeFS.writeFileSync(NodePath.join(otherDir, "theirs.txt"), "theirs\n");
+        yield* runGit(otherDir, ["add", "theirs.txt"]);
+        yield* runGit(otherDir, ["commit", "-m", "Their commit"]);
+        yield* runGit(otherDir, ["push"]);
+        const theirHead = yield* repo.remoteHead("feature/unpushed");
+        yield* repo.commit("mine.txt", "My commit");
+        const rejected = yield* makeManager({ providerScenario: { prListSequence: [[], []] } });
+        const error = yield* Effect.flip(repo.create(rejected.manager));
+        expect(error.message).toContain("Could not push feature/unpushed");
+        expect(error.message).toContain("Pull or rebase, then push again");
+        expect(yield* repo.remoteHead("feature/unpushed")).toBe(theirHead);
+        expect(created(rejected.providerCalls)).toEqual([]);
+      }),
+    );
 
-      // A new PR asked for as a draft is opened as one, never ready first.
-      const newActions: Array<PullRequestActionInput> = [];
-      const fresh = yield* makeManager({
-        providerScenario: { prListSequence: [[], [open]] },
-        pullRequests: {
-          summary: () => Effect.succeed({ isDraft: false } as never),
-          runAction: (action) => Effect.sync(() => void newActions.push(action)),
-        },
-      });
-      yield* fresh.manager.createPullRequest({
-        cwd: repoDir,
-        projectId: ProjectId.make("project-1"),
-        title: "Feature",
-        body: "Body",
-        draft: true,
-      });
-      expect(
-        fresh.providerCalls.flatMap((call) =>
-          call.operation === "createChangeRequest" ? [call.draft] : [],
-        ),
-      ).toEqual([true]);
-      expect(newActions).toEqual([]);
-    }),
-  );
+    it.effect("says so when a publish cannot record the branch's upstream", () =>
+      Effect.gen(function* () {
+        const repo = yield* featureRepo({ published: false });
+        yield* runGit(repo.repoDir, ["checkout", "-b", "feature/locked"]);
+        const lockPath = NodePath.join(repo.repoDir, ".git", "config.lock");
+        NodeFS.writeFileSync(lockPath, "");
+        const locked = yield* makeManager({ providerScenario: { prListSequence: [[], []] } });
+        // The upstream write retries on the real clock before giving up.
+        const lockedError = yield* Effect.flip(TestClock.withLive(repo.create(locked.manager)));
+        NodeFS.rmSync(lockPath);
+        expect(lockedError.message).toContain("could not record it as the branch's upstream");
+        expect(yield* repo.remoteHead("feature/locked")).toBe(yield* repo.localHead());
+        expect(created(locked.providerCalls)).toEqual([]);
+      }),
+    );
+
+    it.effect("pushing into an open PR returns it, and status no longer reports the commit", () =>
+      Effect.gen(function* () {
+        const repo = yield* featureRepo({ published: true });
+        yield* repo.commit("into-open.txt", "Into open PR");
+        const existing = yield* makeManager({
+          providerScenario: { prListSequence: [[open], [open], [open], [open]] },
+        });
+        expect((yield* existing.manager.status({ cwd: repo.repoDir })).aheadCount).toBe(1);
+        const found = yield* repo.create(existing.manager);
+        expect(found).toMatchObject({ status: "opened_existing", number: 7 });
+        expect((yield* existing.manager.status({ cwd: repo.repoDir })).aheadCount).toBe(0);
+      }),
+    );
+
+    it.effect("a retry after a failed draft finds the open PR and still drafts it", () =>
+      Effect.gen(function* () {
+        const repo = yield* featureRepo({ published: true });
+        const actions: Array<PullRequestActionInput> = [];
+        const retried = yield* makeManager({
+          providerScenario: { prListSequence: [[open]] },
+          pullRequests: {
+            summary: () => Effect.succeed({ isDraft: false } as never),
+            runAction: (action) => Effect.sync(() => void actions.push(action)),
+          },
+        });
+        yield* repo.create(retried.manager, { draft: true });
+        expect(actions).toMatchObject([
+          { repository: "pingdotgg/codething-mvp", number: 7, action: "draft" },
+        ]);
+      }),
+    );
+
+    it.effect("a draft of a PR the host does not list yet fails, so a retry drafts it", () =>
+      Effect.gen(function* () {
+        const repo = yield* featureRepo({ published: true });
+        const unlisted = yield* makeManager({
+          providerScenario: { prListSequence: [[], []], createsDraftChangeRequests: false },
+        });
+        const notListed = yield* Effect.flip(repo.create(unlisted.manager, { draft: true }));
+        expect(notListed.message).toContain("does not list it yet");
+        expect(created(unlisted.providerCalls)).toHaveLength(1);
+      }),
+    );
+
+    it.effect("a new PR asked for as a draft is opened as one, never ready first", () =>
+      Effect.gen(function* () {
+        const repo = yield* featureRepo({ published: true });
+        const newActions: Array<PullRequestActionInput> = [];
+        const fresh = yield* makeManager({
+          providerScenario: { prListSequence: [[], [open]] },
+          pullRequests: {
+            summary: () => Effect.succeed({ isDraft: false } as never),
+            runAction: (action) => Effect.sync(() => void newActions.push(action)),
+          },
+        });
+        yield* repo.create(fresh.manager, { draft: true });
+        expect(
+          fresh.providerCalls.flatMap((call) =>
+            call.operation === "createChangeRequest" ? [call.draft] : [],
+          ),
+        ).toEqual([true]);
+        expect(newActions).toEqual([]);
+      }),
+    );
+  });
 
   it.effect(
     "createPullRequest opens a private PR from the companion and never pushes to origin",
