@@ -21,6 +21,7 @@ import * as TestClock from "effect/testing/TestClock";
 import { expect } from "vite-plus/test";
 
 import * as ServerConfig from "../config.ts";
+import { ClaudeBillingConfigurationError } from "../provider/Drivers/ClaudeHome.ts";
 import { ClaudeSettingsLaunchArgError } from "../provider/Drivers/ClaudeSettingsCascade.ts";
 import { makeProcessProbe, processProbeSource } from "../testUtils/processProbe.ts";
 import {
@@ -378,6 +379,38 @@ it.layer(layerClaudeTextGenerationTest)("ClaudeTextGeneration", (it) => {
           ).pipe(Effect.provideService(ApiCreditBalance.ApiCreditBalance, balance));
         }
       }).pipe(Effect.scoped, Effect.provide(SqlitePersistence.layerMemory)),
+  );
+
+  it.effect("rejects API-credit text generation when cached managed policy cannot be read", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const homePath = yield* fs.makeTempDirectoryScoped({ prefix: "t3-claude-text-policy-" });
+      yield* fs.writeFileString(path.join(homePath, "remote-settings.json"), "{not-json");
+      const balance = yield* ApiCreditBalance.make.pipe(Effect.provide(layerNoSpend()));
+      const instanceId = ProviderInstanceId.make("claudeAgent");
+      yield* balance.configure(instanceId, {
+        linkedPlanInstanceId: instanceId,
+        grantUsd: 100,
+        cycleEnd: "2026-12-31T00:00:00.000Z",
+      });
+      const error = yield* withFakeClaudeEnv(
+        {
+          claudeConfig: { billingKind: "payPerUse", apiKey: "test-only-key", homePath },
+          output: JSON.stringify({ structured_output: { title: "Unreachable" } }),
+        },
+        (service) =>
+          Effect.flip(
+            service.generateThreadTitle({
+              cwd: process.cwd(),
+              message: "Check unreadable policy",
+              modelSelection: { instanceId, model: SYNTHETIC_CLAUDE_STANDARD_MODEL },
+            }),
+          ),
+      ).pipe(Effect.provideService(ApiCreditBalance.ApiCreditBalance, balance));
+      expect(error.cause).toBeInstanceOf(ClaudeBillingConfigurationError);
+      expect(error.detail).toBe("Claude's cached organization settings could not be read.");
+    }).pipe(Effect.scoped, Effect.provide(SqlitePersistence.layerMemory)),
   );
 
   it.effect(

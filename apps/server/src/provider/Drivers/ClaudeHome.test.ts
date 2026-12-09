@@ -92,6 +92,7 @@ it.layer(NodeServices.layer)("ClaudeHome", (it) => {
         { useApiCredits: true, unreadablePolicy: "policy unreadable" },
       ).pipe(Effect.flip);
       expect(unreadablePolicyError._tag).toBe("ClaudeBillingConfigurationError");
+      expect(unreadablePolicyError.message).toBe("policy unreadable");
       yield* validateClaudeBillingSettings(
         { billingKind: "plan", apiKey: "stored" },
         [],

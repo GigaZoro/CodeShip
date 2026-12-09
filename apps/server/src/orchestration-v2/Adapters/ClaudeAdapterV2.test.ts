@@ -5748,7 +5748,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     ),
   );
 
-  it.effect("launches a restricted review without reading any settings", () =>
+  it.effect("launches a restricted review reading only managed policy settings", () =>
     Effect.gen(function* () {
       const review = yield* makeReviewHarness(Effect.succeed(reviewInspection));
       vi.mocked(ClaudeSdk.resolveSettings).mockClear();
@@ -5756,8 +5756,9 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       yield* review.harness.runtime.startTurn(review.turnInput);
 
       assert.lengthOf(review.attested, 1);
-      // The host checkout's settings, the server's and the account's never reach the review.
-      assert.lengthOf(vi.mocked(ClaudeSdk.resolveSettings).mock.calls, 0);
+      // Only managed policy is read (settingSources: []): host, user and project settings never reach the review.
+      assert.lengthOf(vi.mocked(ClaudeSdk.resolveSettings).mock.calls, 1);
+      assert.deepEqual(vi.mocked(ClaudeSdk.resolveSettings).mock.calls[0]?.[0]?.settingSources, []);
       assert.deepEqual(review.harness.getOpenedOptions()?.env, {});
     }).pipe(
       Effect.provide(
@@ -6374,9 +6375,68 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                 )
                 .pipe(Effect.flip);
               assert.equal(error._tag, "ProviderAdapterTurnStartError");
-              assert.instanceOf(
-                error._tag === "ProviderAdapterTurnStartError" ? error.cause : undefined,
-                ClaudeBillingConfigurationError,
+              const cause =
+                error._tag === "ProviderAdapterTurnStartError" ? error.cause : undefined;
+              assert.instanceOf(cause, ClaudeBillingConfigurationError);
+              if ("corruptRemoteSettings" in row && row.corruptRemoteSettings) {
+                assert.equal(
+                  cause.message,
+                  "Claude's cached organization settings could not be read.",
+                );
+              }
+              assert.isUndefined(harness.getOpenedOptions());
+            }),
+          );
+        }).pipe(
+          Effect.provideService(ApiCreditBalance.ApiCreditBalance, fixtures.balanceService),
+          Effect.provide(layers),
+        );
+      },
+    );
+
+    it.effect(
+      "rejects an ordinary API-credit turn before opening when managed policy cannot be read",
+      () => {
+        const events: Array<unknown> = [];
+        const fixtures = consolidatedCreditFixtures(events);
+        return Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse("2026-12-08T12:00:00.000Z"));
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const fileSystem = yield* FileSystem.FileSystem;
+              const path = yield* Path.Path;
+              const homePath = yield* fileSystem.makeTempDirectoryScoped({
+                prefix: "t3-claude-ordinary-policy-",
+              });
+              yield* fileSystem.writeFileString(
+                path.join(homePath, "remote-settings.json"),
+                "{not-json",
+              );
+              const harness = yield* makeWakeHarnessWithOptions({
+                settings: { ...fixtures.settings, homePath },
+                environment: fixtures.environment,
+                getProviderSnapshot: fixtures.getProviderSnapshot,
+              });
+              const error = yield* harness.runtime
+                .startTurn(
+                  makeClaudeTestTurnInput({
+                    threadId: harness.threadId,
+                    providerThread: harness.providerThread,
+                    now: yield* DateTime.now,
+                    attemptId: RunAttemptId.make("ordinary-unreadable-policy"),
+                    text: "Use API credits with unreadable policy",
+                    attachments: [],
+                    nativeThreadHasTurns: false,
+                  }),
+                )
+                .pipe(Effect.flip);
+              assert.equal(error._tag, "ProviderAdapterTurnStartError");
+              const cause =
+                error._tag === "ProviderAdapterTurnStartError" ? error.cause : undefined;
+              assert.instanceOf(cause, ClaudeBillingConfigurationError);
+              assert.equal(
+                cause.message,
+                "Claude's cached organization settings could not be read.",
               );
               assert.isUndefined(harness.getOpenedOptions());
             }),

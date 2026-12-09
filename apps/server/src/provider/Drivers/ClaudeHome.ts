@@ -73,10 +73,13 @@ export const resolveClaudeHomePath = Effect.fn("resolveClaudeHomePath")(function
 
 export class ClaudeBillingConfigurationError extends Schema.TaggedError<ClaudeBillingConfigurationError>()(
   "ClaudeBillingConfigurationError",
-  {},
+  { detail: Schema.optionalKey(Schema.String) },
 ) {
   override get message(): string {
-    return "Configure this account's Billing and required API key settings, and remove conflicting authentication overrides from Claude settings.";
+    return (
+      this.detail ??
+      "Configure this account's Billing and required API key settings, and remove conflicting authentication overrides from Claude settings."
+    );
   }
 }
 
@@ -108,7 +111,6 @@ export const validateClaudeBillingSettings = Effect.fn("validateClaudeBillingSet
   const apiKey = usesApiKey ? settingsSecretLiteral(config.apiKey) : "";
   if (
     alternateBackend ||
-    (usesApiKey && options?.unreadablePolicy !== undefined) ||
     (environment.ANTHROPIC_BASE_URL &&
       environment.ANTHROPIC_BASE_URL.replace(/\/$/, "") !== "https://api.anthropic.com") ||
     (usesApiKey && !apiKey.trim()) ||
@@ -118,6 +120,8 @@ export const validateClaudeBillingSettings = Effect.fn("validateClaudeBillingSet
     (usesApiKey && environment.CLAUDE_CODE_OAUTH_TOKEN)
   )
     return yield* new ClaudeBillingConfigurationError({});
+  if (usesApiKey && options?.unreadablePolicy !== undefined)
+    return yield* new ClaudeBillingConfigurationError({ detail: options.unreadablePolicy });
 });
 
 export const makeClaudeEnvironment = Effect.fn("makeClaudeEnvironment")(function* (
