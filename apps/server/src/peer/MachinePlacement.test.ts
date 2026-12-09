@@ -2687,7 +2687,6 @@ describe("MachinePlacement places delegations by free seats (AB#11281)", () => {
     readonly pushesTo?: string;
     readonly pushes: Array<string>;
     readonly pushFails?: boolean;
-    readonly probes?: Array<string>;
   }): MachinePlacement.ResolveAutomaticPlacementInput["git"] => {
     let pushed = false;
     return {

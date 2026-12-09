@@ -1456,8 +1456,9 @@ const readPublishableBranch = Effect.fn("MachinePlacement.readPublishableBranch"
 ) {
   const { pushCurrentBranch, resolvePushTarget } = git;
   if (pushCurrentBranch === undefined || resolvePushTarget === undefined) return undefined;
-  const readLines = (operation: string, args: ReadonlyArray<string>) =>
-    git.execute({ operation, cwd, args: [...args], allowNonZeroExit: true }).pipe(
+  // symbolic-ref and @{upstream} exit non-zero for a detached HEAD or no upstream, which read as none.
+  const readLines = (operation: string, args: ReadonlyArray<string>, allowNonZeroExit = false) =>
+    git.execute({ operation, cwd, args: [...args], allowNonZeroExit }).pipe(
       Effect.map((result) =>
         result.stdout
           .split("\n")
@@ -1466,12 +1467,11 @@ const readPublishableBranch = Effect.fn("MachinePlacement.readPublishableBranch"
       ),
     );
   const readable = Effect.gen(function* () {
-    const [branch] = yield* readLines("MachinePlacement.readParentBranch", [
-      "symbolic-ref",
-      "--quiet",
-      "--short",
-      "HEAD",
-    ]);
+    const [branch] = yield* readLines(
+      "MachinePlacement.readParentBranch",
+      ["symbolic-ref", "--quiet", "--short", "HEAD"],
+      true,
+    );
     if (branch === undefined) return undefined;
     const defaultBranches = yield* readLines("MachinePlacement.readDefaultBranches", [
       "for-each-ref",
@@ -1479,12 +1479,11 @@ const readPublishableBranch = Effect.fn("MachinePlacement.readPublishableBranch"
       "refs/remotes",
     ]);
     if (isDefaultBranchName(branch, defaultBranches)) return undefined;
-    const upstream = yield* readLines("MachinePlacement.readParentUpstream", [
-      "rev-parse",
-      "--abbrev-ref",
-      "--symbolic-full-name",
-      "@{upstream}",
-    ]);
+    const upstream = yield* readLines(
+      "MachinePlacement.readParentUpstream",
+      ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"],
+      true,
+    );
     const target = yield* resolvePushTarget(cwd, { branch, hasUpstream: upstream.length > 0 });
     if (target === null || isDefaultBranchName(target.branchName, defaultBranches)) {
       return undefined;

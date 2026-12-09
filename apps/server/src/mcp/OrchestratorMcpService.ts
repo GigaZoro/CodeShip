@@ -5579,7 +5579,8 @@ const make = Effect.gen(function* () {
             ),
             inheritedAutoAccount: parent.thread.modelSelection.quotaAwareAuto === true,
             // Its landing chat's unit shares one slot, which it can share only on that chat's machine.
-            joinsParentUnit: MachinePlacement.isLiveImplementationThread(parent.thread),
+            joinsParentUnit:
+              needsRepoSlot && MachinePlacement.isLiveImplementationThread(parent.thread),
             input,
             runtimeMode:
               input.runtimeMode === undefined || input.runtimeMode === "inherit"
