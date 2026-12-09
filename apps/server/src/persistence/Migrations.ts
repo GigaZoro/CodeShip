@@ -215,6 +215,7 @@ import CodeShipMigration0074 from "./CodeShipMigrations/074_MonitoringFixChats.t
 import CodeShipMigration0075 from "./CodeShipMigrations/075_MonitoringThreadsCreatedAtIndex.ts";
 import CodeShipMigration0076 from "./CodeShipMigrations/076_ResetFalseApiCreditEntrypointExhaustion.ts";
 import CodeShipMigration0077 from "./CodeShipMigrations/077_SubagentRunIndex.ts";
+import CodeShipMigration0078 from "./CodeShipMigrations/078_WorktreeOwnership.ts";
 
 const migrationEntries = [
   [1, "OrchestrationEvents", Migration0001],
@@ -417,6 +418,7 @@ const codeShipMigrationEntries = [
   [75, "MonitoringThreadsCreatedAtIndex", CodeShipMigration0075],
   [76, "ResetFalseApiCreditEntrypointExhaustion", CodeShipMigration0076],
   [77, "SubagentRunIndex", CodeShipMigration0077],
+  [78, "WorktreeOwnership", CodeShipMigration0078],
 ] as const;
 
 export const codeShipMigrationManifest = codeShipMigrationEntries.map(
