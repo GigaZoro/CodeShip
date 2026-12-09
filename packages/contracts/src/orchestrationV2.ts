@@ -1024,6 +1024,8 @@ export const ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE = "workspace_pr
 export const ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE = "prompt_not_sent";
 /** The provider refused the turn because the account's login no longer works; signing in again clears it. */
 export const AUTHENTICATION_FAILED_FAILURE_CODE = "authentication_failed";
+/** Renewing the account's OAuth connection failed transiently before work started; fails over with a short cooldown without signing the account out. */
+export const AUTH_REFRESH_FAILED_FAILURE_CODE = "auth_refresh_failed";
 
 /** What a run returned as data: a value the server accepted against the run's `outputSchema`. */
 export const OrchestrationV2RunOutput = Schema.Struct({

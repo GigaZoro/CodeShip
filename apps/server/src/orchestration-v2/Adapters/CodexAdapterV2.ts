@@ -7,6 +7,7 @@ import {
 import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
+  AUTH_REFRESH_FAILED_FAILURE_CODE,
   AUTHENTICATION_FAILED_FAILURE_CODE,
   isDelegatedAppThread,
   isOrchestrationV2WorkActive,
@@ -68,7 +69,11 @@ import {
 import type { ManagedServerProvider } from "@t3tools/provider-core/server/snapshot";
 import type { CodexEffectiveRuntime } from "../../provider/CodexManagedRuntime.ts";
 import { classifyCodexManagedError } from "../../provider/CodexManagedErrors.ts";
-import { isChatGptTokenRevoked, isCodexLoginRejected } from "../../provider/CodexLoginRejected.ts";
+import {
+  isChatGptRefreshFailed,
+  isChatGptTokenRevoked,
+  isCodexLoginRejected,
+} from "../../provider/CodexLoginRejected.ts";
 import {
   buildCodexInitializeParams,
   CODEX_KNOWN_REASONING_EFFORTS,
@@ -2714,6 +2719,19 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
       }
       if (failure.code === AUTHENTICATION_FAILED_FAILURE_CODE || isChatGptTokenRevoked(nested))
         return yield* signedOut;
+      if (isChatGptRefreshFailed(nested)) {
+        return yield* new ProviderAdapter.ProviderAdapterOpenSessionError({
+          driver: CODEX_PROVIDER,
+          providerSessionId,
+          cause,
+          failure: makeProviderFailure({
+            class: "provider_error",
+            code: AUTH_REFRESH_FAILED_FAILURE_CODE,
+            message: nested.detail,
+            retryable: true,
+          }),
+        });
+      }
       nested = record && "cause" in record ? record.cause : undefined;
     }
     if (yield* readSignedOut) return yield* signedOut;

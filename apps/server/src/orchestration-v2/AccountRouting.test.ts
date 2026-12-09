@@ -27,11 +27,18 @@ import { assert, describe, it } from "@effect/vitest";
 import { MessageId, NodeId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { DEFAULT_MODEL } from "@t3tools/contracts/model";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
-import type { OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
+import {
+  AUTH_REFRESH_FAILED_FAILURE_CODE,
+  type OrchestrationV2Run,
+} from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ProviderMcpServer } from "@t3tools/contracts/providerMcp";
 import type { ServerProvider } from "@t3tools/contracts/server";
-import { METER_REFUSAL_MIN_HOLD_MS, meterReadingShowsRoom } from "@t3tools/shared/usageLimits";
+import {
+  AUTH_REFRESH_FAILURE_COOLDOWN_MS,
+  METER_REFUSAL_MIN_HOLD_MS,
+  meterReadingShowsRoom,
+} from "@t3tools/shared/usageLimits";
 import {
   DEFAULT_SERVER_SETTINGS,
   type CodexCreditSpending,
@@ -5215,6 +5222,151 @@ describe("MCP sign-ins in the layer", () => {
         }).pipe(Effect.provide(fullLayer));
 
         assert.deepEqual(result, [second, third]);
+      }),
+  );
+
+  it("cools down an account briefly after an OAuth refresh failure and fails scheduled launches over without signing it out", () => {
+    const codexDriver = ProviderDriverKind.make("codex");
+    const codexMain = ProviderInstanceId.make("codex");
+    const codexBackup = ProviderInstanceId.make("codex_backup");
+    const codexAccount = (instanceId: ProviderInstanceId): ServerProvider => ({
+      ...provider(instanceId),
+      instanceId,
+      driver: codexDriver,
+      auth: { status: "authenticated", subscriptionSharing: true },
+      models: [
+        {
+          slug: "gpt-5.4",
+          name: "GPT-5.4",
+          aliases: [],
+          isCustom: false,
+          capabilities: null,
+        },
+      ],
+    });
+    const claudeFallback = provider(primary);
+    const routingSettings = {
+      ...settings([codexMain, codexBackup, primary]),
+      providerInstances: {
+        [codexMain]: { driver: codexDriver, enabled: true },
+        [codexBackup]: { driver: codexDriver, enabled: true },
+        [primary]: { driver: claude, enabled: true },
+      },
+      providerInstanceFailoverOrder: [codexMain, codexBackup, primary],
+    };
+    const refreshRefusal = new Map([
+      [
+        codexMain,
+        [
+          {
+            resetAt: null,
+            refusedAt: DateTime.formatIso(DateTime.makeUnsafe(nowMs - 60_000)),
+            authRefreshFailure: true as const,
+          },
+        ],
+      ],
+    ]);
+    const selection: ModelSelection = { instanceId: codexMain, model: "gpt-5.4" };
+    const fallback: ModelSelection = { instanceId: primary, model: "claude-opus-5-5" };
+
+    // With another same-provider account available, consecutive scheduled launches skip codexMain.
+    const sameProviderRoute = failoverLimitedLaunch({
+      settings: routingSettings,
+      providers: [codexAccount(codexMain), codexAccount(codexBackup), claudeFallback],
+      recordedLimits: refreshRefusal,
+      mcpSignInsNeeded: new Map(),
+      nowMs,
+      projectId,
+      selection,
+      scheduled: true,
+      fallbackModelSelections: [fallback],
+    });
+    assert.equal(sameProviderRoute.selection.instanceId, codexBackup);
+
+    // With no same-provider alternate available, launches move to cross-provider fallbackModelSelections.
+    const crossProviderRoute = failoverLimitedLaunch({
+      settings: routingSettings,
+      providers: [codexAccount(codexMain), claudeFallback],
+      recordedLimits: refreshRefusal,
+      mcpSignInsNeeded: new Map(),
+      nowMs,
+      projectId,
+      selection,
+      scheduled: true,
+      fallbackModelSelections: [fallback],
+    });
+    assert.equal(crossProviderRoute.selection.instanceId, primary);
+    assert.equal(crossProviderRoute.selection.model, "claude-opus-5-5");
+
+    // Once the short 5-minute cooldown expires, codexMain resumes taking launches without re-auth.
+    const afterCooldownRoute = failoverLimitedLaunch({
+      settings: routingSettings,
+      providers: [codexAccount(codexMain), codexAccount(codexBackup), claudeFallback],
+      recordedLimits: refreshRefusal,
+      mcpSignInsNeeded: new Map(),
+      nowMs: nowMs - 60_000 + AUTH_REFRESH_FAILURE_COOLDOWN_MS + 1,
+      projectId,
+      selection,
+      scheduled: true,
+      fallbackModelSelections: [fallback],
+    });
+    assert.equal(afterCooldownRoute.selection.instanceId, codexMain);
+    assert.isNull(afterCooldownRoute.failover);
+  });
+
+  it.effect(
+    "applies short SQLite backoff for auth_refresh_failed refusals without surfacing a usage-limit hold",
+    () =>
+      Effect.gen(function* () {
+        const dbLayer = ProjectionStore.layer.pipe(
+          Layer.provideMerge(SqlitePersistence.layerMemory),
+        );
+        const routingLayer = AccountRouting.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              dbLayer,
+              ServerSettings.layerTest(settings([primary, second])),
+              Layer.mock(ProviderMcp.ProviderMcp)({
+                discover: () => Effect.succeedSome([]),
+                listLoaded: () => Effect.succeedSome([]),
+              }),
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed([provider(primary), provider(second)]),
+              }),
+            ),
+          ),
+        );
+        const fullLayer = Layer.mergeAll(dbLayer, routingLayer);
+        const result = yield* Effect.gen(function* () {
+          const store = yield* ProjectionStore.ProjectionStoreV2;
+          const routing = yield* AccountRouting.AccountRouting;
+          const refusedAt = yield* DateTime.now;
+          yield* store.recordUsageLimitRefusal({
+            providerInstanceId: primary,
+            refusedAt,
+            resetAt: DateTime.formatIso(
+              DateTime.add(refusedAt, { milliseconds: AUTH_REFRESH_FAILURE_COOLDOWN_MS }),
+            ),
+            code: AUTH_REFRESH_FAILED_FAILURE_CODE,
+          });
+          const duringCooldown = (yield* routing.accountsWithRoom({
+            driver: claude,
+            projectId,
+            model: "claude-opus-5-5",
+          })).map((candidate) => candidate.instanceId);
+          const holds = yield* routing.holds;
+          yield* TestClock.adjust(AUTH_REFRESH_FAILURE_COOLDOWN_MS + 1000);
+          const afterCooldown = (yield* routing.accountsWithRoom({
+            driver: claude,
+            projectId,
+            model: "claude-opus-5-5",
+          })).map((candidate) => candidate.instanceId);
+          return { duringCooldown, holds, afterCooldown };
+        }).pipe(Effect.provide(fullLayer));
+
+        assert.deepEqual(result.duringCooldown, [second]);
+        assert.deepEqual(result.holds, []);
+        assert.deepEqual(result.afterCooldown, [primary, second]);
       }),
   );
 });

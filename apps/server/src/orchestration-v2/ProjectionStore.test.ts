@@ -24,6 +24,7 @@ import {
 import { ChatAttachmentId } from "@t3tools/contracts/chatAttachment";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
+  AUTH_REFRESH_FAILED_FAILURE_CODE,
   isListedThreadLineage,
   isLiveSubagentShell,
   ReviewAssignmentHandle,
@@ -56,7 +57,11 @@ import * as Tracer from "effect/Tracer";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Statement from "effect/sql/Statement";
 import { projectThreadAwarenessV2 } from "@t3tools/shared/agentAwareness";
-import { usageHoldMs, usageScopeCoversModel } from "@t3tools/shared/usageLimits";
+import {
+  AUTH_REFRESH_FAILURE_COOLDOWN_MS,
+  usageHoldMs,
+  usageScopeCoversModel,
+} from "@t3tools/shared/usageLimits";
 import { MCP_APP_OUTPUT_KEY } from "@t3tools/shared/mcpApp";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
@@ -10684,6 +10689,150 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
   );
 
   it.effect(
+    "lists zero-work auth_refresh_failed scheduled runs with task fallbacks and short cooldown limits",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const sql = yield* SqlClient.SqlClient;
+        const threadId = yield* addRolledBackRecoveryCandidate("auth-refresh");
+        const previous = (yield* store.getThreadProjection(threadId)).runs[0]!;
+        const now = yield* DateTime.now;
+        const refreshInstanceId = ProviderInstanceId.make("codex_auth_refresh_test");
+        const taskId = ScheduledTaskId.make("scheduled:auth-refresh");
+        const fallback: ModelSelection = {
+          instanceId: ProviderInstanceId.make("claudeAgent"),
+          model: "claude-opus-4-1",
+        };
+        const columns = yield* sql<{ readonly name: string }>`PRAGMA table_info(scheduled_tasks)`;
+        if (!columns.some((column) => column.name === "fallback_model_selections_json")) {
+          yield* sql`ALTER TABLE scheduled_tasks ADD COLUMN fallback_model_selections_json TEXT`;
+        }
+        yield* sql`
+          INSERT INTO scheduled_tasks (
+            task_id, title, prompt, enabled, schedule_json, project_id, thread_id,
+            workspace_strategy_json, model_selection_json, fallback_model_selections_json,
+            runtime_mode, interaction_mode, created_by, creation_source,
+            created_at, updated_at, next_run_at, last_run_at, last_run_status, last_run_error, run_count
+          ) VALUES (
+            ${taskId}, 'Check', 'Run check', 1, '{"type":"interval","everyMinutes":30}',
+            ${ProjectId.make("project:test")}, NULL, '{"type":"project_root"}',
+            ${JSON.stringify({ instanceId: refreshInstanceId, model: "gpt-5.4" })},
+            ${JSON.stringify([fallback])},
+            'full-access', 'default', 'user', 'web',
+            ${DateTime.formatIso(now)}, ${DateTime.formatIso(now)}, NULL, NULL, 'idle', NULL, 0
+          )
+        `;
+        const failedRunId = RunId.make("run:auth-refresh:failed");
+        const rootNodeId = NodeId.make("node:auth-refresh:failed");
+        const messageId = MessageId.make("message:auth-refresh:failed");
+        yield* store.apply({
+          id: EventId.make("event:auth-refresh:message"),
+          type: "message.updated",
+          threadId,
+          occurredAt: now,
+          payload: {
+            id: messageId,
+            threadId,
+            runId: failedRunId,
+            nodeId: rootNodeId,
+            createdBy: "user",
+            creationSource: "server",
+            scheduledTaskId: taskId,
+            role: "user",
+            text: "Run check",
+            attachments: [],
+            streaming: false,
+            createdAt: now,
+            updatedAt: now,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make("event:auth-refresh:run"),
+          type: "run.created",
+          threadId,
+          runId: failedRunId,
+          nodeId: rootNodeId,
+          driver,
+          providerInstanceId: refreshInstanceId,
+          occurredAt: now,
+          payload: {
+            ...previous,
+            id: failedRunId,
+            providerInstanceId: refreshInstanceId,
+            ordinal: previous.ordinal + 1,
+            rootNodeId,
+            userMessageId: messageId,
+            status: "failed",
+            completedAt: DateTime.add(now, { seconds: 1 }),
+          },
+        });
+        yield* store.apply({
+          id: EventId.make("event:auth-refresh:error"),
+          type: "turn-item.updated",
+          threadId,
+          runId: failedRunId,
+          nodeId: rootNodeId,
+          driver,
+          occurredAt: now,
+          payload: {
+            id: TurnItemId.make("item:auth-refresh:error"),
+            threadId,
+            runId: failedRunId,
+            nodeId: rootNodeId,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 1,
+            status: "failed",
+            title: "Provider session failed to open",
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "error",
+            failure: {
+              class: "provider_error",
+              message: "Could not renew the ChatGPT connection. Retry, or sign in again.",
+              code: AUTH_REFRESH_FAILED_FAILURE_CODE,
+              retryable: true,
+            },
+          },
+        });
+
+        const candidate = (yield* store.getSignedOutCandidates({
+          now: DateTime.add(now, { seconds: 2 }),
+          maxAgeMs: 60_000,
+        })).find((row) => row.id === threadId);
+        assert.equal(candidate?.latestRunId, failedRunId);
+        assert.equal(candidate?.failureCode, AUTH_REFRESH_FAILED_FAILURE_CODE);
+        assert.isTrue(candidate?.scheduled);
+        assert.deepEqual(candidate?.fallbackModelSelections, [fallback]);
+        assert.equal(candidate?.message.scheduledTaskId, taskId);
+        assert.isFalse(candidate?.workDone);
+
+        const duringCooldown = yield* store.getUsageLimitedProviderInstances(
+          DateTime.add(now, { seconds: 30 }),
+          () => false,
+        );
+        assert.isTrue(
+          duringCooldown.get(refreshInstanceId)?.some((entry) => entry.authRefreshFailure === true),
+        );
+
+        const afterCooldown = yield* store.getUsageLimitedProviderInstances(
+          DateTime.add(now, { milliseconds: AUTH_REFRESH_FAILURE_COOLDOWN_MS + 1000 }),
+          () => false,
+        );
+        assert.isFalse(
+          afterCooldown
+            .get(refreshInstanceId)
+            ?.some((entry) => entry.authRefreshFailure === true) ?? false,
+        );
+        yield* sql`DELETE FROM orchestration_v2_projection_turn_items WHERE thread_id = ${threadId}`;
+        yield* sql`DELETE FROM scheduled_tasks WHERE task_id = ${taskId}`;
+      }),
+  );
+
+  it.effect(
     "leaves latestRunWorkDone false for Antigravity/Claude refusal notices and zero-progress restarted held attempts",
     () =>
       Effect.gen(function* () {
@@ -15560,7 +15709,10 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           },
         ] as const;
 
-        yield* sql`ALTER TABLE scheduled_tasks ADD COLUMN fallback_model_selections_json TEXT`;
+        const columns = yield* sql<{ readonly name: string }>`PRAGMA table_info(scheduled_tasks)`;
+        if (!columns.some((column) => column.name === "fallback_model_selections_json")) {
+          yield* sql`ALTER TABLE scheduled_tasks ADD COLUMN fallback_model_selections_json TEXT`;
+        }
         yield* sql`
           INSERT INTO scheduled_tasks (
             task_id, title, prompt, enabled, schedule_json, project_id, workspace_strategy_json,

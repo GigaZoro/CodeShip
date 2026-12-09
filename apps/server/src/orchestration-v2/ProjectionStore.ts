@@ -25,6 +25,7 @@ import {
 import { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   applyOrchestrationV2ThreadVisit,
+  AUTH_REFRESH_FAILED_FAILURE_CODE,
   AUTHENTICATION_FAILED_FAILURE_CODE,
   countOlderSettledFolders,
   IDLE_COMPACTION_TEXT,
@@ -132,7 +133,10 @@ import * as SqlClient from "effect/sql/SqlClient";
 import type * as Statement from "effect/sql/Statement";
 
 import { MCP_APP_OUTPUT_KEY } from "@t3tools/shared/mcpApp";
-import { CHATGPT_APP_CAP_CODE } from "@t3tools/shared/usageLimits";
+import {
+  AUTH_REFRESH_FAILURE_COOLDOWN_MS,
+  CHATGPT_APP_CAP_CODE,
+} from "@t3tools/shared/usageLimits";
 import { normalizeProjectPathForComparison } from "@t3tools/shared/path";
 import { threadHtmlRenderAttachmentIds } from "../attachmentStore.ts";
 import { DELEGATED_TASK_MESSAGE_CONDITION } from "./delegatedTaskMessage.ts";
@@ -237,7 +241,16 @@ export type ProjectionSignedOutCandidate = Pick<
   readonly latestRunUserMessageId: MessageId;
   /** The run did work, so the agent saw the message. */
   readonly workDone: boolean;
-  readonly message: Pick<OrchestrationV2ConversationMessage, "text" | "context" | "attachments">;
+  /** Failure code of the root error that stopped the run (defaults to authentication_failed). */
+  readonly failureCode?: string | null;
+  /** Scheduled-task fallbacks configured for the run's scheduled task, if any. */
+  readonly fallbackModelSelections?: ReadonlyArray<ModelSelection>;
+  /** Whether the stopped run belonged to a scheduled task. */
+  readonly scheduled?: boolean;
+  readonly message: Pick<
+    OrchestrationV2ConversationMessage,
+    "text" | "context" | "attachments" | "scheduledTaskId"
+  >;
 };
 
 export type ProjectionRecoveryKind =
@@ -1387,6 +1400,8 @@ export interface RecordedUsageLimit {
   readonly appCap?: true;
   /** The refusal happened while spending included Claude API credits, not the subscription plan. */
   readonly apiCredit?: true;
+  /** OAuth token refresh failed transiently during session open; cools the account down briefly without signing it out. */
+  readonly authRefreshFailure?: true;
   /** The model family the refusal limits, such as `opus`; absent when it limits the whole account. */
   readonly modelScope?: string;
 }
@@ -2018,6 +2033,9 @@ const encodeContextTransferPayload = Schema.encodeEffect(
 );
 
 const decodeTaskSchedule = Schema.decodeEffect(Schema.fromJsonString(ScheduledTaskSchedule));
+const decodeFallbackModelSelections = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Array(ModelSelection)),
+);
 const PullRequestThread = OrchestrationV2AppThreadJsonSchema.mapFields(
   ({
     id,
@@ -6353,11 +6371,28 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
     );
 
+    let scheduledTaskFallbackColumnPresent = false;
+    const hasScheduledTaskFallbackColumn = Effect.fn(
+      "ProjectionStore.hasScheduledTaskFallbackColumn",
+    )(function* () {
+      if (scheduledTaskFallbackColumnPresent) return true;
+      const columns = yield* sql<{ readonly name: string }>`PRAGMA table_info(scheduled_tasks)`;
+      if (columns.some((column) => column.name === "fallback_model_selections_json")) {
+        scheduledTaskFallbackColumnPresent = true;
+        return true;
+      }
+      return false;
+    });
+
     const getSignedOutCandidates = Effect.fn("ProjectionStore.getSignedOutCandidates")(
       function* (options: Parameters<ProjectionStoreV2Shape["getSignedOutCandidates"]>[0]) {
         const cutoff = DateTime.formatIso(
           DateTime.subtract(options.now, { milliseconds: options.maxAgeMs }),
         );
+        const recoveryFailureCodes = [
+          AUTHENTICATION_FAILED_FAILURE_CODE,
+          AUTH_REFRESH_FAILED_FAILURE_CODE,
+        ];
         const rows = yield* sql<{
           readonly payload_json: string;
           readonly run_id: string;
@@ -6365,10 +6400,21 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           readonly completed_at: string;
           readonly message_id: string;
           readonly message_payload_json: string;
+          readonly error_code: string | null;
           readonly work_done: number;
         }>`
           SELECT t.payload_json, r.run_id, r.provider_instance_id, r.completed_at,
             message.message_id, message.payload_json AS message_payload_json,
+            (
+              SELECT json_extract(error.payload_json, '$.failure.code')
+              FROM orchestration_v2_projection_turn_items error
+              WHERE error.thread_id = t.thread_id AND error.run_id = r.run_id
+                AND error.type = 'error' AND error.status = 'failed'
+                AND error.node_id IS json_extract(r.payload_json, '$.rootNodeId')
+                AND json_extract(error.payload_json, '$.failure.code') IN ${sql.in(recoveryFailureCodes)}
+              ORDER BY error.updated_at DESC, error.ordinal DESC, error.turn_item_id DESC
+              LIMIT 1
+            ) AS error_code,
             EXISTS (
               SELECT 1 FROM orchestration_v2_projection_turn_items work
               WHERE work.thread_id = t.thread_id AND work.run_id = r.run_id
@@ -6401,7 +6447,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               SELECT failure.thread_id FROM orchestration_v2_projection_turn_items failure
               WHERE failure.type = 'error' AND failure.status = 'failed'
                 AND failure.updated_at > ${cutoff}
-                AND json_extract(failure.payload_json, '$.failure.code') = ${AUTHENTICATION_FAILED_FAILURE_CODE}
+                AND json_extract(failure.payload_json, '$.failure.code') IN ${sql.in(recoveryFailureCodes)}
             )
             AND json_extract(t.payload_json, '$.archivedAt') IS NULL
             AND json_extract(t.payload_json, '$.settledOverride') IS NOT 'settled'
@@ -6410,7 +6456,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               WHERE error.thread_id = t.thread_id AND error.run_id = r.run_id
                 AND error.type = 'error' AND error.status = 'failed'
                 AND error.node_id IS json_extract(r.payload_json, '$.rootNodeId')
-                AND json_extract(error.payload_json, '$.failure.code') = ${AUTHENTICATION_FAILED_FAILURE_CODE}
+                AND json_extract(error.payload_json, '$.failure.code') IN ${sql.in(recoveryFailureCodes)}
             )
             AND NOT EXISTS (
               SELECT 1 FROM orchestration_v2_projection_runtime_requests request
@@ -6418,12 +6464,44 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             )
           ORDER BY t.thread_id
         `;
+        const decoded = yield* Effect.forEach(rows, (row) =>
+          Effect.gen(function* () {
+            const thread = yield* decodeThreadPayload(row.payload_json);
+            const message = yield* decodeMessagePayload(row.message_payload_json);
+            return { row, thread, message };
+          }),
+        );
+        const scheduledTaskIds = [
+          ...new Set(
+            decoded.flatMap(({ message }) =>
+              message.scheduledTaskId === undefined ? [] : [message.scheduledTaskId],
+            ),
+          ),
+        ];
+        const fallbacksByTaskId = new Map<ScheduledTaskId, ReadonlyArray<ModelSelection>>();
+        if (scheduledTaskIds.length > 0 && (yield* hasScheduledTaskFallbackColumn())) {
+          const taskRows = yield* sql<{
+            readonly task_id: string;
+            readonly fallback_model_selections_json: string | null;
+          }>`
+            SELECT task_id, fallback_model_selections_json
+            FROM scheduled_tasks
+            WHERE task_id IN ${sql.in(scheduledTaskIds)}
+              AND fallback_model_selections_json IS NOT NULL
+          `;
+          for (const taskRow of taskRows) {
+            if (taskRow.fallback_model_selections_json === null) continue;
+            const parsed = decodeFallbackModelSelections(taskRow.fallback_model_selections_json);
+            if (Option.isSome(parsed) && parsed.value.length > 0) {
+              fallbacksByTaskId.set(ScheduledTaskId.make(taskRow.task_id), parsed.value);
+            }
+          }
+        }
         const candidates: Array<ProjectionSignedOutCandidate> = [];
-        for (const row of rows) {
-          const thread = yield* decodeThreadPayload(row.payload_json);
-          const { text, context, attachments } = yield* decodeMessagePayload(
-            row.message_payload_json,
-          );
+        for (const { row, thread, message } of decoded) {
+          const { text, context, attachments, scheduledTaskId } = message;
+          const fallbackModelSelections =
+            scheduledTaskId === undefined ? undefined : fallbacksByTaskId.get(scheduledTaskId);
           candidates.push({
             id: thread.id,
             projectId: thread.projectId,
@@ -6440,7 +6518,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             latestRunCompletedAt: DateTime.makeUnsafe(row.completed_at),
             latestRunUserMessageId: MessageId.make(row.message_id),
             workDone: row.work_done === 1,
-            message: { text, attachments, ...(context === undefined ? {} : { context }) },
+            ...(row.error_code === null ? {} : { failureCode: row.error_code }),
+            ...(scheduledTaskId === undefined ? {} : { scheduled: true }),
+            ...(fallbackModelSelections === undefined ? {} : { fallbackModelSelections }),
+            message: {
+              text,
+              attachments,
+              ...(context === undefined ? {} : { context }),
+              ...(scheduledTaskId === undefined ? {} : { scheduledTaskId }),
+            },
           });
         }
         return candidates;
@@ -6590,6 +6676,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         // sign-in changed or its plan reset: a completed run, or an attempt the provider answered
         // with token usage while it still runs. For a model-scoped refusal only work in its scope.
         const nowIso = DateTime.formatIso(now);
+        const authRefreshCutoffIso = DateTime.formatIso(
+          DateTime.subtract(now, { milliseconds: AUTH_REFRESH_FAILURE_COOLDOWN_MS }),
+        );
         const includeSilentRefusals = yield* hasUsageLimitRefusalsTable();
         const silentRefusalsUnion = includeSilentRefusals
           ? sql`
@@ -6601,10 +6690,18 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               silent.code,
               silent.model_scope
             FROM orchestration_v2_usage_limit_refusals silent
-            WHERE COALESCE(
-              julianday(silent.reset_at),
-              julianday(silent.refused_at, '+5 hours')
-            ) > julianday(${nowIso})
+            WHERE (
+              CASE
+                WHEN silent.code = ${AUTH_REFRESH_FAILED_FAILURE_CODE} THEN
+                  COALESCE(julianday(silent.reset_at), julianday(${nowIso}) + 1) > julianday(${nowIso})
+                  AND julianday(silent.refused_at) > julianday(${authRefreshCutoffIso})
+                ELSE
+                  COALESCE(
+                    julianday(silent.reset_at),
+                    julianday(silent.refused_at, '+5 hours')
+                  ) > julianday(${nowIso})
+              END
+            )
               AND (
                 silent.code IS NOT ${MODEL_NOT_SUPPORTED_FAILURE_CODE}
                 OR NULLIF(silent.model_scope, '') IS NOT NULL
@@ -6642,6 +6739,14 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               AND NULLIF(json_extract(refused.payload_json, '$.failure.modelScope'), '') IS NOT NULL
               AND julianday(refused.updated_at, '+5 hours') > julianday(${nowIso})
             UNION ALL
+            -- A transient OAuth token-refresh failure during session open cools the account down
+            -- briefly so consecutive launches fail over without signing the account out.
+            SELECT refresh_failed.thread_id, refresh_failed.run_id, refresh_failed.node_id, ${sql.literal(turnItemPayloadSql("refresh_failed"))} AS payload_json
+            FROM orchestration_v2_projection_turn_items refresh_failed
+            WHERE refresh_failed.type = 'error' AND refresh_failed.status = 'failed'
+              AND json_extract(refresh_failed.payload_json, '$.failure.code') = ${AUTH_REFRESH_FAILED_FAILURE_CODE}
+              AND julianday(refresh_failed.updated_at) > julianday(${authRefreshCutoffIso})
+            UNION ALL
             -- A turn the provider holds until the reset; the first status term matches the
             -- live-item partial index.
             SELECT held.thread_id, held.run_id, held.node_id, ${sql.literal(turnItemPayloadSql("held"))} AS payload_json
@@ -6669,10 +6774,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             ${silentRefusalsUnion}
           ),
           held AS (
-            -- One account-wide row per known or unknown reset. A model-scoped row per scope and
-            -- reset: its latest refusal is the last a later run lifts, so it speaks for the rest.
+            -- One account-wide row per known or unknown reset, keeping short auth-refresh
+            -- cooldowns separate so they never overwrite longer usage-limit holds. A model-scoped
+            -- row per scope and reset: its latest refusal is the last a later run lifts.
             SELECT limited.*, ROW_NUMBER() OVER (
-              PARTITION BY provider_instance_id, model_scope, reset_at IS NULL,
+              PARTITION BY provider_instance_id, model_scope,
+                CASE WHEN code = ${AUTH_REFRESH_FAILED_FAILURE_CODE} THEN 1 ELSE 0 END,
+                reset_at IS NULL,
                 CASE WHEN model_scope IS NULL THEN NULL ELSE reset_at END
               ORDER BY julianday(reset_at) DESC, julianday(refused_at) DESC
             ) AS priority
@@ -6731,6 +6839,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             resetAt: row.reset_at,
             refusedAt: row.refused_at,
             ...(row.code === CHATGPT_APP_CAP_CODE ? { appCap: true as const } : {}),
+            ...(row.code === AUTH_REFRESH_FAILED_FAILURE_CODE
+              ? { authRefreshFailure: true as const }
+              : {}),
             ...(row.code === "api_credit_exhausted" || row.code === "api_credit_rate_limited"
               ? { apiCredit: true as const }
               : {}),

@@ -705,6 +705,11 @@ export const CHATGPT_USAGE_LIMIT_CODE = "subscription_sharing_usage_limit_exceed
  * ChatGPT lifts it. CodeShip records it when a sharing stop arrives with no exhausted window.
  */
 export const CHATGPT_APP_CAP_CODE = "chatgpt_app_cap";
+/**
+ * Short cooldown after an OAuth token-refresh failure during session open (timeout or exchange
+ * error) so consecutive launches fail over instead of repeating the outage without signing out.
+ */
+export const AUTH_REFRESH_FAILURE_COOLDOWN_MS = 5 * 60_000;
 export const isChatGptUsageLimitCode = (code: string | null | undefined) =>
   code === CHATGPT_USAGE_LIMIT_CODE || code === CHATGPT_APP_CAP_CODE;
 /** A ChatGPT Business admin caps plan use in other apps; only the admin can raise it. */

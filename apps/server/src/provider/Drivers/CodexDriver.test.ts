@@ -8,7 +8,10 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodePath from "node:path";
 import { expect, it } from "@effect/vitest";
 import { EnvironmentId, ProviderSessionId, ThreadId } from "@t3tools/contracts/baseSchemas";
-import { AUTHENTICATION_FAILED_FAILURE_CODE } from "@t3tools/contracts/orchestrationV2";
+import {
+  AUTH_REFRESH_FAILED_FAILURE_CODE,
+  AUTHENTICATION_FAILED_FAILURE_CODE,
+} from "@t3tools/contracts/orchestrationV2";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -633,7 +636,8 @@ it.layer(layerTest)("CodexDriver", (it) => {
       | "refused-after-success"
       | "refused-after-failure"
       | "restarted"
-      | "sharing-disabled",
+      | "sharing-disabled"
+      | "refresh-failed",
   ) =>
     Effect.gen(function* () {
       const instanceId = ProviderInstanceId.make(`sharing-${scenario}`);
@@ -669,7 +673,7 @@ it.layer(layerTest)("CodexDriver", (it) => {
           clientId: "oaiapp_test",
           accessToken: "dummy-refused-access",
           refreshToken: "dummy-refresh",
-          expiresAt: Number.MAX_SAFE_INTEGER,
+          expiresAt: scenario === "refresh-failed" ? 0 : Number.MAX_SAFE_INTEGER,
           earliestRefreshAt: null,
           scopes: scenario === "sharing-disabled" ? [] : ["chatgpt.tokens.use.direct"],
           subject: "test-user",
@@ -691,7 +695,8 @@ it.layer(layerTest)("CodexDriver", (it) => {
         );
         // Both startup checks stop before any catalog request, so each refresh below is the only
         // check that reaches ChatGPT. A sign-in without token sharing never gets that far.
-        let startupChecks = scenario === "sharing-disabled" ? 0 : 2;
+        let startupChecks =
+          scenario === "sharing-disabled" || scenario === "refresh-failed" ? 0 : 2;
         const startupChecksStopped = yield* Deferred.make<void>();
         if (startupChecks === 0) yield* Deferred.succeed(startupChecksStopped, undefined);
         const acquire = () =>
@@ -767,6 +772,19 @@ it.layer(layerTest)("CodexDriver", (it) => {
             AUTHENTICATION_FAILED_FAILURE_CODE,
           );
           expect(catalogTokens).toEqual([]);
+          return;
+        }
+        if (scenario === "refresh-failed") {
+          const started = yield* openSession;
+          // A transient OAuth refresh failure triggers pre-work failover without signing out.
+          expect(isOpenSessionError(started)).toBe(true);
+          expect(isOpenSessionError(started) ? started.requiresSignIn : undefined).toBeUndefined();
+          expect(makeProviderFailure({ cause: started }).code).toBe(
+            AUTH_REFRESH_FAILED_FAILURE_CODE,
+          );
+          expect(Option.isSome(yield* store.get)).toBe(true);
+          yield* Deferred.succeed(releaseLimitsRead, undefined);
+          expect((yield* instance.snapshot.refresh).auth.status).toBe("authenticated");
           return;
         }
 
@@ -881,6 +899,12 @@ it.layer(layerTest)("CodexDriver", (it) => {
               }
               if (request.url.endsWith("/oauth/token")) {
                 renewals += 1;
+                if (scenario === "refresh-failed") {
+                  return HttpClientResponse.fromWeb(
+                    request,
+                    new Response("upstream unavailable", { status: 503 }),
+                  );
+                }
                 return HttpClientResponse.fromWeb(
                   request,
                   Response.json({
@@ -918,6 +942,7 @@ it.layer(layerTest)("CodexDriver", (it) => {
     "refused-after-failure",
     "restarted",
     "sharing-disabled",
+    "refresh-failed",
   ] as const)("shows a ChatGPT connection that cannot run as signed out: %s", checkSharingAccount);
 
   // regression: an existing-CLI account with the default path reported "Not found" on a machine

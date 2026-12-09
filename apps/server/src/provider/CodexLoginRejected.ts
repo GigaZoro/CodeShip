@@ -42,9 +42,15 @@ export function isCodexLoginRejected(error: {
 /** The operation of a failure where ChatGPT refused a connection's token and renewing it did not help. */
 export const CHATGPT_TOKEN_REVOKED = "token-revoked";
 export const CHATGPT_TOKEN_REVOKED_DETAIL = "Your ChatGPT connection was revoked. Sign in again.";
+/** The operation of a failure where renewing a ChatGPT OAuth token failed transiently. */
+const CHATGPT_REFRESH_FAILED = "refresh";
 
 const isSetupError = Schema.is(ProviderSetupError);
 
 /** The ChatGPT connection keeps its saved sign-in but cannot run until the user signs in again. */
 export const isChatGptTokenRevoked = (error: unknown): error is ProviderSetupError =>
   isSetupError(error) && error.operation === CHATGPT_TOKEN_REVOKED;
+
+/** Renewing the ChatGPT connection failed transiently without proving the sign-in was revoked. */
+export const isChatGptRefreshFailed = (error: unknown): error is ProviderSetupError =>
+  isSetupError(error) && error.operation === CHATGPT_REFRESH_FAILED;

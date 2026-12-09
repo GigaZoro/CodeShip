@@ -56,6 +56,7 @@ import {
   supportsAccountFailover,
 } from "@t3tools/shared/serverSettings";
 import {
+  AUTH_REFRESH_FAILURE_COOLDOWN_MS,
   codexCreditStanding,
   compareAccountsByHeadroom,
   accountUsageTier,
@@ -183,6 +184,13 @@ function recordedUsageLimitEnd(
   const parsedReset = refusal.resetAt === null ? NaN : Date.parse(refusal.resetAt);
   const validFutureReset =
     Number.isFinite(parsedReset) && (!Number.isFinite(refusedAt) || parsedReset > refusedAt);
+  if (refusal.authRefreshFailure === true) {
+    const reset = validFutureReset ? parsedReset : Infinity;
+    return {
+      end: Math.min(reset, refusedAt + AUTH_REFRESH_FAILURE_COOLDOWN_MS),
+      estimated: true,
+    };
+  }
   if (refusal.appCap === true) {
     const reset = validFutureReset ? parsedReset : Infinity;
     return { end: Math.min(reset, refusedAt + APP_CAP_RETRY_MS), estimated: true };
@@ -313,6 +321,31 @@ function allPooledModelsLimitedDetail(
   return earliest;
 }
 
+/** Active transient OAuth refresh cooldown end for this account, or null when none holds. */
+function authRefreshCooldownDetail(
+  provider: ServerProvider,
+  input: Pick<AccountRoutingContext, "recordedLimits" | "nowMs">,
+): LimitEnd | null {
+  const ends = refusalEnds(
+    provider,
+    (input.recordedLimits.get(provider.instanceId) ?? []).filter(
+      (refusal) => refusal.authRefreshFailure === true,
+    ),
+    input.nowMs,
+    null,
+  );
+  return ends.length === 0 ? null : ends.reduce((last, end) => (end.end > last.end ? end : last));
+}
+
+/** Whether a recent transient OAuth refresh failure is currently cooling this account down. */
+export function hasActiveAuthRefreshCooldown(
+  provider: ServerProvider,
+  recordedLimits: AccountRoutingContext["recordedLimits"],
+  nowMs: number,
+): boolean {
+  return authRefreshCooldownDetail(provider, { recordedLimits, nowMs }) !== null;
+}
+
 /** The last refusal or used-up window holding `model` (omitted: account-wide), or null if none does. */
 function accountLimitDetail(
   provider: ServerProvider,
@@ -320,15 +353,26 @@ function accountLimitDetail(
   model?: string,
   windowEndFor = windowLimitEnd,
 ): LimitEnd | null {
+  const refreshCooldown = authRefreshCooldownDetail(provider, input);
   if (isPayPerUseAccount(provider)) {
-    if (accountUsageTier(provider, input.nowMs, model) !== null) return null;
+    if (accountUsageTier(provider, input.nowMs, model) !== null) return refreshCooldown;
     const cycleEnd = Date.parse(provider.payPerUse?.cycleEnd ?? "");
-    return { end: cycleEnd > input.nowMs ? cycleEnd : Infinity, estimated: false };
+    const payEnd: LimitEnd = {
+      end: cycleEnd > input.nowMs ? cycleEnd : Infinity,
+      estimated: false,
+    };
+    return refreshCooldown !== null && refreshCooldown.end > payEnd.end ? refreshCooldown : payEnd;
   }
-  if (!isSubscriptionAccount(provider)) return null;
+  if (!isSubscriptionAccount(provider)) return refreshCooldown;
   const direct = usageLimitDetail(provider, input, model, windowEndFor);
-  if (direct !== null || model !== undefined) return direct;
-  return allPooledModelsLimitedDetail(provider, input, windowEndFor);
+  const usageDetail =
+    direct !== null || model !== undefined
+      ? direct
+      : allPooledModelsLimitedDetail(provider, input, windowEndFor);
+  if (usageDetail === null) return refreshCooldown;
+  return refreshCooldown !== null && refreshCooldown.end > usageDetail.end
+    ? refreshCooldown
+    : usageDetail;
 }
 
 function usageLimitDetail(
@@ -351,7 +395,9 @@ function usageLimitDetail(
   if (apiCreditAvailable) {
     const apiEnds = refusalEnds(
       provider,
-      allRefusals.filter((refusal) => refusal.apiCredit === true),
+      allRefusals.filter(
+        (refusal) => refusal.apiCredit === true || refusal.authRefreshFailure === true,
+      ),
       input.nowMs,
       canonical,
     );
@@ -495,7 +541,10 @@ function accountUsageHold(
   const windowBlocked = windowLimitEnd(provider, input, null) !== null;
   if (!windowBlocked) {
     const refusals = (input.recordedLimits.get(provider.instanceId) ?? []).filter(
-      (refusal) => refusal.modelScope === undefined && refusal.apiCredit !== true,
+      (refusal) =>
+        refusal.modelScope === undefined &&
+        refusal.apiCredit !== true &&
+        refusal.authRefreshFailure !== true,
     );
     const appCap = refusals.some((refusal) => refusal.appCap === true);
     const last = refusalEnds(provider, refusals, input.nowMs, null).reduce<LimitEnd | null>(
@@ -661,6 +710,7 @@ export function recoveryRoomAt(
     model === canonicalModel(provider, input.stopped.model) &&
     (input.recordedLimits.get(provider.instanceId) ?? []).some(
       (refusal) =>
+        refusal.authRefreshFailure !== true &&
         (!hasUsableApiCredit(provider, input.nowMs) || refusal.apiCredit === true) &&
         refusalHolds(provider, refusal) &&
         (refusal.modelScope === undefined ||
@@ -1799,6 +1849,74 @@ export function startedAutoRoute(
   return { kind: "reroute" };
 }
 
+/**
+ * Resolves the first eligible fallback selection from an ordered fallback list (such as a scheduled
+ * task's `fallbackModelSelections`, plus the workspace's saved `fallbackModelSelection`), excluding
+ * `exceptInstanceId`. Prefers plan usage over prepaid credits and respects account cooldowns and
+ * background-execution rules.
+ */
+export function fallbackModelSelectionTarget(
+  input: AccountRoutingContext &
+    McpSignIns & {
+      readonly projectId: ProjectId;
+      readonly fallbackModelSelections?: ReadonlyArray<ModelSelection>;
+      readonly scheduled?: boolean | undefined;
+      readonly exceptInstanceId: ProviderInstanceId;
+    },
+): ModelSelection | null {
+  const configured: Array<ModelSelection> = [
+    ...(input.fallbackModelSelections ?? []),
+    ...(input.settings.fallbackModelSelection == null
+      ? []
+      : [input.settings.fallbackModelSelection]),
+  ];
+  if (configured.length === 0) return null;
+  const searches = configured.flatMap((selection) => {
+    const driver = resolveFallbackProviderDriver({
+      instanceId: selection.instanceId,
+      providers: input.providers,
+      providerInstances: input.settings.providerInstances,
+    });
+    if (driver === undefined) return [];
+    const accounts = accountsWithRoom({
+      ...input,
+      background: true,
+      driver,
+      model: selection.model,
+      preferEarliestReset: input.scheduled === true,
+    }).filter((account) => account.instanceId !== input.exceptInstanceId);
+    return accounts.length === 0 ? [] : [{ selection, accounts }];
+  });
+  for (const onCredits of [false, true] as const) {
+    for (const { selection, accounts } of searches) {
+      const tier = accounts.filter((account) => account.onCredits === onCredits);
+      const named = tier.find(
+        (candidate) =>
+          candidate.instanceId === selection.instanceId &&
+          pendingSignIns(input, candidate.instanceId).length === 0,
+      );
+      const account = named ?? tier[0];
+      if (account === undefined) continue;
+      const targetProvider = input.providers.find(
+        (candidate) => candidate.instanceId === account.instanceId,
+      );
+      const targetDescriptors = targetProvider?.models.find(
+        (candidate) => candidate.slug === account.model,
+      )?.capabilities?.optionDescriptors;
+      const routedBase = pinnedModelSelection({
+        ...selection,
+        instanceId: account.instanceId,
+        model: account.model,
+      });
+      return withModelSelectionOptions(
+        routedBase,
+        acceptedOptionSelections(targetDescriptors, selection.options),
+      );
+    }
+  }
+  return null;
+}
+
 /** The fallback model selection, when it or another account of its provider can take the launch now. */
 function fallbackLaunch(
   input: AccountRoutingContext & { readonly projectId: ProjectId; readonly background?: boolean },
@@ -2655,7 +2773,9 @@ export const layer = Layer.effect(
           return provider.enabled &&
             provider.driver === CODEX_DRIVER &&
             refusals.length > 0 &&
-            refusals.every((refusal) => refusal.appCap === undefined)
+            refusals.every(
+              (refusal) => refusal.appCap === undefined && refusal.authRefreshFailure === undefined,
+            )
             ? [
                 {
                   instanceId: provider.instanceId,

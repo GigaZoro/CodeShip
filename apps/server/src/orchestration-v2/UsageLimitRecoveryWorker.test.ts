@@ -6,16 +6,19 @@ import {
   ProjectId,
   RunAttemptId,
   RunId,
+  ScheduledTaskId,
   ThreadId,
 } from "@t3tools/contracts/baseSchemas";
 import { ChatAttachmentId } from "@t3tools/contracts/chatAttachment";
-import type {
-  OrchestrationV2DomainEvent,
-  OrchestrationV2ServerCommand,
+import {
+  AUTH_REFRESH_FAILED_FAILURE_CODE,
+  type OrchestrationV2DomainEvent,
+  type OrchestrationV2ServerCommand,
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
+import { AUTH_REFRESH_FAILURE_COOLDOWN_MS } from "@t3tools/shared/usageLimits";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -1588,6 +1591,208 @@ describe("signedOutFailoverCommand", () => {
       [ProviderInstanceId.make("claude_first"), refusal],
     ]);
     assert.isNull(move({ settings: reservedSettings, recordedLimits: limited }));
+  });
+
+  describe("transient OAuth refresh failure failover", () => {
+    const codexDriver = ProviderDriverKind.make("codex");
+    const codexMain = ProviderInstanceId.make("codex");
+    const codexBackup = ProviderInstanceId.make("codex_backup");
+    const claudeFallback = ProviderInstanceId.make("claude_first");
+    const taskId = ScheduledTaskId.make("scheduled:codex-refresh");
+    const codexProvider = (
+      instanceId: ProviderInstanceId,
+      overrides: Partial<ServerProvider> = {},
+    ): ServerProvider => ({
+      ...provider(instanceId),
+      instanceId,
+      driver: codexDriver,
+      auth: { status: "authenticated", subscriptionSharing: true },
+      models: [
+        {
+          slug: "gpt-5.4",
+          name: "GPT-5.4",
+          aliases: [],
+          isCustom: false,
+          capabilities: null,
+        },
+      ],
+      ...overrides,
+    });
+    const refreshSettings = {
+      ...settings,
+      providerInstances: {
+        ...settings.providerInstances,
+        [codexMain]: { driver: codexDriver, enabled: true },
+        [codexBackup]: { driver: codexDriver, enabled: true },
+      },
+      providerInstanceFailoverOrder: [codexMain, codexBackup, claudeFallback],
+    };
+    const refreshThread: ProjectionStore.ProjectionSignedOutCandidate = {
+      ...signedOutThread,
+      providerInstanceId: codexMain,
+      latestRunProviderInstanceId: codexMain,
+      modelSelection: {
+        instanceId: codexMain,
+        model: "gpt-5.4",
+        options: [{ id: "reasoningEffort", value: "high" }],
+      },
+      failureCode: AUTH_REFRESH_FAILED_FAILURE_CODE,
+      scheduled: true,
+      fallbackModelSelections: [
+        {
+          instanceId: claudeFallback,
+          model: "claude-opus-4-1",
+          options: [{ id: "effort", value: "high" }],
+        },
+      ],
+      message: {
+        ...signedOutThread.message,
+        scheduledTaskId: taskId,
+      },
+    };
+
+    it("fails a zero-work refresh failure over to another same-provider account while auth stays authenticated", () => {
+      const command = signedOutFailoverCommand({
+        mcpSignInsNeeded: new Map(),
+        thread: refreshThread,
+        settings: refreshSettings,
+        providers: [codexProvider(codexMain), codexProvider(codexBackup), provider("claude_first")],
+        recordedLimits: new Map([
+          [
+            codexMain,
+            [
+              {
+                resetAt: null,
+                refusedAt: "2026-10-29T11:59:00.000Z",
+                authRefreshFailure: true,
+              },
+            ],
+          ],
+        ]),
+        nowMs: now,
+      });
+      assert.deepEqual(command, {
+        type: "message.dispatch",
+        commandId: CommandId.make(`auth-refresh-failover:1:${thread.id}:${runId}:${codexBackup}`),
+        messageId: MessageId.make(`auth-refresh-failover:1:${thread.id}:${runId}:${codexBackup}`),
+        threadId: thread.id,
+        manualContinuationOfRunId: runId,
+        automaticContinuationOfRunId: runId,
+        modelSelection: {
+          instanceId: codexBackup,
+          model: "gpt-5.4",
+          options: [{ id: "reasoningEffort", value: "high" }],
+        },
+        ...refreshThread.message,
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "server",
+      });
+    });
+
+    it("falls back to cross-provider fallbackModelSelections when no same-provider account is eligible", () => {
+      const command = signedOutFailoverCommand({
+        mcpSignInsNeeded: new Map(),
+        thread: refreshThread,
+        settings: refreshSettings,
+        providers: [codexProvider(codexMain), provider("claude_first")],
+        recordedLimits: new Map([
+          [
+            codexMain,
+            [
+              {
+                resetAt: null,
+                refusedAt: "2026-10-29T11:59:00.000Z",
+                authRefreshFailure: true,
+              },
+            ],
+          ],
+        ]),
+        nowMs: now,
+      });
+      assert.isNotNull(command);
+      assert.equal(command?.modelSelection?.instanceId, claudeFallback);
+      assert.equal(command?.modelSelection?.model, "claude-opus-4-1");
+      assert.equal(command?.scheduledTaskId, taskId);
+      assert.equal(
+        command?.commandId,
+        CommandId.make(`auth-refresh-failover:1:${thread.id}:${runId}:${claudeFallback}`),
+      );
+    });
+
+    it("does not fail over when the run already did work, when failover depth is exhausted, or after cooldown expires", () => {
+      const base = {
+        mcpSignInsNeeded: new Map(),
+        settings: refreshSettings,
+        providers: [codexProvider(codexMain), codexProvider(codexBackup), provider("claude_first")],
+        recordedLimits: new Map(),
+      };
+      assert.isNull(
+        signedOutFailoverCommand({
+          ...base,
+          thread: { ...refreshThread, workDone: true },
+          nowMs: now,
+        }),
+      );
+      assert.isNull(
+        signedOutFailoverCommand({
+          ...base,
+          thread: {
+            ...refreshThread,
+            latestRunUserMessageId: MessageId.make(
+              `auth-refresh-failover:2:${thread.id}:${runId}:${codexBackup}`,
+            ),
+          },
+          nowMs: now,
+        }),
+      );
+      assert.isNull(
+        signedOutFailoverCommand({
+          ...base,
+          thread: {
+            ...refreshThread,
+            latestRunCompletedAt: DateTime.makeUnsafe(now - AUTH_REFRESH_FAILURE_COOLDOWN_MS - 1),
+          },
+          nowMs: now,
+        }),
+      );
+    });
+
+    it("holds signedInResumeCommand off the failing account during the refresh cooldown", () => {
+      const resumeSettings = { ...refreshSettings, autoResumeLimitedThreads: true };
+      const freshProvider = codexProvider(codexMain, { checkedAt: "2026-10-29T11:59:30.000Z" });
+      assert.isNull(
+        signedInResumeCommand({
+          mcpSignInsNeeded: new Map(),
+          thread: refreshThread,
+          settings: resumeSettings,
+          providers: [freshProvider],
+          recordedLimits: new Map([
+            [
+              codexMain,
+              [
+                {
+                  resetAt: null,
+                  refusedAt: "2026-10-29T11:59:00.000Z",
+                  authRefreshFailure: true,
+                },
+              ],
+            ],
+          ]),
+          nowMs: now,
+        }),
+      );
+      assert.isNotNull(
+        signedInResumeCommand({
+          mcpSignInsNeeded: new Map(),
+          thread: refreshThread,
+          settings: resumeSettings,
+          providers: [freshProvider],
+          recordedLimits: new Map(),
+          nowMs: now + AUTH_REFRESH_FAILURE_COOLDOWN_MS,
+        }),
+      );
+    });
   });
 });
 

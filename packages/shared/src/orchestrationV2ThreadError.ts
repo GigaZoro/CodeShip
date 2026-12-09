@@ -1,4 +1,5 @@
 import {
+  AUTH_REFRESH_FAILED_FAILURE_CODE,
   AUTHENTICATION_FAILED_FAILURE_CODE,
   ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
   ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
@@ -101,14 +102,16 @@ export function isProviderOverloadFailure(
 
 /**
  * Whether a failed run's turn can be continued: it hit a usage limit, lost its connection, met an
- * overloaded API, or its account's login was rejected, which signing in again clears.
+ * overloaded API, failed a transient OAuth refresh before work, or its account's login was rejected,
+ * which signing in again clears.
  */
 export function isContinuableFailure(failure: OrchestrationV2ProviderFailure | null): boolean {
   return (
     (failure?.class === "usage_limit" ||
       failure?.class === "transport_error" ||
       isProviderOverloadFailure(failure) ||
-      failure?.code === AUTHENTICATION_FAILED_FAILURE_CODE) &&
+      failure?.code === AUTHENTICATION_FAILED_FAILURE_CODE ||
+      failure?.code === AUTH_REFRESH_FAILED_FAILURE_CODE) &&
     !isUndeliveredFailure(failure)
   );
 }

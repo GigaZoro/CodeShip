@@ -1,9 +1,10 @@
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { CommandId, MessageId, type RunId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
-import type {
-  OrchestrationV2DomainEvent,
-  OrchestrationV2ServerCommand,
+import {
+  AUTH_REFRESH_FAILED_FAILURE_CODE,
+  type OrchestrationV2DomainEvent,
+  type OrchestrationV2ServerCommand,
 } from "@t3tools/contracts/orchestrationV2";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
@@ -13,7 +14,7 @@ import {
 import { limitRecoveryDeclined, snoozeHoldsStop } from "@t3tools/shared/orchestrationV2ThreadError";
 import { resolveSelectableModel } from "@t3tools/shared/model";
 import { canAccountRun } from "@t3tools/shared/serverSettings";
-import { usageHoldMs } from "@t3tools/shared/usageLimits";
+import { AUTH_REFRESH_FAILURE_COOLDOWN_MS, usageHoldMs } from "@t3tools/shared/usageLimits";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -31,6 +32,8 @@ import {
   type AccountEligibility,
   accountsWithRoom,
   autoLimitFailoverTarget,
+  fallbackModelSelectionTarget,
+  hasActiveAuthRefreshCooldown,
   type McpSignIns,
   nextAutoFailoverRoomAt,
   nextScheduledFallbackFailoverRoomAt,
@@ -526,11 +529,26 @@ export function resetCreditResumeCommand(input: FailoverInput): DispatchCommand 
 
 // A stop older than this is left to the person, as a lost connection's is.
 const MAX_SIGNED_OUT_FAILURE_AGE_MS = 24 * 60 * 60 * 1000;
+const AUTH_REFRESH_FAILOVER = "auth-refresh-failover";
+const AUTH_REFRESH_FAILOVER_ATTEMPT = /^auth-refresh-failover:(\d+):/;
+/** Cap pre-work OAuth refresh failover chains so a fleet-wide outage cannot bounce indefinitely. */
+const MAX_AUTH_REFRESH_FAILOVERS = 2;
 
 type SignedOutInput = AccountRoutingContext &
   McpSignIns & {
     readonly thread: ProjectionStore.ProjectionSignedOutCandidate;
   };
+
+function isAuthRefreshFailure(
+  thread: Pick<ProjectionStore.ProjectionSignedOutCandidate, "failureCode">,
+): boolean {
+  return thread.failureCode === AUTH_REFRESH_FAILED_FAILURE_CODE;
+}
+
+function authRefreshFailoverAttempt(messageId: string): number {
+  const match = AUTH_REFRESH_FAILOVER_ATTEMPT.exec(messageId);
+  return match === null ? 0 : Number(match[1]);
+}
 
 /** Whether the thread still waits on the account whose login its latest run's failure rejected. */
 function waitsOnSignedOutAccount(thread: SignedOutInput["thread"], nowMs: number): boolean {
@@ -543,45 +561,83 @@ function waitsOnSignedOutAccount(thread: SignedOutInput["thread"], nowMs: number
 }
 
 /**
- * The search for another account a thread stopped by a rejected login could move to, or null when
- * it stays: while the account still reads signed out, and only before the agent did any work,
- * which a new account would repeat.
+ * The search for another account a thread stopped by a rejected login or a transient OAuth refresh
+ * failure could move to, or null when it stays: only before the agent did any work, which a new
+ * account would repeat. A rejected login moves while the account reads signed out; a transient
+ * OAuth refresh failure moves during its short cooldown without marking the account signed out.
  */
 function signedOutSearch({ thread, ...input }: SignedOutInput) {
   if (thread.workDone || !waitsOnSignedOutAccount(thread, input.nowMs)) return null;
   const current = input.providers.find(
     (provider) => provider.instanceId === thread.providerInstanceId,
   );
-  return current === undefined || current.auth.status !== "unauthenticated"
+  if (current === undefined) return null;
+  if (isAuthRefreshFailure(thread)) {
+    if (authRefreshFailoverAttempt(thread.latestRunUserMessageId) >= MAX_AUTH_REFRESH_FAILOVERS) {
+      return null;
+    }
+    const completedAtMs = DateTime.toEpochMillis(thread.latestRunCompletedAt);
+    const withinCooldown =
+      input.nowMs - completedAtMs <= AUTH_REFRESH_FAILURE_COOLDOWN_MS ||
+      hasActiveAuthRefreshCooldown(current, input.recordedLimits, input.nowMs);
+    if (!withinCooldown) return null;
+    return {
+      ...otherAccountSearch(input, thread, current),
+      preferEarliestReset: thread.scheduled === true,
+    };
+  }
+  return current.auth.status !== "unauthenticated"
     ? null
-    : otherAccountSearch(input, thread, current);
+    : {
+        ...otherAccountSearch(input, thread, current),
+        preferEarliestReset: thread.scheduled === true,
+      };
 }
 
 /**
- * Moves a thread whose run a rejected login stopped before the agent did any work to the first
- * other account of its driver that can run it. The agent never saw the message, so it is sent again.
+ * Moves a thread whose run a rejected login or transient OAuth refresh failure stopped before the
+ * agent did any work to the first other account of its driver that can run it, else an eligible
+ * configured fallback selection (such as a scheduled task's `fallbackModelSelections`). The agent
+ * never saw the message, so it is sent again.
  */
 export function signedOutFailoverCommand(input: SignedOutInput): DispatchCommand | null {
   const { thread } = input;
   const search = signedOutSearch(input);
   if (search === null) return null;
-  const target = accountsWithRoom(search).find(
+  const sameProvider = accountsWithRoom(search).find(
     (account) => account.instanceId !== search.exceptInstanceId,
   );
-  if (target === undefined) return null;
-  const identity = `${thread.id}:${thread.latestRunId}:${target.instanceId}`;
+  const authRefresh = isAuthRefreshFailure(thread);
+  const modelSelection: ModelSelection | null =
+    sameProvider !== undefined
+      ? {
+          ...thread.modelSelection,
+          instanceId: sameProvider.instanceId,
+          model: sameProvider.model,
+        }
+      : authRefresh || (thread.fallbackModelSelections?.length ?? 0) > 0
+        ? fallbackModelSelectionTarget({
+            ...input,
+            projectId: thread.projectId,
+            ...(thread.fallbackModelSelections === undefined
+              ? {}
+              : { fallbackModelSelections: thread.fallbackModelSelections }),
+            scheduled: thread.scheduled,
+            exceptInstanceId: search.exceptInstanceId,
+          })
+        : null;
+  if (modelSelection === null) return null;
+  const id = authRefresh
+    ? `${AUTH_REFRESH_FAILOVER}:${authRefreshFailoverAttempt(thread.latestRunUserMessageId) + 1}:${thread.id}:${thread.latestRunId}:${modelSelection.instanceId}`
+    : `signed-out-failover:${thread.id}:${thread.latestRunId}:${modelSelection.instanceId}`;
   return {
     type: "message.dispatch",
-    commandId: CommandId.make(`signed-out-failover:${identity}`),
-    messageId: MessageId.make(`signed-out-failover:${identity}`),
+    commandId: CommandId.make(id),
+    messageId: MessageId.make(id),
     threadId: thread.id,
     automaticContinuationOfRunId: thread.latestRunId,
     manualContinuationOfRunId: thread.latestRunId,
-    modelSelection: {
-      ...thread.modelSelection,
-      instanceId: target.instanceId,
-      model: target.model,
-    },
+    modelSelection,
     ...thread.message,
     dispatchMode: { type: "start_immediately" },
     createdBy: "user",
@@ -619,6 +675,14 @@ export function signedInResumeCommand({
     !(Date.parse(account.checkedAt) > DateTime.toEpochMillis(thread.latestRunCompletedAt))
   )
     return null;
+  if (
+    isAuthRefreshFailure(thread) &&
+    (hasActiveAuthRefreshCooldown(account, input.recordedLimits, input.nowMs) ||
+      input.nowMs - DateTime.toEpochMillis(thread.latestRunCompletedAt) <
+        AUTH_REFRESH_FAILURE_COOLDOWN_MS)
+  ) {
+    return null;
+  }
   const id = `${SIGNED_IN_RESUME}:${thread.id}:${thread.latestRunId}`;
   return {
     type: "message.dispatch",
@@ -772,7 +836,14 @@ const makeSweep = Effect.gen(function* () {
       const command =
         (failover === null ? null : signedOutFailoverCommand({ ...failover, thread })) ??
         (routed === null ? null : signedInResumeCommand({ ...routed, thread }));
-      if (command === null) continue;
+      if (command === null) {
+        if (isAuthRefreshFailure(thread) && resuming && waitsOnSignedOutAccount(thread, nowMs)) {
+          const cooldownEnd =
+            DateTime.toEpochMillis(thread.latestRunCompletedAt) + AUTH_REFRESH_FAILURE_COOLDOWN_MS;
+          if (cooldownEnd > nowMs) targetRoomAt = Math.min(targetRoomAt, cooldownEnd);
+        }
+        continue;
+      }
       const outcome = yield* dispatchContinuation(
         command,
         "orchestration-v2.signed-out-recovery.dispatch-failed",

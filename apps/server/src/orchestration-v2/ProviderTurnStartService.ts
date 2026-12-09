@@ -8,6 +8,7 @@ import {
 } from "@t3tools/contracts/baseSchemas";
 import { PROVIDER_SEND_TURN_MAX_INPUT_CHARS } from "@t3tools/contracts/chatAttachment";
 import {
+  AUTH_REFRESH_FAILED_FAILURE_CODE,
   isCompactionCommandMessage,
   isDeliveredProviderTurn,
   isListedThreadLineage,
@@ -40,6 +41,7 @@ import { McpProviderSessions } from "@t3tools/provider-core/server/McpProviderSe
 
 import { classifyCodexManagedError } from "../provider/CodexManagedErrors.ts";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
+import { AUTH_REFRESH_FAILURE_COOLDOWN_MS } from "@t3tools/shared/usageLimits";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
@@ -482,7 +484,9 @@ const refusedUntilChanged = (error: unknown): boolean =>
   causedBy(
     error,
     (cause) =>
-      (isProviderAdapterOpenSessionError(cause) && cause.requiresSignIn === true) ||
+      (isProviderAdapterOpenSessionError(cause) &&
+        (cause.requiresSignIn === true ||
+          cause.failure?.code === AUTH_REFRESH_FAILED_FAILURE_CODE)) ||
       (SETUP_REFUSAL_TAGS.some((tag) => Predicate.isTagged(cause, tag)) &&
         !isClaudeSettingsTimeout(cause)) ||
       (Predicate.hasProperty(cause, "status") && (cause.status === 401 || cause.status === 403)),
@@ -2944,7 +2948,24 @@ export const layer: Layer.Layer<
         if (sessionResult._tag === "Failure") {
           const failure = sessionResult.failure;
           const refusal = yield* recoverSetupRefusal(failure);
-          if (refusal === "replaced") return { _tag: "stop" as const };
+          if (refusal === "replaced") {
+            if (
+              makeProviderFailure({ cause: failure, class: "provider_error" }).code ===
+              AUTH_REFRESH_FAILED_FAILURE_CODE
+            ) {
+              const now = yield* DateTime.now;
+              yield* recordSilentUsageLimitRefusal(activeRun.providerInstanceId, {
+                class: "provider_error",
+                code: AUTH_REFRESH_FAILED_FAILURE_CODE,
+                message: "",
+                retryable: true,
+                resetAt: DateTime.formatIso(
+                  DateTime.add(now, { milliseconds: AUTH_REFRESH_FAILURE_COOLDOWN_MS }),
+                ),
+              });
+            }
+            return { _tag: "stop" as const };
+          }
           if (refusal === "unproven" && failure._tag !== "ProviderStartStepTimeoutError") {
             if (
               yield* tryFailoverOnUsageLimit({
