@@ -10723,7 +10723,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 settle.generation,
                 Effect.gen(function* () {
                   // Even a turn that already settled must not reuse a process the flavor retired.
-                  if (flavor.restartRuntimeAfterPromptResult?.(result) === true) {
+                  const runtimeRetired = flavor.restartRuntimeAfterPromptResult?.(result) === true;
+                  if (runtimeRetired) {
                     yield* Ref.set(runtimeRestartRequired, true);
                   }
                   // Record delivery only for this runtime: a replacement can reuse the session id.
@@ -10863,11 +10864,17 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   }
                   yield* idleReportedSubagents(context);
                   if (context.finalized) return;
+                  // A retired runtime has already stopped its process, so background tools or
+                  // pending replies from it can never settle; finalize this turn immediately.
+                  const restartRequired =
+                    runtimeRetired || (yield* Ref.get(runtimeRestartRequired));
                   const deferredBackgroundWork =
+                    !restartRequired &&
                     defersFinalizeForBackgroundWork &&
                     !context.interrupted &&
                     hasDeferredBackgroundWork(context);
                   const pendingReply =
+                    !restartRequired &&
                     !deferredBackgroundWork &&
                     defersFinalizeForBackgroundWork &&
                     status === "completed" &&
@@ -11479,7 +11486,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             text,
             turnInput.message.attachments,
           );
-          const [dispatched, context] = yield* runtimeTransitionPermit.withPermit(
+          const [dispatched, context, promptFiber] = yield* runtimeTransitionPermit.withPermit(
             Effect.gen(function* () {
               const context = yield* Ref.get(activeTurn);
               if (
@@ -11491,6 +11498,15 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 return yield* new ProviderAdapter.ProviderAdapterProtocolError({
                   driver,
                   detail: `Provider turn ${turnInput.providerTurnId} is not active and cannot be steered.`,
+                });
+              }
+              if (yield* Ref.get(runtimeRestartRequired)) {
+                return yield* new ProviderAdapter.ProviderAdapterSteerRunError({
+                  driver,
+                  providerThreadId: turnInput.providerThread.id,
+                  providerTurnId: turnInput.providerTurnId,
+                  requiresNewTurn: true,
+                  cause: `Provider runtime for turn ${turnInput.providerTurnId} is retired and must restart before sending another prompt.`,
                 });
               }
               const generation = yield* Ref.get(runtimeCallbackGeneration);
@@ -11505,7 +11521,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               const steered = yield* runRuntimeCallbackAtGeneration(
                 generation,
                 Effect.gen(function* () {
-                  if (context.finalized || context.interrupted) return false;
+                  if (context.finalized || context.interrupted) return undefined;
                   const compactionMarker = (yield* Ref.get(compactionMarkers)).get(
                     context.nativeThreadId,
                   );
@@ -11568,7 +11584,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     ).pipe(Effect.forkIn(sessionScope));
                   }
                   const releasedForSteer = context.foregroundIdle;
-                  yield* followPrompt(
+                  const promptFiber = yield* followPrompt(
                     context,
                     (superseded) =>
                       sendPromptWhenIdle(
@@ -11589,19 +11605,35 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     },
                   ).pipe(Effect.forkIn(sessionScope));
                   yield* Deferred.succeed(released, undefined);
-                  return true;
+                  return promptFiber;
                 }),
               );
-              if (!Option.contains(steered, true)) {
+              if (Option.isNone(steered) || steered.value === undefined) {
                 return yield* new ProviderAdapter.ProviderAdapterProtocolError({
                   driver,
                   detail: `Provider turn ${turnInput.providerTurnId} ended before it could be steered.`,
                 });
               }
-              return [dispatched, context] as const;
+              return [dispatched, context, steered.value] as const;
             }),
           );
-          yield* Deferred.await(dispatched);
+          // Race dispatch against turn completion and prompt-fiber exit so a runtime failure or
+          // closed scope before wire write can never deadlock the thread's effect worker.
+          const dispatchOutcome = yield* Effect.raceFirst(
+            Deferred.await(dispatched).pipe(Effect.as("dispatched" as const)),
+            Effect.raceFirst(Deferred.await(context.completed), Fiber.await(promptFiber)).pipe(
+              Effect.as("ended" as const),
+            ),
+          );
+          if (dispatchOutcome !== "dispatched" && !(yield* Deferred.isDone(dispatched))) {
+            return yield* new ProviderAdapter.ProviderAdapterSteerRunError({
+              driver,
+              providerThreadId: turnInput.providerThread.id,
+              providerTurnId: turnInput.providerTurnId,
+              requiresNewTurn: true,
+              cause: `Provider turn ${turnInput.providerTurnId} ended before the steering prompt was dispatched.`,
+            });
+          }
           // A wake run sent no prompt, so its inactivity watchdog waits for this one.
           yield* Deferred.succeed(context.promptDispatched, undefined);
         });
@@ -12014,7 +12046,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             (effect, turnInput) =>
               effect.pipe(
                 Effect.mapError((cause) =>
-                  cause._tag === "ProviderAdapterSteerRunUnsupportedError"
+                  cause._tag === "ProviderAdapterSteerRunUnsupportedError" ||
+                  cause._tag === "ProviderAdapterSteerRunError"
                     ? cause
                     : new ProviderAdapter.ProviderAdapterSteerRunError({
                         driver,

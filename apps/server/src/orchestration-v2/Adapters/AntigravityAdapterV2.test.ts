@@ -3830,6 +3830,7 @@ describe("AntigravityAdapterV2 stalled model requests", () => {
      * calls a tool, the way the model narrates before acting.
      */
     readonly firstAttemptEnd?: "answer" | "narration";
+    readonly openScheduleTool?: boolean;
     readonly followUpTurn?: boolean;
   }) =>
     Effect.gen(function* () {
@@ -3964,6 +3965,16 @@ describe("AntigravityAdapterV2 stalled model requests", () => {
                           toolCallId: "call-read-input",
                           status: "completed",
                         });
+                        if (scenario.openScheduleTool === true) {
+                          yield* emit({
+                            sessionUpdate: "tool_call",
+                            toolCallId: "call-open-schedule",
+                            title: "Run schedule",
+                            kind: "other",
+                            status: "in_progress",
+                            rawInput: { CronExpression: "*/20 * * * *", Prompt: "watchdog" },
+                          });
+                        }
                         if (scenario.firstAttemptEnd !== undefined) {
                           const text =
                             scenario.firstAttemptEnd === "answer"
@@ -4217,6 +4228,181 @@ describe("AntigravityAdapterV2 stalled model requests", () => {
         }
         assert.include(JSON.stringify(result.followUpEvents), "Recovered after stall retry.");
       }),
+  );
+
+  it.live(
+    "completes an answered turn immediately after retiring the runtime even when a Run schedule tool is still in_progress",
+    () =>
+      Effect.gen(function* () {
+        const result = yield* runFakeStallScenario({
+          id: "stall-after-answer-open-schedule",
+          idleTimeout: "120 millis",
+          retryOutcome: "recover",
+          firstAttemptEnd: "answer",
+          openScheduleTool: true,
+          followUpTurn: true,
+        });
+        assert.equal(result.promptCalls, 2);
+        assert.equal(result.cancelCalls, 0);
+
+        const terminal = result.events.findLast((event) => event.type === "turn.terminal");
+        assert.isDefined(terminal);
+        if (terminal?.type === "turn.terminal") {
+          assert.equal(terminal.status, "completed");
+          assert.isNull(terminal.failure);
+        }
+        const scheduleTerminal = result.events.findLast(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.nativeItemRef?.nativeId === "call-open-schedule",
+        );
+        assert.equal(
+          scheduleTerminal?.type === "turn_item.updated" ? scheduleTerminal.turnItem.status : null,
+          "completed",
+        );
+        assert.equal(result.runtimesAfterFirstTurn, 1);
+        assert.equal(result.runtimesClosedAfterFirstTurn, 1);
+        assert.equal(result.runtimeCount, 2);
+        const followUpTerminal = result.followUpEvents.findLast(
+          (event) => event.type === "turn.terminal",
+        );
+        assert.equal(
+          followUpTerminal?.type === "turn.terminal" ? followUpTerminal.status : null,
+          "completed",
+        );
+      }),
+  );
+
+  it.live(
+    "fails fast with AcpTransportError when prompt is called on a runtime retired after an answered stall",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const random = yield* SecureRandom.SecureRandom;
+        const host = yield* ProviderHost.ProviderHost;
+        const profileDirectory = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-antigravity-retired-prompt-",
+        });
+        const conversations = path.join(profileDirectory, "antigravity-acp", "conversations");
+        yield* fileSystem.makeDirectory(conversations, { recursive: true });
+        let sessionUpdate:
+          | Parameters<AcpSessionRuntime.AcpSessionRuntime["Service"]["handleSessionUpdate"]>[0]
+          | undefined;
+        let innerPromptCalls = 0;
+        const retiredFlavor = makeAntigravityAcpAdapterFlavor({
+          instanceId: ProviderInstanceId.make("antigravity-retired-prompt"),
+          selfInvocation: yield* resolveSelfInvocation(),
+          promptIdleTimeout: "80 millis",
+          profileDirectory,
+          random,
+          fileSystem,
+          path,
+          host,
+          withProcess: (_stop, task) => task,
+          defaultModel: Effect.undefined,
+          makeRuntime: () =>
+            Effect.succeed({
+              start: () =>
+                Effect.succeed({
+                  sessionId: MOCK_SESSION_ID,
+                  initializeResult: { protocolVersion: 1 },
+                }),
+              loadSession: () => Effect.die("unused"),
+              resumeSession: () => Effect.die("unused"),
+              forkSession: () => Effect.die("unused"),
+              cancel: Effect.die("cancel must not be called for answered stall"),
+              setMode: () => Effect.void,
+              setModel: () => Effect.void,
+              setConfigOption: () => Effect.void,
+              handleRequestPermission: () => Effect.void,
+              handleElicitation: () => Effect.void,
+              handleMcpConnect: () => Effect.void,
+              handleMcpMessage: () => Effect.void,
+              handleMcpDisconnect: () => Effect.void,
+              handleReadTextFile: () => Effect.void,
+              handleWriteTextFile: () => Effect.void,
+              handleSessionUpdate: (
+                handler: Parameters<
+                  AcpSessionRuntime.AcpSessionRuntime["Service"]["handleSessionUpdate"]
+                >[0],
+              ) =>
+                Effect.sync(() => {
+                  sessionUpdate = handler;
+                }),
+              prompt: () =>
+                Effect.gen(function* () {
+                  innerPromptCalls += 1;
+                  const database = new NodeSqlite.DatabaseSync(
+                    path.join(conversations, `${MOCK_SESSION_ID}.db`),
+                  );
+                  try {
+                    database.exec(
+                      "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, step_payload BLOB)",
+                    );
+                    database
+                      .prepare(
+                        "INSERT INTO steps (step_type, status, step_format, step_payload) VALUES (?, ?, 0, ?)",
+                      )
+                      .run(
+                        PLANNER_RESPONSE_STEP,
+                        STEP_DONE,
+                        plannerStep("Final answer before retire."),
+                      );
+                  } finally {
+                    database.close();
+                  }
+                  if (sessionUpdate !== undefined) {
+                    yield* sessionUpdate(
+                      normalizeAntigravitySessionUpdate({
+                        sessionId: MOCK_SESSION_ID,
+                        update: {
+                          sessionUpdate: "agent_message_chunk",
+                          content: { type: "text", text: "Final answer before retire." },
+                        },
+                      }),
+                    );
+                  }
+                  return yield* Effect.never;
+                }),
+            } as unknown as AcpSessionRuntime.AcpSessionRuntime["Service"]),
+        });
+        const runtime = yield* retiredFlavor.makeRuntime({
+          cwd: profileDirectory,
+          runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            cwd: profileDirectory,
+          }),
+          mcpServers: [],
+          clientCapabilities: {},
+          clientInfo: { name: "t3-test", version: "0.0.0" },
+          protocolLogging: {},
+          onTermination: () => Effect.void,
+        });
+        yield* runtime.handleSessionUpdate(() => Effect.void);
+        yield* runtime.start();
+        const first = yield* runtime.prompt({
+          prompt: [{ type: "text", text: "first prompt" }],
+        });
+        assert.equal(first.stopReason, "end_turn");
+        assert.equal(innerPromptCalls, 1);
+
+        const secondExit = yield* runtime
+          .prompt({ prompt: [{ type: "text", text: "late steer prompt" }] })
+          .pipe(Effect.exit);
+        assert.isTrue(Exit.isFailure(secondExit));
+        if (Exit.isFailure(secondExit)) {
+          const failure = secondExit.cause.reasons
+            .filter((reason) => reason._tag === "Fail")
+            .map((reason) => reason.error)[0];
+          assert.equal(failure?._tag, "AcpTransportError");
+          if (failure?._tag === "AcpTransportError") {
+            assert.match(failure.detail ?? "", /retired/i);
+          }
+        }
+        assert.equal(innerPromptCalls, 1);
+      }).pipe(Effect.provide(layerSession), Effect.scoped),
   );
 
   it.live("still aborts and retries a stall after text that announced a tool call", () =>

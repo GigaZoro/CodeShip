@@ -20,6 +20,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderSkillsTestkit from "../provider/ProviderSkills.testkit.ts";
 import { assert, it } from "@effect/vitest";
+import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -29,6 +30,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as EventSink from "./EventSink.ts";
@@ -482,6 +484,95 @@ it.effect("steers a running turn with its sender and the thread's MCP app model 
         updatedAt: "2026-11-23T14:02:17.000Z",
       },
     ]);
+  }).pipe(
+    Effect.provide(
+      Layer.mergeAll(
+        ProviderSkillsTestkit.layer,
+        ServerSettings.layerTest(),
+        Layer.mock(ProjectService.ProjectService)({}),
+        Layer.mock(RunExecutionService.RunExecutionServiceV2)({}),
+      ),
+    ),
+  ),
+);
+
+it.effect("fails unresponsive when an adapter's steerTurn hangs past the awake timeout", () =>
+  Effect.gen(function* () {
+    const now = yield* DateTime.now;
+    const threadId = ThreadId.make("thread:steer-timeout");
+    const sessionId = ProviderSessionId.make("provider-session:steer-timeout");
+    const providerTurnId = ProviderTurnId.make("provider-turn:steer-timeout");
+    const attemptId = RunAttemptId.make("run-attempt:steer-timeout");
+    const providerThread = {
+      id: ProviderThreadId.make("provider-thread:steer-timeout"),
+      driver,
+      providerInstanceId,
+      providerSessionId: sessionId,
+    } as OrchestrationV2ProviderThread;
+    const projection = makeProjection({ now, threadId, providerThread, providerTurnId, attemptId });
+    const runtime = {
+      instanceId: providerInstanceId,
+      driver,
+      providerSessionId: sessionId,
+      steerTurn: () => Effect.never,
+    } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime;
+    const layerControl = ProviderTurnControlService.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          layerProjectionStore(() =>
+            Effect.succeed({
+              providerThread,
+              providerTurn: projection.providerTurns[0],
+              attempt: projection.attempts[0],
+              message: {
+                id: MessageId.make("message:steer-timeout"),
+                text: "status?",
+                attachments: [],
+                createdBy: "user",
+                creationSource: "web",
+              } as unknown as NonNullable<
+                ProjectionStore.ProjectionProviderControlContext["message"]
+              >,
+              run: {
+                id: RunId.make("run:steer-timeout"),
+                status: "running",
+                activeAttemptId: attemptId,
+              } as OrchestrationV2Run,
+            }),
+          ),
+          layerSessions(sessionId, runtime),
+          Layer.mock(EventSink.EventSinkV2)({}),
+          McpAppModelContext.layerEmpty,
+        ),
+      ),
+    );
+    const exit = yield* Effect.gen(function* () {
+      const control = yield* ProviderTurnControlService.ProviderTurnControlServiceV2;
+      const fiber = yield* control
+        .steer({
+          threadId,
+          providerSessionId: sessionId,
+          providerThreadId: providerThread.id,
+          providerTurnId,
+          messageId: MessageId.make("message:steer-timeout"),
+        })
+        .pipe(Effect.forkScoped);
+      for (let tick = 0; tick < 61; tick += 1) {
+        yield* TestClock.adjust("1 second");
+      }
+      return yield* Fiber.await(fiber);
+    }).pipe(Effect.provide(layerControl), Effect.scoped);
+    assert.isTrue(Exit.isFailure(exit));
+    if (Exit.isFailure(exit)) {
+      const error = Cause.squash(exit.cause) as {
+        readonly _tag?: string;
+        readonly operation?: string;
+        readonly unresponsive?: boolean;
+      };
+      assert.equal(error._tag, "ProviderTurnControlError");
+      assert.equal(error.operation, "steer");
+      assert.isTrue(error.unresponsive);
+    }
   }).pipe(
     Effect.provide(
       Layer.mergeAll(

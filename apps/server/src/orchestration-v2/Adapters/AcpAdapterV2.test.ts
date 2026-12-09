@@ -1966,6 +1966,116 @@ describe("AcpAdapterV2", () => {
     }).pipe(Effect.provide(layerTest), Effect.scoped),
   );
 
+  it.live(
+    "steerWithPrompt fails with requiresNewTurn instead of hanging when the steer prompt interrupts or fails before dispatch",
+    () =>
+      Effect.gen(function* () {
+        for (const mode of ["interrupt", "transport"] as const) {
+          const instanceId = ProviderInstanceId.make(`acp-test-steer-pre-dispatch-${mode}`);
+          const threadId = ThreadId.make(`thread-acp-steer-pre-dispatch-${mode}`);
+          const firstDispatched = yield* Deferred.make<void>();
+          const firstGate = yield* Deferred.make<void>();
+          const idAllocator = yield* IdAllocator.IdAllocatorV2;
+          let promptCalls = 0;
+          const adapter = yield* makeAcpAdapterV2({
+            instanceId,
+            selfInvocation: yield* resolveSelfInvocation(),
+            flavor: {
+              driver: ACP_TEST_DRIVER,
+              capabilities: AcpProviderCapabilitiesV2,
+              steersWithPrompt: () => true,
+              makeRuntime: makeMockRuntime({
+                childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
+                mockAgentPath: yield* bundledMockAgentPath,
+                wrapRuntime: (runtime) => ({
+                  ...runtime,
+                  prompt: (_payload, promptOptions) =>
+                    Effect.gen(function* () {
+                      promptCalls += 1;
+                      if (promptCalls === 1) {
+                        if (promptOptions?.dispatched !== undefined) {
+                          yield* Deferred.succeed(promptOptions.dispatched, undefined);
+                        }
+                        yield* Deferred.succeed(firstDispatched, undefined);
+                        yield* Deferred.await(firstGate);
+                        return { stopReason: "end_turn" as const };
+                      }
+                      if (mode === "interrupt") {
+                        return yield* Effect.interrupt;
+                      }
+                      return yield* new EffectAcpErrors.AcpTransportError({
+                        operation: "call-rpc",
+                        method: "session/prompt",
+                        detail: "Runtime closed before steer dispatch.",
+                        cause: undefined,
+                      });
+                    }),
+                }),
+              }),
+            },
+          });
+          const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            cwd: process.cwd(),
+          });
+          const modelSelection = { instanceId, model: "default" } as const;
+          const runtime = yield* adapter.openSession({
+            threadId,
+            providerSessionId: ProviderSessionId.make(
+              `provider-session-steer-pre-dispatch-${mode}`,
+            ),
+            modelSelection,
+            runtimePolicy,
+          });
+          const providerThread = yield* runtime.ensureThread({
+            threadId,
+            modelSelection,
+            runtimePolicy,
+          });
+          yield* runtime.startTurn(
+            makeTurnInput({
+              threadId,
+              providerThread,
+              instanceId,
+              runtimePolicy,
+              now: yield* DateTime.now,
+            }),
+          );
+          yield* Deferred.await(firstDispatched);
+          const providerTurnId = idAllocator.derive.providerTurn({
+            driver: ACP_TEST_DRIVER,
+            nativeTurnId: acpScopedNativeId(instanceId, "mock-session-1:turn:1"),
+          });
+          const steerExit = yield* runtime
+            .steerTurn({
+              threadId,
+              runId: RunId.make(`run:${threadId}:1`),
+              providerThread,
+              providerTurnId,
+              message: {
+                createdBy: "user",
+                creationSource: "web",
+                messageId: MessageId.make(`steer-pre-dispatch-${mode}`),
+                text: "steer into failing runtime",
+                attachments: [],
+              },
+            })
+            .pipe(Effect.timeout("15 seconds"), Effect.exit);
+          assert.isTrue(Exit.isFailure(steerExit), `expected steerTurn failure for mode=${mode}`);
+          if (Exit.isFailure(steerExit)) {
+            const error = Cause.squash(steerExit.cause) as {
+              readonly _tag?: string;
+              readonly requiresNewTurn?: boolean;
+            };
+            assert.equal(error._tag, "ProviderAdapterSteerRunError");
+            assert.isTrue(error.requiresNewTurn);
+          }
+          yield* Deferred.succeed(firstGate, undefined).pipe(Effect.ignore);
+        }
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
   it.live("retains returned usage when Stop finalizes before the prompt callback", () =>
     Effect.gen(function* () {
       const instanceId = ProviderInstanceId.make("acp-test-prompt-usage-stop");

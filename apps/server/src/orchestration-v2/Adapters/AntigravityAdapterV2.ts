@@ -496,6 +496,15 @@ export function makeAntigravityAcpAdapterFlavor(
           return runtime.cancel;
         }),
         prompt: Effect.fn("AntigravityAdapterV2.prompt")(function* (payload, promptOptions) {
+          if (retiredAfterAnswer) {
+            return yield* new EffectAcpErrors.AcpTransportError({
+              operation: "call-rpc",
+              method: "session/prompt",
+              detail:
+                "Antigravity runtime was retired after completing its previous answer and must be restarted.",
+              cause: undefined,
+            });
+          }
           userCancelled = false;
           stallAborting = undefined;
           let accumulatedUsage: EffectAcpSchema.Usage | undefined;

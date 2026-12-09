@@ -10,6 +10,7 @@ import {
 import { isReadOnlyGuestShare } from "@t3tools/contracts/guestShare";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { withMessageSenderNote } from "@t3tools/contracts/orchestrationV2";
+import { timeoutAwakeOrElse } from "@t3tools/shared/AwakeTime";
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { SKILL_MENTION_PATTERN } from "@t3tools/shared/composerInlineTokens";
@@ -35,6 +36,8 @@ import * as ProjectService from "../project/ProjectService.ts";
 // The terminal follows the turn's stopped status in the same burst of events; this only bounds a
 // stream that never delivers it.
 const INTERRUPTED_TERMINAL_INGEST_TIMEOUT = "10 seconds";
+// A hanging steer RPC/deferred would otherwise hold the thread's per-thread effect outbox forever.
+const STEER_TURN_TIMEOUT = "60 seconds";
 
 const yieldToRuntime = Effect.yieldNow.pipe(
   Effect.andThen(
@@ -569,6 +572,19 @@ export const layer: Layer.Layer<
               },
             })
             .pipe(
+              timeoutAwakeOrElse({
+                duration: STEER_TURN_TIMEOUT,
+                orElse: () =>
+                  Effect.fail(
+                    new ProviderTurnControlError({
+                      threadId: input.threadId,
+                      operation: "steer",
+                      providerTurnId: input.providerTurnId,
+                      unresponsive: true,
+                      cause: `The provider did not accept the steering message within ${STEER_TURN_TIMEOUT}.`,
+                    }),
+                  ),
+              }),
               Effect.catchTags({
                 ProviderAdapterSteerDeclinedError: (cause) =>
                   Effect.fail(
