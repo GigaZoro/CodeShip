@@ -12,23 +12,20 @@ import { environmentSummaries } from "../../state/presentation";
 import { isSidebarEnvironmentDisconnected, sortSidebarMachines } from "../Sidebar.logic";
 import type { SidebarMachine } from "./SidebarFolderHeader";
 
-const hasDisconnectedTailnetOnlyAtom = Atom.make((get) =>
+const hasTailscaleBlockedMachineAtom = Atom.make((get) =>
   get(environmentSummaries.environmentsAtom).some(
-    (environment) =>
-      environment.isEnabled &&
-      environment.isTailnetOnly === true &&
-      isSidebarEnvironmentDisconnected(environment.connectionState, true),
+    (environment) => environment.isEnabled && environment.isTailscaleBlocked === true,
   ),
-).pipe(Atom.withLabel("web-has-disconnected-tailnet-only"));
+).pipe(Atom.withLabel("web-has-tailscale-blocked-machine"));
 
 /** Every connected machine, this one first, with names told apart when two match. */
 export function useSidebarMachines(): readonly SidebarMachine[] {
   const environments = useEnvironmentConnectionSummaries();
   const machineById = useEnvironmentMachines();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
-  const hasDisconnectedTailnetOnly = useAtomValue(hasDisconnectedTailnetOnlyAtom);
+  const hasTailscaleBlockedMachine = useAtomValue(hasTailscaleBlockedMachineAtom);
   const localTailscaleUnavailableReason = useLocalTailscaleUnavailableReason(
-    hasDisconnectedTailnetOnly,
+    hasTailscaleBlockedMachine,
   );
   const labels = distinctEnvironmentLabels(
     environments.map((environment) => ({
@@ -41,7 +38,7 @@ export function useSidebarMachines(): readonly SidebarMachine[] {
       // A machine still syncing its threads is answering, so it is not offline.
       const disconnected = isSidebarEnvironmentDisconnected(environment.connectionState, true);
       const localTailscaleReason =
-        environment.isEnabled && disconnected && environment.isTailnetOnly === true
+        environment.isEnabled && disconnected && environment.isTailscaleBlocked === true
           ? localTailscaleUnavailableReason
           : null;
       return {

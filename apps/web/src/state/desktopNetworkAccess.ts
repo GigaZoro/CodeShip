@@ -8,7 +8,7 @@ import type {
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import { AsyncResult, Atom } from "effect/reactivity";
+import { Atom } from "effect/reactivity";
 
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 
@@ -97,26 +97,86 @@ export const desktopNetworkAccessStateAtom = createDesktopNetworkAccessStateAtom
   getDesktopNetworkAccessBridge,
 );
 
-const IDLE_DESKTOP_NETWORK_ACCESS_ATOM = Atom.make<
-  AsyncResult.AsyncResult<DesktopNetworkAccessSnapshot, never>
->(AsyncResult.initial()).pipe(Atom.withLabel("desktop:network-access:idle"));
+const LOCAL_TAILSCALE_REVALIDATE_INTERVAL_MS = 60_000;
+
+const IDLE_LOCAL_TAILSCALE_ATOM = Atom.make<TailscaleUnavailableReason | null>(null).pipe(
+  Atom.withLabel("desktop:local-tailscale-unavailable-reason:idle"),
+);
+
+let refreshMountedLocalTailscaleProbe: ((forceRefresh: boolean) => void) | null = null;
 
 /**
- * Reads local desktop Tailscale availability only while `active` is true and a desktop bridge is
- * present, so connected or non-Tailscale sessions do not probe Tailscale.
+ * Live primitive atom for desktop local Tailscale availability. Active only while subscribed by a
+ * view with a Tailscale-blocked remote machine: forces a fresh probe on activation and window
+ * focus/online wakeups, revalidates on the desktop cache TTL while mounted, and cleans up when the
+ * last subscriber leaves. Primitive equality suppresses re-renders when the status is unchanged.
+ */
+export const localTailscaleUnavailableReasonAtom = Atom.make<TailscaleUnavailableReason | null>(
+  (get) => {
+    const probe =
+      typeof window === "undefined"
+        ? undefined
+        : window.desktopBridge?.getTailscaleUnavailableReason;
+    if (!probe) return null;
+
+    let disposed = false;
+    let inFlight: Promise<void> | null = null;
+    let queuedForce = false;
+
+    const run = (forceRefresh: boolean) => {
+      if (disposed) return;
+      if (inFlight !== null) {
+        if (forceRefresh) queuedForce = true;
+        return;
+      }
+      inFlight = probe(forceRefresh ? { forceRefresh: true } : undefined)
+        .then((reason) => {
+          if (!disposed) get.setSelf(reason);
+        })
+        .catch(() => {})
+        .finally(() => {
+          inFlight = null;
+          if (queuedForce && !disposed) {
+            queuedForce = false;
+            run(true);
+          }
+        });
+    };
+
+    refreshMountedLocalTailscaleProbe = run;
+    const handleWakeup = () => run(true);
+    const timer = window.setInterval(() => run(false), LOCAL_TAILSCALE_REVALIDATE_INTERVAL_MS);
+    window.addEventListener("focus", handleWakeup);
+    window.addEventListener("online", handleWakeup);
+    run(true);
+
+    get.addFinalizer(() => {
+      disposed = true;
+      window.clearInterval(timer);
+      window.removeEventListener("focus", handleWakeup);
+      window.removeEventListener("online", handleWakeup);
+      if (refreshMountedLocalTailscaleProbe === run) {
+        refreshMountedLocalTailscaleProbe = null;
+      }
+    });
+
+    return null;
+  },
+).pipe(Atom.withLabel("desktop:local-tailscale-unavailable-reason"));
+
+/** Forces the active desktop local-Tailscale probe to recheck immediately (e.g. on Retry now). */
+export function refreshLocalTailscaleStatus(options?: { readonly forceRefresh?: boolean }): void {
+  refreshMountedLocalTailscaleProbe?.(options?.forceRefresh === true);
+}
+
+/**
+ * Reads local desktop Tailscale availability only while `active` is true, so healthy or
+ * non-Tailscale sessions do not probe Tailscale.
  */
 export function useLocalTailscaleUnavailableReason(
   active: boolean,
 ): TailscaleUnavailableReason | null {
-  const result = useAtomValue(
-    active && getDesktopNetworkAccessBridge() !== undefined
-      ? desktopNetworkAccessStateAtom
-      : IDLE_DESKTOP_NETWORK_ACCESS_ATOM,
-  );
-  if (!active) return null;
-  return AsyncResult.isSuccess(result)
-    ? result.value.serverExposureState.tailscaleUnavailableReason
-    : null;
+  return useAtomValue(active ? localTailscaleUnavailableReasonAtom : IDLE_LOCAL_TAILSCALE_ATOM);
 }
 
 export function refreshDesktopNetworkAccessState(): void {

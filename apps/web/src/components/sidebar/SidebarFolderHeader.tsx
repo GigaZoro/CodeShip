@@ -49,6 +49,15 @@ export interface SidebarMachine {
   readonly localTailscaleUnavailableReason?: TailscaleUnavailableReason | null;
 }
 
+/** Local Tailscale blocker active on an enabled disconnected machine, or null. */
+export function sidebarMachineLocalTailscaleReason(
+  machine: SidebarMachine,
+): TailscaleUnavailableReason | null {
+  return machine.enabled && machine.disconnected
+    ? (machine.localTailscaleUnavailableReason ?? null)
+    : null;
+}
+
 const FOLDER_DOT_CLASS_NAME = {
   attention: "bg-warning",
   failed: "bg-error",
@@ -131,10 +140,7 @@ export const SidebarMachineFolderHeader = memo(function SidebarMachineFolderHead
 }) {
   const { machine } = props;
   const folderKey = sidebarMachineFolderKey(machine.environmentId);
-  const localTailscaleReason =
-    machine.enabled && machine.disconnected
-      ? (machine.localTailscaleUnavailableReason ?? null)
-      : null;
+  const localTailscaleReason = sidebarMachineLocalTailscaleReason(machine);
   const statusLabel =
     localTailscaleReason !== null
       ? localTailscaleStatusLabel(localTailscaleReason)

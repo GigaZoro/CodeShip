@@ -192,6 +192,59 @@ describe("DesktopServerExposure", () => {
     }),
   );
 
+  it.effect(
+    "probes local Tailscale on demand in local-only mode and bypasses the cache on forceRefresh",
+    () => {
+      const states = [
+        '{"BackendState":"Stopped"}',
+        '{"BackendState":"NeedsLogin"}',
+        '{"BackendState":"Running","Self":{"DNSName":"a.ts.net."}}',
+      ];
+      let index = 0;
+      const sequentialSpawner = Layer.succeed(
+        ChildProcessSpawner.ChildProcessSpawner,
+        ChildProcessSpawner.make(() => {
+          const stdout = states[Math.min(index, states.length - 1)]!;
+          index += 1;
+          return Effect.succeed({
+            exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+            stdout: Stream.make(new TextEncoder().encode(stdout)),
+            stderr: Stream.empty,
+            all: Stream.empty,
+            stdin: Sink.drain,
+            pid: ChildProcessSpawner.ProcessId(1),
+            isRunning: Effect.succeed(false),
+            kill: () => Effect.void,
+            unref: Effect.void,
+          } as unknown as ChildProcessSpawner.ChildProcessHandle);
+        }),
+      );
+      return withHarness(
+        lanNetworkInterfaces,
+        Effect.gen(function* () {
+          const serverExposure = yield* DesktopServerExposure.DesktopServerExposure;
+          yield* serverExposure.configureFromSettings({ port: 4173 });
+          // Default local-only inbound exposure keeps getState unprobed.
+          assert.isNull((yield* serverExposure.getState).tailscaleUnavailableReason);
+          // On-demand probe still detects stopped local Tailscale for outbound Tailscale-only peers.
+          assert.equal(yield* serverExposure.getTailscaleUnavailableReason(), "not-running");
+          // Without forceRefresh, the cached status is reused on unchanged empty tailnet interfaces.
+          assert.equal(yield* serverExposure.getTailscaleUnavailableReason(), "not-running");
+          // Explicit forceRefresh invalidates the cache across Stopped -> NeedsLogin -> Running.
+          assert.equal(
+            yield* serverExposure.getTailscaleUnavailableReason({ forceRefresh: true }),
+            "not-logged-in",
+          );
+          assert.isNull(
+            yield* serverExposure.getTailscaleUnavailableReason({ forceRefresh: true }),
+          );
+        }),
+        {},
+        sequentialSpawner,
+      );
+    },
+  );
+
   it.effect("uses cached Tailscale identity to exclude another VPN's pairing address", () => {
     let statusReads = 0;
     return withHarness(

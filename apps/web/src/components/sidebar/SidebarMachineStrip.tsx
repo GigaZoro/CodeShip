@@ -5,7 +5,7 @@ import { MachineBadge } from "../MachineBadge";
 import { MachineRows, machineStateLabel } from "../machines/MachineRows";
 import { Popover, PopoverPopup, PopoverTitle, PopoverTrigger } from "../ui/popover";
 import type { SidebarNavDestination } from "@t3tools/shared/navigationDestinations";
-import type { SidebarMachine } from "./SidebarFolderHeader";
+import { sidebarMachineLocalTailscaleReason, type SidebarMachine } from "./SidebarFolderHeader";
 import { SidebarMachinesLink } from "./SidebarMachinesLink";
 import { useSidebarMachines } from "./useSidebarMachines";
 import { t, tn } from "~/i18n";
@@ -47,7 +47,7 @@ function MachineStripPopover({ machines }: { machines: readonly SidebarMachine[]
     unreachable.length === 0
       ? t("All connected")
       : singleUnreachable !== null
-        ? singleUnreachable.localTailscaleUnavailableReason
+        ? sidebarMachineLocalTailscaleReason(singleUnreachable) !== null
           ? t("{name}: {state}", {
               name: singleUnreachable.label,
               state: machineStateLabel(singleUnreachable),

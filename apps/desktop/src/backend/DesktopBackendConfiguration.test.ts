@@ -47,6 +47,7 @@ const layerBackendConfiguration = (prepared = true) =>
 
 const layerServerExposure = Layer.succeed(DesktopServerExposure.DesktopServerExposure, {
   getState: Effect.die("unexpected getState"),
+  getTailscaleUnavailableReason: () => Effect.die("unexpected getTailscaleUnavailableReason"),
   backendConfig: Effect.succeed({
     port: 4888,
     bindHost: "0.0.0.0",

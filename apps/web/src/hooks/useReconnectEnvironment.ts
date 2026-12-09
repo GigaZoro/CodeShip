@@ -7,7 +7,7 @@ import type { EnvironmentId } from "@t3tools/contracts";
 
 import { stackedThreadToast, toastManager } from "../components/ui/toast";
 import { environmentCatalog } from "../connection/catalog";
-import { refreshDesktopNetworkAccessState } from "../state/desktopNetworkAccess";
+import { refreshLocalTailscaleStatus } from "../state/desktopNetworkAccess";
 import { readEnvironment } from "../state/environments";
 import { useAtomCommand } from "../state/use-atom-command";
 import { t } from "~/i18n";
@@ -29,7 +29,7 @@ export function useReconnectEnvironment(): (environmentId: EnvironmentId) => Pro
       typeof window !== "undefined" &&
       window.desktopBridge !== undefined
     ) {
-      refreshDesktopNetworkAccessState();
+      refreshLocalTailscaleStatus({ forceRefresh: true });
     }
     const result =
       environment?.entry.enabled === false

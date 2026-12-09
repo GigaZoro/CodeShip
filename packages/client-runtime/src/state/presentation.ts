@@ -10,6 +10,7 @@ import {
 import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
 
+import { isLocalTailscaleBlockerState } from "../connection/diagnosis.ts";
 import { machineAccents, type MachineAccent } from "../connection/machineAccent.ts";
 import { AVAILABLE_CONNECTION_STATE, type SupervisorConnectionState } from "../connection/model.ts";
 import {
@@ -128,13 +129,18 @@ export function createEnvironmentPresentationAtoms<E>(input: {
           previous !== null && sameRouteIds(previous.refusedRouteIds, state.refusedRouteIds)
             ? previous.refusedRouteIds
             : state.refusedRouteIds,
+        isTailscaleBlocked:
+          entry.enabled &&
+          entry.unsupportedReason === undefined &&
+          isLocalTailscaleBlockerState(state, isTailnetOnlyEntry(entry)),
       } satisfies EnvironmentPresentation;
       return previous !== null &&
         previous.entry === next.entry &&
         previous.connection === next.connection &&
         previous.serverConfig === next.serverConfig &&
         previous.lastSeenAt === next.lastSeenAt &&
-        previous.refusedRouteIds === next.refusedRouteIds
+        previous.refusedRouteIds === next.refusedRouteIds &&
+        previous.isTailscaleBlocked === next.isTailscaleBlocked
         ? previous
         : next;
     }).pipe(Atom.withLabel(`environment-presentation:${environmentId}`)),
@@ -286,7 +292,7 @@ export interface EnvironmentConnectionSummary {
   readonly environmentLabel: string;
   readonly displayUrl: string;
   readonly isRelayManaged: boolean;
-  readonly isTailnetOnly?: boolean;
+  readonly isTailscaleBlocked?: boolean;
   readonly isEnabled: boolean;
   readonly connectionState: EnvironmentConnectionPhase;
   readonly connectionError: string | null;
@@ -305,7 +311,7 @@ export function projectEnvironmentConnectionSummary(
     environmentLabel: environment.entry.target.label,
     displayUrl: connectionCatalogDisplayUrl(environment.entry) ?? "",
     isRelayManaged: hasRelayRoute(environment.entry),
-    isTailnetOnly: isTailnetOnlyEntry(environment.entry),
+    isTailscaleBlocked: environment.isTailscaleBlocked === true,
     isEnabled: environment.entry.enabled,
     connectionState: environment.connection.phase,
     connectionError: environment.connection.error,
@@ -362,7 +368,7 @@ export function createEnvironmentSummaryAtoms(input: {
         previous.environmentLabel === next.environmentLabel &&
         previous.displayUrl === next.displayUrl &&
         previous.isRelayManaged === next.isRelayManaged &&
-        previous.isTailnetOnly === next.isTailnetOnly &&
+        previous.isTailscaleBlocked === next.isTailscaleBlocked &&
         previous.isEnabled === next.isEnabled &&
         previous.connectionState === next.connectionState &&
         previous.connectionError === next.connectionError &&

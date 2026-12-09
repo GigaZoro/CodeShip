@@ -27,7 +27,10 @@ import { useUsageLimitNow } from "../../hooks/useUsageNow";
 import { cn } from "../../lib/utils";
 import { environmentPresentations } from "../../state/presentation";
 import { MachineBadge, MachineLastSeen } from "../MachineBadge";
-import type { SidebarMachine } from "../sidebar/SidebarFolderHeader";
+import {
+  sidebarMachineLocalTailscaleReason,
+  type SidebarMachine,
+} from "../sidebar/SidebarFolderHeader";
 import { Button } from "../ui/button";
 import { MeterCell } from "../ui/meter-cell";
 import { limitPoolLabel, limitTone, limitWindowLabel } from "../usage/UsageLimitsGlance";
@@ -38,8 +41,9 @@ import { t, tn } from "~/i18n";
 
 export function machineStateLabel(machine: SidebarMachine): string {
   if (!machine.enabled) return t("Switched off");
-  if (machine.disconnected && machine.localTailscaleUnavailableReason) {
-    return localTailscaleStatusLabel(machine.localTailscaleUnavailableReason);
+  const localTailscaleReason = sidebarMachineLocalTailscaleReason(machine);
+  if (localTailscaleReason !== null) {
+    return localTailscaleStatusLabel(localTailscaleReason);
   }
   return machineAvailabilityLabel(machine.availability);
 }
@@ -149,10 +153,11 @@ function MachineRow(props: {
       ? []
       : [machine.disconnected ? t("{counts} (last known)", { counts: countText }) : countText]),
   ].join(" · ");
+  const localTailscaleReason = sidebarMachineLocalTailscaleReason(machine);
   const state = live ? null : (
     <>
-      {machine.enabled && machine.disconnected && machine.localTailscaleUnavailableReason
-        ? localTailscaleHeadline(machine.localTailscaleUnavailableReason)
+      {localTailscaleReason !== null
+        ? localTailscaleHeadline(localTailscaleReason)
         : machineStateLabel(machine)}
       {machine.lastSeenAt !== null ? (
         <>

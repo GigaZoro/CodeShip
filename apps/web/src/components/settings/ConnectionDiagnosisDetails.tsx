@@ -37,6 +37,7 @@ export function useConnectionDiagnosis(environment: EnvironmentPresentation) {
   const routes = connectionRoutes(environment.entry);
   const relayOnly = routes.length === 1 && hasRelayRoute(environment.entry);
   const tailnetOnly = isTailnetOnlyEntry(environment.entry);
+  const tailscaleBlocked = needsDiagnosis && environment.isTailscaleBlocked === true;
   const hostLabel = environment.label;
   const serverVersion = environment.serverConfig?.environment.serverVersion;
 
@@ -45,9 +46,7 @@ export function useConnectionDiagnosis(environment: EnvironmentPresentation) {
     () => AVAILABLE_CONNECTION_STATE,
   );
   const relayStatus = useRelayEnvironmentDiscovery().environments.get(environmentId)?.status;
-  const localTailscaleUnavailableReason = useLocalTailscaleUnavailableReason(
-    needsDiagnosis && tailnetOnly,
-  );
+  const localTailscaleUnavailableReason = useLocalTailscaleUnavailableReason(tailscaleBlocked);
   const diagnosis = needsDiagnosis
     ? presentConnectionDiagnosis({
         hostLabel,

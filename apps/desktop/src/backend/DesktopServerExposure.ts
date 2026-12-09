@@ -284,6 +284,9 @@ export class DesktopServerExposure extends Context.Service<
   DesktopServerExposure,
   {
     readonly getState: Effect.Effect<DesktopServerExposureState>;
+    readonly getTailscaleUnavailableReason: (input?: {
+      readonly forceRefresh?: boolean;
+    }) => Effect.Effect<TailscaleUnavailableReason | null>;
     readonly backendConfig: Effect.Effect<DesktopServerExposureBackendConfig>;
     readonly configureFromSettings: (input: {
       readonly port: number;
@@ -542,6 +545,22 @@ export const make = Effect.gen(function* () {
     );
     return toContractState(state, probe.unavailableReason);
   });
+
+  // Probes local Tailscale availability on demand for outbound Tailscale-only peers even when
+  // inbound server exposure stays local-only. Callers invoke this only when a Tailscale-only
+  // machine fails with an unreachable error, avoiding unsolicited macOS TCC prompts.
+  const getTailscaleUnavailableReason = Effect.fn(
+    "desktop.serverExposure.getTailscaleUnavailableReason",
+  )(function* (input?: { readonly forceRefresh?: boolean }) {
+    const currentNetworkInterfaces = yield* readNetworkInterfaces;
+    const key = tailscaleIpv4AddressKey(currentNetworkInterfaces);
+    if (input?.forceRefresh === true) {
+      yield* Cache.invalidate(tailscaleStatusCache, key);
+    }
+    const probe = yield* Cache.get(tailscaleStatusCache, key);
+    return probe.unavailableReason;
+  });
+
   const backendConfig = Ref.get(stateRef).pipe(Effect.map(toBackendConfig));
 
   const configureFromSettings = Effect.fn("desktop.serverExposure.configureFromSettings")(
@@ -669,6 +688,7 @@ export const make = Effect.gen(function* () {
 
   return DesktopServerExposure.of({
     getState,
+    getTailscaleUnavailableReason,
     backendConfig,
     configureFromSettings,
     setMode,

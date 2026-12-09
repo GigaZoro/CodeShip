@@ -2,6 +2,7 @@ import {
   AdvertisedEndpoint,
   DesktopServerExposureModeSchema,
   DesktopServerExposureStateSchema,
+  TailscaleUnavailableReason,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -16,6 +17,12 @@ const SetTailscaleServeEnabledInput = Schema.Struct({
   port: Schema.optionalKey(Schema.Number),
 });
 
+const GetTailscaleUnavailableReasonInput = Schema.UndefinedOr(
+  Schema.Struct({
+    forceRefresh: Schema.optionalKey(Schema.Boolean),
+  }),
+);
+
 export const getServerExposureState = DesktopIpc.makeIpcMethod({
   channel: IpcChannels.GET_SERVER_EXPOSURE_STATE_CHANNEL,
   payload: Schema.Void,
@@ -23,6 +30,16 @@ export const getServerExposureState = DesktopIpc.makeIpcMethod({
   handler: Effect.fn("desktop.ipc.serverExposure.getState")(function* () {
     const serverExposure = yield* DesktopServerExposure.DesktopServerExposure;
     return yield* serverExposure.getState;
+  }),
+});
+
+export const getTailscaleUnavailableReason = DesktopIpc.makeIpcMethod({
+  channel: IpcChannels.GET_TAILSCALE_UNAVAILABLE_REASON_CHANNEL,
+  payload: GetTailscaleUnavailableReasonInput,
+  result: Schema.NullOr(TailscaleUnavailableReason),
+  handler: Effect.fn("desktop.ipc.serverExposure.getTailscaleUnavailableReason")(function* (input) {
+    const serverExposure = yield* DesktopServerExposure.DesktopServerExposure;
+    return yield* serverExposure.getTailscaleUnavailableReason(input);
   }),
 });
 

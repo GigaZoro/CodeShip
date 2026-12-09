@@ -34,7 +34,10 @@ import {
   type MachineSortKey,
   type SortableMachineRow,
 } from "./machineTable";
-import type { SidebarMachine } from "../sidebar/SidebarFolderHeader";
+import {
+  sidebarMachineLocalTailscaleReason,
+  type SidebarMachine,
+} from "../sidebar/SidebarFolderHeader";
 import { t } from "~/i18n";
 
 const COLUMNS: ReadonlyArray<{ readonly key: MachineSortKey; readonly label: () => string }> = [
@@ -170,11 +173,7 @@ function SortHeader(props: {
 function StateCell(props: { readonly data: MachineRowData }) {
   const { machine, load, health } = props.data;
   const live = machine.availability === "live";
-  const localTailscaleBlocked =
-    !live &&
-    machine.enabled &&
-    machine.disconnected &&
-    Boolean(machine.localTailscaleUnavailableReason);
+  const localTailscaleBlocked = !live && sidebarMachineLocalTailscaleReason(machine) !== null;
   return (
     <div className="flex flex-col">
       <span className={cn(health === "attention" && "font-medium text-foreground")}>

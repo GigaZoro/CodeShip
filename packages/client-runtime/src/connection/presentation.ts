@@ -47,6 +47,8 @@ export interface EnvironmentPresentation {
    * before this client reached it at all; it is not persisted across app restarts.
    */
   readonly lastSeenAt: number | null;
+  /** True when a Tailscale-only entry has an unreachable failure while this device is online. */
+  readonly isTailscaleBlocked?: boolean;
 }
 
 /** How a machine's threads can be trusted: live, on their way, or frozen at what was last seen. */

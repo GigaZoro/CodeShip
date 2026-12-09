@@ -100,14 +100,25 @@ function localTailscaleCause(
   }
 }
 
-function isLocalTailscaleBlocker(input: ConnectionDiagnosisInput): boolean {
-  if (input.tailnetOnly !== true) return false;
-  const failure = input.state.lastFailure;
-  if (failure === null) return true;
-  if (failure._tag === "ConnectionBlockedError" && failure.serverUpdateRequired) return false;
+function isUnreachableFailure(failure: ConnectionAttemptError | null): boolean {
   return (
-    failure.reason === "network" || failure.reason === "timeout" || failure.reason === "transport"
+    failure !== null &&
+    (failure.reason === "network" || failure.reason === "timeout" || failure.reason === "transport")
   );
+}
+
+/**
+ * True when a Tailscale-only environment has failed for an unreachable reason while this device is
+ * online, so local Tailscale availability explains the failure.
+ */
+export function isLocalTailscaleBlockerState(
+  state: Pick<SupervisorConnectionState, "network" | "phase" | "lastFailure">,
+  tailnetOnly: boolean,
+): boolean {
+  if (!tailnetOnly) return false;
+  if (state.network === "offline" || state.phase === "offline") return false;
+  if (state.phase === "connected" || state.phase === "available") return false;
+  return isUnreachableFailure(state.lastFailure);
 }
 
 interface Located {
@@ -135,7 +146,10 @@ function locate(input: ConnectionDiagnosisInput): Located | null {
     return { hop: "device", cause: "offline" };
   }
   const tailscaleCause = localTailscaleCause(input.localTailscaleUnavailableReason);
-  if (tailscaleCause !== null && isLocalTailscaleBlocker(input)) {
+  if (
+    tailscaleCause !== null &&
+    isLocalTailscaleBlockerState(input.state, input.tailnetOnly === true)
+  ) {
     return { hop: "device", cause: tailscaleCause };
   }
   if (failure?._tag === "ConnectionBlockedError" && failure.serverUpdateRequired) {
@@ -148,10 +162,7 @@ function locate(input: ConnectionDiagnosisInput): Located | null {
     return { hop: failure.hop, cause: failure.failureCause ?? null };
   }
   if (failure !== null) {
-    const unreachable =
-      failure.reason === "network" ||
-      failure.reason === "timeout" ||
-      failure.reason === "transport";
+    const unreachable = isUnreachableFailure(failure);
     const via = failure.via ?? input.via;
     return {
       hop: unreachable && via === "relay" ? "tunnel" : "server",
@@ -225,9 +236,7 @@ function headline(
         : resolve(msg("This device can't reach T3 Connect"));
     case "tunnel":
       // The relay already reached the host when this device fails on its own.
-      return failure?.reason === "network" ||
-        failure?.reason === "transport" ||
-        failure?.reason === "timeout"
+      return isUnreachableFailure(failure)
         ? resolve(msg("This device can't reach {host}'s tunnel"), { host })
         : resolve(msg("T3 Connect could not reach {host}'s tunnel"), { host });
     case "server":
@@ -367,9 +376,7 @@ function steps(
             resolve(msg("A VPN, firewall, or ad blocker on this device can block T3 Connect.")),
           ];
     case "tunnel":
-      return failure?.reason === "network" ||
-        failure?.reason === "transport" ||
-        failure?.reason === "timeout"
+      return isUnreachableFailure(failure)
         ? [
             resolve(msg("A VPN, firewall, or DNS filter on this device can block the tunnel.")),
             resolve(msg("Try another network, or add a direct route such as a Tailscale address.")),
@@ -386,7 +393,7 @@ function steps(
             ),
           ]
         : [
-            ...(tailnetOnly
+            ...(tailnetOnly && isUnreachableFailure(failure)
               ? [resolve(msg("Check that Tailscale is running on this device."))]
               : []),
             resolve(msg("Make sure T3.CodeShip is running on {host}."), { host }),
@@ -432,10 +439,7 @@ function helpSection(
     case null:
       break;
   }
-  const onThisDevice =
-    failure?.reason === "network" ||
-    failure?.reason === "transport" ||
-    failure?.reason === "timeout";
+  const onThisDevice = isUnreachableFailure(failure);
   switch (located.hop) {
     case "device":
       return "this-device-cant-reach-t3-connect";

@@ -1,6 +1,6 @@
 import { msg, t, tn } from "~/i18n";
 import { useAtomValue } from "@effect/atom-react";
-import { connectionStatusTitle } from "@t3tools/client-runtime/connection";
+import { connectionStatusTitle, isTailnetOnlyEntry } from "@t3tools/client-runtime/connection";
 import type { PeerLinkHealth } from "@t3tools/client-runtime/state/peerLinks";
 import {
   AuthMcpClientAccess,
@@ -15,6 +15,7 @@ import { type ReactNode, useRef, useState } from "react";
 
 import { environmentCatalog } from "~/connection/catalog";
 import { cn } from "~/lib/utils";
+import { refreshLocalTailscaleStatus } from "~/state/desktopNetworkAccess";
 import type { EnvironmentPresentation } from "~/state/environments";
 import { peerLinkEnvironment } from "~/state/peerLinks";
 import { useAtomCommand } from "~/state/use-atom-command";
@@ -550,7 +551,12 @@ function Reconnect({ environment }: { readonly environment: EnvironmentPresentat
         size="xs"
         variant="outline"
         disabled={phase === "connecting"}
-        onClick={() => void retryNow(environment.environmentId)}
+        onClick={() => {
+          if (isTailnetOnlyEntry(environment.entry)) {
+            refreshLocalTailscaleStatus({ forceRefresh: true });
+          }
+          void retryNow(environment.environmentId);
+        }}
       >
         {t("Reconnect")}
       </Button>

@@ -18,6 +18,7 @@ import { managedCapabilityDenial } from "@t3tools/shared/managedPolicyMessages";
 import {
   connectionRoutes,
   hasSavedBearerRoute,
+  isTailnetOnlyEntry,
   connectionStatusText,
   environmentMcpUrl,
 } from "@t3tools/client-runtime/connection";
@@ -57,6 +58,7 @@ import { useManagedTunnelUsage } from "~/cloud/managedRelayState";
 import { useT3ConnectAccountPage } from "../clerk/T3ConnectAccountPages";
 import { TunnelLimitAlert, TunnelUsageMeter, TunnelUsageMeterSkeleton } from "../cloud/TunnelUsage";
 import { environmentCatalog } from "~/connection/catalog";
+import { refreshLocalTailscaleStatus } from "~/state/desktopNetworkAccess";
 import { readEnvironmentScope } from "~/state/session";
 import { type EnvironmentPresentation, useRelayEnvironmentDiscovery } from "~/state/environments";
 import { APP_VERSION } from "~/branding";
@@ -350,7 +352,12 @@ export function SavedBackendListRow({
             <ConnectionDiagnosisPanel
               hostLabel={environment.label}
               diagnosis={diagnosis}
-              onRetry={() => void retryNow(environmentId)}
+              onRetry={() => {
+                if (isTailnetOnlyEntry(environment.entry)) {
+                  refreshLocalTailscaleStatus({ forceRefresh: true });
+                }
+                void retryNow(environmentId);
+              }}
               onAddRoute={relayOnly ? () => onAddRoute(environment) : null}
             />
           ) : null}

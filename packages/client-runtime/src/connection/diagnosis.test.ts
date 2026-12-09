@@ -5,7 +5,7 @@ import {
 } from "@t3tools/contracts/relay";
 import { describe, expect, it } from "@effect/vitest";
 
-import { presentConnectionDiagnosis } from "./diagnosis.ts";
+import { isLocalTailscaleBlockerState, presentConnectionDiagnosis } from "./diagnosis.ts";
 import { mapManagedRelayError, mapRemoteEnvironmentError } from "./errors.ts";
 import {
   AVAILABLE_CONNECTION_STATE,
@@ -289,5 +289,85 @@ describe("presentConnectionDiagnosis", () => {
     });
     expect(diagnosis?.steps[0]).toBe("Check that Tailscale is running on this device.");
     expect(diagnosis?.facts).toContainEqual(["Route", "Tailscale"]);
+  });
+
+  it("never blames local Tailscale when connected, available, initial connecting, offline, or rejected by the server", () => {
+    const nonFailedStates: ReadonlyArray<SupervisorConnectionState> = [
+      { ...AVAILABLE_CONNECTION_STATE, phase: "connected", network: "online" },
+      { ...AVAILABLE_CONNECTION_STATE, phase: "available", network: "online" },
+      { ...AVAILABLE_CONNECTION_STATE, phase: "connecting", network: "online", attempt: 1 },
+    ];
+    for (const state of nonFailedStates) {
+      expect(isLocalTailscaleBlockerState(state, true)).toBe(false);
+      expect(
+        presentConnectionDiagnosis({
+          hostLabel: "zoro-vps",
+          state,
+          via: "direct",
+          tailnetOnly: true,
+          localTailscaleUnavailableReason: "cli-not-found",
+        }),
+      ).toBeNull();
+    }
+
+    const networkFailure = mapRemoteEnvironmentError(
+      new RemoteEnvironmentAuthFetchError({ message: "Failed to fetch", cause: new TypeError() }),
+    );
+    const offlineState: SupervisorConnectionState = {
+      ...backoff(networkFailure),
+      network: "offline",
+      phase: "offline",
+    };
+    expect(isLocalTailscaleBlockerState(offlineState, true)).toBe(false);
+    expect(
+      presentConnectionDiagnosis({
+        hostLabel: "zoro-vps",
+        state: offlineState,
+        via: "direct",
+        tailnetOnly: true,
+        localTailscaleUnavailableReason: "not-running",
+      })?.headline,
+    ).toBe("This device is offline");
+
+    const nonUnreachableFailures: ReadonlyArray<ConnectionAttemptError> = [
+      new ConnectionBlockedError({ reason: "permission", detail: "Forbidden", httpStatus: 403 }),
+      new ConnectionBlockedError({
+        reason: "unsupported",
+        detail: "Update host",
+        serverUpdateRequired: true,
+      }),
+      new ConnectionTransientError({
+        reason: "approval-pending",
+        detail: "Approve this device",
+        hop: "server",
+        failureCause: "approval_pending",
+      }),
+      new ConnectionTransientError({
+        reason: "remote-unavailable",
+        detail: "Internal error",
+        httpStatus: 500,
+      }),
+      new ConnectionBlockedError({ reason: "configuration", detail: "Bad URL" }),
+    ];
+    for (const failure of nonUnreachableFailures) {
+      const state = backoff(failure);
+      expect(isLocalTailscaleBlockerState(state, true)).toBe(false);
+      const withProbe = presentConnectionDiagnosis({
+        hostLabel: "zoro-vps",
+        state,
+        via: "direct",
+        tailnetOnly: true,
+        localTailscaleUnavailableReason: "not-running",
+      });
+      expect(withProbe?.headline).not.toContain("Tailscale");
+      const withoutProbe = presentConnectionDiagnosis({
+        hostLabel: "zoro-vps",
+        state,
+        via: "direct",
+        tailnetOnly: true,
+        localTailscaleUnavailableReason: null,
+      });
+      expect(withoutProbe?.steps).not.toContain("Check that Tailscale is running on this device.");
+    }
   });
 });
