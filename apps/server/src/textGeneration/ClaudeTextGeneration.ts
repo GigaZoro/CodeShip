@@ -471,7 +471,7 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
         claudeSettings,
         cascade.tiers.map((tier) => tier.settings),
         turnEnvironment,
-        { useApiCredits: paid },
+        { useApiCredits: paid, unreadablePolicy: cascade.unreadablePolicy },
       ).pipe(
         Effect.mapError(
           (cause) => new TextGenerationError({ operation, detail: cause.message, cause }),

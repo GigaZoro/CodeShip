@@ -85,6 +85,19 @@ it.layer(NodeServices.layer)("ClaudeHome", (it) => {
         [{ env: { CLAUDE_CODE_OAUTH_TOKEN: "plan" } }],
       ).pipe(Effect.flip);
       expect(oauthMismatch._tag).toBe("ClaudeBillingConfigurationError");
+      const unreadablePolicyError = yield* validateClaudeBillingSettings(
+        { billingKind: "plan", apiKey: "stored" },
+        [],
+        {},
+        { useApiCredits: true, unreadablePolicy: "policy unreadable" },
+      ).pipe(Effect.flip);
+      expect(unreadablePolicyError._tag).toBe("ClaudeBillingConfigurationError");
+      yield* validateClaudeBillingSettings(
+        { billingKind: "plan", apiKey: "stored" },
+        [],
+        {},
+        { useApiCredits: false, unreadablePolicy: "policy unreadable" },
+      );
     }),
   );
   it.effect.each([

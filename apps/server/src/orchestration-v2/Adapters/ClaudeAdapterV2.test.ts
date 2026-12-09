@@ -43,6 +43,7 @@ import * as NodePath from "node:path";
 import * as NodeStream from "node:stream";
 
 import * as ApiCreditBalance from "../../provider/ApiCreditBalance.ts";
+import { ClaudeBillingConfigurationError } from "../../provider/Drivers/ClaudeHome.ts";
 import * as ClaudeSdk from "@anthropic-ai/claude-agent-sdk";
 
 import { beforeEach, expect, vi } from "vite-plus/test";
@@ -6219,8 +6220,12 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           yield* TestClock.setTime(Date.parse("2026-12-08T12:00:00.000Z"));
           yield* Effect.scoped(
             Effect.gen(function* () {
+              const fileSystem = yield* FileSystem.FileSystem;
+              const homePath = yield* fileSystem.makeTempDirectoryScoped({
+                prefix: "t3-claude-review-home-",
+              });
               const harness = yield* makeWakeHarnessWithOptions({
-                settings: fixtures.settings,
+                settings: { ...fixtures.settings, homePath },
                 environment: fixtures.environment,
                 inspect: Effect.succeed(
                   ClaudeAdapterV2.claudeQueryInspection({
@@ -6237,7 +6242,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                 ),
                 getProviderSnapshot: fixtures.getProviderSnapshot,
               });
-              const cwd = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped({
+              const cwd = yield* fileSystem.makeTempDirectoryScoped({
                 prefix: "t3-claude-review-credits-",
               });
               const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
@@ -6276,6 +6281,104 @@ describe("ClaudeAdapterV2 background wake turns", () => {
               );
               assert.equal(harness.getOpenedOptions()?.env?.CLAUDE_CODE_OAUTH_TOKEN, "");
               assert.equal(harness.getOpenedOptions()?.env?.CLAUDE_CODE_ENTRYPOINT, "sdk-ts");
+            }),
+          );
+        }).pipe(
+          Effect.provideService(ApiCreditBalance.ApiCreditBalance, fixtures.balanceService),
+          Effect.provide(layers),
+        );
+      },
+    );
+
+    it.effect.each([
+      {
+        name: "an alternate billing environment override",
+        extraEnv: { ANTHROPIC_BASE_URL: "https://other.example" },
+      },
+      {
+        name: "a managed policy billing override",
+        policyEffective: { env: { ANTHROPIC_BASE_URL: "https://other.example" } },
+      },
+      {
+        name: "an unreadable managed policy cache",
+        corruptRemoteSettings: true,
+      },
+    ] as const)(
+      "rejects a restricted review on API credits before opening when blocked by $name",
+      (row) => {
+        const events: Array<unknown> = [];
+        const fixtures = consolidatedCreditFixtures(events);
+        return Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse("2026-12-08T12:00:00.000Z"));
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const fileSystem = yield* FileSystem.FileSystem;
+              const path = yield* Path.Path;
+              const homePath = yield* fileSystem.makeTempDirectoryScoped({
+                prefix: "t3-claude-review-billing-",
+              });
+              if ("corruptRemoteSettings" in row && row.corruptRemoteSettings) {
+                yield* fileSystem.writeFileString(
+                  path.join(homePath, "remote-settings.json"),
+                  "{not-json",
+                );
+              }
+              if ("policyEffective" in row) {
+                vi.mocked(ClaudeSdk.resolveSettings).mockResolvedValue({
+                  effective: row.policyEffective,
+                  provenance: {},
+                  sources: [],
+                });
+              }
+              const harness = yield* makeWakeHarnessWithOptions({
+                settings: { ...fixtures.settings, homePath },
+                environment: {
+                  ...fixtures.environment,
+                  ...("extraEnv" in row ? row.extraEnv : {}),
+                },
+                getProviderSnapshot: fixtures.getProviderSnapshot,
+              });
+              const cwd = yield* fileSystem.makeTempDirectoryScoped({
+                prefix: "t3-claude-review-billing-cwd-",
+              });
+              const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+              yield* mcpSessions.set({
+                environmentId: EnvironmentId.make("environment-claude-review-billing"),
+                threadId: harness.threadId,
+                providerSessionId: "mcp-session-claude-review-billing",
+                providerInstanceId: own,
+                endpoint: "http://127.0.0.1:43123/mcp/review",
+                authorizationHeader: "Bearer review-token",
+                browserToolsAvailable: false,
+                reviewAssignment: {
+                  handle: "assignment-billing-blocked",
+                  cwd,
+                  attest: () => Effect.void,
+                },
+              });
+              const error = yield* harness.runtime
+                .startTurn(
+                  makeClaudeTestTurnInput({
+                    threadId: harness.threadId,
+                    providerThread: harness.providerThread,
+                    now: yield* DateTime.now,
+                    attemptId: RunAttemptId.make("restricted-review-billing-blocked"),
+                    text: "Review blocked by billing guard",
+                    attachments: [],
+                    nativeThreadHasTurns: false,
+                    runtimePolicy: {
+                      ...CLAUDE_TEST_RUNTIME_POLICY,
+                      reviewAssignment: { handle: "assignment-billing-blocked" },
+                    },
+                  }),
+                )
+                .pipe(Effect.flip);
+              assert.equal(error._tag, "ProviderAdapterTurnStartError");
+              assert.instanceOf(
+                error._tag === "ProviderAdapterTurnStartError" ? error.cause : undefined,
+                ClaudeBillingConfigurationError,
+              );
+              assert.isUndefined(harness.getOpenedOptions());
             }),
           );
         }).pipe(

@@ -87,7 +87,10 @@ export const validateClaudeBillingSettings = Effect.fn("validateClaudeBillingSet
     readonly apiKeyHelper?: string;
   }>,
   baseEnvironment: NodeJS.ProcessEnv = {},
-  options?: { readonly useApiCredits?: boolean },
+  options?: {
+    readonly useApiCredits?: boolean;
+    readonly unreadablePolicy?: string | undefined;
+  },
 ) {
   const environment = {
     ...baseEnvironment,
@@ -105,6 +108,7 @@ export const validateClaudeBillingSettings = Effect.fn("validateClaudeBillingSet
   const apiKey = usesApiKey ? settingsSecretLiteral(config.apiKey) : "";
   if (
     alternateBackend ||
+    (usesApiKey && options?.unreadablePolicy !== undefined) ||
     (environment.ANTHROPIC_BASE_URL &&
       environment.ANTHROPIC_BASE_URL.replace(/\/$/, "") !== "https://api.anthropic.com") ||
     (usesApiKey && !apiKey.trim()) ||

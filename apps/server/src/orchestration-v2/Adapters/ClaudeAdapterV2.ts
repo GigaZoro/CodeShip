@@ -16949,13 +16949,20 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               }),
             );
           const turnEnvironment = yield* environmentForTurn(useApiCredits);
-          // A restricted review reads no settings file: its process loads none and launches with
-          // fixed options, so nothing in the host checkout reaches it.
+          // A restricted review loads no user or project settings files, only managed policy, so
+          // nothing in the host checkout reaches it while policy billing overrides still apply.
           const launch =
             restrictedReview !== undefined
-              ? yield* validateClaudeBillingSettings(adapterOptions.settings, [], turnEnvironment, {
-                  useApiCredits,
-                }).pipe(Effect.as({ restricted: restrictedReview }))
+              ? yield* Effect.gen(function* () {
+                  const cascade = yield* readSettingsCascade(null, undefined, true);
+                  yield* validateClaudeBillingSettings(
+                    adapterOptions.settings,
+                    cascade.tiers.map((tier) => tier.settings),
+                    turnEnvironment,
+                    { useApiCredits, unreadablePolicy: cascade.unreadablePolicy },
+                  );
+                  return { restricted: restrictedReview };
+                })
               : yield* Effect.gen(function* () {
                   const cascade = yield* turnCascade;
                   // Claude's safe mode preserves administrator-managed hooks and plugins.
@@ -16979,7 +16986,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     adapterOptions.settings,
                     cascade.tiers.map((tier) => tier.settings),
                     turnEnvironment,
-                    { useApiCredits },
+                    { useApiCredits, unreadablePolicy: cascade.unreadablePolicy },
                   );
                   // Managed policy outranks --settings when Claude Code starts, though not a live switch.
                   const policyUltracode =
