@@ -164,6 +164,8 @@ class WorktreeDirectoryReadError extends Schema.TaggedError<WorktreeDirectoryRea
 }
 
 const DAY_MS = 86_400_000;
+// Windows runners under load stall plain Git reads past the 30 s default, which fails a release that is otherwise safe.
+const CLEANUP_GIT_TIMEOUT_MS = 300_000;
 // Give settle scripts time to open terminals that protect the worktree.
 const SETTLE_SCRIPT_GRACE_MS = 60_000;
 // Worktree creation can precede its thread row, including review-guide checkouts.
@@ -1531,7 +1533,7 @@ const make = Effect.gen(function* () {
       cwd,
       args,
       allowNonZeroExit: true,
-      timeoutMs: 300_000,
+      timeoutMs: CLEANUP_GIT_TIMEOUT_MS,
     });
     if (result.exitCode !== 0)
       return yield* new GitCommandError({
@@ -1867,6 +1869,7 @@ const make = Effect.gen(function* () {
       operation: "StorageCleanup.worktreeAdminDir",
       cwd: worktreePath,
       args: ["rev-parse", "--absolute-git-dir"],
+      timeoutMs: CLEANUP_GIT_TIMEOUT_MS,
     });
     return gitDir.stdout.trim();
   });
