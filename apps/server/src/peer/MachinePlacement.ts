@@ -988,10 +988,11 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
             woken.reason !== RepoWorktreeCapacity.CHECK_PENDING &&
             (!isNonImplementationThread(woken.thread) || landingThreadIds.has(woken.threadId)) &&
             (targetRepoKeys === undefined ||
-              includesAll(
-                yield* repositories.heldKeysOf({ ...woken.thread, id: woken.threadId }),
-                targetRepoKeys,
-              ));
+              (targetRepoKeys.length > 0 &&
+                includesAll(
+                  yield* repositories.heldKeysOf({ ...woken.thread, id: woken.threadId }),
+                  targetRepoKeys,
+                )));
         }
       }
 

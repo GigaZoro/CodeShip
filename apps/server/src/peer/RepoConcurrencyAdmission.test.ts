@@ -3381,6 +3381,30 @@ describe("RepoConcurrencyAdmission checks the repository the work runs in", () =
     }),
   );
 
+  it.effect("counts idle seat holders against a woken chat in a project with no repository", () =>
+    Effect.gen(function* () {
+      // With no repository there is no key it could hold a slot under, so it holds none.
+      const holder = thread("no-repo-idle-holder", { worktreePath: "/wt/codeship-held" });
+      const woken = thread("no-repo-woken", { projectId: NONGIT_PROJECT_ID });
+      const decision = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission.use((admission) =>
+        admission.check({
+          projectId: NONGIT_PROJECT_ID,
+          wakeThreadId: woken[0],
+          scheduledPurpose: "drain",
+        }),
+      ).pipe(
+        Effect.provide(
+          makeAdmissionLayer({
+            threads: new Map([holder, woken]),
+            activeWorkspaces: turning([woken]),
+            worktrees: unmergedWorktrees([holder[0]]),
+          }).pipe(Layer.provide(everyWorktreeUnmerged), Layer.provide(gateSettings("enforce", 1))),
+        ),
+      );
+      assert.equal(decision.gateFailure, "machine_full");
+    }),
+  );
+
   it.effect("holds only the seats a wake adds while it starts in shadow mode", () =>
     Effect.gen(function* () {
       const lander = thread("shadow-lander");
