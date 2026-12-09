@@ -1,4 +1,4 @@
-import type { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type EnvironmentId, type ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { MemoryShortage } from "@t3tools/contracts/hostMemory";
 import { repositoryKeysOf } from "@t3tools/contracts/environment";
 import type {
@@ -306,6 +306,8 @@ interface InFlightUnitMember {
   readonly head: ThreadId;
   readonly member: "children" | "heads";
   readonly keys: ReadonlyArray<string>;
+  /** The member it runs as once started. */
+  readonly seat: MachinePlacement.SeatMember;
 }
 
 /** One repository a start is checked in: every key it answers to, and its checkout. */
@@ -704,23 +706,26 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
   // woken, and wakes of the landing chat itself that share its children's slot. One entry per
   // start, so each counts under the repositories it joins the unit in.
   const inFlightUnits = new Set<InFlightUnitMember>();
+  // A new child has no thread yet; its own id keeps it apart from its siblings starting too.
+  let startingChildren = 0;
+  const newChild = (parentId: ThreadId | undefined): MachinePlacement.SeatMember => ({
+    threadId: ThreadId.make(`starting-child:${(startingChildren += 1)}`),
+    parentId: parentId ?? null,
+    running: true,
+    lends: false,
+  });
 
-  // The seats `joining` more running children add to a unit after `pending` ones still starting,
-  // and its landing chat when it starts outside the count (a unit's only member that is no child).
+  // The seats `joining` members add to a unit after `pending` ones still starting.
   const seatsAdded = (
-    unit: MachinePlacement.UnitMembers,
-    pending: number,
-    joining: number,
-    headStarting = false,
+    unit: ReadonlyArray<MachinePlacement.SeatMember>,
+    pending: ReadonlyArray<MachinePlacement.SeatMember>,
+    joining: ReadonlyArray<MachinePlacement.SeatMember>,
   ) => {
-    const head = headStarting && unit.members === unit.children ? 1 : 0;
-    const withChildren = (children: number, heads: number) =>
-      MachinePlacement.unitSeats({
-        members: unit.members + children + heads,
-        lenders: unit.lenders,
-        children: unit.children + children,
-      });
-    return withChildren(pending + joining, head) - withChildren(pending, 0);
+    const before = MachinePlacement.withMembers(unit, pending);
+    return (
+      MachinePlacement.unitSeats(MachinePlacement.withMembers(before, joining)) -
+      MachinePlacement.unitSeats(before)
+    );
   };
 
   // A child joins its delegating thread's unit only when that thread is a live implementation
@@ -953,6 +958,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       | "linkedSenderDrains"
       | "slotHolderOnly"
       | "wakeLeavesPassiveIntent"
+      | "delegatingThreadId"
     >,
     unitHead?: ThreadId,
   ) {
@@ -965,20 +971,20 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       [...keys].some((key) => targetKeys.includes(key));
     // Read before the projections: a child that commits and releases mid-read is then seen by one.
     const pendingMembers = [...inFlightUnits];
-    const pendingOf = (members: ReadonlyArray<InFlightUnitMember>) => ({
-      children: members.filter((pending) => pending.member === "children").length,
-      headStarting: members.some((pending) => pending.member === "heads"),
-    });
     const pendingUnits = [...new Set(pendingMembers.map((pending) => pending.head))].map((head) => {
       const members = pendingMembers.filter((pending) => pending.head === head);
+      const here = members.filter((pending) => inThisRepository(pending.keys));
       return {
         head,
-        everywhere: pendingOf(members),
-        here: pendingOf(members.filter((pending) => inThisRepository(pending.keys))),
+        seats: members.map((pending) => pending.seat),
+        here: {
+          children: here.filter((pending) => pending.member === "children").length,
+          headStarting: here.some((pending) => pending.member === "heads"),
+        },
       };
     });
-    const pendingChildrenOf = (head: ThreadId): number =>
-      pendingUnits.find((pending) => pending.head === head)?.everywhere.children ?? 0;
+    const pendingSeatsOf = (head: ThreadId): ReadonlyArray<MachinePlacement.SeatMember> =>
+      pendingUnits.find((pending) => pending.head === head)?.seats ?? [];
     const requested: MachinePlacement.WakeDelta = { seats: requestedCount, slots: requestedCount };
     const readLocal = MachinePlacement.readLocalCapacityWithUnits({
       hostResources,
@@ -994,7 +1000,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     }).pipe(
       Effect.provideService(HostProcess.Platform, platform),
       Effect.map((read) => {
-        const { capacity, unitsByHead, wakeUnitHead } = read;
+        const { capacity, unitsByHead, wakeUnitHead, wakeMember } = read;
         // Only a unit counted under every key here holds a slot here to share: under a key it
         // lacks, such as an alias its members do not answer to, joining it takes a new slot.
         const countedHere = (unit: MachinePlacement.CountedUnit) =>
@@ -1012,31 +1018,31 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
           uncounted: MachinePlacement.WakeDelta,
         ): MachinePlacement.WakeDelta => {
           const unit = wakeUnitHead === undefined ? undefined : units.get(wakeUnitHead);
-          if (wakeUnitHead === undefined || unit === undefined) return uncounted;
+          if (wakeUnitHead === undefined || unit === undefined || wakeMember === undefined) {
+            return uncounted;
+          }
           return {
-            seats: seatsAdded(unit, pendingChildrenOf(wakeUnitHead), 1),
+            seats: seatsAdded(unit.members, pendingSeatsOf(wakeUnitHead), [wakeMember]),
             slots: countedHere(unit) ? 0 : uncounted.slots,
           };
         };
         const newSlots = joinSlots(unitsByHead, read.wake);
-        // A thread that holds a slot here already is in every full count. Were idle holders counted
-        // against its wake, enough of them would keep each other from ever landing. One taking a
-        // new slot here waits behind them like any other start.
+        // A thread that holds a slot here already, or wakes into a unit that does, is in every full
+        // count. Were idle holders counted against its wake, enough of them would keep each other
+        // from ever landing. One taking a new slot here waits behind them like any other start.
         const continues =
           read.wakeRunning !== undefined &&
-          (read.wakeHoldsSlot || (newSlots.seats === 0 && newSlots.slots === 0));
+          (read.wakeHoldsSlot ||
+            (newSlots.slots === 0 &&
+              (newSlots.seats === 0 ||
+                unitHere(unitsByHead, wakeUnitHead ?? wake?.threadId) !== undefined)));
         const countedUnits = continues ? read.runningUnitsByHead : unitsByHead;
         // In-flight members take their seats, and slots of units not counted yet, before the
         // projections show them.
         let inFlightUnitOverflow = 0;
         let machineUnitOverflow = 0;
-        for (const { head, everywhere, here } of pendingUnits) {
-          machineUnitOverflow += (() => {
-            const counted = countedUnits.get(head);
-            const { children, headStarting } = everywhere;
-            if (counted === undefined) return children + (headStarting ? 1 : 0);
-            return seatsAdded(counted, 0, children, headStarting);
-          })();
+        for (const { head, seats, here } of pendingUnits) {
+          machineUnitOverflow += seatsAdded(countedUnits.get(head)?.members ?? [], [], seats);
           // A unit that is not counted here (idle, or its landing chat was archived) has no slot
           // to share, unless its landing chat is starting: that keeps the slot its children gave up.
           if (unitHere(countedUnits, head) === undefined) {
@@ -1044,11 +1050,13 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
           }
         }
         const unit = unitHere(unitsByHead, unitHead);
-        // A new child of a unit counted here shares its slot, and takes a seat unless one is lent.
+        const child = newChild(input.delegatingThreadId);
+        // A new child of a unit counted here shares its slot, and takes a seat unless its waiting
+        // parent's runs it.
         const joinSeats =
           wake !== undefined || unitHead === undefined || unit === undefined
             ? undefined
-            : seatsAdded(unit, pendingChildrenOf(unitHead), 1);
+            : seatsAdded(unit.members, pendingSeatsOf(unitHead), [child]);
         const joinsUnitOf = joinSeats === undefined ? undefined : unitHead;
         const unitHasRoom = joinSeats === 0;
         const wakeNeeds =
@@ -1094,6 +1102,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
           wakeUnitHead,
           joinsUnitOf,
           joinsOwnChildren,
+          seat: wake === undefined ? child : wakeMember,
           // Whether the landing unit it joins works in this repository, so it starts as one of its
           // members there: idle or running, the next child must see it joining.
           viaUnit:
@@ -1125,6 +1134,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
           wakeUnitHead: undefined,
           joinsUnitOf: undefined,
           joinsOwnChildren: false,
+          seat: undefined,
           viaUnit: false,
           freeCheckSlots: 0,
           availableMemoryBytes: null,
@@ -1209,6 +1219,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       seats: decision.allowed && local !== undefined ? local.needed.seats : 0,
       slots: decision.allowed && local !== undefined ? local.needed.slots : 0,
       viaUnit: local?.viaUnit === true,
+      seat: local?.seat,
     });
     const slotHolderOnly = input.slotHolderOnly === true;
     const unitLocal =
@@ -1274,6 +1285,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
         seats: 0,
         slots: 0,
         viaUnit: true,
+        seat: unitLocal.seat,
       };
     }
     const gateFailureOf = (
@@ -1344,7 +1356,9 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     const limit = enforce
       ? budget.limit
       : yield* stepCap(targetKeys, workspaceRoot, local.freeCheckSlots, answered);
-    const legacyAllowed = activeCount + slotsNeeded <= limit;
+    // Repo slots count each unit once, so a child joining its unit's slot passes them.
+    const legacyAllowed =
+      (local.joinsUnitOf !== undefined && slotsNeeded === 0) || activeCount + slotsNeeded <= limit;
     yield* journalDecision(local, {
       requested: seatsNeeded,
       gatedSlots: local.gatedSlots,
@@ -1561,6 +1575,9 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
                     head,
                     member: childOf === undefined ? "heads" : "children",
                     keys: [...new Set(viaUnit.flatMap(({ target }) => target.keys))],
+                    seat:
+                      evaluated.map((entry) => entry.seat).find((seat) => seat !== undefined) ??
+                      newChild(input.delegatingThreadId),
                   };
                   inFlightUnits.add(reservedUnit);
                 } else {

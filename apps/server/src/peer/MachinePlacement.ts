@@ -538,38 +538,49 @@ export const landingTurnRefusal = Effect.fn("MachinePlacement.landingTurnRefusal
   return `This chat belongs to the landing unit of its landing chat (${head.id}), so it only commits: commit your work on its branch and report the commit; the landing chat lands it on main.`;
 });
 
-/** A counted member of a landing unit, with the repository keys it works under. */
-interface UnitMember {
-  readonly keys: ReadonlyArray<string>;
-  readonly isChild: boolean;
+/** A member of a landing unit as its seats are counted. */
+export interface SeatMember {
+  readonly threadId: ThreadId;
+  /** The thread that delegated it as a subagent. */
+  readonly parentId: ThreadId | null;
   /** Whether something of it runs, as opposed to an idle thread keeping its slot. */
   readonly running: boolean;
-  /** Whether it only waits on another thread, so it lends its seat to a child of its unit. */
+  /** Whether it only waits on another thread, so its seat can run a child it delegated. */
   readonly lends: boolean;
 }
 
-/** The members of a landing unit that a count accepts, as seats are taken from them. */
-export interface UnitMembers {
-  readonly members: number;
-  /** Members blocked on another thread, which lend their seats. */
-  readonly lenders: number;
-  readonly children: number;
+/** A counted member of a landing unit, with the repository keys it works under. */
+interface UnitMember extends SeatMember {
+  readonly keys: ReadonlyArray<string>;
 }
 
 /**
- * The machine seats a landing unit takes: one for each member, less one for each member blocked
- * on another thread whose seat a child of the unit runs in. A unit with members keeps one, so a
- * waiting chat takes its seat back when it runs again and a seat never runs two turns.
+ * The machine seats a landing unit takes: one for each running turn. A member blocked on another
+ * thread runs nothing, so a running child it delegated takes its seat; a chain of such waits holds
+ * one seat. It takes its own seat only when no child of it runs. Idle members keep only the
+ * unit's one seat, so a seat never runs two turns and a waiting chat gets its seat back.
  */
-export function unitSeats({ members, lenders, children }: UnitMembers): number {
-  return members === 0 ? 0 : Math.max(1, members - Math.min(lenders, children));
+export function unitSeats(members: ReadonlyArray<SeatMember>): number {
+  if (members.length === 0) return 0;
+  const runningParents = new Set(
+    members.flatMap((member) =>
+      member.running && member.parentId !== null ? [member.parentId] : [],
+    ),
+  );
+  const seats = members.filter(
+    (member) => member.running && !(member.lends && runningParents.has(member.threadId)),
+  ).length;
+  return Math.max(1, seats);
 }
 
-const tallyMembers = (members: ReadonlyArray<UnitMember>): UnitMembers => ({
-  members: members.length,
-  lenders: members.filter((member) => member.lends).length,
-  children: members.filter((member) => member.isChild).length,
-});
+/** `members` with `joining` in place of the members they are, as when those threads start. */
+export const withMembers = (
+  members: ReadonlyArray<SeatMember>,
+  joining: ReadonlyArray<SeatMember>,
+): ReadonlyArray<SeatMember> => {
+  const ids = new Set(joining.map((member) => member.threadId));
+  return [...members.filter((member) => !ids.has(member.threadId)), ...joining];
+};
 
 /**
  * Repo slots the landing units take with the members `counts` accepts: one for each unit with a
@@ -591,7 +602,7 @@ function unitSeatCount(
   counts: (member: UnitMember) => boolean,
 ): number {
   let seats = 0;
-  for (const members of units.values()) seats += unitSeats(tallyMembers(members.filter(counts)));
+  for (const members of units.values()) seats += unitSeats(members.filter(counts));
   return seats;
 }
 
@@ -611,7 +622,7 @@ const isRunningReason = (reason: string) => !IDLE_HOLDER_REASONS.has(reason);
 /** A turn that only waits on another thread: a `t3_thread_wait` or a `delegate_task` wait. */
 const WAITING_ON_THREAD_REASON = "waiting on another thread";
 
-/** Holders blocked on another thread, which lend their seats to children of their unit. */
+/** Holders blocked on another thread, whose seats can run children they delegated. */
 const LENDING_REASONS: ReadonlySet<string> = new Set([WAITING_ON_THREAD_REASON, "active delegate"]);
 
 type SlotHolder = Pick<
@@ -633,7 +644,8 @@ export const idleHolderSlots = (holders: ReadonlyArray<SlotHolder>): number =>
   holderSlots(holders) - holderSlots(runningHolders(holders));
 
 /** A counted landing unit as admission reads it when a child asks to join it. */
-export interface CountedUnit extends UnitMembers {
+export interface CountedUnit {
+  readonly members: ReadonlyArray<SeatMember>;
   /** Every key a member of the unit works under. */
   readonly keys: ReadonlySet<string>;
 }
@@ -654,6 +666,8 @@ export interface LocalCapacityWithUnits {
   readonly runningUnitsByHead: ReadonlyMap<ThreadId, CountedUnit>;
   /** The landing chat `wakeThreadId` is a child of. */
   readonly wakeUnitHead: ThreadId | undefined;
+  /** `wakeThreadId` as the running member of its unit it becomes; unset without projections. */
+  readonly wakeMember: SeatMember | undefined;
   /** What waking `wakeThreadId` adds to every counted unit; one seat and slot without projections. */
   readonly wake: WakeDelta;
   /** What waking `wakeThreadId` adds to the running units; unset when no thread is woken. */
@@ -747,6 +761,7 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
           unitsByHead,
           runningUnitsByHead,
           wakeUnitHead: undefined,
+          wakeMember: undefined,
           wake: { seats: wakeSlots, slots: wakeSlots },
           wakeRunning: undefined,
           wakeHoldsSlot: false,
@@ -846,6 +861,7 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
       let wakeRunning: WakeDelta | undefined;
       let wakeHoldsSlot = false;
       let wakeUnitHead: ThreadId | undefined;
+      let wakeMember: SeatMember | undefined;
       let idleSeats = 0;
 
       if (countedThreadIds.size > 0) {
@@ -949,7 +965,17 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
         ) => {
           const unit = entry.head ?? entry.threadId;
           const members = units.get(unit) ?? [];
-          members.push({ keys: entry.keys, isChild: entry.head !== null, running, lends });
+          const { lineage } = entry.thread;
+          members.push({
+            threadId: entry.threadId,
+            parentId:
+              lineage?.relationshipToParent === "subagent"
+                ? (lineage.parentThreadId ?? null)
+                : null,
+            keys: entry.keys,
+            running,
+            lends,
+          });
           units.set(unit, members);
         };
         const woken = implementationThreads.find(
@@ -986,7 +1012,7 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
             const there = members.filter(counts);
             if (there.length === 0) continue;
             byHead.set(head, {
-              ...tallyMembers(there),
+              members: there,
               keys: new Set(there.flatMap((member) => member.keys)),
             });
           }
@@ -1017,6 +1043,7 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
           ) =>
             Math.max(0, ...slotsByKey(counts).map((slots, index) => slots - (before[index] ?? 0)));
           addToUnits(woken, true, false);
+          wakeMember = units.get(woken.head ?? woken.threadId)?.at(-1);
           wake = {
             seats: unitSeatCount(units, everyKey) - occupiedImplementationSeats,
             slots:
@@ -1058,6 +1085,7 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
         unitsByHead,
         runningUnitsByHead,
         wakeUnitHead,
+        wakeMember,
         wake,
         wakeRunning,
         wakeHoldsSlot,
@@ -1108,6 +1136,7 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
       unitsByHead: projectionCounts.unitsByHead,
       runningUnitsByHead: projectionCounts.runningUnitsByHead,
       wakeUnitHead: projectionCounts.wakeUnitHead,
+      wakeMember: projectionCounts.wakeMember,
       wake: projectionCounts.wake,
       wakeRunning: projectionCounts.wakeRunning,
       wakeHoldsSlot: projectionCounts.wakeHoldsSlot,

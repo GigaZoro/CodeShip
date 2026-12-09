@@ -757,7 +757,7 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
     /** Its turn only waits on another thread: a `t3_thread_wait` or a `delegate_task` wait. */
     readonly blocked?: boolean;
     /** What starts its worktree again while it is idle. */
-    readonly wakeReason?: "active delegate";
+    readonly wakeReason?: "active delegate" | "usage limit";
   }
 
   const read = (input: {
@@ -861,7 +861,10 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
     Object.fromEntries(
       [...units].map(([head, unit]) => [
         head,
-        { children: unit.children, keys: [...unit.keys].toSorted() },
+        {
+          children: unit.members.filter((member) => member.threadId !== head).length,
+          keys: [...unit.keys].toSorted(),
+        },
       ]),
     );
 
@@ -1025,6 +1028,57 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
   );
 
   describe("machine seats of a landing unit (AB#11277)", () => {
+    const member = (
+      threadId: string,
+      parentId: string | null,
+      state: "runs" | "waits" | "idle",
+    ): MachinePlacement.SeatMember => ({
+      threadId: ThreadId.make(threadId),
+      parentId: parentId === null ? null : ThreadId.make(parentId),
+      running: state !== "idle",
+      lends: state === "waits",
+    });
+
+    it("runs each turn in a seat and a waiting member's seat in a child it delegated", () => {
+      const cases: ReadonlyArray<[string, ReadonlyArray<MachinePlacement.SeatMember>, number]> = [
+        ["no members", [], 0],
+        ["an idle unit", [member("a", null, "idle"), member("b", "a", "idle")], 1],
+        [
+          "a waiting parent of an idle child",
+          [member("a", null, "waits"), member("b", "a", "idle")],
+          1,
+        ],
+        [
+          "a waiting parent of a running and an idle child",
+          [member("a", null, "waits"), member("b", "a", "runs"), member("c", "a", "idle")],
+          1,
+        ],
+        [
+          "a chain beside a running sibling",
+          [
+            member("a", null, "waits"),
+            member("b", "a", "waits"),
+            member("c", "b", "runs"),
+            member("d", "a", "runs"),
+          ],
+          2,
+        ],
+        [
+          "a chain waiting outside the unit",
+          [member("a", null, "waits"), member("b", "a", "waits")],
+          1,
+        ],
+        [
+          "a running parent of a child waiting outside the unit",
+          [member("a", null, "runs"), member("b", "a", "waits")],
+          2,
+        ],
+      ];
+      for (const [name, members, seats] of cases) {
+        assert.equal(MachinePlacement.unitSeats(members), seats, name);
+      }
+    });
+
     const seatsOf = (threads: ReadonlyArray<FixtureThread>) =>
       read({ threads }).pipe(Effect.map(({ capacity }) => capacity.occupiedImplementationSeats));
 
@@ -1095,6 +1149,28 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
             { name: "lander", blocked: true },
             { name: "c1", parent: "lander", blocked: true },
             { name: "gc1", parent: "c1" },
+          ]),
+          1,
+        );
+      }),
+    );
+
+    it.effect("keeps the seat of a child waiting on a thread outside its unit", () =>
+      Effect.gen(function* () {
+        assert.equal(
+          yield* seatsOf([{ name: "lander" }, { name: "c1", parent: "lander", blocked: true }]),
+          2,
+        );
+      }),
+    );
+
+    it.effect("keeps idle children to the unit's one seat", () =>
+      Effect.gen(function* () {
+        assert.equal(
+          yield* seatsOf([
+            { name: "lander", blocked: true },
+            { name: "idle", parent: "lander", turning: false, wakeReason: "usage limit" },
+            { name: "c2", parent: "lander" },
           ]),
           1,
         );

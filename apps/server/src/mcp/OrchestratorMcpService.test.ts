@@ -13368,6 +13368,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
           readonly headPushed?: boolean;
           readonly remoteRefusal?: OrchestratorMcpFailure["code"];
           readonly refusedAfterRecord?: boolean;
+          readonly admittedInto?: "sharesSlotOf" | "joinsUnitOf";
         }) =>
           Effect.gen(function* () {
             const delegatedRemotely = yield* Ref.make<ReadonlyArray<EnvironmentId>>([]);
@@ -13412,6 +13413,19 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
             const dependencies = Layer.mergeAll(
               NodeServices.layer,
               ServerSettings.layerTest(input.serverSettings),
+              input.admittedInto === undefined
+                ? Layer.empty
+                : RepoConcurrencyAdmission.layerTest(() =>
+                    Effect.succeed({
+                      allowed: true,
+                      activeCount: 1,
+                      requestedCount: 0,
+                      limit: 4,
+                      repoKey: null,
+                      breakdown: [],
+                      [input.admittedInto!]: parentThreadId,
+                    }),
+                  ),
               Layer.mock(ProviderRegistry.ProviderRegistry)({
                 getProviders: Effect.succeed([codexProvider]),
               }),
@@ -13671,6 +13685,15 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
         });
         assert.equal(refusedAfterRecord.outcome._tag, "Failure");
         assert.equal(refusedAfterRecord.localDispatches, 0);
+
+        // 10. A child admitted into its landing chat's unit, with a lent seat or one of its own,
+        // starts on that chat's machine without probing peers.
+        for (const admittedInto of ["sharesSlotOf", "joinsUnitOf"] as const) {
+          const inUnit = yield* runScenario({ localLoad1m: 12, peerLoad1m: 0.5, admittedInto });
+          assert.deepEqual(inUnit.remoteEnvs, [], admittedInto);
+          assert.equal(inUnit.localDispatches, 1, admittedInto);
+          assert.equal(inUnit.peerProbes, 0, admittedInto);
+        }
       }),
   );
 

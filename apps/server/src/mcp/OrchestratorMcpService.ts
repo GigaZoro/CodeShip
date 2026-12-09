@@ -5023,7 +5023,7 @@ const make = Effect.gen(function* () {
           nonImplementationRole === undefined &&
           !isPlanInteractionMode;
         const dispatchDelegation = Effect.fn("OrchestratorMcpService.dispatchDelegation")(
-          function* (repoCapBypass: RepoCapBypass | undefined, sharesParentSlot = false) {
+          function* (repoCapBypass: RepoCapBypass | undefined, inParentUnit = false) {
             if (explicitEnvironmentId !== undefined) {
               return {
                 taskId: yield* delegateToEnvironment(explicitEnvironmentId).pipe(
@@ -5061,9 +5061,9 @@ const make = Effect.gen(function* () {
                 ? yield* delegatedTaskRoleSelection(input)
                 : undefined;
             // A person's request passed this machine's cap; another machine's cap never saw it.
-            // A child sharing its landing chat's slot is free only on that chat's machine.
+            // A child of its landing chat's unit shares that unit's slot only on that chat's machine.
             const automaticEnvironmentId =
-              !sharesParentSlot &&
+              !inParentUnit &&
               original === undefined &&
               !isRetryOfAcceptedDelegation &&
               repoCapBypass !== "user_requested" &&
@@ -5619,7 +5619,10 @@ const make = Effect.gen(function* () {
                     caller: parent.thread,
                     runId: parentRun.id,
                     use: (bypass, decision) =>
-                      dispatchDelegation(bypass, decision?.sharesSlotOf !== undefined),
+                      dispatchDelegation(
+                        bypass,
+                        (decision?.sharesSlotOf ?? decision?.joinsUnitOf) !== undefined,
+                      ),
                   });
           if (prepareChildRun !== undefined) yield* prepareChildRun;
           return { scope, parentRun, taskId, existingForScopeKey: false };
