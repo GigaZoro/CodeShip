@@ -4,6 +4,7 @@ import {
   isReasoningEffortOption,
   PROVIDER_DISPLAY_NAMES,
   REASONING_EFFORT_OPTION_IDS,
+  type ProviderOptionDescriptor,
 } from "@t3tools/contracts/model";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { isProviderAvailable } from "@t3tools/contracts/provider";
@@ -620,7 +621,7 @@ export function resolveNewThreadModelSelection(input: {
       acceptedOptionSelections(descriptors, fallbackSelection.options),
     );
     return {
-      selection: withEffortOf(adapted, candidate, selection, provider),
+      selection: withEffortOf(adapted, descriptors, selection, provider),
       fallback: fallbackReason,
     };
   };
@@ -668,24 +669,29 @@ export function resolveNewThreadModelSelection(input: {
 /** The fallback keeps the default's effort level when its own model offers that level. */
 function withEffortOf(
   target: ModelSelection,
-  targetProvider: ServerProvider,
+  targetDescriptors: ReadonlyArray<ProviderOptionDescriptor> | undefined,
   source: ModelSelection,
   sourceProvider: ServerProvider,
 ): ModelSelection {
-  const reasoningOption = (provider: ServerProvider, model: string) =>
-    provider.models
-      .find((entry) => entry.slug === model)
-      ?.capabilities?.optionDescriptors?.find(isReasoningEffortOption);
-  const descriptor = reasoningOption(targetProvider, target.model);
+  const descriptor = targetDescriptors?.find(isReasoningEffortOption);
   if (descriptor === undefined || target.options?.some((option) => option.id === descriptor.id)) {
     return target;
   }
-  // A saved selection carries no role, so its own model's descriptor names the effort option.
-  const sourceEffortId = reasoningOption(sourceProvider, source.model)?.id;
-  const effort = source.options?.find((option) =>
-    sourceEffortId === undefined
-      ? REASONING_EFFORT_OPTION_IDS.includes(option.id)
-      : option.id === sourceEffortId,
+  const sourceModel =
+    resolveSelectableModel(sourceProvider.driver, source.model, sourceProvider.models) ??
+    source.model;
+  const sourceDescriptors = sourceProvider.models.find((entry) => entry.slug === sourceModel)
+    ?.capabilities?.optionDescriptors;
+  const sourceEffortId = sourceDescriptors?.find(isReasoningEffortOption)?.id;
+  // A saved selection carries no role: its model names the effort option, and a listed id from an
+  // older save still counts unless the model now uses that id for something else.
+  const effort = (
+    source.options?.find((option) => option.id === sourceEffortId) ??
+    source.options?.find(
+      (option) =>
+        REASONING_EFFORT_OPTION_IDS.includes(option.id) &&
+        !sourceDescriptors?.some((entry) => entry.id === option.id),
+    )
   )?.value;
   return typeof effort === "string" && descriptor.options.some((choice) => choice.id === effort)
     ? { ...target, options: [...(target.options ?? []), { id: descriptor.id, value: effort }] }

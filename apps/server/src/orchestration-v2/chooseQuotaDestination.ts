@@ -807,10 +807,7 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
   const selectedEffort = winner.route.selection.options?.find(
     (o) => o.id === effortOption?.id,
   )?.value;
-  const effort =
-    effortOption?.type === "select"
-      ? effortOption.options.find((o) => o.id === selectedEffort)?.label
-      : undefined;
+  const effort = effortOption?.options.find((o) => o.id === selectedEffort)?.label;
   const poolMinutes = binding?.window.windowDurationMins;
   const scope = binding?.window.scope;
   const poolScope =

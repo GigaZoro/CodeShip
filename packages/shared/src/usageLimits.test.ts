@@ -438,6 +438,55 @@ describe("new thread model fallback", () => {
       }).selection?.options,
     ).toEqual([{ id: "depth", value: "high" }]);
   });
+  it.each([
+    [
+      "carries a saved legacy effort id onto the live reasoning option",
+      { id: "thought_level", role: "reasoning" as const },
+      [{ id: "thinking_level", value: "high" }],
+      [{ id: "effort", value: "high" }],
+    ],
+    [
+      "does not take a session mode for effort",
+      { id: "variant", role: "mode" as const },
+      [{ id: "variant", value: "high" }],
+      undefined,
+    ],
+  ])("fallback %s", (_name, sourceOption, defaultOptions, expected) => {
+    const levels = [
+      { id: "low", label: "Low" },
+      { id: "high", label: "High" },
+    ];
+    const sourceModel = {
+      slug: selection.model,
+      name: selection.model,
+      isCustom: false,
+      capabilities: {
+        optionDescriptors: [
+          { ...sourceOption, label: "Option", type: "select" as const, options: levels },
+        ],
+      },
+    };
+    const fallbackModel = {
+      slug: fallback.model,
+      name: fallback.model,
+      isCustom: false,
+      capabilities: {
+        optionDescriptors: [
+          { id: "effort", label: "Effort", type: "select" as const, options: levels },
+        ],
+      },
+    };
+    expect(
+      resolveNewThreadModelSelection({
+        ...defaults,
+        defaultSelection: { ...selection, options: defaultOptions },
+        providers: [
+          { ...limited, models: [sourceModel] },
+          { ...available, models: [fallbackModel] },
+        ],
+      }).selection?.options,
+    ).toEqual(expected);
+  });
   const weekly = {
     ...window,
     id: "seven_day",

@@ -3445,8 +3445,8 @@ describe("OrchestratorMcpService provider resolution", () => {
         ...acpProviderOptionDescriptors({
           configOptions: [
             {
-              id: "effort",
-              name: "Effort",
+              id: "depth",
+              name: "Depth",
               category: "thinking",
               type: "select",
               currentValue: "high",

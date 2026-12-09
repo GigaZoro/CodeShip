@@ -758,10 +758,8 @@ function antigravitySuffixedModel(provider: ServerProvider, model: string) {
   const value = model.slice(separator + 1);
   const thinking = provider.models
     .find((candidate) => candidate.slug === family)
-    ?.capabilities?.optionDescriptors?.find(
-      (descriptor) => descriptor.type === "select" && descriptor.role === "reasoning",
-    );
-  if (thinking?.type === "select" && thinking.options.some((choice) => choice.id === value)) {
+    ?.capabilities?.optionDescriptors?.find(isReasoningEffortOption);
+  if (thinking?.options.some((choice) => choice.id === value)) {
     return { model: family, thinking: { id: thinking.id, value } };
   }
 }
