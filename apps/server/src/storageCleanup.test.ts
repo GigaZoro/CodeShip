@@ -8471,10 +8471,10 @@ describe("storage cleanup reports and local file policies", () => {
     runCleanupTest(
       Effect.gen(function* () {
         const { service, fs, worktree, command, setOnIndexRefreshWait } = yield* cleanupFixture();
-        const adminDir = (yield* command(worktree, [
-          "rev-parse",
-          "--absolute-git-dir",
-        ])).stdout.trim();
+        // Git for Windows prints forward slashes; cleanup passes native paths.
+        const adminDir = NodePath.resolve(
+          (yield* command(worktree, ["rev-parse", "--absolute-git-dir"])).stdout.trim(),
+        );
         const lock = NodePath.join(adminDir, "index.lock");
         // A new checkout's background refresh swaps its index in under index.lock.
         yield* fs.writeFileString(lock, "");
