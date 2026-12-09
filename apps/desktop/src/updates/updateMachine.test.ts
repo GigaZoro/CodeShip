@@ -7,8 +7,10 @@ import {
   reduceDesktopUpdateStateOnCheckStart,
   reduceDesktopUpdateStateOnDownloadComplete,
   reduceDesktopUpdateStateOnDownloadFailure,
+  reduceDesktopUpdateStateOnDownloadStart,
   reduceDesktopUpdateStateOnInstallFailure,
   reduceDesktopUpdateStateOnNoUpdate,
+  reduceDesktopUpdateStateOnUpdateAvailable,
 } from "./updateMachine.ts";
 
 const runtimeInfo = {
@@ -123,6 +125,33 @@ describe("updateMachine", () => {
     expect(failedInstall.status).toBe("downloaded");
     expect(failedInstall.errorContext).toBe("install");
     expect(failedInstall.canRetry).toBe(true);
+  });
+
+  it("keeps a download installable until a newer release starts downloading", () => {
+    const downloaded = reduceDesktopUpdateStateOnDownloadComplete(
+      { ...createInitialDesktopUpdateState("1.0.0", runtimeInfo, "latest"), enabled: true },
+      "1.1.0",
+    );
+    const newer = reduceDesktopUpdateStateOnUpdateAvailable(
+      downloaded,
+      "1.2.0",
+      "2026-03-04T00:00:00.000Z",
+    );
+    expect(newer.status).toBe("available");
+    expect(newer.availableVersion).toBe("1.2.0");
+    expect(newer.downloadedVersion).toBe("1.1.0");
+
+    const checkFailed = reduceDesktopUpdateStateOnCheckFailure(
+      reduceDesktopUpdateStateOnCheckStart(newer, "2026-03-04T01:00:00.000Z"),
+      "offline",
+      "2026-03-04T01:00:00.000Z",
+    );
+    expect(checkFailed.status).toBe("downloaded");
+    expect(checkFailed.availableVersion).toBe("1.1.0");
+    expect(checkFailed.downloadedVersion).toBe("1.1.0");
+
+    // electron-updater replaces its cached download once the newer one starts.
+    expect(reduceDesktopUpdateStateOnDownloadStart(newer).downloadedVersion).toBeNull();
   });
 
   it("clears stale available state when no update is available", () => {

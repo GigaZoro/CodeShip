@@ -90,6 +90,8 @@ export function reduceDesktopUpdateStateOnCheckFailure(
     return {
       ...withoutTrackMismatch(state),
       status: "downloaded",
+      // A newer release found earlier is offered again by the next check that succeeds.
+      availableVersion: state.downloadedVersion,
       message: null,
       checkedAt,
       downloadPercent: 100,
@@ -141,7 +143,8 @@ export function reduceDesktopUpdateStateOnUpdateAvailable(
     ...withoutTrackMismatch(state),
     status: isDownloadedVersion ? "downloaded" : "available",
     availableVersion: version,
-    downloadedVersion: isDownloadedVersion ? version : null,
+    // Until the newer release downloads, the earlier download is still the one that can install.
+    downloadedVersion: state.downloadedVersion,
     releaseNotes: preserveReleaseNotes ? state.releaseNotes : releaseNotes,
     omittedReleaseCount: preserveReleaseNotes ? state.omittedReleaseCount : omittedReleaseCount,
     downloadPercent: isDownloadedVersion ? 100 : null,
@@ -190,6 +193,8 @@ export function reduceDesktopUpdateStateOnDownloadStart(
   return {
     ...withoutTrackMismatch(state),
     status: "downloading",
+    // electron-updater discards its cached download when it starts fetching another release.
+    downloadedVersion: null,
     downloadPercent: 0,
     message: null,
     errorContext: null,

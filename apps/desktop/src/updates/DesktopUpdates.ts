@@ -933,36 +933,48 @@ export const make = Effect.gen(function* () {
   }: DesktopUpdateInstallOptions) =>
     Effect.scoped(
       Effect.gen(function* () {
+        let refusal: DesktopObservability.DesktopLogAnnotations = {};
         const admission = yield* admitAfterCheck(
           Effect.gen(function* () {
             const state = yield* Ref.get(updateStateRef);
             const activeAction = yield* Ref.get(activeUpdateActionRef);
-            const hasExpectedDownload =
-              state.downloadedVersion !== null &&
-              (expectedVersion === undefined || state.downloadedVersion === expectedVersion);
-            if (
-              (yield* Ref.get(desktopState.quitting)) ||
-              !(yield* Ref.get(updaterConfiguredRef)) ||
-              !hasExpectedDownload
-            ) {
+            const refuse = (reason: string) => {
+              refusal = {
+                reason,
+                status: state.status,
+                downloadedVersion: state.downloadedVersion,
+                expectedVersion: expectedVersion ?? null,
+                activeAction: Option.getOrNull(activeAction),
+              };
               return "refused" as const;
+            };
+            if (yield* Ref.get(desktopState.quitting)) return refuse("the app is quitting");
+            if (!(yield* Ref.get(updaterConfiguredRef))) {
+              return refuse("the updater is not configured");
+            }
+            if (state.downloadedVersion === null) return refuse("no update is downloaded");
+            if (expectedVersion !== undefined && state.downloadedVersion !== expectedVersion) {
+              return refuse("the downloaded update is not the expected version");
             }
             if (Option.isSome(activeAction)) {
               return activeAction.value === "check"
                 ? ("wait-for-check" as const)
-                : ("refused" as const);
+                : refuse("another update action is running");
             }
             const hasInstallableDownload =
               state.status === "downloaded" ||
+              // A newer release is on offer but not downloaded; the earlier download still installs.
+              state.status === "available" ||
               (state.status === "error" &&
                 (state.errorContext === null || state.errorContext === "install"));
-            if (!hasInstallableDownload) return "refused" as const;
+            if (!hasInstallableDownload) return refuse("the download is not installable now");
             return (yield* tryStartUpdateAction("install"))
               ? ("admitted" as const)
-              : ("refused" as const);
+              : refuse("another update action started");
           }),
         );
         if (admission === "refused") {
+          yield* logUpdaterWarning("refused the install", refusal);
           return { accepted: false, completed: false, failed: false };
         }
 
