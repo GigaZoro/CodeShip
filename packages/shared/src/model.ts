@@ -406,6 +406,13 @@ export function getProviderOptionDescriptors(input: {
   );
 }
 
+function normalizedSelectionOptionsForId(
+  id: string,
+  options: ModelSelection["options"],
+): ModelSelection["options"] {
+  return withLegacyThinkingLevelOption([{ id }], options);
+}
+
 function getReportedOptionValue(
   id: string,
   selection?: ModelSelection | null,
@@ -415,11 +422,15 @@ function getReportedOptionValue(
     !selection ||
     !reportedSelection ||
     selection.instanceId !== reportedSelection.instanceId ||
-    selection.model !== reportedSelection.model ||
-    selection.options?.some((option) => option.id === id)
+    selection.model !== reportedSelection.model
   )
     return undefined;
-  return getRawSelectionValueById(reportedSelection.options, id);
+  const selectionOptions = normalizedSelectionOptionsForId(id, selection.options);
+  if (selectionOptions?.some((option) => option.id === id)) return undefined;
+  return getRawSelectionValueById(
+    normalizedSelectionOptionsForId(id, reportedSelection.options),
+    id,
+  );
 }
 
 export function getProviderOptionStatedValue(
@@ -428,7 +439,7 @@ export function getProviderOptionStatedValue(
   reportedSelection?: ModelSelection | null,
 ) {
   return (
-    getRawSelectionValueById(selection?.options, id) ??
+    getRawSelectionValueById(normalizedSelectionOptionsForId(id, selection?.options), id) ??
     getReportedOptionValue(id, selection, reportedSelection)
   );
 }
@@ -444,7 +455,8 @@ export function getProviderOptionCurrentValue(
   if (!descriptor) {
     return undefined;
   }
-  const hasExplicitOption = selection?.options?.some((option) => option.id === descriptor.id);
+  const selectionOptions = withLegacyOptionSelections([descriptor], selection?.options);
+  const hasExplicitOption = selectionOptions?.some((option) => option.id === descriptor.id);
   // Reported values are display-only; callers that build dispatch options omit this context.
   const reportedValue = getReportedOptionValue(descriptor.id, selection, reportedSelection);
   if (reportedValue !== undefined) return reportedValue;

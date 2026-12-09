@@ -87,6 +87,41 @@ describe("orchestrator MCP contracts", () => {
       workflowTargetRank(reviewer, ProviderDriverKind.make("fourth-adapter"), selection, prior),
     ).toBe(1);
     expect(workflowTargetRank(reviewer, second, selection, new Map())).toBeNull();
+    // Legacy thinking_level and canonical thought_level alias symmetrically unless colliding.
+    const legacySeat = {
+      id: "ag-seat",
+      targets: [{ options: [{ id: "thinking_level", value: "high" }] }],
+    } as const;
+    expect(
+      workflowTargetRank(
+        legacySeat,
+        first,
+        { ...selection, options: [{ id: "thought_level", value: "high" }] },
+        prior,
+      ),
+    ).toBe(0);
+    expect(
+      workflowTargetRank(
+        legacySeat,
+        first,
+        { ...selection, options: [{ id: "thought_level", value: "low" }] },
+        prior,
+      ),
+    ).toBeNull();
+    expect(
+      workflowTargetRank(
+        legacySeat,
+        first,
+        {
+          ...selection,
+          options: [
+            { id: "thought_level", value: "high" },
+            { id: "thinking_level", value: "low" },
+          ],
+        },
+        prior,
+      ),
+    ).toBeNull();
     const single = decodeDelegateTaskInput({
       task: "Review",
       workflowParticipation: {

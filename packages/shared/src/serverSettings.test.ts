@@ -1422,6 +1422,21 @@ describe("quotaAwareAutoProfiles", () => {
     expect(ranked([opusOnly])).toBe(opusOnly.instanceId);
     expect(ranked([])).toBeUndefined();
   });
+
+  it("normalizes legacy thinking_level required options to thought_level on ACP 1.4+ Antigravity models", () => {
+    const thought = [select("thought_level", ["low", "medium", "high", "xhigh"])];
+    const ag = account("antigravity", [model("gemini-4-neon", thought)]);
+    expect(
+      resolveQuotaAwareAutoProfile(ag, () => true, [{ id: "thinking_level", value: "high" }]),
+    ).toEqual({
+      instanceId: ag.instanceId,
+      model: "gemini-4-neon",
+      options: [{ id: "thought_level", value: "high" }],
+    });
+    expect(
+      resolveQuotaAwareAutoProfile(ag, () => true, [{ id: "thinking_level", value: "bogus" }]),
+    ).toBeNull();
+  });
 });
 
 describe("worktreesDirectory", () => {

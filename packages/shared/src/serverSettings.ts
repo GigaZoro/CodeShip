@@ -45,7 +45,7 @@ import {
   readCustomModelEntries,
   resolveSelectableModel,
   type SelectableModelOption,
-  withLegacyThinkingLevelOption,
+  withLegacyOptionSelections,
 } from "./model.ts";
 import {
   getBackgroundActivityBaseProfile,
@@ -312,7 +312,7 @@ export function supportsNativeAutoOptions(
   options: NonNullable<ModelSelection["options"]>,
 ): boolean {
   const descriptors = model.capabilities?.optionDescriptors ?? [];
-  const normalized = withLegacyThinkingLevelOption(descriptors, options);
+  const normalized = withLegacyOptionSelections(descriptors, options) ?? [];
   return normalized.every((option) => {
     const descriptor = descriptors.find((d) => d.id === option.id);
     return (
@@ -336,7 +336,8 @@ function fallbackAutoProfiles(
     .filter((m) => acceptsModel(m.slug) && supportsNativeAutoOptions(m, required))
     .sort((a, b) => preference(a) - preference(b))
     .map((m) => {
-      const normalized = withLegacyThinkingLevelOption(m.capabilities?.optionDescriptors, required);
+      const normalized =
+        withLegacyOptionSelections(m.capabilities?.optionDescriptors ?? [], required) ?? [];
       return createModelSelection(
         account.instanceId,
         m.slug,
@@ -394,10 +395,9 @@ function nativeAutoProfile(
       Number(right.model.isDefault === true) - Number(left.model.isDefault === true),
   );
   if (preferred === undefined) return null;
-  const normalizedRequired = withLegacyThinkingLevelOption(
-    preferred.model.capabilities?.optionDescriptors,
-    required,
-  );
+  const normalizedRequired =
+    withLegacyOptionSelections(preferred.model.capabilities?.optionDescriptors ?? [], required) ??
+    [];
   const options =
     requested !== undefined
       ? normalizedRequired

@@ -954,5 +954,77 @@ it.effect(
         model: "gemini-4-neon",
         options: [{ id: "thought_level", value: "xhigh" }],
       });
+
+      // A seat target carrying legacy thinking_level overrides defaults' thought_level=xhigh cleanly (no collision).
+      const agContext = {
+        ...context,
+        providers: autoProviders,
+        selections: baseSelections,
+        executableInstanceIds: new Set([claudeId, agId]),
+        settings: {
+          ...DEFAULT_SERVER_SETTINGS,
+          providerInstances: {
+            [claudeId]: { driver: claudeAccount.driver, enabled: true },
+            [agId]: { driver: agAccount.driver, enabled: true },
+          },
+        },
+      };
+      const seatChosen = yield* chooseQuotaDestination(agContext, "delegated", {
+        declarationTaskId: source,
+        workflow: {
+          participant: "seat",
+          rounds: [
+            {
+              id: "r1",
+              participants: [
+                {
+                  id: "seat",
+                  targets: [
+                    {
+                      driverKind: agAccount.driver,
+                      model: "gemini-4-neon",
+                      options: [{ id: "thinking_level", value: "high" }],
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      });
+      expect(seatChosen.kind).toBe("selected");
+      if (seatChosen.kind !== "selected") return;
+      expect(seatChosen.decision.selection).toEqual({
+        instanceId: agId,
+        model: "gemini-4-neon",
+        options: [{ id: "thought_level", value: "high" }],
+      });
+
+      // Conflicting legacy thinking_level vs canonical thought_level required option skips the conflicting target.
+      const conflicting = yield* chooseQuotaDestination(agContext, "delegated", {
+        declarationTaskId: source,
+        requiredOptions: [{ id: "thought_level", value: "low" }],
+        workflow: {
+          participant: "seat",
+          rounds: [
+            {
+              id: "r1",
+              participants: [
+                {
+                  id: "seat",
+                  targets: [
+                    {
+                      driverKind: agAccount.driver,
+                      model: "gemini-4-neon",
+                      options: [{ id: "thinking_level", value: "high" }],
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      });
+      expect(conflicting.kind).not.toBe("selected");
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );

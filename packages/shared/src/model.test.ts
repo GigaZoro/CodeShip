@@ -454,6 +454,42 @@ describe("provider-reported option display", () => {
   ])("ignores reports after changing the model, instance, or option: %j", (selected) => {
     expect(getProviderOptionCurrentLabel(descriptor, selected, reported)).toBe("Unknown");
   });
+
+  it("does not let stale reported thought_level shadow an explicit legacy thinking_level selection", () => {
+    const agSelection = createModelSelection(
+      ProviderInstanceId.make("antigravity"),
+      "gemini-4-neon",
+      [{ id: "thinking_level", value: "high" }],
+    );
+    const staleReported = {
+      ...agSelection,
+      options: [{ id: "thought_level", value: "low" }],
+    };
+    const thoughtDescriptor = {
+      id: "thought_level",
+      label: "Thinking Level",
+      type: "select" as const,
+      currentValue: "high",
+      options: [
+        { id: "low", label: "Low" },
+        { id: "medium", label: "Medium" },
+        { id: "high", label: "High" },
+      ],
+    };
+    expect(getProviderOptionCurrentValue(thoughtDescriptor, agSelection, staleReported)).toBe(
+      "high",
+    );
+    expect(getProviderOptionCurrentLabel(thoughtDescriptor, agSelection, staleReported)).toBe(
+      "High",
+    );
+    expect(
+      getProviderOptionCurrentValue(
+        { ...thoughtDescriptor, currentValue: undefined },
+        createModelSelection(ProviderInstanceId.make("antigravity"), "gemini-4-neon"),
+        { ...agSelection, options: [{ id: "thinking_level", value: "medium" }] },
+      ),
+    ).toBe("medium");
+  });
 });
 
 describe("withImplicitFastModeDefault", () => {

@@ -43,6 +43,7 @@ import {
   modelPicksEqual,
   pinnedModelSelection,
   resolveSelectableModel,
+  withLegacyThinkingLevelOption,
   withModelSelectionOptions,
 } from "@t3tools/shared/model";
 import {
@@ -2511,12 +2512,21 @@ export const layer = Layer.effect(
                 named.add(target.model);
               }
             } else if (target.options?.length) {
-              addProfiles(target.options);
+              const providerOptionIds = provider.models.flatMap(
+                (m) => m.capabilities?.optionDescriptors ?? [],
+              );
+              const targetOptions = withLegacyThinkingLevelOption(
+                providerOptionIds,
+                target.options,
+              );
+              addProfiles(targetOptions);
               if (input.requiredOptions?.length) {
+                const requiredOptions = withLegacyThinkingLevelOption(
+                  providerOptionIds,
+                  input.requiredOptions,
+                );
                 addProfiles([
-                  ...new Map(
-                    [...target.options, ...input.requiredOptions].map((o) => [o.id, o]),
-                  ).values(),
+                  ...new Map([...targetOptions, ...requiredOptions].map((o) => [o.id, o])).values(),
                 ]);
               }
             }

@@ -96,6 +96,37 @@ export function workflowParticipant(rounds: ProviderWorkflowRounds, id: string) 
   return undefined;
 }
 
+const LEGACY_THINKING_LEVEL_OPTION_ID = "thinking_level";
+const THOUGHT_LEVEL_OPTION_ID = "thought_level";
+
+function workflowTargetOptionsMatch(
+  requiredOptions: ReadonlyArray<{ readonly id: string; readonly value: string | boolean }>,
+  chosenOptions:
+    | ReadonlyArray<{ readonly id: string; readonly value: string | boolean }>
+    | undefined,
+): boolean {
+  if (requiredOptions.length === 0) return true;
+  if (!chosenOptions || chosenOptions.length === 0) return false;
+  const requiredIds = new Set(requiredOptions.map((option) => option.id));
+  const chosenIds = new Set(chosenOptions.map((option) => option.id));
+  const canAliasThinking =
+    !(
+      requiredIds.has(LEGACY_THINKING_LEVEL_OPTION_ID) && requiredIds.has(THOUGHT_LEVEL_OPTION_ID)
+    ) &&
+    !(chosenIds.has(LEGACY_THINKING_LEVEL_OPTION_ID) && chosenIds.has(THOUGHT_LEVEL_OPTION_ID));
+  return requiredOptions.every((required) => {
+    const matchId =
+      canAliasThinking && !chosenIds.has(required.id)
+        ? required.id === LEGACY_THINKING_LEVEL_OPTION_ID
+          ? THOUGHT_LEVEL_OPTION_ID
+          : required.id === THOUGHT_LEVEL_OPTION_ID
+            ? LEGACY_THINKING_LEVEL_OPTION_ID
+            : required.id
+        : required.id;
+    return chosenOptions.some((chosen) => chosen.id === matchId && chosen.value === required.value);
+  });
+}
+
 export function workflowTargetRank(
   participant: ProviderWorkflowParticipant,
   driver: ProviderDriverKind | undefined,
@@ -111,11 +142,7 @@ export function workflowTargetRank(
       (target.providerInstanceId === undefined ||
         target.providerInstanceId === selection.instanceId) &&
       (target.model === undefined || target.model === selection.model) &&
-      (target.options ?? []).every((required) =>
-        selection.options?.some(
-          (chosen) => chosen.id === required.id && chosen.value === required.value,
-        ),
-      ) &&
+      workflowTargetOptionsMatch(target.options ?? [], selection.options) &&
       (target.differentDriverFrom ?? []).every(
         (id) =>
           driver !== undefined && acceptedDrivers.has(id) && acceptedDrivers.get(id) !== driver,

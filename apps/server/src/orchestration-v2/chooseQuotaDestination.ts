@@ -11,7 +11,11 @@ import {
   workflowTargetRank,
 } from "@t3tools/contracts/providerWorkflow";
 import type { ServerProvider } from "@t3tools/contracts/server";
-import { modelSelectionsEqual } from "@t3tools/shared/model";
+import {
+  modelSelectionsEqual,
+  withLegacyOptionSelections,
+  withLegacyThinkingLevelOption,
+} from "@t3tools/shared/model";
 import {
   resolveQuotaAwareAutoProfiles,
   supportsNativeAutoOptions,
@@ -214,24 +218,42 @@ function selectionsForSeat(
         ? context.workspaceFundingByModel.get(account.instanceId)?.get(slug) === "included"
         : slug === base?.model && context.workspaceFunding?.get(account.instanceId) === "included";
     };
+    const accountOptionIds = account.models.flatMap((m) => m.capabilities?.optionDescriptors ?? []);
     for (const target of seat?.targets ?? [{}]) {
       if (
         target.environmentId !== undefined ||
         (target.driverKind && target.driverKind !== account.driver) ||
-        (target.providerInstanceId && target.providerInstanceId !== account.instanceId) ||
-        required.some((o) => target.options?.some((t) => t.id === o.id && t.value !== o.value))
+        (target.providerInstanceId && target.providerInstanceId !== account.instanceId)
       )
         continue;
-      const requested = new Map([...(target.options ?? []), ...required].map((o) => [o.id, o]));
-      const options = [...requested.values()];
       if (target.model === undefined) {
+        const targetOptions = withLegacyThinkingLevelOption(accountOptionIds, target.options ?? []);
+        const requiredOptions = withLegacyThinkingLevelOption(accountOptionIds, required);
+        if (
+          requiredOptions.some((o) =>
+            targetOptions.some((t) => t.id === o.id && t.value !== o.value),
+          )
+        )
+          continue;
+        const requested = new Map([...targetOptions, ...requiredOptions].map((o) => [o.id, o]));
+        const options = [...requested.values()];
         if (!base && !options.length) continue;
         for (const profile of resolveQuotaAwareAutoProfiles(account, funded, options))
           append(profile);
         continue;
       }
       const model = models.get(target.model);
-      if (!model || !funded(model.slug) || !supportsNativeAutoOptions(model, options)) continue;
+      if (!model || !funded(model.slug)) continue;
+      const descriptors = model.capabilities?.optionDescriptors ?? [];
+      const targetOptions = withLegacyOptionSelections(descriptors, target.options) ?? [];
+      const requiredOptions = withLegacyOptionSelections(descriptors, required) ?? [];
+      if (
+        requiredOptions.some((o) => targetOptions.some((t) => t.id === o.id && t.value !== o.value))
+      )
+        continue;
+      const requested = new Map([...targetOptions, ...requiredOptions].map((o) => [o.id, o]));
+      const options = [...requested.values()];
+      if (!supportsNativeAutoOptions(model, options)) continue;
       const defaults =
         model.slug === base?.model
           ? resolveQuotaAwareAutoProfiles(account, (slug) => slug === model.slug)[0]?.options

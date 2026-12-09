@@ -1001,6 +1001,14 @@ describe("formatModelSelectionEffort", () => {
     );
 
     expect(formatModelSelectionEffort(antigravitySelection, models)).toBe("High");
+    expect(
+      formatModelSelectionEffort(
+        createModelSelection(ProviderInstanceId.make("antigravity"), "gemini-4-neon", [
+          { id: "thinking_level", value: "high" },
+        ]),
+        models,
+      ),
+    ).toBe("High");
     expect(formatModelSelectionEffort(customSelection, models)).toBe("Deep");
     expect(
       formatSubagentEffort({

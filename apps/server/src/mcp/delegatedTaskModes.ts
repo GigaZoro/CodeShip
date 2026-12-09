@@ -19,7 +19,11 @@ import {
 } from "@t3tools/contracts/orchestratorMcp";
 import type { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import type { ServerProvider } from "@t3tools/contracts/server";
-import { optionSelectionProblem, withLegacyOptionSelections } from "@t3tools/shared/model";
+import {
+  optionSelectionProblem,
+  withLegacyOptionSelections,
+  withLegacyThinkingLevelOption,
+} from "@t3tools/shared/model";
 import { ACP_SESSION_MODE_OPTION_ID } from "@t3tools/provider-acp/server/sessionConfig";
 import * as Effect from "effect/Effect";
 
@@ -151,6 +155,23 @@ function withoutUnrunnableInherited(
   });
 }
 
+function remapInheritedOptionIds(
+  raw: ReadonlyArray<ProviderOptionSelection>,
+  descriptors: ReadonlyArray<ProviderOptionDescriptor> | undefined,
+  inheritedIds: ReadonlySet<string>,
+): ReadonlySet<string> {
+  const renamed = withLegacyThinkingLevelOption(descriptors ?? [], raw);
+  const remapped = new Set(inheritedIds);
+  for (let i = 0; i < raw.length; i++) {
+    const before = raw[i];
+    const after = renamed[i];
+    if (before && after && before.id !== after.id && inheritedIds.has(before.id)) {
+      remapped.add(after.id);
+    }
+  }
+  return remapped;
+}
+
 /**
  * The options as the model runs them. Each must be one the model offers, except those with an id
  * in `inheritedIds`, which came from a parent rather than the caller: withoutUnrunnableInherited
@@ -166,10 +187,14 @@ export function requireOfferedOptions(
   inheritedIds?: ReadonlySet<string>,
 ): Effect.Effect<ReadonlyArray<ProviderOptionSelection> | undefined, OrchestratorMcpFailure> {
   const named = withLegacyOptionSelections(descriptors ?? [], selection.options) ?? undefined;
+  const effectiveInheritedIds =
+    inheritedIds === undefined || selection.options === undefined || named === undefined
+      ? inheritedIds
+      : remapInheritedOptionIds(selection.options, descriptors, inheritedIds);
   const options =
-    inheritedIds === undefined || named === undefined
+    effectiveInheritedIds === undefined || named === undefined
       ? named
-      : withoutUnrunnableInherited(named, descriptors, inheritedIds);
+      : withoutUnrunnableInherited(named, descriptors, effectiveInheritedIds);
   const invalid = invalidOptionSelections(options ?? [], descriptors);
   return invalid.length === 0
     ? Effect.succeed(options)

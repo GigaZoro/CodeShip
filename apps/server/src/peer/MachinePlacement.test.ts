@@ -1105,6 +1105,71 @@ describe("MachinePlacement.resolveAutomaticPlacement", () => {
   );
 
   it.effect(
+    "resolveLaunchPlacement matches legacy thinking_level against a peer advertising thought_level",
+    () =>
+      Effect.gen(function* () {
+        const agInstance = ProviderInstanceId.make("antigravity");
+        const agDriver = ProviderDriverKind.make("antigravity");
+        const peerProviders = [
+          makeProvider({
+            providerInstanceId: agInstance,
+            driverKind: agDriver,
+            models: [
+              {
+                id: "gemini-4-neon",
+                options: [{ id: "thought_level", values: ["low", "medium", "high"] }],
+              },
+            ],
+          }),
+        ];
+        const probeLaunch = (
+          options: ReadonlyArray<{ readonly id: string; readonly value: string }>,
+        ) =>
+          MachinePlacement.resolveLaunchPlacement({
+            scope: makeScope(),
+            projectId: PARENT_PROJECT_ID,
+            linkOrigin: undefined,
+            workspaceStrategy: { type: "worktree", startFromOrigin: true },
+            modelSelection: {
+              instanceId: agInstance,
+              model: "gemini-4-neon",
+              options,
+            },
+            runtimeMode: "full-access",
+            hasAttachments: false,
+            localCapacity: makeCapacity({ activeThreads: 6, checkSlots: 2, loadPerCore: 2.0 }),
+            peerLinks: { list: Effect.succeed([makeLink(PEER_A_ID)]) },
+            peerForwarding: {
+              readCapabilities: () =>
+                Effect.succeed(
+                  makeCapabilities({
+                    capacity: makeCapacity({ activeThreads: 0, checkSlots: 4, loadPerCore: 0.1 }),
+                    providers: peerProviders,
+                  }),
+                ),
+              call: () =>
+                Effect.succeed({
+                  projects: [makeProject(ProjectId.make("proj:peer-a"), REPO_IDENTITY)],
+                  nextCursor: null,
+                  total: 1,
+                }) as never,
+            },
+            projects: {
+              getWithRepositoryIdentity: () =>
+                Effect.succeedSome(makeProject(PARENT_PROJECT_ID, REPO_IDENTITY)),
+            },
+            git: makeGit(),
+          });
+
+        assert.equal(
+          (yield* probeLaunch([{ id: "thinking_level", value: "high" }]))?.environmentId,
+          PEER_A_ID,
+        );
+        assert.isUndefined(yield* probeLaunch([{ id: "thinking_level", value: "xhigh" }]));
+      }),
+  );
+
+  it.effect(
     "skips offline, non-full-access, timed-out, older (no capacity), memoryShort, repo-missing, ambiguous-repo, and provider-mismatched peers",
     () =>
       Effect.gen(function* () {

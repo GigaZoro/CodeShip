@@ -1911,6 +1911,90 @@ it.effect(
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
+it.effect(
+  "remote delegation translates inherited legacy thinking_level to thought_level and drops unrunnable inherited values",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const thoughtProviders = [
+          {
+            instanceId,
+            driver,
+            models: [
+              {
+                slug: modelSelection.model,
+                name: modelSelection.model,
+                isCustom: false,
+                capabilities: {
+                  optionDescriptors: [
+                    {
+                      id: "thought_level",
+                      label: "Thinking Level",
+                      type: "select",
+                      options: [
+                        { id: "low", label: "Low" },
+                        { id: "medium", label: "Medium" },
+                        { id: "high", label: "High" },
+                      ],
+                    },
+                  ],
+                },
+              },
+            ],
+          } as unknown as ServerProvider,
+        ];
+
+        // Valid inherited thinking_level=high translates to thought_level=high on the box.
+        const thread1 = yield* makeBoxThread;
+        const b1 = yield* serveBox(thread1, boxProjects, { providers: thoughtProviders });
+        const offers1 = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const db1 = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const a1 = yield* makeLaptop(db1, offers1);
+        yield* linkTo(a1.links, b1, "full-access");
+        yield* seedParent(a1, ProjectId.make("project:laptop"), {
+          ...modelSelection,
+          options: [{ id: "thinking_level", value: "high" }],
+        });
+        const ok = yield* a1.call("delegate_task", {
+          task: "Run on box with valid inherited thinking_level.",
+          target: { environmentId: box.environmentId },
+          clientRequestId: "ag-legacy-valid",
+        });
+        expect(ok.isError, JSON.stringify(ok.content)).toBe(false);
+        expect(launchedSelection(b1, ok)).toEqual({
+          ...modelSelection,
+          options: [{ id: "thought_level", value: "high" }],
+        });
+
+        // Unrunnable inherited thinking_level=xhigh drops cleanly instead of failing delegation.
+        const thread2 = yield* makeBoxThread;
+        const b2 = yield* serveBox(thread2, boxProjects, { providers: thoughtProviders });
+        const offers2 = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const db2 = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const a2 = yield* makeLaptop(db2, offers2);
+        yield* linkTo(a2.links, b2, "full-access");
+        yield* seedParent(a2, ProjectId.make("project:laptop"), {
+          ...modelSelection,
+          options: [{ id: "thinking_level", value: "xhigh" }],
+        });
+        const dropped = yield* a2.call("delegate_task", {
+          task: "Run on box with unrunnable inherited thinking_level.",
+          target: { environmentId: box.environmentId },
+          clientRequestId: "ag-legacy-drop",
+        });
+        expect(dropped.isError, JSON.stringify(dropped.content)).toBe(false);
+        expect(launchedSelection(b2, dropped)).toEqual({
+          ...modelSelection,
+          options: [],
+        });
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
 it.effect("an old box takes inherited options but refuses required options and role routing", () =>
   Effect.scoped(
     Effect.gen(function* () {

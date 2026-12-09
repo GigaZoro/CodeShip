@@ -63,6 +63,7 @@ const makeFixture = Effect.fn("makeAntigravityTextGenerationFixture")(function* 
     readonly initialModel?: string;
     readonly rejectThinkingUpdate?: boolean;
     readonly emptyCatalog?: boolean;
+    readonly thinkingOptionId?: "thinking_level" | "thought_level";
   } = {},
 ) {
   const fs = yield* FileSystem.FileSystem;
@@ -186,7 +187,7 @@ const makeFixture = Effect.fn("makeAntigravityTextGenerationFixture")(function* 
           ];
           if (currentModel === modelSelection.model) {
             config.push({
-              id: "thinking_level",
+              id: options.thinkingOptionId ?? "thinking_level",
               name: "Thinking level",
               category: "thought_level",
               type: "select",
@@ -207,7 +208,8 @@ const makeFixture = Effect.fn("makeAntigravityTextGenerationFixture")(function* 
           }),
         setConfigOption: (id, value) =>
           Effect.gen(function* () {
-            if (id === "thinking_level" && typeof value === "string") {
+            const expectedId = options.thinkingOptionId ?? "thinking_level";
+            if (id === expectedId && typeof value === "string") {
               state.thinkingUpdates.push(value);
               if (options.rejectThinkingUpdate) {
                 return yield* AcpRequestError.invalidParams(
@@ -682,6 +684,25 @@ it.layer(NodeServices.layer)("AntigravityTextGeneration", (it) => {
       expect(yield* fixture.fs.readFileString(`${fixture.sessionBase}.db`)).toBe("helper session");
       expect(fixture.state.closed).toEqual(fixture.state.workspaces);
     }),
+  );
+
+  it.effect(
+    "translates legacy thinking_level option to live thought_level when runtime advertises thought_level",
+    () =>
+      Effect.gen(function* () {
+        const fixture = yield* makeFixture({ thinkingOptionId: "thought_level" });
+        const result = yield* fixture.textGeneration.generateThreadTitle({
+          ...fixture.titleInput,
+          modelSelection: {
+            ...modelSelection,
+            options: [{ id: "thinking_level", value: "low" }],
+          },
+        });
+        expect(result).toEqual({ title: "Repair login" });
+        expect(fixture.state.thinkingUpdates).toEqual(["low"]);
+        expect(fixture.state.promptThinkingLevels).toEqual(["low"]);
+        yield* fixture.assertCleaned;
+      }),
   );
 
   it.effect("keeps empty model catalog failures retryable", () =>
