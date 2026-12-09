@@ -980,12 +980,14 @@ const makeLaptop = (
     remotes = ["origin"],
     hostMetrics,
     headPushed,
+    providers = laptopProviders,
   }: {
     readonly beforeFollow?: Effect.Effect<void, Orchestrator.OrchestratorV2Error>;
     readonly identity?: RepositoryIdentity | ProjectService.ProjectRepositoryReadError | null;
     readonly remotes?: ReadonlyArray<string>;
     readonly hostMetrics?: HostResourcesSnapshot;
     readonly headPushed?: boolean;
+    readonly providers?: ReadonlyArray<ServerProvider>;
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -1072,7 +1074,7 @@ const makeLaptop = (
       Layer.provideMerge(layerThreads),
       Layer.provide(
         Layer.mock(ProviderRegistry.ProviderRegistry)({
-          getProviders: Effect.succeed(laptopProviders),
+          getProviders: Effect.succeed(providers),
         }),
       ),
       Layer.provide(adapterRegistry),
@@ -1912,7 +1914,7 @@ it.effect(
 );
 
 it.effect(
-  "remote delegation translates inherited legacy thinking_level to thought_level and drops unrunnable inherited values",
+  "remote delegation normalizes thinking_level on laptop overrides, box inherited drops, and linked Auto previews",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -1943,54 +1945,192 @@ it.effect(
             ],
           } as unknown as ServerProvider,
         ];
+        const bothThinkingOptionsProviders = [
+          {
+            instanceId,
+            driver,
+            models: [
+              {
+                slug: modelSelection.model,
+                name: modelSelection.model,
+                isCustom: false,
+                capabilities: {
+                  optionDescriptors: [
+                    {
+                      id: "thought_level",
+                      label: "Thinking Level",
+                      type: "select",
+                      options: [
+                        { id: "low", label: "Low" },
+                        { id: "medium", label: "Medium" },
+                        { id: "high", label: "High" },
+                      ],
+                    },
+                    {
+                      id: "thinking_level",
+                      label: "Legacy Thinking Level",
+                      type: "select",
+                      options: [
+                        { id: "low", label: "Low" },
+                        { id: "medium", label: "Medium" },
+                        { id: "high", label: "High" },
+                      ],
+                    },
+                  ],
+                },
+              },
+            ],
+          } as unknown as ServerProvider,
+        ];
 
-        // Valid inherited thinking_level=high translates to thought_level=high on the box.
+        // 1. Laptop-side `given` normalization (RemoteDelegation.ts:484): overriding thought_level=high with
+        //    legacy thinking_level=low replaces cleanly before overrideOptions instead of sending a colliding pair.
         const thread1 = yield* makeBoxThread;
         const b1 = yield* serveBox(thread1, boxProjects, { providers: thoughtProviders });
         const offers1 = yield* SubscriptionRef.make<
           ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
         >([]);
         const db1 = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
-        const a1 = yield* makeLaptop(db1, offers1);
+        const a1 = yield* makeLaptop(db1, offers1, undefined, { providers: thoughtProviders });
         yield* linkTo(a1.links, b1, "full-access");
         yield* seedParent(a1, ProjectId.make("project:laptop"), {
           ...modelSelection,
-          options: [{ id: "thinking_level", value: "high" }],
-        });
-        const ok = yield* a1.call("delegate_task", {
-          task: "Run on box with valid inherited thinking_level.",
-          target: { environmentId: box.environmentId },
-          clientRequestId: "ag-legacy-valid",
-        });
-        expect(ok.isError, JSON.stringify(ok.content)).toBe(false);
-        expect(launchedSelection(b1, ok)).toEqual({
-          ...modelSelection,
           options: [{ id: "thought_level", value: "high" }],
         });
+        const overrideLegacyGiven = yield* a1.call("delegate_task", {
+          task: "Override thought_level with legacy thinking_level.",
+          target: {
+            environmentId: box.environmentId,
+            options: [{ id: "thinking_level", value: "low" }],
+          },
+          clientRequestId: "ag-laptop-given",
+        });
+        expect(overrideLegacyGiven.isError, JSON.stringify(overrideLegacyGiven.content)).toBe(
+          false,
+        );
+        expect(launchedSelection(b1, overrideLegacyGiven)).toEqual({
+          ...modelSelection,
+          options: [{ id: "thought_level", value: "low" }],
+        });
 
-        // Unrunnable inherited thinking_level=xhigh drops cleanly instead of failing delegation.
+        // 2. Laptop-side `inherited` normalization (RemoteDelegation.ts:505): overriding inherited legacy
+        //    thinking_level=high with thought_level=low replaces cleanly before overrideOptions even when the box
+        //    accepts both option IDs.
         const thread2 = yield* makeBoxThread;
-        const b2 = yield* serveBox(thread2, boxProjects, { providers: thoughtProviders });
+        const b2 = yield* serveBox(thread2, boxProjects, {
+          providers: bothThinkingOptionsProviders,
+        });
         const offers2 = yield* SubscriptionRef.make<
           ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
         >([]);
         const db2 = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
-        const a2 = yield* makeLaptop(db2, offers2);
+        const a2 = yield* makeLaptop(db2, offers2, undefined, { providers: thoughtProviders });
         yield* linkTo(a2.links, b2, "full-access");
         yield* seedParent(a2, ProjectId.make("project:laptop"), {
           ...modelSelection,
+          options: [{ id: "thinking_level", value: "high" }],
+        });
+        const overrideLegacyInherited = yield* a2.call("delegate_task", {
+          task: "Override inherited thinking_level with thought_level.",
+          target: {
+            environmentId: box.environmentId,
+            options: [{ id: "thought_level", value: "low" }],
+          },
+          clientRequestId: "ag-laptop-inherited",
+        });
+        expect(
+          overrideLegacyInherited.isError,
+          JSON.stringify(overrideLegacyInherited.content),
+        ).toBe(false);
+        expect(launchedSelection(b2, overrideLegacyInherited)).toEqual({
+          ...modelSelection,
+          options: [{ id: "thought_level", value: "low" }],
+        });
+
+        // 3. Box-side unrunnable inherited drop: inherited thinking_level=xhigh drops cleanly on a box offering low..high.
+        const thread3 = yield* makeBoxThread;
+        const b3 = yield* serveBox(thread3, boxProjects, { providers: thoughtProviders });
+        const offers3 = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const db3 = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const a3 = yield* makeLaptop(db3, offers3);
+        yield* linkTo(a3.links, b3, "full-access");
+        yield* seedParent(a3, ProjectId.make("project:laptop"), {
+          ...modelSelection,
           options: [{ id: "thinking_level", value: "xhigh" }],
         });
-        const dropped = yield* a2.call("delegate_task", {
+        const dropped = yield* a3.call("delegate_task", {
           task: "Run on box with unrunnable inherited thinking_level.",
           target: { environmentId: box.environmentId },
           clientRequestId: "ag-legacy-drop",
         });
         expect(dropped.isError, JSON.stringify(dropped.content)).toBe(false);
-        expect(launchedSelection(b2, dropped)).toEqual({
+        expect(launchedSelection(b3, dropped)).toEqual({
           ...modelSelection,
           options: [],
         });
+
+        // 4. Linked Auto preview verification accepts normalized thought_level matching legacy thinking_level
+        //    target.options, and rejects mismatched values with provider_unavailable.
+        const agDriver = ProviderDriverKind.make("antigravity");
+        const agBox = ProviderInstanceId.make("antigravity-box");
+        let previewValue = "high";
+        const thread4 = yield* makeBoxThread;
+        const b4 = yield* serveBox(thread4, boxProjects, {
+          providers: thoughtProviders,
+          previewQuotaRoute: () =>
+            Effect.succeed({
+              kind: "ready" as const,
+              selection: {
+                instanceId: agBox,
+                model: "gemini-4-neon",
+                options: [{ id: "thought_level", value: previewValue }],
+              },
+              driver: agDriver,
+              entitlement: "verified-ag-entitlement",
+              onCredits: false,
+            }),
+        });
+        const offers4 = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const db4 = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const a4 = yield* makeLaptop(db4, offers4);
+        yield* linkTo(a4.links, b4, "full-access");
+        yield* seedParent(a4, ProjectId.make("project:laptop"), {
+          ...modelSelection,
+          quotaAwareAuto: true,
+        });
+        const linkedAutoOk = yield* a4.call("delegate_task", {
+          task: "Linked Auto task with legacy thinking_level.",
+          target: {
+            environmentId: box.environmentId,
+            options: [{ id: "thinking_level", value: "high" }],
+          },
+          mode: "async",
+          clientRequestId: "ag-linked-auto-ok",
+        });
+        expect(linkedAutoOk.isError, JSON.stringify(linkedAutoOk.content)).toBe(false);
+        expect(launchedSelection(b4, linkedAutoOk)).toMatchObject({
+          instanceId: agBox,
+          model: "gemini-4-neon",
+          quotaAwareAuto: true,
+          options: [{ id: "thought_level", value: "high" }],
+        });
+
+        previewValue = "low";
+        const linkedAutoMismatch = yield* a4.call("delegate_task", {
+          task: "Linked Auto task whose preview returns mismatched thought_level.",
+          target: {
+            environmentId: box.environmentId,
+            options: [{ id: "thinking_level", value: "high" }],
+          },
+          mode: "async",
+          clientRequestId: "ag-linked-auto-mismatch",
+        });
+        expect(linkedAutoMismatch.isError).toBe(true);
+        expect(JSON.stringify(linkedAutoMismatch.content)).toContain("provider_unavailable");
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

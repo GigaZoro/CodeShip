@@ -99,7 +99,7 @@ export function workflowParticipant(rounds: ProviderWorkflowRounds, id: string) 
 const LEGACY_THINKING_LEVEL_OPTION_ID = "thinking_level";
 const THOUGHT_LEVEL_OPTION_ID = "thought_level";
 
-function workflowTargetOptionsMatch(
+export function workflowTargetOptionsMatch(
   requiredOptions: ReadonlyArray<{ readonly id: string; readonly value: string | boolean }>,
   chosenOptions:
     | ReadonlyArray<{ readonly id: string; readonly value: string | boolean }>

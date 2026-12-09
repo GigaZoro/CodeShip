@@ -455,7 +455,7 @@ export function getProviderOptionCurrentValue(
   if (!descriptor) {
     return undefined;
   }
-  const selectionOptions = withLegacyOptionSelections([descriptor], selection?.options);
+  const selectionOptions = normalizedSelectionOptionsForId(descriptor.id, selection?.options);
   const hasExplicitOption = selectionOptions?.some((option) => option.id === descriptor.id);
   // Reported values are display-only; callers that build dispatch options omit this context.
   const reportedValue = getReportedOptionValue(descriptor.id, selection, reportedSelection);

@@ -2,6 +2,7 @@ import type { QuotaProfileBinding, ModelSelection } from "@t3tools/contracts/mod
 import {
   linkedWorkflowSeat,
   workflowParticipant,
+  workflowTargetOptionsMatch,
   workflowTargetRank,
   type LinkedWorkflowSeat,
 } from "@t3tools/contracts/providerWorkflow";
@@ -708,10 +709,7 @@ const make = Effect.gen(function* () {
             preview.modelSelection,
             new Map(seat.assignments),
           ) === null ||
-          (target.options ?? []).some(
-            (o) =>
-              !preview.modelSelection.options?.some((p) => p.id === o.id && p.value === o.value),
-          )
+          !workflowTargetOptionsMatch(target.options ?? [], preview.modelSelection.options)
         ) {
           return yield* new OrchestratorMcpFailure({
             code: "provider_unavailable",

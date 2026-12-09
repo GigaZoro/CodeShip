@@ -122,6 +122,33 @@ describe("orchestrator MCP contracts", () => {
         prior,
       ),
     ).toBeNull();
+    // Reverse direction (canonical target vs legacy runtime selection) and collision in target.options.
+    expect(
+      workflowTargetRank(
+        { id: "canon-seat", targets: [{ options: [{ id: "thought_level", value: "high" }] }] },
+        first,
+        { ...selection, options: [{ id: "thinking_level", value: "high" }] },
+        prior,
+      ),
+    ).toBe(0);
+    expect(
+      workflowTargetRank(
+        {
+          id: "colliding-seat",
+          targets: [
+            {
+              options: [
+                { id: "thought_level", value: "high" },
+                { id: "thinking_level", value: "high" },
+              ],
+            },
+          ],
+        },
+        first,
+        { ...selection, options: [{ id: "thought_level", value: "high" }] },
+        prior,
+      ),
+    ).toBeNull();
     const single = decodeDelegateTaskInput({
       task: "Review",
       workflowParticipation: {
