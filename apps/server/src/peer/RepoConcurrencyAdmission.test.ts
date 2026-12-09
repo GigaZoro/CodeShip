@@ -2,7 +2,10 @@ import { assert, describe, it } from "@effect/vitest";
 import { countWaitForTurn } from "@t3tools/shared/landingMetrics";
 import { EnvironmentId, NodeId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { RepositoryIdentity } from "@t3tools/contracts/environment";
-import type { OrchestrationV2AppThread } from "@t3tools/contracts/orchestrationV2";
+import type {
+  OrchestrationV2AppThread,
+  OrchestrationV2ThreadShell,
+} from "@t3tools/contracts/orchestrationV2";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import type { PeerLinkSummary } from "@t3tools/contracts/peerLink";
 import type { Project } from "@t3tools/contracts/project";
@@ -148,6 +151,8 @@ function makeAdmissionDependencies(input: {
   >;
   readonly threads?: ReadonlyMap<ThreadId, OrchestrationV2AppThread>;
   readonly awaitingLanding?: ReadonlyArray<ThreadId>;
+  /** Threads whose turn only waits on another thread. */
+  readonly blocked?: ReadonlySet<ThreadId>;
   readonly drainSenders?: ReadonlyArray<ThreadId>;
   readonly peerLinks?: ReadonlyArray<PeerLinkSummary>;
   readonly onPeerList?: () => Effect.Effect<ReadonlyArray<PeerLinkSummary>>;
@@ -221,6 +226,10 @@ function makeAdmissionDependencies(input: {
           ? Effect.fail(new ProjectionStoreThreadNotFoundError({ threadId }))
           : Effect.succeed(found);
       },
+      getThreadShell: (threadId) =>
+        Effect.succeed({
+          blockedOnThreadWait: input.blocked?.has(threadId) === true,
+        } as OrchestrationV2ThreadShell),
     }),
     Layer.mock(PeerLinks.PeerLinks)({
       enabled: Effect.succeed(input.peerLinksEnabled ?? true),
@@ -248,6 +257,7 @@ function makeAdmissionLayer(input: {
   >;
   readonly threads?: ReadonlyMap<ThreadId, OrchestrationV2AppThread>;
   readonly awaitingLanding?: ReadonlyArray<ThreadId>;
+  readonly blocked?: ReadonlySet<ThreadId>;
   readonly drainSenders?: ReadonlyArray<ThreadId>;
   readonly peerLinks?: ReadonlyArray<PeerLinkSummary>;
   readonly onPeerList?: () => Effect.Effect<ReadonlyArray<PeerLinkSummary>>;
@@ -2186,7 +2196,7 @@ describe("RepoConcurrencyAdmission landing units", () => {
   };
 
   it.effect(
-    "admits 4 landing units of 12 chats, refuses a 5th unit and a 4th child, and refuses a child's land",
+    "admits 4 landing units of 12 chats, refuses a 5th unit, lets children join their unit's slot, and refuses a child's land",
     () =>
       Effect.gen(function* () {
         const fixture = makeUnitFixture();
@@ -2214,7 +2224,11 @@ describe("RepoConcurrencyAdmission landing units", () => {
                         : { id: delegatingThreadId, relationship: "subagent" },
                     );
                     fixture.startTurn(id);
-                    return { id, sharesSlotOf: decision.sharesSlotOf };
+                    return {
+                      id,
+                      sharesSlotOf: decision.sharesSlotOf,
+                      joinsUnitOf: decision.joinsUnitOf,
+                    };
                   }),
               );
               return outcome;
@@ -2223,6 +2237,7 @@ describe("RepoConcurrencyAdmission landing units", () => {
             outcome: RepoConcurrencyAdmission.RepoConcurrencyReservationResult<{
               readonly id: ThreadId;
               readonly sharesSlotOf: ThreadId | undefined;
+              readonly joinsUnitOf: ThreadId | undefined;
             }>,
           ) => {
             assert.isTrue(outcome.admitted);
@@ -2244,7 +2259,8 @@ describe("RepoConcurrencyAdmission landing units", () => {
           ] as const) {
             for (let index = 0; index < count; index++) {
               const child = admitted(yield* launch(`${head}-child-${index}`, head));
-              assert.equal(child.sharesSlotOf, head);
+              // A running landing chat lends no seat: each child takes its own.
+              assert.deepEqual([child.sharesSlotOf, child.joinsUnitOf], [undefined, head]);
               children.push(child.id);
             }
           }
@@ -2257,12 +2273,12 @@ describe("RepoConcurrencyAdmission landing units", () => {
           assert.isFalse(fifthUnit.admitted);
           assert.equal(fifthUnit.decision.activeCount, 4);
 
-          const fourthChildOfA = yield* launch("a-child-3", a);
-          assert.isFalse(fourthChildOfA.admitted);
-
-          // A grandchild joins its landing chat's unit, so it is refused once that unit is full.
-          const grandchildOfB = yield* launch("b-grandchild", children[3]);
-          assert.isFalse(grandchildOfB.admitted);
+          // Repository slots count units, so more children add no slot; their seats are gated in
+          // enforce mode.
+          assert.equal(admitted(yield* launch("a-child-3", a)).joinsUnitOf, a);
+          // A grandchild joins its landing chat's unit.
+          assert.equal(admitted(yield* launch("b-grandchild", children[3])).joinsUnitOf, b);
+          assert.equal((yield* admission.check({ projectId: TARGET_PROJECT_ID })).activeCount, 4);
 
           const childOfAChild = children[0] as ThreadId;
           assert.isString(
@@ -2473,7 +2489,7 @@ describe("RepoConcurrencyAdmission landing units", () => {
   );
 
   it.effect.each(["shadow", "enforce"] as const)(
-    "children waking together share their landing chat's slot only while it has room (%s)",
+    "children waking together share their landing chat's slot and each take a seat (%s)",
     (mode) =>
       Effect.gen(function* () {
         const fixture = makeUnitFixture();
@@ -2494,8 +2510,9 @@ describe("RepoConcurrencyAdmission landing units", () => {
           };
         });
         const records: Array<Record<string, unknown>> = [];
+        // The running landing chat and its running child take 2 of 4 seats.
         const layer = makeAdmissionLayer({ ...fixture, worktrees, options: { limit: 1 } }).pipe(
-          Layer.provide(gateSettings(mode, 1)),
+          Layer.provide(gateSettings(mode, 4)),
           Layer.provide(layerUnlandedWork()),
           Layer.provide(
             Layer.succeed(AdmissionJournal.AdmissionJournal, {
@@ -2527,11 +2544,8 @@ describe("RepoConcurrencyAdmission landing units", () => {
               }),
             ),
           );
-          assert.deepEqual(outcomes, [true, false, false]);
-          assert.deepEqual(
-            records.map((record) => record.continues),
-            [true, true, true, undefined],
-          );
+          // Shadow mode judges repository slots, which the unit's one slot covers.
+          assert.deepEqual(outcomes, mode === "shadow" ? [true, true, true] : [true, false, false]);
           // Nothing stays reserved once they are done.
           assert.isTrue((yield* admission.check(wake(2))).allowed);
         }).pipe(Effect.provide(layer));
@@ -2540,14 +2554,15 @@ describe("RepoConcurrencyAdmission landing units", () => {
 
   it.effect.each(
     (["shadow", "enforce"] as const).flatMap((mode) => [
-      // Another child fills the unit while it starts: a woken one, or a delegated one.
-      { mode, limit: 2, running: 2, idle: 0, first: "wake" as const },
-      { mode, limit: 1, running: 1, idle: 1, first: "delegate" as const },
-      { mode, limit: 2, running: 0, idle: 2, first: "wake" as const },
+      // Another child takes the last seat while it starts: a woken one, or a delegated one.
+      // `seats` is what the unit and the other holder take before either starts.
+      { mode, limit: 2, running: 2, idle: 0, seats: 4, first: "wake" as const },
+      { mode, limit: 1, running: 1, idle: 1, seats: 3, first: "delegate" as const },
+      { mode, limit: 2, running: 0, idle: 2, seats: 4, first: "wake" as const },
     ]),
-  )("a child without a slot joins its unit only behind those still starting: %o", (scenario) =>
+  )("a waking child takes a seat behind its siblings still starting: %o", (scenario) =>
     Effect.gen(function* () {
-      const { mode, limit, running, idle, first } = scenario;
+      const { mode, limit, running, idle, seats, first } = scenario;
       const fixture = makeUnitFixture();
       const landed = new Set<ThreadId>();
       const worktrees: Array<ReturnType<typeof idleHolders>[number]> = [];
@@ -2578,7 +2593,7 @@ describe("RepoConcurrencyAdmission landing units", () => {
       const clean = ["clean-1", "clean-2"].map(idleChild);
       for (const threadId of clean) landed.add(threadId);
       const layer = makeAdmissionLayer({ ...fixture, worktrees, options: { limit } }).pipe(
-        Layer.provide(gateSettings(mode, limit)),
+        Layer.provide(gateSettings(mode, seats + 1)),
         Layer.provide(layerUnlandedWork(landed)),
       );
       yield* Effect.gen(function* () {
@@ -2591,25 +2606,25 @@ describe("RepoConcurrencyAdmission landing units", () => {
           () => admission.withReservation(wake, () => Effect.void),
         );
         assert.isTrue(starting.admitted);
-        if (starting.admitted) assert.isFalse(starting.value.admitted);
+        // Shadow mode judges repository slots, which the unit's one slot covers.
+        if (starting.admitted) assert.equal(starting.value.admitted, mode === "shadow");
         assert.isTrue((yield* admission.check(wake)).allowed);
       }).pipe(Effect.provide(layer));
     }),
   );
 
-  it.effect.each(
-    (["shadow", "enforce"] as const).flatMap((mode) => [
-      { mode, next: "wake" as const },
-      { mode, next: "start" as const },
-    ]),
-  )("a waking landing chat keeps the slot of a child that stops meanwhile: %o", ({ mode, next }) =>
+  // Repository slots: enforce mode gates on seats, which the child that stops gives back.
+  it.effect.each([
+    { mode: "shadow" as const, next: "wake" as const },
+    { mode: "shadow" as const, next: "start" as const },
+  ])("a waking landing chat keeps the slot of a child that stops meanwhile: %o", ({ mode, next }) =>
     Effect.gen(function* () {
       const fixture = makeUnitFixture();
       const worktrees = idleHolders(fixture, next === "wake" ? ["head", "other"] : ["head"]);
       const head = worktrees[0]!.threadId;
       fixture.startTurn(fixture.addThread("child", { id: head, relationship: "subagent" }));
       const layer = makeAdmissionLayer({ ...fixture, worktrees, options: { limit: 1 } }).pipe(
-        Layer.provide(gateSettings(mode, 1)),
+        Layer.provide(gateSettings(mode, 2)),
         // A new start is judged by the full count, so there the landing chat holds nothing idle.
         Layer.provide(layerUnlandedWork(new Set(next === "wake" ? [] : [head]))),
       );
@@ -2657,32 +2672,31 @@ describe("RepoConcurrencyAdmission landing units", () => {
     }),
   );
 
-  it.effect(
-    "a child starting past its shared slot takes a machine seat from other repositories",
-    () =>
-      Effect.gen(function* () {
-        const fixture = makeUnitFixture();
-        const head = fixture.addThread("head");
-        const child = (name: string) =>
-          fixture.addThread(name, { id: head, relationship: "subagent" });
-        fixture.startTurn(head);
-        for (const name of ["running-1", "running-2", "running-3"]) fixture.startTurn(child(name));
-        const fourth = child("fourth");
-        const layer = makeAdmissionLayer({ ...fixture, options: { limit: 2 } }).pipe(
-          Layer.provide(gateSettings("enforce", 2)),
+  it.effect("a starting child takes a machine seat from other repositories", () =>
+    Effect.gen(function* () {
+      const fixture = makeUnitFixture();
+      const head = fixture.addThread("head");
+      const child = (name: string) =>
+        fixture.addThread(name, { id: head, relationship: "subagent" });
+      fixture.startTurn(head);
+      for (const name of ["running-1", "running-2", "running-3"]) fixture.startTurn(child(name));
+      const fourth = child("fourth");
+      // The landing chat and its three running children take 4 of 5 seats.
+      const layer = makeAdmissionLayer({ ...fixture, options: { limit: 2 } }).pipe(
+        Layer.provide(gateSettings("enforce", 5)),
+      );
+      yield* Effect.gen(function* () {
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        const elsewhere = { projectId: OTHER_PROJECT_ID };
+        const starting = yield* admission.withReservation(
+          { projectId: TARGET_PROJECT_ID, wakeThreadId: fourth },
+          () => admission.check(elsewhere),
         );
-        yield* Effect.gen(function* () {
-          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
-          const elsewhere = { projectId: OTHER_PROJECT_ID };
-          const starting = yield* admission.withReservation(
-            { projectId: TARGET_PROJECT_ID, wakeThreadId: fourth },
-            () => admission.check(elsewhere),
-          );
-          assert.isTrue(starting.admitted);
-          if (starting.admitted) assert.equal(starting.value.gateFailure, "machine_full");
-          assert.isTrue((yield* admission.check(elsewhere)).allowed);
-        }).pipe(Effect.provide(layer));
-      }),
+        assert.isTrue(starting.admitted);
+        if (starting.admitted) assert.equal(starting.value.gateFailure, "machine_full");
+        assert.isTrue((yield* admission.check(elsewhere)).allowed);
+      }).pipe(Effect.provide(layer));
+    }),
   );
 
   it.effect("wakes a chat without a slot only when the full count has room", () =>
@@ -2759,7 +2773,102 @@ describe("RepoConcurrencyAdmission landing units", () => {
     }),
   );
 
-  it.effect("admits concurrent children of one unit only while it has room for them", () =>
+  describe("machine seats of concurrent children (AB#11277)", () => {
+    // Each admitted child commits as a running member of its unit, as a delegation does.
+    const delegate = (fixture: ReturnType<typeof makeUnitFixture>, head: ThreadId, name: string) =>
+      Effect.gen(function* () {
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        return yield* admission.withReservation(
+          { projectId: TARGET_PROJECT_ID, delegatingThreadId: head },
+          (decision) =>
+            Effect.sync(() => {
+              fixture.startTurn(fixture.addThread(name, { id: head, relationship: "subagent" }));
+              return decision;
+            }),
+        );
+      });
+
+    it.effect("starts one of a running parent's three children on a two-seat machine", () =>
+      Effect.gen(function* () {
+        const fixture = makeUnitFixture();
+        const head = fixture.addThread("head");
+        fixture.startTurn(head);
+        const layer = makeAdmissionLayer(fixture).pipe(Layer.provide(gateSettings("enforce", 2)));
+        yield* Effect.gen(function* () {
+          const outcomes = [];
+          for (const name of ["c1", "c2", "c3"])
+            outcomes.push(yield* delegate(fixture, head, name));
+          assert.deepEqual(
+            outcomes.map((outcome) => outcome.admitted),
+            [true, false, false],
+          );
+          assert.equal(outcomes[1]?.decision.gateFailure, "machine_full");
+        }).pipe(Effect.provide(layer));
+      }),
+    );
+
+    it.effect("starts a child in the seat of a parent that waits on it", () =>
+      Effect.gen(function* () {
+        const fixture = makeUnitFixture();
+        const head = fixture.addThread("head");
+        fixture.startTurn(head);
+        fixture.startTurn(fixture.addThread("other"));
+        const layer = makeAdmissionLayer({ ...fixture, blocked: new Set([head]) }).pipe(
+          Layer.provide(gateSettings("enforce", 2)),
+        );
+        yield* Effect.gen(function* () {
+          const child = yield* delegate(fixture, head, "c1");
+          assert.isTrue(child.admitted);
+          assert.equal(child.decision.sharesSlotOf, head);
+          // The lent seat runs one child: the next one needs a seat of its own.
+          const second = yield* delegate(fixture, head, "c2");
+          assert.isFalse(second.admitted);
+        }).pipe(Effect.provide(layer));
+      }),
+    );
+
+    it.effect("refuses a running parent's child a seat on a full machine", () =>
+      Effect.gen(function* () {
+        const fixture = makeUnitFixture();
+        const head = fixture.addThread("head");
+        fixture.startTurn(head);
+        fixture.startTurn(fixture.addThread("other"));
+        const layer = makeAdmissionLayer(fixture).pipe(Layer.provide(gateSettings("enforce", 2)));
+        yield* Effect.gen(function* () {
+          const child = yield* delegate(fixture, head, "c1");
+          assert.isFalse(child.admitted);
+          assert.equal(child.decision.gateFailure, "machine_full");
+        }).pipe(Effect.provide(layer));
+      }),
+    );
+
+    it.effect("starts the children of six waiting parents on a full six-seat machine", () =>
+      Effect.gen(function* () {
+        const fixture = makeUnitFixture();
+        const heads = Array.from({ length: 6 }, (_, index) => fixture.addThread(`head-${index}`));
+        for (const head of heads) fixture.startTurn(head);
+        const layer = makeAdmissionLayer({ ...fixture, blocked: new Set(heads) }).pipe(
+          Layer.provide(gateSettings("enforce", 6)),
+        );
+        yield* Effect.gen(function* () {
+          const admitted = [];
+          for (const [index, head] of heads.entries()) {
+            admitted.push((yield* delegate(fixture, head, `child-${index}`)).admitted);
+          }
+          assert.deepEqual(
+            admitted,
+            Array.from({ length: 6 }, () => true),
+          );
+          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+          // The machine is still full for anything that is not lent a seat.
+          const unrelated = yield* admission.check({ projectId: OTHER_PROJECT_ID });
+          assert.equal(unrelated.gateFailure, "machine_full");
+        }).pipe(Effect.provide(layer));
+      }),
+    );
+  });
+
+  it.effect("admits concurrent children of a running unit only while the machine has seats", () =>
     Effect.gen(function* () {
       const fixture = makeUnitFixture();
       const head = fixture.addThread("head");
@@ -2768,7 +2877,9 @@ describe("RepoConcurrencyAdmission landing units", () => {
         fixture.startTurn(fixture.addThread(name));
       }
       const records: Array<Record<string, unknown>> = [];
+      // Four running chats take 4 of 7 seats, so three children still starting take the rest.
       const layer = makeAdmissionLayer(fixture).pipe(
+        Layer.provide(gateSettings("enforce", 7)),
         Layer.provide(
           Layer.succeed(AdmissionJournal.AdmissionJournal, {
             recent: Effect.succeed([]),
@@ -2803,7 +2914,7 @@ describe("RepoConcurrencyAdmission landing units", () => {
           () => Effect.void,
         );
         assert.isFalse(overflow.admitted);
-        assert.equal(overflow.decision.activeCount, 4);
+        assert.equal(overflow.decision.gateFailure, "machine_full");
 
         yield* Deferred.succeed(release, undefined);
         for (const fiber of held) {
@@ -2811,21 +2922,21 @@ describe("RepoConcurrencyAdmission landing units", () => {
         }
         const afterRelease = yield* admission.withReservation(
           { projectId: TARGET_PROJECT_ID, delegatingThreadId: head },
-          (decision) => Effect.succeed(decision.sharesSlotOf),
+          (decision) => Effect.succeed(decision.joinsUnitOf),
         );
         assert.isTrue(afterRelease.admitted);
         if (afterRelease.admitted) assert.equal(afterRelease.value, head);
-        // Three shared children, the refused fourth and the one after release.
+        // The three starting children, the refused fourth and the one after release.
         assert.deepEqual(
-          records.map((record) => record.sharesSlotOf),
-          [head, head, head, undefined, head],
+          records.map((record) => record.wouldAdmit),
+          [true, true, true, false, true],
         );
       }).pipe(Effect.provide(layer));
     }),
   );
 
   it.effect(
-    "counts an in-flight shared child once a 4th child of its unit commits first, so a new unit cannot exceed the cap",
+    "counts an in-flight child's seat once a sibling commits first, so a new start cannot exceed the seats",
     () =>
       Effect.gen(function* () {
         const fixture = makeUnitFixture();
@@ -2836,7 +2947,8 @@ describe("RepoConcurrencyAdmission landing units", () => {
         }
         fixture.startTurn(fixture.addThread("u2"));
         fixture.startTurn(fixture.addThread("u3"));
-        const layer = makeAdmissionLayer(fixture);
+        // Five running chats take 5 of 7 seats.
+        const layer = makeAdmissionLayer(fixture).pipe(Layer.provide(gateSettings("enforce", 7)));
 
         yield* Effect.gen(function* () {
           const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
@@ -2860,31 +2972,31 @@ describe("RepoConcurrencyAdmission landing units", () => {
                 fixture.startTurn(
                   fixture.addThread("u1-c4", { id: head, relationship: "subagent" }),
                 );
-                return decision.sharesSlotOf;
+                return decision.joinsUnitOf;
               }),
           );
           assert.isTrue(fourthChild.admitted);
-          if (fourthChild.admitted) assert.isUndefined(fourthChild.value);
+          if (fourthChild.admitted) assert.equal(fourthChild.value, head);
 
           const newUnit = yield* admission.withReservation(
             { projectId: TARGET_PROJECT_ID },
             () => Effect.void,
           );
           assert.isFalse(newUnit.admitted);
-          assert.equal(newUnit.decision.activeCount, 4);
+          assert.equal(newUnit.decision.activeCount, 7);
 
           yield* Deferred.succeed(release, undefined);
           assert.isTrue((yield* Fiber.join(sharedChild)).admitted);
           fixture.startTurn(fixture.addThread("u1-c3", { id: head, relationship: "subagent" }));
-          // Four children of one landing chat take two slots.
+          // Each child of the running landing chat takes a seat of its own.
           const settled = yield* admission.check({ projectId: TARGET_PROJECT_ID });
-          assert.equal(settled.activeCount, 4);
+          assert.equal(settled.activeCount, 7);
         }).pipe(Effect.provide(layer));
       }),
   );
 
   it.effect(
-    "sees a shared child that commits while the projections are read, so its unit is not overfilled",
+    "sees a child that commits while the projections are read, so the machine is not overfilled",
     () =>
       Effect.gen(function* () {
         const fixture = makeUnitFixture();
@@ -2897,6 +3009,7 @@ describe("RepoConcurrencyAdmission landing units", () => {
         const paused = yield* Deferred.make<void>();
         const resume = yield* Deferred.make<void>();
         let gateArmed = false;
+        // Six running chats take 6 of 7 seats, so only the third child fits.
         const layer = makeAdmissionLayer({
           ...fixture,
           afterActiveTurnWorkspaces: Effect.suspend(() => {
@@ -2904,7 +3017,7 @@ describe("RepoConcurrencyAdmission landing units", () => {
             gateArmed = false;
             return Deferred.succeed(paused, undefined).pipe(Effect.andThen(Deferred.await(resume)));
           }),
-        });
+        }).pipe(Layer.provide(gateSettings("enforce", 7)));
 
         yield* Effect.gen(function* () {
           const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
@@ -3369,10 +3482,10 @@ describe("RepoConcurrencyAdmission checks the repository the work runs in", () =
     }),
   );
 
-  it.effect("counts children still joining a unit under the clone each one works in", () =>
+  it.effect("adds no slot for children joining a unit from clones its repository answers to", () =>
     Effect.gen(function* () {
-      // Children of one landing chat join it from a fork-only and an upstream-only clone, so the
-      // second one's overflow is in the upstream repository only.
+      // Children of one landing chat join it from a fork-only and an upstream-only clone: only the
+      // landing chat lands, so the unit keeps its one slot in each.
       const lander = thread("alias-lander", { worktreePath: "/wt/codeship-lander" });
       const [landerId] = lander;
       const running = [1, 2, 3].map((index) =>
@@ -3409,11 +3522,11 @@ describe("RepoConcurrencyAdmission checks the repository the work runs in", () =
         ),
       ).pipe(Effect.provide(layer));
       assert.isTrue(result.admitted && result.value.admitted);
-      if (result.admitted && result.value.admitted) assert.isFalse(result.value.value.allowed);
+      if (result.admitted && result.value.admitted) assert.isTrue(result.value.value.allowed);
     }),
   );
 
-  it.effect("counts a seat-sharing child starting in another repository against its unit", () =>
+  it.effect("counts a child starting in another repository as a seat of its unit", () =>
     Effect.gen(function* () {
       const lander = thread("unit-seat-lander");
       const [landerId] = lander;
@@ -3426,7 +3539,8 @@ describe("RepoConcurrencyAdmission checks the repository the work runs in", () =
         threads: new Map([lander, ...running, moving, joining]),
         activeWorkspaces: turning([lander, ...running]),
         options: { limit: 3 },
-      }).pipe(Layer.provide(gateSettings("enforce", 1)));
+        // The landing chat and its two running children take 3 of 4 seats.
+      }).pipe(Layer.provide(gateSettings("enforce", 4)));
       const result = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission.use((admission) =>
         admission.withReservation(
           {
@@ -3609,7 +3723,8 @@ describe("RepoConcurrencyAdmission checks the repository the work runs in", () =
         ),
       ).pipe(Effect.provide(layer));
       assert.isTrue(woken.admitted);
-      assert.equal(records.at(-1)?.occupied, 1);
+      // The running landing chat's seat and the one its starting child adds.
+      assert.equal(records.at(-1)?.occupied, 2);
     }),
   );
 
@@ -3627,7 +3742,7 @@ describe("RepoConcurrencyAdmission checks the repository the work runs in", () =
   );
 
   it.effect(
-    "shares a parent's slot only when the child lives in the parent's repository and the parent works there",
+    "joins a parent's unit only when the child lives in the parent's repository and the parent works there",
     () =>
       Effect.gen(function* () {
         const parent = thread("project-root-parent");
@@ -3654,7 +3769,7 @@ describe("RepoConcurrencyAdmission checks the repository the work runs in", () =
                   delegatingThreadId: parentId,
                   ...(checkoutPath === undefined ? {} : { checkoutPath }),
                 })
-                .pipe(Effect.map((decision) => decision.sharesSlotOf));
+                .pipe(Effect.map((decision) => decision.joinsUnitOf));
             return {
               projectRoot: yield* shared(),
               otherCheckout: yield* shared("/wt/other-checkout"),

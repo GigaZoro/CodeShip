@@ -4,7 +4,10 @@ import { EnvironmentId, NodeId, ProjectId, ThreadId } from "@t3tools/contracts/b
 import type { RepositoryIdentity } from "@t3tools/contracts/environment";
 import type { ThreadPullRequestLink } from "@t3tools/contracts/threadPullRequest";
 import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
-import type { OrchestrationV2AppThread } from "@t3tools/contracts/orchestrationV2";
+import type {
+  OrchestrationV2AppThread,
+  OrchestrationV2ThreadShell,
+} from "@t3tools/contracts/orchestrationV2";
 import {
   type OrchestratorMcpCapabilitiesResult,
   type OrchestratorMcpDelegateTaskInput,
@@ -751,6 +754,10 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
     /** Checkouts of its active run's commands, ended or not. */
     readonly turnCommands?: ReadonlyArray<string>;
     readonly pullRequests?: ReadonlyArray<ThreadPullRequestLink>;
+    /** Its turn only waits on another thread: a `t3_thread_wait` or a `delegate_task` wait. */
+    readonly blocked?: boolean;
+    /** What starts its worktree again while it is idle. */
+    readonly wakeReason?: "active delegate";
   }
 
   const read = (input: {
@@ -814,7 +821,21 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
               (fixture.turnCommands ?? []).map((cwd) => ({ threadId: idOf(fixture.name), cwd })),
             ),
           ),
-        getRepoCapacityWorktrees: () => Effect.succeed([]),
+        getRepoCapacityWorktrees: () =>
+          Effect.succeed(
+            input.threads.flatMap((fixture) =>
+              fixture.wakeReason === undefined
+                ? []
+                : [
+                    {
+                      threadId: idOf(fixture.name),
+                      projectId: fixture.projectId ?? PARENT_PROJECT_ID,
+                      revision: "r1",
+                      wakeReason: fixture.wakeReason,
+                    },
+                  ],
+            ),
+          ),
         getThreadsAwaitingLanding: Effect.succeed((input.awaitingLanding ?? []).map(idOf)),
         getThread: (threadId) => {
           const found = threads.get(threadId);
@@ -822,6 +843,11 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
             ? Effect.fail(new ProjectionStoreThreadNotFoundError({ threadId }))
             : Effect.succeed(found);
         },
+        getThreadShell: (threadId) =>
+          Effect.succeed({
+            blockedOnThreadWait:
+              input.threads.find((fixture) => idOf(fixture.name) === threadId)?.blocked === true,
+          } as OrchestrationV2ThreadShell),
       }),
       ...slotDeps,
       ...(input.wake === undefined ? {} : { wakeThreadId: idOf(input.wake) }),
@@ -940,7 +966,8 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
         "thread:head": { children: 1, keys: CODESHIP_KEYS },
         "thread:other-repo-child": { children: 0, keys: ["github.com/gigazoro/other-repo"] },
       });
-      assert.equal(capacity.occupiedImplementationSeats, 2);
+      // Each running member takes a seat of its own.
+      assert.equal(capacity.occupiedImplementationSeats, 3);
     }),
   );
 
@@ -959,11 +986,11 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
       assert.deepEqual(unitSummary(unitsByHead), {
         "thread:lander": { children: 1, keys: CODESHIP_KEYS },
       });
-      assert.equal(capacity.occupiedImplementationSeats, 1);
+      assert.equal(capacity.occupiedImplementationSeats, 2);
     }),
   );
 
-  it.effect("charges a child moving into a new repository that repository's slot, not a seat", () =>
+  it.effect("charges a child moving into a new repository that repository's slot and a seat", () =>
     Effect.gen(function* () {
       const { wake, unitsByHead } = yield* read({
         threads: [{ name: "lander" }, { name: "moving-child", parent: "lander", turning: false }],
@@ -971,7 +998,7 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
         wakeCheckout: "/checkouts/agent-config",
         target: ["dev.azure.com/acme/agent-config"],
       });
-      assert.deepEqual(wake, { seats: 0, slots: 1 });
+      assert.deepEqual(wake, { seats: 1, slots: 1 });
       assert.deepEqual(unitSummary(unitsByHead), {
         "thread:lander": { children: 0, keys: CODESHIP_KEYS },
       });
@@ -996,6 +1023,124 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
         assert.equal(targetSlots, 2);
       }),
   );
+
+  describe("machine seats of a landing unit (AB#11277)", () => {
+    const seatsOf = (threads: ReadonlyArray<FixtureThread>) =>
+      read({ threads }).pipe(Effect.map(({ capacity }) => capacity.occupiedImplementationSeats));
+
+    it.effect("gives each concurrently running child its own seat", () =>
+      Effect.gen(function* () {
+        const { capacity } = yield* read({
+          threads: [
+            { name: "lander" },
+            ...["c1", "c2", "c3"].map((name) => ({ name, parent: "lander" })),
+          ],
+        });
+        assert.equal(capacity.occupiedImplementationSeats, 4);
+        // The unit still lands once, so it keeps one repository slot.
+        assert.deepEqual(
+          capacity.activeImplementationThreadsByRepo,
+          Object.fromEntries(CODESHIP_KEYS.map((key) => [key, 1])),
+        );
+      }),
+    );
+
+    it.effect("lends a parent's seat to its child while it only waits on another thread", () =>
+      Effect.gen(function* () {
+        assert.equal(
+          yield* seatsOf([
+            { name: "lander", blocked: true },
+            { name: "c1", parent: "lander" },
+          ]),
+          1,
+        );
+        assert.equal(
+          yield* seatsOf([
+            { name: "lander", blocked: true },
+            { name: "c1", parent: "lander" },
+            { name: "c2", parent: "lander" },
+          ]),
+          2,
+        );
+      }),
+    );
+
+    it.effect("keeps a waiting parent's seat when no child of its unit runs here", () =>
+      Effect.gen(function* () {
+        assert.equal(yield* seatsOf([{ name: "lander", blocked: true }]), 1);
+      }),
+    );
+
+    it.effect("lends the seat of an idle parent whose delegate runs", () =>
+      Effect.gen(function* () {
+        assert.equal(
+          yield* seatsOf([
+            {
+              name: "lander",
+              worktreePath: "/wt/codeship-lander",
+              turning: false,
+              wakeReason: "active delegate",
+            },
+            { name: "c1", parent: "lander", worktreePath: "/wt/codeship-lander" },
+          ]),
+          1,
+        );
+      }),
+    );
+
+    it.effect("lends seats down a chain of waiting parents", () =>
+      Effect.gen(function* () {
+        assert.equal(
+          yield* seatsOf([
+            { name: "lander", blocked: true },
+            { name: "c1", parent: "lander", blocked: true },
+            { name: "gc1", parent: "c1" },
+          ]),
+          1,
+        );
+      }),
+    );
+
+    it.effect("names a waiting parent's reason among the slot holders", () =>
+      Effect.gen(function* () {
+        const { capacity } = yield* read({
+          threads: [
+            { name: "lander", blocked: true },
+            { name: "c1", parent: "lander" },
+          ],
+        });
+        assert.deepEqual(
+          (capacity.implementationSlotHoldersByRepo?.[CODESHIP_KEYS[0]!] ?? [])
+            .map((holder) => holder.reason)
+            .toSorted(),
+          ["active turn", "waiting on another thread"],
+        );
+      }),
+    );
+
+    it.effect("wakes a child of a waiting parent into the parent's seat", () =>
+      Effect.gen(function* () {
+        const { wake } = yield* read({
+          threads: [
+            { name: "lander", blocked: true },
+            { name: "c1", parent: "lander", turning: false },
+          ],
+          wake: "c1",
+        });
+        assert.deepEqual(wake, { seats: 0, slots: 0 });
+      }),
+    );
+
+    it.effect("wakes a child of a running parent into a seat of its own", () =>
+      Effect.gen(function* () {
+        const { wake } = yield* read({
+          threads: [{ name: "lander" }, { name: "c1", parent: "lander", turning: false }],
+          wake: "c1",
+        });
+        assert.deepEqual(wake, { seats: 1, slots: 0 });
+      }),
+    );
+  });
 
   it.effect("takes no slot for an explicit general or test delegate", () =>
     Effect.gen(function* () {
