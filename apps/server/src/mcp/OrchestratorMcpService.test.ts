@@ -3012,6 +3012,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           }),
           Layer.mock(ProviderRegistry.ProviderRegistry)({
             getProviders: Effect.sync(() => providers),
+            refreshUsageIfStale: () => Effect.sync(() => providers),
           }),
           adapterRegistryLayer([
             codexInstanceId,
@@ -3509,6 +3510,269 @@ describe("OrchestratorMcpService provider resolution", () => {
         now,
       );
     }),
+  );
+
+  it.effect(
+    "capabilities without usage: true refreshes stale weekly meters and marks exhausted accounts before any refused run (AB#10467)",
+    () =>
+      Effect.gen(function* () {
+        const now = "2026-12-06T12:20:00.000Z";
+        const staleAt = "2026-12-06T12:00:00.000Z";
+        const resetsAt = "2026-12-07T04:00:00.000Z";
+        yield* TestClock.setTime(Date.parse(now));
+        const exhaustedId = ProviderInstanceId.make("claudeAgent_school");
+        const controlId = ProviderInstanceId.make("claudeAgent_control");
+        const claudeModels = ["claude-fable-5-2", "claude-opus-5-5"].map((slug) => ({
+          slug,
+          name: slug,
+          isCustom: false,
+          capabilities: null,
+        }));
+        const makeClaude = (
+          instanceId: ProviderInstanceId,
+          checkedAt: string,
+          usedPercent: number,
+        ): ServerProvider => ({
+          ...providerSnapshot({
+            instanceId,
+            driver: ProviderDriverKind.make("claudeAgent"),
+            model: "claude-opus-5-5",
+          }),
+          checkedAt,
+          models: claudeModels,
+          usageLimits: {
+            checkedAt,
+            windows: [
+              {
+                id: "seven_day",
+                kind: "weekly",
+                label: "Weekly",
+                usedPercent,
+                resetsAt,
+                windowDurationMins: 10_080,
+                observedAt: checkedAt,
+              },
+            ],
+          },
+        });
+        let providers = [makeClaude(exhaustedId, staleAt, 90), makeClaude(controlId, staleAt, 85)];
+        const shared = Layer.mergeAll(
+          ServerSettings.layerTest({
+            providerInstances: {
+              [exhaustedId]: { driver: ProviderDriverKind.make("claudeAgent"), enabled: true },
+              [controlId]: { driver: ProviderDriverKind.make("claudeAgent"), enabled: true },
+            },
+          }),
+          Layer.mock(ProjectionStore.ProjectionStoreV2)({
+            getUsageLimitedProviderInstances: () => Effect.succeed(new Map()),
+          }),
+          Layer.mock(ProviderRegistry.ProviderRegistry)({
+            getProviders: Effect.sync(() => providers),
+            refreshUsageIfStale: ({ instanceIds, waitMs }) =>
+              Effect.sync(() => {
+                assert.deepEqual(instanceIds, [exhaustedId, controlId]);
+                assert.equal(waitMs, 5_000);
+                providers = [makeClaude(exhaustedId, now, 100), makeClaude(controlId, now, 90)];
+                return providers;
+              }),
+          }),
+        );
+        const dependencies = Layer.mergeAll(
+          shared,
+          AccountRouting.layer.pipe(
+            Layer.provide(Layer.mergeAll(shared, Layer.mock(ProviderMcp.ProviderMcp)({}))),
+          ),
+          NodeServices.layer,
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            getThreadEventSequence: () => Effect.succeed(0),
+            getThreadRecords: () => Effect.succeed(parentProjection([])),
+          }),
+          adapterRegistryLayer([exhaustedId, controlId]),
+          Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+          Layer.mock(CommandRunner.CommandRunner)({}),
+          Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+        );
+        const result = yield* Effect.flatMap(
+          OrchestratorMcpService.OrchestratorMcpService,
+          (service) => service.capabilities(scope),
+        ).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
+        const exhausted = result.providers.find((p) => p.providerInstanceId === exhaustedId)!;
+        const control = result.providers.find((p) => p.providerInstanceId === controlId)!;
+        assert.equal(exhausted.usageLimited, true);
+        assert.equal(exhausted.limitedUntil, resetsAt);
+        assert.equal(control.usageLimited, undefined);
+        assert.equal(control.limitedUntil, undefined);
+      }),
+  );
+
+  it.effect(
+    "capabilities keeps an account usageLimited when a weekly denial is followed by an older ready reading (AB#10466)",
+    () =>
+      Effect.gen(function* () {
+        const olderReadAt = "2026-12-06T12:00:00.000Z";
+        const refusedAt = "2026-12-06T12:02:00.000Z";
+        const now = "2026-12-06T12:05:00.000Z";
+        const resetsAt = "2026-12-07T04:00:00.000Z";
+        yield* TestClock.setTime(Date.parse(now));
+        const claudeId = ProviderInstanceId.make("claudeAgent_school");
+        const provider: ServerProvider = {
+          ...providerSnapshot({
+            instanceId: claudeId,
+            driver: ProviderDriverKind.make("claudeAgent"),
+            model: "claude-opus-5-5",
+          }),
+          checkedAt: olderReadAt,
+          models: [
+            {
+              slug: "claude-opus-5-5",
+              name: "claude-opus-5-5",
+              isCustom: false,
+              capabilities: null,
+            },
+          ],
+          usageLimits: {
+            checkedAt: olderReadAt,
+            windows: [
+              {
+                id: "seven_day",
+                kind: "weekly",
+                label: "Weekly",
+                usedPercent: 90,
+                resetsAt,
+                windowDurationMins: 10_080,
+                observedAt: olderReadAt,
+              },
+            ],
+          },
+        };
+        const shared = Layer.mergeAll(
+          ServerSettings.layerTest({
+            providerInstances: {
+              [claudeId]: { driver: ProviderDriverKind.make("claudeAgent"), enabled: true },
+            },
+          }),
+          Layer.mock(ProjectionStore.ProjectionStoreV2)({
+            getUsageLimitedProviderInstances: () =>
+              Effect.succeed(new Map([[claudeId, [{ refusedAt, resetAt: resetsAt }]]])),
+          }),
+          providerRegistryLayer([provider]),
+        );
+        const dependencies = Layer.mergeAll(
+          shared,
+          AccountRouting.layer.pipe(
+            Layer.provide(Layer.mergeAll(shared, Layer.mock(ProviderMcp.ProviderMcp)({}))),
+          ),
+          NodeServices.layer,
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            getThreadEventSequence: () => Effect.succeed(0),
+            getThreadRecords: () => Effect.succeed(parentProjection([])),
+          }),
+          adapterRegistryLayer([claudeId]),
+          Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+          Layer.mock(CommandRunner.CommandRunner)({}),
+          Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+        );
+        const result = yield* Effect.flatMap(
+          OrchestratorMcpService.OrchestratorMcpService,
+          (service) => service.capabilities(scope),
+        ).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
+        const account = result.providers[0]!;
+        assert.equal(account.usageLimited, true);
+        assert.equal(account.limitedUntil, resetsAt);
+      }),
+  );
+
+  it.effect(
+    "capabilities marks an Antigravity account usageLimited with usageAllowed=false when all pools are exhausted without a prior refusal (AB#10467)",
+    () =>
+      Effect.gen(function* () {
+        const now = "2026-12-06T12:05:00.000Z";
+        const checkedAt = "2026-12-06T12:00:00.000Z";
+        const earlierReset = "2026-12-07T04:00:00.000Z";
+        const laterReset = "2026-12-08T04:00:00.000Z";
+        yield* TestClock.setTime(Date.parse(now));
+        const agId = ProviderInstanceId.make("antigravity_exhausted");
+        const provider: ServerProvider = {
+          ...providerSnapshot({
+            instanceId: agId,
+            driver: ProviderDriverKind.make("antigravity"),
+            model: "gemini-4-neon",
+          }),
+          checkedAt,
+          models: ["gemini-4-neon", "claude-opus-5-5"].map((slug) => ({
+            slug,
+            name: slug,
+            isCustom: false,
+            capabilities: null,
+          })),
+          usageLimits: {
+            checkedAt,
+            source: "antigravity-acp",
+            windows: [
+              {
+                id: "gemini-weekly",
+                kind: "weekly",
+                scope: "gemini-default",
+                label: "Gemini · Weekly",
+                usedPercent: 100,
+                resetsAt: laterReset,
+                windowDurationMins: 10_080,
+                observedAt: checkedAt,
+              },
+              {
+                id: "3p-weekly",
+                kind: "weekly",
+                scope: "third-party",
+                label: "Claude & GPT · Weekly",
+                usedPercent: 100,
+                resetsAt: earlierReset,
+                windowDurationMins: 10_080,
+                observedAt: checkedAt,
+              },
+            ],
+          },
+        };
+        const shared = Layer.mergeAll(
+          ServerSettings.layerTest({
+            providerInstances: {
+              [agId]: { driver: ProviderDriverKind.make("antigravity"), enabled: true },
+            },
+          }),
+          Layer.mock(ProjectionStore.ProjectionStoreV2)({
+            getUsageLimitedProviderInstances: () => Effect.succeed(new Map()),
+          }),
+          providerRegistryLayer([provider]),
+        );
+        const dependencies = Layer.mergeAll(
+          shared,
+          AccountRouting.layer.pipe(
+            Layer.provide(Layer.mergeAll(shared, Layer.mock(ProviderMcp.ProviderMcp)({}))),
+          ),
+          NodeServices.layer,
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            getThreadEventSequence: () => Effect.succeed(0),
+            getThreadRecords: () => Effect.succeed(parentProjection([])),
+          }),
+          adapterRegistryLayer([agId]),
+          Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+          Layer.mock(CommandRunner.CommandRunner)({}),
+          Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+        );
+        const result = yield* Effect.flatMap(
+          OrchestratorMcpService.OrchestratorMcpService,
+          (service) => service.capabilities(scope, { usage: true }),
+        ).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
+        const account = result.providers[0]!;
+        assert.equal(account.usageLimited, true);
+        assert.equal(account.limitedUntil, earlierReset);
+        assert.equal(account.usage?.usageAllowed, false);
+      }),
   );
 
   it.effect.each([
