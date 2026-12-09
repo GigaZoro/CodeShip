@@ -8,7 +8,7 @@ import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeUtil from "node:util";
 import * as NodeWorkerThreads from "node:worker_threads";
-import { expect, onTestFinished, vi } from "vite-plus/test";
+import { beforeEach, expect, onTestFinished, vi } from "vite-plus/test";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Option from "effect/Option";
 import { assert, describe, it } from "@effect/vitest";
@@ -100,6 +100,33 @@ function storedPasses(cache: string) {
     .all()
     .map((row) => row.key);
 }
+
+// A fixture's whole check:changed run starts node, git and Vite+ several times over and can take 30 s on a
+// loaded machine, so each run a case makes gets a test's own hang guard, and the file's timeout covers the
+// most runs a case makes.
+const CHECK_RUN_MS = isWindowsHost ? 180_000 : 60_000;
+const MAX_CHECK_RUNS = 4;
+// oxlint-disable-next-line t3code/no-test-timeout-or-unreasoned-skip -- Cases run whole check:changed processes to completion one after another, not a hidden wait.
+vi.setConfig({ testTimeout: MAX_CHECK_RUNS * CHECK_RUN_MS });
+let caseTimeoutMs = 0;
+let caseRuns = 0;
+beforeEach(({ task }) => {
+  caseTimeoutMs = task.timeout ?? 0;
+  caseRuns = 0;
+});
+const countCheckRun = () => {
+  caseRuns += 1;
+  if (caseRuns * CHECK_RUN_MS > caseTimeoutMs) {
+    throw new Error(
+      `This case makes ${caseRuns} whole check runs, more than its timeout covers at ${CHECK_RUN_MS} ms each; split it or raise MAX_CHECK_RUNS.`,
+    );
+  }
+};
+
+it("countCheckRun_moreRunsThanTheTimeoutCovers_failsBeforeTheRun", () => {
+  for (let run = 0; run < MAX_CHECK_RUNS; run++) countCheckRun();
+  expect(countCheckRun).toThrow(`makes ${MAX_CHECK_RUNS + 1} whole check runs`);
+});
 
 describe("check:changed", () => {
   it.each([
@@ -3831,6 +3858,7 @@ function cachedGroupFixture() {
     write,
     head: () => git("rev-parse", "HEAD").trim(),
     runCachedGroup(file: string, head: string, variables: Record<string, string> = {}) {
+      countCheckRun();
       NodeFS.writeFileSync(request, JSON.stringify({ files: [file], groupSize: 1 }));
       const [command, args] = localVitePlusCommand(["run", "--remote-cache", "off", "test-cache"]);
       return NodeChildProcess.spawnSync(command, args, {
@@ -4074,6 +4102,7 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
     git,
     write,
     runCachedGroup(file: string, variables: Record<string, string>) {
+      countCheckRun();
       const request = NodePath.join(host, "request.json");
       const cache = NodePath.join(host, "cache");
       NodeFS.writeFileSync(request, JSON.stringify({ files: [file], groupSize: 1 }));
@@ -4161,6 +4190,7 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
       checkout = root,
       base = "HEAD",
     ) {
+      countCheckRun();
       return NodeChildProcess.spawnSync(
         process.execPath,
         [
@@ -4186,6 +4216,7 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
       extraEnv?: Record<string, string>,
       checkout = root,
     ) {
+      countCheckRun();
       return NodeChildProcess.spawn(
         process.execPath,
         [
