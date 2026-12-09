@@ -98,6 +98,7 @@ import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { makeThreadFind } from "./ThreadFind.ts";
+import { isNonImplementationThread } from "../peer/ThreadIntent.ts";
 import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2ManualContinuation";
 import {
   isProviderOverloadFailure,
@@ -1094,6 +1095,7 @@ export interface ProjectionStoreV2Shape {
     ReadonlyArray<{ readonly parentThreadId: ThreadId; readonly taskId: NodeId }>,
     ProjectionStoreV2Error
   >;
+  /** Implementation chats with a change ready to land and not landed yet, longest ready first. */
   readonly getThreadsAwaitingLanding: Effect.Effect<
     ReadonlyArray<ThreadId>,
     ProjectionStoreSetupError
@@ -11453,30 +11455,62 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
     );
 
+    // A change is ready once it is reviewed or up for merge, and stops being ready once it lands:
+    // its pull request merged, or a landing turn on its chat pushed it. Oldest ready first.
     // MachinePlacement's isReadyPullRequest reads the same pull requests as ready to land.
-    const getThreadsAwaitingLanding = sql<{ thread_id: string }>`
-      SELECT t.thread_id FROM orchestration_v2_projection_threads AS t
+    const getThreadsAwaitingLanding = sql<{ readonly payload_json: string }>`
+      WITH ready AS (
+        SELECT t.thread_id, julianday(json_extract(link.value, '$.linkedAt')) AS since
+        FROM orchestration_v2_projection_threads AS t, json_each(t.payload_json, '$.pullRequests') AS link
+        WHERE json_extract(link.value, '$.source') IS NOT 'stack-dismissed'
+          AND json_extract(link.value, '$.snapshot.state') = 'open'
+          AND json_extract(link.value, '$.snapshot.isDraft') = 0
+          AND json_extract(link.value, '$.snapshot.reviewDecision') IS NOT 'changes-requested'
+          AND json_extract(link.value, '$.snapshot.checksState') IS NOT 'failing'
+        UNION ALL
+        SELECT review.thread_id, julianday(review.updated_at) AS since
+        FROM orchestration_v2_projection_subagents AS review
+        WHERE (json_type(review.payload_json, '$.review') = 'object' OR json_extract(review.payload_json, '$.workflowRole') = 'review')
+          AND review.status = 'completed'
+          AND NOT EXISTS (
+            SELECT 1 FROM orchestration_v2_projection_threads AS landed, json_each(landed.payload_json, '$.pullRequests') AS link
+            WHERE landed.thread_id = review.thread_id
+              AND json_extract(link.value, '$.snapshot.state') = 'merged'
+              AND julianday(COALESCE(json_extract(link.value, '$.snapshot.mergedAt'), json_extract(link.value, '$.snapshot.syncedAt'))) >= julianday(review.updated_at)
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM command_runs AS land
+            WHERE land.thread_id = review.thread_id
+              AND land.exit_code = 0
+              AND (land.command LIKE '%landing-turn.cjs land%' OR land.command LIKE '%landing-turn.cjs push%')
+              AND julianday(land.ended_at) >= julianday(review.updated_at)
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM orchestration_v2_projection_turn_items AS land
+            WHERE land.thread_id = review.thread_id
+              AND land.type = 'command_execution'
+              AND json_extract(land.payload_json, '$.exitCode') = 0
+              AND (json_extract(land.payload_json, '$.input') LIKE '%landing-turn.cjs land%'
+                OR json_extract(land.payload_json, '$.input') LIKE '%landing-turn.cjs push%')
+              AND julianday(land.updated_at) >= julianday(review.updated_at)
+          )
+      )
+      SELECT t.payload_json
+      FROM orchestration_v2_projection_threads AS t
+      JOIN ready ON ready.thread_id = t.thread_id
       WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
         AND json_extract(t.payload_json, '$.settledOverride') IS NOT 'settled'
         AND json_extract(t.payload_json, '$.settledAt') IS NULL
-        AND (
-          EXISTS (
-            SELECT 1 FROM json_each(t.payload_json, '$.pullRequests') AS link
-            WHERE json_extract(link.value, '$.source') IS NOT 'stack-dismissed'
-              AND json_extract(link.value, '$.snapshot.state') = 'open'
-              AND json_extract(link.value, '$.snapshot.isDraft') = 0
-              AND json_extract(link.value, '$.snapshot.reviewDecision') IS NOT 'changes-requested'
-          )
-          OR EXISTS (
-            SELECT 1 FROM orchestration_v2_projection_subagents AS review
-            WHERE review.thread_id = t.thread_id
-              AND (json_type(review.payload_json, '$.review') = 'object' OR json_extract(review.payload_json, '$.workflowRole') = 'review')
-              AND review.status IN ('pending', 'running', 'waiting', 'completed')
-              AND julianday(review.updated_at) >= julianday('now', '-2 hours')
-          )
-        )
+      GROUP BY t.thread_id
+      ORDER BY MIN(ready.since), t.thread_id
     `.pipe(
-      Effect.map((rows) => rows.map((row) => ThreadId.make(row.thread_id))),
+      Effect.flatMap((rows) =>
+        Effect.forEach(rows, (row) => decodeThreadPayload(row.payload_json)),
+      ),
+      // A review, plan or research chat lands nothing, whatever it reviewed or linked.
+      Effect.map((threads) =>
+        threads.flatMap((thread) => (isNonImplementationThread(thread) ? [] : [thread.id])),
+      ),
       Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
     );
     const hasDrainSender: ProjectionStoreV2Shape["hasDrainSender"] = (threadIds) =>
