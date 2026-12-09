@@ -3459,13 +3459,14 @@ describe("OrchestratorMcpService provider resolution", () => {
           modeState: undefined,
         }).map((descriptor) => ({ source: "acp", descriptor })),
       ];
-      const unmarked = builtIn.flatMap(({ source, descriptor }) =>
-        descriptor.type === "select" &&
-        descriptor.options.filter((choice) => effortLevels.has(choice.id)).length >= 2 &&
-        !isReasoningEffortOption(descriptor)
-          ? [`${source}:${descriptor.id}`]
-          : [],
-      );
+      const unmarked = builtIn
+        .filter(
+          ({ descriptor }) =>
+            descriptor.type === "select" &&
+            descriptor.options.filter((choice) => effortLevels.has(choice.id)).length >= 2,
+        )
+        .filter(({ descriptor }) => !isReasoningEffortOption(descriptor))
+        .map(({ source, descriptor }) => `${source}:${descriptor.id}`);
       assert.isAbove(builtIn.length, 0);
       assert.deepEqual(unmarked, []);
     });
