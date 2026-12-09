@@ -34,6 +34,7 @@ import {
   compareAccountsByHeadroom,
   exhaustedUsageWindow,
   hasLiveUsageWindows,
+  planCapacityExpiresBeforeApiCredit,
   softDrainingUsageWindow,
   paceOf,
   paceRemainingPercent,
@@ -3811,6 +3812,48 @@ describe("hasLiveUsageWindows", () => {
     expect(hasLiveUsageWindows(fableOnly, now)).toBe(true);
     expect(hasLiveUsageWindows(fableOnly, now, "claude-fable-5-1")).toBe(true);
     expect(hasLiveUsageWindows(fableOnly, now, "claude-opus-5-5")).toBe(false);
+  });
+});
+
+describe("planCapacityExpiresBeforeApiCredit", () => {
+  const checkedAt = "2026-09-03T11:55:00.000Z";
+  const claude = ProviderDriverKind.make("claudeAgent");
+  const planAt = (
+    instanceId: string,
+    usedPercent: number,
+    resetsAt: string,
+    overrides: Partial<ServerProvider> = {},
+  ) =>
+    provider({
+      instanceId: ProviderInstanceId.make(instanceId),
+      driver: claude,
+      usageLimits: {
+        checkedAt,
+        usageAllowed: usedPercent < 100,
+        windows: [{ id: "seven_day", kind: "weekly", label: "Weekly", usedPercent, resetsAt }],
+      },
+      ...overrides,
+    });
+
+  it("blocks checks while an enabled available plan with room expires at or before cycleEnd", () => {
+    const cycleEnd = Date.parse("2026-09-12T00:00:00.000Z");
+    const earlierPlan = planAt("claude_a", 10, "2026-09-10T00:00:00.000Z");
+    const laterPlan = planAt("claude_b", 10, "2026-09-15T00:00:00.000Z");
+    const exhaustedPlan = planAt("claude_c", 100, "2026-09-08T00:00:00.000Z");
+    const disabledPlan = planAt("claude_d", 10, "2026-09-08T00:00:00.000Z", { enabled: false });
+    const unavailablePlan = planAt("claude_e", 10, "2026-09-08T00:00:00.000Z", {
+      availability: "unavailable",
+    });
+
+    expect(planCapacityExpiresBeforeApiCredit([earlierPlan], claude, cycleEnd, now)).toBe(true);
+    expect(
+      planCapacityExpiresBeforeApiCredit(
+        [laterPlan, exhaustedPlan, disabledPlan, unavailablePlan],
+        claude,
+        cycleEnd,
+        now,
+      ),
+    ).toBe(false);
   });
 });
 

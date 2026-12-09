@@ -328,6 +328,8 @@ export const ProviderRetryUsageLimitResult = Schema.Struct({
   estimated: Schema.optional(Schema.Literal(true)),
   /** Absent for an account without prepaid credits CodeShip could spend. */
   credits: ForwardCompatibleOptional(ProviderCreditUse),
+  /** True when the server ran an API-credit check and confirmed credit is available. */
+  apiCreditChecked: Schema.optional(Schema.Literal(true)),
 });
 export type ProviderRetryUsageLimitResult = typeof ProviderRetryUsageLimitResult.Type;
 

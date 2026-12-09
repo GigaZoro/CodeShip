@@ -17,6 +17,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as AccountRouting from "./AccountRouting.ts";
 import { verifyInitializedAutoRoute } from "./autoQuotaRetry.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ApiCreditRecovery from "../provider/ApiCreditRecovery.ts";
 import * as ProviderMcp from "../provider/ProviderMcp.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import { codexRateLimitsToLimits } from "../provider/codexUsageLimits.ts";
@@ -1266,6 +1267,568 @@ it.effect.each([
     ),
   ),
 );
+
+describe("usageHolds and retryAccount for disabled and consolidated API-credit accounts", () => {
+  const creditAt = "2026-12-09T16:00:00.000Z";
+  const exhaustedCredit = (
+    instanceId: ProviderInstanceId,
+    overrides: Partial<NonNullable<ServerProvider["payPerUse"]>> = {},
+  ): NonNullable<ServerProvider["payPerUse"]> => ({
+    linkedPlanInstanceId: instanceId,
+    grantUsd: 200,
+    cycleStart: "2026-11-26T00:00:00.000Z",
+    cycleEnd: "2026-12-26T00:00:00.000Z",
+    balanceState: "exhausted",
+    checkedAt: "2026-12-09T12:55:00.000Z",
+    exhaustedAt: "2026-12-09T12:55:00.000Z",
+    reason: "Anthropic API credit is exhausted: Credit balance is too low.",
+    spendUsd: 0,
+    estimatedRemainingUsd: 180,
+    spendSource: "metered",
+    meteringStartedAt: "2026-11-28T00:00:00.000Z",
+    unpricedUsage: false,
+    enabled: true,
+    ...overrides,
+  });
+  const weeklyLimits = (usedPercent: number, resetsAt: string) => ({
+    checkedAt: creditAt,
+    usageAllowed: usedPercent < 100,
+    windows: [
+      {
+        id: "seven_day",
+        kind: "weekly" as const,
+        label: "Weekly",
+        usedPercent,
+        resetsAt,
+        windowDurationMins: 10080,
+      },
+    ],
+  });
+
+  const holdsFor = (
+    providers: ReadonlyArray<ServerProvider>,
+    refusals: ReadonlyMap<
+      ProviderInstanceId,
+      ReadonlyArray<ProjectionStore.RecordedUsageLimit>
+    > = new Map(),
+  ) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(creditAt));
+      const routing = yield* AccountRouting.AccountRouting;
+      return yield* routing.holds;
+    }).pipe(
+      Effect.provide(
+        AccountRouting.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ProviderMcp.ProviderMcp)({}),
+              ServerSettings.layerTest(),
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getUsageLimitedProviderInstances: () => Effect.succeed(refusals),
+              }),
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed(providers),
+              }),
+            ),
+          ),
+        ),
+      ),
+    );
+
+  it.effect("omits disabled, unavailable, and signed-out accounts even when refusals exist", () =>
+    Effect.gen(function* () {
+      const refusals = new Map<
+        ProviderInstanceId,
+        ReadonlyArray<ProjectionStore.RecordedUsageLimit>
+      >([
+        [primary, [{ refusedAt: "2026-12-09T10:00:00.000Z", resetAt: "2026-12-11T00:00:00.000Z" }]],
+        [second, [{ refusedAt: "2026-12-09T10:00:00.000Z", resetAt: "2026-12-12T01:00:00.000Z" }]],
+        [third, [{ refusedAt: "2026-12-09T10:00:00.000Z", resetAt: "2026-12-12T03:00:00.000Z" }]],
+      ]);
+      const holds = yield* holdsFor(
+        [
+          provider(primary, { enabled: false }),
+          provider(second, { availability: "unavailable", status: "error" }),
+          provider(third, { auth: { status: "unauthenticated" }, status: "error" }),
+        ],
+        refusals,
+      );
+      assert.deepEqual(holds, []);
+    }),
+  );
+
+  it.effect(
+    "omits consolidated API-credit holds while the account has plan room or an earlier plan blocks Check API credit",
+    () =>
+      Effect.gen(function* () {
+        const holds = yield* holdsFor([
+          // Plan has 90% room (resets 12/16), API credit exhausted (expires 12/11): not blocked.
+          provider(primary, {
+            usageLimits: weeklyLimits(10, "2026-12-16T10:00:00.000Z"),
+            payPerUse: exhaustedCredit(primary, { cycleEnd: "2026-12-11T00:00:00.000Z" }),
+          }),
+          // Plan is 100% (resets 12/12), API credit exhausted (expires 12/26), but primary's plan expires 12/16 <= 12/26.
+          provider(second, {
+            usageLimits: weeklyLimits(100, "2026-12-12T14:00:00.000Z"),
+            payPerUse: exhaustedCredit(second, { cycleEnd: "2026-12-26T00:00:00.000Z" }),
+          }),
+        ]);
+        assert.deepEqual(holds, []);
+      }),
+  );
+
+  it.effect(
+    "lists a consolidated API-credit hold only when the plan is exhausted, not grant-stopped, and next in expiry order",
+    () =>
+      Effect.gen(function* () {
+        const holds = yield* holdsFor([
+          // Exhausted plan + exhausted API credit (not grant-stopped) + no earlier plan -> checkable hold.
+          provider(primary, {
+            usageLimits: weeklyLimits(100, "2026-12-12T14:00:00.000Z"),
+            payPerUse: exhaustedCredit(primary, { cycleEnd: "2026-12-26T00:00:00.000Z" }),
+          }),
+          // Exhausted plan + grant-stopped API credit -> Check API credit would refuse -> no hold.
+          provider(second, {
+            usageLimits: weeklyLimits(100, "2026-12-12T14:00:00.000Z"),
+            payPerUse: exhaustedCredit(second, {
+              cycleEnd: "2026-12-26T00:00:00.000Z",
+              grantStopped: true,
+            }),
+          }),
+        ]);
+        assert.deepEqual(holds, [{ instanceId: primary, apiCredit: true }]);
+      }),
+  );
+
+  it.effect(
+    "surfaces a consolidated account's plan refusal instead of apiCredit and releases it without running Check API credit",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(creditAt));
+        const checks = yield* Ref.make<Array<ProviderInstanceId>>([]);
+        const lifts = yield* Ref.make<Array<ProviderInstanceId>>([]);
+        const refusals = new Map<
+          ProviderInstanceId,
+          ReadonlyArray<ProjectionStore.RecordedUsageLimit>
+        >([
+          [
+            primary,
+            [{ refusedAt: "2026-12-09T15:00:00.000Z", resetAt: "2026-12-09T20:00:00.000Z" }],
+          ],
+          [
+            second,
+            [{ refusedAt: "2026-12-09T15:00:00.000Z", resetAt: "2026-12-09T20:00:00.000Z" }],
+          ],
+        ]);
+        const providers = [
+          provider(primary, {
+            usageLimits: weeklyLimits(30, "2026-12-16T10:00:00.000Z"),
+            payPerUse: exhaustedCredit(primary, { cycleEnd: "2026-12-11T00:00:00.000Z" }),
+          }),
+          provider(second, {
+            usageLimits: weeklyLimits(30, "2026-12-16T10:00:00.000Z"),
+            payPerUse: exhaustedCredit(second, {
+              cycleEnd: "2026-12-11T00:00:00.000Z",
+              enabled: false,
+            }),
+          }),
+          provider(third, {
+            usageLimits: weeklyLimits(100, "2026-12-12T14:00:00.000Z"),
+            payPerUse: exhaustedCredit(third, { cycleEnd: "2026-12-11T00:00:00.000Z" }),
+          }),
+        ];
+        const layer = AccountRouting.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ProviderMcp.ProviderMcp)({}),
+              ServerSettings.layerTest(),
+              Layer.mock(ApiCreditRecovery.ApiCreditRecovery)({
+                check: (instanceId) => Ref.update(checks, (list) => [...list, instanceId]),
+              }),
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getUsageLimitedProviderInstances: () => Effect.succeed(refusals),
+                liftUsageLimitHolds: (instanceId) =>
+                  Ref.update(lifts, (list) => [...list, instanceId]),
+              }),
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed(providers),
+              }),
+            ),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const routing = yield* AccountRouting.AccountRouting;
+          assert.deepEqual(yield* routing.holds, [
+            { instanceId: primary, heldUntil: "2026-12-09T20:00:00.000Z" },
+            { instanceId: second, heldUntil: "2026-12-09T20:00:00.000Z" },
+            { instanceId: third, apiCredit: true },
+          ]);
+          // Releasing plan refusals lifts them without calling ApiCreditRecovery.check or claiming apiCreditChecked.
+          const primaryRetry = yield* routing.retryAccount(primary);
+          const secondRetry = yield* routing.retryAccount(second);
+          assert.isUndefined(primaryRetry.apiCreditChecked);
+          assert.isUndefined(secondRetry.apiCreditChecked);
+          assert.deepEqual(yield* Ref.get(checks), []);
+          assert.deepEqual(yield* Ref.get(lifts), [primary, second]);
+          // Retrying a plan-exhausted consolidated account with enabled exhausted API credits runs the credit check.
+          const thirdRetry = yield* routing.retryAccount(third);
+          assert.strictEqual(thirdRetry.apiCreditChecked, true);
+          assert.deepEqual(yield* Ref.get(checks), [third]);
+          assert.deepEqual(yield* Ref.get(lifts), [primary, second, third]);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect(
+    "matches usageLimitDetail in both directions across plan, API-credit, and refusal combinations",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(creditAt));
+        const availableCredit = (
+          instanceId: ProviderInstanceId,
+          overrides: Partial<NonNullable<ServerProvider["payPerUse"]>> = {},
+        ) =>
+          exhaustedCredit(instanceId, {
+            balanceState: "available",
+            exhaustedAt: undefined,
+            reason: undefined,
+            ...overrides,
+          });
+        const planRefusal: ProjectionStore.RecordedUsageLimit = {
+          refusedAt: "2026-12-09T15:00:00.000Z",
+          resetAt: "2026-12-09T20:00:00.000Z",
+        };
+        const apiRefusal: ProjectionStore.RecordedUsageLimit = {
+          refusedAt: "2026-12-09T15:00:00.000Z",
+          resetAt: "2026-12-09T18:00:00.000Z",
+          apiCredit: true,
+        };
+        const modelRefusal: ProjectionStore.RecordedUsageLimit = {
+          refusedAt: "2026-12-09T15:00:00.000Z",
+          resetAt: "2026-12-09T20:00:00.000Z",
+          modelScope: "opus",
+        };
+
+        type MatrixCase = {
+          readonly label: string;
+          readonly providers: ReadonlyArray<ServerProvider>;
+          readonly refusals?: ReadonlyMap<
+            ProviderInstanceId,
+            ReadonlyArray<ProjectionStore.RecordedUsageLimit>
+          >;
+          readonly expectedHolds: ReadonlyArray<
+            | { readonly instanceId: ProviderInstanceId; readonly apiCredit: true }
+            | { readonly instanceId: ProviderInstanceId; readonly heldUntil: string }
+          >;
+          /** Expected ApiCreditRecovery.check calls when retrying primary (omitted: do not retry). */
+          readonly retryChecks?: ReadonlyArray<ProviderInstanceId>;
+        };
+
+        const cases: ReadonlyArray<MatrixCase> = [
+          {
+            label:
+              "available API credit with live api_credit_rate_limited refusal holds on refusal",
+            providers: [
+              provider(primary, {
+                usageLimits: weeklyLimits(100, "2026-12-12T14:00:00.000Z"),
+                payPerUse: availableCredit(primary, { cycleEnd: "2026-12-26T00:00:00.000Z" }),
+              }),
+            ],
+            refusals: new Map([[primary, [apiRefusal]]]),
+            expectedHolds: [{ instanceId: primary, heldUntil: "2026-12-09T18:00:00.000Z" }],
+            retryChecks: [],
+          },
+          {
+            label: "available API credit ignores account-wide plan refusal (routing admits it)",
+            providers: [
+              provider(primary, {
+                usageLimits: weeklyLimits(25, "2026-12-16T10:00:00.000Z"),
+                payPerUse: availableCredit(primary, { cycleEnd: "2026-12-26T00:00:00.000Z" }),
+              }),
+            ],
+            refusals: new Map([[primary, [planRefusal]]]),
+            expectedHolds: [],
+          },
+          {
+            label: "consolidated with room and stale apiCredit refusal has no hold",
+            providers: [
+              provider(primary, {
+                usageLimits: weeklyLimits(25, "2026-12-16T10:00:00.000Z"),
+                payPerUse: exhaustedCredit(primary, { cycleEnd: "2026-12-11T00:00:00.000Z" }),
+              }),
+            ],
+            refusals: new Map([[primary, [apiRefusal]]]),
+            expectedHolds: [],
+          },
+          {
+            label: "consolidated with exhausted plan and extra usage balance has no hold",
+            providers: [
+              provider(primary, {
+                usageLimits: {
+                  ...weeklyLimits(100, "2026-12-12T14:00:00.000Z"),
+                  credits: { balance: "50", currency: "USD", unlimited: false },
+                },
+                payPerUse: exhaustedCredit(primary, { cycleEnd: "2026-12-26T00:00:00.000Z" }),
+              }),
+            ],
+            expectedHolds: [],
+          },
+          {
+            label:
+              "checkable apiCredit hold with stale model-scoped refusal still runs Check API credit on first retry",
+            providers: [
+              provider(primary, {
+                usageLimits: weeklyLimits(100, "2026-12-12T14:00:00.000Z"),
+                payPerUse: exhaustedCredit(primary, { cycleEnd: "2026-12-26T00:00:00.000Z" }),
+              }),
+            ],
+            refusals: new Map([[primary, [modelRefusal]]]),
+            expectedHolds: [{ instanceId: primary, apiCredit: true }],
+            retryChecks: [primary],
+          },
+          {
+            label: "legacy pay-per-use blocked by earlier-expiring peer plan has no hold",
+            providers: [
+              provider(primary, {
+                billingKind: "payPerUse",
+                auth: { status: "authenticated", type: "apiKey" },
+                payPerUse: exhaustedCredit(primary, {
+                  linkedPlanInstanceId: second,
+                  cycleEnd: "2026-12-26T00:00:00.000Z",
+                }),
+              }),
+              provider(second, {
+                usageLimits: weeklyLimits(40, "2026-12-16T10:00:00.000Z"),
+              }),
+            ],
+            expectedHolds: [],
+          },
+          {
+            label: "legacy pay-per-use whose linked plan is disabled or missing has no hold",
+            providers: [
+              provider(primary, {
+                billingKind: "payPerUse",
+                auth: { status: "authenticated", type: "apiKey" },
+                payPerUse: exhaustedCredit(primary, {
+                  linkedPlanInstanceId: second,
+                  cycleEnd: "2026-12-26T00:00:00.000Z",
+                }),
+              }),
+              provider(second, {
+                enabled: false,
+                usageLimits: weeklyLimits(100, "2026-12-12T14:00:00.000Z"),
+              }),
+            ],
+            expectedHolds: [],
+          },
+          {
+            label: "uninstalled or unknown-auth account with exhausted API credit has no hold",
+            providers: [
+              provider(primary, {
+                installed: false,
+                usageLimits: weeklyLimits(100, "2026-12-12T14:00:00.000Z"),
+                payPerUse: exhaustedCredit(primary, { cycleEnd: "2026-12-26T00:00:00.000Z" }),
+              }),
+              provider(second, {
+                auth: { status: "unknown" },
+                usageLimits: weeklyLimits(100, "2026-12-12T14:00:00.000Z"),
+                payPerUse: exhaustedCredit(second, { cycleEnd: "2026-12-26T00:00:00.000Z" }),
+              }),
+            ],
+            expectedHolds: [],
+          },
+        ];
+
+        for (const scenario of cases) {
+          const checks = yield* Ref.make<Array<ProviderInstanceId>>([]);
+          const layer = AccountRouting.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                Layer.mock(ProviderMcp.ProviderMcp)({}),
+                ServerSettings.layerTest(),
+                Layer.mock(ApiCreditRecovery.ApiCreditRecovery)({
+                  check: (instanceId) => Ref.update(checks, (list) => [...list, instanceId]),
+                }),
+                Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                  getUsageLimitedProviderInstances: () =>
+                    Effect.succeed(scenario.refusals ?? new Map()),
+                  liftUsageLimitHolds: () => Effect.void,
+                }),
+                Layer.mock(ProviderRegistry.ProviderRegistry)({
+                  getProviders: Effect.succeed(scenario.providers),
+                }),
+              ),
+            ),
+          );
+          const { holds, limits } = yield* Effect.gen(function* () {
+            const routing = yield* AccountRouting.AccountRouting;
+            const currentHolds = yield* routing.holds;
+            const currentLimits = yield* routing.limits();
+            if (scenario.retryChecks !== undefined) {
+              yield* routing.retryAccount(primary);
+            }
+            return { holds: currentHolds, limits: currentLimits };
+          }).pipe(Effect.provide(layer));
+          assert.deepEqual(holds, scenario.expectedHolds, scenario.label);
+          // Every non-appCap hold must correspond to an account that routing currently limits.
+          for (const hold of holds) {
+            if (!hold.appCap) {
+              assert.isTrue(limits.accounts.has(hold.instanceId), scenario.label);
+            }
+          }
+          // Every account routing admits must never appear in holds.
+          for (const entry of scenario.providers) {
+            if (!limits.accounts.has(entry.instanceId)) {
+              assert.isFalse(
+                holds.some((hold) => hold.instanceId === entry.instanceId && !hold.appCap),
+                scenario.label,
+              );
+            }
+          }
+          if (scenario.retryChecks !== undefined) {
+            assert.deepEqual(yield* Ref.get(checks), scenario.retryChecks, scenario.label);
+          }
+        }
+      }),
+  );
+
+  it.effect(
+    "preserves two-way parity between holds and limits across all generated billing, credit, peer-plan, and refusal states",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(creditAt));
+        const planRefusal: ProjectionStore.RecordedUsageLimit = {
+          refusedAt: "2026-12-09T15:00:00.000Z",
+          resetAt: "2026-12-09T20:00:00.000Z",
+        };
+        const apiRefusal: ProjectionStore.RecordedUsageLimit = {
+          refusedAt: "2026-12-09T15:00:00.000Z",
+          resetAt: "2026-12-09T18:00:00.000Z",
+          apiCredit: true,
+        };
+        for (const billingKind of ["plan", "payPerUse"] as const) {
+          for (const planUsedPercent of [25, 100] as const) {
+            for (const creditState of [
+              "none",
+              "available",
+              "exhausted",
+              "grantStopped",
+              "disabled",
+            ] as const) {
+              if (billingKind === "payPerUse" && creditState === "none") continue;
+              for (const peerPlanEarlier of [false, true] as const) {
+                for (const refusalKind of ["none", "plan", "apiCredit"] as const) {
+                  const payPerUse =
+                    creditState === "none"
+                      ? undefined
+                      : exhaustedCredit(billingKind === "payPerUse" ? second : primary, {
+                          cycleEnd: "2026-12-26T00:00:00.000Z",
+                          balanceState: creditState === "available" ? "available" : "exhausted",
+                          ...(creditState === "available"
+                            ? { exhaustedAt: undefined, reason: undefined }
+                            : {}),
+                          ...(creditState === "grantStopped"
+                            ? { grantStopped: true as const }
+                            : {}),
+                          enabled: creditState !== "disabled",
+                        });
+                  const mainAccount = provider(primary, {
+                    ...(billingKind === "payPerUse"
+                      ? {
+                          billingKind: "payPerUse",
+                          auth: { status: "authenticated", type: "apiKey" },
+                        }
+                      : { usageLimits: weeklyLimits(planUsedPercent, "2026-12-12T14:00:00.000Z") }),
+                    ...(payPerUse === undefined ? {} : { payPerUse }),
+                  });
+                  const peerAccount = provider(second, {
+                    usageLimits: weeklyLimits(
+                      peerPlanEarlier ? 40 : 100,
+                      peerPlanEarlier ? "2026-12-16T10:00:00.000Z" : "2026-12-12T14:00:00.000Z",
+                    ),
+                  });
+                  const refusals =
+                    refusalKind === "none"
+                      ? new Map<
+                          ProviderInstanceId,
+                          ReadonlyArray<ProjectionStore.RecordedUsageLimit>
+                        >()
+                      : new Map<
+                          ProviderInstanceId,
+                          ReadonlyArray<ProjectionStore.RecordedUsageLimit>
+                        >([[primary, [refusalKind === "plan" ? planRefusal : apiRefusal]]]);
+                  const layer = AccountRouting.layer.pipe(
+                    Layer.provide(
+                      Layer.mergeAll(
+                        Layer.mock(ProviderMcp.ProviderMcp)({}),
+                        ServerSettings.layerTest(),
+                        Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                          getUsageLimitedProviderInstances: () => Effect.succeed(refusals),
+                        }),
+                        Layer.mock(ProviderRegistry.ProviderRegistry)({
+                          getProviders: Effect.succeed([mainAccount, peerAccount]),
+                        }),
+                      ),
+                    ),
+                  );
+                  const { holds, limits } = yield* Effect.gen(function* () {
+                    const routing = yield* AccountRouting.AccountRouting;
+                    return {
+                      holds: yield* routing.holds,
+                      limits: yield* routing.limits(),
+                    };
+                  }).pipe(Effect.provide(layer));
+                  const label = JSON.stringify({
+                    billingKind,
+                    planUsedPercent,
+                    creditState,
+                    peerPlanEarlier,
+                    refusalKind,
+                  });
+                  const primaryHold = holds.find((hold) => hold.instanceId === primary);
+                  const primaryLimited = limits.accounts.has(primary);
+                  if (primaryHold !== undefined) {
+                    assert.isTrue(primaryLimited, `hold without limit: ${label}`);
+                  }
+                  const expectedKind: "none" | "apiRefusal" | "planRefusal" | "apiCredit" =
+                    billingKind === "payPerUse"
+                      ? creditState === "exhausted" && !peerPlanEarlier
+                        ? "apiCredit"
+                        : "none"
+                      : creditState === "available"
+                        ? refusalKind === "apiCredit"
+                          ? "apiRefusal"
+                          : "none"
+                        : planUsedPercent < 100
+                          ? refusalKind === "plan"
+                            ? "planRefusal"
+                            : "none"
+                          : creditState === "exhausted" && !peerPlanEarlier
+                            ? "apiCredit"
+                            : "none";
+                  assert.deepEqual(
+                    primaryHold,
+                    expectedKind === "none"
+                      ? undefined
+                      : expectedKind === "apiCredit"
+                        ? { instanceId: primary, apiCredit: true }
+                        : {
+                            instanceId: primary,
+                            heldUntil:
+                              expectedKind === "apiRefusal"
+                                ? "2026-12-09T18:00:00.000Z"
+                                : "2026-12-09T20:00:00.000Z",
+                          },
+                    label,
+                  );
+                }
+              }
+            }
+          }
+        }
+      }),
+  );
+});
 
 it.effect.each([
   { name: "no reporting holds named launches", minutes: 1, limited: true },

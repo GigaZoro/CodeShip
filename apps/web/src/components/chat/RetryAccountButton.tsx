@@ -51,7 +51,7 @@ export function RetryAccountButton({
             const outcome = describeRetryOutcome(result, resumes, formatTime);
             toastManager.add({
               type: outcome.limited ? "warning" : "success",
-              title: apiCredit ? t("API credit available") : outcome.title,
+              title: outcome.title,
               description: outcome.description,
             });
           })

@@ -70,7 +70,11 @@ export function describeRetryOutcome(
       : onCredits
         ? t("Send a message to try the account again. It runs on its prepaid credits.")
         : t("Send a message to try the account again.");
-    return { limited: false, title: t("Account released"), description };
+    return {
+      limited: false,
+      title: result.apiCreditChecked === true ? t("API credit available") : t("Account released"),
+      description,
+    };
   }
   if (result.limitedUntil === null)
     return {

@@ -66,6 +66,12 @@ describe("describeRetryOutcome", () => {
   it.each([
     [{}, false, "Account released", "Send a message to try the account again."],
     [
+      { apiCreditChecked: true as const },
+      false,
+      "API credit available",
+      "Send a message to try the account again.",
+    ],
+    [
       { credits: "spending" as const },
       true,
       "Account released",
@@ -80,6 +86,15 @@ describe("describeRetryOutcome", () => {
       true,
       "Account still limited",
       "Its usage limit still holds it until about at 2026-11-27T00:00:00.000Z. Its prepaid credits are not used: Spend prepaid credits is off in Settings → Providers & models.",
+    ],
+    [
+      {
+        limitedUntil: "2026-11-27T00:00:00.000Z",
+        apiCreditChecked: true as const,
+      },
+      false,
+      "Account still limited",
+      "Its usage limit still holds it until at 2026-11-27T00:00:00.000Z.",
     ],
   ])("reports what admission does with %j", (result, resumes, title, description) => {
     expect(describeRetryOutcome(result, resumes, formatTime)).toMatchObject({ title, description });

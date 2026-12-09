@@ -1,9 +1,8 @@
-import { isProviderAvailable } from "@t3tools/contracts/provider";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { ClaudeSettings } from "@t3tools/contracts/settings";
 import { isSecretReference, settingsSecretLiteral } from "@t3tools/contracts/settingsSecretValue";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
-import { accountCapacityExpiresAt, hasUsablePlanCapacity } from "@t3tools/shared/usageLimits";
+import { planCapacityExpiresBeforeApiCredit } from "@t3tools/shared/usageLimits";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -94,16 +93,11 @@ export const layer = Layer.effect(
                 "Configure a valid Claude API credits key, monthly grant, and cycle end before checking credit.",
             });
           if (
-            providers.some(
-              (entry) =>
-                entry.driver === provider.driver &&
-                entry.enabled &&
-                entry.installed &&
-                entry.auth.status === "authenticated" &&
-                isProviderAvailable(entry) &&
-                entry.billingKind !== "payPerUse" &&
-                hasUsablePlanCapacity(entry, now) &&
-                accountCapacityExpiresAt(entry, now) <= Date.parse(balance.cycleEnd),
+            planCapacityExpiresBeforeApiCredit(
+              providers,
+              provider.driver,
+              Date.parse(balance.cycleEnd),
+              now,
             )
           )
             return yield* new ApiCreditRecoveryError({

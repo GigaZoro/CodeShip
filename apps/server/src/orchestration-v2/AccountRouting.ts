@@ -2,6 +2,7 @@ import type { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { DEFAULT_MODEL_BY_PROVIDER, type ServerProviderFunding } from "@t3tools/contracts/model";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
+import { isProviderAvailable } from "@t3tools/contracts/provider";
 import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import {
   type ProviderInstanceConfig,
@@ -68,6 +69,7 @@ import {
   meterReadingShowsRoom,
   accountHeadroomPercent,
   nextWeeklyResetMs,
+  planCapacityExpiresBeforeApiCredit,
   softDrainingUsageWindow,
   refusalScopeCoversModel,
   usageHoldMs,
@@ -420,35 +422,85 @@ function accountAdmission(
   };
 }
 
-/**
- * Subscription accounts an account-wide refusal holds, or that ChatGPT's app cap stopped with no
- * turn run since. A used-up usage window limits an account by itself, so Try again cannot help it.
- */
-function usageHolds(
+function apiCreditCheckableHold(
+  providers: ReadonlyArray<ServerProvider>,
+  provider: ServerProvider,
+  nowMs: number,
+): boolean {
+  const credit = provider.payPerUse;
+  if (
+    !provider.installed ||
+    provider.auth.status !== "authenticated" ||
+    credit === undefined ||
+    credit.enabled === false ||
+    credit.configurationError !== undefined ||
+    credit.balanceState !== "exhausted" ||
+    credit.grantStopped === true ||
+    !(credit.grantUsd > 0)
+  )
+    return false;
+  const linkedPlan = providers.find((entry) => entry.instanceId === credit.linkedPlanInstanceId);
+  if (
+    linkedPlan?.driver !== provider.driver ||
+    !linkedPlan.enabled ||
+    isPayPerUseAccount(linkedPlan) ||
+    (isPayPerUseAccount(provider) && linkedPlan.instanceId === provider.instanceId)
+  )
+    return false;
+  const cycleEndMs = Date.parse(credit.cycleEnd);
+  return (
+    cycleEndMs > nowMs &&
+    !planCapacityExpiresBeforeApiCredit(providers, provider.driver, cycleEndMs, nowMs)
+  );
+}
+
+function accountUsageHold(
+  provider: ServerProvider,
   providers: ReadonlyArray<ServerProvider>,
   input: LimitInput,
-): Array<ProviderUsageHold> {
-  return providers.flatMap<ProviderUsageHold>((provider) => {
-    if (
-      provider.payPerUse !== undefined &&
-      provider.payPerUse.enabled !== false &&
-      provider.payPerUse.configurationError === undefined &&
-      provider.payPerUse.balanceState === "exhausted"
-    )
-      return [{ instanceId: provider.instanceId, apiCredit: true }];
-    if (!isSubscriptionAccount(provider) || windowLimitEnd(provider, input, null) !== null)
-      return [];
+): ProviderUsageHold | null {
+  if (
+    !provider.enabled ||
+    !isProviderAvailable(provider) ||
+    provider.auth.status === "unauthenticated"
+  )
+    return null;
+  if (isPayPerUseAccount(provider)) {
+    return apiCreditCheckableHold(providers, provider, input.nowMs)
+      ? { instanceId: provider.instanceId, apiCredit: true }
+      : null;
+  }
+  if (!isSubscriptionAccount(provider)) return null;
+  if (hasUsableApiCredit(provider, input.nowMs)) {
+    // Mirrors usageLimitDetail: while API credits are usable, only account-wide API-credit
+    // refusals hold the account and plan refusals do not block routing.
+    const apiRefusals = (input.recordedLimits.get(provider.instanceId) ?? []).filter(
+      (refusal) => refusal.modelScope === undefined && refusal.apiCredit === true,
+    );
+    const last = refusalEnds(provider, apiRefusals, input.nowMs, null).reduce<LimitEnd | null>(
+      (latest, end) => (latest === null || end.end > latest.end ? end : latest),
+      null,
+    );
+    return last === null
+      ? null
+      : {
+          instanceId: provider.instanceId,
+          heldUntil: DateTime.formatIso(DateTime.makeUnsafe(last.end)),
+          ...(last.estimated ? { estimated: true as const } : {}),
+        };
+  }
+  const windowBlocked = windowLimitEnd(provider, input, null) !== null;
+  if (!windowBlocked) {
     const refusals = (input.recordedLimits.get(provider.instanceId) ?? []).filter(
-      (refusal) => refusal.modelScope === undefined,
+      (refusal) => refusal.modelScope === undefined && refusal.apiCredit !== true,
     );
     const appCap = refusals.some((refusal) => refusal.appCap === true);
     const last = refusalEnds(provider, refusals, input.nowMs, null).reduce<LimitEnd | null>(
       (latest, end) => (latest === null || end.end > latest.end ? end : latest),
       null,
     );
-    if (last === null && !appCap) return [];
-    return [
-      {
+    if (last !== null || appCap) {
+      return {
         instanceId: provider.instanceId,
         ...(last === null
           ? {}
@@ -457,8 +509,27 @@ function usageHolds(
               ...(last.estimated ? { estimated: true as const } : {}),
             }),
         ...(appCap ? { appCap: true as const } : {}),
-      },
-    ];
+      };
+    }
+    if (accountUsageTier(provider, input.nowMs, null) !== null) return null;
+  }
+  return apiCreditCheckableHold(providers, provider, input.nowMs)
+    ? { instanceId: provider.instanceId, apiCredit: true }
+    : null;
+}
+
+/**
+ * Accounts that `retryAccount` can actually act on, or that ChatGPT's app cap stopped with no
+ * turn run since. Disabled/unavailable/signed-out accounts and used-up plan windows with no
+ * checkable API-credit hold are omitted.
+ */
+function usageHolds(
+  providers: ReadonlyArray<ServerProvider>,
+  input: LimitInput,
+): Array<ProviderUsageHold> {
+  return providers.flatMap<ProviderUsageHold>((provider) => {
+    const hold = accountUsageHold(provider, providers, input);
+    return hold === null ? [] : [hold];
   });
 }
 
@@ -2917,10 +2988,30 @@ export const layer = Layer.effect(
         let providers = yield* providerRegistry.getProviders;
         let provider = providers.find((entry) => entry.instanceId === instanceId);
         if (provider === undefined) return yield* new UnknownAccountError({ instanceId });
-        if (
+        const before = yield* DateTime.now;
+        const beforeMs = DateTime.toEpochMillis(before);
+        const beforeSettings = yield* serverSettings.getSettings.pipe(Effect.orDie);
+        const beforeInput: LimitInput = {
+          settings: beforeSettings,
+          recordedLimits: yield* readLimits(before, providers),
+          nowMs: beforeMs,
+          creditAccess: yield* readCreditAccess(
+            beforeSettings,
+            providers,
+            request?.requesterThreadId,
+          ),
+        };
+        const hold = accountUsageHold(provider, providers, beforeInput);
+        const shouldCheckApiCredit =
           isPayPerUseAccount(provider) ||
-          (provider.payPerUse !== undefined && provider.payPerUse.balanceState === "exhausted")
-        ) {
+          hold?.apiCredit === true ||
+          (hold === null &&
+            accountUsageTier(provider, beforeMs, null) === null &&
+            provider.payPerUse !== undefined &&
+            provider.payPerUse.enabled !== false &&
+            provider.payPerUse.configurationError === undefined &&
+            provider.payPerUse.balanceState === "exhausted");
+        if (shouldCheckApiCredit) {
           if (Option.isNone(apiRecovery))
             return yield* new ApiCreditRecovery.ApiCreditRecoveryError({
               instanceId,
@@ -2935,12 +3026,13 @@ export const layer = Layer.effect(
         // Judged from the same reads as every launch, so the report cannot promise what they refuse.
         const now = yield* DateTime.now;
         const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
-        return accountAdmission(provider, {
+        const admission = accountAdmission(provider, {
           settings,
           recordedLimits: yield* readLimits(now, providers),
           nowMs: DateTime.toEpochMillis(now),
           creditAccess: yield* readCreditAccess(settings, providers, request?.requesterThreadId),
         });
+        return shouldCheckApiCredit ? { ...admission, apiCreditChecked: true as const } : admission;
       }),
       creditRefusal: Effect.fn("AccountRouting.creditRefusal")(function* (input) {
         const providers = yield* readCreditsFresh(input.instanceId, input.model);

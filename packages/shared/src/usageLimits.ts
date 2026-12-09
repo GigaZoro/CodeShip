@@ -2144,7 +2144,7 @@ export const isSubscriptionAccount = (provider: ServerProvider): boolean =>
   !isCodexCloudAccount(provider) &&
   (provider.auth.type === undefined || !METERED_AUTH_TYPES.has(provider.auth.type));
 
-export const hasUsablePlanCapacity = (
+const hasUsablePlanCapacity = (
   provider: ServerProvider,
   now: number,
   model?: string | null,
@@ -2201,7 +2201,7 @@ export function accountUsageTier(
 }
 
 /** Unknown plan reset times stay ahead of API credit rather than guessing its expiry priority. */
-export function accountCapacityExpiresAt(
+function accountCapacityExpiresAt(
   provider: ServerProvider,
   now: number,
   model?: string | null,
@@ -2216,6 +2216,32 @@ export function accountCapacityExpiresAt(
   if (!planAvailable && creditAvailable) return creditEnd;
   const planEnd = planCapacityExpiresAt(provider, now, model);
   return creditAvailable ? Math.min(planEnd, creditEnd) : planEnd;
+}
+
+/**
+ * Whether an enabled, available subscription account of `driver` has usable plan capacity expiring
+ * at or before `cycleEndMs`, so billable API credit checks wait until that plan capacity is used.
+ */
+export function planCapacityExpiresBeforeApiCredit(
+  providers: ReadonlyArray<ServerProvider>,
+  driver: ServerProvider["driver"],
+  cycleEndMs: number,
+  now: number,
+): boolean {
+  return (
+    Number.isFinite(cycleEndMs) &&
+    providers.some(
+      (entry) =>
+        entry.driver === driver &&
+        entry.enabled &&
+        entry.installed &&
+        entry.auth.status === "authenticated" &&
+        isProviderAvailable(entry) &&
+        !isPayPerUseAccount(entry) &&
+        hasUsablePlanCapacity(entry, now) &&
+        accountCapacityExpiresAt(entry, now) <= cycleEndMs,
+    )
+  );
 }
 
 export function compareAccountUsagePriority(

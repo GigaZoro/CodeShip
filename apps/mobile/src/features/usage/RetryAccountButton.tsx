@@ -105,9 +105,7 @@ export function RetryAccountButton({
             }
           >
             {outcome.ok
-              ? apiCredit
-                ? t("API credit available")
-                : outcome.title
+              ? outcome.title
               : apiCredit
                 ? t("Could not confirm API credit")
                 : t("Could not release the account")}
