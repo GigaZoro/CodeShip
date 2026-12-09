@@ -214,8 +214,8 @@ Your tailnet needs MagicDNS and HTTPS certificates enabled; see
 [Tailscale's HTTPS setup](https://tailscale.com/docs/how-to/set-up-https-certificates).
 On Linux, T3.CodeShip also needs permission to manage Tailscale; see
 [operator permission](https://tailscale.com/docs/reference/troubleshooting/linux/linux-operator-permission)
-for non-root users. If any of these is missing, T3.CodeShip still starts but can't
-add the HTTPS route.
+for non-root users. If any of these is missing, or Tailscale is stopped at startup, T3.CodeShip still
+starts and adds the HTTPS route automatically once Tailscale is ready.
 
 To start a command-line server with Tailscale HTTPS:
 

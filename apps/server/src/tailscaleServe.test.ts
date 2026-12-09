@@ -3,6 +3,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Scope from "effect/Scope";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
@@ -23,6 +24,12 @@ interface MockCliResult {
   readonly code?: number;
 }
 
+interface CapturedLog {
+  readonly level: string;
+  readonly message: string;
+  readonly causeTag: string | undefined;
+}
+
 const mockHandle = (result: MockCliResult) =>
   ChildProcessSpawner.makeHandle({
     pid: ChildProcessSpawner.ProcessId(1),
@@ -38,13 +45,17 @@ const mockHandle = (result: MockCliResult) =>
     getOutputFd: () => Stream.empty,
   });
 
-const statusJson = (running: boolean, magicDnsName = "epuavinw04c6.tailc07552.ts.net.") =>
+const statusJson = (
+  running: boolean,
+  httpsEnabled: boolean,
+  magicDnsName = "epuavinw04c6.tailc07552.ts.net.",
+) =>
   JSON.stringify({
     BackendState: running ? "Running" : "Stopped",
     Self: {
       DNSName: magicDnsName,
       TailscaleIPs: ["100.115.103.75"],
-      CapMap: { https: null },
+      CapMap: httpsEnabled ? { https: null } : {},
     },
   });
 
@@ -63,16 +74,34 @@ const serveStatusJson = (
 };
 
 interface HarnessOptions {
-  readonly enabled?: boolean;
   readonly listenHost?: string;
   readonly listenPort?: number;
   readonly servePort?: number;
   readonly initialRoutes?: Record<number, string>;
   readonly initialTailscaleRunning?: boolean;
+  readonly initialHttpsEnabled?: boolean;
   readonly initialServeStatusUnreadable?: boolean;
   readonly unsupportedTarget?: boolean;
   readonly livePorts?: ReadonlySet<number>;
 }
+
+const extractCapturedLog = (logLevel: unknown, rawMessage: unknown): CapturedLog => {
+  const parts = Array.isArray(rawMessage) ? rawMessage : [rawMessage];
+  const meta = parts[1];
+  const cause =
+    typeof meta === "object" && meta !== null && "cause" in meta
+      ? (meta as { readonly cause?: unknown }).cause
+      : undefined;
+  const causeTag =
+    typeof cause === "object" && cause !== null && "_tag" in cause
+      ? String((cause as { readonly _tag?: unknown })._tag)
+      : undefined;
+  return {
+    level: String(logLevel),
+    message: String(parts[0]),
+    causeTag,
+  };
+};
 
 const makeHarness = (options: HarnessOptions = {}) => {
   const servePort = options.servePort ?? 3773;
@@ -80,10 +109,12 @@ const makeHarness = (options: HarnessOptions = {}) => {
   const listenPort = options.listenPort ?? 3773;
   const routes: Record<number, string> = { ...options.initialRoutes };
   let tailscaleRunning = options.initialTailscaleRunning ?? true;
+  let httpsEnabled = options.initialHttpsEnabled ?? true;
   let serveStatusUnreadable = options.initialServeStatusUnreadable ?? false;
   let unsupportedTarget = options.unsupportedTarget ?? false;
   const livePorts = new Set<number>(options.livePorts ?? []);
   const calls: Array<ReadonlyArray<string>> = [];
+  const logs: Array<CapturedLog> = [];
 
   const spawner = ChildProcessSpawner.make((command) => {
     const args =
@@ -93,7 +124,7 @@ const makeHarness = (options: HarnessOptions = {}) => {
     calls.push(args);
 
     if (args[0] === "status") {
-      return Effect.succeed(mockHandle({ stdout: statusJson(tailscaleRunning) }));
+      return Effect.succeed(mockHandle({ stdout: statusJson(tailscaleRunning, httpsEnabled) }));
     }
 
     if (args[0] === "serve" && args[1] === "status") {
@@ -134,6 +165,10 @@ const makeHarness = (options: HarnessOptions = {}) => {
     return Effect.succeed(mockHandle({ code: 1, stderr: `unexpected args: ${args.join(" ")}` }));
   });
 
+  const captureLogger = Logger.make(({ logLevel, message }) => {
+    logs.push(extractCapturedLog(logLevel, message));
+  });
+
   const envLayer = Layer.mergeAll(
     Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
     Layer.succeed(HostProcess.Platform, "darwin"),
@@ -143,12 +178,13 @@ const makeHarness = (options: HarnessOptions = {}) => {
     Layer.mock(NetService.NetService)({
       hasListenerOnHost: (port) => Effect.succeed(livePorts.has(port)),
     }),
+    Logger.layer([captureLogger], { mergeWithExisting: false }),
   );
 
   const build = Effect.gen(function* () {
     const tailscaleParked = yield* Deferred.make<void>();
     const layer = makeTailscaleServeLayer({
-      tailscaleServeEnabled: options.enabled ?? true,
+      tailscaleServeEnabled: true,
       tailscaleServePort: servePort,
       tailscaleParked,
       awaitActivation: Effect.void,
@@ -164,9 +200,13 @@ const makeHarness = (options: HarnessOptions = {}) => {
   return {
     build,
     calls,
+    logs,
     routes,
     setTailscaleRunning: (running: boolean) => {
       tailscaleRunning = running;
+    },
+    setHttpsEnabled: (enabled: boolean) => {
+      httpsEnabled = enabled;
     },
     setServeStatusUnreadable: (unreadable: boolean) => {
       serveStatusUnreadable = unreadable;
@@ -180,6 +220,14 @@ const makeHarness = (options: HarnessOptions = {}) => {
     },
     serveAddCalls: () => calls.filter((args) => args[0] === "serve" && args[1] === "--bg"),
     serveOffCalls: () => calls.filter((args) => args[0] === "serve" && args.at(-1) === "off"),
+    warningLogs: () =>
+      logs
+        .filter((entry) => entry.level === "Warn")
+        .map(({ message, causeTag }) => ({ message, causeTag })),
+    warningMessages: () =>
+      logs.filter((entry) => entry.level === "Warn").map((entry) => entry.message),
+    infoMessages: () =>
+      logs.filter((entry) => entry.level === "Info").map((entry) => entry.message),
   };
 };
 
@@ -224,6 +272,98 @@ describe("makeTailscaleServeLayer", () => {
         const callsAtClose = harness.calls.length;
         yield* TestClock.adjust(TAILSCALE_SERVE_REPAIR_INTERVAL);
         assert.equal(harness.calls.length, callsAtClose);
+      }),
+  );
+
+  it.effect(
+    "logs repair failures when the failure cause changes without spamming identical retries, and resets after recovery",
+    () =>
+      Effect.gen(function* () {
+        const harness = makeHarness({ initialTailscaleRunning: false });
+        const handle = yield* harness.build;
+
+        assert.deepEqual(harness.warningLogs(), [
+          {
+            message: "Failed to configure Tailscale Serve",
+            causeTag: "TailscaleCommandExitError",
+          },
+        ]);
+
+        // Same `not-running` error on the next tick: deduplicated, no warning spam.
+        yield* TestClock.adjust(TAILSCALE_SERVE_REPAIR_INTERVAL);
+        assert.equal(harness.warningLogs().length, 1);
+
+        // Tailscale starts, but HTTPS certificates are disabled on the tailnet: logs the new cause.
+        harness.setTailscaleRunning(true);
+        harness.setHttpsEnabled(false);
+        yield* TestClock.adjust(TAILSCALE_SERVE_REPAIR_INTERVAL);
+        assert.deepEqual(harness.warningLogs(), [
+          {
+            message: "Failed to configure Tailscale Serve",
+            causeTag: "TailscaleCommandExitError",
+          },
+          {
+            message: "Failed to repair Tailscale Serve",
+            causeTag: "TailscaleServeHttpsDisabledError",
+          },
+        ]);
+
+        // Repeating the same HTTPS-disabled error does not spam warnings.
+        yield* TestClock.adjust(TAILSCALE_SERVE_REPAIR_INTERVAL);
+        assert.equal(harness.warningLogs().length, 2);
+
+        // If `serve status` becomes unreadable, that distinct stage failure is logged once.
+        harness.setServeStatusUnreadable(true);
+        yield* TestClock.adjust(TAILSCALE_SERVE_REPAIR_INTERVAL);
+        assert.deepEqual(harness.warningLogs(), [
+          {
+            message: "Failed to configure Tailscale Serve",
+            causeTag: "TailscaleCommandExitError",
+          },
+          {
+            message: "Failed to repair Tailscale Serve",
+            causeTag: "TailscaleServeHttpsDisabledError",
+          },
+          {
+            message: "Tailscale Serve routes could not be read; retrying",
+            causeTag: "TailscaleCommandExitError",
+          },
+        ]);
+
+        yield* TestClock.adjust(TAILSCALE_SERVE_REPAIR_INTERVAL);
+        assert.equal(harness.warningLogs().length, 3);
+
+        // Tailscale recovers with HTTPS enabled: repairs and clears failure tracking.
+        harness.setServeStatusUnreadable(false);
+        harness.setHttpsEnabled(true);
+        yield* TestClock.adjust(TAILSCALE_SERVE_REPAIR_INTERVAL);
+        assert.equal(harness.routes[3773], "http://127.0.0.1:3773");
+        assert.include(harness.infoMessages(), "Tailscale Serve repaired");
+
+        // A later outage after recovery logs again even if it hits an earlier failure kind.
+        delete harness.routes[3773];
+        harness.setTailscaleRunning(false);
+        yield* TestClock.adjust(TAILSCALE_SERVE_REPAIR_INTERVAL);
+        assert.deepEqual(harness.warningLogs(), [
+          {
+            message: "Failed to configure Tailscale Serve",
+            causeTag: "TailscaleCommandExitError",
+          },
+          {
+            message: "Failed to repair Tailscale Serve",
+            causeTag: "TailscaleServeHttpsDisabledError",
+          },
+          {
+            message: "Tailscale Serve routes could not be read; retrying",
+            causeTag: "TailscaleCommandExitError",
+          },
+          {
+            message: "Failed to repair Tailscale Serve",
+            causeTag: "TailscaleCommandExitError",
+          },
+        ]);
+
+        yield* handle.close();
       }),
   );
 
@@ -300,15 +440,31 @@ describe("makeTailscaleServeLayer", () => {
       }),
   );
 
-  it.effect("does not disable Serve on shutdown when startup failed and repair never ran", () =>
-    Effect.gen(function* () {
-      const harness = makeHarness({ initialTailscaleRunning: false });
-      const handle = yield* harness.build;
+  it.effect(
+    "does not disable Serve on shutdown when no root route is ours or ownership cannot be verified",
+    () =>
+      Effect.gen(function* () {
+        const absentHarness = makeHarness({ initialTailscaleRunning: false });
+        const absentHandle = yield* absentHarness.build;
 
-      assert.isUndefined(harness.routes[3773]);
-      yield* handle.close();
-      assert.equal(harness.serveOffCalls().length, 0);
-    }),
+        assert.isUndefined(absentHarness.routes[3773]);
+        yield* absentHandle.close();
+        assert.equal(absentHarness.serveOffCalls().length, 0);
+        assert.include(
+          absentHarness.infoMessages(),
+          "Tailscale Serve not disabled; no root route on this port is ours",
+        );
+
+        const unreadableHarness = makeHarness();
+        const unreadableHandle = yield* unreadableHarness.build;
+        unreadableHarness.setServeStatusUnreadable(true);
+        yield* unreadableHandle.close();
+        assert.equal(unreadableHarness.serveOffCalls().length, 0);
+        assert.include(
+          unreadableHarness.warningMessages(),
+          "Tailscale Serve not disabled; could not verify root route ownership",
+        );
+      }),
   );
 
   it.effect("does not disable Serve on shutdown while another live server holds the port", () =>
@@ -355,19 +511,6 @@ describe("makeTailscaleServeLayer", () => {
       yield* TestClock.adjust(TAILSCALE_SERVE_REPAIR_INTERVAL);
       assert.equal(repairHarness.serveAddCalls().length, 1);
       yield* repairHandle.close();
-    }),
-  );
-
-  it.effect("does nothing when Tailscale Serve is disabled", () =>
-    Effect.gen(function* () {
-      const harness = makeHarness({ enabled: false });
-      const handle = yield* harness.build;
-
-      yield* TestClock.adjust(TAILSCALE_SERVE_REPAIR_INTERVAL);
-      assert.equal(harness.calls.length, 0);
-
-      yield* handle.close();
-      assert.equal(harness.calls.length, 0);
     }),
   );
 });
