@@ -324,7 +324,24 @@ function unlandedWorkHold(
 function familyMemberSettled(
   member: OrchestrationV2ThreadShell,
   owner: Pick<OrchestrationV2ThreadShell, "id" | "settledAt" | "settledOverride">,
+  nativeSubagent = false,
 ) {
+  if (nativeSubagent) {
+    if (member.latestRunId !== null || member.latestRunCompletedAt != null) return false;
+    if (member.id === owner.id) return false;
+    if (member.settledOverride === "settled") return member.settledAt !== null;
+    return (
+      owner.settledOverride === "settled" &&
+      owner.settledAt !== null &&
+      member.settledOverride === null &&
+      member.autoSettleDisabledAt == null &&
+      member.snoozedUntil == null &&
+      member.laterAt == null &&
+      member.archivedAt === null &&
+      storageCleanupActivityAt(member) <= DateTime.toEpochMillis(owner.settledAt) &&
+      !DateTime.isGreaterThan(member.updatedAt, owner.settledAt)
+    );
+  }
   if (member.latestRunCompletedAt == null) return false;
   if (member.settledOverride === "settled")
     return (
@@ -1648,8 +1665,10 @@ const make = Effect.gen(function* () {
       ) OR EXISTS (
         SELECT 1 FROM orchestration_v2_projection_subagents
         WHERE (thread_id = ${shell.id} OR child_thread_id = ${shell.id})
-          AND (status NOT IN ('completed','failed','cancelled','interrupted')
-            OR (origin != 'provider_native' AND coalesce(completion_delivery_state,'') NOT IN ('acknowledged','delivered','disposed')))
+          AND (
+            (origin = 'provider_native' AND NOT (status IN ('completed','failed','cancelled','interrupted') OR (status = 'idle' AND completed_at IS NOT NULL)))
+            OR (origin != 'provider_native' AND (status NOT IN ('completed','failed','cancelled','interrupted') OR coalesce(completion_delivery_state,'') NOT IN ('acknowledged','delivered','disposed')))
+          )
       )
     `.pipe(NodeSqliteClient.readOnly);
     if (pending.length) return "run, task delivery or durable effect is pending";
@@ -1662,6 +1681,71 @@ const make = Effect.gen(function* () {
       return "a task result has no verified consumer in a completed run";
     return null;
   });
+
+  const nativeSubagentDeliveryHold = Effect.fn("StorageCleanup.nativeSubagentDeliveryHold")(
+    function* (shell: OrchestrationV2ThreadShell, approvedRunId: ReleaseRequest["runId"]) {
+      if (
+        shell.latestRunId !== null ||
+        shell.latestRunCompletedAt != null ||
+        shell.activityRunStatus != null ||
+        shell.queueHeld ||
+        shell.blockedOnThreadWait ||
+        shell.hasActionableProposedPlan ||
+        shell.goal?.status === "active" ||
+        shell.pinnedAt != null ||
+        (shell.pendingGuestMessageCount ?? 0) > 0 ||
+        shell.pullRequests?.some((link) => link.watch !== undefined) ||
+        shell.lineage.relationshipToParent !== "subagent" ||
+        shell.lineage.parentThreadId === null
+      )
+        return "native subagent has unfinished work or invalid lineage";
+      if (shell.delegatedFrom) return "remote delegate ownership requires its peer";
+      const pending = yield* sql`
+        SELECT 1 WHERE EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id = ${shell.id}
+        ) OR EXISTS (
+          SELECT 1 FROM orchestration_v2_effect_outbox WHERE thread_id = ${shell.id}
+            AND status NOT IN ('succeeded','cancelled')
+        ) OR EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_subagents
+          WHERE thread_id = ${shell.id}
+            AND (
+              (origin = 'provider_native' AND NOT (status IN ('completed','failed','cancelled','interrupted') OR (status = 'idle' AND completed_at IS NOT NULL)))
+              OR (origin != 'provider_native' AND (status NOT IN ('completed','failed','cancelled','interrupted') OR coalesce(completion_delivery_state,'') NOT IN ('acknowledged','delivered','disposed')))
+            )
+        )
+      `.pipe(NodeSqliteClient.readOnly);
+      if (pending.length) return "native subagent run, child task or durable effect is pending";
+      const records = yield* sql<{
+        threadId: string;
+        runId: string | null;
+        origin: string;
+        status: string;
+        completedAt: string | null;
+      }>`
+        SELECT thread_id AS "threadId", run_id AS "runId", origin, status, completed_at AS "completedAt"
+        FROM orchestration_v2_projection_subagents
+        WHERE child_thread_id = ${shell.id}
+        ORDER BY updated_at DESC, subagent_id DESC
+      `.pipe(NodeSqliteClient.readOnly);
+      if (
+        records.length === 0 ||
+        records[0]!.runId !== approvedRunId ||
+        records.some(
+          (row) =>
+            row.origin !== "provider_native" ||
+            row.threadId !== shell.lineage.parentThreadId ||
+            row.runId === null ||
+            !(
+              ["completed", "failed", "cancelled", "interrupted"].includes(row.status) ||
+              (row.status === "idle" && row.completedAt !== null)
+            ),
+        )
+      )
+        return "native subagent record changed or is still active";
+      return null;
+    },
+  );
 
   const workspaceActivityHold = Effect.fn("StorageCleanup.workspaceActivityHold")(function* (
     checkout: string,
@@ -2679,20 +2763,27 @@ const make = Effect.gen(function* () {
               return "approved worktree family changed";
             for (const current of latestGroup) {
               const approved = family?.find((member) => member.threadId === current.id);
+              const isNativeSubagent =
+                approved !== undefined &&
+                current.id !== thread.id &&
+                current.latestRunId === null &&
+                current.lineage.relationshipToParent === "subagent";
               if (
                 family &&
                 (!approved ||
                   approved.projectId !== thread.projectId ||
                   current.projectId !== thread.projectId ||
-                  !familyMemberSettled(current, thread) ||
+                  !familyMemberSettled(current, thread, isNativeSubagent) ||
                   !Equal.equals(current.lineage, approved.lineage) ||
                   (current.id === thread.id && approved.runId !== release.request.runId))
               )
                 return "approved worktree family changed or is unsettled";
-              const hold = yield* deliveryHold(current, {
-                ...release.request,
-                runId: approved?.runId ?? release.request.runId,
-              });
+              const hold = isNativeSubagent
+                ? yield* nativeSubagentDeliveryHold(current, approved.runId)
+                : yield* deliveryHold(current, {
+                    ...release.request,
+                    runId: approved?.runId ?? release.request.runId,
+                  });
               if (hold !== null) return hold;
             }
             const activity = yield* workspaceActivityHold(

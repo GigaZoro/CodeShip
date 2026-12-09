@@ -1,7 +1,8 @@
-// @effect-diagnostics nodeBuiltinImport:off -- Native stamps are part of the worktree setup proof.
+// @effect-diagnostics nodeBuiltinImport:off -- Native stamps and sqlite fixtures are part of worktree release tests.
 import * as NodeFSP from "node:fs/promises";
 import * as NodeChildProcess from "node:child_process";
 import * as NodePath from "node:path";
+import * as NodeSqlite from "node:sqlite";
 import * as NodeUtil from "node:util";
 import { expect, it } from "@effect/vitest";
 import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
@@ -921,5 +922,170 @@ it.live(
       expect(yield* workspacePathOverlaps(stage, path.join(danglingAlias, "child"))).toBe(true);
       expect(yield* workspacePathOverlaps(stage, "relative/path")).toBe(true);
       expect(yield* workspacePathOverlaps(stage, "")).toBe(true);
+    }).pipe(Effect.provide(layerRealGit), Effect.scoped),
+);
+
+it.live(
+  "queues a checkout shared with finished provider-native subagents and holds running or unrecorded ones",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* sealedCheckout();
+      const { fs, path, checkout, root } = fixture;
+      const dbPath = path.join(root, "statev2.sqlite");
+      const branch = "feature";
+      const projectId = ProjectId.make("project-1");
+      const ownerId = ThreadId.make("owner");
+      const ownerRunId = "run:owner:1";
+      const delegateId = ThreadId.make("delegate");
+      const delegateRunId = "run:delegate:1";
+      const completedNativeId = ThreadId.make("thread:subagent:completed");
+      const idleNativeId = ThreadId.make("thread:subagent:idle");
+      const db = new NodeSqlite.DatabaseSync(dbPath);
+      try {
+        db.exec(`
+          CREATE TABLE orchestration_v2_projection_threads (
+            thread_id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            deleted_at TEXT,
+            payload_json TEXT NOT NULL
+          );
+          CREATE TABLE orchestration_v2_projection_runs (
+            run_id TEXT PRIMARY KEY,
+            thread_id TEXT NOT NULL,
+            ordinal INTEGER NOT NULL,
+            status TEXT NOT NULL
+          );
+          CREATE TABLE orchestration_v2_projection_subagents (
+            subagent_id TEXT PRIMARY KEY,
+            thread_id TEXT NOT NULL,
+            run_id TEXT,
+            child_thread_id TEXT,
+            origin TEXT NOT NULL,
+            status TEXT NOT NULL,
+            completed_at TEXT,
+            updated_at TEXT NOT NULL
+          );
+        `);
+        const insertThread = db.prepare(
+          `INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, deleted_at, payload_json) VALUES (?, ?, NULL, ?)`,
+        );
+        const insertRun = db.prepare(
+          `INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, status) VALUES (?, ?, ?, ?)`,
+        );
+        const insertSubagent = db.prepare(
+          `INSERT INTO orchestration_v2_projection_subagents (subagent_id, thread_id, run_id, child_thread_id, origin, status, completed_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        );
+        const lineage = (
+          parentThreadId: string | null,
+          relationshipToParent: "subagent" | null,
+        ) => ({
+          rootThreadId: ownerId,
+          parentThreadId,
+          relationshipToParent,
+          depth: parentThreadId === null ? 0 : parentThreadId === ownerId ? 1 : 2,
+          sideChat: false,
+        });
+        insertThread.run(
+          ownerId,
+          projectId,
+          JSON.stringify({
+            worktreePath: checkout,
+            branch,
+            lineage: lineage(null, null),
+          }),
+        );
+        insertRun.run(ownerRunId, ownerId, 1, "completed");
+        insertThread.run(
+          delegateId,
+          projectId,
+          JSON.stringify({
+            worktreePath: checkout,
+            branch,
+            lineage: lineage(ownerId, "subagent"),
+          }),
+        );
+        insertRun.run(delegateRunId, delegateId, 1, "completed");
+        insertThread.run(
+          completedNativeId,
+          projectId,
+          JSON.stringify({
+            worktreePath: checkout,
+            branch,
+            lineage: lineage(ownerId, "subagent"),
+          }),
+        );
+        insertSubagent.run(
+          "subagent:completed",
+          ownerId,
+          ownerRunId,
+          completedNativeId,
+          "provider_native",
+          "completed",
+          "2026-12-08T19:00:00.000Z",
+          "2026-12-08T19:00:00.000Z",
+        );
+        insertThread.run(
+          idleNativeId,
+          projectId,
+          JSON.stringify({
+            worktreePath: checkout,
+            branch,
+            lineage: lineage(delegateId, "subagent"),
+          }),
+        );
+        insertSubagent.run(
+          "subagent:idle",
+          delegateId,
+          delegateRunId,
+          idleNativeId,
+          "provider_native",
+          "idle",
+          "2026-12-08T19:05:00.000Z",
+          "2026-12-08T19:05:00.000Z",
+        );
+
+        const queue = () =>
+          queueWorktreeRelease({
+            stateDir: path.join(root, "state"),
+            dbPath,
+            threadId: ownerId,
+            runId: ownerRunId,
+            worktreePath: checkout,
+            durableRef: "refs/heads/main",
+          });
+
+        const queued = yield* queue();
+        const request = yield* decodeReleaseRequest(yield* fs.readFileString(queued.file));
+        expect(request.family).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              threadId: completedNativeId,
+              runId: ownerRunId,
+            }),
+            expect.objectContaining({
+              threadId: idleNativeId,
+              runId: delegateRunId,
+            }),
+          ]),
+        );
+
+        yield* fs.remove(queued.file);
+        db.prepare(
+          `UPDATE orchestration_v2_projection_subagents SET status = 'running', completed_at = NULL WHERE subagent_id = ?`,
+        ).run("subagent:completed");
+        expect(failureText(yield* Effect.flip(queue()))).toContain("no run to release");
+
+        db.prepare(
+          `UPDATE orchestration_v2_projection_subagents SET status = 'idle', completed_at = NULL WHERE subagent_id = ?`,
+        ).run("subagent:completed");
+        expect(failureText(yield* Effect.flip(queue()))).toContain("no run to release");
+
+        db.prepare(`DELETE FROM orchestration_v2_projection_subagents WHERE subagent_id = ?`).run(
+          "subagent:completed",
+        );
+        expect(failureText(yield* Effect.flip(queue()))).toContain("no run to release");
+      } finally {
+        db.close();
+      }
     }).pipe(Effect.provide(layerRealGit), Effect.scoped),
 );

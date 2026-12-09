@@ -9,7 +9,10 @@ import { gitOutputLine } from "@t3tools/shared/git";
 import * as NodePath from "node:path";
 import { ThreadId } from "@t3tools/contracts/baseSchemas";
 import { GitCommandError } from "@t3tools/contracts/git";
-import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
+import {
+  OrchestrationV2AppThreadLineage,
+  type OrchestrationV2ThreadShell,
+} from "@t3tools/contracts/orchestrationV2";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
@@ -1128,6 +1131,10 @@ const inspectIgnored = Effect.fn("WorktreeRelease.inspectIgnored")(function* (
 }, Effect.timeout("10 minutes"));
 
 // Observe one SQLite snapshot, including archived threads. Resolve repeated bindings only once.
+const decodeReleaseMemberLineage = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(OrchestrationV2AppThreadLineage),
+);
+
 const observeFamily = Effect.fn("WorktreeRelease.observeFamily")(function* (
   database: string,
   cwd: string,
@@ -1142,7 +1149,7 @@ const observeFamily = Effect.fn("WorktreeRelease.observeFamily")(function* (
       cwd,
       detail,
     });
-  const rows = yield* Effect.acquireUseRelease(
+  const { rows, nativeSubagents } = yield* Effect.acquireUseRelease(
     Effect.try({
       try: () => new NodeSqlite.DatabaseSync(database, { readOnly: true }),
       catch: releaseIoError("open database", database),
@@ -1178,7 +1185,7 @@ const observeFamily = Effect.fn("WorktreeRelease.observeFamily")(function* (
         const matchingPaths = yield* encodeCheckoutPaths(
           matches.filter((spelling) => spelling !== null),
         );
-        return yield* Effect.try({
+        const rows = yield* Effect.try({
           try: () =>
             db
               .prepare(`
@@ -1194,6 +1201,26 @@ const observeFamily = Effect.fn("WorktreeRelease.observeFamily")(function* (
               .all(matchingPaths),
           catch: releaseIoError("read family threads", database),
         });
+        const runlessIds = rows
+          .filter((row) => row.runId === null && typeof row.threadId === "string")
+          .map((row) => String(row.threadId));
+        const nativeSubagents = new Map<string, ReadonlyArray<Record<string, unknown>>>();
+        if (runlessIds.length > 0 && rows.length > 1) {
+          const query = db.prepare(`
+            SELECT thread_id AS threadId, run_id AS runId, origin, status, completed_at AS completedAt
+            FROM orchestration_v2_projection_subagents
+            WHERE child_thread_id = ?
+            ORDER BY updated_at DESC, subagent_id DESC
+          `);
+          for (const childId of runlessIds) {
+            const subagentRows = yield* Effect.try({
+              try: () => query.all(childId),
+              catch: releaseIoError("read family subagents", database),
+            });
+            nativeSubagents.set(childId, subagentRows);
+          }
+        }
+        return { rows, nativeSubagents };
       }),
     (db) => Effect.sync(() => db.close()),
   );
@@ -1205,9 +1232,42 @@ const observeFamily = Effect.fn("WorktreeRelease.observeFamily")(function* (
       return yield* hold("Only the current owner can release its checkout and run.");
     return undefined;
   }
-  if (rows.some((row) => row.runId === null))
-    return yield* hold("A thread sharing this checkout has no run to release.");
-  const family = yield* Effect.forEach(rows, (row) => decodeReleaseMemberRow(row));
+  const memberIds = new Set(rows.map((row) => row.threadId));
+  const resolvedRows = yield* Effect.forEach(rows, (row) =>
+    Effect.gen(function* () {
+      if (row.runId !== null) return row;
+      const lineage = yield* decodeReleaseMemberLineage(row.lineage).pipe(
+        Effect.orElseSucceed(() => null),
+      );
+      const subagents =
+        typeof row.threadId === "string" ? (nativeSubagents.get(row.threadId) ?? []) : [];
+      const isFinishedNative = (entry: Record<string, unknown>) =>
+        entry.origin === "provider_native" &&
+        entry.threadId === lineage?.parentThreadId &&
+        typeof entry.runId === "string" &&
+        entry.runId.length > 0 &&
+        ((typeof entry.status === "string" &&
+          ["completed", "failed", "cancelled", "interrupted"].includes(entry.status)) ||
+          (entry.status === "idle" &&
+            typeof entry.completedAt === "string" &&
+            entry.completedAt.length > 0));
+      if (
+        !lineage ||
+        lineage.relationshipToParent !== "subagent" ||
+        lineage.parentThreadId === null ||
+        !memberIds.has(lineage.parentThreadId) ||
+        subagents.length === 0 ||
+        !subagents.every(isFinishedNative)
+      ) {
+        return yield* hold("A thread sharing this checkout has no run to release.");
+      }
+      return {
+        ...row,
+        runId: subagents[0]!.runId,
+      };
+    }),
+  );
+  const family = yield* Effect.forEach(resolvedRows, (row) => decodeReleaseMemberRow(row));
   const owner = worktreeOwner(family.map((member) => ({ ...member, id: member.threadId })));
   if (
     !owner ||
