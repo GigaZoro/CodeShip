@@ -310,6 +310,8 @@ it.effect("rejects a metadata-only response when the screenshot is saved", () =>
 const layerRecordingTools = (calls: Array<unknown>) => {
   const RecordingToolkit = Toolkit.make(
     OrchestratorToolkit.tools.delegate_task,
+    OrchestratorToolkit.tools.create_threads,
+    OrchestratorToolkit.tools.schedule_task,
     OrchestratorToolkit.tools.t3_thread_list,
     OrchestratorToolkit.tools.t3_thread_read,
     OrchestratorToolkit.tools.t3_thread_wait,
@@ -330,6 +332,8 @@ const layerRecordingTools = (calls: Array<unknown>) => {
     RecordingToolkit,
     McpToolAccess.toLayer(RecordingToolkit, {
       delegate_task: record,
+      create_threads: record,
+      schedule_task: record,
       t3_thread_list: record,
       t3_thread_read: record,
       t3_thread_wait: record,
@@ -681,6 +685,54 @@ it.effect("decodes null optional arguments the way it decodes omitted ones", () 
     expect(calls[1]).toEqual(calls[0]);
     expect(calls[3]).toEqual(calls[2]);
     expect(calls[4]).toStrictEqual({ projectId: "project-1", projectIcon: null });
+  }).pipe(Effect.provide(layerRecordingTools(calls)));
+});
+
+it.effect("rejects explicit null model targets while keeping omitted targets working", () => {
+  const calls: Array<unknown> = [];
+  return Effect.gen(function* () {
+    const nullDelegate = yield* Effect.flip(
+      callTool("delegate_task", { task: "Inspect", target: null }),
+    );
+    const jsonNullDelegate = yield* Effect.flip(
+      callTool("delegate_task", { task: "Inspect", target: "null" }),
+    );
+    const nullCreateThreads = yield* Effect.flip(
+      callTool("create_threads", {
+        threads: [{ prompt: "First" }, { prompt: "Second", target: null }],
+      }),
+    );
+    const nullLaunch = yield* Effect.flip(
+      callTool("t3_thread_launch", { title: "Repro", modelSelection: null }),
+    );
+    const nullSchedule = yield* Effect.flip(
+      callTool("schedule_task", {
+        prompt: "Check",
+        schedule: { type: "interval", everyMs: 60_000 },
+        modelSelection: null,
+      }),
+    );
+
+    expect(calls).toEqual([]);
+    expect(nullDelegate).toBeInstanceOf(McpSchema.InvalidParams);
+    expect(nullDelegate.message).toContain('Invalid argument "target"');
+    expect(nullDelegate.message).toContain("must be an object or omitted, not null");
+    expect(jsonNullDelegate).toBeInstanceOf(McpSchema.InvalidParams);
+    expect(nullCreateThreads).toBeInstanceOf(McpSchema.InvalidParams);
+    expect(nullCreateThreads.message).toContain('Invalid argument "threads[1].target"');
+    expect(nullLaunch).toBeInstanceOf(McpSchema.InvalidParams);
+    expect(nullLaunch.message).toContain('Invalid argument "modelSelection"');
+    expect(nullSchedule).toBeInstanceOf(McpSchema.InvalidParams);
+    expect(nullSchedule.message).toContain('Invalid argument "modelSelection"');
+
+    yield* callTool("delegate_task", { task: "Inspect" });
+    yield* callTool("create_threads", { threads: [{ prompt: "First" }] });
+    yield* callTool("t3_thread_launch", { title: "Repro" });
+    expect(calls).toEqual([
+      { task: "Inspect" },
+      { threads: [{ prompt: "First" }] },
+      { title: "Repro" },
+    ]);
   }).pipe(Effect.provide(layerRecordingTools(calls)));
 });
 

@@ -9164,6 +9164,119 @@ describe("OrchestratorMcpService provider resolution", () => {
       }),
   );
 
+  it.effect(
+    "rejects explicit target: null without creating a child while omitted target inherits the parent model",
+    () =>
+      Effect.gen(function* () {
+        const driver = ProviderDriverKind.make("codex");
+        const inherited = {
+          instanceId: codexInstanceId,
+          model: "gpt-5.4",
+          options: [{ id: "reasoningEffort", value: "high" }],
+        } as const;
+        const commands: Array<unknown> = [];
+        const task = {
+          id: taskId,
+          threadId: parentThreadId,
+          origin: "app_owned",
+          childThreadId,
+          providerInstanceId: inherited.instanceId,
+          model: inherited.model,
+          status: "running",
+          result: null,
+        };
+        const dependencies = Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            getThreadEventSequence: () => Effect.succeed(0),
+            hasReceipt: () => Effect.succeed(false),
+            assertProviderInstanceEnabled: () => Effect.void,
+            getThreadRecords: (threadId) =>
+              Effect.succeed(
+                threadId === parentThreadId
+                  ? parentProjection(commands.length > 0 ? [task] : [], inherited)
+                  : childProjection,
+              ),
+            dispatch: (command) =>
+              Effect.sync(() => {
+                commands.push(command);
+                return {
+                  sequence: 1,
+                  storedEvents: [{ event: { type: "subagent.updated", payload: task } }],
+                } as never;
+              }),
+          }),
+          ServerSettings.layerTest(),
+          providerRegistryLayer([
+            providerSnapshot({
+              instanceId: codexInstanceId,
+              driver,
+              model: inherited.model,
+              modelCapabilities: delegationCodexCapabilities,
+            }),
+          ]),
+          adapterRegistryLayer([codexInstanceId]),
+          Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+          Layer.mock(CommandRunner.CommandRunner)({}),
+          Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+        );
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const nullTargetError = yield* Effect.flip(
+            service.delegateTask(scope, {
+              task: "Inspect",
+              target: null as unknown as undefined,
+              mode: "async",
+              clientRequestId: "null-target-rejected",
+            }),
+          );
+          assert.equal(nullTargetError.code, "invalid_request");
+          assert.include(nullTargetError.message, "must be an object or omitted, not null");
+          assert.deepEqual(commands, []);
+
+          const nullCreateThreadsError = yield* Effect.flip(
+            service.createThreads(scope, {
+              threads: [{ prompt: "Inspect", target: null as unknown as undefined }],
+            }),
+          );
+          assert.equal(nullCreateThreadsError.code, "invalid_request");
+          assert.include(nullCreateThreadsError.message, "must be an object or omitted, not null");
+          assert.deepEqual(commands, []);
+
+          const nullScheduleError = yield* Effect.flip(
+            service.scheduleTask(scope, {
+              prompt: "Check",
+              schedule: { type: "interval", everyMs: 60_000 },
+              modelSelection: null as unknown as undefined,
+            }),
+          );
+          assert.equal(nullScheduleError.code, "invalid_request");
+          assert.include(nullScheduleError.message, "must be an object or omitted, not null");
+
+          const nullUpdateScheduleError = yield* Effect.flip(
+            service.updateScheduledTask(scope, {
+              scheduledTaskId: ScheduledTaskId.make("scheduled:null-model"),
+              modelSelection: null as unknown as undefined,
+            }),
+          );
+          assert.equal(nullUpdateScheduleError.code, "invalid_request");
+          assert.include(nullUpdateScheduleError.message, "must be an object or omitted, not null");
+          assert.deepEqual(commands, []);
+
+          yield* service.delegateTask(scope, {
+            task: "Inspect",
+            mode: "async",
+            clientRequestId: "omitted-target-inherits",
+          });
+          assert.equal(commands.length, 1);
+          assert.deepEqual((commands[0] as { modelSelection: unknown }).modelSelection, inherited);
+        }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
+      }),
+  );
+
   it.effect("a task may pick the agent's own mode only from a full-access parent", () =>
     Effect.gen(function* () {
       const agentId = ProviderInstanceId.make("acp-agent");

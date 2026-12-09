@@ -637,6 +637,8 @@ const NO_RECENT_RUN_COUNTS: ScheduledTaskRecentRunCounts = {
 
 const RUN_CONDITION_NEEDS_FULL_ACCESS =
   "A run condition runs a command without approval, so only a caller with full access can set one.";
+const NULL_SCHEDULE_MODEL_SELECTION_MESSAGE =
+  'Invalid argument "modelSelection": must be an object or omitted, not null. Omit "modelSelection" to keep the default or pass followsDefaultModel: true.';
 
 /**
  * Large catalogs (OpenCode, Cursor, Pi) can list hundreds of models, so agents
@@ -3686,6 +3688,9 @@ const make = Effect.gen(function* () {
     >;
   } = {
     scheduleTask: Effect.fn("OrchestratorMcpService.scheduleTask")(function* (scope, input) {
+      if (Object.is(input.modelSelection, null)) {
+        return yield* failure("invalid_request", NULL_SCHEDULE_MODEL_SELECTION_MESSAGE);
+      }
       if (input.modelSelection !== undefined && input.followsDefaultModel === true) {
         return yield* failure(
           "invalid_request",
@@ -3975,6 +3980,9 @@ const make = Effect.gen(function* () {
     ),
     updateScheduledTask: Effect.fn("OrchestratorMcpService.updateScheduledTask")(
       function* (scope, input) {
+        if (Object.is(input.modelSelection, null)) {
+          return yield* failure("invalid_request", NULL_SCHEDULE_MODEL_SELECTION_MESSAGE);
+        }
         if (input.modelSelection !== undefined && input.followsDefaultModel === true) {
           return yield* failure(
             "invalid_request",
@@ -4614,6 +4622,12 @@ const make = Effect.gen(function* () {
     }),
     admitDelegation: Effect.fn("OrchestratorMcpService.admitDelegation")(
       function* (callerScope, input) {
+        if (Object.is(input.target, null)) {
+          return yield* failure(
+            "invalid_request",
+            'Invalid argument "target": must be an object or omitted, not null. Omit "target" to inherit the parent model or use Auto.',
+          );
+        }
         const review = yield* reviewRequest(input);
         yield* requireCapability(callerScope);
         const scope = yield* requireThreadScope(callerScope, "delegate_task");
@@ -5830,6 +5844,15 @@ const make = Effect.gen(function* () {
     }),
     createThreads: Effect.fn("OrchestratorMcpService.createThreads")(
       function* (callerScope, input) {
+        const nullTargetIndex = input.threads.findIndex((request) =>
+          Object.is(request.target, null),
+        );
+        if (nullTargetIndex !== -1) {
+          return yield* failure(
+            "invalid_request",
+            `Thread ${nullTargetIndex + 1}: invalid argument "target": must be an object or omitted, not null. Omit "target" to inherit the parent model or use Auto.`,
+          );
+        }
         const { scope, parent } = yield* loadThreadCaller(callerScope, "create_threads");
         const parentRun = ThreadManagementService.latestActiveRun(parent);
         if (

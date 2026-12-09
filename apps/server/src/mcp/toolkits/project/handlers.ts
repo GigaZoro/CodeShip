@@ -569,6 +569,12 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             code: "invalid_request",
             message: schemaProblem ?? "outputSchema needs a message that asks for the result.",
           });
+        if (Object.is(input.modelSelection, null))
+          return yield* new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message:
+              'Invalid argument "modelSelection": must be an object or omitted, not null. Omit "modelSelection" to inherit the caller or project default model.',
+          });
         if (
           input.scratch === true &&
           (input.projectId !== undefined || input.workspaceStrategy !== undefined)

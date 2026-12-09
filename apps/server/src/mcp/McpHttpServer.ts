@@ -658,6 +658,64 @@ const saveScreenshot = Effect.fn("McpHttpServer.saveScreenshot")(function* (
 const MAX_NAMED_ARGUMENTS = 5;
 const MAX_ARGUMENT_NAME_CHARS = 128;
 
+const NULL_MODEL_TARGET_GUIDANCE: ReadonlyMap<
+  string,
+  { readonly field: string; readonly hint: string; readonly arrayField?: string }
+> = new Map([
+  [
+    "delegate_task",
+    {
+      field: "target",
+      hint: 'Omit "target" to inherit the parent model or use Auto.',
+    },
+  ],
+  [
+    "create_threads",
+    {
+      arrayField: "threads",
+      field: "target",
+      hint: 'Omit "target" to inherit the parent model or use Auto.',
+    },
+  ],
+  [
+    "t3_thread_launch",
+    {
+      field: "modelSelection",
+      hint: 'Omit "modelSelection" to inherit the caller or project default model.',
+    },
+  ],
+  [
+    "schedule_task",
+    {
+      field: "modelSelection",
+      hint: 'Omit "modelSelection" to keep the default or pass followsDefaultModel: true.',
+    },
+  ],
+]);
+
+/**
+ * `Schema.toCodecJson` strips `null` on optional fields to `undefined`. For model-target objects,
+ * that turns a malformed `null` into silent parent/default inheritance, so reject it before decoding.
+ */
+const explicitNullModelTargetMessage = (
+  toolName: string,
+  input: Readonly<Record<string, unknown>>,
+): string | undefined => {
+  const rule = NULL_MODEL_TARGET_GUIDANCE.get(toolName);
+  if (rule === undefined) return undefined;
+  if (rule.arrayField !== undefined) {
+    const entries = input[rule.arrayField];
+    if (!Array.isArray(entries)) return undefined;
+    const index = entries.findIndex(
+      (entry) => Predicate.isReadonlyObject(entry) && entry[rule.field] === null,
+    );
+    if (index === -1) return undefined;
+    return `Invalid argument "${rule.arrayField}[${index}].${rule.field}": must be an object or omitted, not null. ${rule.hint}`;
+  }
+  if (input[rule.field] !== null) return undefined;
+  return `Invalid argument "${rule.field}": must be an object or omitted, not null. ${rule.hint}`;
+};
+
 /**
  * Rejects top-level and nested arguments the advertised schema does not list, naming them.
  * Checking the advertised schema preserves keys from merged tagged unions and open records.
@@ -671,7 +729,7 @@ const advertisedArgumentsOnly = (tool: Tool.Any) => {
   return Schema.Record(Schema.String, Schema.Unknown).check(
     Schema.makeFilter((input) => {
       const unknown = unknownArgumentDetails(schema, input);
-      if (unknown.length === 0) return undefined;
+      if (unknown.length === 0) return explicitNullModelTargetMessage(tool.name, input);
       const topLevel = unknown.filter((entry) => entry.parentPath === "");
       if (topLevel.length > 0) {
         const named = topLevel
