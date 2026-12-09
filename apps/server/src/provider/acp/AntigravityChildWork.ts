@@ -10,10 +10,12 @@ import * as NodeURL from "node:url";
 
 import type { AcpSubagentTranscriptEntry } from "@t3tools/provider-acp/server/adapter";
 import type { AcpToolCallState } from "@t3tools/provider-acp/server/runtimeModel";
+import * as Cron from "effect/Cron";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
 import { antigravityManagedPath, antigravityProfileRoot } from "./AntigravityProfilePaths.ts";
@@ -205,16 +207,16 @@ const NATIVE_ID = /^[A-Za-z0-9-]{1,64}$/;
 
 /** Undefined for steps this reader cannot decode, so they never count as proof. */
 const safely =
-  <A>(decode: (payload: Uint8Array) => A) =>
-  (payload: Uint8Array): A | undefined => {
+  <Args extends ReadonlyArray<unknown>, A>(decode: (...args: Args) => A) =>
+  (...args: Args): A | undefined => {
     try {
-      return decode(payload);
+      return decode(...args);
     } catch {
       return undefined;
     }
   };
 
-const decodeInvokeRecord = safely((payload): InvokeRecord | undefined => {
+const decodeInvokeRecord = safely((payload: Uint8Array): InvokeRecord | undefined => {
   const invoke = message(payload, STEP_INVOKE_SUBAGENT);
   if (invoke === undefined) return undefined;
   const children = messages(invoke, INVOKE_RESULTS).map((result) => ({
@@ -232,7 +234,7 @@ const decodeInvokeRecord = safely((payload): InvokeRecord | undefined => {
   };
 });
 
-const plannerInvokeCallIds = safely((payload): ReadonlyArray<string> => {
+const plannerInvokeCallIds = safely((payload: Uint8Array): ReadonlyArray<string> => {
   const planner = message(payload, STEP_PLANNER_RESPONSE);
   if (planner === undefined) return [];
   return messages(planner, PLANNER_TOOL_CALLS).flatMap((call) => {
@@ -244,27 +246,83 @@ const plannerInvokeCallIds = safely((payload): ReadonlyArray<string> => {
 // Longer timers than this get no stall exemption: real ones ran 1 to 25 minutes, and the
 // model, or text it read, picks the duration.
 const MAX_TIMER_SECONDS = 2 * 60 * 60;
+const MAX_TIMER_MS = MAX_TIMER_SECONDS * 1_000;
+// Non-exact crons are jittered to avoid load spikes; allow 10% of the period, capped at 5m.
+const CRON_JITTER_RATIO = 0.1;
+const MAX_CRON_JITTER_MS = 5 * 60 * 1_000;
 const decodeScheduleArgs = Schema.decodeUnknownOption(
-  Schema.fromJsonString(Schema.Struct({ DurationSeconds: Schema.Finite })),
+  Schema.fromJsonString(
+    Schema.Struct({
+      DurationSeconds: Schema.optional(Schema.NullOr(Schema.Finite)),
+      CronExpression: Schema.optional(Schema.NullOr(Schema.String)),
+      ExactTiming: Schema.optional(Schema.NullOr(Schema.Boolean)),
+    }),
+  ),
 );
 
-/** When a native `schedule` step's timer fires, in epoch milliseconds. */
-export const antigravityTimerDeadline = safely((payload): number | undefined => {
-  const metadata = message(payload, STEP_METADATA);
-  const call = message(metadata, METADATA_TOOL_CALL);
-  const created = message(metadata, METADATA_CREATED_AT);
-  const args = text(call, TOOL_CALL_ARGS);
-  if (text(call, TOOL_CALL_NAME) !== "schedule" || created === undefined || args === undefined) {
-    return undefined;
+function cronNextDeadlineMs(
+  expression: string,
+  exactTiming: boolean,
+  anchorMs: number,
+): number | undefined {
+  const trimmed = expression.trim();
+  if (trimmed.length === 0 || trimmed.split(/\s+/).length !== 5) return undefined;
+  const parsed = Cron.parse(trimmed, DateTime.zoneMakeLocal());
+  if (Result.isFailure(parsed)) return undefined;
+  const cron = parsed.success;
+  const nextDate = Cron.next(cron, anchorMs);
+  const nextFireMs = nextDate.getTime();
+  if (!Number.isFinite(nextFireMs) || nextFireMs <= anchorMs) return undefined;
+  if (nextFireMs - anchorMs > MAX_TIMER_MS) return undefined;
+  if (exactTiming) return nextFireMs;
+  let jitterMs = 0;
+  try {
+    const followingFireMs = Cron.next(cron, nextDate).getTime();
+    const periodMs = followingFireMs - nextFireMs;
+    if (Number.isFinite(periodMs) && periodMs > 0) {
+      jitterMs = Math.min(Math.round(periodMs * CRON_JITTER_RATIO), MAX_CRON_JITTER_MS);
+    }
+  } catch {
+    jitterMs = 0;
   }
-  const seconds = protoVarint(created, TIMESTAMP_SECONDS);
-  const timer = decodeScheduleArgs(args);
-  if (seconds === undefined || Option.isNone(timer)) return undefined;
-  const duration = timer.value.DurationSeconds;
-  if (duration <= 0 || duration > MAX_TIMER_SECONDS) return undefined;
-  const nanos = protoVarint(created, TIMESTAMP_NANOS) ?? 0;
-  return seconds * 1_000 + Math.floor(nanos / 1_000_000) + duration * 1_000;
-});
+  return Math.min(nextFireMs + jitterMs, anchorMs + MAX_TIMER_MS);
+}
+
+/**
+ * When a native `schedule` step's timer or recurring 5-field cron next fires, in epoch ms.
+ * Recurring crons anchor to `Math.max(stepCreatedAtMs, referenceTimeMs)` where `referenceTimeMs`
+ * is the prompt's last stream-progress time so unfired crons stay fixed and still stall.
+ */
+export const antigravityTimerDeadline = safely(
+  (payload: Uint8Array, referenceTimeMs?: number): number | undefined => {
+    const metadata = message(payload, STEP_METADATA);
+    const call = message(metadata, METADATA_TOOL_CALL);
+    const created = message(metadata, METADATA_CREATED_AT);
+    const args = text(call, TOOL_CALL_ARGS);
+    if (text(call, TOOL_CALL_NAME) !== "schedule" || created === undefined || args === undefined) {
+      return undefined;
+    }
+    const seconds = protoVarint(created, TIMESTAMP_SECONDS);
+    const timer = decodeScheduleArgs(args);
+    if (seconds === undefined || Option.isNone(timer)) return undefined;
+    const { DurationSeconds: duration, CronExpression: cronExpression, ExactTiming } = timer.value;
+    const trimmedCron = cronExpression?.trim() ?? "";
+    const hasDuration = duration !== undefined && duration !== null && duration !== 0;
+    const hasCron = trimmedCron.length > 0;
+    if (hasDuration === hasCron) return undefined;
+    const nanos = protoVarint(created, TIMESTAMP_NANOS) ?? 0;
+    const createdAtMs = seconds * 1_000 + Math.floor(nanos / 1_000_000);
+    if (hasDuration) {
+      if (duration <= 0 || duration > MAX_TIMER_SECONDS) return undefined;
+      return createdAtMs + duration * 1_000;
+    }
+    const anchorMs =
+      referenceTimeMs !== undefined && Number.isFinite(referenceTimeMs)
+        ? Math.max(createdAtMs, referenceTimeMs)
+        : createdAtMs;
+    return cronNextDeadlineMs(trimmedCron, ExactTiming === true, anchorMs);
+  },
+);
 
 const payloadOf = (row: unknown) =>
   row !== null &&

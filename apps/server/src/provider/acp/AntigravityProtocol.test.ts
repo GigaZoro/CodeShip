@@ -9,6 +9,8 @@ import {
   antigravitySubagentOutput,
   antigravityToolOutlivesPrompt,
   classifyAntigravitySubagentToolCall,
+  isAntigravityDaemonCommandUpdate,
+  isAntigravityScheduleToolUpdate,
   isAntigravityUserInputRequest,
   makeAntigravityUserInputResponse,
   normalizeAntigravitySessionUpdate,
@@ -604,6 +606,68 @@ describe("Antigravity tool results", () => {
     );
   });
 
+  it("classifies native schedule and daemon tool updates without matching MCP tools", () => {
+    for (const title of ["Run schedule", "Running schedule", "Run schedule?", "schedule"]) {
+      expect(
+        isAntigravityScheduleToolUpdate({
+          sessionUpdate: "tool_call",
+          toolCallId: "call_sched",
+          kind: "other",
+          title,
+          status: "in_progress",
+        }),
+      ).toBe(true);
+    }
+    expect(
+      isAntigravityScheduleToolUpdate({
+        sessionUpdate: "tool_call",
+        toolCallId: "call_mcp_sched",
+        kind: "other",
+        title: "Run schedule",
+        status: "in_progress",
+        _meta: { is_mcp_tool_call: true },
+      }),
+    ).toBe(false);
+    expect(
+      isAntigravityScheduleToolUpdate({
+        sessionUpdate: "tool_call",
+        toolCallId: "call_t3_sched",
+        kind: "other",
+        title: "Run mcp_t3-code_schedule_task",
+        status: "in_progress",
+      }),
+    ).toBe(false);
+    expect(
+      antigravityToolOutlivesPrompt({
+        toolCallId: "call_mcp_sched",
+        kind: "other",
+        title: "schedule",
+        status: "inProgress",
+        data: { meta: { is_mcp_tool_call: true } },
+      }),
+    ).toBe(false);
+    expect(
+      isAntigravityDaemonCommandUpdate({
+        sessionUpdate: "tool_call",
+        toolCallId: "call_daemon",
+        kind: "execute",
+        title: "vp run dev",
+        status: "in_progress",
+        rawInput: { CommandLine: "vp run dev", IsDaemon: true },
+      }),
+    ).toBe(true);
+    expect(
+      isAntigravityDaemonCommandUpdate({
+        sessionUpdate: "tool_call",
+        toolCallId: "call_fg",
+        kind: "execute",
+        title: "vp test run",
+        status: "in_progress",
+        rawInput: { CommandLine: "vp test run" },
+      }),
+    ).toBe(false);
+  });
+
   it("keeps the start of a long command line, where the program and target are", () => {
     const head = "cat > notes.md <<'EOF'";
     const commandLine = `${head}\n${"note line\n".repeat(1_000)}EOF`;
@@ -830,8 +894,28 @@ describe("Antigravity served reads", () => {
         locations: [{ path: "/repo/a.ts" }],
       },
     });
-    reads.attempted("/repo/a.ts", false);
+    expect(reads.attempted("/repo/a.ts", false)).toEqual({
+      sessionId: "session-1",
+      toolCallId: "call_refused",
+      served: false,
+    });
+    expect(reads.isSettled("call_refused")).toBe(true);
     expect(flush(reads, "call_refused")).toMatchObject({ status: "failed" });
+
+    // Early refused read (fs/read_text_file arrived before tool_call) is also settled immediately.
+    reads.attempted("/repo/early-refused.ts", false);
+    reads.repair({
+      sessionId: "session-1",
+      update: {
+        sessionUpdate: "tool_call",
+        toolCallId: "call_early_refused",
+        title: "Running client_view_file",
+        kind: "read",
+        status: "in_progress",
+        locations: [{ path: "/repo/early-refused.ts" }],
+      },
+    });
+    expect(reads.isSettled("call_early_refused")).toBe(true);
   });
 
   it("drops an earlier turn's unanswered read so a new turn's served read gets the credit", () => {

@@ -3,6 +3,7 @@ import * as NodeSqlite from "node:sqlite";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import { ANTIGRAVITY_DEFAULT_MODEL } from "@t3tools/contracts/model";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -748,8 +749,12 @@ describe("watchAntigravityPromptLog", () => {
     return { profileDirectory, append };
   });
 
-  const timerOf = (profileDirectory: string, sessionId: string) =>
-    watchAntigravityPromptLog(profileDirectory, sessionId).pipe(
+  const timerOf = (
+    profileDirectory: string,
+    sessionId: string,
+    options?: { readonly referenceTime?: () => number | undefined },
+  ) =>
+    watchAntigravityPromptLog(profileDirectory, sessionId, options).pipe(
       Effect.map(({ pendingTimer }) => pendingTimer ?? Effect.die("The log was not readable.")),
     );
 
@@ -821,5 +826,203 @@ describe("watchAntigravityPromptLog", () => {
       append(other, SCHEDULE, TIMER_RUNNING, scheduleStep(CREATED_AT, { DurationSeconds: 7_200 }));
       assert.equal(yield* otherTimer, (CREATED_AT + 7_200) * 1_000, "the cap itself is a timer");
     }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
+  it.effect(
+    "resolves 5-field CronExpression deadlines with progress anchoring, jitter, cap, and validation",
+    () =>
+      Effect.gen(function* () {
+        const { profileDirectory, append } = yield* timerLog;
+        const localMs = (hour: number, minute: number, second = 0) => {
+          const pad = (value: number) => String(value).padStart(2, "0");
+          return DateTime.toEpochMillis(
+            DateTime.makeZonedUnsafe(`2026-11-30T${pad(hour)}:${pad(minute)}:${pad(second)}`, {
+              timeZone: DateTime.zoneMakeLocal(),
+              adjustForTimeZone: true,
+            }),
+          );
+        };
+        const createdAtSec = localMs(13, 21, 12) / 1_000;
+
+        // First fire with ExactTiming: true has no jitter; omitted/false adds 10% of period (2m).
+        const exactSession = "ce7d8091-a2b3-44c5-9fd1-6c7d8e9fa0b1";
+        let referenceTime: number | undefined;
+        const exactTimer = yield* timerOf(profileDirectory, exactSession, {
+          referenceTime: () => referenceTime,
+        });
+        append(
+          exactSession,
+          SCHEDULE,
+          TIMER_RUNNING,
+          scheduleStep(createdAtSec, {
+            CronExpression: "*/20 * * * *",
+            ExactTiming: true,
+            MaxIterations: 24,
+            Prompt: "check workers",
+          }),
+        );
+        assert.equal(yield* exactTimer, localMs(13, 40, 0), "first exact fire");
+
+        // Progress before step creation still anchors to stepCreatedAtMs.
+        referenceTime = localMs(13, 10, 0);
+        assert.equal(yield* exactTimer, localMs(13, 40, 0), "anchored to max(created, ref)");
+
+        // Progress after the first tick advances the recurring deadline to the next cycle.
+        referenceTime = localMs(13, 40, 30);
+        assert.equal(yield* exactTimer, localMs(14, 0, 0), "recurring fire after progress");
+
+        // Keeping referenceTime fixed keeps the deadline fixed so an unfired cron still stalls.
+        assert.equal(yield* exactTimer, localMs(14, 0, 0), "fixed ref keeps deadline fixed");
+
+        // Default jitter (ExactTiming omitted) adds bounded jitter (10% of 20m = 2m).
+        const jitterSession = "df8e9102-b3c4-45d6-a0e2-7d8e9fa0b1c2";
+        let jitterRef: number | undefined;
+        const jitterTimer = yield* timerOf(profileDirectory, jitterSession, {
+          referenceTime: () => jitterRef,
+        });
+        append(
+          jitterSession,
+          SCHEDULE,
+          TIMER_RUNNING,
+          scheduleStep(createdAtSec, {
+            CronExpression: "*/20 * * * *",
+            DurationSeconds: null,
+            MaxIterations: 24,
+            Prompt: "check workers",
+          }),
+        );
+        assert.equal(yield* jitterTimer, localMs(13, 42, 0), "jittered first fire (+2m)");
+        jitterRef = localMs(13, 41, 0);
+        assert.equal(yield* jitterTimer, localMs(14, 2, 0), "jittered recurring fire (+2m)");
+
+        // Hourly cron caps jitter at 5 minutes (10% of 60m = 6m -> capped at 5m).
+        const hourlySession = "e09fa213-c4d5-46e7-b1f3-8e9fa0b1c2d3";
+        const hourlyTimer = yield* timerOf(profileDirectory, hourlySession);
+        append(
+          hourlySession,
+          SCHEDULE,
+          TIMER_RUNNING,
+          scheduleStep(localMs(13, 5, 0) / 1_000, { CronExpression: "0 * * * *" }),
+        );
+        assert.equal(yield* hourlyTimer, localMs(14, 5, 0), "jitter capped at 5 minutes");
+
+        // Cap at 2 hours: exactly 2h is accepted (capped at anchor + 2h); >2h returns undefined.
+        const capSession = "f1a0b324-d5e6-47f8-c204-9fa0b1c2d3e4";
+        const capTimer = yield* timerOf(profileDirectory, capSession);
+        const noonSec = localMs(12, 0, 0) / 1_000;
+        append(
+          capSession,
+          SCHEDULE,
+          TIMER_RUNNING,
+          scheduleStep(noonSec, { CronExpression: "0 */3 * * *" }),
+        );
+        assert.isUndefined(yield* capTimer, ">2h next fire gives no stall exemption");
+        append(
+          capSession,
+          SCHEDULE,
+          TIMER_RUNNING,
+          scheduleStep(noonSec, { CronExpression: "0 */2 * * *" }),
+        );
+        assert.equal(yield* capTimer, localMs(14, 0, 0), "exactly 2h next fire is capped at 2h");
+
+        // Invalid, 6-field, impossible, or mutually exclusive schedules give no deadline.
+        const invalidSession = "02b1c435-e6f7-4809-d315-a0b1c2d3e4f5";
+        const invalidTimer = yield* timerOf(profileDirectory, invalidSession);
+        for (const args of [
+          { CronExpression: "" },
+          { CronExpression: "not a cron" },
+          { CronExpression: "60 * * * *" },
+          { CronExpression: "*/5 * * * * *" },
+          { CronExpression: "0 0 31 2 *" },
+          { DurationSeconds: 900, CronExpression: "*/20 * * * *" },
+        ]) {
+          append(invalidSession, SCHEDULE, TIMER_RUNNING, scheduleStep(createdAtSec, args));
+        }
+        assert.isUndefined(yield* invalidTimer);
+
+        // One-shot DurationSeconds is NOT extended by later stream progress, and proto3 empty/zero
+        // defaults on the mutually exclusive field are ignored.
+        const durationSession = "13c2d546-f708-491a-e426-b1c2d3e4f506";
+        let durationRef: number | undefined = localMs(13, 30, 0);
+        const durationTimer = yield* timerOf(profileDirectory, durationSession, {
+          referenceTime: () => durationRef,
+        });
+        append(
+          durationSession,
+          SCHEDULE,
+          TIMER_RUNNING,
+          scheduleStep(createdAtSec, { DurationSeconds: 900, CronExpression: "" }),
+        );
+        assert.equal(yield* durationTimer, (createdAtSec + 900) * 1_000);
+        durationRef = localMs(13, 40, 0);
+        assert.equal(yield* durationTimer, (createdAtSec + 900) * 1_000);
+
+        const zeroDurationCronSession = "35e4f768-192a-4b3c-8648-d3e4f5061728";
+        const zeroDurationCronTimer = yield* timerOf(profileDirectory, zeroDurationCronSession);
+        append(
+          zeroDurationCronSession,
+          SCHEDULE,
+          TIMER_RUNNING,
+          scheduleStep(createdAtSec, {
+            DurationSeconds: 0,
+            CronExpression: "*/20 * * * *",
+            ExactTiming: true,
+          }),
+        );
+        assert.equal(
+          yield* zeroDurationCronTimer,
+          localMs(13, 40, 0),
+          "proto3 DurationSeconds: 0 does not reject CronExpression",
+        );
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+  );
+
+  it.effect(
+    "does not let an abandoned CronExpression from a prior prompt hold an answered prompt once past due",
+    () =>
+      Effect.gen(function* () {
+        const { profileDirectory, append } = yield* timerLog;
+        const localMs = (hour: number, minute: number, second = 0) => {
+          const pad = (value: number) => String(value).padStart(2, "0");
+          return DateTime.toEpochMillis(
+            DateTime.makeZonedUnsafe(`2026-11-30T${pad(hour)}:${pad(minute)}:${pad(second)}`, {
+              timeZone: DateTime.zoneMakeLocal(),
+              adjustForTimeZone: true,
+            }),
+          );
+        };
+        const sessionId = "24d3e657-0819-4a2b-f537-c2d3e4f50617";
+        append(
+          sessionId,
+          SCHEDULE,
+          TIMER_RUNNING,
+          scheduleStep(localMs(13, 21, 0) / 1_000, {
+            CronExpression: "*/20 * * * *",
+            MaxIterations: 24,
+            Prompt: "poll",
+          }),
+        );
+        const { answered } = yield* watchAntigravityPromptLog(profileDirectory, sessionId);
+        append(sessionId, PLANNER_RESPONSE, DONE, reply("All done."));
+        yield* TestClock.setTime(localMs(13, 35, 0));
+        assert.isFalse(yield* answered, "prior cron still due keeps prompt open");
+        yield* TestClock.setTime(localMs(13, 42, 1));
+        assert.isTrue(yield* answered, "abandoned prior cron past due holds nothing");
+
+        // The prompt's own unfired cron stays a stall even past due.
+        const own = yield* watchAntigravityPromptLog(profileDirectory, sessionId);
+        append(
+          sessionId,
+          SCHEDULE,
+          TIMER_RUNNING,
+          scheduleStep(localMs(13, 43, 0) / 1_000, {
+            CronExpression: "*/20 * * * *",
+            ExactTiming: true,
+          }),
+        );
+        append(sessionId, PLANNER_RESPONSE, DONE, reply("I'll check every 20 minutes."));
+        yield* TestClock.setTime(localMs(14, 15, 0));
+        assert.isFalse(yield* own.answered, "prompt's own overdue cron still holds it open");
+      }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
   );
 });

@@ -57,20 +57,69 @@ const decodeSingleAnswer = Schema.decodeUnknownOption(
 const decodeToolCallContent = Schema.decodeUnknownOption(AcpWireSchema.ToolCallContent);
 
 // agy keeps its own `schedule` call in progress until the wake fires, then replies by itself.
-const ANTIGRAVITY_SCHEDULE_TITLES = new Set(["Run schedule", "Running schedule"]);
+const ANTIGRAVITY_SCHEDULE_TITLES = new Set([
+  "Run schedule",
+  "Running schedule",
+  "Run schedule?",
+  "schedule",
+]);
+
+function isAntigravityScheduleTitle(title: string | null | undefined): boolean {
+  return typeof title === "string" && ANTIGRAVITY_SCHEDULE_TITLES.has(title.trim());
+}
+
+/** True when an ACP tool update names Antigravity's native `schedule` tool (not an MCP tool). */
+export function isAntigravityScheduleToolUpdate(
+  update: Extract<
+    EffectAcpSchema.SessionNotification["update"],
+    { readonly sessionUpdate: "tool_call" | "tool_call_update" }
+  >,
+): boolean {
+  if (update.kind !== undefined && update.kind !== null && update.kind !== "other") {
+    return false;
+  }
+  if (Predicate.isObject(update._meta) && update._meta.is_mcp_tool_call === true) {
+    return false;
+  }
+  return isAntigravityScheduleTitle(update.title);
+}
+
+/** True when an ACP tool update names a background daemon command (`IsDaemon: true`). */
+export function isAntigravityDaemonCommandUpdate(
+  update: Extract<
+    EffectAcpSchema.SessionNotification["update"],
+    { readonly sessionUpdate: "tool_call" | "tool_call_update" }
+  >,
+): boolean {
+  if (update.kind !== undefined && update.kind !== null && update.kind !== "execute") {
+    return false;
+  }
+  return Predicate.isObject(update.rawInput) && update.rawInput.IsDaemon === true;
+}
+
+function isAntigravityScheduleToolCall(toolCall: AcpToolCallState): boolean {
+  if (toolCall.kind !== undefined && toolCall.kind !== "other") {
+    return false;
+  }
+  const meta = readToolMeta(toolCall);
+  if (Predicate.isObject(meta) && meta.is_mcp_tool_call === true) {
+    return false;
+  }
+  return isAntigravityScheduleTitle(toolCall.title);
+}
 
 /**
  * The agent goes on running a command or a scheduled wake after its prompt ends, and replies by
  * itself when it finishes. A daemon may never finish.
  */
 export function antigravityToolOutlivesPrompt(toolCall: AcpToolCallState): boolean {
-  if (toolCall.title !== undefined && ANTIGRAVITY_SCHEDULE_TITLES.has(toolCall.title)) return true;
+  if (isAntigravityScheduleToolCall(toolCall)) return true;
   return antigravityCommandOutlivesPrompt(toolCall);
 }
 
 /** A non-daemon command the agent awaits; unlike a schedule, it reports progress while it runs. */
 export function antigravityCommandOutlivesPrompt(toolCall: AcpToolCallState): boolean {
-  if (toolCall.title !== undefined && ANTIGRAVITY_SCHEDULE_TITLES.has(toolCall.title)) return false;
+  if (isAntigravityScheduleToolCall(toolCall)) return false;
   const input = toolCall.data.rawInput;
   return toolCall.kind === "execute" && !(Predicate.isObject(input) && input.IsDaemon === true);
 }
@@ -372,18 +421,21 @@ export function makeAntigravityReadRepair() {
     },
     /**
      * Each `fs/read_text_file` request answers the oldest open read of its path, in order.
-     * Returns the call a served read completes, so T3 can report it without waiting.
+     * Returns the matched call and whether it was served, so T3 can report served reads without
+     * waiting and drop both served and refused reads from foreground-tool tracking.
      */
     attempted: (path: string, served: boolean) => {
       const outcome = served ? "served" : "refused";
       for (const [toolCallId, read] of openReads) {
         if (read.path !== path || read.outcome !== undefined) continue;
         read.outcome = outcome;
-        return served ? { sessionId: read.sessionId, toolCallId } : undefined;
+        return { sessionId: read.sessionId, toolCallId, served };
       }
       earlyOutcomes.push({ path, outcome });
       return undefined;
     },
+    /** True once T3 has already answered (served or refused) this `client_view_file` call. */
+    isSettled: (toolCallId: string) => openReads.get(toolCallId)?.outcome !== undefined,
     repair: (
       notification: EffectAcpSchema.SessionNotification,
     ): EffectAcpSchema.SessionNotification => {

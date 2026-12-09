@@ -454,6 +454,7 @@ const MAX_UNFINISHED_ROWS = 16;
 const unfinishedSteps = (
   database: NodeSqlite.DatabaseSync,
   where: string,
+  referenceTimeMs: number | undefined,
   ...params: ReadonlyArray<number>
 ) =>
   database
@@ -468,7 +469,7 @@ const unfinishedSteps = (
       index: Number(row.idx),
       deadline:
         row.format === 0 && row.payload instanceof Uint8Array
-          ? antigravityTimerDeadline(row.payload)
+          ? antigravityTimerDeadline(row.payload, referenceTimeMs)
           : undefined,
     }));
 
@@ -477,10 +478,11 @@ const endsOnFinishedAnswer =
     // A reply that says it is waiting looks finished too. Background commands stay unfinished
     // in the log and subagents report back into the open prompt, so either keeps it running.
     // So does the prompt's own timer, even past due: one that never fired is a stall. A timer
-    // an earlier, cancelled prompt left unfinished holds nothing once it is due.
+    // or cron an earlier, cancelled prompt left unfinished holds nothing once due from its creation.
     const unfinished = unfinishedSteps(
       database,
       "OR (idx > ? AND step_type = ?)",
+      undefined,
       startIndex,
       INVOKE_SUBAGENT_STEP_TYPE,
     );
@@ -506,20 +508,27 @@ const endsOnFinishedAnswer =
     );
   };
 
-const latestTimerDeadline = (startIndex: number) => (database: NodeSqlite.DatabaseSync) => {
-  const deadlines = unfinishedSteps(database, "AND idx > ?", startIndex).flatMap(({ deadline }) =>
-    deadline === undefined ? [] : [deadline],
-  );
-  return deadlines.length === 0 ? undefined : Math.max(...deadlines);
-};
+const latestTimerDeadline =
+  (referenceTimeMs: number | undefined) =>
+  (startIndex: number) =>
+  (database: NodeSqlite.DatabaseSync) => {
+    const deadlines = unfinishedSteps(database, "AND idx > ?", referenceTimeMs, startIndex).flatMap(
+      ({ deadline }) => (deadline === undefined ? [] : [deadline]),
+    );
+    return deadlines.length === 0 ? undefined : Math.max(...deadlines);
+  };
 
 /**
  * Reads a prompt's own steps: `answered` when they end on a finished reply with nothing left
  * running, which Antigravity can hold `session/prompt` open past; `pendingTimer` as the epoch ms
- * its latest unfinished native `schedule` timer is due, silent on ACP until then.
+ * its latest unfinished native `schedule` timer or cron is due, silent on ACP until then.
  */
 export const watchAntigravityPromptLog = Effect.fn("AntigravityTurnOutcome.watchPromptLog")(
-  function* (profileDirectory: string, sessionId: string) {
+  function* (
+    profileDirectory: string,
+    sessionId: string,
+    options?: { readonly referenceTime?: () => number | undefined },
+  ) {
     const log = yield* openSessionLog(profileDirectory, sessionId);
     if (log === undefined) return { answered: Effect.succeed(false), pendingTimer: undefined };
     return {
@@ -527,7 +536,9 @@ export const watchAntigravityPromptLog = Effect.fn("AntigravityTurnOutcome.watch
         Effect.flatMap((now) => readPromptSteps(log, endsOnFinishedAnswer(now))),
         Effect.map((answered) => answered === true),
       ),
-      pendingTimer: readPromptSteps(log, latestTimerDeadline),
+      pendingTimer: Effect.suspend(() =>
+        readPromptSteps(log, latestTimerDeadline(options?.referenceTime?.())),
+      ),
     };
   },
 );

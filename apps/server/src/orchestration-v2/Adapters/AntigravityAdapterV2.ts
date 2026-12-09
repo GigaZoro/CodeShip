@@ -59,6 +59,8 @@ import {
   classifyAntigravitySubagentToolCall,
   extractAntigravityElicitationForm,
   extractAntigravityUserInputQuestion,
+  isAntigravityDaemonCommandUpdate,
+  isAntigravityScheduleToolUpdate,
   makeAntigravityReadRepair,
   makeAntigravityUpdateStepsPlans,
   makeAntigravityUserInputResponse,
@@ -335,8 +337,43 @@ export function makeAntigravityAcpAdapterFlavor(
       let projectUpdate: Parameters<typeof runtime.handleSessionUpdate>[0] | undefined;
       let progressEpoch = 0;
       let attemptMadeProgress = false;
+      let lastProgressAtMs: number | undefined;
       let pendingUserInputCount = 0;
       let userCancelled = false;
+      const activeForegroundTools = new Set<string>();
+      // Kept across prompts on this runtime: daemons and schedules outlive a single prompt, so a
+      // later untitled `in_progress` update on another turn must still recognize them.
+      const nonBlockingToolCallIds = new Set<string>();
+      const trackForegroundToolUpdate = (
+        notification: EffectAcpSchema.SessionNotification | undefined,
+      ) => {
+        if (notification === undefined) return;
+        const update = notification.update;
+        if (update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update") {
+          return;
+        }
+        const { toolCallId, status } = update;
+        if (isAntigravityScheduleToolUpdate(update) || isAntigravityDaemonCommandUpdate(update)) {
+          nonBlockingToolCallIds.add(toolCallId);
+          activeForegroundTools.delete(toolCallId);
+        }
+        if (status === "completed" || status === "failed") {
+          activeForegroundTools.delete(toolCallId);
+          nonBlockingToolCallIds.delete(toolCallId);
+          return;
+        }
+        if (nonBlockingToolCallIds.has(toolCallId) || reads.isSettled(toolCallId)) {
+          activeForegroundTools.delete(toolCallId);
+          return;
+        }
+        if (
+          status === "pending" ||
+          status === "in_progress" ||
+          (update.sessionUpdate === "tool_call" && status == null)
+        ) {
+          activeForegroundTools.add(toolCallId);
+        }
+      };
       let progressChanged = yield* Deferred.make<void>();
       const signalProgress = Effect.fn("AntigravityAdapterV2.signalProgress")(function* (
         countsAsAttemptProgress: boolean,
@@ -344,6 +381,7 @@ export function makeAntigravityAcpAdapterFlavor(
         progressEpoch += 1;
         if (countsAsAttemptProgress) {
           attemptMadeProgress = true;
+          lastProgressAtMs = yield* Clock.currentTimeMillis;
         }
         const previous = progressChanged;
         progressChanged = yield* Deferred.make<void>();
@@ -365,13 +403,14 @@ export function makeAntigravityAcpAdapterFlavor(
           Deferred.await(gate).pipe(Effect.as(false)),
           sleepAwake(duration).pipe(Effect.as(true)),
         );
-      // A pending native timer keeps the prompt silent until it fires, then one idle timeout.
+      // Active foreground tools and approvals pause the stall watchdog; a native `schedule` timer
+      // or cron is governed strictly by its bounded deadline plus one idle timeout.
       const waitForIdleStall = Effect.fn("AntigravityAdapterV2.waitForIdleStall")(function* (
         pendingTimer: Effect.Effect<number | undefined> | undefined,
       ) {
         while (true) {
           const gate = progressChanged;
-          if (pendingUserInputCount > 0) {
+          if (pendingUserInputCount > 0 || activeForegroundTools.size > 0) {
             yield* Deferred.await(gate);
             continue;
           }
@@ -387,7 +426,12 @@ export function makeAntigravityAcpAdapterFlavor(
             });
             silent = yield* silentFor(gate, Duration.millis(remainingMs));
           }
-          if (silent && progressEpoch === epoch && pendingUserInputCount === 0) {
+          if (
+            silent &&
+            progressEpoch === epoch &&
+            pendingUserInputCount === 0 &&
+            activeForegroundTools.size === 0
+          ) {
             return;
           }
         }
@@ -421,7 +465,11 @@ export function makeAntigravityAcpAdapterFlavor(
             signalProgress(true).pipe(
               Effect.andThen(handler(request, context)),
               Effect.onExit((exit) => {
-                const served = reads.attempted(request.path, Exit.isSuccess(exit));
+                const attempted = reads.attempted(request.path, Exit.isSuccess(exit));
+                if (attempted !== undefined) {
+                  activeForegroundTools.delete(attempted.toolCallId);
+                }
+                const served = attempted?.served === true ? attempted : undefined;
                 const repair =
                   retiredAfterAnswer || served === undefined || projectUpdate === undefined
                     ? Effect.void
@@ -454,7 +502,9 @@ export function makeAntigravityAcpAdapterFlavor(
           let priorAttemptMadeProgress = false;
           for (let attempt = 0; attempt <= ANTIGRAVITY_PROMPT_STALL_MAX_RETRIES; attempt += 1) {
             reads.reset();
+            activeForegroundTools.clear();
             attemptMadeProgress = false;
+            lastProgressAtMs = undefined;
             progressChanged = yield* Deferred.make<void>();
             const attemptPayload =
               attempt === 0 || !priorAttemptMadeProgress
@@ -466,7 +516,9 @@ export function makeAntigravityAcpAdapterFlavor(
             const promptLog =
               profileDirectory === undefined || activeSessionId === undefined
                 ? undefined
-                : yield* watchAntigravityPromptLog(profileDirectory, activeSessionId);
+                : yield* watchAntigravityPromptLog(profileDirectory, activeSessionId, {
+                    referenceTime: () => lastProgressAtMs,
+                  });
             const promptFiber = yield* runtime
               .prompt(attemptPayload, attempt === 0 ? promptOptions : undefined)
               .pipe(Effect.forkIn(scope));
@@ -516,6 +568,7 @@ export function makeAntigravityAcpAdapterFlavor(
               const stillSilent =
                 progressEpoch === stallEpoch &&
                 pendingUserInputCount === 0 &&
+                activeForegroundTools.size === 0 &&
                 promptFiber.pollUnsafe() === undefined;
               if (stillSilent) break;
             }
@@ -587,6 +640,7 @@ export function makeAntigravityAcpAdapterFlavor(
           return runtime.handleSessionUpdate((notification) => {
             if (retiredAfterAnswer) return Effect.void;
             const update = plans(reads.repair(notification));
+            trackForegroundToolUpdate(update);
             return signalProgress(true).pipe(
               Effect.andThen(
                 update === undefined ? Effect.void : updates.withPermit(handler(update)),

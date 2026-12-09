@@ -4441,7 +4441,7 @@ describe("AntigravityAdapterV2 stalled model requests", () => {
   const STEP_RUNNING = 6;
   const protoVarintField = (field: number, value: number) =>
     Buffer.concat([protoVarint(field * 8), protoVarint(value)]);
-  const scheduleStep = (createdAtMs: number, durationSeconds: number) =>
+  const scheduleStep = (createdAtMs: number, args: number | Record<string, unknown>) =>
     protoField(
       5,
       Buffer.concat([
@@ -4460,7 +4460,11 @@ describe("AntigravityAdapterV2 stalled model requests", () => {
             protoField(
               3,
               Buffer.from(
-                JSON.stringify({ DurationSeconds: durationSeconds, Prompt: "check the build" }),
+                JSON.stringify(
+                  typeof args === "number"
+                    ? { DurationSeconds: args, Prompt: "check the build" }
+                    : args,
+                ),
               ),
             ),
           ]),
@@ -4723,6 +4727,756 @@ describe("AntigravityAdapterV2 stalled model requests", () => {
       // retried, and the retry, told to continue, finishes the turn.
       Effect.map((counts) => assert.deepEqual(counts, { promptCalls: 2, cancelCalls: 1 })),
     ),
+  );
+
+  const localNov30Ms = (hour: number, minute: number, second = 0) => {
+    const pad = (value: number) => String(value).padStart(2, "0");
+    return DateTime.toEpochMillis(
+      DateTime.makeZonedUnsafe(`2026-11-30T${pad(hour)}:${pad(minute)}:${pad(second)}`, {
+        timeZone: DateTime.zoneMakeLocal(),
+        adjustForTimeZone: true,
+      }),
+    );
+  };
+
+  const runCronOrToolStallScenario = (
+    id: string,
+    options: {
+      readonly startTimeMs: number;
+      readonly useProfile?: boolean;
+      readonly runAttempt: (context: {
+        readonly sendUpdate: (
+          update: EffectAcpSchema.SessionNotification["update"],
+        ) => Effect.Effect<void, EffectAcpErrors.AcpError>;
+        readonly sendText: (text: string) => Effect.Effect<void, EffectAcpErrors.AcpError>;
+        readonly logStep: (type: number, status: number, payload: Uint8Array) => void;
+        readonly cancelled: Deferred.Deferred<void>;
+        readonly ready: Deferred.Deferred<void>;
+      }) => Effect.Effect<EffectAcpSchema.PromptResponse, EffectAcpErrors.AcpError>;
+    },
+    drive: (context: {
+      readonly milestone: () => Deferred.Deferred<void>;
+      readonly resetMilestone: () => void;
+      readonly cancelled: Deferred.Deferred<void>;
+      readonly counts: () => { readonly promptCalls: number; readonly cancelCalls: number };
+      readonly waits: ReadonlyArray<unknown>;
+    }) => Effect.Effect<void>,
+  ) => {
+    let currentMilestone = Deferred.makeUnsafe<void>();
+    const waits: Array<unknown> = [];
+    const logger = Logger.make(({ message }) => {
+      const [name, fields] = Array.isArray(message) ? message : [message];
+      if (name !== WAITING_ON_TIMER_LOG) return;
+      waits.push((fields as { readonly remainingMs?: unknown } | undefined)?.remainingMs);
+      Deferred.doneUnsafe(currentMilestone, Effect.void);
+    });
+    return Effect.gen(function* () {
+      yield* TestClock.setTime(options.startTimeMs);
+      const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const crypto = yield* SecureRandom.SecureRandom;
+      const mockAgentPath = yield* path.fromFileUrl(
+        new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
+      );
+      const workspace = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: `t3-antigravity-cron-${id}-`,
+      });
+      const profileDirectory = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: `t3-antigravity-cron-profile-${id}-`,
+      });
+      const conversations = path.join(profileDirectory, "antigravity-acp", "conversations");
+      yield* fileSystem.makeDirectory(conversations, { recursive: true });
+      const logStep = (type: number, status: number, payload: Uint8Array) => {
+        const database = new NodeSqlite.DatabaseSync(
+          path.join(conversations, `${MOCK_SESSION_ID}.db`),
+        );
+        try {
+          database.exec(
+            "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, step_payload BLOB)",
+          );
+          database
+            .prepare(
+              "INSERT INTO steps (step_type, status, step_format, step_payload) VALUES (?, ?, 0, ?)",
+            )
+            .run(type, status, payload);
+        } finally {
+          database.close();
+        }
+      };
+      type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
+      let sessionUpdate: Parameters<RuntimeService["handleSessionUpdate"]>[0] | undefined;
+      let promptCalls = 0;
+      let cancelCalls = 0;
+      const ready = yield* Deferred.make<void>();
+      const cancelled = yield* Deferred.make<void>();
+      const instanceId = ProviderInstanceId.make(`antigravity-cron-${id}`);
+      const threadId = ThreadId.make(`thread-antigravity-cron-${id}`);
+      const sendUpdate = (update: EffectAcpSchema.SessionNotification["update"]) =>
+        sessionUpdate!(normalizeAntigravitySessionUpdate({ sessionId: MOCK_SESSION_ID, update }));
+      const sendText = (text: string) =>
+        sendUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
+
+      const adapter = yield* makeAntigravityAdapterV2({
+        instanceId,
+        selfInvocation: yield* resolveSelfInvocation(),
+        promptIdleTimeout: ANTIGRAVITY_PROMPT_STALL_TIMEOUT,
+        ...(options.useProfile === false ? {} : { profileDirectory }),
+        makeRuntime: (input) =>
+          makeAntigravityAcpRuntime({
+            ...input,
+            childProcessSpawner,
+            spawn: {
+              command: process.execPath,
+              args: [mockAgentPath],
+              cwd: input.cwd,
+              env: { T3_ACP_ANTIGRAVITY: "1" },
+            },
+          }).pipe(
+            Effect.provideService(SecureRandom.SecureRandom, crypto),
+            Effect.map((runtime): RuntimeService => ({
+              ...runtime,
+              handleSessionUpdate: (handler) =>
+                Effect.sync(() => {
+                  sessionUpdate = handler;
+                }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
+              cancel: Effect.sync(() => {
+                cancelCalls += 1;
+                Deferred.doneUnsafe(cancelled, Effect.void);
+                Deferred.doneUnsafe(currentMilestone, Effect.void);
+              }),
+              prompt: () =>
+                Effect.gen(function* () {
+                  promptCalls += 1;
+                  if (promptCalls > 1) {
+                    yield* sendText("retried");
+                    return { stopReason: "end_turn" as const };
+                  }
+                  return yield* options.runAttempt({
+                    sendUpdate,
+                    sendText,
+                    logStep,
+                    cancelled,
+                    ready,
+                  });
+                }),
+            })),
+          ),
+        withProcess: (_stop, task) => task,
+        defaultModel: Effect.undefined,
+      });
+
+      const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        cwd: workspace,
+      });
+      const modelSelection = { instanceId, model: "gemini-test-low" } as const;
+      const session = yield* adapter.openSession({
+        threadId,
+        providerSessionId: ProviderSessionId.make(`provider-session-cron-${id}`),
+        modelSelection,
+        runtimePolicy,
+      });
+      const providerThread = yield* session.ensureThread({
+        threadId,
+        modelSelection,
+        runtimePolicy,
+      });
+      const now = yield* DateTime.now;
+      yield* session.startTurn({
+        appThread: {
+          createdBy: "user",
+          creationSource: "web",
+          id: threadId,
+          projectId: ProjectId.make(`project-cron-${id}`),
+          title: "Antigravity cron and tool stall test",
+          providerInstanceId: instanceId,
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: workspace,
+          activeProviderThreadId: providerThread.id,
+          lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+          forkedFrom: null,
+          createdAt: now,
+          updatedAt: now,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          lastVisitedAt: null,
+          deletedAt: null,
+        },
+        threadId,
+        runId: RunId.make(`run-cron-${id}`),
+        runOrdinal: 1,
+        providerTurnOrdinal: 1,
+        attemptId: RunAttemptId.make(`attempt-cron-${id}`),
+        rootNodeId: NodeId.make(`node-cron-${id}`),
+        providerThread,
+        message: {
+          createdBy: "user",
+          creationSource: "web",
+          messageId: MessageId.make(`message-cron-${id}`),
+          text: "monitor delivery",
+          attachments: [],
+        },
+        modelSelection,
+        runtimePolicy,
+      });
+      const eventsFiber = yield* session.events.pipe(
+        Stream.takeUntil((event) => event.type === "turn.terminal"),
+        Stream.runCollect,
+        Effect.forkScoped,
+      );
+      yield* Deferred.await(ready);
+      yield* drive({
+        milestone: () => currentMilestone,
+        resetMilestone: () => {
+          currentMilestone = Deferred.makeUnsafe<void>();
+        },
+        cancelled,
+        counts: () => ({ promptCalls, cancelCalls }),
+        waits,
+      });
+      const events = Array.from(yield* Fiber.join(eventsFiber));
+      const terminal = events.findLast((event) => event.type === "turn.terminal");
+      assert.isDefined(terminal);
+      if (terminal?.type === "turn.terminal") {
+        assert.equal(terminal.status, "completed");
+        assert.isNull(terminal.failure);
+      }
+      return { promptCalls, cancelCalls, waits };
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(layerSession, Logger.layer([logger], { mergeWithExisting: false })),
+      ),
+      Effect.scoped,
+    );
+  };
+
+  it.effect(
+    "waits past 10 minutes across recurring CronExpression ticks without firing model_request_stalled",
+    () =>
+      Effect.gen(function* () {
+        const tick1 = yield* Deferred.make<void>();
+        const tick1Ack = yield* Deferred.make<void>();
+        const tick2 = yield* Deferred.make<void>();
+        const startMs = localNov30Ms(13, 21, 0);
+        const cronArgs = {
+          CronExpression: "*/20 * * * *",
+          MaxIterations: 24,
+          Prompt: "check workers",
+        };
+        const result = yield* runCronOrToolStallScenario(
+          "recurring",
+          {
+            startTimeMs: startMs,
+            runAttempt: ({ sendUpdate, sendText, logStep, cancelled, ready }) =>
+              Effect.gen(function* () {
+                yield* sendUpdate({
+                  sessionUpdate: "tool_call",
+                  toolCallId: "call_cron_1",
+                  kind: "other",
+                  title: "Run schedule",
+                  status: "in_progress",
+                  rawInput: cronArgs,
+                });
+                // Untitled follow-up update must still be recognized as schedule, not unbounded.
+                yield* sendUpdate({
+                  sessionUpdate: "tool_call_update",
+                  toolCallId: "call_cron_1",
+                  status: "in_progress",
+                });
+                yield* sendText("Armed */20 cron; waiting.");
+                const now = yield* Clock.currentTimeMillis;
+                logStep(SCHEDULE_STEP, STEP_RUNNING, scheduleStep(now, cronArgs));
+                logStep(
+                  PLANNER_RESPONSE_STEP,
+                  STEP_DONE,
+                  plannerStep("Monitoring every 20 minutes."),
+                );
+                yield* Deferred.succeed(ready, undefined);
+                const first = yield* Effect.raceFirst(
+                  Deferred.await(tick1).pipe(Effect.as("tick" as const)),
+                  Deferred.await(cancelled).pipe(Effect.as("cancelled" as const)),
+                );
+                if (first === "cancelled") return { stopReason: "cancelled" as const };
+                yield* sendText("Tick 1: workers still running.");
+                yield* Deferred.succeed(tick1Ack, undefined);
+                const second = yield* Effect.raceFirst(
+                  Deferred.await(tick2).pipe(Effect.as("tick" as const)),
+                  Deferred.await(cancelled).pipe(Effect.as("cancelled" as const)),
+                );
+                if (second === "cancelled") return { stopReason: "cancelled" as const };
+                yield* sendUpdate({
+                  sessionUpdate: "tool_call_update",
+                  toolCallId: "call_cron_1",
+                  status: "completed",
+                });
+                yield* sendText("Tick 2: all done.");
+                return { stopReason: "end_turn" as const };
+              }),
+          },
+          ({ milestone, resetMilestone, counts, waits }) =>
+            Effect.gen(function* () {
+              // At 13:31 (10m silence), deadline is 13:42 (13:40 + 2m jitter) -> remaining 21m.
+              yield* TestClock.adjust("10 minutes");
+              yield* Deferred.await(milestone());
+              assert.equal(counts().cancelCalls, 0);
+              assert.deepEqual(waits, [21 * 60_000]);
+
+              // Tick 1 fires at 13:40 and emits progress, advancing the recurring anchor.
+              resetMilestone();
+              yield* TestClock.adjust("9 minutes");
+              yield* Deferred.succeed(tick1, undefined);
+              yield* Deferred.await(tick1Ack);
+
+              // At 13:50 (10m after tick 1), next deadline is 14:02 (14:00 + 2m) -> remaining 22m.
+              yield* TestClock.adjust("10 minutes");
+              yield* Deferred.await(milestone());
+              assert.equal(counts().cancelCalls, 0);
+              assert.deepEqual(waits, [21 * 60_000, 22 * 60_000]);
+
+              // Tick 2 fires at 14:00 and finishes the turn.
+              yield* TestClock.adjust("10 minutes");
+              yield* Deferred.succeed(tick2, undefined);
+            }),
+        );
+        assert.deepEqual(
+          { promptCalls: result.promptCalls, cancelCalls: result.cancelCalls },
+          { promptCalls: 1, cancelCalls: 0 },
+        );
+      }),
+  );
+
+  it.effect(
+    "still stalls when a CronExpression fails to fire past its deadline plus idle limit even with Run schedule in_progress",
+    () =>
+      Effect.gen(function* () {
+        const startMs = localNov30Ms(13, 21, 0);
+        const cronArgs = {
+          CronExpression: "*/20 * * * *",
+          MaxIterations: 24,
+          Prompt: "check workers",
+        };
+        const result = yield* runCronOrToolStallScenario(
+          "unfired",
+          {
+            startTimeMs: startMs,
+            runAttempt: ({ sendUpdate, sendText, logStep, cancelled, ready }) =>
+              Effect.gen(function* () {
+                yield* sendUpdate({
+                  sessionUpdate: "tool_call",
+                  toolCallId: "call_cron_unfired",
+                  kind: "other",
+                  title: "Run schedule",
+                  status: "in_progress",
+                  rawInput: cronArgs,
+                });
+                yield* sendUpdate({
+                  sessionUpdate: "tool_call_update",
+                  toolCallId: "call_cron_unfired",
+                  status: "in_progress",
+                });
+                yield* sendText("Armed */20 cron; waiting.");
+                const now = yield* Clock.currentTimeMillis;
+                logStep(SCHEDULE_STEP, STEP_RUNNING, scheduleStep(now, cronArgs));
+                logStep(
+                  PLANNER_RESPONSE_STEP,
+                  STEP_DONE,
+                  plannerStep("Monitoring every 20 minutes."),
+                );
+                yield* Deferred.succeed(ready, undefined);
+                yield* Deferred.await(cancelled);
+                yield* sendUpdate({
+                  sessionUpdate: "tool_call_update",
+                  toolCallId: "call_cron_unfired",
+                  status: "failed",
+                });
+                return { stopReason: "cancelled" as const };
+              }),
+          },
+          ({ milestone, cancelled, counts, waits }) =>
+            Effect.gen(function* () {
+              // At 13:31 (10m silence), deadline is 13:42 -> waits 21m (until 13:52).
+              yield* TestClock.adjust("10 minutes");
+              yield* Deferred.await(milestone());
+              assert.equal(counts().cancelCalls, 0);
+              assert.deepEqual(waits, [21 * 60_000]);
+              yield* TestClock.adjust("20 minutes");
+              assert.equal(counts().cancelCalls, 0);
+              yield* TestClock.adjust("1 minute");
+              yield* Deferred.await(cancelled);
+            }),
+        );
+        assert.deepEqual(
+          { promptCalls: result.promptCalls, cancelCalls: result.cancelCalls },
+          { promptCalls: 2, cancelCalls: 1 },
+        );
+      }),
+  );
+
+  it.effect(
+    "pauses the idle stall watchdog while a non-schedule foreground tool call is active, and resumes stalling once it completes",
+    () =>
+      Effect.gen(function* () {
+        const startMs = localNov30Ms(13, 0, 0);
+        const finishTool = yield* Deferred.make<void>();
+        const toolFinished = yield* Deferred.make<void>();
+        const completedRun = yield* runCronOrToolStallScenario(
+          "long-tool-ok",
+          {
+            startTimeMs: startMs,
+            useProfile: false,
+            runAttempt: ({ sendUpdate, sendText, cancelled, ready }) =>
+              Effect.gen(function* () {
+                yield* sendUpdate({
+                  sessionUpdate: "tool_call",
+                  toolCallId: "call_thread_wait",
+                  kind: "other",
+                  title: "Run mcp_t3-code_t3_thread_wait",
+                  status: "in_progress",
+                  rawInput: { threadId: "child-1" },
+                });
+                yield* Deferred.succeed(ready, undefined);
+                const woke = yield* Effect.raceFirst(
+                  Deferred.await(finishTool).pipe(Effect.as("done" as const)),
+                  Deferred.await(cancelled).pipe(Effect.as("cancelled" as const)),
+                );
+                if (woke === "cancelled") return { stopReason: "cancelled" as const };
+                yield* sendUpdate({
+                  sessionUpdate: "tool_call_update",
+                  toolCallId: "call_thread_wait",
+                  status: "completed",
+                });
+                yield* sendText("Child thread completed.");
+                return { stopReason: "end_turn" as const };
+              }),
+          },
+          ({ counts }) =>
+            Effect.gen(function* () {
+              // 15 minutes of ACP silence while t3_thread_wait runs must not stall.
+              yield* TestClock.adjust("15 minutes");
+              assert.equal(counts().cancelCalls, 0);
+              yield* Deferred.succeed(finishTool, undefined);
+            }),
+        );
+        assert.deepEqual(
+          { promptCalls: completedRun.promptCalls, cancelCalls: completedRun.cancelCalls },
+          { promptCalls: 1, cancelCalls: 0 },
+        );
+
+        // Once the foreground tool completes, silence for 10 minutes must stall again.
+        const releaseTool = yield* Deferred.make<void>();
+        const stalledAfterTool = yield* runCronOrToolStallScenario(
+          "long-tool-then-stall",
+          {
+            startTimeMs: startMs,
+            useProfile: false,
+            runAttempt: ({ sendUpdate, cancelled, ready }) =>
+              Effect.gen(function* () {
+                yield* sendUpdate({
+                  sessionUpdate: "tool_call",
+                  toolCallId: "call_long_cmd",
+                  kind: "execute",
+                  title: "vp test run",
+                  status: "in_progress",
+                  rawInput: { CommandLine: "vp test run" },
+                });
+                yield* Deferred.succeed(ready, undefined);
+                const woke = yield* Effect.raceFirst(
+                  Deferred.await(releaseTool).pipe(Effect.as("release" as const)),
+                  Deferred.await(cancelled).pipe(Effect.as("cancelled" as const)),
+                );
+                if (woke === "cancelled") return { stopReason: "cancelled" as const };
+                yield* sendUpdate({
+                  sessionUpdate: "tool_call_update",
+                  toolCallId: "call_long_cmd",
+                  status: "completed",
+                });
+                yield* Deferred.succeed(toolFinished, undefined);
+                yield* Deferred.await(cancelled);
+                return { stopReason: "cancelled" as const };
+              }),
+          },
+          ({ cancelled, counts }) =>
+            Effect.gen(function* () {
+              yield* TestClock.adjust("14 minutes");
+              assert.equal(counts().cancelCalls, 0);
+              yield* Deferred.succeed(releaseTool, undefined);
+              yield* Deferred.await(toolFinished);
+              yield* TestClock.adjust("9 minutes");
+              assert.equal(counts().cancelCalls, 0);
+              yield* TestClock.adjust("1 minute");
+              yield* Deferred.await(cancelled);
+            }),
+        );
+        assert.deepEqual(
+          { promptCalls: stalledAfterTool.promptCalls, cancelCalls: stalledAfterTool.cancelCalls },
+          { promptCalls: 2, cancelCalls: 1 },
+        );
+      }),
+  );
+
+  it.effect(
+    "control: still aborts a genuinely stalled model request at 10 minutes with no timer or active foreground tool",
+    () =>
+      Effect.gen(function* () {
+        const startMs = localNov30Ms(13, 0, 0);
+        const result = yield* runCronOrToolStallScenario(
+          "control-stall",
+          {
+            startTimeMs: startMs,
+            useProfile: false,
+            runAttempt: ({ sendUpdate, sendText, cancelled, ready }) =>
+              Effect.gen(function* () {
+                // A daemon command does not block the prompt and must not disable stall detection.
+                yield* sendUpdate({
+                  sessionUpdate: "tool_call",
+                  toolCallId: "call_daemon",
+                  kind: "execute",
+                  title: "vp run dev",
+                  status: "in_progress",
+                  rawInput: { CommandLine: "vp run dev", IsDaemon: true },
+                });
+                yield* sendText("Dev server started; thinking...");
+                yield* Deferred.succeed(ready, undefined);
+                yield* Deferred.await(cancelled);
+                return { stopReason: "cancelled" as const };
+              }),
+          },
+          ({ cancelled, counts }) =>
+            Effect.gen(function* () {
+              yield* TestClock.adjust("9 minutes");
+              assert.equal(counts().cancelCalls, 0);
+              yield* TestClock.adjust("1 minute");
+              yield* Deferred.await(cancelled);
+            }),
+        );
+        assert.deepEqual(
+          { promptCalls: result.promptCalls, cancelCalls: result.cancelCalls },
+          { promptCalls: 2, cancelCalls: 1 },
+        );
+      }),
+  );
+
+  it.effect(
+    "does not let an untitled daemon update from an earlier turn or a refused client_view_file disable stall detection",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(localNov30Ms(13, 0, 0));
+        const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const crypto = yield* SecureRandom.SecureRandom;
+        const mockAgentPath = yield* path.fromFileUrl(
+          new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
+        );
+        const workspace = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-antigravity-nonblocking-persist-",
+        });
+        type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
+        let sessionUpdate: Parameters<RuntimeService["handleSessionUpdate"]>[0] | undefined;
+        let readTextFile: Parameters<RuntimeService["handleReadTextFile"]>[0] | undefined;
+        let promptCalls = 0;
+        let cancelCalls = 0;
+        const turn2Ready = yield* Deferred.make<void>();
+        const turn2Cancelled = yield* Deferred.make<void>();
+        const instanceId = ProviderInstanceId.make("antigravity-nonblocking-persist");
+        const threadId = ThreadId.make("thread-antigravity-nonblocking-persist");
+        const sendUpdate = (update: EffectAcpSchema.SessionNotification["update"]) =>
+          sessionUpdate!(normalizeAntigravitySessionUpdate({ sessionId: MOCK_SESSION_ID, update }));
+
+        const adapter = yield* makeAntigravityAdapterV2({
+          instanceId,
+          selfInvocation: yield* resolveSelfInvocation(),
+          promptIdleTimeout: ANTIGRAVITY_PROMPT_STALL_TIMEOUT,
+          makeRuntime: (input) =>
+            makeAntigravityAcpRuntime({
+              ...input,
+              childProcessSpawner,
+              spawn: {
+                command: process.execPath,
+                args: [mockAgentPath],
+                cwd: input.cwd,
+                env: { T3_ACP_ANTIGRAVITY: "1" },
+              },
+            }).pipe(
+              Effect.provideService(SecureRandom.SecureRandom, crypto),
+              Effect.map((runtime): RuntimeService => ({
+                ...runtime,
+                handleSessionUpdate: (handler) =>
+                  Effect.sync(() => {
+                    sessionUpdate = handler;
+                  }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
+                handleReadTextFile: (handler) =>
+                  Effect.sync(() => {
+                    readTextFile = handler;
+                  }).pipe(Effect.andThen(runtime.handleReadTextFile(handler))),
+                cancel: Effect.sync(() => {
+                  cancelCalls += 1;
+                  Deferred.doneUnsafe(turn2Cancelled, Effect.void);
+                }),
+                prompt: () =>
+                  Effect.gen(function* () {
+                    promptCalls += 1;
+                    if (promptCalls === 1) {
+                      // Turn 1 starts a daemon command that stays open across turns.
+                      yield* sendUpdate({
+                        sessionUpdate: "tool_call",
+                        toolCallId: "call_daemon_persist",
+                        kind: "execute",
+                        title: "vp run dev",
+                        status: "in_progress",
+                        rawInput: { CommandLine: "vp run dev", IsDaemon: true },
+                      });
+                      yield* sendUpdate({
+                        sessionUpdate: "agent_message_chunk",
+                        content: { type: "text", text: "Daemon running." },
+                      });
+                      return { stopReason: "end_turn" as const };
+                    }
+                    if (promptCalls === 2) {
+                      // Turn 2 receives an untitled update for Turn 1's daemon plus both normal-order
+                      // and early-order refused client_view_file reads, then stalls silently.
+                      yield* sendUpdate({
+                        sessionUpdate: "tool_call_update",
+                        toolCallId: "call_daemon_persist",
+                        status: "in_progress",
+                      });
+                      const missingNormal = path.join(workspace, "missing-normal.txt");
+                      const missingEarly = path.join(workspace, "missing-early.txt");
+                      yield* sendUpdate({
+                        sessionUpdate: "tool_call",
+                        toolCallId: "call_read_refused_normal",
+                        kind: "read",
+                        title: "Running client_view_file",
+                        status: "in_progress",
+                        locations: [{ path: missingNormal }],
+                      });
+                      yield* readTextFile!(
+                        { sessionId: MOCK_SESSION_ID, path: missingNormal },
+                        { requestId: "req-normal", method: "fs/read_text_file" },
+                      ).pipe(Effect.exit);
+                      yield* readTextFile!(
+                        { sessionId: MOCK_SESSION_ID, path: missingEarly },
+                        { requestId: "req-early", method: "fs/read_text_file" },
+                      ).pipe(Effect.exit);
+                      yield* sendUpdate({
+                        sessionUpdate: "tool_call",
+                        toolCallId: "call_read_refused_early",
+                        kind: "read",
+                        title: "Running client_view_file",
+                        status: "in_progress",
+                        locations: [{ path: missingEarly }],
+                      });
+                      yield* Deferred.succeed(turn2Ready, undefined);
+                      yield* Deferred.await(turn2Cancelled);
+                      return { stopReason: "cancelled" as const };
+                    }
+                    yield* sendUpdate({
+                      sessionUpdate: "agent_message_chunk",
+                      content: { type: "text", text: "Recovered after stall." },
+                    });
+                    return { stopReason: "end_turn" as const };
+                  }),
+              })),
+            ),
+          withProcess: (_stop, task) => task,
+          defaultModel: Effect.undefined,
+        });
+
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: workspace,
+        });
+        const modelSelection = { instanceId, model: "gemini-test-low" } as const;
+        const session = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("provider-session-nonblocking-persist"),
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = yield* session.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const now = yield* DateTime.now;
+        const startTurn = (ordinal: number, text: string) =>
+          session.startTurn({
+            appThread: {
+              createdBy: "user",
+              creationSource: "web",
+              id: threadId,
+              projectId: ProjectId.make("project-nonblocking-persist"),
+              title: "Nonblocking persistence test",
+              providerInstanceId: instanceId,
+              modelSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: workspace,
+              activeProviderThreadId: providerThread.id,
+              lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+              forkedFrom: null,
+              createdAt: now,
+              updatedAt: now,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+            threadId,
+            runId: RunId.make(`run-nonblocking-persist-${ordinal}`),
+            runOrdinal: ordinal,
+            providerTurnOrdinal: ordinal,
+            attemptId: RunAttemptId.make(`attempt-nonblocking-persist-${ordinal}`),
+            rootNodeId: NodeId.make(`node-nonblocking-persist-${ordinal}`),
+            providerThread,
+            message: {
+              createdBy: "user",
+              creationSource: "web",
+              messageId: MessageId.make(`message-nonblocking-persist-${ordinal}`),
+              text,
+              attachments: [],
+            },
+            modelSelection,
+            runtimePolicy,
+          });
+
+        const turn1Events = yield* session.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runCollect,
+          Effect.forkScoped,
+        );
+        yield* startTurn(1, "start dev server");
+        yield* Fiber.join(turn1Events);
+
+        const turn2Events = yield* session.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runCollect,
+          Effect.forkScoped,
+        );
+        yield* startTurn(2, "read missing files and think");
+        yield* Deferred.await(turn2Ready);
+        yield* TestClock.adjust("9 minutes");
+        assert.equal(cancelCalls, 0);
+        yield* TestClock.adjust("1 minute");
+        yield* Deferred.await(turn2Cancelled);
+        const events = Array.from(yield* Fiber.join(turn2Events));
+        const terminal = events.findLast((event) => event.type === "turn.terminal");
+        assert.isDefined(terminal);
+        if (terminal?.type === "turn.terminal") {
+          assert.equal(terminal.status, "completed");
+          assert.isNull(terminal.failure);
+        }
+        assert.deepEqual({ promptCalls, cancelCalls }, { promptCalls: 3, cancelCalls: 1 });
+      }).pipe(Effect.provide(layerSession), Effect.scoped),
   );
 
   it.effect(

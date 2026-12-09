@@ -1,0 +1,4 @@
+## 2026-12-09 — Antigravity stall watchdog honors `CronExpression` schedules and active foreground tools
+
+- Antigravity's native `schedule` watchdog now parses 5-field `CronExpression` schedules (anchoring recurring ticks to the prompt's last stream progress with bounded jitter and a 2-hour cap), so healthy turns waiting on cron intervals like `*/20 * * * *` no longer abort after 10 minutes with `model_request_stalled`, while unfired crons and abandoned prior-prompt crons still behave as expected.
+- Antigravity's idle-stall watchdog now pauses while a non-`schedule` foreground ACP tool call (such as `t3_thread_wait`, `delegate_task`, or a long `run_command`) is `pending` or `in_progress`, while keeping native `schedule` calls governed by their bounded deadline and daemon commands non-blocking.
