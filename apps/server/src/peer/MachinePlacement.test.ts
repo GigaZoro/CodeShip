@@ -1802,10 +1802,6 @@ describe("MachinePlacement.resolveAutomaticPlacement", () => {
             input: makeDelegateInput({ isolation: undefined }),
           },
           {
-            label: "general role",
-            input: makeDelegateInput({ role: "general" }),
-          },
-          {
             label: "review role",
             input: makeDelegateInput({ role: "review" }),
           },
@@ -2565,7 +2561,7 @@ describe("MachinePlacement places delegations by free seats (AB#11281)", () => {
     readonly here: OrchestratorMcpMachineCapacity;
     readonly peers: ReadonlyArray<readonly [EnvironmentId, OrchestratorMcpMachineCapacity]>;
     readonly delegate?: OrchestratorMcpDelegateTaskInput;
-    readonly staysWhileHereHasSeat?: boolean;
+    readonly joinsParentUnit?: boolean;
     readonly git?: MachinePlacement.ResolveAutomaticPlacementInput["git"];
   }) =>
     MachinePlacement.resolveAutomaticPlacement({
@@ -2575,9 +2571,7 @@ describe("MachinePlacement places delegations by free seats (AB#11281)", () => {
       inheritedInstanceId: DEFAULT_INHERITED_INSTANCE,
       inheritedParentModel: DEFAULT_INHERITED_MODEL,
       input: input.delegate ?? makeDelegateInput(),
-      ...(input.staysWhileHereHasSeat === undefined
-        ? {}
-        : { staysWhileHereHasSeat: input.staysWhileHereHasSeat }),
+      ...(input.joinsParentUnit === undefined ? {} : { joinsParentUnit: input.joinsParentUnit }),
       localCapacity: input.here,
       peerLinks: { list: Effect.succeed(input.peers.map(([id]) => makeLink(id))) },
       peerForwarding: {
@@ -2650,48 +2644,67 @@ describe("MachinePlacement places delegations by free seats (AB#11281)", () => {
     }),
   );
 
-  it.effect("places an implementation delegate that names no role", () =>
+  it.effect("places a delegate that names no role or the general role", () =>
+    Effect.gen(function* () {
+      for (const role of [undefined, "general"] as const) {
+        const placed = yield* place({
+          here: fullHere,
+          peers: [[PEER_A_ID, linuxPeer]],
+          delegate: makeDelegateInput({ role }),
+        });
+        assert.equal(placed, PEER_A_ID);
+      }
+    }),
+  );
+
+  it.effect("keeps a landing unit's child on its parent's machine, even when it is full", () =>
     Effect.gen(function* () {
       const placed = yield* place({
         here: fullHere,
+        peers: [[PEER_A_ID, seats(0)]],
+        joinsParentUnit: true,
+      });
+      assert.isUndefined(placed);
+    }),
+  );
+
+  it.effect("moves a landing unit's child only when its parent's machine is short of memory", () =>
+    Effect.gen(function* () {
+      const placed = yield* place({
+        here: seats(1, { memoryShort: true }),
         peers: [[PEER_A_ID, linuxPeer]],
-        delegate: makeDelegateInput({ role: undefined }),
+        joinsParentUnit: true,
       });
       assert.equal(placed, PEER_A_ID);
     }),
   );
 
-  it.effect("keeps a landing unit's child here while here has a seat, and moves it once full", () =>
-    Effect.gen(function* () {
-      const kept = yield* place({
-        here: seats(5),
-        peers: [[PEER_A_ID, seats(0)]],
-        staysWhileHereHasSeat: true,
-      });
-      assert.isUndefined(kept);
-      const moved = yield* place({
-        here: fullHere,
-        peers: [[PEER_A_ID, linuxPeer]],
-        staysWhileHereHasSeat: true,
-      });
-      assert.equal(moved, PEER_A_ID);
-    }),
-  );
-
   const unpushedGit = (input: {
-    readonly branch: string;
+    /** Null for a detached HEAD. */
+    readonly branch: string | null;
     readonly defaultBranch?: string;
+    /** Where a push of the branch lands; the branch's own name unless given. */
+    readonly pushesTo?: string;
     readonly pushes: Array<string>;
     readonly pushFails?: boolean;
+    readonly probes?: Array<string>;
   }): MachinePlacement.ResolveAutomaticPlacementInput["git"] => {
     let pushed = false;
     return {
       execute: ({ args }) => {
         if (args[0] === "branch") return runGit(pushed ? "  origin/feature\n" : "");
-        if (args[0] === "symbolic-ref") return runGit(`${input.branch}\n`);
+        if (args[0] === "symbolic-ref")
+          return runGit(input.branch === null ? "" : `${input.branch}\n`);
         if (args[0] === "for-each-ref") return runGit(`${input.defaultBranch ?? "main"}\n`);
+        if (args[0] === "rev-parse") return runGit("origin/main\n");
         return Effect.die(`unexpected git ${args.join(" ")}`);
       },
+      resolvePushTarget: (_cwd, current) =>
+        Effect.succeed({
+          remoteName: "origin",
+          branchName: input.pushesTo ?? current.branch,
+          viaPushRemote: false,
+        }),
       pushCurrentBranch: (cwd, branch) => {
         input.pushes.push(`${cwd}:${branch}`);
         if (input.pushFails === true) return Effect.fail(new Error("rejected") as never);
@@ -2727,12 +2740,14 @@ describe("MachinePlacement places delegations by free seats (AB#11281)", () => {
     }),
   );
 
-  it.effect("keeps unpushed work here on a default branch or when the push fails", () =>
+  it.effect("keeps unpushed work here when its push could land on a default branch, or fails", () =>
     Effect.gen(function* () {
       const pushes: Array<string> = [];
       for (const git of [
         unpushedGit({ branch: "main", pushes }),
         unpushedGit({ branch: "trunk", defaultBranch: "trunk", pushes }),
+        unpushedGit({ branch: null, pushes }),
+        unpushedGit({ branch: "origin/main", pushesTo: "main", pushes }),
       ]) {
         assert.isUndefined(yield* place({ here: fullHere, peers: [[PEER_A_ID, linuxPeer]], git }));
       }

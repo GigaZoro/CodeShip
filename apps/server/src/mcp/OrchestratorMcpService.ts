@@ -5548,7 +5548,8 @@ const make = Effect.gen(function* () {
 
         // Placed before admission, as launches are, so a full machine here does not refuse work a
         // free peer can run. The peer admits or declines it there; nothing waits on it here.
-        const placeOnPeer = Effect.gen(function* () {
+        // Probes and the branch push run here, before the commit, so a caller can still cancel them.
+        const placedEnvironmentId = yield* Effect.gen(function* () {
           if (
             original !== undefined ||
             isRetryOfAcceptedDelegation ||
@@ -5578,7 +5579,7 @@ const make = Effect.gen(function* () {
             ),
             inheritedAutoAccount: parent.thread.modelSelection.quotaAwareAuto === true,
             // Its landing chat's unit shares one slot, which it can share only on that chat's machine.
-            staysWhileHereHasSeat: MachinePlacement.isLiveImplementationThread(parent.thread),
+            joinsParentUnit: MachinePlacement.isLiveImplementationThread(parent.thread),
             input,
             runtimeMode:
               input.runtimeMode === undefined || input.runtimeMode === "inherit"
@@ -5590,18 +5591,23 @@ const make = Effect.gen(function* () {
             projects,
             git: gitDriver,
           });
-          if (environmentId === undefined) return undefined;
-          return yield* delegateToEnvironment(environmentId).pipe(
-            // Once the remote request is on record, a local start would replay that record.
-            Effect.catchIf(MachinePlacement.refusedBeforeStart, (error) =>
-              threadManagement
-                .hasReceipt(commandId)
-                .pipe(
-                  Effect.flatMap((recorded) => (recorded ? Effect.fail(error) : Effect.undefined)),
-                ),
-            ),
-          );
+          return environmentId;
         });
+        const placeOnPeer =
+          placedEnvironmentId === undefined
+            ? Effect.undefined
+            : delegateToEnvironment(placedEnvironmentId).pipe(
+                // Once the remote request is on record, a local start would replay that record.
+                Effect.catchIf(MachinePlacement.refusedBeforeStart, (error) =>
+                  threadManagement
+                    .hasReceipt(commandId)
+                    .pipe(
+                      Effect.flatMap((recorded) =>
+                        recorded ? Effect.fail(error) : Effect.undefined,
+                      ),
+                    ),
+                ),
+              );
 
         // delegateTask runs this step uninterruptibly: see there.
         return Effect.gen(function* () {

@@ -134,8 +134,8 @@ export interface ResolveAutomaticPlacementInput {
   readonly inheritedInstanceId: ProviderInstanceId;
   readonly inheritedParentModel: string;
   readonly inheritedAutoAccount?: boolean | undefined;
-  /** The child joins its parent's landing unit here, so it leaves only when here has no seat. */
-  readonly staysWhileHereHasSeat?: boolean | undefined;
+  /** The child joins its parent's landing unit, which only here holds, so it leaves only when here is short of memory. */
+  readonly joinsParentUnit?: boolean | undefined;
   readonly input: OrchestratorMcpDelegateTaskInput;
   /** The mode the child runs in, which an Auto peer's provider must support. */
   readonly runtimeMode?: RuntimeMode | undefined;
@@ -152,7 +152,7 @@ export interface ResolveAutomaticPlacementInput {
   readonly projects: Pick<ProjectService.ProjectService["Service"], "getWithRepositoryIdentity">;
   /** `pushCurrentBranch` publishes an unpushed parent branch once a peer wins; without it, that work stays here. */
   readonly git: Pick<GitVcsDriver.GitVcsDriver["Service"], "execute"> &
-    Partial<Pick<GitVcsDriver.GitVcsDriver["Service"], "pushCurrentBranch">>;
+    Partial<Pick<GitVcsDriver.GitVcsDriver["Service"], "pushCurrentBranch" | "resolvePushTarget">>;
   readonly probeTimeout?: Duration.Input;
 }
 
@@ -1357,7 +1357,7 @@ export const resolveAutomaticPlacement = Effect.fn("MachinePlacement.resolveAuto
       inheritedInstanceId,
       inheritedParentModel,
       inheritedAutoAccount,
-      staysWhileHereHasSeat,
+      joinsParentUnit,
       input,
       peerLinks,
       peerForwarding,
@@ -1370,7 +1370,8 @@ export const resolveAutomaticPlacement = Effect.fn("MachinePlacement.resolveAuto
     if (input.target?.environmentId !== undefined) return undefined;
     if (input.target?.projectId !== undefined) return undefined;
     if (input.isolation !== "worktree") return undefined;
-    if (isNonImplementationDelegatedRole(input.role)) return undefined;
+    // An omitted or general role may change code like an implementation does.
+    if (isNonImplementationDelegatedRole(input.role) && input.role !== "general") return undefined;
     if (input.routing !== undefined) return undefined;
     if (input.workflowParticipation !== undefined) return undefined;
     if (input.target?.options !== undefined) return undefined;
@@ -1405,7 +1406,7 @@ export const resolveAutomaticPlacement = Effect.fn("MachinePlacement.resolveAuto
         asCommit: false,
         publishBranch: true,
       },
-      staysWhileHereHasSeat: staysWhileHereHasSeat === true,
+      joinsParentUnit: joinsParentUnit === true,
       auto,
       peerAccepts: (providers) =>
         auto
@@ -1435,19 +1436,28 @@ const isRevisionPushedAt = (
     })
     .pipe(Effect.map((result) => result.stdout.trim().length > 0));
 
+type PublishGit = ResolveAutomaticPlacementInput["git"];
+interface UnpublishedBranch {
+  readonly cwd: string;
+  readonly revision: string;
+  readonly branch: string;
+}
+
+const isDefaultBranchName = (name: string, defaultBranches: ReadonlyArray<string>) =>
+  name === "main" || name === "master" || defaultBranches.includes(name);
+
 /**
- * Pushes the checkout's own branch so a peer can fetch its HEAD. A detached HEAD or a default
- * branch is never pushed here: that publish belongs to landing, so the work stays here.
+ * The checkout's own branch, if pushing it can only publish that branch. A detached HEAD, a default
+ * branch, or a branch whose push lands on a default branch belongs to landing, so the work stays.
  */
-const publishParentBranch = Effect.fn("MachinePlacement.publishParentBranch")(function* (
-  git: ResolveAutomaticPlacementInput["git"],
-  unpublished: { readonly cwd: string; readonly revision: string },
+const readPublishableBranch = Effect.fn("MachinePlacement.readPublishableBranch")(function* (
+  git: PublishGit,
+  cwd: string,
 ) {
-  const { cwd, revision } = unpublished;
-  const pushCurrentBranch = git.pushCurrentBranch;
-  if (pushCurrentBranch === undefined) return false;
+  const { pushCurrentBranch, resolvePushTarget } = git;
+  if (pushCurrentBranch === undefined || resolvePushTarget === undefined) return undefined;
   const readLines = (operation: string, args: ReadonlyArray<string>) =>
-    git.execute({ operation, cwd, args: [...args] }).pipe(
+    git.execute({ operation, cwd, args: [...args], allowNonZeroExit: true }).pipe(
       Effect.map((result) =>
         result.stdout
           .split("\n")
@@ -1455,33 +1465,65 @@ const publishParentBranch = Effect.fn("MachinePlacement.publishParentBranch")(fu
           .filter((line) => line.length > 0),
       ),
     );
-  const published = Effect.gen(function* () {
+  const readable = Effect.gen(function* () {
     const [branch] = yield* readLines("MachinePlacement.readParentBranch", [
       "symbolic-ref",
       "--quiet",
       "--short",
       "HEAD",
     ]);
-    if (branch === undefined) return false;
+    if (branch === undefined) return undefined;
     const defaultBranches = yield* readLines("MachinePlacement.readDefaultBranches", [
       "for-each-ref",
       "--format=%(symref:lstrip=3)",
       "refs/remotes",
     ]);
-    if (branch === "main" || branch === "master" || defaultBranches.includes(branch)) return false;
-    yield* pushCurrentBranch(cwd, branch);
-    return yield* isRevisionPushedAt(git, cwd, revision);
+    if (isDefaultBranchName(branch, defaultBranches)) return undefined;
+    const upstream = yield* readLines("MachinePlacement.readParentUpstream", [
+      "rev-parse",
+      "--abbrev-ref",
+      "--symbolic-full-name",
+      "@{upstream}",
+    ]);
+    const target = yield* resolvePushTarget(cwd, { branch, hasUpstream: upstream.length > 0 });
+    if (target === null || isDefaultBranchName(target.branchName, defaultBranches)) {
+      return undefined;
+    }
+    return branch;
   });
   return yield* fallbackOnNonInterrupt(
-    published.pipe(
-      Effect.timeoutOption(BRANCH_PUBLISH_TIMEOUT),
-      Effect.map(Option.getOrElse(() => false)),
+    readable.pipe(
       Effect.tapCause((cause) =>
-        Effect.logWarning("machine-placement.branch-publish-failed", { cause }),
+        Effect.logWarning("machine-placement.branch-read-failed", { cause }),
       ),
     ),
-    () => false,
+    () => undefined,
   );
+});
+
+/** Pushes the branch `readPublishableBranch` chose, so a peer can fetch its HEAD. */
+const publishParentBranch = Effect.fn("MachinePlacement.publishParentBranch")(function* (
+  git: PublishGit,
+  unpublished: UnpublishedBranch,
+) {
+  const { cwd, revision, branch } = unpublished;
+  const { pushCurrentBranch } = git;
+  if (pushCurrentBranch === undefined) return false;
+  const published = pushCurrentBranch(cwd, branch).pipe(
+    Effect.andThen(isRevisionPushedAt(git, cwd, revision)),
+    Effect.timeoutOption(BRANCH_PUBLISH_TIMEOUT),
+    Effect.flatMap(
+      Option.match({
+        onNone: () =>
+          Effect.logWarning("machine-placement.branch-publish-timed-out").pipe(Effect.as(false)),
+        onSome: Effect.succeed,
+      }),
+    ),
+    Effect.tapCause((cause) =>
+      Effect.logWarning("machine-placement.branch-publish-failed", { cause }),
+    ),
+  );
+  return yield* fallbackOnNonInterrupt(published, () => false);
 });
 
 interface PeerPlacementInput {
@@ -1499,7 +1541,7 @@ interface PeerPlacementInput {
         readonly publishBranch?: boolean;
       }
     | undefined;
-  readonly staysWhileHereHasSeat?: boolean;
+  readonly joinsParentUnit?: boolean;
   readonly peerAccepts: (providers: ReadonlyArray<OrchestratorMcpProviderCapability>) => boolean;
   /** The work runs on the peer's Auto, which the peer must offer. */
   readonly auto: boolean;
@@ -1547,7 +1589,7 @@ const placeOnLeastLoadedPeer = Effect.fn("MachinePlacement.placeOnLeastLoadedPee
   // Checked locally (no network): a revision on no remote-tracking branch would fail there with
   // ThreadLaunchBaseRefError.
   let commitSha: string | undefined;
-  let unpublished: { readonly cwd: string; readonly revision: string } | undefined;
+  let unpublished: UnpublishedBranch | undefined;
   const isRevisionPushed = (cwd: string, revision: string) =>
     fallbackOnNonInterrupt(isRevisionPushedAt(git, cwd, revision), () => false);
   if (params.pushedRevision !== undefined) {
@@ -1567,10 +1609,12 @@ const placeOnLeastLoadedPeer = Effect.fn("MachinePlacement.placeOnLeastLoadedPee
       if (commitSha === undefined) return undefined;
     }
     if (!(yield* isRevisionPushed(cwd, commitSha ?? revision))) {
-      if (params.pushedRevision.publishBranch !== true || git.pushCurrentBranch === undefined) {
-        return undefined;
-      }
-      unpublished = { cwd, revision: commitSha ?? revision };
+      const branch =
+        params.pushedRevision.publishBranch === true
+          ? yield* readPublishableBranch(git, cwd)
+          : undefined;
+      if (branch === undefined) return undefined;
+      unpublished = { cwd, revision: commitSha ?? revision, branch };
     }
   }
 
@@ -1579,9 +1623,9 @@ const placeOnLeastLoadedPeer = Effect.fn("MachinePlacement.placeOnLeastLoadedPee
       ? params.localCapacity()
       : Effect.succeed(params.localCapacity);
   let localCapacity: OrchestratorMcpMachineCapacity | undefined;
-  if (params.staysWhileHereHasSeat === true) {
+  if (params.joinsParentUnit === true) {
     localCapacity = yield* readLocalCapacity;
-    if (!localCapacity.memoryShort && hasFreeImplementationSeat(localCapacity)) return undefined;
+    if (!localCapacity.memoryShort) return undefined;
   }
 
   const probePeer = Effect.fn("MachinePlacement.probePeer")(

@@ -13379,6 +13379,8 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
         projectId,
         tags,
         title: "Parent",
+        createdBy: "user",
+        lineage: { rootThreadId: parentThreadId },
         providerInstanceId: codexInstanceId,
         modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
         runtimeMode: "full-access",
@@ -13493,15 +13495,17 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
           readonly refusedAfterRecord?: boolean;
           /** Every implementation seat here is taken. */
           readonly localFull?: boolean;
-          /** The parent is not implementation work, so its child joins no landing unit. */
-          readonly parentPassive?: boolean;
+          /** The parent is implementation work, so its child joins the parent's landing unit. */
+          readonly parentImplementation?: boolean;
+          /** The parent's turn is a person's own request. */
+          readonly personRequested?: boolean;
           /** Local admission refuses every start it is asked about. */
           readonly admissionRefuses?: boolean;
         }) =>
           Effect.gen(function* () {
             const delegatedRemotely = yield* Ref.make<ReadonlyArray<EnvironmentId>>([]);
             const admissionChecks = yield* Ref.make(0);
-            const parentTags = input.parentPassive === true ? ["Brainstorm"] : [];
+            const parentTags = input.parentImplementation === true ? [] : ["Brainstorm"];
             const dispatchedLocally = yield* Ref.make(0);
             const peerProbes = yield* Ref.make(0);
             const remoteTaskId = NodeId.make("node:remote-placed");
@@ -13645,7 +13649,23 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
               Layer.mock(ProjectionStore.ProjectionStoreV2)({
                 getActiveTurnWorkspaces: () => Effect.succeed([]),
                 getOpenCommandTasks: Effect.succeed([]),
-                getRunUserMessages: () => Effect.succeed([]),
+                getRunUserMessages: () =>
+                  Effect.succeed(
+                    input.personRequested === true
+                      ? [
+                          {
+                            id: "message:turn",
+                            role: "user",
+                            createdBy: "user",
+                            creationSource: "web",
+                          } as OrchestrationV2ConversationMessage,
+                        ]
+                      : [],
+                  ),
+                runHasAgentAnswer: () => Effect.succeed(false),
+                getThreadOrigin: () =>
+                  Effect.succeed({ startedByScheduledTask: false, launchedByThreadId: null }),
+                getThreadShell: () => Effect.succeed(null),
               }),
               Layer.mock(PeerForwarding.PeerForwarding)({
                 readCapabilities: () =>
@@ -13805,11 +13825,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
         assert.equal(pinnedLocal.peerProbes, 0);
 
         // 3. Local idle, peer overloaded, unpinned -> stays local.
-        const localWins = yield* runScenario({
-          localLoad1m: 0.5,
-          peerLoad1m: 12,
-          parentPassive: true,
-        });
+        const localWins = yield* runScenario({ localLoad1m: 0.5, peerLoad1m: 12 });
         assert.deepEqual(localWins.remoteEnvs, []);
         assert.equal(localWins.localDispatches, 1);
 
@@ -13878,12 +13894,28 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
         assert.equal(refusedAfterRecord.outcome._tag, "Failure");
         assert.equal(refusedAfterRecord.localDispatches, 0);
 
-        // 10. A child of an implementation chat joins its landing unit, so it starts on that
-        // chat's machine while a seat is free here, however busy the cores are.
-        const inUnit = yield* runScenario({ localLoad1m: 12, peerLoad1m: 0.5 });
+        // 10. A child of an implementation chat joins its landing unit, which only that chat's
+        // machine holds, so it starts there even when every seat there is taken.
+        const inUnit = yield* runScenario({
+          localLoad1m: 12,
+          peerLoad1m: 0.5,
+          localFull: true,
+          parentImplementation: true,
+        });
         assert.deepEqual(inUnit.remoteEnvs, []);
         assert.equal(inUnit.localDispatches, 1);
         assert.equal(inUnit.peerProbes, 0);
+
+        // 11. A person's own request passes the cap here, which no peer honours, so it stays.
+        const personal = yield* runScenario({
+          localLoad1m: 12,
+          peerLoad1m: 0.5,
+          localFull: true,
+          personRequested: true,
+        });
+        assert.deepEqual(personal.remoteEnvs, []);
+        assert.equal(personal.localDispatches, 1);
+        assert.equal(personal.peerProbes, 0);
       }),
   );
 
