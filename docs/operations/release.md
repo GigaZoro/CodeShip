@@ -163,6 +163,7 @@ The text report ranks the ten files involved in the most failed rebases for the 
 - `failedChecks`: `attempts` and `minutes` of runs that ended in `check-failed` or `windows-check-failed`, and `share`, their time over all attempts' time from unrounded durations, 0 to 1 (null when no run took time).
 - `failures`: for each class (`check-code`, `check-repeat` for a tree that already failed, `check-infra` for a check that failed with no failed step, `windows-test`, `windows-infra`, `conflict`, `other`), `beforeWait` and `afterWait` counts of attempts that did not land. `underTurnCheck`: `ran`, `failed` and `rate` of the Linux check under the turn, apart from conflicts.
 - `speculative`: `ran` (runs that started a speculative pre-check), `reused`, and `rate` (null when none ran).
+- `remote`: `ran` (runs offloaded to the landing host), `refused` (runs refused because its probe failed), `share` (`ran / (ran + refused)`, null when neither), and `byReason`, the refusals counted by `remoteFallback`.
 - `phases`: for `waitForTurn`, `preWaitCheck`, `underTurnCheck`, `windowsCheck` and `leaseHold`, the `count` of runs that had the phase and its nearest-rank `p50Ms` and `p90Ms` (null when none had it). `leaseHold` is the time a lander holds main's turn.
 
 ### Implementation admission

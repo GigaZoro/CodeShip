@@ -58,6 +58,14 @@ export function renderLandingConflicts(
   return lines.join("\n");
 }
 
+function remoteCell(remote: LandingMetrics["days"][number]["remote"]): string {
+  const reasons = Object.entries(remote.byReason)
+    .map(([reason, count]) => `${reason} ${count}`)
+    .join(", ");
+  const summary = `${remote.ran}/${remote.refused} (${percent(remote.share)})`;
+  return reasons ? `${summary}: ${reasons}` : summary;
+}
+
 export function renderLandingMetrics(metrics: LandingMetrics): string {
   const skipped =
     metrics.skippedLines > 0 ? [`${metrics.skippedLines} unreadable line(s) skipped.`] : [];
@@ -74,7 +82,7 @@ export function renderLandingMetrics(metrics: LandingMetrics): string {
         : `${duration(stats.p50Ms)}/${duration(stats.p90Ms)} (${stats.count})`;
     });
     lines.push(
-      `| ${day.date} | ${day.attempts} | ${day.landings} | ${day.failedChecks.minutes} (${percent(day.failedChecks.share)}) | ${day.speculative.reused}/${day.speculative.ran} (${percent(day.speculative.rate)}) | ${day.remote.ran}/${day.remote.refused} (${percent(day.remote.share)}) | ${phases.join(" | ")} |`,
+      `| ${day.date} | ${day.attempts} | ${day.landings} | ${day.failedChecks.minutes} (${percent(day.failedChecks.share)}) | ${day.speculative.reused}/${day.speculative.ran} (${percent(day.speculative.rate)}) | ${remoteCell(day.remote)} | ${phases.join(" | ")} |`,
     );
   }
   if (skipped.length > 0) lines.push("", ...skipped);

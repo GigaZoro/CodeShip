@@ -5267,10 +5267,16 @@ function sshFailureKind({ code, stderr }) {
   ) {
     return "host-key";
   }
-  if (/Permission denied|Too many authentication failures/i.test(text)) {
+  // OpenSSH ends a refused login with 255; a remote shell's own "Permission denied" exits otherwise.
+  if (code === 255 && /Permission denied \(|Too many authentication failures/i.test(text)) {
     return "ssh-auth";
   }
-  if (code === 127 || /\bnode: (?:command )?not found|\bnode: No such file/i.test(text)) {
+  // The probe ends in `exec node`, so a shell's "not found" (127) or "not executable" (126) is about node.
+  if (
+    code === 127 ||
+    code === 126 ||
+    /\bnode: (?:command )?not found|\bnode: No such file/i.test(text)
+  ) {
     return "node-missing";
   }
   if (/timed out/i.test(text)) return "timeout";
@@ -5335,7 +5341,10 @@ async function probeRemoteHost({
   if (!parsed) {
     return { host, ok: false, reason: "invalid probe output", fallback: "invalid-output" };
   }
-  if (!parsed.ok || typeof parsed.dir !== "string" || parsed.dir.length === 0) {
+  if (parsed.ok && (typeof parsed.dir !== "string" || parsed.dir.length === 0)) {
+    return { host, ok: false, reason: "probe output has no checkout", fallback: "invalid-output" };
+  }
+  if (!parsed.ok) {
     const reason =
       typeof parsed.reason === "string" && parsed.reason.length > 0
         ? parsed.reason
@@ -5601,7 +5610,10 @@ async function landRemote({
           }),
         );
       let selection = await probeAll();
-      if (!selection.selected && TRANSIENT_FALLBACKS.has(selection.fallback)) {
+      if (
+        !selection.selected &&
+        selection.probes.some((probe) => TRANSIENT_FALLBACKS.has(probe?.fallback))
+      ) {
         await new Promise((resolve) => after(probeRetryMs, resolve));
         selection = await probeAll();
       }

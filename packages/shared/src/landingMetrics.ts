@@ -140,6 +140,9 @@ interface LandingRecord {
   readonly windowsFailureCount: number;
 }
 
+// landing-record.cjs writes one of a fixed set of lowercase reasons; anything else is not a reason to report.
+const REMOTE_FALLBACK_RE = /^[a-z]+(?:-[a-z]+)*$/;
+
 const isMs = (value: unknown): value is number =>
   typeof value === "number" && Number.isFinite(value) && value >= 0;
 
@@ -173,7 +176,7 @@ function parseRecord(line: string): LandingRecord | null {
     stage: typeof record.stage === "string" ? record.stage : undefined,
     remote: typeof record.remote === "boolean" ? record.remote : undefined,
     remoteFallback:
-      typeof record.remoteFallback === "string" && record.remoteFallback.length > 0
+      typeof record.remoteFallback === "string" && REMOTE_FALLBACK_RE.test(record.remoteFallback)
         ? record.remoteFallback
         : undefined,
     tree: typeof record.tree === "string" ? record.tree : undefined,
@@ -243,12 +246,13 @@ function summarizeDay(
   const speculated = records.filter((record) => record.speculativeReused !== undefined);
   const reused = speculated.filter((record) => record.speculativeReused).length;
   const remoteRan = records.filter((record) => record.remote === true).length;
-  const byReason: Record<string, number> = {};
+  const reasons = new Map<string, number>();
   for (const { remoteFallback } of records) {
     if (remoteFallback !== undefined)
-      byReason[remoteFallback] = (byReason[remoteFallback] ?? 0) + 1;
+      reasons.set(remoteFallback, (reasons.get(remoteFallback) ?? 0) + 1);
   }
-  const remoteRefused = Object.values(byReason).reduce((sum, count) => sum + count, 0);
+  const byReason = Object.fromEntries(reasons);
+  const remoteRefused = [...reasons.values()].reduce((sum, count) => sum + count, 0);
   const phases = Object.fromEntries(
     REPORTED_PHASES.map((phase) => {
       const values = records

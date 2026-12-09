@@ -223,7 +223,7 @@ function spawnTree(command, args, { stdio, shell = false, ...options } = {}) {
   };
   child.on("message", (message) => {
     if (message.exit) status = message.exit;
-    if (message.error) failed = new Error(message.error);
+    if (message.error) failed = Object.assign(new Error(message.error), { code: message.code });
     void end();
   });
   child.on("exit", () => void end());
@@ -271,7 +271,7 @@ function anchor(spec) {
   const report = (message) => {
     if (process.connected) process.send(message);
   };
-  child.on("error", (error) => report({ error: error.message }));
+  child.on("error", (error) => report({ error: error.message, code: error.code }));
   child.on("exit", (code, signal) => report({ exit: { code, signal } }));
 }
 

@@ -1,6 +1,8 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
 const {
   REMOTE_HOST_ENV,
   STAGING_REF_PREFIX,
@@ -11,6 +13,7 @@ const {
 const { REMOTE_FALLBACKS } = require("./landing-record.cjs");
 const { setup } = require("./landing-turn.repo.testkit.cjs");
 const { recordsOf } = require("./landing-turn.records.testkit.cjs");
+const { POSIX_ONLY } = require("./landing-turn.env.testkit.cjs");
 
 const sshFailure =
   (stderr, code = 255) =>
@@ -87,9 +90,17 @@ test("AB#8737: --local overrides a configured remote host and lands here without
 });
 
 test("AB#8737: probe failures are classified into every remoteFallback value", async () => {
-  const cases = new Map([
+  const cases = [
     ["ssh-auth", () => probeFor(sshFailure("git@box: Permission denied (publickey).\n"))],
     ["host-key", () => probeFor(sshFailure("Host key verification failed.\n"))],
+    [
+      "timeout",
+      () => probeFor(sshFailure("ssh: connect to host box port 22: Connection timed out\n")),
+    ],
+    // A remote shell's own "Permission denied" is not a refused SSH login.
+    ["node-missing", () => probeFor(sshFailure("sh: 1: exec: node: Permission denied\n", 126))],
+    ["unreachable", () => probeFor(sshFailure("EACCES: permission denied, open '/x'\n", 1))],
+    ["invalid-output", () => probeFor(async () => ({ code: 0, stdout: '{"ok":true}\n' }))],
     [
       "unreachable",
       () => probeFor(sshFailure("ssh: connect to host box port 22: Connection refused\n")),
@@ -123,8 +134,8 @@ test("AB#8737: probe failures are classified into every remoteFallback value", a
         })),
     ],
     ["invalid-output", () => probeFor(async () => ({ code: 0, stdout: "motd banner\n" }))],
-  ]);
-  assert.deepEqual([...cases.keys()].sort(), [...REMOTE_FALLBACKS].sort());
+  ];
+  assert.deepEqual([...new Set(cases.map(([kind]) => kind))].sort(), [...REMOTE_FALLBACKS].sort());
   for (const [expected, probe] of cases) {
     const result = await probe();
     assert.equal(result.ok, false, expected);
@@ -165,6 +176,31 @@ test("AB#8737: only a transient probe failure is probed again before the landing
       assert.equal(probes, expectedProbes, fallback);
     }
 
+    // One host refused for good and another down for a moment: the down one still gets its second probe.
+    const seen = [];
+    await landRemote({
+      cwd: local,
+      hosts: "box-a,box-b",
+      probeRetryMs: 0,
+      probeHost: async ({ host }) => (
+        seen.push(host),
+        host === "box-a"
+          ? { host, ok: false, reason: "x", fallback: "ssh-auth" }
+          : { host, ok: false, reason: "x", fallback: "unreachable" }
+      ),
+    });
+    assert.deepEqual(seen.sort(), ["box-a", "box-a", "box-b", "box-b"]);
+
+    // By default the second probe waits PROBE_RETRY_MS on the injected timer, not a real sleep.
+    const delays = [];
+    await landRemote({
+      cwd: local,
+      hosts: "box",
+      after: (ms, run) => (delays.push(ms), setImmediate(run), () => {}),
+      probeHost: async ({ host }) => ({ host, ok: false, reason: "x", fallback: "timeout" }),
+    });
+    assert.deepEqual(delays, [2000]);
+
     // A blip that clears on the second probe goes on to the remote landing.
     let probes = 0;
     const recovered = await landRemote({
@@ -183,3 +219,29 @@ test("AB#8737: only a transient probe failure is probed again before the landing
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test(
+  "AB#8737: a missing ssh client is reported as ssh-missing through the real spawn path",
+  POSIX_ONLY,
+  async () => {
+    // Every tool the spawn path needs but ssh: ending the process tree still runs ps.
+    const empty = fs.mkdtempSync(path.join(os.tmpdir(), "no-ssh-"));
+    const savedPath = process.env.PATH;
+    for (const tool of ["ps", "sh"]) {
+      const found = savedPath
+        .split(path.delimiter)
+        .map((dir) => path.join(dir, tool))
+        .find((file) => fs.existsSync(file));
+      if (found) fs.symlinkSync(found, path.join(empty, tool));
+    }
+    process.env.PATH = empty;
+    try {
+      const result = await probeRemoteHost({ host: "box", remoteDir: "" });
+      assert.equal(result.ok, false);
+      assert.equal(result.fallback, "ssh-missing", result.reason);
+    } finally {
+      process.env.PATH = savedPath;
+      fs.rmSync(empty, { recursive: true, force: true });
+    }
+  },
+);

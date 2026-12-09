@@ -33,6 +33,23 @@ describe("renderLandingMetrics", () => {
       "| 2026-11-29 | 1 | 0 | 0 (-) |",
     );
   });
+
+  it("renders the landing host's share and each refusal reason", () => {
+    const line = (fields: Record<string, unknown>) =>
+      JSON.stringify({
+        schema: 1,
+        startedAt: "2026-11-30T00:00:00.000Z",
+        durationMs: 1000,
+        phases: {},
+        ...fields,
+      });
+    const text = [
+      line({ status: "landed", remote: true }),
+      line({ status: "remote-refused", remote: false, remoteFallback: "ssh-auth" }),
+      line({ status: "remote-refused", remote: false, remoteFallback: "toString" }),
+    ].join("\n");
+    expect(renderLandingMetrics(aggregateLandings([text]))).toContain("| 1/1 (50%): ssh-auth 1 |");
+  });
 });
 
 describe("renderLandingConflicts", () => {
