@@ -1436,6 +1436,18 @@ describe("quotaAwareAutoProfiles", () => {
     expect(
       resolveQuotaAwareAutoProfile(ag, () => true, [{ id: "thinking_level", value: "bogus" }]),
     ).toBeNull();
+
+    // Non-native drivers (fallbackAutoProfiles) also normalize legacy thinking_level -> thought_level.
+    const acpFallback = account("acpRegistry", [model("custom-acp-model", thought)]);
+    expect(
+      resolveQuotaAwareAutoProfile(acpFallback, () => true, [
+        { id: "thinking_level", value: "high" },
+      ]),
+    ).toEqual({
+      instanceId: acpFallback.instanceId,
+      model: "custom-acp-model",
+      options: [{ id: "thought_level", value: "high" }],
+    });
   });
 });
 

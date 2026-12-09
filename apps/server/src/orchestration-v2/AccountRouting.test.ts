@@ -2826,6 +2826,89 @@ describe("verified funding for automatic admission", () => {
   const weeklyReset = "2026-11-06T00:00:00.000Z";
 
   it.effect(
+    "reconciles legacy thinking_level on model-less seat targets with canonical thought_level requiredOptions during workspace funding checks",
+    () => {
+      const id = ProviderInstanceId.make("acpWorkspace");
+      const acpDriver = ProviderDriverKind.make("acpRegistry");
+      const selectOpt = (optId: string, values: ReadonlyArray<string>) => ({
+        id: optId,
+        label: optId,
+        type: "select" as const,
+        options: values.map((v) => ({ id: v, label: v })),
+      });
+      const mkModel = (
+        slug: string,
+        optionDescriptors: ReadonlyArray<ReturnType<typeof selectOpt>>,
+        isDefault = false,
+      ) => ({
+        slug,
+        name: slug,
+        isDefault,
+        isCustom: false,
+        capabilities: { optionDescriptors },
+      });
+      const workspaceProvider = provider(id, {
+        driver: acpDriver,
+        auth: { status: "authenticated", fundingScope: "workspace" },
+        models: [
+          mkModel("m-base", [selectOpt("thought_level", ["high"])], true),
+          mkModel("m-req", [selectOpt("thought_level", ["high"]), selectOpt("mode", ["deep"])]),
+          mkModel("m-target", [selectOpt("thought_level", ["high"]), selectOpt("extra", ["yes"])]),
+          mkModel("m-both", [
+            selectOpt("thought_level", ["high"]),
+            selectOpt("extra", ["yes"]),
+            selectOpt("mode", ["deep"]),
+          ]),
+        ],
+      });
+      const layer = Layer.mergeAll(
+        ServerSettings.layerTest({
+          ...DEFAULT_SERVER_SETTINGS,
+          providerInstances: { [id]: { driver: acpDriver, enabled: true } },
+        }),
+        Layer.mock(ProjectionStore.ProjectionStoreV2)({
+          getUsageLimitedProviderInstances: () => Effect.succeed(new Map()),
+        }),
+        Layer.mock(ProviderMcp.ProviderMcp)({ listLoaded: () => Effect.succeedNone }),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({
+          getProviders: Effect.succeed([workspaceProvider]),
+          refreshUsageIfStale: () => Effect.succeed([workspaceProvider]),
+          autoWorkspaceModels: ({ provider }) => Effect.succeed(provider.models),
+          fundingForWorkspace: ({ model }) =>
+            Effect.succeed(model === "m-both" ? ("included" as const) : ("metered" as const)),
+        }),
+      );
+      return Effect.gen(function* () {
+        const accounts = yield* AccountRouting.AccountRouting;
+        const ctx = yield* accounts.quotaCandidateContext({
+          projectId,
+          cwd: "/workspace-both",
+          registered: new Set([id]),
+          requiredOptions: [
+            { id: "thought_level", value: "high" },
+            { id: "mode", value: "deep" },
+          ],
+          seats: [
+            {
+              id: "seat-merged",
+              targets: [
+                {
+                  driverKind: acpDriver,
+                  options: [
+                    { id: "thinking_level", value: "high" },
+                    { id: "extra", value: "yes" },
+                  ],
+                },
+              ],
+            },
+          ],
+        });
+        assert.equal(ctx.workspaceFundingByModel?.get(id)?.get("m-both"), "included");
+      }).pipe(Effect.provide(AccountRouting.layer.pipe(Layer.provide(layer))));
+    },
+  );
+
+  it.effect(
     "discovers a project-only model and rechecks devReplay/showcase after a cold registry restart",
     () => {
       const id = ProviderInstanceId.make("devReplay");

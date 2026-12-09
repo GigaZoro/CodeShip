@@ -1026,5 +1026,63 @@ it.effect(
         },
       });
       expect(conflicting.kind).not.toBe("selected");
+
+      // Model-less seat target with legacy thinking_level reconciles cleanly against canonical thought_level
+      // requiredOptions (compatible succeeds; conflicting skips the target).
+      const modellessCompat = yield* chooseQuotaDestination(agContext, "delegated", {
+        declarationTaskId: source,
+        requiredOptions: [{ id: "thought_level", value: "high" }],
+        workflow: {
+          participant: "seat",
+          rounds: [
+            {
+              id: "r1",
+              participants: [
+                {
+                  id: "seat",
+                  targets: [
+                    {
+                      driverKind: agAccount.driver,
+                      options: [{ id: "thinking_level", value: "high" }],
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      });
+      expect(modellessCompat.kind).toBe("selected");
+      if (modellessCompat.kind !== "selected") return;
+      expect(modellessCompat.decision.selection).toEqual({
+        instanceId: agId,
+        model: "gemini-4-neon",
+        options: [{ id: "thought_level", value: "high" }],
+      });
+
+      const modellessConflict = yield* chooseQuotaDestination(agContext, "delegated", {
+        declarationTaskId: source,
+        requiredOptions: [{ id: "thought_level", value: "low" }],
+        workflow: {
+          participant: "seat",
+          rounds: [
+            {
+              id: "r1",
+              participants: [
+                {
+                  id: "seat",
+                  targets: [
+                    {
+                      driverKind: agAccount.driver,
+                      options: [{ id: "thinking_level", value: "high" }],
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      });
+      expect(modellessConflict.kind).not.toBe("selected");
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );

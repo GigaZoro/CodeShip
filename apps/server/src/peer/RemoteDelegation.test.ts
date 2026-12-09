@@ -1983,7 +1983,7 @@ it.effect(
           } as unknown as ServerProvider,
         ];
 
-        // 1. Laptop-side `given` normalization (RemoteDelegation.ts:484): overriding thought_level=high with
+        // 1. Laptop-side `given` normalization: overriding thought_level=high with
         //    legacy thinking_level=low replaces cleanly before overrideOptions instead of sending a colliding pair.
         const thread1 = yield* makeBoxThread;
         const b1 = yield* serveBox(thread1, boxProjects, { providers: thoughtProviders });
@@ -2013,7 +2013,7 @@ it.effect(
           options: [{ id: "thought_level", value: "low" }],
         });
 
-        // 2. Laptop-side `inherited` normalization (RemoteDelegation.ts:505): overriding inherited legacy
+        // 2. Laptop-side `inherited` normalization: overriding inherited legacy
         //    thinking_level=high with thought_level=low replaces cleanly before overrideOptions even when the box
         //    accepts both option IDs.
         const thread2 = yield* makeBoxThread;

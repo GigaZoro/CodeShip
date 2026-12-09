@@ -14,6 +14,7 @@ import {
   getProviderOptionCurrentLabel,
   getProviderOptionCurrentValue,
   getProviderOptionDescriptors,
+  getProviderOptionStatedValue,
   readCustomModelEntries,
   modelPicksEqual,
   modelSelectionsEqual,
@@ -479,6 +480,7 @@ describe("provider-reported option display", () => {
     expect(getProviderOptionCurrentValue(thoughtDescriptor, agSelection, staleReported)).toBe(
       "high",
     );
+    expect(getProviderOptionStatedValue("thought_level", agSelection, staleReported)).toBe("high");
     expect(getProviderOptionCurrentLabel(thoughtDescriptor, agSelection, staleReported)).toBe(
       "High",
     );
