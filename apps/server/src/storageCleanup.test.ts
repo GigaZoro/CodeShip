@@ -499,6 +499,8 @@ const cleanupFixture = (
     let editBeforeRemoval = false;
     let beforeRemoval: Effect.Effect<void> = Effect.void;
     let onStatus: Effect.Effect<void> = Effect.void;
+    let onIndexRefreshWait: (gitDir: string) => Effect.Effect<boolean> = () =>
+      Effect.succeed(false);
     let openSessionCwd: string | null = null;
     let sessionLive = true;
     let sessionLiveChecks = 0;
@@ -565,6 +567,12 @@ const cleanupFixture = (
           fullStatusCalls++;
           return git.statusDetailsLocal(...args);
         },
+        awaitWorktreeIndexRefresh: (gitDir) =>
+          Effect.zipWith(
+            onIndexRefreshWait(gitDir),
+            git.awaitWorktreeIndexRefresh(gitDir),
+            (stub, real) => stub || real,
+          ),
       }),
       Effect.provideService(Settings.ServerSettingsService, {
         getSettings: Effect.sync(() => settings),
@@ -732,6 +740,10 @@ const cleanupFixture = (
       // The first status check runs between cleanup's first and second reads of a chat.
       setOnStatus: (hook: Effect.Effect<void>) => {
         onStatus = hook;
+      },
+      // Stands in for the driver's own background refresh of a new checkout's index.
+      setOnIndexRefreshWait: (hook: (gitDir: string) => Effect.Effect<boolean>) => {
+        onIndexRefreshWait = hook;
       },
       editBeforeRemoval: () => {
         editBeforeRemoval = true;
@@ -8452,6 +8464,34 @@ describe("storage cleanup reports and local file policies", () => {
           reason: "Provider session is still open",
         });
         expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
+      }),
+    ),
+  );
+  it.live("waits out the server's own index refresh before calling the index locked", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const { service, fs, worktree, command, setOnIndexRefreshWait } = yield* cleanupFixture();
+        const adminDir = (yield* command(worktree, [
+          "rev-parse",
+          "--absolute-git-dir",
+        ])).stdout.trim();
+        const lock = NodePath.join(adminDir, "index.lock");
+        // A new checkout's background refresh swaps its index in under index.lock.
+        yield* fs.writeFileString(lock, "");
+        const waited: string[] = [];
+        setOnIndexRefreshWait((gitDir) =>
+          Effect.gen(function* () {
+            waited.push(gitDir);
+            const refreshing = yield* fs.exists(lock);
+            if (refreshing) yield* fs.remove(lock);
+            return refreshing;
+          }).pipe(Effect.orDie),
+        );
+
+        const report = yield* service.runNow;
+
+        expect(report.entries[0]).toMatchObject({ path: worktree, outcome: "removed" });
+        expect(new Set(waited)).toEqual(new Set([adminDir]));
       }),
     ),
   );

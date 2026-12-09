@@ -1127,7 +1127,10 @@ const make = Effect.gen(function* () {
     });
     const index = yield* read(["rev-parse", "--git-path", "index"]);
     if (index === null) return true;
-    if (yield* fs.exists(`${path.resolve(cwd, gitOutputLine(index.stdout))}.lock`))
+    const indexPath = path.resolve(cwd, gitOutputLine(index.stdout));
+    // A new checkout's background index refresh briefly holds this lock; only Git's own counts.
+    yield* git.awaitWorktreeIndexRefresh(path.dirname(indexPath));
+    if (yield* fs.exists(`${indexPath}.lock`))
       return yield* failure(
         "Git index is locked. Status will resume when the index lock is removed.",
       );
