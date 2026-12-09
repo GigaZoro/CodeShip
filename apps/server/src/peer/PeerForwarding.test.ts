@@ -587,7 +587,7 @@ it.effect(
                 limit: 4,
                 repoKey: "github.com/gigazoro/codeship",
                 breakdown: [],
-                ...(drains ? {} : { gateFailure: "landing_buffer_full" as const }),
+                ...(drains ? {} : { gateFailure: "main_red" as const }),
               };
               if (!drains) return { admitted: false as const, decision };
               return { admitted: true as const, decision, value: yield* use(decision) };
