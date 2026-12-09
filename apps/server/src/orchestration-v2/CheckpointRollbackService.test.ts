@@ -37,7 +37,12 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as GitWorkflow from "../git/GitWorkflowService.ts";
-import { encodeRequest, releaseFile } from "../workspace/worktreeReleaseReceipt.ts";
+import {
+  WorktreeOwnershipStore,
+  encodeRequest,
+  layer as WorktreeOwnershipStoreLayer,
+  type ReleaseStage,
+} from "../workspace/WorktreeOwnershipStore.ts";
 import {
   observeWorkspaceStarts,
   withTurnStartReservation,
@@ -292,12 +297,11 @@ it.effect.each([
     const scopeId = CheckpointScopeId.make("rollback-worktree-scope");
     const branch = "feature/rollback";
     const stateDir = path.join(workspaceRoot, "state");
-    const directory = path.join(stateDir, ServerConfig.WORKTREE_RELEASE_DIRECTORY);
-    const receipt = releaseFile(directory, worktreePath) + (stage ?? "");
+    const dbPath = path.join(stateDir, "statev2.sqlite");
     const sentinel = path.join(worktreePath, "owner.txt");
     const lineage = { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId };
     const otherId = ThreadId.make("other-owner");
-    const request = yield* encodeRequest({
+    const requestObj = {
       worktreePath,
       branch,
       threadId,
@@ -306,7 +310,8 @@ it.effect.each([
       durableRef: "refs/heads/main",
       identity: "original",
       family: [{ threadId, projectId, runId: RunId.make("finished"), lineage }],
-    });
+    };
+    const request = yield* encodeRequest(requestObj);
     if (survives) yield* fileSystem.writeFileString(sentinel, "owned");
     const release = Deferred.makeUnsafe<void>();
     const openEntered = Deferred.makeUnsafe<void>();
@@ -339,120 +344,131 @@ it.effect.each([
       keyof ProjectionStore.ProjectionCheckpointRollbackContext,
       unknown
     > as unknown as ProjectionStore.ProjectionCheckpointRollbackContext;
-    const testLayer = CheckpointRollbackService.layer.pipe(
-      Layer.provide(
-        Layer.mergeAll(
-          ThreadCommandExecutor.layer,
-          NodeServices.layer,
-          layerNoTaskFolders,
-          Layer.mock(ServerConfig.ServerConfig)({ worktreesDir, stateDir } as never),
-          ServerSettings.layerTest(),
-          Layer.mock(ProjectStore.ProjectStoreV2)({
-            get: (id) => {
-              assert.equal(id, projectId);
-              return Effect.succeedSome({ workspaceRoot } as never);
-            },
-          }),
-          Layer.mock(GitWorkflow.GitWorkflowService)({
-            pruneWorktrees: (input) =>
-              Effect.sync(() => {
-                assert.deepEqual(input, { cwd: workspaceRoot });
-                calls.push("prune");
-              }),
-            createWorktree: (input, options) =>
-              Effect.gen(function* () {
-                assert.deepEqual(input, {
-                  cwd: workspaceRoot,
-                  refName: branch,
-                  path: worktreePath,
-                });
-                assert.equal(options?.refreshIndexInBackground, !restoreFiles);
-                calls.push("create");
-                if (createFails) return yield* Effect.die("the branch is gone");
-                yield* fileSystem
-                  .makeDirectory(path.join(worktreePath, ".git"), { recursive: true })
-                  .pipe(Effect.orDie);
-                return {} as never;
-              }),
-          }),
-          Layer.mock(CheckpointService.CheckpointServiceV2)({
-            discardRepositorySnapshots: () => Effect.void,
-            restore: () =>
-              Effect.gen(function* () {
-                assert.isTrue(
-                  yield* fileSystem.exists(path.join(worktreePath, ".git")).pipe(Effect.orDie),
-                );
-                calls.push("files");
-              }),
-          }),
-          Layer.mock(EventSink.EventSinkV2)({
-            write: () =>
-              Effect.sync(() => {
-                calls.push("projection");
-                return [];
-              }),
-          }),
-          IdAllocator.layer,
-          Layer.mock(ProjectionStore.ProjectionStoreV2)({
-            getThread: () => Effect.succeed(projection.thread),
-            getThreadShell: () => Effect.succeed(null),
-            getCheckpointContext: () =>
-              Effect.succeed({ checkpointScopes: [], runs: [], checkpoints: [] }),
-            getThreadProviderContext: () =>
-              Effect.succeed({
-                thread: projection.thread,
-                providerThreads: [],
-                providerSessions: [],
-              }),
-            getCheckpointRollbackContext: () => Effect.succeed(projection),
-            getRunsWithLostBackgroundWork: () => Effect.succeed([]),
-            getShellSnapshot: () =>
-              Effect.succeed({
-                schemaVersion: 1,
-                snapshotSequence: 0,
-                threads: shared
-                  ? [
-                      {
-                        id: ThreadId.make("rollback-worktree-sharer"),
-                        projectId,
-                        worktreePath,
-                        deletedAt: null,
-                        lineage: {},
-                      },
-                    ]
-                  : sharedMissing
-                    ? [{ ...projection.thread, id: otherId, deletedAt: null } as never]
-                    : [],
-                archivedThreads: [],
-              } as never),
-          }),
-          Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
-            open: (input) =>
-              Effect.gen(function* () {
-                assert.equal(input.runtimePolicy.cwd, worktreePath);
-                if (!(yield* fileSystem.exists(worktreePath).pipe(Effect.orDie))) {
-                  return yield* new ProviderWorkspaceMissingError({
-                    threadId,
-                    cwd: worktreePath,
+    const ownershipLayer = WorktreeOwnershipStoreLayer.pipe(
+      Layer.provide(SqlitePersistence.layerMemory),
+    );
+    const testLayer = Layer.merge(
+      CheckpointRollbackService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            ThreadCommandExecutor.layer,
+            NodeServices.layer,
+            layerNoTaskFolders,
+            ownershipLayer,
+            Layer.mock(ServerConfig.ServerConfig)({ worktreesDir, stateDir, dbPath } as never),
+            ServerSettings.layerTest(),
+            Layer.mock(ProjectStore.ProjectStoreV2)({
+              get: (id) => {
+                assert.equal(id, projectId);
+                return Effect.succeedSome({ workspaceRoot } as never);
+              },
+            }),
+            Layer.mock(GitWorkflow.GitWorkflowService)({
+              pruneWorktrees: (input) =>
+                Effect.sync(() => {
+                  assert.deepEqual(input, { cwd: workspaceRoot });
+                  calls.push("prune");
+                }),
+              createWorktree: (input, options) =>
+                Effect.gen(function* () {
+                  assert.deepEqual(input, {
+                    cwd: workspaceRoot,
+                    refName: branch,
+                    path: worktreePath,
                   });
-                }
-                calls.push("session");
-                yield* Deferred.succeed(openEntered, undefined);
-                if (order === "rollback-first") yield* Deferred.await(release);
-                return {} as never;
-              }),
-          }),
-          Layer.mock(RuntimePolicy.RuntimePolicyV2)({
-            resolve: ({ thread }) => {
-              assert.equal(thread.worktreePath, worktreePath);
-              return Effect.succeed({ cwd: thread.worktreePath } as never);
-            },
-          }),
+                  assert.equal(options?.refreshIndexInBackground, !restoreFiles);
+                  calls.push("create");
+                  if (createFails) return yield* Effect.die("the branch is gone");
+                  yield* fileSystem
+                    .makeDirectory(path.join(worktreePath, ".git"), { recursive: true })
+                    .pipe(Effect.orDie);
+                  return {} as never;
+                }),
+            }),
+            Layer.mock(CheckpointService.CheckpointServiceV2)({
+              discardRepositorySnapshots: () => Effect.void,
+              restore: () =>
+                Effect.gen(function* () {
+                  assert.isTrue(
+                    yield* fileSystem.exists(path.join(worktreePath, ".git")).pipe(Effect.orDie),
+                  );
+                  calls.push("files");
+                }),
+            }),
+            Layer.mock(EventSink.EventSinkV2)({
+              write: () =>
+                Effect.sync(() => {
+                  calls.push("projection");
+                  return [];
+                }),
+            }),
+            IdAllocator.layer,
+            Layer.mock(ProjectionStore.ProjectionStoreV2)({
+              getThread: () => Effect.succeed(projection.thread),
+              getThreadShell: () => Effect.succeed(null),
+              getCheckpointContext: () =>
+                Effect.succeed({ checkpointScopes: [], runs: [], checkpoints: [] }),
+              getThreadProviderContext: () =>
+                Effect.succeed({
+                  thread: projection.thread,
+                  providerThreads: [],
+                  providerSessions: [],
+                }),
+              getCheckpointRollbackContext: () => Effect.succeed(projection),
+              getRunsWithLostBackgroundWork: () => Effect.succeed([]),
+              getShellSnapshot: () =>
+                Effect.succeed({
+                  schemaVersion: 1,
+                  snapshotSequence: 0,
+                  threads: shared
+                    ? [
+                        {
+                          id: ThreadId.make("rollback-worktree-sharer"),
+                          projectId,
+                          worktreePath,
+                          deletedAt: null,
+                          lineage: {},
+                        },
+                      ]
+                    : sharedMissing
+                      ? [{ ...projection.thread, id: otherId, deletedAt: null } as never]
+                      : [],
+                  archivedThreads: [],
+                } as never),
+            }),
+            Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+              open: (input) =>
+                Effect.gen(function* () {
+                  assert.equal(input.runtimePolicy.cwd, worktreePath);
+                  if (!(yield* fileSystem.exists(worktreePath).pipe(Effect.orDie))) {
+                    return yield* new ProviderWorkspaceMissingError({
+                      threadId,
+                      cwd: worktreePath,
+                    });
+                  }
+                  calls.push("session");
+                  yield* Deferred.succeed(openEntered, undefined);
+                  if (order === "rollback-first") yield* Deferred.await(release);
+                  return {} as never;
+                }),
+            }),
+            Layer.mock(RuntimePolicy.RuntimePolicyV2)({
+              resolve: ({ thread }) => {
+                assert.equal(thread.worktreePath, worktreePath);
+                return Effect.succeed({ cwd: thread.worktreePath } as never);
+              },
+            }),
+          ),
         ),
       ),
+      ownershipLayer,
     );
     yield* Effect.gen(function* () {
       const service = yield* CheckpointRollbackService.CheckpointRollbackServiceV2;
+      const ownershipStore = yield* WorktreeOwnershipStore;
+      const stageName: ReleaseStage | null = stage
+        ? (stage.replace(/^\./, "") as ReleaseStage)
+        : null;
       const cleanupEffect = withWorkspaceLease(
         worktreePath,
         Effect.gen(function* () {
@@ -465,9 +481,19 @@ it.effect.each([
             yield* fileSystem.makeDirectory(worktreePath);
             yield* fileSystem.writeFileString(path.join(worktreePath, "unsaved.txt"), "keep");
           }
-          if (stage) {
-            yield* fileSystem.makeDirectory(directory, { recursive: true });
-            yield* fileSystem.writeFileString(receipt, request);
+          if (stageName) {
+            yield* ownershipStore.queueRelease({ request: requestObj, requestJson: request });
+            yield* ownershipStore.setReleaseStage({
+              worktreePath,
+              state:
+                stageName === "released" || stageName === "restoring"
+                  ? "released"
+                  : stageName === "releasing"
+                    ? "quarantined"
+                    : "active",
+              releaseStage: stageName,
+              requestJson: request,
+            });
           }
           calls.push("cleanup");
         }),
@@ -506,7 +532,10 @@ it.effect.each([
         }
         assert.equal(yield* fileSystem.exists(worktreePath), survives);
         if (survives) assert.equal(yield* fileSystem.readFileString(sentinel), "owned");
-        if (stage) assert.equal(yield* fileSystem.readFileString(receipt), request);
+        if (stageName) {
+          const row = yield* ownershipStore.getWorkspace(worktreePath);
+          assert.equal(row?.requestJson, request);
+        }
         return;
       }
       if (unmanaged || shared) {
@@ -608,6 +637,7 @@ it.effect.each([
             Layer.mock(ServerConfig.ServerConfig)({
               worktreesDir,
               stateDir: path.join(workspaceRoot, "state"),
+              dbPath: path.join(workspaceRoot, "state", "statev2.sqlite"),
             } as never),
             ServerSettings.layerTest(),
             Layer.mock(ProjectStore.ProjectStoreV2)({

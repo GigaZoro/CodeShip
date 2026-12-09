@@ -35,7 +35,7 @@ import { releasedWorktree } from "../workspace/worktreeRelease.ts";
 import {
   releaseReceiptPath,
   WorktreeReleaseReceiptError,
-} from "../workspace/worktreeReleaseReceipt.ts";
+} from "../workspace/WorktreeOwnershipStore.ts";
 import {
   withCheckpointRestoreReservation,
   withWorkspaceLease,
@@ -423,8 +423,6 @@ export const layer: Layer.Layer<
           });
         const canonical = yield* releaseReceiptPath(worktreePath);
         const receipt = yield* releasedWorktree(
-          fileSystem,
-          path.join(config.stateDir, ServerConfig.WORKTREE_RELEASE_DIRECTORY),
           canonical,
           context.thread,
           projections.getThreadShell,
@@ -441,6 +439,7 @@ export const layer: Layer.Layer<
               },
             );
           }),
+          config.dbPath,
         ).pipe(Effect.mapError(recoveryRequired));
         if (receipt) return yield* recoveryRequired();
       }

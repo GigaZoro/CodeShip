@@ -18,31 +18,39 @@ import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
-import { WORKTREE_RELEASE_DIRECTORY } from "../config.ts";
+import { STATE_DB_FILENAME, WORKTREE_RELEASE_DIRECTORY } from "../config.ts";
 import { existingWorkspacePath, resolveWorkspacePath } from "./workspaceLease.ts";
 import {
+  WorktreeOwnershipError,
+  WorktreeOwnershipStore,
+  WorktreeReleaseReceiptError,
   decodeReleaseMemberRow,
+  decodeReleaseRequest,
   encodeRequest,
-  findCaseVariantReleaseReceipt,
+  findCaseVariantWorkspaceInDatabase,
+  getWorkspaceInDatabase,
   gitObjectIdPattern as oid,
-  readReleaseFile,
-  pendingReleaseKey,
+  listBackupsInDatabase,
+  listPendingReleasesInDatabase,
+  queueReleaseInDatabase,
   releaseDigest,
-  releaseFile,
   releaseReceiptPath,
-  releaseStages,
-  type ReleaseRequest,
+  rememberBackupInDatabase,
   validateRequest,
-} from "./worktreeReleaseReceipt.ts";
+  worktreeReleaseName,
+  type ReleaseRequest,
+  type ReleaseStage,
+} from "./WorktreeOwnershipStore.ts";
 export {
   decodeReleaseRequest,
   releaseReceiptPath,
   worktreeReleaseName,
   type ReleaseRequest,
-} from "./worktreeReleaseReceipt.ts";
+} from "./WorktreeOwnershipStore.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { gitErrorLines } from "../vcs/GitVcsDriverCore.ts";
 import { inspectPosixMetadata } from "../../../../scripts/lib/posix-worktree-metadata.ts";
@@ -127,14 +135,6 @@ export interface CheckoutRecoveryOptions {
 }
 const encodeCheckoutPaths = Schema.encodeEffect(Schema.fromJsonString(Schema.Array(Schema.String)));
 const backupName = /^saved-[a-zA-Z0-9_-]+$/;
-const releaseName =
-  /^[a-f0-9]{64}\.json(?:\.(?:setup|restoring|releasing|released|reconciling|withdrawing)|\.releasing\.[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.withdrawn)?$/;
-
-const readBackupRequest = (file: string) =>
-  readReleaseFile(file).pipe(
-    Effect.map((entry) => entry?.request),
-    Effect.orElseSucceed(() => undefined),
-  );
 
 const isWorktreeBackup = Effect.fn("WorktreeRelease.isBackup")(function* (
   fs: FileSystem.FileSystem,
@@ -151,44 +151,40 @@ const isWorktreeBackup = Effect.fn("WorktreeRelease.isBackup")(function* (
 });
 
 export const rememberWorktreeBackup = Effect.fn("WorktreeRelease.rememberBackup")(function* (
-  fs: FileSystem.FileSystem,
-  directory: string,
   request: ReleaseRequest,
+  dbPath?: string,
 ) {
-  const saved = request.savedFiles;
-  if (saved === undefined) return false;
-  if (!(yield* isWorktreeBackup(fs, directory, saved))) return false;
-  const root = NodePath.dirname(saved);
-  const index = saved + ".json";
-  const known = yield* readBackupRequest(index);
-  if (
-    known?.savedFiles === saved &&
-    known.threadId === request.threadId &&
-    known.runId === request.runId
-  )
-    return false;
-  const staging = yield* fs.makeTempDirectoryScoped({ directory: root, prefix: ".backup-" });
-  const file = NodePath.join(staging, "receipt");
-  yield* fs.writeFileString(file, yield* encodeRequest(request), { mode: 0o600 });
-  // Publish without overwriting an existing association.
-  yield* fs.link(file, index);
-  return true;
-}, Effect.scoped);
+  if (request.savedFiles === undefined) return false;
+  const store = yield* Effect.serviceOption(WorktreeOwnershipStore);
+  if (Option.isSome(store)) {
+    return yield* store.value.rememberBackup(request);
+  }
+  if (dbPath !== undefined) {
+    return yield* rememberBackupInDatabase(dbPath, request);
+  }
+  return yield* new WorktreeOwnershipError({
+    operation: "rememberWorktreeBackup",
+    worktreePath: request.worktreePath,
+    detail: "WorktreeOwnershipStore or dbPath is required to persist worktree backup metadata.",
+  });
+});
 
 export const listWorktreeBackups = Effect.fn("WorktreeRelease.listBackups")(function* (
   stateDir: string,
+  dbPath?: string,
 ) {
   const fs = yield* FileSystem.FileSystem;
   const directory = NodePath.join(stateDir, WORKTREE_RELEASE_DIRECTORY);
   if (!(yield* fs.exists(directory))) return [];
   const root = yield* existingWorkspacePath(directory);
   const names = yield* fs.readDirectory(root);
-  const legacy = new Map<string, ReleaseRequest>();
-  for (const name of names) {
-    if (!releaseName.test(name)) continue;
-    const entry = yield* readBackupRequest(NodePath.join(root, name));
-    if (entry?.savedFiles !== undefined) legacy.set(entry.savedFiles, entry);
-  }
+  const store = yield* Effect.serviceOption(WorktreeOwnershipStore);
+  const backupRows = Option.isSome(store)
+    ? yield* store.value.listBackups()
+    : yield* listBackupsInDatabase(dbPath ?? NodePath.join(stateDir, STATE_DB_FILENAME)).pipe(
+        Effect.orElseSucceed(() => []),
+      );
+  const bySavedFiles = new Map(backupRows.map((row) => [row.savedFiles, row]));
   const entries = [];
   for (const name of names.filter((name) => backupName.test(name)).sort()) {
     const savedFiles = NodePath.join(root, name);
@@ -201,14 +197,13 @@ export const listWorktreeBackups = Effect.fn("WorktreeRelease.listBackups")(func
       Effect.orElseSucceed(() => false),
     );
     if (!directoryExists) continue;
-    const index = yield* readBackupRequest(savedFiles + ".json");
-    const request = index?.savedFiles === savedFiles ? index : legacy.get(savedFiles);
+    const record = bySavedFiles.get(savedFiles);
     entries.push({
       savedFiles,
-      threadId: request?.threadId ?? null,
-      runId: request?.runId ?? null,
-      worktreePath: request?.worktreePath ?? null,
-      savedAllocatedBytes: request?.savedAllocatedBytes ?? null,
+      threadId: record?.threadId ?? null,
+      runId: record?.runId ?? null,
+      worktreePath: record?.worktreePath ?? null,
+      savedAllocatedBytes: record?.savedAllocatedBytes ?? null,
     });
   }
   return entries;
@@ -228,7 +223,7 @@ const isWorktreeReleaseIoError = Schema.is(WorktreeReleaseIoError);
 const releaseIoError = (operation: string, path: string) => (cause: unknown) =>
   new WorktreeReleaseIoError({ operation, path, cause });
 
-export const lstatReleaseEntry = (file: string) =>
+const lstatReleaseEntry = (file: string) =>
   Effect.tryPromise({
     try: () => NodeFSP.lstat(file),
     catch: releaseIoError("inspect", file),
@@ -241,71 +236,30 @@ export const releasePath = (cwd: string) =>
 export const hasNonDirectoryParent = (error: { readonly cause?: unknown }) =>
   error.cause instanceof Error && "code" in error.cause && error.cause.code === "ENOTDIR";
 
-export const releaseQueueStatusName = "queue-status.json";
 const staleReleaseAgeMs = 24 * 60 * 60 * 1000;
-const releaseQueueHold = Schema.Struct({
-  file: Schema.String,
-  modifiedAt: Schema.Finite,
-  worktreePath: Schema.NullOr(Schema.String),
-  reason: Schema.String,
-});
-export type ReleaseQueueHold = typeof releaseQueueHold.Type;
-const releaseQueueStatus = Schema.fromJsonString(Schema.Array(releaseQueueHold));
-const decodeReleaseQueueStatus = Schema.decodeUnknownEffect(releaseQueueStatus);
-export const encodeReleaseQueueStatus = Schema.encodeEffect(releaseQueueStatus);
-
-export const pendingWorktreeReleaseNames = Effect.fnUntraced(function* (directory: string) {
-  const fs = yield* FileSystem.FileSystem;
-  const names = yield* fs
-    .readDirectory(directory)
-    .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed([])));
-  return names.filter((name) => /^[a-f0-9]{64}\.json$/.test(pendingReleaseKey(name)));
-});
 
 export const readWorktreeReleaseQueueHealth = Effect.fn("WorktreeRelease.queueHealth")(function* (
   stateDir: string,
+  dbPath?: string,
 ) {
-  const fs = yield* FileSystem.FileSystem;
-  const directory = NodePath.join(stateDir, WORKTREE_RELEASE_DIRECTORY);
   const now = yield* Clock.currentTimeMillis;
-  const names = yield* pendingWorktreeReleaseNames(directory);
-  if (!names.length) return [];
-  const saved = yield* fs.readFileString(NodePath.join(directory, releaseQueueStatusName)).pipe(
-    Effect.flatMap(decodeReleaseQueueStatus),
-    Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed([])),
-    Effect.catch((error) =>
-      Effect.logWarning("Could not read worktree release hold reasons", { error }).pipe(
-        Effect.as([]),
-      ),
-    ),
-  );
-  const holds = new Map(saved.map((hold) => [hold.file, hold]));
-  const pending = yield* Effect.forEach(
-    names,
-    (file) =>
-      lstatReleaseEntry(NodePath.join(directory, file)).pipe(
-        Effect.map(({ mtimeMs }) => {
-          const hold = holds.get(file);
-          const current = hold?.modifiedAt === mtimeMs ? hold : undefined;
-          const ageMs = Math.max(0, now - mtimeMs);
-          return {
-            file,
-            queuedAt: DateTime.formatIso(DateTime.makeUnsafe(mtimeMs)),
-            ageMs,
-            stale: ageMs >= staleReleaseAgeMs,
-            worktreePath: current?.worktreePath ?? null,
-            reason: current?.reason ?? "Awaiting inspection",
-          };
-        }),
-        Effect.catchIf(
-          (error) =>
-            error.cause instanceof Error && "code" in error.cause && error.cause.code === "ENOENT",
-          () => Effect.succeed(null),
-        ),
-      ),
-    { concurrency: 8 },
-  );
-  return pending.filter((entry) => entry !== null);
+  const store = yield* Effect.serviceOption(WorktreeOwnershipStore);
+  const pending = Option.isSome(store)
+    ? yield* store.value.listPendingReleases()
+    : yield* listPendingReleasesInDatabase(dbPath ?? NodePath.join(stateDir, STATE_DB_FILENAME));
+  return pending.map((row) => {
+    const queuedAt = row.queuedAt ?? row.updatedAt;
+    const queuedAtMs = Date.parse(queuedAt);
+    const ageMs = Number.isFinite(queuedAtMs) ? Math.max(0, now - queuedAtMs) : 0;
+    return {
+      file: worktreeReleaseName(row.canonicalPath),
+      queuedAt,
+      ageMs,
+      stale: ageMs >= staleReleaseAgeMs,
+      worktreePath: row.canonicalPath,
+      reason: row.holdReason ?? "Awaiting inspection",
+    };
+  });
 });
 
 export const summarizeWorktreeReleaseQueue = (
@@ -323,8 +277,12 @@ export const summarizeWorktreeReleaseQueue = (
 export const observedCheckoutPath = (cwd: string) =>
   releasePath(cwd).pipe(Effect.catchIf(hasNonDirectoryParent, () => Effect.succeed(null)));
 
-export const restoringWorktreeFile = (directory: string, cwd: string) =>
-  releaseFile(directory, cwd) + ".restoring";
+const RECOVERY_RELEASE_STAGES: ReadonlyArray<ReleaseStage> = [
+  "restoring",
+  "releasing",
+  "released",
+  "setup",
+];
 
 type RestoreThread = Pick<
   OrchestrationV2ThreadShell,
@@ -332,97 +290,117 @@ type RestoreThread = Pick<
 >;
 
 export const releasedWorktree = Effect.fn("WorktreeRelease.readReceipt")(function* <E, E2>(
-  fs: FileSystem.FileSystem,
-  directory: string,
   canonical: string,
   thread: RestoreThread,
   getParent: (id: ThreadId) => Effect.Effect<RestoreThread | null, E>,
   checkoutExists: boolean,
   verifyReplacement: (identity: string) => Effect.Effect<void, E2>,
+  dbPath?: string,
 ) {
-  if (!(yield* fs.exists(directory))) return null;
-  const variant = yield* findCaseVariantReleaseReceipt(fs, directory, canonical, releaseStages);
+  const store = yield* Effect.serviceOption(WorktreeOwnershipStore);
+  if (Option.isNone(store) && dbPath === undefined) {
+    return yield* new WorktreeOwnershipError({
+      operation: "releasedWorktree",
+      worktreePath: canonical,
+      detail: "WorktreeOwnershipStore or dbPath is required to verify worktree release state.",
+    });
+  }
+  const variant = Option.isSome(store)
+    ? yield* store.value.findCaseVariantWorkspace(canonical, RECOVERY_RELEASE_STAGES)
+    : yield* findCaseVariantWorkspaceInDatabase(dbPath!, canonical, RECOVERY_RELEASE_STAGES);
   if (variant !== null)
     return yield* new GitCommandError({
       operation: "WorktreeRelease.readReceipt",
       command: "restore",
       cwd: canonical,
-      detail: `A release receipt reserves this checkout under another path spelling: ${variant}`,
+      detail: `A release record reserves this checkout under another path spelling: ${variant.canonicalPath}`,
     });
-  const file = releaseFile(directory, canonical);
-  const setupReceipt = file + ".setup";
-  for (const suffix of releaseStages) {
-    const receipt = file + suffix;
-    const loaded = yield* readReleaseFile(receipt, canonical);
-    if (loaded === null) continue;
-    const { contents, request } = loaded;
-    const result = { request, contents, receipt, setupReceipt };
-    if (request.branch === thread.branch) {
-      if (!request.family) {
-        if (request.threadId === thread.id) return result;
-      } else {
-        // Forks copy the source checkout. Roots, paths or branches alone can also belong to strangers.
-        const members = new Map(request.family.map((member) => [member.threadId, member]));
-        const seen = new Set<ThreadId>();
-        let current: RestoreThread | null = thread;
-        while (current && !seen.has(current.id) && current.projectId === thread.projectId) {
-          const member = members.get(current.id);
-          if (member?.projectId === thread.projectId) return result;
-          const { parentThreadId, relationshipToParent, rootThreadId }: RestoreThread["lineage"] =
-            current.lineage;
-          if (
-            parentThreadId === null ||
-            (relationshipToParent !== "fork" && relationshipToParent !== "subagent") ||
-            rootThreadId !== request.threadId ||
-            current.branch !== request.branch ||
-            current.worktreePath === null ||
-            (yield* releaseReceiptPath(current.worktreePath)) !== canonical
-          )
-            break;
-          const parentMember = members.get(parentThreadId);
-          if (
-            parentMember?.projectId === thread.projectId &&
-            parentMember.lineage.rootThreadId === rootThreadId
-          )
-            return result;
-          seen.add(current.id);
-          current = yield* getParent(parentThreadId);
-          if (current?.id !== parentThreadId) break;
-        }
-      }
-    }
-    if (
-      suffix === ".released" &&
-      checkoutExists &&
-      thread.id !== request.threadId &&
-      thread.lineage.rootThreadId !== request.threadId &&
-      !request.family?.some(
-        (member) =>
-          member.threadId === thread.id || member.threadId === thread.lineage.parentThreadId,
-      )
-    ) {
-      if (
-        request.branch !== thread.branch ||
-        (request.family
-          ? request.family.every((member) => member.projectId !== thread.projectId)
-          : yield* getParent(request.threadId).pipe(
-              Effect.map(
-                (owner) => owner?.id === request.threadId && owner.projectId !== thread.projectId,
-              ),
-            ))
-      ) {
-        yield* verifyReplacement(request.identity);
-        continue;
-      }
-    }
-    return yield* new GitCommandError({
-      operation: "WorktreeRelease.readReceipt",
-      command: "restore",
-      cwd: canonical,
-      detail: "This thread does not own the released checkout.",
-    });
+  const row = Option.isSome(store)
+    ? yield* store.value.getWorkspace(canonical)
+    : yield* getWorkspaceInDatabase(dbPath!, canonical);
+  if (
+    row === null ||
+    row.releaseStage === null ||
+    !RECOVERY_RELEASE_STAGES.includes(row.releaseStage)
+  ) {
+    return null;
   }
-  return null;
+  if (row.requestJson === null) {
+    return yield* new WorktreeReleaseReceiptError({ receipt: canonical });
+  }
+  const contents = row.requestJson;
+  const request = yield* decodeReleaseRequest(contents).pipe(
+    Effect.mapError(() => new WorktreeReleaseReceiptError({ receipt: canonical })),
+  );
+  if (request.worktreePath !== canonical) {
+    return yield* new WorktreeReleaseReceiptError({ receipt: canonical });
+  }
+  const stage = row.releaseStage;
+  const result = { request, contents, stage, workspace: row };
+  if (request.branch === thread.branch) {
+    if (!request.family) {
+      if (request.threadId === thread.id) return result;
+    } else {
+      // Forks copy the source checkout. Roots, paths or branches alone can also belong to strangers.
+      const members = new Map(request.family.map((member) => [member.threadId, member]));
+      const seen = new Set<ThreadId>();
+      let current: RestoreThread | null = thread;
+      while (current && !seen.has(current.id) && current.projectId === thread.projectId) {
+        const member = members.get(current.id);
+        if (member?.projectId === thread.projectId) return result;
+        const { parentThreadId, relationshipToParent, rootThreadId }: RestoreThread["lineage"] =
+          current.lineage;
+        if (
+          parentThreadId === null ||
+          (relationshipToParent !== "fork" && relationshipToParent !== "subagent") ||
+          rootThreadId !== request.threadId ||
+          current.branch !== request.branch ||
+          current.worktreePath === null ||
+          (yield* releaseReceiptPath(current.worktreePath)) !== canonical
+        )
+          break;
+        const parentMember = members.get(parentThreadId);
+        if (
+          parentMember?.projectId === thread.projectId &&
+          parentMember.lineage.rootThreadId === rootThreadId
+        )
+          return result;
+        seen.add(current.id);
+        current = yield* getParent(parentThreadId);
+        if (current?.id !== parentThreadId) break;
+      }
+    }
+  }
+  if (
+    stage === "released" &&
+    checkoutExists &&
+    thread.id !== request.threadId &&
+    thread.lineage.rootThreadId !== request.threadId &&
+    !request.family?.some(
+      (member) =>
+        member.threadId === thread.id || member.threadId === thread.lineage.parentThreadId,
+    )
+  ) {
+    if (
+      request.branch !== thread.branch ||
+      (request.family
+        ? request.family.every((member) => member.projectId !== thread.projectId)
+        : yield* getParent(request.threadId).pipe(
+            Effect.map(
+              (owner) => owner?.id === request.threadId && owner.projectId !== thread.projectId,
+            ),
+          ))
+    ) {
+      yield* verifyReplacement(request.identity);
+      return null;
+    }
+  }
+  return yield* new GitCommandError({
+    operation: "WorktreeRelease.readReceipt",
+    command: "restore",
+    cwd: canonical,
+    detail: "This thread does not own the released checkout.",
+  });
 });
 
 // A network volume stamps new files with its server's clock.
@@ -1471,7 +1449,6 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
     allocatedBytes: 0,
   };
   let unpublished = true;
-  let indexed = false;
   const savedFiles =
     input.saveIgnored || extras
       ? yield* Effect.acquireRelease(
@@ -1490,7 +1467,6 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
                       catch: releaseIoError("discard the unpublished backup", saved),
                     }),
                   ),
-                  Effect.andThen(() => (indexed ? fs.remove(saved + ".json") : Effect.void)),
                   Effect.catch(() =>
                     Effect.logWarning("Retained unpublished worktree backup", { saved }),
                   ),
@@ -1515,26 +1491,23 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
     ...(extras === "" ? { requiresSetupProof: true as const } : {}),
   };
   const body = yield* encodeRequest(savedRequest);
-  const destination = releaseFile(directory, cwd);
-  // The worker treats the filename as a commit marker. A partial write must never be consumed.
-  const staging = yield* fs.makeTempDirectoryScoped({ directory, prefix: ".release-" });
-  const temp = path.join(staging, "request");
-  yield* fs.writeFileString(temp, body);
-  // A worker can consume the accepted request before rename reports its result.
+  const store = yield* Effect.serviceOption(WorktreeOwnershipStore);
+  const dbPath = input.dbPath ?? path.join(input.stateDir, STATE_DB_FILENAME);
   yield* Effect.uninterruptible(
     Effect.gen(function* () {
-      indexed = yield* rememberWorktreeBackup(fs, directory, savedRequest);
+      if (Option.isSome(store)) {
+        yield* store.value.queueRelease({ request: savedRequest, requestJson: body });
+      } else {
+        yield* queueReleaseInDatabase(dbPath, savedRequest, body);
+      }
       unpublished = false;
-      yield* fs.rename(temp, destination).pipe(
-        Effect.tapError(() =>
-          Effect.gen(function* () {
-            unpublished = yield* fs.exists(temp).pipe(Effect.orElseSucceed(() => false));
-          }),
-        ),
-      );
     }),
   );
-  return { file: destination, savedFiles, savedAllocatedBytes: capture.allocatedBytes };
+  return {
+    file: worktreeReleaseName(cwd),
+    savedFiles,
+    savedAllocatedBytes: capture.allocatedBytes,
+  };
 }, Effect.scoped);
 
 const readAutoMergeMarker = Effect.fn("WorktreeRelease.readAutoMergeMarker")(function* (

@@ -6,6 +6,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, expect, it } from "@effect/vitest";
 import { ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -15,15 +16,21 @@ import * as ServerConfig from "../config.ts";
 import { runMigrations } from "../persistence/Migrations.ts";
 import {
   CODESHIP_WORKTREE_OWNERS_V1,
+  WorktreeOwnershipStore,
   encodeRequest,
+  findCaseVariantWorkspaceInDatabase,
+  getWorkspaceInDatabase,
   isWorktreeReservedInDatabase,
+  layer as WorktreeOwnershipStoreLayer,
   listBackupsInDatabase,
   listPendingReleasesInDatabase,
   makeWorktreeOwnershipStore,
   queueReleaseInDatabase,
+  setReleaseStageInDatabase,
   worktreeReleaseName,
   type ReleaseRequest,
 } from "./WorktreeOwnershipStore.ts";
+import { listWorktreeBackups, readWorktreeReleaseQueueHealth } from "./worktreeRelease.ts";
 
 const makeRequest = (
   overrides: Partial<ReleaseRequest> & { worktreePath: string },
@@ -641,5 +648,281 @@ it.effect(
       if (!sharedClaim.claimed) {
         assert.include(sharedClaim.reason, "t-sharer-b");
       }
+    }).pipe(Effect.provide(memoryWithMigrations), Effect.scoped),
+);
+
+it.live(
+  "WorktreeOwnershipStore.layer imports legacy receipts on boot and backs queue health and backups from SQLite",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-boot-import-" });
+      const realBase = yield* fs.realPath(baseDir);
+      const config = yield* ServerConfig.deriveServerPaths(realBase, undefined);
+      const releaseDir = NodePath.join(config.stateDir, ServerConfig.WORKTREE_RELEASE_DIRECTORY);
+      yield* fs.makeDirectory(releaseDir, { recursive: true });
+
+      const wtQueued = NodePath.join(realBase, "wt-boot-queued");
+      const savedDir = NodePath.join(releaseDir, "saved-boot123");
+      yield* fs.makeDirectory(savedDir, { recursive: true });
+      const req = makeRequest({
+        worktreePath: wtQueued,
+        savedFiles: savedDir,
+        savedAllocatedBytes: 2048,
+      });
+      const encoded = yield* encodeRequest(req);
+      const legacyReceiptPath = NodePath.join(releaseDir, worktreeReleaseName(wtQueued));
+      yield* fs.writeFileString(legacyReceiptPath, encoded);
+      const nowMs = yield* Clock.currentTimeMillis;
+      yield* fs.writeFileString(
+        NodePath.join(releaseDir, "queue-status.json"),
+        JSON.stringify([
+          {
+            file: worktreeReleaseName(wtQueued),
+            modifiedAt: nowMs,
+            worktreePath: wtQueued,
+            reason: "Waiting on legacy boot hold",
+          },
+        ]),
+      );
+
+      const bootLayer = WorktreeOwnershipStoreLayer.pipe(
+        Layer.provideMerge(ServerConfig.layerTest(realBase, realBase)),
+        Layer.provideMerge(memoryWithMigrations),
+      );
+      yield* Effect.gen(function* () {
+        const store = yield* WorktreeOwnershipStore;
+        // Legacy JSON receipt and queue-status.json must be imported and deleted on boot.
+        assert.isFalse(yield* fs.exists(legacyReceiptPath));
+        assert.isFalse(yield* fs.exists(NodePath.join(releaseDir, "queue-status.json")));
+
+        const row = yield* store.getWorkspace(wtQueued);
+        assert.isNotNull(row);
+        assert.strictEqual(row?.releaseStage, "queued");
+        assert.strictEqual(row?.holdReason, "Waiting on legacy boot hold");
+
+        // Queue health and backups must read from SQLite with zero JSON sidecar files on disk.
+        const health = yield* readWorktreeReleaseQueueHealth(config.stateDir);
+        assert.strictEqual(health.length, 1);
+        assert.strictEqual(health[0]?.worktreePath, wtQueued);
+        assert.strictEqual(health[0]?.reason, "Waiting on legacy boot hold");
+
+        const backups = yield* listWorktreeBackups(config.stateDir);
+        assert.strictEqual(backups.length, 1);
+        assert.strictEqual(backups[0]?.savedFiles, savedDir);
+        assert.strictEqual(backups[0]?.threadId, req.threadId);
+        assert.strictEqual(backups[0]?.savedAllocatedBytes, 2048);
+      }).pipe(Effect.provide(bootLayer));
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.live(
+  "preserves corrupt legacy receipts without deleting them, quarantines identifiable paths, and canonicalizes stage priority",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-corrupt-import-" });
+      const realRoot = yield* fs.realPath(root);
+      const stateDir = NodePath.join(realRoot, "userdata");
+      const releaseDir = NodePath.join(stateDir, ServerConfig.WORKTREE_RELEASE_DIRECTORY);
+      yield* fs.makeDirectory(releaseDir, { recursive: true });
+
+      const wtCorrupt = NodePath.join(realRoot, "wt-corrupt");
+      const corruptFile = NodePath.join(releaseDir, worktreeReleaseName(wtCorrupt) + ".released");
+      const corruptBody = JSON.stringify({ worktreePath: wtCorrupt, unknownField: true });
+      yield* fs.writeFileString(corruptFile, corruptBody);
+
+      const unparseableFile = NodePath.join(releaseDir, "f".repeat(64) + ".json.released");
+      yield* fs.writeFileString(unparseableFile, "{not-valid-json");
+
+      const realParent = NodePath.join(realRoot, "real-parent");
+      const aliasParent = NodePath.join(realRoot, "alias-parent");
+      yield* fs.makeDirectory(realParent, { recursive: true });
+      yield* Effect.promise(() => NodeFSP.symlink(realParent, aliasParent, "junction"));
+      const canonicalWt = NodePath.join(realParent, "wt-alias");
+      const aliasedWt = NodePath.join(aliasParent, "wt-alias");
+      const queuedReq = makeRequest({ worktreePath: canonicalWt, runId: RunId.make("run-queued") });
+      const releasedReq = makeRequest({
+        worktreePath: aliasedWt,
+        runId: RunId.make("run-released"),
+      });
+      yield* fs.writeFileString(
+        NodePath.join(releaseDir, worktreeReleaseName(canonicalWt)),
+        yield* encodeRequest(queuedReq),
+      );
+      yield* fs.writeFileString(
+        NodePath.join(releaseDir, worktreeReleaseName(aliasedWt) + ".released"),
+        yield* encodeRequest(releasedReq),
+      );
+
+      const store = yield* makeWorktreeOwnershipStore({ bootEpoch: "epoch-corrupt-import" });
+      yield* store.importLegacyReleaseReceipts(stateDir);
+
+      // Corrupt/unparseable receipts must NOT be deleted on disk.
+      assert.isTrue(yield* fs.exists(corruptFile));
+      assert.isTrue(yield* fs.exists(unparseableFile));
+
+      // Corrupt receipt with extractable worktreePath must be quarantined fail-closed in SQLite.
+      const corruptRow = yield* store.getWorkspace(wtCorrupt);
+      assert.isNotNull(corruptRow);
+      assert.strictEqual(corruptRow?.state, "quarantined");
+      assert.strictEqual(corruptRow?.releaseStage, "released");
+      assert.isTrue(yield* store.isReserved(wtCorrupt));
+
+      // Higher-priority .released stage under aliased spelling wins over bare queued receipt.
+      const mergedRow = yield* store.getWorkspace(canonicalWt);
+      assert.strictEqual(mergedRow?.state, "released");
+      assert.strictEqual(mergedRow?.releaseStage, "released");
+      assert.isFalse(yield* fs.exists(NodePath.join(releaseDir, worktreeReleaseName(canonicalWt))));
+      assert.isFalse(
+        yield* fs.exists(NodePath.join(releaseDir, worktreeReleaseName(aliasedWt) + ".released")),
+      );
+    }).pipe(Effect.provide(memoryWithMigrations), Effect.scoped),
+);
+
+it.live(
+  "syncWorkspaceOwnersFromProjection preserves symlink-aliased sharers, guards setHoldReason, filters case-variant stages, and canonicalizes ENOTDIR ancestors",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const sql = yield* SqlClient.SqlClient;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-review-guards-" });
+      const realRoot = yield* fs.realPath(root);
+      const realParent = NodePath.join(realRoot, "real-parent");
+      const aliasParent = NodePath.join(realRoot, "alias-parent");
+      yield* fs.makeDirectory(realParent, { recursive: true });
+      yield* Effect.promise(() => NodeFSP.symlink(realParent, aliasParent, "junction"));
+
+      const canonicalWt = NodePath.join(realParent, "wt-sync");
+      const aliasedWt = NodePath.join(aliasParent, "wt-sync");
+      const store = yield* makeWorktreeOwnershipStore({ bootEpoch: "epoch-guards" });
+
+      // 1. syncWorkspaceOwnersFromProjection finds live sharer stored under symlinked parent.
+      for (const [tid, wt] of [
+        ["t-owner", canonicalWt],
+        ["t-alias-sharer", aliasedWt],
+      ] as const) {
+        yield* sql`
+          INSERT INTO orchestration_v2_projection_threads (
+            thread_id, project_id, title, default_provider, provider_instance_id,
+            runtime_mode, interaction_mode, active_provider_thread_id,
+            created_at, updated_at, archived_at, deleted_at, payload_json
+          ) VALUES (
+            ${tid}, 'proj-1', ${tid}, 'codex', 'codex',
+            'full-access', 'default', NULL,
+            '2026-12-09T00:00:00Z', '2026-12-09T00:00:00Z', NULL, NULL,
+            ${JSON.stringify({ worktreePath: wt, branch: "feat/sync", archivedAt: null, settledOverride: null })}
+          )
+        `;
+      }
+      const queued = yield* store.queueRelease({
+        request: makeRequest({ worktreePath: canonicalWt, threadId: ThreadId.make("t-owner") }),
+      });
+      yield* store.syncWorkspaceOwnersFromProjection(canonicalWt);
+      const blockedClaim = yield* store.claimRelease({
+        worktreePath: canonicalWt,
+        stage: "releasing",
+        expectedRequestJson: queued.requestJson ?? undefined,
+        allowedOwnerThreadIds: ["t-owner"],
+      });
+      assert.isFalse(blockedClaim.claimed);
+      if (!blockedClaim.claimed) {
+        assert.include(blockedClaim.reason, "t-alias-sharer");
+      }
+
+      // 2. setHoldReason updates pending rows and refuses to overwrite released/cleared rows.
+      yield* store.setHoldReason({ worktreePath: canonicalWt, holdReason: "Pending hold" });
+      assert.strictEqual((yield* store.getWorkspace(canonicalWt))?.holdReason, "Pending hold");
+      const okClaim = yield* store.claimRelease({
+        worktreePath: canonicalWt,
+        stage: "releasing",
+        expectedRequestJson: queued.requestJson ?? undefined,
+        allowedOwnerThreadIds: ["t-owner", "t-alias-sharer"],
+      });
+      assert.isTrue(okClaim.claimed);
+      assert.isTrue(
+        yield* store.completeRelease({
+          worktreePath: canonicalWt,
+          expectedRequestJson: queued.requestJson ?? undefined,
+        }),
+      );
+      yield* store.setHoldReason({ worktreePath: canonicalWt, holdReason: "Stale overwrite" });
+      assert.isNull((yield* store.getWorkspace(canonicalWt))?.holdReason);
+
+      // 3. ENOTDIR canonicalization resolves deepest existing ancestor across symlinks (store + CLI).
+      const replacedDir = NodePath.join(realParent, "replaced-dir");
+      yield* fs.makeDirectory(replacedDir, { recursive: true });
+      const wtUnderReplaced = NodePath.join(replacedDir, "child-wt");
+      const wtUnderReplacedAlias = NodePath.join(aliasParent, "replaced-dir", "child-wt");
+      const reqReplaced = makeRequest({ worktreePath: wtUnderReplaced });
+      yield* store.queueRelease({ request: reqReplaced });
+
+      const dbPath = NodePath.join(realRoot, "standalone.sqlite");
+      const db = new NodeSqlite.DatabaseSync(dbPath);
+      db.close();
+      yield* queueReleaseInDatabase(dbPath, reqReplaced, yield* encodeRequest(reqReplaced));
+
+      // Replace parent directory with a regular file to trigger ENOTDIR on dirname(wt).
+      yield* fs.remove(replacedDir, { recursive: true });
+      yield* fs.writeFileString(replacedDir, "not-a-directory");
+
+      const storeHit = yield* store.getWorkspace(wtUnderReplacedAlias);
+      assert.isNotNull(storeHit);
+      assert.strictEqual(storeHit?.canonicalPath, wtUnderReplaced);
+      const cliHit = yield* getWorkspaceInDatabase(dbPath, wtUnderReplacedAlias);
+      assert.isNotNull(cliHit);
+      assert.strictEqual(cliHit?.canonicalPath, wtUnderReplaced);
+
+      // 4. findCaseVariantWorkspace & CLI twin honor the stages filter.
+      const folds = yield* volumeFolds(realParent);
+      const wtMixed = NodePath.join(realParent, "StageFilter");
+      const wtLower = NodePath.join(realParent, "stagefilter");
+      const reqMixed = makeRequest({ worktreePath: wtMixed });
+      yield* store.queueRelease({ request: reqMixed });
+      yield* queueReleaseInDatabase(dbPath, reqMixed, yield* encodeRequest(reqMixed));
+
+      // Queued stage must NOT match recovery stages filter.
+      assert.isNull(
+        yield* store.findCaseVariantWorkspace(wtLower, [
+          "released",
+          "restoring",
+          "releasing",
+          "setup",
+        ]),
+      );
+      assert.isNull(
+        yield* findCaseVariantWorkspaceInDatabase(dbPath, wtLower, [
+          "released",
+          "restoring",
+          "releasing",
+          "setup",
+        ]),
+      );
+
+      // Transition to released; now case-folding volumes match recovery stages filter.
+      yield* store.setReleaseStage({
+        worktreePath: wtMixed,
+        state: "released",
+        releaseStage: "released",
+      });
+      yield* setReleaseStageInDatabase(dbPath, {
+        worktreePath: wtMixed,
+        state: "released",
+        releaseStage: "released",
+      });
+      const storeVariant = yield* store.findCaseVariantWorkspace(wtLower, [
+        "released",
+        "restoring",
+        "releasing",
+        "setup",
+      ]);
+      const cliVariant = yield* findCaseVariantWorkspaceInDatabase(dbPath, wtLower, [
+        "released",
+        "restoring",
+        "releasing",
+        "setup",
+      ]);
+      assert.strictEqual(storeVariant !== null, folds);
+      assert.strictEqual(cliVariant !== null, folds);
     }).pipe(Effect.provide(memoryWithMigrations), Effect.scoped),
 );

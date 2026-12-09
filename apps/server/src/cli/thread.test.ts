@@ -34,6 +34,7 @@ import {
   releasePath,
   worktreeReleaseName,
 } from "../workspace/worktreeRelease.ts";
+import { getWorkspaceInDatabase } from "../workspace/WorktreeOwnershipStore.ts";
 import {
   latestRunError,
   launchModelSelection,
@@ -356,8 +357,12 @@ const releaseCliFixture = Effect.gen(function* () {
     WORKTREE_RELEASE_DIRECTORY,
     worktreeReleaseName(checkout),
   );
-  const request = fs.readFileString(requestFile).pipe(Effect.flatMap(decodeReleaseRequest));
-  return { temp, checkout, db, bind, release, durableRef, requestFile, request };
+  const request = Effect.gen(function* () {
+    const row = yield* getWorkspaceInDatabase(dbPath, checkout);
+    if (!row?.requestJson) return yield* Effect.die("missing SQLite worktree release record");
+    return yield* decodeReleaseRequest(row.requestJson);
+  });
+  return { temp, checkout, db, dbPath, bind, release, durableRef, requestFile, request };
 });
 
 it.live("release-worktree queues an ordinary request when --save-ignored is omitted", () =>
@@ -378,7 +383,8 @@ it.live("release-worktree binds every owner across aliased checkout parents", ()
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const { temp, checkout, db, bind, release, requestFile, request } = yield* releaseCliFixture;
+    const { temp, checkout, db, dbPath, bind, release, requestFile, request } =
+      yield* releaseCliFixture;
     const alias = path.join(temp, "parent-alias");
     const otherAlias = path.join(temp, "other-parent-alias");
     for (const name of [alias, otherAlias])
@@ -389,10 +395,12 @@ it.live("release-worktree binds every owner across aliased checkout parents", ()
 
     assert.instanceOf(yield* Effect.flip(issue("root")), GitCommandError);
     assert.isFalse(yield* fs.exists(requestFile));
+    assert.isNull(yield* getWorkspaceInDatabase(dbPath, checkout));
     bind("root", ownerCheckout, null);
     bind("child", childCheckout, "root", true);
     assert.instanceOf(yield* Effect.flip(issue("child", childCheckout)), GitCommandError);
     assert.isFalse(yield* fs.exists(requestFile));
+    assert.isNull(yield* getWorkspaceInDatabase(dbPath, checkout));
     const staleParent = path.join(temp, "former-worktree-parent");
     yield* fs.writeFileString(staleParent, "replacement");
     bind("historical", path.join(staleParent, path.basename(checkout)), null, true);

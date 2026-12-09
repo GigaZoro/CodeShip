@@ -87,14 +87,23 @@ import {
   releaseHold,
   releasePath,
   restoreStagedWindowsCheckout,
-  worktreeReleaseName,
 } from "../workspace/worktreeRelease.ts";
 import {
   withCheckpointRestoreReservation,
   withWorkspaceLease,
   withWorkspaceProcessStart,
 } from "../workspace/workspaceLease.ts";
-import { releaseDigest } from "../workspace/worktreeReleaseReceipt.ts";
+import {
+  getWorkspaceInDatabase,
+  queueReleaseInDatabase,
+  releaseDigest,
+  rememberBackupInDatabase,
+  setReleaseStageInDatabase,
+  validateRequest,
+  type ReleaseStage,
+  type WorkspaceState,
+} from "../workspace/WorktreeOwnershipStore.ts";
+import { WORKTREE_OWNERSHIP_SCHEMA_SQL } from "../persistence/CodeShipMigrations/078_WorktreeOwnership.ts";
 import {
   sealSetupMarkers,
   sealSetupTrees,
@@ -177,6 +186,46 @@ const normalize = (target: string) => {
   }
   return `/${parts.join("/")}`;
 };
+const initOwnershipDb = Effect.fn("test.initOwnershipDb")(function* (stateDir: string) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  yield* fs.makeDirectory(stateDir, { recursive: true });
+  const dbPath = path.join(stateDir, "statev2.sqlite");
+  yield* Effect.acquireUseRelease(
+    Effect.sync(() => new NodeSqlite.DatabaseSync(dbPath)),
+    (db) =>
+      Effect.sync(() => {
+        for (const stmt of WORKTREE_OWNERSHIP_SCHEMA_SQL) db.exec(stmt);
+      }),
+    (db) => Effect.sync(() => db.close()),
+  );
+  return dbPath;
+});
+
+const seedReleaseStageInDatabase = Effect.fn("test.seedReleaseStageInDatabase")(function* (
+  dbPath: string,
+  input: {
+    readonly worktreePath: string;
+    readonly state: WorkspaceState;
+    readonly releaseStage: ReleaseStage | null;
+    readonly request: Parameters<typeof validateRequest>[0];
+    readonly requestJson?: string;
+  },
+) {
+  const validated = yield* validateRequest(input.request);
+  const body = input.requestJson ?? JSON.stringify(validated);
+  yield* queueReleaseInDatabase(dbPath, validated, body);
+  if (input.state !== "active" || input.releaseStage !== "queued") {
+    yield* setReleaseStageInDatabase(dbPath, {
+      worktreePath: input.worktreePath,
+      state: input.state,
+      releaseStage: input.releaseStage,
+      requestJson: body,
+    });
+  }
+  return body;
+});
+
 const layerWorktreeLocation = (
   worktreesDir = managedWorktreesDir,
   skillFailure?: ProviderSkills.ProviderSkillInvocationError,
@@ -188,6 +237,7 @@ const layerWorktreeLocation = (
     Layer.mock(ServerConfig.ServerConfig)({
       worktreesDir,
       stateDir,
+      dbPath: `${stateDir}/statev2.sqlite`,
     } as ServerConfig.ServerConfig["Service"]),
     ServerSettings.layerTest({
       providerInstances: {
@@ -579,6 +629,7 @@ it.each([
             Layer.mock(ServerConfig.ServerConfig)({
               baseDir: "/tmp/t3-home",
               worktreesDir: managedWorktreesDir,
+              dbPath: "/tmp/t3-home/state/statev2.sqlite",
             } as ServerConfig.ServerConfig["Service"]),
             ServerSettings.layerTest(),
             Layer.mock(GitWorkflow.GitWorkflowService)({}),
@@ -2431,36 +2482,43 @@ effectIt.live(
         const released = scenario === "released" || asyncSetup || archived;
         const setupResult =
           yield* Deferred.make<ProjectSetupScriptRunner.ProjectSetupScriptCompletion>();
-        let receipt: string | undefined;
+        const stateDir = path.join(root, "state");
+        let dbPath: string | undefined;
         if (released) {
           yield* git(worktreePath, ["reset", "--hard", archived ? threadTip : baseTip]);
           if (archived)
             yield* git(workspaceRoot, ["update-ref", "refs/archive/previous-task", threadTip]);
-          const { file: request } = yield* queueWorktreeRelease({
+          dbPath = yield* initOwnershipDb(stateDir);
+          yield* queueWorktreeRelease({
             threadId: "thread-native-account-command",
             runId: "finished",
             worktreePath,
             durableRef: archived ? "refs/archive/previous-task" : "refs/heads/project-current",
-            stateDir: path.join(root, "state"),
+            stateDir,
           });
-          receipt = request;
           if (scenario === "released") {
-            const current = JSON.parse(yield* fileSystem.readFileString(request));
-            const savedFiles = path.join(path.dirname(request), "saved-legacy");
-            yield* fileSystem.makeDirectory(savedFiles);
-            yield* fileSystem.writeFileString(path.join(savedFiles, "private.txt"), "old backup");
-            yield* fileSystem.writeFileString(
-              request + ".setup",
-              JSON.stringify({
-                ...current,
-                runId: "obsolete-release",
-                head: threadTip,
-                savedFiles,
-                savedAllocatedBytes: 4096,
-              }),
+            const currentRow = yield* getWorkspaceInDatabase(dbPath, worktreePath);
+            const current = yield* decodeReleaseRequest(currentRow!.requestJson!);
+            const savedFiles = path.join(
+              stateDir,
+              ServerConfig.WORKTREE_RELEASE_DIRECTORY,
+              "saved-legacy",
             );
+            yield* fileSystem.makeDirectory(savedFiles, { recursive: true });
+            yield* fileSystem.writeFileString(path.join(savedFiles, "private.txt"), "old backup");
+            yield* rememberBackupInDatabase(dbPath, {
+              ...current,
+              runId: RunId.make("obsolete-release"),
+              head: threadTip,
+              savedFiles,
+              savedAllocatedBytes: 4096,
+            });
           }
-          yield* fileSystem.rename(request, request + ".released");
+          yield* setReleaseStageInDatabase(dbPath, {
+            worktreePath,
+            state: "released",
+            releaseStage: "released",
+          });
         }
         yield* removeFixtureDirectory(worktreePath);
         if (scenario === "leftover") {
@@ -2583,15 +2641,11 @@ effectIt.live(
                 ],
               });
               const diagnostic = Option.getOrUndefined(snapshot)?.error;
-              for (const detail of [
-                worktreePath,
-                "feature/restore",
-                receipt + ".setup",
-                "Actions",
-                "follow-up",
-              ])
+              for (const detail of [worktreePath, "feature/restore", "Actions", "follow-up"])
                 expect(diagnostic).toContain(detail);
-              expect(yield* fileSystem.exists(receipt + ".setup")).toBe(true);
+              expect((yield* getWorkspaceInDatabase(dbPath!, worktreePath))?.releaseStage).toBe(
+                "setup",
+              );
               yield* git(worktreePath, ["switch", "-c", "user-branch"]);
               for (const branch of ["user-branch", ""]) {
                 if (branch === "") yield* git(worktreePath, ["switch", "--detach"]);
@@ -2601,20 +2655,22 @@ effectIt.live(
                 const item = harness
                   .projection()
                   .turnItems.findLast((item) => item.type === "error");
-                for (const detail of [
-                  branch || "detached HEAD",
-                  "feature/restore",
-                  worktreePath,
-                  receipt + ".setup",
-                ])
+                for (const detail of [branch || "detached HEAD", "feature/restore", worktreePath])
                   expect(item?.failure?.message).toContain(detail);
                 expect(yield* git(worktreePath, ["branch", "--show-current"])).toBe(branch);
                 expect(yield* git(worktreePath, ["rev-parse", "HEAD"])).toBe(projectTip);
-                expect(yield* fileSystem.exists(receipt + ".setup")).toBe(true);
+                expect((yield* getWorkspaceInDatabase(dbPath!, worktreePath))?.releaseStage).toBe(
+                  "setup",
+                );
               }
               expect(setupCalls).toBe(1);
               yield* git(worktreePath, ["switch", "feature/restore"]);
-              yield* fileSystem.remove(receipt + ".setup");
+              yield* setReleaseStageInDatabase(dbPath!, {
+                worktreePath,
+                state: "active",
+                releaseStage: null,
+                requestJson: null,
+              });
             }),
           );
           continue;
@@ -2626,17 +2682,18 @@ effectIt.live(
           if (interrupted._tag === "Failure")
             expect(Cause.hasInterruptsOnly(interrupted.cause)).toBe(true);
           expect(setupCalls).toBe(0);
-          expect(JSON.parse(yield* fileSystem.readFileString(receipt + ".setup")).runId).toBe(
-            "finished",
-          );
+          const setupRow = yield* getWorkspaceInDatabase(dbPath!, worktreePath);
+          expect(setupRow?.releaseStage).toBe("setup");
+          expect(JSON.parse(setupRow!.requestJson!).runId).toBe("finished");
           yield* harness.startWithRetry;
           expect(harness.projection().runs.at(-1)?.status).toBe("failed");
           yield* harness.startWithRetry;
           expect(setupCalls).toBe(1);
           expect(harness.open).not.toHaveBeenCalled();
           expect(yield* fileSystem.exists(worktreePath)).toBe(true);
-          expect(yield* fileSystem.exists(receipt + ".released")).toBe(false);
-          expect(yield* fileSystem.exists(receipt + ".setup")).toBe(true);
+          expect((yield* getWorkspaceInDatabase(dbPath!, worktreePath))?.releaseStage).toBe(
+            "setup",
+          );
           yield* fileSystem.writeFileString(
             path.join(worktreePath, "local.txt"),
             "retain on retry",
@@ -2644,9 +2701,11 @@ effectIt.live(
           harness.setProjection(original);
           yield* harness.startWithRetry;
           expect(setupCalls).toBe(2);
-          expect(yield* fileSystem.exists(receipt + ".setup")).toBe(true);
+          expect((yield* getWorkspaceInDatabase(dbPath!, worktreePath))?.releaseStage).toBe(
+            "setup",
+          );
           const item = harness.projection().turnItems.findLast((item) => item.type === "error");
-          expect(item?.failure?.message).toContain(receipt + ".setup");
+          expect(item?.failure?.message).toContain(worktreePath);
           expect(harness.open).not.toHaveBeenCalled();
           harness.setProjection(original);
         }
@@ -2656,7 +2715,7 @@ effectIt.live(
             "retain on retry",
           );
           expect(setupCalls).toBe(3);
-          expect(yield* fileSystem.exists(receipt + ".setup")).toBe(false);
+          expect((yield* getWorkspaceInDatabase(dbPath!, worktreePath))?.releaseStage).toBeNull();
           const backups = yield* listWorktreeBackups(path.join(root, "state"));
           expect(backups).toEqual([
             expect.objectContaining({
@@ -2913,6 +2972,7 @@ effectIt.live.each([
       CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, project_id TEXT, payload_json TEXT, deleted_at TEXT);
       CREATE TABLE orchestration_v2_projection_runs (thread_id TEXT, run_id TEXT, ordinal INTEGER);
     `);
+      for (const stmt of WORKTREE_OWNERSHIP_SCHEMA_SQL) db.exec(stmt);
       const singleton = scenario.startsWith("singleton ");
       for (const id of singleton ? [thread.id] : [thread.id, "child"]) {
         db.prepare("INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?, NULL)").run(
@@ -2936,11 +2996,6 @@ effectIt.live.each([
           id + "-finished",
         );
       }
-      const file = path.join(
-        stateDir,
-        ServerConfig.WORKTREE_RELEASE_DIRECTORY,
-        worktreeReleaseName(worktreePath),
-      );
       const queueRelease = Command.runWith(threadCommand, { version: "0.0.0" })([
         "release-worktree",
         thread.id,
@@ -2963,7 +3018,7 @@ effectIt.live.each([
         expect(hold).toMatchObject({
           detail: "Only the root of the exact checkout family can release its current run.",
         });
-        expect(yield* fs.exists(file)).toBe(false);
+        expect(yield* getWorkspaceInDatabase(dbPath, worktreePath)).toBeNull();
         const update = yield* decodeCommand({
           type: "thread.metadata.update",
           commandId: "save-exact-branch",
@@ -2984,21 +3039,33 @@ effectIt.live.each([
         });
       }
       yield* queueRelease;
-      const request = yield* decodeReleaseRequest(yield* fs.readFileString(file));
+      const queuedRow = yield* getWorkspaceInDatabase(dbPath, worktreePath);
+      expect(queuedRow?.releaseStage).toBe("queued");
+      const request = yield* decodeReleaseRequest(queuedRow!.requestJson!);
       expect(request.branch).toBe(branch);
       if (singleton) expect(request.family).toBeUndefined();
       else expect(request.family).toHaveLength(2);
       expect(yield* releaseHold(request, workspaceRoot)).toBeNull();
-      yield* fs.rename(file, file + ".releasing");
+      yield* setReleaseStageInDatabase(dbPath, {
+        worktreePath,
+        state: "quarantined",
+        releaseStage: "releasing",
+      });
       yield* git(workspaceRoot, ["worktree", "remove", worktreePath]);
-      yield* fs.rename(file + ".releasing", file + ".released");
+      yield* setReleaseStageInDatabase(dbPath, {
+        worktreePath,
+        state: "released",
+        releaseStage: "released",
+      });
       if (unicode) {
         const saved = harness.projection();
         harness.setProjection({ ...saved, thread: { ...saved.thread, branch: plainBranch } });
         yield* harness.start;
         expect(harness.open).not.toHaveBeenCalled();
         expect(yield* fs.exists(worktreePath)).toBe(false);
-        expect(yield* fs.exists(file + ".released")).toBe(true);
+        expect((yield* getWorkspaceInDatabase(dbPath, worktreePath))?.releaseStage).toBe(
+          "released",
+        );
         harness.setProjection(saved);
       } else {
         yield* git(workspaceRoot, ["branch", "-D", branch]);
@@ -3137,22 +3204,29 @@ for (const scenario of [
         yield* fileSystem.writeFileString(path.join(ignoredDir, "settings"), "private data");
         yield* fileSystem.writeFileString(path.join(ignoredDir, "cache"), "other data");
       }
-      const { file, savedFiles } = yield* queueWorktreeRelease({
+      const stateDir = path.join(root, "state");
+      const dbPath = yield* initOwnershipDb(stateDir);
+      const { savedFiles } = yield* queueWorktreeRelease({
         threadId: owner,
         runId: "finished",
         worktreePath,
         durableRef: "refs/heads/main",
-        stateDir: path.join(root, "state"),
+        stateDir,
         saveIgnored: hasBackup,
       });
-      const request = yield* decodeReleaseRequest(yield* fileSystem.readFileString(file));
+      const queuedRow = yield* getWorkspaceInDatabase(dbPath, worktreePath);
+      const request = yield* decodeReleaseRequest(queuedRow!.requestJson!);
       const removalInterrupted = scenario.startsWith("removal interrupted");
       const intactRemoval =
         scenario === "removal interrupted with the original checkout" ||
         scenario === "removal interrupted with a saved backup";
       if (hasBackup) {
         // An older release may hold the only pointer to the private backup in its claim.
-        yield* fileSystem.remove(savedFiles + ".json");
+        yield* Effect.acquireUseRelease(
+          Effect.sync(() => new NodeSqlite.DatabaseSync(dbPath)),
+          (db) => Effect.sync(() => db.prepare("DELETE FROM worktree_backups").run()),
+          (db) => Effect.sync(() => db.close()),
+        );
         if (scenario === "removal interrupted with a saved backup")
           yield* fileSystem.writeFileString(
             path.join(worktreePath, "new-note"),
@@ -3165,18 +3239,23 @@ for (const scenario of [
       }
       const partialRestore = scenario.startsWith("partially restored");
       const newlyReleased = isNewThread || scenario.startsWith("released with");
-      const receipt =
-        file +
-        (setupPending
-          ? ".setup"
-          : removalInterrupted
-            ? ".releasing"
-            : newlyReleased
-              ? ".released"
-              : ".restoring");
-      yield* fileSystem.writeFileString(
-        file,
-        JSON.stringify({
+      const stage: ReleaseStage = setupPending
+        ? "setup"
+        : removalInterrupted
+          ? "releasing"
+          : newlyReleased
+            ? "released"
+            : "restoring";
+      const stageState: WorkspaceState = setupPending
+        ? "active"
+        : removalInterrupted
+          ? "quarantined"
+          : "released";
+      yield* setReleaseStageInDatabase(dbPath, {
+        worktreePath,
+        state: stageState,
+        releaseStage: stage,
+        requestJson: JSON.stringify({
           ...request,
           family: [
             {
@@ -3193,8 +3272,7 @@ for (const scenario of [
             },
           ],
         }),
-      );
-      yield* fileSystem.rename(file, receipt);
+      });
       if (!removalInterrupted) yield* git(workspaceRoot, ["worktree", "remove", worktreePath]);
       if (aliasWithMissingParent) yield* removeFixtureDirectory(path.dirname(worktreePath));
       const lineage = !isNewThread
@@ -3273,7 +3351,7 @@ for (const scenario of [
           },
         });
         expect(harness.open).not.toHaveBeenCalled();
-        expect(yield* fileSystem.exists(receipt)).toBe(true);
+        expect((yield* getWorkspaceInDatabase(dbPath, worktreePath))?.releaseStage).toBe(stage);
       }
       yield* scenario === "released with a local file" ? harness.startWithRetry : harness.start;
       if (
@@ -3287,7 +3365,7 @@ for (const scenario of [
         unrelatedThread ||
         scenario === "different lineage root"
       ) {
-        expect(yield* fileSystem.exists(receipt)).toBe(true);
+        expect((yield* getWorkspaceInDatabase(dbPath, worktreePath))?.releaseStage).toBe(stage);
         expect(harness.open).not.toHaveBeenCalled();
         expect(runSetup).not.toHaveBeenCalled();
         if (aliasWithMissingParent) expect(yield* fileSystem.exists(worktreePath)).toBe(false);
@@ -3324,22 +3402,12 @@ for (const scenario of [
           scenario === "setup pending for a new side chat" ? "local setup edit" : "from Git",
         );
         expect(runSetup).toHaveBeenCalledTimes(intactRemoval ? 0 : 1);
-        expect(yield* fileSystem.exists(receipt)).toBe(false);
+        expect((yield* getWorkspaceInDatabase(dbPath, worktreePath))?.releaseStage).toBeNull();
         if (savedFiles) {
-          const withdrawn = (yield* fileSystem.readDirectory(path.dirname(receipt))).filter(
-            (name) => name.endsWith(".withdrawn"),
-          );
-          expect(withdrawn).toHaveLength(1);
-          const savedRequest = yield* decodeReleaseRequest(
-            yield* fileSystem.readFileString(path.join(path.dirname(receipt), withdrawn[0]!)),
-          );
-          expect(savedRequest.savedFiles).toBe(savedFiles);
           expect(yield* fileSystem.readFileString(path.join(worktreePath, "new-note"))).toBe(
             "owner's new note",
           );
-          // A withdrawn claim from an older server is discoverable without a separate backup index.
-          yield* fileSystem.remove(savedFiles + ".json");
-          expect(yield* listWorktreeBackups(path.join(root, "state"))).toMatchObject([
+          expect(yield* listWorktreeBackups(stateDir)).toMatchObject([
             { savedFiles, threadId: owner, runId: "finished" },
           ]);
           expect(yield* fileSystem.readFileString(path.join(ignoredDir, "settings"))).toBe(
@@ -3377,14 +3445,17 @@ effectIt.effect(
       yield* git(project, ["commit", "-m", "base"]);
       yield* git(project, ["worktree", "add", "-b", "feature/restore", worktreePath]);
       const owner = ThreadId.make("released-owner");
-      const { file } = yield* queueWorktreeRelease({
+      const stateDir = path.join(root, "state");
+      const dbPath = yield* initOwnershipDb(stateDir);
+      yield* queueWorktreeRelease({
         threadId: owner,
         runId: "finished",
         worktreePath,
         durableRef: "refs/heads/main",
-        stateDir: path.join(root, "state"),
+        stateDir,
       });
-      const request = yield* decodeReleaseRequest(yield* fs.readFileString(file));
+      const queuedRow = yield* getWorkspaceInDatabase(dbPath, worktreePath);
+      const request = yield* decodeReleaseRequest(queuedRow!.requestJson!);
       const runSetup = vi.fn(() => Effect.succeed({ status: "no-script" as const }));
       const makeHarness = (workspaceRoot: string) =>
         makeLocalCommandHarness({
@@ -3419,8 +3490,12 @@ effectIt.effect(
           },
         ],
       });
-      yield* fs.writeFileString(file, contents);
-      yield* fs.rename(file, file + ".released");
+      yield* setReleaseStageInDatabase(dbPath, {
+        worktreePath,
+        state: "released",
+        releaseStage: "released",
+        requestJson: contents,
+      });
       const start = Effect.fnUntraced(function* (
         workspaceRoot: string,
         branch: string,
@@ -3475,21 +3550,39 @@ effectIt.effect(
       yield* fs.writeFileString(path.join(worktreePath, "tracked"), "new owner's edit");
       const otherProject = path.join(root, "other-project");
       yield* git(root, ["clone", "--quiet", project, otherProject]);
-      for (const suffix of [".releasing", ".restoring", ".setup"]) {
-        yield* fs.rename(file + ".released", file + suffix);
+      for (const [stage, state] of [
+        ["releasing", "quarantined"],
+        ["restoring", "released"],
+        ["setup", "active"],
+      ] as const) {
+        yield* setReleaseStageInDatabase(dbPath, { worktreePath, state, releaseStage: stage });
         expect(yield* start(project, "feature-restore")).toBe(0);
-        yield* fs.rename(file + suffix, file + ".released");
+        yield* setReleaseStageInDatabase(dbPath, {
+          worktreePath,
+          state: "released",
+          releaseStage: "released",
+        });
       }
       expect(yield* start(otherProject, "feature-restore")).toBe(0);
       expect(yield* start(project, "feature/restore")).toBe(0);
       expect(yield* start(project, "feature/restore", "original family")).toBe(0);
       expect(yield* start(project, "feature-restore", "original family")).toBe(0);
-      yield* fs.writeFileString(
-        file + ".released",
-        JSON.stringify({ ...(yield* decodeReleaseRequest(contents)), identity: "unknown" }),
-      );
+      yield* setReleaseStageInDatabase(dbPath, {
+        worktreePath,
+        state: "released",
+        releaseStage: "released",
+        requestJson: JSON.stringify({
+          ...(yield* decodeReleaseRequest(contents)),
+          identity: "unknown",
+        }),
+      });
       expect(yield* start(project, "feature-restore")).toBe(0);
-      yield* fs.writeFileString(file + ".released", contents);
+      yield* setReleaseStageInDatabase(dbPath, {
+        worktreePath,
+        state: "released",
+        releaseStage: "released",
+        requestJson: contents,
+      });
       expect(yield* start(project, "feature-restore")).toBe(1);
       expect(yield* start(project, "feature-restore", "read-only")).toBe(1);
       const admin = (yield* git(worktreePath, ["rev-parse", "--absolute-git-dir"])).stdout.trim();
@@ -3504,7 +3597,9 @@ effectIt.effect(
       expect(yield* fs.readFileString(pending)).toBe(hookRecord);
       yield* fs.remove(running);
       yield* fs.remove(pending);
-      expect(yield* fs.readFileString(file + ".released")).toBe(contents);
+      const releasedRow = yield* getWorkspaceInDatabase(dbPath, worktreePath);
+      expect(releasedRow?.releaseStage).toBe("released");
+      expect(releasedRow?.requestJson).toBe(contents);
       expect(yield* fs.readFileString(path.join(worktreePath, "tracked"))).toBe("new owner's edit");
       yield* git(worktreePath, ["add", "tracked"]);
       yield* git(worktreePath, ["commit", "-m", "new owner's work"]);
@@ -3512,7 +3607,9 @@ effectIt.effect(
       yield* git(otherProject, ["worktree", "add", "-b", "feature/restore", worktreePath]);
       expect(yield* start(otherProject, "feature/restore")).toBe(1);
       expect(yield* start(project, "feature/restore", "original family")).toBe(0);
-      expect(yield* fs.readFileString(file + ".released")).toBe(contents);
+      const finalRow = yield* getWorkspaceInDatabase(dbPath, worktreePath);
+      expect(finalRow?.releaseStage).toBe("released");
+      expect(finalRow?.requestJson).toBe(contents);
       expect(runSetup).not.toHaveBeenCalled();
     }).pipe(Effect.provide(layerRealGit), Effect.scoped),
 );
@@ -3699,18 +3796,21 @@ effectIt.effect.each([
       gitWorkflow,
       runSetup,
     });
+    const stateDir = path.join(root, "state");
+    const dbPath = yield* initOwnershipDb(stateDir);
     const queue = queueWorktreeRelease({
       threadId: owner ? harness.projection().thread.id : "old-owner",
       runId: "finished",
       worktreePath,
       durableRef: "refs/heads/main",
-      stateDir: path.join(root, "state"),
+      stateDir,
       saveIgnored: isSetup,
     });
-    const { file, savedFiles } = yield* unregistered
+    const { savedFiles } = yield* unregistered
       ? queue.pipe(Effect.provideService(HostProcess.Platform, "win32"))
       : queue;
-    const contents = yield* fs.readFileString(file);
+    const queuedRow = yield* getWorkspaceInDatabase(dbPath, worktreePath);
+    const contents = queuedRow!.requestJson!;
     const release = yield* decodeReleaseRequest(contents);
     expect(release.family).toBeUndefined();
     const staged = state === "windows staged";
@@ -3719,8 +3819,13 @@ effectIt.effect.each([
     const stage = windowsRemovalStage(worktreePath);
     const removing =
       state === "intact" || state === "partial" || staged || interruptedSetup || unregistered;
-    const receipt = file + (removing ? ".releasing" : isSetup ? ".setup" : ".released");
-    yield* fs.rename(file, receipt);
+    const stageName: ReleaseStage = removing ? "releasing" : isSetup ? "setup" : "released";
+    const stageState: WorkspaceState = removing ? "quarantined" : isSetup ? "active" : "released";
+    yield* setReleaseStageInDatabase(dbPath, {
+      worktreePath,
+      state: stageState,
+      releaseStage: stageName,
+    });
     let lock: string | undefined;
     if (removing) {
       if (state === "partial") yield* fs.remove(tracked);
@@ -3816,18 +3921,22 @@ effectIt.effect.each([
     if (siblingStaged) {
       const sibling = path.join(worktreesDir, "project", "sibling");
       yield* git(workspaceRoot, ["worktree", "add", "-b", "sibling", sibling]);
-      const release = yield* queueWorktreeRelease({
+      yield* queueWorktreeRelease({
         threadId: "sibling-owner",
         runId: "finished",
         worktreePath: sibling,
         durableRef: "refs/heads/main",
-        stateDir: path.join(root, "state"),
+        stateDir,
       });
-      const claim = release.file + ".releasing";
-      yield* fs.rename(release.file, claim);
+      yield* setReleaseStageInDatabase(dbPath, {
+        worktreePath: sibling,
+        state: "quarantined",
+        releaseStage: "releasing",
+      });
       yield* fs.rename(sibling, windowsRemovalStage(sibling));
       yield* harness.start.pipe(Effect.provideService(HostProcess.Platform, "win32"));
-      const request = yield* decodeReleaseRequest(yield* fs.readFileString(claim));
+      const siblingRow = yield* getWorkspaceInDatabase(dbPath, sibling);
+      const request = yield* decodeReleaseRequest(siblingRow!.requestJson!);
       expect(
         yield* restoreStagedWindowsCheckout(workspaceRoot, request).pipe(
           Effect.provideService(HostProcess.Platform, "win32"),
@@ -3843,8 +3952,12 @@ effectIt.effect.each([
     expect(runSetup).toHaveBeenCalledTimes(
       allowsStart && (missing || isSetup || interruptedSetup) ? 1 : 0,
     );
-    if (allowsStart && owner) expect(yield* fs.exists(receipt)).toBe(false);
-    else expect(yield* fs.readFileString(receipt)).toBe(contents);
+    const afterRow = yield* getWorkspaceInDatabase(dbPath, worktreePath);
+    if (allowsStart && owner) expect(afterRow?.releaseStage).toBeNull();
+    else {
+      expect(afterRow?.releaseStage).toBe(stageName);
+      expect(afterRow?.requestJson).toBe(contents);
+    }
     expect(yield* fs.exists(worktreePath)).toBe(
       !staged && !changedSetup && !rewrittenAnchor && (!missing || allowsStart),
     );
@@ -3908,7 +4021,7 @@ effectIt.effect.each([
       );
       const worktreesDir = path.join(root, "worktrees");
       const worktreePath = path.join(worktreesDir, "project", "checkout");
-      const directory = path.join(root, "state", ServerConfig.WORKTREE_RELEASE_DIRECTORY);
+      const stateDir = path.join(root, "state");
       const pruneWorktrees = vi.fn(() => Effect.void);
       const createWorktree = vi.fn(() => Effect.succeed({} as never));
       const recoverInterruptedWorktree = vi.fn(() => Effect.void);
@@ -3934,25 +4047,33 @@ effectIt.effect.each([
       } else {
         yield* fs.makeDirectory(worktreePath, { recursive: true });
       }
-      const receipt = path.join(directory, worktreeReleaseName(worktreePath));
-      const marker =
+      const stage: ReleaseStage | null =
         checkout === "setup pending"
-          ? receipt + ".setup"
+          ? "setup"
           : checkout === "replacement receipt"
-            ? receipt + ".released"
+            ? "released"
             : null;
-      const contents = JSON.stringify({
-        threadId: checkout === "replacement receipt" ? "former-owner" : projection.thread.id,
-        runId: "finished",
-        worktreePath,
-        branch: checkout === "replacement receipt" ? "old-branch" : projection.thread.branch,
-        durableRef: "refs/heads/main",
-        head: "1".repeat(40),
-        identity: "1/2/3/4",
-      });
-      if (marker !== null) {
-        yield* fs.makeDirectory(directory, { recursive: true });
-        yield* fs.writeFileString(marker, contents);
+      let dbPath: string | undefined;
+      let contents: string | undefined;
+      if (stage !== null) {
+        dbPath = yield* initOwnershipDb(stateDir);
+        contents = yield* seedReleaseStageInDatabase(dbPath, {
+          worktreePath,
+          state: stage === "setup" ? "active" : "released",
+          releaseStage: stage,
+          request: {
+            threadId:
+              checkout === "replacement receipt"
+                ? ThreadId.make("former-owner")
+                : projection.thread.id,
+            runId: RunId.make("finished"),
+            worktreePath,
+            branch: checkout === "replacement receipt" ? "old-branch" : projection.thread.branch!,
+            durableRef: "refs/heads/main",
+            head: "1".repeat(40),
+            identity: "1/2/3/4",
+          },
+        });
       }
       harness.setProjection({
         ...projection,
@@ -4003,7 +4124,11 @@ effectIt.effect.each([
         expect(recoverInterruptedWorktree).not.toHaveBeenCalled();
       }
       expect(runSetup).not.toHaveBeenCalled();
-      if (marker !== null) expect(yield* fs.readFileString(marker)).toBe(contents);
+      if (stage !== null) {
+        const row = yield* getWorkspaceInDatabase(dbPath!, worktreePath);
+        expect(row?.releaseStage).toBe(stage);
+        expect(row?.requestJson).toBe(contents);
+      }
       if (blocked) {
         expect(harness.startTurn).not.toHaveBeenCalled();
         expect(harness.projection().runs.at(-1)?.status).toBe("failed");
@@ -4040,8 +4165,8 @@ effectIt.effect.each([
       );
       const worktreesDir = path.join(root, "worktrees");
       const worktreePath = path.join(worktreesDir, "project", "checkout");
-      const directory = path.join(root, "state", ServerConfig.WORKTREE_RELEASE_DIRECTORY);
-      yield* fs.makeDirectory(directory, { recursive: true });
+      const stateDir = path.join(root, "state");
+      const dbPath = yield* initOwnershipDb(stateDir);
       yield* fs.makeDirectory(worktreePath, { recursive: true });
       yield* fs.writeFileString(path.join(worktreePath, ".git"), "Git registration fixture");
       const recoverInterruptedWorktree = vi.fn<
@@ -4069,19 +4194,20 @@ effectIt.effect.each([
         runSetup,
       });
       const projection = harness.projection();
-      const receipt = path.join(directory, worktreeReleaseName(worktreePath)) + ".restoring";
-      yield* fs.writeFileString(
-        receipt,
-        JSON.stringify({
+      yield* seedReleaseStageInDatabase(dbPath, {
+        worktreePath,
+        state: "released",
+        releaseStage: "restoring",
+        request: {
           threadId: projection.thread.id,
-          runId: "finished",
+          runId: RunId.make("finished"),
           worktreePath,
-          branch: projection.thread.branch,
+          branch: projection.thread.branch!,
           durableRef: "refs/heads/main",
           head: "1".repeat(40),
           identity: "original",
-        }),
-      );
+        },
+      });
       harness.setProjection({
         ...projection,
         runs: projection.runs.map((run) =>
@@ -4113,7 +4239,9 @@ effectIt.effect.each([
       ).toEqual([retry ? DateTime.toEpochMillis(projection.messages[0]!.createdAt) : undefined]);
       expect(runSetup).toHaveBeenCalledTimes(retry ? 1 : 0);
       expect(harness.startTurn).toHaveBeenCalledTimes(retry ? 1 : 0);
-      expect(yield* fs.exists(receipt)).toBe(!retry);
+      expect((yield* getWorkspaceInDatabase(dbPath, worktreePath))?.releaseStage).toBe(
+        retry ? null : "restoring",
+      );
     }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
 
@@ -4128,23 +4256,30 @@ effectIt.effect(
       );
       const worktreesDir = path.join(root, "worktrees");
       const worktreePath = path.join(worktreesDir, "project", "checkout");
-      const directory = path.join(root, "state", ServerConfig.WORKTREE_RELEASE_DIRECTORY);
-      yield* fs.makeDirectory(directory, { recursive: true });
+      const stateDir = path.join(root, "state");
+      const dbPath = yield* initOwnershipDb(stateDir);
       yield* fs.makeDirectory(worktreePath, { recursive: true });
-      const file = path.join(directory, worktreeReleaseName(worktreePath));
-      const setup = JSON.stringify({
-        threadId: "thread-native-account-command",
-        runId: "finished",
+      yield* seedReleaseStageInDatabase(dbPath, {
         worktreePath,
-        branch: "feature/restore",
-        durableRef: "refs/heads/main",
-        head: "1".repeat(40),
-        identity: "original",
+        state: "released",
+        releaseStage: "restoring",
+        request: {
+          threadId: ThreadId.make("thread-native-account-command"),
+          runId: RunId.make("finished"),
+          worktreePath,
+          branch: "feature/restore",
+          durableRef: "refs/heads/main",
+          head: "1".repeat(40),
+          identity: "original",
+        },
       });
-      yield* fs.writeFileString(file + ".setup", setup);
-      const marker = file + ".restoring";
       const invalid = "unrecognized receipt content";
-      yield* fs.writeFileString(marker, invalid);
+      yield* setReleaseStageInDatabase(dbPath, {
+        worktreePath,
+        state: "released",
+        releaseStage: "restoring",
+        requestJson: invalid,
+      });
       const harness = makeLocalCommandHarness({
         text: "Continue",
         fileSystem: fs,
@@ -4154,12 +4289,15 @@ effectIt.effect(
       yield* harness.startWithRetry;
       expect(harness.projection().runs.at(-1)?.status).toBe("failed");
       const failure = harness.projection().turnItems.at(-1);
-      expect(failure).toMatchObject({ failure: { message: expect.stringContaining(marker) } });
+      expect(failure).toMatchObject({
+        failure: { message: expect.stringContaining(worktreePath) },
+      });
       expect(JSON.stringify(failure)).not.toContain(invalid);
       expect(harness.open).not.toHaveBeenCalled();
       expect(harness.createWorktree).not.toHaveBeenCalled();
-      expect(yield* fs.readFileString(marker)).toBe(invalid);
-      expect(yield* fs.readFileString(file + ".setup")).toBe(setup);
+      const row = yield* getWorkspaceInDatabase(dbPath, worktreePath);
+      expect(row?.releaseStage).toBe("restoring");
+      expect(row?.requestJson).toBe(invalid);
     }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
 
@@ -4175,7 +4313,8 @@ effectIt.effect("cancels recovered synchronous setup and unblocks the awaiting r
     const project = path.join(root, "project");
     const worktreesDir = path.join(root, "worktrees");
     const checkout = path.join(worktreesDir, "project", "checkout");
-    const receipts = path.join(root, "state", ServerConfig.WORKTREE_RELEASE_DIRECTORY);
+    const stateDir = path.join(root, "state");
+    const dbPath = yield* initOwnershipDb(stateDir);
     const git = (args: string[]) =>
       driver.execute({ operation: "test.setupCancellation", cwd: project, args });
     yield* fs.makeDirectory(project);
@@ -4186,21 +4325,21 @@ effectIt.effect("cancels recovered synchronous setup and unblocks the awaiting r
     yield* git(["add", "tracked"]);
     yield* git(["commit", "-m", "base"]);
     yield* git(["worktree", "add", "-b", "feature/restore", checkout]);
-    yield* fs.makeDirectory(receipts, { recursive: true });
     const worktreePath = yield* fs.realPath(checkout);
-    const receipt = path.join(receipts, worktreeReleaseName(worktreePath) + ".setup");
-    yield* fs.writeFileString(
-      receipt,
-      JSON.stringify({
-        threadId: "thread-native-account-command",
-        runId: "finished",
+    yield* seedReleaseStageInDatabase(dbPath, {
+      worktreePath,
+      state: "active",
+      releaseStage: "setup",
+      request: {
+        threadId: ThreadId.make("thread-native-account-command"),
+        runId: RunId.make("finished"),
         worktreePath,
         branch: "feature/restore",
         durableRef: "refs/heads/main",
         identity: "removed checkout",
         head: "1".repeat(40),
-      }),
-    );
+      },
+    });
     const cancel = vi.fn();
     const harness = makeLocalCommandHarness({
       text: "Continue",
@@ -4240,7 +4379,7 @@ effectIt.effect("cancels recovered synchronous setup and unblocks the awaiting r
         expect((yield* tracker.get(thread.id))?.phase).toBe("cancelled");
         expect(harness.projection().runs.at(-1)?.status).toBe("cancelled");
         expect(harness.open).not.toHaveBeenCalled();
-        expect(yield* fs.exists(receipt)).toBe(true);
+        expect((yield* getWorkspaceInDatabase(dbPath, worktreePath))?.releaseStage).toBe("setup");
         expect(yield* fs.exists(worktreePath)).toBe(true);
       }),
     );
@@ -7182,6 +7321,7 @@ function makeUsageLimitFailoverHarness(input: {
         Layer.mock(ServerConfig.ServerConfig)({
           worktreesDir: managedWorktreesDir,
           stateDir: `${managedWorktreesDir}/../state`,
+          dbPath: `${managedWorktreesDir}/../state/statev2.sqlite`,
         } as ServerConfig.ServerConfig["Service"]),
         ServerSettings.layerTest({
           failoverLimitedThreads: input.failoverLimitedThreads ?? true,
@@ -8160,17 +8300,23 @@ effectIt.effect.each(["terminal", "command", "process start"] as const)(
           : {}),
         ...(blocker === "command" ? { activeCommandCwds: [path.join(stage, "node_modules")] } : {}),
       });
-      const { file } = yield* queueWorktreeRelease({
+      const stateDir = path.join(root, "state");
+      const dbPath = yield* initOwnershipDb(stateDir);
+      yield* queueWorktreeRelease({
         threadId: harness.projection().thread.id,
         runId: "finished",
         worktreePath,
         durableRef: "refs/heads/main",
-        stateDir: path.join(root, "state"),
+        stateDir,
       });
-      const contents = yield* fs.readFileString(file);
+      const queuedRow = yield* getWorkspaceInDatabase(dbPath, worktreePath);
+      const contents = queuedRow!.requestJson!;
       const release = yield* decodeReleaseRequest(contents);
-      const receipt = file + ".releasing";
-      yield* fs.rename(file, receipt);
+      yield* setReleaseStageInDatabase(dbPath, {
+        worktreePath,
+        state: "quarantined",
+        releaseStage: "releasing",
+      });
       const operation = "test.stageAdmit.prepare";
       const prepared = yield* prepareLinkedWorktreeRemoval({
         operation,
@@ -8225,7 +8371,9 @@ effectIt.effect.each(["terminal", "command", "process start"] as const)(
         },
       ]);
       expect(yield* fs.exists(path.join(stage, "node_modules", "installed.js"))).toBe(true);
-      expect(yield* fs.readFileString(receipt)).toBe(contents);
+      const blockedRow = yield* getWorkspaceInDatabase(dbPath, worktreePath);
+      expect(blockedRow?.releaseStage).toBe("releasing");
+      expect(blockedRow?.requestJson).toBe(contents);
 
       // Once the active blocker clears, a fresh turn start finishes the staged Windows removal.
       const unblocked = makeLocalCommandHarness({
@@ -8360,14 +8508,20 @@ effectIt.effect(
         gitWorkflow,
         runSetup: vi.fn(() => Effect.succeed({ status: "no-script" as const })),
       });
-      const { file } = yield* queueWorktreeRelease({
+      const stateDir = path.join(root, "state");
+      const dbPath = yield* initOwnershipDb(stateDir);
+      yield* queueWorktreeRelease({
         threadId: harness.projection().thread.id,
         runId: "finished",
         worktreePath,
         durableRef: "refs/heads/(release)",
-        stateDir: path.join(root, "state"),
+        stateDir,
       });
-      yield* fs.rename(file, file + ".released");
+      yield* setReleaseStageInDatabase(dbPath, {
+        worktreePath,
+        state: "released",
+        releaseStage: "released",
+      });
       yield* git(workspaceRoot, ["worktree", "remove", "--force", worktreePath]);
 
       yield* harness.start;
@@ -8566,6 +8720,7 @@ effectIt.effect(
               baseDir: root,
               worktreesDir,
               stateDir,
+              dbPath: path.join(stateDir, "statev2.sqlite"),
             } as ServerConfig.ServerConfig["Service"]),
             ServerSettings.layerTest(),
             Layer.succeed(GitWorkflow.GitWorkflowService, gitWorkflow),
@@ -8604,7 +8759,6 @@ effectIt.effect.each(["read-only", "release-receipt"] as const)(
       const worktreesDir = path.join(root, "worktrees");
       const stateDir = path.join(root, "state");
       const worktreePath = path.join(worktreesDir, "project", "feat-guarded");
-      const directory = path.join(stateDir, ServerConfig.WORKTREE_RELEASE_DIRECTORY);
       yield* fs.makeDirectory(path.dirname(worktreePath), { recursive: true });
 
       const createWorktree = vi.fn(() => Effect.succeed({} as never));
@@ -8645,19 +8799,21 @@ effectIt.effect.each(["read-only", "release-receipt"] as const)(
           },
         });
       } else {
-        yield* fs.makeDirectory(directory, { recursive: true });
-        yield* fs.writeFileString(
-          path.join(directory, worktreeReleaseName(worktreePath) + ".released"),
-          JSON.stringify({
-            threadId: "other-owner",
-            runId: "finished",
+        const dbPath = yield* initOwnershipDb(stateDir);
+        yield* seedReleaseStageInDatabase(dbPath, {
+          worktreePath,
+          state: "released",
+          releaseStage: "released",
+          request: {
+            threadId: ThreadId.make("other-owner"),
+            runId: RunId.make("finished"),
             worktreePath,
             branch: "other-branch",
             durableRef: "refs/heads/main",
             head: "1".repeat(40),
             identity: "1/2/3/4",
-          }),
-        );
+          },
+        });
       }
 
       yield* harness.start;

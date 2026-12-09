@@ -84,7 +84,7 @@ export const runDoctor = Effect.fn("runDoctor")(function* (
     `Database: ${formatBytes(status.databaseBytes)}, ${formatBytes(status.reclaimableBytes)} free, about ${formatBytes(status.fragmentedBytes)} fragmented.`,
   );
   const path = yield* Path.Path;
-  yield* readWorktreeReleaseQueueHealth(path.dirname(paths.dbPath)).pipe(
+  yield* readWorktreeReleaseQueueHealth(path.dirname(paths.dbPath), paths.dbPath).pipe(
     Effect.map(summarizeWorktreeReleaseQueue),
     Effect.flatMap(({ pendingCount, staleCount, oldestPendingAgeMs }) => {
       const age =

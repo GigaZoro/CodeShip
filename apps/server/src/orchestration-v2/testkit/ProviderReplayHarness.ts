@@ -19,6 +19,7 @@ import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as CheckpointStore from "../../checkpointing/CheckpointStore.ts";
 import * as ServerConfig from "../../config.ts";
 import * as SqlitePersistence from "../../persistence/Sqlite.ts";
+import * as WorktreeOwnershipStore from "../../workspace/WorktreeOwnershipStore.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import * as ManagedPolicy from "../../policy/ManagedPolicy.ts";
 import * as MemoryAdmission from "../../resourceTelemetry/MemoryAdmission.ts";
@@ -350,7 +351,9 @@ export function layerWithRegistry<Error>(
       : RuntimePolicy.layerWithOverride(scenario.runtimePolicyOverride).pipe(
           Layer.provide(layerScenarioWorkspacePolicy),
         );
-  const layerDatabase = options.databaseLayer ?? SqlitePersistence.layerMemory;
+  const layerDatabase = WorktreeOwnershipStore.layer.pipe(
+    Layer.provideMerge(options.databaseLayer ?? SqlitePersistence.layerMemory),
+  );
   // Share one continuation queue across adapters, orchestrator, and worker through layer memoization.
   const layerContinuationRequests =
     options.runContinuationWorker === true ? ProviderContinuationRequests.layer : Layer.empty;

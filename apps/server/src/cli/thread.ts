@@ -1175,7 +1175,7 @@ const worktreeReleaseStatusCommand = Command.make("release-queue", {
       const config = yield* resolveCliAuthConfig(flags, yield* GlobalFlag.LogLevel, {
         quietLogs: flags.json,
       });
-      const pending = yield* readWorktreeReleaseQueueHealth(config.stateDir);
+      const pending = yield* readWorktreeReleaseQueueHealth(config.stateDir, config.dbPath);
       if (flags.json) return yield* printJson(pending);
       if (pending.length === 0) return yield* Console.log("No pending worktree releases.");
       for (const entry of pending) {
@@ -1200,7 +1200,7 @@ const worktreeBackupsCommand = Command.make("backups", {
         quietLogs: flags.json,
       });
       const thread = Option.getOrUndefined(flags.thread);
-      const backups = (yield* listWorktreeBackups(config.stateDir)).filter(
+      const backups = (yield* listWorktreeBackups(config.stateDir, config.dbPath)).filter(
         (backup) => thread === undefined || backup.threadId === thread,
       );
       if (flags.json) return yield* printJson(backups);

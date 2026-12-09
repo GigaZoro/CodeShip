@@ -13,6 +13,7 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -26,7 +27,7 @@ import { missingSetupPath, setupFileStamp } from "../../../../scripts/lib/worktr
 
 export const CODESHIP_WORKTREE_OWNERS_V1 = "codeship_worktree_owners_v1" as const;
 
-const gitObjectIdPattern = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
+export const gitObjectIdPattern = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 const durableRefSchema = Schema.String.check(
   Schema.isPattern(/^refs\/(?:heads|remotes|archive)\//),
 );
@@ -36,6 +37,13 @@ const ReleaseMember = Schema.Struct({
   projectId: ProjectId,
   lineage: OrchestrationV2AppThreadLineage,
 });
+
+export const decodeReleaseMemberRow = Schema.decodeUnknownEffect(
+  Schema.Struct({
+    ...ReleaseMember.fields,
+    lineage: Schema.fromJsonString(OrchestrationV2AppThreadLineage),
+  }),
+);
 
 const baseBranchName = Schema.NonEmptyString.check(Schema.isPattern(/^[^-]/));
 export const ReleaseRequest = Schema.Struct({
@@ -65,18 +73,72 @@ export const ReleaseRequest = Schema.Struct({
 });
 export type ReleaseRequest = typeof ReleaseRequest.Type;
 const requestJsonSchema = Schema.fromJsonString(ReleaseRequest);
+export const validateRequest = Schema.decodeEffect(ReleaseRequest);
 export const encodeRequest = Schema.encodeEffect(requestJsonSchema);
-const decodeReleaseRequest = Schema.decodeUnknownEffect(requestJsonSchema, {
+export const decodeReleaseRequest = Schema.decodeUnknownEffect(requestJsonSchema, {
   onExcessProperty: "error",
 });
+export const releaseDigest = (value: string) =>
+  NodeCrypto.createHash("sha256").update(value).digest("hex");
 
 export const worktreeReleaseName = (cwd: string) => workspaceIdForPath(cwd) + ".json";
 
-const releaseReceiptPath = (cwd: string) =>
+export const releaseReceiptPath = (cwd: string) =>
   resolveWorkspacePath(NodePath.dirname(cwd)).pipe(
     Effect.timeout("5 seconds"),
     Effect.map((parent) => NodePath.join(parent, NodePath.basename(cwd))),
   );
+
+const isEnotdirError = (cause: unknown): boolean =>
+  cause instanceof Error &&
+  "cause" in cause &&
+  cause.cause instanceof Error &&
+  "code" in cause.cause &&
+  cause.cause.code === "ENOTDIR";
+
+// When an external process replaces a parent directory with a regular file (ENOTDIR),
+// resolve the deepest existing directory ancestor and rejoin the remaining segments so
+// both server and CLI helpers still derive the canonical SQLite key.
+const canonicalizeWorktreePath = (cwd: string) =>
+  releaseReceiptPath(cwd).pipe(
+    Effect.catchIf(isEnotdirError, () =>
+      Effect.gen(function* () {
+        const trailing: Array<string> = [];
+        let cursor = cwd;
+        while (true) {
+          const parent = NodePath.dirname(cursor);
+          if (parent === cursor) return cwd;
+          trailing.unshift(NodePath.basename(cursor));
+          const resolvedParent = yield* resolveWorkspacePath(parent).pipe(
+            Effect.timeout("5 seconds"),
+            Effect.catchIf(isEnotdirError, () => Effect.succeed(null)),
+          );
+          if (resolvedParent !== null) {
+            return NodePath.join(resolvedParent, ...trailing);
+          }
+          cursor = parent;
+        }
+      }),
+    ),
+  );
+
+const extractRawWorktreePath = (contents: string): string | null => {
+  try {
+    const parsed: unknown = JSON.parse(contents);
+    if (
+      typeof parsed === "object" &&
+      parsed !== null &&
+      "worktreePath" in parsed &&
+      typeof parsed.worktreePath === "string" &&
+      parsed.worktreePath.length > 0
+    ) {
+      return parsed.worktreePath;
+    }
+  } catch {
+    // Non-JSON payload; preserve file on disk without a row.
+  }
+  return null;
+};
 
 export class WorktreeReleaseReceiptError extends Schema.TaggedError<WorktreeReleaseReceiptError>()(
   "WorktreeReleaseReceiptError",
@@ -105,8 +167,9 @@ export class WorktreeOwnershipError extends Schema.TaggedError<WorktreeOwnership
 
 const isWorktreeOwnershipError = Schema.is(WorktreeOwnershipError);
 
-const directoryEntryExists = (target: string) =>
-  Effect.tryPromise({
+export const directoryEntryExists = (target: string | undefined) => {
+  if (typeof target !== "string" || target.length === 0) return Effect.succeed(false);
+  return Effect.tryPromise({
     try: async () => {
       try {
         await NodeFSP.lstat(target);
@@ -124,6 +187,7 @@ const directoryEntryExists = (target: string) =>
         cause,
       }),
   });
+};
 
 export type WorkspaceKind = "worktree" | "project" | "scratch";
 export type WorkspaceHeadState = "branch" | "detached" | "missing";
@@ -430,6 +494,7 @@ export interface WorktreeOwnershipStoreShape {
   ) => Effect.Effect<WorkspaceRow | null, WorktreeOwnershipError>;
   readonly findCaseVariantWorkspace: (
     worktreePath: string,
+    stages?: ReadonlyArray<ReleaseStage>,
   ) => Effect.Effect<WorkspaceRow | null, WorktreeOwnershipError>;
   readonly isReserved: (worktreePath: string) => Effect.Effect<boolean, WorktreeOwnershipError>;
   readonly queueRelease: (input: {
@@ -492,6 +557,9 @@ export interface WorktreeOwnershipStoreShape {
     { readonly syncedOwners: number; readonly removedOwners: number },
     WorktreeOwnershipError
   >;
+  readonly syncWorkspaceOwnersFromProjection: (
+    worktreePath: string,
+  ) => Effect.Effect<void, WorktreeOwnershipError>;
   readonly importLegacyReleaseReceipts: (
     stateDir: string,
   ) => Effect.Effect<
@@ -525,7 +593,7 @@ export const makeWorktreeOwnershipStore = Effect.fn("WorktreeOwnershipStore.make
           });
 
     const canonicalize = (worktreePath: string) =>
-      releaseReceiptPath(worktreePath).pipe(
+      canonicalizeWorktreePath(worktreePath).pipe(
         Effect.mapError(wrapSqlError("canonicalize", worktreePath)),
       );
 
@@ -735,27 +803,35 @@ export const makeWorktreeOwnershipStore = Effect.fn("WorktreeOwnershipStore.make
     });
 
     const findCaseVariantWorkspace: WorktreeOwnershipStoreShape["findCaseVariantWorkspace"] =
-      Effect.fn("WorktreeOwnershipStore.findCaseVariantWorkspace")(function* (worktreePath) {
-        const canonicalPath = yield* canonicalize(worktreePath);
-        const folded = foldedWorkspacePath(canonicalPath);
-        const candidates = yield* sql<RawWorkspaceRow>`
+      Effect.fn("WorktreeOwnershipStore.findCaseVariantWorkspace")(
+        function* (worktreePath, stages) {
+          const canonicalPath = yield* canonicalize(worktreePath);
+          const folded = foldedWorkspacePath(canonicalPath);
+          const candidates = yield* sql<RawWorkspaceRow>`
           SELECT * FROM workspaces
           WHERE folded_path = ${folded}
             AND canonical_path <> ${canonicalPath}
             AND (state <> 'active' OR release_stage IS NOT NULL)
         `.pipe(Effect.mapError(wrapSqlError("findCaseVariantWorkspace", canonicalPath)));
-        for (const raw of candidates) {
-          const row = mapWorkspaceRow(raw);
-          if (
-            yield* sameCheckoutOnVolume(canonicalPath, row.canonicalPath).pipe(
-              Effect.mapError(wrapSqlError("findCaseVariantWorkspace", canonicalPath)),
-            )
-          ) {
-            return row;
+          for (const raw of candidates) {
+            const row = mapWorkspaceRow(raw);
+            if (
+              stages !== undefined &&
+              (row.releaseStage === null || !stages.includes(row.releaseStage))
+            ) {
+              continue;
+            }
+            if (
+              yield* sameCheckoutOnVolume(canonicalPath, row.canonicalPath).pipe(
+                Effect.mapError(wrapSqlError("findCaseVariantWorkspace", canonicalPath)),
+              )
+            ) {
+              return row;
+            }
           }
-        }
-        return null;
-      });
+          return null;
+        },
+      );
 
     const isReserved: WorktreeOwnershipStoreShape["isReserved"] = Effect.fn(
       "WorktreeOwnershipStore.isReserved",
@@ -1138,6 +1214,7 @@ export const makeWorktreeOwnershipStore = Effect.fn("WorktreeOwnershipStore.make
                 SET hold_reason = ${input.holdReason},
                     updated_at = ${now}
                 WHERE canonical_path = ${canonicalPath}
+                  AND (release_stage IN ('queued', 'releasing', 'reconciling', 'withdrawing') OR state = 'quarantined')
               `;
             }),
           )
@@ -1369,6 +1446,95 @@ export const makeWorktreeOwnershipStore = Effect.fn("WorktreeOwnershipStore.make
           .pipe(Effect.mapError(wrapSqlError("syncLiveOwnersFromProjection")));
       });
 
+    const syncWorkspaceOwnersFromProjection: WorktreeOwnershipStoreShape["syncWorkspaceOwnersFromProjection"] =
+      Effect.fn("WorktreeOwnershipStore.syncWorkspaceOwnersFromProjection")(
+        function* (worktreePath) {
+          const canonicalPath = yield* canonicalize(worktreePath);
+          const workspaceId = workspaceIdForPath(canonicalPath);
+          const hasThreadsTable = yield* sql<{ readonly name: string }>`
+            SELECT name FROM sqlite_master
+            WHERE type = 'table' AND name = 'orchestration_v2_projection_threads'
+          `.pipe(Effect.mapError(wrapSqlError("syncWorkspaceOwnersFromProjection", canonicalPath)));
+          if (hasThreadsTable.length === 0) return;
+          const candidateThreads = yield* sql<{
+            readonly thread_id: string;
+            readonly project_id: string;
+            readonly worktree_path: string;
+            readonly created_at: string;
+          }>`
+            SELECT
+              thread_id,
+              project_id,
+              json_extract(payload_json, '$.worktreePath') AS worktree_path,
+              created_at
+            FROM orchestration_v2_projection_threads
+            WHERE deleted_at IS NULL
+              AND json_valid(payload_json)
+              AND json_extract(payload_json, '$.worktreePath') IS NOT NULL
+              AND json_extract(payload_json, '$.archivedAt') IS NULL
+              AND json_extract(payload_json, '$.settledOverride') IS NOT 'settled'
+          `.pipe(Effect.mapError(wrapSqlError("syncWorkspaceOwnersFromProjection", canonicalPath)));
+          const targetBase = NodePath.basename(canonicalPath).toLowerCase();
+          const sameBaseCandidates = candidateThreads.filter(
+            (row) => NodePath.basename(row.worktree_path).toLowerCase() === targetBase,
+          );
+          const unresolvedIds = new Set<string>();
+          const resolvedCandidates = yield* Effect.forEach(
+            sameBaseCandidates,
+            (row) =>
+              canonicalize(row.worktree_path).pipe(
+                Effect.map((resolvedPath) => ({ ...row, resolvedPath })),
+                Effect.catch(() => {
+                  unresolvedIds.add(row.thread_id);
+                  return Effect.succeed(null);
+                }),
+              ),
+            { concurrency: 8 },
+          );
+          const liveThreads = resolvedCandidates.filter(
+            (row): row is NonNullable<typeof row> =>
+              row !== null && row.resolvedPath === canonicalPath,
+          );
+          yield* withWorktreeMutex(
+            canonicalPath,
+            sql
+              .withTransaction(
+                Effect.gen(function* () {
+                  const existing = yield* selectWorkspaceByPath(canonicalPath);
+                  if (!existing) return;
+                  const liveIds = new Set(liveThreads.map((row) => row.thread_id));
+                  const currentProjectionOwners = yield* sql<{ readonly thread_id: string }>`
+                    SELECT thread_id FROM worktree_owners
+                    WHERE workspace_id = ${workspaceId} AND run_id IS NULL
+                  `;
+                  for (const owner of currentProjectionOwners) {
+                    if (!liveIds.has(owner.thread_id) && !unresolvedIds.has(owner.thread_id)) {
+                      yield* sql`
+                        DELETE FROM worktree_owners
+                        WHERE workspace_id = ${workspaceId}
+                          AND thread_id = ${owner.thread_id}
+                          AND run_id IS NULL
+                      `;
+                    }
+                  }
+                  for (const row of liveThreads) {
+                    yield* sql`
+                      INSERT OR IGNORE INTO worktree_owners (
+                        workspace_id, thread_id, run_id, project_id, created_at
+                      ) VALUES (
+                        ${workspaceId}, ${row.thread_id}, NULL, ${row.project_id}, ${row.created_at}
+                      )
+                    `;
+                  }
+                }),
+              )
+              .pipe(
+                Effect.mapError(wrapSqlError("syncWorkspaceOwnersFromProjection", canonicalPath)),
+              ),
+          );
+        },
+      );
+
     const importLegacyReleaseReceipts: WorktreeOwnershipStoreShape["importLegacyReleaseReceipts"] =
       Effect.fn("WorktreeOwnershipStore.importLegacyReleaseReceipts")(function* (stateDir) {
         const already = yield* sql<{ readonly value: string }>`
@@ -1423,8 +1589,15 @@ export const makeWorktreeOwnershipStore = Effect.fn("WorktreeOwnershipStore.make
             readonly contents: string;
             readonly holdReason: string | null;
             readonly queuedAt: string;
+            readonly canonicalPath: string;
           }
         >();
+        const corruptQuarantines: Array<{
+          readonly canonicalPath: string;
+          readonly releaseStage: ReleaseStage;
+          readonly contents: string;
+          readonly queuedAt: string;
+        }> = [];
         const backupRequests: Array<{
           readonly request: ReleaseRequest;
           readonly contents: string;
@@ -1443,13 +1616,20 @@ export const makeWorktreeOwnershipStore = Effect.fn("WorktreeOwnershipStore.make
               try: () => readUtf8ReceiptBounded(fullPath),
               catch: wrapSqlError("importLegacyReleaseReceipts", fullPath),
             });
-            if (loaded) {
-              const parsed = yield* decodeReleaseRequest(loaded.contents).pipe(
-                Effect.orElseSucceed(() => undefined),
+            const parsed = loaded
+              ? yield* decodeReleaseRequest(loaded.contents).pipe(
+                  Effect.orElseSucceed(() => undefined),
+                )
+              : undefined;
+            if (!loaded || !parsed) {
+              yield* Effect.logWarning(
+                "Preserved undecodable legacy withdrawn worktree receipt during import",
+                { file: fullPath },
               );
-              if (parsed?.savedFiles) {
-                backupRequests.push({ request: parsed, contents: loaded.contents });
-              }
+              continue;
+            }
+            if (parsed.savedFiles) {
+              backupRequests.push({ request: parsed, contents: loaded.contents });
             }
             filesToDelete.push(fullPath);
             continue;
@@ -1459,13 +1639,20 @@ export const makeWorktreeOwnershipStore = Effect.fn("WorktreeOwnershipStore.make
               try: () => readUtf8ReceiptBounded(fullPath),
               catch: wrapSqlError("importLegacyReleaseReceipts", fullPath),
             });
-            if (loaded) {
-              const parsed = yield* decodeReleaseRequest(loaded.contents).pipe(
-                Effect.orElseSucceed(() => undefined),
+            const parsed = loaded
+              ? yield* decodeReleaseRequest(loaded.contents).pipe(
+                  Effect.orElseSucceed(() => undefined),
+                )
+              : undefined;
+            if (!loaded || !parsed) {
+              yield* Effect.logWarning(
+                "Preserved undecodable legacy worktree backup index during import",
+                { file: fullPath },
               );
-              if (parsed?.savedFiles) {
-                backupRequests.push({ request: parsed, contents: loaded.contents });
-              }
+              continue;
+            }
+            if (parsed.savedFiles) {
+              backupRequests.push({ request: parsed, contents: loaded.contents });
             }
             filesToDelete.push(fullPath);
             continue;
@@ -1479,20 +1666,47 @@ export const makeWorktreeOwnershipStore = Effect.fn("WorktreeOwnershipStore.make
             try: () => readUtf8ReceiptBounded(fullPath),
             catch: wrapSqlError("importLegacyReleaseReceipts", fullPath),
           });
-          filesToDelete.push(fullPath);
-          if (!loaded) continue;
+          if (!loaded) {
+            yield* Effect.logWarning(
+              "Preserved unreadable legacy worktree release receipt during import",
+              { file: fullPath },
+            );
+            continue;
+          }
           const parsed = yield* decodeReleaseRequest(loaded.contents).pipe(
             Effect.orElseSucceed(() => undefined),
           );
-          if (!parsed) continue;
+          if (!parsed) {
+            yield* Effect.logWarning(
+              "Preserved corrupt legacy worktree release receipt during import",
+              { file: fullPath },
+            );
+            const rawPath = extractRawWorktreePath(loaded.contents);
+            if (rawPath !== null && stageInfo.releaseStage !== null) {
+              const canonicalCorrupt = yield* canonicalize(rawPath).pipe(
+                Effect.orElseSucceed(() => rawPath),
+              );
+              corruptQuarantines.push({
+                canonicalPath: canonicalCorrupt,
+                releaseStage: stageInfo.releaseStage,
+                contents: loaded.contents,
+                queuedAt: DateTime.formatIso(DateTime.makeUnsafe(loaded.mtimeMs)),
+              });
+            }
+            continue;
+          }
+          filesToDelete.push(fullPath);
           if (parsed.savedFiles) {
             backupRequests.push({ request: parsed, contents: loaded.contents });
           }
           if (stageInfo.releaseStage === null) continue;
+          const canonicalPath = yield* canonicalize(parsed.worktreePath).pipe(
+            Effect.orElseSucceed(() => parsed.worktreePath),
+          );
           const priority = legacyStagePriority(suffix);
-          const existing = byWorkspacePath.get(parsed.worktreePath);
+          const existing = byWorkspacePath.get(canonicalPath);
           if (!existing || priority > existing.priority) {
-            byWorkspacePath.set(parsed.worktreePath, {
+            byWorkspacePath.set(canonicalPath, {
               priority,
               state: stageInfo.state,
               releaseStage: stageInfo.releaseStage,
@@ -1500,19 +1714,12 @@ export const makeWorktreeOwnershipStore = Effect.fn("WorktreeOwnershipStore.make
               contents: loaded.contents,
               holdReason: holdByFile.get(name) ?? null,
               queuedAt: DateTime.formatIso(DateTime.makeUnsafe(loaded.mtimeMs)),
+              canonicalPath,
             });
           }
         }
 
-        const resolvedEntries = yield* Effect.forEach(
-          [...byWorkspacePath.values()],
-          (entry) =>
-            canonicalize(entry.request.worktreePath).pipe(
-              Effect.orElseSucceed(() => entry.request.worktreePath),
-              Effect.map((canonicalPath) => ({ ...entry, canonicalPath })),
-            ),
-          { concurrency: 8 },
-        );
+        const resolvedEntries = [...byWorkspacePath.values()];
 
         const resolvedBackups = yield* Effect.forEach(
           backupRequests,
@@ -1579,6 +1786,33 @@ export const makeWorktreeOwnershipStore = Effect.fn("WorktreeOwnershipStore.make
                   count += 1;
                 }
               }
+              for (const corrupt of corruptQuarantines) {
+                if (byWorkspacePath.has(corrupt.canonicalPath)) continue;
+                const foldedPath = foldedWorkspacePath(corrupt.canonicalPath);
+                const id = workspaceIdForPath(corrupt.canonicalPath);
+                yield* sql`
+                  INSERT INTO workspaces (
+                    id, canonical_path, folded_path, admin_name, workspace_kind,
+                    state, release_stage, release_epoch,
+                    request_json, hold_reason, queued_at, created_at, updated_at
+                  ) VALUES (
+                    ${id}, ${corrupt.canonicalPath}, ${foldedPath}, NULL, 'worktree',
+                    'quarantined', ${corrupt.releaseStage}, NULL,
+                    ${corrupt.contents},
+                    'Corrupt or unrecognized legacy release receipt preserved during import',
+                    ${corrupt.queuedAt}, ${now}, ${now}
+                  )
+                  ON CONFLICT(canonical_path) DO UPDATE SET
+                    state = 'quarantined',
+                    release_stage = excluded.release_stage,
+                    release_epoch = NULL,
+                    request_json = excluded.request_json,
+                    hold_reason = excluded.hold_reason,
+                    queued_at = excluded.queued_at,
+                    updated_at = excluded.updated_at
+                  WHERE workspaces.release_stage IS NULL AND workspaces.state = 'active'
+                `;
+              }
               for (const backup of resolvedBackups) {
                 yield* insertBackupRow(backup.request, backup.canonicalPath, backup.contents, now);
               }
@@ -1628,6 +1862,7 @@ export const makeWorktreeOwnershipStore = Effect.fn("WorktreeOwnershipStore.make
       listBackups,
       reconcileStaleReleasing,
       syncLiveOwnersFromProjection,
+      syncWorkspaceOwnersFromProjection,
       importLegacyReleaseReceipts,
     } satisfies WorktreeOwnershipStoreShape;
   },
@@ -1637,8 +1872,16 @@ export const layer = Layer.effect(
   WorktreeOwnershipStore,
   Effect.gen(function* () {
     const store = yield* makeWorktreeOwnershipStore();
-    // Reconcile stale releasing rows from prior server boot epochs and refresh live owners on boot.
-    // Legacy sidecar receipt import runs on explicit cutover once storageCleanup reads SQLite directly.
+    const config = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+    if (Option.isSome(config)) {
+      yield* store.importLegacyReleaseReceipts(config.value.stateDir).pipe(
+        Effect.catch((error) =>
+          Effect.logWarning("Failed to import legacy worktree release receipts on startup", {
+            error,
+          }),
+        ),
+      );
+    }
     yield* store
       .reconcileStaleReleasing()
       .pipe(
@@ -1710,7 +1953,7 @@ export const queueReleaseInDatabase = Effect.fn("WorktreeOwnershipStore.queueRel
         detail: "Database file does not exist.",
       });
     }
-    const canonicalPath = yield* releaseReceiptPath(request.worktreePath).pipe(
+    const canonicalPath = yield* canonicalizeWorktreePath(request.worktreePath).pipe(
       Effect.mapError(
         (cause) =>
           new WorktreeOwnershipError({
@@ -1874,7 +2117,7 @@ export const isWorktreeReservedInDatabase = Effect.fn(
   "WorktreeOwnershipStore.isWorktreeReservedInDatabase",
 )(function* (dbPath: string, worktreePath: string) {
   if (!(yield* directoryEntryExists(dbPath))) return false;
-  const canonicalPath = yield* releaseReceiptPath(worktreePath).pipe(
+  const canonicalPath = yield* canonicalizeWorktreePath(worktreePath).pipe(
     Effect.mapError(
       (cause) =>
         new WorktreeOwnershipError({
@@ -1905,4 +2148,213 @@ export const isWorktreeReservedInDatabase = Effect.fn(
     if (yield* sameCheckoutOnVolume(canonicalPath, row.canonicalPath)) return true;
   }
   return false;
+});
+
+export const getWorkspaceInDatabase = Effect.fn("WorktreeOwnershipStore.getWorkspaceInDatabase")(
+  function* (dbPath: string, worktreePath: string) {
+    if (!(yield* directoryEntryExists(dbPath))) return null;
+    const canonicalPath = yield* canonicalizeWorktreePath(worktreePath).pipe(
+      Effect.mapError(
+        (cause) =>
+          new WorktreeOwnershipError({
+            operation: "getWorkspaceInDatabase",
+            worktreePath,
+            detail: "Could not resolve canonical worktree path.",
+            cause,
+          }),
+      ),
+    );
+    return yield* withStandaloneDb(dbPath, { readOnly: true }, (db) => {
+      const hasTable = db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'workspaces'")
+        .get();
+      if (!hasTable) return null;
+      const row = db
+        .prepare("SELECT * FROM workspaces WHERE canonical_path = ? LIMIT 1")
+        .get(canonicalPath) as unknown as RawWorkspaceRow | undefined;
+      return row ? mapWorkspaceRow(row) : null;
+    });
+  },
+);
+
+export const findCaseVariantWorkspaceInDatabase = Effect.fn(
+  "WorktreeOwnershipStore.findCaseVariantWorkspaceInDatabase",
+)(function* (dbPath: string, worktreePath: string, stages?: ReadonlyArray<ReleaseStage>) {
+  if (!(yield* directoryEntryExists(dbPath))) return null;
+  const canonicalPath = yield* canonicalizeWorktreePath(worktreePath).pipe(
+    Effect.mapError(
+      (cause) =>
+        new WorktreeOwnershipError({
+          operation: "findCaseVariantWorkspaceInDatabase",
+          worktreePath,
+          detail: "Could not resolve canonical worktree path.",
+          cause,
+        }),
+    ),
+  );
+  const foldedPath = foldedWorkspacePath(canonicalPath);
+  const rows = yield* withStandaloneDb(dbPath, { readOnly: true }, (db) => {
+    const hasTable = db
+      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'workspaces'")
+      .get();
+    if (!hasTable) return [] as Array<RawWorkspaceRow>;
+    return db
+      .prepare(`
+        SELECT * FROM workspaces
+        WHERE folded_path = ?
+          AND canonical_path <> ?
+          AND (state <> 'active' OR release_stage IS NOT NULL)
+      `)
+      .all(foldedPath, canonicalPath) as unknown as Array<RawWorkspaceRow>;
+  });
+  for (const raw of rows) {
+    const row = mapWorkspaceRow(raw);
+    if (stages !== undefined && (row.releaseStage === null || !stages.includes(row.releaseStage))) {
+      continue;
+    }
+    if (yield* sameCheckoutOnVolume(canonicalPath, row.canonicalPath)) return row;
+  }
+  return null;
+});
+
+export const rememberBackupInDatabase = Effect.fn(
+  "WorktreeOwnershipStore.rememberBackupInDatabase",
+)(function* (dbPath: string, request: ReleaseRequest) {
+  const savedFiles = request.savedFiles;
+  if (!savedFiles) return false;
+  if (!(yield* directoryEntryExists(dbPath))) {
+    return yield* new WorktreeOwnershipError({
+      operation: "rememberBackupInDatabase",
+      worktreePath: dbPath,
+      detail: "Database file does not exist.",
+    });
+  }
+  const canonicalPath = yield* canonicalizeWorktreePath(request.worktreePath).pipe(
+    Effect.mapError(
+      (cause) =>
+        new WorktreeOwnershipError({
+          operation: "rememberBackupInDatabase",
+          worktreePath: request.worktreePath,
+          detail: "Could not resolve canonical worktree path.",
+          cause,
+        }),
+    ),
+  );
+  const encoded = yield* encodeRequest(request).pipe(
+    Effect.mapError(
+      (cause) =>
+        new WorktreeOwnershipError({
+          operation: "rememberBackupInDatabase",
+          worktreePath: canonicalPath,
+          detail: "Could not encode backup request.",
+          cause,
+        }),
+    ),
+  );
+  const workspaceId = workspaceIdForPath(canonicalPath);
+  const now = DateTime.formatIso(DateTime.makeUnsafe(yield* Clock.currentTimeMillis));
+  return yield* withStandaloneDb(dbPath, { readOnly: false }, (db) => {
+    const existing = db
+      .prepare("SELECT saved_files FROM worktree_backups WHERE saved_files = ? LIMIT 1")
+      .get(savedFiles);
+    if (existing) return false;
+    db.prepare(`
+      INSERT OR IGNORE INTO worktree_backups (
+        saved_files, workspace_id, thread_id, run_id, worktree_path,
+        saved_allocated_bytes, request_json, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      savedFiles,
+      workspaceId,
+      request.threadId,
+      request.runId,
+      canonicalPath,
+      request.savedAllocatedBytes ?? null,
+      encoded,
+      now,
+    );
+    return true;
+  });
+});
+
+export const setReleaseStageInDatabase = Effect.fn(
+  "WorktreeOwnershipStore.setReleaseStageInDatabase",
+)(function* (
+  dbPath: string,
+  input: {
+    readonly worktreePath: string;
+    readonly state: WorkspaceState;
+    readonly releaseStage: ReleaseStage | null;
+    readonly requestJson?: string | null | undefined;
+    readonly holdReason?: string | null | undefined;
+    readonly expectedRequestJson?: string | undefined;
+  },
+) {
+  if (!(yield* directoryEntryExists(dbPath))) return false;
+  const canonicalPath = yield* canonicalizeWorktreePath(input.worktreePath).pipe(
+    Effect.mapError(
+      (cause) =>
+        new WorktreeOwnershipError({
+          operation: "setReleaseStageInDatabase",
+          worktreePath: input.worktreePath,
+          detail: "Could not resolve canonical worktree path.",
+          cause,
+        }),
+    ),
+  );
+  const now = DateTime.formatIso(DateTime.makeUnsafe(yield* Clock.currentTimeMillis));
+  return yield* withWorktreeMutex(
+    canonicalPath,
+    withStandaloneDb(dbPath, { readOnly: false }, (db) => {
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        const existing = db
+          .prepare("SELECT * FROM workspaces WHERE canonical_path = ? LIMIT 1")
+          .get(canonicalPath) as unknown as RawWorkspaceRow | undefined;
+        if (!existing) {
+          db.exec("COMMIT");
+          return false;
+        }
+        if (
+          input.expectedRequestJson !== undefined &&
+          existing.request_json !== input.expectedRequestJson
+        ) {
+          db.exec("COMMIT");
+          return false;
+        }
+        const nextRequestJson =
+          input.requestJson !== undefined ? input.requestJson : existing.request_json;
+        const nextHoldReason =
+          input.holdReason !== undefined ? input.holdReason : existing.hold_reason;
+        db.prepare(`
+          UPDATE workspaces
+          SET state = ?,
+              release_stage = ?,
+              release_epoch = NULL,
+              request_json = ?,
+              hold_reason = ?,
+              queued_at = ?,
+              updated_at = ?
+          WHERE id = ?
+        `).run(
+          input.state,
+          input.releaseStage,
+          nextRequestJson,
+          nextHoldReason,
+          input.releaseStage === null ? null : existing.queued_at,
+          now,
+          existing.id,
+        );
+        db.exec("COMMIT");
+        return true;
+      } catch (error) {
+        try {
+          db.exec("ROLLBACK");
+        } catch {
+          // Preserve original write failure.
+        }
+        throw error;
+      }
+    }),
+  );
 });

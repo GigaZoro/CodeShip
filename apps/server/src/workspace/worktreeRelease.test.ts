@@ -5,7 +5,7 @@ import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeUtil from "node:util";
 import { expect, it } from "@effect/vitest";
-import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { linkDirectory } from "@t3tools/shared/testing/symlinks";
 import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -13,8 +13,9 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
-import * as TestClock from "effect/testing/TestClock";
+import * as SqlClient from "effect/sql/SqlClient";
 import {
   sealSetupMarkers,
   sealSetupTrees,
@@ -26,6 +27,12 @@ import { layerRealGit } from "../orchestration-v2/ProviderTurnStartService.testk
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { makeDriverHoldingIndexRefresh } from "../vcs/GitVcsDriverCore.testkit.ts";
 import { workspacePathOverlaps } from "./workspaceLease.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import { WORKTREE_RELEASE_DIRECTORY } from "../config.ts";
+import {
+  WorktreeOwnershipStore,
+  layer as WorktreeOwnershipStoreLayer,
+} from "./WorktreeOwnershipStore.ts";
 import {
   decodeReleaseRequest,
   failureText,
@@ -34,9 +41,20 @@ import {
   recoverInterruptedWorktree,
   releaseHold,
   releasedWorktree,
-  worktreeReleaseName,
 } from "./worktreeRelease.ts";
-import { releaseReservesWorktree } from "./worktreeReleaseReceipt.ts";
+
+const layerWorktreeReleaseTest = Layer.merge(
+  layerRealGit,
+  WorktreeOwnershipStoreLayer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory)),
+);
+
+const readQueuedRequest = (checkout: string) =>
+  Effect.gen(function* () {
+    const store = yield* WorktreeOwnershipStore;
+    const row = yield* store.getWorkspace(checkout);
+    if (!row?.requestJson) return yield* Effect.die(`missing release record for ${checkout}`);
+    return yield* decodeReleaseRequest(row.requestJson);
+  });
 
 const runFile = NodeUtil.promisify(NodeChildProcess.execFile);
 // A held checkout names the metadata check that failed.
@@ -81,10 +99,11 @@ const releaseReceipt = (worktreePath: string) => ({
   ],
 });
 
-it.effect("holds a valid case-variant receipt without spreading damage to other paths", () =>
+it.effect("holds a valid case-variant release record without spreading damage to other paths", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
+    const store = yield* WorktreeOwnershipStore;
     const root = yield* fs.realPath(
       yield* fs.makeTempDirectoryScoped({ prefix: "t3-receipt-case-" }),
     );
@@ -99,109 +118,51 @@ it.effect("holds a valid case-variant receipt without spreading damage to other 
       worktreePath: variant,
     };
     const request = releaseReceipt(original);
-    const marker = (name: string) => path.join(root, worktreeReleaseName(name) + ".released");
-    yield* fs.writeFileString(marker(path.join(root, "other")), "unreadable historical receipt");
-    yield* fs.writeFileString(marker(path.join(root, "wrong-digest")), JSON.stringify(request));
-    const lookup = (checkoutExists: boolean, system = fs) =>
+    const lookup = (checkoutExists: boolean) =>
       releasedWorktree(
-        system,
-        root,
         variant,
         thread,
         () => Effect.die("folded lookup must not consult lineage"),
         checkoutExists,
         () => Effect.die("folded lookup must not authorize a replacement"),
       );
-    expect(yield* releaseReservesWorktree(fs, root, variant)).toBe(false);
+    expect(yield* store.isReserved(variant)).toBe(false);
     expect(yield* lookup(false)).toBeNull();
 
-    let published = false;
-    const publishing = {
-      ...fs,
-      readDirectory: Effect.fnUntraced(function* (directory: string) {
-        const names = yield* fs.readDirectory(directory);
-        if (!published) {
-          published = true;
-          yield* fs.writeFileString(marker(original), JSON.stringify(request));
-        }
-        return names;
-      }),
-    };
-    expect(yield* Effect.flip(releaseReservesWorktree(publishing, root, variant))).toMatchObject({
-      _tag: "WorktreeReleaseReceiptError",
+    const encoded = JSON.stringify(request);
+    yield* store.queueRelease({ request: request as never, requestJson: encoded });
+    yield* store.setReleaseStage({
+      worktreePath: original,
+      state: "released",
+      releaseStage: "released",
+      requestJson: encoded,
     });
 
-    const repaired = path.join(root, "Repaired");
-    const repairMarker = marker(repaired);
-    yield* fs.writeFileString(repairMarker, "damaged");
-    let reads = 0;
-    const repairing = {
-      ...fs,
-      readDirectory: Effect.fnUntraced(function* (directory: string) {
-        if (++reads === 2)
-          yield* fs.writeFileString(
-            repairMarker,
-            JSON.stringify({ ...request, worktreePath: repaired }),
-          );
-        return yield* fs.readDirectory(directory);
-      }),
-    };
-    const repairedVariant = path.join(root, "repaired");
-    expect(
-      yield* Effect.flip(releaseReservesWorktree(repairing, root, repairedVariant)),
-    ).toMatchObject({
-      _tag: "WorktreeReleaseReceiptError",
-      receipt: repairMarker,
-    });
-    expect(yield* releaseReservesWorktree(fs, root, repairedVariant)).toBe(folds);
-
-    const started = yield* Deferred.make<void>();
-    let waiting = 0;
-    const slow = {
-      ...fs,
-      readDirectory: Effect.fnUntraced(function* () {
-        if (++waiting === 2) yield* Deferred.succeed(started, undefined);
-        return yield* Effect.never;
-      }),
-    };
-    const timed = yield* Effect.all(
-      [
-        Effect.result(releaseReservesWorktree(slow, root, variant)),
-        Effect.result(lookup(false, slow)),
-      ],
-      { concurrency: 2 },
-    ).pipe(Effect.forkScoped);
-    yield* Deferred.await(started);
-    yield* TestClock.adjust("6 seconds");
-    expect(yield* Fiber.join(timed)).toMatchObject([
-      { _tag: "Failure", failure: { _tag: "WorktreeReleaseReceiptError" } },
-      { _tag: "Failure", failure: { _tag: "WorktreeReleaseReceiptError" } },
-    ]);
-
-    expect(yield* releaseReservesWorktree(fs, root, variant)).toBe(folds);
+    expect(yield* store.isReserved(variant)).toBe(folds);
     if (folds)
       expect(yield* Effect.flip(lookup(false))).toMatchObject({
         _tag: "GitCommandError",
-        detail: expect.stringContaining(marker(original)),
+        detail: expect.stringContaining(original),
       });
     else expect(yield* lookup(false)).toBeNull();
     const unrelated = path.join(root, "unrelated");
-    expect(yield* releaseReservesWorktree(fs, root, unrelated)).toBe(false);
+    expect(yield* store.isReserved(unrelated)).toBe(false);
     yield* fs.makeDirectory(variant);
     const aliasesExisting = yield* fs.exists(original);
     if (!aliasesExisting) yield* fs.makeDirectory(original);
-    expect(yield* releaseReservesWorktree(fs, root, variant)).toBe(aliasesExisting);
+    expect(yield* store.isReserved(variant)).toBe(aliasesExisting);
     const result = yield* Effect.result(lookup(true));
     if (aliasesExisting) expect(result._tag).toBe("Failure");
     else expect(result).toMatchObject({ _tag: "Success", success: null });
-    expect(yield* fs.readFileString(marker(original))).toBe(JSON.stringify(request));
-  }).pipe(Effect.provide(layerRealGit), Effect.scoped),
+    expect((yield* store.getWorkspace(original))?.requestJson).toBe(encoded);
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
 );
 
 it.effect("tests case folding only with names whose case change converts back", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
+    const store = yield* WorktreeOwnershipStore;
     const root = yield* fs.realPath(
       yield* fs.makeTempDirectoryScoped({ prefix: "t3-receipt-fold-" }),
     );
@@ -210,85 +171,78 @@ it.effect("tests case folding only with names whose case change converts back", 
     // "ı" upper-cases to "I", which even a folding volume keeps apart from it.
     yield* fs.writeFileString(path.join(checkouts, "ı"), "");
     const original = path.join(checkouts, "Checkout");
-    yield* fs.writeFileString(
-      path.join(root, worktreeReleaseName(original) + ".released"),
-      JSON.stringify(releaseReceipt(original)),
-    );
-    expect(yield* releaseReservesWorktree(fs, root, path.join(checkouts, "checkout"))).toBe(
+    const req = releaseReceipt(original);
+    yield* store.queueRelease({ request: req as never });
+    yield* store.setReleaseStage({
+      worktreePath: original,
+      state: "released",
+      releaseStage: "released",
+    });
+    expect(yield* store.isReserved(path.join(checkouts, "checkout"))).toBe(
       yield* volumeFolds(root),
     );
-  }).pipe(Effect.provide(layerRealGit), Effect.scoped),
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
 );
 
-it.live(
-  "holds the highest-priority damaged release marker and accepts a valid one-MiB receipt",
-  () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const root = yield* fs.realPath(
-        yield* fs.makeTempDirectoryScoped({ prefix: "t3-terminal-receipt-" }),
-      );
-      const checkout = path.join(root, "checkout");
-      const owner = ThreadId.make("owner");
-      const thread = {
-        id: owner,
-        branch: "feature",
-        projectId: ProjectId.make("project"),
-        worktreePath: checkout,
-        lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: owner },
-      };
-      const lookup = releasedWorktree(
-        fs,
-        root,
-        checkout,
-        thread,
-        () => Effect.die("unexpected lineage lookup"),
-        false,
-        () => Effect.die("unexpected replacement"),
-      );
-      const request = {
-        threadId: owner,
-        branch: thread.branch,
-        worktreePath: checkout,
-        runId: "finished",
-        identity: "original",
-        head: "1".repeat(40),
-        durableRef: "refs/heads/main",
-      };
-      const json = JSON.stringify(request);
-      const contents = json + " ".repeat(1024 * 1024 - Buffer.byteLength(json));
-      const file = path.join(root, worktreeReleaseName(checkout));
-      const setup = file + ".setup";
-      const marker = file + ".restoring";
-      yield* fs.writeFileString(setup, contents);
-      const hold = { _tag: "WorktreeReleaseReceiptError", receipt: marker };
-      for (const invalid of [
-        contents + " ",
-        JSON.stringify({ ...request, worktreePath: path.join(root, "other") }),
-        JSON.stringify({ ...request, unknownReleaseFormat: true }),
-      ]) {
-        yield* fs.writeFileString(marker, invalid);
-        expect(yield* Effect.flip(lookup)).toMatchObject(hold);
-        expect(yield* fs.readFileString(marker)).toBe(invalid);
-      }
-      yield* fs.remove(marker);
-      const target = path.join(root, "target");
-      yield* fs.makeDirectory(target);
-      yield* linkDirectory(target, marker);
-      yield* fs.remove(target, { recursive: true });
+it.live("holds a damaged release record in SQLite and accepts a valid setup record", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const store = yield* WorktreeOwnershipStore;
+    const sql = yield* SqlClient.SqlClient;
+    const root = yield* fs.realPath(
+      yield* fs.makeTempDirectoryScoped({ prefix: "t3-terminal-receipt-" }),
+    );
+    const checkout = path.join(root, "checkout");
+    const owner = ThreadId.make("owner");
+    const thread = {
+      id: owner,
+      branch: "feature",
+      projectId: ProjectId.make("project"),
+      worktreePath: checkout,
+      lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: owner },
+    };
+    const lookup = releasedWorktree(
+      checkout,
+      thread,
+      () => Effect.die("unexpected lineage lookup"),
+      false,
+      () => Effect.die("unexpected replacement"),
+    );
+    const request = {
+      threadId: owner,
+      branch: thread.branch,
+      worktreePath: checkout,
+      runId: RunId.make("finished"),
+      identity: "original",
+      head: "1".repeat(40),
+      durableRef: "refs/heads/main",
+    };
+    const contents = JSON.stringify(request);
+    yield* store.queueRelease({ request, requestJson: contents });
+    yield* store.setReleaseStage({
+      worktreePath: checkout,
+      state: "active",
+      releaseStage: "setup",
+      requestJson: contents,
+    });
+
+    const hold = { _tag: "WorktreeReleaseReceiptError", receipt: checkout };
+    for (const invalid of [
+      "not-json",
+      JSON.stringify({ ...request, worktreePath: path.join(root, "other") }),
+      JSON.stringify({ ...request, unknownReleaseFormat: true }),
+    ]) {
+      yield* sql`UPDATE workspaces SET request_json = ${invalid} WHERE canonical_path = ${checkout}`;
       expect(yield* Effect.flip(lookup)).toMatchObject(hold);
-      expect((yield* Effect.promise(() => NodeFSP.lstat(marker))).isSymbolicLink()).toBe(true);
-      yield* fs.remove(marker);
-      yield* fs.writeFileString(
-        path.join(root, worktreeReleaseName(path.join(root, "other"))) + ".restoring",
-        "bad receipt for another checkout",
-      );
-      const accepted = yield* lookup;
-      expect(accepted?.receipt).toBe(setup);
-      expect(accepted?.request).toEqual(request);
-      expect(accepted?.contents).toBe(contents);
-    }).pipe(Effect.provide(layerRealGit), Effect.scoped),
+    }
+
+    yield* sql`UPDATE workspaces SET request_json = ${contents} WHERE canonical_path = ${checkout}`;
+    const accepted = yield* lookup;
+    expect(accepted?.stage).toBe("setup");
+    expect(accepted?.request).toEqual(request);
+    expect(accepted?.contents).toBe(contents);
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
 );
 
 it("keeps the error code and the named file when a failure line is cut", () => {
@@ -420,8 +374,8 @@ it.live.skipIf(isWindowsHost)(
             tracked,
           ]),
         );
-      const release = yield* queueRelease(fixture);
-      const request = yield* decodeReleaseRequest(yield* fs.readFileString(release.file));
+      yield* queueRelease(fixture);
+      const request = yield* readQueuedRequest(checkout);
       expect(yield* releaseHold(request, project)).toContain(
         darwin ? 'resource fork at ".gitignore"' : 'extended attributes or ACL at ".gitignore"',
       );
@@ -440,7 +394,7 @@ it.live.skipIf(isWindowsHost)(
           ]),
         );
       expect(yield* releaseHold(request, project)).toBeNull();
-    }).pipe(Effect.provide(layerRealGit), Effect.scoped),
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
 );
 
 it.live.each([
@@ -452,9 +406,10 @@ it.live.each([
 ] as const)("holds the queued checkout when its HEAD switches to %s", (change) =>
   Effect.gen(function* () {
     const fixture = yield* sealedCheckout();
-    const { fs, git, project, checkout, head } = fixture;
-    const { file } = yield* queueRelease(fixture);
-    const request = yield* decodeReleaseRequest(yield* fs.readFileString(file));
+    const { git, project, checkout, head } = fixture;
+    const store = yield* WorktreeOwnershipStore;
+    yield* queueRelease(fixture);
+    const request = yield* readQueuedRequest(checkout);
     expect(yield* releaseHold(request, project)).toBeNull();
     if (change === "a different reachable commit") {
       yield* git(
@@ -486,23 +441,23 @@ it.live.each([
         ? "checkout HEAD changed since release was queued"
         : "checkout branch changed since release was queued",
     );
-    expect(yield* fs.exists(file)).toBe(true);
+    expect((yield* store.getWorkspace(checkout))?.releaseStage).toBe("queued");
     if (change === "a branch with a trailing non-breaking space") {
-      yield* fs.remove(file);
-      const next = yield* queueRelease(fixture);
-      const exact = yield* decodeReleaseRequest(yield* fs.readFileString(next.file));
+      yield* store.withdrawRelease({ worktreePath: checkout });
+      yield* queueRelease(fixture);
+      const exact = yield* readQueuedRequest(checkout);
       expect(exact.branch).toBe("feature\u00a0");
       expect(yield* releaseHold(exact, project)).toBeNull();
     }
-  }).pipe(Effect.provide(layerRealGit), Effect.scoped),
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
 );
 
 it.live("holds a newly set pull request base after an absent base was queued", () =>
   Effect.gen(function* () {
     const fixture = yield* sealedCheckout();
     const driver = yield* GitVcsDriver.GitVcsDriver;
-    const release = yield* queueRelease(fixture);
-    const request = yield* decodeReleaseRequest(yield* fixture.fs.readFileString(release.file));
+    yield* queueRelease(fixture);
+    const request = yield* readQueuedRequest(fixture.checkout);
     yield* driver.execute({
       operation: "test.setBase",
       cwd: fixture.project,
@@ -515,7 +470,7 @@ it.live("holds a newly set pull request base after an absent base was queued", (
     expect(yield* releaseHold(unrecorded, fixture.project)).toBe(
       "the release receipt predates base recording; queue the release again",
     );
-  }).pipe(Effect.provide(layerRealGit), Effect.scoped),
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
 );
 
 it.live.each(["refs/heads/main", "refs/remotes/origin/main"] as const)(
@@ -529,11 +484,11 @@ it.live.each(["refs/heads/main", "refs/remotes/origin/main"] as const)(
         cwd: fixture.project,
         args: ["config", "--local", "branch.feature.t3-merge-base-ref", ref],
       });
-      const release = yield* queueRelease(fixture);
-      const request = yield* decodeReleaseRequest(yield* fixture.fs.readFileString(release.file));
+      yield* queueRelease(fixture);
+      const request = yield* readQueuedRequest(fixture.checkout);
       expect(request.branchBase?.ref).toBe(ref);
       expect(yield* releaseHold(request, fixture.project)).toBeNull();
-    }).pipe(Effect.provide(layerRealGit), Effect.scoped),
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
 );
 
 const withGitStderr = (stderr: string) =>
@@ -557,7 +512,7 @@ it.live("refuses a checkout whose Git inspection printed stderr, without quoting
       detail: "Incomplete Git inspection",
       diagnostics: "Git said: warning: (message withheld)",
     });
-  }).pipe(Effect.scoped, Effect.provide(layerRealGit)),
+  }).pipe(Effect.scoped, Effect.provide(layerWorktreeReleaseTest)),
 );
 
 it.live.each([
@@ -577,7 +532,7 @@ it.live.each([
     });
     const error = yield* Effect.flip(queueRelease(fixture));
     expect(error).toMatchObject({ _tag: "GitCommandError", detail: expect.stringContaining(key) });
-  }).pipe(Effect.provide(layerRealGit), Effect.scoped),
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
 );
 
 it.live.each(["empty", "multiple"] as const)("rejects %s branch base configuration", (mode) =>
@@ -597,7 +552,7 @@ it.live.each(["empty", "multiple"] as const)("rejects %s branch base configurati
       _tag: "GitCommandError",
       detail: expect.stringContaining("exactly one nonempty value"),
     });
-  }).pipe(Effect.provide(layerRealGit), Effect.scoped),
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
 );
 
 it.live.each(["saved cache", "installed dependency", "setup proof"] as const)(
@@ -611,11 +566,17 @@ it.live.each(["saved cache", "installed dependency", "setup proof"] as const)(
         yield* fs.makeDirectory(cache);
         yield* fs.writeFileString(path.join(cache, "private.txt"), "local build contents");
       }
-      const { file } = yield* queueRelease(fixture);
-      const request = yield* decodeReleaseRequest(yield* fs.readFileString(file));
-      yield* fs.rename(file, file + ".releasing");
+      const store = yield* WorktreeOwnershipStore;
+      yield* queueRelease(fixture);
+      const request = yield* readQueuedRequest(checkout);
+      yield* store.setReleaseStage({
+        worktreePath: checkout,
+        state: "quarantined",
+        releaseStage: "releasing",
+      });
+      const backupDirectory = path.join(fixture.root, "state", WORKTREE_RELEASE_DIRECTORY);
       const verify = recoverInterruptedWorktree(checkout, project, "feature", {
-        original: { ...request, backupDirectory: path.dirname(file) },
+        original: { ...request, backupDirectory },
       });
       yield* verify;
       if (lost === "saved cache") yield* fs.remove(cache, { recursive: true });
@@ -623,7 +584,7 @@ it.live.each(["saved cache", "installed dependency", "setup proof"] as const)(
         yield* fs.remove(path.join(modules, "installed.js"));
       else yield* fs.remove(path.join(admin, setupProofName));
       expect(yield* Effect.isFailure(verify)).toBe(true);
-      expect(yield* fs.exists(file + ".releasing")).toBe(true);
+      expect((yield* store.getWorkspace(checkout))?.releaseStage).toBe("releasing");
       if (request.savedFiles) {
         expect(
           yield* fs.readFileString(
@@ -631,7 +592,7 @@ it.live.each(["saved cache", "installed dependency", "setup proof"] as const)(
           ),
         ).toBe("local build contents");
       }
-    }).pipe(Effect.provide(layerRealGit), Effect.scoped),
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
 );
 
 it.live.each(["index.lock", "index.t3-refresh.lock", "locked"] as const)(
@@ -640,11 +601,17 @@ it.live.each(["index.lock", "index.t3-refresh.lock", "locked"] as const)(
     Effect.gen(function* () {
       const fixture = yield* sealedCheckout();
       const { fs, path, project, checkout, admin, git } = fixture;
-      const { file } = yield* queueRelease(fixture);
-      const request = yield* decodeReleaseRequest(yield* fs.readFileString(file));
-      yield* fs.rename(file, file + ".releasing");
+      const store = yield* WorktreeOwnershipStore;
+      yield* queueRelease(fixture);
+      const request = yield* readQueuedRequest(checkout);
+      yield* store.setReleaseStage({
+        worktreePath: checkout,
+        state: "quarantined",
+        releaseStage: "releasing",
+      });
+      const backupDirectory = path.join(fixture.root, "state", WORKTREE_RELEASE_DIRECTORY);
       const verify = recoverInterruptedWorktree(checkout, project, "feature", {
-        original: { ...request, backupDirectory: path.dirname(file) },
+        original: { ...request, backupDirectory },
       });
       yield* verify;
       if (lock === "locked") yield* git(project, "worktree", "lock", checkout);
@@ -652,7 +619,7 @@ it.live.each(["index.lock", "index.t3-refresh.lock", "locked"] as const)(
       expect(yield* Effect.flip(verify)).toMatchObject({
         detail: "The restored checkout is locked.",
       });
-    }).pipe(Effect.provide(layerRealGit), Effect.scoped),
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
 );
 
 // The driver holds the checkout's background index refresh with its copy in the admin folder.
@@ -664,9 +631,15 @@ it.live.each(["no other lock", "index.lock"] as const)(
       const held = yield* makeDriverHoldingIndexRefresh;
       const fixture = yield* sealedCheckout({ createdBy: held.driver });
       const { fs, path, project, checkout, admin } = fixture;
-      const { file } = yield* queueRelease(fixture);
-      const request = yield* decodeReleaseRequest(yield* fs.readFileString(file));
-      yield* fs.rename(file, file + ".releasing");
+      const store = yield* WorktreeOwnershipStore;
+      yield* queueRelease(fixture);
+      const request = yield* readQueuedRequest(checkout);
+      yield* store.setReleaseStage({
+        worktreePath: checkout,
+        state: "quarantined",
+        releaseStage: "releasing",
+      });
+      const backupDirectory = path.join(fixture.root, "state", WORKTREE_RELEASE_DIRECTORY);
       yield* Deferred.await(held.atCopy);
       yield* Deferred.succeed(held.copyAllowed, undefined);
       yield* Deferred.await(held.copied);
@@ -694,7 +667,7 @@ it.live.each(["no other lock", "index.lock"] as const)(
       const recovery = yield* check(
         Effect.result(
           recoverInterruptedWorktree(checkout, project, "feature", {
-            original: { ...request, backupDirectory: path.dirname(file) },
+            original: { ...request, backupDirectory },
           }),
         ),
       );
@@ -717,7 +690,7 @@ it.live.each(["no other lock", "index.lock"] as const)(
       expect(
         (yield* fs.readDirectory(admin)).filter((name) => name.includes("t3-refresh")),
       ).toEqual([]);
-    }).pipe(Effect.provide(layerRealGit), Effect.scoped),
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
 );
 
 it.live("retains unknown ignored build files without relinking installed dependencies", () =>
@@ -739,8 +712,9 @@ it.live("retains unknown ignored build files without relinking installed depende
     const astro = path.join(modules, ".astro");
     yield* fs.makeDirectory(astro);
     yield* fs.writeFileString(path.join(astro, "data-store.json"), "generated Astro data");
+    const store = yield* WorktreeOwnershipStore;
     const release = yield* queueRelease(fixture);
-    const request = yield* decodeReleaseRequest(yield* fs.readFileString(release.file));
+    const request = yield* readQueuedRequest(checkout);
     expect(release.savedFiles).toBeTruthy();
     // Windows reports allocation too, but a sparse-free fixture cannot pin its value.
     if (!isWindowsHost) expect(request.savedAllocatedBytes).toBeGreaterThan(0);
@@ -833,10 +807,10 @@ it.live("retains unknown ignored build files without relinking installed depende
     yield* fs.makeDirectory(privateRefs);
     yield* fs.writeFileString(path.join(privateRefs, "local-work"), head + "\n");
     expect(yield* releaseHold(request, project)).toBe("worktree has private refs");
-    yield* fs.remove(release.file);
+    yield* store.withdrawRelease({ worktreePath: checkout });
     yield* fs.writeFileString(path.join(generated, "second.txt"), "second release contents");
     const second = yield* queueRelease(fixture, "finished-again");
-    yield* fs.remove(second.file);
+    yield* store.withdrawRelease({ worktreePath: checkout });
     const state = path.join(root, "state");
     const orphan = path.join(path.dirname(saved), "saved-orphan");
     yield* fs.makeDirectory(orphan);
@@ -858,37 +832,37 @@ it.live("retains unknown ignored build files without relinking installed depende
       runId: null,
       savedAllocatedBytes: null,
     });
-  }).pipe(Effect.provide(layerRealGit), Effect.scoped),
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
 );
 
 it.live("holds an original installed file that the owner changed after setup", () =>
   Effect.gen(function* () {
     const fixture = yield* sealedCheckout();
-    const { fs, path, project, modules } = fixture;
+    const { fs, path, project, modules, checkout } = fixture;
     yield* fs.writeFileString(path.join(modules, "installed.js"), "edited by the owner");
-    const release = yield* queueRelease(fixture);
-    const request = yield* decodeReleaseRequest(yield* fs.readFileString(release.file));
+    yield* queueRelease(fixture);
+    const request = yield* readQueuedRequest(checkout);
     expect(yield* releaseHold(request, project)).toBe(
       "standard setup output changed or could not be verified",
     );
     expect(yield* fs.readFileString(path.join(modules, "installed.js"))).toBe(
       "edited by the owner",
     );
-  }).pipe(Effect.provide(layerRealGit), Effect.scoped),
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
 );
 
 it.live("holds a checkout whose dependencies were installed in place", () =>
   Effect.gen(function* () {
     const fixture = yield* sealedCheckout({ inPlace: true });
-    const { fs, path, project, modules } = fixture;
-    const release = yield* queueRelease(fixture);
-    const request = yield* decodeReleaseRequest(yield* fs.readFileString(release.file));
+    const { fs, path, project, modules, checkout } = fixture;
+    yield* queueRelease(fixture);
+    const request = yield* readQueuedRequest(checkout);
     expect(request.savedSetupExtras).toBeFalsy();
     expect(yield* releaseHold(request, project)).toBe(
       "worktree contains tracked, untracked or ignored local data",
     );
     expect(yield* fs.readFileString(path.join(modules, "installed.js"))).toBe("package contents");
-  }).pipe(Effect.provide(layerRealGit), Effect.scoped),
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
 );
 
 it.live(
@@ -922,7 +896,7 @@ it.live(
       expect(yield* workspacePathOverlaps(stage, path.join(danglingAlias, "child"))).toBe(true);
       expect(yield* workspacePathOverlaps(stage, "relative/path")).toBe(true);
       expect(yield* workspacePathOverlaps(stage, "")).toBe(true);
-    }).pipe(Effect.provide(layerRealGit), Effect.scoped),
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
 );
 
 it.live(
@@ -930,7 +904,7 @@ it.live(
   () =>
     Effect.gen(function* () {
       const fixture = yield* sealedCheckout();
-      const { fs, path, checkout, root } = fixture;
+      const { path, checkout, root } = fixture;
       const dbPath = path.join(root, "statev2.sqlite");
       const branch = "feature";
       const projectId = ProjectId.make("project-1");
@@ -1054,8 +1028,9 @@ it.live(
             durableRef: "refs/heads/main",
           });
 
-        const queued = yield* queue();
-        const request = yield* decodeReleaseRequest(yield* fs.readFileString(queued.file));
+        const store = yield* WorktreeOwnershipStore;
+        yield* queue();
+        const request = yield* readQueuedRequest(checkout);
         expect(request.family).toEqual(
           expect.arrayContaining([
             expect.objectContaining({
@@ -1069,7 +1044,7 @@ it.live(
           ]),
         );
 
-        yield* fs.remove(queued.file);
+        yield* store.withdrawRelease({ worktreePath: checkout });
         db.prepare(
           `UPDATE orchestration_v2_projection_subagents SET status = 'running', completed_at = NULL WHERE subagent_id = ?`,
         ).run("subagent:completed");
@@ -1087,5 +1062,5 @@ it.live(
       } finally {
         db.close();
       }
-    }).pipe(Effect.provide(layerRealGit), Effect.scoped),
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
 );

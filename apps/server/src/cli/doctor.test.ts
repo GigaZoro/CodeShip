@@ -1,3 +1,4 @@
+import * as NodeSqlite from "node:sqlite";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -16,6 +17,7 @@ import * as BootService from "../cloud/bootService.ts";
 import { runDoctor } from "./doctor.ts";
 import { publishServer } from "./service.testkit.ts";
 import { DatabaseMaintenance } from "../persistence/DatabaseMaintenance.ts";
+import { WORKTREE_OWNERSHIP_SCHEMA_SQL } from "../persistence/CodeShipMigrations/078_WorktreeOwnership.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { acquireServerOwnership } from "../serverOwnership.ts";
 import { makePersistedServerRuntimeState } from "../serverRuntimeState.ts";
@@ -99,11 +101,30 @@ it.layer(layerHost)("t3 doctor", (it) => {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const baseDir = yield* fs.makeTempDirectoryScoped();
-      const queue = path.join(baseDir, "userdata", "worktree-releases");
-      yield* fs.makeDirectory(queue, { recursive: true });
-      const receipt = path.join(queue, "0".repeat(64) + ".json");
-      yield* fs.writeFileString(receipt, "{}");
-      yield* fs.utimes(receipt, 0, 0);
+      const stateDir = path.join(baseDir, "userdata");
+      yield* fs.makeDirectory(stateDir, { recursive: true });
+      const dbPath = path.join(stateDir, "statev2.sqlite");
+      yield* Effect.acquireUseRelease(
+        Effect.sync(() => new NodeSqlite.DatabaseSync(dbPath)),
+        (db) =>
+          Effect.sync(() => {
+            for (const stmt of WORKTREE_OWNERSHIP_SCHEMA_SQL) db.exec(stmt);
+            db.prepare(
+              `INSERT INTO workspaces (
+                id, canonical_path, folded_path, workspace_kind, state, release_stage,
+                queued_at, created_at, updated_at
+              ) VALUES (?, ?, ?, 'worktree', 'active', 'queued', ?, ?, ?)`,
+            ).run(
+              "0".repeat(64),
+              "/tmp/stale-worktree",
+              "/tmp/stale-worktree",
+              "1970-01-01T00:00:00.000Z",
+              "1970-01-01T00:00:00.000Z",
+              "1970-01-01T00:00:00.000Z",
+            );
+          }),
+        (db) => Effect.sync(() => db.close()),
+      );
       yield* TestClock.adjust("48 hours");
       yield* doctor({ baseDir, dryRun: true, calls: [], restart: Effect.void });
       expect(yield* TestConsole.warnLines).toContain(

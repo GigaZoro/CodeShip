@@ -28,6 +28,7 @@ export const telemetryChannel: ReleaseChannel =
   typeof __T3CODE_TELEMETRY_CHANNEL__ === "undefined" ? "dev" : __T3CODE_TELEMETRY_CHANNEL__;
 
 export const WORKTREE_RELEASE_DIRECTORY = "worktree-releases";
+export const STATE_DB_FILENAME = "statev2.sqlite";
 
 export const DEFAULT_PORT = 3773;
 
@@ -178,7 +179,7 @@ export const deriveServerPaths = Effect.fn(function* (
     baseDir,
     devUrl !== undefined && !options.baseDirIsExplicit ? "dev" : "userdata",
   );
-  const dbPath = join(stateDir, "statev2.sqlite");
+  const dbPath = join(stateDir, STATE_DB_FILENAME);
   const attachmentsDir = join(stateDir, "attachments");
   const logsDir = join(stateDir, "logs");
   const providerLogsDir = join(logsDir, "provider");

@@ -44,7 +44,6 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Path from "effect/Path";
-import * as PlatformError from "effect/PlatformError";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { SCAN_CACHE_DIRECTORY_NAME } from "./usage/usageScanCache.ts";
@@ -69,10 +68,13 @@ import {
   recoverInterruptedWorktree,
 } from "./workspace/worktreeRelease.ts";
 import {
+  WorktreeOwnershipError,
+  WorktreeOwnershipStore,
   decodeReleaseRequest,
   encodeRequest,
   releaseDigest,
-} from "./workspace/worktreeReleaseReceipt.ts";
+  layer as worktreeOwnershipStoreLayer,
+} from "./workspace/WorktreeOwnershipStore.ts";
 import * as StorageCleanup from "./storageCleanup.ts";
 import * as CheckpointCaptureIndex from "./vcs/checkpointCaptureIndex.ts";
 import * as GitVcsDriver from "./vcs/GitVcsDriver.ts";
@@ -465,6 +467,7 @@ const cleanupFixture = (
     const fs = yield* FileSystem.FileSystem;
     const config = yield* ServerConfig.ServerConfig;
     const git = yield* GitVcsDriver.GitVcsDriver;
+    const ownershipStore = yield* WorktreeOwnershipStore;
     const repo = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({ prefix: "cleanup-repo-" }));
     const command = (cwd: string, args: string[], env?: Record<string, string>) =>
       git.execute({ operation: "cleanup-test", cwd, args, ...(env === undefined ? {} : { env }) });
@@ -527,6 +530,7 @@ const cleanupFixture = (
     const context = yield* Layer.build(
       Layer.merge(StorageCleanup.layer, ThreadCommandExecutor.layer),
     ).pipe(
+      Effect.provideService(WorktreeOwnershipStore, ownershipStore),
       Effect.provideService(GitVcsDriver.GitVcsDriver, {
         ...git,
         fetchRemoteTrackingBranch: (input) =>
@@ -727,6 +731,7 @@ const cleanupFixture = (
     return {
       service: Context.get(context, StorageCleanup.StorageCleanup),
       threadCommands: Context.get(context, ThreadCommandExecutor.ThreadCommandExecutor),
+      ownershipStore,
       repo,
       trackingBranchFetches: () => trackingBranchFetches,
       setTaskFolders: (service: typeof taskFolders) => {
@@ -877,7 +882,10 @@ const pausedMeasurementFixture = (storageCleanup?: StorageCleanupSettings) =>
     measuredPath = yield* fs.realPath(fixture.worktree);
     return { ...fixture, measuring, resume };
   });
-const cleanupTestLayer = GitVcsDriver.layer.pipe(
+const sqliteWithOwnershipLayer = worktreeOwnershipStoreLayer.pipe(
+  Layer.provideMerge(SqlitePersistence.layerMemory),
+);
+const cleanupTestLayer = Layer.mergeAll(GitVcsDriver.layer, sqliteWithOwnershipLayer).pipe(
   Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "storage-cleanup-" })),
   Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
 );
@@ -910,6 +918,8 @@ const runCleanupTest = <A, E>(
     | Digest.Digest
     | ServerConfig.ServerConfig
     | GitVcsDriver.GitVcsDriver
+    | WorktreeOwnershipStore
+    | SqlClient.SqlClient
     | Path.Path
     | Scope.Scope
   >,
@@ -1265,22 +1275,27 @@ it.live.each(["redundant", "unique", "published"] as const)(
         yield* fixture.fs.remove(source);
         yield* fixture.fs.writeFileString(source, "second");
         const second = yield* queueWorktreeRelease(input).pipe(
-          Effect.provideService(FileSystem.FileSystem, {
-            ...fixture.fs,
-            rename: (from, to) =>
+          Effect.provideService(WorktreeOwnershipStore, {
+            ...fixture.ownershipStore,
+            queueRelease: (queueInput) =>
               Effect.gen(function* () {
-                if (kind === "published") yield* fixture.fs.rename(from, to);
+                if (kind === "published")
+                  return yield* fixture.ownershipStore.queueRelease(queueInput);
                 if (kind === "unique") yield* fixture.fs.remove(source);
-                return yield* fixture.fs.rename(from, NodePath.join(from, "impossible"));
+                return yield* new WorktreeOwnershipError({
+                  operation: "queueRelease",
+                  worktreePath: queueInput.request.worktreePath,
+                  detail: "simulated staging failure",
+                });
               }),
           }),
           Effect.result,
         );
-        expect(second._tag).toBe("Failure");
+        expect(second._tag).toBe(kind === "published" ? "Success" : "Failure");
         expect(yield* fixture.fs.readFileString(NodePath.join(accepted.savedFiles!, ".env"))).toBe(
           "accepted",
         );
-        const dir = NodePath.dirname(accepted.file);
+        const dir = NodePath.join(fixture.config.stateDir, ServerConfig.WORKTREE_RELEASE_DIRECTORY);
         const names = yield* fixture.fs.readDirectory(dir);
         const acceptedName = NodePath.basename(accepted.savedFiles!);
         const backups = names.filter(
@@ -1288,14 +1303,13 @@ it.live.each(["redundant", "unique", "published"] as const)(
         );
         const other = backups.filter((name) => name !== acceptedName);
         expect(other).toHaveLength(kind === "redundant" ? 0 : 1);
-        expect(
-          names.filter((name) => name.startsWith("saved-") && name.endsWith(".json")).sort(),
-        ).toEqual(backups.map((name) => name + ".json").sort());
+        expect(names.filter((name) => name.endsWith(".json"))).toEqual([]);
         if (other.length)
           expect(yield* fixture.fs.readFileString(NodePath.join(dir, other[0]!, ".env"))).toBe(
             "second",
           );
-        expect(JSON.parse(yield* fixture.fs.readFileString(accepted.file)).savedFiles).toBe(
+        const row = yield* fixture.ownershipStore.getWorkspace(fixture.worktree);
+        expect(JSON.parse(row!.requestJson!).savedFiles).toBe(
           kind === "published" ? NodePath.join(dir, other[0]!) : accepted.savedFiles,
         );
       }),
@@ -1360,10 +1374,13 @@ it.live.each(["lock acquired", "staged", "pointer removed"] as const)(
             worktreePath: fixture.worktree,
             durableRef: "refs/heads/main",
           });
-        const { file } = yield* queue();
+        yield* queue();
         const first = yield* fixture.service.runNow;
         expect(stopped, first.entries[0]?.reason).toBe(true);
-        expect(yield* fs.exists(file + ".releasing")).toBe(true);
+        expect(yield* fixture.ownershipStore.getWorkspace(fixture.worktree)).toMatchObject({
+          state: "quarantined",
+          releaseStage: "releasing",
+        });
         expect(yield* fs.exists(fixture.worktree)).toBe(stop === "lock acquired");
         expect(yield* fs.exists(stage)).toBe(stop !== "lock acquired");
 
@@ -1378,9 +1395,18 @@ it.live.each(["lock acquired", "staged", "pointer removed"] as const)(
         } else expect(yield* fs.readDirectory(stage)).toEqual([]);
 
         const recovered = yield* fixture.service.runNow;
-        expect(yield* fs.exists(file + ".released"), recovered.entries[0]?.reason).toBe(true);
+        expect(
+          yield* fixture.ownershipStore.getWorkspace(fixture.worktree),
+          recovered.entries[0]?.reason,
+        ).toMatchObject({ state: "released", releaseStage: "released" });
         expect(yield* fs.exists(stage)).toBe(false);
-        yield* fs.remove(file + ".released");
+        yield* fixture.ownershipStore.setReleaseStage({
+          worktreePath: fixture.worktree,
+          state: "active",
+          releaseStage: null,
+          requestJson: null,
+          holdReason: null,
+        });
         yield* fixture.command(fixture.repo, [
           "worktree",
           "add",
@@ -1435,14 +1461,14 @@ it.live("preserves a Windows checkout switched during the final removal status",
         latestRunCompletedAt: at(0),
       });
       fixture.setThreads([owner]);
-      const { file } = yield* queueWorktreeRelease({
+      yield* queueWorktreeRelease({
         stateDir: fixture.config.stateDir,
         threadId: owner.id,
         runId,
         worktreePath: fixture.worktree,
         durableRef: "refs/heads/main",
       });
-      const receipt = yield* fixture.fs.readFileString(file);
+      const receipt = (yield* fixture.ownershipStore.getWorkspace(fixture.worktree))!.requestJson!;
       const cleanup = fixture.service.runNow;
       const entry = (yield* cleanup).entries[0];
       expect(switched, entry?.reason).toBe(true);
@@ -1450,11 +1476,17 @@ it.live("preserves a Windows checkout switched during the final removal status",
       expect(
         (yield* fixture.command(fixture.worktree, ["symbolic-ref", "HEAD"])).stdout.trim(),
       ).toBe("refs/heads/replacement");
-      expect(yield* fixture.fs.readFileString(file)).toBe(receipt);
-      expect(yield* fixture.fs.exists(file + ".releasing")).toBe(false);
+      expect(yield* fixture.ownershipStore.getWorkspace(fixture.worktree)).toMatchObject({
+        state: "active",
+        releaseStage: "queued",
+        requestJson: receipt,
+      });
       yield* fixture.command(fixture.worktree, ["switch", "feature"]);
       expect((yield* cleanup).entries[0]?.outcome).toBe("removed");
-      expect(yield* fixture.fs.exists(file + ".released")).toBe(true);
+      expect(yield* fixture.ownershipStore.getWorkspace(fixture.worktree)).toMatchObject({
+        state: "released",
+        releaseStage: "released",
+      });
     }).pipe(Effect.provideService(HostProcess.Platform, "win32")),
   ),
 );
@@ -1599,7 +1631,7 @@ it.live("recovers the original Windows checkout after a file blocks receipt remo
       fixture.setThreads([owner]);
       const localSetup = NodePath.join(checkout, ".env");
       yield* fs.writeFileString(localSetup, "retained setup value");
-      const { file } = yield* queueWorktreeRelease({
+      yield* queueWorktreeRelease({
         stateDir: fixture.config.stateDir,
         threadId: owner.id,
         runId,
@@ -1607,7 +1639,7 @@ it.live("recovers the original Windows checkout after a file blocks receipt remo
         durableRef: "refs/heads/main",
         saveIgnored: true,
       });
-      const contents = yield* fs.readFileString(file);
+      const contents = (yield* fixture.ownershipStore.getWorkspace(checkout))!.requestJson!;
       const request = yield* decodeReleaseRequest(contents);
       const failed = (yield* fixture.service.runNow).entries[0];
       inject = false;
@@ -1619,21 +1651,35 @@ it.live("recovers the original Windows checkout after a file blocks receipt remo
       expect([pointer.dev, pointer.ino, pointer.birthtimeNs, pointer.ctimeNs].join("/")).toBe(
         request.identity,
       );
-      expect(yield* fs.readFileString(file + ".releasing")).toBe(contents);
+      expect(yield* fixture.ownershipStore.getWorkspace(checkout)).toMatchObject({
+        state: "quarantined",
+        releaseStage: "releasing",
+        requestJson: contents,
+      });
       expect(yield* fs.readFileString(NodePath.join(checkout, ".gitignore"))).toBe(
         yield* fs.readFileString(NodePath.join(fixture.repo, ".gitignore")),
       );
       expect(yield* fs.readFileString(NodePath.join(checkout, "late-note"))).toBe("owner data");
       expect(yield* fs.readFileString(localSetup)).toBe("retained setup value");
       yield* recoverInterruptedWorktree(checkout, fixture.repo, "feature", {
-        original: { ...request, backupDirectory: NodePath.dirname(file) },
+        original: {
+          ...request,
+          backupDirectory: NodePath.join(
+            fixture.config.stateDir,
+            ServerConfig.WORKTREE_RELEASE_DIRECTORY,
+          ),
+        },
       });
       expect((yield* fixture.service.runNow).entries[0]?.outcome).toBe("kept");
       yield* fs.remove(NodePath.join(checkout, "late-note"));
       const retry = (yield* fixture.service.runNow).entries[0];
       expect(retry?.outcome, retry?.reason).toBe("removed");
       expect(yield* fs.exists(checkout)).toBe(false);
-      expect(yield* fs.readFileString(file + ".released")).toBe(contents);
+      expect(yield* fixture.ownershipStore.getWorkspace(checkout)).toMatchObject({
+        state: "released",
+        releaseStage: "released",
+        requestJson: contents,
+      });
       expect(
         (yield* fixture.command(fixture.repo, ["worktree", "list", "--porcelain"])).stdout,
       ).not.toContain("refs/heads/feature");
@@ -1691,14 +1737,14 @@ it.live.each([
         latestRunCompletedAt: at(0),
       });
       fixture.setThreads([owner]);
-      const { file } = yield* queueWorktreeRelease({
+      yield* queueWorktreeRelease({
         stateDir: fixture.config.stateDir,
         threadId: owner.id,
         runId: run,
         worktreePath: checkout,
         durableRef: "refs/heads/main",
       });
-      const contents = yield* fs.readFileString(file);
+      const contents = (yield* fixture.ownershipStore.getWorkspace(checkout))!.requestJson!;
       const request = yield* decodeReleaseRequest(contents);
       if (duringRemoval || afterUnregister)
         expect(Exit.isFailure(yield* Effect.exit(fixture.service.runNow))).toBe(true);
@@ -1712,7 +1758,11 @@ it.live.each([
       expect([pointer.dev, pointer.ino, pointer.birthtimeNs, pointer.ctimeNs].join("/")).toBe(
         request.identity,
       );
-      expect(yield* fs.readFileString(file + ".releasing")).toBe(contents);
+      expect(yield* fixture.ownershipStore.getWorkspace(checkout)).toMatchObject({
+        state: "quarantined",
+        releaseStage: "releasing",
+        requestJson: contents,
+      });
       if (!original) {
         const late = NodePath.join(stage, "unexpected");
         yield* fs.writeFileString(late, "preserve me");
@@ -1725,7 +1775,11 @@ it.live.each([
       else expect(retry?.outcome, retry?.reason).toBe("removed");
       expect(yield* fs.exists(stage)).toBe(false);
       expect(yield* fs.exists(checkout)).toBe(false);
-      expect(yield* fs.readFileString(file + ".released")).toBe(contents);
+      expect(yield* fixture.ownershipStore.getWorkspace(checkout)).toMatchObject({
+        state: "released",
+        releaseStage: "released",
+        requestJson: contents,
+      });
       expect(
         (yield* fixture.command(fixture.repo, [
           "rev-parse",
@@ -1778,7 +1832,7 @@ it.live.each(["direct land", "no change"] as const)(
           yield* fixture.fs.makeDirectory(NodePath.dirname(target), { recursive: true });
           yield* fixture.fs.writeFileString(target, output);
         }
-        const { file: request, savedFiles } = yield* queueWorktreeRelease({
+        const { savedFiles } = yield* queueWorktreeRelease({
           stateDir: fixture.config.stateDir,
           threadId: owner.id,
           runId,
@@ -1852,8 +1906,15 @@ it.live.each(["direct land", "no change"] as const)(
           reason: "Owner released the completed run",
         });
         expect(yield* fixture.fs.exists(fixture.worktree)).toBe(false);
-        expect(yield* fixture.fs.exists(request)).toBe(false);
-        expect(yield* fixture.fs.exists(request + ".released")).toBe(true);
+        expect(yield* fixture.ownershipStore.getWorkspace(fixture.worktree)).toMatchObject({
+          state: "released",
+          releaseStage: "released",
+        });
+        expect(
+          (yield* fixture.fs.readDirectory(
+            NodePath.join(fixture.config.stateDir, ServerConfig.WORKTREE_RELEASE_DIRECTORY),
+          )).filter((name) => name.endsWith(".json")),
+        ).toEqual([]);
         for (const output of outputs)
           expect(yield* fixture.fs.readFileString(NodePath.join(savedFiles!, output))).toBe(output);
       }),
@@ -2515,7 +2576,7 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
             latestRunCompletedAt: at(0),
           });
           fixture.setThreads([owner]);
-          const { file, savedFiles } = yield* queueWorktreeRelease({
+          const { savedFiles } = yield* queueWorktreeRelease({
             stateDir: fixture.config.stateDir,
             threadId: owner.id,
             runId,
@@ -2526,7 +2587,7 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
               : {}),
           });
           if (scenario === "a locked installed file during release") {
-            const receipt = yield* fs.readFileString(file);
+            const receipt = (yield* fixture.ownershipStore.getWorkspace(worktree))!.requestJson!;
             expect((yield* decodeReleaseRequest(receipt)).requiresSetupProof).toBe(true);
             const cleanup = fixture.service.runNow;
             const stopped = (yield* cleanup).entries[0];
@@ -2541,14 +2602,22 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
             yield* fs.writeFileString(late, "keep user data");
             yield* cleanup;
             expect(yield* fs.readFileString(late)).toBe("keep user data");
-            expect(yield* fs.readFileString(file + ".releasing")).toBe(receipt);
+            expect(yield* fixture.ownershipStore.getWorkspace(worktree)).toMatchObject({
+              state: "quarantined",
+              releaseStage: "releasing",
+              requestJson: receipt,
+            });
             yield* fs.remove(late);
             const retried = yield* cleanup;
             expect(
               yield* fs.exists(worktree),
               `Retry must finish the interrupted release: ${retried.entries[0]?.reason}`,
             ).toBe(false);
-            expect(yield* fs.readFileString(file + ".released")).toBe(receipt);
+            expect(yield* fixture.ownershipStore.getWorkspace(worktree)).toMatchObject({
+              state: "released",
+              releaseStage: "released",
+              requestJson: receipt,
+            });
             return;
           }
           const released =
@@ -2588,7 +2657,9 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
                 },
           );
           expect(yield* fs.exists(worktree)).toBe(!released);
-          expect(yield* fs.exists(file + ".released")).toBe(released);
+          expect(
+            (yield* fixture.ownershipStore.getWorkspace(worktree))?.releaseStage === "released",
+          ).toBe(released);
           const registrations = (yield* command(repo, ["worktree", "list", "--porcelain"])).stdout;
           expect(registrations.includes(worktree.split(NodePath.sep).join("/"))).toBe(!released);
           if (!isWindowsHost && scenario !== "a missing dotenv source") {
@@ -2802,20 +2873,20 @@ it.live(
     runCleanupTest(
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
+        const ownershipStore = yield* WorktreeOwnershipStore;
         const removing = yield* Deferred.make<void>();
         const finish = yield* Deferred.make<void>();
-        let receiptFile: string | undefined;
         const fixture = yield* cleanupFixture(undefined, true).pipe(
-          Effect.provideService(FileSystem.FileSystem, {
-            ...fs,
-            rename: (from, to) =>
+          Effect.provideService(WorktreeOwnershipStore, {
+            ...ownershipStore,
+            claimRelease: (input) =>
               Effect.gen(function* () {
-                // All hosts claim the receipt after closing admission and before moving the checkout.
-                if (from === receiptFile && to === from + ".releasing") {
+                // All hosts claim the release after closing admission and before moving the checkout.
+                if (input.stage === "releasing") {
                   yield* Deferred.succeed(removing, undefined);
                   yield* Deferred.await(finish);
                 }
-                yield* fs.rename(from, to);
+                return yield* ownershipStore.claimRelease(input);
               }),
           }),
         );
@@ -2833,14 +2904,13 @@ it.live(
           latestRunCompletedAt: at(0),
         });
         fixture.setThreads([owner]);
-        const { file } = yield* queueWorktreeRelease({
+        yield* queueWorktreeRelease({
           stateDir: fixture.config.stateDir,
           threadId: owner.id,
           runId,
           worktreePath: fixture.worktree,
           durableRef: "refs/heads/main",
         });
-        receiptFile = file;
         fixture.setOpenSessionCwd(fixture.worktree);
         fixture.setSessionLive(false);
         fixture.setOnLiveCheck(
@@ -2919,26 +2989,32 @@ it.live.each(["truncated", "incompatible", "mismatched"] as const)(
             worktreePath: thread.worktreePath!,
             durableRef: "refs/heads/main",
           });
-        const valid = yield* queue(owner);
-        const damaged = yield* queue(other);
-        yield* fixture.fs.writeFileString(
-          damaged.file,
-          kind === "truncated"
-            ? "{"
-            : kind === "mismatched"
-              ? yield* fixture.fs.readFileString(valid.file)
-              : JSON.stringify({
-                  ...JSON.parse(yield* fixture.fs.readFileString(damaged.file)),
-                  version: 99,
-                }),
-        );
+        yield* queue(owner);
+        yield* queue(other);
+        const validJson = (yield* fixture.ownershipStore.getWorkspace(fixture.worktree))!
+          .requestJson!;
+        const damagedJson = (yield* fixture.ownershipStore.getWorkspace(sibling))!.requestJson!;
+        yield* fixture.ownershipStore.setReleaseStage({
+          worktreePath: sibling,
+          state: "active",
+          releaseStage: "queued",
+          requestJson:
+            kind === "truncated"
+              ? "{"
+              : kind === "mismatched"
+                ? validJson
+                : JSON.stringify({
+                    ...JSON.parse(damagedJson),
+                    version: 99,
+                  }),
+        });
         const report = yield* fixture.service.runNow;
         expect(report.entries.find((e) => e.path === fixture.worktree)?.outcome).toBe("removed");
         expect(report.entries.find((e) => e.path === other.worktreePath)?.reason).toMatch(
           /release request/i,
         );
         expect(yield* fixture.fs.exists(sibling)).toBe(true);
-        expect(yield* fixture.fs.exists(damaged.file)).toBe(true);
+        expect((yield* fixture.ownershipStore.getWorkspace(sibling))?.releaseStage).toBe("queued");
       }),
     ),
 );
@@ -3017,7 +3093,7 @@ it.effect(
           parentId,
           observerRunId: RunId.make("reader"),
         });
-        const { file: request } = yield* queueWorktreeRelease({
+        yield* queueWorktreeRelease({
           stateDir: fixture.config.stateDir,
           threadId: thread.id,
           runId,
@@ -3027,7 +3103,11 @@ it.effect(
         expect((yield* fixture.service.runNow).entries[0]?.reason).toBe(
           "Parent has not received this delegate's result",
         );
-        yield* fixture.fs.rename(request, request + ".releasing");
+        yield* fixture.ownershipStore.setReleaseStage({
+          worktreePath: fixture.worktree,
+          state: "quarantined",
+          releaseStage: "releasing",
+        });
         yield* recordParentRead;
         yield* fixture.activate(Stream.empty);
         yield* fixture.service.reports.pipe(
@@ -3035,9 +3115,12 @@ it.effect(
           Stream.take(1),
           Stream.runDrain,
         );
-        expect(yield* fixture.fs.exists(request + ".released")).toBe(true);
+        expect(yield* fixture.ownershipStore.getWorkspace(fixture.worktree)).toMatchObject({
+          state: "released",
+          releaseStage: "released",
+        });
         expect(yield* fixture.fs.exists(fixture.worktree)).toBe(false);
-      }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+      }).pipe(Effect.provide(sqliteWithOwnershipLayer)),
     ),
 );
 
@@ -3599,22 +3682,26 @@ it.effect.each(["private delegate", "background command", "foreign background co
           (message_id, thread_id, run_id, role, streaming, created_at, updated_at, payload_json)
           VALUES ('wake', ${parentId}, 'failed-reader', 'user', 0, ${reportedAt}, ${reportedAt}, ${JSON.stringify(wake)}),
             ('unrelated', ${parentId}, ${laterRun}, 'user', 0, ${failedAt}, ${failedAt}, '{"text":"Unrelated work"}')`;
-        const { file } = yield* queueWorktreeRelease({
+        yield* queueWorktreeRelease({
           stateDir: fixture.config.stateDir,
           threadId: ownerId,
           runId: ownerRun,
           worktreePath: fixture.worktree,
           durableRef: "refs/heads/main",
         });
-        const receipt = yield* fixture.fs.readFileString(file);
+        const receipt = (yield* fixture.ownershipStore.getWorkspace(fixture.worktree))!
+          .requestJson!;
         const expectKept = (evidence: string) =>
           Effect.gen(function* () {
             const entry = (yield* fixture.service.runNow).entries.find(
               (row) => row.threadId === ownerId,
             );
             expect(entry?.outcome, `${evidence}: ${entry?.reason}`).toBe("kept");
-            expect(yield* fixture.fs.readFileString(file)).toBe(receipt);
-            expect(yield* fixture.fs.exists(file + ".released")).toBe(false);
+            expect(yield* fixture.ownershipStore.getWorkspace(fixture.worktree)).toMatchObject({
+              state: "active",
+              releaseStage: "queued",
+              requestJson: receipt,
+            });
             expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
           });
         const recordDelivery = (
@@ -3682,11 +3769,14 @@ it.effect.each(["private delegate", "background command", "foreign background co
           (row) => row.threadId === ownerId,
         );
         expect(entry?.outcome, entry?.reason).toBe("removed");
-        expect(yield* fixture.fs.exists(file + ".released")).toBe(true);
+        expect(yield* fixture.ownershipStore.getWorkspace(fixture.worktree)).toMatchObject({
+          state: "released",
+          releaseStage: "released",
+        });
         expect(yield* fixture.fs.exists(fixture.worktree)).toBe(false);
         // A span per command row once filled the whole server trace ring.
         expect(spans.repeated(PER_ROW_PROBE)).toEqual([]);
-      }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+      }).pipe(Effect.provide(sqliteWithOwnershipLayer)),
     ),
 );
 
@@ -3776,7 +3866,7 @@ it.effect.each(
               ...(kind === "command" ? { command } : {}),
               completionDelivery: { state: payloadState, observedByRunId: null },
             })}, ${delivery})`;
-        const { file } = yield* queueWorktreeRelease({
+        yield* queueWorktreeRelease({
           stateDir: fixture.config.stateDir,
           threadId: ownerId,
           runId: ownerRun,
@@ -3790,9 +3880,12 @@ it.effect.each(
         if (outcome === "kept") {
           expect(entry?.reason).toContain("has no verified consumer in a completed run");
         }
-        expect(yield* fixture.fs.exists(file + ".released")).toBe(outcome === "removed");
+        expect(
+          (yield* fixture.ownershipStore.getWorkspace(fixture.worktree))?.releaseStage ===
+            "released",
+        ).toBe(outcome === "removed");
         expect(yield* fixture.fs.exists(fixture.worktree)).toBe(outcome === "kept");
-      }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+      }).pipe(Effect.provide(sqliteWithOwnershipLayer)),
     ),
 );
 
@@ -3831,7 +3924,7 @@ it.live("releases the bound family only after every member settles and delivers"
         parentId: owner.id,
         observerRunId: ownerRunId,
       });
-      const { file } = yield* queueWorktreeRelease({
+      yield* queueWorktreeRelease({
         stateDir: fixture.config.stateDir,
         threadId: owner.id,
         runId: ownerRunId,
@@ -3839,14 +3932,19 @@ it.live("releases the bound family only after every member settles and delivers"
         durableRef: "refs/heads/main",
       });
       expect((yield* fixture.service.runNow).entries[0]?.outcome).toBe("kept");
-      const request = JSON.parse(yield* fixture.fs.readFileString(file));
-      request.family = [child, owner].map((member) => ({
-        threadId: member.id,
-        runId: member.latestRunId,
-        projectId: member.projectId,
-        lineage: member.lineage,
-      }));
-      yield* fixture.fs.writeFileString(file, JSON.stringify(request));
+      const baseRequest = yield* decodeReleaseRequest(
+        (yield* fixture.ownershipStore.getWorkspace(fixture.worktree))!.requestJson!,
+      );
+      const request = {
+        ...baseRequest,
+        family: [child, owner].map((member) => ({
+          threadId: member.id,
+          runId: member.latestRunId!,
+          projectId: member.projectId,
+          lineage: member.lineage,
+        })),
+      };
+      yield* fixture.ownershipStore.queueRelease({ request });
       expect((yield* fixture.service.runNow).entries[0]?.reason).toBe(
         "Parent has not received this delegate's result",
       );
@@ -3864,9 +3962,11 @@ it.live("releases the bound family only after every member settles and delivers"
         outcome: "kept",
         reason: "Withdrew release request superseded by finished run another-run",
       });
-      expect(yield* fixture.fs.exists(file)).toBe(false);
+      expect((yield* fixture.ownershipStore.getWorkspace(fixture.worktree))?.releaseStage).toBe(
+        null,
+      );
       expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
-      yield* fixture.fs.writeFileString(file, JSON.stringify(request));
+      yield* fixture.ownershipStore.queueRelease({ request });
       fixture.setThreads([
         owner,
         child,
@@ -3916,8 +4016,10 @@ it.live("releases the bound family only after every member settles and delivers"
       expect(held?.reason).toContain(
         isWindowsHost ? "private-stream" : 'unverified hard links at "tracked.txt"',
       );
-      expect(yield* fixture.fs.exists(file)).toBe(true);
-      expect(yield* fixture.fs.exists(file + ".releasing")).toBe(false);
+      expect(yield* fixture.ownershipStore.getWorkspace(fixture.worktree)).toMatchObject({
+        state: "active",
+        releaseStage: "queued",
+      });
       if (isWindowsHost)
         expect(yield* Effect.promise(() => NodeFSP.readFile(localData, "utf8"))).toBe("owner data");
       yield* Effect.promise(() => NodeFSP.unlink(localData));
@@ -3925,12 +4027,15 @@ it.live("releases the bound family only after every member settles and delivers"
       const entry = report.entries.find((item) => item.threadId === owner.id);
       expect(report.entries.some((item) => item.threadId === historical.id)).toBe(false);
       expect(entry?.outcome, entry?.reason).toBe("removed");
-      expect(yield* fixture.fs.exists(file + ".released")).toBe(true);
+      expect(yield* fixture.ownershipStore.getWorkspace(fixture.worktree)).toMatchObject({
+        state: "released",
+        releaseStage: "released",
+      });
       expect(yield* fixture.fs.exists(fixture.worktree)).toBe(false);
       expect(
         (yield* fixture.command(fixture.repo, ["worktree", "list", "--porcelain"])).stdout,
       ).not.toContain(fixture.worktree);
-    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+    }).pipe(Effect.provide(sqliteWithOwnershipLayer)),
   ),
 );
 
@@ -3986,29 +4091,35 @@ it.live(
             ${DateTime.formatIso(at(-2 * DAY_MS))}, ${DateTime.formatIso(at(-2 * DAY_MS))}, '{}'
           )
         `;
-        const { file } = yield* queueWorktreeRelease({
+        yield* queueWorktreeRelease({
           stateDir: fixture.config.stateDir,
           threadId: owner.id,
           runId: ownerRunId,
           worktreePath: fixture.worktree,
           durableRef: "refs/heads/main",
         });
-        const request = JSON.parse(yield* fixture.fs.readFileString(file));
-        request.family = [
-          {
-            threadId: owner.id,
-            runId: ownerRunId,
-            projectId: owner.projectId,
-            lineage: owner.lineage,
+        const baseRequest = yield* decodeReleaseRequest(
+          (yield* fixture.ownershipStore.getWorkspace(fixture.worktree))!.requestJson!,
+        );
+        yield* fixture.ownershipStore.queueRelease({
+          request: {
+            ...baseRequest,
+            family: [
+              {
+                threadId: owner.id,
+                runId: ownerRunId,
+                projectId: owner.projectId,
+                lineage: owner.lineage,
+              },
+              {
+                threadId: nativeChild.id,
+                runId: ownerRunId,
+                projectId: nativeChild.projectId,
+                lineage: nativeChild.lineage,
+              },
+            ],
           },
-          {
-            threadId: nativeChild.id,
-            runId: ownerRunId,
-            projectId: nativeChild.projectId,
-            lineage: nativeChild.lineage,
-          },
-        ];
-        yield* fixture.fs.writeFileString(file, JSON.stringify(request));
+        });
 
         // While running, the checkout stays held.
         yield* sql`
@@ -4041,9 +4152,12 @@ it.live(
         const report = yield* fixture.service.runNow;
         const entry = report.entries.find((item) => item.threadId === owner.id);
         expect(entry?.outcome, entry?.reason).toBe("removed");
-        expect(yield* fixture.fs.exists(file + ".released")).toBe(true);
+        expect(yield* fixture.ownershipStore.getWorkspace(fixture.worktree)).toMatchObject({
+          state: "released",
+          releaseStage: "released",
+        });
         expect(yield* fixture.fs.exists(fixture.worktree)).toBe(false);
-      }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+      }).pipe(Effect.provide(sqliteWithOwnershipLayer)),
     ),
 );
 
@@ -4088,21 +4202,26 @@ it.live("releases a settled family through ancestor aliases and rechecks new ali
         },
       });
       fixture.setThreads([root, side]);
-      const { file } = yield* queueWorktreeRelease({
+      yield* queueWorktreeRelease({
         stateDir: fixture.config.stateDir,
         threadId: root.id,
         runId: root.latestRunId!,
         worktreePath: fixture.worktree,
         durableRef: "refs/heads/main",
       });
-      const request = JSON.parse(yield* fixture.fs.readFileString(file));
-      request.family = [root, side].map((member) => ({
-        threadId: member.id,
-        projectId: member.projectId,
-        runId: member.latestRunId,
-        lineage: member.lineage,
-      }));
-      yield* fixture.fs.writeFileString(file, JSON.stringify(request));
+      const baseRequest = yield* decodeReleaseRequest(
+        (yield* fixture.ownershipStore.getWorkspace(fixture.worktree))!.requestJson!,
+      );
+      const request = {
+        ...baseRequest,
+        family: [root, side].map((member) => ({
+          threadId: member.id,
+          projectId: member.projectId,
+          runId: member.latestRunId!,
+          lineage: member.lineage,
+        })),
+      };
+      yield* fixture.ownershipStore.queueRelease({ request });
       for (const changes of [
         { worktreePath: linkedCheckout },
         { settledOverride: "active" as const },
@@ -4126,7 +4245,9 @@ it.live("releases a settled family through ancestor aliases and rechecks new ali
       expect((yield* fixture.service.runNow).entries[0]?.reason).toBe(
         "Checkout is shared by another thread",
       );
-      expect(yield* fixture.fs.exists(file)).toBe(true);
+      expect((yield* fixture.ownershipStore.getWorkspace(fixture.worktree))?.releaseStage).toBe(
+        "queued",
+      );
       fixture.setOnLiveCheck(Effect.void);
       fixture.setThreads([root, side]);
       fixture.setDeletedThreads([{ ...unrelated, deletedAt: at(0) }]);
@@ -4135,7 +4256,8 @@ it.live("releases a settled family through ancestor aliases and rechecks new ali
       ).toBe("Checkout still has a deleted owner");
       fixture.setDeletedThreads([]);
       {
-        const receipt = yield* fixture.fs.readFileString(file);
+        const receipt = (yield* fixture.ownershipStore.getWorkspace(fixture.worktree))!
+          .requestJson!;
         const switchBranch = fixture
           .command(fixture.worktree, ["switch", "-c", "replacement"])
           .pipe(
@@ -4166,13 +4288,19 @@ it.live("releases a settled family through ancestor aliases and rechecks new ali
         expect(
           (yield* fixture.command(fixture.worktree, ["rev-parse", "HEAD"])).stdout.trim(),
         ).toBe(request.head);
-        expect(yield* fixture.fs.readFileString(file)).toBe(receipt);
-        expect(yield* fixture.fs.exists(file + ".releasing")).toBe(false);
+        expect(yield* fixture.ownershipStore.getWorkspace(fixture.worktree)).toMatchObject({
+          state: "active",
+          releaseStage: "queued",
+          requestJson: receipt,
+        });
         yield* fixture.command(fixture.worktree, ["switch", "feature"]);
       }
       const result = (yield* fixture.service.runNow).entries[0];
       expect(result?.outcome, result?.reason).toBe("removed");
-      expect(yield* fixture.fs.exists(file + ".released")).toBe(true);
+      expect(yield* fixture.ownershipStore.getWorkspace(fixture.worktree)).toMatchObject({
+        state: "released",
+        releaseStage: "released",
+      });
     }),
   ),
 );
@@ -4206,7 +4334,7 @@ it.live(
           },
         });
         fixture.setThreads([root]);
-        const { file } = yield* queueWorktreeRelease({
+        yield* queueWorktreeRelease({
           stateDir: fixture.config.stateDir,
           threadId: root.id,
           runId: root.latestRunId!,
@@ -4243,7 +4371,10 @@ it.live(
         fixture.setDeletedThreads([closed], [closed.id]);
         const result = (yield* fixture.service.runNow).entries[0];
         expect(result?.outcome, result?.reason).toBe("removed");
-        expect(yield* fixture.fs.exists(file + ".released")).toBe(true);
+        expect(yield* fixture.ownershipStore.getWorkspace(fixture.worktree)).toMatchObject({
+          state: "released",
+          releaseStage: "released",
+        });
       }),
     ),
 );
@@ -4264,14 +4395,14 @@ it.live.skipIf(!isWindowsHost)(
           latestRunCompletedAt: at(0),
         });
         fixture.setThreads([owner]);
-        const { file } = yield* queueWorktreeRelease({
+        yield* queueWorktreeRelease({
           stateDir: fixture.config.stateDir,
           threadId: owner.id,
           runId,
           worktreePath: fixture.worktree,
           durableRef: "refs/heads/main",
         });
-        const queued = yield* fixture.fs.readFileString(file);
+        const queued = (yield* fixture.ownershipStore.getWorkspace(fixture.worktree))!.requestJson!;
         const stream = NodePath.join(fixture.worktree, "tracked.txt:private");
         yield* Effect.promise(() => NodeFSP.writeFile(stream, "owner data"));
 
@@ -4282,8 +4413,11 @@ it.live.skipIf(!isWindowsHost)(
             "Windows worktree contains data or filesystem entries that could not be verified (private-stream)",
         });
         expect(yield* Effect.promise(() => NodeFSP.readFile(stream, "utf8"))).toBe("owner data");
-        expect(yield* fixture.fs.readFileString(file)).toBe(queued);
-        expect(yield* fixture.fs.exists(file + ".released")).toBe(false);
+        expect(yield* fixture.ownershipStore.getWorkspace(fixture.worktree)).toMatchObject({
+          state: "active",
+          releaseStage: "queued",
+          requestJson: queued,
+        });
         const { stdout } = yield* fixture.command(fixture.repo, [
           "worktree",
           "list",
@@ -6770,12 +6904,19 @@ it.live.each(["new receipt", "legacy receipt"] as const)(
           worktreePath: fixture.worktree,
           durableRef: "refs/heads/main",
         };
-        const { file } = yield* queueWorktreeRelease(input);
+        yield* queueWorktreeRelease(input);
         if (kind === "legacy receipt") {
-          const request = yield* decodeReleaseRequest(yield* fixture.fs.readFileString(file));
+          const request = yield* decodeReleaseRequest(
+            (yield* fixture.ownershipStore.getWorkspace(fixture.worktree))!.requestJson!,
+          );
           const { branchBase, ...legacy } = request;
           void branchBase;
-          yield* fixture.fs.writeFileString(file, yield* encodeRequest(legacy));
+          yield* fixture.ownershipStore.setReleaseStage({
+            worktreePath: fixture.worktree,
+            state: "active",
+            releaseStage: "queued",
+            requestJson: yield* encodeRequest(legacy),
+          });
         }
         yield* fixture.command(fixture.repo, [
           "config",
@@ -6828,19 +6969,24 @@ it.live.each([
         latestRunCompletedAt: at(-DAY_MS),
       });
       fixture.setThreads([owner]);
-      const { file } = yield* queueWorktreeRelease({
+      yield* queueWorktreeRelease({
         stateDir: fixture.config.stateDir,
         threadId: owner.id,
         runId,
         worktreePath: fixture.worktree,
         durableRef: "refs/heads/main",
       });
-      const contents = yield* fixture.fs.readFileString(file);
+      const contents = (yield* fixture.ownershipStore.getWorkspace(fixture.worktree))!.requestJson!;
+      let expectedContents = contents;
       let taskFolderRemovals = 0;
       const sibling = NodePath.join(NodePath.dirname(fixture.worktree), "sibling");
       let savedFile: string | undefined;
       if (stage === "later run retry with saved ignored files") {
-        yield* fixture.fs.link(file, file + ".released");
+        yield* fixture.ownershipStore.setReleaseStage({
+          worktreePath: fixture.worktree,
+          state: "released",
+          releaseStage: "released",
+        });
         const laterRunId = RunId.make("later-run");
         fixture.setThreads([{ ...owner, latestRunId: laterRunId }]);
         const ignored = NodePath.join(fixture.worktree, "node_modules");
@@ -6855,7 +7001,9 @@ it.live.each([
           saveIgnored: true,
         });
         savedFile = NodePath.join(retry.savedFiles!, "node_modules", "retained.txt");
-        expect(yield* fixture.fs.readFileString(file)).not.toBe(contents);
+        expectedContents = (yield* fixture.ownershipStore.getWorkspace(fixture.worktree))!
+          .requestJson!;
+        expect(expectedContents).not.toBe(contents);
       }
       yield* fixture.command(fixture.repo, [
         "worktree",
@@ -6867,13 +7015,16 @@ it.live.each([
       if (
         [
           "claimed",
-          "published",
           "recreated from claim",
           "rebound owner",
           "missing claim inside a task folder",
         ].includes(stage)
       )
-        yield* fixture.fs.rename(file, file + ".reconciling");
+        yield* fixture.ownershipStore.setReleaseStage({
+          worktreePath: fixture.worktree,
+          state: "active",
+          releaseStage: "reconciling",
+        });
       if (stage === "missing request beside a sibling checkout")
         yield* fixture.command(fixture.repo, ["worktree", "add", "-b", "sibling", sibling]);
       if (
@@ -6897,9 +7048,18 @@ it.live.each([
               return { removed: [], kept: [] };
             }),
         });
-      if (stage === "published") yield* fixture.fs.link(file + ".reconciling", file + ".released");
-      if (stage === "duplicate next to claim") yield* fixture.fs.link(file, file + ".releasing");
-      if (stage === "duplicate next to receipt") yield* fixture.fs.link(file, file + ".released");
+      if (stage === "published" || stage === "duplicate next to receipt")
+        yield* fixture.ownershipStore.setReleaseStage({
+          worktreePath: fixture.worktree,
+          state: "released",
+          releaseStage: "released",
+        });
+      if (stage === "duplicate next to claim")
+        yield* fixture.ownershipStore.setReleaseStage({
+          worktreePath: fixture.worktree,
+          state: "quarantined",
+          releaseStage: "releasing",
+        });
       if (stage === "deleted owner") {
         fixture.setDeletedThreads([{ ...owner, deletedAt: at(0) }]);
         fixture.setThreads([]);
@@ -6913,7 +7073,6 @@ it.live.each([
         expect(taskFolderRemovals).toBe(0);
         expect(yield* fixture.fs.exists(sibling)).toBe(true);
       }
-      expect(yield* fixture.fs.exists(file), report.entries[0]?.reason).toBe(false);
       if (stage === "rebound owner")
         expect(report.entries).toContainEqual(
           expect.objectContaining({
@@ -6922,15 +7081,26 @@ it.live.each([
               "Withdrew release request because the checkout path is gone and no thread owns it",
           }),
         );
-      expect(yield* fixture.fs.exists(file + ".reconciling"), report.entries[0]?.reason).toBe(
-        stage === "recreated from claim",
-      );
-      expect(yield* fixture.fs.exists(file + ".releasing"), report.entries[0]?.reason).toBe(false);
-      if (stage === "recreated from claim")
-        expect(yield* fixture.fs.readFileString(file + ".reconciling")).toBe(contents);
-      if (["deleted owner", "rebound owner", "recreated from claim"].includes(stage))
-        expect(yield* fixture.fs.exists(file + ".released")).toBe(false);
-      else expect(yield* fixture.fs.readFileString(file + ".released")).toBe(contents);
+      const workspace = yield* fixture.ownershipStore.getWorkspace(fixture.worktree);
+      if (stage === "recreated from claim") {
+        expect(workspace, report.entries[0]?.reason).toMatchObject({
+          state: "active",
+          releaseStage: "reconciling",
+          requestJson: contents,
+        });
+      } else if (stage === "deleted owner" || stage === "rebound owner") {
+        expect(workspace, report.entries[0]?.reason).toMatchObject({
+          state: "active",
+          releaseStage: null,
+          requestJson: null,
+        });
+      } else {
+        expect(workspace, report.entries[0]?.reason).toMatchObject({
+          state: "released",
+          releaseStage: "released",
+          requestJson: expectedContents,
+        });
+      }
       if (savedFile) expect(yield* fixture.fs.readFileString(savedFile)).toBe("keep");
     }),
   ),
@@ -6939,54 +7109,30 @@ it.live.each([
 it.live.each([
   "publisher replaces receipt",
   "publisher replaces receipt twice",
-  "interrupted claim",
-  "interrupted claim without hard links",
-  "interrupted claim with newer receipt and without hard links",
+  "interrupted withdrawing claim",
+  "interrupted withdrawing claim with newer receipt",
   "publisher repeats the exact receipt",
 ] as const)("keeps the newest release request actionable (%s)", (scenario) =>
   runCleanupTest(
     Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      let pending: string | undefined;
-      let next: string | undefined;
-      let successor: string | undefined;
+      const sql = yield* SqlClient.SqlClient;
+      const ownershipStore = yield* WorktreeOwnershipStore;
+      let nextRequest: Parameters<typeof ownershipStore.queueRelease>[0] | undefined;
+      let successorRequest: Parameters<typeof ownershipStore.queueRelease>[0] | undefined;
       let published = false;
       const fixture = yield* cleanupFixture(undefined, true).pipe(
-        Effect.provideService(FileSystem.FileSystem, {
-          ...fs,
-          link: (from, to) =>
-            scenario.endsWith("without hard links") && from.endsWith(".withdrawing")
-              ? Effect.fail(
-                  PlatformError.systemError({
-                    _tag: "PermissionDenied",
-                    module: "FileSystem",
-                    method: "link",
-                    pathOrDescriptor: from,
-                    cause: Object.assign(new Error("hard links are unavailable"), {
-                      code: "EPERM",
-                    }),
-                  }),
-                )
-              : fs.link(from, to),
-          rename: (from, to) =>
-            Effect.suspend(() => {
-              if (from !== pending || next === undefined || published) return fs.rename(from, to);
-              published = true;
-              const staged = from + ".publisher";
-              const latest = successor;
-              return fs
-                .writeFileString(staged, next)
-                .pipe(
-                  Effect.andThen(fs.rename(staged, from)),
-                  Effect.andThen(fs.rename(from, to)),
-                  Effect.andThen(
-                    latest === undefined
-                      ? Effect.void
-                      : fs
-                          .writeFileString(staged, latest)
-                          .pipe(Effect.andThen(fs.rename(staged, from))),
-                  ),
-                );
+        Effect.provideService(WorktreeOwnershipStore, {
+          ...ownershipStore,
+          claimRelease: (input) =>
+            Effect.gen(function* () {
+              if (nextRequest !== undefined && !published) {
+                published = true;
+                yield* ownershipStore.queueRelease(nextRequest);
+                if (successorRequest !== undefined) {
+                  yield* ownershipStore.queueRelease(successorRequest);
+                }
+              }
+              return yield* ownershipStore.claimRelease(input);
             }),
         }),
       );
@@ -7000,94 +7146,102 @@ it.live.each([
         latestRunCompletedAt: at(-DAY_MS),
       });
       fixture.setThreads([owner]);
-      const { file } = yield* queueWorktreeRelease({
+      yield* queueWorktreeRelease({
         stateDir: fixture.config.stateDir,
         threadId: owner.id,
         runId,
         worktreePath: fixture.worktree,
         durableRef: "refs/heads/main",
       });
-      const first = yield* fixture.fs.readFileString(file);
+      const firstRow = (yield* ownershipStore.getWorkspace(fixture.worktree))!;
+      const first = firstRow.requestJson!;
       const request = yield* decodeReleaseRequest(first);
       yield* fixture.command(fixture.repo, ["worktree", "remove", "--", fixture.worktree]);
-      yield* fixture.fs.link(file, file + ".released");
-      next = yield* encodeRequest({
+      const newer = {
         ...request,
         runId: RunId.make("newer-run"),
         identity: "replacement checkout",
-      });
-      if (scenario === "publisher replaces receipt twice")
-        successor = yield* encodeRequest({
-          ...request,
-          runId: RunId.make("newest-run"),
-          identity: "next checkout",
+      };
+      const next = yield* encodeRequest(newer);
+      const newest = {
+        ...request,
+        runId: RunId.make("newest-run"),
+        identity: "next checkout",
+      };
+      const successor = yield* encodeRequest(newest);
+      if (scenario.startsWith("interrupted withdrawing claim")) {
+        yield* sql`
+          UPDATE workspaces
+          SET state = 'releasing', release_stage = 'withdrawing', release_epoch = 'stale-boot-epoch'
+          WHERE canonical_path = ${firstRow.canonicalPath}
+        `;
+        const reconciled = yield* ownershipStore.reconcileStaleReleasing();
+        expect(reconciled.reconciledCount).toBe(1);
+        expect(yield* ownershipStore.getWorkspace(fixture.worktree)).toMatchObject({
+          state: "active",
+          releaseStage: null,
+          requestJson: null,
         });
-      if (scenario === "publisher repeats the exact receipt") next = first;
-      if (scenario.startsWith("interrupted claim")) {
-        yield* fixture.fs.writeFileString(file + ".withdrawing", next);
-        if (scenario === "interrupted claim with newer receipt and without hard links") {
-          successor = yield* encodeRequest({
-            ...request,
-            runId: RunId.make("newest-run"),
-            identity: "next checkout",
+        if (scenario === "interrupted withdrawing claim with newer receipt") {
+          yield* ownershipStore.queueRelease({ request: newest, requestJson: successor });
+          expect(yield* ownershipStore.getWorkspace(fixture.worktree)).toMatchObject({
+            state: "active",
+            releaseStage: "queued",
+            requestJson: successor,
           });
-          const staged = file + ".publisher";
-          yield* fixture.fs.writeFileString(staged, successor);
-          yield* fixture.fs.rename(staged, file);
-        } else yield* fixture.fs.remove(file);
-      } else pending = file;
-      const raced = yield* fixture.service.runNow;
-      if (scenario === "publisher repeats the exact receipt") {
-        expect(published).toBe(true);
-        expect(yield* readWorktreeReleaseQueueHealth(fixture.config.stateDir)).toEqual([]);
-        const directory = NodePath.dirname(file);
-        const archived = (yield* fixture.fs.readDirectory(directory)).filter((name) =>
-          name.endsWith(".withdrawn"),
-        );
-        expect(archived).toHaveLength(1);
-        expect(yield* fixture.fs.readFileString(NodePath.join(directory, archived[0]!))).toBe(
-          first,
-        );
-        expect(yield* fixture.fs.readFileString(file + ".released")).toBe(first);
+          expect(yield* readWorktreeReleaseQueueHealth(fixture.config.stateDir)).toHaveLength(1);
+        } else {
+          expect(yield* readWorktreeReleaseQueueHealth(fixture.config.stateDir)).toEqual([]);
+        }
         return;
       }
-      if (!scenario.startsWith("interrupted claim")) {
-        expect(published).toBe(true);
-        expect(raced.entries[0]?.reason).toBe("Owner withdrew or replaced the release request");
+      nextRequest =
+        scenario === "publisher repeats the exact receipt"
+          ? { request, requestJson: first }
+          : { request: newer, requestJson: next };
+      if (scenario === "publisher replaces receipt twice") {
+        successorRequest = { request: newest, requestJson: successor };
       }
-      expect(yield* fixture.fs.readFileString(file + ".released")).toBe(first);
-      yield* fixture.service.runNow;
-      const actionable = successor === undefined ? file + ".withdrawing" : file;
-      expect(yield* fixture.fs.readFileString(actionable)).toBe(successor ?? next);
-      if (successor !== undefined)
-        expect(yield* fixture.fs.exists(file + ".withdrawing")).toBe(false);
-      expect(yield* readWorktreeReleaseQueueHealth(fixture.config.stateDir)).toMatchObject([
-        { reason: "Existing release receipt describes a different checkout" },
-      ]);
+      const raced = yield* fixture.service.runNow;
+      expect(published).toBe(true);
+      if (scenario === "publisher repeats the exact receipt") {
+        expect(yield* readWorktreeReleaseQueueHealth(fixture.config.stateDir)).toEqual([]);
+        expect(yield* ownershipStore.getWorkspace(fixture.worktree)).toMatchObject({
+          state: "released",
+          releaseStage: "released",
+          requestJson: first,
+        });
+        return;
+      }
+      expect(raced.entries[0]?.reason).toBe("Owner withdrew or replaced the release request");
+      expect(yield* ownershipStore.getWorkspace(fixture.worktree)).toMatchObject({
+        state: "active",
+        releaseStage: "queued",
+        requestJson: scenario === "publisher replaces receipt twice" ? successor : next,
+      });
     }),
   ),
 );
 
 it.live.each([false, true])(
-  "recovers an interrupted pending copy with a valid claim (concurrent publisher: %s)",
+  "recovers an interrupted release claim (concurrent publisher: %s)",
   (concurrentPublisher) =>
     runCleanupTest(
       Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        let pending: string | undefined;
-        let publish: Effect.Effect<void, PlatformError.PlatformError> = Effect.void;
+        const ownershipStore = yield* WorktreeOwnershipStore;
+        let publish: Effect.Effect<void, WorktreeOwnershipError> = Effect.void;
         let published = false;
         const fixture = yield* cleanupFixture(undefined, true).pipe(
-          Effect.provideService(FileSystem.FileSystem, {
-            ...fs,
-            readFileString: (file, encoding) =>
-              fs.readFileString(file, encoding).pipe(
-                Effect.tap(() => {
-                  if (file !== pending || published || !concurrentPublisher) return Effect.void;
+          Effect.provideService(WorktreeOwnershipStore, {
+            ...ownershipStore,
+            claimRelease: (input) =>
+              Effect.gen(function* () {
+                if (concurrentPublisher && !published) {
                   published = true;
-                  return publish;
-                }),
-              ),
+                  yield* publish;
+                }
+                return yield* ownershipStore.claimRelease(input);
+              }),
           }),
         );
         fixture.disable();
@@ -7100,58 +7254,73 @@ it.live.each([false, true])(
           latestRunCompletedAt: at(-DAY_MS),
         });
         fixture.setThreads([owner]);
-        const { file } = yield* queueWorktreeRelease({
+        yield* queueWorktreeRelease({
           stateDir: fixture.config.stateDir,
           threadId: owner.id,
           runId,
           worktreePath: fixture.worktree,
           durableRef: "refs/heads/main",
         });
-        const original = yield* fixture.fs.readFileString(file);
+        const original = (yield* ownershipStore.getWorkspace(fixture.worktree))!.requestJson!;
         const request = yield* decodeReleaseRequest(original);
         const nextRunId = RunId.make("next-run");
-        const replacement = yield* encodeRequest({ ...request, runId: nextRunId });
+        const replacementRequest = { ...request, runId: nextRunId };
+        const replacement = yield* encodeRequest(replacementRequest);
         yield* fixture.command(fixture.repo, ["worktree", "remove", "--", fixture.worktree]);
-        yield* fixture.fs.rename(file, file + ".withdrawing");
-        const partial = concurrentPublisher ? "" : original.slice(0, 25);
-        yield* fixture.fs.writeFileString(file, partial);
-        pending = file;
-        const staged = file + ".publisher";
-        publish = fs.writeFileString(staged, replacement).pipe(
-          Effect.andThen(fs.rename(staged, file)),
-          Effect.andThen(
-            Effect.sync(() =>
-              fixture.setThreads([
-                {
-                  ...owner,
-                  status: "running",
-                  latestRunId: nextRunId,
-                  latestRunCompletedAt: null,
-                },
-              ]),
+        if (!concurrentPublisher) {
+          yield* ownershipStore.setReleaseStage({
+            worktreePath: fixture.worktree,
+            state: "quarantined",
+            releaseStage: "releasing",
+          });
+        }
+        publish = ownershipStore
+          .queueRelease({ request: replacementRequest, requestJson: replacement })
+          .pipe(
+            Effect.asVoid,
+            Effect.tap(() =>
+              Effect.sync(() =>
+                fixture.setThreads([
+                  {
+                    ...owner,
+                    status: "running",
+                    latestRunId: nextRunId,
+                    latestRunCompletedAt: null,
+                  },
+                ]),
+              ),
             ),
-          ),
-        );
+          );
         const report = yield* fixture.service.runNow;
         if (concurrentPublisher) {
           expect(published).toBe(true);
-          expect(yield* fixture.fs.exists(file + ".released")).toBe(false);
+          expect(yield* ownershipStore.getWorkspace(fixture.worktree)).toMatchObject({
+            state: "active",
+            releaseStage: "queued",
+            requestJson: replacement,
+          });
           yield* fixture.service.runNow;
-          expect(yield* fixture.fs.readFileString(file)).toBe(replacement);
+          expect(yield* ownershipStore.getWorkspace(fixture.worktree)).toMatchObject({
+            state: "active",
+            releaseStage: "queued",
+            requestJson: replacement,
+          });
         } else {
-          expect(yield* fixture.fs.exists(file + ".released"), report.entries[0]?.reason).toBe(
-            true,
-          );
-          expect(yield* fixture.fs.readFileString(file + ".released")).toBe(original);
-          expect(yield* fixture.fs.readFileString(file)).toBe(partial);
+          expect(
+            yield* ownershipStore.getWorkspace(fixture.worktree),
+            report.entries[0]?.reason,
+          ).toMatchObject({
+            state: "released",
+            releaseStage: "released",
+            requestJson: original,
+          });
         }
-        expect(yield* fixture.fs.exists(file + ".withdrawing")).toBe(false);
       }),
     ),
 );
 
-it.live.each([".reconciling", ".releasing"])(
-  "resumes a promoted %s claim beside a legacy partial pending file",
+it.live.each(["reconciling", "releasing"] as const)(
+  "resumes a %s claim beside an unrelated legacy partial file",
   (stage) =>
     runCleanupTest(
       Effect.gen(function* () {
@@ -7173,121 +7342,124 @@ it.live.each([".reconciling", ".releasing"])(
           worktreePath: fixture.worktree,
           durableRef: "refs/heads/main",
         });
-        const contents = yield* fixture.fs.readFileString(file);
-        if (stage === ".reconciling")
+        const contents = (yield* fixture.ownershipStore.getWorkspace(fixture.worktree))!
+          .requestJson!;
+        if (stage === "reconciling")
           yield* fixture.command(fixture.repo, ["worktree", "remove", "--", fixture.worktree]);
-        yield* fixture.fs.rename(file, file + stage);
+        yield* fixture.ownershipStore.setReleaseStage({
+          worktreePath: fixture.worktree,
+          state: stage === "reconciling" ? "active" : "quarantined",
+          releaseStage: stage,
+        });
+        const legacyPartial = NodePath.join(
+          fixture.config.stateDir,
+          ServerConfig.WORKTREE_RELEASE_DIRECTORY,
+          file,
+        );
         const partial = contents.slice(0, 25);
-        yield* fixture.fs.writeFileString(file, partial);
+        yield* fixture.fs.writeFileString(legacyPartial, partial);
         const report = yield* fixture.service.runNow;
-        expect(yield* fixture.fs.exists(file + stage), report.entries[0]?.reason).toBe(false);
-        expect(yield* fixture.fs.exists(fixture.worktree)).toBe(false);
-        expect(yield* fixture.fs.readFileString(file + ".released")).toBe(contents);
-        expect(yield* fixture.fs.readFileString(file)).toBe(partial);
-
-        yield* fixture.fs.writeFileString(file + ".publish", contents);
-        yield* fixture.fs.rename(file + ".publish", file);
-        yield* fixture.service.runNow;
-        expect(yield* fixture.fs.exists(file)).toBe(false);
-        expect(yield* fixture.fs.readFileString(file + ".released")).toBe(contents);
+        expect(yield* fixture.fs.exists(fixture.worktree), report.entries[0]?.reason).toBe(false);
+        expect(yield* fixture.ownershipStore.getWorkspace(fixture.worktree)).toMatchObject({
+          state: "released",
+          releaseStage: "released",
+          requestJson: contents,
+        });
+        expect(yield* fixture.fs.readFileString(legacyPartial)).toBe(partial);
+        expect(yield* fixture.fs.exists(legacyPartial + ".released")).toBe(false);
       }),
     ),
 );
 
 it.live.each([
-  [".reconciling", "changed", "promotion"],
-  [".reconciling", "identical", "promotion"],
-  [".releasing", "changed", "promotion"],
-  [".releasing", "identical", "promotion"],
-  [".reconciling", "identical", "resume"],
-  [".releasing", "identical", "resume"],
-] as const)(
-  "gives a fresh publication precedence over %s (%s, %s)",
-  ([stage, publication, timing]) =>
-    runCleanupTest(
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        let pending: string | undefined;
-        let publish: Effect.Effect<void, PlatformError.PlatformError> = Effect.void;
-        let published = false;
-        const publishOnce = Effect.suspend(() => {
-          if (published) return Effect.void;
-          published = true;
-          return publish;
-        });
-        const fixture = yield* cleanupFixture(undefined, true).pipe(
-          Effect.provideService(FileSystem.FileSystem, {
-            ...fs,
-            rename: (from, to) =>
-              Effect.suspend(() => {
-                const rename = fs.rename(from, to);
-                return timing === "promotion" &&
-                  pending !== undefined &&
-                  from === pending + ".withdrawing" &&
-                  to === pending + stage
-                  ? publishOnce.pipe(Effect.andThen(rename))
-                  : rename;
-              }),
-            readFileString: (file, encoding) =>
-              Effect.suspend(() => {
-                const read = fs.readFileString(file, encoding);
-                return timing === "resume" && pending !== undefined && file === pending + stage
-                  ? read.pipe(Effect.tap(() => publishOnce))
-                  : read;
-              }),
-          }),
-        );
-        fixture.disable();
-        const runId = RunId.make("finished");
-        const owner = shell({
-          branch: "feature",
-          worktreePath: fixture.worktree,
-          status: "completed",
-          latestRunId: runId,
-          latestRunCompletedAt: at(-DAY_MS),
-        });
-        fixture.setThreads([owner]);
-        const { file } = yield* queueWorktreeRelease({
-          stateDir: fixture.config.stateDir,
-          threadId: owner.id,
-          runId,
-          worktreePath: fixture.worktree,
-          durableRef: "refs/heads/main",
-        });
-        const original = yield* fixture.fs.readFileString(file);
-        const request = yield* decodeReleaseRequest(original);
-        const replacement =
-          publication === "identical"
-            ? original
-            : yield* encodeRequest({ ...request, durableRef: "refs/heads/retry-anchor" });
-        if (stage === ".reconciling")
-          yield* fixture.command(fixture.repo, ["worktree", "remove", "--", fixture.worktree]);
-        yield* fixture.fs.rename(file, file + (timing === "promotion" ? ".withdrawing" : stage));
-        pending = file;
-        publish = fs
-          .writeFileString(file + ".publisher", replacement)
-          .pipe(Effect.andThen(fs.rename(file + ".publisher", file)));
+  ["reconciling", "changed"],
+  ["reconciling", "identical"],
+  ["releasing", "changed"],
+  ["releasing", "identical"],
+] as const)("gives a fresh publication precedence over %s (%s)", ([stage, publication]) =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      const ownershipStore = yield* WorktreeOwnershipStore;
+      let publish: Effect.Effect<void, WorktreeOwnershipError> = Effect.void;
+      let published = false;
+      const fixture = yield* cleanupFixture(undefined, true).pipe(
+        Effect.provideService(WorktreeOwnershipStore, {
+          ...ownershipStore,
+          claimRelease: (input) =>
+            Effect.gen(function* () {
+              if (!published && input.stage === stage) {
+                published = true;
+                yield* publish;
+              }
+              return yield* ownershipStore.claimRelease(input);
+            }),
+        }),
+      );
+      fixture.disable();
+      const runId = RunId.make("finished");
+      const owner = shell({
+        branch: "feature",
+        worktreePath: fixture.worktree,
+        status: "completed",
+        latestRunId: runId,
+        latestRunCompletedAt: at(-DAY_MS),
+      });
+      fixture.setThreads([owner]);
+      yield* queueWorktreeRelease({
+        stateDir: fixture.config.stateDir,
+        threadId: owner.id,
+        runId,
+        worktreePath: fixture.worktree,
+        durableRef: "refs/heads/main",
+      });
+      const original = (yield* ownershipStore.getWorkspace(fixture.worktree))!.requestJson!;
+      const request = yield* decodeReleaseRequest(original);
+      const replacementRequest =
+        publication === "identical"
+          ? request
+          : { ...request, durableRef: "refs/heads/retry-anchor" };
+      const replacement =
+        publication === "identical" ? original : yield* encodeRequest(replacementRequest);
+      if (stage === "reconciling")
+        yield* fixture.command(fixture.repo, ["worktree", "remove", "--", fixture.worktree]);
+      publish = ownershipStore
+        .queueRelease({ request: replacementRequest, requestJson: replacement })
+        .pipe(Effect.asVoid);
 
-        const report = yield* fixture.service.runNow;
-        expect(published, report.entries[0]?.reason ?? "No worktree report").toBe(true);
-        expect(yield* fixture.fs.exists(file + ".released")).toBe(false);
-        expect(yield* fixture.fs.exists(fixture.worktree)).toBe(stage === ".releasing");
-        expect(yield* fixture.fs.readFileString(file)).toBe(replacement);
-        expect(yield* fixture.fs.readFileString(file + stage)).toBe(original);
-
-        if (publication === "changed") {
-          yield* fixture.service.runNow;
-          expect(yield* fixture.fs.exists(file + ".released")).toBe(false);
-          expect(yield* fixture.fs.readFileString(file)).toBe(replacement);
-          yield* fixture.command(fixture.repo, ["update-ref", "refs/heads/retry-anchor", "main"]);
-        }
-        yield* fixture.service.runNow;
+      const report = yield* fixture.service.runNow;
+      expect(published, report.entries[0]?.reason ?? "No worktree report").toBe(true);
+      if (publication === "identical") {
         expect(yield* fixture.fs.exists(fixture.worktree)).toBe(false);
-        expect(yield* fixture.fs.exists(file)).toBe(false);
-        expect(yield* fixture.fs.exists(file + stage)).toBe(false);
-        expect(yield* fixture.fs.readFileString(file + ".released")).toBe(replacement);
-      }),
-    ),
+        expect(yield* ownershipStore.getWorkspace(fixture.worktree)).toMatchObject({
+          state: "released",
+          releaseStage: "released",
+          requestJson: original,
+        });
+        return;
+      }
+      expect(yield* fixture.fs.exists(fixture.worktree)).toBe(stage === "releasing");
+      expect(yield* ownershipStore.getWorkspace(fixture.worktree)).toMatchObject({
+        state: "active",
+        releaseStage: "queued",
+        requestJson: replacement,
+      });
+
+      yield* fixture.service.runNow;
+      expect(yield* ownershipStore.getWorkspace(fixture.worktree)).toMatchObject({
+        state: "active",
+        releaseStage: "queued",
+        requestJson: replacement,
+      });
+      yield* fixture.command(fixture.repo, ["update-ref", "refs/heads/retry-anchor", "main"]);
+      yield* fixture.service.runNow;
+      expect(yield* fixture.fs.exists(fixture.worktree)).toBe(false);
+      expect(yield* ownershipStore.getWorkspace(fixture.worktree)).toMatchObject({
+        state: "released",
+        releaseStage: "released",
+        requestJson: replacement,
+      });
+    }),
+  ),
 );
 
 it.live("records the durable ref hold and stale age for a missing checkout", () =>
@@ -7304,22 +7476,28 @@ it.live("records the durable ref hold and stale age for a missing checkout", () 
         latestRunCompletedAt: at(-DAY_MS),
       });
       fixture.setThreads([owner]);
+      const sql = yield* SqlClient.SqlClient;
       const ref = "refs/remotes/review/feature";
       yield* fixture.command(fixture.repo, ["update-ref", ref, "feature"]);
-      const { file } = yield* queueWorktreeRelease({
+      yield* queueWorktreeRelease({
         stateDir: fixture.config.stateDir,
         threadId: owner.id,
         runId,
         worktreePath: fixture.worktree,
         durableRef: ref,
       });
-      const old = DateTime.toEpochMillis(at(-2 * DAY_MS)) / 1000;
-      yield* Effect.promise(() => NodeFSP.utimes(file, old, old));
+      const queuedRow = (yield* fixture.ownershipStore.getWorkspace(fixture.worktree))!;
+      const oldIso = DateTime.formatIso(at(-2 * DAY_MS));
+      yield* sql`
+        UPDATE workspaces SET queued_at = ${oldIso} WHERE canonical_path = ${queuedRow.canonicalPath}
+      `;
       yield* fixture.command(fixture.repo, ["worktree", "remove", "--", fixture.worktree]);
       yield* fixture.command(fixture.repo, ["update-ref", "-d", ref]);
       const held = yield* fixture.service.runNow;
-      expect(yield* fixture.fs.exists(file)).toBe(true);
-      expect(yield* fixture.fs.exists(file + ".released")).toBe(false);
+      expect(yield* fixture.ownershipStore.getWorkspace(fixture.worktree)).toMatchObject({
+        state: "active",
+        releaseStage: "queued",
+      });
       expect(yield* readWorktreeReleaseQueueHealth(fixture.config.stateDir)).toMatchObject([
         { worktreePath: fixture.worktree, reason: "Durable ref is unavailable", stale: true },
       ]);
@@ -7327,7 +7505,10 @@ it.live("records the durable ref hold and stale age for a missing checkout", () 
       expect(held.worktreeReleaseQueue?.oldestPendingAgeMs).toBeGreaterThanOrEqual(DAY_MS);
       yield* fixture.command(fixture.repo, ["update-ref", ref, "feature"]);
       const recovered = yield* fixture.service.runNow;
-      expect(yield* fixture.fs.exists(file + ".released"), recovered.entries[0]?.reason).toBe(true);
+      expect(
+        yield* fixture.ownershipStore.getWorkspace(fixture.worktree),
+        recovered.entries[0]?.reason,
+      ).toMatchObject({ state: "released", releaseStage: "released" });
       expect(yield* readWorktreeReleaseQueueHealth(fixture.config.stateDir)).toEqual([]);
     }),
   ),
@@ -7344,29 +7525,36 @@ it.live.each([
   runCleanupTest(
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
-      let pending: string | undefined;
+      const ownershipStore = yield* WorktreeOwnershipStore;
       let checkout: string | undefined;
+      let replacementRequest:
+        | Parameters<typeof ownershipStore.queueRelease>[0]["request"]
+        | undefined;
       let replacement: string | undefined;
+      let intercepted = false;
       const fixture = yield* cleanupFixture(undefined, true).pipe(
-        Effect.provideService(FileSystem.FileSystem, {
-          ...fs,
-          rename: (from, to) => {
-            const cwd = checkout;
-            const contents = replacement;
-            if (from === pending && cwd && contents !== undefined) {
-              const staged = from + ".publisher";
-              return fs
-                .makeDirectory(cwd)
-                .pipe(
-                  Effect.andThen(fs.writeFileString(staged, contents)),
-                  Effect.andThen(fs.rename(staged, from)),
-                  Effect.andThen(fs.rename(from, to)),
-                );
-            }
-            return scenario === "checkout recreated" && from === pending && cwd
-              ? fs.makeDirectory(cwd).pipe(Effect.andThen(fs.rename(from, to)))
-              : fs.rename(from, to);
-          },
+        Effect.provideService(WorktreeOwnershipStore, {
+          ...ownershipStore,
+          claimRelease: (input) =>
+            Effect.gen(function* () {
+              const cwd = checkout;
+              if (!intercepted && input.stage === "reconciling" && cwd) {
+                if (replacementRequest !== undefined && replacement !== undefined) {
+                  intercepted = true;
+                  yield* fs.makeDirectory(cwd).pipe(Effect.orDie);
+                  yield* ownershipStore.queueRelease({
+                    request: replacementRequest,
+                    requestJson: replacement,
+                  });
+                } else if (scenario === "checkout recreated") {
+                  intercepted = true;
+                  const result = yield* ownershipStore.claimRelease(input);
+                  yield* fs.makeDirectory(cwd).pipe(Effect.orDie);
+                  return result;
+                }
+              }
+              return yield* ownershipStore.claimRelease(input);
+            }),
         }),
       );
       fixture.disable();
@@ -7379,7 +7567,7 @@ it.live.each([
         latestRunCompletedAt: at(-DAY_MS),
       });
       fixture.setThreads([owner]);
-      const { file } = yield* queueWorktreeRelease({
+      yield* queueWorktreeRelease({
         stateDir: fixture.config.stateDir,
         threadId: owner.id,
         runId,
@@ -7392,32 +7580,37 @@ it.live.each([
       } else {
         yield* fixture.command(fixture.repo, ["worktree", "remove", "--", fixture.worktree]);
       }
-      pending = file;
       checkout = fixture.worktree;
-      const completed = file + ".released";
-      const current = yield* decodeReleaseRequest(yield* fixture.fs.readFileString(file));
-      if (scenario === "replacement published during claim")
-        replacement = yield* encodeRequest({ ...current, runId: RunId.make("publisher-retry") });
+      const current = yield* decodeReleaseRequest(
+        (yield* ownershipStore.getWorkspace(fixture.worktree))!.requestJson!,
+      );
+      if (scenario === "replacement published during claim") {
+        replacementRequest = { ...current, runId: RunId.make("publisher-retry") };
+        replacement = yield* encodeRequest(replacementRequest);
+      }
       const olderReceipt = yield* encodeRequest({
         ...current,
         identity: "other checkout identity",
       });
-      if (scenario === "receipt exists") yield* fixture.fs.writeFileString(completed, olderReceipt);
+      if (scenario === "receipt exists") {
+        yield* ownershipStore.setReleaseStage({
+          worktreePath: fixture.worktree,
+          state: "released",
+          releaseStage: "released",
+          requestJson: olderReceipt,
+        });
+      }
       if (scenario === "branch changed") fixture.setThreads([{ ...owner, branch: "renamed" }]);
       if (scenario === "run superseded")
         fixture.setThreads([{ ...owner, latestRunId: RunId.make("later-run") }]);
       const report = yield* fixture.service.runNow;
       if (scenario === "replacement published during claim") {
         expect(report.entries[0]?.reason).toBe("Owner withdrew or replaced the release request");
-        yield* fixture.service.runNow;
-        expect(yield* fixture.fs.readFileString(file + ".reconciling")).toBe(replacement);
-        expect(yield* readWorktreeReleaseQueueHealth(fixture.config.stateDir)).toMatchObject([
-          {
-            reason:
-              "Checkout exists; re-release from its owner to replace the unverified reconciliation claim",
-          },
-        ]);
-        expect(yield* fixture.fs.exists(completed)).toBe(false);
+        expect(yield* ownershipStore.getWorkspace(fixture.worktree)).toMatchObject({
+          state: "active",
+          releaseStage: "queued",
+          requestJson: replacement,
+        });
         return;
       }
       if (scenario === "run superseded") {
@@ -7425,18 +7618,26 @@ it.live.each([
           outcome: "kept",
           reason: "Withdrew release request superseded by finished run later-run",
         });
-        expect(yield* fixture.fs.exists(file)).toBe(false);
-        expect(yield* fixture.fs.exists(completed)).toBe(false);
+        expect(yield* ownershipStore.getWorkspace(fixture.worktree)).toMatchObject({
+          state: "active",
+          releaseStage: null,
+          requestJson: null,
+        });
         return;
       }
-      if (scenario === "receipt exists")
-        expect(yield* fixture.fs.readFileString(completed)).toBe(olderReceipt);
-      else expect(yield* fixture.fs.exists(completed)).toBe(false);
+      if (scenario === "receipt exists") {
+        expect(yield* ownershipStore.getWorkspace(fixture.worktree)).toMatchObject({
+          state: "released",
+          releaseStage: "released",
+          requestJson: olderReceipt,
+        });
+        expect(yield* readWorktreeReleaseQueueHealth(fixture.config.stateDir)).toEqual([]);
+        return;
+      }
+      expect((yield* ownershipStore.getWorkspace(fixture.worktree))?.releaseStage).toBe("queued");
       const reason = {
         "branch changed": "Checkout does not have the requested sole owner",
-        "run superseded": "Requested run has unfinished work or was superseded",
         "checkout recreated": "Checkout path reappeared during removal",
-        "receipt exists": "Existing release receipt describes a different checkout",
         "deletion cleanup disabled": "Worktree cleanup on thread deletion is disabled",
       }[scenario];
       expect(yield* readWorktreeReleaseQueueHealth(fixture.config.stateDir)).toMatchObject([
@@ -7477,7 +7678,7 @@ it.live.each([
       };
       const owner = scenario === "shared checkout" ? child : root;
       fixture.setThreads([owner]);
-      const { file } = yield* queueWorktreeRelease({
+      yield* queueWorktreeRelease({
         stateDir: fixture.config.stateDir,
         threadId: owner.id,
         runId,
@@ -7503,7 +7704,9 @@ it.live.each([
       expect(pending?.reason).toContain(expected);
       if (scenario === "shared checkout")
         expect(pending?.reason).toContain("Re-release from the root thread with its family");
-      expect(yield* fixture.fs.exists(file)).toBe(true);
+      expect((yield* fixture.ownershipStore.getWorkspace(fixture.worktree))?.releaseStage).toBe(
+        "queued",
+      );
     }),
   ),
 );
@@ -7511,13 +7714,17 @@ it.live.each([
 it.live("reports pending releases before the first cleanup sweep", () =>
   runCleanupTest(
     Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const config = yield* ServerConfig.ServerConfig;
-      const queue = NodePath.join(config.stateDir, ServerConfig.WORKTREE_RELEASE_DIRECTORY);
-      yield* fs.makeDirectory(queue, { recursive: true });
-      const receipt = NodePath.join(queue, "0".repeat(64) + ".json");
-      yield* fs.writeFileString(receipt, "{}");
-      yield* fs.utimes(receipt, 1, 1);
+      const sql = yield* SqlClient.SqlClient;
+      const oldIso = DateTime.formatIso(DateTime.makeUnsafe(1_000));
+      yield* sql`
+        INSERT INTO workspaces (
+          id, canonical_path, folded_path, workspace_kind, state, release_stage,
+          request_json, queued_at, created_at, updated_at
+        ) VALUES (
+          ${"0".repeat(64)}, '/tmp/stale-worktree', '/tmp/stale-worktree', 'worktree',
+          'active', 'queued', '{}', ${oldIso}, ${oldIso}, ${oldIso}
+        )
+      `;
       const fixture = yield* cleanupFixture();
       expect(yield* fixture.service.latestReport).toMatchObject({
         queueOnly: true,
@@ -7543,17 +7750,24 @@ it.live("releases a legacy receipt when no pull request base exists", () =>
         settledOverride: "settled",
       });
       fixture.setThreads([owner]);
-      const { file } = yield* queueWorktreeRelease({
+      yield* queueWorktreeRelease({
         stateDir: fixture.config.stateDir,
         threadId: owner.id,
         runId,
         worktreePath: fixture.worktree,
         durableRef: "refs/heads/main",
       });
-      const request = yield* decodeReleaseRequest(yield* fixture.fs.readFileString(file));
+      const request = yield* decodeReleaseRequest(
+        (yield* fixture.ownershipStore.getWorkspace(fixture.worktree))!.requestJson!,
+      );
       const { branchBase, ...legacy } = request;
       void branchBase;
-      yield* fixture.fs.writeFileString(file, yield* encodeRequest(legacy));
+      yield* fixture.ownershipStore.setReleaseStage({
+        worktreePath: fixture.worktree,
+        state: "active",
+        releaseStage: "queued",
+        requestJson: yield* encodeRequest(legacy),
+      });
       expect(
         (yield* fixture.service.runNow).entries.find((entry) => entry.threadId === owner.id),
       ).toMatchObject({ outcome: "removed" });
@@ -7915,15 +8129,22 @@ describe("storage cleanup reports and local file policies", () => {
   ] as const)("reconciles a claimed release after interruption (%s)", (state) =>
     runCleanupTest(
       Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        let claimed: string | undefined;
+        const ownershipStore = yield* WorktreeOwnershipStore;
         const fixture = yield* cleanupFixture(undefined, true).pipe(
-          Effect.provideService(FileSystem.FileSystem, {
-            ...fs,
-            rename: (from, to) =>
-              state === "withdrawn before receipt rename" && from === claimed
-                ? fs.remove(from).pipe(Effect.andThen(fs.rename(from, to)))
-                : fs.rename(from, to),
+          Effect.provideService(WorktreeOwnershipStore, {
+            ...ownershipStore,
+            completeRelease: (input) =>
+              state === "withdrawn before receipt rename"
+                ? ownershipStore
+                    .setReleaseStage({
+                      worktreePath: input.worktreePath,
+                      state: "active",
+                      releaseStage: null,
+                      requestJson: null,
+                      holdReason: null,
+                    })
+                    .pipe(Effect.andThen(ownershipStore.completeRelease(input)))
+                : ownershipStore.completeRelease(input),
           }),
         );
         fixture.disable();
@@ -7937,16 +8158,19 @@ describe("storage cleanup reports and local file policies", () => {
           settledAt: at(-DAY_MS),
         });
         fixture.setThreads([owner]);
-        const { file } = yield* queueWorktreeRelease({
+        yield* queueWorktreeRelease({
           stateDir: fixture.config.stateDir,
           threadId: owner.id,
           runId,
           worktreePath: fixture.worktree,
           durableRef: "refs/heads/main",
         });
-        const contents = yield* fixture.fs.readFileString(file);
-        yield* fixture.fs.rename(file, file + ".releasing");
-        claimed = file + ".releasing";
+        const contents = (yield* ownershipStore.getWorkspace(fixture.worktree))!.requestJson!;
+        yield* ownershipStore.setReleaseStage({
+          worktreePath: fixture.worktree,
+          state: "quarantined",
+          releaseStage: "releasing",
+        });
         const parent = NodePath.dirname(fixture.worktree);
         const moved = NodePath.join(fixture.repo, "original-checkout");
         const stage = windowsRemovalStage(fixture.worktree);
@@ -7964,7 +8188,17 @@ describe("storage cleanup reports and local file policies", () => {
             yield* fixture.fs.makeDirectory(stage);
         }
         if (state === "withdrawn before receipt read")
-          fixture.setBeforeRemoval(fs.remove(claimed, { force: true }).pipe(Effect.orDie));
+          fixture.setBeforeRemoval(
+            ownershipStore
+              .setReleaseStage({
+                worktreePath: fixture.worktree,
+                state: "active",
+                releaseStage: null,
+                requestJson: null,
+                holdReason: null,
+              })
+              .pipe(Effect.asVoid, Effect.orDie),
+          );
 
         const emptySibling = state === "empty sibling owned outside cleanup";
         const report = yield* emptySibling
@@ -7972,8 +8206,11 @@ describe("storage cleanup reports and local file policies", () => {
           : fixture.service.runNow;
         if (state === "removed by Git" || state === "missing parent" || emptySibling) {
           if (emptySibling) expect(yield* fixture.fs.readDirectory(stage)).toEqual([]);
-          expect(yield* fixture.fs.readFileString(file + ".released")).toBe(contents);
-          expect(yield* fixture.fs.exists(file + ".releasing")).toBe(false);
+          expect(yield* ownershipStore.getWorkspace(fixture.worktree)).toMatchObject({
+            state: "released",
+            releaseStage: "released",
+            requestJson: contents,
+          });
           expect(report.entries).toEqual([]);
           expect(report.counts).toEqual({ removed: 0, kept: 0, failed: 0 });
           return;
@@ -7982,8 +8219,10 @@ describe("storage cleanup reports and local file policies", () => {
           state === "withdrawn before receipt read" ||
           state === "withdrawn before receipt rename"
         ) {
-          expect(yield* fixture.fs.exists(file + ".releasing")).toBe(false);
-          expect(yield* fixture.fs.exists(file + ".released")).toBe(false);
+          expect(yield* ownershipStore.getWorkspace(fixture.worktree)).toMatchObject({
+            state: "active",
+            releaseStage: null,
+          });
           expect(report.entries).toMatchObject([
             {
               outcome: "kept",
@@ -7992,8 +8231,11 @@ describe("storage cleanup reports and local file policies", () => {
           ]);
           return;
         }
-        expect(yield* fixture.fs.readFileString(file + ".releasing")).toBe(contents);
-        expect(yield* fixture.fs.exists(file + ".released")).toBe(false);
+        expect(yield* ownershipStore.getWorkspace(fixture.worktree)).toMatchObject({
+          state: "quarantined",
+          releaseStage: "releasing",
+          requestJson: contents,
+        });
         if (state === "replaced parent")
           expect(yield* fixture.fs.readFileString(parent)).toBe("replacement");
         if (state === "branch moved") {
@@ -9544,7 +9786,7 @@ it.live.each(["backup deleted", "legacy plan missing saved", "backup intact"] as
           "irreplaceable user data",
         );
         yield* fs.writeFileString(NodePath.join(fixture.worktree, "..env"), "SECRET=1");
-        const { file, savedFiles } = yield* queueWorktreeRelease({
+        const { savedFiles } = yield* queueWorktreeRelease({
           stateDir: fixture.config.stateDir,
           threadId: owner.id,
           runId,
@@ -9552,10 +9794,15 @@ it.live.each(["backup deleted", "legacy plan missing saved", "backup intact"] as
           durableRef: "refs/heads/main",
         });
         expect(savedFiles).toBeDefined();
-        const contents = yield* fs.readFileString(file);
+        const contents = (yield* fixture.ownershipStore.getWorkspace(fixture.worktree))!
+          .requestJson!;
         const request = yield* decodeReleaseRequest(contents);
         expect(request.savedSetupExtras).toBe(true);
-        yield* fs.rename(file, file + ".releasing");
+        yield* fixture.ownershipStore.setReleaseStage({
+          worktreePath: fixture.worktree,
+          state: "quarantined",
+          releaseStage: "releasing",
+        });
         const stage = windowsRemovalStage(fixture.worktree);
         const driver = yield* GitVcsDriver.GitVcsDriver;
         const operation = "test.savedSetupInterrupted";
@@ -9593,7 +9840,10 @@ it.live.each(["backup deleted", "legacy plan missing saved", "backup intact"] as
         if (mode === "backup intact") {
           expect(report.entries).toEqual([]);
           expect(yield* fs.exists(stage)).toBe(false);
-          expect(yield* fs.exists(file + ".released")).toBe(true);
+          expect(yield* fixture.ownershipStore.getWorkspace(fixture.worktree)).toMatchObject({
+            state: "released",
+            releaseStage: "released",
+          });
           expect(yield* fs.readFileString(NodePath.join(savedFiles!, "private.txt"))).toBe(
             "irreplaceable user data",
           );
@@ -9602,8 +9852,10 @@ it.live.each(["backup deleted", "legacy plan missing saved", "backup intact"] as
           expect(yield* fs.readFileString(NodePath.join(stage, "private.txt"))).toBe(
             "irreplaceable user data",
           );
-          expect(yield* fs.exists(file + ".releasing")).toBe(true);
-          expect(yield* fs.exists(file + ".released")).toBe(false);
+          expect(yield* fixture.ownershipStore.getWorkspace(fixture.worktree)).toMatchObject({
+            state: "quarantined",
+            releaseStage: "releasing",
+          });
           expect(report.entries[0]?.outcome).toBe("failed");
         }
       }).pipe(Effect.provideService(HostProcess.Platform, "win32")),
@@ -9628,7 +9880,7 @@ it.live("releases a second checkout past an unidentified empty legacy Windows st
       fixture.setThreads([owner]);
       const legacyStage = windowsRemovalStage(fixture.worktree);
       yield* fs.makeDirectory(legacyStage);
-      const { file } = yield* queueWorktreeRelease({
+      yield* queueWorktreeRelease({
         stateDir: fixture.config.stateDir,
         threadId: owner.id,
         runId,
@@ -9638,7 +9890,10 @@ it.live("releases a second checkout past an unidentified empty legacy Windows st
       const report = yield* fixture.service.runNow;
       expect(report.counts.removed).toBe(1);
       expect(yield* fs.exists(fixture.worktree)).toBe(false);
-      expect(yield* fs.exists(file + ".released")).toBe(true);
+      expect(yield* fixture.ownershipStore.getWorkspace(fixture.worktree)).toMatchObject({
+        state: "released",
+        releaseStage: "released",
+      });
       // The unidentified empty legacy stage directory must remain untouched.
       expect(yield* fs.readDirectory(legacyStage)).toEqual([]);
     }).pipe(Effect.provideService(HostProcess.Platform, "win32")),
@@ -9700,16 +9955,21 @@ it.live.each(["terminal", "command", "process start"] as const)(
             links: [],
           }),
         );
-        const { file } = yield* queueWorktreeRelease({
+        yield* queueWorktreeRelease({
           stateDir: fixture.config.stateDir,
           threadId: owner.id,
           runId,
           worktreePath: fixture.worktree,
           durableRef: "refs/heads/main",
         });
-        const contents = yield* fs.readFileString(file);
+        const contents = (yield* fixture.ownershipStore.getWorkspace(fixture.worktree))!
+          .requestJson!;
         const request = yield* decodeReleaseRequest(contents);
-        yield* fs.rename(file, file + ".releasing");
+        yield* fixture.ownershipStore.setReleaseStage({
+          worktreePath: fixture.worktree,
+          state: "quarantined",
+          releaseStage: "releasing",
+        });
         const stage = windowsRemovalStage(fixture.worktree);
         const driver = yield* GitVcsDriver.GitVcsDriver;
         const operation = "test.stagedAdmission";
@@ -9781,8 +10041,10 @@ it.live.each(["terminal", "command", "process start"] as const)(
               : "A workspace process is starting",
         );
         expect(yield* fs.exists(NodePath.join(stage, "node_modules", "installed.js"))).toBe(true);
-        expect(yield* fs.exists(file + ".releasing")).toBe(true);
-        expect(yield* fs.exists(file + ".released")).toBe(false);
+        expect(yield* fixture.ownershipStore.getWorkspace(fixture.worktree)).toMatchObject({
+          state: "quarantined",
+          releaseStage: "releasing",
+        });
 
         // Once the active blocker clears, the next cleanup pass finishes removing the stage.
         if (openedTerminal) {
@@ -9793,10 +10055,65 @@ it.live.each(["terminal", "command", "process start"] as const)(
         const cleared = yield* runCleanup;
         expect(cleared.entries).toEqual([]);
         expect(yield* fs.exists(stage)).toBe(false);
-        expect(yield* fs.exists(file + ".released")).toBe(true);
+        expect(yield* fixture.ownershipStore.getWorkspace(fixture.worktree)).toMatchObject({
+          state: "released",
+          releaseStage: "released",
+        });
       }).pipe(
         Effect.provideService(HostProcess.Platform, "win32"),
-        Effect.provide(SqlitePersistence.layerMemory),
+        Effect.provide(sqliteWithOwnershipLayer),
       ),
     ),
+);
+
+it.live("fails closed without deleting a quarantined worktree when listPendingReleases fails", () =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const baseStore = yield* WorktreeOwnershipStore;
+      let failPendingRead = false;
+      const failingStore = {
+        ...baseStore,
+        listPendingReleases: () =>
+          failPendingRead
+            ? Effect.fail(
+                new WorktreeOwnershipError({
+                  operation: "listPendingReleases",
+                  detail: "simulated SQLite read failure",
+                }),
+              )
+            : baseStore.listPendingReleases(),
+      };
+      const fixture = yield* cleanupFixture({
+        ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+        worktreeAfterDays: 0,
+      }).pipe(Effect.provideService(WorktreeOwnershipStore, failingStore));
+
+      yield* queueWorktreeRelease({
+        stateDir: fixture.config.stateDir,
+        threadId: "thread-1",
+        runId: "run-quarantined",
+        worktreePath: fixture.worktree,
+        durableRef: "refs/heads/main",
+      }).pipe(Effect.provideService(WorktreeOwnershipStore, failingStore));
+      yield* failingStore.setReleaseStage({
+        worktreePath: fixture.worktree,
+        state: "quarantined",
+        releaseStage: "releasing",
+        holdReason: "Interrupted removal requires recovery",
+      });
+
+      failPendingRead = true;
+      const report = yield* fixture.service.runNow;
+      expect(report.counts.removed).toBe(0);
+      expect(report.counts.failed).toBe(1);
+      expect(report.entries[0]?.outcome).toBe("failed");
+      expect(report.entries[0]?.reason).toContain("simulated SQLite read failure");
+      expect(yield* fs.exists(fixture.worktree)).toBe(true);
+      expect(yield* baseStore.getWorkspace(fixture.worktree)).toMatchObject({
+        state: "quarantined",
+        releaseStage: "releasing",
+      });
+    }).pipe(Effect.provide(sqliteWithOwnershipLayer)),
+  ),
 );

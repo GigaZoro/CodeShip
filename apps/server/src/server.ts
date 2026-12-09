@@ -551,7 +551,9 @@ export const layerPlatformServices = DocumentText.layer.pipe(
   Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, layerSpawner)),
 );
 
-const layerPersistence = Layer.empty.pipe(Layer.provideMerge(SqlitePersistence.layerConfig));
+const layerPersistence = WorktreeOwnershipStore.layer.pipe(
+  Layer.provideMerge(SqlitePersistence.layerConfig),
+);
 
 const layerSessionHost = SessionHostService.layer.pipe(
   Layer.provide(layerPersistence),
@@ -904,7 +906,6 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
   HeldHooksWaker.layer,
   layerThreadSettlementWorker,
   layerIdleCompactionWorker,
-  WorktreeOwnershipStore.layer,
   StorageCleanup.layer.pipe(Layer.provide(ProjectionStoreV2.layer)),
   AgentConversationSync.layer,
   DatabaseStorage.layer.pipe(

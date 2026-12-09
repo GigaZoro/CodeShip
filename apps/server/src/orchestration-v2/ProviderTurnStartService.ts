@@ -84,14 +84,16 @@ import {
   releasedWorktree,
   releaseReceiptPath,
   rememberWorktreeBackup,
-  restoringWorktreeFile,
 } from "../workspace/worktreeRelease.ts";
 import {
-  readReleaseFile,
-  reconcileReleaseSuffix,
+  WorktreeOwnershipStore,
   WorktreeReleaseReceiptError,
+  getWorkspaceInDatabase,
   releaseDigest,
-} from "../workspace/worktreeReleaseReceipt.ts";
+  setReleaseStageInDatabase,
+  type ReleaseStage,
+  type WorkspaceState,
+} from "../workspace/WorktreeOwnershipStore.ts";
 import { makeIsManagedWorktreePath } from "../worktreesDirectory.ts";
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
@@ -131,7 +133,6 @@ import {
 import { isProviderCommand, outputInstructions } from "./runOutput.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
-import { randomUuidV4 } from "@t3tools/provider-core/server/randomUuid";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2ManualContinuation";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
@@ -707,6 +708,22 @@ export const layer: Layer.Layer<
     const projects = yield* ProjectService.ProjectService;
     const setupScripts = yield* ProjectSetupScriptRunner.ProjectSetupScriptRunner;
     const config = yield* ServerConfig.ServerConfig;
+    const ownershipStore = yield* Effect.serviceOption(WorktreeOwnershipStore);
+    const getWorkspaceRow = (canonical: string) =>
+      Option.isSome(ownershipStore)
+        ? ownershipStore.value.getWorkspace(canonical)
+        : getWorkspaceInDatabase(config.dbPath, canonical);
+    const updateReleaseStage = (input: {
+      readonly worktreePath: string;
+      readonly state: WorkspaceState;
+      readonly releaseStage: ReleaseStage | null;
+      readonly requestJson?: string | null | undefined;
+      readonly holdReason?: string | null | undefined;
+      readonly expectedRequestJson?: string | undefined;
+    }) =>
+      Option.isSome(ownershipStore)
+        ? ownershipStore.value.setReleaseStage(input)
+        : setReleaseStageInDatabase(config.dbPath, input);
     const isManagedWorktreePath = yield* makeIsManagedWorktreePath;
     const taskFolders = yield* TaskFolders.TaskFolders;
     const setupTracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
@@ -946,13 +963,14 @@ export const layer: Layer.Layer<
         readonly projectId: string;
         readonly cwd: string;
         readonly worktreePath: string;
+        readonly canonical: string;
         readonly branch: string;
-        readonly receipt: string;
         readonly contents: string;
       }) {
-        const { threadId, worktreePath, receipt, contents } = input;
-        const retrySetup = `Checkout ${worktreePath}, branch ${input.branch}. Recovery receipt: ${receipt}. Fix the setup action or turn off its worktree trigger in Settings → Projects → Actions, then send a follow-up. Keep the receipt for recovery.`;
-        const currentReceipt = readReleaseFile(receipt).pipe(
+        const { threadId, worktreePath, canonical, contents } = input;
+        const retrySetup = `Checkout ${worktreePath}, branch ${input.branch}. Fix the setup action or turn off its worktree trigger in Settings → Projects → Actions, then send a follow-up.`;
+        const currentSetupMatches = getWorkspaceRow(canonical).pipe(
+          Effect.map((row) => row?.releaseStage === "setup" && row.requestJson === contents),
           Effect.mapError((cause) => new RecoveredWorktreeSetupError({ detail: cause.message })),
         );
         const ready = yield* withWorkspaceLease(
@@ -961,7 +979,7 @@ export const layer: Layer.Layer<
             const active = activeSetups.get(contents);
             if (active) return active;
             // Another family member may have finished setup while this turn released its startup lease.
-            if ((yield* currentReceipt)?.contents !== contents) return;
+            if (!(yield* currentSetupMatches)) return;
             const ready = yield* Deferred.make<void, RecoveredWorktreeSetupError>();
             activeSetups.set(contents, ready);
             let cancelSetup = Effect.void;
@@ -1008,8 +1026,16 @@ export const layer: Layer.Layer<
                 worktreePath,
                 Effect.gen(function* () {
                   yield* setupTracker.markUncancellable(threadId);
-                  if ((yield* currentReceipt)?.contents === contents)
-                    yield* fileSystem.remove(receipt);
+                  if (yield* currentSetupMatches) {
+                    yield* updateReleaseStage({
+                      worktreePath: canonical,
+                      state: "active",
+                      releaseStage: null,
+                      requestJson: null,
+                      holdReason: null,
+                      expectedRequestJson: contents,
+                    });
+                  }
                   if (!script?.async) yield* setupTracker.stageStatus(threadId, "agent", "done");
                   yield* setupTracker.finish(threadId, "done");
                   yield* Deferred.succeed(ready, undefined);
@@ -1082,8 +1108,6 @@ export const layer: Layer.Layer<
           .getById(input.thread.projectId)
           .pipe(Effect.map(Option.getOrUndefined));
         let released = yield* releasedWorktree(
-          fileSystem,
-          directory,
           canonical,
           input.thread,
           projectionStore.getThreadShell,
@@ -1114,13 +1138,13 @@ export const layer: Layer.Layer<
                 ),
               );
           }),
+          config.dbPath,
         );
         const worktreePath = released?.request.family ? canonical : input.worktreePath;
-        const restoring = restoringWorktreeFile(directory, canonical);
         if (exists && !released) return;
         if (input.readOnly) return yield* new ReadOnlyWorktreeRecoveryError();
         // Recover a verified setup plan or finish a stage Git has already unregistered.
-        if (!exists && released?.receipt.endsWith(".releasing") && (yield* HostProcess.isWindows)) {
+        if (!exists && released?.stage === "releasing" && (yield* HostProcess.isWindows)) {
           const stages: string[] = [];
           for (const candidate of windowsRemovalStages(canonical, released.request.identity)) {
             if (yield* fileSystem.exists(candidate)) stages.push(candidate);
@@ -1154,8 +1178,12 @@ export const layer: Layer.Layer<
                   const admissionHold = yield* begin;
                   if (admissionHold !== null) return yield* blocked;
                 }
-                const currentBefore = yield* readReleaseFile(releasing.receipt, canonical);
-                if (currentBefore?.contents !== releasing.contents) return yield* blocked;
+                const currentBefore = yield* getWorkspaceRow(canonical);
+                if (
+                  currentBefore?.releaseStage !== "releasing" ||
+                  currentBefore.requestJson !== releasing.contents
+                )
+                  return yield* blocked;
                 return yield* gitWorkflow
                   .finishStagedWindowsRemoval(
                     project.workspaceRoot,
@@ -1166,11 +1194,15 @@ export const layer: Layer.Layer<
               }),
             );
             if (!finished) return yield* blocked;
-            const current = yield* readReleaseFile(released.receipt, canonical);
-            if (current?.contents !== released.contents) return yield* blocked;
-            const completed = released.receipt.replace(/\.releasing$/, ".released");
-            yield* fileSystem.rename(released.receipt, completed);
-            released = { ...released, receipt: completed };
+            const promoted = yield* updateReleaseStage({
+              worktreePath: canonical,
+              state: "released",
+              releaseStage: "released",
+              holdReason: null,
+              expectedRequestJson: released.contents,
+            });
+            if (!promoted) return yield* blocked;
+            released = { ...released, stage: "released" };
           }
         }
         if (
@@ -1181,7 +1213,7 @@ export const layer: Layer.Layer<
           return yield* new WorktreeRecreateBlockedError({ worktreePath, reason: "occupied" });
         if (
           exists &&
-          released?.receipt.endsWith(".released") &&
+          released?.stage === "released" &&
           (yield* fileSystem.readDirectory(worktreePath)).length
         )
           return yield* new WorktreeRecreateBlockedError({ worktreePath, reason: "occupied" });
@@ -1215,36 +1247,38 @@ export const layer: Layer.Layer<
           return { plainRecreated: { project, worktreePath } } as const;
         }
         const retryHook = input.followUpAt === undefined ? {} : { followUpAt: input.followUpAt };
-        const prepareSetup = Effect.fnUntraced(function* (
-          current: NonNullable<typeof released>,
-          receipt: string,
-        ) {
-          if (receipt !== current.setupReceipt) {
-            const previous = yield* readReleaseFile(current.setupReceipt, canonical);
-            if (previous) yield* rememberWorktreeBackup(fileSystem, directory, previous.request);
-            yield* fileSystem.rename(receipt, current.setupReceipt);
+        const prepareSetup = Effect.fnUntraced(function* (current: NonNullable<typeof released>) {
+          if (current.stage !== "setup") {
+            yield* updateReleaseStage({
+              worktreePath: canonical,
+              state: "active",
+              releaseStage: "setup",
+              requestJson: current.contents,
+              holdReason: null,
+              expectedRequestJson: current.contents,
+            });
           }
-          yield* rememberWorktreeBackup(fileSystem, directory, current.request);
+          yield* rememberWorktreeBackup(current.request, config.dbPath);
           return {
             threadId: input.thread.id,
             projectId: input.thread.projectId,
             cwd,
             worktreePath,
+            canonical,
             branch,
-            receipt: current.setupReceipt,
             contents: current.contents,
           };
         });
-        if (exists && released && released.receipt === released.setupReceipt) {
+        if (exists && released?.stage === "setup") {
           const current = yield* gitWorkflow.currentBranch(canonical);
           if (current !== branch)
             return yield* new RecoveredWorktreeSetupError({
-              detail: `Recovered checkout ${worktreePath} requires branch ${branch}, and currently has ${current ?? "detached HEAD"}. Preserve your changes and return to ${branch}, then send a follow-up. Keep the setup receipt at ${released.receipt}.`,
+              detail: `Recovered checkout ${worktreePath} requires branch ${branch}, and currently has ${current ?? "detached HEAD"}. Preserve your changes and return to ${branch}, then send a follow-up.`,
             });
           yield* gitWorkflow.recoverInterruptedWorktree(canonical, cwd, branch, { setup: true });
-          return yield* prepareSetup(released, released.receipt);
+          return yield* prepareSetup(released);
         }
-        if (exists && released?.receipt.endsWith(".releasing")) {
+        if (exists && released?.stage === "releasing") {
           // Removal and turn start share this lease. An intact original may accept the new turn.
           yield* gitWorkflow
             .recoverInterruptedWorktree(canonical, cwd, branch, {
@@ -1256,14 +1290,16 @@ export const layer: Layer.Layer<
               ),
             );
           if (released.request.savedFiles) {
-            // Older claims can be the only record associating this backup with its thread.
-            yield* rememberWorktreeBackup(fileSystem, directory, released.request);
-            const withdrawalId = yield* randomUuidV4;
-            yield* fileSystem.rename(
-              released.receipt,
-              `${released.receipt}.${withdrawalId}.withdrawn`,
-            );
-          } else yield* fileSystem.remove(released.receipt);
+            yield* rememberWorktreeBackup(released.request, config.dbPath);
+          }
+          yield* updateReleaseStage({
+            worktreePath: canonical,
+            state: "active",
+            releaseStage: null,
+            requestJson: null,
+            holdReason: null,
+            expectedRequestJson: released.contents,
+          });
           return;
         }
         yield* Effect.logWarning("provider turn start recovering worktree", {
@@ -1271,10 +1307,10 @@ export const layer: Layer.Layer<
           worktreePath,
           branch,
         });
-        if (exists && released?.receipt === restoring) {
+        if (exists && released?.stage === "restoring") {
           if (yield* fileSystem.exists(path.join(worktreePath, ".git"))) {
             yield* gitWorkflow.recoverInterruptedWorktree(worktreePath, cwd, branch, retryHook);
-            return yield* prepareSetup(released, restoring);
+            return yield* prepareSetup(released);
           }
           if ((yield* fileSystem.readDirectory(worktreePath)).length)
             return yield* new WorktreeRecreateBlockedError({ worktreePath, reason: "occupied" });
@@ -1287,25 +1323,21 @@ export const layer: Layer.Layer<
         if (released) {
           const base = yield* resolveRecreateBase(cwd, yield* primaryRemoteName);
           if (!base) return yield* new WorktreeRecreateNoBaseError({ worktreePath, branch });
-          if (released.receipt.endsWith(".released")) {
-            const claim = released.receipt.replace(/\.released$/, reconcileReleaseSuffix);
-            const contents = released.contents;
-            yield* readReleaseFile(claim, canonical).pipe(
-              Effect.flatMap((pending) =>
-                pending?.contents === contents ? fileSystem.remove(claim) : Effect.void,
-              ),
-              Effect.ignore({ log: true }),
-            );
-          }
-          // The family stage verifies Git registration and files before its setup receipt is published.
+          // The family stage verifies Git registration and files before its setup stage is published.
           // A singleton may already owe setup if Git added its checkout just before interruption.
           if (released.request.family) {
-            if (released.receipt !== restoring)
-              yield* fileSystem.rename(released.receipt, restoring);
+            if (released.stage !== "restoring") {
+              yield* updateReleaseStage({
+                worktreePath: canonical,
+                state: "released",
+                releaseStage: "restoring",
+                expectedRequestJson: released.contents,
+              });
+            }
           }
           const singletonSetup = released.request.family
             ? undefined
-            : yield* prepareSetup(released, released.receipt);
+            : yield* prepareSetup(released);
           const restoreOptions = {
             releasedBranch: {
               previousHead: released.request.head,
@@ -1341,7 +1373,7 @@ export const layer: Layer.Layer<
           }
           if (released.request.family) {
             yield* gitWorkflow.recoverInterruptedWorktree(worktreePath, cwd, branch, retryHook);
-            return yield* prepareSetup(released, restoring);
+            return yield* prepareSetup(released);
           }
           return singletonSetup;
         }

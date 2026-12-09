@@ -23,7 +23,7 @@ import {
 } from "../../../../scripts/lib/worktree-setup-proof.ts";
 
 import { existingWorkspacePath } from "../workspace/workspaceLease.ts";
-import type { ReleaseRequest } from "../workspace/worktreeReleaseReceipt.ts";
+import type { ReleaseRequest } from "../workspace/WorktreeOwnershipStore.ts";
 import type * as GitVcsDriver from "./GitVcsDriver.ts";
 import { removeEmptyDirectory } from "./removeEmptyDirectory.ts";
 

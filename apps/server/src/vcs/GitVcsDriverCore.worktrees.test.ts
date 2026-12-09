@@ -4,6 +4,7 @@ import { GitCommandError } from "@t3tools/contracts/git";
 import * as NodeFS from "node:fs";
 import * as NodeNet from "node:net";
 import * as NodePath from "node:path";
+import * as NodeSqlite from "node:sqlite";
 import * as NodeURL from "node:url";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { linkDirectory } from "@t3tools/shared/testing/symlinks";
@@ -35,6 +36,11 @@ import {
   queueWorktreeRelease,
   recoverInterruptedWorktree,
 } from "../workspace/worktreeRelease.ts";
+import {
+  getWorkspaceInDatabase,
+  setReleaseStageInDatabase,
+} from "../workspace/WorktreeOwnershipStore.ts";
+import { WORKTREE_OWNERSHIP_SCHEMA_SQL } from "../persistence/CodeShipMigrations/078_WorktreeOwnership.ts";
 import * as ServerConfig from "../config.ts";
 import { existingWorkspacePath } from "../workspace/workspaceLease.ts";
 import {
@@ -1323,7 +1329,16 @@ it.layer(layerTest)("Git worktree creation", (it) => {
       Effect.gen(function* () {
         const path = yield* Path.Path;
         const fs = yield* FileSystem.FileSystem;
-        const { stateDir } = yield* ServerConfig.ServerConfig;
+        const { stateDir, dbPath } = yield* ServerConfig.ServerConfig;
+        yield* fs.makeDirectory(stateDir, { recursive: true });
+        yield* Effect.acquireUseRelease(
+          Effect.sync(() => new NodeSqlite.DatabaseSync(dbPath)),
+          (db) =>
+            Effect.sync(() => {
+              for (const stmt of WORKTREE_OWNERSHIP_SCHEMA_SQL) db.exec(stmt);
+            }),
+          (db) => Effect.sync(() => db.close()),
+        );
         const driver = yield* GitVcsDriver.GitVcsDriver;
         const cwd = yield* existingWorkspacePath(yield* makeTmpDir());
         const { initialBranch } = yield* initRepoWithCommit(cwd);
@@ -1343,7 +1358,8 @@ it.layer(layerTest)("Git worktree creation", (it) => {
           worktreePath: original,
           durableRef: "refs/heads/" + initialBranch,
         });
-        const request = yield* decodeReleaseRequest(yield* fs.readFileString(file));
+        const initialRow = yield* getWorkspaceInDatabase(dbPath, original);
+        const request = yield* decodeReleaseRequest(initialRow!.requestJson!);
         const family = ({ threadId: owner, runId }: typeof request) =>
           [owner, owner + "-child"].map((threadId) => ({
             threadId,
@@ -1356,8 +1372,12 @@ it.layer(layerTest)("Git worktree creation", (it) => {
             },
           }));
         const contents = JSON.stringify({ ...request, family: family(request) });
-        yield* fs.writeFileString(file, contents);
-        yield* fs.rename(file, file + ".released");
+        yield* setReleaseStageInDatabase(dbPath, {
+          worktreePath: original,
+          state: "released",
+          releaseStage: "released",
+          requestJson: contents,
+        });
         yield* git(cwd, ["worktree", "remove", original]);
         yield* git(cwd, ["branch", "-d", branch]);
         yield* fs.remove(path.dirname(original), { recursive: true });
@@ -1367,7 +1387,7 @@ it.layer(layerTest)("Git worktree creation", (it) => {
         assert.notEqual(yield* existingWorkspacePath(replacement), original);
         assert.isFalse(yield* fs.exists(original));
         assert.equal(yield* git(replacement, ["symbolic-ref", "--short", "HEAD"]), branch);
-        assert.equal(yield* fs.readFileString(file + ".released"), contents);
+        assert.equal((yield* getWorkspaceInDatabase(dbPath, original))?.requestJson, contents);
         assert.isAtMost(path.basename(replacement).length, 40);
         const next = yield* queueWorktreeRelease({
           stateDir,
@@ -1378,9 +1398,14 @@ it.layer(layerTest)("Git worktree creation", (it) => {
         });
         assert.notEqual(next.file, file);
         yield* git(cwd, ["worktree", "remove", replacement]);
-        const queued = yield* decodeReleaseRequest(yield* fs.readFileString(next.file));
-        yield* fs.writeFileString(next.file, JSON.stringify({ ...queued, family: family(queued) }));
-        yield* fs.rename(next.file, next.file + ".setup");
+        const nextRow = yield* getWorkspaceInDatabase(dbPath, replacement);
+        const queued = yield* decodeReleaseRequest(nextRow!.requestJson!);
+        yield* setReleaseStageInDatabase(dbPath, {
+          worktreePath: replacement,
+          state: "active",
+          releaseStage: "setup",
+          requestJson: JSON.stringify({ ...queued, family: family(queued) }),
+        });
         const subsequent = (yield* driver.createWorktree(
           { cwd, refName: branch, path: null },
           { worktreesDirectory: alias },
@@ -1406,7 +1431,16 @@ it.layer(layerTest)("Git worktree creation", (it) => {
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
-        const { stateDir } = yield* ServerConfig.ServerConfig;
+        const { stateDir, dbPath } = yield* ServerConfig.ServerConfig;
+        yield* fs.makeDirectory(stateDir, { recursive: true });
+        yield* Effect.acquireUseRelease(
+          Effect.sync(() => new NodeSqlite.DatabaseSync(dbPath)),
+          (db) =>
+            Effect.sync(() => {
+              for (const stmt of WORKTREE_OWNERSHIP_SCHEMA_SQL) db.exec(stmt);
+            }),
+          (db) => Effect.sync(() => db.close()),
+        );
         const driver = yield* GitVcsDriver.GitVcsDriver;
         const cwd = yield* existingWorkspacePath(yield* makeTmpDir());
         const { initialBranch } = yield* initRepoWithCommit(cwd);
@@ -1419,22 +1453,26 @@ it.layer(layerTest)("Git worktree creation", (it) => {
             { worktreesDirectory },
           );
         const original = (yield* create("feature/restore")).worktree.path;
-        const { file } = yield* queueWorktreeRelease({
+        yield* queueWorktreeRelease({
           stateDir,
           threadId: "original-owner",
           runId: "finished",
           worktreePath: original,
           durableRef: "refs/heads/" + initialBranch,
         });
-        const contents = yield* fs.readFileString(file);
+        const contents = (yield* getWorkspaceInDatabase(dbPath, original))!.requestJson!;
         yield* git(cwd, ["worktree", "remove", original]);
-        yield* fs.rename(file, file + ".released");
+        yield* setReleaseStageInDatabase(dbPath, {
+          worktreePath: original,
+          state: "released",
+          releaseStage: "released",
+        });
 
         const replacement = (yield* create("feature-restore")).worktree.path;
 
         assert.notEqual(replacement, original);
         assert.isFalse(yield* fs.exists(original));
-        assert.equal(yield* fs.readFileString(file + ".released"), contents);
+        assert.equal((yield* getWorkspaceInDatabase(dbPath, original))?.requestJson, contents);
       }),
   );
 

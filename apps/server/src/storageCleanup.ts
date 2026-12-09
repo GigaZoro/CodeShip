@@ -22,8 +22,8 @@ import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import { resolveWorktreeCleanup } from "@t3tools/shared/projectSettings";
 import { resolveWorktreeT3Home } from "@t3tools/shared/devHome";
 import { compactLegacyId } from "@t3tools/provider-core/server/compactId";
-import { randomUuidV4 } from "@t3tools/provider-core/server/randomUuid";
 import { makeDrainableWorker } from "@t3tools/shared/DrainableWorker";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Layer from "effect/Layer";
@@ -82,38 +82,31 @@ import { gitOutputLine } from "@t3tools/shared/git";
 import {
   checkoutActivityFloor,
   decodeReleaseRequest,
-  encodeReleaseQueueStatus,
   hasNonDirectoryParent,
   finishInterruptedRemoval,
   missingReleaseRegistrationHold,
   finishWindowsSetupRemoval,
   restoreStagedWindowsCheckout,
   observedCheckoutPath,
-  pendingWorktreeReleaseNames,
   readWorktreeReleaseQueueHealth,
-  rememberWorktreeBackup,
-  releaseQueueStatusName,
   summarizeWorktreeReleaseQueue,
   worktreeReleaseName,
-  lstatReleaseEntry,
   worktreeOwner,
   releasePath,
   releaseReceiptPath,
   releaseHold,
   trackedPosixMetadataHold,
-  type ReleaseQueueHold,
   type ReleaseRequest,
 } from "./workspace/worktreeRelease.ts";
 import * as TaskFolders from "./workspace/TaskFolders.ts";
 import {
+  WorktreeOwnershipStore,
   directoryEntryExists,
-  pendingReleaseKey,
-  readReleaseFile,
-  reconcileReleaseSuffix,
+  makeWorktreeOwnershipStore,
   releaseDigest,
-  releaseStages,
-  withdrawReleaseSuffix,
-} from "./workspace/worktreeReleaseReceipt.ts";
+  type ReleaseStage,
+  type WorkspaceState,
+} from "./workspace/WorktreeOwnershipStore.ts";
 import {
   existingWorkspacePath,
   isWorkspaceLeasePathError,
@@ -1544,70 +1537,30 @@ const make = Effect.gen(function* () {
       });
   });
 
-  const releaseDirectory = path.join(config.stateDir, ServerConfig.WORKTREE_RELEASE_DIRECTORY);
+  const maybeOwnershipStore = yield* Effect.serviceOption(WorktreeOwnershipStore);
+  const ownershipStore = Option.isSome(maybeOwnershipStore)
+    ? maybeOwnershipStore.value
+    : yield* makeWorktreeOwnershipStore();
   const withdrawn = "owner withdrew or replaced the release request";
-  const allowMissingRequest = <A>(effect: Effect.Effect<A, PlatformError>) =>
-    effect.pipe(
-      Effect.catchIf(
-        (error) => error.reason._tag === "NotFound",
-        () => Effect.succeed(null),
-      ),
+  type PendingReleaseRecord = {
+    readonly key: string;
+    readonly canonicalPath: string;
+    readonly stage: ReleaseStage;
+    readonly state: WorkspaceState;
+    readonly contents: string;
+    readonly request: ReleaseRequest;
+  };
+  const releaseStillMatches = (release: PendingReleaseRecord) =>
+    ownershipStore.getWorkspace(release.canonicalPath).pipe(
+      Effect.map((row) => row?.requestJson === release.contents),
+      Effect.orElseSucceed(() => false),
     );
-  const pendingRequestFiles = pendingWorktreeReleaseNames(releaseDirectory);
-  const releaseBase = (file: string) =>
-    path.join(releaseDirectory, pendingReleaseKey(path.basename(file)));
-  const releaseFamilyOwners = (family: ReleaseRequest["family"]) =>
-    family
-      ?.map(({ threadId, projectId, lineage }) => ({ threadId, projectId, lineage }))
-      .sort((a, b) => a.threadId.localeCompare(b.threadId));
-  const sameRemovedCheckout = (completed: ReleaseRequest, retry: ReleaseRequest) =>
-    completed.worktreePath === retry.worktreePath &&
-    completed.threadId === retry.threadId &&
-    completed.branch === retry.branch &&
-    completed.head === retry.head &&
-    completed.identity === retry.identity &&
-    (completed.directoryIdentity === undefined ||
-      retry.directoryIdentity === undefined ||
-      completed.directoryIdentity === retry.directoryIdentity) &&
-    Equal.equals(releaseFamilyOwners(completed.family), releaseFamilyOwners(retry.family));
-  const archiveRelease = Effect.fnUntraced(function* (file: string, request: ReleaseRequest) {
-    yield* rememberWorktreeBackup(fs, releaseDirectory, request);
-    const id = yield* randomUuidV4;
-    const retired = releaseBase(file) + `.releasing.${id}.withdrawn`;
-    return (yield* allowMissingRequest(fs.rename(file, retired))) === null ? withdrawn : null;
-  });
-  const isIncompletePendingCopy = (pending: string, claim: string) =>
-    pending.length < claim.trimEnd().length && claim.startsWith(pending);
-  const newerPublicationHold = Effect.fnUntraced(function* (claim: string, contents: string) {
-    // Check once the receipt is in its promoted name, including when resuming that name.
-    // The bare name is another publication even when its receipt repeats the same bytes.
-    const pending = yield* allowMissingRequest(fs.readFileString(releaseBase(claim)));
-    if (pending !== null && !isIncompletePendingCopy(pending, contents))
-      return "a newer queued receipt takes precedence";
-    return null;
-  });
-  const withdrawRelease = Effect.fnUntraced(function* (release: {
-    file: string;
-    contents: string;
-    request: ReleaseRequest;
-  }) {
-    if (
-      (yield* readReleaseFile(release.file, release.request.worktreePath))?.contents !==
-      release.contents
-    )
-      return withdrawn;
-    if (!release.file.endsWith(".json"))
-      return yield* archiveRelease(release.file, release.request);
-    // The state directory's cleanup worker owns this claim slot. The CLI only writes the bare name.
-    const claim = release.file + withdrawReleaseSuffix;
-    if (yield* directoryEntryExists(claim)) return "an earlier withdrawal claim is recovering";
-    if ((yield* allowMissingRequest(fs.rename(release.file, claim))) === null) return withdrawn;
-    const captured = yield* readReleaseFile(claim, release.request.worktreePath);
-    // Republishing identical bytes repeats the same approval. Supersession was rechecked under
-    // the owner lock, and publishing a new copy does not change that approval or the run state.
-    if (captured?.contents === release.contents)
-      return yield* archiveRelease(claim, captured.request);
-    return withdrawn;
+  const withdrawRelease = Effect.fnUntraced(function* (release: PendingReleaseRecord) {
+    const ok = yield* ownershipStore.withdrawRelease({
+      worktreePath: release.canonicalPath,
+      expectedRequestJson: release.contents,
+    });
+    return ok ? null : withdrawn;
   });
 
   const finishedSupersedingRun = (
@@ -1946,90 +1899,38 @@ const make = Effect.gen(function* () {
     requestsOnly: boolean,
     trigger: StorageCleanupReport["trigger"],
   ) {
-    const releases = new Map<string, { file: string; contents: string; request: ReleaseRequest }>();
-    const removalClaims = new Map<string, NonNullable<ReturnType<typeof releases.get>>>();
-    const withdrawalClaims = new Map<string, NonNullable<ReturnType<typeof releases.get>>>();
+    const releases = new Map<string, PendingReleaseRecord>();
     const invalidRequests = new Set<string>();
-    const releaseHolds = new Map<string, ReleaseQueueHold>();
-    const matchedReleaseFiles = new Set<string>();
-    const noteReleaseHold = (name: string, reason: string, worktreePath: string | null) => {
-      const current = releaseHolds.get(name);
-      if (current) releaseHolds.set(name, { ...current, reason: sentence(reason), worktreePath });
+    const releaseHolds = new Map<string, string>();
+    const matchedReleaseKeys = new Set<string>();
+    const noteReleaseHold = (canonicalPath: string, reason: string) => {
+      releaseHolds.set(canonicalPath, sentence(reason));
     };
-    // A queued request supersedes a claim. A removal already in progress precedes reconciliation.
-    const priority = (name: string) =>
-      name.endsWith(withdrawReleaseSuffix) ? 0 : name.endsWith(reconcileReleaseSuffix) ? 1 : 2;
-    const requestFiles = (yield* pendingRequestFiles)
-      .toSorted()
-      .reverse()
-      .sort((a, b) => priority(a) - priority(b));
-    for (const name of requestFiles) {
-      const key = pendingReleaseKey(name);
-      const file = path.join(releaseDirectory, name);
-      const loaded = yield* Effect.gen(function* () {
-        const stat = yield* lstatReleaseEntry(file).pipe(
-          Effect.catchIf(
-            (error) =>
-              error.cause instanceof Error &&
-              "code" in error.cause &&
-              error.cause.code === "ENOENT",
-            () => Effect.undefined,
-          ),
-        );
-        if (!stat) return undefined;
-        releaseHolds.set(name, {
-          file: name,
-          modifiedAt: stat.mtimeMs,
-          worktreePath: null,
-          reason: "Invalid or unreadable worktree release request",
-        });
-        if (!stat.isFile() || stat.size > 1024 * 1024) return null;
-        const contents = yield* allowMissingRequest(fs.readFileString(file));
-        if (contents === null) return undefined;
-        // The bare name is loaded after its claims, including claims recovered after promotion.
-        const claim = releases.get(key);
-        if (name === key && claim && isIncompletePendingCopy(contents, claim.contents)) {
-          noteReleaseHold(
-            name,
-            "incomplete pending copy was preserved while its intact claim is processed",
-            claim.request.worktreePath,
-          );
-          return undefined;
-        }
-        const request = yield* decodeReleaseRequest(contents);
-        return worktreeReleaseName(request.worktreePath) === key
-          ? { file, contents, request }
-          : null;
-      }).pipe(
-        Effect.timeout("5 seconds"),
+    const pendingRows = yield* ownershipStore.listPendingReleases();
+    for (const row of pendingRows) {
+      const key = worktreeReleaseName(row.canonicalPath);
+      if (row.requestJson === null) {
+        invalidRequests.add(key);
+        noteReleaseHold(row.canonicalPath, "Invalid or unreadable worktree release request");
+        continue;
+      }
+      const decoded = yield* decodeReleaseRequest(row.requestJson).pipe(
         Effect.orElseSucceed(() => null),
       );
-      if (loaded === undefined) continue;
-      if (loaded === null) invalidRequests.add(key);
-      else {
-        if (name.endsWith(withdrawReleaseSuffix)) withdrawalClaims.set(key, loaded);
-        const withdrawal = withdrawalClaims.get(key);
-        if (name === key && withdrawal) {
-          const hold = yield* withdrawRelease(withdrawal).pipe(
-            Effect.catch((error) => Effect.succeed(cleanupFailureReason(error))),
-          );
-          noteReleaseHold(
-            path.basename(withdrawal.file),
-            hold ?? "a newer queued receipt takes precedence",
-            withdrawal.request.worktreePath,
-          );
-        }
-        if (name.endsWith(".releasing")) removalClaims.set(key, loaded);
-        const displaced = releases.get(key);
-        if (displaced)
-          noteReleaseHold(
-            path.basename(displaced.file),
-            "Another request for this checkout takes precedence",
-            displaced.request.worktreePath,
-          );
-        releases.set(key, loaded);
-        noteReleaseHold(name, "No matching checkout owner", loaded.request.worktreePath);
+      if (decoded === null || decoded.worktreePath !== row.canonicalPath) {
+        invalidRequests.add(key);
+        noteReleaseHold(row.canonicalPath, "Invalid or unreadable worktree release request");
+        continue;
       }
+      releases.set(key, {
+        key,
+        canonicalPath: row.canonicalPath,
+        stage: row.releaseStage ?? "queued",
+        state: row.state,
+        contents: row.requestJson,
+        request: decoded,
+      });
+      noteReleaseHold(row.canonicalPath, "No matching checkout owner");
     }
     const hasRequests = releases.size > 0 || invalidRequests.size > 0;
     if (
@@ -2273,25 +2174,8 @@ const make = Effect.gen(function* () {
           group.some((member) =>
             invalidRequests.has(worktreeReleaseName(path.resolve(member.worktreePath!))),
           ));
-      const requested = releases.get(releaseKey) ?? releases.get(namedKey);
-      const claimed = removalClaims.get(releaseKey) ?? removalClaims.get(namedKey);
-      const release =
-        !invalid &&
-        claimed &&
-        requested !== claimed &&
-        !(yield* directoryEntryExists(claimed.request.worktreePath).pipe(
-          Effect.orElseSucceed(() => true),
-        ))
-          ? claimed
-          : requested;
-      if (requested && release === claimed && requested !== claimed)
-        noteReleaseHold(
-          path.basename(requested.file),
-          "Waiting for an earlier removal to finish",
-          requested.request.worktreePath,
-        );
-      if (requested?.request.threadId === thread.id) matchedReleaseFiles.add(requested.file);
-      if (release?.request.threadId === thread.id) matchedReleaseFiles.add(release.file);
+      const release = !invalid ? (releases.get(releaseKey) ?? releases.get(namedKey)) : undefined;
+      if (release?.request.threadId === thread.id) matchedReleaseKeys.add(release.key);
       if (!invalid && !release && (requestsOnly || !worktreeCleanupEnabled(settings))) continue;
       // No project threads have no branch; their folders sit directly in the scratch root.
       const scratch =
@@ -2319,17 +2203,11 @@ const make = Effect.gen(function* () {
         bytes: null,
         files: null,
       };
-      let releaseStatusName = release && path.basename(release.file);
-      const moveReleaseStatus = (destination: string) => {
-        const name = path.basename(destination);
-        const status = releaseStatusName && releaseHolds.get(releaseStatusName);
-        if (status) releaseHolds.set(name, { ...status, file: name });
-        releaseStatusName = name;
-      };
+      const releaseStatusPath = release?.canonicalPath;
       const keep = (reason: string) => {
         if (deleted && settings.worktreeOnDelete) kept.push(worktreePath);
         entries.push({ ...entry, reason: sentence(reason) });
-        if (releaseStatusName) noteReleaseHold(releaseStatusName, reason, worktreePath);
+        if (releaseStatusPath) noteReleaseHold(releaseStatusPath, reason);
       };
       if (invalid || releaseRoot === null) {
         keep(
@@ -2350,7 +2228,7 @@ const make = Effect.gen(function* () {
         const guardedPath = taskFolder?.root ?? worktreePath;
         const guardedPaths =
           taskFolder === null ? worktreePaths : [guardedPath, yield* canonical(guardedPath)];
-        const reconciling = release?.file.endsWith(reconcileReleaseSuffix) === true;
+        const reconciling = release?.stage === "reconciling";
         let exists = release
           ? yield* directoryEntryExists(worktreePath)
           : yield* fs.exists(guardedPath).pipe(
@@ -2361,9 +2239,28 @@ const make = Effect.gen(function* () {
               ),
             );
         const isWindowsHost = yield* HostProcess.isWindows;
-        if (release?.file.endsWith(".releasing") && project && (!exists || isWindowsHost)) {
-          if ((yield* allowMissingRequest(fs.readFileString(release.file))) !== release.contents)
-            return keep(withdrawn);
+        if (release?.stage === "releasing" && project && (!exists || isWindowsHost)) {
+          if (!(yield* releaseStillMatches(release))) return keep(withdrawn);
+          const resumedClaim = yield* ownershipStore.claimRelease({
+            worktreePath: release.canonicalPath,
+            stage: "releasing",
+            expectedRequestJson: release.contents,
+          });
+          if (!resumedClaim.claimed) return keep(resumedClaim.reason);
+          const quarantineOnAbort = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+            effect.pipe(
+              Effect.onError((cause) =>
+                ownershipStore
+                  .quarantineRelease({
+                    worktreePath: release.canonicalPath,
+                    holdReason: Cause.hasFails(cause)
+                      ? cleanupFailureReason(Cause.squash(cause) as { readonly message: string })
+                      : "Interrupted during worktree removal",
+                    expectedRequestJson: release.contents,
+                  })
+                  .pipe(Effect.ignore({ log: true })),
+              ),
+            );
           if (!exists && isWindowsHost) {
             const stages: string[] = [];
             for (const candidate of windowsRemovalStages(
@@ -2372,115 +2269,168 @@ const make = Effect.gen(function* () {
             )) {
               if (yield* fs.exists(candidate)) stages.push(candidate);
             }
-            const stageResult = yield* Effect.scoped(
+            const stageResult = yield* quarantineOnAbort(
+              Effect.scoped(
+                Effect.gen(function* () {
+                  const begins: Array<Effect.Effect<string | null>> = [];
+                  for (const stage of stages) {
+                    begins.push(yield* observeWorkspaceStarts(stage));
+                  }
+                  for (const stage of stages) {
+                    const activityHold = yield* workspaceActivityHold(stage, new Set(), null);
+                    if (activityHold !== null) return { done: true as const, hold: activityHold };
+                  }
+                  for (const begin of begins) {
+                    const admissionHold = yield* begin;
+                    if (admissionHold !== null) return { done: true as const, hold: admissionHold };
+                  }
+                  if (!(yield* releaseStillMatches(release)))
+                    return { done: true as const, hold: withdrawn };
+                  const finishedSetupRemoval = yield* finishWindowsSetupRemoval(
+                    project.workspaceRoot,
+                    release.request,
+                    release.contents,
+                  );
+                  if (!finishedSetupRemoval) {
+                    exists = yield* restoreStagedWindowsCheckout(
+                      project.workspaceRoot,
+                      release.request,
+                    );
+                  }
+                  if (exists) return { done: false as const };
+                  const hold = yield* finishInterruptedRemoval(
+                    project.workspaceRoot,
+                    release.request,
+                  );
+                  if (!(yield* releaseStillMatches(release)))
+                    return { done: true as const, hold: withdrawn };
+                  if (hold) return { done: true as const, hold };
+                  const completed = yield* ownershipStore.completeRelease({
+                    worktreePath: release.canonicalPath,
+                    expectedRequestJson: release.contents,
+                  });
+                  if (!completed) return { done: true as const, hold: withdrawn };
+                  return { done: true as const, hold: null };
+                }),
+              ),
+            );
+            if (stageResult.done) {
+              if (stageResult.hold !== null) {
+                yield* ownershipStore
+                  .quarantineRelease({
+                    worktreePath: release.canonicalPath,
+                    holdReason: sentence(stageResult.hold),
+                    expectedRequestJson: release.contents,
+                  })
+                  .pipe(Effect.ignore({ log: true }));
+                return keep(stageResult.hold);
+              }
+              return;
+            }
+            // Checkout was restored to disk; release the claim back to quarantine so normal removal can re-verify and claim.
+            yield* ownershipStore
+              .quarantineRelease({
+                worktreePath: release.canonicalPath,
+                holdReason: "Restored staged checkout awaiting re-verification",
+                expectedRequestJson: release.contents,
+              })
+              .pipe(Effect.ignore({ log: true }));
+          } else {
+            const finished = yield* quarantineOnAbort(
               Effect.gen(function* () {
-                const begins: Array<Effect.Effect<string | null>> = [];
-                for (const stage of stages) {
-                  begins.push(yield* observeWorkspaceStarts(stage));
-                }
-                for (const stage of stages) {
-                  const activityHold = yield* workspaceActivityHold(stage, new Set(), null);
-                  if (activityHold !== null) return { done: true as const, hold: activityHold };
-                }
-                for (const begin of begins) {
-                  const admissionHold = yield* begin;
-                  if (admissionHold !== null) return { done: true as const, hold: admissionHold };
-                }
-                if (
-                  (yield* allowMissingRequest(fs.readFileString(release.file))) !== release.contents
-                )
-                  return { done: true as const, hold: withdrawn };
-                const finishedSetupRemoval = yield* finishWindowsSetupRemoval(
-                  project.workspaceRoot,
-                  release.request,
-                  release.contents,
-                );
-                if (!finishedSetupRemoval) {
+                const finishedSetupRemoval =
+                  !exists &&
+                  (yield* finishWindowsSetupRemoval(
+                    project.workspaceRoot,
+                    release.request,
+                    release.contents,
+                  ));
+                if (!finishedSetupRemoval)
                   exists = yield* restoreStagedWindowsCheckout(
                     project.workspaceRoot,
                     release.request,
                   );
-                }
                 if (exists) return { done: false as const };
                 const hold = yield* finishInterruptedRemoval(
                   project.workspaceRoot,
                   release.request,
                 );
-                if (
-                  (yield* allowMissingRequest(fs.readFileString(release.file))) !== release.contents
-                )
+                if (!(yield* releaseStillMatches(release)))
                   return { done: true as const, hold: withdrawn };
                 if (hold) return { done: true as const, hold };
-                if (
-                  (yield* allowMissingRequest(
-                    fs.rename(release.file, release.file.replace(/\.releasing$/, ".released")),
-                  )) === null
-                )
-                  return { done: true as const, hold: withdrawn };
+                const completed = yield* ownershipStore.completeRelease({
+                  worktreePath: release.canonicalPath,
+                  expectedRequestJson: release.contents,
+                });
+                if (!completed) return { done: true as const, hold: withdrawn };
                 return { done: true as const, hold: null };
               }),
             );
-            if (stageResult.done) {
-              if (stageResult.hold !== null) return keep(stageResult.hold);
+            if (finished.done) {
+              if (finished.hold !== null) {
+                yield* ownershipStore
+                  .quarantineRelease({
+                    worktreePath: release.canonicalPath,
+                    holdReason: sentence(finished.hold),
+                    expectedRequestJson: release.contents,
+                  })
+                  .pipe(Effect.ignore({ log: true }));
+                return keep(finished.hold);
+              }
               return;
             }
-          } else {
-            const finishedSetupRemoval =
-              !exists &&
-              (yield* finishWindowsSetupRemoval(
-                project.workspaceRoot,
-                release.request,
-                release.contents,
-              ));
-            if (!finishedSetupRemoval)
-              exists = yield* restoreStagedWindowsCheckout(project.workspaceRoot, release.request);
+            yield* ownershipStore
+              .quarantineRelease({
+                worktreePath: release.canonicalPath,
+                holdReason: "Interrupted removal checkout still exists on disk",
+                expectedRequestJson: release.contents,
+              })
+              .pipe(Effect.ignore({ log: true }));
           }
         }
-        if (!exists && (!release || release.file.endsWith(".releasing"))) {
+        if (!exists && (!release || release.stage === "releasing")) {
           if (release) {
             if (!project) return keep("project is unavailable");
+            const resumedClaim = yield* ownershipStore.claimRelease({
+              worktreePath: release.canonicalPath,
+              stage: "releasing",
+              expectedRequestJson: release.contents,
+            });
+            if (!resumedClaim.claimed) return keep(resumedClaim.reason);
             const hold = yield* finishInterruptedRemoval(project.workspaceRoot, release.request);
-            if ((yield* allowMissingRequest(fs.readFileString(release.file))) !== release.contents)
-              return keep(withdrawn);
-            if (hold) return keep(hold);
-            if (
-              (yield* allowMissingRequest(
-                fs.rename(release.file, release.file.replace(/\.releasing$/, ".released")),
-              )) === null
-            )
-              return keep(withdrawn);
+            if (!(yield* releaseStillMatches(release))) return keep(withdrawn);
+            if (hold) {
+              yield* ownershipStore
+                .quarantineRelease({
+                  worktreePath: release.canonicalPath,
+                  holdReason: sentence(hold),
+                  expectedRequestJson: release.contents,
+                })
+                .pipe(Effect.ignore({ log: true }));
+              return keep(hold);
+            }
+            const completed = yield* ownershipStore.completeRelease({
+              worktreePath: release.canonicalPath,
+              expectedRequestJson: release.contents,
+            });
+            if (!completed) return keep(withdrawn);
           }
           return;
         }
-        if (!exists && release && release.request.threadId === thread.id) {
-          const completed = releaseBase(release.file) + ".released";
-          if (deleted || (yield* directoryEntryExists(completed))) {
-            const result = yield* withWorkspaceLease(
-              worktreePath,
-              threadCommands.withLock(
-                thread.id,
-                Effect.gen(function* () {
-                  if (yield* directoryEntryExists(worktreePath))
-                    return { hold: "checkout path reappeared during removal" };
-                  if (deleted)
-                    return {
-                      hold: yield* withdrawRelease(release),
-                    };
-                  const earlier = yield* readReleaseFile(completed, releaseRoot);
-                  if (!earlier) return null;
-                  if (!sameRemovedCheckout(earlier.request, release.request))
-                    return { hold: "existing release receipt describes a different checkout" };
-                  return {
-                    hold: yield* withdrawRelease(release),
-                  };
-                }),
-              ),
-            );
-            if (result !== null) {
-              if (result.hold !== null) keep(result.hold);
-              return;
-            }
-          }
+        if (!exists && release && release.request.threadId === thread.id && deleted) {
+          const result = yield* withWorkspaceLease(
+            worktreePath,
+            threadCommands.withLock(
+              thread.id,
+              Effect.gen(function* () {
+                if (yield* directoryEntryExists(worktreePath))
+                  return { hold: "checkout path reappeared during removal" };
+                return { hold: yield* withdrawRelease(release) };
+              }),
+            ),
+          );
+          if (result.hold !== null) keep(result.hold);
+          return;
         }
         if (exists && reconciling)
           return keep(
@@ -2535,7 +2485,7 @@ const make = Effect.gen(function* () {
         if (members.length > 1 && worktreeOwner(members) === undefined)
           return keep(`shared by ${members.length} threads`);
         if (project === undefined) return keep("project is unavailable");
-        if (release && !release.file.endsWith(".releasing")) {
+        if (release && release.stage !== "releasing") {
           const approvals = release.request.family ?? [release.request];
           for (const approved of approvals) {
             const shell = threadsById.get(approved.threadId);
@@ -2798,8 +2748,7 @@ const make = Effect.gen(function* () {
               checkoutActivityFloor(release.request.identity),
             );
             if (activity !== null) return activity;
-            if ((yield* allowMissingRequest(fs.readFileString(release.file))) !== release.contents)
-              return withdrawn;
+            if (!(yield* releaseStillMatches(release))) return withdrawn;
           }
           if (settlementChain.length > 1) {
             const ancestors = yield* Effect.forEach(settlementChain.slice(1), (ancestor) =>
@@ -2852,13 +2801,6 @@ const make = Effect.gen(function* () {
           }
           return ordered.reduceRight((locked, id) => threadCommands.withLock(id, locked), effect);
         };
-        const withdrawEarlierReconciliation = Effect.fnUntraced(function* (file: string) {
-          const claim = file + reconcileReleaseSuffix;
-          const earlier = yield* readReleaseFile(claim, releaseRoot);
-          if (!earlier) return;
-          yield* rememberWorktreeBackup(fs, releaseDirectory, earlier.request);
-          yield* fs.remove(claim);
-        });
         if (release && !exists) {
           const beginReconciliation = yield* observeWorkspaceStarts(worktreePath, {
             allowMissing: true,
@@ -2869,20 +2811,6 @@ const make = Effect.gen(function* () {
               Effect.gen(function* () {
                 const blocked = yield* blockedSinceCheck();
                 if (blocked !== null) return blocked;
-                const base = releaseBase(release.file);
-                const claimed = base + reconcileReleaseSuffix;
-                const completed = base + ".released";
-                if (release.file === claimed && (yield* directoryEntryExists(completed))) {
-                  if (
-                    (yield* readReleaseFile(completed, releaseRoot))?.contents !== release.contents
-                  )
-                    return "another release receipt already exists";
-                  yield* fs.remove(claimed);
-                  return null;
-                }
-                for (const suffix of releaseStages)
-                  if (yield* directoryEntryExists(base + suffix))
-                    return "another release receipt already exists";
                 const missingHold = yield* finishInterruptedRemoval(
                   project.workspaceRoot,
                   release.request,
@@ -2891,20 +2819,37 @@ const make = Effect.gen(function* () {
                 if (missingHold !== null) return missingHold;
                 const admissionHold = yield* beginReconciliation;
                 if (admissionHold !== null) return admissionHold;
-                if (release.file !== claimed) {
-                  yield* withdrawEarlierReconciliation(base);
-                  if ((yield* allowMissingRequest(fs.rename(release.file, claimed))) === null)
-                    return withdrawn;
-                  moveReleaseStatus(claimed);
-                }
-                if ((yield* readReleaseFile(claimed, releaseRoot))?.contents !== release.contents)
-                  return withdrawn;
-                if (yield* directoryEntryExists(worktreePath))
+                const syncHold = yield* ownershipStore
+                  .syncWorkspaceOwnersFromProjection(release.canonicalPath)
+                  .pipe(
+                    Effect.as(null),
+                    Effect.catch((error) => Effect.succeed(cleanupFailureReason(error))),
+                  );
+                if (syncHold !== null) return syncHold;
+                const claimed = yield* ownershipStore.claimRelease({
+                  worktreePath: release.canonicalPath,
+                  stage: "reconciling",
+                  expectedRequestJson: release.contents,
+                  allowedOwnerThreadIds: group.map((member) => member.id),
+                });
+                if (!claimed.claimed) return claimed.reason;
+                if (yield* directoryEntryExists(worktreePath)) {
+                  yield* ownershipStore
+                    .setReleaseStage({
+                      worktreePath: release.canonicalPath,
+                      state: "active",
+                      releaseStage: "queued",
+                      holdReason: "Checkout path reappeared during removal",
+                      expectedRequestJson: release.contents,
+                    })
+                    .pipe(Effect.ignore({ log: true }));
                   return "checkout path reappeared during removal";
-                const publicationHold = yield* newerPublicationHold(claimed, release.contents);
-                if (publicationHold !== null) return publicationHold;
-                yield* fs.link(claimed, completed);
-                yield* fs.remove(claimed);
+                }
+                const completed = yield* ownershipStore.completeRelease({
+                  worktreePath: release.canonicalPath,
+                  expectedRequestJson: release.contents,
+                });
+                if (!completed) return withdrawn;
                 return null;
               }),
             ),
@@ -3302,29 +3247,40 @@ const make = Effect.gen(function* () {
                 if (Result.isFailure(prepared)) return yield* prepared.failure;
                 const admissionHold = yield* beginRemoval;
                 if (admissionHold !== null) return admissionHold;
-                const base = releaseBase(release.file);
-                const claimed = base + ".releasing";
-                if (release.file !== claimed) {
-                  yield* withdrawEarlierReconciliation(base);
-                  const earlier = yield* readReleaseFile(claimed, releaseRoot);
-                  if (earlier) {
-                    const hold = yield* archiveRelease(claimed, earlier.request);
-                    if (hold !== null) return hold;
-                  }
-                }
-                const won =
-                  release.file === claimed ||
-                  (yield* allowMissingRequest(fs.rename(release.file, claimed))) !== null;
-                if (won) moveReleaseStatus(claimed);
-                if (
-                  !won ||
-                  (yield* allowMissingRequest(fs.readFileString(claimed))) !== release.contents
-                )
-                  return withdrawn;
-                const publicationHold = yield* newerPublicationHold(claimed, release.contents);
-                if (publicationHold !== null) return publicationHold;
-                yield* prepared.success;
-                yield* fs.rename(claimed, base + ".released");
+                const syncHold = yield* ownershipStore
+                  .syncWorkspaceOwnersFromProjection(release.canonicalPath)
+                  .pipe(
+                    Effect.as(null),
+                    Effect.catch((error) => Effect.succeed(cleanupFailureReason(error))),
+                  );
+                if (syncHold !== null) return syncHold;
+                const claimed = yield* ownershipStore.claimRelease({
+                  worktreePath: release.canonicalPath,
+                  stage: "releasing",
+                  expectedRequestJson: release.contents,
+                  allowedOwnerThreadIds: group.map((member) => member.id),
+                });
+                if (!claimed.claimed) return claimed.reason;
+                yield* prepared.success.pipe(
+                  Effect.onError((cause) =>
+                    ownershipStore
+                      .quarantineRelease({
+                        worktreePath: release.canonicalPath,
+                        holdReason: Cause.hasFails(cause)
+                          ? cleanupFailureReason(
+                              Cause.squash(cause) as { readonly message: string },
+                            )
+                          : "Interrupted during worktree removal",
+                        expectedRequestJson: release.contents,
+                      })
+                      .pipe(Effect.ignore({ log: true })),
+                  ),
+                );
+                const completed = yield* ownershipStore.completeRelease({
+                  worktreePath: release.canonicalPath,
+                  expectedRequestJson: release.contents,
+                });
+                if (!completed) return withdrawn;
                 return null;
               });
               const removed = yield* withReleaseOwnerLocks(removeApproved);
@@ -3352,8 +3308,7 @@ const make = Effect.gen(function* () {
               outcome: "failed",
               reason: cleanupFailureReason(error),
             });
-            if (releaseStatusName)
-              noteReleaseHold(releaseStatusName, cleanupFailureReason(error), worktreePath);
+            if (releaseStatusPath) noteReleaseHold(releaseStatusPath, cleanupFailureReason(error));
             if (deleted && settings.worktreeOnDelete) kept.push(worktreePath);
             yield* Effect.logWarning("storage cleanup failed for worktree", {
               threadId: thread.id,
@@ -3364,15 +3319,11 @@ const make = Effect.gen(function* () {
       );
     }
     for (const release of releases.values()) {
-      if (matchedReleaseFiles.has(release.file)) continue;
+      if (matchedReleaseKeys.has(release.key)) continue;
       const request = release.request;
       const target = request.worktreePath;
       if (!path.isAbsolute(target) || isNetworkPath(target)) {
-        noteReleaseHold(
-          path.basename(release.file),
-          "cannot verify an unmanaged checkout path",
-          target,
-        );
+        noteReleaseHold(release.canonicalPath, "cannot verify an unmanaged checkout path");
         continue;
       }
       const owner = threadsById.get(request.threadId);
@@ -3388,8 +3339,7 @@ const make = Effect.gen(function* () {
           request.threadId,
           Effect.gen(function* () {
             if (yield* directoryEntryExists(target))
-              return releaseHolds.get(path.basename(release.file))?.reason ===
-                "No matching checkout owner"
+              return releaseHolds.get(release.canonicalPath) === "No matching checkout owner"
                 ? "checkout still exists without a matching owner"
                 : undefined;
             if (projectRoot === undefined)
@@ -3406,7 +3356,7 @@ const make = Effect.gen(function* () {
         ),
       ).pipe(Effect.catch((error) => Effect.succeed(cleanupFailureReason(error))));
       if (hold === undefined) continue;
-      if (hold !== null) noteReleaseHold(path.basename(release.file), hold, target);
+      if (hold !== null) noteReleaseHold(release.canonicalPath, hold);
       else
         entries.push({
           kind: "worktree",
@@ -3421,16 +3371,13 @@ const make = Effect.gen(function* () {
           files: null,
         });
     }
-    if (releaseHolds.size > 0) {
-      yield* encodeReleaseQueueStatus([...releaseHolds.values()]).pipe(
-        Effect.flatMap((contents) =>
-          writeFileStringAtomically({
-            filePath: path.join(releaseDirectory, releaseQueueStatusName),
-            contents,
-          }),
-        ),
+    for (const [canonicalPath, holdReason] of releaseHolds) {
+      yield* ownershipStore.setHoldReason({ worktreePath: canonicalPath, holdReason }).pipe(
         Effect.catch((error) =>
-          Effect.logWarning("Could not save worktree release hold reasons", { error }),
+          Effect.logWarning("Could not save worktree release hold reason", {
+            worktreePath: canonicalPath,
+            error,
+          }),
         ),
       );
     }
@@ -3485,7 +3432,7 @@ const make = Effect.gen(function* () {
     return removed;
   });
 
-  const releaseQueueSummary = readWorktreeReleaseQueueHealth(config.stateDir).pipe(
+  const releaseQueueSummary = readWorktreeReleaseQueueHealth(config.stateDir, config.dbPath).pipe(
     Effect.map(summarizeWorktreeReleaseQueue),
     Effect.catch((error) =>
       Effect.logWarning("Could not check worktree release queue health", { error }).pipe(
@@ -3837,9 +3784,11 @@ const make = Effect.gen(function* () {
     );
     // A request can arrive after its final event or while the server is stopped.
     yield* forkParked(
-      pendingRequestFiles.pipe(
-        Effect.flatMap((files) =>
-          files.length ? worker.enqueue("release").pipe(Effect.andThen(worker.drain)) : Effect.void,
+      ownershipStore.listPendingReleases().pipe(
+        Effect.flatMap((pending) =>
+          pending.length
+            ? worker.enqueue("release").pipe(Effect.andThen(worker.drain))
+            : Effect.void,
         ),
         Effect.catchCause((cause) =>
           Effect.logWarning("worktree release queue inspection failed", { cause }),

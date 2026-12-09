@@ -17,7 +17,7 @@ import * as ProjectService from "../project/ProjectService.ts";
 import { makeIsManagedWorktreePath } from "../worktreesDirectory.ts";
 import { isWithinRoot } from "./KnownWorkspaces.ts";
 import { withWorkspaceLease } from "./workspaceLease.ts";
-import { releaseReservesWorktree } from "./worktreeReleaseReceipt.ts";
+import { WorktreeOwnershipStore, isWorktreeReservedInDatabase } from "./WorktreeOwnershipStore.ts";
 import * as TaskFolders from "./TaskFolders.ts";
 import { TerminalCwdRecovery } from "../terminal/Manager.ts";
 
@@ -70,6 +70,13 @@ export const makeRestoreMissingWorktree = Effect.gen(function* () {
   const projects = yield* ProjectService.ProjectService;
   const isManagedWorktreePath = yield* makeIsManagedWorktreePath;
   const serverConfig = yield* ServerConfig.ServerConfig;
+  const ownershipStore = yield* Effect.serviceOption(WorktreeOwnershipStore);
+  const isWorktreeReserved = (worktreePath: string) =>
+    Option.isSome(ownershipStore)
+      ? ownershipStore.value.isReserved(worktreePath)
+      : typeof serverConfig.dbPath === "string"
+        ? isWorktreeReservedInDatabase(serverConfig.dbPath, worktreePath)
+        : Effect.succeed(false);
 
   // Storage cleanup prunes idle No project folders, which have no branch to restore from.
   // An empty folder, only directly inside the No project's own root, lets the thread run again.
@@ -169,15 +176,9 @@ export const makeRestoreMissingWorktree = Effect.gen(function* () {
     const primaryRemoteName = gitWorkflow
       .resolvePrimaryRemoteName(cwd)
       .pipe(Effect.orElseSucceed(() => null));
-    // Checkouts reserved by a release receipt recover inside ProviderTurnStartService so family
+    // Checkouts reserved by a release record recover inside ProviderTurnStartService so family
     // ownership, read-only guards, and preserved setup/build output stay intact.
-    const releaseDir = path.join(serverConfig.stateDir, ServerConfig.WORKTREE_RELEASE_DIRECTORY);
-    if (
-      yield* releaseReservesWorktree(fileSystem, releaseDir, worktreePath).pipe(
-        Effect.orElseSucceed(() => true),
-      )
-    )
-      return;
+    if (yield* isWorktreeReserved(worktreePath).pipe(Effect.orElseSucceed(() => true))) return;
     if (branch === null) {
       const base = yield* resolveRecreateBase(cwd, yield* primaryRemoteName);
       if (base === null) {
@@ -268,14 +269,8 @@ export const makeRestoreMissingWorktree = Effect.gen(function* () {
         ? yield* recreateScratchFolder(thread, worktreePath)
         : undefined;
     }
-    // Defer receipt-backed checkouts to ProviderTurnStartService before touching leftovers or Git.
-    const releaseDir = path.join(serverConfig.stateDir, ServerConfig.WORKTREE_RELEASE_DIRECTORY);
-    if (
-      yield* releaseReservesWorktree(fileSystem, releaseDir, worktreePath).pipe(
-        Effect.orElseSucceed(() => true),
-      )
-    )
-      return;
+    // Defer release-backed checkouts to ProviderTurnStartService before touching leftovers or Git.
+    if (yield* isWorktreeReserved(worktreePath).pipe(Effect.orElseSucceed(() => true))) return;
     const project = yield* projects.getById(thread.projectId).pipe(
       Effect.map(Option.getOrUndefined),
       Effect.orElseSucceed(() => undefined),

@@ -61,9 +61,10 @@ import {
   withWorkspaceLease,
 } from "../workspace/workspaceLease.ts";
 import {
+  WorktreeOwnershipStore,
   directoryEntryExists,
-  releaseReservesWorktree,
-} from "../workspace/worktreeReleaseReceipt.ts";
+  isWorktreeReservedInDatabase,
+} from "../workspace/WorktreeOwnershipStore.ts";
 import { familyCheckoutHook } from "./familyWorktreeCheckout.ts";
 import { countGitSpawn } from "./GitSpawnBudget.ts";
 import { removeEmptyDirectory, type RemoveEmptyDirectoryError } from "./removeEmptyDirectory.ts";
@@ -1449,7 +1450,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const commandSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-  const { stateDir, worktreesDir, worktreeCheckoutCacheDir } = yield* ServerConfig.ServerConfig;
+  const { stateDir, dbPath, worktreesDir, worktreeCheckoutCacheDir } =
+    yield* ServerConfig.ServerConfig;
+  const ownershipStore = yield* Effect.serviceOption(WorktreeOwnershipStore);
   const isServerInternalPath = yield* makeIsServerInternalPath;
   const digest = yield* Digest.Digest;
   const random = yield* SecureRandom.SecureRandom;
@@ -7707,13 +7710,16 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       prefix += character;
     }
     const directoryName = `${prefix}-${Hex.encode(hash).slice(0, 16)}`;
-    const receipts = path.join(stateDir, ServerConfig.WORKTREE_RELEASE_DIRECTORY);
     for (let number = 1; ; number++) {
       const suffix = number === 1 ? "" : `-${number}`;
       const leaf =
         directoryName.slice(0, 40 - suffix.length).replace(/[\uD800-\uDBFF]$/, "") + suffix;
       const candidate = path.join(parentDir, repoName, leaf);
-      const reserved = releaseReservesWorktree(fileSystem, receipts, candidate);
+      const reserved = Option.isSome(ownershipStore)
+        ? ownershipStore.value.isReserved(candidate)
+        : typeof dbPath === "string"
+          ? isWorktreeReservedInDatabase(dbPath, candidate)
+          : Effect.succeed(false);
       const created = yield* Effect.gen(function* () {
         if ((yield* directoryEntryExists(candidate)) || (yield* reserved)) return null;
         return yield* withWorkspaceLease(
