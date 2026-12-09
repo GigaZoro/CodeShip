@@ -280,6 +280,33 @@ test("macOS signing runner selection stays Intel-first off the ARM64 pool and ro
   );
 });
 
+test("a missed ARM64 pool falls back to the pool that recently served a job before rotating on", () => {
+  const job = (label, served) => ({
+    ...noRunner,
+    name: "Desktop macOS arm64 / Build macOS arm64",
+    labels: [label],
+    ...(served ? { runner_id: 7, conclusion: "success", steps: [ok("Build")] } : {}),
+  });
+  const tagRun = (id, name) => ({
+    ...firstMac,
+    id,
+    head_branch: name,
+    display_title: `Release (fork) macOS ${name}`,
+  });
+  const latest = tagRun(504, "v2026.1124.4");
+  const older = tagRun(503, "v2026.1124.3");
+  const selected = selectMacosRunners("auto", "macos-26-intel", {
+    repository,
+    api: (url) => {
+      if (url.includes("/workflows/")) return page("workflow_runs", [latest, older]);
+      if (url.includes("/504/")) return page("jobs", [job("macos-26", false)]);
+      if (url.includes("/503/")) return page("jobs", [job("xcode-27", true)]);
+      assert.fail(`Unexpected API request ${url}`);
+    },
+  });
+  assert.equal(selected.runner, "xcode-27");
+});
+
 test("macosRunnerFailure reports unavailable ARM64 and Intel runner images", () => {
   for (const label of ["macos-26", "macos-15", "xcode-27", "macos-26-intel", "macos-15-intel"]) {
     assert.match(

@@ -522,6 +522,17 @@ function isTaggedMacosRun(run, repository) {
   );
 }
 
+function recentlyAcquiredRunner(runs, repository, api, missed) {
+  for (const run of runs) {
+    if (!isTaggedMacosRun(run, repository)) continue;
+    for (const job of macosAttemptJobs(repository, run.id, run.run_attempt, api)) {
+      const label = macosRunnerLabel(job, MACOS_ARM64_RUNNERS);
+      if (label && label !== missed && job.runner_id && (job.steps ?? []).length > 0) return label;
+    }
+  }
+  return undefined;
+}
+
 function selectMacosRunners(
   requestedRunner,
   requestedSignRunner = "auto",
@@ -548,9 +559,13 @@ function selectMacosRunners(
     const jobs = macosAttemptJobs(repository, run.id, run.run_attempt, api);
 
     if (!runner) {
-      const alternate = alternateMacosRunner(jobs, MACOS_ARM64_RUNNERS);
-      if (alternate) {
-        runner = alternate;
+      const missed = missingMacosRunner(jobs, MACOS_ARM64_RUNNERS);
+      if (missed) {
+        // Hosted pools starve for hours and each miss costs about 15 minutes, so a pool that
+        // recently served a job beats the next pool in rotation, which may be starved too.
+        runner =
+          recentlyAcquiredRunner(runs, repository, api, missed) ??
+          nextRunner(MACOS_ARM64_RUNNERS, missed);
       } else {
         const ordered = [
           ...jobs.filter((job) => job.name !== SIGN_JOB_NAME),
