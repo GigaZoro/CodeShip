@@ -1208,6 +1208,8 @@ export const OrchestratorMcpModelOption = Schema.Struct({
   id: Schema.String,
   values: Schema.Array(ProviderOptionSelectionValue),
   default: Schema.optional(ProviderOptionSelectionValue),
+  /** `reasoning` is the model's effort control, whatever its id; `mode` is the agent's own session mode. */
+  role: Schema.optional(Schema.Literals(["reasoning", "mode"])),
 });
 export type OrchestratorMcpModelOption = typeof OrchestratorMcpModelOption.Type;
 
@@ -1362,6 +1364,8 @@ export const OrchestratorMcpCapabilitiesResult = Schema.Struct({
   inheritedOptions: Schema.optional(Schema.Array(ProviderOptionSelection)),
   runtimeMode: RuntimeMode,
   interactionMode: ProviderInteractionMode,
+  /** The search this listing was narrowed by: a router choosing among all models must call again without one. */
+  search: Schema.optional(Schema.String),
   providers: Schema.Array(OrchestratorMcpProviderCapability),
   /** With `usage`: the hours this server waits for a plan reset before it claims a banked one. */
   maxWaitHours: Schema.optional(Schema.Number),

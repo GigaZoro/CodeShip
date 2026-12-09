@@ -3,6 +3,7 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Schema from "effect/Schema";
 
 import {
+  OrchestratorMcpCapabilitiesResult,
   OrchestratorMcpSaveScheduledTaskInput,
   OrchestratorMcpScheduledTask,
   OrchestratorMcpDelegateTaskInput,
@@ -22,8 +23,48 @@ const decodeScheduledTask = Schema.decodeUnknownSync(OrchestratorMcpScheduledTas
 const decodeDelegateTaskInput = Schema.decodeUnknownSync(OrchestratorMcpDelegateTaskInput);
 const decodeDelegateTaskResult = Schema.decodeUnknownSync(OrchestratorMcpDelegateTaskResult);
 const decodeThreadWaitResult = Schema.decodeUnknownSync(OrchestratorMcpThreadWaitResult);
+const decodeCapabilitiesResult = Schema.decodeUnknownSync(OrchestratorMcpCapabilitiesResult);
 
 describe("orchestrator MCP contracts", () => {
+  it("keeps a peer's reasoning role and search when a forwarded capabilities result is decoded", () => {
+    const result = decodeCapabilitiesResult({
+      parentThreadId: null,
+      inheritedProviderInstanceId: null,
+      inheritedModel: null,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      search: "neon",
+      providers: [
+        {
+          providerInstanceId: "antigravity_main",
+          driverKind: "antigravity",
+          displayName: null,
+          models: [
+            {
+              id: "gemini-4-neon",
+              options: [{ id: "thought_level", values: ["low", "high"], role: "reasoning" }],
+            },
+          ],
+          canRunChildTask: true,
+          canRunCrossProviderChildTask: true,
+          constraints: [],
+        },
+      ],
+      features: {
+        appOwnedSubagents: true,
+        asyncPolling: true,
+        cancellation: true,
+        batchThreadCreation: true,
+        threadManagement: true,
+        incrementalThreadRead: true,
+        scheduledTasks: true,
+        maxBatchThreads: 20,
+      },
+    });
+    expect(result.search).toBe("neon");
+    expect(result.providers[0]?.models[0]?.options?.[0]?.role).toBe("reasoning");
+  });
+
   it("keeps declared provider, effort, fallback and round requirements independent from the coordinator", () => {
     const rounds = decodeWorkflowRounds([
       {

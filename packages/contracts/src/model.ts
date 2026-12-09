@@ -142,6 +142,14 @@ export const REASONING_EFFORT_OPTION_IDS: ReadonlyArray<string> = [
   "thought_level",
 ];
 
+/** The select that sets how hard a model reasons: marked with the reasoning role, or an unmarked listed id. */
+export const isReasoningEffortOption = (
+  descriptor: ProviderOptionDescriptor,
+): descriptor is SelectProviderOptionDescriptor =>
+  descriptor.type === "select" &&
+  (descriptor.role === "reasoning" ||
+    (descriptor.role === undefined && REASONING_EFFORT_OPTION_IDS.includes(descriptor.id)));
+
 export const DEFAULT_MODEL = "gpt-6-astra";
 
 /** First model present in model/list wins; otherwise use Codex's isDefault. */

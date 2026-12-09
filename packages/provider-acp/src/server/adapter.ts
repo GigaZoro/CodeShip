@@ -138,6 +138,7 @@ import {
   ACP_EMPTY_OPTION_VALUE,
   ACP_SESSION_MODE_OPTION_ID,
   flattenSelectChoices,
+  isAcpThoughtLevelOption,
 } from "./sessionConfig.ts";
 import * as AcpSessionRuntime from "./AcpSessionRuntime.ts";
 import {
@@ -9583,7 +9584,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             );
           const isBindingEffortOption = (id: string) =>
             REASONING_EFFORT_OPTION_IDS.includes(id) ||
-            configOptions.some((option) => option.id === id && option.category === "thought_level");
+            configOptions.some((option) => option.id === id && isAcpThoughtLevelOption(option));
           const withinCeiling = (selection: { readonly id: string; readonly value: unknown }) => {
             if (ceiling === undefined || ceiling === "full-access" || !isModeChoice(selection.id)) {
               return true;

@@ -405,6 +405,39 @@ describe("new thread model fallback", () => {
       }).selection?.options,
     ).toEqual(expected);
   });
+  it("fallback takes the effort of reasoning options whose ids are not listed", () => {
+    const withReasoning = (slug: string, id: string) => [
+      {
+        slug,
+        name: slug,
+        isCustom: false,
+        capabilities: {
+          optionDescriptors: [
+            {
+              id,
+              label: "Thinking",
+              type: "select" as const,
+              role: "reasoning" as const,
+              options: [
+                { id: "low", label: "Low" },
+                { id: "high", label: "High" },
+              ],
+            },
+          ],
+        },
+      },
+    ];
+    expect(
+      resolveNewThreadModelSelection({
+        ...defaults,
+        defaultSelection: { ...selection, options: [{ id: "thinking", value: "high" }] },
+        providers: [
+          { ...limited, models: withReasoning(selection.model, "thinking") },
+          { ...available, models: withReasoning(fallback.model, "depth") },
+        ],
+      }).selection?.options,
+    ).toEqual([{ id: "depth", value: "high" }]);
+  });
   const weekly = {
     ...window,
     id: "seven_day",

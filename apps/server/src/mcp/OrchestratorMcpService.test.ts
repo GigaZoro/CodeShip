@@ -48,6 +48,10 @@ import {
   type ScheduledTaskUpsertInput,
 } from "@t3tools/contracts/scheduledTask";
 import type { ServerProvider } from "@t3tools/contracts/server";
+import { isReasoningEffortOption } from "@t3tools/contracts/model";
+import { acpProviderOptionDescriptors } from "@t3tools/provider-acp/server/sessionConfig";
+import { piModelCapabilities } from "@t3tools/provider-pi/server/modelCapabilities";
+import { BUNDLED_MODEL_MANIFEST } from "../provider/ModelManifest.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
@@ -3242,7 +3246,10 @@ describe("OrchestratorMcpService provider resolution", () => {
       },
     ];
 
-    const capabilitiesWith = (search?: string) =>
+    const capabilitiesWith = (
+      search?: string,
+      providers: ReadonlyArray<ServerProvider> = catalog,
+    ) =>
       Effect.gen(function* () {
         const service = yield* OrchestratorMcpService.OrchestratorMcpService;
         return yield* service.capabilities(scope, search === undefined ? {} : { search });
@@ -3269,8 +3276,8 @@ describe("OrchestratorMcpService provider resolution", () => {
                     [opencodeInstanceId]: { hiddenModels: ["oc/m02"], modelOrder: ["oc/m12"] },
                   },
                 }),
-                providerRegistryLayer(catalog),
-                adapterRegistryLayer([codexInstanceId, opencodeInstanceId]),
+                providerRegistryLayer(providers),
+                adapterRegistryLayer(providers.map((provider) => provider.instanceId)),
                 Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
                 Layer.mock(SecretRequests.SecretRequests)({}),
                 Layer.mock(RemoteDelegation.RemoteDelegation)({}),
@@ -3353,6 +3360,116 @@ describe("OrchestratorMcpService provider resolution", () => {
       }),
     );
 
+    it.effect("echoes a search that narrowed the listing, provider names included", () =>
+      Effect.gen(function* () {
+        assert.strictEqual((yield* capabilitiesWith("GPT 5")).search, "GPT 5");
+        assert.strictEqual((yield* capabilitiesWith("Codex")).search, "Codex");
+        assert.notProperty(yield* capabilitiesWith(), "search");
+        assert.notProperty(yield* capabilitiesWith(" "), "search");
+      }),
+    );
+
+    it.effect("names the reasoning option of Antigravity and Pi models", () =>
+      Effect.gen(function* () {
+        const antigravityInstanceId = ProviderInstanceId.make("antigravity_main");
+        const piInstanceId = ProviderInstanceId.make("pi");
+        const antigravityDescriptors = acpProviderOptionDescriptors({
+          configOptions: [
+            {
+              id: "thought_level",
+              name: "Thinking",
+              category: "thought_level",
+              type: "select",
+              currentValue: "high",
+              options: [
+                { value: "low", name: "Low" },
+                { value: "high", name: "High" },
+              ],
+            },
+          ],
+          modeState: undefined,
+        });
+        const piCapabilities = piModelCapabilities({ reasoning: true }, "medium");
+        const result = yield* capabilitiesWith(undefined, [
+          {
+            ...providerSnapshot({
+              instanceId: antigravityInstanceId,
+              driver: ProviderDriverKind.make("antigravity"),
+            }),
+            models: [
+              model("gemini-4-neon", {
+                capabilities: { optionDescriptors: antigravityDescriptors },
+              }),
+            ],
+          },
+          {
+            ...providerSnapshot({
+              instanceId: piInstanceId,
+              driver: ProviderDriverKind.make("pi"),
+            }),
+            models: [model("pi/frontier", { capabilities: piCapabilities })],
+          },
+        ]);
+        assert.deepEqual(
+          result.providers.map((provider) => provider.models[0]?.options),
+          [
+            [{ id: "thought_level", values: ["low", "high"], default: "high", role: "reasoning" }],
+            [
+              {
+                id: "thinking",
+                values: ["off", "minimal", "low", "medium", "high"],
+                default: "medium",
+                role: "reasoning",
+              },
+            ],
+          ],
+        );
+      }),
+    );
+
+    it("marks every built-in select with effort levels as the reasoning option", () => {
+      const effortLevels = new Set(["minimal", "low", "medium", "high", "xhigh", "max"]);
+      const builtIn = [
+        ...Object.entries(BUNDLED_MODEL_MANIFEST.providers ?? {}).flatMap(([driver, catalog]) =>
+          Object.entries(catalog.profiles).flatMap(([profile, entry]) =>
+            (entry.capabilities?.optionDescriptors ?? []).map((descriptor) => ({
+              source: `${driver}/${profile}`,
+              descriptor,
+            })),
+          ),
+        ),
+        ...piModelCapabilities(
+          { reasoning: true, thinkingLevelMap: { xhigh: "xhigh", max: "max" } },
+          "medium",
+        ).optionDescriptors!.map((descriptor) => ({ source: "pi", descriptor })),
+        ...acpProviderOptionDescriptors({
+          configOptions: [
+            {
+              id: "effort",
+              name: "Effort",
+              category: "thinking",
+              type: "select",
+              currentValue: "high",
+              options: [
+                { value: "low", name: "Low" },
+                { value: "high", name: "High" },
+              ],
+            },
+          ],
+          modeState: undefined,
+        }).map((descriptor) => ({ source: "acp", descriptor })),
+      ];
+      const unmarked = builtIn.flatMap(({ source, descriptor }) =>
+        descriptor.type === "select" &&
+        descriptor.options.filter((choice) => effortLevels.has(choice.id)).length >= 2 &&
+        !isReasoningEffortOption(descriptor)
+          ? [`${source}:${descriptor.id}`]
+          : [],
+      );
+      assert.isAbove(builtIn.length, 0);
+      assert.deepEqual(unmarked, []);
+    });
+
     it.effect("describes models by id, distinct label, and option values", () =>
       Effect.gen(function* () {
         const codex = (yield* capabilitiesWith()).providers[0];
@@ -3361,7 +3478,7 @@ describe("OrchestratorMcpService provider resolution", () => {
             id: "gpt-6",
             label: "Sol",
             options: [
-              { id: "effort", values: ["low", "high"], default: "high" },
+              { id: "effort", values: ["low", "high"], default: "high", role: "reasoning" },
               { id: "fastMode", values: [false, true] },
               { id: "agent", values: ["build"], default: "build" },
             ],

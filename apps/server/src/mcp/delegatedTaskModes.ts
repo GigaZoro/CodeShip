@@ -1,5 +1,5 @@
 import {
-  REASONING_EFFORT_OPTION_IDS,
+  isReasoningEffortOption,
   type ProviderOptionDescriptor,
   type ProviderOptionSelection,
 } from "@t3tools/contracts/model";
@@ -364,12 +364,8 @@ export function withRoleEffort(input: {
   readonly descriptors: ReadonlyArray<ProviderOptionDescriptor> | undefined;
   readonly options: ReadonlyArray<ProviderOptionSelection> | undefined;
 }): ReadonlyArray<ProviderOptionSelection> | undefined {
-  const descriptor = input.descriptors?.find(
-    (candidate) =>
-      candidate.type === "select" &&
-      (candidate.role === "reasoning" || REASONING_EFFORT_OPTION_IDS.includes(candidate.id)),
-  );
-  if (descriptor?.type !== "select") return input.options;
+  const descriptor = input.descriptors?.find(isReasoningEffortOption);
+  if (descriptor === undefined) return input.options;
   const choice = ROLE_EFFORT_PREFERENCE[input.role ?? "general"].find((id) =>
     descriptor.options.some((option) => option.id === id),
   );

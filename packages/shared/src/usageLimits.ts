@@ -1,6 +1,7 @@
 import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import {
   ANTIGRAVITY_DEFAULT_MODEL,
+  isReasoningEffortOption,
   PROVIDER_DISPLAY_NAMES,
   REASONING_EFFORT_OPTION_IDS,
 } from "@t3tools/contracts/model";
@@ -619,7 +620,7 @@ export function resolveNewThreadModelSelection(input: {
       acceptedOptionSelections(descriptors, fallbackSelection.options),
     );
     return {
-      selection: withEffortOf(adapted, selection, candidate),
+      selection: withEffortOf(adapted, candidate, selection, provider),
       fallback: fallbackReason,
     };
   };
@@ -667,23 +668,26 @@ export function resolveNewThreadModelSelection(input: {
 /** The fallback keeps the default's effort level when its own model offers that level. */
 function withEffortOf(
   target: ModelSelection,
+  targetProvider: ServerProvider,
   source: ModelSelection,
-  provider: ServerProvider,
+  sourceProvider: ServerProvider,
 ): ModelSelection {
-  const isEffort = (option: { readonly id: string }) =>
-    REASONING_EFFORT_OPTION_IDS.includes(option.id);
-  if (target.options?.some(isEffort)) return target;
-  const effort = source.options?.find(isEffort)?.value;
-  if (typeof effort !== "string") return target;
-  const descriptor = provider.models
-    .find((model) => model.slug === target.model)
-    ?.capabilities?.optionDescriptors?.find(
-      (candidate) =>
-        candidate.type === "select" &&
-        isEffort(candidate) &&
-        candidate.options.some((choice) => choice.id === effort),
-    );
-  return descriptor
+  const reasoningOption = (provider: ServerProvider, model: string) =>
+    provider.models
+      .find((entry) => entry.slug === model)
+      ?.capabilities?.optionDescriptors?.find(isReasoningEffortOption);
+  const descriptor = reasoningOption(targetProvider, target.model);
+  if (descriptor === undefined || target.options?.some((option) => option.id === descriptor.id)) {
+    return target;
+  }
+  // A saved selection carries no role, so its own model's descriptor names the effort option.
+  const sourceEffortId = reasoningOption(sourceProvider, source.model)?.id;
+  const effort = source.options?.find((option) =>
+    sourceEffortId === undefined
+      ? REASONING_EFFORT_OPTION_IDS.includes(option.id)
+      : option.id === sourceEffortId,
+  )?.value;
+  return typeof effort === "string" && descriptor.options.some((choice) => choice.id === effort)
     ? { ...target, options: [...(target.options ?? []), { id: descriptor.id, value: effort }] }
     : target;
 }

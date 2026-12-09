@@ -496,6 +496,76 @@ describe("AB#7416 pre-send model and effort verification", () => {
   );
 
   it.effect(
+    "ACP session refuses an unadvertised effort on a thinking-category option pre-send",
+    () =>
+      Effect.gen(function* () {
+        const transcript: Array<TranscriptEntry> = [];
+        const instanceId = ProviderInstanceId.make("acp_thinking_category");
+        const adapter = yield* makeAcpAdapterV2({
+          instanceId,
+          selfInvocation: yield* resolveSelfInvocation(),
+          flavor: {
+            driver: NEON_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            makeRuntime: () =>
+              Effect.succeed(
+                makeFakeAcpRuntime({
+                  transcript,
+                  initialOptions: [
+                    {
+                      id: "model",
+                      name: "Model",
+                      category: "model",
+                      type: "select",
+                      currentValue: "devstral",
+                      options: [{ value: "devstral", name: "Devstral" }],
+                    },
+                    {
+                      id: "depth",
+                      name: "Thinking",
+                      category: "thinking",
+                      type: "select",
+                      currentValue: "high",
+                      options: [
+                        { value: "low", name: "Low" },
+                        { value: "high", name: "High" },
+                      ],
+                    },
+                  ],
+                }),
+              ),
+          },
+        });
+
+        const exit = yield* Effect.exit(
+          adapter.openSession({
+            threadId: ThreadId.make("thread-thinking-category"),
+            providerSessionId: ProviderSessionId.make("ps-thinking-category"),
+            modelSelection: {
+              instanceId,
+              model: "devstral",
+              options: [{ id: "depth", value: "max" }],
+            },
+            runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              cwd: process.cwd(),
+            }),
+          }),
+        );
+
+        if (!Exit.isFailure(exit)) {
+          throw new Error("expected openSession to refuse the unadvertised effort");
+        }
+        assert.equal(
+          makeProviderFailure({ cause: exit.cause }).code,
+          OPTION_NOT_SUPPORTED_FAILURE_CODE,
+        );
+        assert.equal(transcript.filter((e) => e.method === "session/prompt").length, 0);
+      }).pipe(Effect.provide(adapterTestLayer)),
+  );
+
+  it.effect(
     "Neon ACP session translates legacy thinking_level to live thought_level while preserving unsupported-value pre-send rejection",
     () =>
       Effect.gen(function* () {

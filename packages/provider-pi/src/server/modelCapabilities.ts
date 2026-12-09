@@ -56,6 +56,7 @@ function thinkingDescriptor(
     id: "thinking",
     label: "Thinking",
     type: "select",
+    role: "reasoning",
     options: levels.map((level): ProviderOptionChoice => ({
       id: level,
       label: PI_THINKING_LEVEL_LABELS[level],

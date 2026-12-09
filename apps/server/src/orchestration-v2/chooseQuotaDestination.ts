@@ -1,6 +1,6 @@
 import type { NodeId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { DelegatedTaskRole } from "@t3tools/contracts/delegatedTaskRole";
-import { REASONING_EFFORT_OPTION_IDS } from "@t3tools/contracts/model";
+import { isReasoningEffortOption } from "@t3tools/contracts/model";
 import { ModelSelection, type AutoRoutingConstraints } from "@t3tools/contracts/modelSelection";
 import type { AutoRouteDecision } from "@t3tools/contracts/orchestrationV2";
 import {
@@ -803,10 +803,7 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
     )[0];
   const winnerProvider = current.get(winner.route.selection.instanceId);
   const model = winnerProvider?.models.find((m) => m.slug === winner.route.selection.model);
-  const effortOption = model?.capabilities?.optionDescriptors?.find(
-    (d) =>
-      d.type === "select" && (d.role === "reasoning" || REASONING_EFFORT_OPTION_IDS.includes(d.id)),
-  );
+  const effortOption = model?.capabilities?.optionDescriptors?.find(isReasoningEffortOption);
   const selectedEffort = winner.route.selection.options?.find(
     (o) => o.id === effortOption?.id,
   )?.value;

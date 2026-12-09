@@ -78,7 +78,11 @@ import {
   type OrchestratorMcpThreadWaitResult,
   type OrchestratorMcpUpdateScheduledTaskInput,
 } from "@t3tools/contracts/orchestratorMcp";
-import type { ProviderOptionDescriptor, ProviderOptionSelection } from "@t3tools/contracts/model";
+import {
+  isReasoningEffortOption,
+  type ProviderOptionDescriptor,
+  type ProviderOptionSelection,
+} from "@t3tools/contracts/model";
 import { workflowParticipant } from "@t3tools/contracts/providerWorkflow";
 import { isProviderAvailable, type ServerProviderModel } from "@t3tools/contracts/provider";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
@@ -732,14 +736,16 @@ function advertisedModelsHint(models: ReadonlyArray<ServerProviderModel>, reques
   }.`;
 }
 
-/** Option ids and allowed values are all a delegating agent needs; labels are UI copy. */
+/** Option ids, allowed values and role are all a delegating agent needs; labels are UI copy. */
 function capabilityModelOption(descriptor: ProviderOptionDescriptor): OrchestratorMcpModelOption {
   const defaultValue = getProviderOptionCurrentValue(descriptor);
+  const role = isReasoningEffortOption(descriptor) ? "reasoning" : descriptor.role;
   return {
     id: descriptor.id,
     values:
       descriptor.type === "boolean" ? [false, true] : descriptor.options.map((choice) => choice.id),
     ...(defaultValue === undefined ? {} : { default: defaultValue }),
+    ...(role === undefined ? {} : { role }),
   };
 }
 
@@ -4518,6 +4524,7 @@ const make = Effect.gen(function* () {
         inheritedOptions: acceptedOptionSelections(inheritedDescriptors, inherited?.options) ?? [],
         runtimeMode: limits.runtimeMode,
         interactionMode: limits.interactionMode,
+        ...(searchTerms.length === 0 ? {} : { search: input.search }),
         providers: providers.map((provider) => {
           const constraints = [
             ...providerConstraints(
