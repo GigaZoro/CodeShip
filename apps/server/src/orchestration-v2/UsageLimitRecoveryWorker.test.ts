@@ -1751,3 +1751,360 @@ describe("pay-per-use recovery isolation", () => {
     );
   });
 });
+
+describe("null-reset zero-work scheduled task failover (AB#11712)", () => {
+  const codexDriver = ProviderDriverKind.make("codex");
+  const agDriver = ProviderDriverKind.make("antigravity");
+  const codexMain = ProviderInstanceId.make("codex");
+  const codexSpare = ProviderInstanceId.make("codex_9d926428");
+  const claudeMain = ProviderInstanceId.make("claudeAgent");
+  const agGeneric = ProviderInstanceId.make("antigravity");
+  const agAsd = ProviderInstanceId.make("antigravity_asd");
+  const agAkucheri = ProviderInstanceId.make("antigravity_akucheri");
+
+  const codexModels: ServerProvider["models"] = [model("gpt-6.1-terra", "GPT-6.1 Terra")];
+  const claudeModels: ServerProvider["models"] = [model("claude-sonnet-5-5", "Claude Sonnet 5.5")];
+  const agModels: ServerProvider["models"] = [
+    {
+      slug: "gemini-4-argon",
+      name: "Gemini 4 Argon",
+      isCustom: false,
+      capabilities: {
+        optionDescriptors: [
+          {
+            id: "thinking_level",
+            label: "Thinking level",
+            type: "select",
+            options: [{ id: "medium", label: "Medium" }],
+          },
+        ],
+      },
+    },
+  ];
+
+  const scheduledFallbacks = [
+    {
+      instanceId: claudeMain,
+      model: "claude-sonnet-5-5",
+      options: [{ id: "effort", value: "medium" }],
+    },
+    {
+      instanceId: codexMain,
+      model: "gpt-6.1-terra",
+      options: [{ id: "reasoningEffort", value: "medium" }],
+    },
+    {
+      instanceId: agGeneric,
+      model: "gemini-4-argon",
+      options: [{ id: "thinking_level", value: "medium" }],
+    },
+  ] as const;
+
+  const zeroWorkCodexStop: ProjectionStore.ProjectionLimitRecoveryCandidate = {
+    ...thread,
+    providerInstanceId: codexMain,
+    latestRunProviderInstanceId: codexMain,
+    latestRunModel: "gpt-6.1-terra",
+    latestRunWorkDone: false,
+    usageLimitResetAt: null,
+    modelSelection: {
+      instanceId: codexMain,
+      model: "gpt-6.1-terra",
+      options: [{ id: "reasoningEffort", value: "medium" }],
+    },
+    scheduledTaskFallbackModelSelections: scheduledFallbacks,
+  };
+
+  const fleetProviders = [
+    provider(claudeMain, { driver: claude, models: claudeModels }),
+    provider(codexMain, { driver: codexDriver, models: codexModels }),
+    provider(codexSpare, { driver: codexDriver, models: codexModels }),
+    provider(agAsd, { driver: agDriver, models: agModels }),
+    provider(agAkucheri, { driver: agDriver, models: agModels }),
+  ];
+
+  const fleetSettings = {
+    ...DEFAULT_SERVER_SETTINGS,
+    failoverLimitedThreads: true,
+    providerInstanceFailoverOrder: [claudeMain, codexMain, codexSpare, agAsd, agAkucheri],
+    providerInstances: {
+      [claudeMain]: { driver: claude, enabled: true },
+      [codexMain]: { driver: codexDriver, enabled: true },
+      [codexSpare]: { driver: codexDriver, enabled: true },
+      [agAsd]: { driver: agDriver, enabled: true },
+      [agAkucheri]: { driver: agDriver, enabled: true },
+    },
+  };
+
+  const nullRefusal: ReadonlyArray<ProjectionStore.RecordedUsageLimit> = [
+    { resetAt: null, refusedAt: "2026-10-29T11:59:00.000Z" },
+  ];
+
+  it("prefers an alternate same-provider account with room on a null-reset zero-work stop", () => {
+    const decision = UsageLimitRecoveryWorker.limitFailoverDecision({
+      thread: zeroWorkCodexStop,
+      settings: fleetSettings,
+      providers: fleetProviders,
+      recordedLimits: new Map([
+        [claudeMain, nullRefusal],
+        [codexMain, nullRefusal],
+      ]),
+      mcpSignInsNeeded: new Map(),
+      nowMs: now,
+    });
+    assert.equal(decision.evidence.reason, "selected");
+    assert.equal(decision.command?.modelSelection?.instanceId, codexSpare);
+    assert.equal(decision.command?.modelSelection?.model, "gpt-6.1-terra");
+  });
+
+  it("fails over across providers via fallbackModelSelections when all same-provider accounts are limited with null reset_at", () => {
+    const decision = UsageLimitRecoveryWorker.limitFailoverDecision({
+      thread: zeroWorkCodexStop,
+      settings: fleetSettings,
+      providers: fleetProviders,
+      recordedLimits: new Map([
+        [claudeMain, nullRefusal],
+        [codexMain, nullRefusal],
+        [codexSpare, nullRefusal],
+      ]),
+      mcpSignInsNeeded: new Map(),
+      nowMs: now,
+    });
+    assert.equal(decision.evidence.reason, "selected");
+    assert.equal(decision.evidence.selected, evidenceKey(agAsd));
+    assert.deepEqual(decision.command?.modelSelection, {
+      instanceId: agAsd,
+      model: "gemini-4-argon",
+      options: [{ id: "thinking_level", value: "medium" }],
+    });
+    assert.isTrue(
+      decision.evidence.candidates.some(
+        (candidate) => candidate.id === evidenceKey(agAsd) && candidate.reason === "eligible",
+      ),
+    );
+    assert.isFalse(
+      decision.evidence.candidates.some(
+        (candidate) => candidate.id === evidenceKey(agAsd) && candidate.reason === "driver_pinned",
+      ),
+    );
+  });
+
+  it("also fails over zero-work scheduled runs across fallbackModelSelections when reset_at is present", () => {
+    const decision = UsageLimitRecoveryWorker.limitFailoverDecision({
+      thread: { ...zeroWorkCodexStop, usageLimitResetAt: resetAt },
+      settings: fleetSettings,
+      providers: fleetProviders,
+      recordedLimits: new Map([
+        [claudeMain, [{ resetAt, refusedAt: "2026-10-29T11:59:00.000Z" }]],
+        [codexMain, [{ resetAt, refusedAt: "2026-10-29T11:59:00.000Z" }]],
+        [codexSpare, [{ resetAt, refusedAt: "2026-10-29T11:59:00.000Z" }]],
+      ]),
+      mcpSignInsNeeded: new Map(),
+      nowMs: now,
+    });
+    assert.equal(decision.command?.modelSelection?.instanceId, agAsd);
+    assert.equal(decision.command?.modelSelection?.model, "gemini-4-argon");
+  });
+
+  it("keeps non-zero-work or hold-expired null-reset stops in place", () => {
+    const allSameLimited = new Map([
+      [claudeMain, nullRefusal],
+      [codexMain, nullRefusal],
+      [codexSpare, nullRefusal],
+    ]);
+    // Mid-work run with null reset stays put.
+    assert.isNull(
+      limitFailoverCommand({
+        thread: { ...zeroWorkCodexStop, latestRunWorkDone: true },
+        settings: fleetSettings,
+        providers: fleetProviders,
+        recordedLimits: allSameLimited,
+        mcpSignInsNeeded: new Map(),
+        nowMs: now,
+      }),
+    );
+    // Mid-work run with a known reset does not cross providers via scheduled fallbacks.
+    assert.isNull(
+      limitFailoverCommand({
+        thread: { ...zeroWorkCodexStop, usageLimitResetAt: resetAt, latestRunWorkDone: true },
+        settings: fleetSettings,
+        providers: fleetProviders,
+        recordedLimits: allSameLimited,
+        mcpSignInsNeeded: new Map(),
+        nowMs: now,
+      }),
+    );
+    // Null-reset zero-work stop whose 5-hour hold has elapsed does not bounce.
+    assert.isNull(
+      limitFailoverCommand({
+        thread: {
+          ...zeroWorkCodexStop,
+          latestRunCompletedAt: DateTime.makeUnsafe(now - 5 * 60 * 60 * 1000),
+          updatedAt: DateTime.makeUnsafe(now - 5 * 60 * 60 * 1000),
+        },
+        settings: fleetSettings,
+        providers: fleetProviders,
+        recordedLimits: allSameLimited,
+        mcpSignInsNeeded: new Map(),
+        nowMs: now,
+      }),
+    );
+  });
+
+  it("marks fallback providers usage_limited rather than driver_pinned when every fallback is also limited", () => {
+    const decision = UsageLimitRecoveryWorker.limitFailoverDecision({
+      thread: zeroWorkCodexStop,
+      settings: fleetSettings,
+      providers: fleetProviders,
+      recordedLimits: new Map([
+        [claudeMain, nullRefusal],
+        [codexMain, nullRefusal],
+        [codexSpare, nullRefusal],
+        [agAsd, nullRefusal],
+        [agAkucheri, nullRefusal],
+      ]),
+      mcpSignInsNeeded: new Map(),
+      nowMs: now,
+    });
+    assert.isNull(decision.command);
+    assert.equal(decision.evidence.reason, "no_eligible_account");
+    assert.isTrue(
+      decision.evidence.candidates.some(
+        (candidate) => candidate.id === evidenceKey(agAsd) && candidate.reason === "usage_limited",
+      ),
+    );
+  });
+
+  it.effect(
+    "sweep does not short-circuit an observationOnly null-reset zero-work scheduled stop on no_actionable_reset",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(now);
+        const dispatched = yield* Queue.unbounded<OrchestrationV2ServerCommand>();
+        const layer = UsageLimitRecoveryWorker.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              SqlitePersistence.layerMemory,
+              Scheduler.layer,
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getSignedOutCandidates: () => Effect.succeed([]),
+                getLimitRecoveryCandidates: () =>
+                  Effect.succeed([{ ...zeroWorkCodexStop, observationOnly: true as const }]),
+                getUsageLimitedProviderInstances: () =>
+                  Effect.succeed(
+                    new Map([
+                      [claudeMain, nullRefusal],
+                      [codexMain, nullRefusal],
+                      [codexSpare, nullRefusal],
+                    ]),
+                  ),
+                getLimitRecoveryWakeAt: () => Effect.succeed(null),
+              }),
+              Layer.mock(ThreadManagement.ThreadManagementService)({
+                dispatch: (command, recorder) =>
+                  Effect.gen(function* () {
+                    const targetId =
+                      command.type === "message.dispatch"
+                        ? (command.modelSelection?.instanceId ?? agAsd)
+                        : agAsd;
+                    if (recorder) {
+                      yield* recorder.route(evidenceKey(targetId), {
+                        candidates: [{ id: evidenceKey(targetId), reason: "eligible" }],
+                        omitted: 0,
+                      });
+                    }
+                    yield* Queue.offer(dispatched, command);
+                    return {} as never;
+                  }),
+              }),
+              Layer.mock(Orchestrator.OrchestratorV2)({ streamDomainEvents: Stream.never }),
+              Layer.mock(ServerSettings.ServerSettingsService)({
+                getSettings: Effect.succeed(fleetSettings),
+                streamChanges: Stream.never,
+              }),
+              Layer.mock(ProviderMcp.ProviderMcp)({ listLoaded: () => Effect.succeedNone }),
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed(fleetProviders),
+                streamChanges: Stream.never,
+              }),
+              Layer.mock(AccountRouting.AccountRouting)({
+                releaseAllowedHolds: Effect.succeed(false),
+                creditAccess: () => Effect.succeed(NO_CREDIT_ACCESS),
+              }),
+            ),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const command = yield* Queue.take(dispatched);
+          assert(command.type === "message.dispatch");
+          assert.deepEqual(command.modelSelection, {
+            instanceId: agAsd,
+            model: "gemini-4-argon",
+            options: [{ id: "thinking_level", value: "medium" }],
+          });
+          assert.equal(command.automaticContinuationOfRunId, runId);
+          const sql = yield* SqlClient.SqlClient;
+          assert.deepEqual(
+            yield* sql`SELECT snapshot ->> 'reason' AS reason, selected_key FROM usage_stop_decisions`,
+            [{ reason: "selected", selected_key: evidenceKey(agAsd) }],
+          );
+        }).pipe(Effect.provide(Layer.merge(layer, SqlitePersistence.layerMemory)));
+      }),
+  );
+
+  it.effect(
+    "sweep wakes when a scheduled task's cross-provider fallback limit ends on a null-reset zero-work stop",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(now);
+        const queries = yield* Queue.unbounded<number>();
+        const layer = UsageLimitRecoveryWorker.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              SqlitePersistence.layerMemory,
+              Scheduler.layer,
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getSignedOutCandidates: () => Effect.succeed([]),
+                getLimitRecoveryCandidates: () =>
+                  Clock.currentTimeMillis.pipe(
+                    Effect.flatMap((nowMs) => Queue.offer(queries, nowMs - now)),
+                    Effect.as([zeroWorkCodexStop]),
+                  ),
+                getUsageLimitedProviderInstances: () =>
+                  Effect.succeed(
+                    new Map([
+                      [claudeMain, nullRefusal],
+                      [codexMain, nullRefusal],
+                      [codexSpare, nullRefusal],
+                      [agAsd, [{ resetAt: freedAt, refusedAt: "2026-10-29T11:59:00.000Z" }]],
+                      [agAkucheri, nullRefusal],
+                    ]),
+                  ),
+                getLimitRecoveryWakeAt: () => Effect.succeed(null),
+              }),
+              Layer.mock(ThreadManagement.ThreadManagementService)({}),
+              Layer.mock(Orchestrator.OrchestratorV2)({ streamDomainEvents: Stream.never }),
+              Layer.mock(ServerSettings.ServerSettingsService)({
+                getSettings: Effect.succeed(fleetSettings),
+                streamChanges: Stream.never,
+              }),
+              Layer.mock(ProviderMcp.ProviderMcp)({ listLoaded: () => Effect.succeedNone }),
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed(fleetProviders),
+                streamChanges: Stream.never,
+              }),
+              Layer.mock(AccountRouting.AccountRouting)({
+                releaseAllowedHolds: Effect.succeed(false),
+                creditAccess: () => Effect.succeed(NO_CREDIT_ACCESS),
+              }),
+            ),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          assert.equal(yield* Queue.take(queries), 0);
+          yield* TestClock.adjust("10 minutes");
+          assert.equal(yield* Queue.take(queries), 120_000);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+});

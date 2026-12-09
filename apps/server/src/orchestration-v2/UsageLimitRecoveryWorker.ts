@@ -13,6 +13,7 @@ import {
 import { limitRecoveryDeclined, snoozeHoldsStop } from "@t3tools/shared/orchestrationV2ThreadError";
 import { resolveSelectableModel } from "@t3tools/shared/model";
 import { canAccountRun } from "@t3tools/shared/serverSettings";
+import { usageHoldMs } from "@t3tools/shared/usageLimits";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -32,12 +33,14 @@ import {
   autoLimitFailoverTarget,
   type McpSignIns,
   nextAutoFailoverRoomAt,
+  nextScheduledFallbackFailoverRoomAt,
   readMcpSignIns,
   runLiftsScope,
   modelWithRoom,
   nextAccountRoomAt,
   recoveryRoomAt,
   routeAccount,
+  scheduledFallbackFailoverTarget,
 } from "./AccountRouting.ts";
 import {
   boundedCandidates,
@@ -319,17 +322,53 @@ function otherAccountSearch<Input extends AccountRoutingContext & McpSignIns>(
   };
 }
 
+function isNullResetZeroWorkFailoverCandidate(
+  thread: Pick<
+    ProjectionStore.ProjectionLimitRecoveryCandidate,
+    "status" | "lastErrorClass" | "usageLimitResetAt" | "latestRunWorkDone"
+  >,
+): boolean {
+  return (
+    thread.status === "failed" &&
+    thread.lastErrorClass === "usage_limit" &&
+    thread.usageLimitResetAt == null &&
+    thread.latestRunWorkDone === false
+  );
+}
+
+function scheduledFallbacksFor(
+  thread: Pick<
+    ProjectionStore.ProjectionLimitRecoveryCandidate,
+    "latestRunWorkDone" | "scheduledTaskFallbackModelSelections"
+  >,
+): ReadonlyArray<ModelSelection> | undefined {
+  return thread.latestRunWorkDone === false && thread.scheduledTaskFallbackModelSelections?.length
+    ? thread.scheduledTaskFallbackModelSelections
+    : undefined;
+}
+
 /** The search for another account of its driver that a limited thread could move to, or null when it stays. */
 function failoverSearch({ thread, ...input }: FailoverInput) {
   const runId = waitingRunId(thread, input.nowMs);
-  const resetMs = Date.parse(thread.usageLimitResetAt ?? "");
-  // Limited accounts are skipped only until their reported reset, so a stop without one
-  // could bounce between two limited accounts. A passed reset is auto-resume's job.
-  if (runId === null || !(resetMs > input.nowMs + MIN_FAILOVER_WAIT_MS)) return null;
+  if (runId === null) return null;
   const current = input.providers.find(
     (provider) => provider.instanceId === thread.providerInstanceId,
   );
-  return current === undefined ? null : { ...otherAccountSearch(input, thread, current), runId };
+  if (current === undefined) return null;
+  const limitEndMs =
+    thread.usageLimitResetAt != null
+      ? Date.parse(thread.usageLimitResetAt)
+      : isNullResetZeroWorkFailoverCandidate(thread)
+        ? DateTime.toEpochMillis(thread.latestRunCompletedAt ?? thread.updatedAt) +
+          usageHoldMs(current.usageLimits)
+        : NaN;
+  // A reset minutes away is cheaper to wait out; an expired hold or reset is not failover's job.
+  if (!(limitEndMs > input.nowMs + MIN_FAILOVER_WAIT_MS)) return null;
+  return {
+    ...otherAccountSearch(input, thread, current),
+    ...(scheduledFallbacksFor(thread) !== undefined ? { preferEarliestReset: true } : {}),
+    runId,
+  };
 }
 
 function isAutoThread(
@@ -344,7 +383,8 @@ function isAutoThread(
 /**
  * Moves a thread stopped by a usage limit, or held by its provider until the reset, to the first
  * account of its driver with plan usage left, else (for an Auto thread) another Auto-eligible
- * model or provider with plan usage, else prepaid credits.
+ * model or provider with plan usage, else (for a zero-work scheduled task run) its saved
+ * `fallbackModelSelections`, else prepaid credits.
  */
 export function limitFailoverCommand(input: FailoverInput): DispatchCommand | null {
   return limitFailoverDecision(input).command;
@@ -352,12 +392,25 @@ export function limitFailoverCommand(input: FailoverInput): DispatchCommand | nu
 
 export function limitFailoverDecision(input: FailoverInput, switching = true) {
   const search = switching ? failoverSearch(input) : null;
-  const candidates: Array<{ id: string; reason: AccountEligibility | "source_account" }> = [];
+  const candidateReasons = new Map<string, AccountEligibility | "source_account">();
   const observe = (instanceId: ProviderInstanceId, reason: AccountEligibility) => {
-    candidates.push({
-      id: evidenceKey(instanceId),
-      reason: instanceId === input.thread.providerInstanceId ? "source_account" : reason,
-    });
+    candidateReasons.set(
+      evidenceKey(instanceId),
+      instanceId === input.thread.providerInstanceId ? "source_account" : reason,
+    );
+  };
+  const observeFallback = (instanceId: ProviderInstanceId, reason: AccountEligibility) => {
+    if (instanceId === input.thread.providerInstanceId) return;
+    const id = evidenceKey(instanceId);
+    const existing = candidateReasons.get(id);
+    if (
+      existing === undefined ||
+      existing === "driver_pinned" ||
+      reason === "eligible" ||
+      (existing === "account_unavailable" && reason === "usage_limited")
+    ) {
+      candidateReasons.set(id, reason);
+    }
   };
   const sameProvider =
     search === null
@@ -366,6 +419,7 @@ export function limitFailoverDecision(input: FailoverInput, switching = true) {
           (account) => account.instanceId !== search.exceptInstanceId,
         );
   const autoThread = isAutoThread(input.thread);
+  const scheduledFallbacks = scheduledFallbacksFor(input.thread);
   const target: ModelSelection | undefined =
     search === null
       ? undefined
@@ -378,16 +432,34 @@ export function limitFailoverDecision(input: FailoverInput, switching = true) {
               ...(input.thread.runtimeMode === undefined
                 ? {}
                 : { runtimeMode: input.thread.runtimeMode }),
+              ...(scheduledFallbacks === undefined
+                ? {}
+                : { fallbackModelSelections: scheduledFallbacks }),
             },
             sameProvider,
           )
-        : sameProvider === undefined
-          ? undefined
-          : {
-              ...input.thread.modelSelection,
-              instanceId: sameProvider.instanceId,
-              model: sameProvider.model,
-            };
+        : scheduledFallbacks !== undefined
+          ? scheduledFallbackFailoverTarget(
+              {
+                ...input,
+                projectId: input.thread.projectId,
+                selection: input.thread.modelSelection,
+                ...(input.thread.runtimeMode === undefined
+                  ? {}
+                  : { runtimeMode: input.thread.runtimeMode }),
+                fallbackModelSelections: scheduledFallbacks,
+              },
+              sameProvider,
+              observeFallback,
+            )
+          : sameProvider === undefined
+            ? undefined
+            : {
+                ...input.thread.modelSelection,
+                instanceId: sameProvider.instanceId,
+                model: sameProvider.model,
+              };
+  const candidates = Array.from(candidateReasons, ([id, reason]) => ({ id, reason }));
   const command =
     search === null || target === undefined
       ? null
@@ -629,8 +701,10 @@ const makeSweep = Effect.gen(function* () {
             .getSignedOutCandidates({ now, maxAgeMs: MAX_SIGNED_OUT_FAILURE_AGE_MS })
             .pipe(NodeSqliteClient.inBackground)
         : [];
+    const canEvaluateCandidate = (thread: ProjectionStore.ProjectionLimitRecoveryCandidate) =>
+      !thread.observationOnly || (switching && isNullResetZeroWorkFailoverCandidate(thread));
     const providers =
-      candidates.some((thread) => !thread.observationOnly) || signedOut.length > 0
+      candidates.some(canEvaluateCandidate) || signedOut.length > 0
         ? yield* providerRegistry.getProviders
         : null;
     const routing =
@@ -656,7 +730,7 @@ const makeSweep = Effect.gen(function* () {
       routing === null
         ? []
         : yield* Effect.forEach(
-            [...signedOut, ...candidates.filter((thread) => !thread.observationOnly)],
+            [...signedOut, ...candidates.filter(canEvaluateCandidate)],
             (thread) =>
               accountRouting
                 .creditAccess(thread.id)
@@ -708,7 +782,7 @@ const makeSweep = Effect.gen(function* () {
     for (const thread of candidates) {
       const routed = routingFor(thread);
       if (thread.latestRunId === null) continue;
-      if (thread.observationOnly) {
+      if (!canEvaluateCandidate(thread)) {
         yield* recordStopDecision(
           {
             source: thread.latestRunId,
@@ -731,7 +805,16 @@ const makeSweep = Effect.gen(function* () {
       const decision = limitFailoverDecision({ ...routed, thread }, switching);
       const continuation = decision.command ?? resetCreditResumeCommand({ ...routed, thread });
       const source = thread.latestRunId;
-      const record = (command: DispatchCommand | null, evidence = decision.evidence) =>
+      const fallbackEvidence =
+        thread.observationOnly && decision.evidence.reason === "search_not_applicable"
+          ? {
+              reason: "no_actionable_reset" as const,
+              candidates: [],
+              omitted: 0,
+              selected: null,
+            }
+          : decision.evidence;
+      const record = (command: DispatchCommand | null, evidence = fallbackEvidence) =>
         recordStopDecision(
           { source, heldAttempt: thread.heldAttemptId, command, evidence, nowMs },
           { recent: recentDecisions },
@@ -821,6 +904,19 @@ const makeSweep = Effect.gen(function* () {
           });
           if (nextAutoRoom !== null && nextAutoRoom > nowMs) {
             targetRoomAt = Math.min(targetRoomAt, nextAutoRoom);
+          }
+        }
+        const scheduledFallbacks = scheduledFallbacksFor(thread);
+        if (switching && scheduledFallbacks !== undefined && waitingRunId(thread, nowMs) !== null) {
+          const nextFallbackRoom = nextScheduledFallbackFailoverRoomAt({
+            ...routed,
+            projectId: thread.projectId,
+            selection: thread.modelSelection,
+            ...(thread.runtimeMode === undefined ? {} : { runtimeMode: thread.runtimeMode }),
+            fallbackModelSelections: scheduledFallbacks,
+          });
+          if (nextFallbackRoom !== null && nextFallbackRoom > nowMs) {
+            targetRoomAt = Math.min(targetRoomAt, nextFallbackRoom);
           }
         }
         continue;

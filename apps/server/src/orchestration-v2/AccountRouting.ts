@@ -1578,6 +1578,180 @@ export function nextAutoFailoverRoomAt(
   return Number.isFinite(earliest) ? earliest : null;
 }
 
+/**
+ * Failover target from a scheduled task's saved `fallbackModelSelections` when a zero-work run
+ * hits a usage limit. Prefers subscription plan room (same-provider account, then fallbacks in
+ * configured order) over prepaid credits, and never selects the exact stopped account and model.
+ */
+export function scheduledFallbackFailoverTarget(
+  input: AccountRoutingContext &
+    McpSignIns & {
+      readonly projectId: ProjectId;
+      readonly selection: ModelSelection;
+      readonly runtimeMode?: RuntimeMode | undefined;
+      readonly fallbackModelSelections: ReadonlyArray<ModelSelection>;
+    },
+  sameProvider:
+    | {
+        readonly instanceId: ProviderInstanceId;
+        readonly model: string;
+        readonly onCredits: boolean;
+      }
+    | undefined,
+  observe?: ObserveAccount,
+): ModelSelection | undefined {
+  if (sameProvider !== undefined && !sameProvider.onCredits) {
+    return {
+      ...input.selection,
+      instanceId: sameProvider.instanceId,
+      model: sameProvider.model,
+    };
+  }
+  const current = input.providers.find(
+    (provider) => provider.instanceId === input.selection.instanceId,
+  );
+  const currentCanonical =
+    current === undefined ? input.selection.model : canonicalModel(current, input.selection.model);
+  let creditFallback: ModelSelection | undefined;
+  for (const fallback of input.fallbackModelSelections) {
+    const named = input.providers.find((provider) => provider.instanceId === fallback.instanceId);
+    const driver =
+      named?.driver ??
+      resolveFallbackProviderDriver({
+        instanceId: fallback.instanceId,
+        providers: input.providers,
+        providerInstances: input.settings.providerInstances,
+      });
+    if (driver === undefined) continue;
+    const accounts = accountsWithRoom(
+      {
+        ...input,
+        background: true,
+        driver,
+        model: fallback.model,
+        preferEarliestReset: true,
+      },
+      observe
+        ? (instanceId, reason) => {
+            const candidate = input.providers.find(
+              (provider) => provider.instanceId === instanceId,
+            );
+            if (candidate?.driver === driver) observe(instanceId, reason);
+          }
+        : undefined,
+    ).filter((account) => {
+      if (
+        current !== undefined &&
+        driver === current.driver &&
+        account.instanceId === input.selection.instanceId &&
+        canonicalModel(current, account.model) === currentCanonical
+      ) {
+        return false;
+      }
+      return supportsRuntimeMode(
+        input.providers.find((provider) => provider.instanceId === account.instanceId),
+        input.runtimeMode,
+      );
+    });
+    const pickFromTier = (tier: ReadonlyArray<(typeof accounts)[number]>) => {
+      const preferred =
+        named !== undefined
+          ? tier.find(
+              (candidate) =>
+                candidate.instanceId === fallback.instanceId &&
+                pendingSignIns(input, candidate.instanceId).length === 0,
+            )
+          : undefined;
+      return preferred ?? tier[0];
+    };
+    const buildSelection = (account: (typeof accounts)[number]) => {
+      const targetProvider = input.providers.find(
+        (candidate) => candidate.instanceId === account.instanceId,
+      );
+      const targetDescriptors = targetProvider?.models.find(
+        (candidate) => candidate.slug === account.model,
+      )?.capabilities?.optionDescriptors;
+      const routedBase = pinnedModelSelection({
+        ...fallback,
+        instanceId: account.instanceId,
+        model: account.model,
+      });
+      return withModelSelectionOptions(
+        routedBase,
+        acceptedOptionSelections(targetDescriptors, fallback.options),
+      );
+    };
+    const planAccount = pickFromTier(accounts.filter((account) => !account.onCredits));
+    if (planAccount !== undefined) {
+      return buildSelection(planAccount);
+    }
+    if (creditFallback === undefined) {
+      const creditAccount = pickFromTier(accounts.filter((account) => account.onCredits));
+      if (creditAccount !== undefined) {
+        creditFallback = buildSelection(creditAccount);
+      }
+    }
+  }
+  if (sameProvider !== undefined) {
+    return {
+      ...input.selection,
+      instanceId: sameProvider.instanceId,
+      model: sameProvider.model,
+    };
+  }
+  return creditFallback;
+}
+
+/**
+ * Earliest known reset time at which a scheduled task's `fallbackModelSelections` gets room.
+ */
+export function nextScheduledFallbackFailoverRoomAt(
+  input: AccountRoutingContext & {
+    readonly projectId: ProjectId;
+    readonly selection: ModelSelection;
+    readonly runtimeMode?: RuntimeMode | undefined;
+    readonly fallbackModelSelections: ReadonlyArray<ModelSelection>;
+  },
+): number | null {
+  const current = input.providers.find(
+    (provider) => provider.instanceId === input.selection.instanceId,
+  );
+  const currentCanonical =
+    current === undefined ? input.selection.model : canonicalModel(current, input.selection.model);
+  let earliest = Infinity;
+  for (const fallback of input.fallbackModelSelections) {
+    const named = input.providers.find((provider) => provider.instanceId === fallback.instanceId);
+    const driver =
+      named?.driver ??
+      resolveFallbackProviderDriver({
+        instanceId: fallback.instanceId,
+        providers: input.providers,
+        providerInstances: input.settings.providerInstances,
+      });
+    if (driver === undefined) continue;
+    for (const account of accountsByLimitEnd({
+      ...input,
+      background: true,
+      driver,
+      model: fallback.model,
+    })) {
+      if (account.end === null || !Number.isFinite(account.end)) continue;
+      if (
+        current !== undefined &&
+        driver === current.driver &&
+        account.instanceId === input.selection.instanceId &&
+        canonicalModel(current, account.model) === currentCanonical
+      ) {
+        continue;
+      }
+      const provider = input.providers.find((entry) => entry.instanceId === account.instanceId);
+      if (!supportsRuntimeMode(provider, input.runtimeMode)) continue;
+      earliest = Math.min(earliest, account.end);
+    }
+  }
+  return Number.isFinite(earliest) ? earliest : null;
+}
+
 export type StartedAutoRoute =
   | { readonly kind: "stay"; readonly selection: ModelSelection }
   | { readonly kind: "same_provider"; readonly selection: ModelSelection }

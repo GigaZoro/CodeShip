@@ -15471,4 +15471,357 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       );
     }),
   );
+
+  it.effect(
+    "returns null-reset zero-work scheduled stops as recovery candidates with fallbackModelSelections and ignores workspace prep",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const sql = yield* SqlClient.SqlClient;
+        const now = DateTime.makeUnsafe("2026-12-09T08:00:00.000Z");
+        const projectId = ProjectId.make("project:null-reset-scheduled");
+        const threadId = ThreadId.make("thread:null-reset-scheduled");
+        const taskId = ScheduledTaskId.make("scheduled-task:null-reset");
+        const run1Id = RunId.make("run:null-reset-scheduled:1");
+        const run2Id = RunId.make("run:null-reset-scheduled:2");
+        const node1Id = NodeId.make("node:null-reset-scheduled:1");
+        const node2Id = NodeId.make("node:null-reset-scheduled:2");
+        const msg1Id = MessageId.make("msg:null-reset-scheduled:1");
+        const msg2Id = MessageId.make("msg:null-reset-scheduled:2");
+        const driver = ProviderDriverKind.make("codex");
+        const codexMain = ProviderInstanceId.make("codex");
+        const codexSpare = ProviderInstanceId.make("codex_spare");
+        const fallbacks = [
+          {
+            instanceId: ProviderInstanceId.make("antigravity"),
+            model: "gemini-4-argon",
+            options: [{ id: "thinking_level", value: "medium" }],
+          },
+        ] as const;
+
+        yield* sql`ALTER TABLE scheduled_tasks ADD COLUMN fallback_model_selections_json TEXT`;
+        yield* sql`
+          INSERT INTO scheduled_tasks (
+            task_id, title, prompt, enabled, schedule_json, project_id, workspace_strategy_json,
+            model_selection_json, fallback_model_selections_json, runtime_mode, interaction_mode,
+            created_by, creation_source, created_at, updated_at, next_run_at, last_run_at,
+            last_run_status, run_count
+          ) VALUES (
+            ${taskId}, 'Health', 'Check health', 1, '{"type":"interval","everyMs":1800000}', ${projectId},
+            '{"type":"worktree"}', '{"instanceId":"codex","model":"gpt-6.1-terra"}',
+            ${JSON.stringify(fallbacks)}, 'full-access', 'default', 'agent', 'mcp',
+            ${DateTime.formatIso(now)}, ${DateTime.formatIso(now)}, ${DateTime.formatIso(now)},
+            ${DateTime.formatIso(now)}, 'succeeded', 1
+          )
+        `;
+
+        yield* store.apply({
+          id: EventId.make("event:null-reset:thread"),
+          type: "thread.created",
+          threadId,
+          driver,
+          providerInstanceId: codexMain,
+          occurredAt: now,
+          payload: {
+            id: threadId,
+            projectId,
+            title: "Health",
+            providerInstanceId: codexMain,
+            modelSelection: { instanceId: codexMain, model: "gpt-6.1-terra" },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            activeProviderThreadId: null,
+            lineage: {
+              rootThreadId: threadId,
+              parentThreadId: null,
+              relationshipToParent: null,
+            },
+            forkedFrom: null,
+            archivedAt: null,
+            deletedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            lastVisitedAt: null,
+            createdBy: "agent",
+            creationSource: "mcp",
+            createdAt: now,
+            updatedAt: now,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make("event:null-reset:msg1"),
+          type: "message.updated",
+          threadId,
+          runId: run1Id,
+          driver,
+          providerInstanceId: codexMain,
+          occurredAt: now,
+          payload: {
+            id: msg1Id,
+            threadId,
+            runId: run1Id,
+            nodeId: node1Id,
+            role: "user",
+            text: "Check health",
+            attachments: [],
+            streaming: false,
+            scheduledTaskId: taskId,
+            createdBy: "agent",
+            creationSource: "mcp",
+            createdAt: now,
+            updatedAt: now,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make("event:null-reset:run1"),
+          type: "run.created",
+          threadId,
+          runId: run1Id,
+          driver,
+          providerInstanceId: codexMain,
+          occurredAt: now,
+          payload: {
+            id: run1Id,
+            threadId,
+            ordinal: 1,
+            status: "failed",
+            rootNodeId: node1Id,
+            activeAttemptId: null,
+            providerThreadId: null,
+            providerInstanceId: codexMain,
+            modelSelection: { instanceId: codexMain, model: "gpt-6.1-terra" },
+            userMessageId: msg1Id,
+            requestedAt: now,
+            startedAt: now,
+            completedAt: now,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make("event:null-reset:user1"),
+          type: "turn-item.updated",
+          threadId,
+          runId: run1Id,
+          nodeId: node1Id,
+          driver,
+          providerInstanceId: codexMain,
+          occurredAt: now,
+          payload: {
+            id: TurnItemId.make("item:null-reset:user1"),
+            type: "user_message",
+            threadId,
+            runId: run1Id,
+            nodeId: node1Id,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 1,
+            status: "completed",
+            title: null,
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            messageId: msg1Id,
+            scheduledTaskId: taskId,
+            inputIntent: "turn_start",
+            text: "Check health",
+            attachments: [],
+            createdBy: "agent",
+            creationSource: "mcp",
+          },
+        });
+        // Workspace preparation emits a server command_execution without a provider turn; it is not agent work.
+        yield* store.apply({
+          id: EventId.make("event:null-reset:prep1"),
+          type: "turn-item.updated",
+          threadId,
+          runId: run1Id,
+          nodeId: node1Id,
+          driver,
+          providerInstanceId: codexMain,
+          occurredAt: now,
+          payload: {
+            id: TurnItemId.make("item:null-reset:prep1"),
+            type: "command_execution",
+            threadId,
+            runId: run1Id,
+            nodeId: node1Id,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 2,
+            status: "completed",
+            title: "Workspace ready",
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            input: "Preparing workspace",
+            output: "Workspace preparation completed.",
+            exitCode: 0,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make("event:null-reset:err1"),
+          type: "turn-item.updated",
+          threadId,
+          runId: run1Id,
+          nodeId: node1Id,
+          driver,
+          providerInstanceId: codexMain,
+          occurredAt: now,
+          payload: {
+            id: TurnItemId.make("item:null-reset:err1"),
+            type: "error",
+            threadId,
+            runId: run1Id,
+            nodeId: node1Id,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 3,
+            status: "failed",
+            title: "Usage limit reached",
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            failure: {
+              class: "usage_limit",
+              message: "Your ChatGPT usage limit was reached.",
+              code: "subscription_sharing_usage_limit_exceeded",
+              retryable: null,
+              resetAt: null,
+            },
+          },
+        });
+
+        const candidate = (yield* store.getLimitRecoveryCandidates({
+          now: DateTime.add(now, { seconds: 5 }),
+          autoResume: false,
+          snooze: false,
+          waiting: true,
+        })).find((row) => row.id === threadId);
+        assert.isDefined(candidate);
+        assert.isUndefined(candidate?.observationOnly);
+        assert.isNull(candidate?.usageLimitResetAt);
+        assert.isFalse(candidate?.latestRunWorkDone);
+        assert.deepEqual(candidate?.scheduledTaskFallbackModelSelections, fallbacks);
+
+        // A chained zero-work failover run still inherits the scheduled task's fallbackModelSelections.
+        const later = DateTime.add(now, { seconds: 10 });
+        yield* store.apply({
+          id: EventId.make("event:null-reset:run2"),
+          type: "run.created",
+          threadId,
+          runId: run2Id,
+          driver,
+          providerInstanceId: codexSpare,
+          occurredAt: later,
+          payload: {
+            id: run2Id,
+            threadId,
+            ordinal: 2,
+            status: "failed",
+            rootNodeId: node2Id,
+            activeAttemptId: null,
+            providerThreadId: null,
+            providerInstanceId: codexSpare,
+            modelSelection: { instanceId: codexSpare, model: "gpt-6.1-terra" },
+            userMessageId: msg2Id,
+            automaticContinuationOfRunId: run1Id,
+            requestedAt: later,
+            startedAt: later,
+            completedAt: later,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make("event:null-reset:err2"),
+          type: "turn-item.updated",
+          threadId,
+          runId: run2Id,
+          nodeId: node2Id,
+          driver,
+          providerInstanceId: codexSpare,
+          occurredAt: later,
+          payload: {
+            id: TurnItemId.make("item:null-reset:err2"),
+            type: "error",
+            threadId,
+            runId: run2Id,
+            nodeId: node2Id,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 1,
+            status: "failed",
+            title: "Usage limit reached",
+            startedAt: later,
+            completedAt: later,
+            updatedAt: later,
+            failure: {
+              class: "usage_limit",
+              message: "Your ChatGPT usage limit was reached.",
+              code: "subscription_sharing_usage_limit_exceeded",
+              retryable: null,
+              resetAt: null,
+            },
+          },
+        });
+        const chained = (yield* store.getLimitRecoveryCandidates({
+          now: DateTime.add(later, { seconds: 5 }),
+          autoResume: false,
+          snooze: false,
+          waiting: true,
+        })).find((row) => row.id === threadId);
+        assert.isDefined(chained);
+        assert.isUndefined(chained?.observationOnly);
+        assert.isFalse(chained?.latestRunWorkDone);
+        assert.deepEqual(chained?.scheduledTaskFallbackModelSelections, fallbacks);
+
+        // Once an earlier run in the chain did real work, scheduledTaskFallbackModelSelections is omitted.
+        yield* store.apply({
+          id: EventId.make("event:null-reset:work1"),
+          type: "turn-item.updated",
+          threadId,
+          runId: run1Id,
+          nodeId: node1Id,
+          driver,
+          providerInstanceId: codexMain,
+          occurredAt: now,
+          payload: {
+            id: TurnItemId.make("item:null-reset:work1"),
+            type: "file_change",
+            threadId,
+            runId: run1Id,
+            nodeId: node1Id,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 4,
+            status: "completed",
+            title: "Edited file",
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            fileName: "README.md",
+          },
+        });
+        const afterPriorWork = (yield* store.getLimitRecoveryCandidates({
+          now: DateTime.add(later, { seconds: 5 }),
+          autoResume: false,
+          snooze: false,
+          waiting: true,
+        })).find((row) => row.id === threadId);
+        assert.isUndefined(afterPriorWork?.scheduledTaskFallbackModelSelections);
+      }),
+  );
 });

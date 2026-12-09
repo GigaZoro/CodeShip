@@ -22,7 +22,7 @@ import {
   pendingGuestMessageCount,
   type ThreadGuestShare,
 } from "@t3tools/contracts/guestShare";
-import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   applyOrchestrationV2ThreadVisit,
   AUTHENTICATION_FAILED_FAILURE_CODE,
@@ -283,6 +283,11 @@ export type ProjectionLimitRecoveryCandidate = Pick<
   readonly latestRunResumeDepth?: number;
   /** The person stopped the limited run; its limit can land after the Stop, before anything records it. */
   readonly latestRunStopRequested?: boolean | undefined;
+  /**
+   * Saved fallback model selections from the scheduled task that started this zero-work run
+   * (omitted once any run in the scheduled occurrence's continuation chain has done work).
+   */
+  readonly scheduledTaskFallbackModelSelections?: ReadonlyArray<ModelSelection>;
   /**
    * Set when the provider holds the running attempt until the usage limit resets, instead of
    * stopping it. The thread then reads as running.
@@ -2102,6 +2107,9 @@ const decodeContextHandoffPayload = Schema.decodeUnknownEffect(
 const decodeContextTransferPayload = Schema.decodeUnknownEffect(
   Schema.fromJsonString(OrchestrationV2ContextTransferJsonSchema),
 );
+const decodeFallbackModelSelectionsOption = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Array(ModelSelection)),
+);
 
 const isProjectionStoreThreadNotFoundError = Schema.is(ProjectionStoreThreadNotFoundError);
 const isProjectionStoreReadError = Schema.is(ProjectionStoreReadError);
@@ -2140,6 +2148,9 @@ const RUNS_UNDERWAY_LIMIT = 200;
 
 /** Deep enough that the recovery backoff has reached its cap. */
 const RESUME_DEPTH_LIMIT = 12;
+
+// Server-emitted workspace setup uses command_execution without a provider turn; it is not agent work.
+const WORKSPACE_PREPARATION_INPUT = "Preparing workspace";
 
 /**
  * Items that show a stopped run's agent got something done before it stopped. An assistant message
@@ -5891,6 +5902,113 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
     );
 
+    let scheduledTaskFallbacksColumnPresent = false;
+    const hasScheduledTaskFallbacksColumn = Effect.fn(
+      "ProjectionStore.hasScheduledTaskFallbacksColumn",
+    )(function* () {
+      if (scheduledTaskFallbacksColumnPresent) return true;
+      const columns = yield* sql<{ readonly name: string }>`PRAGMA table_info(scheduled_tasks)`;
+      if (columns.some((column) => column.name === "fallback_model_selections_json")) {
+        scheduledTaskFallbacksColumnPresent = true;
+        return true;
+      }
+      return false;
+    });
+
+    const loadZeroWorkScheduledFallbacks = Effect.fn(
+      "ProjectionStore.loadZeroWorkScheduledFallbacks",
+    )(function* (threadId: ThreadId, runId: RunId) {
+      if (!(yield* hasScheduledTaskFallbacksColumn())) return undefined;
+      const [row] = yield* sql<{
+        readonly prior_work_done: number;
+        readonly fallback_model_selections_json: string | null;
+      }>`
+        WITH RECURSIVE origin_chain(run_id, parent_run_id, user_message_id, depth) AS (
+          SELECT r.run_id,
+            COALESCE(
+              json_extract(r.payload_json, '$.automaticContinuationOfRunId'),
+              json_extract(r.payload_json, '$.usageLimitContinuationOfRunId'),
+              json_extract(r.payload_json, '$.restartContinuationOfRunId')
+            ),
+            json_extract(r.payload_json, '$.userMessageId'),
+            0
+          FROM orchestration_v2_projection_runs r
+          WHERE r.thread_id = ${threadId} AND r.run_id = ${runId}
+          UNION ALL
+          SELECT cur.run_id,
+            COALESCE(
+              json_extract(cur.payload_json, '$.automaticContinuationOfRunId'),
+              json_extract(cur.payload_json, '$.usageLimitContinuationOfRunId'),
+              json_extract(cur.payload_json, '$.restartContinuationOfRunId')
+            ),
+            json_extract(cur.payload_json, '$.userMessageId'),
+            origin_chain.depth + 1
+          FROM origin_chain
+          INNER JOIN orchestration_v2_projection_runs cur
+            ON cur.thread_id = ${threadId} AND cur.run_id = origin_chain.parent_run_id
+          WHERE origin_chain.parent_run_id IS NOT NULL
+            AND origin_chain.depth < ${RESUME_DEPTH_LIMIT}
+        ),
+        origin AS (
+          SELECT run_id, user_message_id
+          FROM origin_chain
+          ORDER BY depth DESC
+          LIMIT 1
+        ),
+        origin_task AS (
+          SELECT COALESCE(
+            (
+              SELECT json_extract(msg.payload_json, '$.scheduledTaskId')
+              FROM orchestration_v2_projection_messages msg
+              WHERE msg.message_id = origin.user_message_id
+                AND json_valid(msg.payload_json)
+              LIMIT 1
+            ),
+            (
+              SELECT json_extract(item.payload_json, '$.scheduledTaskId')
+              FROM orchestration_v2_projection_turn_items item
+              WHERE item.thread_id = ${threadId}
+                AND item.run_id = origin.run_id
+                AND item.type = 'user_message'
+                AND json_valid(item.payload_json)
+              ORDER BY item.ordinal ASC
+              LIMIT 1
+            )
+          ) AS task_id
+          FROM origin
+        )
+        SELECT EXISTS (
+          SELECT 1
+          FROM origin_chain prior
+          INNER JOIN orchestration_v2_projection_turn_items work
+            ON work.thread_id = ${threadId} AND work.run_id = prior.run_id
+          WHERE prior.depth > 0
+            AND work.type IN ${sql.in(RECOVERY_WORK_ITEM_TYPES)}
+            AND NOT (
+              work.type = 'command_execution'
+              AND work.provider_turn_id IS NULL
+              AND json_valid(work.payload_json)
+              AND json_extract(work.payload_json, '$.input') = ${WORKSPACE_PREPARATION_INPUT}
+            )
+        ) AS prior_work_done,
+        (
+          SELECT st.fallback_model_selections_json
+          FROM scheduled_tasks st
+          WHERE st.task_id = (SELECT task_id FROM origin_task)
+          LIMIT 1
+        ) AS fallback_model_selections_json
+      `;
+      if (
+        row === undefined ||
+        row.prior_work_done === 1 ||
+        row.fallback_model_selections_json === null
+      ) {
+        return undefined;
+      }
+      const decoded = decodeFallbackModelSelectionsOption(row.fallback_model_selections_json);
+      return Option.isSome(decoded) && decoded.value.length > 0 ? decoded.value : undefined;
+    });
+
     const getLimitRecoveryCandidates = Effect.fn("ProjectionStore.getLimitRecoveryCandidates")(
       function* (options: Parameters<ProjectionStoreV2Shape["getLimitRecoveryCandidates"]>[0]) {
         const stopRequestedColumn = sql`EXISTS (
@@ -5899,12 +6017,18 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             AND stop.type = 'run_interrupt_request'
         ) AS stop_requested`;
         // Scoped to the run's current attempt, to break a loop of reset credits.
-        const workDoneColumn = sql`EXISTS (
+        const workDoneExists = sql`EXISTS (
           SELECT 1 FROM orchestration_v2_projection_turn_items work
           LEFT JOIN orchestration_v2_projection_provider_turns pt
             ON pt.provider_turn_id = work.provider_turn_id
           WHERE work.thread_id = t.thread_id AND work.run_id = r.run_id
             AND work.type IN ${sql.in(RECOVERY_WORK_ITEM_TYPES)}
+            AND NOT (
+              work.type = 'command_execution'
+              AND work.provider_turn_id IS NULL
+              AND json_valid(work.payload_json)
+              AND json_extract(work.payload_json, '$.input') = ${WORKSPACE_PREPARATION_INPUT}
+            )
             AND (
               pt.run_attempt_id IS NULL
               OR json_extract(r.payload_json, '$.activeAttemptId') IS NULL
@@ -5922,7 +6046,19 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               ),
               -1
             )
-        ) AS work_done`;
+        )`;
+        const workDoneColumn = sql`${workDoneExists} AS work_done`;
+        // A subagent of a settled, archived or deleted parent is abandoned work.
+        const notAbandonedSubagent = sql`NOT EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_threads parent
+          WHERE json_extract(t.payload_json, '$.lineage.relationshipToParent') = 'subagent'
+            AND parent.thread_id = json_extract(t.payload_json, '$.lineage.parentThreadId')
+            AND (
+              json_extract(parent.payload_json, '$.settledOverride') = 'settled'
+              OR json_extract(parent.payload_json, '$.archivedAt') IS NOT NULL
+              OR parent.deleted_at IS NOT NULL
+            )
+        )`;
         const rows = yield* sql<{
           readonly payload_json: string;
           readonly recovery_candidate: number | null;
@@ -5937,7 +6073,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           readonly work_done: number;
           readonly resume_depth: number;
         }>`
-          SELECT (json_extract(item.payload_json, '$.failure.resetAt') IS NOT NULL
+          SELECT ((json_extract(item.payload_json, '$.failure.resetAt') IS NOT NULL
             AND julianday(json_extract(item.payload_json, '$.failure.resetAt')) > julianday(COALESCE(r.completed_at, json_extract(t.payload_json, '$.updatedAt')))
             AND (
               (
@@ -5973,18 +6109,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                     AND julianday(json_extract(item.payload_json, '$.failure.resetAt')) > julianday(${DateTime.formatIso(options.now)})
                   )
                 )
-                -- A subagent of a settled, archived or deleted parent is abandoned work.
-                AND NOT EXISTS (
-                  SELECT 1 FROM orchestration_v2_projection_threads parent
-                  WHERE json_extract(t.payload_json, '$.lineage.relationshipToParent') = 'subagent'
-                    AND parent.thread_id = json_extract(t.payload_json, '$.lineage.parentThreadId')
-                    AND (
-                      json_extract(parent.payload_json, '$.settledOverride') = 'settled'
-                      OR json_extract(parent.payload_json, '$.archivedAt') IS NOT NULL
-                      OR parent.deleted_at IS NOT NULL
-                    )
-                )
+                AND ${notAbandonedSubagent}
               )
+            ))
+            OR (
+              ${booleanInt(options.waiting === true)}
+              AND json_extract(item.payload_json, '$.failure.resetAt') IS NULL
+              AND julianday(COALESCE(r.completed_at, item.updated_at), '+5 hours') > julianday(${DateTime.formatIso(options.now)})
+              AND NOT (${workDoneExists})
+              AND ${notAbandonedSubagent}
             )) AS recovery_candidate, t.payload_json, r.run_id, r.completed_at, r.provider_instance_id,
             json_extract(r.payload_json, '$.modelSelection.model') AS run_model,
             json_extract(r.payload_json, '$.userMessageId') AS user_message_id,
@@ -6113,8 +6246,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             row.last_error,
           );
           if (summary.lastErrorClass !== "usage_limit") continue;
+          const scheduledTaskFallbackModelSelections =
+            row.work_done === 0
+              ? yield* loadZeroWorkScheduledFallbacks(thread.id, RunId.make(row.run_id))
+              : undefined;
           candidates.push({
             ...threadFields(thread, row),
+            ...(scheduledTaskFallbackModelSelections === undefined
+              ? {}
+              : { scheduledTaskFallbackModelSelections }),
             ...(row.recovery_candidate ? {} : { observationOnly: true as const }),
             status: "failed",
             lastErrorClass: summary.lastErrorClass,
@@ -6169,8 +6309,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           const thread = yield* decodeThreadPayload(row.payload_json);
           const item = yield* decodeTurnItemPayload(row.held_payload_json);
           if (item.type !== "error" || item.failure.resetAt === undefined) continue;
+          const scheduledTaskFallbackModelSelections =
+            row.work_done === 0
+              ? yield* loadZeroWorkScheduledFallbacks(thread.id, RunId.make(row.run_id))
+              : undefined;
           candidates.push({
             ...threadFields(thread, row),
+            ...(scheduledTaskFallbackModelSelections === undefined
+              ? {}
+              : { scheduledTaskFallbackModelSelections }),
             heldAttemptId: RunAttemptId.make(row.attempt_id),
             status: "running",
             lastErrorClass: "usage_limit",
@@ -6203,6 +6350,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               SELECT 1 FROM orchestration_v2_projection_turn_items work
               WHERE work.thread_id = t.thread_id AND work.run_id = r.run_id
                 AND work.type NOT IN ${sql.in(NON_WORK_TURN_ITEM_TYPES)}
+                AND NOT (
+                  work.type = 'command_execution'
+                  AND work.provider_turn_id IS NULL
+                  AND json_valid(work.payload_json)
+                  AND json_extract(work.payload_json, '$.input') = ${WORKSPACE_PREPARATION_INPUT}
+                )
             ) AS work_done
           FROM orchestration_v2_projection_threads t
           INNER JOIN orchestration_v2_projection_runs r ON r.run_id = (
