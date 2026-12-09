@@ -329,14 +329,24 @@ test("AB#7668: T3_LANDING_REMOTE_HOST/DIR env defaults, --local override, and in
       host: "box",
       execSsh: async () => ({ code: null, stopped: true, stdout: "", stderr: "" }),
     });
-    assert.deepEqual(timedOutProbe, { host: "box", ok: false, reason: "probe timed out" });
+    assert.deepEqual(timedOutProbe, {
+      host: "box",
+      ok: false,
+      reason: "probe timed out",
+      fallback: "timeout",
+    });
     const spawnErrProbe = await probeRemoteHost({
       host: "box",
       execSsh: async () => {
-        throw new Error("spawn ssh ENOENT");
+        throw Object.assign(new Error("spawn ssh ENOENT"), { code: "ENOENT" });
       },
     });
-    assert.deepEqual(spawnErrProbe, { host: "box", ok: false, reason: "spawn ssh ENOENT" });
+    assert.deepEqual(spawnErrProbe, {
+      host: "box",
+      ok: false,
+      reason: "spawn ssh ENOENT",
+      fallback: "ssh-missing",
+    });
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -398,10 +408,10 @@ test("AB#7668: probe command strips embedded Git credentials and matches SSH rem
       hosts: "linux-box",
       probeHost: async ({ host, expectedOriginUrl }) => {
         seenExpectedOrigin = expectedOriginUrl;
-        return { host, ok: false, reason: "probe-only" };
+        return { host, ok: false, reason: "probe-only", fallback: "ssh-auth" };
       },
     });
-    assert.equal(res.status, "remote-unavailable");
+    assert.equal(res.status, "remote-refused");
     assert.equal(seenExpectedOrigin, "github.com/org/repo");
 
     // Malformed credentialed local origin must fail closed before probing any remote host and never leak the secret.
@@ -417,15 +427,11 @@ test("AB#7668: probe command strips embedded Git credentials and matches SSH rem
       probeHost: async ({ host }) => ((probes += 1), { host, ok: true, dir: "/srv/mismatched" }),
       runRemote: async () => ((remoteRuns += 1), { code: 0, result: { status: "landed" } }),
     });
-    assert.deepEqual(badOriginRes, {
-      status: "remote-unavailable",
-      reason: "could not normalize local origin URL",
-    });
+    assert.deepEqual(badOriginRes, { status: "remote-refused", remoteFallback: "origin-mismatch" });
     assert.equal(probes, 0);
     assert.equal(remoteRuns, 0);
     assert.equal(stderrLines.join("").includes("ghp_secret"), false);
-    assert.equal(badOriginRes.reason.includes("ghp_secret"), false);
-    assert.equal(recordsOf(local).length, 0);
+    assert.equal(JSON.stringify(recordsOf(local)).includes("ghp_secret"), false);
 
     // Missing local origin remote also fails closed before probing any remote host.
     git(local, "remote", "remove", "origin");
@@ -437,8 +443,8 @@ test("AB#7668: probe command strips embedded Git credentials and matches SSH rem
       runRemote: async () => ((remoteRuns += 1), { code: 0, result: { status: "landed" } }),
     });
     assert.deepEqual(missingOriginRes, {
-      status: "remote-unavailable",
-      reason: "missing local origin remote",
+      status: "remote-refused",
+      remoteFallback: "origin-mismatch",
     });
     assert.equal(probes, 0);
     assert.equal(remoteRuns, 0);

@@ -23,6 +23,7 @@ const {
 const { TIMED_OUT_STATUS } = require("./bounded-git.cjs");
 const { GIT_OUTPUT_MAX_BYTES, REAL_HISTORY_ENV, markedFiles } = require("./git-history.cjs");
 const {
+  REMOTE_FALLBACKS,
   failedChecksOf,
   landingPassed,
   recordLandingPass,
@@ -86,6 +87,9 @@ const REMOTE_DIR_GIT_CONFIG = "t3.landingRemoteDir";
 const REMOTE_HOST_RE = /^[A-Za-z0-9._@%+\-[\]:]+$/;
 const PROBE_CONNECT_TIMEOUT_SEC = 10;
 const PROBE_TIMEOUT_MS = 15 * 1000;
+// A dropped packet or a host waking up fails one probe; a second one a moment later tells a blip from an outage.
+const PROBE_RETRY_MS = 2000;
+const TRANSIENT_FALLBACKS = new Set(["unreachable", "timeout"]);
 const PROBE_OUTPUT_MAX_BYTES = 1024 * 1024;
 const TEST_STEP_MAX_ENV = "CHECK_CHANGED_TEST_STEP_MAX";
 const CHECK_TIMEOUT_ENV = "CHECK_CHANGED_TIMEOUT";
@@ -4692,8 +4696,14 @@ const REMOTE_PROBE_SCRIPT = [
   "console.log(JSON.stringify({ ok: true, dir: found, load1, cpus }));",
 ].join(" ");
 
-const REMOTE_PROBE_SHELL =
-  'if [ -f "$HOME/.config/vite-plus/env" ]; then . "$HOME/.config/vite-plus/env"; fi; PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"; export PATH; exec node -e "$1" -- "$2" "$3"';
+// SSH runs a non-login shell, so node from Vite+, Homebrew or a user-local install is added by hand.
+const REMOTE_PATH_SETUP = [
+  'if [ -f "$HOME/.config/vite-plus/env" ]; then . "$HOME/.config/vite-plus/env"; fi',
+  'PATH="$PATH:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin"',
+  "export PATH",
+];
+
+const REMOTE_PROBE_SHELL = [...REMOTE_PATH_SETUP, 'exec node -e "$1" -- "$2" "$3"'].join("; ");
 
 function buildRemoteProbeCommand(remoteDir, expectedOriginUrl = "") {
   const rawOrigin = String(expectedOriginUrl ?? "").trim();
@@ -4731,9 +4741,7 @@ const REMOTE_ATTACH_BACKOFF_MS = [1000, 2000, 5000, 10_000, 30_000, 60_000];
 const REMOTE_ATTACH_POLL_MS = 500;
 
 const REMOTE_ENV_SETUP = [
-  'if [ -f "$HOME/.config/vite-plus/env" ]; then . "$HOME/.config/vite-plus/env"; fi',
-  'PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"',
-  "export PATH",
+  ...REMOTE_PATH_SETUP,
   'TMP_BASE="${TMPDIR:-/tmp}"',
   'TMP_BASE="${TMP_BASE%/}"',
 ];
@@ -5249,6 +5257,44 @@ async function followRemoteLanding({
   }
 }
 
+/** Sorts a failed probe's SSH error into one of REMOTE_FALLBACKS; the raw text names the host and stays out of records. */
+function sshFailureKind({ code, stderr }) {
+  const text = String(stderr ?? "");
+  if (
+    /Host key verification failed|REMOTE HOST IDENTIFICATION HAS CHANGED|No \S+ host key is known/i.test(
+      text,
+    )
+  ) {
+    return "host-key";
+  }
+  if (/Permission denied|Too many authentication failures/i.test(text)) {
+    return "ssh-auth";
+  }
+  if (code === 127 || /\bnode: (?:command )?not found|\bnode: No such file/i.test(text)) {
+    return "node-missing";
+  }
+  if (/timed out/i.test(text)) return "timeout";
+  return "unreachable";
+}
+
+const ORIGIN_PROBE_REASONS = new Set(["missing origin remote", "origin remote mismatch"]);
+
+const REMOTE_FALLBACK_HINTS = {
+  "ssh-auth":
+    "The landing host does not trust this machine's SSH key: add its public key to the host's authorized_keys and an ~/.ssh/config entry, then check `ssh -o BatchMode=yes <host> true`.",
+  "host-key":
+    "The landing host's SSH host key is unknown or changed: verify it and pin it in ~/.ssh/known_hosts.",
+  unreachable: "The landing host could not be reached: check that it is up and on the network.",
+  timeout: "The landing host did not answer in time: check that it is up and not overloaded.",
+  "ssh-missing": "No ssh client was found on this machine's PATH.",
+  "node-missing": "The landing host has no node on the PATH a non-interactive SSH shell sees.",
+  "checkout-missing":
+    "The landing host has no CodeShip checkout: clone it or set t3.landingRemoteDir.",
+  "origin-mismatch":
+    "The landing host's checkout has a different origin: fix its origin or t3.landingRemoteDir.",
+  "invalid-output": "The landing host answered the probe with unexpected output.",
+};
+
 async function probeRemoteHost({
   host,
   remoteDir,
@@ -5267,9 +5313,14 @@ async function probeRemoteHost({
       after,
     });
   } catch (error) {
-    return { host, ok: false, reason: error?.message || "ssh failed" };
+    return {
+      host,
+      ok: false,
+      reason: error?.message || "ssh failed",
+      fallback: error?.code === "ENOENT" ? "ssh-missing" : "unreachable",
+    };
   }
-  if (result.stopped) return { host, ok: false, reason: "probe timed out" };
+  if (result.stopped) return { host, ok: false, reason: "probe timed out", fallback: "timeout" };
   if (result.code !== 0) {
     const firstStderrLine = String(result.stderr ?? "")
       .split(/\r?\n/)
@@ -5278,18 +5329,22 @@ async function probeRemoteHost({
     const detail =
       firstStderrLine ||
       (result.signal ? `signal ${result.signal}` : `ssh exit ${result.code ?? "unknown"}`);
-    return { host, ok: false, reason: detail };
+    return { host, ok: false, reason: detail, fallback: sshFailureKind(result) };
   }
   const parsed = parseProbeOutput(result.stdout);
-  if (!parsed) return { host, ok: false, reason: "invalid probe output" };
+  if (!parsed) {
+    return { host, ok: false, reason: "invalid probe output", fallback: "invalid-output" };
+  }
   if (!parsed.ok || typeof parsed.dir !== "string" || parsed.dir.length === 0) {
+    const reason =
+      typeof parsed.reason === "string" && parsed.reason.length > 0
+        ? parsed.reason
+        : "remote checkout not ready";
     return {
       host,
       ok: false,
-      reason:
-        typeof parsed.reason === "string" && parsed.reason.length > 0
-          ? parsed.reason
-          : "remote checkout not ready",
+      reason,
+      fallback: ORIGIN_PROBE_REASONS.has(reason) ? "origin-mismatch" : "checkout-missing",
     };
   }
   let validatedDir;
@@ -5300,6 +5355,7 @@ async function probeRemoteHost({
       host,
       ok: false,
       reason: error?.message || "invalid remote checkout directory",
+      fallback: "invalid-output",
     };
   }
   return {
@@ -5343,6 +5399,7 @@ async function selectRemoteHost({ hosts, remoteDir, expectedOriginUrl, probeHost
       host: hosts[index],
       ok: false,
       reason: entry.reason?.message || String(entry.reason || "probe failed"),
+      fallback: "unreachable",
     };
   });
   let best = null;
@@ -5355,11 +5412,13 @@ async function selectRemoteHost({ hosts, remoteDir, expectedOriginUrl, probeHost
       bestLoad = load;
     }
   }
-  if (best !== null) return { selected: best, probes, reason: null };
+  if (best !== null) return { selected: best, probes, reason: null, fallback: null };
   const reason = probes
     .map((probe) => `${probe?.host ?? "unknown"}: ${probe?.reason || "unreachable"}`)
     .join("; ");
-  return { selected: null, probes, reason };
+  const [first] = probes;
+  const fallback = REMOTE_FALLBACKS.includes(first?.fallback) ? first.fallback : "unreachable";
+  return { selected: null, probes, reason, fallback };
 }
 
 async function cleanupStagingRef({ cwd, remote, stagingRef, after = runAfter }) {
@@ -5446,7 +5505,9 @@ async function syncLocalAfterRemoteLand({
 
 /**
  * Offloads `land` to the least-loaded reachable SSH host via a staging ref and temporary remote worktree.
- * Returns `{ status: "remote-unavailable", reason }` only before remote execution starts, preventing duplicate landers.
+ * Returns `{ status: "remote-unavailable", reason }` only when every host is this machine, so `main` lands here.
+ * A host that cannot be used refuses the landing (`remote-refused`): falling back to a local landing hid a broken
+ * SSH setup behind slow landings for weeks (AB#8737). `land --local` is the deliberate way to land here.
  */
 async function landRemote({
   cwd,
@@ -5460,6 +5521,7 @@ async function landRemote({
   recordClock = () => performance.now(),
   mainCallMs = MAIN_CALL_MS,
   probeTimeoutMs = PROBE_TIMEOUT_MS,
+  probeRetryMs = PROBE_RETRY_MS,
   after = runAfter,
   execSsh = runSshCommand,
   probeHost,
@@ -5502,15 +5564,21 @@ async function landRemote({
         allowFailure: true,
       }).stdout;
       const expectedOriginUrl = normalizeOriginUrl(rawOriginUrl);
-      if (!expectedOriginUrl) {
-        const originReason = rawOriginUrl
-          ? "could not normalize local origin URL"
-          : "missing local origin remote";
-        shouldRecord = false;
+      const refuse = (fallback, detail, hint) => {
+        record.note({ remote: false, remoteFallback: fallback });
         process.stderr.write(
-          `landing turn: remote landing unavailable (${originReason}); falling back to local landing.\n`,
+          `landing turn: remote landing refused (${detail}). ${hint} To land on this machine instead, run \`node .github/scripts/landing-turn.cjs land --local\`.\n`,
         );
-        return { status: "remote-unavailable", reason: originReason };
+        const refused = { status: "remote-refused", remoteFallback: fallback };
+        status = refused.status;
+        return refused;
+      };
+      if (!expectedOriginUrl) {
+        return refuse(
+          "origin-mismatch",
+          rawOriginUrl ? "could not normalize local origin URL" : "missing local origin remote",
+          "Fix this checkout's origin remote.",
+        );
       }
       const effectiveProbe =
         probeHost ??
@@ -5523,20 +5591,27 @@ async function landRemote({
             after,
             execSsh,
           }));
-      const { selected, reason } = await record.time("remoteProbe", () =>
-        selectRemoteHost({
-          hosts: remoteHosts,
-          remoteDir,
-          expectedOriginUrl,
-          probeHost: effectiveProbe,
-        }),
-      );
-      if (!selected) {
-        shouldRecord = false;
-        process.stderr.write(
-          `landing turn: remote landing unavailable (${reason}); falling back to local landing.\n`,
+      const probeAll = () =>
+        record.time("remoteProbe", () =>
+          selectRemoteHost({
+            hosts: remoteHosts,
+            remoteDir,
+            expectedOriginUrl,
+            probeHost: effectiveProbe,
+          }),
         );
-        return { status: "remote-unavailable", reason };
+      let selection = await probeAll();
+      if (!selection.selected && TRANSIENT_FALLBACKS.has(selection.fallback)) {
+        await new Promise((resolve) => after(probeRetryMs, resolve));
+        selection = await probeAll();
+      }
+      const { selected } = selection;
+      if (!selected) {
+        return refuse(
+          selection.fallback,
+          selection.reason,
+          REMOTE_FALLBACK_HINTS[selection.fallback] ?? "",
+        );
       }
       try {
         const { stdout: localBase } = git(
@@ -5888,6 +5963,7 @@ async function main(
     probeHost,
     runRemote,
     probeTimeoutMs,
+    probeRetryMs,
     statfs,
   } = {},
 ) {
@@ -5921,6 +5997,7 @@ async function main(
         finalizeCommand,
         ...(localHostname === undefined ? {} : { localHostname }),
         ...(probeTimeoutMs === undefined ? {} : { probeTimeoutMs }),
+        ...(probeRetryMs === undefined ? {} : { probeRetryMs }),
         ...(execSsh === undefined ? {} : { execSsh }),
         ...(probeHost === undefined ? {} : { probeHost }),
         ...(runRemote === undefined ? {} : { runRemote }),

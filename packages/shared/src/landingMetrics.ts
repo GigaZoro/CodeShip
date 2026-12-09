@@ -102,6 +102,16 @@ export interface DayMetrics {
     /** reused / ran; null when none ran. */
     readonly rate: number | null;
   };
+  /**
+   * Landings offloaded to a landing host: attempts that ran there, attempts refused because its probe failed, the
+   * share that ran (ran / (ran + refused)), and the refusals by reason. A broken SSH setup shows as a falling share.
+   */
+  readonly remote: {
+    readonly ran: number;
+    readonly refused: number;
+    readonly share: number | null;
+    readonly byReason: Readonly<Record<string, number>>;
+  };
   readonly phases: Readonly<Record<LandingPhase, PhaseStats>>;
   /** The day's waitForTurn samples as threshold counts, for pooling across machines. */
   readonly waitForTurnCounts: WaitForTurnCounts;
@@ -123,6 +133,8 @@ interface LandingRecord {
   readonly phases: Readonly<Record<string, number>>;
   readonly conflictFiles: ReadonlyArray<string>;
   readonly stage: string | undefined;
+  readonly remote: boolean | undefined;
+  readonly remoteFallback: string | undefined;
   readonly tree: string | undefined;
   readonly failedStepCount: number;
   readonly windowsFailureCount: number;
@@ -159,6 +171,11 @@ function parseRecord(line: string): LandingRecord | null {
       typeof record.speculativeReused === "boolean" ? record.speculativeReused : undefined,
     phases,
     stage: typeof record.stage === "string" ? record.stage : undefined,
+    remote: typeof record.remote === "boolean" ? record.remote : undefined,
+    remoteFallback:
+      typeof record.remoteFallback === "string" && record.remoteFallback.length > 0
+        ? record.remoteFallback
+        : undefined,
     tree: typeof record.tree === "string" ? record.tree : undefined,
     failedStepCount: Array.isArray(record.failedSteps)
       ? record.failedSteps.filter(
@@ -225,6 +242,13 @@ function summarizeDay(
   const underTurnFailed = underTurnRan.filter((record) => record.status === "check-failed").length;
   const speculated = records.filter((record) => record.speculativeReused !== undefined);
   const reused = speculated.filter((record) => record.speculativeReused).length;
+  const remoteRan = records.filter((record) => record.remote === true).length;
+  const byReason: Record<string, number> = {};
+  for (const { remoteFallback } of records) {
+    if (remoteFallback !== undefined)
+      byReason[remoteFallback] = (byReason[remoteFallback] ?? 0) + 1;
+  }
+  const remoteRefused = Object.values(byReason).reduce((sum, count) => sum + count, 0);
   const phases = Object.fromEntries(
     REPORTED_PHASES.map((phase) => {
       const values = records
@@ -254,6 +278,12 @@ function summarizeDay(
       rate: ratio(underTurnFailed, underTurnRan.length),
     },
     speculative: { ran: speculated.length, reused, rate: ratio(reused, speculated.length) },
+    remote: {
+      ran: remoteRan,
+      refused: remoteRefused,
+      share: ratio(remoteRan, remoteRan + remoteRefused),
+      byReason,
+    },
     phases,
     waitForTurnCounts: countWaitForTurn(
       records.flatMap((record) =>

@@ -41,6 +41,7 @@ describe("aggregateLandings", () => {
           failures: { ...noFailures, "check-infra": { beforeWait: 1, afterWait: 0 } },
           underTurnCheck: { ran: 1, failed: 0, rate: 0 },
           speculative: { ran: 0, reused: 0, rate: null },
+          remote: { ran: 0, refused: 0, share: null, byReason: {} },
           phases: {
             waitForTurn: { count: 1, p50Ms: 60000, p90Ms: 60000 },
             preWaitCheck: { count: 2, p50Ms: 299000, p90Ms: 300000 },
@@ -69,6 +70,7 @@ describe("aggregateLandings", () => {
           },
           underTurnCheck: { ran: 1, failed: 0, rate: 0 },
           speculative: { ran: 2, reused: 1, rate: 0.5 },
+          remote: { ran: 0, refused: 0, share: null, byReason: {} },
           phases: {
             waitForTurn: { count: 3, p50Ms: 20000, p90Ms: 30000 },
             preWaitCheck: { count: 3, p50Ms: 200000, p90Ms: 300000 },
@@ -93,6 +95,27 @@ describe("aggregateLandings", () => {
     const metrics = aggregateLandings([first!, rest.join("\n")], { days: 1 });
     expect(metrics.days.map((day) => day.date)).toEqual(["2026-11-28"]);
     expect(JSON.stringify(aggregateLandings([fixture]))).not.toMatch(/t3\/|aaaa|bbbb|cccc|dddd/);
+  });
+
+  it("reports the share of landings that ran on the landing host and why the others were refused", () => {
+    const line = (fields: Record<string, unknown>) =>
+      JSON.stringify({
+        schema: 1,
+        startedAt: "2026-11-30T00:00:00.000Z",
+        durationMs: 1000,
+        phases: {},
+        ...fields,
+      });
+    const [day] = aggregateLandings([
+      [
+        line({ status: "landed", remote: true }),
+        line({ status: "landed", remote: true }),
+        line({ status: "landed", remote: true }),
+        line({ status: "remote-refused", remote: false, remoteFallback: "ssh-auth" }),
+        line({ status: "landed" }),
+      ].join("\n"),
+    ]).days;
+    expect(day?.remote).toEqual({ ran: 3, refused: 1, share: 0.75, byReason: { "ssh-auth": 1 } });
   });
 
   it("reports an empty phase as null percentiles", () => {

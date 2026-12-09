@@ -15,6 +15,18 @@ const PASSES_FOLDER = "passed";
 const PASS_TTL_MS = 24 * 60 * 60 * 1000;
 // Oldest first: the rotated file, then the current one.
 const RECORD_FILES = ["landings.1.jsonl", "landings.jsonl"];
+// Why a configured remote landing was refused. A fixed set, because a probe's own reason names the host.
+const REMOTE_FALLBACKS = Object.freeze([
+  "ssh-auth",
+  "host-key",
+  "unreachable",
+  "timeout",
+  "ssh-missing",
+  "node-missing",
+  "checkout-missing",
+  "origin-mismatch",
+  "invalid-output",
+]);
 
 function warn(what, error) {
   const [reason] = String(error?.message ?? error).split("\n");
@@ -109,6 +121,7 @@ function startLandingRecord({ now, clock, carried }) {
     speculativeReused: null,
     reusedChecks: null,
     remote: null,
+    remoteFallback: null,
     tree: null,
     failedSteps: null,
   };
@@ -141,7 +154,7 @@ function startLandingRecord({ now, clock, carried }) {
     },
     /**
      * Fields `write` records; unset ones are null. `stage` is "before-wait", "waiting", "under-turn" or "remote",
-     * `reusedChecks` the stages an earlier pass covered, `remote` never a host name or path, `failedSteps` and
+     * `reusedChecks` the stages an earlier pass covered, `remote` never a host name or path, `remoteFallback` one of REMOTE_FALLBACKS, `failedSteps` and
      * `windowsFailures` what failed, `conflictFiles` repository-relative paths.
      */
     note: (values) => Object.assign(fields, values),
@@ -176,6 +189,9 @@ function startLandingRecord({ now, clock, carried }) {
           releaseConfirmed,
           ...(typeof speculativeReused === "boolean" ? { speculativeReused } : {}),
           ...(typeof remote === "boolean" ? { remote } : {}),
+          ...(REMOTE_FALLBACKS.includes(fields.remoteFallback)
+            ? { remoteFallback: fields.remoteFallback }
+            : {}),
           ...(fields.reusedChecks ? { reusedChecks: fields.reusedChecks } : {}),
           ...(typeof tree === "string" ? { tree } : {}),
           ...(fields.windowsResults?.length ? { windowsResults: fields.windowsResults } : {}),
@@ -280,4 +296,10 @@ function landingPassed(gitDir, tree, base) {
   }
 }
 
-module.exports = { failedChecksOf, landingPassed, recordLandingPass, startLandingRecord };
+module.exports = {
+  REMOTE_FALLBACKS,
+  failedChecksOf,
+  landingPassed,
+  recordLandingPass,
+  startLandingRecord,
+};

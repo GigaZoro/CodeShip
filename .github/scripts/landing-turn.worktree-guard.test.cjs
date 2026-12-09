@@ -565,7 +565,7 @@ test("AB#7681: acquireWorktreeLock blocks self-token bypass, prevents concurrent
   }
 });
 
-test("AB#7681: landRemote acquires local worktree lock, refuses foreign mutations, allows post-land fast-forward sync, and releases lock on completion or remote-unavailable fallback", async () => {
+test("AB#7681: landRemote acquires local worktree lock, refuses foreign mutations, allows post-land fast-forward sync, and releases lock on completion or a refused probe", async () => {
   const { root, origin, git, clone, commit, cloneGated, commitChange } = setupGatedRepo({
     extraHooks: ["pre-commit", "pre-rebase", "reference-transaction"],
   });
@@ -576,7 +576,7 @@ test("AB#7681: landRemote acquires local worktree lock, refuses foreign mutation
     const tip = git(dir, "rev-parse", "HEAD");
     const lockPath = worktreeLockPath(dir);
 
-    // 1. remote-unavailable holds the lock during probe and releases it before returning so fallback works.
+    // 1. A refused probe holds the lock while probing and releases it before returning.
     let lockSeenDuringProbe = false;
     const unavailable = await landRemote({
       cwd: dir,
@@ -585,12 +585,12 @@ test("AB#7681: landRemote acquires local worktree lock, refuses foreign mutation
       remoteDir: "/srv/CodeShip",
       probeHost: async () => {
         lockSeenDuringProbe = fs.existsSync(lockPath);
-        return { ok: false, host: "box-a", reason: "unreachable" };
+        return { ok: false, host: "box-a", reason: "denied", fallback: "ssh-auth" };
       },
     });
-    assert.equal(unavailable.status, "remote-unavailable");
+    assert.equal(unavailable.status, "remote-refused");
     assert.equal(lockSeenDuringProbe, true);
-    assert.equal(fs.existsSync(lockPath), false, "lock must be released on remote-unavailable");
+    assert.equal(fs.existsSync(lockPath), false, "lock must be released on a refused probe");
 
     // Advance origin/main so remote landing produces a rebased commit distinct from local tip.
     const other = clone("other-main");

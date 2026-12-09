@@ -243,54 +243,6 @@ test("AB#7668: post-land local sync leaves local worktree untouched if edited wh
   }
 });
 
-test("AB#7668: unreachable remote host falls back cleanly to local landing with no staging ref left behind", async (t) => {
-  const { root, origin, git, clone, commit } = setup();
-  try {
-    const local = clone("local-fallback");
-    commit(local, "fallback.txt");
-    const tip = git(local, "rev-parse", "HEAD");
-    const finalizeFile = path.join(root, "local-finalize-ran");
-    const finalizeCmd = `${JSON.stringify(process.execPath)} -e "require('node:fs').writeFileSync(process.argv[1],'ok')" ${JSON.stringify(finalizeFile)}`;
-
-    const stderrLines = [];
-    t.mock.method(process.stderr, "write", (chunk) => stderrLines.push(String(chunk)) > 0);
-    const logs = [];
-    t.mock.method(console, "log", (line) => logs.push(String(line)));
-
-    let localChecked = false;
-    const exitCode = await main(["land", "--remote", "dead-box", "--finalize", finalizeCmd], {
-      cwd: local,
-      execSsh: async () => ({
-        code: 255,
-        signal: null,
-        stopped: false,
-        stdout: "",
-        stderr: "ssh: connect to host dead-box port 22: Connection refused\n",
-      }),
-      check: () => ((localChecked = true), true),
-    });
-
-    assert.equal(exitCode, 0);
-    assert.equal(localChecked, true);
-    assert.equal(fs.readFileSync(finalizeFile, "utf8"), "ok");
-    assert.equal(git(origin, "rev-parse", "main"), tip);
-    assert.equal(git(origin, "for-each-ref", STAGING_REF_PREFIX), "");
-    assert.deepEqual(JSON.parse(logs.at(-1)), { status: "landed", commit: tip });
-    assert.ok(
-      stderrLines.join("").includes("remote landing unavailable") &&
-        stderrLines.join("").includes("falling back to local landing"),
-    );
-
-    // Exactly one local record (no duplicate record from the failed probe).
-    const records = recordsOf(local);
-    assert.equal(records.length, 1);
-    assert.equal(records[0].status, "landed");
-    assert.equal("remote" in records[0], false);
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
-
 test("AB#7668: multi-host load-aware selection skips unreachable hosts, prefers lower load1/cpus, and preserves order on ties", async () => {
   assert.equal(normalizedLoad({ load1: 2, cpus: 8 }), 0.25);
   assert.equal(normalizedLoad({ load1: null, cpus: 8 }), Number.POSITIVE_INFINITY);

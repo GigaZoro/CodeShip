@@ -21,7 +21,8 @@ const HELP = `Usage:
 Reads the landing records that .github/scripts/landing-record.cjs appends to
 <git-common-dir>/t3-landing/landings.jsonl (and the rotated landings.1.jsonl) and prints,
 per UTC day: attempts, landings, failed-check minutes and their share of all landing time,
-speculative pre-check reuse, and p50/p90 of waitForTurn, preWaitCheck, underTurnCheck,
+speculative pre-check reuse, the share that ran on the landing host and why the rest were
+refused, and p50/p90 of waitForTurn, preWaitCheck, underTurnCheck,
 windowsCheck and leaseHold, and the failed attempts by class (code, repeat, infra, Windows,
 conflict) and step. The text report also ranks the most frequently conflicted paths.
 It never writes anything.
@@ -62,8 +63,8 @@ export function renderLandingMetrics(metrics: LandingMetrics): string {
     metrics.skippedLines > 0 ? [`${metrics.skippedLines} unreadable line(s) skipped.`] : [];
   if (metrics.days.length === 0) return ["No landing records.", ...skipped].join("\n");
   const lines = [
-    `| day | attempts | landed | failed-check min (share) | speculative reused | ${REPORTED_PHASES.map((phase) => `${phase} p50/p90`).join(" | ")} |`,
-    `| :-- | --: | --: | --: | --: | ${REPORTED_PHASES.map(() => "--:").join(" | ")} |`,
+    `| day | attempts | landed | failed-check min (share) | speculative reused | remote ran/refused (share) | ${REPORTED_PHASES.map((phase) => `${phase} p50/p90`).join(" | ")} |`,
+    `| :-- | --: | --: | --: | --: | --: | ${REPORTED_PHASES.map(() => "--:").join(" | ")} |`,
   ];
   for (const day of metrics.days) {
     const phases = REPORTED_PHASES.map((phase) => {
@@ -73,7 +74,7 @@ export function renderLandingMetrics(metrics: LandingMetrics): string {
         : `${duration(stats.p50Ms)}/${duration(stats.p90Ms)} (${stats.count})`;
     });
     lines.push(
-      `| ${day.date} | ${day.attempts} | ${day.landings} | ${day.failedChecks.minutes} (${percent(day.failedChecks.share)}) | ${day.speculative.reused}/${day.speculative.ran} (${percent(day.speculative.rate)}) | ${phases.join(" | ")} |`,
+      `| ${day.date} | ${day.attempts} | ${day.landings} | ${day.failedChecks.minutes} (${percent(day.failedChecks.share)}) | ${day.speculative.reused}/${day.speculative.ran} (${percent(day.speculative.rate)}) | ${day.remote.ran}/${day.remote.refused} (${percent(day.remote.share)}) | ${phases.join(" | ")} |`,
     );
   }
   if (skipped.length > 0) lines.push("", ...skipped);
