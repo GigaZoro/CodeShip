@@ -2788,8 +2788,8 @@ it.effect.each([
       availableBytes: 1024,
       reserveBytes: 2 * 1024 ** 3,
     } as const,
-    reviewOutcome: "succeeded",
-    reviewSkip: null,
+    reviewOutcome: "skipped",
+    reviewSkip: "memory",
   },
   {
     name: "plan mode on a full machine",

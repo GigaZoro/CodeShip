@@ -186,7 +186,7 @@ export interface RepoConcurrencyCheckInput {
   readonly linkedSenderDrains?: boolean;
   /**
    * An exempt start (broken main, incident, a person's request): never refused, since the seat
-   * holders may be waiting on it, but under enforcement it holds its seats while it starts.
+   * holders may be waiting on it, but it holds its seats while it starts so a drain counts them.
    */
   readonly exempt?: boolean;
 }

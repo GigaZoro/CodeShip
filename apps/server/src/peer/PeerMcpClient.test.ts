@@ -104,8 +104,9 @@ const probeResult = JSON.stringify({
 });
 
 const refusal = new OrchestratorMcpFailure({
-  code: "thread_not_found",
-  message: "Thread thread-gone was not found.",
+  code: "repo_capacity_full",
+  message: "This machine holds 2 of 2 implementation seats.",
+  gateFailure: "machine_full",
 });
 
 const senderToolkit = Toolkit.make(
@@ -1055,7 +1056,11 @@ it.effect("keeps a link healthy when the peer refuses a call", () =>
         })
         .pipe(Effect.flip);
       // The agent hears the peer's own refusal; the link answered, so it is not failing.
-      expect(refused).toMatchObject({ code: refusal.code, message: refusal.message });
+      expect(refused).toMatchObject({
+        code: refusal.code,
+        message: refusal.message,
+        gateFailure: refusal.gateFailure,
+      });
       const link = yield* links.get(box.environmentId);
       expect(link._tag === "Some" ? link.value.lastError : "missing").toBeNull();
     }),
