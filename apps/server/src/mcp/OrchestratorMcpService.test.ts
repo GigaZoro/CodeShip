@@ -59,6 +59,7 @@ import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { formatThreadLink, hostedThreadLink } from "@t3tools/shared/threadLinks";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- A real git remote is the push fixture.
@@ -13368,11 +13369,15 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
     },
     client: undefined,
   };
-  const parentProjection = (subagents: OrchestrationV2ThreadProjection["subagents"] = []) =>
+  const parentProjection = (
+    subagents: OrchestrationV2ThreadProjection["subagents"] = [],
+    tags: ReadonlyArray<string> = [],
+  ) =>
     ({
       thread: {
         id: parentThreadId,
         projectId,
+        tags,
         title: "Parent",
         providerInstanceId: codexInstanceId,
         modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
@@ -13474,7 +13479,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
   );
 
   it.effect(
-    "delegateTask routes unpinned worktree implementation to a less-loaded peer, and stays local for pinned, retry, role-selected, unpushed, or less-loaded cases",
+    "delegateTask places before local admission: a full machine sends work to a free peer, and pinned, retry, unpushed-main, unit-with-a-seat, or less-loaded cases stay local",
     () =>
       Effect.gen(function* () {
         const runScenario = (input: {
@@ -13486,10 +13491,17 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
           readonly headPushed?: boolean;
           readonly remoteRefusal?: OrchestratorMcpFailure["code"];
           readonly refusedAfterRecord?: boolean;
-          readonly admittedInto?: "sharesSlotOf" | "joinsUnitOf";
+          /** Every implementation seat here is taken. */
+          readonly localFull?: boolean;
+          /** The parent is not implementation work, so its child joins no landing unit. */
+          readonly parentPassive?: boolean;
+          /** Local admission refuses every start it is asked about. */
+          readonly admissionRefuses?: boolean;
         }) =>
           Effect.gen(function* () {
             const delegatedRemotely = yield* Ref.make<ReadonlyArray<EnvironmentId>>([]);
+            const admissionChecks = yield* Ref.make(0);
+            const parentTags = input.parentPassive === true ? ["Brainstorm"] : [];
             const dispatchedLocally = yield* Ref.make(0);
             const peerProbes = yield* Ref.make(0);
             const remoteTaskId = NodeId.make("node:remote-placed");
@@ -13531,19 +13543,20 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
             const dependencies = Layer.mergeAll(
               NodeServices.layer,
               ServerSettings.layerTest(input.serverSettings),
-              input.admittedInto === undefined
-                ? Layer.empty
-                : RepoConcurrencyAdmission.layerTest(() =>
-                    Effect.succeed({
-                      allowed: true,
-                      activeCount: 1,
-                      requestedCount: 0,
-                      limit: 4,
-                      repoKey: null,
-                      breakdown: [],
-                      [input.admittedInto!]: parentThreadId,
-                    }),
-                  ),
+              input.admissionRefuses === true
+                ? RepoConcurrencyAdmission.layerTest(() =>
+                    Ref.update(admissionChecks, (n) => n + 1).pipe(
+                      Effect.as({
+                        allowed: false,
+                        activeCount: 4,
+                        requestedCount: 1,
+                        limit: 4,
+                        repoKey: "github.com/gigazoro/codeship",
+                        breakdown: [],
+                      }),
+                    ),
+                  )
+                : Layer.empty,
               Layer.mock(ProviderRegistry.ProviderRegistry)({
                 getProviders: Effect.succeed([codexProvider]),
               }),
@@ -13554,7 +13567,10 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
                 getThreadEventSequence: () => Effect.succeed(0),
                 getThreadRecords: () =>
                   Effect.succeed(
-                    parentProjection(createdRemoteSubagent === null ? [] : [createdRemoteSubagent]),
+                    parentProjection(
+                      createdRemoteSubagent === null ? [] : [createdRemoteSubagent],
+                      parentTags,
+                    ),
                   ),
                 hasReceipt: () =>
                   Ref.get(delegatedRemotely).pipe(
@@ -13629,6 +13645,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
               Layer.mock(ProjectionStore.ProjectionStoreV2)({
                 getActiveTurnWorkspaces: () => Effect.succeed([]),
                 getOpenCommandTasks: Effect.succeed([]),
+                getRunUserMessages: () => Effect.succeed([]),
               }),
               Layer.mock(PeerForwarding.PeerForwarding)({
                 readCapabilities: () =>
@@ -13689,14 +13706,22 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
               {
                 listWorktreePaths: () => Effect.succeed(["/workspace/codeship"]),
                 resolveCommit: () => Effect.succeed({ commitSha: "abc123" }),
-                execute: ({ args }) =>
-                  args.join(" ") === "branch -r --contains HEAD"
-                    ? Effect.succeed({
-                        code: 0,
-                        stdout: input.headPushed === false ? "" : "  origin/main\n",
-                        stderr: "",
-                      } as never)
-                    : Effect.die(`Unexpected git args: ${args.join(" ")}`),
+                execute: ({ args }) => {
+                  const command = args.join(" ");
+                  // The parent works on main, which placement never pushes.
+                  const stdout =
+                    command === "branch -r --contains HEAD"
+                      ? input.headPushed === false
+                        ? ""
+                        : "  origin/main\n"
+                      : command === "symbolic-ref --quiet --short HEAD"
+                        ? "main\n"
+                        : undefined;
+                  return stdout === undefined
+                    ? Effect.die(`Unexpected git args: ${command}`)
+                    : Effect.succeed({ code: 0, stdout, stderr: "" } as never);
+                },
+                pushCurrentBranch: () => Effect.die("must not push the parent's main"),
               },
               MemoryAdmission.layerTest(),
               [peerLink],
@@ -13712,26 +13737,67 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
                   ...(input.delegateTarget === undefined ? {} : { target: input.delegateTarget }),
                 })
                 .pipe(Effect.result);
-            }).pipe(Effect.provide(layer), withIsolatedMachineChecks);
+            }).pipe(
+              Effect.provide(
+                Layer.merge(
+                  layer,
+                  ConfigProvider.layer(
+                    ConfigProvider.fromEnv({
+                      env:
+                        input.localFull === true
+                          ? { T3CODE_MACHINE_IMPLEMENTATION_SLOTS: "0" }
+                          : {},
+                    }),
+                  ),
+                ),
+              ),
+              withIsolatedMachineChecks,
+            );
 
             return {
               outcome,
               remoteEnvs: yield* Ref.get(delegatedRemotely),
               localDispatches: yield* Ref.get(dispatchedLocally),
               peerProbes: yield* Ref.get(peerProbes),
+              admissionChecks: yield* Ref.get(admissionChecks),
             };
           });
 
-        // 1. Local overloaded, peer idle, unpinned -> routed to peer.
-        const offloaded = yield* runScenario({ localLoad1m: 12, peerLoad1m: 0.5 });
+        // 1. Every seat here taken, peer idle, unpinned -> routed to peer.
+        const offloaded = yield* runScenario({ localLoad1m: 12, peerLoad1m: 0.5, localFull: true });
         assert.equal(offloaded.outcome._tag, "Success");
         assert.deepEqual(offloaded.remoteEnvs, [peerEnvId]);
         assert.equal(offloaded.localDispatches, 0);
+
+        // 1b. Placement runs before local admission: a full machine never refuses work a free peer
+        // can run, and is not asked.
+        const placedFirst = yield* runScenario({
+          localLoad1m: 12,
+          peerLoad1m: 0.5,
+          localFull: true,
+          admissionRefuses: true,
+        });
+        assert.equal(placedFirst.outcome._tag, "Success");
+        assert.deepEqual(placedFirst.remoteEnvs, [peerEnvId]);
+        assert.equal(placedFirst.admissionChecks, 0);
+
+        // 1c. A peer named by target.environmentId is not refused by the seats here.
+        const explicitPeer = yield* runScenario({
+          localLoad1m: 12,
+          peerLoad1m: 0.5,
+          localFull: true,
+          admissionRefuses: true,
+          delegateTarget: { environmentId: peerEnvId },
+        });
+        assert.equal(explicitPeer.outcome._tag, "Success");
+        assert.deepEqual(explicitPeer.remoteEnvs, [peerEnvId]);
+        assert.equal(explicitPeer.admissionChecks, 0);
 
         // 2. Local overloaded, peer idle, but target.environmentId explicitly pins local -> stays local.
         const pinnedLocal = yield* runScenario({
           localLoad1m: 12,
           peerLoad1m: 0.5,
+          localFull: true,
           delegateTarget: { environmentId: localEnvId },
         });
         assert.deepEqual(pinnedLocal.remoteEnvs, []);
@@ -13739,7 +13805,11 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
         assert.equal(pinnedLocal.peerProbes, 0);
 
         // 3. Local idle, peer overloaded, unpinned -> stays local.
-        const localWins = yield* runScenario({ localLoad1m: 0.5, peerLoad1m: 12 });
+        const localWins = yield* runScenario({
+          localLoad1m: 0.5,
+          peerLoad1m: 12,
+          parentPassive: true,
+        });
         assert.deepEqual(localWins.remoteEnvs, []);
         assert.equal(localWins.localDispatches, 1);
 
@@ -13747,40 +13817,42 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
         const retryLocal = yield* runScenario({
           localLoad1m: 12,
           peerLoad1m: 0.5,
+          localFull: true,
           hasReceipt: true,
         });
         assert.deepEqual(retryLocal.remoteEnvs, []);
         assert.equal(retryLocal.localDispatches, 1);
         assert.equal(retryLocal.peerProbes, 0);
 
-        // 5. Configured local role model selection stays local without probing peers.
-        const roleSelectedLocal = yield* runScenario({
+        // 5. A role's model setting does not hold the work here: the peer picks the role's model.
+        const roleSelected = yield* runScenario({
           localLoad1m: 12,
           peerLoad1m: 0.5,
+          localFull: true,
           serverSettings: {
             delegatedTaskModelSelections: {
               implementation: { instanceId: codexInstanceId, model: "gpt-5.4" },
             },
           },
         });
-        assert.deepEqual(roleSelectedLocal.remoteEnvs, []);
-        assert.equal(roleSelectedLocal.localDispatches, 1);
-        assert.equal(roleSelectedLocal.peerProbes, 0);
+        assert.deepEqual(roleSelected.remoteEnvs, [peerEnvId]);
+        assert.equal(roleSelected.localDispatches, 0);
 
-        // 6. Unpushed local HEAD stays local without probing peers.
+        // 6. An unpushed HEAD on main is not published by placement, so it starts here.
         const unpushedLocal = yield* runScenario({
           localLoad1m: 12,
           peerLoad1m: 0.5,
+          localFull: true,
           headPushed: false,
         });
         assert.deepEqual(unpushedLocal.remoteEnvs, []);
         assert.equal(unpushedLocal.localDispatches, 1);
-        assert.equal(unpushedLocal.peerProbes, 0);
 
         // 7. A peer that has no usable account refuses before its thread exists -> starts here.
         const refusedThere = yield* runScenario({
           localLoad1m: 12,
           peerLoad1m: 0.5,
+          localFull: true,
           remoteRefusal: "auto_mode_unavailable",
         });
         assert.deepEqual(refusedThere.remoteEnvs, [peerEnvId]);
@@ -13790,6 +13862,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
         const failedThere = yield* runScenario({
           localLoad1m: 12,
           peerLoad1m: 0.5,
+          localFull: true,
           remoteRefusal: "no_answer",
         });
         assert.equal(failedThere.localDispatches, 0);
@@ -13798,20 +13871,19 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
         const refusedAfterRecord = yield* runScenario({
           localLoad1m: 12,
           peerLoad1m: 0.5,
+          localFull: true,
           remoteRefusal: "provider_unavailable",
           refusedAfterRecord: true,
         });
         assert.equal(refusedAfterRecord.outcome._tag, "Failure");
         assert.equal(refusedAfterRecord.localDispatches, 0);
 
-        // 10. A child admitted into its landing chat's unit, with a lent seat or one of its own,
-        // starts on that chat's machine without probing peers.
-        for (const admittedInto of ["sharesSlotOf", "joinsUnitOf"] as const) {
-          const inUnit = yield* runScenario({ localLoad1m: 12, peerLoad1m: 0.5, admittedInto });
-          assert.deepEqual(inUnit.remoteEnvs, [], admittedInto);
-          assert.equal(inUnit.localDispatches, 1, admittedInto);
-          assert.equal(inUnit.peerProbes, 0, admittedInto);
-        }
+        // 10. A child of an implementation chat joins its landing unit, so it starts on that
+        // chat's machine while a seat is free here, however busy the cores are.
+        const inUnit = yield* runScenario({ localLoad1m: 12, peerLoad1m: 0.5 });
+        assert.deepEqual(inUnit.remoteEnvs, []);
+        assert.equal(inUnit.localDispatches, 1);
+        assert.equal(inUnit.peerProbes, 0);
       }),
   );
 

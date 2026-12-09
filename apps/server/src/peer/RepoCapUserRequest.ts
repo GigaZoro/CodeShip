@@ -39,7 +39,7 @@ const isHumanWrittenMessage = (message: OrchestrationV2ConversationMessage): boo
  * threads that launched or delegated it.
  * The server derives this so no agent can claim it; any unreadable or ambiguous link answers false.
  */
-const isUserRequestedLaunch = Effect.fn("RepoCapUserRequest.isUserRequestedLaunch")(
+export const isUserRequestedLaunch = Effect.fn("RepoCapUserRequest.isUserRequestedLaunch")(
   function* (
     store: Option.Option<ProjectionStore.ProjectionStoreV2["Service"]>,
     caller: ShellOrigin,

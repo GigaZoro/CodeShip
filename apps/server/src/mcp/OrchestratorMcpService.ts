@@ -172,7 +172,7 @@ import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
 import * as RepoCapTuner from "../peer/RepoCapTuner.ts";
 import * as RepoConcurrencyAdmission from "../peer/RepoConcurrencyAdmission.ts";
 import * as RepoWorktreeCapacity from "../peer/RepoWorktreeCapacity.ts";
-import { withRepoSlotOrUserRequest } from "../peer/RepoCapUserRequest.ts";
+import { isUserRequestedLaunch, withRepoSlotOrUserRequest } from "../peer/RepoCapUserRequest.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import {
   SUBAGENT_RESULT_TURN_ITEM_TYPES,
@@ -5028,7 +5028,7 @@ const make = Effect.gen(function* () {
           nonImplementationRole === undefined &&
           !isPlanInteractionMode;
         const dispatchDelegation = Effect.fn("OrchestratorMcpService.dispatchDelegation")(
-          function* (repoCapBypass: RepoCapBypass | undefined, inParentUnit = false) {
+          function* (repoCapBypass: RepoCapBypass | undefined) {
             if (explicitEnvironmentId !== undefined) {
               return {
                 taskId: yield* delegateToEnvironment(explicitEnvironmentId).pipe(
@@ -5065,58 +5065,6 @@ const make = Effect.gen(function* () {
               committedThread === null && input.auto !== true
                 ? yield* delegatedTaskRoleSelection(input)
                 : undefined;
-            // A person's request passed this machine's cap; another machine's cap never saw it.
-            // A child of its landing chat's unit shares that unit's slot only on that chat's machine.
-            const automaticEnvironmentId =
-              !inParentUnit &&
-              original === undefined &&
-              !isRetryOfAcceptedDelegation &&
-              repoCapBypass !== "user_requested" &&
-              input.target?.environmentId === undefined &&
-              Option.isSome(peerForwarding)
-                ? yield* MachinePlacement.resolveAutomaticPlacement({
-                    scope,
-                    parentProjectId: parent.thread.projectId,
-                    parentWorktreePath: parent.thread.worktreePath,
-                    parentLinkOrigin: parent.thread.linkOrigin,
-                    inheritedInstanceId: parent.thread.modelSelection.instanceId,
-                    inheritedParentModel: advertisedSlug(
-                      providers.find(
-                        (provider) =>
-                          provider.instanceId === parent.thread.modelSelection.instanceId,
-                      ),
-                      parent.thread.modelSelection.model,
-                    ),
-                    inheritedAutoAccount: parent.thread.modelSelection.quotaAwareAuto === true,
-                    hasRoleSelection: roleSelection !== undefined,
-                    input,
-                    runtimeMode:
-                      input.runtimeMode === undefined || input.runtimeMode === "inherit"
-                        ? parent.thread.runtimeMode
-                        : input.runtimeMode,
-                    localCapacity: readCapacity,
-                    peerLinks,
-                    peerForwarding: peerForwarding.value,
-                    projects,
-                    git: gitDriver,
-                  })
-                : undefined;
-            const placedTaskId =
-              automaticEnvironmentId === undefined
-                ? undefined
-                : yield* delegateToEnvironment(automaticEnvironmentId).pipe(
-                    // Once the remote request is on record, a local start would replay that record.
-                    Effect.catchIf(MachinePlacement.refusedBeforeStart, (error) =>
-                      threadManagement
-                        .hasReceipt(commandId)
-                        .pipe(
-                          Effect.flatMap((recorded) =>
-                            recorded ? Effect.fail(error) : Effect.undefined,
-                          ),
-                        ),
-                    ),
-                  );
-            if (placedTaskId !== undefined) return { taskId: placedTaskId };
             if (
               !isRetryOfAcceptedDelegation &&
               foreignProjectId === undefined &&
@@ -5598,8 +5546,69 @@ const make = Effect.gen(function* () {
           },
         );
 
+        // Placed before admission, as launches are, so a full machine here does not refuse work a
+        // free peer can run. The peer admits or declines it there; nothing waits on it here.
+        const placeOnPeer = Effect.gen(function* () {
+          if (
+            original !== undefined ||
+            isRetryOfAcceptedDelegation ||
+            explicitEnvironmentId !== undefined ||
+            input.target?.environmentId !== undefined ||
+            input.isolation !== "worktree" ||
+            Option.isNone(peerForwarding)
+          ) {
+            return undefined;
+          }
+          // A person's request may pass this machine's cap; another machine's cap never sees it.
+          if (yield* isUserRequestedLaunch(projections, parent.thread, parentRun.id)) {
+            return undefined;
+          }
+          const providers = yield* loadProviders;
+          const environmentId = yield* MachinePlacement.resolveAutomaticPlacement({
+            scope,
+            parentProjectId: parent.thread.projectId,
+            parentWorktreePath: parent.thread.worktreePath,
+            parentLinkOrigin: parent.thread.linkOrigin,
+            inheritedInstanceId: parent.thread.modelSelection.instanceId,
+            inheritedParentModel: advertisedSlug(
+              providers.find(
+                (provider) => provider.instanceId === parent.thread.modelSelection.instanceId,
+              ),
+              parent.thread.modelSelection.model,
+            ),
+            inheritedAutoAccount: parent.thread.modelSelection.quotaAwareAuto === true,
+            // Its landing chat's unit shares one slot, which it can share only on that chat's machine.
+            staysWhileHereHasSeat: MachinePlacement.isLiveImplementationThread(parent.thread),
+            input,
+            runtimeMode:
+              input.runtimeMode === undefined || input.runtimeMode === "inherit"
+                ? parent.thread.runtimeMode
+                : input.runtimeMode,
+            localCapacity: readCapacity,
+            peerLinks,
+            peerForwarding: peerForwarding.value,
+            projects,
+            git: gitDriver,
+          });
+          if (environmentId === undefined) return undefined;
+          return yield* delegateToEnvironment(environmentId).pipe(
+            // Once the remote request is on record, a local start would replay that record.
+            Effect.catchIf(MachinePlacement.refusedBeforeStart, (error) =>
+              threadManagement
+                .hasReceipt(commandId)
+                .pipe(
+                  Effect.flatMap((recorded) => (recorded ? Effect.fail(error) : Effect.undefined)),
+                ),
+            ),
+          );
+        });
+
         // delegateTask runs this step uninterruptibly: see there.
         return Effect.gen(function* () {
+          const placedTaskId = yield* placeOnPeer;
+          if (placedTaskId !== undefined) {
+            return { scope, parentRun, taskId: placedTaskId, existingForScopeKey: false };
+          }
           // A child on a named machine takes no seat here: that machine admits or declines it.
           const { taskId, prepareChildRun } =
             !needsRepoSlot || explicitEnvironmentId !== undefined
@@ -5623,11 +5632,7 @@ const make = Effect.gen(function* () {
                       : {}),
                     caller: parent.thread,
                     runId: parentRun.id,
-                    use: (bypass, decision) =>
-                      dispatchDelegation(
-                        bypass,
-                        (decision?.sharesSlotOf ?? decision?.joinsUnitOf) !== undefined,
-                      ),
+                    use: (bypass) => dispatchDelegation(bypass),
                   });
           if (prepareChildRun !== undefined) yield* prepareChildRun;
           return { scope, parentRun, taskId, existingForScopeKey: false };

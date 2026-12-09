@@ -23,6 +23,7 @@ import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { isCommitSha } from "../orchestration-v2/ThreadLaunchService.ts";
 import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { isNonImplementationDelegatedRole } from "@t3tools/contracts/repoCap";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { withLegacyThinkingLevelOption } from "@t3tools/shared/model";
 import {
@@ -71,6 +72,7 @@ export const readImplementationBudget = Config.String("T3CODE_MACHINE_IMPLEMENTA
 );
 
 const PEER_PLACEMENT_PROBE_TIMEOUT = Duration.seconds(5);
+const BRANCH_PUBLISH_TIMEOUT = Duration.seconds(60);
 class LandingCheckoutProbeError extends Schema.TaggedError<LandingCheckoutProbeError>()(
   "LandingCheckoutProbeError",
   { cause: Schema.Defect() },
@@ -132,7 +134,8 @@ export interface ResolveAutomaticPlacementInput {
   readonly inheritedInstanceId: ProviderInstanceId;
   readonly inheritedParentModel: string;
   readonly inheritedAutoAccount?: boolean | undefined;
-  readonly hasRoleSelection?: boolean | undefined;
+  /** The child joins its parent's landing unit here, so it leaves only when here has no seat. */
+  readonly staysWhileHereHasSeat?: boolean | undefined;
   readonly input: OrchestratorMcpDelegateTaskInput;
   /** The mode the child runs in, which an Auto peer's provider must support. */
   readonly runtimeMode?: RuntimeMode | undefined;
@@ -147,7 +150,9 @@ export interface ResolveAutomaticPlacementInput {
     "call" | "readCapabilities"
   >;
   readonly projects: Pick<ProjectService.ProjectService["Service"], "getWithRepositoryIdentity">;
-  readonly git: Pick<GitVcsDriver.GitVcsDriver["Service"], "execute">;
+  /** `pushCurrentBranch` publishes an unpushed parent branch once a peer wins; without it, that work stays here. */
+  readonly git: Pick<GitVcsDriver.GitVcsDriver["Service"], "execute"> &
+    Partial<Pick<GitVcsDriver.GitVcsDriver["Service"], "pushCurrentBranch">>;
   readonly probeTimeout?: Duration.Input;
 }
 
@@ -169,6 +174,13 @@ function seatOccupancy(capacity: OrchestratorMcpMachineCapacity): number {
   return seatShare(
     capacity.occupiedImplementationSeats ?? capacity.activeThreads,
     capacity.implementationBudget?.limit ?? capacity.checkSlots,
+  );
+}
+
+function hasFreeImplementationSeat(capacity: OrchestratorMcpMachineCapacity): boolean {
+  return (
+    (capacity.occupiedImplementationSeats ?? capacity.activeThreads) <
+    (capacity.implementationBudget?.limit ?? capacity.checkSlots)
   );
 }
 
@@ -713,15 +725,21 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
     const readHostMetrics = Option.isSome(deps.hostResources)
       ? fallbackOnNonInterrupt(
           deps.hostResources.value.read.pipe(
-            Effect.map((snapshot) => ({
-              loadAverage1m:
-                snapshot.loadAverage == null ? 0 : finiteNonNegativeOrZero(snapshot.loadAverage[0]),
-              cpuCores: Number.isFinite(snapshot.cpuCount)
+            Effect.map((snapshot) => {
+              const cpuCores = Number.isFinite(snapshot.cpuCount)
                 ? Math.max(0, Math.floor(snapshot.cpuCount))
-                : 0,
-              availableMemoryBytes: finiteNonNegativeOrNull(snapshot.availableMemoryBytes),
-              totalMemoryBytes: finiteNonNegativeOrNull(snapshot.totalMemoryBytes),
-            })),
+                : 0;
+              return {
+                // Windows has no load average, so its measured CPU use stands in as busy cores.
+                loadAverage1m:
+                  snapshot.loadAverage == null
+                    ? finiteNonNegativeOrZero(snapshot.cpuUtilization ?? undefined) * cpuCores
+                    : finiteNonNegativeOrZero(snapshot.loadAverage[0]),
+                cpuCores,
+                availableMemoryBytes: finiteNonNegativeOrNull(snapshot.availableMemoryBytes),
+                totalMemoryBytes: finiteNonNegativeOrNull(snapshot.totalMemoryBytes),
+              };
+            }),
           ),
           () => readOsFallbackHostMetrics(platform),
         )
@@ -1156,7 +1174,7 @@ export const readLocalCapacity = Effect.fn("MachinePlacement.readLocalCapacity")
   return { ...capacity, ...published };
 });
 
-/** Orders candidates least-loaded first: healthy memory, free check slots, lower seat occupancy, lower CPU load, then local/lexicographical tie-break. */
+/** Orders candidates least-loaded first: healthy memory, a free implementation seat, lower seat occupancy, free check slots, lower CPU load, then local/lexicographical tie-break. */
 function comparePlacementCandidates(
   a: MachinePlacementCandidate,
   b: MachinePlacementCandidate,
@@ -1164,13 +1182,18 @@ function comparePlacementCandidates(
   if (a.capacity.memoryShort !== b.capacity.memoryShort) {
     return a.capacity.memoryShort ? 1 : -1;
   }
+  const aHasFreeSeat = hasFreeImplementationSeat(a.capacity);
+  if (aHasFreeSeat !== hasFreeImplementationSeat(b.capacity)) {
+    return aHasFreeSeat ? -1 : 1;
+  }
+  // Seats are what the work takes; a landing checkout only matters once it lands.
+  const seatDelta = seatOccupancy(a.capacity) - seatOccupancy(b.capacity);
+  if (seatDelta !== 0) return seatDelta;
   const aHasFreeSlot = a.capacity.freeCheckSlots > 0;
   const bHasFreeSlot = b.capacity.freeCheckSlots > 0;
   if (aHasFreeSlot !== bHasFreeSlot) {
     return aHasFreeSlot ? -1 : 1;
   }
-  const seatDelta = seatOccupancy(a.capacity) - seatOccupancy(b.capacity);
-  if (seatDelta !== 0) return seatDelta;
   const loadDelta = a.capacity.loadPerCore - b.capacity.loadPerCore;
   if (loadDelta !== 0) return loadDelta;
   const aIsLocal = a.environmentId === "local";
@@ -1334,7 +1357,7 @@ export const resolveAutomaticPlacement = Effect.fn("MachinePlacement.resolveAuto
       inheritedInstanceId,
       inheritedParentModel,
       inheritedAutoAccount,
-      hasRoleSelection,
+      staysWhileHereHasSeat,
       input,
       peerLinks,
       peerForwarding,
@@ -1343,20 +1366,19 @@ export const resolveAutomaticPlacement = Effect.fn("MachinePlacement.resolveAuto
     } = params;
 
     // Preserve explicit pinning, local-tree isolation, non-implementation roles, and no multi-hop.
+    // A role's model setting is not a reason to stay: the peer picks the role's model from its own.
     if (input.target?.environmentId !== undefined) return undefined;
     if (input.target?.projectId !== undefined) return undefined;
     if (input.isolation !== "worktree") return undefined;
-    if (input.role !== "implementation") return undefined;
+    if (isNonImplementationDelegatedRole(input.role)) return undefined;
     if (input.routing !== undefined) return undefined;
     if (input.workflowParticipation !== undefined) return undefined;
-    if (hasRoleSelection === true) return undefined;
     if (input.target?.options !== undefined) return undefined;
 
     const targetNamesProviderOrModel =
       input.target?.providerInstanceId !== undefined ||
       input.target?.driverKind !== undefined ||
       input.target?.model !== undefined;
-    if (input.auto === true && targetNamesProviderOrModel) return undefined;
     // Matches RemoteDelegation's quotaAuto, so the peer runs the child on its own Auto.
     const auto =
       !targetNamesProviderOrModel &&
@@ -1377,7 +1399,13 @@ export const resolveAutomaticPlacement = Effect.fn("MachinePlacement.resolveAuto
       projectId: parentProjectId,
       linkOrigin: parentLinkOrigin,
       // A peer worktree starts from this checkout's HEAD, so it must be on a remote.
-      pushedRevision: { cwd: parentWorktreePath ?? undefined, revision: "HEAD", asCommit: false },
+      pushedRevision: {
+        cwd: parentWorktreePath ?? undefined,
+        revision: "HEAD",
+        asCommit: false,
+        publishBranch: true,
+      },
+      staysWhileHereHasSeat: staysWhileHereHasSeat === true,
       auto,
       peerAccepts: (providers) =>
         auto
@@ -1394,6 +1422,68 @@ export const resolveAutomaticPlacement = Effect.fn("MachinePlacement.resolveAuto
   },
 );
 
+const isRevisionPushedAt = (
+  git: ResolveAutomaticPlacementInput["git"],
+  cwd: string,
+  revision: string,
+) =>
+  git
+    .execute({
+      operation: "MachinePlacement.checkRevisionPushed",
+      cwd,
+      args: ["branch", "-r", "--contains", revision],
+    })
+    .pipe(Effect.map((result) => result.stdout.trim().length > 0));
+
+/**
+ * Pushes the checkout's own branch so a peer can fetch its HEAD. A detached HEAD or a default
+ * branch is never pushed here: that publish belongs to landing, so the work stays here.
+ */
+const publishParentBranch = Effect.fn("MachinePlacement.publishParentBranch")(function* (
+  git: ResolveAutomaticPlacementInput["git"],
+  unpublished: { readonly cwd: string; readonly revision: string },
+) {
+  const { cwd, revision } = unpublished;
+  const pushCurrentBranch = git.pushCurrentBranch;
+  if (pushCurrentBranch === undefined) return false;
+  const readLines = (operation: string, args: ReadonlyArray<string>) =>
+    git.execute({ operation, cwd, args: [...args] }).pipe(
+      Effect.map((result) =>
+        result.stdout
+          .split("\n")
+          .map((line) => line.trim())
+          .filter((line) => line.length > 0),
+      ),
+    );
+  const published = Effect.gen(function* () {
+    const [branch] = yield* readLines("MachinePlacement.readParentBranch", [
+      "symbolic-ref",
+      "--quiet",
+      "--short",
+      "HEAD",
+    ]);
+    if (branch === undefined) return false;
+    const defaultBranches = yield* readLines("MachinePlacement.readDefaultBranches", [
+      "for-each-ref",
+      "--format=%(symref:lstrip=3)",
+      "refs/remotes",
+    ]);
+    if (branch === "main" || branch === "master" || defaultBranches.includes(branch)) return false;
+    yield* pushCurrentBranch(cwd, branch);
+    return yield* isRevisionPushedAt(git, cwd, revision);
+  });
+  return yield* fallbackOnNonInterrupt(
+    published.pipe(
+      Effect.timeoutOption(BRANCH_PUBLISH_TIMEOUT),
+      Effect.map(Option.getOrElse(() => false)),
+      Effect.tapCause((cause) =>
+        Effect.logWarning("machine-placement.branch-publish-failed", { cause }),
+      ),
+    ),
+    () => false,
+  );
+});
+
 interface PeerPlacementInput {
   readonly scope: McpInvocationScope;
   readonly projectId: ProjectId;
@@ -1405,8 +1495,11 @@ interface PeerPlacementInput {
         readonly revision: string;
         /** Resolve it to the commit returned as `commitSha`, for a call that names it there. */
         readonly asCommit: boolean;
+        /** Push the checked-out branch when a peer wins and the revision is on no remote yet. */
+        readonly publishBranch?: boolean;
       }
     | undefined;
+  readonly staysWhileHereHasSeat?: boolean;
   readonly peerAccepts: (providers: ReadonlyArray<OrchestratorMcpProviderCapability>) => boolean;
   /** The work runs on the peer's Auto, which the peer must offer. */
   readonly auto: boolean;
@@ -1454,6 +1547,9 @@ const placeOnLeastLoadedPeer = Effect.fn("MachinePlacement.placeOnLeastLoadedPee
   // Checked locally (no network): a revision on no remote-tracking branch would fail there with
   // ThreadLaunchBaseRefError.
   let commitSha: string | undefined;
+  let unpublished: { readonly cwd: string; readonly revision: string } | undefined;
+  const isRevisionPushed = (cwd: string, revision: string) =>
+    fallbackOnNonInterrupt(isRevisionPushedAt(git, cwd, revision), () => false);
   if (params.pushedRevision !== undefined) {
     const { revision, asCommit } = params.pushedRevision;
     const cwd = params.pushedRevision.cwd ?? project.value.workspaceRoot;
@@ -1470,17 +1566,22 @@ const placeOnLeastLoadedPeer = Effect.fn("MachinePlacement.placeOnLeastLoadedPee
       );
       if (commitSha === undefined) return undefined;
     }
-    const isPushed = yield* fallbackOnNonInterrupt(
-      git
-        .execute({
-          operation: "MachinePlacement.checkRevisionPushed",
-          cwd,
-          args: ["branch", "-r", "--contains", commitSha ?? revision],
-        })
-        .pipe(Effect.map((result) => result.stdout.trim().length > 0)),
-      () => false,
-    );
-    if (!isPushed) return undefined;
+    if (!(yield* isRevisionPushed(cwd, commitSha ?? revision))) {
+      if (params.pushedRevision.publishBranch !== true || git.pushCurrentBranch === undefined) {
+        return undefined;
+      }
+      unpublished = { cwd, revision: commitSha ?? revision };
+    }
+  }
+
+  const readLocalCapacity =
+    typeof params.localCapacity === "function"
+      ? params.localCapacity()
+      : Effect.succeed(params.localCapacity);
+  let localCapacity: OrchestratorMcpMachineCapacity | undefined;
+  if (params.staysWhileHereHasSeat === true) {
+    localCapacity = yield* readLocalCapacity;
+    if (!localCapacity.memoryShort && hasFreeImplementationSeat(localCapacity)) return undefined;
   }
 
   const probePeer = Effect.fn("MachinePlacement.probePeer")(
@@ -1491,6 +1592,10 @@ const placeOnLeastLoadedPeer = Effect.fn("MachinePlacement.placeOnLeastLoadedPee
         capacity === undefined ||
         !checkMemoryAvailable(capacity.availableMemoryBytes, capacity.memoryShort)
       ) {
+        return Option.none<PeerCandidate>();
+      }
+      // A full peer refuses the start after it is on record here, so it cannot fall back here.
+      if (capacity.implementationBudget !== undefined && !hasFreeImplementationSeat(capacity)) {
         return Option.none<PeerCandidate>();
       }
       if (!params.peerAccepts(capabilities.providers)) return Option.none<PeerCandidate>();
@@ -1517,19 +1622,18 @@ const placeOnLeastLoadedPeer = Effect.fn("MachinePlacement.placeOnLeastLoadedPee
   const eligiblePeers = probed.filter(Option.isSome).map((candidate) => candidate.value);
   if (eligiblePeers.length === 0) return undefined;
 
-  const localCapacity =
-    typeof params.localCapacity === "function"
-      ? yield* params.localCapacity()
-      : params.localCapacity;
+  localCapacity ??= yield* readLocalCapacity;
 
   const winner = selectLeastLoadedMachine([
     { environmentId: "local", capacity: localCapacity },
     ...eligiblePeers,
   ]);
   const peer = eligiblePeers.find((candidate) => candidate.environmentId === winner?.environmentId);
-  return peer === undefined
-    ? undefined
-    : { environmentId: peer.environmentId, projectId: peer.projectId, commitSha };
+  if (peer === undefined) return undefined;
+  if (unpublished !== undefined && !(yield* publishParentBranch(git, unpublished))) {
+    return undefined;
+  }
+  return { environmentId: peer.environmentId, projectId: peer.projectId, commitSha };
 });
 
 interface PeerCandidate extends MachinePlacementCandidate {

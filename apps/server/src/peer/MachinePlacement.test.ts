@@ -221,11 +221,12 @@ describe("MachinePlacement.selectLeastLoadedMachine", () => {
     assert.equal(picked?.environmentId, PEER_A_ID);
   });
 
-  it("prefers candidates with freeCheckSlots > 0 before saturated ones", () => {
+  it("prefers candidates with freeCheckSlots > 0 among equal seat shares", () => {
     const picked = MachinePlacement.selectLeastLoadedMachine([
       {
         environmentId: "local",
         capacity: makeCapacity({
+          activeThreads: 2,
           freeCheckSlots: 0,
           activeLandingCommands: 4,
           checkSlots: 4,
@@ -320,7 +321,7 @@ function makeGit(
 
 describe("MachinePlacement.readLocalCapacity", () => {
   it.effect(
-    "deduplicates active+landing threads, excludes archived/deleted threads from activeThreads and repo map, excludes plan/review/research/brainstorm from repo map unless still landing, and handles Windows null loadAverage",
+    "deduplicates active+landing threads, excludes archived/deleted threads from activeThreads and repo map, excludes plan/review/research/brainstorm from repo map unless still landing, and ranks Windows by its measured CPU use",
     () =>
       Effect.gen(function* () {
         const implBoth = ThreadId.make("thread:impl-both");
@@ -487,9 +488,10 @@ describe("MachinePlacement.readLocalCapacity", () => {
           },
         }).pipe(withIsolatedMachineChecks);
 
-        assert.equal(capacity.loadAverage1m, 0);
+        // Windows has no load average: 40% of 16 cores is 6.4 busy cores, not an idle machine.
+        assert.closeTo(capacity.loadAverage1m, 6.4, 1e-9);
         assert.equal(capacity.cpuCores, 16);
-        assert.equal(capacity.loadPerCore, 0);
+        assert.closeTo(capacity.loadPerCore, 0.4, 1e-9);
         // 5 live active turn threads + 2 landing-only threads (archived + deleted excluded)
         assert.equal(capacity.activeThreads, 7);
         assert.equal(capacity.activeLandingCommands, 2);
@@ -1704,7 +1706,7 @@ describe("MachinePlacement.resolveAutomaticPlacement", () => {
   );
 
   it.effect(
-    "stays local without probing peers when local HEAD is unpushed or cannot be verified",
+    "stays local without probing peers when HEAD is unpushed and cannot be published, or cannot be verified",
     () =>
       Effect.gen(function* () {
         const peerForwarding = {
@@ -1749,7 +1751,7 @@ describe("MachinePlacement.resolveAutomaticPlacement", () => {
   );
 
   it.effect(
-    "preserves explicit pinning, local isolation, non-implementation roles, linkOrigin, Auto naming a model, routing/options/roleSelection, and un-modelled cross-provider targets",
+    "preserves explicit pinning, local isolation, non-implementation roles, linkOrigin, routing/options, and un-modelled cross-provider targets",
     () =>
       Effect.gen(function* () {
         let peerLinksReadCount = 0;
@@ -1777,7 +1779,6 @@ describe("MachinePlacement.resolveAutomaticPlacement", () => {
             readonly access: "full-access";
           };
           readonly inheritedAutoAccount?: boolean;
-          readonly hasRoleSelection?: boolean;
           readonly input: OrchestratorMcpDelegateTaskInput;
         }> = [
           {
@@ -1799,10 +1800,6 @@ describe("MachinePlacement.resolveAutomaticPlacement", () => {
           {
             label: "omitted isolation",
             input: makeDelegateInput({ isolation: undefined }),
-          },
-          {
-            label: "omitted role",
-            input: makeDelegateInput({ role: undefined }),
           },
           {
             label: "general role",
@@ -1839,11 +1836,6 @@ describe("MachinePlacement.resolveAutomaticPlacement", () => {
             input: makeDelegateInput(),
           },
           {
-            label: "local roleSelection overrides model",
-            hasRoleSelection: true,
-            input: makeDelegateInput(),
-          },
-          {
             label: "target.options specified",
             input: makeDelegateInput({
               target: {
@@ -1852,10 +1844,6 @@ describe("MachinePlacement.resolveAutomaticPlacement", () => {
                 options: [{ id: "effort", value: "high" }],
               },
             }),
-          },
-          {
-            label: "auto:true naming a model",
-            input: makeDelegateInput({ auto: true, target: { model: "gpt-5.4" } }),
           },
           {
             label: "routing constraints present",
@@ -1883,7 +1871,6 @@ describe("MachinePlacement.resolveAutomaticPlacement", () => {
             inheritedInstanceId: DEFAULT_INHERITED_INSTANCE,
             inheritedParentModel: DEFAULT_INHERITED_MODEL,
             inheritedAutoAccount: testCase.inheritedAutoAccount,
-            hasRoleSelection: testCase.hasRoleSelection,
             input: testCase.input,
             localCapacity: makeCapacity({ activeThreads: 8, loadPerCore: 3 }),
             peerLinks,
@@ -2538,6 +2525,225 @@ describe("MachinePlacement places admitted starts on idle laptops (AB#9763)", ()
     Effect.gen(function* () {
       const placed = yield* autoLaunch({ options: [{ id: "effort", value: "high" }] });
       assert.isUndefined(placed);
+    }),
+  );
+});
+
+describe("MachinePlacement places delegations by free seats (AB#11281)", () => {
+  const SIX_SEATS = {
+    totalMemoryBytes: 64 * GIB,
+    cores: 12,
+    memorySeats: 15,
+    cpuSeats: 6,
+    override: null,
+    limit: 6,
+  };
+  const seats = (occupied: number, overrides: Partial<OrchestratorMcpMachineCapacity> = {}) =>
+    makeCapacity({
+      implementationBudget: SIX_SEATS,
+      occupiedImplementationSeats: occupied,
+      activeThreads: occupied,
+      ...overrides,
+    });
+  // Here: every seat taken, but its landing checkouts and cores are idle.
+  const fullHere = seats(6, { freeCheckSlots: 4, loadPerCore: 0.05 });
+  // Linux: one seat taken, every landing checkout busy.
+  const linuxPeer = seats(1, { freeCheckSlots: 0, activeLandingCommands: 4, loadPerCore: 0.5 });
+  // Windows: five seats taken at 95% CPU, which it reports instead of a load average.
+  const windowsPeer = seats(5, { loadAverage1m: 0.95 * 8, loadPerCore: 0.95 });
+
+  const runGit = (stdout: string) =>
+    Effect.succeed({
+      exitCode: 0 as never,
+      stdout,
+      stderr: "",
+      stdoutTruncated: false,
+      stderrTruncated: false,
+    });
+
+  const place = (input: {
+    readonly here: OrchestratorMcpMachineCapacity;
+    readonly peers: ReadonlyArray<readonly [EnvironmentId, OrchestratorMcpMachineCapacity]>;
+    readonly delegate?: OrchestratorMcpDelegateTaskInput;
+    readonly staysWhileHereHasSeat?: boolean;
+    readonly git?: MachinePlacement.ResolveAutomaticPlacementInput["git"];
+  }) =>
+    MachinePlacement.resolveAutomaticPlacement({
+      scope: makeScope(),
+      parentProjectId: PARENT_PROJECT_ID,
+      parentWorktreePath: "/wt/parent-feature",
+      inheritedInstanceId: DEFAULT_INHERITED_INSTANCE,
+      inheritedParentModel: DEFAULT_INHERITED_MODEL,
+      input: input.delegate ?? makeDelegateInput(),
+      ...(input.staysWhileHereHasSeat === undefined
+        ? {}
+        : { staysWhileHereHasSeat: input.staysWhileHereHasSeat }),
+      localCapacity: input.here,
+      peerLinks: { list: Effect.succeed(input.peers.map(([id]) => makeLink(id))) },
+      peerForwarding: {
+        readCapabilities: (_scope, envId) =>
+          Effect.succeed(
+            makeCapabilities({
+              capacity: input.peers.find(([id]) => id === envId)?.[1] ?? seats(6),
+            }),
+          ),
+        call: (_scope, _tool, envId) =>
+          Effect.succeed({
+            projects: [makeProject(ProjectId.make(`proj:${envId}`), REPO_IDENTITY)],
+            nextCursor: null,
+            total: 1,
+          }) as never,
+      },
+      projects: {
+        getWithRepositoryIdentity: () =>
+          Effect.succeedSome(makeProject(PARENT_PROJECT_ID, REPO_IDENTITY)),
+      },
+      git: input.git ?? makeGit(),
+    });
+
+  it("ranks a machine with a free seat above one with only free landing checkouts", () => {
+    const picked = MachinePlacement.selectLeastLoadedMachine([
+      { environmentId: "local", capacity: fullHere },
+      { environmentId: PEER_A_ID, capacity: linuxPeer },
+    ]);
+    assert.equal(picked?.environmentId, PEER_A_ID);
+  });
+
+  it("still ranks healthy memory first, then a free seat", () => {
+    const picked = MachinePlacement.selectLeastLoadedMachine([
+      { environmentId: "local", capacity: fullHere },
+      { environmentId: PEER_A_ID, capacity: seats(0, { memoryShort: true }) },
+    ]);
+    assert.equal(picked?.environmentId, "local");
+  });
+
+  it("ranks Windows by its measured CPU use among machines with a free seat", () => {
+    const picked = MachinePlacement.selectLeastLoadedMachine([
+      { environmentId: PEER_B_ID, capacity: seats(1, { loadPerCore: 0.95 }) },
+      { environmentId: PEER_A_ID, capacity: seats(1, { loadPerCore: 0.2 }) },
+    ]);
+    assert.equal(picked?.environmentId, PEER_A_ID);
+  });
+
+  it.effect(
+    "sends work from a full machine to the Linux peer with free seats, not the busy Windows one",
+    () =>
+      Effect.gen(function* () {
+        const placed = yield* place({
+          here: fullHere,
+          peers: [
+            [PEER_A_ID, linuxPeer],
+            [PEER_B_ID, windowsPeer],
+          ],
+        });
+        assert.equal(placed, PEER_A_ID);
+      }),
+  );
+
+  it.effect("never sends work to a peer whose seats are all taken", () =>
+    Effect.gen(function* () {
+      const placed = yield* place({
+        here: fullHere,
+        peers: [[PEER_A_ID, seats(6, { freeCheckSlots: 4, loadPerCore: 0 })]],
+      });
+      assert.isUndefined(placed);
+    }),
+  );
+
+  it.effect("places an implementation delegate that names no role", () =>
+    Effect.gen(function* () {
+      const placed = yield* place({
+        here: fullHere,
+        peers: [[PEER_A_ID, linuxPeer]],
+        delegate: makeDelegateInput({ role: undefined }),
+      });
+      assert.equal(placed, PEER_A_ID);
+    }),
+  );
+
+  it.effect("keeps a landing unit's child here while here has a seat, and moves it once full", () =>
+    Effect.gen(function* () {
+      const kept = yield* place({
+        here: seats(5),
+        peers: [[PEER_A_ID, seats(0)]],
+        staysWhileHereHasSeat: true,
+      });
+      assert.isUndefined(kept);
+      const moved = yield* place({
+        here: fullHere,
+        peers: [[PEER_A_ID, linuxPeer]],
+        staysWhileHereHasSeat: true,
+      });
+      assert.equal(moved, PEER_A_ID);
+    }),
+  );
+
+  const unpushedGit = (input: {
+    readonly branch: string;
+    readonly defaultBranch?: string;
+    readonly pushes: Array<string>;
+    readonly pushFails?: boolean;
+  }): MachinePlacement.ResolveAutomaticPlacementInput["git"] => {
+    let pushed = false;
+    return {
+      execute: ({ args }) => {
+        if (args[0] === "branch") return runGit(pushed ? "  origin/feature\n" : "");
+        if (args[0] === "symbolic-ref") return runGit(`${input.branch}\n`);
+        if (args[0] === "for-each-ref") return runGit(`${input.defaultBranch ?? "main"}\n`);
+        return Effect.die(`unexpected git ${args.join(" ")}`);
+      },
+      pushCurrentBranch: (cwd, branch) => {
+        input.pushes.push(`${cwd}:${branch}`);
+        if (input.pushFails === true) return Effect.fail(new Error("rejected") as never);
+        pushed = true;
+        return Effect.succeed({ status: "pushed" } as never);
+      },
+    };
+  };
+
+  it.effect("publishes the parent's unpushed branch once a peer wins, then places there", () =>
+    Effect.gen(function* () {
+      const pushes: Array<string> = [];
+      const placed = yield* place({
+        here: fullHere,
+        peers: [[PEER_A_ID, linuxPeer]],
+        git: unpushedGit({ branch: "cs/feature", pushes }),
+      });
+      assert.equal(placed, PEER_A_ID);
+      assert.deepEqual(pushes, ["/wt/parent-feature:cs/feature"]);
+    }),
+  );
+
+  it.effect("does not publish an unpushed branch when here wins", () =>
+    Effect.gen(function* () {
+      const pushes: Array<string> = [];
+      const placed = yield* place({
+        here: seats(0),
+        peers: [[PEER_A_ID, linuxPeer]],
+        git: unpushedGit({ branch: "cs/feature", pushes }),
+      });
+      assert.isUndefined(placed);
+      assert.deepEqual(pushes, []);
+    }),
+  );
+
+  it.effect("keeps unpushed work here on a default branch or when the push fails", () =>
+    Effect.gen(function* () {
+      const pushes: Array<string> = [];
+      for (const git of [
+        unpushedGit({ branch: "main", pushes }),
+        unpushedGit({ branch: "trunk", defaultBranch: "trunk", pushes }),
+      ]) {
+        assert.isUndefined(yield* place({ here: fullHere, peers: [[PEER_A_ID, linuxPeer]], git }));
+      }
+      assert.deepEqual(pushes, []);
+      const failed = yield* place({
+        here: fullHere,
+        peers: [[PEER_A_ID, linuxPeer]],
+        git: unpushedGit({ branch: "cs/feature", pushes, pushFails: true }),
+      });
+      assert.isUndefined(failed);
+      assert.deepEqual(pushes, ["/wt/parent-feature:cs/feature"]);
     }),
   );
 });
