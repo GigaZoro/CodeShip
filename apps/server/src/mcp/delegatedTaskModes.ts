@@ -19,7 +19,7 @@ import {
 } from "@t3tools/contracts/orchestratorMcp";
 import type { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import type { ServerProvider } from "@t3tools/contracts/server";
-import { optionSelectionProblem, withLegacyUltracodeEffort } from "@t3tools/shared/model";
+import { optionSelectionProblem, withLegacyOptionSelections } from "@t3tools/shared/model";
 import { ACP_SESSION_MODE_OPTION_ID } from "@t3tools/provider-acp/server/sessionConfig";
 import * as Effect from "effect/Effect";
 
@@ -165,7 +165,7 @@ export function requireOfferedOptions(
   descriptors: ReadonlyArray<ProviderOptionDescriptor> | undefined,
   inheritedIds?: ReadonlySet<string>,
 ): Effect.Effect<ReadonlyArray<ProviderOptionSelection> | undefined, OrchestratorMcpFailure> {
-  const named = withLegacyUltracodeEffort(descriptors ?? [], selection.options) ?? undefined;
+  const named = withLegacyOptionSelections(descriptors ?? [], selection.options) ?? undefined;
   const options =
     inheritedIds === undefined || named === undefined
       ? named

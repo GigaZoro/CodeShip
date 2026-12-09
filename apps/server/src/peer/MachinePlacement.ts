@@ -22,6 +22,7 @@ import { isCommitSha } from "../orchestration-v2/ThreadLaunchService.ts";
 import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { withLegacyThinkingLevelOption } from "@t3tools/shared/model";
 import {
   checkMemoryAvailable,
   checkMemoryFloor,
@@ -1102,7 +1103,8 @@ function peerOffersSelection(
     return false;
   const model = provider.models.find((candidate) => candidate.id === selection.model);
   if (model === undefined || model.usageLimited === true) return false;
-  return (selection.options ?? []).every((chosen) =>
+  const chosenOptions = withLegacyThinkingLevelOption(model.options, selection.options ?? []);
+  return chosenOptions.every((chosen) =>
     model.options?.some(
       (option) => option.id === chosen.id && option.values.some((value) => value === chosen.value),
     ),

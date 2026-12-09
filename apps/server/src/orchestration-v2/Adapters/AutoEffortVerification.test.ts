@@ -106,6 +106,18 @@ function makeFakeAcpRuntime(input: {
     drainEvents: Effect.void,
     getModeState: Effect.void as Effect.Effect<undefined>,
     getConfigOptions: Effect.sync(() => liveOptions),
+    getExecutionProfile: (sessionId) =>
+      Effect.sync(() => {
+        const modelValue = liveOptions.find(
+          (option) => option.id === "model" && option.type === "select",
+        )?.currentValue;
+        return {
+          modelFundingIncluded: true,
+          sessionId,
+          model: typeof modelValue === "string" ? modelValue : undefined,
+          options: liveOptions.map((option) => ({ id: option.id, value: option.currentValue })),
+        };
+      }),
     configOptionChanges: Stream.sync(() => liveOptions),
     loadSession: () => Effect.die("unused"),
     resumeSession: () => Effect.die("unused"),
@@ -565,6 +577,11 @@ describe("AB#7416 pre-send model and effort verification", () => {
             creationSource: "web",
           },
           modelSelection: legacySelection,
+          expectedExecutionProfile: {
+            instanceId,
+            model: "gemini-4-neon",
+            options: [{ id: "thinking_level", value: "high" }],
+          },
           runtimePolicy,
         });
         yield* Deferred.await(promptCalled);
@@ -573,28 +590,84 @@ describe("AB#7416 pre-send model and effort verification", () => {
           { method: "session/set_config_option", configId: "thought_level", value: "high" },
         ]);
 
-        const unsupportedExit = yield* Effect.exit(
-          adapter.openSession({
-            threadId: ThreadId.make("thread-neon-legacy-thinking-unsupported"),
-            providerSessionId: ProviderSessionId.make("ps-legacy-thinking-unsupported"),
+        for (const [slug, options] of [
+          ["unsupported", [{ id: "thinking_level", value: "xhigh" }]],
+          [
+            "collision",
+            [
+              { id: "thinking_level", value: "low" },
+              { id: "thought_level", value: "high" },
+            ],
+          ],
+        ] as const) {
+          const exit = yield* Effect.exit(
+            adapter.openSession({
+              threadId: ThreadId.make(`thread-neon-legacy-thinking-${slug}`),
+              providerSessionId: ProviderSessionId.make(`ps-legacy-thinking-${slug}`),
+              modelSelection: {
+                instanceId,
+                model: "gemini-4-neon",
+                options,
+              },
+              runtimePolicy,
+            }),
+          );
+          if (!Exit.isFailure(exit)) {
+            throw new Error(`expected openSession to fail for ${slug}`);
+          }
+          assert.equal(
+            makeProviderFailure({ cause: exit.cause }).code,
+            OPTION_NOT_SUPPORTED_FAILURE_CODE,
+          );
+          assert.isTrue(isConfirmedPreSendOptionOrModelRejection(exit.cause));
+        }
+
+        const noEffortAdapter = yield* makeAcpAdapterV2({
+          instanceId: ProviderInstanceId.make("antigravity_no_thinking_option"),
+          selfInvocation: yield* resolveSelfInvocation(),
+          flavor: {
+            driver: NEON_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            makeRuntime: () =>
+              Effect.succeed(
+                makeFakeAcpRuntime({
+                  transcript: [],
+                  initialOptions: [
+                    {
+                      id: "model",
+                      name: "Model",
+                      category: "model",
+                      type: "select",
+                      currentValue: "gemini-4-neon",
+                      options: [{ value: "gemini-4-neon", name: "Neon" }],
+                    },
+                  ],
+                }),
+              ),
+          },
+        });
+        const missingExit = yield* Effect.exit(
+          noEffortAdapter.openSession({
+            threadId: ThreadId.make("thread-neon-legacy-thinking-missing"),
+            providerSessionId: ProviderSessionId.make("ps-legacy-thinking-missing"),
             modelSelection: {
-              instanceId,
+              instanceId: ProviderInstanceId.make("antigravity_no_thinking_option"),
               model: "gemini-4-neon",
-              options: [{ id: "thinking_level", value: "xhigh" }],
+              options: [{ id: "thinking_level", value: "high" }],
             },
             runtimePolicy,
           }),
         );
-        if (!Exit.isFailure(unsupportedExit)) {
+        if (!Exit.isFailure(missingExit)) {
           throw new Error(
-            "expected openSession to fail when translated thought_level value is unsupported",
+            "expected openSession to fail when neither thought_level nor thinking_level exists",
           );
         }
         assert.equal(
-          makeProviderFailure({ cause: unsupportedExit.cause }).code,
+          makeProviderFailure({ cause: missingExit.cause }).code,
           OPTION_NOT_SUPPORTED_FAILURE_CODE,
         );
-        assert.isTrue(isConfirmedPreSendOptionOrModelRejection(unsupportedExit.cause));
+        assert.isTrue(isConfirmedPreSendOptionOrModelRejection(missingExit.cause));
       }).pipe(Effect.provide(adapterTestLayer)),
   );
 

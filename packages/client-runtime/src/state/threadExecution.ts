@@ -47,7 +47,7 @@ import {
   getProviderOptionCurrentLabel,
   getProviderOptionStatedValue,
   resolveSelectableModel,
-  withLegacyUltracodeEffort,
+  withLegacyOptionSelections,
 } from "@t3tools/shared/model";
 import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2ManualContinuation";
 import { formatDuration } from "@t3tools/shared/orchestrationTiming";
@@ -315,7 +315,7 @@ export function formatModelSelectionEffort(
 ): string | null {
   const caps = models.find((model) => model.slug === selection.model)?.capabilities;
   if (!caps) return null;
-  const options = withLegacyUltracodeEffort(caps.optionDescriptors, selection.options);
+  const options = withLegacyOptionSelections(caps.optionDescriptors, selection.options);
   const current = options ? { ...selection, options } : selection;
   const selectDescriptors = (caps.optionDescriptors ?? []).filter(
     (candidate) => candidate.type === "select",

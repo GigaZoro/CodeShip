@@ -24,6 +24,7 @@ import {
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 import { collectSessionConfigOptionValues } from "@t3tools/provider-acp/server/runtimeModel";
 import * as TextGenerationOperations from "@t3tools/provider-core/server/textGenerationOperations";
+import { withLegacyThinkingLevelOption } from "@t3tools/shared/model";
 
 const ANTIGRAVITY_TIMEOUT_MS = 180_000;
 const MAX_OUTPUT_CHARS = 128_000;
@@ -310,8 +311,12 @@ export const makeAntigravityTextGeneration = Effect.fn("makeAntigravityTextGener
             });
             const savedOptions = input.modelSelection.options;
             if (savedOptions?.length) {
-              const thinking = antigravityThinkingConfig(yield* runtime.getConfigOptions);
-              const selected = savedOptions.find((option) => option.id === thinking?.id)?.value;
+              const configOptions = yield* runtime.getConfigOptions;
+              const thinking = antigravityThinkingConfig(configOptions);
+              const normalizedOptions = withLegacyThinkingLevelOption(configOptions, savedOptions);
+              const selected = normalizedOptions.find(
+                (option) => option.id === thinking?.id,
+              )?.value;
               if (
                 thinking !== undefined &&
                 typeof selected === "string" &&

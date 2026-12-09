@@ -259,7 +259,7 @@ function withDescriptorCurrentValue(
 }
 
 // Ultracode was a Claude effort level before it became its own toggle; that level ran at xhigh.
-export function withLegacyUltracodeEffort<
+function withLegacyUltracodeEffort<
   Selections extends ReadonlyArray<ProviderOptionSelection> | null | undefined,
 >(
   descriptors: ReadonlyArray<ProviderOptionDescriptor> | null | undefined,
@@ -345,6 +345,19 @@ export function withLegacyThinkingLevelOption<
   );
 }
 
+/** Normalizes legacy option shapes (`effort: "ultracode"`, Antigravity `thinking_level`) against advertised descriptors. */
+export function withLegacyOptionSelections<
+  Selections extends ReadonlyArray<ProviderOptionSelection> | null | undefined,
+>(
+  descriptors: ReadonlyArray<ProviderOptionDescriptor> | null | undefined,
+  selections: Selections,
+): Selections | Array<ProviderOptionSelection> {
+  return withLegacyThinkingLevelOption(
+    descriptors,
+    withLegacyUltracodeEffort(descriptors, selections),
+  );
+}
+
 /**
  * The saved `selections` a model with `descriptors` still accepts, the first of each id, so a
  * target built from them passes `delegate_task`; none while the model's options are unknown.
@@ -354,10 +367,7 @@ export function offeredOptionSelections(
   selections: ReadonlyArray<ProviderOptionSelection> | null | undefined,
 ): ReadonlyArray<ProviderOptionSelection> {
   if (descriptors === undefined) return [];
-  const normalized = withLegacyThinkingLevelOption(
-    descriptors,
-    withLegacyUltracodeEffort(descriptors, selections),
-  );
+  const normalized = withLegacyOptionSelections(descriptors, selections);
   return firstOfEachId(
     (normalized ?? []).filter(
       (selection) => optionSelectionProblem(selection, descriptors) === undefined,
@@ -386,10 +396,7 @@ export function getProviderOptionDescriptors(input: {
 }): ReadonlyArray<ProviderOptionDescriptor> {
   const { caps } = input;
   const baseDescriptors = (caps.optionDescriptors ?? []).map(cloneDescriptor);
-  const selections = withLegacyThinkingLevelOption(
-    baseDescriptors,
-    withLegacyUltracodeEffort(baseDescriptors, input.selections),
-  );
+  const selections = withLegacyOptionSelections(baseDescriptors, input.selections);
 
   return baseDescriptors.map((descriptor) =>
     withDescriptorCurrentValue(
@@ -514,7 +521,7 @@ export function buildExplicitProviderOptionSelectionsFromDescriptors(
     return undefined;
   }
   const explicitIds = new Set(
-    withLegacyUltracodeEffort(descriptors, selections).map(({ id }) => id),
+    withLegacyOptionSelections(descriptors, selections).map(({ id }) => id),
   );
   const normalized = buildProviderOptionSelectionsFromDescriptors(descriptors)?.filter(
     (selection) => explicitIds.has(selection.id),

@@ -607,6 +607,22 @@ export function resolveNewThreadModelSelection(input: {
     return { selection: input.fallbackSelection, fallback: fallbackReason };
   }
   const fallbackSelection = input.fallbackSelection;
+  const adaptFallback = (
+    candidate: ServerProvider,
+    resolvedModel: string,
+    base: ModelSelection,
+  ) => {
+    const descriptors = candidate.models.find((entry) => entry.slug === resolvedModel)?.capabilities
+      ?.optionDescriptors;
+    const adapted = withModelSelectionOptions(
+      base,
+      acceptedOptionSelections(descriptors, fallbackSelection.options),
+    );
+    return {
+      selection: withEffortOf(adapted, selection, candidate),
+      fallback: fallbackReason,
+    };
+  };
   const namedFallback = input.providers.find(
     (entry) => entry.instanceId === fallbackSelection.instanceId,
   );
@@ -614,16 +630,7 @@ export function resolveNewThreadModelSelection(input: {
     const resolvedModel =
       resolveSelectableModel(namedFallback.driver, fallbackSelection.model, namedFallback.models) ??
       fallbackSelection.model;
-    const descriptors = namedFallback.models.find((entry) => entry.slug === resolvedModel)
-      ?.capabilities?.optionDescriptors;
-    const adapted = withModelSelectionOptions(
-      fallbackSelection,
-      acceptedOptionSelections(descriptors, fallbackSelection.options),
-    );
-    return {
-      selection: withEffortOf(adapted, selection, namedFallback),
-      fallback: fallbackReason,
-    };
+    return adaptFallback(namedFallback, resolvedModel, fallbackSelection);
   }
   const fallbackDriver = resolveFallbackProviderDriver({
     instanceId: fallbackSelection.instanceId,
@@ -648,16 +655,11 @@ export function resolveNewThreadModelSelection(input: {
       candidate.models,
     );
     if (model === null || !usable(candidate, model)) continue;
-    const descriptors = candidate.models.find((entry) => entry.slug === model)?.capabilities
-      ?.optionDescriptors;
-    const adapted = withModelSelectionOptions(
-      { ...fallbackSelection, instanceId: candidate.instanceId, model },
-      acceptedOptionSelections(descriptors, fallbackSelection.options),
-    );
-    return {
-      selection: withEffortOf(adapted, selection, candidate),
-      fallback: fallbackReason,
-    };
+    return adaptFallback(candidate, model, {
+      ...fallbackSelection,
+      instanceId: candidate.instanceId,
+      model,
+    });
   }
   return unchanged;
 }

@@ -45,6 +45,7 @@ import {
   readCustomModelEntries,
   resolveSelectableModel,
   type SelectableModelOption,
+  withLegacyThinkingLevelOption,
 } from "./model.ts";
 import {
   getBackgroundActivityBaseProfile,
@@ -311,7 +312,8 @@ export function supportsNativeAutoOptions(
   options: NonNullable<ModelSelection["options"]>,
 ): boolean {
   const descriptors = model.capabilities?.optionDescriptors ?? [];
-  return options.every((option) => {
+  const normalized = withLegacyThinkingLevelOption(descriptors, options);
+  return normalized.every((option) => {
     const descriptor = descriptors.find((d) => d.id === option.id);
     return (
       !optionSelectionProblem(option, descriptors) &&
@@ -333,9 +335,14 @@ function fallbackAutoProfiles(
   return account.models
     .filter((m) => acceptsModel(m.slug) && supportsNativeAutoOptions(m, required))
     .sort((a, b) => preference(a) - preference(b))
-    .map((m) =>
-      createModelSelection(account.instanceId, m.slug, required.length > 0 ? required : undefined),
-    );
+    .map((m) => {
+      const normalized = withLegacyThinkingLevelOption(m.capabilities?.optionDescriptors, required);
+      return createModelSelection(
+        account.instanceId,
+        m.slug,
+        normalized.length > 0 ? normalized : undefined,
+      );
+    });
 }
 
 /** A driver without a native profile: its default, else a current model, else a legacy one. */
@@ -387,13 +394,17 @@ function nativeAutoProfile(
       Number(right.model.isDefault === true) - Number(left.model.isDefault === true),
   );
   if (preferred === undefined) return null;
+  const normalizedRequired = withLegacyThinkingLevelOption(
+    preferred.model.capabilities?.optionDescriptors,
+    required,
+  );
   const options =
     requested !== undefined
-      ? required
+      ? normalizedRequired
       : preferred.xhigh && preferred.optionId !== undefined
-        ? [{ id: preferred.optionId, value: "xhigh" }, ...required]
-        : required.length > 0
-          ? required
+        ? [{ id: preferred.optionId, value: "xhigh" }, ...normalizedRequired]
+        : normalizedRequired.length > 0
+          ? normalizedRequired
           : undefined;
   return createModelSelection(account.instanceId, preferred.model.slug, options);
 }

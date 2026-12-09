@@ -60,7 +60,7 @@ import {
   withExecutedModelNote,
 } from "@t3tools/provider-core/server/subagentProjection";
 
-import { withLegacyUltracodeEffort } from "@t3tools/shared/model";
+import { withLegacyOptionSelections } from "@t3tools/shared/model";
 import type * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { ProjectToolkit } from "../mcp/toolkits/project/tools.ts";
 import {
@@ -481,7 +481,7 @@ const make = Effect.gen(function* () {
         ? (parentProvider?.models.find((candidate) => candidate.slug === parentModel)?.capabilities
             ?.optionDescriptors ?? [])
         : [];
-      const given = withLegacyUltracodeEffort(descriptors, target.options) ?? undefined;
+      const given = withLegacyOptionSelections(descriptors, target.options) ?? undefined;
       const link = yield* links.get(target.environmentId).pipe(
         Effect.map(Option.getOrUndefined),
         Effect.orElseSucceed(() => undefined),
@@ -502,7 +502,7 @@ const make = Effect.gen(function* () {
         descriptors: modeDescriptors,
       });
       const inheritedOptions = inherits
-        ? (withLegacyUltracodeEffort(descriptors, inherited.options) ?? undefined)
+        ? (withLegacyOptionSelections(descriptors, inherited.options) ?? undefined)
         : undefined;
       const options = overrideOptions(
         selectionMode === "full-access"

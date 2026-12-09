@@ -11128,7 +11128,14 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               if (
                 observed === undefined ||
                 (flavor.requiresAutoModelFunding && !observed.modelFundingIncluded) ||
-                !ProviderAdapter.executionProfileMatches(expected, observed.model, observed.options)
+                !ProviderAdapter.executionProfileMatches(
+                  {
+                    ...expected,
+                    options: withLegacyThinkingLevelOption(observed.options, expected.options),
+                  },
+                  observed.model,
+                  observed.options,
+                )
               ) {
                 return yield* ProviderAdapter.executionProfileRefusal(
                   driver,

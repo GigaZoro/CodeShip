@@ -19,6 +19,8 @@ import {
   modelSelectionsEqual,
   pickModelSelection,
   withImplicitFastModeDefault,
+  withLegacyOptionSelections,
+  withLegacyThinkingLevelOption,
   offeredOptionSelections,
   pinnedModelSelection,
   withModelSelectionOptions,
@@ -243,6 +245,7 @@ describe("offeredOptionSelections", () => {
         label: "Thinking Level",
         type: "select" as const,
         options: [
+          { id: "low", label: "Low", isDefault: true },
           { id: "high", label: "High" },
           { id: "xhigh", label: "Extra High" },
         ],
@@ -251,12 +254,32 @@ describe("offeredOptionSelections", () => {
     expect(
       offeredOptionSelections(descriptors, [{ id: "thinking_level", value: "xhigh" }]),
     ).toEqual([{ id: "thought_level", value: "xhigh" }]);
+    const resolvedDescriptors = getProviderOptionDescriptors({
+      caps: createModelCapabilities({ optionDescriptors: descriptors }),
+      selections: [{ id: "thinking_level", value: "high" }],
+    });
+    expect(resolvedDescriptors[0]?.currentValue).toBe("high");
     expect(
-      getProviderOptionDescriptors({
-        caps: createModelCapabilities({ optionDescriptors: descriptors }),
-        selections: [{ id: "thinking_level", value: "high" }],
-      })[0]?.currentValue,
-    ).toBe("high");
+      buildExplicitProviderOptionSelectionsFromDescriptors(resolvedDescriptors, [
+        { id: "thinking_level", value: "high" },
+      ]),
+    ).toEqual([{ id: "thought_level", value: "high" }]);
+    expect(
+      withLegacyOptionSelections(descriptors, [{ id: "thinking_level", value: "high" }]),
+    ).toEqual([{ id: "thought_level", value: "high" }]);
+    // Reverse mapping for older runtimes advertising thinking_level.
+    expect(
+      withLegacyThinkingLevelOption(
+        [{ id: "thinking_level" }],
+        [{ id: "thought_level", value: "high" }],
+      ),
+    ).toEqual([{ id: "thinking_level", value: "high" }]);
+    // Duplicate collision leaves both intact so pre-send validation rejects it.
+    const collision = [
+      { id: "thinking_level", value: "low" },
+      { id: "thought_level", value: "high" },
+    ];
+    expect(withLegacyThinkingLevelOption(descriptors, collision)).toEqual(collision);
   });
 });
 
