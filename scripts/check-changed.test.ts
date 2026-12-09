@@ -120,11 +120,13 @@ const spawnCheckRun = (
   options: NodeChildProcess.SpawnSyncOptionsWithStringEncoding,
 ) => {
   const result = NodeChildProcess.spawnSync(command, args, { ...options, timeout: CHECK_RUN_MS });
-  if (result.error) {
-    throw new Error(`A whole check run did not finish within ${CHECK_RUN_MS} ms.`, {
-      cause: result.error,
-    });
+  if (result.error && "code" in result.error && result.error.code === "ETIMEDOUT") {
+    throw new Error(
+      `A whole check run did not finish within ${CHECK_RUN_MS} ms:\n${result.stdout}${result.stderr}`,
+      { cause: result.error },
+    );
   }
+  if (result.error) throw result.error;
   return result;
 };
 const countCheckRun = () => {
@@ -4242,6 +4244,7 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
         {
           cwd: checkout,
           stdio: ["ignore", "pipe", "pipe"],
+          timeout: CHECK_RUN_MS,
           env: checkEnv(checkout, {
             FAIL_STEP: "",
             EDIT_STEP: "",
