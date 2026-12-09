@@ -4581,6 +4581,23 @@ export const layer = Layer.effect(
       } satisfies OneMachinePlan;
     });
 
+    // How many machines go before this one. The machine with the most free seats goes first, so a
+    // run lands on an idle laptop rather than the busy server (AB#9763); a machine that did not
+    // answer goes last. The stored order breaks ties and still decides who keeps a contested claim.
+    const oneMachineWaitRank = Effect.fn("ScheduledTaskService.oneMachineWaitRank")(function* (
+      plan: OneMachinePlan,
+    ) {
+      const seatShares = Option.isSome(repoConcurrencyAdmission)
+        ? repoConcurrencyAdmission.value.seatShares
+        : undefined;
+      if (plan.rank >= plan.order.length || seatShares === undefined) return plan.rank;
+      const { here, peers } = yield* seatShares;
+      return plan.order.filter((id, index) => {
+        const share = id === hereEnvironmentId ? undefined : peers.get(id);
+        return share !== undefined && (share < here || (share === here && index < plan.rank));
+      }).length;
+    });
+
     // Undefined keeps the stored condition; null removes it.
     const writeRunCondition = (
       id: ScheduledTaskId,
@@ -5057,10 +5074,11 @@ export const layer = Layer.effect(
           yield* journal.record({ taskId: task.id, milestone: "deferred", detail: deferredTo });
           yield* notifyChanged;
         });
-        if (!resumed && plan.rank > 0) {
+        const waitRank = resumed ? 0 : yield* oneMachineWaitRank(plan);
+        if (waitRank > 0) {
           yield* stopStalledRunsHere(task);
           // Machines ahead may be catching up too, so a catch-up waits its turn from now.
-          return yield* deferTo((catchUp ? nowMs : dueMs) + plan.rank * graceMs, null, null);
+          return yield* deferTo((catchUp ? nowMs : dueMs) + waitRank * graceMs, null, null);
         }
         // In the local zone of `now`, so a fixed time's next run keeps its local hour.
         const occurrenceDue = DateTime.subtract(now, { milliseconds: nowMs - occurrenceDueMs });

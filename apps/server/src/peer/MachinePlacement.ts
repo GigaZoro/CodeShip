@@ -136,10 +136,14 @@ export interface ResolveAutomaticPlacementInput {
   readonly inheritedAutoAccount?: boolean | undefined;
   readonly hasRoleSelection?: boolean | undefined;
   readonly input: OrchestratorMcpDelegateTaskInput;
+  /** The mode the child runs in, which an Auto peer's provider must support. */
+  readonly runtimeMode?: RuntimeMode | undefined;
   readonly localCapacity:
     | OrchestratorMcpMachineCapacity
     | (() => Effect.Effect<OrchestratorMcpMachineCapacity>);
-  readonly peerLinks: Pick<PeerLinks.PeerLinks["Service"], "list">;
+  /** `resolve` reads whether a peer runs Auto; without it, Auto work stays here. */
+  readonly peerLinks: Pick<PeerLinks.PeerLinks["Service"], "list"> &
+    Partial<Pick<PeerLinks.PeerLinks["Service"], "resolve">>;
   readonly peerForwarding: Pick<
     PeerForwarding.PeerForwarding["Service"],
     "call" | "readCapabilities"
@@ -158,11 +162,20 @@ const fallbackOnNonInterrupt = <A, E, R>(
     Effect.catchDefect(() => Effect.sync(fallback)),
   );
 
-function effectiveLoadPressure(capacity: OrchestratorMcpMachineCapacity): number {
-  return (
-    (capacity.activeThreads + capacity.activeLandingCommands) / Math.max(1, capacity.checkSlots) +
-    capacity.loadPerCore
+/**
+ * The share of its own implementation seats a machine has taken. Landing checkouts are not seats:
+ * dividing by them made a server with nine look emptier than an idle one-seat laptop (AB#9763).
+ * A machine that publishes no seats yet counts its active threads against its checkouts.
+ */
+function seatOccupancy(capacity: OrchestratorMcpMachineCapacity): number {
+  return seatShare(
+    capacity.occupiedImplementationSeats ?? capacity.activeThreads,
+    capacity.implementationBudget?.limit ?? capacity.checkSlots,
   );
+}
+
+export function seatShare(occupied: number, limit: number): number {
+  return occupied / Math.max(1, limit);
 }
 
 function finiteNonNegativeOrZero(value: number | undefined): number {
@@ -1076,7 +1089,7 @@ export const readLocalCapacity = Effect.fn("MachinePlacement.readLocalCapacity")
   return { ...capacity, ...published };
 });
 
-/** Orders candidates least-loaded first: healthy memory, free check slots, lower load pressure, then local/lexicographical tie-break. */
+/** Orders candidates least-loaded first: healthy memory, free check slots, lower seat occupancy, lower CPU load, then local/lexicographical tie-break. */
 function comparePlacementCandidates(
   a: MachinePlacementCandidate,
   b: MachinePlacementCandidate,
@@ -1089,10 +1102,10 @@ function comparePlacementCandidates(
   if (aHasFreeSlot !== bHasFreeSlot) {
     return aHasFreeSlot ? -1 : 1;
   }
-  const pressureDelta = effectiveLoadPressure(a.capacity) - effectiveLoadPressure(b.capacity);
-  if (pressureDelta !== 0) {
-    return pressureDelta;
-  }
+  const seatDelta = seatOccupancy(a.capacity) - seatOccupancy(b.capacity);
+  if (seatDelta !== 0) return seatDelta;
+  const loadDelta = a.capacity.loadPerCore - b.capacity.loadPerCore;
+  if (loadDelta !== 0) return loadDelta;
   const aIsLocal = a.environmentId === "local";
   const bIsLocal = b.environmentId === "local";
   if (aIsLocal !== bIsLocal) {
@@ -1127,6 +1140,28 @@ function providerOffersModel(
 ): boolean {
   const matched = provider.models.find((model) => model.id === requestedModel);
   return matched !== undefined && matched.usageLimited !== true;
+}
+
+/**
+ * A linked machine refused a start this machine placed there before creating anything, for
+ * example because none of its accounts may run Auto for that project, so it can start here.
+ */
+export const refusedBeforeStart = (error: { readonly code: string }): boolean =>
+  error.code === "auto_mode_unavailable" || error.code === "provider_unavailable";
+
+/** Auto picks its account there, so the peer needs one account it can start work on. */
+function peerOffersAuto(
+  providers: ReadonlyArray<OrchestratorMcpProviderCapability>,
+  runtimeMode?: RuntimeMode,
+): boolean {
+  return providers.some(
+    (provider) =>
+      isRunnablePeerProvider(provider) &&
+      (runtimeMode === undefined ||
+        provider.runtimeModes === undefined ||
+        provider.runtimeModes.includes(runtimeMode)) &&
+      provider.models.some((model) => model.usageLimited !== true),
+  );
 }
 
 function peerSatisfiesTarget(
@@ -1249,15 +1284,17 @@ export const resolveAutomaticPlacement = Effect.fn("MachinePlacement.resolveAuto
     if (input.workflowParticipation !== undefined) return undefined;
     if (hasRoleSelection === true) return undefined;
     if (input.target?.options !== undefined) return undefined;
-    if (input.auto === true) return undefined;
 
     const targetNamesProviderOrModel =
       input.target?.providerInstanceId !== undefined ||
       input.target?.driverKind !== undefined ||
       input.target?.model !== undefined;
-    if (inheritedAutoAccount === true && input.auto !== false && !targetNamesProviderOrModel) {
-      return undefined;
-    }
+    if (input.auto === true && targetNamesProviderOrModel) return undefined;
+    // Matches RemoteDelegation's quotaAuto, so the peer runs the child on its own Auto.
+    const auto =
+      !targetNamesProviderOrModel &&
+      input.auto !== false &&
+      (input.auto === true || inheritedAutoAccount === true);
     if (
       input.target?.model === undefined &&
       (input.target?.driverKind !== undefined ||
@@ -1274,7 +1311,11 @@ export const resolveAutomaticPlacement = Effect.fn("MachinePlacement.resolveAuto
       linkOrigin: parentLinkOrigin,
       // A peer worktree starts from this checkout's HEAD, so it must be on a remote.
       pushedRevision: { cwd: parentWorktreePath ?? undefined, revision: "HEAD", asCommit: false },
-      peerAccepts: (providers) => peerSatisfiesTarget(providers, input.target, inherited),
+      auto,
+      peerAccepts: (providers) =>
+        auto
+          ? peerOffersAuto(providers, params.runtimeMode)
+          : peerSatisfiesTarget(providers, input.target, inherited),
       localCapacity: params.localCapacity,
       peerLinks,
       peerForwarding,
@@ -1300,6 +1341,8 @@ interface PeerPlacementInput {
       }
     | undefined;
   readonly peerAccepts: (providers: ReadonlyArray<OrchestratorMcpProviderCapability>) => boolean;
+  /** The work runs on the peer's Auto, which the peer must offer. */
+  readonly auto: boolean;
   readonly localCapacity: ResolveAutomaticPlacementInput["localCapacity"];
   readonly peerLinks: ResolveAutomaticPlacementInput["peerLinks"];
   readonly peerForwarding: ResolveAutomaticPlacementInput["peerForwarding"];
@@ -1384,6 +1427,11 @@ const placeOnLeastLoadedPeer = Effect.fn("MachinePlacement.placeOnLeastLoadedPee
         return Option.none<PeerCandidate>();
       }
       if (!params.peerAccepts(capabilities.providers)) return Option.none<PeerCandidate>();
+      if (params.auto) {
+        if (peerLinks.resolve === undefined) return Option.none<PeerCandidate>();
+        const resolved = yield* peerLinks.resolve(link.environmentId);
+        if (resolved.capabilities.quotaAwareAuto !== true) return Option.none<PeerCandidate>();
+      }
       const projectId = yield* peerUniqueMatchingProject({
         scope,
         environmentId: link.environmentId,
@@ -1484,8 +1532,10 @@ export const resolveLaunchPlacement = Effect.fn("MachinePlacement.resolveLaunchP
     if (strategy.startFromOrigin === false) return undefined;
     // A pending upload lives here, so it cannot go with the call.
     if (params.hasAttachments) return undefined;
-    // Auto picks its account from each machine's own settings.
-    if (params.modelSelection.quotaAwareAuto === true) return undefined;
+    // Auto picks its account from the destination's own settings.
+    const auto = params.modelSelection.quotaAwareAuto === true;
+    // Options Auto must honor are checked only against this machine's catalog.
+    if (auto && (params.modelSelection.options?.length ?? 0) > 0) return undefined;
     return yield* placeOnLeastLoadedPeer({
       scope: params.scope,
       projectId: params.projectId,
@@ -1497,8 +1547,11 @@ export const resolveLaunchPlacement = Effect.fn("MachinePlacement.resolveLaunchP
         (strategy.startFromOrigin === true && !isCommitSha(strategy.baseRef))
           ? undefined
           : { cwd: undefined, revision: strategy.baseRef, asCommit: true },
+      auto,
       peerAccepts: (providers) =>
-        peerOffersSelection(providers, params.modelSelection, params.runtimeMode),
+        auto
+          ? peerOffersAuto(providers, params.runtimeMode)
+          : peerOffersSelection(providers, params.modelSelection, params.runtimeMode),
       localCapacity: params.localCapacity,
       peerLinks: params.peerLinks,
       peerForwarding: params.peerForwarding,

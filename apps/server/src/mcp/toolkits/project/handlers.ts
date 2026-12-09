@@ -325,6 +325,14 @@ interface RememberedPlacement {
 }
 const launchPlacements = new Map<CommandId, RememberedPlacement>();
 
+const rememberPlacement = (commandId: CommandId, entry: RememberedPlacement) => {
+  if (!launchPlacements.has(commandId) && launchPlacements.size >= REMEMBERED_LAUNCH_PLACEMENTS) {
+    const oldest = launchPlacements.keys().next();
+    if (oldest.done !== true) launchPlacements.delete(oldest.value);
+  }
+  launchPlacements.set(commandId, entry);
+};
+
 /** Drops a memo unless a newer attempt with the same key replaced it. */
 const forgetPlacement = (commandId: CommandId, entry: RememberedPlacement) => {
   if (launchPlacements.get(commandId) === entry) launchPlacements.delete(commandId);
@@ -421,11 +429,7 @@ const placeLaunch = Effect.fn("mcp.placeLaunch")(function* (input: {
   else {
     const current = { projectId: input.projectId, placed: Deferred.makeUnsafe<LaunchPlacement>() };
     entry = current;
-    if (launchPlacements.size >= REMEMBERED_LAUNCH_PLACEMENTS) {
-      const oldest = launchPlacements.keys().next();
-      if (oldest.done !== true) launchPlacements.delete(oldest.value);
-    }
-    launchPlacements.set(input.commandId, current);
+    rememberPlacement(input.commandId, current);
     // Bounded by the probe timeout; a caller giving up must not fail a retry waiting on it. A
     // launch placed here stays remembered too, so a racing duplicate cannot go elsewhere.
     placed = yield* Effect.uninterruptible(
@@ -457,6 +461,20 @@ const placeLaunch = Effect.fn("mcp.placeLaunch")(function* (input: {
         if (entry !== undefined && !OUTCOME_UNKNOWN_CODES.has(failure.code))
           forgetPlacement(input.commandId, entry);
       }),
+    /**
+     * A refused launch starting here instead holds a retry here too, where the command dedupes it,
+     * until the start here is refused outright.
+     */
+    keepHere: Effect.sync(() => {
+      if (entry === undefined) return (_failure: OrchestratorMcpFailure) => Effect.void;
+      const here = { projectId: input.projectId, placed: Deferred.makeUnsafe<LaunchPlacement>() };
+      Deferred.doneUnsafe(here.placed, Effect.undefined);
+      rememberPlacement(input.commandId, here);
+      return (failure: OrchestratorMcpFailure) =>
+        Effect.sync(() => {
+          if (!OUTCOME_UNKNOWN_CODES.has(failure.code)) forgetPlacement(input.commandId, here);
+        });
+    }),
   };
 });
 
@@ -495,6 +513,11 @@ const recordLaunchedThread = Effect.fn("mcp.recordLaunchedThread")(function* (
 
 /** One launch per scope key at a time, so two at once cannot both find no thread and both start one. */
 const scopedLaunchGate = makeKeyedGate();
+/**
+ * One launch per clientRequestId at a time, so a duplicate sees where the first one started,
+ * including here after another machine refused it.
+ */
+const keyedLaunchGate = makeKeyedGate();
 
 const access = Effect.gen(function* () {
   yield* readCaller();
@@ -529,6 +552,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
   t3_thread_launch: McpToolAccess.startsThreads(
     (input) => input,
     (input, { runtimeMode, interactionMode, linkOrigin }) => {
+      let releaseHere: ((failure: OrchestratorMcpFailure) => Effect.Effect<void>) | undefined;
       const launch = Effect.gen(function* () {
         const scope = yield* McpInvocationContext.McpInvocationContext;
         const context = yield* readCaller();
@@ -975,7 +999,8 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             delegatedRole: _delegatedRole,
             delegatedTaskRole: _delegatedTaskRole,
             auto: _auto,
-            ...forwarded
+            modelSelection: _modelSelection,
+            ...forwardedWithoutModel
           } = input;
           const launchedThere = yield* placement.forwarding
             .call(
@@ -983,10 +1008,12 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
               ProjectToolkit.tools.t3_thread_launch,
               placement.environmentId,
               {
-                ...forwarded,
+                ...(placement.modelSelection.quotaAwareAuto === true
+                  ? // Auto names this machine's account, so the other machine picks its own.
+                    { ...forwardedWithoutModel, auto: input.auto ?? true }
+                  : { ...forwardedWithoutModel, modelSelection: placement.modelSelection }),
                 projectId: placement.projectId,
                 workspaceStrategy: placement.workspaceStrategy,
-                modelSelection: placement.modelSelection,
                 // A thread inherits its caller's modes, which the other machine cannot see.
                 ...(caller === undefined
                   ? {}
@@ -998,8 +1025,23 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
               // A machine that predates the repo cap counts every launch, so it may ignore this.
               { ignorableArguments: ["capExemption"] },
             )
-            .pipe(Effect.tapError(placement.forget));
-          return { ...launchedThere, environmentId: placement.environmentId };
+            .pipe(
+              Effect.asSome,
+              // An Auto start finds no account there before its thread exists, so it starts here.
+              Effect.catchIf(
+                (error) =>
+                  placement.modelSelection.quotaAwareAuto === true &&
+                  MachinePlacement.refusedBeforeStart(error),
+                () =>
+                  Effect.map(placement.keepHere, (release) => {
+                    releaseHere = release;
+                    return Option.none();
+                  }),
+              ),
+              Effect.tapError(placement.forget),
+            );
+          if (Option.isSome(launchedThere))
+            return { ...launchedThere.value, environmentId: placement.environmentId };
         }
         if (!replaying)
           yield* OrchestrationMcp.requireAccountWithRoom(
@@ -1201,7 +1243,18 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
           status: run?.status ?? null,
         };
       });
-      return input.scopeKey === undefined ? launch : scopedLaunchGate(input.scopeKey, launch);
+      const launchOnce = launch.pipe(
+        Effect.tapError((failure) => releaseHere?.(failure) ?? Effect.void),
+      );
+      if (input.scopeKey !== undefined) return scopedLaunchGate(input.scopeKey, launchOnce);
+      const { clientRequestId } = input;
+      return clientRequestId === undefined
+        ? launchOnce
+        : McpInvocationContext.McpInvocationContext.pipe(
+            Effect.flatMap((scope) =>
+              keyedLaunchGate(`${scope.requestNamespace}\0${clientRequestId}`, launchOnce),
+            ),
+          );
     },
     // The launched thread carries the caller's link, if it has one.
     "stamped",

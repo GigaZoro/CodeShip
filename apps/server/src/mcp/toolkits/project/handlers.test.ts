@@ -10,7 +10,10 @@ import type {
   OrchestrationV2ThreadShell,
 } from "@t3tools/contracts/orchestrationV2";
 import type { RepositoryIdentity } from "@t3tools/contracts/environment";
-import type { OrchestratorMcpMachineCapacity } from "@t3tools/contracts/orchestratorMcp";
+import {
+  OrchestratorMcpFailure,
+  type OrchestratorMcpMachineCapacity,
+} from "@t3tools/contracts/orchestratorMcp";
 import type { PeerLinkSummary } from "@t3tools/contracts/peerLink";
 import type { Project as ProjectRecord, ProjectScript } from "@t3tools/contracts/project";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
@@ -127,6 +130,8 @@ const clientLaunchHarness = (input: {
   readonly hostedAppUrl?: string;
   /** The orchestrator refuses the new thread's mode, as under a managed ceiling. */
   readonly refusedByCeiling?: true;
+  /** Like refusedByCeiling, decided at each launch. */
+  readonly refuseLaunch?: () => boolean;
   /** Accounts a usage limit stopped, with their resets. */
   readonly limited?: ReadonlyMap<
     ProviderInstanceId,
@@ -299,7 +304,7 @@ const clientLaunchHarness = (input: {
           if (input.onLaunch !== undefined) {
             yield* input.onLaunch(launch);
           }
-          if (input.refusedByCeiling) {
+          if (input.refusedByCeiling || input.refuseLaunch?.()) {
             return yield* new ThreadLaunch.ThreadLaunchError({
               operation: "create-thread",
               commandId: launch.commandId,
@@ -368,7 +373,13 @@ const clientLaunchHarness = (input: {
     input.peers === undefined
       ? Layer.empty
       : Layer.mergeAll(
-          Layer.mock(PeerLinks.PeerLinks)({ list: Effect.succeed(input.peers.links) }),
+          Layer.mock(PeerLinks.PeerLinks)({
+            list: Effect.succeed(input.peers.links),
+            resolve: () =>
+              Effect.succeed({
+                capabilities: { repositoryIdentity: true, quotaAwareAuto: true },
+              } as never),
+          }),
           Layer.succeed(HostResources.HostResources, {
             read: Effect.succeed({
               sampledAt: 1_000,
@@ -2132,12 +2143,14 @@ it.effect(
         totalMemoryBytes: 64 * 1024 ** 3,
         memoryShort: false,
       };
-      const local = { checkCommands: 2 };
+      const local = { checkCommands: 2, refusesLaunch: false };
+      const peer = { refusesAuto: false };
       const forwardedLaunches: Array<Record<string, unknown>> = [];
       const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
       const { projectId, dependencies } = clientLaunchHarness({
         runtimeModeCeiling: "auto",
         launched,
+        refuseLaunch: () => local.refusesLaunch,
         workspaceRoot: repo,
         peers: {
           repositoryIdentity,
@@ -2178,10 +2191,21 @@ it.effect(
                   nextCursor: null,
                 });
               forwardedLaunches.push({ environmentId, ...params });
+              if (peer.refusesAuto && params.auto !== undefined)
+                return Effect.fail(
+                  new OrchestratorMcpFailure({
+                    code: "auto_mode_unavailable",
+                    message: "No account here may run Auto for this project.",
+                  }),
+                );
               return Effect.succeed({
                 threadId: ThreadId.make("thread:on-vps"),
                 projectId: peerProjectId,
-                modelSelection: params.modelSelection,
+                // Auto there answers with the account it picked.
+                modelSelection: params.modelSelection ?? {
+                  instanceId: "claudeAgent",
+                  model: "claude-opus",
+                },
                 runId: null,
                 status: null,
               });
@@ -2243,6 +2267,57 @@ it.effect(
           modelSelection: { instanceId: "claudeAgent", model: "claude-opus" },
         },
       ]);
+
+      // An Auto launch goes there too, asking that machine's Auto for its own account.
+      yield* launch({ auto: true });
+      expect(launched).toHaveLength(0);
+      expect(forwardedLaunches.at(-1)).toMatchObject({ environmentId: peerId, auto: true });
+      expect(forwardedLaunches.at(-1)).not.toHaveProperty("modelSelection");
+      forwardedLaunches.pop();
+
+      // When no account there may run Auto for the project, the launch starts here instead.
+      peer.refusesAuto = true;
+      expect(yield* launch({ auto: true })).toMatchObject({ projectId });
+      expect(launched).toHaveLength(1);
+      peer.refusesAuto = false;
+      launched.pop();
+      forwardedLaunches.pop();
+
+      // A keyed retry of a refused launch, sent before the start here is on record, stays here,
+      // where its command dedupes the first start, even once that machine could take it.
+      peer.refusesAuto = true;
+      yield* launch({ auto: true, clientRequestId: "refused-auto" });
+      peer.refusesAuto = false;
+      launched.length = 0;
+      expect(yield* launch({ auto: true, clientRequestId: "refused-auto" })).toMatchObject({
+        projectId,
+      });
+      expect(forwardedLaunches).toHaveLength(2);
+      forwardedLaunches.splice(1);
+      launched.length = 0;
+
+      // A start here refused outright frees the key, so its retry goes there once it can.
+      peer.refusesAuto = true;
+      local.refusesLaunch = true;
+      yield* launch({ auto: true, clientRequestId: "refused-both" });
+      peer.refusesAuto = false;
+      local.refusesLaunch = false;
+      launched.length = 0;
+      expect(yield* launch({ auto: true, clientRequestId: "refused-both" })).toMatchObject({
+        environmentId: peerId,
+      });
+      expect(forwardedLaunches).toHaveLength(3);
+      forwardedLaunches.splice(1);
+
+      // Auto options are checked against this machine's catalog only, so the launch stays here.
+      expect(
+        yield* launch({
+          auto: { quotaAware: true, options: [{ id: "effort", value: "high" }] },
+        }),
+      ).toMatchObject({ projectId });
+      expect(launched).toHaveLength(1);
+      expect(forwardedLaunches).toHaveLength(1);
+      launched.pop();
 
       // Naming this machine keeps the launch here.
       yield* launch({ environmentId: EnvironmentId.make("environment") });

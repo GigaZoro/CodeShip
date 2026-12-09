@@ -58,6 +58,8 @@ type PeerProbeOutcome =
       readonly _tag: "answered";
       readonly finishedByRepo: Readonly<Record<string, number>>;
       readonly machineLimit: number | undefined;
+      /** Taken seats over its seat limit; undefined from a version that publishes no seats. */
+      readonly seatShare: number | undefined;
       readonly countsByRepo: Readonly<Record<string, number>>;
       readonly holdersByRepo: HoldersByRepo | undefined;
       readonly freeCheckSlots: number;
@@ -77,6 +79,7 @@ const decodePeerCapacity = Schema.decodeUnknownOption(
         ),
         finishedChangesByRepo: Schema.optional(Schema.Record(Schema.String, Schema.Number)),
         implementationBudget: Schema.optional(Schema.Struct({ limit: Schema.Number })),
+        occupiedImplementationSeats: Schema.optional(Schema.Number),
         implementationSlotHoldersByRepo: Schema.optional(Schema.Unknown),
         freeCheckSlots: Schema.optional(Schema.Number),
         landingWaitForTurnByRepo: Schema.optional(
@@ -391,6 +394,14 @@ export class RepoConcurrencyAdmission extends Context.Service<
       ReadonlyArray<AdmissionJournal.RecentAdmissionDecision>
     >;
     readonly check: (input: RepoConcurrencyCheckInput) => Effect.Effect<RepoConcurrencyDecision>;
+    /**
+     * The share of its implementation seats each machine has taken, read fresh and journaled
+     * nowhere. A linked machine that did not answer, or publishes no seats, is left out.
+     */
+    readonly seatShares?: Effect.Effect<{
+      readonly here: number;
+      readonly peers: ReadonlyMap<EnvironmentId, number>;
+    }>;
     /**
      * The repository a request is checked against, as one key: requests with the same key are
      * checked against the same counts. Checkouts of one repository that answer to different keys
@@ -832,6 +843,14 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
                 countsByRepo,
                 finishedByRepo: capacity?.finishedChangesByRepo ?? {},
                 machineLimit: capacity?.implementationBudget?.limit,
+                seatShare:
+                  capacity?.implementationBudget === undefined ||
+                  capacity.occupiedImplementationSeats === undefined
+                    ? undefined
+                    : MachinePlacement.seatShare(
+                        capacity.occupiedImplementationSeats,
+                        capacity.implementationBudget.limit,
+                      ),
                 holdersByRepo: Option.getOrUndefined(
                   decodePeerHolders(capacity?.implementationSlotHoldersByRepo),
                 ),
@@ -1549,8 +1568,52 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     return keys.length === 0 ? projectRepositoryKey(input.projectId) : keys.join("\n");
   });
 
+  const seatShares = Effect.gen(function* () {
+    const local = yield* MachinePlacement.readLocalCapacityWithUnits({
+      hostResources,
+      memoryAdmission,
+      projections,
+      projects,
+      readRepositoryIdentity,
+      worktreeCapacity,
+      targetRepoKeys: [],
+    }).pipe(
+      Effect.provideService(HostProcess.Platform, platform),
+      Effect.map(({ capacity }) =>
+        MachinePlacement.seatShare(
+          (capacity.occupiedImplementationSeats ?? capacity.activeThreads) + machineReservations,
+          budget.limit,
+        ),
+      ),
+      // An unread machine may be full, so it waits behind every machine that answered.
+      Effect.catchDefect(() => Effect.succeed(Number.POSITIVE_INFINITY)),
+    );
+    const peers = new Map<EnvironmentId, number>();
+    if (Option.isNone(peerLinks) || Option.isNone(peerMcpClient)) return { here: local, peers };
+    if (!(yield* fallbackOnNonInterrupt(peerLinks.value.enabled, () => false))) {
+      return { here: local, peers };
+    }
+    const listed = yield* fallbackOnNonInterrupt(peerLinks.value.list, () => []);
+    yield* Effect.forEach(
+      listed.filter(
+        (link) =>
+          link.status === "reachable" &&
+          (Option.isNone(hereEnvironmentId) || link.environmentId !== hereEnvironmentId.value),
+      ),
+      (link) =>
+        Effect.map(probePeer(peerMcpClient.value, link.environmentId), (outcome) => {
+          if (outcome._tag === "answered" && outcome.seatShare !== undefined) {
+            peers.set(link.environmentId, outcome.seatShare);
+          }
+        }),
+      { concurrency: "unbounded", discard: true },
+    );
+    return { here: local, peers };
+  }).pipe(Effect.withSpan("RepoConcurrencyAdmission.seatShares"));
+
   return RepoConcurrencyAdmission.of({
     check,
+    seatShares,
     repositoryOf,
     withReservation,
     lastObservedFleetSeats: Effect.sync(() => lastFleetSeats),
@@ -1622,5 +1685,6 @@ export const layerTest = (
     check,
     repositoryOf: impl?.repositoryOf ?? repositoryOf,
     withReservation: impl?.withReservation ?? defaultWithReservation(check),
+    ...(impl?.seatShares === undefined ? {} : { seatShares: impl.seatShares }),
   });
 };

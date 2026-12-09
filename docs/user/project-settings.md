@@ -501,9 +501,10 @@ A task's **Runs** choice keeps a copy of it on each of your machines:
 - **Every machine** runs it on each machine, on its own schedule, in its own
   time zone. Uncheck a machine to keep the task off it; a machine you connect
   later gets the task too.
-- **One machine** runs each occurrence at most once, on the first machine in
-  the project's machine order that is online. Each machine waits a few minutes
-  per place in the order, asks the other machines whether one has the time, and
+- **One machine** runs each occurrence at most once, on the online machine
+  with the largest share of its implementation seats free; the project's
+  machine order breaks ties. Each machine waits a few minutes per machine ahead
+  of it, asks the other machines whether one has the time, and
   claims it on every machine it reaches. It runs the task only when none of them
   has it, or their run failed (for example when a machine is offline or out of
   usage), and more than half of the machines recorded its claim. While another

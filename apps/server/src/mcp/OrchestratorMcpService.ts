@@ -5070,6 +5070,10 @@ const make = Effect.gen(function* () {
                     inheritedAutoAccount: parent.thread.modelSelection.quotaAwareAuto === true,
                     hasRoleSelection: roleSelection !== undefined,
                     input,
+                    runtimeMode:
+                      input.runtimeMode === undefined || input.runtimeMode === "inherit"
+                        ? parent.thread.runtimeMode
+                        : input.runtimeMode,
                     localCapacity: readCapacity,
                     peerLinks,
                     peerForwarding: peerForwarding.value,
@@ -5077,9 +5081,22 @@ const make = Effect.gen(function* () {
                     git: gitDriver,
                   })
                 : undefined;
-            if (automaticEnvironmentId !== undefined) {
-              return { taskId: yield* delegateToEnvironment(automaticEnvironmentId) };
-            }
+            const placedTaskId =
+              automaticEnvironmentId === undefined
+                ? undefined
+                : yield* delegateToEnvironment(automaticEnvironmentId).pipe(
+                    // Once the remote request is on record, a local start would replay that record.
+                    Effect.catchIf(MachinePlacement.refusedBeforeStart, (error) =>
+                      threadManagement
+                        .hasReceipt(commandId)
+                        .pipe(
+                          Effect.flatMap((recorded) =>
+                            recorded ? Effect.fail(error) : Effect.undefined,
+                          ),
+                        ),
+                    ),
+                  );
+            if (placedTaskId !== undefined) return { taskId: placedTaskId };
             if (
               !isRetryOfAcceptedDelegation &&
               foreignProjectId === undefined &&

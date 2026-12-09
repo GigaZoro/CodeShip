@@ -33,7 +33,7 @@ import {
   ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
   OrchestratorMcpCapabilitiesResult,
   OrchestratorMcpDelegateTaskInput,
-  type OrchestratorMcpFailure,
+  OrchestratorMcpFailure,
   type OrchestratorMcpListScheduledTasksInput,
   OrchestratorMcpModelOption,
   OrchestratorMcpProviderCapability,
@@ -13366,6 +13366,8 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
           readonly hasReceipt?: boolean;
           readonly serverSettings?: Parameters<typeof ServerSettings.layerTest>[0];
           readonly headPushed?: boolean;
+          readonly remoteRefusal?: OrchestratorMcpFailure["code"];
+          readonly refusedAfterRecord?: boolean;
         }) =>
           Effect.gen(function* () {
             const delegatedRemotely = yield* Ref.make<ReadonlyArray<EnvironmentId>>([]);
@@ -13422,7 +13424,14 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
                   Effect.succeed(
                     parentProjection(createdRemoteSubagent === null ? [] : [createdRemoteSubagent]),
                   ),
-                hasReceipt: () => Effect.succeed(input.hasReceipt ?? false),
+                hasReceipt: () =>
+                  Ref.get(delegatedRemotely).pipe(
+                    Effect.map(
+                      (envs) =>
+                        (input.hasReceipt ?? false) ||
+                        (input.refusedAfterRecord === true && envs.length > 0),
+                    ),
+                  ),
                 getThreadShell: () => Effect.succeed(null),
                 dispatch: () =>
                   Ref.update(dispatchedLocally, (n) => n + 1).pipe(
@@ -13448,6 +13457,11 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
                       ...envs,
                       delegateInput.target.environmentId,
                     ]);
+                    if (input.remoteRefusal !== undefined)
+                      return yield* new OrchestratorMcpFailure({
+                        code: input.remoteRefusal,
+                        message: "refused by the peer",
+                      });
                     createdRemoteSubagent = {
                       id: remoteTaskId,
                       threadId: parentThreadId,
@@ -13630,6 +13644,33 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
         assert.deepEqual(unpushedLocal.remoteEnvs, []);
         assert.equal(unpushedLocal.localDispatches, 1);
         assert.equal(unpushedLocal.peerProbes, 0);
+
+        // 7. A peer that has no usable account refuses before its thread exists -> starts here.
+        const refusedThere = yield* runScenario({
+          localLoad1m: 12,
+          peerLoad1m: 0.5,
+          remoteRefusal: "auto_mode_unavailable",
+        });
+        assert.deepEqual(refusedThere.remoteEnvs, [peerEnvId]);
+        assert.equal(refusedThere.localDispatches, 1);
+
+        // 8. A peer whose answer was lost may have started it, so it is not started twice.
+        const failedThere = yield* runScenario({
+          localLoad1m: 12,
+          peerLoad1m: 0.5,
+          remoteRefusal: "no_answer",
+        });
+        assert.equal(failedThere.localDispatches, 0);
+
+        // 9. A refusal after the remote request is on record is reported, not replayed as a start here.
+        const refusedAfterRecord = yield* runScenario({
+          localLoad1m: 12,
+          peerLoad1m: 0.5,
+          remoteRefusal: "provider_unavailable",
+          refusedAfterRecord: true,
+        });
+        assert.equal(refusedAfterRecord.outcome._tag, "Failure");
+        assert.equal(refusedAfterRecord.localDispatches, 0);
       }),
   );
 

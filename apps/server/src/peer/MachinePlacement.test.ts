@@ -14,6 +14,8 @@ import {
 } from "@t3tools/contracts/orchestratorMcp";
 import type { PeerLinkSummary } from "@t3tools/contracts/peerLink";
 import type { Project } from "@t3tools/contracts/project";
+import type { ProviderOptionSelection } from "@t3tools/contracts/model";
+import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { HostResourcesSnapshot } from "@t3tools/contracts/resourceTelemetry";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -1526,7 +1528,7 @@ describe("MachinePlacement.resolveAutomaticPlacement", () => {
   );
 
   it.effect(
-    "preserves explicit pinning, local isolation, non-implementation roles, linkOrigin, Auto/routing/options/roleSelection, and un-modelled cross-provider targets",
+    "preserves explicit pinning, local isolation, non-implementation roles, linkOrigin, Auto naming a model, routing/options/roleSelection, and un-modelled cross-provider targets",
     () =>
       Effect.gen(function* () {
         let peerLinksReadCount = 0;
@@ -1631,18 +1633,8 @@ describe("MachinePlacement.resolveAutomaticPlacement", () => {
             }),
           },
           {
-            label: "explicit auto:true",
-            input: makeDelegateInput({ auto: true }),
-          },
-          {
-            label: "inherited Auto parent with omitted target",
-            inheritedAutoAccount: true,
-            input: makeDelegateInput(),
-          },
-          {
-            label: "inherited Auto parent with empty target",
-            inheritedAutoAccount: true,
-            input: makeDelegateInput({ target: {} }),
+            label: "auto:true naming a model",
+            input: makeDelegateInput({ auto: true, target: { model: "gpt-5.4" } }),
           },
           {
             label: "routing constraints present",
@@ -2108,6 +2100,223 @@ describe("MachinePlacement.resolveAutomaticPlacement", () => {
         git: makeGit(),
       });
       assert.isUndefined(failedProbeResult);
+    }),
+  );
+});
+
+describe("MachinePlacement places admitted starts on idle laptops (AB#9763)", () => {
+  const SERVER_SEATS = {
+    totalMemoryBytes: 64 * GIB,
+    cores: 18,
+    memorySeats: 15,
+    cpuSeats: 9,
+    override: null,
+    limit: 9,
+  };
+  const LAPTOP_SEATS = {
+    totalMemoryBytes: 16 * GIB,
+    cores: 2,
+    memorySeats: 3,
+    cpuSeats: 1,
+    override: null,
+    limit: 1,
+  };
+  // The server holds 3 of its 9 seats; its cores are quiet and it has nine landing checkouts.
+  const serverCapacity = (occupied = 3) =>
+    makeCapacity({
+      implementationBudget: SERVER_SEATS,
+      occupiedImplementationSeats: occupied,
+      activeThreads: occupied,
+      checkSlots: 9,
+      freeCheckSlots: 9,
+      loadPerCore: 0.1,
+    });
+  // The laptop holds none of its one seat, but a passive chat and its desktop apps keep it busier.
+  const laptopCapacity = (occupied = 0) =>
+    makeCapacity({
+      implementationBudget: LAPTOP_SEATS,
+      occupiedImplementationSeats: occupied,
+      activeThreads: occupied + 1,
+      checkSlots: 1,
+      freeCheckSlots: 1,
+      loadPerCore: 0.6,
+    });
+
+  it("ranks machines by occupied seats against each one's seat limit", () => {
+    const picked = MachinePlacement.selectLeastLoadedMachine([
+      { environmentId: "local", capacity: serverCapacity() },
+      { environmentId: PEER_A_ID, capacity: laptopCapacity() },
+    ]);
+    assert.equal(picked?.environmentId, PEER_A_ID);
+  });
+
+  it("keeps work on the server once the laptop's one seat is taken", () => {
+    const picked = MachinePlacement.selectLeastLoadedMachine([
+      { environmentId: "local", capacity: serverCapacity() },
+      { environmentId: PEER_A_ID, capacity: laptopCapacity(1) },
+    ]);
+    assert.equal(picked?.environmentId, "local");
+  });
+
+  const claude = makeProvider({
+    providerInstanceId: ProviderInstanceId.make("claudeAgent_laptop"),
+    driverKind: ProviderDriverKind.make("claudeAgent"),
+    models: [{ id: "claude-opus-5-5" }],
+  });
+  const autoLaunch = (input: {
+    readonly links?: ReadonlyArray<PeerLinkSummary>;
+    readonly providers?: ReadonlyArray<OrchestratorMcpProviderCapability>;
+    readonly peerAuto?: boolean;
+    readonly laptop?: OrchestratorMcpMachineCapacity;
+    readonly options?: ReadonlyArray<ProviderOptionSelection>;
+  }) =>
+    MachinePlacement.resolveLaunchPlacement({
+      scope: makeScope(),
+      projectId: PARENT_PROJECT_ID,
+      linkOrigin: undefined,
+      workspaceStrategy: { type: "worktree", startFromOrigin: true },
+      modelSelection: {
+        instanceId: ProviderInstanceId.make("claudeAgent_server"),
+        model: "claude-sonnet-5-5",
+        quotaAwareAuto: true,
+        ...(input.options === undefined ? {} : { options: input.options }),
+      },
+      runtimeMode: "full-access",
+      hasAttachments: false,
+      localCapacity: serverCapacity(),
+      peerLinks: {
+        list: Effect.succeed(input.links ?? [makeLink(PEER_A_ID)]),
+        resolve: () =>
+          Effect.succeed({
+            capabilities: { repositoryIdentity: true, quotaAwareAuto: input.peerAuto ?? true },
+          }) as never,
+      },
+      peerForwarding: {
+        readCapabilities: () =>
+          Effect.succeed(
+            makeCapabilities({
+              capacity: input.laptop ?? laptopCapacity(),
+              providers: input.providers ?? [claude],
+            }),
+          ),
+        call: () =>
+          Effect.succeed({
+            projects: [makeProject(ProjectId.make("proj:laptop"), REPO_IDENTITY)],
+            nextCursor: null,
+            total: 1,
+          }) as never,
+      },
+      projects: {
+        getWithRepositoryIdentity: () =>
+          Effect.succeedSome(makeProject(PARENT_PROJECT_ID, REPO_IDENTITY)),
+      },
+      git: makeGit(),
+    });
+
+  it.effect("places an Auto launch on an idle laptop with a usable account", () =>
+    Effect.gen(function* () {
+      const placed = yield* autoLaunch({});
+      assert.equal(placed?.environmentId, PEER_A_ID);
+    }),
+  );
+
+  it.effect("keeps an Auto launch here when the laptop has no usable account", () =>
+    Effect.gen(function* () {
+      const placed = yield* autoLaunch({ providers: [{ ...claude, usageLimited: true }] });
+      assert.isUndefined(placed);
+    }),
+  );
+
+  it.effect("keeps an Auto launch here when the laptop runs a version without Auto", () =>
+    Effect.gen(function* () {
+      const placed = yield* autoLaunch({ peerAuto: false });
+      assert.isUndefined(placed);
+    }),
+  );
+
+  it.effect("keeps an Auto launch here when the laptop is offline", () =>
+    Effect.gen(function* () {
+      const placed = yield* autoLaunch({ links: [makeLink(PEER_A_ID, { status: "unreachable" })] });
+      assert.isUndefined(placed);
+    }),
+  );
+
+  const autoDelegate = (input: {
+    readonly inheritedAutoAccount: boolean;
+    readonly delegate?: Partial<OrchestratorMcpDelegateTaskInput>;
+    readonly runtimeMode?: RuntimeMode;
+    readonly providers?: ReadonlyArray<OrchestratorMcpProviderCapability>;
+  }) =>
+    MachinePlacement.resolveAutomaticPlacement({
+      scope: makeScope(),
+      parentProjectId: PARENT_PROJECT_ID,
+      inheritedInstanceId: ProviderInstanceId.make("claudeAgent_server"),
+      inheritedParentModel: "claude-sonnet-5-5",
+      inheritedAutoAccount: input.inheritedAutoAccount,
+      input: makeDelegateInput(input.delegate),
+      runtimeMode: input.runtimeMode,
+      localCapacity: serverCapacity(),
+      peerLinks: {
+        list: Effect.succeed([makeLink(PEER_A_ID)]),
+        resolve: () =>
+          Effect.succeed({
+            capabilities: { repositoryIdentity: true, quotaAwareAuto: true },
+          }) as never,
+      },
+      peerForwarding: {
+        readCapabilities: () =>
+          Effect.succeed(
+            makeCapabilities({
+              capacity: laptopCapacity(),
+              providers: input.providers ?? [claude],
+            }),
+          ),
+        call: () =>
+          Effect.succeed({
+            projects: [makeProject(ProjectId.make("proj:laptop"), REPO_IDENTITY)],
+            nextCursor: null,
+            total: 1,
+          }) as never,
+      },
+      projects: {
+        getWithRepositoryIdentity: () =>
+          Effect.succeedSome(makeProject(PARENT_PROJECT_ID, REPO_IDENTITY)),
+      },
+      git: makeGit(),
+    });
+
+  it.effect("places a delegate inheriting Auto on an idle laptop with a usable account", () =>
+    Effect.gen(function* () {
+      const placed = yield* autoDelegate({ inheritedAutoAccount: true });
+      assert.equal(placed, PEER_A_ID);
+    }),
+  );
+
+  it.effect("places a delegate that asks for Auto on an idle laptop with a usable account", () =>
+    Effect.gen(function* () {
+      const placed = yield* autoDelegate({
+        inheritedAutoAccount: false,
+        delegate: { auto: true },
+      });
+      assert.equal(placed, PEER_A_ID);
+    }),
+  );
+
+  it.effect("keeps an Auto delegate here when the laptop's providers refuse its runtime mode", () =>
+    Effect.gen(function* () {
+      const placed = yield* autoDelegate({
+        inheritedAutoAccount: true,
+        runtimeMode: "full-access",
+        providers: [{ ...claude, runtimeModes: ["approval-required"] }],
+      });
+      assert.isUndefined(placed);
+    }),
+  );
+
+  it.effect("keeps an Auto launch with options here, where they are checked", () =>
+    Effect.gen(function* () {
+      const placed = yield* autoLaunch({ options: [{ id: "effort", value: "high" }] });
+      assert.isUndefined(placed);
     }),
   );
 });

@@ -3954,3 +3954,32 @@ describe("RepoConcurrencyAdmission.peerSlotsForKeys", () => {
     assert.equal(slots, 1);
   });
 });
+
+describe("RepoConcurrencyAdmission.seatShares", () => {
+  it.effect("reads each machine's taken seats over its own seat limit and journals nothing", () =>
+    Effect.gen(function* () {
+      const layer = makeAdmissionLayer({
+        peerLinks: [makeLink(PEER_A_ID), makeLink(PEER_B_ID)],
+        onPeerCall: (environmentId) =>
+          Effect.succeed({
+            capacity:
+              environmentId === PEER_A_ID
+                ? {
+                    activeImplementationThreadsByRepo: {},
+                    implementationBudget: { limit: 9 },
+                    occupiedImplementationSeats: 3,
+                  }
+                : // A version that publishes no seats is left out.
+                  { activeImplementationThreadsByRepo: {} },
+          }),
+      }).pipe(Layer.provide(gateSettings("enforce", 1)));
+      yield* Effect.gen(function* () {
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        const shares = yield* admission.seatShares!;
+        assert.equal(shares.here, 0);
+        assert.deepEqual([...shares.peers], [[PEER_A_ID, 3 / 9]]);
+        assert.deepEqual(yield* admission.recentDecisions!, []);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+});

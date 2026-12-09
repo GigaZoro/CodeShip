@@ -1,5 +1,5 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
-import { expect, it } from "@effect/vitest";
+import { describe, expect, it } from "@effect/vitest";
 import { ProjectId, type ScheduledTaskId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
@@ -3128,3 +3128,113 @@ it.effect(
       [repoProject],
     ),
 );
+
+describe("one-machine tasks go first to the machine with the most free seats (AB#9763)", () => {
+  const seatAdmission = (
+    here: number | undefined,
+    peers: ReadonlyArray<readonly [string, number]> = [],
+  ) => {
+    const checks = { count: 0 };
+    return {
+      checks,
+      layer: RepoConcurrencyAdmission.layerTest({
+        ...(here === undefined
+          ? {}
+          : {
+              seatShares: Effect.succeed({
+                here,
+                peers: new Map(peers as ReadonlyArray<readonly [never, number]>),
+              }),
+            }),
+        check: () =>
+          Effect.sync(() => {
+            checks.count += 1;
+            return {
+              allowed: true,
+              activeCount: 0,
+              requestedCount: 1,
+              limit: 3,
+              repoKey: null,
+              breakdown: [],
+            };
+          }),
+      }),
+    };
+  };
+  const scenarioWith = <E>(
+    machineOrder: string[],
+    admission: ReturnType<typeof seatAdmission>,
+    body: Parameters<typeof runScenario<void, E>>[2],
+  ) =>
+    runScenario<void, E>(
+      machineOrder,
+      NO_RUN_THERE,
+      body,
+      { type: "interval", everyMs: HOUR_MS },
+      undefined,
+      undefined,
+      undefined,
+      admission.layer,
+    );
+
+  it.effect("an idle laptop later in the order runs it at once while the busy server waits", () =>
+    Effect.gen(function* () {
+      // The server holds 3 of 9 seats; this laptop holds 0 of 1.
+      const admission = seatAdmission(0, [[OTHER, 3 / 9]]);
+      yield* scenarioWith([OTHER, HERE_ENVIRONMENT_ID], admission, (scenario) =>
+        Effect.gen(function* () {
+          yield* scenario.tick(DUE + 1_000);
+          yield* Queue.take(scenario.launches);
+          expect(yield* Ref.get(scenario.peerCalls)).toEqual([
+            { peers: [OTHER], occurrence: iso(DUE), since: iso(DUE - 30 * MINUTE_MS) },
+          ]);
+          expect((yield* Ref.get(scenario.peerCopies)).get(OTHER)).toBe(HERE_ENVIRONMENT_ID);
+        }),
+      );
+      // Reading seats asks the repository cap nothing: the run is checked as one first in order.
+      const firstInOrder = seatAdmission(undefined);
+      yield* scenarioWith([HERE_ENVIRONMENT_ID, OTHER], firstInOrder, (scenario) =>
+        Effect.gen(function* () {
+          yield* scenario.tick(DUE + 1_000);
+          yield* Queue.take(scenario.launches);
+        }),
+      );
+      expect(admission.checks.count).toBe(firstInOrder.checks.count);
+    }),
+  );
+
+  it.effect("a busy server first in the order waits its turn behind an idle laptop", () => {
+    const admission = seatAdmission(3 / 9, [[OTHER, 0]]);
+    return scenarioWith([HERE_ENVIRONMENT_ID, OTHER], admission, (scenario) =>
+      Effect.gen(function* () {
+        yield* scenario.tick(DUE + 1_000);
+        yield* scenario.settled;
+        expect(yield* nextRunAtOf(scenario.sql)).toBe(iso(DUE + 5 * MINUTE_MS));
+        expect(yield* Queue.size(scenario.launches)).toBe(0);
+        expect(yield* Ref.get(scenario.peerCalls)).toEqual([]);
+      }),
+    );
+  });
+
+  it.effect("an offline machine ahead keeps no place, so the next machine runs it at once", () => {
+    const admission = seatAdmission(1, []);
+    return scenarioWith([OTHER, HERE_ENVIRONMENT_ID], admission, (scenario) =>
+      Effect.gen(function* () {
+        yield* scenario.tick(DUE + 1_000);
+        yield* Queue.take(scenario.launches);
+      }),
+    );
+  });
+
+  it.effect("machines with equal seat shares keep the stored order", () => {
+    const admission = seatAdmission(0, [[OTHER, 0]]);
+    return scenarioWith([OTHER, HERE_ENVIRONMENT_ID], admission, (scenario) =>
+      Effect.gen(function* () {
+        yield* scenario.tick(DUE + 1_000);
+        yield* scenario.settled;
+        expect(yield* nextRunAtOf(scenario.sql)).toBe(iso(DUE + 5 * MINUTE_MS));
+        expect(yield* Queue.size(scenario.launches)).toBe(0);
+      }),
+    );
+  });
+});
