@@ -84,6 +84,13 @@ on:
         required: false
         default: false
         type: boolean
+      # A runner for the isolated sign job when it does not need the target's
+      # architecture (for example an Intel macOS runner signing an arm64 app so
+      # signing stays off the congested macOS arm64 pool). Defaults to `runner`.
+      sign_runner:
+        required: false
+        default: ""
+        type: string
       # A runner of the target's own platform and architecture, for a `runner`
       # that cannot execute the target. The build job skips everything that
       # runs the packaged binaries, and a second job runs it there.
@@ -762,7 +769,7 @@ jobs:
         (inputs.start_stage == 'build' && needs.build.result == 'success') ||
         (inputs.start_stage == 'sign' && !inputs.untrusted_bundle && !inputs.cli_archive && inputs.verify_runner == '' && needs.build.result == 'skipped')
       )
-    runs-on: ${{ inputs.runner }}
+    runs-on: ${{ inputs.sign_runner != '' && inputs.sign_runner || inputs.runner }}
     timeout-minutes: ${{ inputs.timeout_minutes || 30 }}
     env:
       T3CODE_CLERK_PUBLISHABLE_KEY: ${{ inputs.clerk_publishable_key }}

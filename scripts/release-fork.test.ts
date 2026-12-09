@@ -12,6 +12,7 @@ import {
   carryMacosFeed,
   MACOS_STAGE_ARTIFACTS,
   publicConfig,
+  selectMacosRunners,
 } from "../.github/scripts/fork-release.cjs";
 
 const Steps = Schema.Array(
@@ -53,6 +54,9 @@ const Workflow = Schema.Struct({
                 runner: Schema.optional(
                   Schema.Struct({ default: Schema.String, options: Schema.Array(Schema.String) }),
                 ),
+                sign_runner: Schema.optional(
+                  Schema.Struct({ default: Schema.String, options: Schema.Array(Schema.String) }),
+                ),
               }),
             ),
           }),
@@ -72,10 +76,10 @@ const workflowSource = (file: string) =>
 const readWorkflow = (file: string) => decodeWorkflow(workflowSource(file));
 
 const runnersOf = (job: WorkflowJob) =>
-  [job["runs-on"], job.with?.runner, job.with?.verify_runner].filter(
+  [job["runs-on"], job.with?.runner, job.with?.sign_runner, job.with?.verify_runner].filter(
     (runner) => typeof runner === "string",
   );
-const isMacosRunner = (runner: string) => runner.includes("macos");
+const isMacosRunner = (runner: string) => runner.includes("macos") || runner.includes("xcode");
 
 function jobsNeededBy(jobs: Readonly<Record<string, WorkflowJob>>, name: string) {
   const needed = new Set<string>();
@@ -375,17 +379,33 @@ describe("fork release", () => {
     for (const name of verifyDownloads) expect(signUploads).toContain(name);
   });
 
-  it("uses the preflight's allow-listed ARM64 image across the macOS release", () => {
+  it("uses the preflight's allow-listed ARM64 and signing images across the macOS release", () => {
     const file = "release-fork-macos.yml";
     const { jobs, on } = readWorkflow(file);
     expect(on?.workflow_dispatch?.inputs?.runner).toEqual({
       default: "auto",
-      options: ["auto", "macos-26", "macos-15"],
+      options: ["auto", "macos-26", "macos-15", "xcode-27"],
     });
-    expect(workflowSource(file)).toContain('fork-release.cjs macos-runner "$MACOS_RUNNER"');
+    expect(on?.workflow_dispatch?.inputs?.sign_runner).toEqual({
+      default: "auto",
+      options: ["auto", "macos-26-intel", "macos-15-intel", "macos-26", "macos-15", "xcode-27"],
+    });
+    expect(workflowSource(file)).toContain(
+      'fork-release.cjs macos-runners "$MACOS_RUNNER" "$MACOS_SIGN_RUNNER"',
+    );
     for (const job of [jobs.metadata_mac, jobs.desktop_mac_arm64]) {
       expect(job?.with?.runner).toBe("${{ needs.preflight.outputs.runner }}");
     }
+    expect(jobs.desktop_mac_arm64?.with?.sign_runner).toBe(
+      "${{ needs.preflight.outputs.sign_runner }}",
+    );
+    // Fresh releases sign on an Intel macOS pool off the congested ARM64 pool.
+    const defaults = selectMacosRunners("auto", "auto", {
+      repository: "GigaZoro/CodeShip",
+      api: () => ({ total_count: 0, workflow_runs: [] }),
+    });
+    expect(defaults.runner).not.toContain("intel");
+    expect(defaults.signRunner).toContain("intel");
   });
 
   it("populates the Mac package cache on main using the release tag's native recipe", () => {

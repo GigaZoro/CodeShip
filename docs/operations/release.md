@@ -18,7 +18,8 @@ its `latest-mac.yml`, the release serves the previous release's `latest-mac.yml`
 links pointing back at that release, so Macs stay on the build they have instead of failing their
 update check. Only one macOS build runs at a time; a newer release's waiting build replaces an
 older one's. On starting, the waiting build uses recent runner assignments to choose a
-standard hosted ARM64 image. If the preceding build got no runner, it tries the other image
+standard hosted ARM64 image for `Build`/`Verify` and an Intel-first macOS image for `Sign`.
+If the preceding build got no runner, it rotates that role to the next image
 even when a newer release supersedes the preceding tag before recovery can retry it.
 
 The release is marked latest in the fork's own repository, with the updater manifests, so
@@ -45,8 +46,12 @@ immediate retries followed by the half-hourly schedule. The schedule also starts
 A **Release (fork) macOS** run with an unsuccessful or skipped attachment runs recovery on Linux.
 It reruns failed jobs from another build of the same release when it can reuse its artifacts,
 or dispatches a replacement from the published tag. This works even when GitHub delivers no
-`workflow_run` event and delays the scheduled catch-up for hours. When GitHub gives the build no runner, recovery records the failed label and tries the other hosted
-ARM64 image (`macos-26` or `macos-15`). A replacement run checks earlier runs of the same release
+`workflow_run` event and delays the scheduled catch-up for hours. `Build` and `Verify` run on
+standard hosted ARM64 images (`macos-26`, `macos-15`, or `xcode-27`), while `Sign` runs no
+packaged code and uses standard hosted Intel macOS images first (`macos-26-intel` or
+`macos-15-intel`, falling back to the ARM64 pools if both Intel pools miss), keeping signing off
+the congested ARM64 pool. When GitHub gives a job no runner, recovery records the failed label and
+rotates that role to the next hosted image. A replacement run checks earlier runs of the same release
 tag and commit and resumes from the furthest verified completed stage (`Sign` from
 `desktop-stage-mac-arm64`, or `Verify` from `desktop-mac-arm64`) while keeping `Build`, `Sign`, and
 `Verify` as separate jobs so signing secrets stay isolated from build scripts and packaged code. For
@@ -63,7 +68,7 @@ macOS release versions fail and names the image when GitHub did not assign a run
 Retries of the same version count once, and a successful build
 ends the streak.
 To repair a release by hand, run **Release (fork) macOS** from the published tag and enter its
-version. Select an explicit runner to override automatic image selection.
+version. Select an explicit `runner` or `sign_runner` to override automatic image selection.
 
 Main also prepares the macOS Codex metadata package in a separate workflow. A release tag can reuse the verified archive from main when its native build recipe matches. The archive's cache key names the target and recipe, not the runner image, so a build that falls back to the other hosted image reuses it instead of waiting for a second macOS runner. A cold cache can build the tag’s own recipe. Windows and Linux publication run independently of the Mac runner.
 

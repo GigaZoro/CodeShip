@@ -1,0 +1,3 @@
+## 2026-12-09 — Move macOS release signing off congested ARM64 runners and add xcode-27 fallback
+
+- Maintainers: **Release (fork) macOS** now routes the isolated `Sign` job onto standard hosted Intel macOS runners (`macos-26-intel` / `macos-15-intel`, falling back to ARM64 pools if both miss) via `release-desktop.yml`'s new `sign_runner` input, and expands the ARM64 pool rotation for `Build` and `Verify` to include `xcode-27` (`macos-26` → `macos-15` → `xcode-27`). This cuts scarce ARM64 runner acquisitions per release from 3 to 2 while keeping `Build`, `Sign`, and `Verify` isolated in separate jobs.

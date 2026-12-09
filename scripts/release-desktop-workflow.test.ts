@@ -13,6 +13,7 @@ const Step = Schema.Record(Schema.String, Schema.Unknown);
 const Job = Schema.Struct({
   if: Schema.optional(Schema.String),
   needs: Schema.optional(Schema.Union([Schema.String, Schema.Array(Schema.String)])),
+  "runs-on": Schema.optional(Schema.String),
   env: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
   steps: Schema.Array(Step),
 });
@@ -294,6 +295,17 @@ describe("desktop release build", () => {
     );
     expect(verify.if).toContain(
       "inputs.start_stage == 'verify' && !inputs.untrusted_bundle && !inputs.cli_archive && inputs.verify_runner == '' && needs.sign.result == 'skipped'",
+    );
+  });
+
+  it("lets callers route the isolated sign job onto a separate runner without changing build or verify", () => {
+    expect(workflow.on?.workflow_call?.inputs?.sign_runner?.default).toBe("");
+    expect(build["runs-on"]).toBe("${{ inputs.runner }}");
+    expect(sign["runs-on"]).toBe(
+      "${{ inputs.sign_runner != '' && inputs.sign_runner || inputs.runner }}",
+    );
+    expect(verify["runs-on"]).toBe(
+      "${{ inputs.verify_runner != '' && inputs.verify_runner || inputs.runner }}",
     );
   });
 

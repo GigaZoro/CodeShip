@@ -22,10 +22,15 @@ on:
         required: false
         type: string
       runner:
-        description: "Hosted ARM64 image. Auto follows recent runner availability."
+        description: "Hosted ARM64 image for Build and Verify. Auto follows recent runner availability."
         type: choice
         default: auto
-        options: [auto, macos-26, macos-15]
+        options: [auto, macos-26, macos-15, xcode-27]
+      sign_runner:
+        description: "Hosted macOS image for Sign (Intel-first, off the ARM64 pool). Auto follows recent runner availability."
+        type: choice
+        default: auto
+        options: [auto, macos-26-intel, macos-15-intel, macos-26, macos-15, xcode-27]
 
 # A newer pending run replaces an older pending one: Macs only need the newest
 # release. Recovery (fork-release.cjs recover-macos) matches runs to releases by
@@ -47,6 +52,7 @@ jobs:
     outputs:
       sha: ${{ steps.release.outputs.sha }}
       runner: ${{ steps.runner.outputs.runner }}
+      sign_runner: ${{ steps.runner.outputs.sign_runner }}
       start_stage: ${{ steps.bundle.outputs.start_stage }}
       clerk_publishable_key: ${{ steps.public_config.outputs.clerk_publishable_key }}
       clerk_jwt_template: ${{ steps.public_config.outputs.clerk_jwt_template }}
@@ -95,14 +101,15 @@ jobs:
           sparse-checkout-cone-mode: false
 
       - id: runner
-        name: Select hosted ARM64 runner
+        name: Select hosted macOS runners
         env:
           GH_TOKEN: ${{ github.token }}
           MACOS_RUNNER: ${{ inputs.runner }}
+          MACOS_SIGN_RUNNER: ${{ inputs.sign_runner }}
         run: |
           set -euo pipefail
-          runner="$(node .github/scripts/fork-release.cjs macos-runner "$MACOS_RUNNER")"
-          echo "runner=$runner" >> "$GITHUB_OUTPUT"
+          node .github/scripts/fork-release.cjs macos-runners "$MACOS_RUNNER" "$MACOS_SIGN_RUNNER" > "$RUNNER_TEMP/macos-runners"
+          cat "$RUNNER_TEMP/macos-runners" >> "$GITHUB_OUTPUT"
 
       - id: bundle
         name: Select build stage
@@ -206,6 +213,7 @@ jobs:
       codex_metadata_key: ${{ needs.metadata_mac.outputs.cache_key }}
       label: macOS arm64
       runner: ${{ needs.preflight.outputs.runner }}
+      sign_runner: ${{ needs.preflight.outputs.sign_runner }}
       platform: mac
       target: dmg
       arch: arm64

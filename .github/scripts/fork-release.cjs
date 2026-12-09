@@ -24,7 +24,12 @@ const FULL_SHA = /^[0-9a-f]{40}$/;
 const MACOS_IMMEDIATE_ATTEMPTS = 3;
 const MACOS_MAX_ATTEMPTS = 24;
 const MACOS_WORKFLOW = "release-fork-macos.yml";
-const MACOS_RUNNERS = ["macos-26", "macos-15"];
+const LEGACY_MACOS_ARM64_RUNNERS = ["macos-26", "macos-15"];
+const MACOS_ARM64_RUNNERS = ["macos-26", "macos-15", "xcode-27"];
+const MACOS_INTEL_RUNNERS = ["macos-26-intel", "macos-15-intel"];
+const MACOS_SIGN_RUNNERS = [...MACOS_INTEL_RUNNERS, ...MACOS_ARM64_RUNNERS];
+const MACOS_RUNNERS = [...MACOS_ARM64_RUNNERS, ...MACOS_INTEL_RUNNERS];
+const SIGN_JOB_NAME = "Desktop macOS arm64 / Sign macOS arm64";
 const MACOS_ALERT_THRESHOLD = 3;
 const RELEASE_TAG = /^v[0-9]+\.[0-9]+\.[0-9]+$/;
 const macosTitle = (tag) => `Release (fork) macOS ${tag}`;
@@ -291,18 +296,23 @@ function gotNoRunner(jobs) {
   );
 }
 
-function alternateMacosRunner(jobs) {
-  const runner = missingMacosRunner(jobs);
-  return runner && MACOS_RUNNERS.find((label) => label !== runner);
+function nextRunner(runners, missed) {
+  const index = runners.indexOf(missed);
+  return index < 0 ? undefined : runners[(index + 1) % runners.length];
 }
 
-function macosRunnerLabel(job) {
-  return MACOS_RUNNERS.find((label) => job.labels?.includes(label));
+function alternateMacosRunner(jobs, runners = MACOS_ARM64_RUNNERS) {
+  const runner = missingMacosRunner(jobs, runners);
+  return runner && nextRunner(runners, runner);
 }
 
-function missingMacosRunner(jobs) {
+function macosRunnerLabel(job, runners = MACOS_RUNNERS) {
+  return runners.find((label) => job.labels?.includes(label));
+}
+
+function missingMacosRunner(jobs, runners = MACOS_RUNNERS) {
   for (const job of jobs) {
-    const label = macosRunnerLabel(job);
+    const label = macosRunnerLabel(job, runners);
     if (label && gotNoRunner([job])) return label;
   }
   return undefined;
@@ -317,12 +327,47 @@ function failedOnRunner(job) {
   return job.conclusion === "failure" && (Boolean(job.runner_id) || (job.steps ?? []).length > 0);
 }
 
+function supportsRunnerInput(preflight) {
+  return Boolean(
+    preflight?.steps?.some(
+      (step) =>
+        step.name === "Identify the published tag and runner" && step.conclusion === "success",
+    ),
+  );
+}
+
+function supportsSignRunner(preflight) {
+  return Boolean(
+    preflight?.steps?.some(
+      (step) => step.name === "Select hosted macOS runners" && step.conclusion === "success",
+    ),
+  );
+}
+
 function supportsStageResume(preflight) {
   return Boolean(
     preflight?.steps?.some(
       (step) => step.name === "Select build stage" && step.conclusion === "success",
     ),
   );
+}
+
+function runnerFallback(jobs, preflight, { requireRunnerInput = false } = {}) {
+  const missed = jobs.find((job) => macosRunnerLabel(job) && gotNoRunner([job]));
+  if (!missed) return {};
+  if (supportsSignRunner(preflight)) {
+    if (missed.name === SIGN_JOB_NAME) {
+      const signRunner = alternateMacosRunner([missed], MACOS_SIGN_RUNNERS);
+      return signRunner ? { signRunner } : {};
+    }
+    const runner = alternateMacosRunner([missed], MACOS_ARM64_RUNNERS);
+    return runner ? { runner } : {};
+  }
+  if (!requireRunnerInput || supportsRunnerInput(preflight)) {
+    const runner = alternateMacosRunner([missed], LEGACY_MACOS_ARM64_RUNNERS);
+    return runner ? { runner } : {};
+  }
+  return {};
 }
 
 function reusableMacosStage(jobs, missed, history = jobs) {
@@ -477,9 +522,23 @@ function isTaggedMacosRun(run, repository) {
   );
 }
 
-function selectMacosRunner(requested, { repository, api = githubApi }) {
-  if (MACOS_RUNNERS.includes(requested)) return requested;
-  if (requested !== "auto") throw new Error("Choose a supported hosted ARM64 runner.");
+function selectMacosRunners(
+  requestedRunner,
+  requestedSignRunner = "auto",
+  { repository, api = githubApi },
+) {
+  let runner;
+  if (MACOS_ARM64_RUNNERS.includes(requestedRunner)) runner = requestedRunner;
+  else if (requestedRunner !== "auto") throw new Error("Choose a supported hosted ARM64 runner.");
+
+  let signRunner;
+  if (MACOS_SIGN_RUNNERS.includes(requestedSignRunner)) signRunner = requestedSignRunner;
+  else if (requestedSignRunner !== "auto") {
+    throw new Error("Choose a supported hosted macOS signing runner.");
+  }
+
+  if (runner && signRunner) return { runner, signRunner };
+
   const { workflow_runs: runs } = api(
     `repos/${repository}/actions/workflows/${MACOS_WORKFLOW}/runs?event=workflow_dispatch&status=completed&per_page=6`,
   );
@@ -487,14 +546,58 @@ function selectMacosRunner(requested, { repository, api = githubApi }) {
   for (const run of runs) {
     if (!isTaggedMacosRun(run, repository)) continue;
     const jobs = macosAttemptJobs(repository, run.id, run.run_attempt, api);
-    const alternate = alternateMacosRunner(jobs);
-    if (alternate) return alternate;
-    for (const job of jobs) {
-      const label = macosRunnerLabel(job);
-      if (job.runner_id && label) return label;
+
+    if (!runner) {
+      const alternate = alternateMacosRunner(jobs, MACOS_ARM64_RUNNERS);
+      if (alternate) {
+        runner = alternate;
+      } else {
+        const ordered = [
+          ...jobs.filter((job) => job.name !== SIGN_JOB_NAME),
+          ...jobs.filter((job) => job.name === SIGN_JOB_NAME),
+        ];
+        for (const job of ordered) {
+          const label = macosRunnerLabel(job, MACOS_ARM64_RUNNERS);
+          if (job.runner_id && label) {
+            runner = label;
+            break;
+          }
+        }
+      }
     }
+
+    if (!signRunner) {
+      const preflight = jobs.find((job) => job.name === "Preflight");
+      const signJob = jobs.find((job) => job.name === SIGN_JOB_NAME);
+      if (signJob && supportsSignRunner(preflight)) {
+        const alternateSign = alternateMacosRunner([signJob], MACOS_SIGN_RUNNERS);
+        if (alternateSign) {
+          signRunner = alternateSign;
+        } else {
+          const label = macosRunnerLabel(signJob, MACOS_SIGN_RUNNERS);
+          if (signJob.runner_id && label) {
+            // Return to the Intel pool on the next fresh release after an ARM64 fallback succeeds.
+            signRunner = MACOS_INTEL_RUNNERS.includes(label) ? label : MACOS_INTEL_RUNNERS[0];
+          }
+        }
+      }
+    }
+
+    if (runner && signRunner) break;
   }
-  return MACOS_RUNNERS[0];
+
+  return {
+    runner: runner ?? MACOS_ARM64_RUNNERS[0],
+    signRunner: signRunner ?? MACOS_INTEL_RUNNERS[0],
+  };
+}
+
+function selectMacosRunner(requested, options) {
+  return selectMacosRunners(requested, MACOS_INTEL_RUNNERS[0], options).runner;
+}
+
+function selectMacosSignRunner(requested, options) {
+  return selectMacosRunners(MACOS_ARM64_RUNNERS[0], requested, options).signRunner;
 }
 
 function macosFailureStreak({ repository, api = githubApi }) {
@@ -574,6 +677,7 @@ function recoverMacosRun(tag, sha, options) {
   if (attempts >= MACOS_MAX_ATTEMPTS)
     throw new Error(`${tag} reached its ${MACOS_MAX_ATTEMPTS}-attempt limit across macOS runs.`);
   let alternateRunner;
+  let alternateSignRunner;
   let canResumeOnAlternate = false;
   if (current) {
     const currentJobs =
@@ -584,9 +688,12 @@ function recoverMacosRun(tag, sha, options) {
         job.conclusion === "cancelled" && (Boolean(job.runner_id) || (job.steps ?? []).length > 0),
     );
     if (cancelledOnRunner) return { action: "wait" };
-    alternateRunner = alternateMacosRunner(currentJobs);
     const currentPreflight = currentJobs.find((job) => job.name === "Preflight");
     const missed = currentJobs.find((job) => macosRunnerLabel(job) && gotNoRunner([job]));
+    ({ runner: alternateRunner, signRunner: alternateSignRunner } = runnerFallback(
+      currentJobs,
+      currentPreflight,
+    ));
     if (missed && MACOS_STAGES[missed.name]) {
       if (supportsStageResume(currentPreflight)) {
         const reusableStage = reusableMacosStage(currentJobs, missed, currentJobs);
@@ -605,7 +712,12 @@ function recoverMacosRun(tag, sha, options) {
         }
       }
     }
-    if (attempts >= MACOS_IMMEDIATE_ATTEMPTS && !alternateRunner && !gotNoRunner(currentJobs)) {
+    if (
+      attempts >= MACOS_IMMEDIATE_ATTEMPTS &&
+      !alternateRunner &&
+      !alternateSignRunner &&
+      !gotNoRunner(currentJobs)
+    ) {
       return { action: "wait" };
     }
   }
@@ -652,16 +764,14 @@ function recoverMacosRun(tag, sha, options) {
         }
       }
     }
-    // Older tags cannot accept the runner input. This step identifies the preflight that supports it.
-    if (
-      !current &&
-      run === others[0] &&
-      preflight.steps.some(
-        (step) =>
-          step.name === "Identify the published tag and runner" && step.conclusion === "success",
-      )
-    )
-      alternateRunner = alternateMacosRunner(failed);
+    // Older tags accept only the inputs their preflight advertises.
+    if (!current && run === others[0]) {
+      ({ runner: alternateRunner, signRunner: alternateSignRunner } = runnerFallback(
+        failed,
+        preflight,
+        { requireRunnerInput: true },
+      ));
+    }
     if (failed.length === 1 && failed[0].name === "Attach to the release") {
       const signedBuild =
         [...latest.values()].some(
@@ -682,10 +792,15 @@ function recoverMacosRun(tag, sha, options) {
     }
   }
   if (
-    alternateRunner &&
+    (alternateRunner || alternateSignRunner) &&
     (canResumeOnAlternate || availableArtifact(repo, publisher, "js-bundle", api, now))
   ) {
-    return { action: "dispatch", id: publisher, runner: alternateRunner };
+    return {
+      action: "dispatch",
+      id: publisher,
+      ...(alternateRunner ? { runner: alternateRunner } : {}),
+      ...(alternateSignRunner ? { signRunner: alternateSignRunner } : {}),
+    };
   }
   // Rerun packaging only after every candidate for attaching an existing signed build has been checked.
   for (const { id, preflight } of packagingRuns) {
@@ -773,6 +888,7 @@ function macosRecoveryCommand(plan, repository, defaultBranch) {
       "-f",
       `bundle_run=${plan.id}`,
       ...(plan.runner ? ["-f", `runner=${plan.runner}`] : []),
+      ...(plan.signRunner ? ["-f", `sign_runner=${plan.signRunner}`] : []),
     ];
   }
   if (plan.action === "done" || plan.action === "wait") return null;
@@ -816,6 +932,13 @@ function main(argv) {
     process.stdout.write(`${selectMacosRunner(args[0], { repository })}\n`);
     return;
   }
+  if (command === "macos-runners" && args.length === 2) {
+    const repository = process.env.GITHUB_REPOSITORY;
+    if (!repository) throw new Error("GITHUB_REPOSITORY is required.");
+    const { runner, signRunner } = selectMacosRunners(args[0], args[1], { repository });
+    process.stdout.write(`runner=${runner}\nsign_runner=${signRunner}\n`);
+    return;
+  }
   if (command === "recover-macos" && args.length === 0) {
     const repository = process.env.GITHUB_REPOSITORY;
     if (!repository) throw new Error("GITHUB_REPOSITORY is required.");
@@ -836,9 +959,12 @@ function main(argv) {
       currentAttempt,
       currentJobs,
     });
-    process.stdout.write(
-      `${plan.tag}: ${plan.action}${plan.id === undefined ? "" : ` ${plan.id}`}\n`,
-    );
+    const extras = [
+      plan.id === undefined ? "" : ` ${plan.id}`,
+      plan.runner ? ` runner=${plan.runner}` : "",
+      plan.signRunner ? ` sign_runner=${plan.signRunner}` : "",
+    ].join("");
+    process.stdout.write(`${plan.tag}: ${plan.action}${extras}\n`);
     const ghArgs = macosRecoveryCommand(plan, repository, process.env.DEFAULT_BRANCH);
     if (ghArgs) execFileSync("gh", ghArgs, { stdio: "inherit", timeout: 60_000 });
     return;
@@ -859,7 +985,7 @@ function main(argv) {
     return;
   }
   throw new Error(
-    "Usage: fork-release.cjs public-config [.env.example] | carry-macos-feed <tag> <latest-mac.yml> | macos-bundle <tag> <sha> | macos-stage <tag> <sha> | macos-runner <runner> | recover-macos | alert-macos-failures",
+    "Usage: fork-release.cjs public-config [.env.example] | carry-macos-feed <tag> <latest-mac.yml> | macos-bundle <tag> <sha> | macos-stage <tag> <sha> | macos-runner <runner> | macos-runners <runner> <sign_runner> | recover-macos | alert-macos-failures",
   );
 }
 
@@ -881,6 +1007,8 @@ module.exports = {
   macosRunnerFailure,
   macosStagePlan,
   selectMacosRunner,
+  selectMacosRunners,
+  selectMacosSignRunner,
   publicConfig,
   recoverLatestMacos,
   recoverMacosRun,
