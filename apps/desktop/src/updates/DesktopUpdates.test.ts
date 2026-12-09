@@ -191,14 +191,13 @@ describe("DesktopUpdates", () => {
         const state = yield* updates.getState;
         assert.equal(state.status, "available");
         assert.equal(state.availableVersion, "1.2.5");
-        // The newer release is not downloaded yet, so the earlier download stays installable.
-        assert.equal(state.downloadedVersion, "1.2.4");
+        assert.isNull(state.downloadedVersion);
       }),
     ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
   });
 
   it.effect("installs the retained download when a newer release cannot be checked again", () => {
-    let installedVersion: string | null | undefined;
+    let recordsAtInstall: ReadonlyArray<string> = [];
     const harness = makeHarness({
       checkForUpdates: Effect.fail(
         new ElectronUpdater.ElectronUpdaterCheckForUpdatesError({
@@ -207,7 +206,7 @@ describe("DesktopUpdates", () => {
         }),
       ),
       quitAndInstall: Effect.sync(() => {
-        installedVersion = harness.sentStates.at(-1)?.downloadedVersion;
+        recordsAtInstall = [...harness.installRecords.values()];
       }),
     });
 
@@ -221,11 +220,48 @@ describe("DesktopUpdates", () => {
 
         const result = yield* updates.install();
         assert.isTrue(result.accepted);
+        assert.equal(harness.downloadCount(), 0);
         assert.equal(harness.quitAndInstalls(), 1);
-        assert.equal(installedVersion, "1.2.4");
+        assert.deepEqual(
+          recordsAtInstall.map((record) => JSON.parse(record)),
+          [{ fromVersion: "1.2.3", targetVersion: "1.2.4" }],
+        );
+        // The wire state still offers the newer release, not a mix of both.
+        const state = yield* updates.getState;
+        assert.equal(state.availableVersion, "1.2.5");
+        assert.isNull(state.downloadedVersion);
       }),
     ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
   });
+
+  it.effect("drops the retained download once the newer release starts downloading", () =>
+    Effect.gen(function* () {
+      const downloadStarted = yield* Deferred.make<void>();
+      const harness = makeHarness({
+        downloadUpdate: Deferred.succeed(downloadStarted, undefined).pipe(
+          Effect.andThen(Effect.never),
+        ),
+      });
+
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const updates = yield* DesktopUpdates.DesktopUpdates;
+          yield* updates.configure;
+          harness.emit("update-downloaded", { version: "1.2.4" });
+          harness.emit("update-available", { version: "1.2.5" });
+          yield* flushCallbacks;
+
+          const download = yield* updates.download.pipe(Effect.forkScoped);
+          yield* Deferred.await(downloadStarted);
+          yield* Fiber.interrupt(download);
+
+          // electron-updater emptied its cache for the newer release, so nothing may install.
+          assert.isFalse((yield* updates.installPrepared("1.2.4")).accepted);
+          assert.equal(harness.quitAndInstalls(), 0);
+        }),
+      ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
+    }),
+  );
 
   it.effect("logs why it refused an install", () => {
     const harness = makeHarness();

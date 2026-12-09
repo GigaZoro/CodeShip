@@ -331,6 +331,30 @@ function createBaseUpdateState(
   };
 }
 
+/**
+ * electron-updater keeps a finished download installable when a later check finds a newer
+ * release, until it starts fetching another one. The published state offers only the newer
+ * release, so the updater remembers the earlier download here.
+ */
+function nextSupersededDownload(
+  previous: DesktopUpdateState,
+  next: DesktopUpdateState,
+  current: Option.Option<string>,
+): Option.Option<string> {
+  if (
+    next.downloadedVersion !== null ||
+    next.status === "downloading" ||
+    next.channel !== previous.channel
+  ) {
+    return Option.none();
+  }
+  return previous.downloadedVersion !== null &&
+    next.status === "available" &&
+    next.availableVersion !== previous.downloadedVersion
+    ? Option.some(previous.downloadedVersion)
+    : current;
+}
+
 function isOffered(state: DesktopUpdateState): boolean {
   return state.status === "available" || state.status === "downloaded";
 }
@@ -417,6 +441,8 @@ export const make = Effect.gen(function* () {
   const lastLoggedDownloadMilestoneRef = yield* Ref.make(-1);
   const notAppliedVersionRef = yield* Ref.make(Option.none<string>());
   const downloadedFileRef = yield* Ref.make(Option.none<string>());
+  const supersededDownloadRef = yield* Ref.make(Option.none<string>());
+  const lastCheckFailedRef = yield* Ref.make(false);
   // The release a track switch's database check cleared. A build crosses to another track only
   // through such a switch, and never below that release: version order alone cannot tell whether
   // a Stable knows a Nightly's migrations.
@@ -450,7 +476,14 @@ export const make = Effect.gen(function* () {
   const setState = (state: DesktopUpdateState): Effect.Effect<void> =>
     stateMutex
       .withPermits(1)(
-        Ref.set(updateStateRef, state).pipe(Effect.andThen(PubSub.publish(stateChanges, state))),
+        Ref.getAndSet(updateStateRef, state).pipe(
+          Effect.flatMap((previous) =>
+            Ref.update(supersededDownloadRef, (current) =>
+              nextSupersededDownload(previous, state, current),
+            ),
+          ),
+          Effect.andThen(PubSub.publish(stateChanges, state)),
+        ),
       )
       .pipe(Effect.andThen(emitState));
 
@@ -645,11 +678,13 @@ export const make = Effect.gen(function* () {
       yield* logUpdaterInfo("checking for updates", { reason });
 
       return yield* runUpdaterCheck(allowDowngrade).pipe(
+        Effect.andThen(Ref.set(lastCheckFailedRef, false)),
         Effect.as(true),
         Effect.catchTags({
           ElectronUpdaterCheckForUpdatesError: Effect.fn(
             "desktop.updates.handleCheckForUpdatesFailure",
           )(function* (error) {
+            yield* Ref.set(lastCheckFailedRef, true);
             const failedAt = yield* currentIsoTimestamp;
             yield* updateState((current) =>
               reduceDesktopUpdateStateOnCheckFailure(current, error.message, failedAt),
@@ -927,34 +962,53 @@ export const make = Effect.gen(function* () {
     );
   });
 
+  const logInstallRefusal = Effect.fn("desktop.updates.logInstallRefusal")(function* (
+    reason: string,
+    expectedVersion: string | undefined,
+  ) {
+    const state = yield* Ref.get(updateStateRef);
+    const superseded = yield* Ref.get(supersededDownloadRef);
+    yield* logUpdaterWarning("refused the install", {
+      reason,
+      status: state.status,
+      downloadedVersion: state.downloadedVersion ?? Option.getOrNull(superseded),
+      expectedVersion: expectedVersion ?? null,
+      activeAction: Option.getOrNull(yield* Ref.get(activeUpdateActionRef)),
+    });
+  });
+
   const installDownloadedUpdate = ({
     expectedVersion,
     resumeThreads,
   }: DesktopUpdateInstallOptions) =>
     Effect.scoped(
       Effect.gen(function* () {
-        let refusal: DesktopObservability.DesktopLogAnnotations = {};
+        // admitAfterCheck refuses without calling admit when the check it waits for never ends.
+        let refusal = "an update check did not finish in time";
+        let installTarget = null as string | null;
         const admission = yield* admitAfterCheck(
           Effect.gen(function* () {
             const state = yield* Ref.get(updateStateRef);
             const activeAction = yield* Ref.get(activeUpdateActionRef);
             const refuse = (reason: string) => {
-              refusal = {
-                reason,
-                status: state.status,
-                downloadedVersion: state.downloadedVersion,
-                expectedVersion: expectedVersion ?? null,
-                activeAction: Option.getOrNull(activeAction),
-              };
+              refusal = reason;
               return "refused" as const;
             };
             if (yield* Ref.get(desktopState.quitting)) return refuse("the app is quitting");
             if (!(yield* Ref.get(updaterConfiguredRef))) {
               return refuse("the updater is not configured");
             }
-            if (state.downloadedVersion === null) return refuse("no update is downloaded");
-            if (expectedVersion !== undefined && state.downloadedVersion !== expectedVersion) {
+            const superseded =
+              state.downloadedVersion === null
+                ? Option.getOrNull(yield* Ref.get(supersededDownloadRef))
+                : null;
+            const downloaded = state.downloadedVersion ?? superseded;
+            if (downloaded === null) return refuse("no update is downloaded");
+            if (expectedVersion !== undefined && downloaded !== expectedVersion) {
               return refuse("the downloaded update is not the expected version");
+            }
+            if (superseded !== null && superseded === state.notAppliedVersion) {
+              return refuse("the downloaded update did not apply before");
             }
             if (Option.isSome(activeAction)) {
               return activeAction.value === "check"
@@ -962,19 +1016,20 @@ export const make = Effect.gen(function* () {
                 : refuse("another update action is running");
             }
             const hasInstallableDownload =
+              superseded !== null ||
               state.status === "downloaded" ||
-              // A newer release is on offer but not downloaded; the earlier download still installs.
-              state.status === "available" ||
               (state.status === "error" &&
                 (state.errorContext === null || state.errorContext === "install"));
             if (!hasInstallableDownload) return refuse("the download is not installable now");
-            return (yield* tryStartUpdateAction("install"))
-              ? ("admitted" as const)
-              : refuse("another update action started");
+            if (!(yield* tryStartUpdateAction("install"))) {
+              return refuse("another update action started");
+            }
+            installTarget = downloaded;
+            return "admitted" as const;
           }),
         );
         if (admission === "refused") {
-          yield* logUpdaterWarning("refused the install", refusal);
+          yield* logInstallRefusal(refusal, expectedVersion);
           return { accepted: false, completed: false, failed: false };
         }
 
@@ -985,8 +1040,7 @@ export const make = Effect.gen(function* () {
           yield* writeUpdateRestartMarker;
           yield* writeResumeThreadsMarker(resumeThreads === true);
           yield* writeUpdateInProgressMarker;
-          const { downloadedVersion } = yield* Ref.get(updateStateRef);
-          if (downloadedVersion !== null) yield* writeInstallRecord(downloadedVersion);
+          if (installTarget !== null) yield* writeInstallRecord(installTarget);
           // Stop pooled backends and SSH tunnels before quitAndInstall can outrun their scope finalizers.
           const instances = yield* pool.list;
           // stop clears desiredRunning, so retain the recovery set beforehand.
@@ -1065,6 +1119,7 @@ export const make = Effect.gen(function* () {
   ) {
     yield* Effect.annotateCurrentSpan({ resumeThreads: options.resumeThreads === true });
     if (yield* Ref.get(desktopState.quitting)) {
+      yield* logInstallRefusal("the app is quitting", options.expectedVersion);
       return {
         accepted: false,
         completed: false,
@@ -1075,7 +1130,8 @@ export const make = Effect.gen(function* () {
     const { expectedVersion } = options;
     let installVersion = expectedVersion;
     const retained = yield* Ref.get(updateStateRef);
-    const retainedVersion = retained.downloadedVersion;
+    const retainedVersion =
+      retained.downloadedVersion ?? Option.getOrNull(yield* Ref.get(supersededDownloadRef));
     const retainsExpectedDownload =
       retainedVersion !== null &&
       (expectedVersion === undefined || retainedVersion === expectedVersion);
@@ -1085,7 +1141,11 @@ export const make = Effect.gen(function* () {
         version: retainedVersion,
       });
       yield* updateState(reduceDesktopUpdateStateOnDownloadLost);
+      yield* Ref.set(supersededDownloadRef, Option.none());
       const download = yield* downloadAvailableUpdate(true);
+      if (!download.accepted) {
+        yield* logInstallRefusal("the update could not start downloading again", expectedVersion);
+      }
       if (!download.completed) {
         return {
           accepted: download.accepted,
@@ -1105,6 +1165,9 @@ export const make = Effect.gen(function* () {
         "acquire",
         retained.channel !== desktopUpdateChannelOf(environment.appVersion),
       )) &&
+      // After a failed check the newer offer cannot download either, and starting it would
+      // discard the download that can still install.
+      !(yield* Ref.get(lastCheckFailedRef)) &&
       (yield* Ref.get(updateStateRef)).status === "available"
     ) {
       const refreshed = yield* Ref.get(updateStateRef);
@@ -1116,6 +1179,12 @@ export const make = Effect.gen(function* () {
         yield* setState(retained);
       } else {
         const download = yield* downloadAvailableUpdate(false);
+        if (!download.accepted) {
+          yield* logInstallRefusal(
+            "the newer release could not start downloading",
+            expectedVersion,
+          );
+        }
         if (!download.completed) {
           return {
             accepted: download.accepted,
