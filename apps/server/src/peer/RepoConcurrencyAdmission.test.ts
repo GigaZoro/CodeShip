@@ -304,6 +304,41 @@ describe("RepoConcurrencyAdmission helpers", () => {
     assert.include(failure.message, 'capExemption: "broken_main" or "incident"');
   });
 
+  it.each(["machine_full", "main_red", "landing_buffer_full"] as const)(
+    "names the %s gate on the refusal so callers can tell the gates apart",
+    (gateFailure) => {
+      const failure = RepoConcurrencyAdmission.formatRepoConcurrencyFailure({
+        allowed: false,
+        activeCount: 2,
+        requestedCount: 1,
+        limit: 2,
+        repoKey: "github.com/pingdotgg/t3code",
+        breakdown: [{ environmentId: "local", label: "local", count: 2 }],
+        gateFailure,
+      });
+      assert.deepEqual([failure.code, failure.gateFailure], ["repo_capacity_full", gateFailure]);
+    },
+  );
+
+  it("refuses a start short of memory as memory_short, not as a full repository", () => {
+    const failure = RepoConcurrencyAdmission.formatRepoConcurrencyFailure({
+      allowed: false,
+      activeCount: 0,
+      requestedCount: 1,
+      limit: 2,
+      repoKey: null,
+      breakdown: [],
+      memoryShortage: {
+        kind: "available",
+        totalBytes: 32 * GIB,
+        availableBytes: 1024,
+        reserveBytes: 2 * GIB,
+      },
+    });
+    assert.equal(failure.code, "memory_short");
+    assert.notInclude(failure.message, "Repository concurrency limit");
+  });
+
   it("describes the cap in a queued reason without refusing or telling the sender to resend", () => {
     const reason = RepoConcurrencyAdmission.formatRepoCapQueuedReason({
       allowed: false,
@@ -697,6 +732,141 @@ describe("RepoConcurrencyAdmission.check", () => {
     }),
   );
 
+  const recordingJournal = (records: Array<Record<string, unknown>>) =>
+    Layer.succeed(AdmissionJournal.AdmissionJournal, {
+      recent: Effect.succeed([]),
+      record: (decision) =>
+        Effect.sync(() => void records.push(decision as Record<string, unknown>)),
+    });
+  // No T3CODE_IMPLEMENTATION_ADMISSION: the default, shadow mode.
+  const defaultModeSettings = (seats: number) =>
+    ConfigProvider.layer(
+      ConfigProvider.fromEnv({ env: { T3CODE_MACHINE_IMPLEMENTATION_SLOTS: String(seats) } }),
+    );
+  const overAdmittedPeer = {
+    capacity: {
+      activeImplementationThreadsByRepo: { "github.com/gigazoro/codeship": 18 },
+      finishedChangesByRepo: {},
+    },
+  };
+
+  it.effect("admits a drain in default shadow mode without probing peers at 18/3", () =>
+    Effect.gen(function* () {
+      let probes = 0;
+      const records: Array<Record<string, unknown>> = [];
+      const layer = makeAdmissionLayer({
+        peerLinks: [makeLink(PEER_A_ID)],
+        onPeerCall: () => Effect.sync(() => (probes++, overAdmittedPeer)),
+        options: { limit: 3 },
+      }).pipe(Layer.provide(defaultModeSettings(8)), Layer.provide(recordingJournal(records)));
+      yield* Effect.gen(function* () {
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        const drain = { projectId: TARGET_PROJECT_ID, scheduledPurpose: "drain" } as const;
+        const precheck = yield* admission.check(drain);
+        const reserved = yield* admission.withReservation(drain, () => Effect.void);
+        assert.deepEqual([precheck.allowed, reserved.admitted, probes], [true, true, 0]);
+        assert.deepEqual(
+          records.map((record) => [record.mode, record.purpose, record.wouldAdmit]),
+          [
+            ["shadow", "drain", true],
+            ["shadow", "drain", true],
+          ],
+        );
+        const ordinary = yield* admission.check({ projectId: TARGET_PROJECT_ID });
+        assert.isFalse(ordinary.allowed);
+        assert.equal(probes, 1);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect("bounds concurrent shadow-mode drains by this machine's seats", () =>
+    Effect.gen(function* () {
+      const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+      const drain = { projectId: TARGET_PROJECT_ID, scheduledPurpose: "drain" } as const;
+      const outer = yield* admission.withReservation(drain, () =>
+        admission.withReservation(drain, () => Effect.void),
+      );
+      assert.isTrue(outer.admitted);
+      if (outer.admitted) {
+        assert.isFalse(outer.value.admitted);
+        assert.equal(outer.value.decision.gateFailure, "machine_full");
+      }
+    }).pipe(
+      Effect.provide(
+        makeAdmissionLayer({ options: { limit: 3 } }).pipe(Layer.provide(defaultModeSettings(1))),
+      ),
+    ),
+  );
+
+  it.effect("starts exempt work while an ordinary admission waits on a peer probe", () =>
+    Effect.gen(function* () {
+      const probeStarted = yield* Deferred.make<void>();
+      const stalled = yield* Deferred.make<never>();
+      const layer = makeAdmissionLayer({
+        peerLinks: [makeLink(PEER_A_ID)],
+        onPeerCall: () =>
+          Deferred.succeed(probeStarted, undefined).pipe(Effect.andThen(Deferred.await(stalled))),
+        options: { probeTimeout: Duration.hours(1) },
+      }).pipe(Layer.provide(gateSettings("enforce", 8)));
+      yield* Effect.gen(function* () {
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        const ordinary = yield* admission
+          .withReservation({ projectId: TARGET_PROJECT_ID }, () => Effect.void)
+          .pipe(Effect.forkChild);
+        yield* Deferred.await(probeStarted);
+        const exempt = yield* admission
+          .withReservation({ projectId: TARGET_PROJECT_ID, exempt: true }, () =>
+            Effect.succeed("started" as const),
+          )
+          .pipe(
+            Effect.map((result) => (result.admitted ? result.value : "refused")),
+            Effect.raceFirst(Effect.sleep(Duration.seconds(1)).pipe(Effect.as("blocked" as const))),
+            Effect.forkChild,
+          );
+        yield* TestClock.adjust(Duration.seconds(1));
+        assert.equal(yield* Fiber.join(exempt), "started");
+        yield* Fiber.interrupt(ordinary);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect("holds exempt seats in shadow mode so a drain behind them sees a full machine", () =>
+    Effect.gen(function* () {
+      const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+      const exempt = yield* admission.withReservation(
+        { projectId: TARGET_PROJECT_ID, exempt: true },
+        () => admission.check({ projectId: TARGET_PROJECT_ID, scheduledPurpose: "drain" }),
+      );
+      assert.isTrue(exempt.admitted);
+      if (exempt.admitted) assert.equal(exempt.value.gateFailure, "machine_full");
+    }).pipe(
+      Effect.provide(
+        makeAdmissionLayer({ options: { limit: 3 } }).pipe(Layer.provide(defaultModeSettings(1))),
+      ),
+    ),
+  );
+
+  it.effect(
+    "refuses an over-seated start with a machine_full failure, not a repository count",
+    () =>
+      Effect.gen(function* () {
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        const failure = yield* Effect.flip(
+          RepoConcurrencyAdmission.withRepoConcurrencySlot({
+            admission: Option.some(admission),
+            projectId: TARGET_PROJECT_ID,
+            use: () => Effect.void,
+          }),
+        );
+        assert.deepEqual(
+          [failure.code, failure.gateFailure],
+          ["repo_capacity_full", "machine_full"],
+        );
+      }).pipe(
+        Effect.provide(makeAdmissionLayer({}).pipe(Layer.provide(gateSettings("enforce", 0)))),
+      ),
+  );
+
   it.effect("journals exempt and repository-less starts too, so every start has a record", () =>
     Effect.gen(function* () {
       const records: Array<Record<string, unknown>> = [];
@@ -855,31 +1025,33 @@ describe("RepoConcurrencyAdmission.check", () => {
     reserveBytes: 2 * GIB,
   } as const;
 
-  it.effect("checks live memory for an enforced drain without repository keys", () =>
-    Effect.gen(function* () {
-      const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
-      const drain = { projectId: NONGIT_PROJECT_ID, scheduledPurpose: "drain" } as const;
-      const precheck = yield* admission.check(drain);
-      const reservation = yield* admission.withReservation(drain, () => Effect.void);
-      assert.deepEqual(
-        [precheck.memoryShortage, reservation.decision.memoryShortage],
-        [shortage, shortage],
-      );
-      assert.isFalse(precheck.allowed);
-      assert.isFalse(reservation.admitted);
-    }).pipe(
-      Effect.provide(
-        RepoConcurrencyAdmission.layerLive().pipe(
-          Layer.provide(
-            Layer.mergeAll(
-              makeAdmissionDependencies({}),
-              MemoryAdmission.layerTest(shortage),
-              gateSettings("enforce", 1),
+  it.effect.each(["shadow", "enforce"] as const)(
+    "checks live memory for a drain without repository keys (%s)",
+    (mode) =>
+      Effect.gen(function* () {
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        const drain = { projectId: NONGIT_PROJECT_ID, scheduledPurpose: "drain" } as const;
+        const precheck = yield* admission.check(drain);
+        const reservation = yield* admission.withReservation(drain, () => Effect.void);
+        assert.deepEqual(
+          [precheck.memoryShortage, reservation.decision.memoryShortage],
+          [shortage, shortage],
+        );
+        assert.isFalse(precheck.allowed);
+        assert.isFalse(reservation.admitted);
+      }).pipe(
+        Effect.provide(
+          RepoConcurrencyAdmission.layerLive().pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                makeAdmissionDependencies({}),
+                MemoryAdmission.layerTest(shortage),
+                gateSettings(mode, 1),
+              ),
             ),
           ),
         ),
       ),
-    ),
   );
 
   it.effect(
@@ -2934,7 +3106,7 @@ describe("RepoConcurrencyAdmission checks the repository the work runs in", () =
             projectId: TARGET_PROJECT_ID,
             wakeThreadId: rootId,
             checkoutPath: "/wt/other-land",
-            scheduledPurpose: "drain",
+            scheduledPurpose: "slot_move",
           });
         }).pipe(
           Effect.provide(
@@ -2964,7 +3136,7 @@ describe("RepoConcurrencyAdmission checks the repository the work runs in", () =
           projectId: TARGET_PROJECT_ID,
           wakeThreadId: runnerId,
           checkoutPath: "/wt/other-land",
-          scheduledPurpose: "drain",
+          scheduledPurpose: "slot_move",
         }),
       ).pipe(
         Effect.provide(
@@ -3297,7 +3469,7 @@ describe("RepoConcurrencyAdmission checks the repository the work runs in", () =
           projectId: TARGET_PROJECT_ID,
           wakeThreadId: runnerId,
           checkoutPath: "/wt/codeship-land",
-          scheduledPurpose: "drain",
+          scheduledPurpose: "slot_move",
         }),
       ).pipe(
         Effect.provide(
@@ -3431,7 +3603,7 @@ describe("RepoConcurrencyAdmission checks the repository the work runs in", () =
             projectId: TARGET_PROJECT_ID,
             wakeThreadId: movingId,
             checkoutPath: "/wt/other-move",
-            scheduledPurpose: "drain",
+            scheduledPurpose: "slot_move",
           },
           () => admission.check({ projectId: OTHER_PROJECT_ID }),
         ),
@@ -3685,7 +3857,7 @@ describe("RepoConcurrencyAdmission agrees with the counting read", () => {
                   projectId: TARGET_PROJECT_ID,
                   wakeThreadId: root,
                   checkoutPath: cwd,
-                  scheduledPurpose: "drain",
+                  scheduledPurpose: "slot_move",
                 },
                 commit: Effect.sync(() => {
                   openCommands.push({

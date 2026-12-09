@@ -155,7 +155,12 @@ export type RepoConcurrencyReservationResult<A> =
 
 export interface RepoConcurrencyCheckInput {
   readonly projectId: ProjectId;
-  readonly scheduledPurpose?: "implementation" | "drain";
+  /**
+   * `drain` is work that lands finished changes: this machine's seats and memory judge it in
+   * either mode. `slot_move` is a chat taking the slot it holds into another checkout: judged
+   * like a drain when admission is enforced, by that repository's count in shadow mode.
+   */
+  readonly scheduledPurpose?: "implementation" | "drain" | "slot_move";
   /** Number of new implementation threads being admitted in this request (defaults to 1). */
   readonly requestedCount?: number;
   /** An idle local thread this request wakes: it is the requested slot, so it is not also counted. */
@@ -307,6 +312,12 @@ const NO_REPOSITORY_TARGET: AdmissionTarget = { keys: [], workspaceRoot: "" };
 export function formatRepoConcurrencyFailure(
   decision: RepoConcurrencyDecision,
 ): OrchestratorMcpFailure {
+  if (decision.memoryShortage !== undefined) {
+    return new OrchestratorMcpFailure({
+      code: "memory_short",
+      message: `This machine is short of memory: ${MemoryAdmission.describeMemoryShortage(decision.memoryShortage)}. The work was not started; retry once memory frees up.`,
+    });
+  }
   const holders = decision.breakdown.flatMap((entry) => {
     if (entry.count === 0) return [];
     const known = (entry.holders ?? []).map((holder) => {
@@ -346,6 +357,7 @@ export function formatRepoConcurrencyFailure(
   return new OrchestratorMcpFailure({
     code: "repo_capacity_full",
     message: `${describeRepoConcurrencyFull(decision)} ${next} ${release}${holderDetails}`,
+    ...(decision.gateFailure && { gateFailure: decision.gateFailure }),
   });
 }
 
@@ -882,9 +894,13 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     };
   });
 
+  // In shadow mode the legacy repository count would refuse the very drain that brings an
+  // over-admitted repository back under its cap.
   const enforcesDrainAdmission = (
     purpose: RepoConcurrencyCheckInput["scheduledPurpose"],
-  ): boolean => enforce && purpose === "drain";
+  ): boolean => purpose === "drain" || (enforce && purpose === "slot_move");
+  const judgesLocally = (purpose: RepoConcurrencyCheckInput["scheduledPurpose"]): boolean =>
+    enforce || purpose === "drain";
 
   const evaluateForKeys = Effect.fn("RepoConcurrencyAdmission.evaluateForKeys")(function* (
     targetKeys: ReadonlyArray<string>,
@@ -1117,7 +1133,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
 
     // An open pull request alone does not say that a message continues it.
     const drains = Effect.fnUntraced(function* (wakeDrainsBuffer: boolean) {
-      if (scheduledPurpose === "drain") return true;
+      if (scheduledPurpose === "drain" || scheduledPurpose === "slot_move") return true;
       if (wakeDrainsBuffer && linkedSenderDrains) return true;
       if (!wakeDrainsBuffer || !senderThreadIds?.length || Option.isNone(projections)) {
         return false;
@@ -1141,7 +1157,9 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     });
     const slotHolderOnly = input.slotHolderOnly === true;
     const unitLocal =
-      enforce || unitHead !== undefined || slotHolderOnly ? yield* readLocal : undefined;
+      judgesLocally(scheduledPurpose) || unitHead !== undefined || slotHolderOnly
+        ? yield* readLocal
+        : undefined;
     if (slotHolderOnly && unitLocal?.continues === false) {
       return evaluation(
         {
@@ -1218,7 +1236,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
         finishedChanges,
         mainHealth,
       });
-    if (enforce && unitLocal) {
+    if (judgesLocally(scheduledPurpose) && unitLocal) {
       const requested = unitLocal.needed.seats;
       const gateFailure = gateFailureOf(
         unitLocal,
@@ -1226,7 +1244,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
         0,
         "unknown",
       );
-      if (gateFailure || scheduledPurpose === "drain") {
+      if (gateFailure || enforcesDrainAdmission(scheduledPurpose)) {
         yield* journalDecision(unitLocal, {
           gateFailure,
           requested,
@@ -1376,13 +1394,10 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
         value,
       })),
     );
-    if (!enforce) return run;
-    // Taken under the machine lock, so an ordinary admission cannot count before it and reserve after.
+    // Held in both modes so a drain counts them, and never behind the machine lock: an ordinary
+    // admission can hold that lock across a slow peer probe.
     return Effect.acquireUseRelease(
-      withRepoCheckLocks(
-        ["machine"],
-        Effect.sync(() => void (machineReservations += requestedCount)),
-      ),
+      Effect.sync(() => void (machineReservations += requestedCount)),
       () => run,
       () => Effect.sync(() => void (machineReservations -= requestedCount)),
     );
@@ -1464,7 +1479,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       return Effect.gen(function* () {
         const decision = yield* restore(
           withRepoCheckLocks(
-            enforce ? ["machine", ...targetKeys] : targetKeys,
+            judgesLocally(input.scheduledPurpose) ? ["machine", ...targetKeys] : targetKeys,
             Effect.uninterruptibleMask((restoreInLock) =>
               Effect.gen(function* () {
                 const { decision: evaluatedDecision, evaluated } = yield* restoreInLock(

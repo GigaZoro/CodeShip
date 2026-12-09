@@ -3478,7 +3478,7 @@ const make = Effect.gen(function* () {
           projectId: parent.thread.projectId,
           wakeThreadId: scope.thread.threadId,
           checkoutPath: slotMove,
-          scheduledPurpose: "drain",
+          scheduledPurpose: "slot_move",
         },
         () => start,
       );

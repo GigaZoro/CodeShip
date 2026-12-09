@@ -3931,6 +3931,7 @@ export const layer = Layer.effect(
               taskId: task.id,
               projectId: task.projectId,
               scheduledFor: fire.scheduledFor ?? task.nextRunAt,
+              gate: decision.gateFailure ?? "repo_capacity",
               activeCount: decision.activeCount,
               limit: decision.limit,
               repoKey: decision.repoKey,

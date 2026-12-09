@@ -2152,7 +2152,7 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
           projectId: ProjectId.make("project:command-root-lands-other"),
           wakeThreadId: chat.threadId,
           checkoutPath: otherCheckout,
-          scheduledPurpose: "drain",
+          scheduledPurpose: "slot_move",
         },
       ]);
       const projection = yield* Orchestrator.OrchestratorV2.pipe(
