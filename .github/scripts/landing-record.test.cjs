@@ -206,3 +206,23 @@ test("every status a landing can end in has a failed step", () => {
     assert.ok(attributed.has(status), `landing status "${status}" has no failed step`);
   }
 });
+
+test("a landing counts its installs and the check cache's replayed and run test groups", async () => {
+  const line = await written("landed", (record) => {
+    record.tally("installs", "ran");
+    record.tally("installs", "skipped");
+    record.tally("installs", "skipped");
+    record.tally("testCache", "hits", 7);
+    record.tally("testCache", "misses", 2);
+    record.tally("testCache", "hits", 3);
+    // Untrusted counts never reach the line.
+    record.tally("testCache", "hits", -1);
+    record.tally("testCache", "misses", 1.5);
+    record.tally("installs", "toString");
+  });
+  assert.deepEqual(line.installs, { ran: 1, skipped: 2 });
+  assert.deepEqual(line.testCache, { hits: 10, misses: 2 });
+  const bare = await written("landed");
+  assert.equal(bare.installs, undefined);
+  assert.equal(bare.testCache, undefined);
+});

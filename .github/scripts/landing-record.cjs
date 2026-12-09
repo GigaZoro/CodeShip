@@ -226,6 +226,10 @@ function windowsFailuresOf(value) {
 
 const isTime = (value) => typeof value === "number" && Number.isFinite(value);
 
+// The counts a landing keeps, each by its fixed keys: installs a check ran or skipped as unchanged, and the test groups
+// check:changed replayed from its cache or ran.
+const TALLIES = Object.freeze({ installs: ["ran", "skipped"], testCache: ["hits", "misses"] });
+
 /** The fields of `carry()` that have their own type, so a mangled value cannot reach the line. */
 function parseCarried(carried) {
   let value;
@@ -254,6 +258,7 @@ function startLandingRecord({ now, clock, carried }) {
   const startedAt = earlier?.startedAt ?? new Date(now()).toISOString();
   const phases = { ...earlier?.phases };
   const open = new Set();
+  const tallies = {};
   const elapsed = () => (earlier?.elapsedMs ?? 0) + clock() - started;
   const fields = {
     branch: null,
@@ -320,6 +325,13 @@ function startLandingRecord({ now, clock, carried }) {
      * what the latest failed check:changed run reported (`checkFailureOf`).
      */
     note: (values) => Object.assign(fields, values),
+    /** Adds `count` to the `key` of tally `name` (TALLIES); anything else is dropped. */
+    tally(name, key, count = 1) {
+      if (!Object.hasOwn(TALLIES, name) || !TALLIES[name].includes(key)) return;
+      if (!Number.isSafeInteger(count) || count < 0) return;
+      const counts = (tallies[name] ??= Object.fromEntries(TALLIES[name].map((k) => [k, 0])));
+      counts[key] += count;
+    },
     /** Names `phase` as where `error` started, unless a phase inside it already threw it. */
     attribute,
     /** Takes `error`, which ended the landing, as its failure: its phase if a timed one threw it, else none. */
@@ -371,6 +383,7 @@ function startLandingRecord({ now, clock, carried }) {
           ...(Array.isArray(failedSteps) ? { failedSteps } : {}),
           ...failureOf(status, fields),
           ...(fields.conflictFiles?.length ? { conflictFiles: fields.conflictFiles } : {}),
+          ...tallies,
           durationMs: Math.round(elapsed()),
           phases: Object.fromEntries(
             Object.entries(phases).map(([name, ms]) => [name, Math.round(ms)]),

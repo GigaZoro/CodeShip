@@ -147,6 +147,18 @@ export interface DayMetrics {
     /** reused / ran; null when none ran. */
     readonly rate: number | null;
   };
+  /** Installs the checks ran and those they skipped because the checkout already held them; skipped / both. */
+  readonly installs: {
+    readonly ran: number;
+    readonly skipped: number;
+    readonly skipRate: number | null;
+  };
+  /** Test groups check:changed replayed from its cache (hits) and ran (misses); hits / both. */
+  readonly testCache: {
+    readonly hits: number;
+    readonly misses: number;
+    readonly hitRate: number | null;
+  };
   /**
    * Landings offloaded to a landing host: attempts that ran there, attempts refused because its probe failed, the
    * share that ran (ran / (ran + refused)), and the refusals by reason. A broken SSH setup shows as a falling share.
@@ -197,6 +209,22 @@ interface LandingRecord {
   readonly tree: string | undefined;
   readonly failedStepCount: number;
   readonly windowsFailureCount: number;
+  readonly installs: Counts<"ran" | "skipped">;
+  readonly testCache: Counts<"hits" | "misses">;
+}
+
+type Counts<Key extends string> = Readonly<Record<Key, number>>;
+
+const isCount = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+
+/** A record's tally (landing-record.cjs TALLIES), all zero unless every key is a count. */
+function countsOf<Key extends string>(value: unknown, keys: ReadonlyArray<Key>): Counts<Key> {
+  const tally = value !== null && typeof value === "object" && !Array.isArray(value) ? value : {};
+  const valid = keys.every((key) => isCount((tally as Record<string, unknown>)[key]));
+  return Object.fromEntries(
+    keys.map((key) => [key, valid ? (tally as Record<string, number>)[key] : 0]),
+  ) as Counts<Key>;
 }
 
 // landing-record.cjs writes one of a fixed set of lowercase reasons and statuses; anything else is not one to report.
@@ -255,6 +283,8 @@ function parseRecord(line: string): LandingRecord | null {
         ).length
       : 0,
     windowsFailureCount: Array.isArray(record.windowsFailures) ? record.windowsFailures.length : 0,
+    installs: countsOf(record.installs, ["ran", "skipped"]),
+    testCache: countsOf(record.testCache, ["hits", "misses"]),
     conflictFiles:
       record.status === "conflict" && Array.isArray(record.conflictFiles)
         ? record.conflictFiles.filter(
@@ -342,6 +372,12 @@ function summarizeDay(
   const speculated = records.filter((record) => record.speculativeReused !== undefined);
   const reused = speculated.filter((record) => record.speculativeReused).length;
   const remoteRan = records.filter((record) => record.remote === true).length;
+  const sum = (count: (record: LandingRecord) => number) =>
+    records.reduce((total, record) => total + count(record), 0);
+  const installsRan = sum((record) => record.installs.ran);
+  const installsSkipped = sum((record) => record.installs.skipped);
+  const cacheHits = sum((record) => record.testCache.hits);
+  const cacheMisses = sum((record) => record.testCache.misses);
   const reasons = new Map<string, number>();
   for (const { remoteFallback } of records) {
     if (remoteFallback !== undefined)
@@ -386,6 +422,16 @@ function summarizeDay(
       rate: ratio(underTurnFailed, underTurnRan.length),
     },
     speculative: { ran: speculated.length, reused, rate: ratio(reused, speculated.length) },
+    installs: {
+      ran: installsRan,
+      skipped: installsSkipped,
+      skipRate: ratio(installsSkipped, installsRan + installsSkipped),
+    },
+    testCache: {
+      hits: cacheHits,
+      misses: cacheMisses,
+      hitRate: ratio(cacheHits, cacheHits + cacheMisses),
+    },
     remote: {
       ran: remoteRan,
       refused: remoteRefused,

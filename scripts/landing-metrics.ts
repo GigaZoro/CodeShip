@@ -22,7 +22,7 @@ Reads the landing records that .github/scripts/landing-record.cjs appends to
 <git-common-dir>/t3-landing/landings.jsonl (and the rotated landings.1.jsonl) and prints,
 per UTC day: attempts, landings, failed-check minutes and their share of all landing time,
 the time lost to every attempt that did not land and the queueing share, speculative
-pre-check reuse, the share that ran on the landing host and why the rest were refused,
+pre-check reuse, the installs skipped as unchanged, the test groups the check cache replayed, the share that ran on the landing host and why the rest were refused,
 p50/p90 of each phase (${REPORTED_PHASES.join(", ")}),
 the failed attempts by class (code, repeat, infra, Windows, conflict) and the time lost by
 status and by failed step. The text report also ranks the most frequently conflicted paths.
@@ -73,12 +73,12 @@ export function renderLandingMetrics(metrics: LandingMetrics): string {
     metrics.skippedLines > 0 ? [`${metrics.skippedLines} unreadable line(s) skipped.`] : [];
   if (metrics.days.length === 0) return ["No landing records.", ...skipped].join("\n");
   const lines = [
-    "| day | attempts | landed | failed-check min (share) | lost min (share) | queueing min (share) | speculative reused | remote ran/refused (share) |",
-    "| :-- | --: | --: | --: | --: | --: | --: | --: |",
+    "| day | attempts | landed | failed-check min (share) | lost min (share) | queueing min (share) | speculative reused | install skipped | test cache hits | remote ran/refused (share) |",
+    "| :-- | --: | --: | --: | --: | --: | --: | --: | --: | --: |",
   ];
   for (const day of metrics.days) {
     lines.push(
-      `| ${day.date} | ${day.attempts} | ${day.landings} | ${day.failedChecks.minutes} (${percent(day.failedChecks.share)}) | ${day.timeLost.minutes} (${percent(day.timeLost.share)}) | ${day.queueing.minutes} (${percent(day.queueing.share)}) | ${day.speculative.reused}/${day.speculative.ran} (${percent(day.speculative.rate)}) | ${remoteCell(day.remote)} |`,
+      `| ${day.date} | ${day.attempts} | ${day.landings} | ${day.failedChecks.minutes} (${percent(day.failedChecks.share)}) | ${day.timeLost.minutes} (${percent(day.timeLost.share)}) | ${day.queueing.minutes} (${percent(day.queueing.share)}) | ${day.speculative.reused}/${day.speculative.ran} (${percent(day.speculative.rate)}) | ${day.installs.skipped}/${day.installs.ran + day.installs.skipped} (${percent(day.installs.skipRate)}) | ${day.testCache.hits}/${day.testCache.hits + day.testCache.misses} (${percent(day.testCache.hitRate)}) | ${remoteCell(day.remote)} |`,
     );
   }
   lines.push(

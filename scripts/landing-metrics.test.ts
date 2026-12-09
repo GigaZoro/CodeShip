@@ -67,6 +67,19 @@ describe("renderLandingMetrics", () => {
     );
   });
 
+  it("renders the installs skipped as unchanged and the test groups the check cache replayed", () => {
+    const line = JSON.stringify({
+      schema: 2,
+      startedAt: "2026-12-02T00:00:00.000Z",
+      status: "landed",
+      durationMs: 1000,
+      phases: {},
+      installs: { ran: 1, skipped: 3 },
+      testCache: { hits: 8, misses: 2 },
+    });
+    expect(renderLandingMetrics(aggregateLandings([line]))).toContain("| 3/4 (75%) | 8/10 (80%) |");
+  });
+
   it("renders the landing host's share and each refusal reason", () => {
     const line = (fields: Record<string, unknown>) =>
       JSON.stringify({

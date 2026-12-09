@@ -49,6 +49,8 @@ describe("aggregateLandings", () => {
           queueing: { minutes: 0, share: null },
           underTurnCheck: { ran: 1, failed: 0, rate: 0 },
           speculative: { ran: 0, reused: 0, rate: null },
+          installs: { ran: 0, skipped: 0, skipRate: null },
+          testCache: { hits: 0, misses: 0, hitRate: null },
           remote: { ran: 0, refused: 0, share: null, byReason: {} },
           phases: {
             waitForTurn: { count: 1, p50Ms: 60000, p90Ms: 60000 },
@@ -95,6 +97,8 @@ describe("aggregateLandings", () => {
           queueing: { minutes: 0, share: null },
           underTurnCheck: { ran: 1, failed: 0, rate: 0 },
           speculative: { ran: 2, reused: 1, rate: 0.5 },
+          installs: { ran: 0, skipped: 0, skipRate: null },
+          testCache: { hits: 0, misses: 0, hitRate: null },
           remote: { ran: 0, refused: 0, share: null, byReason: {} },
           phases: {
             waitForTurn: { count: 3, p50Ms: 20000, p90Ms: 30000 },
@@ -295,6 +299,29 @@ describe("time lost and wait phases", () => {
       remoteProbe: { count: 1, p50Ms: 2000, p90Ms: 2000 },
       remoteLand: { count: 0, p50Ms: null, p90Ms: null },
       queueing: { minutes: 0.6, share: 0.2 },
+    });
+  });
+
+  it("reports the share of installs skipped as unchanged and of test groups the check cache replayed", () => {
+    const text = [
+      record({
+        status: "landed",
+        installs: { ran: 1, skipped: 1 },
+        testCache: { hits: 30, misses: 10 },
+      }),
+      record({
+        status: "check-failed",
+        installs: { ran: 0, skipped: 2 },
+        testCache: { hits: 10, misses: 0 },
+      }),
+      // Untrusted counts are dropped; a record without them counts nothing.
+      record({ status: "landed", installs: { ran: -1, skipped: "2" }, testCache: [1, 2] }),
+      record({ status: "landed" }),
+    ].join("\n");
+    const [day] = aggregateLandings([text]).days;
+    expect({ installs: day!.installs, testCache: day!.testCache }).toEqual({
+      installs: { ran: 1, skipped: 3, skipRate: 0.75 },
+      testCache: { hits: 40, misses: 10, hitRate: 0.8 },
     });
   });
 

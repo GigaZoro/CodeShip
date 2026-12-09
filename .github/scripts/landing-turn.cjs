@@ -2561,12 +2561,14 @@ async function sweepCheckouts(cwd, folder, now, warmLimit = resolveWarmLimit()) 
 /**
  * Acquires a checkout slot: `preWait` sweeps and waits FIFO for `0..warmLimit - 1` (no overflow); `underTurn` skips
  * sweeping and falls back to a unique transient `extra-<uuid>` slot so the turn holder never stalls behind pre-turn
- * landers and unlinked overflow locks never collide on inode reuse.
+ * landers and unlinked overflow locks never collide on inode reuse. `underTurn` tries warm slot `preferredIndex` first:
+ * the one the pre-wait check used holds that commit's install and caches.
  */
 async function acquireCheckoutSlot({
   cwd,
   role = "preWait",
   warmLimit,
+  preferredIndex,
   policy = readMachineCheckPolicy(),
   now = Date.now,
   waitSlot = defaultWaitSlot,
@@ -2586,6 +2588,10 @@ async function acquireCheckoutSlot({
   fs.mkdirSync(folder, { recursive: true });
 
   const tryLockWarm = () => {
+    if (Number.isInteger(preferredIndex) && preferredIndex >= 0 && preferredIndex < limit) {
+      const db = lockCheckout(folder, preferredIndex);
+      if (db) return { index: preferredIndex, db };
+    }
     for (let index = 0; index < limit; index += 1) {
       const db = lockCheckout(folder, index);
       if (db) return { index, db };
@@ -2854,6 +2860,7 @@ async function withPrivateCheckout(
     commit,
     role = "preWait",
     warmLimit,
+    preferredIndex,
     now = Date.now,
     waitSlot,
     localSlotPollMs,
@@ -2866,6 +2873,7 @@ async function withPrivateCheckout(
     cwd,
     role,
     warmLimit,
+    preferredIndex,
     now,
     waitSlot,
     localSlotPollMs,
@@ -3538,6 +3546,18 @@ async function runLanding(
     const recordSlotWait = (ms) => record.measure("checkSlotWait", ms);
     const recordFailedSteps = (failedSteps) => record.note({ failedSteps });
     const recordCheckFailure = (failure) => record.note({ failedGroupHash: null, ...failure });
+    const recordInstall = (outcome) => record.tally("installs", outcome);
+    const recordTestCache = ({ hits, misses }) => {
+      record.tally("testCache", "hits", hits);
+      record.tally("testCache", "misses", misses);
+    };
+    const checkRecorders = {
+      recordSlotWait,
+      recordFailedSteps,
+      recordCheckFailure,
+      recordInstall,
+      recordTestCache,
+    };
     try {
       if (preSlot.waited) {
         if (movedFrom(tip)) return { status: "head-moved" };
@@ -3613,9 +3633,7 @@ async function runLanding(
                 (directory, checkoutContext) =>
                   check(null, checked, undefined, directory, localSignal, {
                     ...checkoutContext,
-                    recordSlotWait,
-                    recordFailedSteps,
-                    recordCheckFailure,
+                    ...checkRecorders,
                   }),
                 { signal: localSignal },
               ),
@@ -3655,15 +3673,15 @@ async function runLanding(
       preSlot.release();
     }
     const checkHeadDrift = () => movedFrom(tip);
+    // The pre-wait check's checkout holds this commit's install and caches.
+    const preferredIndex = preSlot.index;
     const checkUnderTurn = (turn, base, budgetSeconds, signal) =>
       withPrivateCheckout(
-        { cwd, commit: tip, role: "underTurn", warmLimit, now, signal },
+        { cwd, commit: tip, role: "underTurn", warmLimit, preferredIndex, now, signal },
         (directory, checkoutContext) =>
           check(turn, base, budgetSeconds, directory, signal, {
             ...checkoutContext,
-            recordSlotWait,
-            recordFailedSteps,
-            recordCheckFailure,
+            ...checkRecorders,
           }),
       );
     let specTask = null;
@@ -3788,6 +3806,8 @@ async function runLanding(
                     ...checkoutContext,
                     rebuild: (rebuildSignal) => checkoutContext.rebuild(rebuildSignal, specTip),
                     recordSlotWait,
+                    recordInstall,
+                    recordTestCache,
                   };
                   return await checkOnce("speculative", task.specTree, candidate, () =>
                     check(null, candidate, undefined, directory, specSignal, specCheckoutContext),
@@ -4169,6 +4189,51 @@ const FINAL_REBASED_ENV = "T3_LANDING_REBASED";
 const INSTALL_COMMAND = "vp i --frozen-lockfile --prefer-offline";
 const LOCKFILE = "pnpm-lock.yaml";
 const REFRESH_INSTALL_TIMEOUT_MS = 20 * 60_000;
+// Inside node_modules: a reset keeps it with the install it describes, and a rebuild removes both.
+const INSTALL_STAMP = "node_modules/.t3-landing-install";
+const INSTALL_INPUT_NAMES = new Set([
+  "package.json",
+  LOCKFILE,
+  "pnpm-workspace.yaml",
+  ".npmrc",
+  ".pnpmfile.cjs",
+  ".node-version",
+]);
+
+// What an install reads from the commit: every manifest, the lockfile, workspace and settings, patches and tarballs.
+const isInstallInput = (file) =>
+  INSTALL_INPUT_NAMES.has(path.posix.basename(file)) ||
+  file.startsWith("patches/") ||
+  file.endsWith(".tgz");
+
+/**
+ * The hash of everything an install of the checkout's HEAD reads: its install inputs' blobs, the command and the
+ * runtime. An equal stamp in a kept checkout means its node_modules is already that install.
+ */
+async function installStampOf(directory, installCommand, { trackChild, signal } = {}) {
+  const listed = await gitAsync(directory, ["ls-tree", "-r", "-z", "HEAD"], {
+    trackChild,
+    signal,
+    trimOutput: false,
+  });
+  const inputs = listed.stdout
+    .split("\0")
+    .filter((entry) => isInstallInput(entry.slice(entry.indexOf("\t") + 1)));
+  // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone Node tooling has no Effect runtime.
+  const runtime = [process.version, process.platform, process.arch];
+  return createHash("sha256")
+    .update([installCommand, ...runtime, ...inputs].join("\n"))
+    .digest("hex");
+}
+
+function readInstallStamp(directory) {
+  try {
+    return fs.readFileSync(path.join(directory, INSTALL_STAMP), "utf8");
+  } catch {
+    // ENOENT or unreadable: no install to trust.
+    return null;
+  }
+}
 
 function lockfileBlob(cwd) {
   const { ok, stdout } = git(cwd, ["rev-parse", `HEAD:${LOCKFILE}`], { allowFailure: true });
@@ -4282,10 +4347,9 @@ function withoutManagedCheckEnv(source = process.env) {
 }
 
 /**
- * Installs and runs `vp run check:changed` against `base` in the private checkout `directory`, under the turn when
- * `turn` is one. If install fails in a reused warm checkout, rebuilds cleanly once and retries install so a poisoned
- * `node_modules` auto-recovers. A lost turn stops them and every process they started, since their pass could no
- * longer be pushed, and resolves to false once those are gone; a lander that dies ends them too.
+ * Installs and runs `vp run check:changed` against `base` in `directory`, under the turn when `turn` is one. A failed
+ * install in a reused checkout rebuilds it once. A reused checkout whose install stamp matches skips the install, and a
+ * check that then fails installs in full and checks again. A lost turn stops every process they started.
  */
 async function runCheck(
   directory,
@@ -4307,6 +4371,10 @@ async function runCheck(
     recordFailedSteps,
     // Why a failed run failed, as `checkFailureOf` (landing-record.cjs) reports it.
     recordCheckFailure,
+    // The test groups check:changed replayed from its cache and ran, when its metrics file counts them.
+    recordTestCache,
+    // "ran" or "skipped", once per install this run needed.
+    recordInstall,
     reused = false,
     rebuild,
     trackChild,
@@ -4349,9 +4417,10 @@ async function runCheck(
     let result;
     try {
       result = await runStep(step, { ...env, [CHECK_METRICS_FILE_ENV]: metricsFile });
-      return result.ok;
+      return result;
     } finally {
       let slotWaitMs;
+      let testCache;
       let failedSteps = [];
       try {
         const parsed = JSON.parse(fs.readFileSync(metricsFile, "utf8"));
@@ -4363,6 +4432,7 @@ async function runCheck(
           slotWaitMs = parsed.slotWaitMs;
         }
         failedSteps = parseFailedSteps(parsed?.failedSteps);
+        testCache = parseTestCache(parsed?.testCache);
       } catch {
         // Best-effort: ENOENT, unreadable, or malformed JSON never changes check outcome.
       }
@@ -4374,6 +4444,7 @@ async function runCheck(
       try {
         if (slotWaitMs !== undefined) recordSlotWait?.(slotWaitMs);
         if (failedSteps.length > 0) recordFailedSteps?.(failedSteps);
+        if (testCache) recordTestCache?.(testCache);
       } catch {
         // Best-effort: metrics callback errors must never mask the check result.
       }
@@ -4383,34 +4454,74 @@ async function runCheck(
   const measured =
     recordSlotWait !== undefined ||
     recordFailedSteps !== undefined ||
-    recordCheckFailure !== undefined;
-  if (command !== undefined) {
-    return measured ? await runMeasuredCheck(command) : (await runStep(command)).ok;
-  }
-  let installed = await runStep(installCommand);
-  if (
-    !installed.ok &&
-    !installed.stopped &&
-    !signal?.aborted &&
-    !isStopping?.() &&
-    reused &&
-    rebuild
-  ) {
-    process.stderr.write(
-      `landing: install failed in reused checkout ${directory}; rebuilding cleanly and retrying.\n`,
-    );
-    await rebuild(signal);
+    recordCheckFailure !== undefined ||
+    recordTestCache !== undefined;
+  const runChecked = (step) => (measured ? runMeasuredCheck(step) : runStep(step));
+  if (command !== undefined) return (await runChecked(command)).ok;
+  const noteInstall = (outcome) => {
+    try {
+      recordInstall?.(outcome);
+    } catch {
+      // Best-effort: metrics callback errors must never mask the check result.
+    }
+  };
+  let stamp = null;
+  try {
+    stamp = await installStampOf(directory, installCommand, { trackChild, signal });
+  } catch (error) {
     if (signal?.aborted || isStopping?.()) {
       reportFailure([], "stopped");
       return false;
     }
-    installed = await runStep(installCommand);
+    warnLanding("hash the install inputs, so this check installs in full", error);
   }
+  if (reused && stamp !== null && readInstallStamp(directory) === stamp) {
+    noteInstall("skipped");
+    const skipped = await runChecked(checkCommand);
+    if (skipped.ok || stoppedBy(skipped)) return skipped.ok;
+    process.stderr.write(
+      `landing: the check failed after an unchanged install was skipped in ${directory}; installing in full and checking again.\n`,
+    );
+  }
+  const installed = await install(stamp);
   if (!installed.ok || signal?.aborted || isStopping?.()) {
     reportFailure([], stoppedBy(installed) ? "stopped" : "install");
     return false;
   }
-  return measured ? await runMeasuredCheck(checkCommand) : (await runStep(checkCommand)).ok;
+  return (await runChecked(checkCommand)).ok;
+
+  async function install(expected) {
+    const stampFile = path.join(directory, INSTALL_STAMP);
+    // Removed first, so an install that stops or fails partway leaves nothing to trust.
+    fs.rmSync(stampFile, { force: true });
+    noteInstall("ran");
+    let result = await runStep(installCommand);
+    if (!result.ok && !result.stopped && !signal?.aborted && !isStopping?.() && reused && rebuild) {
+      process.stderr.write(
+        `landing: install failed in reused checkout ${directory}; rebuilding cleanly and retrying.\n`,
+      );
+      await rebuild(signal);
+      if (signal?.aborted || isStopping?.()) return { ok: false, stopped: true };
+      result = await runStep(installCommand);
+    }
+    if (result.ok && expected !== null) {
+      try {
+        fs.mkdirSync(path.dirname(stampFile), { recursive: true });
+        fs.writeFileSync(stampFile, expected);
+      } catch (error) {
+        warnLanding(`stamp the install in ${directory}`, error);
+      }
+    }
+    return result;
+  }
+}
+
+/** check:changed's count of test groups it replayed from its cache (`hits`) and ran (`misses`), when it has one. */
+function parseTestCache(value) {
+  const count = (n) => Number.isSafeInteger(n) && n >= 0;
+  return value !== null && typeof value === "object" && count(value.hits) && count(value.misses)
+    ? { hits: value.hits, misses: value.misses }
+    : undefined;
 }
 
 /**
@@ -6269,6 +6380,7 @@ module.exports = {
     deleteLease,
     release,
     runCheck,
+    INSTALL_STAMP,
     runFinalize,
     writeJsonAtomic,
     acquireWorktreeLock,
