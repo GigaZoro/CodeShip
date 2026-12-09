@@ -3182,6 +3182,12 @@ const catalog: MessageCatalog = {
   "API credit spent; waits for the next billing cycle or a successful credit check":
     "Кредити API вичерпано; очікування наступного платіжного циклу або успішної перевірки кредитів",
   "API credits": "Кредити API",
+  "API credits · {detail}": "Кредити API · {detail}",
+  "API credits · {grant} grant": "Кредити API · грант {grant}",
+  "API credits · {remaining} of {grant} left": "Кредити API · залишилося {remaining} з {grant}",
+  "API credits · Expired": "Кредити API · Спливли",
+  "API credits · Paused": "Кредити API · Призупинено",
+  "API credits · Spent": "Кредити API · Витрачено",
   "API estimate": "Оцінка за API",
   "API estimate excludes {percent} unpriced records.":
     "Оцінка за API не враховує записи без ціни ({percent}).",
@@ -3608,6 +3614,7 @@ const catalog: MessageCatalog = {
   automations: "автоматизації",
   Automations: "Автоматизації",
   Available: "Доступно",
+  "Available · {grant} grant": "Доступно · грант {grant}",
   "Available · Checking relay status...": "Доступно · Перевірка стану ретранслятора...",
   "Available · Relay online": "Доступно · Ретранслятор онлайн",
   "Available · Relay status unknown": "Доступно · Стан ретранслятора невідомий",
@@ -10892,6 +10899,7 @@ const catalog: MessageCatalog = {
     "Віртуальних пристроїв Android не знайдено. Створіть один у Device Manager в Android Studio, а потім оновіть.",
   "no answer in time": "немає відповіді вчасно",
   "No API credit left this cycle": "У цьому циклі API-кредитів не залишилося",
+  "No API credits available to use": "Наразі немає доступних API-кредитів",
   "No app on this device can show this format. Save or share it to open it elsewhere.":
     "Жоден застосунок на цьому пристрої не може показати цей формат. Збережіть його або поділіться, щоб відкрити деінде.",
   "No approval pending": "Немає схвалень в очікуванні",
@@ -19445,6 +19453,7 @@ const catalog: MessageCatalog = {
   "unassigned {person}": "скасовано призначення: {person}",
   "unassigned someone": "скасовано призначення виконавця",
   Unavailable: "Недоступно",
+  "Unavailable · {grant} grant": "Недоступно · грант {grant}",
   "Unavailable · tap play to retry": "Недоступно · торкніться відтворення, щоб повторити",
   "Unavailable checkout": "Недоступна робоча копія",
   "Unavailable context, {label}": "Недоступний контекст, {label}",

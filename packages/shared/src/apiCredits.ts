@@ -1,4 +1,5 @@
 import type { ApiCreditUsageRow } from "@t3tools/contracts/apiCreditUsage";
+import type { ServerProviderApiCredit } from "@t3tools/contracts/provider";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { t } from "./i18n.ts";
 import { formatUsd } from "./usageFormat.ts";
@@ -6,9 +7,16 @@ import { formatDuration } from "./usageLimits.ts";
 
 /**
  * `spent` and `expired` mirror `accountUsageTier`: routing stops on Anthropic's refusal, CodeShip's
- * grant stop or the cycle end. `unknown` is a balance not yet metered.
+ * grant stop or the cycle end. `unknown` is a balance not yet metered; `error` is a non-fatal
+ * configuration or secret-read problem on attached API credits while the plan itself keeps running.
  */
-export type ApiCreditAccountState = "available" | "unknown" | "spent" | "expired" | "disabled";
+export type ApiCreditAccountState =
+  | "available"
+  | "unknown"
+  | "spent"
+  | "expired"
+  | "disabled"
+  | "error";
 
 export interface ApiCreditAccountView {
   readonly instanceId: ProviderInstanceId;
@@ -58,17 +66,19 @@ export function summarizeApiCredits(
         const state: ApiCreditAccountState =
           credit.enabled === false
             ? "disabled"
-            : expiryMillis(credit.cycleEnd) <= now
-              ? "expired"
-              : credit.balanceState === "exhausted"
-                ? "spent"
-                : credit.estimatedRemainingUsd === null
-                  ? "unknown"
-                  : "available";
+            : credit.configurationError !== undefined
+              ? "error"
+              : expiryMillis(credit.cycleEnd) <= now
+                ? "expired"
+                : credit.balanceState === "exhausted"
+                  ? "spent"
+                  : credit.estimatedRemainingUsd === null
+                    ? "unknown"
+                    : "available";
         const remainingUsd =
           state === "spent" || state === "expired"
             ? 0
-            : credit.estimatedRemainingUsd === null
+            : state === "error" || credit.estimatedRemainingUsd === null
               ? null
               : Math.max(0, credit.estimatedRemainingUsd);
         return {
@@ -87,13 +97,14 @@ export function summarizeApiCredits(
                 : Math.max(1, Math.round(Math.min(100, (remainingUsd / credit.grantUsd) * 100))),
           expiresAt: credit.cycleEnd,
           note:
-            credit.configurationError ??
-            credit.reason ??
-            (state === "disabled"
-              ? t("Included API credits are turned off for this account.")
-              : state !== "unknown"
-                ? null
-                : t("Some usage could not be priced; remaining credit is unknown.")),
+            state === "disabled"
+              ? ((credit.configurationError === undefined ? credit.reason : undefined) ??
+                t("Included API credits are turned off for this account."))
+              : (credit.configurationError ??
+                credit.reason ??
+                (state !== "unknown"
+                  ? null
+                  : t("Some usage could not be priced; remaining credit is unknown."))),
         };
       }),
     )
@@ -125,7 +136,11 @@ export function summarizeApiCredits(
 }
 
 export function formatApiCreditTotal(summary: ApiCreditSummary): string {
-  if (summary.usableGrantUsd === 0) return t("No API credit left this cycle");
+  if (summary.usableGrantUsd === 0) {
+    return summary.accounts.some(({ state }) => state === "error" || state === "disabled")
+      ? t("No API credits available to use")
+      : t("No API credit left this cycle");
+  }
   const grant = formatUsd(summary.usableGrantUsd);
   if (summary.usableRemainingUsd === null)
     return t("{grant} in grants, remaining unknown", { grant });
@@ -139,7 +154,9 @@ export function formatApiCreditAmount(account: ApiCreditAccountView): string {
   const grant = formatUsd(account.grantUsd);
   switch (account.state) {
     case "disabled":
-      return t("Paused · {grant} grant", { grant });
+      return account.grantUsd > 0 ? t("Paused · {grant} grant", { grant }) : t("Paused");
+    case "error":
+      return account.grantUsd > 0 ? t("Unavailable · {grant} grant", { grant }) : t("Unavailable");
     case "spent":
       return t("Spent · {grant} grant", { grant });
     case "expired":
@@ -184,6 +201,119 @@ export function formatUnlinkedApiCreditPlans(summary: ApiCreditSummary): string 
       )
       .join(", "),
   });
+}
+
+export interface ProviderApiCreditSummary {
+  readonly state: ApiCreditAccountState;
+  readonly listLabel: string;
+  readonly headline: string;
+  readonly expiryLabel: string | null;
+  readonly detail: string | null;
+  readonly tone: "neutral" | "warning" | "error";
+}
+
+export function summarizeProviderApiCredit(
+  credit: ServerProviderApiCredit,
+  now: number,
+): ProviderApiCreditSummary {
+  const expired = expiryMillis(credit.cycleEnd) <= now;
+  const state: ApiCreditAccountState =
+    credit.enabled === false
+      ? "disabled"
+      : credit.configurationError !== undefined
+        ? "error"
+        : expired
+          ? "expired"
+          : credit.balanceState === "exhausted"
+            ? "spent"
+            : credit.estimatedRemainingUsd === null && credit.unpricedUsage
+              ? "unknown"
+              : "available";
+  const grant = formatUsd(credit.grantUsd);
+  const hasValidExpiry = Number.isFinite(Date.parse(credit.cycleEnd));
+  const expiryLabel =
+    !hasValidExpiry || (state === "error" && expired)
+      ? null
+      : formatApiCreditExpiry(credit.cycleEnd, now);
+  switch (state) {
+    case "disabled":
+      return {
+        state,
+        tone: "neutral",
+        listLabel: t("API credits · Paused"),
+        headline: credit.grantUsd > 0 ? t("Paused · {grant} grant", { grant }) : t("Paused"),
+        expiryLabel: expired ? null : expiryLabel,
+        detail:
+          (credit.configurationError === undefined ? credit.reason : undefined) ??
+          t("Included API credits are turned off for this account."),
+      };
+    case "error": {
+      const errorText = credit.configurationError ?? credit.reason ?? t("Unavailable");
+      return {
+        state,
+        tone: "warning",
+        listLabel: t("API credits · {detail}", { detail: errorText }),
+        headline:
+          credit.grantUsd > 0 ? t("Unavailable · {grant} grant", { grant }) : t("Unavailable"),
+        expiryLabel,
+        detail: errorText,
+      };
+    }
+    case "expired":
+      return {
+        state,
+        tone: "error",
+        listLabel: t("API credits · Expired"),
+        headline: t("Expired · {grant} grant", { grant }),
+        expiryLabel: null,
+        detail: credit.reason ?? null,
+      };
+    case "spent":
+      return {
+        state,
+        tone: "error",
+        listLabel: t("API credits · Spent"),
+        headline: t("Spent · {grant} grant", { grant }),
+        expiryLabel,
+        detail: credit.reason ?? null,
+      };
+    case "unknown":
+      return {
+        state,
+        tone: "neutral",
+        listLabel: t("API credits · {grant} grant", { grant }),
+        headline:
+          credit.spendUsd === null || credit.spendUsd === 0
+            ? t("{grant} grant · spend unknown", { grant })
+            : t("At least {spend} spent of {grant}", {
+                spend: formatUsd(credit.spendUsd),
+                grant,
+              }),
+        expiryLabel,
+        detail: credit.reason ?? t("Some usage could not be priced; remaining credit is unknown."),
+      };
+    case "available": {
+      if (credit.estimatedRemainingUsd === null) {
+        return {
+          state,
+          tone: "neutral",
+          listLabel: t("API credits · {grant} grant", { grant }),
+          headline: t("Available · {grant} grant", { grant }),
+          expiryLabel,
+          detail: credit.reason ?? null,
+        };
+      }
+      const remaining = formatUsd(Math.max(0, credit.estimatedRemainingUsd));
+      return {
+        state,
+        tone: "neutral",
+        listLabel: t("API credits · {remaining} of {grant} left", { remaining, grant }),
+        headline: t("{remaining} of {grant} left", { remaining, grant }),
+        expiryLabel,
+        detail: credit.reason ?? null,
+      };
+    }
+  }
 }
 
 export function apiCreditClaimSteps(summary: ApiCreditSummary): ReadonlyArray<string> {

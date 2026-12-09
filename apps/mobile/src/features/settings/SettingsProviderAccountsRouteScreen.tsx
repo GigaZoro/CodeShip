@@ -3,6 +3,10 @@ import { getFormattingLocale, t } from "../../lib/i18n";
 import { providerLoginExpiryText } from "@t3tools/client-runtime/providerLoginExpiryText";
 import { providerAuthMethodText } from "@t3tools/client-runtime/providerAuthMethodText";
 import { creditGrantLeftText } from "@t3tools/client-runtime/usage-holds";
+import {
+  summarizeProviderApiCredit,
+  type ProviderApiCreditSummary,
+} from "@t3tools/shared/apiCredits";
 import { providerLoginExpiry } from "@t3tools/shared/providerLoginExpiry";
 import * as Dialog from "../../components/ui/Dialog";
 import {
@@ -286,7 +290,9 @@ export function ProviderAccount({
     state?.phase === "starting" || state?.phase === "waiting" || state?.phase === "verifying";
   // Another provider may already own this account; it then needs its own sign-in.
   const unavailableReason =
-    provider.availability === "unavailable" ? provider.unavailableReason : undefined;
+    provider.availability === "unavailable"
+      ? (provider.unavailableReason ?? t("Unavailable"))
+      : undefined;
   const signedIn =
     unavailableReason === undefined &&
     (provider.auth.status === "authenticated" ||
@@ -355,6 +361,13 @@ export function ProviderAccount({
       ? providerLoginExpiryText(loginExpiry, formatLoginDate)
       : null;
   const email = signedIn && !active && provider.enabled ? provider.auth.email?.trim() : undefined;
+  const apiCreditSummary =
+    provider.enabled &&
+    unavailableReason === undefined &&
+    provider.billingKind !== "payPerUse" &&
+    provider.payPerUse
+      ? summarizeProviderApiCredit(provider.payPerUse, nowMs)
+      : null;
   const methods =
     state?.methods?.map((method) => providerAuthMethodText(provider.driver, method)) ?? [];
   // The status line says why a provider that is missing or turned off can't sign in.
@@ -372,21 +385,25 @@ export function ProviderAccount({
   const usesCredentials =
     provider.driver === "antigravity" &&
     (provider.auth.type === "gemini-api-key" || provider.auth.type === "agent-platform");
+  // Unavailable snapshots set `enabled: false` and `installed: false`, so check them first.
   const status =
     active || state?.phase === "failed" || state?.phase === "cancelled"
       ? state.message
-      : !provider.enabled
-        ? t("Turned off")
-        : signedIn
-          ? (loginText?.text ?? t("Signed in"))
-          : isDiscovering
-            ? t("Discovering sign-in methods…")
-            : needsExternalSetup
-              ? t("No in-app sign-in advertised. Follow the provider's docs to finish setup.")
-              : !provider.installed
-                ? t("Not installed")
-                : (unavailableReason ??
-                  (usesCredentials ? t("Connect to load models") : t("Not signed in")));
+      : unavailableReason !== undefined
+        ? unavailableReason
+        : !provider.enabled
+          ? t("Turned off")
+          : signedIn
+            ? (loginText?.text ?? t("Signed in"))
+            : isDiscovering
+              ? t("Discovering sign-in methods…")
+              : needsExternalSetup
+                ? t("No in-app sign-in advertised. Follow the provider's docs to finish setup.")
+                : !provider.installed
+                  ? t("Not installed")
+                  : usesCredentials
+                    ? t("Connect to load models")
+                    : t("Not signed in");
   // A provider with several sign-in methods picks one from a menu on the same control.
   const methodActions: MenuAction[] = methods.map((method) => ({
     id: `method:${method.id}`,
@@ -557,6 +574,7 @@ export function ProviderAccount({
                   .join(" · ")
           }
           email={email}
+          apiCreditSummary={apiCreditSummary}
         />
         {trailing}
       </View>
@@ -695,10 +713,12 @@ function ProviderAccountSummary({
   name,
   status,
   email,
+  apiCreditSummary,
 }: {
   readonly name: string;
   readonly status: string | null | undefined;
   readonly email: string | undefined;
+  readonly apiCreditSummary?: ProviderApiCreditSummary | null | undefined;
 }) {
   const [revealed, setRevealed] = useState(false);
   const content = (
@@ -709,13 +729,28 @@ function ProviderAccountSummary({
       <Text accessibilityLiveRegion="polite" textRole="footnote" className="text-foreground-muted">
         {email ? `${status} · ${revealed ? email : "••••••@••••••"}` : status}
       </Text>
+      {apiCreditSummary ? (
+        <Text
+          textRole="footnote"
+          className={
+            apiCreditSummary.tone === "warning"
+              ? "text-warning-foreground"
+              : apiCreditSummary.tone === "error"
+                ? "text-danger-foreground"
+                : "text-foreground-muted"
+          }
+          numberOfLines={2}
+        >
+          {apiCreditSummary.listLabel}
+        </Text>
+      ) : null}
     </>
   );
   if (!email) {
     return (
       <View
         accessible
-        accessibilityLabel={[name, status].filter(Boolean).join(", ")}
+        accessibilityLabel={[name, status, apiCreditSummary?.listLabel].filter(Boolean).join(", ")}
         className="min-w-0 shrink grow gap-0.5"
       >
         {content}
@@ -725,7 +760,9 @@ function ProviderAccountSummary({
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={[name, status, revealed ? email : null].filter(Boolean).join(", ")}
+      accessibilityLabel={[name, status, revealed ? email : null, apiCreditSummary?.listLabel]
+        .filter(Boolean)
+        .join(", ")}
       accessibilityHint={revealed ? t("Hides the account email") : t("Reveals the account email")}
       onPress={() => setRevealed((value) => !value)}
       className="min-w-0 shrink grow gap-0.5"

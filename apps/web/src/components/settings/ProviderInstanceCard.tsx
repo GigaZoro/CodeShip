@@ -33,6 +33,7 @@ import {
   type ServerProviderModel,
 } from "@t3tools/contracts";
 
+import { summarizeProviderApiCredit } from "@t3tools/shared/apiCredits";
 import {
   type CustomModelDefinition,
   readCustomModelEntries,
@@ -41,6 +42,7 @@ import {
 import { t, tx } from "../../i18n";
 import { cn } from "../../lib/utils";
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
+import { useNowMinute } from "../../hooks/useNowMinute";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { normalizeProviderAccentColor } from "../../providerInstances";
 import { Badge } from "../ui/badge";
@@ -960,6 +962,14 @@ export function ProviderInstanceCard({
       ? serverEnvironment.creditGrants({ environmentId, input: {} })
       : null,
   );
+  const nowMinute = useNowMinute();
+  const apiCreditSummary =
+    enabled &&
+    liveProvider?.availability !== "unavailable" &&
+    liveProvider?.billingKind !== "payPerUse" &&
+    liveProvider?.payPerUse
+      ? summarizeProviderApiCredit(liveProvider.payPerUse, Date.parse(`${nowMinute}:00.000Z`))
+      : null;
   const creditReport = creditGrants.data?.grants.find((grant) => grant.instanceId === instanceId);
   // A count made against another cap than the one shown waits for the next read.
   const creditLeft =
@@ -1248,19 +1258,35 @@ export function ProviderInstanceCard({
                   ) : (
                     <>
                       {summary.headline}
-                      {enabled &&
-                      liveProvider?.billingKind !== "payPerUse" &&
-                      liveProvider?.payPerUse &&
-                      liveProvider.payPerUse.enabled !== false &&
-                      liveProvider.payPerUse.configurationError === undefined
-                        ? ` · ${t("API credits")}`
-                        : null}
                       {needsAttention && inlineStatusDetail ? ` · ${inlineStatusDetail}` : null}
                     </>
                   )}
                 </span>
               </ProviderStatusDiagnostic>
             </span>
+            {!updateProgress && apiCreditSummary ? (
+              <span className="mt-0.5 flex items-start gap-1.5 text-xs leading-normal text-muted-foreground/80">
+                {apiCreditSummary.tone !== "neutral" ? (
+                  <span className="flex h-[1.45em] shrink-0 items-center">
+                    <span
+                      className={cn(
+                        "size-1.5 shrink-0 rounded-full",
+                        PROVIDER_STATUS_STYLES[apiCreditSummary.tone].dot,
+                      )}
+                      aria-hidden
+                    />
+                  </span>
+                ) : null}
+                <ProviderStatusDiagnostic detail={apiCreditSummary.detail}>
+                  <span
+                    tabIndex={apiCreditSummary.detail ? 0 : undefined}
+                    className="pointer-events-auto line-clamp-2 [overflow-wrap:anywhere]"
+                  >
+                    {apiCreditSummary.listLabel}
+                  </span>
+                </ProviderStatusDiagnostic>
+              </span>
+            ) : null}
           </span>
         </div>
         <span className="pointer-events-none relative flex h-5 shrink-0 items-center gap-1 *:pointer-events-auto">
@@ -1340,11 +1366,6 @@ export function ProviderInstanceCard({
           {restartNotice}
         </p>
       ) : null}
-      {enabled && liveProvider?.payPerUse?.configurationError ? (
-        <p role="alert" className="text-xs leading-snug text-warning [overflow-wrap:anywhere]">
-          {liveProvider.payPerUse.configurationError}
-        </p>
-      ) : null}
       {urlAuthAction && onAcceptUrlAuth ? (
         <div className="grid max-w-xl gap-1.5 pt-1 text-xs">
           <p>{urlAuthAction.message}</p>
@@ -1399,6 +1420,45 @@ export function ProviderInstanceCard({
     <>
       <SettingsSection title={displayName} icon={titleIconNode} headerAction={editorHeaderAction}>
         <SettingsRow title={t("Status")} status={statusContent} />
+        {apiCreditSummary ? (
+          <SettingsRow
+            title={t("API credits")}
+            status={
+              <div className="grid gap-0.5">
+                <div className="flex min-w-0 flex-wrap items-baseline gap-x-1.5">
+                  {apiCreditSummary.tone !== "neutral" ? (
+                    <span
+                      className={cn(
+                        "size-1.5 shrink-0 self-center rounded-full",
+                        PROVIDER_STATUS_STYLES[apiCreditSummary.tone].dot,
+                      )}
+                      aria-hidden
+                    />
+                  ) : null}
+                  <span>{apiCreditSummary.headline}</span>
+                  {apiCreditSummary.expiryLabel ? (
+                    <span className="text-muted-foreground">· {apiCreditSummary.expiryLabel}</span>
+                  ) : null}
+                </div>
+                {apiCreditSummary.detail ? (
+                  <p
+                    role={apiCreditSummary.tone !== "neutral" ? "alert" : undefined}
+                    className={cn(
+                      "text-xs leading-snug [overflow-wrap:anywhere]",
+                      apiCreditSummary.tone === "warning"
+                        ? "text-warning"
+                        : apiCreditSummary.tone === "error"
+                          ? "text-destructive"
+                          : "text-muted-foreground",
+                    )}
+                  >
+                    {apiCreditSummary.detail}
+                  </p>
+                ) : null}
+              </div>
+            }
+          />
+        ) : null}
         <SettingsRow
           title={t("Display name")}
           control={

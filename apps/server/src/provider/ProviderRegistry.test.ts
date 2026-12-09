@@ -93,6 +93,7 @@ import type {
   ProviderWorkspaceSnapshot,
 } from "@t3tools/provider-core/server/driver";
 import * as ProviderInstanceRegistry from "./ProviderInstanceRegistry.ts";
+import { buildUnavailableProviderSnapshot } from "./unavailableProviderSnapshot.ts";
 import * as ProviderInstanceRegistryMutator from "./ProviderInstanceRegistryMutator.ts";
 import * as ProviderRegistry from "./ProviderRegistry.ts";
 import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
@@ -1608,6 +1609,301 @@ it.layer(
           ),
         );
       }).pipe(Effect.scoped, Effect.provide(SqlitePersistence.layerMemory)),
+    );
+
+    it.effect(
+      "surfaces locked optional apiKey on live Claude plan without attaching payPerUse to unavailable snapshots",
+      () =>
+        Effect.gen(function* () {
+          const driver = ProviderDriverKind.make("claudeAgent");
+          const livePlanId = ProviderInstanceId.make("claudeAgent");
+          const unavailableId = ProviderInstanceId.make("claudeAgent_unavailable");
+          const liveSnapshot = {
+            instanceId: livePlanId,
+            driver,
+            enabled: true,
+            installed: true,
+            version: "2.1.340",
+            status: "ready" as const,
+            auth: { status: "authenticated" as const, label: "Claude Ultra Subscription" },
+            checkedAt: "2026-12-09T11:00:00.000Z",
+            models: [],
+            slashCommands: [],
+            skills: [],
+          };
+          const unavailableSnapshot = yield* buildUnavailableProviderSnapshot({
+            driverKind: driver,
+            instanceId: unavailableId,
+            displayName: "Blocked",
+            reason: "Blocked by policy.",
+            checkedAt: "2026-12-09T11:00:00.000Z",
+          });
+          assert.equal(unavailableSnapshot.status, "error");
+          assert.equal(unavailableSnapshot.availability, "unavailable");
+          assert.equal(unavailableSnapshot.enabled, false);
+
+          const liveInstance = {
+            instanceId: livePlanId,
+            driverKind: driver,
+            enabled: true,
+            optionalSecretIssues: {
+              apiKey: { status: "unreadable" as const, providerLabel: "1Password" },
+            },
+            snapshot: {
+              getSnapshot: Effect.succeed(liveSnapshot),
+              refresh: Effect.succeed(liveSnapshot),
+              streamChanges: Stream.empty,
+            },
+          } as unknown as ProviderInstance;
+          const settings = yield* ServerSettingsModule.ServerSettingsService.pipe(
+            Effect.provide(
+              ServerSettingsModule.layerTest({
+                providerInstances: {
+                  [livePlanId]: {
+                    driver,
+                    enabled: true,
+                    config: {
+                      ...defaultClaudeSettings,
+                      apiKey: { provider: "1password", reference: "op://Vault/Claude/key" },
+                      apiCreditGrantUsd: 200,
+                      apiCreditCycleEnd: "2026-12-26T00:00:00Z",
+                    },
+                  },
+                  [unavailableId]: {
+                    driver,
+                    enabled: true,
+                    config: {
+                      ...defaultClaudeSettings,
+                      apiKey: { provider: "1password", reference: "op://Vault/Blocked/key" },
+                      apiCreditGrantUsd: 200,
+                      apiCreditCycleEnd: "2026-12-26T00:00:00Z",
+                    },
+                  },
+                },
+              }),
+            ),
+          );
+          yield* TestClock.setTime(Date.parse("2026-12-09T11:00:00.000Z"));
+          const balance = yield* ApiCreditBalance.make.pipe(Effect.provide(layerNoSpend()));
+          yield* balance.configure(livePlanId, {
+            linkedPlanInstanceId: livePlanId,
+            grantUsd: 200,
+            cycleEnd: "2026-12-26T00:00:00Z",
+          });
+          yield* balance.recordCheckSpend(livePlanId, 12.5);
+          yield* Effect.gen(function* () {
+            const registry = yield* ProviderRegistry.ProviderRegistry;
+            const providers = yield* registry.getProviders;
+            const livePlan = providers.find((p) => p.instanceId === livePlanId);
+            assert.equal(livePlan?.status, "ready");
+            assert.equal(livePlan?.auth.status, "authenticated");
+            assert.equal(
+              livePlan?.payPerUse?.configurationError,
+              "Unlock 1Password, then refresh to read the API credits key.",
+            );
+            assert.equal(livePlan?.payPerUse?.balanceState, "exhausted");
+            assert.equal(livePlan?.payPerUse?.grantUsd, 200);
+            assert.equal(livePlan?.payPerUse?.cycleEnd, "2026-12-26T00:00:00.000Z");
+            assert.equal(livePlan?.payPerUse?.spendUsd, 12.5);
+
+            // A rolled-forward past anchor matches the active persisted cycle instead of emitting a past date.
+            yield* settings.updateSettings({
+              providerInstances: {
+                [livePlanId]: {
+                  driver,
+                  enabled: true,
+                  config: {
+                    ...defaultClaudeSettings,
+                    apiKey: { provider: "1password", reference: "op://Vault/Claude/key" },
+                    apiCreditGrantUsd: 200,
+                    apiCreditCycleEnd: "2026-11-26T00:00:00.000Z",
+                  },
+                },
+              },
+            });
+            const rolled = (yield* registry.getProviders).find((p) => p.instanceId === livePlanId);
+            assert.equal(rolled?.payPerUse?.cycleEnd, "2026-12-26T00:00:00.000Z");
+            assert.equal(rolled?.payPerUse?.spendUsd, 12.5);
+
+            // Changing the configured grant rejects stale persisted spend while still normalizing the cycle.
+            yield* settings.updateSettings({
+              providerInstances: {
+                [livePlanId]: {
+                  driver,
+                  enabled: true,
+                  config: {
+                    ...defaultClaudeSettings,
+                    apiKey: { provider: "1password", reference: "op://Vault/Claude/key" },
+                    apiCreditGrantUsd: 300,
+                    apiCreditCycleEnd: "2026-12-26T00:00:00Z",
+                  },
+                },
+              },
+            });
+            const changedGrant = (yield* registry.getProviders).find(
+              (p) => p.instanceId === livePlanId,
+            );
+            assert.equal(changedGrant?.payPerUse?.grantUsd, 300);
+            assert.equal(changedGrant?.payPerUse?.cycleEnd, "2026-12-26T00:00:00.000Z");
+            assert.equal(changedGrant?.payPerUse?.spendUsd, null);
+
+            // Unavailable snapshots never receive a fabricated healthy payPerUse.
+            const blocked = providers.find((p) => p.instanceId === unavailableId);
+            assert.equal(blocked?.availability, "unavailable");
+            assert.equal(blocked?.payPerUse, undefined);
+
+            // Turning included API credits off clears locked-secret and incomplete-config errors.
+            yield* settings.updateSettings({
+              providerInstances: {
+                [livePlanId]: {
+                  driver,
+                  enabled: true,
+                  config: {
+                    ...defaultClaudeSettings,
+                    apiCreditsEnabled: false,
+                    apiKey: "",
+                    apiCreditGrantUsd: 200,
+                    apiCreditCycleEnd: "2026-12-26T00:00:00Z",
+                  },
+                },
+              },
+            });
+            const paused = (yield* registry.getProviders).find((p) => p.instanceId === livePlanId);
+            assert.equal(paused?.payPerUse?.enabled, false);
+            assert.equal(paused?.payPerUse?.configurationError, undefined);
+            assert.equal(paused?.payPerUse?.reason, undefined);
+          }).pipe(
+            Effect.provide(
+              ProviderRegistry.layer.pipe(
+                Layer.provide(layerUnusedMutator),
+                Layer.provide(Layer.succeed(ApiCreditBalance.ApiCreditBalance, balance)),
+                Layer.provide(Layer.succeed(ServerSettingsModule.ServerSettingsService, settings)),
+                Layer.provide(
+                  Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, {
+                    getInstance: (id) =>
+                      Effect.succeed(id === livePlanId ? liveInstance : undefined),
+                    listInstances: Effect.succeed([liveInstance]),
+                    listUnavailable: Effect.succeed([unavailableSnapshot]),
+                    streamChanges: Stream.empty,
+                    subscribeChanges: Effect.flatMap(PubSub.unbounded<void>(), PubSub.subscribe),
+                  }),
+                ),
+                Layer.provide(ModelManifest.layerTest),
+                Layer.provide(
+                  ServerConfig.layerTest(process.cwd(), { prefix: "api-registry-locked-secret-" }),
+                ),
+              ),
+            ),
+          );
+        }).pipe(Effect.scoped, Effect.provide(SqlitePersistence.layerMemory)),
+    );
+
+    it.effect(
+      "publishes streamChanges when a live Claude instance transitions optionalSecretIssues in place",
+      () =>
+        Effect.gen(function* () {
+          const driver = ProviderDriverKind.make("claudeAgent");
+          const livePlanId = ProviderInstanceId.make("claudeAgent");
+          const liveSnapshot = {
+            instanceId: livePlanId,
+            driver,
+            enabled: true,
+            installed: true,
+            version: "2.1.340",
+            status: "ready" as const,
+            auth: { status: "authenticated" as const, label: "Claude Ultra Subscription" },
+            checkedAt: "2026-12-09T11:00:00.000Z",
+            models: [],
+            slashCommands: [],
+            skills: [],
+          };
+          let currentIssues: ProviderInstance["optionalSecretIssues"] = {
+            apiKey: { status: "reading", providerLabel: "1Password" },
+          };
+          const liveInstance = {
+            instanceId: livePlanId,
+            driverKind: driver,
+            enabled: true,
+            get optionalSecretIssues() {
+              return currentIssues;
+            },
+            snapshot: {
+              getSnapshot: Effect.succeed(liveSnapshot),
+              refresh: Effect.succeed(liveSnapshot),
+              streamChanges: Stream.empty,
+            },
+          } as unknown as ProviderInstance;
+          const instanceChanges = yield* PubSub.unbounded<void>();
+          const settings = yield* ServerSettingsModule.ServerSettingsService.pipe(
+            Effect.provide(
+              ServerSettingsModule.layerTest({
+                providerInstances: {
+                  [livePlanId]: {
+                    driver,
+                    enabled: true,
+                    config: {
+                      ...defaultClaudeSettings,
+                      apiKey: { provider: "1password", reference: "op://Vault/Claude/key" },
+                      apiCreditGrantUsd: 200,
+                      apiCreditCycleEnd: "2026-12-26T00:00:00Z",
+                    },
+                  },
+                },
+              }),
+            ),
+          );
+          const balance = yield* ApiCreditBalance.make.pipe(Effect.provide(layerNoSpend()));
+          yield* Effect.gen(function* () {
+            const registry = yield* ProviderRegistry.ProviderRegistry;
+            const before = (yield* registry.getProviders).find((p) => p.instanceId === livePlanId);
+            assert.equal(
+              before?.payPerUse?.configurationError,
+              "Reading API credits key from 1Password…",
+            );
+            const nextPublished = yield* registry.streamChanges.pipe(
+              Stream.runHead,
+              Effect.forkChild,
+            );
+            yield* Effect.yieldNow;
+            currentIssues = {
+              apiKey: { status: "unreadable", providerLabel: "1Password" },
+            };
+            yield* PubSub.publish(instanceChanges, undefined);
+            const emitted = yield* Fiber.join(nextPublished);
+            if (!Option.isSome(emitted)) {
+              assert.fail("Expected ProviderRegistry.streamChanges to publish updated providers");
+            }
+            const updated = emitted.value.find((p) => p.instanceId === livePlanId);
+            assert.equal(
+              updated?.payPerUse?.configurationError,
+              "Unlock 1Password, then refresh to read the API credits key.",
+            );
+          }).pipe(
+            Effect.provide(
+              ProviderRegistry.layer.pipe(
+                Layer.provide(layerUnusedMutator),
+                Layer.provide(Layer.succeed(ApiCreditBalance.ApiCreditBalance, balance)),
+                Layer.provide(Layer.succeed(ServerSettingsModule.ServerSettingsService, settings)),
+                Layer.provide(
+                  Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, {
+                    getInstance: (id) =>
+                      Effect.succeed(id === livePlanId ? liveInstance : undefined),
+                    listInstances: Effect.succeed([liveInstance]),
+                    listUnavailable: Effect.succeed([]),
+                    streamChanges: Stream.fromPubSub(instanceChanges),
+                    subscribeChanges: PubSub.subscribe(instanceChanges),
+                  }),
+                ),
+                Layer.provide(ModelManifest.layerTest),
+                Layer.provide(
+                  ServerConfig.layerTest(process.cwd(), {
+                    prefix: "api-registry-stream-issues-",
+                  }),
+                ),
+              ),
+            ),
+          );
+        }).pipe(Effect.scoped, Effect.provide(SqlitePersistence.layerMemory)),
     );
 
     it("stores workspace skills, commands and options without changing machine metadata", () => {

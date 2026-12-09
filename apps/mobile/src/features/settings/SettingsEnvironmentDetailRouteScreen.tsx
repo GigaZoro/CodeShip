@@ -349,7 +349,9 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
                     }}
                   />
                   {config.providers
-                    .filter((provider) => provider.enabled)
+                    .filter(
+                      (provider) => provider.enabled || provider.availability === "unavailable",
+                    )
                     .map((provider) => (
                       <View key={provider.instanceId}>
                         <View className="gap-1 p-4">
@@ -364,9 +366,11 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
                             </Text>
                           </View>
                           <Text className="text-sm text-foreground-muted">
-                            {provider.installed
-                              ? (provider.version ?? t("Version unknown"))
-                              : t("Not installed")}
+                            {provider.availability === "unavailable"
+                              ? t("Unavailable")
+                              : provider.installed
+                                ? (provider.version ?? t("Version unknown"))
+                                : t("Not installed")}
                             {provider.versionAdvisory?.latestVersion
                               ? ` · ${t("Latest {version}", { version: provider.versionAdvisory.latestVersion })}`
                               : ""}

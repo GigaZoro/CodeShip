@@ -151,6 +151,7 @@ export function providerStatusNotice({
           environmentId={environmentId}
           instanceId={status.instanceId}
           providerName={providerName}
+          reloadSecrets={status.availability === "unavailable"}
         />
       </>
     ),
@@ -163,10 +164,12 @@ function ProviderStatusRefreshButton({
   environmentId,
   instanceId,
   providerName,
+  reloadSecrets,
 }: {
   environmentId: EnvironmentId;
   instanceId: ProviderInstanceId;
   providerName: string;
+  reloadSecrets: boolean;
 }) {
   const canRefresh = useAtomValue(serverEnvironment.refreshProviders.permissionAtom(environmentId));
   const refreshProviders = useAtomCommand(serverEnvironment.refreshProviders, {
@@ -179,7 +182,10 @@ function ProviderStatusRefreshButton({
     if (!canRefresh || refreshingRef.current) return;
     refreshingRef.current = true;
     setIsRefreshing(true);
-    await refreshProviders({ environmentId, input: { instanceId, refreshModels: true } });
+    await refreshProviders({
+      environmentId,
+      input: { instanceId, refreshModels: true, ...(reloadSecrets ? { reloadSecrets: true } : {}) },
+    });
     refreshingRef.current = false;
     setIsRefreshing(false);
   };

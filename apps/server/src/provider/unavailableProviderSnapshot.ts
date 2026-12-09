@@ -40,6 +40,9 @@ export const buildUnavailableProviderSnapshot = Effect.fn(
 
   return {
     ...base,
+    // `buildServerProvider` overwrites `status` to `"disabled"` whenever `enabled` is false;
+    // unavailable instances failed setup/policy/secret resolution rather than being switched off.
+    status: "error",
     instanceId: input.instanceId,
     ...(input.accentColor ? { accentColor: input.accentColor } : {}),
     driver:

@@ -75,6 +75,14 @@ export function deriveProviderStatus(provider: ServerProvider | undefined): Prov
       detail: t("Waiting for the server to report installation and authentication details."),
     };
   }
+  // Unavailable snapshots set `enabled: false` by contract, so check availability before disabled.
+  if (provider.availability === "unavailable") {
+    return {
+      key: "error",
+      headline: t("Unavailable"),
+      detail: provider.unavailableReason ?? provider.message ?? null,
+    };
+  }
   if (!provider.enabled || provider.status === "disabled") {
     return {
       key: "disabled",
@@ -82,13 +90,6 @@ export function deriveProviderStatus(provider: ServerProvider | undefined): Prov
       detail:
         provider.message ??
         t("This provider is installed but disabled for new sessions in T3.CodeShip."),
-    };
-  }
-  if (provider.availability === "unavailable") {
-    return {
-      key: "error",
-      headline: t("Unavailable"),
-      detail: provider.unavailableReason ?? null,
     };
   }
   const problem = provider.status === "error" ? "error" : "warning";

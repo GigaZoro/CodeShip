@@ -12,8 +12,10 @@ import {
 } from "@t3tools/shared/apiCredits";
 import { usageLimitTone } from "@t3tools/shared/usageLimits";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
+import { useRef, useState } from "react";
 import { useUsageDocumentVisible, useUsageNow } from "../../hooks/useUsageNow";
 import { serverEnvironment } from "../../state/server";
+import { useAtomCommand } from "../../state/use-atom-command";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { SectionHeader } from "../SectionHeader";
 import { Badge } from "../ui/badge";
@@ -31,15 +33,43 @@ export function ApiCredits({
 }) {
   const query = serverEnvironment.apiCreditUsage({ environmentId, input: {} });
   const result = useAtomValue(query);
+  const canRefreshProviders = useAtomValue(
+    serverEnvironment.refreshProviders.permissionAtom(environmentId),
+  );
+  const refreshProviders = useAtomCommand(serverEnvironment.refreshProviders, {
+    label: "Refresh API credits",
+  });
+  const [reloadingSecrets, setReloadingSecrets] = useState(false);
+  const reloadingRef = useRef(false);
   const now = useUsageNow(useUsageDocumentVisible());
+  const rows = AsyncResult.getOrElse(result, () => null);
+  const hasSecretOrConfigError =
+    rows !== null &&
+    rows.some((row) =>
+      row.apiAccounts.some(
+        (account) =>
+          account.credit.enabled !== false && account.credit.configurationError !== undefined,
+      ),
+    );
+  const onRefresh = async () => {
+    if (reloadingRef.current) return;
+    if (hasSecretOrConfigError && canRefreshProviders) {
+      reloadingRef.current = true;
+      setReloadingSecrets(true);
+      await refreshProviders({ environmentId, input: { reloadSecrets: true } });
+      reloadingRef.current = false;
+      setReloadingSecrets(false);
+    }
+    appAtomRegistry.refresh(query);
+  };
   return (
     <ApiCreditRows
       label={label}
-      rows={AsyncResult.getOrElse(result, () => null)}
-      loading={result.waiting}
+      rows={rows}
+      loading={result.waiting || reloadingSecrets}
       error={result._tag === "Failure"}
       now={now}
-      onRefresh={() => appAtomRegistry.refresh(query)}
+      onRefresh={() => void onRefresh()}
     />
   );
 }
@@ -182,30 +212,35 @@ function ApiCreditAccountRow({
         <p className="tabular-nums">
           {account.state === "spent" || account.state === "expired" ? (
             <Badge variant="error">{amount}</Badge>
+          ) : account.state === "error" ? (
+            <Badge variant="warning">{amount}</Badge>
           ) : account.state === "disabled" ? (
             <Badge variant="outline">{amount}</Badge>
           ) : (
             amount
           )}
         </p>
-        <p className="text-xs text-muted-foreground tabular-nums">
-          <Tooltip>
-            <TooltipTrigger
-              render={
-                <time
-                  dateTime={account.expiresAt}
-                  tabIndex={0}
-                  className="rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
-                />
-              }
-            >
-              {formatApiCreditExpiry(account.expiresAt, now)}
-            </TooltipTrigger>
-            <TooltipPopup side="top">
-              {new Date(account.expiresAt).toLocaleString(getFormattingLocale())}
-            </TooltipPopup>
-          </Tooltip>
-        </p>
+        {(account.state !== "error" && account.state !== "disabled") ||
+        Date.parse(account.expiresAt) > now ? (
+          <p className="text-xs text-muted-foreground tabular-nums">
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <time
+                    dateTime={account.expiresAt}
+                    tabIndex={0}
+                    className="rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
+                  />
+                }
+              >
+                {formatApiCreditExpiry(account.expiresAt, now)}
+              </TooltipTrigger>
+              <TooltipPopup side="top">
+                {new Date(account.expiresAt).toLocaleString(getFormattingLocale())}
+              </TooltipPopup>
+            </Tooltip>
+          </p>
+        ) : null}
       </div>
       {account.note ? (
         <p className="text-xs text-muted-foreground sm:col-span-3">{account.note}</p>

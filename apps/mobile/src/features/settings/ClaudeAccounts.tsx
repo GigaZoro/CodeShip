@@ -9,6 +9,7 @@ import {
   type ProviderInstanceMutation,
   type ServerProvider,
 } from "@t3tools/contracts";
+import { summarizeProviderApiCredit } from "@t3tools/shared/apiCredits";
 import { useRef, useState } from "react";
 import { TextInput, View } from "react-native";
 
@@ -17,6 +18,7 @@ import { AppText as Text } from "../../components/ui/AppText";
 import { ControlPill } from "../../components/ui/ControlPill";
 import { ListActionRow } from "../../components/ui/ListActionRow";
 import { Menu } from "../../components/ui/Menu";
+import { useNowMinuteMs } from "../../lib/clock";
 import { t } from "../../lib/i18n";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -67,19 +69,34 @@ export function ClaudeAccount({
   readonly provider: ServerProvider;
 }) {
   const [editing, setEditing] = useState(false);
+  const nowMs = useNowMinuteMs();
   const { run, pending, error } = useProviderInstanceMutation(environment);
   const instance = environment.serverConfig.settings.providerInstances[provider.instanceId];
   const configDir = claudeConfigDir(instance);
   const name = provider.displayName ?? "Claude";
-  const status = !provider.enabled
-    ? t("Turned off")
-    : provider.auth.status === "authenticated"
-      ? t("Signed in")
-      : provider.auth.status === "unauthenticated"
-        ? t("Not signed in")
-        : !provider.installed
-          ? t("Not installed")
-          : null;
+  const unavailableReason =
+    provider.availability === "unavailable"
+      ? (provider.unavailableReason ?? t("Unavailable"))
+      : undefined;
+  const status =
+    unavailableReason !== undefined
+      ? unavailableReason
+      : !provider.enabled
+        ? t("Turned off")
+        : provider.auth.status === "authenticated"
+          ? (provider.auth.label ?? t("Signed in"))
+          : provider.auth.status === "unauthenticated"
+            ? t("Not signed in")
+            : !provider.installed
+              ? t("Not installed")
+              : null;
+  const apiCreditSummary =
+    provider.enabled &&
+    unavailableReason === undefined &&
+    provider.billingKind !== "payPerUse" &&
+    provider.payPerUse
+      ? summarizeProviderApiCredit(provider.payPerUse, nowMs)
+      : null;
   const removable =
     provider.instanceId !== DEFAULT_CLAUDE_INSTANCE_ID &&
     !isManagedSettingPath(
@@ -128,6 +145,21 @@ export function ClaudeAccount({
           <Text textRole="footnote" className="text-foreground-muted" numberOfLines={2}>
             {[status, configDir || t("Default config folder")].filter(Boolean).join(" · ")}
           </Text>
+          {apiCreditSummary ? (
+            <Text
+              textRole="footnote"
+              className={
+                apiCreditSummary.tone === "warning"
+                  ? "text-warning-foreground"
+                  : apiCreditSummary.tone === "error"
+                    ? "text-danger-foreground"
+                    : "text-foreground-muted"
+              }
+              numberOfLines={2}
+            >
+              {apiCreditSummary.listLabel}
+            </Text>
+          ) : null}
         </View>
         {editing ? null : (
           <Menu

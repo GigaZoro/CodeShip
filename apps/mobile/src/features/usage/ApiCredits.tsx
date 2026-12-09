@@ -1,5 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
-import type { EnvironmentId } from "@t3tools/contracts";
+import { AuthOrchestrationReadScope, type EnvironmentId } from "@t3tools/contracts";
 import {
   apiCreditClaimSteps,
   type ApiCreditAccountView,
@@ -12,7 +12,7 @@ import {
 } from "@t3tools/shared/apiCredits";
 import { usageLimitTone } from "@t3tools/shared/usageLimits";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Pressable, View } from "react-native";
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { AppText as Text } from "../../components/ui/AppText";
@@ -21,6 +21,8 @@ import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
 import { SettingsSection } from "../settings/components/SettingsSection";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { serverEnvironment } from "../../state/server";
+import { readEnvironmentScope } from "../../state/session";
+import { useAtomCommand } from "../../state/use-atom-command";
 import { t } from "../../lib/i18n";
 
 export function ApiCredits({
@@ -34,10 +36,33 @@ export function ApiCredits({
 }) {
   const query = serverEnvironment.apiCreditUsage({ environmentId, input: {} });
   const result = useAtomValue(query);
+  const refreshProviders = useAtomCommand(serverEnvironment.refreshProviders, {
+    reportFailure: false,
+    reportDefect: false,
+  });
+  const [reloadingSecrets, setReloadingSecrets] = useState(false);
+  const reloadingRef = useRef(false);
   const rows = AsyncResult.getOrElse(result, () => null);
   const summary = rows === null ? null : summarizeApiCredits(rows, now);
   const [showSteps, setShowSteps] = useState(false);
   const next = summary ? formatApiCreditNext(summary, now) : null;
+  const hasSecretOrConfigError =
+    summary !== null && summary.accounts.some((account) => account.state === "error");
+  const handleRefresh = async () => {
+    if (reloadingRef.current) return;
+    if (
+      hasSecretOrConfigError &&
+      serverEnvironment.refreshProviders !== undefined &&
+      readEnvironmentScope(environmentId, AuthOrchestrationReadScope)
+    ) {
+      reloadingRef.current = true;
+      setReloadingSecrets(true);
+      await refreshProviders({ environmentId, input: { reloadSecrets: true } });
+      reloadingRef.current = false;
+      setReloadingSecrets(false);
+    }
+    appAtomRegistry.refresh(query);
+  };
   return (
     <SettingsSection title={t("Claude API credits")} footer={label}>
       <View className="gap-4 p-4">
@@ -101,8 +126,8 @@ export function ApiCredits({
         <Button
           label={t("Refresh credits")}
           tone="secondary"
-          disabled={result.waiting}
-          onPress={() => appAtomRegistry.refresh(query)}
+          disabled={result.waiting || reloadingSecrets}
+          onPress={() => void handleRefresh()}
         />
       </View>
     </SettingsSection>
@@ -129,9 +154,11 @@ function ApiCreditAccountRow({
           className={
             account.state === "spent" || account.state === "expired"
               ? "text-sm font-t3-medium tabular-nums text-danger-foreground"
-              : account.state === "disabled"
-                ? "text-sm font-t3-medium tabular-nums text-foreground-muted"
-                : "text-sm font-t3-medium tabular-nums text-foreground"
+              : account.state === "error"
+                ? "text-sm font-t3-medium tabular-nums text-warning-foreground"
+                : account.state === "disabled"
+                  ? "text-sm font-t3-medium tabular-nums text-foreground-muted"
+                  : "text-sm font-t3-medium tabular-nums text-foreground"
           }
         >
           {amount}
@@ -169,9 +196,12 @@ function ApiCreditAccountRow({
         <Text className="shrink text-xs text-foreground-tertiary" numberOfLines={1}>
           {account.planName === account.displayName ? t("Included API credits") : account.planName}
         </Text>
-        <Text className="text-xs tabular-nums text-foreground-tertiary">
-          {formatApiCreditExpiry(account.expiresAt, now)}
-        </Text>
+        {(account.state !== "error" && account.state !== "disabled") ||
+        Date.parse(account.expiresAt) > now ? (
+          <Text className="text-xs tabular-nums text-foreground-tertiary">
+            {formatApiCreditExpiry(account.expiresAt, now)}
+          </Text>
+        ) : null}
       </View>
       {account.note ? (
         <Text textRole="footnote" className="text-foreground-muted">

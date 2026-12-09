@@ -145,11 +145,14 @@ describe("provider status notices", () => {
   it("names an unavailable provider's reason and shows it again when the reason changes", () => {
     const blocked: ServerProvider = {
       ...healthy,
+      enabled: false,
       installed: false,
+      status: "disabled",
       setup: { canInstall: true, canAuthenticate: false },
       availability: "unavailable",
       unavailableReason: "Blocked by organization policy.",
     };
+    expect(getProviderStatusNoticeKey(blocked)).not.toBeNull();
     expect(getProviderStatusMessage(blocked)).toBe(blocked.unavailableReason);
     expect(
       shouldShowProviderStatusNotice(

@@ -108,3 +108,50 @@ it("renders consolidated accounts without duplicating the plan name and shows pa
     .element(screen.getByText("Included API credits are turned off for this account."))
     .toBeVisible();
 });
+
+it("shows locked secret API credit errors as Unavailable rather than Expired", async () => {
+  const errorMessage = "Unlock 1Password, then refresh to read the API credits key.";
+  const rows: ReadonlyArray<ApiCreditUsageRow> = [
+    {
+      planInstanceId: ProviderInstanceId.make("claudeAgent"),
+      planName: "Claude",
+      suggestedGrantUsd: 200,
+      apiAccounts: [
+        {
+          instanceId: ProviderInstanceId.make("claudeAgent"),
+          displayName: "Claude",
+          credit: {
+            linkedPlanInstanceId: ProviderInstanceId.make("claudeAgent"),
+            grantUsd: 200,
+            cycleStart: "2026-12-08T00:00:00.000Z",
+            cycleEnd: "2026-12-08T00:00:00.000Z",
+            checkedAt: "2026-12-08T00:00:00.000Z",
+            meteringStartedAt: "2026-12-08T00:00:00.000Z",
+            balanceState: "exhausted",
+            spendUsd: null,
+            estimatedRemainingUsd: null,
+            spendSource: "metered",
+            unpricedUsage: true,
+            enabled: true,
+            configurationError: errorMessage,
+          },
+        },
+      ],
+    },
+  ];
+  await using screen = await render(
+    <ApiCreditRows
+      label="Desk"
+      rows={rows}
+      loading={false}
+      error={false}
+      now={Date.parse("2026-12-08T00:00:00.000Z")}
+      onRefresh={() => {}}
+    />,
+  );
+  await expect
+    .element(screen.getByText("Unavailable · $200.00 grant", { exact: true }))
+    .toBeVisible();
+  await expect.element(screen.getByText(errorMessage, { exact: true })).toBeVisible();
+  expect(screen.container.textContent).not.toContain("Expired");
+});

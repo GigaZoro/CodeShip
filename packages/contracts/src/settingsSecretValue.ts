@@ -18,16 +18,13 @@ declare module "effect/Schema" {
        * a reference that cannot be read leaves it empty instead of stopping the consumer. Without
        * this annotation every setting needs it.
        */
-      readonly settingsSecretRequiredWhen?: SettingsSecretRequiredWhen | undefined;
+      readonly settingsSecretRequirement?: ClassifySecret | undefined;
     }
   }
 }
 
-/** One settings field, and the values of it under which a credential is needed. */
-export interface SettingsSecretRequiredWhen {
-  readonly field: string;
-  readonly values: ReadonlyArray<string>;
-}
+type SecretRequirement = "required" | "optional" | "unused";
+type ClassifySecret = (settings: Readonly<Record<string, unknown>>) => SecretRequirement;
 
 export function secretSetting<S extends Schema.Top>(schema: S): S["Rebuild"] {
   return schema.annotateKey({ settingsSecret: true });
@@ -117,7 +114,7 @@ const declaresSecretReference = (ast: SchemaAST.AST) =>
 interface SecretReferenceField {
   readonly field: string;
   readonly keyed: boolean;
-  readonly requiredWhen: SettingsSecretRequiredWhen | undefined;
+  readonly classify: ClassifySecret | undefined;
 }
 
 /**
@@ -128,11 +125,11 @@ function secretReferenceSettingsFields(schema: Schema.Top): ReadonlyArray<Secret
   if (!SchemaAST.isObjects(schema.ast)) return [];
   return schema.ast.propertySignatures.flatMap<SecretReferenceField>(({ name, type }) => {
     if (typeof name !== "string") return [];
-    const requiredWhen = type.context?.annotations?.settingsSecretRequiredWhen;
-    if (declaresSecretReference(type)) return [{ field: name, keyed: false, requiredWhen }];
+    const classify = type.context?.annotations?.settingsSecretRequirement;
+    if (declaresSecretReference(type)) return [{ field: name, keyed: false, classify }];
     return SchemaAST.isObjects(type) &&
       type.indexSignatures.some((signature) => declaresSecretReference(signature.type))
-      ? [{ field: name, keyed: true, requiredWhen }]
+      ? [{ field: name, keyed: true, classify }]
       : [];
   });
 }
@@ -145,42 +142,38 @@ export interface SettingsSecretSlot {
 
 interface SettingsSecretReference extends SettingsSecretSlot {
   readonly reference: SecretReference;
-  /** Whether `settings` need the credential; see `settingsSecretRequiredWhen`. */
-  readonly required: boolean;
+  readonly requirement: SecretRequirement;
 }
 
 // Judged on the decoded settings, so a field left at its default counts as that default. Settings
 // that do not decode need every credential.
-const requiredUnder = (schema: Schema.Top, settings: unknown) => {
-  let decoded: Option.Option<Readonly<Record<string, unknown>>> | undefined;
-  return (requiredWhen: SettingsSecretRequiredWhen | undefined): boolean => {
-    if (requiredWhen === undefined) return true;
-    decoded ??= Schema.decodeUnknownOption(schema as never)(settings);
-    if (Option.isNone(decoded)) return true;
-    const value = decoded.value[requiredWhen.field];
-    return typeof value !== "string" || requiredWhen.values.includes(value);
-  };
-};
-
 /** Each declared reference slot of `settings` that holds a reference, in field order. */
 export function secretReferencesInSettings(
   schema: Schema.Top,
   settings: unknown,
+  decodedSettings?: unknown,
 ): ReadonlyArray<SettingsSecretReference> {
   if (settings === null || typeof settings !== "object") return [];
   const values = settings as Readonly<Record<string, unknown>>;
-  const isRequired = requiredUnder(schema, settings);
+  let decoded = decodedSettings;
+  const requirementFor = (classify: ClassifySecret | undefined): SecretRequirement => {
+    if (!classify) return "required";
+    decoded ??= Option.getOrNull(Schema.decodeUnknownOption(schema as never)(settings));
+    return decoded !== null && typeof decoded === "object"
+      ? classify(decoded as Readonly<Record<string, unknown>>)
+      : "required";
+  };
   return secretReferenceSettingsFields(schema).flatMap<SettingsSecretReference>(
-    ({ field, keyed, requiredWhen }) => {
+    ({ field, keyed, classify }) => {
       const value = values[field];
       if (!keyed)
         return isSecretReference(value)
-          ? [{ field, key: undefined, reference: value, required: isRequired(requiredWhen) }]
+          ? [{ field, key: undefined, reference: value, requirement: requirementFor(classify) }]
           : [];
       if (value === null || typeof value !== "object") return [];
       return Object.entries(value).flatMap(([key, entry]) =>
         isSecretReference(entry)
-          ? [{ field, key, reference: entry, required: isRequired(requiredWhen) }]
+          ? [{ field, key, reference: entry, requirement: requirementFor(classify) }]
           : [],
       );
     },

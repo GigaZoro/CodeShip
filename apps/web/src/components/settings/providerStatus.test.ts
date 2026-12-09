@@ -51,6 +51,29 @@ describe("deriveProviderStatus", () => {
     });
   });
 
+  it("reports an unavailable snapshot as Unavailable even when enabled is false and status is disabled", () => {
+    for (const status of ["disabled", "error"] as const) {
+      expect(
+        deriveProviderStatus({
+          ...provider,
+          enabled: false,
+          installed: false,
+          version: null,
+          status,
+          auth: { status: "unknown" },
+          availability: "unavailable",
+          unavailableReason:
+            "Could not read apiKey from its secret provider. Unlock it, then refresh.",
+          message: "Could not read apiKey from its secret provider. Unlock it, then refresh.",
+        }),
+      ).toEqual({
+        key: "error",
+        headline: "Unavailable",
+        detail: "Could not read apiKey from its secret provider. Unlock it, then refresh.",
+      });
+    }
+  });
+
   it("never reads ready beside a headline that reports a problem", () => {
     for (const change of [
       { auth: { status: "unauthenticated" } },

@@ -11,7 +11,10 @@ import {
   ClaudeSettings,
   type CodexSettings,
 } from "@t3tools/contracts/settings";
-import { SettingsSecretValue } from "@t3tools/contracts/settingsSecretValue";
+import {
+  secretReferencesInSettings,
+  SettingsSecretValue,
+} from "@t3tools/contracts/settingsSecretValue";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as CodexInstallation from "./CodexInstallation.ts";
 import * as CodexManagedTokenBroker from "./CodexManagedTokenBroker.ts";
@@ -48,6 +51,7 @@ import { HttpClient, HttpClientResponse } from "effect/http";
 import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { BUILT_IN_DRIVERS } from "./builtInDrivers.ts";
 import { ClaudeDriver, type ClaudeDriverEnv } from "./Drivers/ClaudeDriver.ts";
 import {
   answeringClaim,
@@ -1205,6 +1209,10 @@ describe("ProviderInstanceRegistry secret environment", () => {
     initial: Record<string, string>,
     configSchema: AnyProviderDriver["configSchema"] = Schema.Unknown,
     config: unknown = {},
+    options?: {
+      readonly includeEnvSecret?: boolean;
+      readonly providerLabel?: string;
+    },
   ) {
     const vault = new Map(Object.entries(initial));
     const reads: Array<ReadonlyArray<string>> = [];
@@ -1234,7 +1242,7 @@ describe("ProviderInstanceRegistry secret environment", () => {
     };
     const gate = Deferred.makeUnsafe<void>();
     const resolver = Layer.succeed(SecretResolver.SecretResolver, {
-      label: (provider) => Effect.succeed(provider),
+      label: (provider) => Effect.succeed(options?.providerLabel ?? provider),
       read: (references) =>
         Deferred.await(gate).pipe(
           Effect.andThen(
@@ -1261,7 +1269,9 @@ describe("ProviderInstanceRegistry secret environment", () => {
         driver: driverKind,
         config,
         environment: [
-          { name: "OPENAI_API_KEY", value: secret, sensitive: true },
+          ...(options?.includeEnvSecret === false
+            ? []
+            : [{ name: "OPENAI_API_KEY", value: secret, sensitive: true }]),
           { name: "BASE_URL", value: "https://example.test", sensitive: false },
         ],
       },
@@ -1394,14 +1404,24 @@ describe("ProviderInstanceRegistry secret environment", () => {
   });
 
   it.effect.each([
-    { name: "Antigravity apiKey", schema: AntigravitySettings, field: "apiKey" },
-    { name: "OpenCode serverPassword", schema: OpenCodeSettings, field: "serverPassword" },
-  ])("hands the driver the secret its $name names", ({ schema, field }) => {
+    {
+      name: "Antigravity Gemini API key",
+      schema: AntigravitySettings,
+      field: "apiKey",
+      config: { authMethod: "gemini-api-key" },
+    },
+    {
+      name: "OpenCode serverPassword",
+      schema: OpenCodeSettings,
+      field: "serverPassword",
+      config: {},
+    },
+  ])("hands the driver the secret its $name names", ({ schema, field, config }) => {
     const reference: SecretReference = { ...secret, reference: "op://Private/Provider/key" };
     const fixture = setup(
       { [secret.reference]: "sk-live", [reference.reference]: "provider-live" },
       schema,
-      { enabled: true, [field]: reference },
+      { ...config, enabled: true, [field]: reference },
     );
     return Effect.gen(function* () {
       yield* fixture.make;
@@ -1573,5 +1593,293 @@ describe("ProviderInstanceRegistry secret environment", () => {
       expect(yield* registry.getInstance(instanceId)).toBeDefined();
       expect(yield* registry.listUnavailable).toEqual([]);
     });
+  });
+
+  it.effect(
+    "keeps an instance live when an optional config secret is reading or unreadable and recovers on reload or applySecret",
+    () => {
+      const apiKey: SecretReference = {
+        provider: SecretProviderId.make("1password"),
+        reference: "op://Private/Claude/api-key",
+      };
+      const fixture = setup(
+        {},
+        ClaudeSettings,
+        { enabled: true, apiCreditsEnabled: true, apiKey },
+        {
+          includeEnvSecret: false,
+          providerLabel: "1Password",
+        },
+      );
+      return Effect.gen(function* () {
+        const { registry, mutator } = yield* fixture.makeGated;
+        const changes = yield* registry.subscribeChanges;
+
+        // Live immediately at startup without waiting on 1Password.
+        const initial = yield* registry.getInstance(instanceId);
+        expect(initial).toBeDefined();
+        expect(yield* registry.listUnavailable).toEqual([]);
+        expect(initial?.optionalSecretIssues).toEqual({
+          apiKey: { status: "reading", providerLabel: "1Password" },
+        });
+        expect(fixture.configs).toEqual([
+          expect.objectContaining({ apiCreditsEnabled: true, apiKey: "" }),
+        ]);
+
+        // Vault stays locked: transitions to unreadable in place without tearing down the instance.
+        yield* Deferred.succeed(fixture.gate, undefined);
+        yield* PubSub.take(changes);
+        const afterLocked = yield* registry.getInstance(instanceId);
+        expect(afterLocked).toBe(initial);
+        expect(afterLocked?.optionalSecretIssues).toEqual({
+          apiKey: { status: "unreadable", providerLabel: "1Password" },
+        });
+        expect(fixture.created).toHaveLength(1);
+
+        // Unlock + reloadSecrets resolves the optional secret and clears optionalSecretIssues.
+        fixture.vault.set(apiKey.reference, "sk-ant-credits");
+        yield* mutator.reloadSecrets(instanceId);
+        const recovered = yield* registry.getInstance(instanceId);
+        expect(recovered).toBeDefined();
+        expect(recovered?.optionalSecretIssues).toBeUndefined();
+        expect(fixture.configs.at(-1)).toMatchObject({
+          apiCreditsEnabled: true,
+          apiKey: "sk-ant-credits",
+        });
+
+        // A later locked reload keeps the resolved optional secret already held.
+        fixture.vault.delete(apiKey.reference);
+        yield* mutator.reloadSecrets(instanceId);
+        expect(yield* registry.getInstance(instanceId)).toBe(recovered);
+        expect(fixture.configs).toHaveLength(2);
+      }).pipe(Effect.scoped);
+    },
+  );
+
+  it.effect(
+    "applies a checked optional config secret onto a live instance that was missing it",
+    () => {
+      const apiKey: SecretReference = {
+        provider: SecretProviderId.make("1password"),
+        reference: "op://Private/Claude/api-key",
+      };
+      const fixture = setup(
+        {},
+        ClaudeSettings,
+        { enabled: true, apiCreditsEnabled: true, apiKey },
+        {
+          includeEnvSecret: false,
+          providerLabel: "1Password",
+        },
+      );
+      return Effect.gen(function* () {
+        const { registry, mutator } = yield* fixture.make;
+        expect((yield* registry.getInstance(instanceId))?.optionalSecretIssues).toEqual({
+          apiKey: { status: "unreadable", providerLabel: "1Password" },
+        });
+
+        const affected = yield* mutator.applySecret(apiKey, "sk-ant-checked");
+        expect(affected).toEqual([instanceId]);
+        expect((yield* registry.getInstance(instanceId))?.optionalSecretIssues).toBeUndefined();
+        expect(fixture.configs.at(-1)).toMatchObject({
+          apiCreditsEnabled: true,
+          apiKey: "sk-ant-checked",
+        });
+      }).pipe(Effect.scoped);
+    },
+  );
+
+  it.effect("skips reading unused config secrets at startup and reload", () => {
+    const apiKey: SecretReference = {
+      provider: SecretProviderId.make("1password"),
+      reference: "op://Private/Claude/api-key",
+    };
+    const fixture = setup(
+      { [apiKey.reference]: "sk-ant-unused" },
+      ClaudeSettings,
+      { enabled: true, apiCreditsEnabled: false, apiKey },
+      {
+        includeEnvSecret: false,
+      },
+    );
+    return Effect.gen(function* () {
+      const { registry, mutator } = yield* fixture.makeGated;
+      yield* mutator.reloadSecrets();
+      expect(fixture.reads).toEqual([]);
+      expect(fixture.invalidated).toEqual([]);
+      expect((yield* registry.getInstance(instanceId))?.optionalSecretIssues).toBeUndefined();
+    }).pipe(Effect.scoped);
+  });
+
+  it.effect(
+    "rebuilds a deferred optional-secret instance once startup reads the secret successfully",
+    () => {
+      const apiKey: SecretReference = {
+        provider: SecretProviderId.make("1password"),
+        reference: "op://Private/Claude/api-key",
+      };
+      const fixture = setup(
+        { [apiKey.reference]: "sk-ant-startup" },
+        ClaudeSettings,
+        { enabled: true, apiCreditsEnabled: true, apiKey },
+        {
+          includeEnvSecret: false,
+          providerLabel: "1Password",
+        },
+      );
+      return Effect.gen(function* () {
+        const { registry } = yield* fixture.makeGated;
+        const changes = yield* registry.subscribeChanges;
+        expect((yield* registry.getInstance(instanceId))?.optionalSecretIssues).toEqual({
+          apiKey: { status: "reading", providerLabel: "1Password" },
+        });
+        yield* Deferred.succeed(fixture.gate, undefined);
+        yield* PubSub.take(changes);
+        expect((yield* registry.getInstance(instanceId))?.optionalSecretIssues).toBeUndefined();
+        expect(fixture.configs.at(-1)).toMatchObject({
+          apiCreditsEnabled: true,
+          apiKey: "sk-ant-startup",
+        });
+      }).pipe(Effect.scoped);
+    },
+  );
+
+  it.effect(
+    "updates optionalSecretIssues in place on reloadSecrets when vault stays locked without tearing down the live instance",
+    () => {
+      const apiKey: SecretReference = {
+        provider: SecretProviderId.make("1password"),
+        reference: "op://Private/Claude/api-key",
+      };
+      const fixture = setup(
+        {},
+        ClaudeSettings,
+        { enabled: true, apiCreditsEnabled: true, apiKey },
+        {
+          includeEnvSecret: false,
+          providerLabel: "1Password",
+        },
+      );
+      return Effect.gen(function* () {
+        const { registry, mutator } = yield* fixture.makeGated;
+        const initial = yield* registry.getInstance(instanceId);
+        expect(initial?.optionalSecretIssues).toEqual({
+          apiKey: { status: "reading", providerLabel: "1Password" },
+        });
+        yield* Deferred.succeed(fixture.gate, undefined);
+        yield* mutator.reloadSecrets(instanceId);
+        expect(yield* registry.getInstance(instanceId)).toBe(initial);
+        expect(fixture.created).toHaveLength(1);
+        expect((yield* registry.getInstance(instanceId))?.optionalSecretIssues).toEqual({
+          apiKey: { status: "unreadable", providerLabel: "1Password" },
+        });
+      }).pipe(Effect.scoped);
+    },
+  );
+
+  it.effect(
+    "publishes registry changes for an in-place optionalSecretIssues update even when reloadSecrets also retries an unavailable instance",
+    () => {
+      const optionalKey: SecretReference = {
+        provider: SecretProviderId.make("1password"),
+        reference: "op://Private/Claude/optional-key",
+      };
+      const requiredKey: SecretReference = {
+        provider: SecretProviderId.make("1password"),
+        reference: "op://Private/Blocked/required-key",
+      };
+      const blockedId = ProviderInstanceId.make("codex_blocked");
+      const driver: AnyProviderDriver = {
+        driverKind,
+        metadata: { displayName: "Fake" },
+        configSchema: ClaudeSettings,
+        defaultConfig: () => ({}),
+        create: ({ instanceId: id, enabled }) =>
+          Effect.succeed({ instanceId: id, enabled } as ProviderInstance),
+      };
+      return Effect.gen(function* () {
+        let label = "1Password";
+        const { registry, mutator } = yield* makeProviderInstanceRegistry({
+          drivers: [driver],
+          configMap: {
+            [instanceId]: {
+              driver: driverKind,
+              enabled: true,
+              config: { billingKind: "plan", apiKey: optionalKey },
+            },
+            [blockedId]: {
+              driver: driverKind,
+              enabled: true,
+              config: { billingKind: "payPerUse", apiKey: requiredKey },
+            },
+          },
+        }).pipe(
+          Effect.provideService(SecretResolver.SecretResolver, {
+            label: () => Effect.sync(() => label),
+            read: (references) => Effect.succeed(references.map(() => undefined)),
+            refreshUnattended: () => Effect.succeedNone,
+            invalidate: () => Effect.void,
+          }),
+        );
+        // Settle both instances once so blockedId already holds its final unavailable snapshot.
+        yield* mutator.reloadSecrets();
+        expect((yield* registry.getInstance(instanceId))?.optionalSecretIssues).toEqual({
+          apiKey: { status: "unreadable", providerLabel: "1Password" },
+        });
+        expect((yield* registry.listUnavailable).map((p) => p.instanceId)).toEqual([blockedId]);
+
+        const changes = yield* registry.subscribeChanges;
+        label = "Work 1Password";
+        // Reloads both instances: instanceId updates optionalSecretIssues in place while blockedId
+        // enters `rebuild` and produces an identical unavailable snapshot under TestClock.
+        yield* mutator.reloadSecrets();
+        expect(Option.isSome(yield* PubSub.take(changes).pipe(Effect.timeoutOption(0)))).toBe(true);
+        expect((yield* registry.getInstance(instanceId))?.optionalSecretIssues).toEqual({
+          apiKey: { status: "unreadable", providerLabel: "Work 1Password" },
+        });
+      }).pipe(Effect.scoped);
+    },
+  );
+
+  it("classifies built-in driver SettingsSecretValue fields explicitly so optional or unused secrets never lock out an account", () => {
+    const requirement = (schema: Schema.Top, config: Record<string, unknown>) =>
+      secretReferencesInSettings(schema, { ...config, apiKey: secret })[0]?.requirement;
+    expect(requirement(ClaudeSettings, {})).toBe("optional");
+    expect(requirement(ClaudeSettings, { apiCreditsEnabled: false })).toBe("unused");
+    expect(requirement(ClaudeSettings, { billingKind: "payPerUse" })).toBe("required");
+    expect(requirement(AntigravitySettings, { authMethod: "oauth-personal" })).toBe("unused");
+    expect(requirement(AntigravitySettings, { authMethod: "oauth-business" })).toBe("unused");
+    expect(requirement(AntigravitySettings, { authMethod: "gemini-api-key" })).toBe("required");
+    expect(requirement(AntigravitySettings, { authMethod: "agent-platform" })).toBe("required");
+    expect(
+      requirement(AntigravitySettings, {
+        authMethod: "agent-platform",
+        gcpProject: "my-project",
+        gcpLocation: "us-central1",
+      }),
+    ).toBe("optional");
+
+    // Audit every built-in driver's SettingsSecretValue fields under default config so a newly
+    // added optional credential cannot silently default to fatal "required".
+    const probeRef: SecretReference = {
+      provider: SecretProviderId.make("1password"),
+      reference: "op://Vault/Item/field",
+    };
+    const audited = BUILT_IN_DRIVERS.flatMap((driver) => {
+      const defaults = driver.defaultConfig() as Record<string, unknown>;
+      const withProbe = Object.fromEntries(Object.keys(defaults).map((key) => [key, probeRef]));
+      return secretReferencesInSettings(driver.configSchema, withProbe, defaults).map(
+        ({ field, requirement }) => ({
+          driver: driver.driverKind,
+          field,
+          requirement,
+        }),
+      );
+    });
+    expect(audited).toEqual([
+      { driver: "claudeAgent", field: "apiKey", requirement: "optional" },
+      { driver: "opencode", field: "serverPassword", requirement: "required" },
+      { driver: "antigravity", field: "apiKey", requirement: "unused" },
+    ]);
   });
 });

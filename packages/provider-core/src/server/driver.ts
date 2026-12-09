@@ -83,6 +83,11 @@ export interface ProviderConsumeResetCreditRequest {
   readonly accountKey?: string;
 }
 
+export interface ProviderOptionalSecretIssue {
+  readonly status: "reading" | "unreadable";
+  readonly providerLabel: string;
+}
+
 export interface ProviderInstance {
   readonly instanceId: ProviderInstanceId;
   readonly driverKind: ProviderDriverKind;
@@ -93,6 +98,8 @@ export interface ProviderInstance {
   readonly snapshot: ManagedServerProvider;
   /** Set by the registry from its driver's `privateAccountHomes`; clients read it on the snapshot. */
   readonly sharesAddedAccounts?: boolean;
+  /** Optional config secret fields currently reading or unreadable from their secret provider. */
+  readonly optionalSecretIssues?: Readonly<Record<string, ProviderOptionalSecretIssue>> | undefined;
   /** Workspace-funded Auto turns also verify the payer on their active native session. */
   readonly fundingForWorkspace?: (input: {
     readonly cwd: string;

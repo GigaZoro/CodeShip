@@ -599,6 +599,10 @@ export const layer = Layer.effect(
       return yield* Effect.forEach(providers, (provider) =>
         Effect.gen(function* () {
           if (provider.driver !== "claudeAgent") return provider;
+          if (provider.availability === "unavailable") {
+            const { payPerUse: _payPerUse, ...withoutCredit } = provider;
+            return withoutCredit;
+          }
           const config = Option.isSome(settings)
             ? decodeClaudeSettings(
                 settings.value.providerInstances[provider.instanceId]?.config ?? {},
@@ -618,6 +622,19 @@ export const layer = Layer.effect(
               const { payPerUse: _payPerUse, ...withoutCredit } = provider;
               return withoutCredit;
             }
+            const hasValidCycleEnd =
+              /^\d{4}-\d{2}-\d{2}T/.test(value.apiCreditCycleEnd) &&
+              Number.isFinite(Date.parse(value.apiCreditCycleEnd));
+            const expectedCycle = hasValidCycleEnd
+              ? ApiCreditBalance.apiCreditCycle(
+                  value.apiCreditCycleEnd,
+                  DateTime.toEpochMillis(yield* DateTime.now),
+                )
+              : undefined;
+            const liveInstance = yield* instanceRegistry.getInstance(provider.instanceId);
+            const apiKeySecretIssue = value.apiCreditsEnabled
+              ? liveInstance?.optionalSecretIssues?.apiKey
+              : undefined;
             let configurationError: string | undefined;
             if (!hasKey) {
               configurationError = "Configure an API credits key for this Claude account.";
@@ -640,34 +657,50 @@ export const layer = Layer.effect(
               })
             ) {
               configurationError = "Give each Claude account its own API credits key.";
-            } else if (
-              !(value.apiCreditGrantUsd > 0) ||
-              !/^\d{4}-\d{2}-\d{2}T/.test(value.apiCreditCycleEnd) ||
-              !Number.isFinite(Date.parse(value.apiCreditCycleEnd))
-            ) {
+            } else if (!hasGrant || !hasValidCycleEnd) {
               configurationError = "Set a positive API credit grant and a valid cycle end date.";
+            } else if (apiKeySecretIssue !== undefined) {
+              configurationError =
+                apiKeySecretIssue.status === "reading"
+                  ? `Reading API credits key from ${apiKeySecretIssue.providerLabel}…`
+                  : `Unlock ${apiKeySecretIssue.providerLabel}, then refresh to read the API credits key.`;
             }
             if (configurationError !== undefined || Option.isNone(apiCredit)) {
               const errorMessage =
                 configurationError ?? "API credit balance tracking is unavailable.";
               const fallbackIso = provider.checkedAt;
+              const rawExisting =
+                Option.isSome(apiCredit) && hasGrant && expectedCycle !== undefined
+                  ? yield* apiCredit.value.snapshot(provider.instanceId)
+                  : undefined;
+              // Reuse persisted cycle/spend only when settings still match that grant and cycle.
+              const existingCredit =
+                rawExisting !== undefined &&
+                expectedCycle !== undefined &&
+                rawExisting.grantUsd === value.apiCreditGrantUsd &&
+                rawExisting.cycleEnd === expectedCycle.cycleEnd
+                  ? rawExisting
+                  : undefined;
+              const paused = !value.apiCreditsEnabled;
+              const reason = paused ? existingCredit?.reason : errorMessage;
               return {
                 ...provider,
                 payPerUse: {
                   linkedPlanInstanceId: provider.instanceId,
                   grantUsd: Math.max(0, value.apiCreditGrantUsd),
-                  cycleStart: fallbackIso,
-                  cycleEnd: fallbackIso,
+                  cycleStart:
+                    existingCredit?.cycleStart ?? expectedCycle?.cycleStart ?? fallbackIso,
+                  cycleEnd: existingCredit?.cycleEnd ?? expectedCycle?.cycleEnd ?? fallbackIso,
                   balanceState: "exhausted" as const,
                   checkedAt: fallbackIso,
-                  reason: errorMessage,
-                  spendUsd: null,
-                  estimatedRemainingUsd: null,
+                  ...(reason !== undefined ? { reason } : {}),
+                  spendUsd: existingCredit?.spendUsd ?? null,
+                  estimatedRemainingUsd: existingCredit?.estimatedRemainingUsd ?? null,
                   spendSource: "metered" as const,
-                  meteringStartedAt: fallbackIso,
-                  unpricedUsage: true,
+                  meteringStartedAt: existingCredit?.meteringStartedAt ?? fallbackIso,
+                  unpricedUsage: existingCredit?.unpricedUsage ?? true,
                   enabled: value.apiCreditsEnabled,
-                  configurationError: errorMessage,
+                  ...(paused ? {} : { configurationError: errorMessage }),
                 },
               };
             }
@@ -764,6 +797,13 @@ export const layer = Layer.effect(
     );
 
     const bootInstances = yield* instanceRegistry.listInstances;
+    const optionalSecretIssuesRef = yield* Ref.make<
+      ReadonlyMap<ProviderInstanceId, ProviderInstance["optionalSecretIssues"]>
+    >(
+      new Map(
+        bootInstances.map((instance) => [instance.instanceId, instance.optionalSecretIssues]),
+      ),
+    );
     const bootSources = bootInstances.map(buildSnapshotSource);
     const fallbackProviders = yield* loadProviders(bootSources);
     const fallbackByInstance = new Map<ProviderInstanceId, ServerProvider>();
@@ -1313,6 +1353,10 @@ export const layer = Layer.effect(
         const nextByInstance = new Map<ProviderInstanceId, ProviderInstance>(
           instances.map((instance) => [instance.instanceId, instance] as const),
         );
+        // Snapshot issues at entry so an in-place change during async work below is still detected.
+        const nextIssues = new Map(
+          instances.map((instance) => [instance.instanceId, instance.optionalSecretIssues]),
+        );
         const knownInstanceIds = new Set<ProviderInstanceId>(nextByInstance.keys());
         for (const provider of unavailableProviders) {
           knownInstanceIds.add(snapshotInstanceKey(provider));
@@ -1422,6 +1466,18 @@ export const layer = Layer.effect(
         }
         yield* Ref.set(liveSubsRef, nextSubs);
 
+        const previousIssues = yield* Ref.get(optionalSecretIssuesRef);
+        let optionalIssuesChanged = previousIssues.size !== nextIssues.size;
+        if (!optionalIssuesChanged) {
+          for (const [instanceId, issues] of nextIssues) {
+            if (!Equal.equals(previousIssues.get(instanceId), issues)) {
+              optionalIssuesChanged = true;
+              break;
+            }
+          }
+        }
+        yield* Ref.set(optionalSecretIssuesRef, nextIssues);
+
         const [previousProviders, providers] = yield* Ref.modify(
           providersRef,
           (previousProviders) => {
@@ -1435,7 +1491,7 @@ export const layer = Layer.effect(
             return [[previousProviders, providers] as const, providers];
           },
         );
-        if (haveProvidersChanged(previousProviders, providers)) {
+        if (haveProvidersChanged(previousProviders, providers) || optionalIssuesChanged) {
           yield* PubSub.publish(changesPubSub, providers);
         }
         yield* Ref.update(maintenanceActionStatesRef, (previous) => {

@@ -56,14 +56,18 @@ describe("getOnboardingProviderState", () => {
     ).toBe("signIn");
     expect(getOnboardingProviderState({ ...readyCodex, status: "error" })).toBe("attention");
     expect(getOnboardingProviderState({ ...readyCodex, status: "warning" })).toBe("attention");
-    expect(
-      getOnboardingProviderState({
-        ...readyCodex,
-        auth: { status: "authenticated" },
-        availability: "unavailable",
-        installed: false,
-      }),
-    ).toBe("attention");
+    for (const status of ["disabled", "error"] as const) {
+      expect(
+        getOnboardingProviderState({
+          ...readyCodex,
+          enabled: false,
+          status,
+          auth: { status: "unknown" },
+          availability: "unavailable",
+          installed: false,
+        }),
+      ).toBe("attention");
+    }
   });
 
   it("does not offer installation or sign-in for disabled providers", () => {

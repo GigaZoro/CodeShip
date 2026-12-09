@@ -5,6 +5,7 @@ import type { MachineAvailability } from "../connection/presentation.ts";
 import {
   advanceOpenThreadIncidents,
   groupThreadIncidents,
+  isProviderDown,
   providerInstanceKey,
   sameThreadIncidents,
   type ThreadIncidentContext,
@@ -93,6 +94,18 @@ describe("groupThreadIncidents", () => {
       providerInstanceId: claude,
       resetAt: "2026-11-28T14:00:00.000Z",
     });
+  });
+
+  it("treats real unavailable snapshots (enabled: false) as down, unlike normal disabled providers", () => {
+    expect(isProviderDown({ enabled: false, status: "error", availability: "unavailable" })).toBe(
+      true,
+    );
+    expect(
+      isProviderDown({ enabled: false, status: "disabled", availability: "unavailable" }),
+    ).toBe(true);
+    expect(isProviderDown({ enabled: false, status: "disabled" })).toBe(false);
+    expect(isProviderDown({ enabled: true, status: "error" })).toBe(true);
+    expect(isProviderDown({ enabled: true, status: "ready" })).toBe(false);
   });
 
   it("groups failures as an outage only while their provider is down", () => {

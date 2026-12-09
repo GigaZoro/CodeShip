@@ -1116,7 +1116,10 @@ export const ClaudeSettings = makeProviderSettingsSchema(
           "Optional Anthropic API key from this plan's linked Console organization to spend its monthly API credits. Stored in the secret store.",
         providerSettingsForm: { control: "password", clearWhenEmpty: "omit" },
         // A plan signs in with its own login and only spends API credits with the key.
-        settingsSecretRequiredWhen: { field: "billingKind", values: ["payPerUse"] },
+        settingsSecretRequirement: (config) => {
+          if (config.billingKind === "payPerUse") return "required";
+          return config.apiCreditsEnabled ? "optional" : "unused";
+        },
       }),
     ),
 
@@ -1283,7 +1286,13 @@ export const AntigravitySettings = makeProviderSettingsSchema(
           clearWhenEmpty: "omit",
           visibleWhen: antigravityApiKeyAuthMethods,
         },
-        settingsSecretRequiredWhen: antigravityApiKeyAuthMethods,
+        settingsSecretRequirement: (config) => {
+          if (config.authMethod === "gemini-api-key") return "required";
+          if (config.authMethod === "agent-platform") {
+            return config.gcpProject && config.gcpLocation ? "optional" : "required";
+          }
+          return "unused";
+        },
       }),
     ),
     gcpProject: TrimmedString.pipe(

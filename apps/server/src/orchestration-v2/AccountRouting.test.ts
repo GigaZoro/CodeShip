@@ -2229,6 +2229,73 @@ describe("releasing a held account", () => {
       }).pipe(Effect.provide(routingLayer(changes, lifted)));
     }),
   );
+
+  it.effect(
+    "lifts a Claude subscription hold without running API credit recovery when attached API credits are errored or paused",
+    () =>
+      Effect.gen(function* () {
+        for (const payPerUsePatch of [
+          {
+            enabled: true,
+            configurationError: "Unlock 1Password, then refresh to read the API credits key.",
+          },
+          { enabled: false },
+        ] as const) {
+          const changes = yield* Queue.unbounded<ServerSettingsValue>();
+          const lifted = yield* Queue.unbounded<ProviderInstanceId>();
+          const claudePlan = ProviderInstanceId.make("claudeAgent");
+          const claudeSettings: ServerSettingsValue = {
+            ...DEFAULT_SERVER_SETTINGS,
+            providerInstances: {
+              [claudePlan]: { driver: ProviderDriverKind.make("claudeAgent"), config: {} },
+            },
+          };
+          const snapshot = provider(claudePlan, {
+            payPerUse: {
+              linkedPlanInstanceId: claudePlan,
+              grantUsd: 200,
+              cycleStart: "2026-11-26T00:00:00.000Z",
+              cycleEnd: "2026-12-26T00:00:00.000Z",
+              balanceState: "exhausted",
+              checkedAt: "2026-12-09T11:00:00.000Z",
+              spendUsd: null,
+              estimatedRemainingUsd: null,
+              spendSource: "metered",
+              meteringStartedAt: "2026-11-26T00:00:00.000Z",
+              unpricedUsage: true,
+              ...payPerUsePatch,
+            },
+          });
+          // No ApiCreditRecovery layer is provided: retryAccount would fail if it tried to run it.
+          yield* Effect.gen(function* () {
+            const routing = yield* AccountRouting.AccountRouting;
+            yield* routing.retryAccount(claudePlan);
+            assert.equal(yield* Queue.take(lifted), claudePlan);
+          }).pipe(
+            Effect.provide(
+              AccountRouting.layer.pipe(
+                Layer.provide(
+                  Layer.mergeAll(
+                    Layer.mock(ProviderMcp.ProviderMcp)({}),
+                    Layer.mock(ServerSettings.ServerSettingsService)({
+                      getSettings: Effect.succeed(claudeSettings),
+                      subscribeChanges: Effect.succeed(Stream.fromQueue(changes)),
+                    }),
+                    Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                      liftUsageLimitHolds: (instanceId) =>
+                        Queue.offer(lifted, instanceId).pipe(Effect.asVoid),
+                    }),
+                    Layer.mock(ProviderRegistry.ProviderRegistry)({
+                      getProviders: Effect.succeed([snapshot]),
+                    }),
+                  ),
+                ),
+              ),
+            ),
+          );
+        }
+      }),
+  );
 });
 
 describe("cross-provider launch routing", () => {

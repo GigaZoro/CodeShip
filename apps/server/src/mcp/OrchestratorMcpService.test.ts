@@ -3176,7 +3176,6 @@ describe("OrchestratorMcpService provider resolution", () => {
           assert.deepEqual(fork!.constraints, [
             "No V2 provider adapter is registered.",
             "Driver 'forkOnly' is not registered in this build.",
-            "Provider instance is disabled.",
           ]);
         }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(layerDependencies))));
       }),

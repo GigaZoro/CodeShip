@@ -12,6 +12,8 @@ export function providerConstraints(
   if (provider === undefined) return constraints;
   if (!isProviderAvailable(provider)) {
     constraints.push(provider.unavailableReason ?? "Provider driver is unavailable.");
+    // Unavailable snapshots carry placeholder `enabled: false` and probe fields.
+    return constraints;
   }
   if (!provider.enabled) {
     constraints.push("Provider instance is disabled.");

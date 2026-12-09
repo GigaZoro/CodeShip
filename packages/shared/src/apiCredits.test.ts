@@ -2,7 +2,12 @@ import type { ApiCreditUsageRow } from "@t3tools/contracts/apiCreditUsage";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { expect, it } from "vite-plus/test";
 
-import { formatApiCreditAmount, formatApiCreditTotal, summarizeApiCredits } from "./apiCredits.ts";
+import {
+  formatApiCreditAmount,
+  formatApiCreditTotal,
+  summarizeApiCredits,
+  summarizeProviderApiCredit,
+} from "./apiCredits.ts";
 
 const NOW = Date.parse("2026-11-30T00:00:00.000Z");
 
@@ -97,4 +102,170 @@ it("shows a sliver for a tiny balance instead of an empty bar", () => {
     NOW,
   );
   expect(summary.accounts[0]!.remainingPercent).toBe(1);
+});
+
+it("classifies configuration errors as error instead of expired and excludes them from usable totals", () => {
+  const errorMessage = "Unlock 1Password, then refresh to read the API credits key.";
+  const row: ApiCreditUsageRow = {
+    planInstanceId: ProviderInstanceId.make("claudeAgent"),
+    planName: "Claude",
+    suggestedGrantUsd: 200,
+    apiAccounts: [
+      {
+        instanceId: ProviderInstanceId.make("claudeAgent"),
+        displayName: "Claude",
+        credit: {
+          linkedPlanInstanceId: ProviderInstanceId.make("claudeAgent"),
+          grantUsd: 200,
+          cycleStart: "2026-11-30T00:00:00.000Z",
+          cycleEnd: "2026-11-30T00:00:00.000Z",
+          checkedAt: "2026-11-30T00:00:00.000Z",
+          meteringStartedAt: "2026-11-30T00:00:00.000Z",
+          balanceState: "exhausted",
+          spendUsd: null,
+          estimatedRemainingUsd: null,
+          spendSource: "metered",
+          unpricedUsage: true,
+          enabled: true,
+          configurationError: errorMessage,
+        },
+      },
+    ],
+  };
+  const summary = summarizeApiCredits([row], NOW);
+  expect(summary.usableGrantUsd).toBe(0);
+  expect(formatApiCreditTotal(summary)).toBe("No API credits available to use");
+  expect(summary.next).toBeNull();
+  expect(summary.accounts[0]?.state).toBe("error");
+  expect(summary.accounts[0]?.remainingPercent).toBeNull();
+  expect(summary.accounts[0]?.note).toBe(errorMessage);
+  expect(formatApiCreditAmount(summary.accounts[0]!)).toBe("Unavailable · $200.00 grant");
+});
+
+it("summarizes provider API credits clearly across active, paused, locked-secret, spent, and expired states", () => {
+  const base = {
+    linkedPlanInstanceId: ProviderInstanceId.make("claudeAgent"),
+    grantUsd: 200,
+    cycleStart: "2026-11-26T00:00:00.000Z",
+    cycleEnd: "2026-12-26T00:00:00.000Z",
+    checkedAt: "2026-11-30T00:00:00.000Z",
+    meteringStartedAt: "2026-11-26T00:00:00.000Z",
+    balanceState: "available" as const,
+    spendUsd: 20,
+    estimatedRemainingUsd: 180,
+    spendSource: "metered" as const,
+    unpricedUsage: false,
+    enabled: true,
+  };
+
+  expect(summarizeProviderApiCredit(base, NOW)).toMatchObject({
+    state: "available",
+    tone: "neutral",
+    listLabel: "API credits · $180.00 of $200.00 left",
+    headline: "$180.00 of $200.00 left",
+    detail: null,
+  });
+
+  // Live ApiCreditBalance.snapshot payloads on ServerProvider are unmetered until Usage meters them.
+  expect(
+    summarizeProviderApiCredit(
+      { ...base, spendUsd: 0, estimatedRemainingUsd: null, unpricedUsage: false },
+      NOW,
+    ),
+  ).toMatchObject({
+    state: "available",
+    tone: "neutral",
+    listLabel: "API credits · $200.00 grant",
+    headline: "Available · $200.00 grant",
+    detail: null,
+  });
+
+  expect(
+    summarizeProviderApiCredit(
+      { ...base, spendUsd: 0, estimatedRemainingUsd: null, unpricedUsage: true },
+      NOW,
+    ),
+  ).toMatchObject({
+    state: "unknown",
+    tone: "neutral",
+    listLabel: "API credits · $200.00 grant",
+    headline: "$200.00 grant · spend unknown",
+    detail: "Some usage could not be priced; remaining credit is unknown.",
+  });
+
+  expect(
+    summarizeProviderApiCredit(
+      { ...base, spendUsd: 45, estimatedRemainingUsd: null, unpricedUsage: true },
+      NOW,
+    ),
+  ).toMatchObject({
+    state: "unknown",
+    headline: "At least $45.00 spent of $200.00",
+  });
+
+  expect(
+    summarizeProviderApiCredit(
+      {
+        ...base,
+        enabled: false,
+        configurationError: "Configure an API credits key for this Claude account.",
+        reason: "Configure an API credits key for this Claude account.",
+      },
+      NOW,
+    ),
+  ).toMatchObject({
+    state: "disabled",
+    tone: "neutral",
+    listLabel: "API credits · Paused",
+    headline: "Paused · $200.00 grant",
+    detail: "Included API credits are turned off for this account.",
+  });
+
+  expect(
+    summarizeProviderApiCredit(
+      {
+        ...base,
+        enabled: false,
+        reason: "Anthropic reported a payment or charge for this account's API credits.",
+      },
+      NOW,
+    ),
+  ).toMatchObject({
+    state: "disabled",
+    detail: "Anthropic reported a payment or charge for this account's API credits.",
+  });
+
+  expect(
+    summarizeProviderApiCredit(
+      {
+        ...base,
+        balanceState: "exhausted",
+        configurationError: "Unlock 1Password, then refresh to read the API credits key.",
+      },
+      NOW,
+    ),
+  ).toMatchObject({
+    state: "error",
+    tone: "warning",
+    listLabel: "API credits · Unlock 1Password, then refresh to read the API credits key.",
+    headline: "Unavailable · $200.00 grant",
+    detail: "Unlock 1Password, then refresh to read the API credits key.",
+  });
+
+  expect(summarizeProviderApiCredit({ ...base, balanceState: "exhausted" }, NOW)).toMatchObject({
+    state: "spent",
+    tone: "error",
+    listLabel: "API credits · Spent",
+    headline: "Spent · $200.00 grant",
+  });
+
+  expect(
+    summarizeProviderApiCredit({ ...base, cycleEnd: "2026-11-29T00:00:00.000Z" }, NOW),
+  ).toMatchObject({
+    state: "expired",
+    tone: "error",
+    listLabel: "API credits · Expired",
+    headline: "Expired · $200.00 grant",
+    expiryLabel: null,
+  });
 });

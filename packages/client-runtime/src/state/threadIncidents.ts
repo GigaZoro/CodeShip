@@ -58,16 +58,14 @@ export function providerInstanceKey(
   return `${environmentId}\u0000${providerInstanceId}`;
 }
 
-/** A provider is down while it is enabled but unavailable or in error, as provider status reads it. */
+/** A provider is down while unavailable or while enabled in error, as provider status reads it. */
 export function isProviderDown(provider: {
   readonly enabled: boolean;
   readonly status: string;
   readonly availability?: string | undefined;
 }): boolean {
   return (
-    provider.enabled &&
-    provider.status !== "disabled" &&
-    (provider.availability === "unavailable" || provider.status === "error")
+    provider.availability === "unavailable" || (provider.enabled && provider.status === "error")
   );
 }
 
