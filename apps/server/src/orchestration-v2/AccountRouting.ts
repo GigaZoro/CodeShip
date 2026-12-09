@@ -1214,13 +1214,10 @@ function crossProviderRoutes(
         instanceId: account.instanceId,
         model: account.model,
       });
-      const routedSelection =
-        preferNamed && account.instanceId === selection.instanceId
-          ? routedBase
-          : withModelSelectionOptions(
-              routedBase,
-              acceptedOptionSelections(targetDescriptors, selection.options),
-            );
+      const routedSelection = withModelSelectionOptions(
+        routedBase,
+        acceptedOptionSelections(targetDescriptors, selection.options),
+      );
       return [
         {
           selection: routedSelection,
@@ -1533,7 +1530,6 @@ function fallbackLaunch(
     const model = runnableModel(provider, { ...input, model: fallback.model });
     if (model === null || accountLimitEnd(provider, input, model) !== null) continue;
     const base = { ...fallback, instanceId: provider.instanceId, model };
-    if (provider.instanceId === fallback.instanceId) return base;
     const descriptors = provider.models.find((entry) => entry.slug === model)?.capabilities
       ?.optionDescriptors;
     return withModelSelectionOptions(base, acceptedOptionSelections(descriptors, fallback.options));

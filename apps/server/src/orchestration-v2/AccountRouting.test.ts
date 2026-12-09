@@ -1888,6 +1888,108 @@ describe("cross-provider launch routing", () => {
       options: [{ id: "thought_level", value: "xhigh" }],
     });
   });
+
+  it("translates legacy thinking_level to thought_level when a saved fallback names an enabled Antigravity account", () => {
+    const antigravity = ProviderDriverKind.make("antigravity");
+    const agDefault = ProviderInstanceId.make("antigravity");
+    const thoughtLevelCaps = {
+      optionDescriptors: [
+        {
+          id: "thought_level",
+          label: "Thinking Level",
+          type: "select" as const,
+          options: [
+            { id: "low", label: "Low" },
+            { id: "medium", label: "Medium" },
+            { id: "high", label: "High" },
+            { id: "xhigh", label: "Extra high" },
+          ],
+        },
+      ],
+    };
+    const agProvider = provider(agDefault, {
+      driver: antigravity,
+      models: [
+        {
+          slug: "gemini-4-neon",
+          name: "Gemini 4 Neon",
+          aliases: [],
+          isCustom: false,
+          capabilities: thoughtLevelCaps,
+        },
+        {
+          slug: "gemini-4-hydrogen",
+          name: "Gemini 4 Hydrogen",
+          aliases: [],
+          isCustom: false,
+          capabilities: thoughtLevelCaps,
+        },
+      ],
+      usageLimits: {
+        checkedAt: "2026-11-03T11:59:00.000Z",
+        windows: [
+          {
+            id: "gemini-5h",
+            kind: "session",
+            label: "Gemini · 5-hour",
+            scope: "gemini-default",
+            usedPercent: 10,
+            resetsAt: "2026-11-04T06:00:00.000Z",
+          },
+        ],
+      },
+    });
+    const base = input([primary, second, codexMain, codexSpare, museMain]);
+    const sharedSettings = {
+      ...base.settings,
+      providerInstances: {
+        ...base.settings.providerInstances,
+        [agDefault]: { driver: antigravity, enabled: true },
+      },
+    };
+    for (const [model, level] of [
+      ["gemini-4-neon", "high"],
+      ["gemini-4-hydrogen", "medium"],
+    ] as const) {
+      const route = failoverLimitedLaunch({
+        ...base,
+        providers: [...base.providers, agProvider],
+        settings: sharedSettings,
+        fallbackModelSelections: [
+          {
+            instanceId: agDefault,
+            model,
+            options: [{ id: "thinking_level", value: level }],
+          },
+        ],
+      });
+      assert.deepEqual(route.failover, { reason: "usageLimit", crossProviderFrom: primary });
+      assert.deepEqual(route.selection, {
+        instanceId: agDefault,
+        model,
+        options: [{ id: "thought_level", value: level }],
+      });
+    }
+
+    const signedOutRoute = failoverLimitedLaunch({
+      ...base,
+      providers: [provider(primary, { auth: { status: "unauthenticated" } }), agProvider],
+      settings: {
+        ...sharedSettings,
+        fallbackModelSelection: {
+          instanceId: agDefault,
+          model: "gemini-4-neon",
+          options: [{ id: "thinking_level", value: "high" }],
+        },
+      },
+    });
+    assert.deepEqual(signedOutRoute.failover, { reason: "signedOut" });
+    assert.deepEqual(signedOutRoute.selection, {
+      instanceId: agDefault,
+      model: "gemini-4-neon",
+      options: [{ id: "thought_level", value: "high" }],
+    });
+  });
 });
 
 describe("a thread whose provider has no account with room", () => {

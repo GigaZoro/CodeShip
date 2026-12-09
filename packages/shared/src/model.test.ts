@@ -237,22 +237,26 @@ describe("offeredOptionSelections", () => {
   });
 
   it("maps legacy Antigravity thinking_level selections to thought_level when advertised", () => {
-    expect(
-      offeredOptionSelections(
-        [
-          {
-            id: "thought_level",
-            label: "Thinking Level",
-            type: "select",
-            options: [
-              { id: "high", label: "High" },
-              { id: "xhigh", label: "Extra High" },
-            ],
-          },
+    const descriptors = [
+      {
+        id: "thought_level",
+        label: "Thinking Level",
+        type: "select" as const,
+        options: [
+          { id: "high", label: "High" },
+          { id: "xhigh", label: "Extra High" },
         ],
-        [{ id: "thinking_level", value: "xhigh" }],
-      ),
+      },
+    ];
+    expect(
+      offeredOptionSelections(descriptors, [{ id: "thinking_level", value: "xhigh" }]),
     ).toEqual([{ id: "thought_level", value: "xhigh" }]);
+    expect(
+      getProviderOptionDescriptors({
+        caps: createModelCapabilities({ optionDescriptors: descriptors }),
+        selections: [{ id: "thinking_level", value: "high" }],
+      })[0]?.currentValue,
+    ).toBe("high");
   });
 });
 

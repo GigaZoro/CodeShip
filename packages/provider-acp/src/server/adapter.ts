@@ -46,7 +46,7 @@ import { parseGrepOutput } from "@t3tools/shared/grepOutput";
 import { makeToolStepTracker, type ToolStepTracker } from "@t3tools/shared/ToolStepTracker";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { HTML_RENDER_TOOL_NAME } from "@t3tools/shared/htmlRender";
-import { modelSelectionsEqual } from "@t3tools/shared/model";
+import { modelSelectionsEqual, withLegacyThinkingLevelOption } from "@t3tools/shared/model";
 import { type SelfInvocation, selfInvocationArgs } from "@t3tools/shared/nodeRuntime";
 import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
 import {
@@ -9594,7 +9594,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 : undefined;
             return granted !== undefined && !isRuntimeModeAbove(granted, ceiling);
           };
-          const explicitSelections = modelSelection.options ?? [];
+          const explicitSelections = withLegacyThinkingLevelOption(
+            configOptions,
+            modelSelection.options ?? [],
+          );
           const implicitSelections = unsetOptionDefaults.filter(
             (implicit) => !explicitSelections.some((selection) => selection.id === implicit.id),
           );

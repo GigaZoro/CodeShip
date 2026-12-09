@@ -321,10 +321,10 @@ function firstOfEachId(
 }
 
 // Antigravity ACP 1.4+ advertises `thought_level`; older saved selections used `thinking_level`.
-function withLegacyThinkingLevelOption<
+export function withLegacyThinkingLevelOption<
   Selections extends ReadonlyArray<ProviderOptionSelection> | null | undefined,
 >(
-  descriptors: ReadonlyArray<ProviderOptionDescriptor> | null | undefined,
+  descriptors: ReadonlyArray<{ readonly id: string }> | null | undefined,
   selections: Selections,
 ): Selections | Array<ProviderOptionSelection> {
   if (!selections?.length || !descriptors?.length) return selections;
@@ -386,7 +386,10 @@ export function getProviderOptionDescriptors(input: {
 }): ReadonlyArray<ProviderOptionDescriptor> {
   const { caps } = input;
   const baseDescriptors = (caps.optionDescriptors ?? []).map(cloneDescriptor);
-  const selections = withLegacyUltracodeEffort(baseDescriptors, input.selections);
+  const selections = withLegacyThinkingLevelOption(
+    baseDescriptors,
+    withLegacyUltracodeEffort(baseDescriptors, input.selections),
+  );
 
   return baseDescriptors.map((descriptor) =>
     withDescriptorCurrentValue(

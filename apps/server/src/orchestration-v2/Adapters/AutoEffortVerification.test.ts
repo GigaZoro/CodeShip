@@ -484,6 +484,121 @@ describe("AB#7416 pre-send model and effort verification", () => {
   );
 
   it.effect(
+    "Neon ACP session translates legacy thinking_level to live thought_level while preserving unsupported-value pre-send rejection",
+    () =>
+      Effect.gen(function* () {
+        const transcript: Array<TranscriptEntry> = [];
+        const promptCalled = yield* Deferred.make<void>();
+        const instanceId = ProviderInstanceId.make("antigravity_legacy_thinking");
+        const threadId = ThreadId.make("thread-neon-legacy-thinking");
+        const adapter = yield* makeAcpAdapterV2({
+          instanceId,
+          selfInvocation: yield* resolveSelfInvocation(),
+          flavor: {
+            driver: NEON_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            makeRuntime: () =>
+              Effect.succeed(
+                makeFakeAcpRuntime({
+                  transcript,
+                  promptCalled,
+                  initialOptions: [
+                    {
+                      id: "model",
+                      name: "Model",
+                      category: "model",
+                      type: "select",
+                      currentValue: "gemini-4-neon",
+                      options: [{ value: "gemini-4-neon", name: "Neon" }],
+                    },
+                    {
+                      id: "thought_level",
+                      name: "Thinking",
+                      category: "thought_level",
+                      type: "select",
+                      currentValue: "low",
+                      options: [
+                        { value: "low", name: "Low" },
+                        { value: "high", name: "High" },
+                      ],
+                    },
+                  ],
+                }),
+              ),
+          },
+        });
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: process.cwd(),
+        });
+        const legacySelection = {
+          instanceId,
+          model: "gemini-4-neon",
+          options: [{ id: "thinking_level", value: "high" }],
+        };
+        const session = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("ps-legacy-thinking-ok"),
+          modelSelection: legacySelection,
+          runtimePolicy,
+        });
+        const providerThread = yield* session.ensureThread({
+          threadId,
+          modelSelection: legacySelection,
+          runtimePolicy,
+        });
+        yield* session.startTurn({
+          appThread: makeTestAppThread(threadId, legacySelection),
+          threadId,
+          runOrdinal: 1,
+          providerThread,
+          runId: RunId.make("run-legacy-thinking-ok"),
+          attemptId: RunAttemptId.make("attempt-legacy-thinking-ok"),
+          rootNodeId: NodeId.make("node-legacy-thinking-ok"),
+          providerTurnOrdinal: 1,
+          message: {
+            messageId: MessageId.make("msg-legacy-thinking-ok"),
+            text: "Verify legacy option translation.",
+            attachments: [],
+            createdBy: "user",
+            creationSource: "web",
+          },
+          modelSelection: legacySelection,
+          runtimePolicy,
+        });
+        yield* Deferred.await(promptCalled);
+        assert.deepEqual(transcript.slice(0, 2), [
+          { method: "session/set_config_option", configId: "model", value: "gemini-4-neon" },
+          { method: "session/set_config_option", configId: "thought_level", value: "high" },
+        ]);
+
+        const unsupportedExit = yield* Effect.exit(
+          adapter.openSession({
+            threadId: ThreadId.make("thread-neon-legacy-thinking-unsupported"),
+            providerSessionId: ProviderSessionId.make("ps-legacy-thinking-unsupported"),
+            modelSelection: {
+              instanceId,
+              model: "gemini-4-neon",
+              options: [{ id: "thinking_level", value: "xhigh" }],
+            },
+            runtimePolicy,
+          }),
+        );
+        if (!Exit.isFailure(unsupportedExit)) {
+          throw new Error(
+            "expected openSession to fail when translated thought_level value is unsupported",
+          );
+        }
+        assert.equal(
+          makeProviderFailure({ cause: unsupportedExit.cause }).code,
+          OPTION_NOT_SUPPORTED_FAILURE_CODE,
+        );
+        assert.isTrue(isConfirmedPreSendOptionOrModelRejection(unsupportedExit.cause));
+      }).pipe(Effect.provide(adapterTestLayer)),
+  );
+
+  it.effect(
     "arbitrary ACP provider without an effort control or xhigh requirement remains eligible",
     () =>
       Effect.gen(function* () {

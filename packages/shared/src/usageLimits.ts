@@ -611,8 +611,17 @@ export function resolveNewThreadModelSelection(input: {
     (entry) => entry.instanceId === fallbackSelection.instanceId,
   );
   if (namedFallback && usable(namedFallback, fallbackSelection.model)) {
+    const resolvedModel =
+      resolveSelectableModel(namedFallback.driver, fallbackSelection.model, namedFallback.models) ??
+      fallbackSelection.model;
+    const descriptors = namedFallback.models.find((entry) => entry.slug === resolvedModel)
+      ?.capabilities?.optionDescriptors;
+    const adapted = withModelSelectionOptions(
+      fallbackSelection,
+      acceptedOptionSelections(descriptors, fallbackSelection.options),
+    );
     return {
-      selection: withEffortOf(fallbackSelection, selection, namedFallback),
+      selection: withEffortOf(adapted, selection, namedFallback),
       fallback: fallbackReason,
     };
   }

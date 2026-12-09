@@ -42,7 +42,7 @@
         {
           "instanceId": "antigravity",
           "model": "gemini-4-argon",
-          "options": [{ "id": "thinking_level", "value": "medium" }]
+          "options": [{ "id": "thought_level", "value": "medium" }]
         }
       ],
       "runCondition": {
@@ -72,7 +72,7 @@
         {
           "instanceId": "antigravity",
           "model": "gemini-4-neon",
-          "options": [{ "id": "thinking_level", "value": "high" }]
+          "options": [{ "id": "thought_level", "value": "high" }]
         }
       ],
       "runCondition": {
@@ -102,7 +102,7 @@
         {
           "instanceId": "antigravity",
           "model": "gemini-4-argon",
-          "options": [{ "id": "thinking_level", "value": "medium" }]
+          "options": [{ "id": "thought_level", "value": "medium" }]
         }
       ]
     },
@@ -125,7 +125,7 @@
         {
           "instanceId": "antigravity",
           "model": "gemini-4-argon",
-          "options": [{ "id": "thinking_level", "value": "medium" }]
+          "options": [{ "id": "thought_level", "value": "medium" }]
         }
       ]
     }
