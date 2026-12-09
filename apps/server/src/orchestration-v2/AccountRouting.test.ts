@@ -970,6 +970,19 @@ describe("limits from usage meters without a prior runtime refusal (AB#10467)", 
       expectedLimitedModels: [] as ReadonlyArray<string>,
     },
     {
+      name: "claude extra usage with usageAllowed=false and missing meters stays runnable",
+      account: provider(primary, {
+        usageLimits: {
+          checkedAt,
+          usageAllowed: false,
+          credits: { unlimited: true },
+          windows: [],
+        },
+      }),
+      expectedAccounts: [] as ReadonlyArray<readonly [ProviderInstanceId, string | null]>,
+      expectedLimitedModels: [] as ReadonlyArray<string>,
+    },
+    {
       name: "codex usageAllowed=false with only expired windows stays runnable",
       account: provider(codexId, {
         driver: ProviderDriverKind.make("codex"),
