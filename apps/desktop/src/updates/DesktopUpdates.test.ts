@@ -291,6 +291,32 @@ describe("DesktopUpdates", () => {
     ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
   });
 
+  it.effect("does not report a retained download below a raised release floor", () => {
+    const harness = makeHarness({
+      checkForUpdates: Effect.fail(
+        new ElectronUpdater.ElectronUpdaterCheckForUpdatesError({
+          channel: null,
+          cause: new Error("offline"),
+        }),
+      ),
+    });
+
+    return Effect.scoped(
+      Effect.gen(function* () {
+        const updates = yield* DesktopUpdates.DesktopUpdates;
+        yield* updates.configure;
+        harness.emit("update-downloaded", { version: "1.2.4" });
+        harness.emit("update-available", { version: "1.2.5" });
+        yield* flushCallbacks;
+
+        yield* updates.setChannel("latest", { minimumVersion: "1.2.5" });
+        assert.isNull(yield* updates.installableVersion);
+        assert.isFalse((yield* updates.install()).accepted);
+        assert.equal(harness.quitAndInstalls(), 0);
+      }),
+    ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
+  });
+
   it.effect("logs why it refused an install", () => {
     const harness = makeHarness();
     const refusals: Array<Record<string, unknown>> = [];

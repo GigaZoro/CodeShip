@@ -717,13 +717,20 @@ export const make = Effect.gen(function* () {
       Effect.map((outcome) => outcome !== "skipped"),
     );
 
-  /** The download an install would hand to the installer, superseded or not. */
-  const installableVersion = stateMutex.withPermits(1)(
+  /** The state with the download an install would hand over, superseded or not. */
+  const readInstallable = stateMutex.withPermits(1)(
     Effect.gen(function* () {
       const state = yield* Ref.get(updateStateRef);
-      return state.downloadedVersion ?? Option.getOrNull(yield* Ref.get(supersededDownloadRef));
+      if (state.downloadedVersion !== null) return { state, version: state.downloadedVersion };
+      const superseded = Option.getOrNull(yield* Ref.get(supersededDownloadRef));
+      const installable =
+        superseded !== null &&
+        superseded !== state.notAppliedVersion &&
+        (yield* offerable(superseded, state));
+      return { state, version: installable ? superseded : null };
     }),
   );
+  const installableVersion = Effect.map(readInstallable, ({ version }) => version);
 
   // Install refreshes before downloading, and a second check could pick a stale, older release.
   const downloadAvailableUpdate = Effect.fn("desktop.updates.downloadAvailableUpdate")(function* (
@@ -983,8 +990,9 @@ export const make = Effect.gen(function* () {
     reason: string,
     expectedVersion: string | undefined,
   ) {
-    const state = yield* Ref.get(updateStateRef);
-    const superseded = yield* Ref.get(supersededDownloadRef);
+    const [state, superseded] = yield* stateMutex.withPermits(1)(
+      Effect.all([Ref.get(updateStateRef), Ref.get(supersededDownloadRef)]),
+    );
     yield* logUpdaterWarning("refused the install", {
       reason,
       status: state.status,
@@ -1158,9 +1166,7 @@ export const make = Effect.gen(function* () {
     }
     const { expectedVersion } = options;
     let installVersion = expectedVersion;
-    const retained = yield* Ref.get(updateStateRef);
-    const retainedVersion =
-      retained.downloadedVersion ?? Option.getOrNull(yield* Ref.get(supersededDownloadRef));
+    const { state: retained, version: retainedVersion } = yield* readInstallable;
     const retainsExpectedDownload =
       retainedVersion !== null &&
       (expectedVersion === undefined || retainedVersion === expectedVersion);
