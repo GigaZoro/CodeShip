@@ -267,7 +267,7 @@ export const make = Effect.gen(function* () {
           );
         let result = yield* reserve(head);
         const gate = result.admitted ? undefined : result.decision.gateFailure;
-        if (gate === "landing_buffer_full" || gate === "main_red") {
+        if (gate === "main_red") {
           // Rework waiting behind other messages on this thread still gets to clear the gate.
           const rework = yield* firstFromDrainSender(
             messages,

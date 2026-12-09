@@ -2148,7 +2148,7 @@ export class OrchestratorMcpFailure extends Schema.TaggedError<OrchestratorMcpFa
     /** The options the launch would have run with, so the caller need not guess what was refused. */
     effectiveOptions: Schema.optional(Schema.Array(ProviderOptionSelection)),
     knownIncident: Schema.optional(OrchestratorMcpKnownIncident),
-    /** Which implementation gate refused a `repo_capacity_full` start, when one did. */
+    /** Which implementation gate refused a `repo_capacity_full` start, when one did. Only older servers send `landing_buffer_full`. */
     gateFailure: Schema.optional(
       Schema.Literals(["machine_full", "main_red", "landing_buffer_full"]),
     ),
