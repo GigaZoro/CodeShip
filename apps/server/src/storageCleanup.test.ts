@@ -1459,6 +1459,47 @@ it.live("preserves a Windows checkout switched during the final removal status",
   ),
 );
 
+it.live("gives the worktree admin dir lookup the same bound as the other cleanup git calls", () =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      const git = yield* GitVcsDriver.GitVcsDriver;
+      const bounds = new Map<string, number | null | undefined>();
+      const fixture = yield* cleanupFixture(undefined, true).pipe(
+        Effect.provideService(GitVcsDriver.GitVcsDriver, {
+          ...git,
+          execute: (input) => {
+            bounds.set(input.operation, input.timeoutMs);
+            return git.execute(input);
+          },
+        }),
+      );
+      fixture.disable();
+      const runId = RunId.make("finished-admin-dir");
+      const owner = shell({
+        branch: "feature",
+        worktreePath: fixture.worktree,
+        status: "completed",
+        latestRunId: runId,
+        latestRunCompletedAt: at(0),
+      });
+      fixture.setThreads([owner]);
+      yield* queueWorktreeRelease({
+        stateDir: fixture.config.stateDir,
+        threadId: owner.id,
+        runId,
+        worktreePath: fixture.worktree,
+        durableRef: "refs/heads/main",
+      });
+      const entry = (yield* fixture.service.runNow).entries[0];
+      expect(entry?.outcome, entry?.reason).toBe("removed");
+      expect(bounds.get("StorageCleanup.worktreeAdminDir")).toBe(
+        bounds.get("StorageCleanup.cleanupGit"),
+      );
+      expect(bounds.get("StorageCleanup.cleanupGit")).toBeGreaterThan(30_000);
+    }),
+  ),
+);
+
 const withLockedWindowsFile = <A, E, R>(target: string, whileLocked: Effect.Effect<A, E, R>) =>
   Effect.gen(function* () {
     yield* Effect.acquireRelease(
