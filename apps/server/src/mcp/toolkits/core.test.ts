@@ -2121,6 +2121,10 @@ it.effect(
   "t3_thread_configure switches intent by tag, and leaving a passive intent takes a repository slot",
   () => {
     const commands: Array<unknown> = [];
+    const admitted: Array<{
+      wakeThreadId: ThreadId | undefined;
+      checkoutPath: string | null | undefined;
+    }> = [];
     let full = true;
     const threadRecord = (id: string, extra: Record<string, unknown>) => ({
       thread: {
@@ -2176,21 +2180,44 @@ it.effect(
       expect(commands).toMatchObject([
         { type: "thread.tag.set", tag: "Brainstorm", tagged: false },
       ]);
+      commands.length = 0;
+
+      // A general delegate holds no slot until it implements, and then where it is counted as woken.
+      expect(yield* configure("general-thread")).toMatchObject({
+        structuredContent: { intent: "implementation" },
+      });
+      full = true;
+      const generalRefused = yield* configure("general-thread", "implementation");
+      expect(declaredFailure(generalRefused)).toMatchObject({ code: "repo_capacity_full" });
+      expect(commands).toEqual([]);
+      full = false;
+      const generalImplements = yield* configure("general-thread", "implementation");
+      expect(generalImplements.isError).toBe(false);
+      expect(commands).toMatchObject([
+        { type: "thread.tag.set", tag: "Delegate:General", tagged: false },
+      ]);
+      expect(admitted.slice(-2)).toEqual([
+        { wakeThreadId: "general-thread", checkoutPath: undefined },
+        { wakeThreadId: "general-thread", checkoutPath: undefined },
+      ]);
     }).pipe(
       Effect.provide(
         layerThreadToolkit.pipe(
           Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
           Layer.provide(NodeCrypto.layer),
           Layer.provide(
-            RepoConcurrencyAdmission.layerTest(({ requestedCount }) =>
-              Effect.sync(() => ({
-                allowed: !full,
-                activeCount: full ? 4 : 0,
-                requestedCount: requestedCount ?? 1,
-                limit: 4,
-                repoKey: "github.com/pingdotgg/t3code",
-                breakdown: [],
-              })),
+            RepoConcurrencyAdmission.layerTest(({ requestedCount, wakeThreadId, checkoutPath }) =>
+              Effect.sync(() => {
+                admitted.push({ wakeThreadId, checkoutPath });
+                return {
+                  allowed: !full,
+                  activeCount: full ? 4 : 0,
+                  requestedCount: requestedCount ?? 1,
+                  limit: 4,
+                  repoKey: "github.com/pingdotgg/t3code",
+                  breakdown: [],
+                };
+              }),
             ),
           ),
           Layer.provide(
@@ -2204,7 +2231,12 @@ it.effect(
                         tags: ["review"],
                         reviewAssignment: { handle: "review-handle" },
                       })
-                    : threadRecord(threadId, { tags: ["Brainstorm", "keep"] })) as never,
+                    : threadId === "general-thread"
+                      ? threadRecord(threadId, {
+                          tags: ["Delegate:General", "keep"],
+                          worktreePath: "/worktrees/general",
+                        })
+                      : threadRecord(threadId, { tags: ["Brainstorm", "keep"] })) as never,
                 ),
               dispatch: (command) =>
                 Effect.sync(() => {

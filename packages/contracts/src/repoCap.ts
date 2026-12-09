@@ -1,5 +1,7 @@
 import * as Schema from "effect/Schema";
 
+import { DelegatedTaskRole } from "./delegatedTaskRole.ts";
+
 /** Explicit exemption from the per-repository concurrent implementation thread cap. */
 export const RepoCapExemption = Schema.Literals(["broken_main", "incident"]);
 export type RepoCapExemption = typeof RepoCapExemption.Type;
@@ -24,10 +26,31 @@ export const passiveIntentOfTag = (tag: string): PassiveThreadIntent | undefined
   return PASSIVE_THREAD_INTENTS.find((intent) => intent === normalized);
 };
 
-export const isPassiveThreadIntentTag = (tag: string): boolean =>
-  passiveIntentOfTag(tag) !== undefined;
-
 export const passiveIntentOf = (
   intent: ThreadIntent | undefined,
 ): PassiveThreadIntent | undefined =>
   intent === undefined || intent === "implementation" ? undefined : intent;
+
+export type NonImplementationDelegatedRole = Exclude<DelegatedTaskRole, "implementation">;
+
+/**
+ * An explicit role other than implementation holds no repository slot. An omitted role still
+ * takes one, since most delegates are asked to change code.
+ */
+export const isNonImplementationDelegatedRole = (
+  role: DelegatedTaskRole | undefined,
+): role is NonImplementationDelegatedRole => role !== undefined && role !== "implementation";
+
+/** The tag that keeps a delegate of `role` off the repository slots. */
+export const delegatedRoleTag = (role: NonImplementationDelegatedRole): string =>
+  passiveIntentOfTag(role) ?? `delegate:${role}`;
+
+const DELEGATED_ROLE_TAGS: ReadonlyArray<string> = DelegatedTaskRole.literals.flatMap((role) =>
+  role === "implementation" || passiveIntentOfTag(role) !== undefined
+    ? []
+    : [delegatedRoleTag(role)],
+);
+
+/** A tag that keeps its thread off the repository slots: a passive intent or a delegate's role. */
+export const isNonImplementationTag = (tag: string): boolean =>
+  passiveIntentOfTag(tag) !== undefined || DELEGATED_ROLE_TAGS.includes(tag.trim().toLowerCase());

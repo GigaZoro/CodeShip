@@ -2417,6 +2417,7 @@ it.effect(
       threadClosed,
       label: null,
       command: "vp run check:changed",
+      cwd: "/workspace",
     });
     let commands: ReadonlyArray<ProjectionStore.ProjectionOpenCommandTask> = [];
     return Effect.gen(function* () {

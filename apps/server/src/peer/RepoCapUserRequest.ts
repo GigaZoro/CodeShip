@@ -83,6 +83,12 @@ export const withRepoSlotOrUserRequest = <A, E, R>(input: {
   readonly projectId: ProjectId;
   readonly requestedCount?: number;
   readonly delegatingThreadId?: ThreadId;
+  /** The chat that becomes implementation work, admitted where it is counted. */
+  readonly wakeThreadId?: ThreadId;
+  /** The woken chat leaves a passive intent, so it takes a slot it does not hold yet. */
+  readonly wakeLeavesPassiveIntent?: boolean;
+  /** The checkout the new work runs in, when it is not its project's root. */
+  readonly checkoutPath?: string | null;
   readonly caller: ShellOrigin | undefined;
   readonly runId: RunId | null;
   readonly use: (
@@ -100,6 +106,9 @@ export const withRepoSlotOrUserRequest = <A, E, R>(input: {
       ...(input.delegatingThreadId === undefined
         ? {}
         : { delegatingThreadId: input.delegatingThreadId }),
+      ...(input.wakeThreadId === undefined ? {} : { wakeThreadId: input.wakeThreadId }),
+      ...(input.wakeLeavesPassiveIntent === true ? { wakeLeavesPassiveIntent: true } : {}),
+      ...(input.checkoutPath == null ? {} : { checkoutPath: input.checkoutPath }),
       use: (decision) => {
         admitted = true;
         return input.use(undefined, decision);

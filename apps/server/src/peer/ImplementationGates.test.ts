@@ -2,6 +2,7 @@ import { assert, describe, it } from "@effect/vitest";
 
 import {
   deriveMachineBudget,
+  implementationGateFailure,
   machineHasSeats,
   repoAllowsImplementation,
 } from "./ImplementationGates.ts";
@@ -24,5 +25,43 @@ describe("implementation admission", () => {
     assert.isTrue(repoAllowsImplementation(1, false));
     assert.isFalse(repoAllowsImplementation(2, false));
     assert.isFalse(repoAllowsImplementation(0, true));
+  });
+
+  const fullBuffer = { occupied: 1, limit: 4, finishedChanges: 2, mainHealth: "green" } as const;
+
+  it("gates a shared seat on the repository slot it still adds", () => {
+    assert.equal(
+      implementationGateFailure({
+        ...fullBuffer,
+        requestedSeats: 0,
+        requestedSlots: 1,
+        drainsBuffer: false,
+      }),
+      "landing_buffer_full",
+    );
+  });
+
+  it("lets a start that adds no repository slot past a full landing buffer", () => {
+    assert.isNull(
+      implementationGateFailure({
+        ...fullBuffer,
+        requestedSeats: 1,
+        requestedSlots: 0,
+        drainsBuffer: false,
+      }),
+    );
+  });
+
+  it("still refuses a draining start the machine has no seat for", () => {
+    assert.equal(
+      implementationGateFailure({
+        ...fullBuffer,
+        occupied: 4,
+        requestedSeats: 1,
+        requestedSlots: 1,
+        drainsBuffer: true,
+      }),
+      "machine_full",
+    );
   });
 });

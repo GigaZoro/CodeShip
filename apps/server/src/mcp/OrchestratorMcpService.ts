@@ -104,7 +104,12 @@ import {
   type ScheduledTaskUpsertInput,
 } from "@t3tools/contracts/scheduledTask";
 import { SECRET_REQUEST_UNSAVED_NOTE } from "@t3tools/contracts/secretRequest";
-import { type RepoCapBypass, passiveIntentOf } from "@t3tools/contracts/repoCap";
+import {
+  type RepoCapBypass,
+  delegatedRoleTag,
+  isNonImplementationDelegatedRole,
+  passiveIntentOf,
+} from "@t3tools/contracts/repoCap";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import {
   isProviderInstanceBackgroundAllowed,
@@ -199,6 +204,7 @@ import { makeKeyedGate } from "../keyedGate.ts";
 import { defaultWorktreeStrategy } from "../vcs/defaultWorktreeStrategy.ts";
 import { isSnoozed } from "../orchestration-v2/ThreadSettlementService.ts";
 import { userFacingDispatchErrorMessage } from "../orchestration-v2/UserFacingErrors.ts";
+import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import { occurrenceSlot } from "../scheduledTasks/Schedule.ts";
@@ -1916,6 +1922,9 @@ const make = Effect.gen(function* () {
   const worktreeCapacity = Option.getOrUndefined(
     yield* Effect.serviceOption(RepoWorktreeCapacity.RepoWorktreeCapacity),
   );
+  const readRepositoryIdentity = Option.getOrUndefined(
+    yield* Effect.serviceOption(ProjectEnrichmentService.ProjectEnrichmentService),
+  )?.readRepositoryIdentity;
 
   const readCapacity = () =>
     MachinePlacement.readLocalCapacity({
@@ -1923,6 +1932,7 @@ const make = Effect.gen(function* () {
       memoryAdmission,
       projections,
       projects,
+      readRepositoryIdentity,
       repoCapTuner,
       worktreeCapacity,
     });
@@ -5000,7 +5010,7 @@ const make = Effect.gen(function* () {
           (input.interactionMode === "plan" ||
             ((input.interactionMode === undefined || input.interactionMode === "inherit") &&
               parent.thread.interactionMode === "plan"));
-        const nonImplementationRole = RepoConcurrencyAdmission.isNonImplementationRole(input.role)
+        const nonImplementationRole = isNonImplementationDelegatedRole(input.role)
           ? input.role
           : undefined;
         const needsRepoSlot =
@@ -5497,7 +5507,9 @@ const make = Effect.gen(function* () {
                   ? {}
                   : { reviewEvidence: { ...(subject ? { subject } : {}), serverNote } }),
                 ...(reviewAssignment === undefined ? {} : { reviewAssignment }),
-                ...(nonImplementationRole === undefined ? {} : { tags: [nonImplementationRole] }),
+                ...(nonImplementationRole === undefined
+                  ? {}
+                  : { tags: [delegatedRoleTag(nonImplementationRole)] }),
                 ...(repoCapBypass === undefined ? {} : { repoCapBypass }),
                 ...(input.scopeKey === undefined ? {} : { scopeKey: input.scopeKey }),
               })
@@ -5569,6 +5581,13 @@ const make = Effect.gen(function* () {
                   // A child on another machine is counted there, apart from its parent's unit.
                   ...(explicitEnvironmentId === undefined
                     ? { delegatingThreadId: parent.thread.id }
+                    : {}),
+                  // A local shared child of this project works in its parent's checkout; an
+                  // isolated one gets a worktree of the project's own repository.
+                  ...(foreignProjectId === undefined &&
+                  explicitEnvironmentId === undefined &&
+                  input.isolation !== "worktree"
+                    ? { checkoutPath: parent.thread.worktreePath }
                     : {}),
                   caller: parent.thread,
                   runId: parentRun.id,
@@ -6215,6 +6234,8 @@ const make = Effect.gen(function* () {
                   projections,
                   projectId: parent.thread.projectId,
                   requestedCount: requestedImplementationCount,
+                  // The new threads share the parent's checkout, so its repository is the one checked.
+                  checkoutPath: parent.thread.worktreePath,
                   caller: parent.thread,
                   runId: parentRun.id,
                   use: createBatch,

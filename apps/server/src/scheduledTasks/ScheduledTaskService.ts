@@ -3881,6 +3881,13 @@ export const layer = Layer.effect(
       return {
         projectId: task.projectId,
         scheduledPurpose: exemption === "drain" ? "drain" : "implementation",
+        // A bound run wakes its thread in the checkout it already works in; a new thread starts
+        // in the worktree the task names.
+        ...(task.threadId === null || scheduledTaskThreadMode(task) === "new_thread"
+          ? task.workspaceStrategy.type === "existing_worktree"
+            ? { checkoutPath: task.workspaceStrategy.worktreePath }
+            : {}
+          : { wakeThreadId: task.threadId }),
       } satisfies RepoConcurrencyAdmission.RepoConcurrencyCheckInput;
     });
 

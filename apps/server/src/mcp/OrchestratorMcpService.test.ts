@@ -13322,6 +13322,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
               threadClosed: null,
               label: "land",
               command: "node .github/scripts/landing-turn.cjs land",
+              cwd: "/wt/impl",
             },
           ]),
           getThread: (threadId) =>
@@ -13667,6 +13668,8 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
           readonly targetEnvironmentId?: EnvironmentId;
           /** Who wrote the message that began the parent's turn; unset leaves no projection store. */
           readonly turnStartedBy?: "person" | "agent";
+          readonly isolation?: "shared" | "worktree";
+          readonly parentWorktreePath?: string;
         }) =>
           Effect.gen(function* () {
             const dispatchedLocally = yield* Ref.make(0);
@@ -13674,6 +13677,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
               ReadonlyArray<ReadonlyArray<string> | undefined>
             >([]);
             const dispatchedBypasses = yield* Ref.make<ReadonlyArray<string | undefined>>([]);
+            const checkedCheckouts: Array<string | null | undefined> = [];
             const parentRecords = (
               subagents: OrchestrationV2ThreadProjection["subagents"],
             ): OrchestrationV2ThreadProjection => {
@@ -13684,6 +13688,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
                   ...records.thread,
                   createdBy: "user",
                   lineage: { rootThreadId: parentThreadId },
+                  worktreePath: input.parentWorktreePath ?? null,
                 },
               } as OrchestrationV2ThreadProjection;
             };
@@ -13721,15 +13726,19 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
             const dependencies = Layer.mergeAll(
               NodeServices.layer,
               ServerSettings.layerTest(),
-              RepoConcurrencyAdmission.layerTest(({ requestedCount }) =>
-                Effect.succeed({
-                  allowed: input.activeCount + (requestedCount ?? 1) <= 4,
-                  activeCount: input.activeCount,
-                  requestedCount: requestedCount ?? 1,
-                  limit: 4,
-                  repoKey: "github.com/pingdotgg/t3code",
-                  breakdown: [{ environmentId: "local", label: "local", count: input.activeCount }],
-                }),
+              RepoConcurrencyAdmission.layerTest(({ requestedCount, checkoutPath }) =>
+                Effect.sync(() => checkedCheckouts.push(checkoutPath)).pipe(
+                  Effect.as({
+                    allowed: input.activeCount + (requestedCount ?? 1) <= 4,
+                    activeCount: input.activeCount,
+                    requestedCount: requestedCount ?? 1,
+                    limit: 4,
+                    repoKey: "github.com/pingdotgg/t3code",
+                    breakdown: [
+                      { environmentId: "local", label: "local", count: input.activeCount },
+                    ],
+                  }),
+                ),
               ),
               Layer.mock(ProviderRegistry.ProviderRegistry)({
                 getProviders: Effect.succeed([codexProvider]),
@@ -13825,7 +13834,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
                 .delegateTask(scope, {
                   task: "Do work",
                   role: input.role ?? "implementation",
-                  isolation: "worktree",
+                  isolation: input.isolation ?? "worktree",
                   ...(input.interactionMode === undefined
                     ? {}
                     : { interactionMode: input.interactionMode }),
@@ -13843,6 +13852,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
               dispatchedTags: yield* Ref.get(dispatchedTags),
               dispatchedBypasses: yield* Ref.get(dispatchedBypasses),
               remoteDelegations: yield* Ref.get(remoteDelegations),
+              checkedCheckouts,
             };
           });
 
@@ -13879,6 +13889,20 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
           assert.equal(allowedRole.localDispatches, 1);
           assert.deepEqual(allowedRole.dispatchedTags, [[role]]);
         }
+        // A shared child works in its parent's checkout; an isolated one gets a worktree of the
+        // project's own repository, so its parent's checkout says nothing about where it counts.
+        const shared = yield* runDelegate({
+          activeCount: 0,
+          isolation: "shared",
+          parentWorktreePath: "/workspace/other-repo",
+        });
+        assert.deepEqual(shared.checkedCheckouts, ["/workspace/other-repo"]);
+        const isolated = yield* runDelegate({
+          activeCount: 0,
+          parentWorktreePath: "/workspace/other-repo",
+        });
+        assert.deepEqual(isolated.checkedCheckouts, [undefined]);
+
         const plan = yield* runDelegate({ activeCount: 4, interactionMode: "plan" });
         assert.equal(plan.localDispatches, 1);
         const retry = yield* runDelegate({ activeCount: 4, hasReceipt: true });

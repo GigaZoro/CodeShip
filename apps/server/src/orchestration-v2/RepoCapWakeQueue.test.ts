@@ -359,6 +359,58 @@ it.effect(
   },
 );
 
+it.effect(
+  "a full repository holds back only its own sends, not a worktree of another repository in the same project",
+  () => {
+    const attempts: Array<ThreadId | undefined> = [];
+    const other = ThreadId.make("thread:other-repo");
+    // The admission reads the worktree's repository; this fake knows which thread works there.
+    const repositoryOf = (threadId: ThreadId | undefined) =>
+      threadId === other ? "other" : "project";
+    return Effect.gen(function* () {
+      const full = yield* createIdleThread("full-repo-a");
+      const fullLater = yield* createIdleThread("full-repo-b");
+      yield* createIdleThread("other-repo", "/worktrees/other-repository");
+      yield* agentSend(full, "full-repo-a", true);
+      yield* agentSend(fullLater, "full-repo-b", true);
+      const [otherRun] = yield* agentSend(other, "other-repo", true);
+      const queue = yield* RepoCapWakeQueue.make;
+
+      yield* queue.queueChanged;
+      assert.deepEqual(attempts, [full, other]);
+      assert.notEqual(
+        (yield* runsOf(other)).find((run) => run.id === otherRun?.id)?.status,
+        "queued",
+      );
+      assert.equal((yield* runsOf(fullLater))[0]?.status, "queued");
+    }).pipe(
+      Effect.provide(
+        Layer.merge(
+          layerTest,
+          RepoConcurrencyAdmission.layerTest({
+            repositoryOf: (input) => Effect.succeed(repositoryOf(input.wakeThreadId)),
+            withReservation: (input, use) =>
+              Effect.gen(function* () {
+                attempts.push(input.wakeThreadId);
+                const allowed = repositoryOf(input.wakeThreadId) === "other";
+                const decision = {
+                  allowed,
+                  activeCount: allowed ? 0 : 4,
+                  requestedCount: 1,
+                  limit: 4,
+                  repoKey: null,
+                  breakdown: [],
+                };
+                if (!allowed) return { admitted: false as const, decision };
+                return { admitted: true as const, decision, value: yield* use(decision) };
+              }),
+          }),
+        ),
+      ),
+    );
+  },
+);
+
 it.effect("a reviewer's held send passes one that a repository gate holds ahead of it", () => {
   const attempts: Array<{ thread: ThreadId | undefined; senders: ReadonlyArray<ThreadId> }> = [];
   let reviewer: ThreadId | undefined;
@@ -806,6 +858,7 @@ it.effect(
           RepoConcurrencyAdmission.RepoConcurrencyAdmission,
           RepoConcurrencyAdmission.RepoConcurrencyAdmission.of({
             check: () => Effect.die("unused"),
+            repositoryOf: (input) => Effect.succeed(input.projectId),
             withReservation: (input, use) =>
               Effect.gen(function* () {
                 drainAttempts.push(input.wakeThreadId);

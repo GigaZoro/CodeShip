@@ -1,7 +1,6 @@
 import {
   CommandId,
   type MessageId,
-  type ProjectId,
   type RunId,
   type ThreadId,
 } from "@t3tools/contracts/baseSchemas";
@@ -197,10 +196,12 @@ export const make = Effect.gen(function* () {
     }
     // Once a repository at its cap refuses its oldest send, later ones for it wait behind that one.
     // A gate refusal holds back only that send: a later one may need no new seat, or clear the gate.
-    const refused = new Set<ProjectId>();
+    // Keyed by the repository keys the thread works under, which another project's checkout can
+    // share and a worktree of another repository does not.
+    const refused = new Set<string>();
     // A refused chat that holds no slot waits for one to free. Only chats that already hold one may
     // start past it: they are what frees slots.
-    const slotHoldersOnly = new Set<ProjectId>();
+    const slotHoldersOnly = new Set<string>();
     // Once a thread's oldest held send is seen in this sweep, later sends on it wait behind it.
     const seenThreads = new Set<ThreadId>();
     const seenHeldIds = new Set<RunId>();
@@ -217,7 +218,10 @@ export const make = Effect.gen(function* () {
         }
         const projectId = yield* projectOf(run.threadId);
         if (projectId === null) continue;
-        if (refused.has(projectId) || seenThreads.has(run.threadId)) {
+        const repository = Option.isNone(admission)
+          ? projectId
+          : yield* admission.value.repositoryOf({ projectId, wakeThreadId: run.threadId });
+        if (refused.has(repository) || seenThreads.has(run.threadId)) {
           stillWaiting = true;
           continue;
         }
@@ -257,7 +261,7 @@ export const make = Effect.gen(function* () {
               wakeThreadId: target.threadId,
               senderThreadIds: sendersOf(messages, target),
               ...(linkedSenderDrains(messages, target) ? { linkedSenderDrains: true } : {}),
-              ...(slotHoldersOnly.has(projectId) ? { slotHolderOnly: true } : {}),
+              ...(slotHoldersOnly.has(repository) ? { slotHolderOnly: true } : {}),
             },
             () => admit(target, nowMs),
           );
@@ -273,7 +277,7 @@ export const make = Effect.gen(function* () {
         }
         if (!result.admitted) {
           if (result.decision.gateFailure === undefined) {
-            (result.decision.takesNewSlot === true ? slotHoldersOnly : refused).add(projectId);
+            (result.decision.takesNewSlot === true ? slotHoldersOnly : refused).add(repository);
           }
           stillWaiting = true;
         } else if (!result.value.lifted || result.value.threadStillHasHeld) {

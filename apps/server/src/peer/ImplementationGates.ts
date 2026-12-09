@@ -27,18 +27,27 @@ export function repoAllowsImplementation(finishedChanges: number, mainRed: boole
   return finishedChanges < 2 && !mainRed;
 }
 
+/**
+ * The machine judges the seats a start takes; the repository gates judge only the slot it adds to
+ * that repository. A child sharing a seat with another repository's work still opens a slot here.
+ */
 export function implementationGateFailure(input: {
   readonly occupied: number;
   readonly limit: number;
-  readonly requested: number;
+  readonly requestedSeats: number;
+  readonly requestedSlots: number;
   readonly drainsBuffer: boolean;
   readonly finishedChanges: number;
   readonly mainHealth: "red" | "green" | "unknown";
 }) {
-  if (input.requested === 0) return null;
-  if (!machineHasSeats(input.limit, input.occupied, input.requested)) return "machine_full";
+  if (
+    input.requestedSeats > 0 &&
+    !machineHasSeats(input.limit, input.occupied, input.requestedSeats)
+  ) {
+    return "machine_full";
+  }
   // Draining passes only the repository gates: the machine still has to run it.
-  if (input.drainsBuffer) return null;
+  if (input.requestedSlots === 0 || input.drainsBuffer) return null;
   if (!repoAllowsImplementation(input.finishedChanges, input.mainHealth === "red")) {
     return input.mainHealth === "red" ? "main_red" : "landing_buffer_full";
   }

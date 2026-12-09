@@ -15,6 +15,7 @@ import {
   EnvironmentId,
   EventId,
   NodeId,
+  ProjectId,
   type ThreadId,
 } from "@t3tools/contracts/baseSchemas";
 import type { MemoryShortage } from "@t3tools/contracts/hostMemory";
@@ -81,6 +82,8 @@ import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.t
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ProjectService from "../project/ProjectService.ts";
+import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.ts";
+import * as RepoConcurrencyAdmission from "../peer/RepoConcurrencyAdmission.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import { readProcessStartedAt } from "../serverRuntimeState.ts";
 import * as CommandRunner from "./CommandRunner.ts";
@@ -2091,6 +2094,278 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
     }),
   );
 
+  it.effect("admits a chat at its project's root into the repository it lands before landing", () =>
+    Effect.gen(function* () {
+      const chat = yield* seedLiveParent({
+        name: "command-root-lands-other",
+        driver,
+        modelSelection,
+      });
+      const otherCheckout = NodeFS.realpathSync(
+        NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-other-checkout-")),
+      );
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => NodeFS.rmSync(otherCheckout, { recursive: true, force: true })),
+      );
+      const reservations: Array<RepoConcurrencyAdmission.RepoConcurrencyCheckInput> = [];
+      const fullOtherRepository = Layer.mergeAll(
+        RepoConcurrencyAdmission.layerTest((input) =>
+          Effect.sync(() => {
+            reservations.push(input);
+            return {
+              allowed: false,
+              activeCount: 1,
+              requestedCount: 1,
+              limit: 1,
+              repoKey: "github.com/acme/other",
+              breakdown: [],
+            };
+          }),
+        ),
+        Layer.mock(ProjectEnrichmentService.ProjectEnrichmentService)({
+          readRepositoryIdentity: (path) =>
+            Effect.succeed(
+              path === otherCheckout
+                ? {
+                    canonicalKey: "github.com/acme/other",
+                    locator: {
+                      source: "git-remote" as const,
+                      remoteName: "origin",
+                      remoteUrl: "https://github.com/acme/other.git",
+                    },
+                  }
+                : null,
+            ),
+        }),
+      );
+
+      const refused = yield* withServer((runner) =>
+        runner.run(
+          callerOf(chat.threadId),
+          keyed({ command: "node .github/scripts/landing-turn.cjs land", cwd: otherCheckout }),
+        ),
+      ).pipe(Effect.provide(fullOtherRepository), Effect.flip);
+
+      assert.equal(refused.code, "repo_capacity_full");
+      assert.deepEqual(reservations, [
+        {
+          projectId: ProjectId.make("project:command-root-lands-other"),
+          wakeThreadId: chat.threadId,
+          checkoutPath: otherCheckout,
+          scheduledPurpose: "drain",
+        },
+      ]);
+      const projection = yield* Orchestrator.OrchestratorV2.pipe(
+        Effect.flatMap((orchestrator) => orchestrator.getThreadProjection(chat.threadId)),
+      );
+      assert.lengthOf(projection.subagents, 0);
+    }),
+  );
+
+  it.effect("gives a retry its recorded command back once that repository is full", () =>
+    Effect.gen(function* () {
+      const chat = yield* seedLiveParent({
+        name: "command-root-retries-other",
+        driver,
+        modelSelection,
+      });
+      const otherCheckout = NodeFS.realpathSync(
+        NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-other-checkout-")),
+      );
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => NodeFS.rmSync(otherCheckout, { recursive: true, force: true })),
+      );
+      let full = false;
+      const otherRepository = Layer.mergeAll(
+        RepoConcurrencyAdmission.layerTest(() =>
+          Effect.sync(() => ({
+            allowed: !full,
+            activeCount: full ? 1 : 0,
+            requestedCount: 1,
+            limit: 1,
+            repoKey: "github.com/acme/other",
+            breakdown: [],
+          })),
+        ),
+        Layer.mock(ProjectEnrichmentService.ProjectEnrichmentService)({
+          readRepositoryIdentity: (path) =>
+            Effect.succeed(
+              path === otherCheckout
+                ? {
+                    canonicalKey: "github.com/acme/other",
+                    locator: {
+                      source: "git-remote" as const,
+                      remoteName: "origin",
+                      remoteUrl: "https://github.com/acme/other.git",
+                    },
+                  }
+                : null,
+            ),
+        }),
+      );
+      const request = {
+        command: "echo other",
+        cwd: otherCheckout,
+        clientRequestId: "command-root-retries-other",
+      };
+      const first = yield* withServer((runner) =>
+        runner
+          .run(callerOf(chat.threadId), request)
+          .pipe(Effect.tap(() => nextWake(chat.threadId))),
+      ).pipe(Effect.provide(otherRepository));
+
+      full = true;
+      const retried = yield* withServer((runner) =>
+        runner.run(callerOf(chat.threadId), request),
+      ).pipe(Effect.provide(otherRepository));
+
+      assert.equal(retried.taskId, first.taskId);
+    }),
+  );
+
+  it.effect("gives simultaneous requests for a repository's last slot one task", () =>
+    Effect.gen(function* () {
+      const chat = yield* seedLiveParent({
+        name: "command-root-races-other",
+        driver,
+        modelSelection,
+      });
+      const otherCheckout = NodeFS.realpathSync(
+        NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-other-checkout-")),
+      );
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => NodeFS.rmSync(otherCheckout, { recursive: true, force: true })),
+      );
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const secondRead = yield* Deferred.make<void>();
+      let reads = 0;
+      let checks = 0;
+      const lastSlot = Layer.mergeAll(
+        RepoConcurrencyAdmission.layerTest(() =>
+          Effect.gen(function* () {
+            checks += 1;
+            const allowed = checks === 1;
+            // The first holds the last slot until the second has read the chat's tasks.
+            if (allowed) yield* Deferred.await(secondRead);
+            return {
+              allowed,
+              activeCount: allowed ? 0 : 1,
+              requestedCount: 1,
+              limit: 1,
+              repoKey: "github.com/acme/other",
+              breakdown: [],
+            };
+          }),
+        ),
+        Layer.mock(ProjectEnrichmentService.ProjectEnrichmentService)({
+          readRepositoryIdentity: (path) =>
+            Effect.succeed(
+              path === otherCheckout
+                ? {
+                    canonicalKey: "github.com/acme/other",
+                    locator: {
+                      source: "git-remote" as const,
+                      remoteName: "origin",
+                      remoteUrl: "https://github.com/acme/other.git",
+                    },
+                  }
+                : null,
+            ),
+        }),
+      );
+      const request = {
+        command: "echo other",
+        cwd: otherCheckout,
+        clientRequestId: "command-root-races-other",
+      };
+      const [first, second] = yield* withServer((runner) =>
+        Effect.all(
+          [
+            runner.run(callerOf(chat.threadId), request),
+            runner.run(callerOf(chat.threadId), request),
+          ],
+          { concurrency: "unbounded" },
+        ).pipe(Effect.tap(() => nextWake(chat.threadId))),
+      ).pipe(
+        Effect.provide(lastSlot),
+        Effect.provideService(ThreadManagement.ThreadManagementService, {
+          ...threads,
+          getThreadRecords: (threadId, fields, filter) =>
+            threads.getThreadRecords(threadId, fields, filter).pipe(
+              Effect.tap(() => {
+                if (threadId !== chat.threadId || !fields.some((field) => field === "runs"))
+                  return Effect.void;
+                reads += 1;
+                return reads === 2 ? Deferred.succeed(secondRead, undefined) : Effect.void;
+              }),
+            ),
+        }),
+      );
+
+      assert.equal(second.taskId, first.taskId);
+    }),
+  );
+
+  it.effect("checks a chat's next command only after its first one there is recorded", () =>
+    Effect.gen(function* () {
+      const chat = yield* seedLiveParent({
+        name: "command-root-twice-in-other",
+        driver,
+        modelSelection,
+      });
+      const otherCheckout = NodeFS.realpathSync(
+        NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-other-checkout-")),
+      );
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => NodeFS.rmSync(otherCheckout, { recursive: true, force: true })),
+      );
+      let checks = 0;
+      const otherRepository = Layer.mergeAll(
+        RepoConcurrencyAdmission.layerTest(() =>
+          Effect.sync(() => {
+            checks += 1;
+            return {
+              allowed: true,
+              activeCount: 0,
+              requestedCount: 1,
+              limit: 1,
+              repoKey: "github.com/acme/other",
+              breakdown: [],
+            };
+          }),
+        ),
+        Layer.mock(ProjectEnrichmentService.ProjectEnrichmentService)({
+          readRepositoryIdentity: (path) =>
+            Effect.succeed(
+              path === otherCheckout
+                ? {
+                    canonicalKey: "github.com/acme/other",
+                    locator: {
+                      source: "git-remote" as const,
+                      remoteName: "origin",
+                      remoteUrl: "https://github.com/acme/other.git",
+                    },
+                  }
+                : null,
+            ),
+        }),
+      );
+      const start = (clientRequestId: string) => (runner: CommandRunner.CommandRunner["Service"]) =>
+        runner.run(callerOf(chat.threadId), {
+          command: "true",
+          cwd: otherCheckout,
+          clientRequestId,
+        });
+      yield* withServer((runner) =>
+        Effect.all([start("twice-in-other-1")(runner), start("twice-in-other-2")(runner)], {
+          concurrency: "unbounded",
+        }).pipe(Effect.tap(() => nextWake(chat.threadId))),
+      ).pipe(Effect.provide(otherRepository));
+
+      assert.equal(checks, 1);
+    }),
+  );
+
   describe.skipIf(isWindowsHost)("POSIX shell and process groups", () => {
     it.effect("starts heavy checks at the machine policy's lower priority", () =>
       Effect.gen(function* () {
@@ -2428,7 +2703,7 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
         cwd: chat.workspace,
         clientRequestId: "concurrent-retry",
       };
-      const baseFs = yield* FileSystem.FileSystem;
+      const threads = yield* ThreadManagement.ThreadManagementService;
       const bothRead = yield* Deferred.make<void>();
       let arrivals = 0;
       const [first, second] = yield* withServer((runner) =>
@@ -2440,19 +2715,25 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
           { concurrency: "unbounded" },
         ).pipe(Effect.tap(() => nextWake(chat.threadId))),
       ).pipe(
-        Effect.provideService(FileSystem.FileSystem, {
-          ...baseFs,
-          stat: (target) =>
-            Effect.gen(function* () {
-              // Hold both callers after getThreadRecords and before admission so both
-              // observe an empty parent.subagents snapshot before either records the task.
-              if (target === chat.workspace && arrivals < 2) {
-                arrivals += 1;
-                if (arrivals === 2) yield* Deferred.succeed(bothRead, undefined);
-                else yield* Deferred.await(bothRead);
-              }
-              return yield* baseFs.stat(target);
-            }),
+        Effect.provideService(ThreadManagement.ThreadManagementService, {
+          ...threads,
+          getThreadRecords: (threadId, fields, filter) =>
+            threads.getThreadRecords(threadId, fields, filter).pipe(
+              Effect.tap(() =>
+                Effect.gen(function* () {
+                  // Both callers read the chat's tasks before either records one.
+                  if (
+                    threadId !== chat.threadId ||
+                    !fields.some((field) => field === "runs") ||
+                    arrivals >= 2
+                  )
+                    return;
+                  arrivals += 1;
+                  if (arrivals === 2) yield* Deferred.succeed(bothRead, undefined);
+                  else yield* Deferred.await(bothRead);
+                }),
+              ),
+            ),
         }),
       );
       assert.equal(second.taskId, first.taskId);

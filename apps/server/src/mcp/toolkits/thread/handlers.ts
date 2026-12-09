@@ -12,7 +12,12 @@ import type {
   OrchestrationV2ServerCommand,
 } from "@t3tools/contracts/orchestrationV2";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
-import { type ThreadIntent, passiveIntentOf, passiveIntentOfTag } from "@t3tools/contracts/repoCap";
+import {
+  type ThreadIntent,
+  isNonImplementationTag,
+  passiveIntentOf,
+  passiveIntentOfTag,
+} from "@t3tools/contracts/repoCap";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { modelSelectionCommandType } from "@t3tools/shared/model";
@@ -124,9 +129,10 @@ const setThreadIntent = Effect.fn("mcp.setThreadIntent")(function* (input: {
       ? []
       : [{ tag: target, tagged: true }]),
     ...tags
+      // A delegate's role tag goes with any intent change, so a general or test delegate can implement.
       .filter((tag) => {
         const intent = passiveIntentOfTag(tag);
-        return intent !== undefined && intent !== target;
+        return intent === undefined ? isNonImplementationTag(tag) : intent !== target;
       })
       .map((tag) => ({ tag, tagged: false })),
   ];
@@ -163,6 +169,9 @@ const setThreadIntent = Effect.fn("mcp.setThreadIntent")(function* (input: {
     admission: yield* Effect.serviceOption(RepoConcurrencyAdmission.RepoConcurrencyAdmission),
     projections: yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2),
     projectId: thread.projectId,
+    // Admitted where the chat is counted: its worktree, or the repositories its commands run in.
+    wakeThreadId: thread.id,
+    wakeLeavesPassiveIntent: true,
     caller,
     runId: caller?.activeRunId ?? null,
     use: () => apply,

@@ -76,7 +76,7 @@ import {
   repositoryRewindCheckpoint,
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
-import { isPassiveThreadIntentTag } from "@t3tools/contracts/repoCap";
+import { isNonImplementationTag } from "@t3tools/contracts/repoCap";
 import {
   isRuntimeModeAbove,
   ProviderInteractionMode,
@@ -12776,8 +12776,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         createdBy: command.createdBy,
         creationSource: command.creationSource,
       });
-      // The child's intent is its own, never the parent's.
-      const inheritedTags = baseChildThread.tags?.filter((tag) => !isPassiveThreadIntentTag(tag));
+      // The child's intent and role are its own, never the parent's.
+      const inheritedTags = baseChildThread.tags?.filter((tag) => !isNonImplementationTag(tag));
       const mergedTags =
         command.tags === undefined || command.tags.length === 0
           ? inheritedTags

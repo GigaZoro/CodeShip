@@ -2509,6 +2509,97 @@ it.effect(
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
+it.effect("admits a run bound to a thread as a wake of that thread", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse("2026-11-10T12:00:00.000Z"));
+    const checked = yield* Ref.make<
+      ReadonlyArray<RepoConcurrencyAdmission.RepoConcurrencyCheckInput>
+    >([]);
+    const layer = runHistoryLayer(
+      () => Effect.die("a refused run never launches"),
+      Layer.empty,
+      MemoryAdmission.layerTest(),
+      layerSharedTaskDependencies(),
+      Layer.mock(ThreadManagementService.ThreadManagementService)({
+        getThreadShell: () =>
+          Effect.succeed({
+            projectId: "project-run-history",
+            deletedAt: null,
+            archivedAt: null,
+          } as never),
+      }),
+      RepoConcurrencyAdmission.layerTest((input) =>
+        Ref.update(checked, (inputs) => [...inputs, input]).pipe(
+          Effect.as({
+            allowed: false,
+            activeCount: 4,
+            requestedCount: 1,
+            limit: 4,
+            repoKey: "github.com/pingdotgg/t3code",
+            breakdown: [{ environmentId: "local" as const, label: "local", count: 4 }],
+          }),
+        ),
+      ),
+    );
+
+    yield* Effect.gen(function* () {
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      const runAt = { type: "once", runAt: "2026-11-10T12:00:30.000Z" };
+      const { task: bound } = yield* service.upsert(
+        yield* historyTask("Bound", { schedule: runAt, threadId: "thread:bound" }),
+        ScheduledTaskService.CHANGED_IN_APP,
+      );
+      const { task: fresh } = yield* service.upsert(
+        yield* historyTask("Fresh", { schedule: runAt }),
+        ScheduledTaskService.CHANGED_IN_APP,
+      );
+      const { task: inWorktree } = yield* service.upsert(
+        yield* historyTask("In worktree", {
+          schedule: runAt,
+          workspaceStrategy: { type: "existing_worktree", worktreePath: "/wt/existing" },
+        }),
+        ScheduledTaskService.CHANGED_IN_APP,
+      );
+      const { task: boundInWorktree } = yield* service.upsert(
+        yield* historyTask("Bound in worktree", {
+          schedule: runAt,
+          threadId: "thread:bound-in-worktree",
+          workspaceStrategy: { type: "existing_worktree", worktreePath: "/wt/elsewhere" },
+        }),
+        ScheduledTaskService.CHANGED_IN_APP,
+      );
+      const deferred = yield* service.subscribeList().pipe(
+        Stream.filter(({ tasks }) =>
+          [bound, fresh, inWorktree, boundInWorktree].every(
+            (task) => tasks.find((entry) => entry.id === task.id)?.nextRunAt !== task.nextRunAt,
+          ),
+        ),
+        Stream.runHead,
+        Effect.forkChild,
+      );
+      yield* TestClock.adjust("35 seconds");
+      yield* Fiber.join(deferred);
+
+      // A bound run wakes its thread where it already works, whatever worktree the task names; a
+      // run that starts a new thread has none to wake, and one in an existing worktree is checked
+      // against that worktree's repository.
+      const inputs = yield* Ref.get(checked);
+      expect(
+        new Set(
+          inputs.map((input) => `${input.wakeThreadId ?? "-"} in ${input.checkoutPath ?? "-"}`),
+        ),
+      ).toEqual(
+        new Set([
+          "thread:bound in -",
+          "thread:bound-in-worktree in -",
+          "- in -",
+          "- in /wt/existing",
+        ]),
+      );
+    }).pipe(Effect.provide(layer));
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
 it.effect(
   "defers scheduled implementation runs when the repo is at cap, honors exemptions and manual runNow, and runs once a slot frees",
   () =>

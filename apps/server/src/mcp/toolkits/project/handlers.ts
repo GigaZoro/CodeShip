@@ -14,7 +14,12 @@ import type {
 } from "@t3tools/contracts/orchestrationV2";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import type { Project as ProjectRecord } from "@t3tools/contracts/project";
-import { type RepoCapBypass, passiveIntentOf } from "@t3tools/contracts/repoCap";
+import {
+  type RepoCapBypass,
+  delegatedRoleTag,
+  isNonImplementationDelegatedRole,
+  passiveIntentOf,
+} from "@t3tools/contracts/repoCap";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import { T3_PROJECT_FILE_NAME } from "@t3tools/contracts/t3ProjectFile";
 import type { TaskFolderError } from "@t3tools/contracts/workspaceFolders";
@@ -44,6 +49,7 @@ import { withRepoSlotOrUserRequest } from "../../../peer/RepoCapUserRequest.ts";
 import * as ThreadLaunch from "../../../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadMessageIntake from "../../../orchestration-v2/ThreadMessageIntake.ts";
 import { latestActiveRun } from "../../../orchestration-v2/ThreadManagementService.ts";
+import * as ProjectEnrichmentService from "../../../project/ProjectEnrichmentService.ts";
 import * as Project from "../../../project/ProjectService.ts";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import * as ProviderAdapterRegistry from "../../../orchestration-v2/ProviderAdapterRegistry.ts";
@@ -373,6 +379,9 @@ const placeLaunch = Effect.fn("mcp.placeLaunch")(function* (input: {
   const worktreeCapacity = Option.getOrUndefined(
     yield* Effect.serviceOption(RepoWorktreeCapacity.RepoWorktreeCapacity),
   );
+  const readRepositoryIdentity = Option.getOrUndefined(
+    yield* Effect.serviceOption(ProjectEnrichmentService.ProjectEnrichmentService),
+  )?.readRepositoryIdentity;
   const resolve = MachinePlacement.resolveLaunchPlacement({
     scope: input.scope,
     projectId: input.projectId,
@@ -387,6 +396,7 @@ const placeLaunch = Effect.fn("mcp.placeLaunch")(function* (input: {
         memoryAdmission,
         projections,
         projects,
+        readRepositoryIdentity,
         repoCapTuner,
         worktreeCapacity,
       }),
@@ -1014,9 +1024,8 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
             yield* MemoryAdmission.MemoryAdmission,
           );
         const nonImplementationDelegatedRole =
-          delegatedFrom !== undefined &&
-          RepoConcurrencyAdmission.isNonImplementationRole(input.delegatedRole)
-            ? input.delegatedRole
+          delegatedFrom !== undefined && isNonImplementationDelegatedRole(input.delegatedRole)
+            ? delegatedRoleTag(input.delegatedRole)
             : undefined;
         const passiveIntent = passiveIntentOf(input.intent);
         const tags = [
@@ -1164,6 +1173,9 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 ),
                 projections: yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2),
                 projectId,
+                ...(workspaceStrategy?.type === "existing_worktree"
+                  ? { checkoutPath: workspaceStrategy.worktreePath }
+                  : {}),
                 caller,
                 runId: caller?.activeRunId ?? null,
                 use: performLaunch,
