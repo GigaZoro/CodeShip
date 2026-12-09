@@ -328,3 +328,25 @@ it("fills the Tightest limit meter with the quota left, so bar, value and text a
   expect(Number(meter.element().getAttribute("aria-valuenow"))).toBeCloseTo(5, 5);
   expect(meter.element().getAttribute("aria-valuetext")).toBe("5% left");
 });
+
+it("explains when local Tailscale is stopped in the State column", async () => {
+  await page.viewport(1440, 900);
+  state.machines = [
+    machine("Desk"),
+    machine("zoro-vps", {
+      disconnected: true,
+      availability: "offline",
+      localTailscaleUnavailableReason: "not-running",
+    }),
+  ];
+  state.snapshots = new Map([["desk", snapshot(0.14, 42)]]);
+  using store = atoms();
+  await using screen = await render(store.wrap(<MachinesPage />), { router: "/machines" });
+
+  const stateCell = screen
+    .getByRole("row", { name: /zoro-vps/ })
+    .getByRole("cell")
+    .nth(1);
+  await expect.element(stateCell.getByText("Tailscale stopped")).toBeVisible();
+  await expect.element(stateCell.getByText("On this device")).toBeVisible();
+});

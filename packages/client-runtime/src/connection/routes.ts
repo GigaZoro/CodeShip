@@ -239,6 +239,12 @@ export function hasRelayRoute(
   );
 }
 
+/** True when every configured route reaches the host only over Tailscale. */
+export function isTailnetOnlyEntry(entry: ConnectionCatalogEntry): boolean {
+  const routes = connectionRoutes(entry);
+  return routes.length > 0 && routes.every((route) => connectionRouteKind(route) === "tailnet");
+}
+
 export function mergeLearnedRoutes(input: {
   readonly entry: ConnectionCatalogEntry;
   readonly activeRoute: ConnectionRoute;

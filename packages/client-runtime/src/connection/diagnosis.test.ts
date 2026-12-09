@@ -197,4 +197,97 @@ describe("presentConnectionDiagnosis", () => {
     });
     expect(diagnosis?.facts.map(([label]) => label)).not.toContain("HTTP status");
   });
+
+  it("blames local Tailscale instead of the host when a Tailscale-only machine fails while Tailscale is stopped", () => {
+    const failure = mapRemoteEnvironmentError(
+      new RemoteEnvironmentAuthFetchError({ message: "Failed to fetch", cause: new TypeError() }),
+    );
+    const diagnosis = presentConnectionDiagnosis({
+      hostLabel: "zoro-vps",
+      state: backoff(failure),
+      via: "direct",
+      tailnetOnly: true,
+      localTailscaleUnavailableReason: "not-running",
+    });
+    expect(diagnosis?.headline).toBe("Tailscale is not running on this device");
+    expect(diagnosis?.hops.map((hop) => `${hop.hop}:${hop.result}`)).toEqual([
+      "device:failed",
+      "server:unchecked",
+    ]);
+    expect(diagnosis?.steps[0]).toBe("Start Tailscale on this device, then retry.");
+    expect(diagnosis?.steps.join(" ")).not.toContain("Make sure T3.CodeShip is running");
+    expect(diagnosis?.facts).toContainEqual(["Route", "Tailscale"]);
+    expect(diagnosis?.facts).toContainEqual(["Cause", "tailscale_not_running"]);
+    expect(diagnosis?.moreInfoUrl).toBeNull();
+  });
+
+  it("distinguishes signed-out and missing local Tailscale for Tailscale-only machines", () => {
+    const failure = mapRemoteEnvironmentError(
+      new RemoteEnvironmentAuthFetchError({ message: "Failed to fetch", cause: new TypeError() }),
+    );
+    const loggedOut = presentConnectionDiagnosis({
+      hostLabel: "zoro-vps",
+      state: backoff(failure),
+      via: "direct",
+      tailnetOnly: true,
+      localTailscaleUnavailableReason: "not-logged-in",
+    });
+    expect(loggedOut?.headline).toBe("Tailscale is not signed in on this device");
+    expect(loggedOut?.steps[0]).toBe("Sign in to Tailscale on this device, then retry.");
+
+    const missing = presentConnectionDiagnosis({
+      hostLabel: "zoro-vps",
+      state: backoff(failure),
+      via: "direct",
+      tailnetOnly: true,
+      localTailscaleUnavailableReason: "cli-not-found",
+    });
+    expect(missing?.headline).toBe("Tailscale is not installed on this device");
+    expect(missing?.steps[0]).toBe("Install and sign in to Tailscale on this device, then retry.");
+  });
+
+  it("does not blame local Tailscale when the host answered with an auth failure or has non-Tailscale routes", () => {
+    const authFailure = mapRemoteEnvironmentError(
+      new EnvironmentAuthInvalidError({
+        code: "auth_invalid",
+        reason: "invalid_credential",
+        traceId: "trace-1",
+      }),
+    );
+    const authDiagnosis = presentConnectionDiagnosis({
+      hostLabel: "zoro-vps",
+      state: backoff(authFailure),
+      via: "direct",
+      tailnetOnly: true,
+      localTailscaleUnavailableReason: "not-running",
+    });
+    expect(authDiagnosis?.headline).toBe("T3.CodeShip on zoro-vps did not accept this device");
+
+    const networkFailure = mapRemoteEnvironmentError(
+      new RemoteEnvironmentAuthFetchError({ message: "Failed to fetch", cause: new TypeError() }),
+    );
+    const multiRouteDiagnosis = presentConnectionDiagnosis({
+      hostLabel: "Mac mini",
+      state: backoff(networkFailure),
+      via: "direct",
+      tailnetOnly: false,
+      localTailscaleUnavailableReason: "not-running",
+    });
+    expect(multiRouteDiagnosis?.headline).toBe("T3.CodeShip on Mac mini did not answer");
+  });
+
+  it("advises checking Tailscale on web and mobile when a Tailscale-only direct route fails", () => {
+    const failure = mapRemoteEnvironmentError(
+      new RemoteEnvironmentAuthFetchError({ message: "Failed to fetch", cause: new TypeError() }),
+    );
+    const diagnosis = presentConnectionDiagnosis({
+      hostLabel: "zoro-vps",
+      state: backoff(failure),
+      via: "direct",
+      tailnetOnly: true,
+      localTailscaleUnavailableReason: null,
+    });
+    expect(diagnosis?.steps[0]).toBe("Check that Tailscale is running on this device.");
+    expect(diagnosis?.facts).toContainEqual(["Route", "Tailscale"]);
+  });
 });

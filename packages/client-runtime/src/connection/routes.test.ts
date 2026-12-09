@@ -17,6 +17,7 @@ import {
   insertRoute,
   entryWithRoutes,
   isNearbyAddress,
+  isTailnetOnlyEntry,
   mergeLearnedRoutes,
   pendingRouteOrder,
   removedWithRelay,
@@ -479,5 +480,59 @@ describe("learned routes", () => {
     });
     expect(moved).not.toBeNull();
     expect(profileOf(moved![0]!)).toMatchObject({ httpBaseUrl: "https://desk.local:3773/" });
+  });
+
+  it("identifies Tailscale-only saved environments apart from relay or LAN routes", () => {
+    const tailscaleIp: ConnectionRoute = {
+      target: new BearerConnectionTarget({
+        environmentId: ENVIRONMENT_ID,
+        label: "zoro-vps",
+        connectionId: "ts-ip",
+      }),
+      profile: Option.some(
+        new BearerConnectionProfile({
+          connectionId: "ts-ip",
+          environmentId: ENVIRONMENT_ID,
+          label: "zoro-vps",
+          httpBaseUrl: "http://100.90.40.7:3773/",
+          wsBaseUrl: "ws://100.90.40.7:3773/",
+          network: "tailscale",
+        }),
+      ),
+    };
+    const tailscaleDns = direct("ts-dns", "https://zoro-vps.tailc07552.ts.net/");
+    const lan = direct("lan", "http://192.168.1.10:3773/");
+
+    expect(
+      isTailnetOnlyEntry({
+        target: tailscaleIp.target,
+        profile: tailscaleIp.profile,
+        enabled: true,
+      }),
+    ).toBe(true);
+    expect(
+      isTailnetOnlyEntry({
+        target: tailscaleIp.target,
+        profile: tailscaleIp.profile,
+        alternateRoutes: [tailscaleDns],
+        enabled: true,
+      }),
+    ).toBe(true);
+    expect(
+      isTailnetOnlyEntry({
+        target: tailscaleIp.target,
+        profile: tailscaleIp.profile,
+        alternateRoutes: [RELAY],
+        enabled: true,
+      }),
+    ).toBe(false);
+    expect(
+      isTailnetOnlyEntry({
+        target: tailscaleDns.target,
+        profile: tailscaleDns.profile,
+        alternateRoutes: [lan],
+        enabled: true,
+      }),
+    ).toBe(false);
   });
 });

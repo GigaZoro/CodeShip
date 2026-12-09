@@ -5,6 +5,7 @@ import {
   connectionDiagnosisText,
   connectionRoutes,
   hasRelayRoute,
+  isTailnetOnlyEntry,
   presentConnectionDiagnosis,
 } from "@t3tools/client-runtime/connection";
 import * as Option from "effect/Option";
@@ -13,6 +14,7 @@ import { ChevronRightIcon } from "lucide-react";
 
 import { APP_VERSION } from "~/branding";
 import { environmentCatalog } from "~/connection/catalog";
+import { useLocalTailscaleUnavailableReason } from "~/state/desktopNetworkAccess";
 import { type EnvironmentPresentation, useRelayEnvironmentDiscovery } from "~/state/environments";
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import { useDeadlinePassed } from "../../hooks/useDeadline";
@@ -29,26 +31,36 @@ import { stackedThreadToast, toastManager } from "../ui/toast";
  */
 export function useConnectionDiagnosis(environment: EnvironmentPresentation) {
   const environmentId = environment.environmentId;
+  const phase = environment.connection.phase;
+  const needsDiagnosis =
+    environment.entry.enabled && phase !== "connected" && phase !== "unsupported";
+  const routes = connectionRoutes(environment.entry);
+  const relayOnly = routes.length === 1 && hasRelayRoute(environment.entry);
+  const tailnetOnly = isTailnetOnlyEntry(environment.entry);
+  const hostLabel = environment.label;
+  const serverVersion = environment.serverConfig?.environment.serverVersion;
+
   const state = AsyncResult.getOrElse(
     useAtomValue(environmentCatalog.stateAtom(environmentId)),
     () => AVAILABLE_CONNECTION_STATE,
   );
   const relayStatus = useRelayEnvironmentDiscovery().environments.get(environmentId)?.status;
-  const routes = connectionRoutes(environment.entry);
-  const relayOnly = routes.length === 1 && hasRelayRoute(environment.entry);
-  const phase = environment.connection.phase;
-  const diagnosis =
-    environment.entry.enabled && phase !== "connected" && phase !== "unsupported"
-      ? presentConnectionDiagnosis({
-          hostLabel: environment.label,
-          state,
-          via: relayOnly ? "relay" : "direct",
-          // With a direct route as well, the relay's health says nothing about the route in use.
-          relayStatus: relayOnly ? Option.getOrNull(relayStatus ?? Option.none()) : null,
-          clientVersion: APP_VERSION,
-          serverVersion: environment.serverConfig?.environment.serverVersion,
-        })
-      : null;
+  const localTailscaleUnavailableReason = useLocalTailscaleUnavailableReason(
+    needsDiagnosis && tailnetOnly,
+  );
+  const diagnosis = needsDiagnosis
+    ? presentConnectionDiagnosis({
+        hostLabel,
+        state,
+        via: relayOnly ? "relay" : "direct",
+        tailnetOnly,
+        localTailscaleUnavailableReason,
+        // With a direct route as well, the relay's health says nothing about the route in use.
+        relayStatus: relayOnly ? Option.getOrNull(relayStatus ?? Option.none()) : null,
+        clientVersion: APP_VERSION,
+        serverVersion,
+      })
+    : null;
   return { diagnosis, state, relayOnly };
 }
 

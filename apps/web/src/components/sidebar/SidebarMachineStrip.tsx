@@ -42,14 +42,20 @@ function MachineStripPopover({ machines }: { machines: readonly SidebarMachine[]
   );
   // A machine the user switched off is not a problem to report.
   const unreachable = machines.filter((machine) => machine.disconnected && machine.enabled);
+  const singleUnreachable = unreachable.length === 1 ? unreachable[0]! : null;
   const summary =
     unreachable.length === 0
       ? t("All connected")
-      : unreachable.length === 1
-        ? t("{name} {state}", {
-            name: unreachable[0]!.label,
-            state: machineStateLabel(unreachable[0]!).toLocaleLowerCase(),
-          })
+      : singleUnreachable !== null
+        ? singleUnreachable.localTailscaleUnavailableReason
+          ? t("{name}: {state}", {
+              name: singleUnreachable.label,
+              state: machineStateLabel(singleUnreachable),
+            })
+          : t("{name} {state}", {
+              name: singleUnreachable.label,
+              state: machineStateLabel(singleUnreachable).toLocaleLowerCase(),
+            })
         : tn(unreachable.length, "{count} unreachable", "{count} unreachable");
   return (
     <Popover open={open} onOpenChange={setOpen}>

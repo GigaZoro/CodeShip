@@ -1884,6 +1884,7 @@ const catalog: MessageCatalog = {
   "{name} was not saved with this draft. Attach it again to send it.":
     "{name} не збережено разом із цією чернеткою. Додайте його знову, щоб надіслати.",
   "{name}, zoomable image": "{name}, зображення з масштабуванням",
+  "{name}: {state}": "{name}: {state}",
   "{name}: installed {installed}; required {required}; running {running}.":
     "{name}: встановлено {installed}; потрібно {required}; запущено {running}.",
   "{name}: installed {installed}; required {required}.":
@@ -4150,6 +4151,8 @@ const catalog: MessageCatalog = {
     "Перевірте T3.CodeShip SnapShots у «Розширеннях GNOME» і спробуйте ще раз.",
   "Check that its environment is connected and up to date, then try again.":
     "Переконайтеся, що його середовище підключене й оновлене, і спробуйте ще раз.",
+  "Check that Tailscale is running on this device.":
+    "Перевірте, чи запущено Tailscale на цьому пристрої.",
   "Check that the branch still exists and is not checked out elsewhere, then try again.":
     "Переконайтеся, що гілка ще існує й не відкрита деінде, і спробуйте ще раз.",
   "Check that the secret resolves": "Перевірити, чи секрет зчитується",
@@ -9100,6 +9103,8 @@ const catalog: MessageCatalog = {
   "Install a transcription model for this environment in Settings → Voice, then try again.":
     "Установіть модель транскрипції для цього середовища в Налаштування → Голос, а потім спробуйте ще раз.",
   "Install and manage Antigravity.": "Встановлення й керування Antigravity.",
+  "Install and sign in to Tailscale on this device, then retry.":
+    "Встановіть Tailscale, увійдіть у нього на цьому пристрої та повторіть спробу.",
   "Install Antigravity": "Встановити Antigravity",
   "Install Antigravity in provider settings before sending.":
     "Установіть Antigravity в налаштуваннях провайдера, перш ніж надсилати.",
@@ -11508,6 +11513,7 @@ const catalog: MessageCatalog = {
   "on settle": "після завершення",
   "on the {channel} channel": "на каналі {channel}",
   "on the computer that opened this page": "на комп’ютері, що відкрив цю сторінку",
+  "On this device": "На цьому пристрої",
   "On this Mac": "На цьому Mac",
   "On this machine": "На цьому комп’ютері",
   "On webhook": "За вебгуком",
@@ -12031,6 +12037,8 @@ const catalog: MessageCatalog = {
   Options: "Параметри",
   "Options shown in the composer": "Опції в полі повідомлення",
   or: "або",
+  "Or add another route to {host}, such as T3 Connect or LAN.":
+    "Або додайте інший маршрут до {host}, наприклад T3 Connect чи локальну мережу.",
   "Or choose from ACP Registry": "Або виберіть з реєстру ACP",
   "Or download the desktop app": "Або завантажте настільний застосунок",
   "Or enter it": "Або введіть його",
@@ -15437,6 +15445,8 @@ const catalog: MessageCatalog = {
   "Sign in to T3 Connect to see agents": "Увійдіть у T3 Connect, щоб бачити агентів",
   "Sign in to T3 Connect with the account this environment is linked to.":
     "Увійдіть у T3 Connect з обліковим записом, до якого прив’язано це середовище.",
+  "Sign in to Tailscale on this device, then retry.":
+    "Увійдіть у Tailscale на цьому пристрої та повторіть спробу.",
   "Sign in to your T3 account to set up T3 Connect.":
     "Увійдіть в обліковий запис T3, щоб налаштувати T3 Connect.",
   "Sign in via the CLI to authenticate again.":
@@ -15807,6 +15817,8 @@ const catalog: MessageCatalog = {
   "Start Speaking": "Почати озвучування",
   "Start T3.CodeShip when you sign in to this computer.":
     "Запускати T3.CodeShip, коли ви входите в цей комп’ютер.",
+  "Start Tailscale on this device, then retry.":
+    "Запустіть Tailscale на цьому пристрої та повторіть спробу.",
   "Start Tailscale to set up HTTPS access through MagicDNS.":
     "Запустіть Tailscale, щоб налаштувати HTTPS-доступ через MagicDNS.",
   "Start the matching WSL backend, then choose the folder again.":
@@ -16429,6 +16441,8 @@ const catalog: MessageCatalog = {
   "T3.CodeShip on {host} was too busy to answer.":
     "T3.CodeShip на {host} був надто зайнятий, щоб відповісти.",
   "T3.CodeShip process": "Процес T3.CodeShip",
+  "T3.CodeShip reaches {host} only over Tailscale.":
+    "T3.CodeShip підключається до {host} лише через Tailscale.",
   "T3.CodeShip removed {count} hidden characters. Read the prompt before you send it.": {
     one: "T3.CodeShip видалив {count} прихований символ. Прочитайте запит перед надсиланням.",
     few: "T3.CodeShip видалив {count} приховані символи. Прочитайте запит перед надсиланням.",
@@ -16494,6 +16508,12 @@ const catalog: MessageCatalog = {
     "Tailscale CLI не знайдено. Встановіть Tailscale, щоб налаштувати HTTPS-доступ через MagicDNS.",
   "Tailscale HTTPS": "HTTPS через Tailscale",
   "Tailscale IP": "IP Tailscale",
+  "Tailscale is not installed on this device": "Tailscale не встановлено на цьому пристрої",
+  "Tailscale is not running on this device": "Tailscale не запущено на цьому пристрої",
+  "Tailscale is not signed in on this device": "На цьому пристрої не виконано вхід у Tailscale",
+  "Tailscale not installed": "Tailscale не встановлено",
+  "Tailscale signed out": "Виконано вихід із Tailscale",
+  "Tailscale stopped": "Tailscale зупинено",
   "Take a screenshot of the device": "Зробити знімок екрана пристрою",
   "Take control": "Взяти керування",
   "Take control to respond.": "Візьміть керування, щоб відповісти.",

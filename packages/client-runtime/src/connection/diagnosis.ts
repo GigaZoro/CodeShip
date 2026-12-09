@@ -1,6 +1,7 @@
 import { t, msg } from "@t3tools/shared/i18n";
 import {
   t3ConnectTroubleshootingUrl,
+  type TailscaleUnavailableReason,
   type T3ConnectTroubleshootingSection,
 } from "@t3tools/contracts";
 import type { RelayEnvironmentStatusResponse } from "@t3tools/contracts/relay";
@@ -41,14 +42,79 @@ export interface ConnectionDiagnosisInput {
     RelayEnvironmentStatusResponse,
     "status" | "endpointFailure" | "endpointStatus" | "offlineReason"
   > | null;
+  /** True when every configured route to this host goes through Tailscale. */
+  readonly tailnetOnly?: boolean | undefined;
+  /** Local Tailscale problem detected on this device (desktop), when known. */
+  readonly localTailscaleUnavailableReason?: TailscaleUnavailableReason | null | undefined;
   readonly clientVersion?: string | undefined;
   readonly serverVersion?: string | null | undefined;
+}
+
+export type LocalTailscaleDiagnosisCause =
+  | "tailscale_not_running"
+  | "tailscale_not_logged_in"
+  | "tailscale_cli_not_found";
+
+/** Short status label for sidebar and table slots when local Tailscale blocks a Tailscale-only machine. */
+export function localTailscaleStatusLabel(
+  reason: TailscaleUnavailableReason,
+  resolve: typeof t = t,
+): string {
+  switch (reason) {
+    case "not-running":
+      return resolve(msg("Tailscale stopped"));
+    case "not-logged-in":
+      return resolve(msg("Tailscale signed out"));
+    case "cli-not-found":
+      return resolve(msg("Tailscale not installed"));
+  }
+}
+
+/** Full headline naming why this device cannot reach a Tailscale-only host. */
+export function localTailscaleHeadline(
+  reason: TailscaleUnavailableReason,
+  resolve: typeof t = t,
+): string {
+  switch (reason) {
+    case "not-running":
+      return resolve(msg("Tailscale is not running on this device"));
+    case "not-logged-in":
+      return resolve(msg("Tailscale is not signed in on this device"));
+    case "cli-not-found":
+      return resolve(msg("Tailscale is not installed on this device"));
+  }
+}
+
+function localTailscaleCause(
+  reason: TailscaleUnavailableReason | null | undefined,
+): LocalTailscaleDiagnosisCause | null {
+  switch (reason) {
+    case "not-running":
+      return "tailscale_not_running";
+    case "not-logged-in":
+      return "tailscale_not_logged_in";
+    case "cli-not-found":
+      return "tailscale_cli_not_found";
+    default:
+      return null;
+  }
+}
+
+function isLocalTailscaleBlocker(input: ConnectionDiagnosisInput): boolean {
+  if (input.tailnetOnly !== true) return false;
+  const failure = input.state.lastFailure;
+  if (failure === null) return true;
+  if (failure._tag === "ConnectionBlockedError" && failure.serverUpdateRequired) return false;
+  return (
+    failure.reason === "network" || failure.reason === "timeout" || failure.reason === "transport"
+  );
 }
 
 interface Located {
   readonly hop: ConnectionHop;
   readonly cause:
     | ConnectionFailureCause
+    | LocalTailscaleDiagnosisCause
     | "offline"
     | "outdated"
     | "released"
@@ -67,6 +133,10 @@ function locate(input: ConnectionDiagnosisInput): Located | null {
   const failure = input.state.lastFailure;
   if (input.state.network === "offline" || input.state.phase === "offline") {
     return { hop: "device", cause: "offline" };
+  }
+  const tailscaleCause = localTailscaleCause(input.localTailscaleUnavailableReason);
+  if (tailscaleCause !== null && isLocalTailscaleBlocker(input)) {
+    return { hop: "device", cause: tailscaleCause };
   }
   if (failure?._tag === "ConnectionBlockedError" && failure.serverUpdateRequired) {
     return { hop: "server", cause: "outdated" };
@@ -105,6 +175,12 @@ function headline(
   switch (located.cause) {
     case "offline":
       return resolve(msg("This device is offline"));
+    case "tailscale_not_running":
+      return localTailscaleHeadline("not-running", resolve);
+    case "tailscale_not_logged_in":
+      return localTailscaleHeadline("not-logged-in", resolve);
+    case "tailscale_cli_not_found":
+      return localTailscaleHeadline("cli-not-found", resolve);
     case "session_pending":
       return resolve(msg("This device is still loading its T3 Connect sign-in"));
     case "approval_pending":
@@ -165,6 +241,7 @@ function steps(
   host: string,
   located: Located,
   failure: ConnectionAttemptError | null,
+  tailnetOnly: boolean,
   resolve: typeof t,
 ): string[] {
   const checkHost = resolve(
@@ -175,6 +252,21 @@ function steps(
     case "offline":
       return [
         resolve(msg("Connect this device to the internet. T3.CodeShip reconnects on its own.")),
+      ];
+    case "tailscale_not_running":
+      return [
+        resolve(msg("Start Tailscale on this device, then retry.")),
+        resolve(msg("T3.CodeShip reaches {host} only over Tailscale."), { host }),
+      ];
+    case "tailscale_not_logged_in":
+      return [
+        resolve(msg("Sign in to Tailscale on this device, then retry.")),
+        resolve(msg("T3.CodeShip reaches {host} only over Tailscale."), { host }),
+      ];
+    case "tailscale_cli_not_found":
+      return [
+        resolve(msg("Install and sign in to Tailscale on this device, then retry.")),
+        resolve(msg("Or add another route to {host}, such as T3 Connect or LAN."), { host }),
       ];
     case "session_pending":
       return [
@@ -294,6 +386,9 @@ function steps(
             ),
           ]
         : [
+            ...(tailnetOnly
+              ? [resolve(msg("Check that Tailscale is running on this device."))]
+              : []),
             resolve(msg("Make sure T3.CodeShip is running on {host}."), { host }),
             resolve(msg("Retry. If it keeps failing, copy the diagnostics.")),
           ];
@@ -306,6 +401,9 @@ function helpSection(
 ): T3ConnectTroubleshootingSection {
   switch (located.cause) {
     case "offline":
+    case "tailscale_not_running":
+    case "tailscale_not_logged_in":
+    case "tailscale_cli_not_found":
       return "this-device-cant-reach-t3-connect";
     case "outdated":
       return "the-host-runs-an-older-t3-code";
@@ -419,7 +517,10 @@ export function presentConnectionDiagnosis(
       ? null
       : DateTime.formatIso(DateTime.makeUnsafe(input.state.retryAt)),
   );
-  add(resolve(msg("Route")), relayPath ? "T3 Connect" : resolve(msg("Direct")));
+  add(
+    resolve(msg("Route")),
+    relayPath ? "T3 Connect" : input.tailnetOnly ? "Tailscale" : resolve(msg("Direct")),
+  );
   add(resolve(msg("App version")), input.clientVersion);
   add(resolve(msg("Host version")), input.serverVersion);
   add(resolve(msg("Error")), failure?.detail);
@@ -428,7 +529,7 @@ export function presentConnectionDiagnosis(
   return {
     headline: headline(host, located, failure, resolve),
     hops,
-    steps: steps(host, located, failure, resolve),
+    steps: steps(host, located, failure, input.tailnetOnly === true, resolve),
     facts,
     moreInfoUrl:
       relayPath || located.cause === "session_pending"

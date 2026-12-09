@@ -170,11 +170,19 @@ function SortHeader(props: {
 function StateCell(props: { readonly data: MachineRowData }) {
   const { machine, load, health } = props.data;
   const live = machine.availability === "live";
+  const localTailscaleBlocked =
+    !live &&
+    machine.enabled &&
+    machine.disconnected &&
+    Boolean(machine.localTailscaleUnavailableReason);
   return (
     <div className="flex flex-col">
       <span className={cn(health === "attention" && "font-medium text-foreground")}>
         {live ? healthLabel(health) : machineStateLabel(machine)}
       </span>
+      {localTailscaleBlocked ? (
+        <span className="text-xs text-muted-foreground">{t("On this device")}</span>
+      ) : null}
       {!live && machine.lastSeenAt !== null ? (
         <span className="text-xs text-muted-foreground">
           <MachineLastSeen lastSeenAt={machine.lastSeenAt} />

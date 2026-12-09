@@ -1,5 +1,9 @@
 import { useAtomValue } from "@effect/atom-react";
-import { machineAvailabilityLabel } from "@t3tools/client-runtime/connection";
+import {
+  localTailscaleHeadline,
+  localTailscaleStatusLabel,
+  machineAvailabilityLabel,
+} from "@t3tools/client-runtime/connection";
 import {
   describeFreeSpace,
   describeUsedSpace,
@@ -33,7 +37,11 @@ import { machineThreadCountsAtom } from "./machineThreadCounts";
 import { t, tn } from "~/i18n";
 
 export function machineStateLabel(machine: SidebarMachine): string {
-  return machine.enabled ? machineAvailabilityLabel(machine.availability) : t("Switched off");
+  if (!machine.enabled) return t("Switched off");
+  if (machine.disconnected && machine.localTailscaleUnavailableReason) {
+    return localTailscaleStatusLabel(machine.localTailscaleUnavailableReason);
+  }
+  return machineAvailabilityLabel(machine.availability);
 }
 
 type TightestLimit = ReturnType<typeof tightestLimitWindow>;
@@ -143,7 +151,9 @@ function MachineRow(props: {
   ].join(" · ");
   const state = live ? null : (
     <>
-      {machineStateLabel(machine)}
+      {machine.enabled && machine.disconnected && machine.localTailscaleUnavailableReason
+        ? localTailscaleHeadline(machine.localTailscaleUnavailableReason)
+        : machineStateLabel(machine)}
       {machine.lastSeenAt !== null ? (
         <>
           {" · "}

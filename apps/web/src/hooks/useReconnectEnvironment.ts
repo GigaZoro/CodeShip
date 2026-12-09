@@ -1,3 +1,4 @@
+import { isTailnetOnlyEntry } from "@t3tools/client-runtime/connection";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
@@ -6,6 +7,7 @@ import type { EnvironmentId } from "@t3tools/contracts";
 
 import { stackedThreadToast, toastManager } from "../components/ui/toast";
 import { environmentCatalog } from "../connection/catalog";
+import { refreshDesktopNetworkAccessState } from "../state/desktopNetworkAccess";
 import { readEnvironment } from "../state/environments";
 import { useAtomCommand } from "../state/use-atom-command";
 import { t } from "~/i18n";
@@ -20,8 +22,17 @@ export function useReconnectEnvironment(): (environmentId: EnvironmentId) => Pro
     reportFailure: false,
   });
   return async (environmentId) => {
+    const environment = readEnvironment(environmentId);
+    if (
+      environment !== null &&
+      isTailnetOnlyEntry(environment.entry) &&
+      typeof window !== "undefined" &&
+      window.desktopBridge !== undefined
+    ) {
+      refreshDesktopNetworkAccessState();
+    }
     const result =
-      readEnvironment(environmentId)?.entry.enabled === false
+      environment?.entry.enabled === false
         ? await setEnvironmentEnabled({ environmentId, enabled: true })
         : await retryEnvironment(environmentId);
     if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {

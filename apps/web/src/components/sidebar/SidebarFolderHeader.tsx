@@ -1,5 +1,12 @@
-import type { ContextMenuSource, EnvironmentId, EnvironmentMachineKind } from "@t3tools/contracts";
+import type {
+  ContextMenuSource,
+  EnvironmentId,
+  EnvironmentMachineKind,
+  TailscaleUnavailableReason,
+} from "@t3tools/contracts";
 import {
+  localTailscaleHeadline,
+  localTailscaleStatusLabel,
   machineAvailabilityLabel,
   type MachineAvailability,
 } from "@t3tools/client-runtime/connection";
@@ -38,6 +45,8 @@ export interface SidebarMachine {
   /** False when the user switched the connection off; a retry does nothing until it is on. */
   readonly enabled: boolean;
   readonly lastSeenAt: number | null;
+  /** Set when this machine only connects over Tailscale and local desktop Tailscale is unavailable. */
+  readonly localTailscaleUnavailableReason?: TailscaleUnavailableReason | null;
 }
 
 const FOLDER_DOT_CLASS_NAME = {
@@ -122,6 +131,14 @@ export const SidebarMachineFolderHeader = memo(function SidebarMachineFolderHead
 }) {
   const { machine } = props;
   const folderKey = sidebarMachineFolderKey(machine.environmentId);
+  const localTailscaleReason =
+    machine.enabled && machine.disconnected
+      ? (machine.localTailscaleUnavailableReason ?? null)
+      : null;
+  const statusLabel =
+    localTailscaleReason !== null
+      ? localTailscaleStatusLabel(localTailscaleReason)
+      : machineAvailabilityLabel(machine.availability);
   return (
     <SidebarFolderHeader
       rowId={sidebarFolderRowId(folderKey)}
@@ -134,7 +151,7 @@ export const SidebarMachineFolderHeader = memo(function SidebarMachineFolderHead
             <TooltipTrigger
               render={<span className="shrink-0 text-xs text-sidebar-muted-foreground" />}
             >
-              {machineAvailabilityLabel(machine.availability)}
+              {statusLabel}
               {machine.lastSeenAt !== null ? (
                 <span className="sr-only">
                   {", "}
@@ -142,9 +159,15 @@ export const SidebarMachineFolderHeader = memo(function SidebarMachineFolderHead
                 </span>
               ) : null}
             </TooltipTrigger>
-            {machine.lastSeenAt !== null ? (
+            {localTailscaleReason !== null || machine.lastSeenAt !== null ? (
               <TooltipPopup>
-                <MachineLastSeen lastSeenAt={machine.lastSeenAt} />
+                {localTailscaleReason !== null
+                  ? localTailscaleHeadline(localTailscaleReason)
+                  : null}
+                {localTailscaleReason !== null && machine.lastSeenAt !== null ? " · " : null}
+                {machine.lastSeenAt !== null ? (
+                  <MachineLastSeen lastSeenAt={machine.lastSeenAt} />
+                ) : null}
               </TooltipPopup>
             ) : null}
           </Tooltip>

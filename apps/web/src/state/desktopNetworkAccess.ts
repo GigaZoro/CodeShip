@@ -1,12 +1,14 @@
+import { useAtomValue } from "@effect/atom-react";
 import { t } from "~/i18n";
 import type {
   AdvertisedEndpoint,
   DesktopBridge,
   DesktopServerExposureState,
+  TailscaleUnavailableReason,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import { Atom } from "effect/reactivity";
+import { AsyncResult, Atom } from "effect/reactivity";
 
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 
@@ -94,6 +96,28 @@ function createDesktopNetworkAccessStateAtom(
 export const desktopNetworkAccessStateAtom = createDesktopNetworkAccessStateAtom(
   getDesktopNetworkAccessBridge,
 );
+
+const IDLE_DESKTOP_NETWORK_ACCESS_ATOM = Atom.make<
+  AsyncResult.AsyncResult<DesktopNetworkAccessSnapshot, never>
+>(AsyncResult.initial()).pipe(Atom.withLabel("desktop:network-access:idle"));
+
+/**
+ * Reads local desktop Tailscale availability only while `active` is true and a desktop bridge is
+ * present, so connected or non-Tailscale sessions do not probe Tailscale.
+ */
+export function useLocalTailscaleUnavailableReason(
+  active: boolean,
+): TailscaleUnavailableReason | null {
+  const result = useAtomValue(
+    active && getDesktopNetworkAccessBridge() !== undefined
+      ? desktopNetworkAccessStateAtom
+      : IDLE_DESKTOP_NETWORK_ACCESS_ATOM,
+  );
+  if (!active) return null;
+  return AsyncResult.isSuccess(result)
+    ? result.value.serverExposureState.tailscaleUnavailableReason
+    : null;
+}
 
 export function refreshDesktopNetworkAccessState(): void {
   appAtomRegistry.refresh(desktopNetworkAccessStateAtom);

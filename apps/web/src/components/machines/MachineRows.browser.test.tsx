@@ -530,3 +530,29 @@ it.each([
     }
   },
 );
+
+it("surfaces stopped local Tailscale in MachineRows and SidebarMachineStrip instead of plain Offline", async () => {
+  seed([
+    machine("Desk"),
+    machine("zoro-vps", {
+      ...offline,
+      localTailscaleUnavailableReason: "not-running",
+    }),
+  ]);
+  using store = atoms();
+  await using rowsScreen = await render(store.wrap(<MachineRows machines={state.machines} />));
+
+  await expect
+    .element(rowsScreen.getByText("Tailscale is not running on this device"))
+    .toBeVisible();
+  expect(await axeViolations(rowsScreen.container)).toEqual([]);
+
+  await using stripScreen = await render(store.wrap(footerStrip));
+  await expect
+    .element(
+      stripScreen
+        .getByRole("button", { name: /zoro-vps Tailscale stopped/ })
+        .getByText("zoro-vps: Tailscale stopped"),
+    )
+    .toBeVisible();
+});
