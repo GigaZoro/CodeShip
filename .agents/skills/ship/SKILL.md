@@ -8,7 +8,7 @@ description: Finish a T3.CodeShip branch end to end without a PR. Commit the wor
 Invoking `/ship` is the developer's go-ahead to commit and push to the default branch, and so is finishing a task in this repository ([AGENTS.md, "Ship finished work"](../../../AGENTS.md#ship-finished-work)). Do not ask again.
 `$ARGUMENTS` may carry a commit title or a branch to land on. Default to the remote's default branch.
 
-On a resumed handoff with a confirmed landing SHA, start at step 6. Use the recorded results to identify the next outstanding check. For a completed handoff from the primary checkout with no owned topic checkout or ref left to retire, call `t3_thread_organize` with `{"action":"settle"}` before the final report.
+On a resumed handoff with a confirmed landing SHA, start at step 6. Use the recorded results to identify the next outstanding check. For a completed handoff from the primary checkout with no owned topic checkout or ref left to retire, call `t3_thread_organize` with `{"action":"settle"}` before the final report only when the user explicitly asked to settle/close the thread or the thread was started by an agent/automation (`createdBy !== "user"`).
 
 ## 1. Orient
 
@@ -85,7 +85,7 @@ Preserve the full delivery ref and verify that it contains the delivered tip. Ke
 
 ## 8. Report and settle
 
-Report the landed SHA and title, the requested checks and their observed results, the Windows check's result, and the disposition of any checkout or topic branch. When the full request is complete, settle this thread with `t3_thread_organize` using action `settle` and no `threadId`, if available. Honor an explicit request to close the thread.
+Report the landed SHA and title, the requested checks and their observed results, the Windows check's result, and the disposition of any checkout or topic branch. Settle this thread with `t3_thread_organize` using action `settle` and no `threadId`, if available, only when every owned disposable worktree release is confirmed (or none remained) and either the user explicitly asked to settle/close the thread or the thread was started by an agent/automation (`createdBy !== "user"`); never auto-settle a human-started (`createdBy === "user"`) thread unasked or when a worktree release failed and was retained. Honor an explicit request to close the thread.
 
 ## Stack: a Story's Tasks in one landing
 

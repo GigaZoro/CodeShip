@@ -1,3 +1,5 @@
+// @effect-diagnostics nodeBuiltinImport:off -- Reads the tracked ship skill beside the repo root.
+import * as NodeFS from "node:fs";
 import { describe, expect, it } from "@effect/vitest";
 
 import { settleRefusals } from "./settleGate.ts";
@@ -72,5 +74,16 @@ describe("settleRefusals", () => {
         receipts: [],
       }),
     ).toHaveLength(1);
+  });
+
+  it("ship skill never auto-settles human-started threads unasked or with retained worktrees", () => {
+    const shipSkill = NodeFS.readFileSync(
+      new URL("../../../../.agents/skills/ship/SKILL.md", import.meta.url),
+      "utf8",
+    );
+    const reportStep = shipSkill.slice(shipSkill.indexOf("## 8. Report and settle"));
+    expect(reportStep).toMatch(/never auto-settle a human-started/i);
+    expect(reportStep).toMatch(/createdBy !== "user"/);
+    expect(reportStep).toMatch(/worktree release failed and was retained/i);
   });
 });
