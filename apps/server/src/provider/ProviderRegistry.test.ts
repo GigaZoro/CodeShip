@@ -98,7 +98,11 @@ import * as ProviderRegistry from "./ProviderRegistry.ts";
 import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import { makeManualOnlyProviderMaintenanceCapabilities } from "@t3tools/provider-core/server/maintenanceResolver";
-import { resolveUsageLimitsAfterProbe } from "@t3tools/provider-core/server/usageLimits";
+import {
+  applyUsageLimitsUpdate,
+  resolveUsageLimitsAfterProbe,
+} from "@t3tools/provider-core/server/usageLimits";
+import { claudeRateLimitEventToUpdate } from "./claudeUsageLimits.ts";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 import * as ProviderHostPathWatcher from "./ProviderHostPathWatcher.ts";
 import * as DesktopTelemetryReceiver from "../resourceTelemetry/DesktopTelemetryReceiver.ts";
@@ -5572,6 +5576,12 @@ it.layer(
           expected: "probeFailed",
         },
         {
+          tokenSource: "CLAUDE_CODE_OAUTH_TOKEN",
+          apiKeySource: undefined,
+          apiProvider: "firstParty",
+          expected: "probeFailed",
+        },
+        {
           tokenSource: "ANTHROPIC_AUTH_TOKEN",
           apiKeySource: "none",
           apiProvider: "firstParty",
@@ -5580,6 +5590,18 @@ it.layer(
         {
           tokenSource: "oauth",
           apiKeySource: "none",
+          apiProvider: "firstParty",
+          expected: "probeFailed",
+        },
+        {
+          tokenSource: "oauth",
+          apiKeySource: undefined,
+          apiProvider: "firstParty",
+          expected: "probeFailed",
+        },
+        {
+          tokenSource: "claude.ai",
+          apiKeySource: undefined,
           apiProvider: "firstParty",
           expected: "probeFailed",
         },
@@ -5651,6 +5673,62 @@ it.layer(
           }
         }).pipe(
           Effect.provide(layerMockSpawner(() => ({ stdout: "2.1.309\n", stderr: "", code: 0 }))),
+        ),
+    );
+
+    it.effect(
+      "ingests and preserves streamed seven_day windows for CLAUDE_CODE_OAUTH_TOKEN when Claude omits apiKeySource",
+      () =>
+        Effect.gen(function* () {
+          const probeStatus = () =>
+            checkClaudeProviderStatus(
+              defaultClaudeSettings,
+              () =>
+                Effect.succeed({
+                  tokenSource: "CLAUDE_CODE_OAUTH_TOKEN",
+                  apiKeySource: undefined,
+                  apiProvider: "firstParty",
+                  email: undefined,
+                  subscriptionType: undefined,
+                  slashCommands: [],
+                  usage: { rate_limits_available: false, rate_limits: null },
+                }),
+              { ANTHROPIC_BASE_URL: "" },
+            );
+          const initial = yield* probeStatus();
+          assert.strictEqual(initial.usageLimits?.unavailable?.reason, "probeFailed");
+          const event = {
+            status: "rejected" as const,
+            rateLimitType: "seven_day" as const,
+            resetsAt: 1_797_084_000,
+            unifiedWindows: {
+              seven_day: { utilization: 1, resetsAt: 1_797_084_000, status: "rejected" },
+            },
+          };
+          const update = claudeRateLimitEventToUpdate(event, { overageIncluded: undefined });
+          assert.isDefined(update);
+          const streamed = applyUsageLimitsUpdate({
+            previous: initial.usageLimits,
+            update: update!,
+            checkedAt: "2026-12-09T16:00:00.000Z",
+          });
+          assert.isUndefined(streamed?.unavailable);
+          assert.deepStrictEqual(
+            streamed?.windows.map((window) => [window.id, window.usedPercent]),
+            [["seven_day", 100]],
+          );
+          const reprobed = yield* probeStatus();
+          const preserved = resolveUsageLimitsAfterProbe({
+            published: streamed,
+            probed: reprobed.usageLimits,
+          });
+          assert.isUndefined(preserved?.unavailable);
+          assert.deepStrictEqual(
+            preserved?.windows.map((window) => [window.id, window.usedPercent]),
+            [["seven_day", 100]],
+          );
+        }).pipe(
+          Effect.provide(layerMockSpawner(() => ({ stdout: "2.1.340\n", stderr: "", code: 0 }))),
         ),
     );
 

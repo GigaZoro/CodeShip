@@ -121,7 +121,12 @@ it.effect("verifies Claude's funding for the actual destination and active login
       skills: [],
     } as const satisfies ServerProvider;
     let probes = 0;
-    const funding = (overage: boolean | null, email: string = provider.auth.email) =>
+    const funding = (
+      overage: boolean | null,
+      email: string = provider.auth.email,
+      tokenSource: string = "claude.ai",
+      apiKeySource: string | undefined = undefined,
+    ) =>
       claudeWorkspaceFunding(
         settings,
         { HOME: homePath },
@@ -133,8 +138,8 @@ it.effect("verifies Claude's funding for the actual destination and active login
           return Effect.succeed({
             email,
             subscriptionType: "max",
-            tokenSource: "claude.ai",
-            apiKeySource: undefined,
+            tokenSource,
+            apiKeySource,
             apiProvider: "firstParty",
             slashCommands: [],
             usage: {
@@ -155,6 +160,12 @@ it.effect("verifies Claude's funding for the actual destination and active login
         },
       );
     assert.equal(yield* funding(false), "included");
+    assert.equal(yield* funding(false, provider.auth.email, "oauth"), "included");
+    assert.equal(yield* funding(false, provider.auth.email, "CLAUDE_CODE_OAUTH_TOKEN"), "included");
+    assert.equal(
+      yield* funding(false, provider.auth.email, "oauth", "ANTHROPIC_API_KEY"),
+      "unknown",
+    );
     assert.equal(yield* funding(true), "metered");
     assert.equal(yield* funding(null), "unknown");
     assert.equal(yield* funding(false, "other@example.test"), "unknown");
@@ -167,7 +178,7 @@ it.effect("verifies Claude's funding for the actual destination and active login
       yield* fs.writeFileString(filename, JSON.stringify(local));
       assert.equal(yield* funding(false), "unknown");
     }
-    assert.equal(probes, 4);
+    assert.equal(probes, 7);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 

@@ -788,7 +788,7 @@ const claudeLoginProfileId = Effect.fn("claudeLoginProfileId")(function* (
   environment: NodeJS.ProcessEnv,
 ): Effect.fn.Return<string | undefined, never, Path.Path> {
   if ((capabilities.apiProvider ?? "firstParty") !== "firstParty") return undefined;
-  if ((capabilities.apiKeySource ?? "none") !== "none") return undefined;
+  if (hasApiKey(capabilities.apiKeySource)) return undefined;
   const token = environment.CLAUDE_CODE_OAUTH_TOKEN?.trim();
   if (capabilities.tokenSource === "CLAUDE_CODE_OAUTH_TOKEN" && token) {
     return `oauth-token:${NodeCrypto.createHash("sha256").update(token).digest("hex").slice(0, 16)}`;
@@ -1053,7 +1053,7 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
       apiKeySource: capabilities.apiKeySource,
     });
   const usesApiKey =
-    Boolean(capabilities.apiKeySource && capabilities.apiKeySource !== "none") ||
+    hasApiKey(capabilities.apiKeySource) ||
     normalizeClaudeAuthMethod(capabilities.tokenSource) === "apiKey";
   const billingMismatch =
     claudeSettings.billingKind === "payPerUse"
@@ -1064,13 +1064,14 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
       ? "Claude API credit requires a configured API key."
       : "This Claude account uses an API key. Select pay-per-use billing or sign in with a subscription.";
   const usageCheckedAt = capabilities.usageCheckedAt ?? checkedAt;
-  // A setup-token OAuth login can stream subscription windows without get_usage support.
-  // Do not reclassify API-key, custom-endpoint, or third-party backend accounts.
+  // A first-party OAuth or setup-token login can stream subscription windows without get_usage
+  // support; Claude CLI omits apiKeySource (undefined) when no API key is active.
   const allowStreamedLimits =
     !customApiEndpoint &&
     capabilities.apiProvider === "firstParty" &&
-    capabilities.apiKeySource === "none" &&
+    !hasApiKey(capabilities.apiKeySource) &&
     (capabilities.tokenSource === "oauth" ||
+      capabilities.tokenSource === "claude.ai" ||
       capabilities.tokenSource === "CLAUDE_CODE_OAUTH_TOKEN");
   const nativeApiKey =
     !customApiEndpoint &&
@@ -1284,8 +1285,7 @@ export const claudeWorkspaceFunding = Effect.fn("ClaudeProvider.workspaceFunding
     });
     if (
       capabilities.apiProvider !== "firstParty" ||
-      (capabilities.apiKeySource !== "none" &&
-        !(capabilities.apiKeySource === undefined && capabilities.tokenSource === "claude.ai")) ||
+      hasApiKey(capabilities.apiKeySource) ||
       !(
         ["oauth", "claude.ai", "CLAUDE_CODE_OAUTH_TOKEN"].includes(
           capabilities.tokenSource ?? "",
