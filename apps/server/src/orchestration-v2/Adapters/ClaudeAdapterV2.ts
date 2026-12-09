@@ -7588,7 +7588,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         : {}),
     });
   const environmentForTurn = (useApiCredits: boolean): Effect.Effect<NodeJS.ProcessEnv> =>
-    useApiCredits === paid
+    !useApiCredits && !paid
       ? Effect.succeed(adapterOptions.environment)
       : makeClaudeEnvironment(adapterOptions.settings, adapterOptions.environment, {
           useApiCredits,
@@ -16948,11 +16948,14 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 return pendingWake !== undefined && (yield* pendingWake) ? { continue: false } : {};
               }),
             );
+          const turnEnvironment = yield* environmentForTurn(useApiCredits);
           // A restricted review reads no settings file: its process loads none and launches with
           // fixed options, so nothing in the host checkout reaches it.
           const launch =
             restrictedReview !== undefined
-              ? { restricted: restrictedReview }
+              ? yield* validateClaudeBillingSettings(adapterOptions.settings, [], turnEnvironment, {
+                  useApiCredits,
+                }).pipe(Effect.as({ restricted: restrictedReview }))
               : yield* Effect.gen(function* () {
                   const cascade = yield* turnCascade;
                   // Claude's safe mode preserves administrator-managed hooks and plugins.
@@ -16972,7 +16975,6 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                       }),
                     });
                   }
-                  const turnEnvironment = yield* environmentForTurn(useApiCredits);
                   yield* validateClaudeBillingSettings(
                     adapterOptions.settings,
                     cascade.tiers.map((tier) => tier.settings),
@@ -17089,7 +17091,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                       ? {}
                       : { launchArgSettings }),
                     environment: claudeQueryEnvironment(
-                      yield* environmentForTurn(useApiCredits),
+                      turnEnvironment,
                       turnInput.appThread,
                       launch.subagentPromptCacheTtl,
                       shouldResume,
@@ -17368,7 +17370,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   ...(adapterOptions.settings === undefined
                     ? {}
                     : { settings: adapterOptions.settings }),
-                  environment: adapterOptions.environment,
+                  environment: turnEnvironment,
                   mcpServers: mcpOverrides.mcpServers ?? {},
                 })
               : guest

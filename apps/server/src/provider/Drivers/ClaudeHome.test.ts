@@ -25,6 +25,7 @@ it.layer(NodeServices.layer)("ClaudeHome", (it) => {
         ANTHROPIC_API_KEY: "ambient",
         ANTHROPIC_AUTH_TOKEN: "bearer",
         CLAUDE_CODE_OAUTH_TOKEN: "plan-token",
+        CLAUDE_CODE_ENTRYPOINT: "t3-code",
       };
       const plan = yield* makeClaudeEnvironment(
         { homePath: "", billingKind: "plan", apiKey: "stored" },
@@ -34,6 +35,7 @@ it.layer(NodeServices.layer)("ClaudeHome", (it) => {
         ANTHROPIC_API_KEY: "",
         ANTHROPIC_AUTH_TOKEN: "",
         CLAUDE_CODE_OAUTH_TOKEN: "plan-token",
+        CLAUDE_CODE_ENTRYPOINT: "t3-code",
       });
       const api = yield* makeClaudeEnvironment(
         { homePath: "", billingKind: "payPerUse", apiKey: "stored" },
@@ -43,6 +45,18 @@ it.layer(NodeServices.layer)("ClaudeHome", (it) => {
         ANTHROPIC_API_KEY: "stored",
         ANTHROPIC_AUTH_TOKEN: "",
         CLAUDE_CODE_OAUTH_TOKEN: "",
+        CLAUDE_CODE_ENTRYPOINT: "sdk-ts",
+      });
+      const consolidatedApi = yield* makeClaudeEnvironment(
+        { homePath: "", billingKind: "plan", apiKey: "stored" },
+        { ...ambient, claude_code_entrypoint: "t3-code" },
+        { useApiCredits: true },
+      );
+      expect(consolidatedApi).toEqual({
+        ANTHROPIC_API_KEY: "stored",
+        ANTHROPIC_AUTH_TOKEN: "",
+        CLAUDE_CODE_OAUTH_TOKEN: "",
+        CLAUDE_CODE_ENTRYPOINT: "sdk-ts",
       });
       const missingKey = yield* makeClaudeEnvironment(
         { homePath: "", billingKind: "payPerUse" },
@@ -52,6 +66,7 @@ it.layer(NodeServices.layer)("ClaudeHome", (it) => {
         ANTHROPIC_API_KEY: "",
         ANTHROPIC_AUTH_TOKEN: "",
         CLAUDE_CODE_OAUTH_TOKEN: "",
+        CLAUDE_CODE_ENTRYPOINT: "sdk-ts",
       });
       const missingKeyError = yield* validateClaudeBillingSettings(
         { billingKind: "payPerUse", apiKey: "" },
@@ -242,6 +257,15 @@ it.layer(NodeServices.layer)("ClaudeHome", (it) => {
           (yield* mergeClaudeProcessEnvironment({ homePath }, instance, host))
             .CLAUDE_CODE_ENTRYPOINT,
         ).toBe("custom");
+
+        const mergedCustom = yield* mergeClaudeProcessEnvironment({ homePath }, instance, host);
+        const apiFromMerged = yield* makeClaudeEnvironment(
+          { homePath, billingKind: "plan", apiKey: "stored" },
+          mergedCustom,
+          { useApiCredits: true },
+        );
+        expect(apiFromMerged.CLAUDE_CODE_ENTRYPOINT).toBe("sdk-ts");
+        expect(apiFromMerged.CLAUDE_CODE_ENTRYPOINT).not.toBe("t3-code");
       }),
   );
 });

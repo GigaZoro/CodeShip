@@ -213,6 +213,7 @@ import CodeShipMigration0072 from "./CodeShipMigrations/072_ClaudeLaunches.ts";
 import CodeShipMigration0073 from "./CodeShipMigrations/073_SupersededHeadWatch.ts";
 import CodeShipMigration0074 from "./CodeShipMigrations/074_MonitoringFixChats.ts";
 import CodeShipMigration0075 from "./CodeShipMigrations/075_MonitoringThreadsCreatedAtIndex.ts";
+import CodeShipMigration0076 from "./CodeShipMigrations/076_ResetFalseApiCreditEntrypointExhaustion.ts";
 
 const migrationEntries = [
   [1, "OrchestrationEvents", Migration0001],
@@ -413,6 +414,7 @@ const codeShipMigrationEntries = [
   [73, "SupersededHeadWatch", CodeShipMigration0073],
   [74, "MonitoringFixChats", CodeShipMigration0074],
   [75, "MonitoringThreadsCreatedAtIndex", CodeShipMigration0075],
+  [76, "ResetFalseApiCreditEntrypointExhaustion", CodeShipMigration0076],
 ] as const;
 
 export const codeShipMigrationManifest = codeShipMigrationEntries.map(

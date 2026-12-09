@@ -130,6 +130,12 @@ export const makeClaudeEnvironment = Effect.fn("makeClaudeEnvironment")(function
     resolvedBaseEnv.CLAUDE_CODE_OAUTH_TOKEN = "";
     const apiKey = settingsSecretLiteral(config.apiKey);
     if (apiKey) resolvedBaseEnv.ANTHROPIC_API_KEY = apiKey;
+    // Anthropic's included API credits cover Agent SDK (`sdk-ts`) and `claude -p`,
+    // and reject non-SDK entrypoints like `t3-code` with "Credit balance is too low".
+    for (const key of Object.keys(resolvedBaseEnv)) {
+      if (key.toUpperCase() === "CLAUDE_CODE_ENTRYPOINT") delete resolvedBaseEnv[key];
+    }
+    resolvedBaseEnv.CLAUDE_CODE_ENTRYPOINT = "sdk-ts";
   }
   const homePath = config.homePath.trim();
   if (homePath.length === 0) return resolvedBaseEnv;

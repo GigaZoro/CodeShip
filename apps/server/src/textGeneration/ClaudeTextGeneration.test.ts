@@ -4,7 +4,8 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { TokenPricing } from "../usage/TokenPricing.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it } from "@effect/vitest";
-import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import { ClaudeSettings } from "@t3tools/contracts/settings";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { createModelSelection } from "@t3tools/shared/model";
@@ -82,6 +83,9 @@ function withFakeClaudeEnv<A, E, R>(
     imageRejection?: string;
     imageAttemptLog?: string;
     configDirMustBe?: string;
+    entrypointMustBe?: string;
+    baseEnv?: NodeJS.ProcessEnv;
+    getProviderSnapshot?: Effect.Effect<ServerProvider>;
     cwdMustNotBe?: string;
     settingsMustEqual?: unknown;
     settingsLog?: string;
@@ -114,6 +118,7 @@ function withFakeClaudeEnv<A, E, R>(
       T3_FAKE_CLAUDE_CWD_MUST_NOT_BE: input.cwdMustNotBe,
       T3_FAKE_CLAUDE_SETTINGS_LOG: input.settingsLog,
       T3_FAKE_CLAUDE_CONFIG_DIR_MUST_BE: input.configDirMustBe,
+      T3_FAKE_CLAUDE_ENTRYPOINT_MUST_BE: input.entrypointMustBe,
       T3_FAKE_CLAUDE_SETTINGS_MUST_EQUAL:
         input.settingsMustEqual === undefined ? undefined : JSON.stringify(input.settingsMustEqual),
     };
@@ -124,6 +129,7 @@ function withFakeClaudeEnv<A, E, R>(
       ...Object.fromEntries(
         Object.entries(fakeClaudeEnv).filter(([, value]) => value !== undefined),
       ),
+      ...input.baseEnv,
       PATH: `${binDir}${pathDelimiter}${hostEnv.PATH ?? ""}`,
     };
 
@@ -132,6 +138,8 @@ function withFakeClaudeEnv<A, E, R>(
       config,
       environment,
       Effect.succeed(SYNTHETIC_CLAUDE_MODEL_CATALOG),
+      Effect.succeed,
+      input.getProviderSnapshot,
     );
     return yield* effectFn(textGeneration);
   }).pipe(Effect.scoped);
@@ -252,6 +260,8 @@ it.layer(layerClaudeTextGenerationTest)("ClaudeTextGeneration", (it) => {
       yield* withFakeClaudeEnv(
         {
           claudeConfig: { billingKind: "payPerUse", apiKey: "test-only-key" },
+          baseEnv: { CLAUDE_CODE_ENTRYPOINT: "t3-code" },
+          entrypointMustBe: "sdk-ts",
           // The first run is refused before any model call and must not count as unpriced spend.
           unsupportedOptions: ["--safe-mode"],
           output: JSON.stringify({
@@ -298,6 +308,76 @@ it.layer(layerClaudeTextGenerationTest)("ClaudeTextGeneration", (it) => {
       expect(metered?.spendUsd).toBe(0.25);
       expect(metered?.unpricedUsage).toBe(false);
     }).pipe(Effect.scoped, Effect.provide(SqlitePersistence.layerMemory)),
+  );
+
+  it.effect(
+    "uses sdk-ts entrypoint for consolidated API-credit text generation and keeps t3-code for plan runs",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-12-08T12:00:00.000Z"));
+        const balance = yield* ApiCreditBalance.make.pipe(Effect.provide(layerNoSpend()));
+        const instanceId = ProviderInstanceId.make("claudeAgent");
+        yield* balance.configure(instanceId, {
+          linkedPlanInstanceId: instanceId,
+          grantUsd: 200,
+          cycleEnd: "2026-12-31T00:00:00.000Z",
+        });
+        const snapshot = (usageAllowed: boolean): ServerProvider => ({
+          instanceId,
+          driver: ProviderDriverKind.make("claudeAgent"),
+          enabled: true,
+          installed: true,
+          version: "2.1.0",
+          status: "ready",
+          auth: { status: "authenticated", funding: "included" },
+          checkedAt: "2026-12-08T12:00:00.000Z",
+          models: [],
+          slashCommands: [],
+          skills: [],
+          usageLimits: {
+            checkedAt: "2026-12-08T12:00:00.000Z",
+            usageAllowed,
+            windows: [
+              {
+                id: "seven_day",
+                kind: "weekly",
+                label: "Weekly",
+                usedPercent: usageAllowed ? 10 : 100,
+                resetsAt: "2026-12-14T00:00:00.000Z",
+              },
+            ],
+          },
+        });
+        const claudeConfig = {
+          apiCreditsEnabled: true,
+          apiKey: "consolidated-text-key",
+          apiCreditGrantUsd: 200,
+          apiCreditCycleEnd: "2026-12-31T00:00:00.000Z",
+        };
+        for (const [usageAllowed, expectedEntrypoint] of [
+          [false, "sdk-ts"],
+          [true, "t3-code"],
+        ] as const) {
+          yield* withFakeClaudeEnv(
+            {
+              claudeConfig,
+              baseEnv: { CLAUDE_CODE_ENTRYPOINT: "t3-code" },
+              entrypointMustBe: expectedEntrypoint,
+              getProviderSnapshot: Effect.succeed(snapshot(usageAllowed)),
+              output: JSON.stringify({
+                is_error: false,
+                structured_output: { title: "Check entrypoint" },
+              }),
+            },
+            (service) =>
+              service.generateThreadTitle({
+                cwd: process.cwd(),
+                message: "Check entrypoint",
+                modelSelection: { instanceId, model: SYNTHETIC_CLAUDE_STANDARD_MODEL },
+              }),
+          ).pipe(Effect.provideService(ApiCreditBalance.ApiCreditBalance, balance));
+        }
+      }).pipe(Effect.scoped, Effect.provide(SqlitePersistence.layerMemory)),
   );
 
   it.effect(

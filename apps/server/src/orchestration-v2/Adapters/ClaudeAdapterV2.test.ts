@@ -6039,8 +6039,14 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           read: Effect.succeed([]),
         },
       });
-    const runTurn = Effect.fnUntraced(function* (settings: ClaudeSettings) {
-      const harness = yield* makeWakeHarnessWithOptions({ settings });
+    const runTurn = Effect.fnUntraced(function* (
+      settings: ClaudeSettings,
+      environment?: NodeJS.ProcessEnv,
+    ) {
+      const harness = yield* makeWakeHarnessWithOptions({
+        settings,
+        ...(environment === undefined ? {} : { environment }),
+      });
       yield* harness.runtime.startTurn(
         makeClaudeTestTurnInput({
           threadId: harness.threadId,
@@ -6076,7 +6082,11 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       return Effect.gen(function* () {
         yield* Effect.scoped(
           Effect.gen(function* () {
-            const harness = yield* runTurn(row.settings);
+            const harness = yield* runTurn(row.settings, { CLAUDE_CODE_ENTRYPOINT: "t3-code" });
+            assert.equal(
+              harness.getOpenedOptions()?.env?.CLAUDE_CODE_ENTRYPOINT,
+              row.settings.billingKind === "payPerUse" ? "sdk-ts" : "t3-code",
+            );
             yield* harness.offerAndWait(
               claudeSdkFrame({
                 type: "system",
@@ -6098,67 +6108,77 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       );
     });
 
+    const consolidatedCreditFixtures = (events: Array<unknown>) => ({
+      settings: {
+        ...DEFAULT_CLAUDE_SETTINGS,
+        apiCreditsEnabled: true,
+        apiKey: "consolidated-api-key",
+        apiCreditGrantUsd: 200,
+        apiCreditCycleEnd: "2026-12-31T00:00:00.000Z",
+      } satisfies ClaudeSettings,
+      environment: {
+        CLAUDE_CODE_ENTRYPOINT: "t3-code",
+        CLAUDE_CODE_OAUTH_TOKEN: "plan-token",
+      },
+      balanceService: {
+        ...journaled(events),
+        snapshot: (instanceId) =>
+          Effect.succeed({
+            linkedPlanInstanceId: instanceId,
+            grantUsd: 200,
+            cycleStart: "2026-11-30T00:00:00.000Z",
+            cycleEnd: "2026-12-31T00:00:00.000Z",
+            balanceState: "available" as const,
+            checkedAt: "2026-12-08T00:00:00.000Z",
+            spendUsd: 0,
+            estimatedRemainingUsd: 180,
+            spendSource: "metered" as const,
+            meteringStartedAt: "2026-11-30T00:00:00.000Z",
+            unpricedUsage: false,
+            enabled: true,
+          }),
+      } satisfies ApiCreditBalance.ApiCreditBalance["Service"],
+      getProviderSnapshot: Effect.succeed({
+        instanceId: own,
+        driver: ProviderDriverKind.make("claudeAgent"),
+        enabled: true,
+        installed: true,
+        version: "2.1.0",
+        status: "ready" as const,
+        auth: { status: "authenticated" as const, funding: "included" as const },
+        checkedAt: "2026-12-08T12:00:00.000Z",
+        models: [],
+        slashCommands: [],
+        skills: [],
+        usageLimits: {
+          checkedAt: "2026-12-08T12:00:00.000Z",
+          usageAllowed: false,
+          windows: [
+            {
+              id: "seven_day",
+              kind: "weekly" as const,
+              label: "Weekly",
+              usedPercent: 100,
+              resetsAt: "2026-12-14T00:00:00.000Z",
+            },
+          ],
+        },
+      }),
+    });
+
     it.effect(
       "uses attached API credits and journals plan spend when a consolidated plan is limited",
       () => {
         const events: Array<unknown> = [];
-        const consolidatedSettings: ClaudeSettings = {
-          ...DEFAULT_CLAUDE_SETTINGS,
-          apiCreditsEnabled: true,
-          apiKey: "consolidated-api-key",
-          apiCreditGrantUsd: 200,
-          apiCreditCycleEnd: "2026-12-31T00:00:00.000Z",
-        };
-        const balanceService: ApiCreditBalance.ApiCreditBalance["Service"] = {
-          ...journaled(events),
-          snapshot: (instanceId) =>
-            Effect.succeed({
-              linkedPlanInstanceId: instanceId,
-              grantUsd: 200,
-              cycleStart: "2026-11-30T00:00:00.000Z",
-              cycleEnd: "2026-12-31T00:00:00.000Z",
-              balanceState: "available" as const,
-              checkedAt: "2026-12-08T00:00:00.000Z",
-              spendUsd: 0,
-              estimatedRemainingUsd: 180,
-              spendSource: "metered" as const,
-              meteringStartedAt: "2026-11-30T00:00:00.000Z",
-              unpricedUsage: false,
-              enabled: true,
-            }),
-        };
+        const fixtures = consolidatedCreditFixtures(events);
         return Effect.gen(function* () {
           yield* TestClock.setTime(Date.parse("2026-12-08T12:00:00.000Z"));
           yield* Effect.scoped(
             Effect.gen(function* () {
               const harness = yield* makeWakeHarnessWithOptions({
-                settings: consolidatedSettings,
-                getProviderSnapshot: Effect.succeed({
-                  instanceId: own,
-                  driver: ProviderDriverKind.make("claudeAgent"),
-                  enabled: true,
-                  installed: true,
-                  version: "2.1.0",
-                  status: "ready",
-                  auth: { status: "authenticated", funding: "included" },
-                  checkedAt: "2026-12-08T12:00:00.000Z",
-                  models: [],
-                  slashCommands: [],
-                  skills: [],
-                  usageLimits: {
-                    checkedAt: "2026-12-08T12:00:00.000Z",
-                    usageAllowed: false,
-                    windows: [
-                      {
-                        id: "seven_day",
-                        kind: "weekly",
-                        label: "Weekly",
-                        usedPercent: 100,
-                        resetsAt: "2026-12-14T00:00:00.000Z",
-                      },
-                    ],
-                  },
-                }),
+                settings: fixtures.settings,
+                environment: fixtures.environment,
+                getProviderSnapshot: fixtures.getProviderSnapshot,
               });
               yield* harness.runtime.startTurn(
                 makeClaudeTestTurnInput({
@@ -6175,6 +6195,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                 harness.getOpenedOptions()?.env?.ANTHROPIC_API_KEY,
                 "consolidated-api-key",
               );
+              assert.equal(harness.getOpenedOptions()?.env?.CLAUDE_CODE_OAUTH_TOKEN, "");
+              assert.equal(harness.getOpenedOptions()?.env?.CLAUDE_CODE_ENTRYPOINT, "sdk-ts");
             }),
           );
           assert.deepEqual(events, [
@@ -6182,7 +6204,82 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             ["end", 7],
           ]);
         }).pipe(
-          Effect.provideService(ApiCreditBalance.ApiCreditBalance, balanceService),
+          Effect.provideService(ApiCreditBalance.ApiCreditBalance, fixtures.balanceService),
+          Effect.provide(layers),
+        );
+      },
+    );
+
+    it.effect(
+      "uses sdk-ts entrypoint and API key on restricted review turns when API credits apply",
+      () => {
+        const events: Array<unknown> = [];
+        const fixtures = consolidatedCreditFixtures(events);
+        return Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse("2026-12-08T12:00:00.000Z"));
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const harness = yield* makeWakeHarnessWithOptions({
+                settings: fixtures.settings,
+                environment: fixtures.environment,
+                inspect: Effect.succeed(
+                  ClaudeAdapterV2.claudeQueryInspection({
+                    servers: [
+                      {
+                        name: REVIEW_SERVER,
+                        status: "connected",
+                        tools: [{ name: McpProviderSession.REVIEW_ASSIGNMENT_TOOL }],
+                      },
+                    ],
+                    usage: recordedReviewUsage,
+                    account: { email: "reviewer@example.com", organization: "Example" },
+                  }),
+                ),
+                getProviderSnapshot: fixtures.getProviderSnapshot,
+              });
+              const cwd = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped({
+                prefix: "t3-claude-review-credits-",
+              });
+              const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+              yield* mcpSessions.set({
+                environmentId: EnvironmentId.make("environment-claude-review-credits"),
+                threadId: harness.threadId,
+                providerSessionId: "mcp-session-claude-review-credits",
+                providerInstanceId: own,
+                endpoint: "http://127.0.0.1:43123/mcp/review",
+                authorizationHeader: "Bearer review-token",
+                browserToolsAvailable: false,
+                reviewAssignment: {
+                  handle: "assignment-credits",
+                  cwd,
+                  attest: () => Effect.void,
+                },
+              });
+              yield* harness.runtime.startTurn(
+                makeClaudeTestTurnInput({
+                  threadId: harness.threadId,
+                  providerThread: harness.providerThread,
+                  now: yield* DateTime.now,
+                  attemptId: RunAttemptId.make("consolidated-review-credit-turn"),
+                  text: "Review with API credits",
+                  attachments: [],
+                  nativeThreadHasTurns: false,
+                  runtimePolicy: {
+                    ...CLAUDE_TEST_RUNTIME_POLICY,
+                    reviewAssignment: { handle: "assignment-credits" },
+                  },
+                }),
+              );
+              assert.equal(
+                harness.getOpenedOptions()?.env?.ANTHROPIC_API_KEY,
+                "consolidated-api-key",
+              );
+              assert.equal(harness.getOpenedOptions()?.env?.CLAUDE_CODE_OAUTH_TOKEN, "");
+              assert.equal(harness.getOpenedOptions()?.env?.CLAUDE_CODE_ENTRYPOINT, "sdk-ts");
+            }),
+          );
+        }).pipe(
+          Effect.provideService(ApiCreditBalance.ApiCreditBalance, fixtures.balanceService),
           Effect.provide(layers),
         );
       },

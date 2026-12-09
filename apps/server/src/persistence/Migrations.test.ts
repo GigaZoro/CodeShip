@@ -255,6 +255,7 @@ describe("runMigrations", () => {
           [73, "SupersededHeadWatch"],
           [74, "MonitoringFixChats"],
           [75, "MonitoringThreadsCreatedAtIndex"],
+          [76, "ResetFalseApiCreditEntrypointExhaustion"],
         ]);
         assert.deepEqual(yield* runMigrations(), []);
       }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
