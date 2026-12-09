@@ -4,7 +4,6 @@ import {
   deriveMachineBudget,
   implementationGateFailure,
   machineHasSeats,
-  repoAllowsImplementation,
 } from "./ImplementationGates.ts";
 
 describe("implementation admission", () => {
@@ -21,30 +20,39 @@ describe("implementation admission", () => {
     assert.isFalse(machineHasSeats(4, 3, 2));
   });
 
-  it("blocks new implementation at two buffered changes or on red main", () => {
-    assert.isTrue(repoAllowsImplementation(1, false));
-    assert.isFalse(repoAllowsImplementation(2, false));
-    assert.isFalse(repoAllowsImplementation(0, true));
-  });
+  const greenMain = { occupied: 1, limit: 4, mainHealth: "green" } as const;
+  const redMain = { ...greenMain, mainHealth: "red" } as const;
 
-  const fullBuffer = { occupied: 1, limit: 4, finishedChanges: 2, mainHealth: "green" } as const;
+  it("admits a new repository slot on green or unknown main, however much waits to land", () => {
+    for (const mainHealth of ["green", "unknown"] as const) {
+      assert.isNull(
+        implementationGateFailure({
+          ...greenMain,
+          mainHealth,
+          requestedSeats: 1,
+          requestedSlots: 1,
+          drainsBuffer: false,
+        }),
+      );
+    }
+  });
 
   it("gates a shared seat on the repository slot it still adds", () => {
     assert.equal(
       implementationGateFailure({
-        ...fullBuffer,
+        ...redMain,
         requestedSeats: 0,
         requestedSlots: 1,
         drainsBuffer: false,
       }),
-      "landing_buffer_full",
+      "main_red",
     );
   });
 
-  it("lets a start that adds no repository slot past a full landing buffer", () => {
+  it("lets a start that adds no repository slot past red main", () => {
     assert.isNull(
       implementationGateFailure({
-        ...fullBuffer,
+        ...redMain,
         requestedSeats: 1,
         requestedSlots: 0,
         drainsBuffer: false,
@@ -52,10 +60,21 @@ describe("implementation admission", () => {
     );
   });
 
+  it("lets a draining start past red main", () => {
+    assert.isNull(
+      implementationGateFailure({
+        ...redMain,
+        requestedSeats: 1,
+        requestedSlots: 1,
+        drainsBuffer: true,
+      }),
+    );
+  });
+
   it("still refuses a draining start the machine has no seat for", () => {
     assert.equal(
       implementationGateFailure({
-        ...fullBuffer,
+        ...redMain,
         occupied: 4,
         requestedSeats: 1,
         requestedSlots: 1,
