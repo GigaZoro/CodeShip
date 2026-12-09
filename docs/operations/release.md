@@ -153,18 +153,21 @@ entry.
 ## Landing metrics
 
 `node scripts/landing-metrics.ts` reads this clone's landing records (`t3-landing/landings.jsonl` and the rotated `landings.1.jsonl` in `git rev-parse --git-common-dir`, described in [Landing on main](./development.md#landing-on-main)) and prints one row per UTC day. It only reads. `--days <n>` keeps the newest days, and `--file <path>` reads another machine's copied file.
+Repeat `--file` with each machine's copied files to report the fleet: the records merge before the percentiles are taken, which the per-machine `--json` totals cannot do.
 
 The text report ranks the ten files involved in the most failed rebases for the selected days. Use it to find where parallel changes frequently collide. It also counts conflicts whose records have no paths, including older attempts.
 
 `--json` prints the daily totals for a task to post. It carries no branch, commit, path or machine name. The server's cap tuning (`apps/server/src/peer/RepoCapTuner.ts`) aggregates with the same code (`packages/shared/src/landingMetrics.ts`), and tasks that batch landings read this shape, so a field changes meaning or goes away only with a new `schema` number:
 
-- `schema` (1), `skippedLines` (lines that were not a schema-1 record), and `days`, oldest first.
+- `schema` (1), `skippedLines` (lines that were not a record of schema 1 or 2), and `days`, oldest first.
 - Each day: `date` (UTC, `YYYY-MM-DD`), `attempts` (every `land` run), `landings` (`status: "landed"`), `attemptMinutes` (their summed duration).
 - `failedChecks`: `attempts` and `minutes` of runs that ended in `check-failed` or `windows-check-failed`, and `share`, their time over all attempts' time from unrounded durations, 0 to 1 (null when no run took time).
 - `failures`: for each class (`check-code`, `check-repeat` for a tree that already failed, `check-infra` for a check that failed with no failed step, `windows-test`, `windows-infra`, `conflict`, `other`), `beforeWait` and `afterWait` counts of attempts that did not land. `underTurnCheck`: `ran`, `failed` and `rate` of the Linux check under the turn, apart from conflicts.
+- `timeLost`: `attempts`, `minutes` and `share` of every attempt that did not land, conflicts, errors and lost turns included, and the same `attempts` and `minutes` `byStatus` and `byStep` (the record's `failedStep`, or `unattributed` for a record without one). Keys without attempts are left out.
+- `queueing`: `minutes` of `localSlotWait` plus `checkSlotWait`, and their `share` of the time of schema-2 attempts (null when none).
 - `speculative`: `ran` (runs that started a speculative pre-check), `reused`, and `rate` (null when none ran).
 - `remote`: `ran` (runs offloaded to the landing host), `refused` (runs refused because its probe failed), `share` (`ran / (ran + refused)`, null when neither), and `byReason`, the refusals counted by `remoteFallback`.
-- `phases`: for `waitForTurn`, `preWaitCheck`, `underTurnCheck`, `windowsCheck` and `leaseHold`, the `count` of runs that had the phase and its nearest-rank `p50Ms` and `p90Ms` (null when none had it). `leaseHold` is the time a lander holds main's turn.
+- `phases`: for `waitForTurn`, `preWaitCheck`, `underTurnCheck`, `windowsCheck`, `leaseHold`, `localSlotWait`, `checkSlotWait`, `rebase`, `preWaitWindowsCheck`, `remoteProbe` and `remoteLand`, the `count` of runs that had the phase and its nearest-rank `p50Ms` and `p90Ms` (null when none had it). `leaseHold` is the time a lander holds main's turn. `localSlotWait` and `checkSlotWait` count schema-2 records only, since schema 1 wrote them only when a lander waited. The phases overlap: `checkSlotWait` is inside `preWaitCheck` and `underTurnCheck`, `preWaitWindowsCheck` is the wait left after the local check, and `leaseHold` holds `underTurnCheck`, `windowsCheck` and `push`.
 
 ### Implementation admission
 

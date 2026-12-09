@@ -164,10 +164,11 @@ test("runCheck isolates metrics in a private temp dir, sweeps *.tmp, guards call
     };
     assert.equal(await runCase(JSON.stringify({ schema: 1, slotWaitMs: 1250 }), 0, collect), true);
     assert.equal(await runCase(JSON.stringify({ schema: 1, slotWaitMs: 750 }), 1, collect), false);
-    for (const bad of ["not-json", "NONE", JSON.stringify({ schema: 1, slotWaitMs: 0 })]) {
-      assert.equal(await runCase(bad, 0, collect), true);
+    for (const payload of ["not-json", "NONE", JSON.stringify({ schema: 1, slotWaitMs: 0 })]) {
+      assert.equal(await runCase(payload, 0, collect), true);
     }
-    assert.deepEqual(seen, [{ slotWaitMs: 1250 }, { slotWaitMs: 750 }]);
+    // A wait of zero is measured too, so the slot-wait percentiles cover every check, not only those that waited.
+    assert.deepEqual(seen, [{ slotWaitMs: 1250 }, { slotWaitMs: 750 }, { slotWaitMs: 0 }]);
     // Throwing callback must never mask the check result; omitted callbacks create no temp metrics file.
     const boom = () => {
       throw new Error("boom");
@@ -201,7 +202,7 @@ test("runCheck isolates metrics in a private temp dir, sweeps *.tmp, guards call
     }
     assert.deepEqual(checkRecords[6], { matching: [], metricsPath: "" });
 
-    // Failed steps reach the landing record without a slot wait; only named FAIL and TIMEOUT steps pass.
+    // Failed steps reach the landing record beside a zero slot wait; only named FAIL and TIMEOUT steps pass.
     const failedSteps = [
       { name: "lint", outcome: "FAIL" },
       { name: "test (3 files)", outcome: "STOPPED" },
@@ -214,7 +215,7 @@ test("runCheck isolates metrics in a private temp dir, sweeps *.tmp, guards call
     const failedPayload = JSON.stringify({ schema: 1, slotWaitMs: 0, failedSteps });
     assert.equal(await runCase(failedPayload, 1, collect), false);
     const kept = [failedSteps[0], { name: "typecheck @t3tools/web", outcome: "TIMEOUT" }];
-    assert.deepEqual(seen, [{ failedSteps: kept }]);
+    assert.deepEqual(seen, [{ slotWaitMs: 0 }, { failedSteps: kept }]);
   } finally {
     for (const key of Object.keys(process.env)) {
       if (key.toUpperCase() === CHECK_METRICS_FILE_ENV) delete process.env[key];

@@ -24,6 +24,7 @@ const { TIMED_OUT_STATUS } = require("./bounded-git.cjs");
 const { GIT_OUTPUT_MAX_BYTES, REAL_HISTORY_ENV, markedFiles } = require("./git-history.cjs");
 const {
   REMOTE_FALLBACKS,
+  checkFailureOf,
   failedChecksOf,
   landingPassed,
   recordLandingPass,
@@ -3524,11 +3525,13 @@ async function runLanding(
         onWaitPoll: rebaseWhileWaiting,
       });
     } finally {
-      endSlotWait?.();
+      if (endSlotWait) endSlotWait();
+      else record.measure("localSlotWait", 0);
     }
     let preTurnWindowsChecked = null;
-    const recordSlotWait = (ms) => record.add("checkSlotWait", ms);
+    const recordSlotWait = (ms) => record.measure("checkSlotWait", ms);
     const recordFailedSteps = (failedSteps) => record.note({ failedSteps });
+    const recordCheckFailure = (failure) => record.note({ failedGroupHash: null, ...failure });
     try {
       if (preSlot.waited) {
         if (movedFrom(tip)) return { status: "head-moved" };
@@ -3606,6 +3609,7 @@ async function runLanding(
                     ...checkoutContext,
                     recordSlotWait,
                     recordFailedSteps,
+                    recordCheckFailure,
                   }),
                 { signal: localSignal },
               ),
@@ -3653,6 +3657,7 @@ async function runLanding(
             ...checkoutContext,
             recordSlotWait,
             recordFailedSteps,
+            recordCheckFailure,
           }),
       );
     let specTask = null;
@@ -4294,6 +4299,8 @@ async function runCheck(
     // the steps that failed or timed out.
     recordSlotWait,
     recordFailedSteps,
+    // Why a failed run failed, as `checkFailureOf` (landing-record.cjs) reports it.
+    recordCheckFailure,
     reused = false,
     rebuild,
     trackChild,
@@ -4322,20 +4329,30 @@ async function runCheck(
       isStopping,
       nicePrefix,
     });
+  const stoppedBy = (result) => result.stopped || signal?.aborted || isStopping?.();
+  const reportFailure = (failedSteps, fallback) => {
+    try {
+      recordCheckFailure?.(checkFailureOf(failedSteps, fallback));
+    } catch {
+      // Best-effort: metrics callback errors must never mask the check result.
+    }
+  };
   const runMeasuredCheck = async (step) => {
     const metricsDir = fs.mkdtempSync(path.join(os.tmpdir(), "t3-check-metrics-"));
     const metricsFile = path.join(metricsDir, "metrics.json");
+    let result;
     try {
-      return (await runStep(step, { ...env, [CHECK_METRICS_FILE_ENV]: metricsFile })).ok;
+      result = await runStep(step, { ...env, [CHECK_METRICS_FILE_ENV]: metricsFile });
+      return result.ok;
     } finally {
-      let slotWaitMs = 0;
+      let slotWaitMs;
       let failedSteps = [];
       try {
         const parsed = JSON.parse(fs.readFileSync(metricsFile, "utf8"));
         if (
           typeof parsed?.slotWaitMs === "number" &&
           Number.isFinite(parsed.slotWaitMs) &&
-          parsed.slotWaitMs > 0
+          parsed.slotWaitMs >= 0
         ) {
           slotWaitMs = parsed.slotWaitMs;
         }
@@ -4349,14 +4366,18 @@ async function runCheck(
         // Best-effort temp directory cleanup (sweeps both metrics.json and any leftover *.tmp).
       }
       try {
-        if (slotWaitMs > 0) recordSlotWait?.(slotWaitMs);
+        if (slotWaitMs !== undefined) recordSlotWait?.(slotWaitMs);
         if (failedSteps.length > 0) recordFailedSteps?.(failedSteps);
       } catch {
         // Best-effort: metrics callback errors must never mask the check result.
       }
+      if (result && !result.ok) reportFailure(failedSteps, stoppedBy(result) ? "stopped" : "other");
     }
   };
-  const measured = recordSlotWait !== undefined || recordFailedSteps !== undefined;
+  const measured =
+    recordSlotWait !== undefined ||
+    recordFailedSteps !== undefined ||
+    recordCheckFailure !== undefined;
   if (command !== undefined) {
     return measured ? await runMeasuredCheck(command) : (await runStep(command)).ok;
   }
@@ -4373,10 +4394,16 @@ async function runCheck(
       `landing: install failed in reused checkout ${directory}; rebuilding cleanly and retrying.\n`,
     );
     await rebuild(signal);
-    if (signal?.aborted || isStopping?.()) return false;
+    if (signal?.aborted || isStopping?.()) {
+      reportFailure([], "stopped");
+      return false;
+    }
     installed = await runStep(installCommand);
   }
-  if (!installed.ok || signal?.aborted || isStopping?.()) return false;
+  if (!installed.ok || signal?.aborted || isStopping?.()) {
+    reportFailure([], stoppedBy(installed) ? "stopped" : "install");
+    return false;
+  }
   return measured ? await runMeasuredCheck(checkCommand) : (await runStep(checkCommand)).ok;
 }
 

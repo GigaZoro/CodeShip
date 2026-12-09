@@ -16,21 +16,23 @@ import { reportApprovals, renderApprovalMetrics } from "./approval-metrics.ts";
 import { nonBlankPath, parseCommandLine, positiveInteger } from "./lib/command-line.ts";
 
 const HELP = `Usage:
-  node scripts/landing-metrics.ts [--json] [--days <n>] [--file <landings.jsonl>] [--approvals <db>]
+  node scripts/landing-metrics.ts [--json] [--days <n>] [--file <landings.jsonl>]... [--approvals <db>]
 
 Reads the landing records that .github/scripts/landing-record.cjs appends to
 <git-common-dir>/t3-landing/landings.jsonl (and the rotated landings.1.jsonl) and prints,
 per UTC day: attempts, landings, failed-check minutes and their share of all landing time,
-speculative pre-check reuse, the share that ran on the landing host and why the rest were
-refused, and p50/p90 of waitForTurn, preWaitCheck, underTurnCheck,
-windowsCheck and leaseHold, and the failed attempts by class (code, repeat, infra, Windows,
-conflict) and step. The text report also ranks the most frequently conflicted paths.
+the time lost to every attempt that did not land and the queueing share, speculative
+pre-check reuse, the share that ran on the landing host and why the rest were refused,
+p50/p90 of each phase (${REPORTED_PHASES.join(", ")}),
+the failed attempts by class (code, repeat, infra, Windows, conflict) and the time lost by
+status and by failed step. The text report also ranks the most frequently conflicted paths.
 It never writes anything.
 
 --json   Prints the report as one JSON object (schema ${METRICS_SCHEMA}); it holds no branch, commit,
          path or machine name, so it can be posted as is.
 --days   Keeps only the newest <n> days.
---file   Reads this file instead of the clone's records.
+--file   Reads this file instead of the clone's records. Repeat it to report the fleet from each
+         machine's copied files: records merge before the percentiles are taken.
 --approvals
          Adds the approval metrics (see scripts/approval-metrics.ts) of this statev2.sqlite copy,
          over --days days (14 without it).`;
@@ -71,9 +73,20 @@ export function renderLandingMetrics(metrics: LandingMetrics): string {
     metrics.skippedLines > 0 ? [`${metrics.skippedLines} unreadable line(s) skipped.`] : [];
   if (metrics.days.length === 0) return ["No landing records.", ...skipped].join("\n");
   const lines = [
-    `| day | attempts | landed | failed-check min (share) | speculative reused | remote ran/refused (share) | ${REPORTED_PHASES.map((phase) => `${phase} p50/p90`).join(" | ")} |`,
-    `| :-- | --: | --: | --: | --: | --: | ${REPORTED_PHASES.map(() => "--:").join(" | ")} |`,
+    "| day | attempts | landed | failed-check min (share) | lost min (share) | queueing min (share) | speculative reused | remote ran/refused (share) |",
+    "| :-- | --: | --: | --: | --: | --: | --: | --: |",
   ];
+  for (const day of metrics.days) {
+    lines.push(
+      `| ${day.date} | ${day.attempts} | ${day.landings} | ${day.failedChecks.minutes} (${percent(day.failedChecks.share)}) | ${day.timeLost.minutes} (${percent(day.timeLost.share)}) | ${day.queueing.minutes} (${percent(day.queueing.share)}) | ${day.speculative.reused}/${day.speculative.ran} (${percent(day.speculative.rate)}) | ${remoteCell(day.remote)} |`,
+    );
+  }
+  lines.push(
+    "",
+    "Phases p50/p90 (attempts that ran them)",
+    `| day | ${REPORTED_PHASES.join(" | ")} |`,
+    `| :-- | ${REPORTED_PHASES.map(() => "--:").join(" | ")} |`,
+  );
   for (const day of metrics.days) {
     const phases = REPORTED_PHASES.map((phase) => {
       const stats = day.phases[phase];
@@ -81,12 +94,33 @@ export function renderLandingMetrics(metrics: LandingMetrics): string {
         ? "-"
         : `${duration(stats.p50Ms)}/${duration(stats.p90Ms)} (${stats.count})`;
     });
-    lines.push(
-      `| ${day.date} | ${day.attempts} | ${day.landings} | ${day.failedChecks.minutes} (${percent(day.failedChecks.share)}) | ${day.speculative.reused}/${day.speculative.ran} (${percent(day.speculative.rate)}) | ${remoteCell(day.remote)} | ${phases.join(" | ")} |`,
-    );
+    lines.push(`| ${day.date} | ${phases.join(" | ")} |`);
   }
   if (skipped.length > 0) lines.push("", ...skipped);
   return lines.join("\n");
+}
+
+const lostCells = (lost: Readonly<Record<string, { attempts: number; minutes: number }>>) =>
+  Object.entries(lost)
+    .sort(([, a], [, b]) => b.minutes - a.minutes)
+    .map(([key, { attempts, minutes }]) => `${key} ${minutes}m (${attempts})`)
+    .join(", ");
+
+/** One row per day with lost time, by status and by failed step, the costliest first; empty when nothing failed. */
+export function renderTimeLost(metrics: LandingMetrics): string {
+  const rows = metrics.days
+    .filter((day) => day.timeLost.attempts > 0)
+    .map(
+      (day) =>
+        `| ${day.date} | ${lostCells(day.timeLost.byStatus)} | ${lostCells(day.timeLost.byStep)} |`,
+    );
+  if (rows.length === 0) return "";
+  return [
+    "Time lost to attempts that did not land (minutes, attempts)",
+    "| day | by status | by failed step |",
+    "| :-- | :-- | :-- |",
+    ...rows,
+  ].join("\n");
 }
 
 /** One row per day and failure class with its before-wait / after-wait counts; empty when nothing failed. */
@@ -117,7 +151,7 @@ export function parseLandingMetricsArguments(argv: ReadonlyArray<string>) {
     options: {
       json: { type: "boolean", default: false },
       days: { type: "string" },
-      file: { type: "string" },
+      file: { type: "string", multiple: true },
       approvals: { type: "string" },
       help: { type: "boolean", short: "h", default: false },
     },
@@ -130,7 +164,7 @@ export function parseLandingMetricsArguments(argv: ReadonlyArray<string>) {
     command: "report",
     json: values.json,
     days: values.days === undefined ? undefined : positiveInteger(values.days, "--days"),
-    file: values.file === undefined ? undefined : nonBlankPath(values.file, "--file"),
+    files: (values.file ?? []).map((file) => nonBlankPath(file, "--file")),
     approvals:
       values.approvals === undefined ? undefined : nonBlankPath(values.approvals, "--approvals"),
   } as const;
@@ -153,7 +187,7 @@ if (import.meta.main) {
   if (options.command === "help") {
     console.log(HELP);
   } else {
-    const files = options.file ? [options.file] : defaultFiles();
+    const files = options.files.length > 0 ? options.files : defaultFiles();
     const texts = files.map((file) => NodeFS.readFileSync(file, "utf8"));
     const metrics = aggregateLandings(
       texts,
@@ -169,6 +203,7 @@ if (import.meta.main) {
       const sections = [
         renderLandingMetrics(metrics),
         renderLandingFailures(metrics),
+        renderTimeLost(metrics),
         renderLandingConflicts(texts, metrics),
         approvals === undefined ? "" : renderApprovalMetrics(approvals),
       ];

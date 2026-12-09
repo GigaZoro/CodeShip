@@ -1,0 +1,124 @@
+const assert = require("node:assert/strict");
+const { test } = require("node:test");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const {
+  FAILED_STEPS,
+  STATUS_STEPS,
+  checkFailureOf,
+  checkStepKind,
+  startLandingRecord,
+} = require("./landing-record.cjs");
+
+const repoRoot = path.resolve(__dirname, "..", "..");
+
+/** Writes one record with `status` after `prepare` ran on it, and returns the line it appended. */
+async function written(status, prepare = () => {}) {
+  const gitDir = fs.mkdtempSync(path.join(os.tmpdir(), "landing-record-"));
+  try {
+    let elapsed = 0;
+    const record = startLandingRecord({ now: () => 0, clock: () => elapsed });
+    await prepare(record, (ms) => (elapsed += ms));
+    record.write(() => gitDir, status);
+    const text = fs.readFileSync(path.join(gitDir, "t3-landing", "landings.jsonl"), "utf8");
+    return JSON.parse(text);
+  } finally {
+    fs.rmSync(gitDir, { recursive: true, force: true });
+  }
+}
+
+test("every landing that did not land names the step it failed at, from a fixed set", async () => {
+  assert.equal((await written("landed")).schema, 2);
+  assert.equal((await written("landed")).failedStep, undefined);
+  for (const [status, step] of Object.entries(STATUS_STEPS)) {
+    assert.ok(FAILED_STEPS.includes(step), step);
+    assert.equal((await written(status)).failedStep, step, status);
+  }
+  assert.equal((await written("some-new-status")).failedStep, "other");
+  assert.equal((await written("check-failed")).failedStep, "other");
+  const lint = await written("check-failed", (record) =>
+    record.note(checkFailureOf([{ name: "lint 2/3", outcome: "FAIL" }], "other")),
+  );
+  assert.equal(lint.failedStep, "lint");
+  assert.match(lint.failedGroupHash, /^[0-9a-f]{12}$/);
+  // A step outside the fixed set never reaches the line.
+  const forged = await written("check-failed", (record) =>
+    record.note({ failedStep: "/home/someone/apps/server", failedGroupHash: "not a hash" }),
+  );
+  assert.deepEqual([forged.failedStep, forged.failedGroupHash], ["other", undefined]);
+});
+
+test("an error names the innermost timed phase it was thrown in", async () => {
+  const failing = await written("error", async (record) => {
+    await assert.rejects(
+      record.time("leaseHold", () =>
+        record.time("push", () => {
+          throw new Error("push broke");
+        }),
+      ),
+    );
+  });
+  assert.equal(failing.failedStep, "push");
+  assert.equal((await written("error")).failedStep, "other");
+});
+
+test("a gate wait that took no time is measured as zero, while add still ignores it", async () => {
+  const record = await written("landed", (landing, advance) => {
+    landing.measure("localSlotWait", 0);
+    landing.measure("checkSlotWait", 0);
+    landing.measure("checkSlotWait", 250);
+    landing.measure("checkSlotWait", -1);
+    landing.add("rebase", 0);
+    advance(10);
+  });
+  assert.deepEqual(record.phases, { localSlotWait: 0, checkSlotWait: 250 });
+});
+
+test("a check run's failure is its first failed step's kind, else a timeout, else the fallback", () => {
+  const fail = (name) => ({ name, outcome: "FAIL" });
+  const timeout = (name) => ({ name, outcome: "TIMEOUT" });
+  assert.equal(
+    checkFailureOf([timeout("lint"), fail("suite apps/server")], "other").failedStep,
+    "test",
+  );
+  assert.equal(checkFailureOf([timeout("typecheck @t3tools/web")], "other").failedStep, "timeout");
+  assert.deepEqual(checkFailureOf([], "install"), { failedStep: "install" });
+  // The hash groups the same failing steps across runs, whatever their order, and never names them.
+  const one = checkFailureOf([fail("suite apps/server"), fail("lint")], "other");
+  const two = checkFailureOf([fail("lint"), fail("suite apps/server")], "other");
+  assert.equal(one.failedGroupHash, two.failedGroupHash);
+  assert.notEqual(one.failedGroupHash, checkFailureOf([fail("lint")], "other").failedGroupHash);
+  assert.doesNotMatch(JSON.stringify(one), /apps|server|lint/);
+});
+
+test("every step check:changed runs maps to a failed-step kind", () => {
+  const source = fs.readFileSync(path.join(repoRoot, "scripts", "check-changed.ts"), "utf8");
+  const names = [
+    ...source.matchAll(/\b(?:isolatedCommand|command)\(\s*[`"]([^`"$]+)/g),
+    ...source.matchAll(/\bname:\s*[`"]([^`"$]+)/g),
+  ].map((match) => match[1]);
+  // The pattern must keep finding the steps, or this test would pass on nothing.
+  assert.ok(names.length >= 15, `found only ${names.length} step names`);
+  for (const name of names) {
+    assert.notEqual(
+      checkStepKind(name),
+      "other",
+      `check:changed step "${name}" has no failedStep kind`,
+    );
+  }
+});
+
+test("every status a landing can end in has a failed step", () => {
+  const source = fs.readFileSync(path.join(__dirname, "landing-turn.cjs"), "utf8");
+  const statuses = new Set(
+    [...source.matchAll(/(?:status: |landingStatus = )"([a-z-]+)"/g)].map((match) => match[1]),
+  );
+  // Ends that are not a failed landing: a success, a relaunch, a refusal to start, and a Windows check's own result.
+  const notFailures = new Set(["landed", "rebased", "low-disk", "none", "aborted", "unreadable"]);
+  const attributed = new Set(["check-failed", ...Object.keys(STATUS_STEPS)]);
+  for (const status of statuses) {
+    if (notFailures.has(status)) continue;
+    assert.ok(attributed.has(status), `landing status "${status}" has no failed step`);
+  }
+});

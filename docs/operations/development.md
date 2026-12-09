@@ -271,6 +271,11 @@ Every `land` run, failed ones included, appends one JSON line to `t3-landing/lan
 what it landed, the stage it ended in, its final status, the time of each phase and what failed.
 [landing-record.cjs](../../.github/scripts/landing-record.cjs) and [landing-turn.cjs](../../.github/scripts/landing-turn.cjs) write the fields.
 A record never names a host or an absolute path; the fleet metrics export uses aggregate counts and timings only.
+Every record that did not land names the step it failed at in `failedStep`, one of the fixed set in `FAILED_STEPS`.
+It is a check:changed step's kind (such as `lint`, `typecheck` or `test`), `install`, `timeout`, `stopped`, `windows-check`, `rebase` for a conflict, `push` for a lost turn, `guard` for a refusal, `remote`, or `other`.
+A failed check also carries `failedGroupHash`, which matches the same failing steps across landings without naming them.
+`localSlotWait` and `checkSlotWait` record 0 for a landing that did not wait, so their percentiles cover every landing.
+A new check:changed step or landing status without a `failedStep` fails `landing-record.test.cjs`.
 A run that rebases before its wait and starts itself again writes one line.
 Conflict records include up to 20 repository-relative paths when the lander can identify them.
 For an offloaded landing, both clones may record the outcome.

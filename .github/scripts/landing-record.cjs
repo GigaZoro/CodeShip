@@ -1,10 +1,12 @@
 // One JSON line per landing, in the clone's Git folder, so landing speed and failures can be measured. A line holds
 // no command output, absolute file paths or machine name. Conflicts can name repository-relative files.
 // Test titles are opaque labels.
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 
-const SCHEMA = 1;
+// 2: every failed landing names `failedStep`, and a gate wait that took no time records 0 instead of nothing.
+const SCHEMA = 2;
 // The current file and the one it replaced hold the newest 2,000 lines at most.
 const FILE_MAX_LINES = 1000;
 // A rotation takes milliseconds, so a lock this old was left by a lander that died in one.
@@ -27,6 +29,128 @@ const REMOTE_FALLBACKS = Object.freeze([
   "origin-mismatch",
   "invalid-output",
 ]);
+
+/**
+ * The step a landing that did not land failed at: a check:changed step's kind, or the landing's own step. A fixed set,
+ * because a step's name can carry a path (`suite apps/server`).
+ */
+const FAILED_STEPS = Object.freeze([
+  "install",
+  "release-notes",
+  "patches",
+  "license",
+  "format",
+  "lint",
+  "doc-lines",
+  "translations",
+  "knip",
+  "graphql",
+  "server-loads",
+  "typecheck",
+  "test",
+  "react-compiler",
+  "render-budget",
+  "timeout",
+  "stopped",
+  "windows-check",
+  "rebase",
+  "slot",
+  "finalize",
+  "push",
+  "guard",
+  "remote",
+  "other",
+]);
+
+// check:changed's step names by prefix (scripts/check-changed.ts); a test fails when one maps to nothing.
+const CHECK_STEP_PREFIXES = [
+  ["release notes", "release-notes"],
+  ["unused patches", "patches"],
+  ["third-party licenses", "license"],
+  ["format", "format"],
+  ["lint", "lint"],
+  ["doc lines", "doc-lines"],
+  ["translations", "translations"],
+  ["knip", "knip"],
+  ["graphql", "graphql"],
+  ["server loads", "server-loads"],
+  ["typecheck", "typecheck"],
+  ["render budget", "render-budget"],
+  ["react compiler", "react-compiler"],
+  ["node --test", "test"],
+  ["suite ", "test"],
+  ["test (", "test"],
+];
+
+/** The kind of the check:changed step named `name`, or "other". */
+function checkStepKind(name) {
+  const match = CHECK_STEP_PREFIXES.find(([prefix]) => name.startsWith(prefix));
+  return match ? match[1] : "other";
+}
+
+/**
+ * Why one check:changed run failed, from the steps its metrics file named: the first failed step's kind, else
+ * "timeout" when a step only ran out of time, else `fallback`. `failedGroupHash` identifies the failing steps across
+ * landings without naming them.
+ */
+function checkFailureOf(failedSteps, fallback) {
+  const failed = failedSteps.filter(({ outcome }) => outcome === "FAIL");
+  const failedStep =
+    failed.length > 0
+      ? checkStepKind(failed[0].name)
+      : failedSteps.length > 0
+        ? "timeout"
+        : fallback;
+  if (failedSteps.length === 0) return { failedStep };
+  const names = failedSteps.map(({ name, outcome }) => `${outcome} ${name}`).sort();
+  const failedGroupHash = crypto
+    .createHash("sha256")
+    .update(names.join("\n"))
+    .digest("hex")
+    .slice(0, 12);
+  return { failedStep, failedGroupHash };
+}
+
+// The step of each status that does not land; "check-failed" and "error" are attributed from what the landing noted.
+const STATUS_STEPS = Object.freeze({
+  "windows-check-failed": "windows-check",
+  conflict: "rebase",
+  "finalize-failed": "finalize",
+  "lost-turn": "push",
+  "format-failed": "format",
+  "release-notes-failed": "release-notes",
+  "head-moved": "guard",
+  "base-moved": "guard",
+  "sync-lease": "guard",
+  uncommitted: "guard",
+  "marked-files": "guard",
+  "rebase-in-progress": "guard",
+  "check-backoff": "guard",
+  "remote-refused": "remote",
+  "remote-failed": "remote",
+  "remote-disconnected": "remote",
+  "remote-unavailable": "remote",
+});
+
+// The step an exception inside a timed phase failed at.
+const PHASE_STEPS = Object.freeze({
+  rebase: "rebase",
+  localSlotWait: "slot",
+  finalize: "finalize",
+  push: "push",
+  remoteProbe: "remote",
+  stagingPush: "remote",
+  remoteLand: "remote",
+});
+
+function failedStepOf(status, fields) {
+  if (status === "landed") return undefined;
+  if (status === "check-failed") {
+    return FAILED_STEPS.includes(fields.failedStep) ? fields.failedStep : "other";
+  }
+  if (status === "error") return PHASE_STEPS[fields.errorPhase] ?? "other";
+  return STATUS_STEPS[status] ?? "other";
+}
 
 function warn(what, error) {
   const [reason] = String(error?.message ?? error).split("\n");
@@ -124,6 +248,9 @@ function startLandingRecord({ now, clock, carried }) {
     remoteFallback: null,
     tree: null,
     failedSteps: null,
+    failedStep: null,
+    failedGroupHash: null,
+    errorPhase: null,
   };
 
   /** Starts timing the phase `name`; the function it returns ends it. A phase that runs twice adds up. */
@@ -136,18 +263,28 @@ function startLandingRecord({ now, clock, carried }) {
     return end;
   };
 
+  /** Adds a measured duration of zero or more to phase `name`, so a wait that took no time still counts as measured. */
+  const measure = (name, ms) => {
+    if (isTime(ms) && ms >= 0) phases[name] = (phases[name] ?? 0) + ms;
+  };
+
   /** Adds a measured positive duration to phase `name`, ignoring zero, negative, or non-finite values. */
   const add = (name, ms) => {
-    if (isTime(ms) && ms > 0) phases[name] = (phases[name] ?? 0) + ms;
+    if (ms > 0) measure(name, ms);
   };
 
   return {
     begin,
     add,
+    measure,
     async time(name, run) {
       const end = begin(name);
       try {
         return await run();
+      } catch (error) {
+        // The innermost phase throws first, so it names where an error started.
+        fields.errorPhase ??= name;
+        throw error;
       } finally {
         end();
       }
@@ -155,7 +292,8 @@ function startLandingRecord({ now, clock, carried }) {
     /**
      * Fields `write` records; unset ones are null. `stage` is "before-wait", "waiting", "under-turn" or "remote",
      * `reusedChecks` the stages an earlier pass covered, `remote` never a host name or path, `remoteFallback` one of REMOTE_FALLBACKS, `failedSteps` and
-     * `windowsFailures` what failed, `conflictFiles` repository-relative paths.
+     * `windowsFailures` what failed, `conflictFiles` repository-relative paths. `failedStep` and `failedGroupHash` are
+     * what the latest failed check:changed run reported (`checkFailureOf`).
      */
     note: (values) => Object.assign(fields, values),
     carry: () => JSON.stringify({ startedAt, elapsedMs: elapsed(), phases }),
@@ -178,6 +316,7 @@ function startLandingRecord({ now, clock, carried }) {
           tree,
           failedSteps,
         } = fields;
+        const failedStep = failedStepOf(status, fields);
         const record = {
           schema: SCHEMA,
           startedAt,
@@ -199,6 +338,10 @@ function startLandingRecord({ now, clock, carried }) {
             ? { windowsFailures: windowsFailuresOf(fields.windowsFailures) }
             : {}),
           ...(Array.isArray(failedSteps) ? { failedSteps } : {}),
+          ...(failedStep === undefined ? {} : { failedStep }),
+          ...(status === "check-failed" && /^[0-9a-f]{12}$/.test(fields.failedGroupHash ?? "")
+            ? { failedGroupHash: fields.failedGroupHash }
+            : {}),
           ...(fields.conflictFiles?.length ? { conflictFiles: fields.conflictFiles } : {}),
           durationMs: Math.round(elapsed()),
           phases: Object.fromEntries(
@@ -297,7 +440,11 @@ function landingPassed(gitDir, tree, base) {
 }
 
 module.exports = {
+  FAILED_STEPS,
   REMOTE_FALLBACKS,
+  STATUS_STEPS,
+  checkFailureOf,
+  checkStepKind,
   failedChecksOf,
   landingPassed,
   recordLandingPass,

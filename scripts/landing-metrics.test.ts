@@ -5,14 +5,47 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeURL from "node:url";
-import { aggregateLandings } from "@t3tools/shared/landingMetrics";
+import { aggregateLandings, FAILED_STEPS } from "@t3tools/shared/landingMetrics";
+import { FAILED_STEPS as RECORDED_FAILED_STEPS } from "../.github/scripts/landing-record.cjs";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
   parseLandingMetricsArguments,
   renderLandingConflicts,
   renderLandingMetrics,
+  renderTimeLost,
 } from "./landing-metrics.ts";
+
+describe("failed steps", () => {
+  it("are the same set the landing records write", () => {
+    expect([...FAILED_STEPS]).toEqual([...RECORDED_FAILED_STEPS]);
+  });
+});
+
+describe("renderTimeLost", () => {
+  it("ranks the time lost by status and by failed step, costliest first", () => {
+    const line = (fields: Record<string, unknown>) =>
+      JSON.stringify({
+        schema: 2,
+        startedAt: "2026-12-01T00:00:00.000Z",
+        phases: {},
+        ...fields,
+      });
+    const text = [
+      line({ status: "landed", durationMs: 60_000 }),
+      line({ status: "check-failed", failedStep: "lint", durationMs: 60_000 }),
+      line({ status: "conflict", failedStep: "rebase", durationMs: 180_000 }),
+    ].join("\n");
+    expect(renderTimeLost(aggregateLandings([text]))).toBe(
+      [
+        "Time lost to attempts that did not land (minutes, attempts)",
+        "| day | by status | by failed step |",
+        "| :-- | :-- | :-- |",
+        "| 2026-12-01 | conflict 3m (1), check-failed 1m (1) | rebase 3m (1), lint 1m (1) |",
+      ].join("\n"),
+    );
+  });
+});
 
 describe("renderLandingMetrics", () => {
   it("says how many lines it skipped even when none was a record", () => {
@@ -84,12 +117,22 @@ describe("renderLandingConflicts", () => {
 });
 
 describe("parseLandingMetricsArguments", () => {
-  it("reads --json, --days and --file, and refuses a bad --days", () => {
-    expect(parseLandingMetricsArguments(["--json", "--days", "7", "--file", "x.jsonl"])).toEqual({
+  it("reads --json, --days and repeated --file, and refuses a bad --days", () => {
+    expect(
+      parseLandingMetricsArguments([
+        "--json",
+        "--days",
+        "7",
+        "--file",
+        "x.jsonl",
+        "--file",
+        "y.jsonl",
+      ]),
+    ).toEqual({
       command: "report",
       json: true,
       days: 7,
-      file: "x.jsonl",
+      files: ["x.jsonl", "y.jsonl"],
     });
     expect(parseLandingMetricsArguments(["--approvals", "copy.sqlite"])).toMatchObject({
       approvals: "copy.sqlite",

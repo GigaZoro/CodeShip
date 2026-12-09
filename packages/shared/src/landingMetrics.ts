@@ -1,7 +1,8 @@
 // @effect-diagnostics globalDate:off preferSchemaOverJson:off - a synchronous pure aggregation over landing-record text.
 /** Bump when a field of `LandingMetrics` changes meaning or goes away; the server and fleet reports parse this shape. */
 export const METRICS_SCHEMA = 1;
-const RECORD_SCHEMA = 1;
+// The record schemas landing-record.cjs has written; 2 names `failedStep` and measures a gate wait of zero.
+const RECORD_SCHEMAS = new Set([1, 2]);
 
 export const REPORTED_PHASES = [
   "waitForTurn",
@@ -9,8 +10,47 @@ export const REPORTED_PHASES = [
   "underTurnCheck",
   "windowsCheck",
   "leaseHold",
+  "localSlotWait",
+  "checkSlotWait",
+  "rebase",
+  "preWaitWindowsCheck",
+  "remoteProbe",
+  "remoteLand",
 ] as const;
 export type LandingPhase = (typeof REPORTED_PHASES)[number];
+
+// Schema 1 wrote these only when a lander waited, so its values describe the waiters, not every landing.
+const GATE_WAITS: ReadonlySet<string> = new Set(["localSlotWait", "checkSlotWait"]);
+
+/** landing-record.cjs's FAILED_STEPS; scripts/landing-metrics.test.ts keeps the two lists equal. */
+export const FAILED_STEPS = [
+  "install",
+  "release-notes",
+  "patches",
+  "license",
+  "format",
+  "lint",
+  "doc-lines",
+  "translations",
+  "knip",
+  "graphql",
+  "server-loads",
+  "typecheck",
+  "test",
+  "react-compiler",
+  "render-budget",
+  "timeout",
+  "stopped",
+  "windows-check",
+  "rebase",
+  "slot",
+  "finalize",
+  "push",
+  "guard",
+  "remote",
+  "other",
+] as const;
+const FAILED_STEP_SET: ReadonlySet<string> = new Set(FAILED_STEPS);
 
 /** The wait lengths the fleet's cap tuning decides on, in minutes: the one source for the tuner and the counts below. */
 const WAIT_FOR_TURN_THRESHOLD_MINUTES = {
@@ -75,6 +115,11 @@ export interface PhaseStats {
   readonly p90Ms: number | null;
 }
 
+export interface TimeLost {
+  readonly attempts: number;
+  readonly minutes: number;
+}
+
 export interface DayMetrics {
   /** UTC date of the attempts' start, YYYY-MM-DD. */
   readonly date: string;
@@ -112,6 +157,17 @@ export interface DayMetrics {
     readonly share: number | null;
     readonly byReason: Readonly<Record<string, number>>;
   };
+  /**
+   * Every attempt that did not land: its count, minutes and share of all attempt time, by `status` and by the
+   * `failedStep` it recorded (`unattributed` for a record without one). Keys with no attempts are left out.
+   */
+  readonly timeLost: TimeLost & {
+    readonly share: number | null;
+    readonly byStatus: Readonly<Record<string, TimeLost>>;
+    readonly byStep: Readonly<Record<string, TimeLost>>;
+  };
+  /** localSlotWait plus checkSlotWait, and their share of the time of the attempts that measure them. */
+  readonly queueing: { readonly minutes: number; readonly share: number | null };
   readonly phases: Readonly<Record<LandingPhase, PhaseStats>>;
   /** The day's waitForTurn samples as threshold counts, for pooling across machines. */
   readonly waitForTurnCounts: WaitForTurnCounts;
@@ -119,14 +175,16 @@ export interface DayMetrics {
 
 export interface LandingMetrics {
   readonly schema: typeof METRICS_SCHEMA;
-  /** Lines that were not a schema-1 landing record. */
+  /** Lines that were not a landing record of a known schema. */
   readonly skippedLines: number;
   /** Oldest day first. */
   readonly days: ReadonlyArray<DayMetrics>;
 }
 
 interface LandingRecord {
+  readonly schema: number;
   readonly date: string;
+  readonly failedStep: string | undefined;
   readonly status: string;
   readonly durationMs: number;
   readonly speculativeReused: boolean | undefined;
@@ -140,7 +198,8 @@ interface LandingRecord {
   readonly windowsFailureCount: number;
 }
 
-// landing-record.cjs writes one of a fixed set of lowercase reasons; anything else is not a reason to report.
+// landing-record.cjs writes one of a fixed set of lowercase reasons and statuses; anything else is not one to report.
+const STATUS_RE = /^[a-z]+(?:-[a-z]+)*$/;
 const REMOTE_FALLBACK_RE = /^[a-z]+(?:-[a-z]+)*$/;
 
 const isMs = (value: unknown): value is number =>
@@ -156,7 +215,7 @@ function parseRecord(line: string): LandingRecord | null {
   if (value === null || typeof value !== "object") return null;
   const record = value as Record<string, unknown>;
   const started = typeof record.startedAt === "string" ? Date.parse(record.startedAt) : NaN;
-  if (record.schema !== RECORD_SCHEMA || !Number.isFinite(started)) return null;
+  if (!RECORD_SCHEMAS.has(record.schema as number) || !Number.isFinite(started)) return null;
   if (typeof record.status !== "string" || !isMs(record.durationMs)) return null;
   const phases =
     record.phases !== null && typeof record.phases === "object"
@@ -167,12 +226,20 @@ function parseRecord(line: string): LandingRecord | null {
         )
       : {};
   return {
+    schema: record.schema as number,
     date: new Date(started).toISOString().slice(0, 10),
-    status: record.status,
+    status: STATUS_RE.test(record.status) ? record.status : "other",
+    failedStep:
+      typeof record.failedStep === "string" && FAILED_STEP_SET.has(record.failedStep)
+        ? record.failedStep
+        : undefined,
     durationMs: record.durationMs,
     speculativeReused:
       typeof record.speculativeReused === "boolean" ? record.speculativeReused : undefined,
-    phases,
+    phases:
+      record.schema === 1
+        ? Object.fromEntries(Object.entries(phases).filter(([name]) => !GATE_WAITS.has(name)))
+        : phases,
     stage: typeof record.stage === "string" ? record.stage : undefined,
     remote: typeof record.remote === "boolean" ? record.remote : undefined,
     remoteFallback:
@@ -204,6 +271,24 @@ function percentile(sorted: ReadonlyArray<number>, p: number): number | null {
 export const roundMinutes = (ms: number) => Math.round((ms / 60_000) * 10) / 10;
 const ratio = (part: number, whole: number) =>
   whole > 0 ? Math.round((part / whole) * 1000) / 1000 : null;
+
+/** Attempts and minutes per key, keys sorted so the JSON is stable. */
+function timeLostBy(
+  records: ReadonlyArray<LandingRecord>,
+  keyOf: (record: LandingRecord) => string,
+): Record<string, TimeLost> {
+  const totals = new Map<string, { attempts: number; ms: number }>();
+  for (const record of records) {
+    const key = keyOf(record);
+    const total = totals.get(key) ?? { attempts: 0, ms: 0 };
+    totals.set(key, { attempts: total.attempts + 1, ms: total.ms + record.durationMs });
+  }
+  return Object.fromEntries(
+    [...totals]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([key, { attempts, ms }]) => [key, { attempts, minutes: roundMinutes(ms) }]),
+  );
+}
 
 /** Classifies each non-landing attempt; `failedTrees` carries the trees that failed a check earlier, oldest record first. */
 function classifyFailures(records: ReadonlyArray<LandingRecord>, failedTrees: Set<string>) {
@@ -241,6 +326,15 @@ function summarizeDay(
       return [name, { beforeWait, afterWait: mine.length - beforeWait }];
     }),
   ) as Record<FailureClass, FailureCounts>;
+  const lost = records.filter((record) => record.status !== "landed");
+  const lostMs = lost.reduce((sum, record) => sum + record.durationMs, 0);
+  const measuring = records.filter((record) => record.schema >= 2);
+  const queuedMs = measuring.reduce(
+    (sum, { phases: { localSlotWait = 0, checkSlotWait = 0 } }) =>
+      sum + localSlotWait + checkSlotWait,
+    0,
+  );
+  const measuringMs = measuring.reduce((sum, record) => sum + record.durationMs, 0);
   const underTurnRan = records.filter((record) => record.phases.underTurnCheck !== undefined);
   const underTurnFailed = underTurnRan.filter((record) => record.status === "check-failed").length;
   const speculated = records.filter((record) => record.speculativeReused !== undefined);
@@ -276,6 +370,14 @@ function summarizeDay(
       share: ratio(failedMs, totalMs),
     },
     failures,
+    timeLost: {
+      attempts: lost.length,
+      minutes: roundMinutes(lostMs),
+      share: ratio(lostMs, totalMs),
+      byStatus: timeLostBy(lost, (record) => record.status),
+      byStep: timeLostBy(lost, (record) => record.failedStep ?? "unattributed"),
+    },
+    queueing: { minutes: roundMinutes(queuedMs), share: ratio(queuedMs, measuringMs) },
     underTurnCheck: {
       ran: underTurnRan.length,
       failed: underTurnFailed,

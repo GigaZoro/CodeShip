@@ -44,7 +44,7 @@ test("a landing records one line with its status, commits and the time each phas
     // The whole record: a field added, renamed or dropped changes what landing measurements read.
     assert.deepEqual(recordsOf(dir), [
       {
-        schema: 1,
+        schema: 2,
         startedAt: "2026-01-01T00:00:00.000Z",
         branch: "topic/recorded",
         base,
@@ -54,7 +54,7 @@ test("a landing records one line with its status, commits and the time each phas
         releaseConfirmed: true,
         tree: git(dir, "rev-parse", "HEAD^{tree}"),
         durationMs: 6000,
-        phases: { preWaitCheck: 1000, waitForTurn: 5000, push: 0, leaseHold: 0 },
+        phases: { localSlotWait: 0, preWaitCheck: 1000, waitForTurn: 5000, push: 0, leaseHold: 0 },
       },
     ]);
   } finally {
@@ -91,6 +91,7 @@ test("a landing records a check that failed under the turn apart from one that f
       ],
     );
     assert.deepEqual(records[1].phases, {
+      localSlotWait: 0,
       preWaitCheck: 1000,
       waitForTurn: 0,
       rebase: 0,
@@ -213,6 +214,73 @@ test("a landing refuses a third check:changed of code that failed it twice, nami
   }
 });
 
+test("a failed landing records which step failed, a hash of the failing steps, and the gate waits that took no time", async () => {
+  const { root, origin, clone, commit } = setup();
+  try {
+    const dir = clone("lander");
+    commit(dir, "change.txt");
+    const helper = path.join(root, "fail-check.cjs");
+    fs.writeFileSync(
+      helper,
+      [
+        'const fs = require("node:fs");',
+        `const metricsPath = process.env[${JSON.stringify(CHECK_METRICS_FILE_ENV)}];`,
+        'const failedSteps = JSON.parse(Buffer.from(process.argv[2], "base64").toString("utf8"));',
+        "if (metricsPath) fs.writeFileSync(metricsPath, JSON.stringify({ schema: 1, slotWaitMs: 0, failedSteps }));",
+        "process.exit(1);",
+      ].join("\n"),
+    );
+    const exiting = (code) => `"${process.execPath}" -e "process.exit(${code})"`;
+    const checkWith =
+      ({ install = exiting(0), failedSteps = [] }) =>
+      (turn, base, budgetSeconds, directory, signal, checkoutContext) =>
+        runCheck(directory, turn, base, budgetSeconds, signal, {
+          ...checkoutContext,
+          installCommand: install,
+          checkCommand: `"${process.execPath}" "${helper}" ${Buffer.from(JSON.stringify(failedSteps)).toString("base64")}`,
+          stdio: "pipe",
+        });
+    const landWith = (check) => land({ cwd: dir, remote: origin, check, report: () => {} });
+
+    const suite = { name: "suite apps/server", outcome: "FAIL" };
+    const attempts = [
+      { failedSteps: [{ name: "lint", outcome: "FAIL" }] },
+      { failedSteps: [{ name: "lint", outcome: "TIMEOUT" }, suite] },
+      { failedSteps: [{ name: "typecheck @t3tools/web", outcome: "TIMEOUT" }] },
+      { failedSteps: [] },
+      { install: exiting(1) },
+    ];
+    for (const [index, options] of attempts.entries()) {
+      // New code each time, so the back-off on code that failed twice does not refuse the run.
+      commit(dir, `attempt-${index}.txt`);
+      assert.equal((await landWith(checkWith(options))).status, "check-failed");
+    }
+
+    const records = recordsOf(dir);
+    assert.deepEqual(
+      records.map((record) => record.failedStep),
+      ["lint", "test", "timeout", "other", "install"],
+    );
+    const hashes = records.map((record) => record.failedGroupHash);
+    assert.ok(hashes.slice(0, 3).every((hash) => /^[0-9a-f]{12}$/.test(hash)));
+    assert.equal(new Set(hashes.slice(0, 3)).size, 3);
+    assert.deepEqual(hashes.slice(3), [undefined, undefined]);
+    // Waits that took no time are measured, so a percentile over them is over every landing, not only the waiters.
+    assert.deepEqual(
+      records.map(({ phases }) => [phases.localSlotWait, phases.checkSlotWait]),
+      [
+        [0, 0],
+        [0, 0],
+        [0, 0],
+        [0, 0],
+        [0, undefined],
+      ],
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("a landing that rebases before its wait and its relaunch record one line between them, a conflict one of its own and its result line", async (t) => {
   const { root, git, clone, commit } = setup();
   try {
@@ -255,6 +323,7 @@ test("a landing that rebases before its wait and its relaunch record one line be
     );
     assert.deepEqual(Object.keys(record.phases), [
       "rebase",
+      "localSlotWait",
       "preWaitCheck",
       "waitForTurn",
       "push",

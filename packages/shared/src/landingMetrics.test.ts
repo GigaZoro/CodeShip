@@ -6,7 +6,7 @@ const fixture = [
   '{"schema":1,"startedAt":"2026-11-27T23:50:00.000Z","branch":"t3/day-one-a","base":"aaaa111","head":"bbbb111","status":"landed","stage":"under-turn","releaseConfirmed":true,"durationMs":600000,"phases":{"rebase":2000,"preWaitCheck":300000,"waitForTurn":60000,"underTurnCheck":200000,"windowsCheck":180000,"push":8000,"leaseHold":230000}}',
   '{"schema":1,"startedAt":"2026-11-27T10:00:00.000Z","branch":"t3/day-one-b","base":"aaaa222","head":"bbbb222","status":"check-failed","stage":"before-wait","releaseConfirmed":null,"durationMs":300000,"phases":{"rebase":1000,"preWaitCheck":299000}}',
   "not json",
-  '{"schema":2,"startedAt":"2026-11-27T11:00:00.000Z","status":"landed","durationMs":1,"phases":{}}',
+  '{"schema":3,"startedAt":"2026-11-27T11:00:00.000Z","status":"landed","durationMs":1,"phases":{}}',
   '{"schema":1,"startedAt":"2026-11-28T01:00:00.000Z","branch":"t3/day-two-a","base":"cccc111","head":"dddd111","status":"landed","stage":"under-turn","releaseConfirmed":true,"speculativeReused":true,"durationMs":400000,"phases":{"preWaitCheck":100000,"waitForTurn":10000,"speculativeCheck":90000,"push":5000,"leaseHold":20000}}',
   '{"schema":1,"startedAt":"2026-11-28T02:00:00.000Z","branch":"t3/day-two-b","base":"cccc222","head":"dddd222","status":"landed","stage":"under-turn","releaseConfirmed":true,"speculativeReused":false,"durationMs":500000,"phases":{"preWaitCheck":200000,"waitForTurn":30000,"underTurnCheck":150000,"push":5000,"leaseHold":160000}}',
   '{"schema":1,"startedAt":"2026-11-28T03:00:00.000Z","branch":"t3/day-two-c","base":"cccc333","head":"dddd333","status":"windows-check-failed","stage":"under-turn","releaseConfirmed":true,"durationMs":600000,"phases":{"preWaitCheck":300000,"waitForTurn":20000,"windowsCheck":240000,"leaseHold":250000}}',
@@ -39,6 +39,14 @@ describe("aggregateLandings", () => {
           attemptMinutes: 15,
           failedChecks: { attempts: 1, minutes: 5, share: 0.333 },
           failures: { ...noFailures, "check-infra": { beforeWait: 1, afterWait: 0 } },
+          timeLost: {
+            attempts: 1,
+            minutes: 5,
+            share: 0.333,
+            byStatus: { "check-failed": { attempts: 1, minutes: 5 } },
+            byStep: { unattributed: { attempts: 1, minutes: 5 } },
+          },
+          queueing: { minutes: 0, share: null },
           underTurnCheck: { ran: 1, failed: 0, rate: 0 },
           speculative: { ran: 0, reused: 0, rate: null },
           remote: { ran: 0, refused: 0, share: null, byReason: {} },
@@ -48,6 +56,12 @@ describe("aggregateLandings", () => {
             underTurnCheck: { count: 1, p50Ms: 200000, p90Ms: 200000 },
             windowsCheck: { count: 1, p50Ms: 180000, p90Ms: 180000 },
             leaseHold: { count: 1, p50Ms: 230000, p90Ms: 230000 },
+            localSlotWait: none,
+            checkSlotWait: none,
+            rebase: { count: 2, p50Ms: 1000, p90Ms: 2000 },
+            preWaitWindowsCheck: none,
+            remoteProbe: none,
+            remoteLand: none,
           },
           waitForTurnCounts: {
             count: 1,
@@ -68,6 +82,17 @@ describe("aggregateLandings", () => {
             "windows-infra": { beforeWait: 0, afterWait: 1 },
             conflict: { beforeWait: 1, afterWait: 0 },
           },
+          timeLost: {
+            attempts: 2,
+            minutes: 11.7,
+            share: 0.438,
+            byStatus: {
+              conflict: { attempts: 1, minutes: 1.7 },
+              "windows-check-failed": { attempts: 1, minutes: 10 },
+            },
+            byStep: { unattributed: { attempts: 2, minutes: 11.7 } },
+          },
+          queueing: { minutes: 0, share: null },
           underTurnCheck: { ran: 1, failed: 0, rate: 0 },
           speculative: { ran: 2, reused: 1, rate: 0.5 },
           remote: { ran: 0, refused: 0, share: null, byReason: {} },
@@ -77,6 +102,12 @@ describe("aggregateLandings", () => {
             underTurnCheck: { count: 1, p50Ms: 150000, p90Ms: 150000 },
             windowsCheck: { count: 1, p50Ms: 240000, p90Ms: 240000 },
             leaseHold: { count: 3, p50Ms: 160000, p90Ms: 250000 },
+            localSlotWait: none,
+            checkSlotWait: none,
+            rebase: { count: 1, p50Ms: 100000, p90Ms: 100000 },
+            preWaitWindowsCheck: none,
+            remoteProbe: none,
+            remoteLand: none,
           },
           waitForTurnCounts: {
             count: 3,
@@ -183,6 +214,87 @@ describe("failure classes", () => {
       ran: 2,
       failed: 1,
       rate: 0.5,
+    });
+  });
+});
+
+describe("time lost and wait phases", () => {
+  const record = (extra: Record<string, unknown>) =>
+    JSON.stringify({
+      schema: 2,
+      startedAt: "2026-12-01T10:00:00.000Z",
+      stage: "before-wait",
+      durationMs: 60_000,
+      phases: {},
+      ...extra,
+    });
+
+  it("counts the time of every attempt that did not land, by status and by the step it failed at", () => {
+    const text = [
+      record({ status: "landed", durationMs: 120_000 }),
+      record({ status: "check-failed", failedStep: "lint" }),
+      record({ status: "check-failed", failedStep: "lint" }),
+      record({ status: "check-failed", failedStep: "install" }),
+      record({ status: "conflict", failedStep: "rebase", durationMs: 240_000 }),
+      record({ status: "lost-turn", failedStep: "push" }),
+      record({ status: "error", failedStep: "/home/someone" }),
+      record({ schema: 1, status: "windows-check-failed" }),
+    ].join("\n");
+    const [day] = aggregateLandings([text]).days;
+    expect(day!.timeLost).toEqual({
+      attempts: 7,
+      minutes: 10,
+      share: 0.833,
+      byStatus: {
+        "check-failed": { attempts: 3, minutes: 3 },
+        conflict: { attempts: 1, minutes: 4 },
+        error: { attempts: 1, minutes: 1 },
+        "lost-turn": { attempts: 1, minutes: 1 },
+        "windows-check-failed": { attempts: 1, minutes: 1 },
+      },
+      // An older record without a step, or with one outside the fixed set, is unattributed rather than guessed.
+      byStep: {
+        install: { attempts: 1, minutes: 1 },
+        lint: { attempts: 2, minutes: 2 },
+        push: { attempts: 1, minutes: 1 },
+        rebase: { attempts: 1, minutes: 4 },
+        unattributed: { attempts: 2, minutes: 2 },
+      },
+    });
+  });
+
+  it("reports the gate waits from records that measure a zero wait, and their share of landing time", () => {
+    const text = [
+      record({ status: "landed", phases: { localSlotWait: 0, checkSlotWait: 0, rebase: 1000 } }),
+      record({ status: "landed", phases: { localSlotWait: 30_000, checkSlotWait: 0 } }),
+      record({
+        status: "check-failed",
+        phases: { localSlotWait: 0, checkSlotWait: 6000, preWaitWindowsCheck: 9000 },
+      }),
+      // An older record wrote a gate wait only when there was one, so it would skew the percentiles.
+      record({
+        schema: 1,
+        status: "landed",
+        phases: { localSlotWait: 600_000, remoteProbe: 2000 },
+      }),
+    ].join("\n");
+    const [day] = aggregateLandings([text]).days;
+    expect({
+      localSlotWait: day!.phases.localSlotWait,
+      checkSlotWait: day!.phases.checkSlotWait,
+      rebase: day!.phases.rebase,
+      preWaitWindowsCheck: day!.phases.preWaitWindowsCheck,
+      remoteProbe: day!.phases.remoteProbe,
+      remoteLand: day!.phases.remoteLand,
+      queueing: day!.queueing,
+    }).toEqual({
+      localSlotWait: { count: 3, p50Ms: 0, p90Ms: 30_000 },
+      checkSlotWait: { count: 3, p50Ms: 0, p90Ms: 6000 },
+      rebase: { count: 1, p50Ms: 1000, p90Ms: 1000 },
+      preWaitWindowsCheck: { count: 1, p50Ms: 9000, p90Ms: 9000 },
+      remoteProbe: { count: 1, p50Ms: 2000, p90Ms: 2000 },
+      remoteLand: { count: 0, p50Ms: null, p90Ms: null },
+      queueing: { minutes: 0.6, share: 0.2 },
     });
   });
 });
