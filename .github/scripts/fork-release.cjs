@@ -522,15 +522,27 @@ function isTaggedMacosRun(run, repository) {
   );
 }
 
-function recentlyAcquiredRunner(runs, repository, api, missed) {
+// Each ARM64 pool's newest outcome in recent runs: a pool that served a job and has not missed
+// since is the best bet; with none, a pool never seen missing beats the one that missed longest ago.
+function leastStarvedArm64Runner(runs, repository, api, missed) {
+  const newest = new Map();
   for (const run of runs) {
     if (!isTaggedMacosRun(run, repository)) continue;
     for (const job of macosAttemptJobs(repository, run.id, run.run_attempt, api)) {
       const label = macosRunnerLabel(job, MACOS_ARM64_RUNNERS);
-      if (label && label !== missed && job.runner_id && (job.steps ?? []).length > 0) return label;
+      if (!label || newest.has(label)) continue;
+      if (job.runner_id && (job.steps ?? []).length > 0) newest.set(label, "served");
+      else if (gotNoRunner([job])) newest.set(label, "missed");
     }
   }
-  return undefined;
+  const from = MACOS_ARM64_RUNNERS.indexOf(missed);
+  const others = [...MACOS_ARM64_RUNNERS.slice(from + 1), ...MACOS_ARM64_RUNNERS.slice(0, from)];
+  const observed = [...newest].filter(([label]) => others.includes(label));
+  return (
+    observed.find(([, outcome]) => outcome === "served")?.[0] ??
+    others.find((label) => !newest.has(label)) ??
+    observed.at(-1)?.[0]
+  );
 }
 
 function selectMacosRunners(
@@ -561,10 +573,10 @@ function selectMacosRunners(
     if (!runner) {
       const missed = missingMacosRunner(jobs, MACOS_ARM64_RUNNERS);
       if (missed) {
-        // Hosted pools starve for hours and each miss costs about 15 minutes, so a pool that
-        // recently served a job beats the next pool in rotation, which may be starved too.
+        // Hosted pools starve for hours and each miss costs about 15 minutes, so pick by the
+        // pools' recent outcomes, not by rotation order, which lands on a pool that just missed.
         runner =
-          recentlyAcquiredRunner(runs, repository, api, missed) ??
+          leastStarvedArm64Runner(runs, repository, api, missed) ??
           nextRunner(MACOS_ARM64_RUNNERS, missed);
       } else {
         const ordered = [

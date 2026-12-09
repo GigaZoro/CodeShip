@@ -51,7 +51,7 @@ standard hosted ARM64 images (`macos-26`, `macos-15`, or `xcode-27`), while `Sig
 packaged code and uses standard hosted Intel macOS images first (`macos-26-intel` or
 `macos-15-intel`, falling back to the ARM64 pools if both Intel pools miss), keeping signing off
 the congested ARM64 pool. When GitHub gives a job no runner, recovery records the failed label and
-rotates that role to the ARM64 image that most recently served a job, else to the next hosted image. A replacement run checks earlier runs of the same release
+rotates that role to the ARM64 image whose newest outcome in recent runs is a served job, else to one not seen missing, else to the one that missed longest ago. A replacement run checks earlier runs of the same release
 tag and commit and resumes from the furthest verified completed stage (`Sign` from
 `desktop-stage-mac-arm64`, or `Verify` from `desktop-mac-arm64`) while keeping `Build`, `Sign`, and
 `Verify` as separate jobs so signing secrets stay isolated from build scripts and packaged code. For
