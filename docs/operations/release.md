@@ -154,6 +154,7 @@ entry.
 
 `node scripts/landing-metrics.ts` reads this clone's landing records (`t3-landing/landings.jsonl` and the rotated `landings.1.jsonl` in `git rev-parse --git-common-dir`, described in [Landing on main](./development.md#landing-on-main)) and prints one row per UTC day. It only reads. `--days <n>` keeps the newest days, and `--file <path>` reads another machine's copied file.
 Repeat `--file` with each machine's copied files to report the fleet: the records merge before the percentiles are taken, which the per-machine `--json` totals cannot do.
+An offloaded landing is recorded by both the clone that submitted it and the landing host, so the merged attempts and lost time count it twice.
 
 The text report ranks the ten files involved in the most failed rebases for the selected days. Use it to find where parallel changes frequently collide. It also counts conflicts whose records have no paths, including older attempts.
 

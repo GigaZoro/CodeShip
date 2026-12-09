@@ -2889,6 +2889,7 @@ async function land({
   recordClock = () => performance.now(),
   carried,
   onRebased = () => {},
+  onCheckFailed = () => {},
   ...options
 }) {
   const record = startLandingRecord({ now, clock: recordClock, carried });
@@ -2897,8 +2898,10 @@ async function land({
     const result = await runLanding({ ...options, now }, record);
     status = result.status;
     if (status === "rebased") onRebased(record.carry());
+    if (status === "check-failed") onCheckFailed(record.failure(status));
     return result;
   } catch (error) {
+    record.failedWith(error);
     status = error?.landingStatus ?? "error";
     if (status === "conflict") record.note({ conflictFiles: error.conflictFiles });
     throw error;
@@ -3524,9 +3527,12 @@ async function runLanding(
         },
         onWaitPoll: rebaseWhileWaiting,
       });
+      if (!endSlotWait) record.measure("localSlotWait", 0);
+    } catch (error) {
+      record.attribute(error, "localSlotWait");
+      throw error;
     } finally {
-      if (endSlotWait) endSlotWait();
-      else record.measure("localSlotWait", 0);
+      endSlotWait?.();
     }
     let preTurnWindowsChecked = null;
     const recordSlotWait = (ms) => record.measure("checkSlotWait", ms);
@@ -5823,6 +5829,13 @@ async function landRemote({
         if (parsed) {
           const finalResult = { ...parsed, remote: selected.host };
           status = finalResult.status;
+          // The landing host's record names the failing step; this one carries it too, through the result line.
+          if (status === "check-failed") {
+            record.note({
+              failedStep: finalResult.failedStep,
+              failedGroupHash: finalResult.failedGroupHash,
+            });
+          }
           if (status === "conflict" && Array.isArray(finalResult.files)) {
             record.note({
               conflictFiles: finalResult.files
@@ -5883,6 +5896,7 @@ async function landRemote({
       worktreeLock.release();
     }
   } catch (error) {
+    record.failedWith(error);
     status = error?.landingStatus ?? "error";
     throw error;
   } finally {
@@ -6068,6 +6082,7 @@ async function main(
     const carried = rebased ? process.env[RECORD_ENV] : undefined;
     delete process.env[RECORD_ENV];
     let carry;
+    let checkFailure = {};
     // A landed worktree is retired, and a relaunch stopped by a signal is being cancelled; any other stays for the
     // next fix to be formatted and committed in, a landing that threw included.
     let staysForWork = true;
@@ -6079,6 +6094,7 @@ async function main(
         rebased,
         carried,
         onRebased: (state) => (carry = state),
+        onCheckFailed: (failure) => (checkFailure = failure),
         finalize:
           finalize ??
           (finalizeCommand
@@ -6122,7 +6138,9 @@ async function main(
         if (relaunch.status === 0 || relaunch.signal || relaunch.stopped) staysForWork = false;
         return relaunch.status ?? 1;
       }
-      console.log(JSON.stringify(result));
+      console.log(
+        JSON.stringify(result.status === "check-failed" ? { ...result, ...checkFailure } : result),
+      );
       if (result.status === "landed") staysForWork = false;
       return result.status === "landed" && result.releaseConfirmed !== false ? 0 : 1;
     } finally {

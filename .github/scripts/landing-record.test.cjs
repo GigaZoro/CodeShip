@@ -36,6 +36,9 @@ test("every landing that did not land names the step it failed at, from a fixed 
     assert.equal((await written(status)).failedStep, step, status);
   }
   assert.equal((await written("some-new-status")).failedStep, "other");
+  assert.equal((await written("toString")).failedStep, "other");
+  // A landing host refusing for low disk ends a remote landing, which writes a record.
+  assert.equal((await written("low-disk")).failedStep, "guard");
   assert.equal((await written("check-failed")).failedStep, "other");
   const lint = await written("check-failed", (record) =>
     record.note(checkFailureOf([{ name: "lint 2/3", outcome: "FAIL" }], "other")),
@@ -49,18 +52,69 @@ test("every landing that did not land names the step it failed at, from a fixed 
   assert.deepEqual([forged.failedStep, forged.failedGroupHash], ["other", undefined]);
 });
 
-test("an error names the innermost timed phase it was thrown in", async () => {
-  const failing = await written("error", async (record) => {
-    await assert.rejects(
-      record.time("leaseHold", () =>
-        record.time("push", () => {
-          throw new Error("push broke");
-        }),
-      ),
+/** Runs `run` on the record and ends the landing with the error it throws. */
+const failedWith = (run) =>
+  written("error", async (record) => {
+    const error = await run(record).then(
+      () => assert.fail("expected the landing to throw"),
+      (thrown) => thrown,
     );
+    record.failedWith(error);
   });
+
+test("an error names the innermost timed phase it was thrown in", async () => {
+  const failing = await failedWith((record) =>
+    record.time("leaseHold", () =>
+      record.time("push", () => {
+        throw new Error("push broke");
+      }),
+    ),
+  );
   assert.equal(failing.failedStep, "push");
   assert.equal((await written("error")).failedStep, "other");
+  const windows = await failedWith((record) =>
+    record.time("windowsCheck", () => {
+      throw new Error("staging ref cleanup broke");
+    }),
+  );
+  assert.equal(windows.failedStep, "windows-check");
+});
+
+test("an error caught earlier does not name the phase of the error that ends the landing", async () => {
+  const caughtThenFatal = (fatalPhase) =>
+    failedWith(async (record) => {
+      await record
+        .time("speculativeCheck", () => {
+          throw new Error("candidate changed");
+        })
+        .catch(() => {});
+      const fatal = () => {
+        throw new Error("push broke");
+      };
+      return fatalPhase ? record.time(fatalPhase, fatal) : fatal();
+    });
+  assert.equal((await caughtThenFatal("push")).failedStep, "push");
+  assert.equal((await caughtThenFatal(null)).failedStep, "other");
+  // An untimed gate names itself only when no timed phase inside it threw first.
+  const gated = (inner) =>
+    failedWith(async (record) => {
+      try {
+        await inner(record);
+      } catch (error) {
+        record.attribute(error, "localSlotWait");
+        throw error;
+      }
+    });
+  const rebaseInSlot = await gated((record) =>
+    record.time("rebase", () => {
+      throw new Error("rebase broke");
+    }),
+  );
+  assert.equal(rebaseInSlot.failedStep, "rebase");
+  const slot = await gated(async () => {
+    throw new Error("slot broke");
+  });
+  assert.equal(slot.failedStep, "slot");
 });
 
 test("a gate wait that took no time is measured as zero, while add still ignores it", async () => {
@@ -114,8 +168,8 @@ test("every status a landing can end in has a failed step", () => {
   const statuses = new Set(
     [...source.matchAll(/(?:status: |landingStatus = )"([a-z-]+)"/g)].map((match) => match[1]),
   );
-  // Ends that are not a failed landing: a success, a relaunch, a refusal to start, and a Windows check's own result.
-  const notFailures = new Set(["landed", "rebased", "low-disk", "none", "aborted", "unreadable"]);
+  // Ends that are not a failed landing: a success, a relaunch, and a Windows check's own result.
+  const notFailures = new Set(["landed", "rebased", "none", "aborted", "unreadable"]);
   const attributed = new Set(["check-failed", ...Object.keys(STATUS_STEPS)]);
   for (const status of statuses) {
     if (notFailures.has(status)) continue;

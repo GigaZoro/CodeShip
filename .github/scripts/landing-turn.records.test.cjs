@@ -9,7 +9,7 @@ const {
   RECORD_ENV,
   land,
   main,
-  testing: { release, runCheck, tryAcquire },
+  testing: { acquireCheckoutSlot, release, runCheck, tryAcquire },
 } = require("./landing-turn.cjs");
 const { startLandingRecord } = require("./landing-record.cjs");
 const { parseTestFailures } = require("./check-test-failures.cjs");
@@ -275,6 +275,78 @@ test("a failed landing records which step failed, a hash of the failing steps, a
         [0, 0],
         [0, undefined],
       ],
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a landing that failed while waiting for a checkout slot records the slot as its failed step", async () => {
+  const { root, origin, clone, commit } = setup();
+  try {
+    const dir = clone("lander");
+    commit(dir, "change.txt");
+    const held = await acquireCheckoutSlot({ cwd: dir, role: "preWait", warmLimit: 1 });
+    try {
+      await assert.rejects(
+        land({
+          cwd: dir,
+          remote: origin,
+          warmLimit: 1,
+          check: () => true,
+          waitSlot: () => {
+            throw new Error("slot wait broke");
+          },
+        }),
+        /slot wait broke/,
+      );
+    } finally {
+      held.release();
+    }
+    const [record] = recordsOf(dir);
+    assert.equal(record.status, "error");
+    assert.equal(record.failedStep, "slot");
+    assert.ok(record.phases.localSlotWait >= 0);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a failed check's step reaches the result line, and the submitting clone of a remote landing records it", async (t) => {
+  const { root, clone, commit } = setup();
+  try {
+    const dir = clone("lander");
+    commit(dir, "change.txt");
+    const logs = [];
+    t.mock.method(console, "log", (line) => logs.push(String(line)));
+    const failure = { failedStep: "lint", failedGroupHash: "0123456789ab" };
+    const code = await main(["land"], {
+      cwd: dir,
+      check: (turn, base, budgetSeconds, directory, signal, checkoutContext) => {
+        checkoutContext.recordCheckFailure(failure);
+        return false;
+      },
+    });
+    assert.equal(code, 1);
+    assert.deepEqual(JSON.parse(logs.at(-1)), { status: "check-failed", ...failure });
+
+    const submitter = clone("submitter");
+    commit(submitter, "work.txt");
+    await main(["land", "--remote", "linux-box"], {
+      cwd: submitter,
+      probeHost: async ({ host }) => ({
+        host,
+        ok: true,
+        dir: "/srv/CodeShip",
+        load1: 0.2,
+        cpus: 8,
+      }),
+      runRemote: async () => ({ code: 1, stdout: `${logs.at(-1)}\n` }),
+    });
+    const [remote] = recordsOf(submitter);
+    assert.deepEqual(
+      [remote.status, remote.failedStep, remote.failedGroupHash],
+      ["check-failed", "lint", "0123456789ab"],
     );
   } finally {
     fs.rmSync(root, { recursive: true, force: true });

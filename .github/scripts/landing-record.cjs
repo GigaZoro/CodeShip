@@ -126,6 +126,7 @@ const STATUS_STEPS = Object.freeze({
   "marked-files": "guard",
   "rebase-in-progress": "guard",
   "check-backoff": "guard",
+  "low-disk": "guard",
   "remote-refused": "remote",
   "remote-failed": "remote",
   "remote-disconnected": "remote",
@@ -136,6 +137,8 @@ const STATUS_STEPS = Object.freeze({
 const PHASE_STEPS = Object.freeze({
   rebase: "rebase",
   localSlotWait: "slot",
+  preWaitWindowsCheck: "windows-check",
+  windowsCheck: "windows-check",
   finalize: "finalize",
   push: "push",
   remoteProbe: "remote",
@@ -143,13 +146,26 @@ const PHASE_STEPS = Object.freeze({
   remoteLand: "remote",
 });
 
+const stepIn = (steps, key) => (Object.hasOwn(steps, key) ? steps[key] : "other");
+
+/** The failed step of a landing that ended with `status`, and the hash of its failing checks. */
+function failureOf(status, fields) {
+  const failedStep = failedStepOf(status, fields);
+  return {
+    ...(failedStep === undefined ? {} : { failedStep }),
+    ...(status === "check-failed" && /^[0-9a-f]{12}$/.test(fields.failedGroupHash ?? "")
+      ? { failedGroupHash: fields.failedGroupHash }
+      : {}),
+  };
+}
+
 function failedStepOf(status, fields) {
   if (status === "landed") return undefined;
   if (status === "check-failed") {
     return FAILED_STEPS.includes(fields.failedStep) ? fields.failedStep : "other";
   }
-  if (status === "error") return PHASE_STEPS[fields.errorPhase] ?? "other";
-  return STATUS_STEPS[status] ?? "other";
+  if (status === "error") return stepIn(PHASE_STEPS, fields.errorPhase);
+  return stepIn(STATUS_STEPS, status);
 }
 
 function warn(what, error) {
@@ -273,6 +289,12 @@ function startLandingRecord({ now, clock, carried }) {
     if (ms > 0) measure(name, ms);
   };
 
+  // The phase the latest error was first thrown in; a caught one does not name the phase of a later one.
+  let thrown = null;
+  const attribute = (error, phase) => {
+    if (thrown?.error !== error) thrown = { error, phase };
+  };
+
   return {
     begin,
     add,
@@ -282,8 +304,7 @@ function startLandingRecord({ now, clock, carried }) {
       try {
         return await run();
       } catch (error) {
-        // The innermost phase throws first, so it names where an error started.
-        fields.errorPhase ??= name;
+        attribute(error, name);
         throw error;
       } finally {
         end();
@@ -296,6 +317,14 @@ function startLandingRecord({ now, clock, carried }) {
      * what the latest failed check:changed run reported (`checkFailureOf`).
      */
     note: (values) => Object.assign(fields, values),
+    /** Names `phase` as where `error` started, unless a phase inside it already threw it. */
+    attribute,
+    /** Takes `error`, which ended the landing, as its failure: its phase if a timed one threw it, else none. */
+    failedWith: (error) => {
+      fields.errorPhase = thrown?.error === error ? thrown.phase : null;
+    },
+    /** The failed step and failing-check hash `write` records for `status`. */
+    failure: (status) => failureOf(status, fields),
     carry: () => JSON.stringify({ startedAt, elapsedMs: elapsed(), phases }),
     /**
      * Appends the line to `<gitDir()>/t3-landing/landings.jsonl`. One short append, so two landers' lines do not mix.
@@ -316,7 +345,6 @@ function startLandingRecord({ now, clock, carried }) {
           tree,
           failedSteps,
         } = fields;
-        const failedStep = failedStepOf(status, fields);
         const record = {
           schema: SCHEMA,
           startedAt,
@@ -338,10 +366,7 @@ function startLandingRecord({ now, clock, carried }) {
             ? { windowsFailures: windowsFailuresOf(fields.windowsFailures) }
             : {}),
           ...(Array.isArray(failedSteps) ? { failedSteps } : {}),
-          ...(failedStep === undefined ? {} : { failedStep }),
-          ...(status === "check-failed" && /^[0-9a-f]{12}$/.test(fields.failedGroupHash ?? "")
-            ? { failedGroupHash: fields.failedGroupHash }
-            : {}),
+          ...failureOf(status, fields),
           ...(fields.conflictFiles?.length ? { conflictFiles: fields.conflictFiles } : {}),
           durationMs: Math.round(elapsed()),
           phases: Object.fromEntries(

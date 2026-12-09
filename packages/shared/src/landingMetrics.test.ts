@@ -297,4 +297,28 @@ describe("time lost and wait phases", () => {
       queueing: { minutes: 0.6, share: 0.2 },
     });
   });
+
+  it("classifies a repeated check failure by time across merged files, whatever their order", () => {
+    const failedLint = (startedAt: string) =>
+      record({
+        startedAt,
+        status: "check-failed",
+        tree: "t1",
+        failedSteps: [{ name: "lint", outcome: "FAIL" }],
+      });
+    const later = failedLint("2026-12-02T10:00:00.000Z");
+    const earlier = failedLint("2026-12-01T10:00:00.000Z");
+    const failuresByDay = (texts: string[]) =>
+      aggregateLandings(texts).days.map((day) => [
+        day.date,
+        day.failures["check-code"].beforeWait,
+        day.failures["check-repeat"].beforeWait,
+      ]);
+    const expected = [
+      ["2026-12-01", 1, 0],
+      ["2026-12-02", 0, 1],
+    ];
+    expect(failuresByDay([later, earlier])).toEqual(expected);
+    expect(failuresByDay([earlier, later])).toEqual(expected);
+  });
 });

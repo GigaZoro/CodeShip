@@ -183,6 +183,7 @@ export interface LandingMetrics {
 
 interface LandingRecord {
   readonly schema: number;
+  readonly startedMs: number;
   readonly date: string;
   readonly failedStep: string | undefined;
   readonly status: string;
@@ -227,6 +228,7 @@ function parseRecord(line: string): LandingRecord | null {
       : {};
   return {
     schema: record.schema as number,
+    startedMs: started,
     date: new Date(started).toISOString().slice(0, 10),
     status: STATUS_RE.test(record.status) ? record.status : "other",
     failedStep:
@@ -399,7 +401,7 @@ function summarizeDay(
   };
 }
 
-/** Aggregates landings.jsonl text, oldest file first, into per-day metrics. */
+/** Aggregates landings.jsonl texts, from one clone or several, into per-day metrics. */
 export function aggregateLandings(
   texts: ReadonlyArray<string>,
   { days }: { readonly days?: number } = {},
@@ -408,13 +410,16 @@ export function aggregateLandings(
   const classes = new Map<LandingRecord, FailureClass>();
   const failedTrees = new Set<string>();
   let skippedLines = 0;
+  const records: LandingRecord[] = [];
   for (const line of texts.flatMap((text) => text.split("\n"))) {
     if (line.trim() === "") continue;
     const record = parseRecord(line);
-    if (!record) {
-      skippedLines += 1;
-      continue;
-    }
+    if (record) records.push(record);
+    else skippedLines += 1;
+  }
+  // Several clones' files interleave in time, and a repeated failure is the later one, whichever file it is in.
+  records.sort((a, b) => a.startedMs - b.startedMs);
+  for (const record of records) {
     for (const [attempt, failureClass] of classifyFailures([record], failedTrees)) {
       classes.set(attempt, failureClass);
     }
