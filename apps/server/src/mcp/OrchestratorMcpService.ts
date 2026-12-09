@@ -901,6 +901,10 @@ export const requireAccountWithRoom = Effect.fn("OrchestratorMcpService.requireA
   },
 );
 
+/** The receiving machine's seats or memory turned the start away. */
+const isAdmissionRefusal = (error: OrchestratorMcpFailure) =>
+  error.code === "repo_capacity_full" || error.code === "memory_short";
+
 /**
  * Refuses a delegated child before anything is created while this machine's memory reads short:
  * an automated start then can push the machine into a kernel panic. A chat the user starts is
@@ -5021,7 +5025,18 @@ const make = Effect.gen(function* () {
         const dispatchDelegation = Effect.fn("OrchestratorMcpService.dispatchDelegation")(
           function* (repoCapBypass: RepoCapBypass | undefined, sharesParentSlot = false) {
             if (explicitEnvironmentId !== undefined) {
-              return { taskId: yield* delegateToEnvironment(explicitEnvironmentId) };
+              return {
+                taskId: yield* delegateToEnvironment(explicitEnvironmentId).pipe(
+                  Effect.mapError((error) =>
+                    isAdmissionRefusal(error)
+                      ? new OrchestratorMcpFailure({
+                          ...error,
+                          message: `The machine named by target.environmentId (${explicitEnvironmentId}) declined the task: ${error.message}`,
+                        })
+                      : error,
+                  ),
+                ),
+              };
             }
             const providers = yield* loadProviders;
             const cwd =
@@ -5580,37 +5595,32 @@ const make = Effect.gen(function* () {
 
         // delegateTask runs this step uninterruptibly: see there.
         return Effect.gen(function* () {
-          const { taskId, prepareChildRun } = !needsRepoSlot
-            ? yield* dispatchDelegation(undefined)
-            : input.capExemption !== undefined
-              ? yield* RepoConcurrencyAdmission.withRepoConcurrencySlot({
-                  // A child on a named machine takes no seat here.
-                  admission:
-                    explicitEnvironmentId === undefined ? repoConcurrencyAdmission : Option.none(),
-                  projectId: input.target?.projectId ?? parent.thread.projectId,
-                  exempt: true,
-                  use: () => dispatchDelegation(input.capExemption),
-                })
-              : yield* withRepoSlotOrUserRequest({
-                  admission: repoConcurrencyAdmission,
-                  projections,
-                  projectId: input.target?.projectId ?? parent.thread.projectId,
-                  // A child on another machine is counted there, apart from its parent's unit.
-                  ...(explicitEnvironmentId === undefined
-                    ? { delegatingThreadId: parent.thread.id }
-                    : {}),
-                  // A local shared child of this project works in its parent's checkout; an
-                  // isolated one gets a worktree of the project's own repository.
-                  ...(foreignProjectId === undefined &&
-                  explicitEnvironmentId === undefined &&
-                  input.isolation !== "worktree"
-                    ? { checkoutPath: parent.thread.worktreePath }
-                    : {}),
-                  caller: parent.thread,
-                  runId: parentRun.id,
-                  use: (bypass, decision) =>
-                    dispatchDelegation(bypass, decision?.sharesSlotOf !== undefined),
-                });
+          // A child on a named machine takes no seat here: that machine admits or declines it.
+          const { taskId, prepareChildRun } =
+            !needsRepoSlot || explicitEnvironmentId !== undefined
+              ? yield* dispatchDelegation(undefined)
+              : input.capExemption !== undefined
+                ? yield* RepoConcurrencyAdmission.withRepoConcurrencySlot({
+                    admission: repoConcurrencyAdmission,
+                    projectId: input.target?.projectId ?? parent.thread.projectId,
+                    exempt: true,
+                    use: () => dispatchDelegation(input.capExemption),
+                  })
+                : yield* withRepoSlotOrUserRequest({
+                    admission: repoConcurrencyAdmission,
+                    projections,
+                    projectId: input.target?.projectId ?? parent.thread.projectId,
+                    delegatingThreadId: parent.thread.id,
+                    // A local shared child of this project works in its parent's checkout; an
+                    // isolated one gets a worktree of the project's own repository.
+                    ...(foreignProjectId === undefined && input.isolation !== "worktree"
+                      ? { checkoutPath: parent.thread.worktreePath }
+                      : {}),
+                    caller: parent.thread,
+                    runId: parentRun.id,
+                    use: (bypass, decision) =>
+                      dispatchDelegation(bypass, decision?.sharesSlotOf !== undefined),
+                  });
           if (prepareChildRun !== undefined) yield* prepareChildRun;
           return { scope, parentRun, taskId, existingForScopeKey: false };
         });

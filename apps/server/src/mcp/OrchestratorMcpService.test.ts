@@ -13707,6 +13707,9 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
           readonly interactionMode?: "default" | "plan";
           readonly capExemption?: "broken_main" | "incident";
           readonly targetEnvironmentId?: EnvironmentId;
+          readonly memoryShort?: boolean;
+          /** What the named machine answers instead of starting the task. */
+          readonly remoteRefusal?: "repo_capacity_full" | "provider_unavailable";
           /** Who wrote the message that began the parent's turn; unset leaves no projection store. */
           readonly turnStartedBy?: "person" | "agent";
           readonly isolation?: "shared" | "worktree";
@@ -13840,6 +13843,12 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
                           : { capExemption: delegateInput.capExemption }),
                       },
                     ]);
+                    if (input.remoteRefusal !== undefined) {
+                      return yield* new OrchestratorMcpFailure({
+                        code: input.remoteRefusal,
+                        message: "Refused there.",
+                      });
+                    }
                     createdRemoteSubagent = {
                       id: remoteTaskId,
                       threadId: parentThreadId,
@@ -13864,10 +13873,22 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
               projectionStore,
             );
 
-            const layer = layerOrchestratorServiceWithGit({
-              listWorktreePaths: () => Effect.succeed(["/workspace/codeship"]),
-              resolveCommit: () => Effect.succeed({ commitSha: "abc123" }),
-            }).pipe(Layer.provide(dependencies));
+            const layer = layerOrchestratorServiceWithGit(
+              {
+                listWorktreePaths: () => Effect.succeed(["/workspace/codeship"]),
+                resolveCommit: () => Effect.succeed({ commitSha: "abc123" }),
+              },
+              MemoryAdmission.layerTest(
+                input.memoryShort === true
+                  ? {
+                      kind: "available",
+                      totalBytes: 8 * 1024 ** 3,
+                      availableBytes: 1024 ** 3,
+                      reserveBytes: 2 * 1024 ** 3,
+                    }
+                  : null,
+              ),
+            ).pipe(Layer.provide(dependencies));
 
             const outcome = yield* Effect.gen(function* () {
               const service = yield* OrchestratorMcpService.OrchestratorMcpService;
@@ -14080,6 +14101,59 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
         assert.deepEqual(remoteIncident.remoteDelegations, [
           { environmentId: peerEnvId, role: "implementation", capExemption: "incident" },
         ]);
+
+        // Full seats and short memory here do not refuse work for a named machine: it admits it.
+        const remoteOrdinary = yield* runDelegate({
+          activeCount: 4,
+          memoryShort: true,
+          turnStartedBy: "agent",
+          targetEnvironmentId: peerEnvId,
+        });
+        assert.equal(remoteOrdinary.outcome._tag, "Success");
+        assert.deepEqual(remoteOrdinary.remoteDelegations, [
+          { environmentId: peerEnvId, role: "implementation" },
+        ]);
+        assert.deepEqual(
+          remoteOrdinary.checkedCheckouts,
+          [],
+          "this machine's seat admission ran for a child on a named machine",
+        );
+        assert.equal(remoteOrdinary.localDispatches, 0);
+        // The same delegation without a named machine is still refused here.
+        const localOrdinary = yield* runDelegate({
+          activeCount: 4,
+          memoryShort: true,
+          turnStartedBy: "agent",
+        });
+        assert.equal(localOrdinary.outcome._tag, "Failure");
+        assert.equal(localOrdinary.localDispatches, 0);
+        assert.deepEqual(localOrdinary.remoteDelegations, []);
+
+        // The named machine's own refusal stays a refusal and says whose decision it was.
+        const declinedThere = yield* runDelegate({
+          activeCount: 0,
+          targetEnvironmentId: peerEnvId,
+          remoteRefusal: "repo_capacity_full",
+        });
+        assert.equal(declinedThere.outcome._tag, "Failure");
+        if (declinedThere.outcome._tag === "Failure") {
+          assert.equal(declinedThere.outcome.failure.code, "repo_capacity_full");
+          assert.include(
+            declinedThere.outcome.failure.message,
+            `The machine named by target.environmentId (${peerEnvId}) declined the task`,
+          );
+          assert.include(declinedThere.outcome.failure.message, "Refused there.");
+        }
+        assert.deepEqual(declinedThere.checkedCheckouts, []);
+        const unavailableThere = yield* runDelegate({
+          activeCount: 0,
+          targetEnvironmentId: peerEnvId,
+          remoteRefusal: "provider_unavailable",
+        });
+        assert.equal(unavailableThere.outcome._tag, "Failure");
+        if (unavailableThere.outcome._tag === "Failure") {
+          assert.equal(unavailableThere.outcome.failure.message, "Refused there.");
+        }
       }),
   );
 
