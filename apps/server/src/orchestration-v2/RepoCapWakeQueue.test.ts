@@ -427,7 +427,7 @@ it.effect("a reviewer's held send passes one that a repository gate holds ahead 
           limit: 4,
           repoKey: "github.com/gigazoro/codeship",
           breakdown: [],
-          ...(drains ? {} : { gateFailure: "landing_buffer_full" as const }),
+          ...(drains ? {} : { gateFailure: "main_red" as const }),
         };
         if (!drains) return { admitted: false as const, decision };
         return { admitted: true as const, decision, value: yield* use(decision) };
@@ -477,7 +477,7 @@ it.effect(
             limit: 4,
             repoKey: "github.com/gigazoro/codeship",
             breakdown: [],
-            ...(drains ? {} : { gateFailure: "landing_buffer_full" as const }),
+            ...(drains ? {} : { gateFailure: "main_red" as const }),
           };
           if (!drains) return { admitted: false as const, decision };
           return { admitted: true as const, decision, value: yield* use(decision) };
@@ -569,7 +569,7 @@ it.effect("a reviewer's send starts alone, not an older message waiting on the s
           limit: 4,
           repoKey: "github.com/gigazoro/codeship",
           breakdown: [],
-          ...(drains ? {} : { gateFailure: "landing_buffer_full" as const }),
+          ...(drains ? {} : { gateFailure: "main_red" as const }),
         };
         if (!drains) return { admitted: false as const, decision };
         return { admitted: true as const, decision, value: yield* use(decision) };
