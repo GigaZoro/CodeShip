@@ -368,6 +368,10 @@ export type ProjectionSettlementCandidate = Pick<
     readonly hasPersonWrittenMessage: boolean;
     readonly startedByScheduledTask: boolean;
     readonly hasPendingScheduledWork: boolean;
+    /** Any run ever started or reached a status other than queued/cancelled. */
+    readonly hasExecutedRun: boolean;
+    /** Whether any turn item exists for this thread (EXISTS, not COUNT). */
+    readonly hasTurnItems: boolean;
     /** When the newest finished task result still on its way to the agent landed. */
     readonly pendingTaskResultAt?: DateTime.Utc | null;
     /** The parent's worktree, which a subagent or side chat working in it leaves to the parent. */
@@ -1885,6 +1889,8 @@ type SettlementThreadRow = Pick<
   readonly started_by_scheduled_task: number | null;
   readonly has_person_written_message: number;
   readonly has_pending_scheduled_work: number;
+  readonly has_executed_run: number;
+  readonly has_turn_items: number;
   readonly pending_task_result_at: string | null;
   readonly parent_worktree_path: string | null;
   readonly parent_result_at: string | null;
@@ -11011,6 +11017,18 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                     AND plan.kind = 'proposed_plan' AND plan.status = 'active'
                 )
               ) AS has_pending_scheduled_work,
+              EXISTS (
+                SELECT 1 FROM orchestration_v2_projection_runs executed
+                WHERE executed.thread_id = t.thread_id
+                  AND (
+                    json_extract(executed.payload_json, '$.startedAt') IS NOT NULL
+                    OR executed.status NOT IN ('queued', 'cancelled')
+                  )
+              ) AS has_executed_run,
+              EXISTS (
+                SELECT 1 FROM orchestration_v2_projection_turn_items item
+                WHERE item.thread_id = t.thread_id
+              ) AS has_turn_items,
               (
                 SELECT MAX(wake.updated_at)
                 FROM orchestration_v2_projection_subagents wake
@@ -11166,6 +11184,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   hasPersonWrittenMessage: row.has_person_written_message === 1,
                   startedByScheduledTask: row.started_by_scheduled_task === 1,
                   hasPendingScheduledWork: row.has_pending_scheduled_work === 1,
+                  hasExecutedRun: row.has_executed_run === 1,
+                  hasTurnItems: row.has_turn_items === 1,
                   pendingTaskResultAt:
                     row.pending_task_result_at === null
                       ? null

@@ -59,8 +59,9 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 import { QUIET_AFTER_MS, QUIET_SYNC_INTERVAL_MS } from "./PullRequestSyncReactor.ts";
 import {
   agentStartedSettlementBlockers,
+  isCancelledBeforeStart,
   type AgentStartedSettlementBlocker,
-  type AgentStartedSettlementThread,
+  type CancelledBeforeStartThread,
 } from "./agentStartedSettlement.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import { withGitSpawnBudget } from "../vcs/GitSpawnBudget.ts";
@@ -73,6 +74,8 @@ export interface SettlementPullRequest {
 
 const DAY_MS = 24 * 60 * 60 * 1_000;
 const HOUR_MS = 60 * 60 * 1_000;
+// Short grace window before sweeping a never-started cancelled agent launch, in case a retry follows.
+const CANCELLED_BEFORE_START_GRACE_MS = 5 * 60 * 1_000;
 // A thread kept active for unmerged work is rechecked this often, not on every sweep.
 const UNMERGED_WORK_RECHECK_MS = HOUR_MS;
 // Each attempt can run text generation for a commit and pull request, so failures back off.
@@ -251,6 +254,8 @@ type AgentStartedOnlyFields =
   | "hasPersonWrittenMessage"
   | "startedByScheduledTask"
   | "hasPendingScheduledWork"
+  | "hasExecutedRun"
+  | "hasTurnItems"
   | "hasScheduledFollowUp"
   | "hasActiveLaunchedChat";
 type SettlementRuleThread = Omit<
@@ -354,7 +359,7 @@ function deliveredChildSettlementAt(
 }
 
 type AutoSettlementInput = {
-  readonly thread: SettlementRuleThread & AgentStartedSettlementThread;
+  readonly thread: SettlementRuleThread & CancelledBeforeStartThread;
   readonly pullRequest: SettlementPullRequest | null;
   readonly nowMs: number;
   readonly autoSettleAfterDays: number | null;
@@ -419,6 +424,16 @@ export function resolveAutoSettlement(input: AutoSettlementInput): {
     return thread.latestRunCompletedAt == null
       ? null
       : { settledAt: thread.latestRunCompletedAt, reason: "agent_started_complete" };
+  }
+  if (
+    input.autoSettleAgentStartedThreads === true &&
+    isCancelledBeforeStart(thread) &&
+    activityAtMs <= input.nowMs - CANCELLED_BEFORE_START_GRACE_MS
+  ) {
+    return {
+      settledAt: thread.latestRunCompletedAt ?? DateTime.makeUnsafe(activityAtMs),
+      reason: "cancelled_before_start",
+    };
   }
   if (input.autoSettleLegacyRules === false) return null;
   if (
@@ -1002,7 +1017,8 @@ export const make = Effect.gen(function* () {
       (thread) =>
         (automaticSettlementEnabled ||
           isDelegatedAppThread(thread) ||
-          (agentStartedSettlementBlockers(thread).length === 0 &&
+          ((agentStartedSettlementBlockers(thread).length === 0 ||
+            isCancelledBeforeStart(thread)) &&
             resolveProjectSettings(settings, thread.projectId).settings
               .sidebarAutoSettleScheduledThreads)) &&
         isAutoSettlementCandidate(thread, nowMs),
@@ -1099,7 +1115,9 @@ export const make = Effect.gen(function* () {
             });
           }
         });
-        if (sharesParentWorktree(thread)) {
+        // A thread that never ran a single turn cannot have authored unlanded commits; any
+        // co-owner still keeps the worktree alive.
+        if (sharesParentWorktree(thread) || settledReason === "cancelled_before_start") {
           yield* dispatchSettle();
           return null;
         }
@@ -1185,7 +1203,7 @@ export const make = Effect.gen(function* () {
         if (isDelegatedAppThread(thread)) return settleThread(thread, null);
         const projectSettings = resolveProjectSettings(settings, thread.projectId).settings;
         // Skip no-op decisions; actual settlement still reads fresh settings before dispatch.
-        const settledAt = resolveAutoSettlementAt({
+        const settlement = resolveAutoSettlement({
           thread,
           pullRequest: null,
           nowMs,
@@ -1196,8 +1214,9 @@ export const make = Effect.gen(function* () {
           autoSettleLegacyRules: automaticSettlementEnabled,
           autoSettleKeepPullRequests: projectSettings.sidebarAutoSettleKeepPullRequests,
         });
-        if (settledAt === null) return Effect.succeed(thread);
+        if (settlement === null) return Effect.succeed(thread);
         if (
+          settlement.reason !== "cancelled_before_start" &&
           projectSettings.sidebarAutoSettleKeepPullRequests &&
           thread.branch !== null &&
           visibleThreadPullRequests(thread.pullRequests ?? []).length === 0

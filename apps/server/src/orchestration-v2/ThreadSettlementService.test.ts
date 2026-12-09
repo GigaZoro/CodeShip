@@ -90,6 +90,8 @@ type SettlementShell = OrchestrationV2ThreadShell &
     | "hasPersonWrittenMessage"
     | "startedByScheduledTask"
     | "hasPendingScheduledWork"
+    | "hasExecutedRun"
+    | "hasTurnItems"
     | "parentWorktreePath"
     | "parentResultAt"
     | "parentDone"
@@ -140,6 +142,8 @@ function shell(overrides: Partial<SettlementShell> = {}): SettlementShell {
     hasPersonWrittenMessage: (overrides.latestUserMessageAt ?? null) !== null,
     startedByScheduledTask: false,
     hasPendingScheduledWork: false,
+    hasExecutedRun: false,
+    hasTurnItems: (overrides.itemCount ?? 0) > 0,
     parentWorktreePath: null,
     parentResultAt: null,
     parentDone: false,
@@ -4478,4 +4482,168 @@ describe("isSnoozed", () => {
       }),
     ).toBeNull();
   });
+});
+
+describe("cancelled_before_start settlement (AB#11445)", () => {
+  const MINUTE_MS = 60 * 1_000;
+  const cancelledAgentLaunch = (overrides: Partial<SettlementShell> = {}) =>
+    shell({
+      launchedFrom: { threadId: ThreadId.make("launcher-parent") },
+      status: "cancelled",
+      latestRunId: RunId.make("run-1"),
+      latestRunRequestedAt: at(-10 * MINUTE_MS),
+      latestRunStartedAt: null,
+      latestRunCompletedAt: null,
+      latestUserMessageAt: null,
+      hasPersonWrittenMessage: false,
+      itemCount: 0,
+      ...overrides,
+    });
+
+  it("settles a never-started cancelled agent-launched or scheduled thread after the grace window", () => {
+    const launched = cancelledAgentLaunch();
+    const scheduled = cancelledAgentLaunch({
+      launchedFrom: undefined,
+      startedByScheduledTask: true,
+      latestRunCompletedAt: at(-6 * MINUTE_MS),
+    });
+
+    expect(
+      ThreadSettlementService.resolveAutoSettlement({
+        thread: launched,
+        pullRequest: null,
+        nowMs: NOW_MS,
+        autoSettleAfterDays: null,
+        autoSettleOnMerge: false,
+        autoSettleAgentStartedThreads: true,
+      }),
+    ).toEqual({
+      settledAt: at(-10 * MINUTE_MS),
+      reason: "cancelled_before_start",
+    });
+
+    expect(
+      ThreadSettlementService.resolveAutoSettlement({
+        thread: scheduled,
+        pullRequest: null,
+        nowMs: NOW_MS,
+        autoSettleAfterDays: null,
+        autoSettleOnMerge: false,
+        autoSettleAgentStartedThreads: true,
+      }),
+    ).toEqual({
+      settledAt: at(-6 * MINUTE_MS),
+      reason: "cancelled_before_start",
+    });
+
+    // Inside the 5-minute grace window it stays open until the sweep grace elapses.
+    expect(
+      ThreadSettlementService.resolveAutoSettlement({
+        thread: cancelledAgentLaunch({ latestRunRequestedAt: at(-2 * MINUTE_MS) }),
+        pullRequest: null,
+        nowMs: NOW_MS,
+        autoSettleAfterDays: null,
+        autoSettleOnMerge: false,
+        autoSettleAgentStartedThreads: true,
+      }),
+    ).toBeNull();
+  });
+
+  it("keeps human-started drafts, person-written threads, and post-Run-1 cancellations untouched", () => {
+    const cases: ReadonlyArray<readonly [string, SettlementShell]> = [
+      [
+        "human-started empty cancelled draft",
+        cancelledAgentLaunch({ launchedFrom: undefined, startedByScheduledTask: false }),
+      ],
+      ["person-written message", cancelledAgentLaunch({ hasPersonWrittenMessage: true })],
+      [
+        "run actually started before cancel",
+        cancelledAgentLaunch({
+          latestRunStartedAt: at(-9 * MINUTE_MS),
+          latestRunCompletedAt: at(-8 * MINUTE_MS),
+        }),
+      ],
+      ["non-zero itemCount", cancelledAgentLaunch({ itemCount: 1 })],
+      ["executed earlier run before later cancel", cancelledAgentLaunch({ hasExecutedRun: true })],
+      ["pending scheduled work", cancelledAgentLaunch({ hasPendingScheduledWork: true })],
+      ["scheduled follow-up", cancelledAgentLaunch({ hasScheduledFollowUp: true })],
+      ["active launched child", cancelledAgentLaunch({ hasActiveLaunchedChat: true })],
+      [
+        "watched pull request",
+        cancelledAgentLaunch({
+          pullRequests: [
+            {
+              ...persistedLink("open", at(-12 * MINUTE_MS)),
+              watch: {
+                startedAt: DateTime.formatIso(at(-12 * MINUTE_MS)),
+                headSha: null,
+                failedChecks: [],
+                passed: false,
+                passedChecks: [],
+                remarksThrough: DateTime.formatIso(at(-12 * MINUTE_MS)),
+                remarkIds: [],
+                conflicting: false,
+                wakes: 0,
+              },
+            },
+          ],
+        }),
+      ],
+    ];
+
+    for (const [label, candidate] of cases) {
+      expect(
+        ThreadSettlementService.resolveAutoSettlement({
+          thread: candidate,
+          pullRequest: null,
+          nowMs: NOW_MS,
+          autoSettleAfterDays: null,
+          autoSettleOnMerge: false,
+          autoSettleAgentStartedThreads: true,
+        }),
+        label,
+      ).toBeNull();
+    }
+  });
+
+  it.effect(
+    "sweep settles cancelled_before_start threads without triggering unmerged-work checks",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(NOW_MS);
+          const unstarted = cancelledAgentLaunch({
+            id: ThreadId.make("cancelled-unstarted-wt"),
+            worktreePath: "/tmp/ab11445-dirty-worktree",
+            branch: "feature/dirty-parent",
+          });
+          let unmergedWorkCalls = 0;
+          const fixture = yield* makeHarness({
+            snapshot: makeSnapshot([unstarted]),
+            settings: {
+              ...DEFAULT_SERVER_SETTINGS,
+              sidebarAutoSettleAfterDays: null,
+              sidebarAutoSettleIdleLandedHours: null,
+              sidebarAutoSettleOnMerge: false,
+              sidebarAutoSettleScheduledThreads: true,
+            },
+            beforeUnmergedWork: () =>
+              Effect.sync(() => {
+                unmergedWorkCalls += 1;
+              }),
+          });
+          yield* Effect.gen(function* () {
+            const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+            yield* startHarness(service, fixture.activation, fixture.snapshotReads);
+            expect(
+              (yield* Ref.get(fixture.commands)).map((command) => [
+                command.threadId,
+                command.settledReason,
+              ]),
+            ).toEqual([[unstarted.id, "cancelled_before_start"]]);
+            expect(unmergedWorkCalls).toBe(0);
+          }).pipe(Effect.provide(fixture.layer));
+        }),
+      ),
+  );
 });

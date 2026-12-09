@@ -545,6 +545,7 @@ const SETTLED_REASON_LABELS = {
   parked: msg("Parked after going idle"),
   delivered: msg("Settled after handing back its result"),
   agent_started_complete: msg("Settled when its agent-started work finished"),
+  cancelled_before_start: msg("Settled after being cancelled before starting"),
 } satisfies Record<ThreadSettledReason, Message>;
 
 /** Null for threads settled before reasons were recorded. */

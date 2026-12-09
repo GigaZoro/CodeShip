@@ -202,6 +202,7 @@ export const ThreadAutoSettledReason = Schema.Literals([
   "parked",
   "delivered",
   "agent_started_complete",
+  "cancelled_before_start",
 ]);
 export type ThreadAutoSettledReason = typeof ThreadAutoSettledReason.Type;
 
@@ -4502,6 +4503,7 @@ export const OrchestrationV2Command = Schema.Union([
     commandId: CommandId,
     threadId: ThreadId,
     runId: RunId,
+    settleIfUnstarted: Schema.optional(Schema.Boolean),
   }),
   Schema.Struct({
     type: Schema.Literal("queued-run.edit"),

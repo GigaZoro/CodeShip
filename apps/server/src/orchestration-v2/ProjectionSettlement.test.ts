@@ -358,6 +358,8 @@ it.effect(
               latestResumingMessageAt: candidate.latestResumingMessageAt,
               startedByScheduledTask: candidate.startedByScheduledTask,
               hasPendingScheduledWork: candidate.hasPendingScheduledWork,
+              hasExecutedRun: candidate.hasExecutedRun,
+              hasTurnItems: candidate.hasTurnItems,
               hasScheduledFollowUp: candidate.hasScheduledFollowUp,
               hasActiveLaunchedChat: candidate.hasActiveLaunchedChat,
               hasPersonWrittenMessage: candidate.hasPersonWrittenMessage,

@@ -57,7 +57,10 @@ import { nodePayloadSql } from "./NodePayloadColumns.ts";
 import { turnItemPayloadSql } from "./TurnItemPayloadColumns.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventStore from "./EventStore.ts";
-import { agentStartedSettlementBlockers } from "./agentStartedSettlement.ts";
+import {
+  agentStartedSettlementBlockers,
+  isCancelledBeforeStart,
+} from "./agentStartedSettlement.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
@@ -426,6 +429,7 @@ export interface EventSinkV2Shape {
     readonly autoSettleGuard?: ProjectionStore.AutoSettleParentExpectation & {
       readonly snapshotAt: DateTime.Utc;
       readonly agentStarted?: true;
+      readonly cancelledBeforeStart?: true;
       readonly parked?: true;
       readonly sharedWorktree?: OrchestrationV2SharedWorktreeSettlement;
     };
@@ -1162,6 +1166,12 @@ const layerBase: Layer.Layer<
         const [candidate] = yield* projectionStore.getSettlementCandidates(threadId);
         if (candidate === undefined || agentStartedSettlementBlockers(candidate).length > 0) {
           return `Thread ${threadId} no longer finished cleanly before automatic settlement.`;
+        }
+      }
+      if (guard.cancelledBeforeStart === true) {
+        const [candidate] = yield* projectionStore.getSettlementCandidates(threadId);
+        if (candidate === undefined || !isCancelledBeforeStart(candidate)) {
+          return `Thread ${threadId} no longer qualifies as cancelled before start.`;
         }
       }
       if (guard.parked === true) {

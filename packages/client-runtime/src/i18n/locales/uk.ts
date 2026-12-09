@@ -15066,6 +15066,8 @@ const catalog: MessageCatalog = {
   },
   "Settled {time}": "Завершено {time}",
   "Settled {title}": "Завершено: {title}",
+  "Settled after being cancelled before starting":
+    "Завершено після скасування до початку виконання",
   "Settled after going idle with its work landed": "Завершено після простою, робота вже злита",
   "Settled after handing back its result": "Завершено після передачі результату",
   "Settled after no activity": "Завершено через відсутність активності",

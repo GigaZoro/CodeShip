@@ -657,6 +657,303 @@ it.effect(
   },
 );
 
+it.effect(
+  "t3_queue(action='cancel') atomically settles and unbinds never-started launched threads while preserving post-Run-1 and human threads (AB#11445)",
+  () => {
+    const parentThreadId = ThreadId.make("ab11445-parent-thread");
+    const unstartedLaunchedId = ThreadId.make("ab11445-unstarted-launched");
+    const optOutLaunchedId = ThreadId.make("ab11445-opt-out-launched");
+    const postRun1LaunchedId = ThreadId.make("ab11445-post-run1-launched");
+    const humanThreadId = ThreadId.make("ab11445-human-thread");
+    const testProjectId = ProjectId.make("project:ab11445-cancel-unbind");
+    const sharedWorktree = "/tmp/ab11445-shared-worktree";
+    const codexInstanceId = ProviderInstanceId.make("codex");
+    const noopAdapter = {
+      instanceId: codexInstanceId,
+      driver: ProviderDriverKind.make("codex"),
+      getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+      planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+      openSession: () => Effect.die("No provider process needed for AB#11445 cancel test"),
+    } as ProviderAdapter.ProviderAdapterV2["Service"];
+    const layerDb = SqlitePersistence.layerMemory;
+    const layerProj = ProjectionStore.layer.pipe(Layer.provide(layerDb));
+    const layerReplay = ProviderReplayHarness.layerWithRegistry(
+      { name: "mcp-queue-cancel-ab11445" },
+      ProviderAdapterRegistry.layerFromAdapters([noopAdapter]),
+      { databaseLayer: layerDb, runEffectWorker: false },
+    );
+    const layerCore = Layer.mergeAll(layerDb, layerProj, layerReplay).pipe(
+      Layer.provideMerge(UpdateDrain.layer),
+    );
+    const managedIds = new Set<ThreadId>([
+      parentThreadId,
+      unstartedLaunchedId,
+      optOutLaunchedId,
+      postRun1LaunchedId,
+      humanThreadId,
+    ]);
+    const liveShell = (id: ThreadId): OrchestrationV2ThreadShell => ({
+      ...McpToolAccessTestkit.liveThreadShell(id),
+      projectId: testProjectId,
+    });
+    const layerThreads = Layer.unwrap(
+      Effect.gen(function* () {
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        return Layer.mock(ThreadManagement.ThreadManagementService)({
+          ...McpToolAccessTestkit.threadRecordsFromShell((id) => Effect.succeed(liveShell(id))),
+          getThreadShell: (id) =>
+            managedIds.has(id)
+              ? projections.getThreadShell(id).pipe(Effect.orDie)
+              : Effect.succeed(liveShell(id)),
+          getProjectThreadRecords: (locator, fields, filter) =>
+            projections.getThreadRecords(locator.threadId, fields, filter).pipe(Effect.orDie),
+          dispatch: (command) => orchestrator.dispatch(command),
+        });
+      }),
+    );
+    const layerCancel = layerThreadToolkit.pipe(
+      Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+      Layer.provide(NodeCrypto.layer),
+      Layer.provide(layerThreads),
+      Layer.provideMerge(layerCore),
+    );
+
+    return Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const queue = (targetThreadId: ThreadId, args: Record<string, unknown>) =>
+        server
+          .callTool({ name: "t3_queue", arguments: { threadId: targetThreadId, ...args } })
+          .pipe(
+            Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+            Effect.provideService(McpSchema.McpServerClient, client),
+          );
+
+      // Parent owns the shared existing_worktree.
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: CommandId.make("cmd:ab11445:create-parent"),
+        threadId: parentThreadId,
+        projectId: testProjectId,
+        title: "Parent worktree owner",
+        modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: "feature/ab11445",
+        worktreePath: sharedWorktree,
+      });
+
+      // 1. Launched thread on existing_worktree with queued Run 1 cancelled via t3_queue(action="cancel").
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        createdBy: "agent",
+        creationSource: "mcp",
+        launchedFrom: { threadId: parentThreadId },
+        commandId: CommandId.make("cmd:ab11445:create-unstarted"),
+        threadId: unstartedLaunchedId,
+        projectId: testProjectId,
+        title: "Unstarted launched worker",
+        modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: "feature/ab11445",
+        worktreePath: sharedWorktree,
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("cmd:ab11445:queue-unstarted"),
+        threadId: unstartedLaunchedId,
+        messageId: MessageId.make("msg:ab11445:unstarted"),
+        text: "Queued Run 1 held for repo cap",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "agent",
+        creationSource: "mcp",
+        holdForRepoCap: true,
+        modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+      });
+      const unstartedRun = (yield* projections.getThreadRecords(unstartedLaunchedId, ["runs"]))
+        .runs[0]!;
+      expect(unstartedRun.status).toBe("queued");
+
+      const cancelUnstarted = yield* queue(unstartedLaunchedId, {
+        action: "cancel",
+        queuedRunId: unstartedRun.id,
+      });
+      expect(cancelUnstarted.isError).toBe(false);
+      expect(cancelUnstarted.structuredContent).toMatchObject({
+        cancelled: true,
+        settled: true,
+      });
+      const settledThread = yield* projections.getThread(unstartedLaunchedId);
+      expect(settledThread.settledOverride).toBe("settled");
+      expect(settledThread.settledReason).toBe("cancelled_before_start");
+      // Worktree path stays recorded so a later resend targets the worktree, not main checkout,
+      // while settling drops it from live worktree ownership immediately.
+      expect(settledThread.worktreePath).toBe(sharedWorktree);
+      expect(settledThread.branch).toBe("feature/ab11445");
+      expect(
+        yield* projections.hasOtherLiveWorktreeOwner({
+          threadId: parentThreadId,
+          worktreePath: sharedWorktree,
+        }),
+      ).toBe(false);
+
+      // 2. Explicit settleIfUnstarted: false cancels without settling or unbinding.
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        createdBy: "agent",
+        creationSource: "mcp",
+        launchedFrom: { threadId: parentThreadId },
+        commandId: CommandId.make("cmd:ab11445:create-opt-out"),
+        threadId: optOutLaunchedId,
+        projectId: testProjectId,
+        title: "Opt-out launched worker",
+        modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: "feature/ab11445",
+        worktreePath: sharedWorktree,
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("cmd:ab11445:queue-opt-out"),
+        threadId: optOutLaunchedId,
+        messageId: MessageId.make("msg:ab11445:opt-out"),
+        text: "Queued Run 1",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "agent",
+        creationSource: "mcp",
+        holdForRepoCap: true,
+        modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+      });
+      const optOutRun = (yield* projections.getThreadRecords(optOutLaunchedId, ["runs"])).runs[0]!;
+      const cancelOptOut = yield* queue(optOutLaunchedId, {
+        action: "cancel",
+        queuedRunId: optOutRun.id,
+        settleIfUnstarted: false,
+      });
+      expect(cancelOptOut.isError).toBe(false);
+      expect(cancelOptOut.structuredContent).toMatchObject({
+        cancelled: true,
+        settled: false,
+      });
+      const optOutThread = yield* projections.getThread(optOutLaunchedId);
+      expect(optOutThread.settledOverride).toBeNull();
+      expect(optOutThread.worktreePath).toBe(sharedWorktree);
+
+      // 3. Post-Run-1 cancellation: Run 1 executed, Run 2 queued & cancelled -> stays unsettled & bound.
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        createdBy: "agent",
+        creationSource: "mcp",
+        launchedFrom: { threadId: parentThreadId },
+        commandId: CommandId.make("cmd:ab11445:create-post-run1"),
+        threadId: postRun1LaunchedId,
+        projectId: testProjectId,
+        title: "Post-Run-1 worker",
+        modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: "feature/ab11445",
+        worktreePath: sharedWorktree,
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("cmd:ab11445:run1-active"),
+        threadId: postRun1LaunchedId,
+        messageId: MessageId.make("msg:ab11445:run1"),
+        text: "Run 1",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "agent",
+        creationSource: "mcp",
+        modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("cmd:ab11445:run2-queued"),
+        threadId: postRun1LaunchedId,
+        messageId: MessageId.make("msg:ab11445:run2"),
+        text: "Run 2 queued",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "agent",
+        creationSource: "mcp",
+        modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.stop",
+        commandId: CommandId.make("cmd:ab11445:stop-run1"),
+        threadId: postRun1LaunchedId,
+      });
+      const postRun1Queued = (yield* projections.getThreadRecords(postRun1LaunchedId, [
+        "runs",
+      ])).runs.find((run) => run.status === "queued")!;
+      const cancelPostRun1 = yield* queue(postRun1LaunchedId, {
+        action: "cancel",
+        queuedRunId: postRun1Queued.id,
+      });
+      expect(cancelPostRun1.isError).toBe(false);
+      expect(cancelPostRun1.structuredContent).toMatchObject({
+        cancelled: true,
+        settled: false,
+      });
+      const postRun1Thread = yield* projections.getThread(postRun1LaunchedId);
+      expect(postRun1Thread.settledOverride).toBeNull();
+      expect(postRun1Thread.worktreePath).toBe(sharedWorktree);
+
+      // 4. Human-started empty thread stays untouched even when cancelled via t3_queue.
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: CommandId.make("cmd:ab11445:create-human"),
+        threadId: humanThreadId,
+        projectId: testProjectId,
+        title: "Human draft",
+        modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: "feature/ab11445",
+        worktreePath: sharedWorktree,
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("cmd:ab11445:queue-human"),
+        threadId: humanThreadId,
+        messageId: MessageId.make("msg:ab11445:human"),
+        text: "Queued draft on human thread",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "agent",
+        creationSource: "mcp",
+        holdForRepoCap: true,
+        modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+      });
+      const humanRun = (yield* projections.getThreadRecords(humanThreadId, ["runs"])).runs[0]!;
+      expect(humanRun.status).toBe("queued");
+      const cancelHuman = yield* queue(humanThreadId, {
+        action: "cancel",
+        queuedRunId: humanRun.id,
+      });
+      expect(cancelHuman.isError).toBe(false);
+      expect(cancelHuman.structuredContent).toMatchObject({
+        cancelled: true,
+        settled: false,
+      });
+      const humanThread = yield* projections.getThread(humanThreadId);
+      expect(humanThread.settledOverride).toBeNull();
+      expect(humanThread.worktreePath).toBe(sharedWorktree);
+    }).pipe(Effect.provide(layerCancel));
+  },
+);
+
 it.effect("a pending question read keeps option previews", () => {
   const shell = McpToolAccessTestkit.liveThreadShell(threadId);
   const requestId = RuntimeRequestId.make("previewed-question");

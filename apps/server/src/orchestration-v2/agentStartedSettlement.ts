@@ -49,3 +49,31 @@ export function agentStartedSettlementBlockers(
   if (thread.hasActiveLaunchedChat) blockers.push("launched-chat-active");
   return blockers;
 }
+
+export type CancelledBeforeStartThread = AgentStartedSettlementThread &
+  Pick<
+    ProjectionSettlementCandidate,
+    "latestRunStartedAt" | "hasExecutedRun" | "hasTurnItems" | "pullRequests"
+  >;
+
+/**
+ * Whether a top-level chat started by an agent or scheduled task had its queued initial run
+ * cancelled before any turn ever started, leaving zero executed runs, zero items, and nothing
+ * waiting on it. Human-started drafts and threads that ran at least once never match.
+ */
+export function isCancelledBeforeStart(thread: CancelledBeforeStartThread): boolean {
+  if (!thread.startedByScheduledTask && thread.launchedFrom === undefined) return false;
+  if (thread.delegatedFrom != null) return false;
+  if (thread.hasPersonWrittenMessage) return false;
+  if (thread.lineage.parentThreadId !== null) return false;
+  if (thread.status !== "cancelled") return false;
+  if (thread.latestRunStartedAt !== null) return false;
+  if (thread.hasExecutedRun) return false;
+  if (thread.hasTurnItems) return false;
+  if (thread.hasPendingScheduledWork) return false;
+  if (thread.rollbackFailure != null) return false;
+  if (thread.hasScheduledFollowUp) return false;
+  if (thread.hasActiveLaunchedChat) return false;
+  if ((thread.pullRequests ?? []).some((link) => link.watch !== undefined)) return false;
+  return true;
+}

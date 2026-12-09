@@ -602,12 +602,24 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
               targetRunId,
             }));
           }
-          default:
-            return yield* dispatch(input.threadId, (common) => ({
-              ...common,
-              type: "queued-run.cancel",
-              runId,
-            }));
+          default: {
+            const { threads, projection } = yield* readThread(input.threadId);
+            const result = yield* threads
+              .dispatch({
+                type: "queued-run.cancel",
+                commandId: yield* newCommandId(),
+                threadId: projection.thread.id,
+                runId,
+                settleIfUnstarted: input.settleIfUnstarted ?? true,
+              })
+              .pipe(Effect.mapError(dispatchFailure));
+            const settled = result.storedEvents.some(
+              (stored) =>
+                stored.event.type === "thread.settled" &&
+                stored.event.payload.settledOverride === "settled",
+            );
+            return { sequence: result.sequence, cancelled: true, settled };
+          }
         }
       }),
     ),

@@ -16,7 +16,7 @@ import {
   type ChatAttachment,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
 } from "@t3tools/contracts/chatAttachment";
-import { isReadOnlyGuestShare } from "@t3tools/contracts/guestShare";
+import { isReadOnlyGuestShare, pendingGuestMessageCount } from "@t3tools/contracts/guestShare";
 import { threadIssueKeysEqual } from "@t3tools/contracts/issue";
 import { managedRuntimeModeCeilingMessage } from "@t3tools/contracts/managedPolicy";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
@@ -6230,6 +6230,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     options?: {
       readonly cascadeSideChat?: boolean;
       readonly autoSettledReason?: ThreadAutoSettledReason;
+      readonly cancelledRunId?: RunId;
     },
   ) {
     const thread = yield* projectionStore.getThread(command.threadId).pipe(
@@ -6506,9 +6507,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause: "The thread received another run before settlement.",
         });
       }
-      const queued = yield* partitionQueuedRuns(command, projection.runs);
+      const effectiveRuns =
+        options?.cancelledRunId === undefined
+          ? projection.runs
+          : projection.runs.filter((run) => run.id !== options.cancelledRunId);
+      const queued = yield* partitionQueuedRuns(command, effectiveRuns);
       const automaticQueuedRuns = queued.automatic;
-      const runningRunExists = projection.runs.some((run) =>
+      const runningRunExists = effectiveRuns.some((run) =>
         ["preparing", "starting", "running", "waiting"].includes(run.status),
       );
       const queuedMessageExists = queued.sent.length > 0;
@@ -15808,7 +15813,69 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           payload: thread,
         });
       }
+      // A guest interacted with this thread, and a same-command settle would overwrite guestShare.
+      return false;
     }
+    if (command.settleIfUnstarted !== true) return false;
+    const currentThread = projection.thread;
+    const hasOtherNonCancelledRun = projection.runs.some(
+      (run) => run.id !== queuedRun.id && run.status !== "cancelled",
+    );
+    const hasExecutedRun = projection.runs.some(
+      (run) => run.startedAt !== null || (run.status !== "queued" && run.status !== "cancelled"),
+    );
+    const hasPendingSubagent = projection.subagents.some(
+      (task) =>
+        ["pending", "running", "waiting"].includes(task.status) ||
+        (["completed", "failed", "cancelled", "interrupted"].includes(task.status) &&
+          (task.completionDelivery?.state === "pending" ||
+            task.completionDelivery?.state === "claimed")),
+    );
+    const hasPendingGuest = pendingGuestMessageCount(currentThread.guestShare) > 0;
+    const hasWatchedPullRequest = (currentThread.pullRequests ?? []).some(
+      (link) => link.watch !== undefined,
+    );
+    // Cheap checks first so long or non-qualifying threads never load extra messages or turn items.
+    if (
+      currentThread.archivedAt !== null ||
+      currentThread.settledOverride !== null ||
+      currentThread.pinnedAt != null ||
+      currentThread.autoSettleDisabledAt != null ||
+      currentThread.delegatedFrom != null ||
+      currentThread.lineage.parentThreadId !== null ||
+      currentThread.rollbackFailure != null ||
+      hasOtherNonCancelledRun ||
+      hasExecutedRun ||
+      hasPendingSubagent ||
+      hasPendingGuest ||
+      hasWatchedPullRequest
+    ) {
+      return false;
+    }
+    const extra = yield* loadProjectionForCommand(
+      command,
+      ["messages", "turnItems", "runtimeRequests", "plans"],
+      { messageRoles: ["user"] },
+    );
+    const hasPersonWrittenMessage = extra.messages.some((message) =>
+      typedByPersonInClient(message),
+    );
+    const openingMessage = extra.messages.find((message) => message.idleCompaction === undefined);
+    const startedByScheduledTask =
+      openingMessage !== undefined &&
+      (openingMessage.scheduledTaskId !== undefined ||
+        openingMessage.id.startsWith("scheduled-task-message:"));
+    const agentStarted = currentThread.launchedFrom !== undefined || startedByScheduledTask;
+    if (!agentStarted || hasPersonWrittenMessage || extra.turnItems.length !== 0) {
+      return false;
+    }
+    const hasPendingRuntimeRequest = extra.runtimeRequests.some(
+      (request) => request.status === "pending",
+    );
+    const hasActiveProposedPlan = extra.plans.some(
+      (plan) => plan.kind === "proposed_plan" && plan.status === "active",
+    );
+    return !hasPendingRuntimeRequest && !hasActiveProposedPlan;
   });
 
   const dispatchRunOutputSubmit = Effect.fn("Orchestrator.dispatchRunOutputSubmit")(function* (
@@ -20482,9 +20549,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       case "queued-run.reorder":
         yield* dispatchQueuedRunReorder(command, events);
         break;
-      case "queued-run.cancel":
-        yield* dispatchQueuedRunCancel(command, events);
+      case "queued-run.cancel": {
+        const settleAsCancelledBeforeStart = yield* dispatchQueuedRunCancel(command, events);
+        if (settleAsCancelledBeforeStart) {
+          yield* dispatchThreadMutation(
+            {
+              type: "thread.settle",
+              commandId: command.commandId,
+              threadId: command.threadId,
+            },
+            events,
+            effects,
+            { autoSettledReason: "cancelled_before_start", cancelledRunId: command.runId },
+          );
+        }
         break;
+      }
       case "queued-run.edit":
         yield* dispatchQueuedRunEdit(command, events, effects);
         break;
@@ -20879,6 +20959,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                       : { parentResultAt: command.parentResultAt }),
                     ...(command.settledReason === "agent_started_complete"
                       ? { agentStarted: true as const }
+                      : {}),
+                    ...(command.settledReason === "cancelled_before_start"
+                      ? { cancelledBeforeStart: true as const }
                       : {}),
                     ...(command.settledReason === "parked" ? { parked: true as const } : {}),
                     ...(command.sharedWorktree === undefined
