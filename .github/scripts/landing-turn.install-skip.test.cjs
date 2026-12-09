@@ -17,6 +17,7 @@ function installFixture(root) {
       'const fs = require("node:fs");',
       `fs.appendFileSync(${JSON.stringify(runsLog)}, process.argv[2] + "\\n");`,
       'if (process.argv[2] === "install") fs.mkdirSync("node_modules", { recursive: true });',
+      'if (process.argv[2] === "install" && fs.existsSync("gone/package.json")) fs.mkdirSync("gone/node_modules", { recursive: true });',
       'if (process.argv[2] === "check") process.exit(fs.existsSync("fail-check") ? 1 : 0);',
     ].join("\n"),
   );
@@ -197,6 +198,93 @@ test("an under-turn check takes the warm checkout its pre-wait check used when t
     } finally {
       for (const slot of held) slot.release();
     }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a commit that changes a directory dependency's files forces the full install", async () => {
+  const { root, dir, git, second } = checkoutFixture();
+  try {
+    const { runs, options } = installFixture(root);
+    fs.writeFileSync(
+      path.join(dir, "pnpm-lock.yaml"),
+      "packages:\n  '@x/mod@file:mods/mod':\n    resolution: {directory: mods/mod, type: directory}\n",
+    );
+    fs.mkdirSync(path.join(dir, "mods/mod/src"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "mods/mod/src/index.ts"), "export const a = 1;\n");
+    git(dir, "add", ".");
+    git(dir, "commit", "-qm", "directory dependency");
+    const before = git(dir, "rev-parse", "HEAD");
+    fs.writeFileSync(path.join(dir, "mods/mod/src/index.ts"), "export const a = 2;\n");
+    git(dir, "commit", "-qam", "edit directory dependency");
+    const after = git(dir, "rev-parse", "HEAD");
+    assert.notEqual(before, second);
+    assert.equal(await checkIn(dir, before, options), true);
+    assert.equal(await checkIn(dir, after, options), true);
+    assert.deepEqual(runs(), ["install", "check", "install", "check"]);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a reset that removes a package's node_modules invalidates the install stamp", async () => {
+  const { root, dir, first, second } = checkoutFixture();
+  try {
+    const { runs, options } = installFixture(root);
+    assert.equal(await checkIn(dir, first, options), true);
+    // `second` drops gone/package.json, so its reset removes gone/node_modules without installing.
+    await withPrivateCheckout({ cwd: dir, commit: second, warmLimit: 1 }, async () => true);
+    assert.equal(await checkIn(dir, first, options), true);
+    assert.deepEqual(runs(), ["install", "check", "install", "check"]);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a skipped-install check that fails records no failure when the full reinstall's check passes", async () => {
+  const { root, dir, second } = checkoutFixture();
+  try {
+    const script = path.join(root, "flaky.js");
+    const marker = path.join(root, "installed-twice");
+    const count = path.join(root, "installs");
+    fs.writeFileSync(
+      script,
+      [
+        'const fs = require("node:fs");',
+        `const count = ${JSON.stringify(count)};`,
+        "if (process.argv[2] === 'install') {",
+        '  fs.mkdirSync("node_modules", { recursive: true });',
+        "  const n = (fs.existsSync(count) ? Number(fs.readFileSync(count, 'utf8')) : 0) + 1;",
+        "  fs.writeFileSync(count, String(n));",
+        `  if (n >= 2) fs.writeFileSync(${JSON.stringify(marker)}, "");`,
+        "  process.exit(0);",
+        "}",
+        `if (fs.existsSync(${JSON.stringify(marker)})) process.exit(0);`,
+        "if (!fs.existsSync(count) || process.env.FAIL_ONCE !== '1') process.exit(0);",
+        "fs.writeFileSync(process.env.CHECK_CHANGED_METRICS_FILE, JSON.stringify({ schema: 1, slotWaitMs: 0, failedSteps: [{ name: 'typecheck', outcome: 'FAIL' }] }));",
+        "process.exit(1);",
+      ].join("\n"),
+    );
+    const options = {
+      installCommand: `"${process.execPath}" "${script}" install`,
+      checkCommand: `"${process.execPath}" "${script}" check`,
+      stdio: "pipe",
+    };
+    assert.equal(await checkIn(dir, second, options), true);
+    const failedSteps = [];
+    const failures = [];
+    const installs = [];
+    const passed = await checkIn(dir, second, {
+      ...options,
+      env: { ...process.env, FAIL_ONCE: "1" },
+      recordInstall: (outcome) => installs.push(outcome),
+      recordFailedSteps: (steps) => failedSteps.push(steps),
+      recordCheckFailure: (failure) => failures.push(failure),
+    });
+    assert.equal(passed, true);
+    assert.deepEqual(installs, ["skipped", "ran"]);
+    assert.deepEqual({ failedSteps, failures }, { failedSteps: [], failures: [] });
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

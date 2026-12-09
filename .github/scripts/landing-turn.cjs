@@ -2433,8 +2433,28 @@ async function resetCheckout(directory, commit, { trackChild, signal, isStopping
       entry.endsWith("/") &&
       path.posix.basename(relative) === "node_modules" &&
       fs.existsSync(path.join(directory, path.posix.dirname(relative), "package.json"));
-    if (!keep) await fs.promises.rm(target, RM_OPTIONS);
+    if (keep) continue;
+    // The install stamp describes every node_modules; pruning one, alone or in a removed package, makes it untrue.
+    if (entry.endsWith("/") && holdsNodeModules(target)) {
+      await fs.promises.rm(path.join(directory, INSTALL_STAMP), { force: true });
+    }
+    await fs.promises.rm(target, RM_OPTIONS);
   }
+}
+
+// Never enters a node_modules, so it stays as cheap as the untracked source folders it walks.
+function holdsNodeModules(folder) {
+  if (path.basename(folder) === "node_modules") return true;
+  let entries;
+  try {
+    entries = fs.readdirSync(folder, { withFileTypes: true });
+  } catch (error) {
+    if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return false;
+    throw error;
+  }
+  return entries.some(
+    (entry) => entry.isDirectory() && holdsNodeModules(path.join(folder, entry.name)),
+  );
 }
 
 async function rebuildCheckout(cwd, directory, commit, { trackChild, signal, isStopping } = {}) {
@@ -2593,6 +2613,7 @@ async function acquireCheckoutSlot({
       if (db) return { index: preferredIndex, db };
     }
     for (let index = 0; index < limit; index += 1) {
+      if (index === preferredIndex) continue;
       const db = lockCheckout(folder, index);
       if (db) return { index, db };
     }
@@ -4197,14 +4218,34 @@ const INSTALL_INPUT_NAMES = new Set([
   "pnpm-workspace.yaml",
   ".npmrc",
   ".pnpmfile.cjs",
+  ".pnpmfile.mjs",
   ".node-version",
 ]);
 
-// What an install reads from the commit: every manifest, the lockfile, workspace and settings, patches and tarballs.
-const isInstallInput = (file) =>
+// What an install reads from the commit: every manifest, the lockfile, workspace and settings, patches and tarballs,
+// and every file of a `file:` directory dependency, which pnpm copies into node_modules instead of linking.
+const isInstallInput = (file, directoryDependencies) =>
   INSTALL_INPUT_NAMES.has(path.posix.basename(file)) ||
   file.startsWith("patches/") ||
-  file.endsWith(".tgz");
+  file.endsWith(".tgz") ||
+  directoryDependencies.some((folder) => file.startsWith(`${folder}/`));
+
+function directoryDependenciesOf(directory) {
+  let lockfile;
+  try {
+    lockfile = fs.readFileSync(path.join(directory, LOCKFILE), "utf8");
+  } catch (error) {
+    if (error?.code === "ENOENT") return [];
+    throw error;
+  }
+  return [...lockfile.matchAll(/resolution: \{directory: ([^,}]+), type: directory\}/g)].map(
+    ([, folder]) =>
+      folder
+        .trim()
+        .replace(/^['"]|['"]$/g, "")
+        .replace(/\/+$/, ""),
+  );
+}
 
 /**
  * The hash of everything an install of the checkout's HEAD reads: its install inputs' blobs, the command and the
@@ -4216,13 +4257,14 @@ async function installStampOf(directory, installCommand, { trackChild, signal } 
     signal,
     trimOutput: false,
   });
+  const directoryDependencies = directoryDependenciesOf(directory);
   const inputs = listed.stdout
     .split("\0")
-    .filter((entry) => isInstallInput(entry.slice(entry.indexOf("\t") + 1)));
+    .filter((entry) => isInstallInput(entry.slice(entry.indexOf("\t") + 1), directoryDependencies));
   // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone Node tooling has no Effect runtime.
   const runtime = [process.version, process.platform, process.arch];
   return createHash("sha256")
-    .update([installCommand, ...runtime, ...inputs].join("\n"))
+    .update([installCommand, ...runtime, ...inputs].join("\0"))
     .digest("hex");
 }
 
@@ -4411,7 +4453,8 @@ async function runCheck(
       // Best-effort: metrics callback errors must never mask the check result.
     }
   };
-  const runMeasuredCheck = async (step) => {
+  // A provisional run's failure is not the check's result: a full install and another run follow it.
+  const runMeasuredCheck = async (step, { provisional = false } = {}) => {
     const metricsDir = fs.mkdtempSync(path.join(os.tmpdir(), "t3-check-metrics-"));
     const metricsFile = path.join(metricsDir, "metrics.json");
     let result;
@@ -4441,14 +4484,17 @@ async function runCheck(
       } catch {
         // Best-effort temp directory cleanup (sweeps both metrics.json and any leftover *.tmp).
       }
+      const final = !provisional || !result || result.ok || stoppedBy(result);
       try {
         if (slotWaitMs !== undefined) recordSlotWait?.(slotWaitMs);
-        if (failedSteps.length > 0) recordFailedSteps?.(failedSteps);
+        if (final && failedSteps.length > 0) recordFailedSteps?.(failedSteps);
         if (testCache) recordTestCache?.(testCache);
       } catch {
         // Best-effort: metrics callback errors must never mask the check result.
       }
-      if (result && !result.ok) reportFailure(failedSteps, stoppedBy(result) ? "stopped" : "other");
+      if (final && result && !result.ok) {
+        reportFailure(failedSteps, stoppedBy(result) ? "stopped" : "other");
+      }
     }
   };
   const measured =
@@ -4456,7 +4502,8 @@ async function runCheck(
     recordFailedSteps !== undefined ||
     recordCheckFailure !== undefined ||
     recordTestCache !== undefined;
-  const runChecked = (step) => (measured ? runMeasuredCheck(step) : runStep(step));
+  const runChecked = (step, options) =>
+    measured ? runMeasuredCheck(step, options) : runStep(step);
   if (command !== undefined) return (await runChecked(command)).ok;
   const noteInstall = (outcome) => {
     try {
@@ -4477,7 +4524,7 @@ async function runCheck(
   }
   if (reused && stamp !== null && readInstallStamp(directory) === stamp) {
     noteInstall("skipped");
-    const skipped = await runChecked(checkCommand);
+    const skipped = await runChecked(checkCommand, { provisional: true });
     if (skipped.ok || stoppedBy(skipped)) return skipped.ok;
     process.stderr.write(
       `landing: the check failed after an unchanged install was skipped in ${directory}; installing in full and checking again.\n`,
@@ -4519,7 +4566,11 @@ async function runCheck(
 /** check:changed's count of test groups it replayed from its cache (`hits`) and ran (`misses`), when it has one. */
 function parseTestCache(value) {
   const count = (n) => Number.isSafeInteger(n) && n >= 0;
-  return value !== null && typeof value === "object" && count(value.hits) && count(value.misses)
+  return value !== null &&
+    typeof value === "object" &&
+    !Array.isArray(value) &&
+    count(value.hits) &&
+    count(value.misses)
     ? { hits: value.hits, misses: value.misses }
     : undefined;
 }
