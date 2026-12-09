@@ -1684,8 +1684,10 @@ export function threadLimitStand(
   input: AccountRoutingContext & {
     readonly selection: ModelSelection;
     readonly projectId: ProjectId;
+    readonly autoRouted?: boolean | undefined;
   },
 ): ThreadLimitStand | null {
+  if (input.selection.quotaAwareAuto === true || input.autoRouted === true) return null;
   const wait = startedThreadWait(input);
   if (wait === null) return null;
   const until = limitEndIso(wait.end);
@@ -2965,6 +2967,7 @@ export const layer = Layer.effect(
           const settings = yield* serverSettings.getSettings;
           return threadLimitStand({
             selection: shell.modelSelection,
+            ...(shell.autoRouteOwnerRunId === undefined ? {} : { autoRouted: true }),
             projectId: shell.projectId,
             settings,
             providers,

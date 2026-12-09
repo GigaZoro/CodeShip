@@ -5095,6 +5095,9 @@ export type OrchestrationV2ServerCommand =
             readonly demandId?: string | null;
             readonly crossProviderFailoverFrom?: ProviderInstanceId;
             readonly launchAlreadyRouted?: true;
+            readonly routingConstraints?: AutoRoutingConstraints;
+            readonly autoRoute?: AutoRouteDecision;
+            readonly degradedReason?: AutoRoutingDegradationReason;
           })
         | undefined;
     })

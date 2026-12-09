@@ -69,8 +69,12 @@ import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import { TextGenerationAttribution } from "../textGeneration/TextGenerationUsage.ts";
 import { ClaudeProviderCapabilitiesV2 } from "./Adapters/ClaudeAdapterV2.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
+import * as AccountRouting from "./AccountRouting.ts";
+import * as AutoQuotaRouting from "./AutoQuotaRouting.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as Orchestrator from "./Orchestrator.ts";
+
+const isAutoRouteUnavailableError = Schema.is(Orchestrator.OrchestratorAutoRouteUnavailableError);
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -170,6 +174,8 @@ interface HarnessOptions {
   readonly serverSettings?: Parameters<typeof ServerSettings.layerTest>[0];
   readonly getLaunchSettings?: ServerSettings.ServerSettingsService["Service"]["getSettings"];
   readonly providers?: ReadonlyArray<ServerProvider>;
+  readonly accountRouting?: Layer.Layer<AccountRouting.AccountRouting>;
+  readonly quotaRouting?: Layer.Layer<AutoQuotaRouting.AutoQuotaRouting>;
   readonly git?: Partial<GitWorkflow.GitWorkflowService["Service"]>;
   readonly dispatch?: (
     command: Parameters<ThreadManagement.ThreadManagementService["Service"]["dispatch"]>[0],
@@ -192,6 +198,8 @@ function makeHarness(options: HarnessOptions = {}) {
     Layer.provide(layerOrchestrator),
     Layer.provide(layerServerSettings),
     Layer.provide(layerReceipts),
+    Layer.provide(options.accountRouting ?? Layer.empty),
+    Layer.provide(options.quotaRouting ?? Layer.empty),
   );
   const layerOutbox = EffectOutbox.layer.pipe(Layer.provide(layerDatabase));
   const createWorktree = vi.fn(
@@ -298,7 +306,8 @@ function makeHarness(options: HarnessOptions = {}) {
             const threads = yield* ThreadManagement.ThreadManagementService;
             return ThreadManagement.ThreadManagementService.of({
               ...threads,
-              dispatch: (command) => interceptDispatch(command, threads.dispatch),
+              dispatch: (command, recorder, arrivedAtMs) =>
+                interceptDispatch(command, (next) => threads.dispatch(next, recorder, arrivedAtMs)),
             });
           }),
         ).pipe(Layer.provide(layerThreadManagement));
@@ -5757,3 +5766,99 @@ it.effect("replays an accepted send after the project disables the instance", ()
     }
   }).pipe(Effect.provide(Layer.mergeAll(harness.layer, layerFiles)));
 });
+
+it.effect(
+  "commits quota-aware Auto launch atomically on the chosen provider and leaves no empty thread when unavailable",
+  () => {
+    let available = true;
+    const dispatchedTypes: Array<string> = [];
+    const chosenSelection = {
+      instanceId: modelSelection.instanceId,
+      model: modelSelection.model,
+    };
+    const harness = makeHarness({
+      adapters: [adapter, claudeAdapter],
+      dispatch: (command, next) => {
+        dispatchedTypes.push(command.type);
+        return next(command);
+      },
+      accountRouting: Layer.mock(AccountRouting.AccountRouting)({
+        accountsWithRoom: () => Effect.succeed([]),
+        scheduledRunBlock: () => Effect.succeed(null),
+        releaseAllowedHolds: Effect.succeed(false),
+        threadLimitStand: () => Effect.succeed(null),
+        launchLimit: () => Effect.succeed(null),
+        creditRefusal: () => Effect.succeed(null),
+        creditAccess: () => Effect.succeed({ spent: new Map(), requesters: [] }),
+      }),
+      quotaRouting: Layer.mock(AutoQuotaRouting.AutoQuotaRouting)({
+        withAdmission: (effect) => effect,
+        select: () =>
+          available
+            ? Effect.succeed({
+                version: 1,
+                selection: chosenSelection,
+                driver: adapter.driver,
+                entitlement: "codex-plan",
+                decidedAt: "2026-12-09T08:40:00.000Z",
+                workClass: "interactive",
+                reason: "provider_rotation",
+                alternative: null,
+                observedAt: "2026-12-09T08:39:00.000Z",
+                resetsAt: null,
+                inventory: "measured",
+              })
+            : Effect.fail(
+                new AutoQuotaRouting.QuotaRouteUnavailable({
+                  message: "Auto has no eligible route now.",
+                }),
+              ),
+      }),
+    });
+
+    return Effect.gen(function* () {
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const launched = yield* launches.launch({
+        ...launchInput({
+          command: "command:launch:auto-atomic",
+          thread: "thread:launch:auto-atomic",
+          message: "Start on available provider",
+        }),
+        modelSelection: { ...claudeModelSelection, quotaAwareAuto: true },
+      });
+
+      assert.deepEqual(dispatchedTypes, ["thread.create"]);
+      assert.equal(launched.projection.thread.providerInstanceId, chosenSelection.instanceId);
+      assert.deepEqual(launched.projection.thread.modelSelection, {
+        ...chosenSelection,
+        quotaAwareAuto: true,
+      });
+      assert.equal(launched.projection.messages.length, 1);
+      assert.equal(launched.projection.runs.length, 1);
+      assert.equal(launched.projection.thread.autoRouteOwnerRunId, launched.projection.runs[0]?.id);
+      assert.deepEqual(launched.projection.runs[0]?.modelSelection, chosenSelection);
+      assert.equal(launched.projection.runs[0]?.autoRoute?.driver, adapter.driver);
+
+      available = false;
+      const failedThreadId = ThreadId.make("thread:launch:auto-atomic-unavailable");
+      const failure = yield* launches
+        .launch({
+          ...launchInput({
+            command: "command:launch:auto-atomic-unavailable",
+            thread: failedThreadId,
+            message: "Do not orphan this thread",
+          }),
+          modelSelection: { ...claudeModelSelection, quotaAwareAuto: true },
+        })
+        .pipe(Effect.flip);
+
+      if (failure._tag !== "ThreadLaunchError") {
+        assert.fail(`expected ThreadLaunchError, got ${failure._tag}`);
+      }
+      assert.equal(failure.operation, "create-thread");
+      assert.isTrue(isAutoRouteUnavailableError(failure.cause));
+      assert.isNull(yield* threads.getThreadShell(failedThreadId));
+    }).pipe(Effect.provide(harness.layer));
+  },
+);

@@ -1212,6 +1212,228 @@ it.effect(
   },
 );
 
+it.effect(
+  "a started Auto thread omits its previous provider's options when re-routing across providers",
+  () => {
+    const claudeMain = ProviderInstanceId.make("claude_main");
+    const agMain = ProviderInstanceId.make("antigravity_main");
+    const claudeOptions = [{ id: "effort", value: "xhigh" }] as const;
+    const ranOn = {
+      instanceId: claudeMain,
+      model: "claude-opus-5-5",
+      options: [...claudeOptions],
+      quotaAwareAuto: true,
+    };
+    const reroutedSelection = {
+      instanceId: agMain,
+      model: "gemini-4-neon",
+      options: [{ id: "thought_level", value: "xhigh" }],
+    };
+    const seenRequiredOptions: Array<ModelSelection["options"]> = [];
+    const dispatched: Array<OrchestrationV2ServerCommand> = [];
+    const layerTest = layerDispatchChokepointTest(
+      ServerSettings.layerTest({
+        providerInstances: {
+          [claudeMain]: { driver: "claudeAgent", enabled: true },
+          [agMain]: { driver: "antigravity", enabled: true },
+        },
+      }),
+      {
+        started: true,
+        modelSelection: ranOn,
+        latestRunModelSelection: {
+          instanceId: claudeMain,
+          model: "claude-opus-5-5",
+          options: [...claudeOptions],
+        },
+        quotaRouting: Layer.mock(AutoQuotaRouting.AutoQuotaRouting)({
+          withAdmission: (effect) => effect,
+          select: (request) => {
+            seenRequiredOptions.push(request.requiredOptions);
+            return Effect.succeed({
+              version: 1,
+              selection: reroutedSelection,
+              driver: ProviderDriverKind.make("antigravity"),
+              entitlement: "ag-plan",
+              decidedAt: "2026-12-09T08:40:00Z",
+              workClass: "interactive",
+              reason: "provider_rotation",
+              alternative: null,
+              observedAt: "2026-12-09T08:39:00Z",
+              resetsAt: null,
+              inventory: "measured",
+            });
+          },
+        }),
+        accountRouting: Layer.mock(AccountRouting.AccountRouting)({
+          routeStartedAuto: () => Effect.succeed({ kind: "reroute" }),
+          accountsWithRoom: () => Effect.succeed([]),
+          scheduledRunBlock: () => Effect.succeed(null),
+          releaseAllowedHolds: Effect.succeed(false),
+          threadLimitStand: () => Effect.succeed(null),
+          launchLimit: () => Effect.succeed(null),
+          creditRefusal: () => Effect.succeed(null),
+          creditAccess: () => Effect.succeed({ spent: new Map(), requesters: [] }),
+        }),
+      },
+    )(dispatched);
+
+    return Effect.gen(function* () {
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      yield* threads.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("command:thread-management:started-auto-reroute-no-options"),
+        threadId: ThreadId.make("thread:thread-management:chokepoint"),
+        messageId: MessageId.make("message:thread-management:started-auto-reroute-no-options"),
+        modelSelection: ranOn,
+        text: "Continue without carrying Claude options",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+
+      expect(seenRequiredOptions).toEqual([undefined]);
+      expect(dispatched).toMatchObject([
+        {
+          type: "message.dispatch",
+          modelSelection: reroutedSelection,
+          autoRoute: { selection: reroutedSelection },
+        },
+      ]);
+    }).pipe(Effect.provide(layerTest));
+  },
+);
+
+it.effect(
+  "routes quota-aware Auto thread.create with initialMessage under admission and refuses before commit when unavailable",
+  () => {
+    const claudeMain = ProviderInstanceId.make("claude_main");
+    const agMain = ProviderInstanceId.make("antigravity_main");
+    const placeholder = {
+      instanceId: claudeMain,
+      model: "claude-opus-5-5",
+      quotaAwareAuto: true,
+    };
+    const chosenSelection = {
+      instanceId: agMain,
+      model: "gemini-4-neon",
+      options: [{ id: "thought_level", value: "xhigh" }],
+    };
+    let available = true;
+    let admissions = 0;
+    const dispatched: Array<OrchestrationV2ServerCommand> = [];
+    const layerTest = layerDispatchChokepointTest(
+      ServerSettings.layerTest({
+        providerInstances: {
+          [claudeMain]: { driver: "claudeAgent", enabled: true },
+          [agMain]: { driver: "antigravity", enabled: true },
+        },
+      }),
+      {
+        quotaRouting: Layer.mock(AutoQuotaRouting.AutoQuotaRouting)({
+          withAdmission: (effect) =>
+            Effect.sync(() => {
+              admissions += 1;
+            }).pipe(Effect.andThen(effect)),
+          select: () =>
+            available
+              ? Effect.succeed({
+                  version: 1,
+                  selection: chosenSelection,
+                  driver: ProviderDriverKind.make("antigravity"),
+                  entitlement: "ag-plan",
+                  decidedAt: "2026-12-09T08:40:00Z",
+                  workClass: "scheduled",
+                  reason: "provider_rotation",
+                  alternative: null,
+                  observedAt: "2026-12-09T08:39:00Z",
+                  resetsAt: null,
+                  inventory: "measured",
+                })
+              : Effect.fail(
+                  new AutoQuotaRouting.QuotaRouteUnavailable({
+                    message: "Auto has no eligible route now.",
+                  }),
+                ),
+        }),
+        accountRouting: Layer.mock(AccountRouting.AccountRouting)({
+          accountsWithRoom: () => Effect.succeed([]),
+          scheduledRunBlock: () => Effect.succeed(null),
+          releaseAllowedHolds: Effect.succeed(false),
+          threadLimitStand: () => Effect.succeed(null),
+          launchLimit: () => Effect.succeed(null),
+          creditRefusal: () => Effect.succeed(null),
+          creditAccess: () => Effect.succeed({ spent: new Map(), requesters: [] }),
+        }),
+      },
+    )(dispatched);
+
+    return Effect.gen(function* () {
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      yield* threads.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("command:thread-management:auto-create-ok"),
+        threadId: ThreadId.make("thread:thread-management:auto-create-ok"),
+        projectId: ProjectId.make("project:thread-management:chokepoint"),
+        title: "Scheduled Auto launch",
+        modelSelection: placeholder,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "agent",
+        creationSource: "server",
+        initialMessage: {
+          messageId: MessageId.make("message:thread-management:auto-create-ok"),
+          text: "Run scheduled check",
+          attachments: [],
+          scheduledTaskId: ScheduledTaskId.make("task:auto-create"),
+          launchAlreadyRouted: true,
+        },
+      });
+
+      expect(admissions).toBe(1);
+      expect(dispatched).toMatchObject([
+        {
+          type: "thread.create",
+          modelSelection: { ...chosenSelection, quotaAwareAuto: true },
+          initialMessage: {
+            autoRoute: { selection: chosenSelection },
+          },
+        },
+      ]);
+
+      available = false;
+      const refused = yield* Effect.flip(
+        threads.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("command:thread-management:auto-create-unavailable"),
+          threadId: ThreadId.make("thread:thread-management:auto-create-unavailable"),
+          projectId: ProjectId.make("project:thread-management:chokepoint"),
+          title: "Unavailable Auto launch",
+          modelSelection: placeholder,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdBy: "user",
+          creationSource: "web",
+          initialMessage: {
+            messageId: MessageId.make("message:thread-management:auto-create-unavailable"),
+            text: "Start chat",
+            attachments: [],
+          },
+        }),
+      );
+
+      expect(admissions).toBe(2);
+      expect(refused._tag).toBe("OrchestratorAutoRouteUnavailableError");
+      expect(dispatched).toHaveLength(1);
+    }).pipe(Effect.provide(layerTest));
+  },
+);
+
 it.effect("waitForThread follows a restart continuation instead of the cut run", () =>
   Effect.gen(function* () {
     const projectId = ProjectId.make("project:thread-management:wait-restart");

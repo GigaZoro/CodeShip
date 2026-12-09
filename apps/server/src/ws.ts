@@ -114,6 +114,8 @@ import * as Context from "effect/Context";
 import * as NodeHttpServerRequest from "@effect/platform-node/NodeHttpServerRequest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Orchestrator from "./orchestration-v2/Orchestrator.ts";
+
+const isAutoRouteUnavailableError = Schema.is(Orchestrator.OrchestratorAutoRouteUnavailableError);
 import * as PeerLinkBack from "./peer/PeerLinkBack.ts";
 
 import * as PeerClientPairing from "./peer/PeerClientPairing.ts";
@@ -2441,7 +2443,9 @@ export const layerWsRpc = (
                       new OrchestrationV2ThreadLaunchError({
                         commandId: input.commandId,
                         projectId: input.projectId,
-                        message: "Failed to launch thread",
+                        message: isAutoRouteUnavailableError(cause.cause)
+                          ? cause.cause.detail
+                          : "Failed to launch thread",
                         cause,
                       }),
                     ServerRuntimeStartupError: (cause) =>

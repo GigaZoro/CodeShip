@@ -1225,7 +1225,7 @@ function threadCreateInitialMessage(
     type: "message.dispatch",
     commandId: command.commandId,
     threadId: command.threadId,
-    modelSelection: command.modelSelection,
+    modelSelection: message.autoRoute?.selection ?? command.modelSelection,
     dispatchMode:
       workspaceStrategy === undefined
         ? { type: "start_immediately" }

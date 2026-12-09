@@ -1744,42 +1744,45 @@ const make = Effect.gen(function* () {
                 threadId: candidateThreadId,
                 expectedEmpty: true,
               })
-            : threads.dispatch({
-                type: "thread.create",
-                commandId: input.commandId,
-                threadId: candidateThreadId,
-                projectId: input.projectId,
-                title: input.title,
-                ...(input.titleRenamed === true ? { titleRenamed: true } : {}),
-                modelSelection: input.modelSelection,
-                runtimeMode: input.runtimeMode,
-                interactionMode: input.interactionMode,
-                branch: initialBranch,
-                worktreePath: initialWorktreePath,
-                ...(input.importedNativeThread === undefined
-                  ? {}
-                  : { importedNativeThread: input.importedNativeThread }),
-                ...(input.linkOrigin === undefined ? {} : { linkOrigin: input.linkOrigin }),
-                ...(input.folder === undefined ? {} : { folder: input.folder }),
-                ...(input.tags === undefined || input.tags.length === 0
-                  ? {}
-                  : { tags: input.tags }),
-                ...(input.delegatedFrom === undefined
-                  ? {}
-                  : { delegatedFrom: input.delegatedFrom }),
-                ...(input.workflowRun === undefined ? {} : { workflowRun: input.workflowRun }),
-                ...(input.launchedFrom === undefined ? {} : { launchedFrom: input.launchedFrom }),
-                ...(input.repoCapBypass === undefined
-                  ? {}
-                  : { repoCapBypass: input.repoCapBypass }),
-                ...(input.scopeKey === undefined ? {} : { scopeKey: input.scopeKey }),
-                createdBy: input.createdBy,
-                creationSource: input.creationSource,
-                // Quota-aware Auto routes and admits the first turn in its own message.dispatch.
-                ...(initialMessage === undefined || input.modelSelection.quotaAwareAuto === true
-                  ? {}
-                  : { initialMessage: { ...initialMessage, workspaceStrategy } }),
-              });
+            : threads.dispatch(
+                {
+                  type: "thread.create",
+                  commandId: input.commandId,
+                  threadId: candidateThreadId,
+                  projectId: input.projectId,
+                  title: input.title,
+                  ...(input.titleRenamed === true ? { titleRenamed: true } : {}),
+                  modelSelection: input.modelSelection,
+                  runtimeMode: input.runtimeMode,
+                  interactionMode: input.interactionMode,
+                  branch: initialBranch,
+                  worktreePath: initialWorktreePath,
+                  ...(input.importedNativeThread === undefined
+                    ? {}
+                    : { importedNativeThread: input.importedNativeThread }),
+                  ...(input.linkOrigin === undefined ? {} : { linkOrigin: input.linkOrigin }),
+                  ...(input.folder === undefined ? {} : { folder: input.folder }),
+                  ...(input.tags === undefined || input.tags.length === 0
+                    ? {}
+                    : { tags: input.tags }),
+                  ...(input.delegatedFrom === undefined
+                    ? {}
+                    : { delegatedFrom: input.delegatedFrom }),
+                  ...(input.workflowRun === undefined ? {} : { workflowRun: input.workflowRun }),
+                  ...(input.launchedFrom === undefined ? {} : { launchedFrom: input.launchedFrom }),
+                  ...(input.repoCapBypass === undefined
+                    ? {}
+                    : { repoCapBypass: input.repoCapBypass }),
+                  ...(input.scopeKey === undefined ? {} : { scopeKey: input.scopeKey }),
+                  createdBy: input.createdBy,
+                  creationSource: input.creationSource,
+                  ...(initialMessage === undefined
+                    ? {}
+                    : { initialMessage: { ...initialMessage, workspaceStrategy } }),
+                },
+                undefined,
+                requestedAtMs,
+              );
         const claimed = yield* claimDispatch.pipe(
           Effect.mapError(
             mapError(
@@ -1803,9 +1806,8 @@ const make = Effect.gen(function* () {
         let messageSequence: number | undefined;
         let messageWasAlreadyAccepted = false;
         if (initialMessage !== undefined) {
-          // A new thread's claim carries its first message. A reused thread, a replayed claim
-          // that carried none, or a quota-aware Auto launch (which must route and admit its first
-          // turn) takes it in a command of its own.
+          // A new thread's claim carries its first message. A reused thread or a replayed claim
+          // that carried none takes it in a command of its own.
           let accepted = claimed;
           if (!claimed.storedEvents.some((stored) => stored.event.type === "run.created")) {
             const messageCommandId = CommandId.make(`${input.commandId}:initial-message`);

@@ -2073,6 +2073,22 @@ describe("a thread whose provider has no account with room", () => {
     it("shows no limit while another account of the chat's provider can run", () => {
       assert.isNull(stand([[codexMain, mainReset]]));
     });
+
+    it("returns null for Auto threads even when every account of the placeholder provider is out of usage", () => {
+      const base = input(codexOut);
+      assert.isNull(
+        threadLimitStand({
+          ...base,
+          selection: { ...base.selection, quotaAwareAuto: true },
+        }),
+      );
+      assert.isNull(
+        threadLimitStand({
+          ...base,
+          autoRouted: true,
+        }),
+      );
+    });
   });
 
   describe("Antigravity per-meter routing and known-room switching (AB#7597)", () => {
