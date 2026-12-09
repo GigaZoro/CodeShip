@@ -11375,19 +11375,20 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
 
     const getTurnCommandCheckouts: ProjectionStoreV2Shape["getTurnCommandCheckouts"] = (threadId) =>
       sql<{ readonly thread_id: string; readonly cwd: string }>`
-        -- CROSS JOIN keeps this order, so only active runs' own tasks are read, never all of them.
+        -- CROSS JOIN keeps this order: active runs first, so only their own tasks are read.
         SELECT DISTINCT task.thread_id, json_extract(task.payload_json, '$.command.cwd') AS cwd
-        FROM orchestration_v2_projection_threads AS thread
-        CROSS JOIN orchestration_v2_projection_runs AS run
-          ON run.thread_id = thread.thread_id
-          AND run.status IN ('preparing', 'starting', 'running', 'waiting')
+        FROM orchestration_v2_projection_runs AS run
+        CROSS JOIN orchestration_v2_projection_threads AS thread
+          ON thread.thread_id = run.thread_id AND thread.deleted_at IS NULL
         CROSS JOIN orchestration_v2_projection_subagents AS task
           ON task.thread_id = run.thread_id AND task.run_id = run.run_id
-        WHERE thread.deleted_at IS NULL
+        -- Repeats the recovery index's WHERE so SQLite can use that partial index; queued runs stay out.
+        WHERE run.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+          AND run.status <> 'queued'
           AND task.origin = 'app_owned'
           AND task.child_thread_id IS NULL
           AND json_type(task.payload_json, '$.command') = 'object'
-          ${threadId === undefined ? sql`` : sql`AND thread.thread_id = ${threadId}`}
+          ${threadId === undefined ? sql`` : sql`AND run.thread_id = ${threadId}`}
       `.pipe(
         Effect.map((rows) =>
           rows.map((row) => ({ threadId: ThreadId.make(row.thread_id), cwd: row.cwd })),

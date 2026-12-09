@@ -285,9 +285,14 @@ type InFlightReservation = ReadonlyArray<{
   readonly count: number;
 }>;
 
+/**
+ * One start joining a landing unit, as a child or as its landing chat, and the keys of the
+ * repositories where it shares the unit's slot: none where it takes a slot of its own.
+ */
 interface InFlightUnitMember {
   readonly head: ThreadId;
   readonly member: "children" | "heads";
+  readonly keys: ReadonlyArray<string>;
 }
 
 /** One repository a start is checked in: every key it answers to, and its checkout. */
@@ -668,22 +673,9 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
   };
 
   // Threads admitted into a landing unit that the projections do not show yet: children, new or
-  // woken, and wakes of the landing chat itself that share its children's slot.
-  const inFlightUnits = new Map<
-    ThreadId,
-    { readonly keys: ReadonlyArray<string>; children: number; heads: number }
-  >();
-
-  const changeInFlightUnit = (
-    { head, member }: InFlightUnitMember,
-    keys: ReadonlyArray<string>,
-    delta: number,
-  ): void => {
-    const pending = inFlightUnits.get(head) ?? { keys, children: 0, heads: 0 };
-    pending[member] += delta;
-    if (pending.children + pending.heads <= 0) inFlightUnits.delete(head);
-    else inFlightUnits.set(head, pending);
-  };
+  // woken, and wakes of the landing chat itself that share its children's slot. One entry per
+  // start, so each counts under the repositories it joins the unit in.
+  const inFlightUnits = new Set<InFlightUnitMember>();
 
   const unitOverflow = (children: number): number =>
     Math.max(0, children - MachinePlacement.LANDING_UNIT_SHARED_CHILDREN);
@@ -917,14 +909,21 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     const inThisRepository = (keys: Iterable<string>) =>
       [...keys].some((key) => targetKeys.includes(key));
     // Read before the projections: a child that commits and releases mid-read is then seen by one.
-    const pendingUnits = Array.from(inFlightUnits, ([head, { keys, children, heads }]) => ({
-      head,
-      children,
-      headStarting: heads > 0,
-      inTarget: inThisRepository(keys),
-    }));
+    const pendingMembers = [...inFlightUnits];
+    const pendingOf = (members: ReadonlyArray<InFlightUnitMember>) => ({
+      children: members.filter((pending) => pending.member === "children").length,
+      headStarting: members.some((pending) => pending.member === "heads"),
+    });
+    const pendingUnits = [...new Set(pendingMembers.map((pending) => pending.head))].map((head) => {
+      const members = pendingMembers.filter((pending) => pending.head === head);
+      return {
+        head,
+        everywhere: pendingOf(members),
+        here: pendingOf(members.filter((pending) => inThisRepository(pending.keys))),
+      };
+    });
     const pendingChildrenOf = (head: ThreadId): number =>
-      pendingUnits.find((pending) => pending.head === head)?.children ?? 0;
+      pendingUnits.find((pending) => pending.head === head)?.everywhere.children ?? 0;
     const requested: MachinePlacement.WakeDelta = { seats: requestedCount, slots: requestedCount };
     const readLocal = MachinePlacement.readLocalCapacityWithUnits({
       hostResources,
@@ -970,17 +969,16 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
         // In-flight children can push a unit past its shared children before they are counted.
         let inFlightUnitOverflow = 0;
         let machineUnitOverflow = 0;
-        for (const { head, children, headStarting, inTarget } of pendingUnits) {
+        for (const { head, everywhere, here } of pendingUnits) {
           const counted = countedUnits.get(head)?.children;
-          // A unit that is not counted (idle, or its landing chat was archived) has no slot to
-          // share, unless its landing chat is starting: that keeps the slot its children gave up.
-          const uncounted = headStarting ? 1 + unitOverflow(children) : children;
-          const overflow =
-            counted === undefined
-              ? uncounted
-              : unitOverflow(counted + children) - unitOverflow(counted);
-          machineUnitOverflow += overflow;
-          if (inTarget) inFlightUnitOverflow += overflow;
+          const overflow = ({ children, headStarting }: ReturnType<typeof pendingOf>) => {
+            // A unit that is not counted (idle, or its landing chat was archived) has no slot to
+            // share, unless its landing chat is starting: that keeps the slot its children gave up.
+            if (counted === undefined) return headStarting ? 1 + unitOverflow(children) : children;
+            return unitOverflow(counted + children) - unitOverflow(counted);
+          };
+          machineUnitOverflow += overflow(everywhere);
+          inFlightUnitOverflow += overflow(here);
         }
         // Only a unit already counted under every key here holds a slot its children can share.
         const unit = unitHead === undefined ? undefined : unitsByHead.get(unitHead);
@@ -1456,9 +1454,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
 
     return yield* Effect.uninterruptibleMask((restore) => {
       let reservedSeats = 0;
-      let reservedUnit:
-        | { readonly member: InFlightUnitMember; readonly keys: ReadonlyArray<string> }
-        | undefined;
+      let reservedUnit: InFlightUnitMember | undefined;
       let reserved: ReadonlyArray<InFlightReservation> = [];
       return Effect.gen(function* () {
         const decision = yield* restore(
@@ -1480,14 +1476,15 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
                   : undefined;
                 const head = childOf ?? ownUnit;
                 const viaUnit = evaluated.filter((entry) => head !== undefined && entry.viaUnit);
-                if (head !== undefined && viaUnit.length > 0) {
-                  const member: InFlightUnitMember = {
+                // A child is a member of its unit wherever it works: the next child to join must
+                // see it, even when it takes its slots in another repository.
+                if (head !== undefined && (childOf !== undefined || viaUnit.length > 0)) {
+                  reservedUnit = {
                     head,
                     member: childOf === undefined ? "heads" : "children",
+                    keys: [...new Set(viaUnit.flatMap(({ target }) => target.keys))],
                   };
-                  const keys = [...new Set(viaUnit.flatMap(({ target }) => target.keys))];
-                  changeInFlightUnit(member, keys, 1);
-                  reservedUnit = { member, keys };
+                  inFlightUnits.add(reservedUnit);
                 } else {
                   reservedSeats = Math.max(0, ...evaluated.map((entry) => entry.seats));
                   machineReservations += reservedSeats;
@@ -1513,9 +1510,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       }).pipe(
         Effect.ensuring(
           Effect.sync(() => {
-            if (reservedUnit !== undefined) {
-              changeInFlightUnit(reservedUnit.member, reservedUnit.keys, -1);
-            }
+            if (reservedUnit !== undefined) inFlightUnits.delete(reservedUnit);
             for (const reservation of reserved) inFlightReservations.delete(reservation);
             machineReservations -= reservedSeats;
             reservedUnit = undefined;

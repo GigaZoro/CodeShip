@@ -3482,9 +3482,16 @@ const make = Effect.gen(function* () {
         },
         () => start,
       );
-      if (!moved.admitted)
-        return yield* RepoConcurrencyAdmission.formatRepoConcurrencyFailure(moved.decision);
-      return moved.value;
+      if (moved.admitted) return moved.value;
+      // Memory sampled again under the admission lock can run short after this command's check.
+      const shortage = moved.decision.memoryShortage;
+      if (shortage !== undefined) {
+        return yield* failure(
+          "memory_short",
+          `This machine is short of memory: ${MemoryAdmission.describeMemoryShortage(shortage)}. The command was not started; run it again once memory frees up.`,
+        );
+      }
+      return yield* RepoConcurrencyAdmission.formatRepoConcurrencyFailure(moved.decision);
     }),
     Effect.scoped,
   );

@@ -2162,6 +2162,70 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
     }),
   );
 
+  it.effect(
+    "tells a chat at its project's root moving into another repository that memory is short",
+    () =>
+      Effect.gen(function* () {
+        const chat = yield* seedLiveParent({
+          name: "command-root-short-memory",
+          driver,
+          modelSelection,
+        });
+        const otherCheckout = NodeFS.realpathSync(
+          NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-other-checkout-")),
+        );
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => NodeFS.rmSync(otherCheckout, { recursive: true, force: true })),
+        );
+        const reservations: Array<RepoConcurrencyAdmission.RepoConcurrencyCheckInput> = [];
+        const fullOtherRepository = Layer.mergeAll(
+          RepoConcurrencyAdmission.layerTest((input) =>
+            Effect.sync(() => {
+              reservations.push(input);
+              return {
+                allowed: false,
+                activeCount: 1,
+                requestedCount: 1,
+                limit: 1,
+                repoKey: "github.com/acme/other",
+                breakdown: [],
+                memoryShortage: SHORTAGE,
+              };
+            }),
+          ),
+          Layer.mock(ProjectEnrichmentService.ProjectEnrichmentService)({
+            readRepositoryIdentity: (path) =>
+              Effect.succeed(
+                path === otherCheckout
+                  ? {
+                      canonicalKey: "github.com/acme/other",
+                      locator: {
+                        source: "git-remote" as const,
+                        remoteName: "origin",
+                        remoteUrl: "https://github.com/acme/other.git",
+                      },
+                    }
+                  : null,
+              ),
+          }),
+        );
+
+        const refused = yield* withServer((runner) =>
+          runner.run(
+            callerOf(chat.threadId),
+            keyed({ command: "node .github/scripts/landing-turn.cjs land", cwd: otherCheckout }),
+          ),
+        ).pipe(Effect.provide(fullOtherRepository), Effect.flip);
+
+        assert.equal(refused.code, "memory_short");
+        assert.lengthOf(reservations, 1);
+        const projection = yield* Orchestrator.OrchestratorV2.pipe(
+          Effect.flatMap((orchestrator) => orchestrator.getThreadProjection(chat.threadId)),
+        );
+        assert.lengthOf(projection.subagents, 0);
+      }),
+  );
+
   it.effect("gives a retry its recorded command back once that repository is full", () =>
     Effect.gen(function* () {
       const chat = yield* seedLiveParent({

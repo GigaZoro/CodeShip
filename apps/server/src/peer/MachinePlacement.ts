@@ -976,10 +976,12 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
                 : unitSlots(units, runningInTarget) - runningTargetSlots,
           };
           // An unanswered worktree check keeps a slot counted but does not prove this thread has one.
-          // It holds one only where it is counted already, not in a repository it is woken into.
+          // It holds one only where it is counted already, not in a repository it is woken into,
+          // and not while it leaves a passive intent.
           wakeHoldsSlot =
             woken.reason !== null &&
             woken.reason !== RepoWorktreeCapacity.CHECK_PENDING &&
+            (!isNonImplementationThread(woken.thread) || landingThreadIds.has(woken.threadId)) &&
             (targetRepoKeys === undefined ||
               inTarget(yield* repositories.heldKeysOf({ ...woken.thread, id: woken.threadId })));
         }

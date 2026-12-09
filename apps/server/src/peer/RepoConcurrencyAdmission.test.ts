@@ -3155,6 +3155,125 @@ describe("RepoConcurrencyAdmission checks the repository the work runs in", () =
       }),
   );
 
+  it.effect("counts idle holders against a passive chat switching to implementation", () =>
+    Effect.gen(function* () {
+      const holder = thread("passive-switch-idle-holder", { worktreePath: "/wt/codeship-held" });
+      const [holderId] = holder;
+      const switching = thread("passive-switch-running", {
+        worktreePath: "/wt/codeship-switch",
+        tags: ["delegate:general"],
+      });
+      const [switchingId] = switching;
+      const decision = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission.use((admission) =>
+        admission.check({
+          projectId: TARGET_PROJECT_ID,
+          wakeThreadId: switchingId,
+          wakeLeavesPassiveIntent: true,
+        }),
+      ).pipe(
+        Effect.provide(
+          makeAdmissionLayer({
+            threads: new Map([holder, switching]),
+            activeWorkspaces: turning([switching]),
+            worktrees: [
+              {
+                threadId: holderId,
+                projectId: TARGET_PROJECT_ID,
+                revision: "initial",
+                wakeReason: null,
+              },
+            ],
+            options: { limit: 1 },
+          }).pipe(
+            Layer.provide(
+              Layer.succeed(RepoWorktreeCapacity.RepoWorktreeCapacity, {
+                read: () => Effect.succeed("unmerged commits"),
+              }),
+            ),
+          ),
+        ),
+      );
+      assert.isFalse(decision.allowed);
+    }),
+  );
+
+  it.effect("counts children still joining a unit under the clone each one works in", () =>
+    Effect.gen(function* () {
+      // Children of one landing chat join it from a fork-only and an upstream-only clone, so the
+      // second one's overflow is in the upstream repository only.
+      const lander = thread("alias-lander", { worktreePath: "/wt/codeship-lander" });
+      const [landerId] = lander;
+      const running = [1, 2, 3].map((index) =>
+        thread(`alias-running-${index}`, {
+          worktreePath: `/wt/codeship-r${index}`,
+          parent: landerId,
+        }),
+      );
+      const forkChild = thread("alias-fork-child", {
+        worktreePath: "/wt/fork-only-c",
+        parent: landerId,
+      });
+      const upstreamChild = thread("alias-upstream-child", {
+        worktreePath: "/wt/upstream-only-c",
+        parent: landerId,
+      });
+      const layer = makeAdmissionLayer({
+        threads: new Map([lander, ...running, forkChild, upstreamChild]),
+        activeWorkspaces: turning([lander, ...running]),
+        options: { limit: 2 },
+      });
+      const result = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission.use((admission) =>
+        admission.withReservation(
+          { projectId: TARGET_PROJECT_ID, wakeThreadId: forkChild[0] },
+          () =>
+            admission.withReservation(
+              { projectId: TARGET_PROJECT_ID, wakeThreadId: upstreamChild[0] },
+              () =>
+                admission.check({
+                  projectId: TARGET_PROJECT_ID,
+                  checkoutPath: "/wt/upstream-only-x",
+                }),
+            ),
+        ),
+      ).pipe(Effect.provide(layer));
+      assert.isTrue(result.admitted && result.value.admitted);
+      if (result.admitted && result.value.admitted) assert.isFalse(result.value.value.allowed);
+    }),
+  );
+
+  it.effect("counts a seat-sharing child starting in another repository against its unit", () =>
+    Effect.gen(function* () {
+      const lander = thread("unit-seat-lander");
+      const [landerId] = lander;
+      const running = [1, 2].map((index) =>
+        thread(`unit-seat-running-${index}`, { parent: landerId }),
+      );
+      const moving = thread("unit-seat-moving", { parent: landerId });
+      const joining = thread("unit-seat-joining", { parent: landerId });
+      const layer = makeAdmissionLayer({
+        threads: new Map([lander, ...running, moving, joining]),
+        activeWorkspaces: turning([lander, ...running]),
+        options: { limit: 3 },
+      }).pipe(Layer.provide(gateSettings("enforce", 1)));
+      const result = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission.use((admission) =>
+        admission.withReservation(
+          {
+            projectId: TARGET_PROJECT_ID,
+            wakeThreadId: moving[0],
+            checkoutPath: "/wt/other-move",
+          },
+          () =>
+            admission.withReservation(
+              { projectId: TARGET_PROJECT_ID, wakeThreadId: joining[0] },
+              () => Effect.void,
+            ),
+        ),
+      ).pipe(Effect.provide(layer));
+      assert.isTrue(result.admitted);
+      if (result.admitted) assert.isFalse(result.value.admitted);
+    }),
+  );
+
   it.effect("holds only the seats a wake adds while it starts in shadow mode", () =>
     Effect.gen(function* () {
       const lander = thread("shadow-lander");
