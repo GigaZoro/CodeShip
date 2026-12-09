@@ -355,12 +355,10 @@ function usageLimitDetail(
       : apiEnds.reduce((last, end) => (end.end > last.end ? end : last));
   }
   if (planEnds.length === 0) {
-    if (
-      provider.driver === "claudeAgent" &&
-      accountUsageTier(provider, input.nowMs, canonical) === null
-    )
-      return { end: Infinity, estimated: false };
-    if (
+    if (provider.driver === "claudeAgent") {
+      if (accountUsageTier(provider, input.nowMs, canonical) === null)
+        return { end: Infinity, estimated: false };
+    } else if (
       provider.usageLimits?.usageAllowed === false &&
       !runsOnCredits(provider, input, canonical) &&
       !provider.usageLimits.windows.some((window) => {
@@ -371,8 +369,9 @@ function usageLimitDetail(
           usageWindowAppliesToModel(provider, window, canonical)
         );
       })
-    )
+    ) {
       return { end: Infinity, estimated: false };
+    }
   }
   return planEnds.length === 0
     ? null
