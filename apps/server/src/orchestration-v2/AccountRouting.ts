@@ -73,6 +73,7 @@ import {
   usageHoldMs,
   usageWindowLimitEnd,
   usageWindowAppliesToModel,
+  usageWindowScope,
 } from "@t3tools/shared/usageLimits";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -271,6 +272,42 @@ function windowLimitEnd(provider: ServerProvider, input: LimitInput, model: stri
     : usedUpWindowEnd(provider, input, model);
 }
 
+/**
+ * Providers that meter models strictly by quota pools (e.g. Antigravity's Gemini and third-party
+ * pools) have no account-wide window. When every advertised model is limited, the account itself
+ * has no room until the earliest model's limit ends.
+ */
+function allPooledModelsLimitedDetail(
+  provider: ServerProvider,
+  input: LimitInput,
+  windowEndFor: typeof windowLimitEnd,
+): LimitEnd | null {
+  if (provider.models.length === 0) return null;
+  const windows = provider.usageLimits?.windows ?? [];
+  let hasPoolWindow = false;
+  for (const window of windows) {
+    const scope = usageWindowScope(provider.driver, window);
+    if (scope === "account") return null;
+    if (scope !== "model" && scope !== "spending-cap" && scope !== "unknown") {
+      hasPoolWindow = true;
+    }
+  }
+  if (!hasPoolWindow) return null;
+  let earliest: LimitEnd | null = null;
+  for (const entry of provider.models) {
+    const modelDetail = usageLimitDetail(provider, input, entry.slug, windowEndFor);
+    if (modelDetail === null) return null;
+    if (
+      earliest === null ||
+      modelDetail.end < earliest.end ||
+      (modelDetail.end === earliest.end && !modelDetail.estimated && earliest.estimated)
+    ) {
+      earliest = modelDetail;
+    }
+  }
+  return earliest;
+}
+
 /** The last refusal or used-up window holding `model` (omitted: account-wide), or null if none does. */
 function accountLimitDetail(
   provider: ServerProvider,
@@ -284,7 +321,9 @@ function accountLimitDetail(
     return { end: cycleEnd > input.nowMs ? cycleEnd : Infinity, estimated: false };
   }
   if (!isSubscriptionAccount(provider)) return null;
-  return usageLimitDetail(provider, input, model, windowEndFor);
+  const direct = usageLimitDetail(provider, input, model, windowEndFor);
+  if (direct !== null || model !== undefined) return direct;
+  return allPooledModelsLimitedDetail(provider, input, windowEndFor);
 }
 
 function usageLimitDetail(
@@ -315,12 +354,26 @@ function usageLimitDetail(
       ? null
       : apiEnds.reduce((last, end) => (end.end > last.end ? end : last));
   }
-  if (
-    planEnds.length === 0 &&
-    provider.driver === "claudeAgent" &&
-    accountUsageTier(provider, input.nowMs, canonical) === null
-  )
-    return { end: Infinity, estimated: false };
+  if (planEnds.length === 0) {
+    if (
+      provider.driver === "claudeAgent" &&
+      accountUsageTier(provider, input.nowMs, canonical) === null
+    )
+      return { end: Infinity, estimated: false };
+    if (
+      provider.usageLimits?.usageAllowed === false &&
+      !runsOnCredits(provider, input, canonical) &&
+      !provider.usageLimits.windows.some((window) => {
+        const scope = usageWindowScope(provider.driver, window);
+        return (
+          scope !== "spending-cap" &&
+          scope !== "unknown" &&
+          usageWindowAppliesToModel(provider, window, canonical)
+        );
+      })
+    )
+      return { end: Infinity, estimated: false };
+  }
   return planEnds.length === 0
     ? null
     : planEnds.reduce((last, end) => (end.end > last.end ? end : last));

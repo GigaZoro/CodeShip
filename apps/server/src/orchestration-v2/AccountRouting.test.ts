@@ -857,6 +857,307 @@ it.effect.each([
     ),
 );
 
+describe("limits from usage meters without a prior runtime refusal (AB#10467)", () => {
+  const checkedAt = "2026-12-06T00:00:00.000Z";
+  const nowIso = "2026-12-06T00:05:00.000Z";
+  const weeklyReset = "2026-12-07T04:00:00.000Z";
+  const sessionReset = "2026-12-06T04:00:00.000Z";
+  const expiredReset = "2026-12-05T23:59:00.000Z";
+  const antigravityId = ProviderInstanceId.make("antigravity_meter");
+  const codexId = ProviderInstanceId.make("codex_meter");
+  const antigravityModels = [
+    {
+      slug: "gemini-4-neon",
+      name: "Gemini 4 Neon",
+      isCustom: false,
+      capabilities: null,
+    },
+    {
+      slug: "claude-opus-5-5",
+      name: "Claude Opus 5.5",
+      isCustom: false,
+      capabilities: null,
+    },
+  ];
+
+  it.effect.each([
+    {
+      name: "exhausted weekly meter marks account limited with its reset time",
+      account: provider(primary, {
+        usageLimits: {
+          checkedAt,
+          windows: [
+            {
+              id: "seven_day",
+              kind: "weekly" as const,
+              label: "Weekly",
+              usedPercent: 100,
+              resetsAt: weeklyReset,
+              windowDurationMins: 10_080,
+            },
+          ],
+        },
+      }),
+      expectedAccounts: [[primary, weeklyReset]] as ReadonlyArray<
+        readonly [ProviderInstanceId, string | null]
+      >,
+      expectedLimitedModels: [] as ReadonlyArray<string>,
+    },
+    {
+      name: "non-exhausted 90% weekly meter stays runnable",
+      account: provider(primary, {
+        usageLimits: {
+          checkedAt,
+          windows: [
+            {
+              id: "seven_day",
+              kind: "weekly" as const,
+              label: "Weekly",
+              usedPercent: 90,
+              resetsAt: weeklyReset,
+              windowDurationMins: 10_080,
+            },
+          ],
+        },
+      }),
+      expectedAccounts: [] as ReadonlyArray<readonly [ProviderInstanceId, string | null]>,
+      expectedLimitedModels: [] as ReadonlyArray<string>,
+    },
+    {
+      name: "expired 100% reset window stays runnable",
+      account: provider(primary, {
+        usageLimits: {
+          checkedAt,
+          windows: [
+            {
+              id: "seven_day",
+              kind: "weekly" as const,
+              label: "Weekly",
+              usedPercent: 100,
+              resetsAt: expiredReset,
+              windowDurationMins: 10_080,
+            },
+          ],
+        },
+      }),
+      expectedAccounts: [] as ReadonlyArray<readonly [ProviderInstanceId, string | null]>,
+      expectedLimitedModels: [] as ReadonlyArray<string>,
+    },
+    {
+      name: "missing usage limits stays runnable",
+      account: provider(primary),
+      expectedAccounts: [] as ReadonlyArray<readonly [ProviderInstanceId, string | null]>,
+      expectedLimitedModels: [] as ReadonlyArray<string>,
+    },
+    {
+      name: "empty windows without usageAllowed denial stays runnable",
+      account: provider(codexId, {
+        driver: ProviderDriverKind.make("codex"),
+        usageLimits: { checkedAt, windows: [] },
+      }),
+      expectedAccounts: [] as ReadonlyArray<readonly [ProviderInstanceId, string | null]>,
+      expectedLimitedModels: [] as ReadonlyArray<string>,
+    },
+    {
+      name: "codex usageAllowed=false with missing meters marks account limited without limitedUntil",
+      account: provider(codexId, {
+        driver: ProviderDriverKind.make("codex"),
+        usageLimits: { checkedAt, usageAllowed: false, windows: [] },
+      }),
+      expectedAccounts: [[codexId, null]] as ReadonlyArray<
+        readonly [ProviderInstanceId, string | null]
+      >,
+      expectedLimitedModels: [] as ReadonlyArray<string>,
+    },
+    {
+      name: "codex usageAllowed=false with only expired windows stays runnable",
+      account: provider(codexId, {
+        driver: ProviderDriverKind.make("codex"),
+        usageLimits: {
+          checkedAt,
+          usageAllowed: false,
+          windows: [
+            {
+              id: "secondary",
+              kind: "weekly" as const,
+              label: "Weekly",
+              usedPercent: 100,
+              resetsAt: expiredReset,
+              windowDurationMins: 10_080,
+            },
+          ],
+        },
+      }),
+      expectedAccounts: [] as ReadonlyArray<readonly [ProviderInstanceId, string | null]>,
+      expectedLimitedModels: [] as ReadonlyArray<string>,
+    },
+    {
+      name: "multi-window session + weekly both at 100% reports the later weekly reset",
+      account: provider(primary, {
+        usageLimits: {
+          checkedAt,
+          windows: [
+            {
+              id: "five_hour",
+              kind: "session" as const,
+              label: "Session",
+              usedPercent: 100,
+              resetsAt: sessionReset,
+              windowDurationMins: 300,
+            },
+            {
+              id: "seven_day",
+              kind: "weekly" as const,
+              label: "Weekly",
+              usedPercent: 100,
+              resetsAt: weeklyReset,
+              windowDurationMins: 10_080,
+            },
+          ],
+        },
+      }),
+      expectedAccounts: [[primary, weeklyReset]] as ReadonlyArray<
+        readonly [ProviderInstanceId, string | null]
+      >,
+      expectedLimitedModels: [] as ReadonlyArray<string>,
+    },
+    {
+      name: "multi-window antigravity with every pool exhausted marks account limited until earliest pool reset",
+      account: provider(antigravityId, {
+        driver: ProviderDriverKind.make("antigravity"),
+        models: antigravityModels,
+        usageLimits: {
+          checkedAt,
+          source: "antigravity-acp",
+          windows: [
+            {
+              id: "gemini-weekly",
+              kind: "weekly" as const,
+              scope: "gemini-default" as const,
+              label: "Gemini · Weekly",
+              usedPercent: 100,
+              resetsAt: weeklyReset,
+              windowDurationMins: 10_080,
+            },
+            {
+              id: "3p-5h",
+              kind: "session" as const,
+              scope: "third-party" as const,
+              label: "Claude & GPT · 5-hour",
+              usedPercent: 0,
+              windowDurationMins: 300,
+            },
+            {
+              id: "3p-weekly",
+              kind: "weekly" as const,
+              scope: "third-party" as const,
+              label: "Claude & GPT · Weekly",
+              usedPercent: 100,
+              resetsAt: sessionReset,
+              windowDurationMins: 10_080,
+            },
+          ],
+        },
+      }),
+      expectedAccounts: [[antigravityId, sessionReset]] as ReadonlyArray<
+        readonly [ProviderInstanceId, string | null]
+      >,
+      expectedLimitedModels: [] as ReadonlyArray<string>,
+    },
+    {
+      name: "multi-window antigravity with one pool at 90% stays runnable and limits only the exhausted pool models",
+      account: provider(antigravityId, {
+        driver: ProviderDriverKind.make("antigravity"),
+        models: antigravityModels,
+        usageLimits: {
+          checkedAt,
+          source: "antigravity-acp",
+          windows: [
+            {
+              id: "gemini-weekly",
+              kind: "weekly" as const,
+              scope: "gemini-default" as const,
+              label: "Gemini · Weekly",
+              usedPercent: 90,
+              resetsAt: weeklyReset,
+              windowDurationMins: 10_080,
+            },
+            {
+              id: "3p-weekly",
+              kind: "weekly" as const,
+              scope: "third-party" as const,
+              label: "Claude & GPT · Weekly",
+              usedPercent: 100,
+              resetsAt: sessionReset,
+              windowDurationMins: 10_080,
+            },
+          ],
+        },
+      }),
+      expectedAccounts: [] as ReadonlyArray<readonly [ProviderInstanceId, string | null]>,
+      expectedLimitedModels: ["claude-opus-5-5"],
+    },
+    {
+      name: "multi-window antigravity with one exhausted pool expired stays runnable and limits only the live pool",
+      account: provider(antigravityId, {
+        driver: ProviderDriverKind.make("antigravity"),
+        models: antigravityModels,
+        usageLimits: {
+          checkedAt,
+          source: "antigravity-acp",
+          windows: [
+            {
+              id: "gemini-weekly",
+              kind: "weekly" as const,
+              scope: "gemini-default" as const,
+              label: "Gemini · Weekly",
+              usedPercent: 100,
+              resetsAt: expiredReset,
+              windowDurationMins: 10_080,
+            },
+            {
+              id: "3p-weekly",
+              kind: "weekly" as const,
+              scope: "third-party" as const,
+              label: "Claude & GPT · Weekly",
+              usedPercent: 100,
+              resetsAt: sessionReset,
+              windowDurationMins: 10_080,
+            },
+          ],
+        },
+      }),
+      expectedAccounts: [] as ReadonlyArray<readonly [ProviderInstanceId, string | null]>,
+      expectedLimitedModels: ["claude-opus-5-5"],
+    },
+  ])("$name", ({ account, expectedAccounts, expectedLimitedModels }) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(nowIso));
+      const routing = yield* AccountRouting.AccountRouting;
+      const limits = yield* routing.limits();
+      assert.deepEqual([...limits.accounts], expectedAccounts);
+      assert.deepEqual([...(limits.models.get(account.instanceId) ?? [])], expectedLimitedModels);
+    }).pipe(
+      Effect.provide(
+        AccountRouting.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ProviderMcp.ProviderMcp)({}),
+              ServerSettings.layerTest(),
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getUsageLimitedProviderInstances: () => Effect.succeed(new Map()),
+              }),
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed([account]),
+              }),
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+});
+
 it.effect.each([
   {
     name: "ChatGPT's app cap is tried again an hour after the refusal",

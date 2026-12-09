@@ -306,6 +306,8 @@ const UNUSABLE_PROVIDER_RECHECK_AFTER_MS = 30_000;
  * so a request waits at most one forwarded wait piece and a slower check finishes on its own.
  */
 const PROVIDER_RECHECK_WAIT = Duration.millis(PeerMcpClient.FORWARDED_WAIT_CHUNK_MS);
+// Bounds the wait when capabilities refreshes stale usage for limit status without `usage: true`.
+const CAPABILITIES_USAGE_LIMIT_REFRESH_WAIT_MS = 5_000;
 const STILL_CHECKING = "A new check of this provider is still running; ask again for its result.";
 
 /** An enabled instance its last check found unusable; a new check may find it installed or signed in. */
@@ -2434,10 +2436,10 @@ const make = Effect.gen(function* () {
 
   /**
    * Re-checks providers last seen unusable, so a since-installed or signed-in one is reported
-   * usable, and with `usage`, those whose usage reading is stale.
+   * usable, and when `includeUsage` is given, those whose usage reading is stale.
    */
   const loadProvidersRechecked = Effect.fn("OrchestratorMcpService.loadProvidersRechecked")(
-    function* (includeUsage?: (provider: ServerProvider) => boolean) {
+    function* (includeUsage?: (provider: ServerProvider) => boolean, usageWaitMs?: number) {
       const providers = yield* loadProviders;
       const nowMs = yield* Clock.currentTimeMillis;
       const recheckBy = yield* recheckDeadline;
@@ -2461,13 +2463,15 @@ const make = Effect.gen(function* () {
         .filter((provider) => staleObservations(provider).length > 0)
         .map((provider) => provider.instanceId);
       if (instanceIds.length === 0) return yield* readiness;
+      const waitMs =
+        usageWaitMs === undefined ? recheckBy - nowMs : Math.min(recheckBy - nowMs, usageWaitMs);
       const [health] = yield* Effect.all(
         [
           readiness,
           providerRegistry.refreshUsageIfStale({
             instanceIds,
             staleObservations,
-            waitMs: recheckBy - nowMs,
+            waitMs,
           }),
         ],
         { concurrency: 2 },
@@ -4431,14 +4435,16 @@ const make = Effect.gen(function* () {
             }
             const orchestrationCapableInstanceIds = yield* loadOrchestrationCapableInstanceIds();
             const settings = yield* readSettings;
+            const shouldRefreshUsage = input.usage === true || Option.isSome(accountRouting);
             const { providers: recheckedProviders, checking } = yield* loadProvidersRechecked(
-              input.usage
+              shouldRefreshUsage
                 ? (provider) =>
                     orchestrationCapableInstanceIds.has(provider.instanceId) &&
                     canAccountRun(provider, settings, parent?.thread.projectId ?? null, {
                       background: true,
                     })
                 : undefined,
+              input.usage === true ? undefined : CAPABILITIES_USAGE_LIMIT_REFRESH_WAIT_MS,
             );
             const providers = withWorkspaceModels(recheckedProviders, cwd);
             const availability = Option.isNone(accountRouting)
