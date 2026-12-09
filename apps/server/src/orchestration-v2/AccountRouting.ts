@@ -174,19 +174,22 @@ interface LimitEnd {
   readonly estimated: boolean;
 }
 
-/** When a refusal stops holding: its reset, else the hold from the refusal. */
+/** When a refusal stops holding: its future reset, else the bounded hold from the refusal. */
 function recordedUsageLimitEnd(
   provider: ServerProvider,
   refusal: ProjectionStore.RecordedUsageLimit,
 ): LimitEnd {
   const refusedAt = Date.parse(refusal.refusedAt);
+  const parsedReset = refusal.resetAt === null ? NaN : Date.parse(refusal.resetAt);
+  const validFutureReset =
+    Number.isFinite(parsedReset) && (!Number.isFinite(refusedAt) || parsedReset > refusedAt);
   if (refusal.appCap === true) {
-    const reset = refusal.resetAt === null ? Infinity : Date.parse(refusal.resetAt);
+    const reset = validFutureReset ? parsedReset : Infinity;
     return { end: Math.min(reset, refusedAt + APP_CAP_RETRY_MS), estimated: true };
   }
-  return refusal.resetAt === null
-    ? { end: refusedAt + usageHoldMs(provider.usageLimits), estimated: true }
-    : { end: Date.parse(refusal.resetAt), estimated: false };
+  return validFutureReset
+    ? { end: parsedReset, estimated: false }
+    : { end: refusedAt + usageHoldMs(provider.usageLimits), estimated: true };
 }
 
 /** Whether a refusal still holds: one scoped to a quota meter ends once a later reading shows room. */
@@ -2695,35 +2698,34 @@ export const layer = Layer.effect(
           const read = yield* readUsageBlock(scheduledInput);
           if (read.block === null) return null;
           const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-          const probeable = read.block.accounts.filter((instanceId) => {
+          const probeable = read.block.accounts.flatMap((instanceId) => {
             const usage = read.providers.find(
               (provider) => provider.instanceId === instanceId,
             )?.usageLimits;
-            return usage !== undefined && usage.unavailable?.reason !== "unsupported";
+            if (usage === undefined || usage.unavailable?.reason === "unsupported") return [];
+            const lastRefusedAtMs = Math.max(
+              -Infinity,
+              ...(read.recordedLimits.get(instanceId) ?? []).map((refusal) =>
+                Date.parse(refusal.refusedAt),
+              ),
+            );
+            return [{ instanceId, lastRefusedAtMs }];
           });
           const due = yield* Ref.modify(probedAt, (probed) => {
             const accounts = probeable.filter(
-              (instanceId) =>
-                nowMs - (probed.get(instanceId) ?? -Infinity) >= USAGE_PROBE_INTERVAL_MS,
+              ({ instanceId, lastRefusedAtMs }) =>
+                nowMs - Math.max(lastRefusedAtMs, probed.get(instanceId) ?? -Infinity) >=
+                USAGE_PROBE_INTERVAL_MS,
             );
             if (accounts.length === 0) return [accounts, probed] as const;
             const next = new Map(probed);
-            for (const instanceId of accounts) next.set(instanceId, nowMs);
+            for (const { instanceId } of accounts) next.set(instanceId, nowMs);
             return [accounts, next] as const;
           });
           const found = yield* Effect.forEach(
             due,
-            (instanceId) =>
-              probeAccount(
-                instanceId,
-                Math.max(
-                  -Infinity,
-                  ...(read.recordedLimits.get(instanceId) ?? []).map((refusal) =>
-                    Date.parse(refusal.refusedAt),
-                  ),
-                ),
-                usageHasRoom,
-              ),
+            ({ instanceId, lastRefusedAtMs }) =>
+              probeAccount(instanceId, lastRefusedAtMs, usageHasRoom),
             { concurrency: "unbounded" },
           );
           return found.some(Boolean) ? (yield* readUsageBlock(scheduledInput)).block : read.block;

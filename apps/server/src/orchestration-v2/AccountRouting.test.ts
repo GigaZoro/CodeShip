@@ -6012,4 +6012,196 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
       },
     );
   });
+
+  it("falls back to bounded backoff when a Claude or Antigravity refusal carries a stale, past, or unparseable resetAt (AB#10745)", () => {
+    const refusedAt = "2026-11-03T11:45:00.000Z";
+    const staleReset = "2026-11-03T11:30:00.000Z";
+    const expectedHoldEndMs = Date.parse(refusedAt) + 5 * 60 * 60_000;
+    const agId = ProviderInstanceId.make("antigravity_akucheri");
+    const agDriver = ProviderDriverKind.make("antigravity");
+    const claudeAccount = provider(primary, {
+      auth: { status: "authenticated", funding: "included" },
+    });
+    const agAccount = provider(agId, {
+      driver: agDriver,
+      auth: { status: "authenticated", funding: "included" },
+      models: [
+        {
+          slug: "claude-opus-5-5",
+          name: "Claude Opus 5.5",
+          isCustom: false,
+          capabilities: null,
+        },
+        {
+          slug: "gemini-4-neon",
+          name: "Gemini 4 Neon",
+          isCustom: false,
+          capabilities: null,
+        },
+      ],
+    });
+    const baseSettings = {
+      ...settings([primary, agId]),
+      providerInstances: {
+        [primary]: { driver: claude, enabled: true },
+        [agId]: { driver: agDriver, enabled: true },
+      },
+    };
+
+    // Stale resetAt <= refusedAt on Claude falls back to bounded backoff instead of dropping the refusal.
+    assert.deepEqual(
+      automaticAccountEligibility(claudeAccount, {
+        projectId,
+        model: "claude-opus-5-5",
+        settings: baseSettings,
+        recordedLimits: new Map([[primary, [{ refusedAt, resetAt: staleReset }]]]),
+        nowMs,
+      }),
+      {
+        kind: "usage_limited",
+        model: "claude-opus-5-5",
+        onCredits: false,
+        limitedUntilMs: expectedHoldEndMs,
+        limitedUntilEstimated: true,
+      },
+    );
+
+    // Unparseable resetAt on Antigravity third-party pool holds Claude models while leaving Gemini eligible.
+    const agRefusals = new Map([[agId, [{ refusedAt, resetAt: "", modelScope: "third-party" }]]]);
+    assert.deepEqual(
+      automaticAccountEligibility(agAccount, {
+        projectId,
+        model: "claude-opus-5-5",
+        settings: baseSettings,
+        recordedLimits: agRefusals,
+        nowMs,
+      }),
+      {
+        kind: "usage_limited",
+        model: "claude-opus-5-5",
+        onCredits: false,
+        limitedUntilMs: expectedHoldEndMs,
+        limitedUntilEstimated: true,
+      },
+    );
+    assert.deepEqual(
+      automaticAccountEligibility(agAccount, {
+        projectId,
+        model: "gemini-4-neon",
+        settings: baseSettings,
+        recordedLimits: agRefusals,
+        nowMs,
+      }),
+      {
+        kind: "eligible",
+        model: "gemini-4-neon",
+        onCredits: false,
+        limitedUntilMs: null,
+      },
+    );
+
+    // App-cap refusal with an unparseable resetAt still holds for the 1-hour app-cap retry window.
+    assert.deepEqual(
+      automaticAccountEligibility(claudeAccount, {
+        projectId,
+        model: "claude-opus-5-5",
+        settings: baseSettings,
+        recordedLimits: new Map([
+          [primary, [{ refusedAt, resetAt: "invalid", appCap: true as const }]],
+        ]),
+        nowMs,
+      }),
+      {
+        kind: "usage_limited",
+        model: "claude-opus-5-5",
+        onCredits: false,
+        limitedUntilMs: Date.parse(refusedAt) + 60 * 60_000,
+        limitedUntilEstimated: true,
+      },
+    );
+  });
+
+  it.effect(
+    "scheduledRunBlock does not probe or prematurely lift a fresh refusal within an hour of refusedAt (AB#10745)",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-11-03T12:00:00.000Z"));
+        const refusedAt = "2026-11-03T11:50:00.000Z";
+        const resetAt = "2026-11-03T20:00:00.000Z";
+        const lifted = yield* Ref.make(false);
+        const reads = yield* Ref.make(0);
+        const usage = (checkedAt: string, usedPercent: number) => ({
+          checkedAt,
+          windows: [
+            {
+              id: "five_hour",
+              kind: "session" as const,
+              label: "5h",
+              usedPercent,
+              resetsAt: resetAt,
+            },
+          ],
+        });
+        const layer = AccountRouting.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ProviderMcp.ProviderMcp)({}),
+              ServerSettings.layerTest({ providerInstances: { [primary]: { driver: claude } } }),
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getUsageLimitedProviderInstances: () =>
+                  Ref.get(lifted).pipe(
+                    Effect.map(
+                      (done) => new Map(done ? [] : [[primary, [{ refusedAt, resetAt }]]]),
+                    ),
+                  ),
+                liftUsageLimitHolds: () => Ref.set(lifted, true),
+              }),
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed([
+                  provider(primary, { usageLimits: usage("2026-11-03T11:40:00.000Z", 40) }),
+                ]),
+                refreshInstance: () =>
+                  Effect.gen(function* () {
+                    yield* Ref.update(reads, (value) => value + 1);
+                    const now = DateTime.formatIso(yield* DateTime.now);
+                    return [provider(primary, { usageLimits: usage(now, 40) })];
+                  }),
+              }),
+            ),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const routing = yield* AccountRouting.AccountRouting;
+          const check = routing.scheduledRunBlock({
+            selection: { instanceId: primary, model: "claude-opus-5-5" },
+            projectId,
+            delegates: [],
+          });
+          // 10 minutes after refusal: stays blocked without probing or lifting.
+          assert.deepEqual(yield* check, {
+            driver: claude,
+            until: resetAt,
+            accounts: [primary],
+          });
+          assert.equal(yield* Ref.get(reads), 0);
+          assert.isFalse(yield* Ref.get(lifted));
+
+          // 25 minutes after refusal (second consecutive scheduled check): still blocked, no probe.
+          yield* TestClock.adjust("15 minutes");
+          assert.deepEqual(yield* check, {
+            driver: claude,
+            until: resetAt,
+            accounts: [primary],
+          });
+          assert.equal(yield* Ref.get(reads), 0);
+          assert.isFalse(yield* Ref.get(lifted));
+
+          // Once a full hour past refusedAt has elapsed (12:50:00Z), probing is allowed again.
+          yield* TestClock.adjust("35 minutes");
+          assert.equal(yield* check, null);
+          assert.equal(yield* Ref.get(reads), 1);
+          assert.isTrue(yield* Ref.get(lifted));
+        }).pipe(Effect.provide(layer));
+      }),
+  );
 });

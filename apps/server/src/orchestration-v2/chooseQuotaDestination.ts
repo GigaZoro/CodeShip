@@ -514,9 +514,16 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
   options: Omit<DestinationOptions, "routingConstraints">,
 ) {
   const demand = yield* acceptedDemand(context.projectId, options);
-  const unavailable = {
-    kind: "unavailable" as const,
-    recovery: { kind: "unknown" as const, selection: null },
+  const unavailable: {
+    readonly kind: "unavailable";
+    readonly recovery: { readonly kind: "unknown"; readonly selection: null };
+    readonly limited?: {
+      readonly driver: ServerProvider["driver"];
+      readonly accounts: ReadonlyArray<ServerProvider["instanceId"]>;
+    };
+  } = {
+    kind: "unavailable",
+    recovery: { kind: "unknown", selection: null },
   };
   if (!demand) return unavailable;
   const { plans, plan, claim } = demand;
@@ -773,20 +780,34 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
     },
     context.providers.find((p) => p.instanceId === options.reviewOfInstanceId)?.driver,
   );
-  if (!result)
+  if (!result) {
+    const eligibleAccounts = accounts.map((a) => ({
+      ...a,
+      routes: a.routes.filter(
+        (r) =>
+          currentSelections.some((s) => modelSelectionsEqual(s, r.selection)) &&
+          rank(a, r) !== null,
+      ),
+    }));
+    const recovery = earliestAutoQuotaRecovery(eligibleAccounts);
+    const limitedEntries =
+      recovery.kind === "ready"
+        ? []
+        : eligibleAccounts.flatMap((a) =>
+            a.routes
+              .filter((r) => r.recovery.kind !== "ready")
+              .map((r) => ({ driver: a.driver, instanceId: r.selection.instanceId })),
+          );
+    const limitedAccounts = [...new Set(limitedEntries.map((entry) => entry.instanceId))];
+    const limitedDriver = limitedEntries[0]?.driver ?? null;
     return {
       kind: "unavailable" as const,
-      recovery: earliestAutoQuotaRecovery(
-        accounts.map((a) => ({
-          ...a,
-          routes: a.routes.filter(
-            (r) =>
-              currentSelections.some((s) => modelSelectionsEqual(s, r.selection)) &&
-              rank(a, r) !== null,
-          ),
-        })),
-      ),
+      recovery,
+      ...(limitedDriver !== null && limitedAccounts.length > 0
+        ? { limited: { driver: limitedDriver, accounts: limitedAccounts } }
+        : {}),
     };
+  }
   const { winner, alternative, effectiveResetAtMs, alternativeResetAtMs } = result;
   const observed = winner.route.windows
     .flatMap((window) =>

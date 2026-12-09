@@ -375,6 +375,9 @@ function makeLocalCommandHarness(input: {
   readonly occupiedWorkspaces?: ReadonlyArray<string>;
 }) {
   const settledRuns: Array<string> = [];
+  const recordedSilentRefusals: Array<
+    Parameters<ProjectionStore.ProjectionStoreV2Shape["recordUsageLimitRefusal"]>[0]
+  > = [];
   const now = DateTime.makeUnsafe("2026-09-04T12:00:00Z");
   const threadId = ThreadId.make("thread-native-account-command");
   const runId = RunId.make("run-native-account-command");
@@ -1466,6 +1469,10 @@ function makeLocalCommandHarness(input: {
         Layer.mock(ProjectService.ProjectService)({ getById: getProject }),
         Layer.mock(ProjectionStore.ProjectionStoreV2)({
           getUsageLimitedProviderInstances: () => Effect.succeed(new Map()),
+          recordUsageLimitRefusal: (entry) =>
+            Effect.sync(() => {
+              recordedSilentRefusals.push(entry);
+            }),
           getForkSourceRunIds: () => Effect.succeed(parentRecords.runs.map((run) => run.id)),
           listActiveCommandCwds: () => Effect.succeed(input.activeCommandCwds ?? []),
           getThreadRecords,
@@ -1523,6 +1530,7 @@ function makeLocalCommandHarness(input: {
     layer,
     interruptRun,
     settledRuns,
+    recordedSilentRefusals,
     getProject,
     getThreadRecords,
     getTurnStartContext,
@@ -5668,6 +5676,81 @@ effectIt.effect.each([
         row.known ? [decision] : undefined,
       );
       expect(harness.startTurn).not.toHaveBeenCalled();
+    }),
+);
+
+effectIt.effect.each([
+  {
+    name: "Claude account usage-limit refusal",
+    driver: ProviderDriverKind.make("claudeAgent"),
+    resetAt: "2099-01-01T00:00:00.000Z",
+    code: "api_error_429",
+    modelScope: undefined,
+  },
+  {
+    name: "Antigravity third-party pool usage-limit refusal",
+    driver: ProviderDriverKind.make("antigravity"),
+    resetAt: null,
+    code: "RESOURCE_EXHAUSTED",
+    modelScope: "third-party",
+  },
+])(
+  "persists a silent usage_limit refusal before retrying an Auto run after a pre-prompt $name (AB#10745)",
+  ({ driver, resetAt, code, modelScope }) =>
+    Effect.gen(function* () {
+      const retryAuto = vi.fn(() =>
+        Effect.fail(new QuotaRouteUnavailable({ message: "No alternative" })),
+      );
+      const harness = makeLocalCommandHarness({
+        text: "Run scheduled check",
+        retryAuto,
+        ensureThreadFailure: new ProviderAdapter.ProviderAdapterTurnStartError({
+          driver,
+          threadId: ThreadId.make("thread-native-account-command"),
+          providerThreadId: ProviderThreadId.make("new-provider-thread"),
+          runId: RunId.make("run-native-account-command"),
+          beforePrompt: true,
+          cause: {
+            class: "usage_limit",
+            message: "Usage limit reached",
+            code,
+            retryable: true,
+            resetAt,
+            ...(modelScope === undefined ? {} : { modelScope }),
+          },
+        }),
+      });
+      const projection = harness.projection();
+      const run = projection.runs.at(-1)!;
+      const decision = {
+        version: 1 as const,
+        driver,
+        selection: run.modelSelection,
+        entitlement: null,
+        workClass: "scheduled" as const,
+        decidedAt: "2026-11-01T00:00:00Z",
+        reason: "only_available" as const,
+        alternative: null,
+        observedAt: null,
+        resetsAt: null,
+        inventory: "unknown" as const,
+      };
+      harness.setProjection({
+        ...projection,
+        runs: projection.runs.map((current) =>
+          current.id === run.id ? { ...current, autoRoute: decision } : current,
+        ),
+      });
+      yield* harness.start;
+      expect(retryAuto).toHaveBeenCalledTimes(1);
+      expect(harness.recordedSilentRefusals).toMatchObject([
+        {
+          providerInstanceId: run.providerInstanceId,
+          resetAt,
+          code,
+          modelScope: modelScope ?? null,
+        },
+      ]);
     }),
 );
 

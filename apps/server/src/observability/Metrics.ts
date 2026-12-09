@@ -92,6 +92,14 @@ export const runsTotal = Metric.counter("t3_runs_total", {
   incremental: true,
 });
 
+export const scheduledConsecutiveLimitedStarts = Metric.gauge(
+  "t3_scheduled_consecutive_limited_starts",
+  {
+    description:
+      "Consecutive scheduled runs that failed with a usage limit on an account without an intervening completion.",
+  },
+);
+
 export const runDuration = Metric.timer("t3_run_duration", {
   description: "Wall time of a run, from when it started to its terminal status.",
 });

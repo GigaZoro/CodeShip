@@ -2893,6 +2893,11 @@ export const layer: Layer.Layer<
                     cause.providerThreadId === providerThread.id),
               ) || isConfirmedPreSendOptionOrModelRejection(error);
             if (!localRefusal) return "unproven" as const;
+            const usageLimit = usageLimitFailureFromError(error);
+            if (usageLimit !== undefined) {
+              yield* refreshFailedAccountInBackground(activeRun.providerInstanceId);
+              yield* recordSilentUsageLimitRefusal(activeRun.providerInstanceId, usageLimit);
+            }
             return (yield* retryAutoStart({
               run,
               attempt,

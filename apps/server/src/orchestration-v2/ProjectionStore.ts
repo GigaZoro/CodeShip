@@ -1438,6 +1438,18 @@ const readOnlyGuestShareField = (
   lastRunReadOnly: boolean,
 ) => (isReadOnlyGuestShare(share) || lastRunReadOnly ? { readOnlyGuestShare: true as const } : {});
 
+/** Keeps only a reset strictly after the refusal time; stale or unparseable resets fall back to a bounded hold. */
+function normalizeUsageLimitResetAt(
+  resetAt: string | null | undefined,
+  refusedAt: DateTime.Utc,
+): string | null {
+  if (resetAt == null) return null;
+  const parsedResetMs = Date.parse(resetAt);
+  return Number.isFinite(parsedResetMs) && parsedResetMs > DateTime.toEpochMillis(refusedAt)
+    ? resetAt
+    : null;
+}
+
 function upsertById<T extends { readonly id: string }>(items: ReadonlyArray<T>, next: T): Array<T> {
   const index = items.findIndex((item) => item.id === next.id);
   if (index === -1) {
@@ -4049,8 +4061,19 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               break;
             }
             case "turn-item.updated": {
-              const payloadJson = yield* encodeTurnItemPayload(event.payload);
-              const updatedAt = yield* encodePayloadTimestamp(event.payload.updatedAt);
+              const itemPayload =
+                event.payload.type === "error" &&
+                event.payload.status === "failed" &&
+                event.payload.failure.class === "usage_limit" &&
+                event.payload.failure.resetAt != null &&
+                normalizeUsageLimitResetAt(
+                  event.payload.failure.resetAt,
+                  event.payload.updatedAt,
+                ) === null
+                  ? { ...event.payload, failure: { ...event.payload.failure, resetAt: null } }
+                  : event.payload;
+              const payloadJson = yield* encodeTurnItemPayload(itemPayload);
+              const updatedAt = yield* encodePayloadTimestamp(itemPayload.updatedAt);
               yield* sql`
               INSERT INTO orchestration_v2_projection_turn_items (
                 turn_item_id,
@@ -6534,7 +6557,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       }) {
         if (!(yield* hasUsageLimitRefusalsTable())) return;
         const refusedAtIso = DateTime.formatIso(input.refusedAt);
-        const resetAt = input.resetAt ?? null;
+        const resetAt = normalizeUsageLimitResetAt(input.resetAt, input.refusedAt);
         const code = input.code ?? null;
         const modelScope = input.modelScope ?? null;
         yield* sql`
@@ -6641,7 +6664,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               ON attempt.thread_id = refusal.thread_id
               AND attempt.run_id = refusal.run_id
               AND attempt.root_node_id = refusal.node_id
-            WHERE json_extract(refusal.payload_json, '$.failure.resetAt') IS NULL
+            WHERE julianday(json_extract(refusal.payload_json, '$.failure.resetAt')) IS NULL
               OR julianday(json_extract(refusal.payload_json, '$.failure.resetAt')) > julianday(${nowIso})
             ${silentRefusalsUnion}
           ),

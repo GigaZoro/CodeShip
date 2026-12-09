@@ -99,6 +99,7 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import { splitsSurrogatePair } from "@t3tools/shared/assistantCitations";
+import { pinnedModelSelection } from "@t3tools/shared/model";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as Exit from "effect/Exit";
@@ -4060,9 +4061,23 @@ export const layer = Layer.effect(
     ) {
       if (Option.isNone(accountRouting)) return null;
       const delegates = task.delegateProviders ?? [];
-      if (task.threadId !== null && delegates.length === 0) return null;
       const selection =
         task.threadId === null ? launchModelSelection(yield* readSettings, task) : null;
+      const boundAutoThread =
+        task.threadId !== null && quotaRouting !== undefined
+          ? yield* threadManagement.getThreadShell(ThreadId.make(task.threadId)).pipe(
+              Effect.orElseSucceed(() => null),
+              Effect.map((shell) =>
+                shell !== null &&
+                shell.modelSelection !== undefined &&
+                (shell.modelSelection.quotaAwareAuto === true ||
+                  shell.autoRouteOwnerRunId !== undefined)
+                  ? shell
+                  : null,
+              ),
+            )
+          : null;
+      if (task.threadId !== null && boundAutoThread === null && delegates.length === 0) return null;
       const block = yield* accountRouting.value.scheduledRunBlock({
         selection,
         projectId: task.projectId,
@@ -4072,18 +4087,52 @@ export const layer = Layer.effect(
           : { fallbackModelSelections: task.fallbackModelSelections }),
         ...(task.routingConstraints == null ? {} : { routingConstraints: task.routingConstraints }),
       });
-      if (!selection?.quotaAwareAuto || !quotaRouting) return block;
+      if (!quotaRouting) return block;
+      let checkAutoAvailability = selection?.quotaAwareAuto === true;
+      let autoRequiredOptions = selection?.options;
+      if (!checkAutoAvailability && boundAutoThread !== null) {
+        const started =
+          boundAutoThread.activeProviderThreadId !== null || boundAutoThread.latestRunId !== null;
+        if (!started) {
+          checkAutoAvailability = boundAutoThread.modelSelection.quotaAwareAuto === true;
+          autoRequiredOptions = boundAutoThread.modelSelection.options;
+        } else {
+          const owner = pinnedModelSelection(
+            boundAutoThread.modelSelection.quotaAwareAuto
+              ? (boundAutoThread.latestRunModelSelection ?? boundAutoThread.modelSelection)
+              : boundAutoThread.modelSelection,
+          );
+          const routed =
+            accountRouting.value.routeStartedAuto !== undefined
+              ? yield* accountRouting.value.routeStartedAuto({
+                  selection: owner,
+                  projectId: boundAutoThread.projectId,
+                  scheduled: true,
+                  background: true,
+                  requesterThreadId: boundAutoThread.id,
+                })
+              : ({ kind: "stay", selection: owner } as const);
+          if (routed.kind === "reroute") {
+            checkAutoAvailability = true;
+            autoRequiredOptions = undefined;
+          }
+        }
+      }
+      if (!checkAutoAvailability) return block;
       const recovery = yield* quotaRouting.availability({
-        projectId: task.projectId,
+        projectId: boundAutoThread?.projectId ?? task.projectId,
+        ...(boundAutoThread === null ? {} : { requesterThreadId: boundAutoThread.id }),
         workClass: "scheduled",
         ...(task.routingConstraints == null ? {} : { routingConstraints: task.routingConstraints }),
-        ...(task.workspaceStrategy.type === "existing_worktree"
-          ? { cwd: task.workspaceStrategy.worktreePath }
-          : {}),
-        requiredOptions: selection.options,
+        ...(boundAutoThread?.worktreePath != null
+          ? { cwd: boundAutoThread.worktreePath }
+          : task.workspaceStrategy.type === "existing_worktree"
+            ? { cwd: task.workspaceStrategy.worktreePath }
+            : {}),
+        ...(autoRequiredOptions === undefined ? {} : { requiredOptions: autoRequiredOptions }),
         accepts: (provider) =>
           !provider.supportedRuntimeModes?.length ||
-          provider.supportedRuntimeModes.includes(task.runtimeMode),
+          provider.supportedRuntimeModes.includes(boundAutoThread?.runtimeMode ?? task.runtimeMode),
         cachedOnly: options.cachedOnly,
       });
       if (
@@ -4096,7 +4145,17 @@ export const layer = Layer.effect(
         return {
           driver: recovery.driver,
           until: DateTime.formatIso(DateTime.makeUnsafe(recovery.atMs)),
-          accounts: [recovery.selection.instanceId],
+          accounts: recovery.accounts ?? [recovery.selection.instanceId],
+          ...(unresolvedFallbacks.length > 0 ? { unresolvedFallbacks } : {}),
+        };
+      }
+      if (recovery.kind === "usage_limited" && (!block || block.until !== null)) {
+        const unresolvedFallbacks =
+          block?.unresolvedFallbacks ?? (yield* unresolvedFallbacksFor(task));
+        return {
+          driver: recovery.driver,
+          until: null,
+          accounts: recovery.accounts,
           ...(unresolvedFallbacks.length > 0 ? { unresolvedFallbacks } : {}),
         };
       }

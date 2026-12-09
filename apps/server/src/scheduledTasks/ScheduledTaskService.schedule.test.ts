@@ -34,9 +34,11 @@ import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as AccountRouting from "../orchestration-v2/AccountRouting.ts";
+import * as AutoQuotaRoutingModule from "../orchestration-v2/AutoQuotaRouting.ts";
 import { AutoQuotaRouting } from "../orchestration-v2/AutoQuotaRouting.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectService from "../project/ProjectService.ts";
+import { ProviderInstanceRegistry } from "../provider/ProviderInstanceRegistry.ts";
 import * as ProviderMcp from "../provider/ProviderMcp.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
@@ -3223,5 +3225,414 @@ it.effect(
         expect(plainLaunch?.modelSelection).toEqual(autoSelection);
         expect(plainLaunch?.initialMessage?.routingConstraints).toBeUndefined();
       }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect(
+  "scheduled Auto skips usage-limited Claude and Antigravity model-pool accounts across consecutive occurrences, including unknown resets and bound Auto threads (AB#10745)",
+  () =>
+    Effect.gen(function* () {
+      const start = "2026-11-10T12:00:00.000Z";
+      yield* TestClock.setTime(Date.parse(start));
+      const projectId = ProjectId.make("project-run-history");
+      const claudeDriver = ProviderDriverKind.make("claudeAgent");
+      const agDriver = ProviderDriverKind.make("antigravity");
+      const claudeA = ProviderInstanceId.make("claudeAgent_akucheri");
+      const claudeB = ProviderInstanceId.make("claudeAgent_school_acc");
+      const agA = ProviderInstanceId.make("antigravity_akucheri");
+      const agB = ProviderInstanceId.make("antigravity_asd");
+
+      const effortDescriptors = [
+        {
+          id: "effort",
+          label: "Effort",
+          type: "select" as const,
+          options: [
+            { id: "high", label: "High" },
+            { id: "xhigh", label: "Extra high" },
+          ],
+        },
+      ];
+      const thoughtDescriptors = [
+        {
+          id: "thought_level",
+          label: "Thinking Level",
+          type: "select" as const,
+          options: [
+            { id: "high", label: "High" },
+            { id: "xhigh", label: "Extra high" },
+          ],
+        },
+      ];
+      const makeClaude = (
+        instanceId: ProviderInstanceId,
+        usageLimits?: ServerProvider["usageLimits"],
+      ): ServerProvider => ({
+        instanceId,
+        driver: claudeDriver,
+        enabled: true,
+        installed: true,
+        version: null,
+        status: "ready",
+        auth: { status: "authenticated", funding: "included" },
+        checkedAt: start,
+        ...(usageLimits === undefined ? {} : { usageLimits }),
+        models: [
+          {
+            slug: "claude-opus-5-5",
+            name: "Claude Opus 5.5",
+            aliases: [],
+            isCustom: false,
+            funding: "included",
+            capabilities: { optionDescriptors: effortDescriptors },
+          },
+        ],
+        slashCommands: [],
+        skills: [],
+      });
+      const makeAntigravity = (
+        instanceId: ProviderInstanceId,
+        usageLimits?: ServerProvider["usageLimits"],
+      ): ServerProvider => ({
+        instanceId,
+        driver: agDriver,
+        enabled: true,
+        installed: true,
+        version: null,
+        status: "ready",
+        auth: { status: "authenticated", funding: "included" },
+        checkedAt: start,
+        ...(usageLimits === undefined ? {} : { usageLimits }),
+        models: [
+          {
+            slug: "gemini-4-neon",
+            name: "Gemini 4 Neon",
+            aliases: [],
+            isCustom: false,
+            funding: "included",
+            capabilities: { optionDescriptors: thoughtDescriptors },
+          },
+          {
+            slug: "claude-opus-5-5",
+            name: "Claude Opus 5.5",
+            aliases: [],
+            isCustom: false,
+            funding: "included",
+            capabilities: { optionDescriptors: thoughtDescriptors },
+          },
+        ],
+        slashCommands: [],
+        skills: [],
+      });
+
+      const providersRef = yield* Ref.make<ReadonlyArray<ServerProvider>>([
+        makeClaude(claudeA),
+        makeClaude(claudeB),
+      ]);
+      const boundThreadId = ThreadId.make("thread:bound-auto-ab10745");
+      const boundSends = yield* Ref.make<number>(0);
+      const pickedRoutes = yield* Ref.make<ReadonlyArray<ModelSelection>>([]);
+
+      const settingsLayer = ServerSettings.layerTest({
+        failoverLimitedThreads: true,
+        providerInstanceFailoverOrder: [claudeA, claudeB, agA, agB],
+        providerInstances: {
+          [claudeA]: { driver: claudeDriver, enabled: true },
+          [claudeB]: { driver: claudeDriver, enabled: true },
+          [agA]: { driver: agDriver, enabled: true },
+          [agB]: { driver: agDriver, enabled: true },
+        },
+      }).pipe(Layer.orDie);
+
+      const registryLayer = Layer.mock(ProviderRegistry.ProviderRegistry)({
+        getProviders: Ref.get(providersRef),
+        refreshUsageIfStale: () => Ref.get(providersRef),
+        autoWorkspaceModels: () => Effect.undefined,
+        fundingForWorkspace: () => Effect.succeed("included"),
+        observedWorkspaceFunding: () => Effect.succeed("included"),
+      });
+      const instancesLayer = Layer.mock(ProviderInstanceRegistry)({
+        listInstances: Ref.get(providersRef).pipe(
+          Effect.map(
+            (list) =>
+              list.map((p) => ({
+                instanceId: p.instanceId,
+                driver: p.driver,
+                enabled: p.enabled,
+              })) as never,
+          ),
+        ),
+      });
+      const projectsLayer = Layer.mock(ProjectService.ProjectService)({
+        getById: (id) =>
+          Effect.succeedSome({
+            id,
+            workspaceRoot: "/tmp/ab10745-workspace",
+          } as Project),
+      });
+      const mcpLayer = Layer.mock(ProviderMcp.ProviderMcp)({
+        listLoaded: () => Effect.succeedNone,
+        discover: () => Effect.succeedNone,
+      });
+
+      const projectionLayer = ProjectionStore.layer;
+      const accountRoutingLayer = AccountRouting.layer.pipe(
+        Layer.provide(Layer.mergeAll(settingsLayer, registryLayer, projectionLayer, mcpLayer)),
+      );
+      const autoQuotaLayer = AutoQuotaRoutingModule.layer.pipe(
+        Layer.provide(Layer.mergeAll(accountRoutingLayer, projectsLayer, instancesLayer)),
+      );
+      const threadsLayer = Layer.mock(ThreadManagementService.ThreadManagementService)({
+        getThreadShell: (id) =>
+          Effect.succeed(
+            id === boundThreadId
+              ? ({
+                  id: boundThreadId,
+                  projectId,
+                  providerInstanceId: claudeA,
+                  modelSelection: {
+                    instanceId: claudeA,
+                    model: "claude-opus-5-5",
+                    quotaAwareAuto: true,
+                  },
+                  latestRunModelSelection: {
+                    instanceId: claudeA,
+                    model: "claude-opus-5-5",
+                  },
+                  activeProviderThreadId: "provider-thread:bound-auto" as never,
+                  latestRunId: RunId.make("run:bound-auto:1"),
+                  runtimeMode: "full-access",
+                  worktreePath: null,
+                  deletedAt: null,
+                  archivedAt: null,
+                } as never)
+              : null,
+          ),
+        getThreadRecords: () =>
+          Effect.succeed({
+            thread: { deletedAt: null },
+            runs: [],
+            subagents: [],
+            providerThreads: [],
+          } as never),
+        sendToThread: () =>
+          Ref.update(boundSends, (n) => n + 1).pipe(
+            Effect.as({ commandId: "cmd", threadId: boundThreadId } as never),
+          ),
+      });
+
+      const launchLayer = Layer.effect(
+        ThreadLaunchService.ThreadLaunchService,
+        Effect.gen(function* () {
+          const autoQuota = yield* AutoQuotaRouting;
+          return ThreadLaunchService.ThreadLaunchService.of({
+            launch: (input: ThreadLaunchService.ThreadLaunchInput) =>
+              Effect.gen(function* () {
+                const route = yield* autoQuota.select({
+                  requestId: input.commandId,
+                  projectId: input.projectId,
+                  workClass: "scheduled",
+                  runtimeMode: input.runtimeMode,
+                  ...(input.initialMessage?.routingConstraints === undefined
+                    ? {}
+                    : { routingConstraints: input.initialMessage.routingConstraints }),
+                  accepts: (provider) =>
+                    !provider.supportedRuntimeModes?.length ||
+                    provider.supportedRuntimeModes.includes(input.runtimeMode),
+                });
+                yield* Ref.update(pickedRoutes, (seen) => [...seen, route.selection]);
+                return {
+                  threadId: ThreadId.make(`thread-${input.commandId}`),
+                  resumed: false,
+                } as never;
+              }),
+          } as never);
+        }),
+      ).pipe(Layer.provide(autoQuotaLayer));
+
+      const fullLayer = Layer.mergeAll(
+        projectionLayer,
+        ScheduledTaskService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              NodeCrypto.layer,
+              Scheduler.layer,
+              settingsLayer,
+              MemoryAdmission.layerTest(),
+              ManagedPolicy.layerTest(),
+              launchLayer,
+              Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+                namedProjectsRoot: "/projects",
+                isScratchProject: () => Effect.succeed(false),
+              }),
+              threadsLayer,
+              layerSharedTaskDependencies(),
+              Layer.mock(SecretRequests.SecretRequests)({}),
+              accountRoutingLayer,
+              autoQuotaLayer,
+              RepoConcurrencyAdmission.layerTest(),
+            ),
+          ),
+        ),
+      );
+
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+
+        // 1. Claude account cooldown across two consecutive scheduled Auto occurrences:
+        // claudeA rejects with a zero-token usage_limit (stale resetAt <= refusedAt -> bounded hold).
+        const refusedAt = yield* DateTime.now;
+        yield* store.recordUsageLimitRefusal({
+          providerInstanceId: claudeA,
+          refusedAt,
+          resetAt: DateTime.formatIso(DateTime.subtract(refusedAt, { minutes: 1 })),
+          code: "api_error_429",
+        });
+
+        const { task: claudeTask } = yield* service.upsert(
+          yield* historyTask("Claude Auto", {
+            schedule: { type: "interval", everyMs: 10 * 60_000 },
+            modelSelection: {
+              instanceId: claudeA,
+              model: "claude-opus-5-5",
+              quotaAwareAuto: true,
+            },
+          }),
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+
+        const waitRuns = (taskId: ScheduledTask["id"], count: number) =>
+          service.subscribeList().pipe(
+            Stream.filterEffect(() =>
+              service.listRuns({ id: taskId }).pipe(Effect.map((r) => r.runs.length >= count)),
+            ),
+            Stream.runHead,
+            Effect.forkChild,
+          );
+
+        // Two consecutive scheduled occurrences (10 min apart) both pick claudeB, never claudeA.
+        const twoClaudeStarts = yield* waitRuns(claudeTask.id, 2);
+        yield* TestClock.adjust("21 minutes");
+        yield* Fiber.join(twoClaudeStarts);
+        expect((yield* service.listRuns({ id: claudeTask.id })).runs).toMatchObject([
+          { outcome: "succeeded", error: null },
+          { outcome: "succeeded", error: null },
+        ]);
+        expect((yield* Ref.get(pickedRoutes)).map((s) => s.instanceId)).toEqual([claudeB, claudeB]);
+
+        // Now claudeB is also usage-limited with an unknown reset (usageAllowed: false, missing meters).
+        // The next two scheduled occurrences must BOTH skip with skipReason: "usage_limited" (never fail).
+        yield* Ref.set(providersRef, [
+          makeClaude(claudeA),
+          makeClaude(claudeB, {
+            checkedAt: DateTime.formatIso(yield* DateTime.now),
+            usageAllowed: false,
+            windows: [],
+          }),
+        ]);
+        const twoClaudeSkips = yield* waitRuns(claudeTask.id, 4);
+        yield* TestClock.adjust("20 minutes");
+        yield* Fiber.join(twoClaudeSkips);
+        const claudeRuns = (yield* service.listRuns({ id: claudeTask.id })).runs;
+        expect(claudeRuns.slice(0, 2)).toMatchObject([
+          {
+            outcome: "skipped",
+            skipReason: "usage_limited",
+            usageLimit: { until: "2026-11-10T17:00:00.000Z" },
+          },
+          {
+            outcome: "skipped",
+            skipReason: "usage_limited",
+            usageLimit: { until: "2026-11-10T17:00:00.000Z" },
+          },
+        ]);
+        expect((yield* Ref.get(pickedRoutes)).length).toBe(2);
+
+        // 2. Bound Auto thread (`continue` mode) when all Auto accounts are limited:
+        // skips both occurrences with skipReason: "usage_limited" instead of dispatching onto claudeA.
+        const { task: boundTask } = yield* service.upsert(
+          yield* historyTask("Bound Auto", {
+            schedule: { type: "interval", everyMs: 10 * 60_000 },
+            threadId: boundThreadId,
+            threadMode: "continue",
+            modelSelection: {
+              instanceId: claudeA,
+              model: "claude-opus-5-5",
+              quotaAwareAuto: true,
+            },
+          }),
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        const twoBoundSkips = yield* waitRuns(boundTask.id, 2);
+        yield* TestClock.adjust("21 minutes");
+        yield* Fiber.join(twoBoundSkips);
+        expect(yield* Ref.get(boundSends)).toBe(0);
+        expect((yield* service.listRuns({ id: boundTask.id })).runs).toMatchObject([
+          { outcome: "skipped", skipReason: "usage_limited" },
+          { outcome: "skipped", skipReason: "usage_limited" },
+        ]);
+
+        // Disable prior tasks before testing Antigravity model-pool cooldowns.
+        yield* service.setEnabled(
+          { id: claudeTask.id, enabled: false },
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        yield* service.setEnabled(
+          { id: boundTask.id, enabled: false },
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+
+        // 3. Antigravity model-pool cooldown across two consecutive scheduled Auto occurrences:
+        // agA's third-party (Claude) pool rejects with stale/null reset while agB's third-party pool has room.
+        const agRefusedAt = yield* DateTime.now;
+        yield* Ref.set(providersRef, [makeAntigravity(agA), makeAntigravity(agB)]);
+        yield* store.recordUsageLimitRefusal({
+          providerInstanceId: agA,
+          refusedAt: agRefusedAt,
+          resetAt: null,
+          code: "RESOURCE_EXHAUSTED",
+          modelScope: "third-party",
+        });
+
+        const { task: agTask } = yield* service.upsert(
+          yield* historyTask("Antigravity Claude Pool Auto", {
+            schedule: { type: "interval", everyMs: 10 * 60_000 },
+            modelSelection: {
+              instanceId: agA,
+              model: "claude-opus-5-5",
+              quotaAwareAuto: true,
+            },
+            routingConstraints: { excludeVendorFamily: "google" },
+          }),
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+
+        // Next two occurrences both pick agB's Claude pool, never agA's exhausted third-party pool.
+        const twoAgStarts = yield* waitRuns(agTask.id, 2);
+        yield* TestClock.adjust("21 minutes");
+        yield* Fiber.join(twoAgStarts);
+        const agPicks = (yield* Ref.get(pickedRoutes)).slice(2);
+        expect(agPicks.map((s) => `${s.instanceId}:${s.model}`)).toEqual([
+          `${agB}:claude-opus-5-5`,
+          `${agB}:claude-opus-5-5`,
+        ]);
+
+        // When BOTH Antigravity accounts exhaust third-party AND gemini-default (unknown reset),
+        // the next two occurrences skip cleanly with skipReason: "usage_limited".
+        const agNowIso = DateTime.formatIso(yield* DateTime.now);
+        yield* Ref.set(providersRef, [
+          makeAntigravity(agA, { checkedAt: agNowIso, usageAllowed: false, windows: [] }),
+          makeAntigravity(agB, { checkedAt: agNowIso, usageAllowed: false, windows: [] }),
+        ]);
+        const twoAgSkips = yield* waitRuns(agTask.id, 4);
+        yield* TestClock.adjust("20 minutes");
+        yield* Fiber.join(twoAgSkips);
+        const agRuns = (yield* service.listRuns({ id: agTask.id })).runs;
+        expect(agRuns.slice(0, 2)).toMatchObject([
+          { outcome: "skipped", skipReason: "usage_limited", usageLimit: { until: null } },
+          { outcome: "skipped", skipReason: "usage_limited", usageLimit: { until: null } },
+        ]);
+      }).pipe(Effect.provide(fullLayer));
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );

@@ -113,6 +113,11 @@ export interface QuotaDestinationRequest {
 type QuotaAvailability =
   | { readonly kind: "unknown" }
   | {
+      readonly kind: "usage_limited";
+      readonly driver: ServerProvider["driver"];
+      readonly accounts: ReadonlyArray<ServerProvider["instanceId"]>;
+    }
+  | {
       readonly kind: "ready";
       readonly selection: ModelSelection;
       readonly driver: ServerProvider["driver"];
@@ -125,6 +130,7 @@ type QuotaAvailability =
       readonly atMs: number;
       readonly selection: ModelSelection;
       readonly driver: ServerProvider["driver"];
+      readonly accounts?: ReadonlyArray<ServerProvider["instanceId"]>;
     };
 
 export class AutoQuotaRouting extends Context.Service<
@@ -219,15 +225,34 @@ export const layer = Layer.effect(
             onCredits: chosen.decision.onCredits === true,
           };
         const recovery = chosen.recovery;
-        if (recovery.kind !== "measured" && recovery.kind !== "estimated")
-          return { kind: "unknown" as const };
+        if (recovery.kind !== "measured" && recovery.kind !== "estimated") {
+          return chosen.limited !== undefined
+            ? {
+                kind: "usage_limited" as const,
+                driver: chosen.limited.driver,
+                accounts: chosen.limited.accounts,
+              }
+            : { kind: "unknown" as const };
+        }
         const selection = recovery.selection;
         const driver = context.providers.find(
           (provider) => provider.instanceId === selection?.instanceId,
         )?.driver;
         return selection && driver
-          ? { kind: recovery.kind, atMs: recovery.atMs, selection, driver }
-          : { kind: "unknown" as const };
+          ? {
+              kind: recovery.kind,
+              atMs: recovery.atMs,
+              selection,
+              driver,
+              ...(chosen.limited === undefined ? {} : { accounts: chosen.limited.accounts }),
+            }
+          : chosen.limited !== undefined
+            ? {
+                kind: "usage_limited" as const,
+                driver: chosen.limited.driver,
+                accounts: chosen.limited.accounts,
+              }
+            : { kind: "unknown" as const };
       }),
       select: Effect.fn("AutoQuotaRouting.select")(function* (input) {
         const chosen = yield* decide(input);
@@ -247,7 +272,9 @@ export const layer = Layer.effect(
         const message =
           recovery.kind === "measured" || recovery.kind === "estimated"
             ? `Auto has no eligible route now. The earliest ${recovery.kind} recovery is ${DateTime.formatIso(DateTime.makeUnsafe(recovery.atMs))}.`
-            : "Auto has no eligible provider with verified funding for this workspace. The next available time is unknown.";
+            : chosen.limited !== undefined
+              ? "Auto has no eligible route now. Every eligible provider is currently usage-limited and the next available time is unknown."
+              : "Auto has no eligible provider with verified funding for this workspace. The next available time is unknown.";
         return yield* new QuotaRouteUnavailable({ message });
       }),
     };

@@ -884,7 +884,9 @@ export const requireAccountWithRoom = Effect.fn("OrchestratorMcpService.requireA
         "auto_mode_unavailable",
         route.kind === "unknown"
           ? "Auto has no eligible provider for this launch, and the next available time is unknown. The thread was not created."
-          : `Auto has no eligible route now; the earliest ${route.kind} recovery is ${DateTime.formatIso(DateTime.makeUnsafe(route.atMs))}. The thread was not created.`,
+          : route.kind === "usage_limited"
+            ? "Auto has no eligible route now; every eligible provider is currently usage-limited and the next available time is unknown. The thread was not created."
+            : `Auto has no eligible route now; the earliest ${route.kind} recovery is ${DateTime.formatIso(DateTime.makeUnsafe(route.atMs))}. The thread was not created.`,
       );
     }
     if (Option.isNone(routing)) return;

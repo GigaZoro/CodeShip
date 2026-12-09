@@ -12063,6 +12063,34 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       ]);
       yield* answer(laterCoveredRun, 41);
       assert.isUndefined(yield* scoped());
+
+      // A visible failed usage_limit turn item with a stale resetAt <= updatedAt still holds via
+      // the 5-hour bounded hold index instead of being dropped by SQL (AB#10745).
+      const staleRun = yield* addRun("stale-visible-reset", "failed", 42);
+      const staleRefusedAt = yield* refuse(
+        staleRun,
+        43,
+        DateTime.formatIso(DateTime.add(now, { minutes: 38 })),
+      );
+      const staleTrace = traceSqlStatements();
+      assert.deepEqual(
+        (yield* store
+          .getUsageLimitedProviderInstances(DateTime.add(now, { minutes: 50 }), coversScope)
+          .pipe(Effect.withTracer(staleTrace.tracer))).get(scopedInstanceId),
+        [{ resetAt: null, refusedAt: staleRefusedAt, modelScope: "opus" }],
+      );
+      const staleRefusalRead = staleTrace.statements.find((statement) =>
+        statement.includes("WITH refusals AS"),
+      );
+      assert.isDefined(staleRefusalRead);
+      assert.deepEqual(
+        (yield* sql.unsafe<{ readonly detail: string }>(`EXPLAIN QUERY PLAN ${staleRefusalRead}`))
+          .map((row) => row.detail)
+          .filter((detail) => /^(?:SCAN|SEARCH) failure\b/.test(detail)),
+        [
+          "SEARCH failure USING INDEX orchestration_v2_projection_turn_items_usage_limit_hold_end_idx (<expr>>?)",
+        ],
+      );
       for (const run of [
         earlierRun,
         coveredRun,
@@ -12070,6 +12098,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         ...otherRuns,
         answeredOtherRun,
         laterCoveredRun,
+        staleRun,
       ]) {
         yield* sql`DELETE FROM orchestration_v2_projection_runs WHERE run_id = ${run.runId}`;
         yield* sql`DELETE FROM orchestration_v2_projection_run_attempts WHERE run_id = ${run.runId}`;
@@ -15324,6 +15353,38 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
             coversScope,
           )).has(primary),
         );
+
+        // A stale/past or unparseable resetAt falls back to a bounded hold (resetAt: null)
+        // instead of being silently dropped on the next lookup (AB#10745).
+        const staleAccount = ProviderInstanceId.make("claude_silent_stale_reset");
+        const invalidAccount = ProviderInstanceId.make("antigravity_silent_invalid_reset");
+        yield* store.recordUsageLimitRefusal({
+          providerInstanceId: staleAccount,
+          refusedAt,
+          resetAt: DateTime.formatIso(DateTime.subtract(refusedAt, { minutes: 5 })),
+          code: "api_error_429",
+        });
+        yield* store.recordUsageLimitRefusal({
+          providerInstanceId: invalidAccount,
+          refusedAt,
+          resetAt: "soon",
+          code: "RESOURCE_EXHAUSTED",
+          modelScope: "third-party",
+        });
+        const bounded = yield* store.getUsageLimitedProviderInstances(
+          DateTime.add(refusedAt, { minutes: 10 }),
+          coversScope,
+        );
+        assert.deepEqual(bounded.get(staleAccount), [
+          { resetAt: null, refusedAt: DateTime.formatIso(refusedAt) },
+        ]);
+        assert.deepEqual(bounded.get(invalidAccount), [
+          {
+            resetAt: null,
+            refusedAt: DateTime.formatIso(refusedAt),
+            modelScope: "third-party",
+          },
+        ]);
       }),
   );
 

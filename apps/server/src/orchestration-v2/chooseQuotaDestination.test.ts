@@ -1086,3 +1086,60 @@ it.effect(
       expect(modellessConflict.kind).not.toBe("selected");
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );
+
+it.effect(
+  "marks unavailable routes as limited only when every eligible route is usage-limited (AB#10745)",
+  () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(now);
+      yield* runMigrations();
+      const base = provider("a");
+      const unverifiedFunding: ServerProvider = {
+        ...base,
+        auth: { ...base.auth, funding: "unknown" },
+        usageLimits: {
+          ...base.usageLimits!,
+          usageAllowed: true,
+          windows: [{ ...base.usageLimits!.windows[0]!, usedPercent: 10 }],
+        },
+      };
+      const limitedUnknownReset: ServerProvider = {
+        ...base,
+        usageLimits: {
+          ...base.usageLimits!,
+          usageAllowed: false,
+          windows: [],
+        },
+      };
+      const ctx = (p: ServerProvider) => ({
+        projectId,
+        nowMs: now,
+        settings: {
+          ...DEFAULT_SERVER_SETTINGS,
+          providerInstances: { [p.instanceId]: { driver: p.driver, enabled: true } },
+        },
+        providers: [p],
+        executableInstanceIds: new Set([p.instanceId]),
+        recordedLimits: new Map(),
+        mcpSignInsNeeded: new Map(),
+        selections: [{ instanceId: p.instanceId, model: p.models[0]!.slug }],
+      });
+
+      const limitedChoice = yield* chooseQuotaDestination(ctx(limitedUnknownReset), "scheduled");
+      expect(limitedChoice.kind).toBe("unavailable");
+      if (limitedChoice.kind === "unavailable") {
+        expect(limitedChoice.recovery.kind).toBe("unknown");
+        expect(limitedChoice.limited).toEqual({
+          driver: "a",
+          accounts: [limitedUnknownReset.instanceId],
+        });
+      }
+
+      const unverifiedChoice = yield* chooseQuotaDestination(ctx(unverifiedFunding), "scheduled");
+      expect(unverifiedChoice.kind).toBe("unavailable");
+      if (unverifiedChoice.kind === "unavailable") {
+        expect(unverifiedChoice.recovery.kind).toBe("unknown");
+        expect(unverifiedChoice.limited).toBeUndefined();
+      }
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);

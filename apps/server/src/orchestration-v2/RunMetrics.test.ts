@@ -121,6 +121,106 @@ describe("makeRunOutcomeRecorder", () => {
       assert.deepStrictEqual(yield* runSnapshots("p2"), []);
     }),
   );
+
+  it.effect(
+    "tracks consecutive scheduled usage-limited starts per account and resets on a completed scheduled run (AB#10745)",
+    () =>
+      Effect.gen(function* () {
+        const recorder = makeRunOutcomeRecorder(() => Effect.succeed(false));
+        const record = commitWith(recorder);
+        const provider = "p-sched-limit";
+        const scheduledUsageLimit = (
+          sequence: number,
+          runId: string,
+        ): OrchestrationV2StoredEvent[] => [
+          {
+            sequence,
+            commandId: null,
+            event: {
+              type: "turn-item.updated",
+              id: EventId.make(`event:${provider}:err:${sequence}`),
+              threadId,
+              runId: RunId.make(runId),
+              occurredAt: at("2026-10-19T12:00:03.000Z"),
+              payload: {
+                id: `item:${runId}` as never,
+                threadId,
+                runId: RunId.make(runId),
+                nodeId: `node:${runId}` as never,
+                providerThreadId: null,
+                providerTurnId: null,
+                parentItemId: null,
+                ordinal: 1,
+                type: "error",
+                status: "failed",
+                title: "Usage limit reached",
+                failure: {
+                  class: "usage_limit",
+                  message: "Rate limit reached",
+                  code: "api_error_429",
+                  retryable: true,
+                  resetAt: "2026-10-25T00:00:00.000Z",
+                },
+                startedAt: at("2026-10-19T12:00:03.000Z"),
+                completedAt: at("2026-10-19T12:00:03.000Z"),
+                updatedAt: at("2026-10-19T12:00:03.000Z"),
+              } as never,
+            },
+          },
+          runUpdated(sequence + 1, provider, {
+            id: RunId.make(runId),
+            userMessageId: MessageId.make(`scheduled-task-message:task-1:${runId}`),
+            status: "failed",
+            startedAt: at("2026-10-19T12:00:00.000Z"),
+            completedAt: at("2026-10-19T12:00:03.000Z"),
+          }),
+        ];
+        const consecutiveGauge = () =>
+          Metric.snapshot.pipe(
+            Effect.map((snapshots) => {
+              const found = snapshots.find(
+                (snapshot) =>
+                  snapshot.id === "t3_scheduled_consecutive_limited_starts" &&
+                  snapshot.attributes?.["provider"] === provider,
+              );
+              return found?.type === "Gauge" ? found.state.value : undefined;
+            }),
+          );
+
+        yield* record(scheduledUsageLimit(1, "run:sched:1"));
+        assert.strictEqual(yield* consecutiveGauge(), 1);
+
+        // A rolled-back batch containing a usage_limit error item must not taint a later failure.
+        yield* recorder.prepare([scheduledUsageLimit(3, "run:sched:rollback")[0]!]);
+        yield* record([
+          runUpdated(4, provider, {
+            id: RunId.make("run:sched:rollback"),
+            userMessageId: MessageId.make("scheduled-task-message:task-1:run:sched:rollback"),
+            status: "failed",
+            startedAt: at("2026-10-19T12:05:00.000Z"),
+            completedAt: at("2026-10-19T12:05:03.000Z"),
+          }),
+        ]);
+        assert.strictEqual(yield* consecutiveGauge(), 1);
+
+        // Cross-batch: committed usage_limit error followed by committed failed run still increments.
+        const [errorOnly, terminalOnly] = scheduledUsageLimit(5, "run:sched:2");
+        yield* record([errorOnly!]);
+        yield* record([terminalOnly!]);
+        assert.strictEqual(yield* consecutiveGauge(), 2);
+
+        yield* record([
+          runUpdated(7, provider, {
+            id: RunId.make("run:sched:3"),
+            userMessageId: MessageId.make("scheduled-task-message:task-1:run:sched:3"),
+            status: "completed",
+            startedAt: at("2026-10-19T12:15:00.000Z"),
+            completedAt: at("2026-10-19T12:16:00.000Z"),
+          }),
+        ]);
+        assert.strictEqual(yield* consecutiveGauge(), 0);
+      }),
+  );
 });
 
 describe("EventSink run outcomes", () => {
