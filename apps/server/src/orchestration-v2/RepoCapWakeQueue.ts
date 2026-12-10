@@ -249,7 +249,9 @@ export const make = Effect.gen(function* () {
     let stillWaiting = false;
     let drainedMidSweep = false;
     const considered = new Set<RunId>();
-    const started = new Set<RunId>();
+    // Whether each chat a landing chain judged started a send; a started send may not be the one
+    // first seen held, so a later chain asks the chat, not its runs.
+    const landingChatStarted = new Map<ThreadId, boolean>();
     // Answers whether it started the run, so a landing chain can try the next send down.
     const consider = Effect.fn("RepoCapWakeQueue.consider")(function* (
       run: OrchestrationV2Run,
@@ -373,11 +375,15 @@ export const make = Effect.gen(function* () {
     for (const chain of landingChains) {
       if (drainedMidSweep) break;
       for (const threadId of chain) {
+        const judged = landingChatStarted.get(threadId);
+        if (judged === true) break;
+        if (judged === false) continue;
         const runs = yield* threadRuns(threadId).pipe(skipUnreadable(threadId));
         const held = runs?.find(isHeldByRepoCap);
         if (held === undefined) continue;
-        if (!considered.has(held.id) && (yield* consider(held, true))) started.add(held.id);
-        if (started.has(held.id)) break;
+        const lifted = yield* consider(held, true);
+        landingChatStarted.set(threadId, lifted);
+        if (lifted) break;
       }
     }
     while (!drainedMidSweep && page.length > 0) {

@@ -11659,6 +11659,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             json_extract(link.value, '$.snapshot.state') AS state,
             json_extract(link.value, '$.snapshot.isDraft') AS draft,
             julianday(json_extract(link.value, '$.snapshot.syncedAt')) AS synced,
+            thread.deleted_at IS NULL AS on_live_chat,
             julianday(COALESCE(json_extract(link.value, '$.readySince'), json_extract(link.value, '$.linkedAt'))) AS since,
             (
               json_extract(link.value, '$.snapshot.state') = 'open'
@@ -11676,31 +11677,33 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         -- deleted or not, landed it, and a later sync on a live one that found it not up for merge
         -- decides. A deleted chat's link is no longer synced, so its last failure proves nothing.
         -- A chat is as long ready as its longest-ready pull request that is up for merge.
+        pull_request_evidence AS MATERIALIZED (
+          SELECT host, repository, number,
+            MAX(state = 'merged') AS merged,
+            MAX(CASE WHEN on_live_chat AND up_for_merge IS NOT 1 THEN synced END) AS blocked_synced
+          FROM pull_request_snapshots
+          GROUP BY host, repository, number
+        ),
+        linked_open_pull_requests AS MATERIALIZED (
+          SELECT own.thread_id, own.since,
+            (own.up_for_merge = 1 AND COALESCE(evidence.blocked_synced > own.synced, 0) = 0) AS ready
+          FROM live JOIN pull_request_snapshots AS own ON own.thread_id = live.thread_id
+          LEFT JOIN pull_request_evidence AS evidence
+            ON evidence.host = own.host AND evidence.repository = own.repository AND evidence.number = own.number
+          WHERE own.source IS NOT 'stack-dismissed' AND own.state = 'open' AND own.draft = 0
+            AND evidence.merged IS NOT 1
+        ),
         open_pull_requests AS (
           SELECT thread_id, 'pull_request' AS kind,
             COALESCE(MIN(CASE WHEN ready = 1 THEN since END), MIN(since)) AS since,
             MAX(ready) AS ready, NULL AS verdict, NULL AS part, NULL AS round
-          FROM (
-            SELECT own.thread_id, own.since,
-              (own.up_for_merge = 1 AND NOT EXISTS (
-                SELECT 1 FROM pull_request_snapshots AS other
-                WHERE other.host = own.host AND other.repository = own.repository AND other.number = own.number
-                  AND other.synced > own.synced AND other.up_for_merge IS NOT 1
-                  AND other.thread_id IN (SELECT thread_id FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL)
-              )) AS ready
-            FROM live JOIN pull_request_snapshots AS own ON own.thread_id = live.thread_id
-            WHERE own.source IS NOT 'stack-dismissed' AND own.state = 'open' AND own.draft = 0
-              AND NOT EXISTS (
-                SELECT 1 FROM pull_request_snapshots AS other
-                WHERE other.host = own.host AND other.repository = own.repository AND other.number = own.number
-                  AND other.state = 'merged'
-              )
-          )
+          FROM linked_open_pull_requests
           GROUP BY thread_id
         ),
         -- A chat with an open pull request is ready when that pull request is, whatever was reviewed.
         -- A review still in progress, failed or interrupted is dated by its last update and holds its
-        -- round back; a cancelled one was replaced and judges nothing.
+        -- round back until a retry of its round starts after it; a cancelled one was replaced and
+        -- judges nothing.
         reviews AS (
           SELECT live.thread_id, 'review' AS kind,
             julianday(CASE WHEN review.status = 'completed' THEN review.completed_at ELSE review.updated_at END) AS since,
@@ -11713,6 +11716,19 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             AND (
               (review.status = 'completed' AND review.completed_at IS NOT NULL)
               OR review.status IN ('idle', 'pending', 'running', 'waiting', 'failed', 'interrupted')
+            )
+            AND NOT (
+              review.status IN ('failed', 'interrupted')
+              AND EXISTS (
+                SELECT 1 FROM orchestration_v2_projection_subagents AS retry
+                WHERE retry.thread_id = review.thread_id
+                  AND retry.subagent_id <> review.subagent_id
+                  AND retry.status <> 'cancelled'
+                  AND (json_type(retry.payload_json, '$.review') = 'object' OR json_extract(retry.payload_json, '$.workflowRole') = 'review')
+                  AND json_extract(retry.payload_json, '$.review.part') IS json_extract(review.payload_json, '$.review.part')
+                  AND json_extract(retry.payload_json, '$.review.round') IS json_extract(review.payload_json, '$.review.round')
+                  AND julianday(COALESCE(retry.started_at, retry.updated_at)) >= julianday(review.updated_at)
+              )
             )
             AND NOT EXISTS (
               SELECT 1 FROM json_each(live.payload_json, '$.pullRequests') AS link
