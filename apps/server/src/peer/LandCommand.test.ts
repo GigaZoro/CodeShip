@@ -41,8 +41,10 @@ describe("invokesLandCommand", () => {
         "printf 'node .github/scripts/landing-turn.cjs land'",
         "node .github/scripts/landing-turn.cjs push 715c27a373",
         "node .github/scripts/landing-turn.cjs land-rebased --base abc123 --head def456",
+        'node .github/scripts/landing-turn.cjs land --local --finalize "echo landing-turn.cjs push"',
+        "echo landing-turn.cjs push && node .github/scripts/landing-turn.cjs land",
       ].map(landsInPlace),
-      [true, true, false, false, false, false, false, false, true],
+      [true, true, false, false, false, false, false, false, true, true, true],
     );
   });
 
