@@ -2504,6 +2504,41 @@ it.effect(
         906,
         1.8,
       );
+      // A copy the sync no longer refreshes (archived or settled chat, dismissed link) keeps its
+      // last failure forever: it cannot hold back the copies that are still synced.
+      const stoppedSyncing = [
+        ["archived", 907],
+        ["dismissed", 908],
+        ["settled", 909],
+      ] as const;
+      const stoppedCopies = new Map<string, Thread>();
+      for (const [how, number] of stoppedSyncing) {
+        yield* linkPullRequest(
+          yield* create(`ready:pr-beside-${how}-failing-copy`),
+          20,
+          { state: "open", syncedAt: iso(2.5) },
+          undefined,
+          number,
+        );
+        const copy = yield* create(`${how}:pr-failing-copy`);
+        stoppedCopies.set(how, copy);
+        yield* linkPullRequest(
+          copy,
+          6 * 60,
+          { state: "open", checksState: "failing", syncedAt: iso(2.2) },
+          undefined,
+          number,
+        );
+      }
+      // A link that is no ThreadPullRequestLink proves no merge.
+      yield* linkPullRequest(
+        yield* create("ready:pr-beside-malformed-merged-copy"),
+        2.4,
+        { state: "open" },
+        undefined,
+        910,
+      );
+      const malformedMerge = yield* create("deleted:pr-malformed-merged-copy");
       // Its own landing counts only from its own checkout, without moving elsewhere first.
       yield* landWithCommand(
         yield* reviewed("ready:own-landing-moved", 30),
@@ -2574,6 +2609,33 @@ it.effect(
       WHERE thread_id = ${unreadableVeto.id} AND subagent_id LIKE '%:review:30'
     `;
       yield* sql`
+      UPDATE orchestration_v2_projection_threads SET archived_at = ${iso(1)}
+      WHERE thread_id = ${stoppedCopies.get("archived")!.id}
+    `;
+      yield* sql`
+      UPDATE orchestration_v2_projection_threads
+      SET payload_json = json_set(payload_json, '$.pullRequests[0].source', 'stack-dismissed')
+      WHERE thread_id = ${stoppedCopies.get("dismissed")!.id}
+    `;
+      yield* sql`
+      UPDATE orchestration_v2_projection_threads
+      SET payload_json = json_set(payload_json, '$.settledAt', ${iso(1)})
+      WHERE thread_id = ${stoppedCopies.get("settled")!.id}
+    `;
+      yield* sql`
+      UPDATE orchestration_v2_projection_threads
+      SET payload_json = json_set(payload_json, '$.pullRequests', json(${JSON.stringify([
+        {
+          host: "github.com",
+          repository: "owner/repository",
+          number: 910,
+          snapshot: { state: "merged" },
+        },
+      ])})),
+        deleted_at = ${iso(1)}
+      WHERE thread_id = ${malformedMerge.id}
+    `;
+      yield* sql`
       UPDATE orchestration_v2_projection_subagents SET payload_json = '{}'
       WHERE thread_id = ${shapelessVeto.id} AND subagent_id LIKE '%:review:30'
     `;
@@ -2635,6 +2697,10 @@ it.effect(
         ThreadId.make("ready:land-failed"),
         ThreadId.make("ready:rejection-then-approval"),
         ThreadId.make("ready:pr-recovered-stale-copy"),
+        ThreadId.make("ready:pr-beside-archived-failing-copy"),
+        ThreadId.make("ready:pr-beside-dismissed-failing-copy"),
+        ThreadId.make("ready:pr-beside-settled-failing-copy"),
+        ThreadId.make("ready:pr-beside-malformed-merged-copy"),
         ThreadId.make("ready:pr-new-beside-old-failing"),
         ThreadId.make("ready:pr-block-cleared-copy"),
         ThreadId.make("ready:pr-stale-copy-after-block-cleared"),

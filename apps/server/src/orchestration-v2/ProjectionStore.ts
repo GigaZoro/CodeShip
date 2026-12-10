@@ -11719,6 +11719,14 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             julianday(json_extract(link.value, '$.snapshot.syncedAt')) AS synced,
             julianday(json_extract(link.value, '$.blockedAt')) AS blocked,
             thread.deleted_at IS NULL AS on_live_chat,
+            -- PullRequestSyncReactor still refreshes it: a link it no longer syncs keeps its last
+            -- snapshot forever, so it dates a block but cannot hold one.
+            (
+              thread.deleted_at IS NULL AND thread.archived_at IS NULL
+              AND json_extract(thread.payload_json, '$.settledOverride') IS NOT 'settled'
+              AND json_extract(thread.payload_json, '$.settledAt') IS NULL
+              AND json_extract(link.value, '$.source') IS NOT 'stack-dismissed'
+            ) AS syncs,
             julianday(COALESCE(json_extract(link.value, '$.readySince'), json_extract(link.value, '$.linkedAt'))) AS since,
             (
               json_extract(link.value, '$.snapshot.state') = 'open'
@@ -11746,11 +11754,30 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           ) AS link
           JOIN linked_repositories AS linked
             ON linked.repository = (CASE WHEN link.type = 'object' THEN json_extract(link.value, '$.repository') END)
+            -- A link that is no ThreadPullRequestLink with a snapshot proves no merge or block.
+            AND (CASE WHEN link.type = 'object' THEN
+              json_type(link.value, '$.host') = 'text'
+              AND json_type(link.value, '$.number') = 'integer' AND json_extract(link.value, '$.number') > 0
+              AND json_type(link.value, '$.url') = 'text'
+              AND json_extract(link.value, '$.source') IN ('manual', 'created', 'agent', 'stack', 'stack-dismissed')
+              AND julianday(json_extract(link.value, '$.linkedAt')) IS NOT NULL
+              AND (json_type(link.value, '$.readySince') IS NULL OR julianday(json_extract(link.value, '$.readySince')) IS NOT NULL)
+              AND (json_type(link.value, '$.blockedAt') IS NULL OR julianday(json_extract(link.value, '$.blockedAt')) IS NOT NULL)
+              AND json_type(link.value, '$.stack') IN ('object', 'null')
+              AND json_type(link.value, '$.snapshot') = 'object'
+              AND json_extract(link.value, '$.snapshot.state') IN ('open', 'closed', 'merged')
+              AND json_type(link.value, '$.snapshot.title') = 'text'
+              AND json_type(link.value, '$.snapshot.headBranch') = 'text'
+              AND json_type(link.value, '$.snapshot.baseBranch') = 'text'
+              AND json_type(link.value, '$.snapshot.isDraft') IN ('true', 'false')
+              AND json_type(link.value, '$.snapshot.updatedAt') IN ('text', 'null')
+              AND julianday(json_extract(link.value, '$.snapshot.syncedAt')) IS NOT NULL
+            END) IS 1
           WHERE CASE WHEN json_valid(thread.payload_json) THEN json_type(thread.payload_json, '$.pullRequests[0]') END IS NOT NULL
         ),
         -- A pull request is one change however many chats link it: a merge recorded on any of them,
-        -- deleted or not, landed it, and a later sync on a live one that found it not up for merge
-        -- decides. A deleted chat's link is no longer synced, so its last failure proves nothing.
+        -- deleted or not, landed it, and a later sync on a copy still synced that found it not up
+        -- for merge decides. A link no longer synced keeps its last failure, which proves nothing.
         -- A live copy's last block counts after it recovers too, so the record of a block is not
         -- lost when the copy that saw it is found up for merge again. A chat is as long ready as
         -- its longest-ready pull request that is up for merge.
@@ -11758,7 +11785,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           SELECT host, repository, number,
             MAX(state = 'merged') AS merged,
             MAX(CASE WHEN on_live_chat THEN CASE WHEN up_for_merge IS NOT 1 THEN synced ELSE blocked END END) AS blocked_synced,
-            MAX(CASE WHEN on_live_chat AND up_for_merge IS NOT 1 THEN synced END) AS blocked_now
+            MAX(CASE WHEN syncs AND up_for_merge IS NOT 1 THEN synced END) AS blocked_now
           FROM pull_request_snapshots
           GROUP BY host, repository, number
         ),

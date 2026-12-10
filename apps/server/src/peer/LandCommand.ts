@@ -2,7 +2,7 @@
 // arguments. Node runs the script as a whole step, so `printf`, `echo` or `grep` that only name it
 // land nothing.
 const LAND_STEP =
-  /^(?:[A-Za-z_]\w*=\S*\s+)*\S*node(?:\.exe)?\s+\S*landing-turn\.cjs\s+(land|land-rebased|push)(?:\s.*)?$/i;
+  /^(?:[A-Za-z_]\w*=\S*\s+)*\S*node(?:\.exe)?\s+\S*landing-turn\.cjs\s+(land|land-rebased|push)(?:[\s<>].*)?$/i;
 /** How far up its delegating chats a change looks for the one it lands through; real chains are one or two deep. */
 export const LANDING_UNIT_MAX_DEPTH = 8;
 // A shell started on one quoted script, as Codex and `bash -c` run commands.
@@ -104,7 +104,8 @@ const landingSubcommands = (command: string): ReadonlyArray<string> => {
   return landings.flatMap((landing) => (landing === null ? [] : [landing[1]!.toLowerCase()]));
 };
 
-const CHANGES_DIRECTORY = /(?:^|[\s;&|(])(?:cd|pushd|chdir|set-location|sl)(?:\s|$)/i;
+const CHANGES_DIRECTORY =
+  /(?:^|[\s;&|()<>{}])(?:cd|pushd|chdir|set-location|sl)(?=$|[\s;&|()<>{}])/i;
 
 /**
  * Whether a command lands the HEAD of the directory it started in: it changes directory nowhere
