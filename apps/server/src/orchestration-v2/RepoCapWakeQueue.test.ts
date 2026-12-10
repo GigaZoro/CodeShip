@@ -556,9 +556,12 @@ it.effect("a refusal for lack of a seat does not hold back a later send that nee
   }).pipe(Effect.provide(Layer.merge(layerTest, admission)));
 });
 
-const oneSeatAdmission = () => {
+const oneSeatAdmission = (
+  repositoryOf?: RepoConcurrencyAdmission.RepoConcurrencyAdmission["Service"]["repositoryOf"],
+) => {
   let seats = 1;
   return RepoConcurrencyAdmission.layerTest({
+    ...(repositoryOf === undefined ? {} : { repositoryOf }),
     withReservation: (_input, use) =>
       Effect.gen(function* () {
         const allowed = seats > 0;
@@ -661,6 +664,49 @@ it.effect(
       );
       assert.equal((yield* runsOf(older))[0]?.status, "queued");
     }).pipe(Effect.provide(Layer.merge(layerTest, oneSeatAdmission()))),
+);
+
+it.effect(
+  "a delegated child working in another repository lands its own ready change, not through its parent",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const parent = yield* createIdleThread("cross-repo-parent");
+      const child = yield* createIdleThread("cross-repo-child");
+      yield* sql`
+      UPDATE orchestration_v2_projection_threads
+      SET payload_json = json_set(payload_json,
+        '$.lineage.parentThreadId', ${parent},
+        '$.lineage.relationshipToParent', 'subagent',
+        '$.lineage.rootThreadId', ${parent})
+      WHERE thread_id = ${child}
+    `;
+      yield* linkReadyPullRequest(child, 15);
+      const [landing] = yield* agentSend(parent, "cross-repo-parent", true);
+      yield* TestClock.adjust("1 second");
+      const [childSend] = yield* agentSend(child, "cross-repo-child", true);
+      const queue = yield* RepoCapWakeQueue.make;
+      yield* queue.queueChanged;
+
+      assert.equal(
+        (yield* runsOf(child)).find((run) => run.id === childSend?.id)?.status,
+        "starting",
+      );
+      assert.equal((yield* runsOf(parent)).find((run) => run.id === landing?.id)?.status, "queued");
+    }).pipe(
+      Effect.provide(
+        Layer.merge(
+          layerTest,
+          oneSeatAdmission(({ wakeThreadId }) =>
+            Effect.succeed(
+              wakeThreadId === ThreadId.make("thread:cross-repo-child")
+                ? "github.com/gigazoro/agent-config"
+                : "github.com/gigazoro/codeship",
+            ),
+          ),
+        ),
+      ),
+    ),
 );
 
 it.effect(

@@ -11619,6 +11619,18 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             AND json_extract(payload_json, '$.settledOverride') IS NOT 'settled'
             AND json_extract(payload_json, '$.settledAt') IS NULL
         ),
+        -- A pull request is one change however many chats link it: a merge recorded on any of them
+        -- landed it, and a close synced after this snapshot closed it.
+        finished_pull_requests AS MATERIALIZED (
+          SELECT json_extract(link.value, '$.host') AS host,
+            json_extract(link.value, '$.repository') AS repository,
+            json_extract(link.value, '$.number') AS number,
+            json_extract(link.value, '$.snapshot.state') AS state,
+            julianday(json_extract(link.value, '$.snapshot.syncedAt')) AS synced
+          FROM orchestration_v2_projection_threads AS thread, json_each(thread.payload_json, '$.pullRequests') AS link
+          WHERE thread.deleted_at IS NULL
+            AND json_extract(link.value, '$.snapshot.state') IN ('merged', 'closed')
+        ),
         ready_pull_requests AS (
           SELECT live.thread_id, 'pull_request' AS kind,
             MIN(julianday(COALESCE(json_extract(link.value, '$.readySince'), json_extract(link.value, '$.linkedAt')))) AS since,
@@ -11632,18 +11644,29 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             AND json_extract(link.value, '$.snapshot.checksState') IS NOT 'failing'
             AND json_extract(link.value, '$.snapshot.mergeability') IS NOT 'conflicting'
             AND json_extract(link.value, '$.snapshot.rebaseRequired') IS NOT 1
+            AND NOT EXISTS (
+              SELECT 1 FROM finished_pull_requests AS finished
+              WHERE finished.host = json_extract(link.value, '$.host')
+                AND finished.repository = json_extract(link.value, '$.repository')
+                AND finished.number = json_extract(link.value, '$.number')
+                AND (finished.state = 'merged' OR finished.synced > julianday(json_extract(link.value, '$.snapshot.syncedAt')))
+            )
           GROUP BY live.thread_id
         ),
         -- A chat with an open pull request is ready when that pull request is, whatever was reviewed.
+        -- A review still in progress is dated by its last update and holds its round back.
         reviews AS (
-          SELECT live.thread_id, 'review' AS kind, julianday(review.completed_at) AS since,
+          SELECT live.thread_id, 'review' AS kind,
+            julianday(CASE WHEN review.status = 'completed' THEN review.completed_at ELSE review.updated_at END) AS since,
             json_extract(review.payload_json, '$.review.outcome.verdict') AS verdict,
             json_extract(review.payload_json, '$.review.part') AS part,
             json_extract(review.payload_json, '$.review.round') AS round
           FROM live JOIN orchestration_v2_projection_subagents AS review ON review.thread_id = live.thread_id
           WHERE (json_type(review.payload_json, '$.review') = 'object' OR json_extract(review.payload_json, '$.workflowRole') = 'review')
-            AND review.status = 'completed'
-            AND review.completed_at IS NOT NULL
+            AND (
+              (review.status = 'completed' AND review.completed_at IS NOT NULL)
+              OR review.status IN ('idle', 'pending', 'running', 'waiting')
+            )
             AND NOT EXISTS (
               SELECT 1 FROM json_each(live.payload_json, '$.pullRequests') AS link
               WHERE json_extract(link.value, '$.source') IS NOT 'stack-dismissed'
@@ -11661,9 +11684,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         .filter((row) => row.kind === "review")
         .toSorted((a, b) => a.since - b.since);
       const reviewedThreadIds = [...new Set(reviews.map((row) => row.thread_id))];
-      // A delegated chat's change lands through the chats above it in its project, so their landings
-      // count too: a landing turn, or a pull request that merged. Only command text naming the script
-      // is fetched; invokesLandCommand decides which of it ran a landing.
+      // A delegated chat's change also lands through the chats above it, but repositories are known
+      // only by path here: their landings count only when the chat has its own worktree and the
+      // landing ran in the project root or the lander's own checkout. invokesLandCommand decides
+      // which fetched command text ran a landing.
       const landings =
         reviews.length === 0
           ? []
@@ -11681,12 +11705,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   AND json_extract(parent.payload_json, '$.projectId') = json_extract(child.payload_json, '$.projectId')
               ),
               landing AS (
-                SELECT thread_id, command, julianday(ended_at) AS at FROM command_runs
+                SELECT thread_id, command, julianday(ended_at) AS at, cwd FROM command_runs
                 WHERE thread_id IN (SELECT member_id FROM unit)
                   AND exit_code = 0 AND command LIKE '%landing-turn%'
                   AND julianday(ended_at) > ${reviews[0]!.since}
                 UNION ALL
-                SELECT thread_id, json_extract(payload_json, '$.input'), julianday(updated_at)
+                -- A shell item runs in its chat's own checkout.
+                SELECT thread_id, json_extract(payload_json, '$.input'), julianday(updated_at), NULL
                 FROM orchestration_v2_projection_turn_items
                 WHERE thread_id IN (SELECT member_id FROM unit)
                   AND type = 'command_execution'
@@ -11695,13 +11720,33 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   AND julianday(updated_at) > ${reviews[0]!.since}
                 UNION ALL
                 SELECT member.thread_id, NULL,
-                  julianday(COALESCE(json_extract(link.value, '$.snapshot.mergedAt'), json_extract(link.value, '$.snapshot.syncedAt')))
+                  julianday(COALESCE(json_extract(link.value, '$.snapshot.mergedAt'), json_extract(link.value, '$.snapshot.syncedAt'))),
+                  NULL
                 FROM orchestration_v2_projection_threads AS member, json_each(member.payload_json, '$.pullRequests') AS link
                 WHERE member.thread_id IN (SELECT member_id FROM unit)
                   AND json_extract(link.value, '$.snapshot.state') = 'merged'
+              ),
+              placed AS (
+                SELECT unit.thread_id, unit.depth, landing.command, landing.at,
+                  lower(rtrim(replace(landing.cwd, '\\', '/'), '/')) AS cwd,
+                  lower(rtrim(replace(project.workspace_root, '\\', '/'), '/')) AS root,
+                  lower(rtrim(replace(json_extract(member.payload_json, '$.worktreePath'), '\\', '/'), '/')) AS lander_checkout,
+                  json_extract(reviewed.payload_json, '$.worktreePath') AS reviewed_worktree
+                FROM unit
+                JOIN landing ON landing.thread_id = unit.member_id
+                JOIN orchestration_v2_projection_threads AS reviewed ON reviewed.thread_id = unit.thread_id
+                JOIN orchestration_v2_projection_threads AS member ON member.thread_id = unit.member_id
+                LEFT JOIN projection_projects AS project ON project.project_id = reviewed.project_id
               )
-              SELECT unit.thread_id, landing.command, landing.at
-              FROM unit JOIN landing ON landing.thread_id = unit.member_id
+              SELECT thread_id, command, at FROM placed
+              WHERE depth = 0 OR (
+                reviewed_worktree IS NOT NULL
+                AND (
+                  cwd IS NULL
+                  OR cwd = root OR substr(cwd, 1, length(root) + 1) = root || '/'
+                  OR cwd = lander_checkout OR substr(cwd, 1, length(lander_checkout) + 1) = lander_checkout || '/'
+                )
+              )
             `;
       const landedAt = new Map<string, number>();
       for (const landing of landings) {
