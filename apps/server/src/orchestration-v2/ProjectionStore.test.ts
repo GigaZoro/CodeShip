@@ -2430,8 +2430,16 @@ it.effect(
       // A retry that was cancelled hands the failure on to the retry that replaced it.
       const throughCancelled = yield* create("ready:retry-chain-through-cancelled");
       yield* addReview(throughCancelled, 44, "failed", 44, null, 1, 43);
-      yield* addReview(throughCancelled, 43, "cancelled", 43, null, 1, 30);
+      // However many retries were cancelled in a row.
+      for (let minutesAgo = 43; minutesAgo > 33; minutesAgo--) {
+        const next = minutesAgo === 34 ? 30 : minutesAgo - 1;
+        yield* addReview(throughCancelled, minutesAgo, "cancelled", minutesAgo, null, 1, next);
+      }
       yield* addReview(throughCancelled, 30, "completed");
+      const cycle = yield* create("not-ready:retry-cycle");
+      yield* addReview(cycle, 44, "failed", 44, null, 1, 43);
+      yield* addReview(cycle, 43, "cancelled", 43, null, 1, 42);
+      yield* addReview(cycle, 42, "cancelled", 42, null, 1, 43);
       const endsCancelled = yield* create("not-ready:retry-chain-ends-cancelled");
       yield* addReview(endsCancelled, 44, "failed", 44, null, 1, 43);
       yield* addReview(endsCancelled, 43, "cancelled", 43, null);
