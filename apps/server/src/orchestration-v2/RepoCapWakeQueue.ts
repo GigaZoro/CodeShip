@@ -127,6 +127,8 @@ export const make = Effect.gen(function* () {
       }
       return {
         lifted,
+        // A lifted hold may leave the send queued behind other work, such as a worktree's setup.
+        started: runsAfter.some(isActiveRun),
         threadStillHasHeld: runsAfter.some(isHeldByRepoCap),
       };
     }).pipe(
@@ -137,7 +139,7 @@ export const make = Effect.gen(function* () {
             threadId: run.threadId,
             runId: run.id,
             cause,
-          }).pipe(Effect.as({ lifted: false, threadStillHasHeld: true })),
+          }).pipe(Effect.as({ lifted: false, started: false, threadStillHasHeld: true })),
       ),
     );
   });
@@ -252,7 +254,7 @@ export const make = Effect.gen(function* () {
     // Whether each chat a landing chain judged started a send; a started send may not be the one
     // first seen held, so a later chain asks the chat, not its runs.
     const landingChatStarted = new Map<ThreadId, boolean>();
-    // Answers whether it started the run, so a landing chain can try the next send down.
+    // Answers whether the chat started a send, so a landing chain can try the next one down.
     const consider = Effect.fn("RepoCapWakeQueue.consider")(function* (
       run: OrchestrationV2Run,
       landsReadyChange = false,
@@ -308,7 +310,7 @@ export const make = Effect.gen(function* () {
       if (Option.isNone(admission)) {
         const admitted = yield* admit(head, nowMs);
         if (!admitted.lifted || admitted.threadStillHasHeld) stillWaiting = true;
-        return admitted.lifted;
+        return admitted.started;
       }
       const reserve = (target: OrchestrationV2Run) =>
         admission.value.withReservation(
@@ -339,7 +341,7 @@ export const make = Effect.gen(function* () {
         return false;
       }
       if (!result.value.lifted || result.value.threadStillHasHeld) stillWaiting = true;
-      return result.value.lifted;
+      return result.value.started;
     });
     // A change ready to land goes first, longest ready first: its send lands it, freeing its seat.
     const awaitingLanding = yield* projections.getThreadsAwaitingLanding.pipe(
@@ -381,9 +383,9 @@ export const make = Effect.gen(function* () {
         const runs = yield* threadRuns(threadId).pipe(skipUnreadable(threadId));
         const held = runs?.find(isHeldByRepoCap);
         if (held === undefined) continue;
-        const lifted = yield* consider(held, true);
-        landingChatStarted.set(threadId, lifted);
-        if (lifted) break;
+        const started = yield* consider(held, true);
+        landingChatStarted.set(threadId, started);
+        if (started) break;
       }
     }
     while (!drainedMidSweep && page.length > 0) {
