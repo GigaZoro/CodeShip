@@ -712,34 +712,50 @@ export const make = Effect.gen(function* () {
     return false;
   });
 
-  // Consecutive checks of a missing worktree's branch that ended unknown, and the threads whose
-  // checks ran out, by the snapshot they ran out at: those stay active for the user with no
-  // further git calls until the chat changes.
-  const missingWorktreeUnknownChecks = new Map<ThreadId, number>();
+  // Consecutive checks of a missing worktree's branch that ended unknown, by the snapshot they
+  // checked, and the threads whose checks ran out: those stay active for the user with no further
+  // git calls until the chat changes.
+  const missingWorktreeUnknownChecks = new Map<
+    ThreadId,
+    { readonly attempts: number; readonly snapshotMs: number }
+  >();
   const missingWorktreeChecksExhausted = new Map<ThreadId, number>();
+  const missingWorktreeChecksRunning = new Set<ThreadId>();
+  const missingWorktreeChecksStopped = (thread: ProjectionStore.ProjectionSettlementCandidate) =>
+    missingWorktreeChecksExhausted.get(thread.id) === DateTime.toEpochMillis(thread.updatedAt);
 
   /**
    * A chat whose worktree folder is gone settles as finished only once its recorded branch landed.
    * Unlanded or unknown work with a tip is parked instead, which pins the tip and frees the chat.
    */
-  const missingWorktreeRelease = Effect.fnUntraced(function* (
+  const checkMissingWorktree = Effect.fnUntraced(function* (
     thread: ProjectionStore.ProjectionSettlementCandidate,
+    branch: string,
     nowMs: number,
   ) {
-    // Work in other repositories than the project's is not tracked by a recorded branch yet.
-    if (thread.branch === null) return "release" as const;
-    if (
-      missingWorktreeChecksExhausted.get(thread.id) === DateTime.toEpochMillis(thread.updatedAt) ||
-      holdsThread(thread.id, nowMs)
-    ) {
+    const snapshotMs = DateTime.toEpochMillis(thread.updatedAt);
+    const [current] = yield* projections.getSettlementCandidates(thread.id);
+    if (current === undefined || DateTime.toEpochMillis(current.updatedAt) !== snapshotMs) {
       return "hold" as const;
     }
     const project = Option.getOrUndefined(yield* projectStore.getShell(thread.projectId));
+    // git in a folder that is not itself a repository answers for the repository above it.
+    const repositoryPath =
+      project !== undefined &&
+      (yield* fileSystem
+        .exists(path.join(project.workspaceRoot, ".git"))
+        .pipe(Effect.orElseSucceed(() => false)))
+        ? project.workspaceRoot
+        : null;
     const checked =
-      project === undefined
-        ? ({ status: "unknown", tip: null, detail: "the project is gone" } as const)
+      repositoryPath === null
+        ? ({
+            status: "unknown",
+            tip: null,
+            detail: "the project folder is not a repository",
+          } as const)
         : yield* checkMissingWorktreeBranch(
-            { repositoryPath: project.workspaceRoot, branch: thread.branch },
+            { repositoryPath, branch },
             { driver: gitDriver, branchPullRequest: git.branchPullRequest },
           );
     if (checked.status === "landed") {
@@ -747,15 +763,17 @@ export const make = Effect.gen(function* () {
       return "release" as const;
     }
     const pinned =
-      checked.tip === null || project === undefined || parkedWork === undefined
+      checked.tip === null || repositoryPath === null || parkedWork === undefined
         ? null
         : yield* parkedWork.parkBranchTip({
             threadId: thread.id,
-            repositoryPath: project.workspaceRoot,
+            repositoryPath,
             sha: checked.tip,
           });
     if (pinned?.status === "parked") {
       missingWorktreeUnknownChecks.delete(thread.id);
+      // The settle refuses a chat whose work resumed; the pin is kept and retried on this cadence.
+      threadsHeldUntilMs.set(thread.id, nowMs + UNMERGED_WORK_RECHECK_MS);
       yield* Effect.logInfo("parked work of a removed worktree", {
         threadId: thread.id,
         status: checked.status,
@@ -770,14 +788,15 @@ export const make = Effect.gen(function* () {
         : checked.status === "unknown"
           ? checked.detail
           : "the work is not landed and cannot be parked";
-    const attempts = (missingWorktreeUnknownChecks.get(thread.id) ?? 0) + 1;
+    const previous = missingWorktreeUnknownChecks.get(thread.id);
+    const attempts = (previous?.snapshotMs === snapshotMs ? previous.attempts : 0) + 1;
     if (attempts < MISSING_WORKTREE_CHECK_LIMIT) {
-      missingWorktreeUnknownChecks.set(thread.id, attempts);
+      missingWorktreeUnknownChecks.set(thread.id, { attempts, snapshotMs });
       threadsHeldUntilMs.set(thread.id, nowMs + UNMERGED_WORK_RECHECK_MS);
       return "hold" as const;
     }
     missingWorktreeUnknownChecks.delete(thread.id);
-    missingWorktreeChecksExhausted.set(thread.id, DateTime.toEpochMillis(thread.updatedAt));
+    missingWorktreeChecksExhausted.set(thread.id, snapshotMs);
     yield* Effect.logWarning("the branch of a removed worktree could not be checked", {
       threadId: thread.id,
       attempts,
@@ -790,7 +809,7 @@ export const make = Effect.gen(function* () {
       blockers: [],
       detail,
     });
-    return "hold" as const;
+    return "held-with-finding" as const;
   });
 
   /**
@@ -806,7 +825,23 @@ export const make = Effect.gen(function* () {
   ) {
     const cwd = thread.worktreePath;
     if (cwd === null) return "release" as const;
-    if (!(yield* fileSystem.exists(cwd))) return yield* missingWorktreeRelease(thread, nowMs);
+    if (!(yield* fileSystem.exists(cwd))) {
+      // Work in other repositories than the project's is not tracked by a recorded branch yet.
+      const branch = thread.branch;
+      if (branch === null) return "release" as const;
+      if (
+        holdsThread(thread.id, nowMs) ||
+        missingWorktreeChecksStopped(thread) ||
+        missingWorktreeChecksRunning.has(thread.id)
+      ) {
+        return "hold" as const;
+      }
+      missingWorktreeChecksRunning.add(thread.id);
+      return yield* checkMissingWorktree(thread, branch, nowMs).pipe(
+        Effect.ensuring(Effect.sync(() => missingWorktreeChecksRunning.delete(thread.id))),
+      );
+    }
+    missingWorktreeUnknownChecks.delete(thread.id);
     if (holdsThread(thread.id, nowMs) || holdsUnmergedWork(cwd, nowMs)) return "hold" as const;
     worktreesBeingChecked.add(cwd);
     return yield* Effect.gen(function* () {
@@ -1080,8 +1115,8 @@ export const make = Effect.gen(function* () {
       for (const [id, exhaustedMs] of missingWorktreeChecksExhausted) {
         if (snapshotMs.get(id) !== exhaustedMs) missingWorktreeChecksExhausted.delete(id);
       }
-      for (const id of missingWorktreeUnknownChecks.keys()) {
-        if (!snapshotMs.has(id)) missingWorktreeUnknownChecks.delete(id);
+      for (const [id, checks] of missingWorktreeUnknownChecks) {
+        if (snapshotMs.get(id) !== checks.snapshotMs) missingWorktreeUnknownChecks.delete(id);
       }
     }
     if (threads.length === 0) return;
@@ -1198,10 +1233,10 @@ export const make = Effect.gen(function* () {
           if (settlement === null) return thread;
           ({ settledAt, reason: settledReason } = settlement);
         }
-        const holdForUnmergedWork = Effect.fnUntraced(function* () {
+        const holdForUnmergedWork = Effect.fnUntraced(function* (recorded = false) {
           outcome.decided.add(thread.id);
           // A cached hold answers every full sweep, so only the thread's own sweep logs it.
-          if (threadId !== undefined) {
+          if (threadId !== undefined && !recorded) {
             yield* recordDecision({
               threadId: thread.id,
               outcome: "held",
@@ -1223,15 +1258,22 @@ export const make = Effect.gen(function* () {
           handedBack,
           decisionNowMs,
         );
-        const settleOrHold = Effect.fnUntraced(function* (released: "release" | "hold" | "park") {
+        const settleOrHold = Effect.fnUntraced(function* (
+          released: Effect.Success<typeof releases>,
+        ) {
           if (released === "hold") return yield* holdForUnmergedWork();
+          if (released === "held-with-finding") return yield* holdForUnmergedWork(true);
           if (released === "park") {
             settledAt = null;
             settledReason = "parked";
           }
           yield* dispatchSettle();
         });
-        if (thread.worktreePath === null) {
+        // Chats of a removed folder each answer for their own recorded branch, so none defers.
+        if (
+          thread.worktreePath === null ||
+          (thread.branch !== null && !(yield* fileSystem.exists(thread.worktreePath)))
+        ) {
           yield* settleOrHold(yield* releases);
           return null;
         }
@@ -1269,7 +1311,9 @@ export const make = Effect.gen(function* () {
         if (check === null) return null;
         yield* Effect.gen(function* () {
           const released = yield* releases;
-          if (released === "hold") return yield* holdForUnmergedWork();
+          if (released === "hold" || released === "held-with-finding") {
+            return yield* settleOrHold(released);
+          }
           // A chat that deferred to this one during the check stays this one's to check next sweep.
           yield* worktreeDecisions.withLock(
             worktreePath,
@@ -1395,8 +1439,10 @@ export const make = Effect.gen(function* () {
     const unheldCandidates = lookupCandidates.filter(
       (thread) =>
         thread.worktreePath === null ||
-        lookupCwdByThreadId.get(thread.id) !== thread.worktreePath ||
-        (!holdsThread(thread.id, nowMs) && !holdsUnmergedWork(thread.worktreePath, nowMs)),
+        (!holdsThread(thread.id, nowMs) &&
+          !missingWorktreeChecksStopped(thread) &&
+          (lookupCwdByThreadId.get(thread.id) !== thread.worktreePath ||
+            !holdsUnmergedWork(thread.worktreePath, nowMs))),
     );
     const groups = Map.groupBy(unheldCandidates, lookupKey);
     // A thread with no link of its own does not settle from a pull request another thread links,

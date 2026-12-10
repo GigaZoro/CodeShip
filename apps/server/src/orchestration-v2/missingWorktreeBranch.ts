@@ -28,6 +28,14 @@ const unknown = (tip: string | null, detail: string): MissingWorktreeBranch => (
   detail,
 });
 
+// git check-ref-format's rules for a branch, so a recorded name cannot act as revision syntax, a
+// ref pattern or an option, any of which could resolve to a commit that did land.
+const isBranchName = (name: string) =>
+  name.length > 0 &&
+  name !== "@" &&
+  !name.startsWith("-") &&
+  !/[\x00-\x20\x7f~^:?*[\\]|\.\.|@\{|\/\/|^\/|\/$|\.$|\.lock$|\.lock\/|^\.|\/\./.test(name);
+
 /**
  * Checks the branch in the project's repository: a branch outlives its worktree folder. The local
  * branch comes first, then the primary remote's. A failed git or remote call is `unknown`, never
@@ -38,6 +46,7 @@ export const checkMissingWorktreeBranch = Effect.fn("checkMissingWorktreeBranch"
   { driver, branchPullRequest }: Dependencies,
 ) {
   const cwd = input.repositoryPath;
+  if (!isBranchName(input.branch)) return unknown(null, "the recorded branch name is not valid");
   const branchRef = `refs/heads/${input.branch}`;
   const revParse = (revision: string) =>
     driver
@@ -68,7 +77,9 @@ export const checkMissingWorktreeBranch = Effect.fn("checkMissingWorktreeBranch"
         fallbackErrorDetail: "Listing the remote branch failed.",
       })
       .pipe(Effect.result);
-    if (listed._tag === "Failure") return unknown(null, "listing the remote branch failed");
+    if (listed._tag === "Failure" || listed.success.stdoutTruncated) {
+      return unknown(null, "listing the remote branch failed");
+    }
     const remoteTip = listed.success.stdout
       .split("\n")
       .map((line) => line.trim().split(/\s+/))
@@ -79,7 +90,12 @@ export const checkMissingWorktreeBranch = Effect.fn("checkMissingWorktreeBranch"
       .fetchRemoteTrackingBranch({ cwd, remoteName, remoteBranch: input.branch })
       .pipe(Effect.result);
     if (fetched._tag === "Failure") return unknown(null, "fetching the remote branch failed");
-    tip = remoteTip;
+    // The branch may have moved since it was listed; the fetched ref is the commit now present.
+    const tracked = yield* revParse(`refs/remotes/${remoteName}/${input.branch}`);
+    if (tracked._tag === "Failure" || tracked.success.exitCode !== 0) {
+      return unknown(null, "reading the fetched remote branch failed");
+    }
+    tip = tracked.success.stdout.trim();
   }
 
   const named = yield* driver.resolveDefaultBranchName(cwd, remoteName).pipe(Effect.result);

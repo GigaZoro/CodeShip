@@ -62,11 +62,8 @@ const project = Effect.gen(function* () {
   yield* git(["switch", "-c", "feature"]);
   const tip = yield* commit("feature work").pipe(Effect.andThen(git(["rev-parse", "HEAD"])));
   yield* git(["switch", "main"]);
-  const check = (branchPullRequest = noPullRequest) =>
-    checkMissingWorktreeBranch(
-      { repositoryPath: cwd, branch: "feature" },
-      { driver, branchPullRequest },
-    );
+  const check = (branchPullRequest = noPullRequest, branch = "feature") =>
+    checkMissingWorktreeBranch({ repositoryPath: cwd, branch }, { driver, branchPullRequest });
   return { cwd, git, tip, check };
 });
 
@@ -124,6 +121,32 @@ it.layer(layer)("checkMissingWorktreeBranch", (it) => {
         assert.deepEqual(yield* check(), { status: "landed" });
       }),
     ),
+  );
+
+  it.effect("reports a landed branch only on origin as landed", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { git, check } = yield* project;
+        yield* git(["push", "origin", "feature"]);
+        yield* git(["merge", "--ff-only", "feature"]);
+        yield* git(["push", "origin", "main"]);
+        yield* git(["branch", "-D", "feature"]);
+        yield* git(["update-ref", "-d", "refs/remotes/origin/feature"]);
+        assert.deepEqual(yield* check(), { status: "landed" });
+      }),
+    ),
+  );
+
+  it.effect.each(["main^0", "main~0", "main@{0}", "mai*", "-main", "", "a..b"])(
+    "reports the branch name %j as unknown rather than reading it as a revision",
+    (branch) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { check } = yield* project;
+          const result = yield* check(noPullRequest, branch);
+          assert.equal(result.status, "unknown");
+        }),
+      ),
   );
 
   it.effect("reports a failed git call as unknown, never landed", () =>

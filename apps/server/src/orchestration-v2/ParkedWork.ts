@@ -239,9 +239,18 @@ const make = Effect.gen(function* () {
   const parkBranchTip = Effect.fn("ParkedWork.parkBranchTip")(function* (
     input: ParkBranchTipInput,
   ) {
-    const pinned = yield* pinCommit(input.repositoryPath, input.threadId, input.sha).pipe(
-      Effect.result,
-    );
+    const pinned = yield* Effect.gen(function* () {
+      // update-ref writes before anything reads the ref back, so only a commit id may reach it.
+      const notACommit = new ParkStepError({ detail: `${input.sha} is not a commit id` });
+      if (!/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(input.sha)) return yield* notACommit;
+      const commit = yield* git(input.repositoryPath, [
+        "rev-parse",
+        "--verify",
+        `${input.sha}^{commit}`,
+      ]);
+      if (commit !== input.sha) return yield* notACommit;
+      return yield* pinCommit(input.repositoryPath, input.threadId, input.sha);
+    }).pipe(Effect.result);
     if (pinned._tag === "Failure") {
       return {
         status: "held",
