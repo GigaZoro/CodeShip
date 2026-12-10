@@ -56,12 +56,13 @@ export const ThreadPullRequestSnapshot = Schema.Struct({
 });
 export type ThreadPullRequestSnapshot = typeof ThreadPullRequestSnapshot.Type;
 
-/** Up for merge: open, out of draft, with no change request and no failing check. */
+/** Up for merge: open, out of draft, with no change request, failing check or conflict. */
 export const isPullRequestReadyToLand = (snapshot: ThreadPullRequestSnapshot | null) =>
   snapshot?.state === "open" &&
   !snapshot.isDraft &&
   snapshot.reviewDecision !== "changes-requested" &&
-  snapshot.checksState !== "failing";
+  snapshot.checksState !== "failing" &&
+  snapshot.mergeability !== "conflicting";
 
 export const ThreadPullRequestStackLayer = Schema.Struct({
   number: PositiveInt,
