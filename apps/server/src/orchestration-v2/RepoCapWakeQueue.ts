@@ -360,13 +360,21 @@ export const make = Effect.gen(function* () {
       <A, E, R>(effect: Effect.Effect<A, E, R>) =>
         effect.pipe(
           Effect.tapError((cause) =>
-            Effect.logWarning("orchestration-v2.repo-cap-queue.ready-chat-read-failed", {
+            Effect.logWarning("orchestration-v2.repo-cap-queue.chat-read-failed", {
               threadId,
               cause,
             }),
           ),
           Effect.orElseSucceed(() => undefined),
         );
+    const considerReadable = (run: OrchestrationV2Run, landsReadyChange = false) =>
+      consider(run, landsReadyChange).pipe(
+        skipUnreadable(run.threadId),
+        Effect.map((started) => {
+          if (started === undefined) stillWaiting = true;
+          return started === true;
+        }),
+      );
     // The send of the chat a change lands through goes first, else the closest one below it waiting
     // or the next one down when that one cannot start.
     const landingChains: Array<ReadonlyArray<ThreadId>> = [];
@@ -383,7 +391,7 @@ export const make = Effect.gen(function* () {
         const runs = yield* threadRuns(threadId).pipe(skipUnreadable(threadId));
         const held = runs?.find(isHeldByRepoCap);
         if (held === undefined) continue;
-        const started = yield* consider(held, true);
+        const started = yield* considerReadable(held, true);
         landingChatStarted.set(threadId, started);
         if (started) break;
       }
@@ -391,7 +399,7 @@ export const make = Effect.gen(function* () {
     while (!drainedMidSweep && page.length > 0) {
       for (const run of page) {
         if (drainedMidSweep) break;
-        if (!considered.has(run.id)) yield* consider(run);
+        if (!considered.has(run.id)) yield* considerReadable(run);
       }
       if (drainedMidSweep || page.length < ProjectionStore.REPO_CAP_HELD_RUNS_LIMIT) break;
       const last = page.at(-1)!;
