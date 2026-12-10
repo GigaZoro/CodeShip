@@ -1835,20 +1835,17 @@ interface LandingRow {
   readonly at: number | null;
   /** Where a command run started; null for a shell item or a merge, which record none. */
   readonly cwd: string | null;
-  /** The checkouts an ancestor's landing must have run in to land this chat's change. */
-  readonly root: string | null;
-  readonly lander_checkout: string | null;
+  /** Where an ancestor's landing must have run to land this chat's change. */
   readonly reviewed_checkout: string | null;
 }
 
-const landedInUnitCheckout = (landing: LandingRow): boolean => {
-  if (landing.command === null || landing.cwd === null || !landsInPlace(landing.command))
-    return false;
-  const ranIn = normalizeProjectPathForComparison(landing.cwd);
-  return [landing.root, landing.lander_checkout, landing.reviewed_checkout].some(
-    (checkout) => checkout !== null && normalizeProjectPathForComparison(checkout) === ranIn,
-  );
-};
+const landedInReviewedCheckout = (landing: LandingRow): boolean =>
+  landing.command !== null &&
+  landing.cwd !== null &&
+  landing.reviewed_checkout !== null &&
+  landsInPlace(landing.command) &&
+  normalizeProjectPathForComparison(landing.cwd) ===
+    normalizeProjectPathForComparison(landing.reviewed_checkout);
 
 type PayloadRow = {
   readonly payload_json: string;
@@ -11500,38 +11497,40 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             AND json_extract(payload_json, '$.settledOverride') IS NOT 'settled'
             AND json_extract(payload_json, '$.settledAt') IS NULL
         ),
-        -- A pull request is one change however many chats link it: a merge recorded on any of them,
-        -- deleted or not, landed it, and a close synced after this snapshot closed it.
-        finished_pull_requests AS MATERIALIZED (
-          SELECT json_extract(link.value, '$.host') AS host,
+        pull_request_snapshots AS MATERIALIZED (
+          SELECT thread.thread_id,
+            json_extract(link.value, '$.host') AS host,
             json_extract(link.value, '$.repository') AS repository,
             json_extract(link.value, '$.number') AS number,
+            json_extract(link.value, '$.source') AS source,
             json_extract(link.value, '$.snapshot.state') AS state,
-            julianday(json_extract(link.value, '$.snapshot.syncedAt')) AS synced
+            julianday(json_extract(link.value, '$.snapshot.syncedAt')) AS synced,
+            julianday(COALESCE(json_extract(link.value, '$.readySince'), json_extract(link.value, '$.linkedAt'))) AS since,
+            (
+              json_extract(link.value, '$.snapshot.state') = 'open'
+              AND json_extract(link.value, '$.snapshot.isDraft') = 0
+              AND json_extract(link.value, '$.snapshot.reviewDecision') IS NOT 'changes-requested'
+              AND json_extract(link.value, '$.snapshot.reviewDecision') IS NOT 'review-required'
+              AND json_extract(link.value, '$.snapshot.checksState') IS NOT 'failing'
+              AND json_extract(link.value, '$.snapshot.checksState') IS NOT 'pending'
+              AND json_extract(link.value, '$.snapshot.mergeability') IS NOT 'conflicting'
+              AND json_extract(link.value, '$.snapshot.rebaseRequired') IS NOT 1
+            ) AS up_for_merge
           FROM orchestration_v2_projection_threads AS thread, json_each(thread.payload_json, '$.pullRequests') AS link
-          WHERE json_extract(link.value, '$.snapshot.state') IN ('merged', 'closed')
         ),
+        -- A pull request is one change however many chats link it, deleted ones included: a merge
+        -- recorded on any of them landed it, and a later sync that found it not up for merge decides.
         ready_pull_requests AS (
-          SELECT live.thread_id, 'pull_request' AS kind,
-            MIN(julianday(COALESCE(json_extract(link.value, '$.readySince'), json_extract(link.value, '$.linkedAt')))) AS since,
+          SELECT own.thread_id, 'pull_request' AS kind, MIN(own.since) AS since,
             NULL AS verdict, NULL AS part, NULL AS round
-          FROM live, json_each(live.payload_json, '$.pullRequests') AS link
-          WHERE json_extract(link.value, '$.source') IS NOT 'stack-dismissed'
-            AND json_extract(link.value, '$.snapshot.state') = 'open'
-            AND json_extract(link.value, '$.snapshot.isDraft') = 0
-            AND json_extract(link.value, '$.snapshot.reviewDecision') IS NOT 'changes-requested'
-            AND json_extract(link.value, '$.snapshot.reviewDecision') IS NOT 'review-required'
-            AND json_extract(link.value, '$.snapshot.checksState') IS NOT 'failing'
-            AND json_extract(link.value, '$.snapshot.mergeability') IS NOT 'conflicting'
-            AND json_extract(link.value, '$.snapshot.rebaseRequired') IS NOT 1
+          FROM live JOIN pull_request_snapshots AS own ON own.thread_id = live.thread_id
+          WHERE own.source IS NOT 'stack-dismissed' AND own.up_for_merge = 1
             AND NOT EXISTS (
-              SELECT 1 FROM finished_pull_requests AS finished
-              WHERE finished.host = json_extract(link.value, '$.host')
-                AND finished.repository = json_extract(link.value, '$.repository')
-                AND finished.number = json_extract(link.value, '$.number')
-                AND (finished.state = 'merged' OR finished.synced > julianday(json_extract(link.value, '$.snapshot.syncedAt')))
+              SELECT 1 FROM pull_request_snapshots AS other
+              WHERE other.host = own.host AND other.repository = own.repository AND other.number = own.number
+                AND (other.state = 'merged' OR (other.synced > own.synced AND other.up_for_merge IS NOT 1))
             )
-          GROUP BY live.thread_id
+          GROUP BY own.thread_id
         ),
         -- A chat with an open pull request is ready when that pull request is, whatever was reviewed.
         -- A review still in progress is dated by its last update and holds its round back.
@@ -11565,8 +11564,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         .toSorted((a, b) => a.since - b.since);
       const reviewedThreadIds = [...new Set(reviews.map((row) => row.thread_id))];
       // A chat with its own checkout lands through the chats above it in its project, as
-      // RepoCapWakeQueue.landingHeadOf climbs. Their landings count only as a command run started exactly
-      // in the project's root or a member's checkout: shell items and merges record no repository.
+      // RepoCapWakeQueue.landingChainOf climbs. The landing script lands the HEAD it runs at, so theirs
+      // count only as a command run started exactly in this chat's checkout.
       const landings =
         reviews.length === 0
           ? []
@@ -11609,16 +11608,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               ),
               placed AS (
                 SELECT unit.thread_id, unit.depth, landing.kind, landing.command, landing.at, landing.cwd,
-                  project.workspace_root AS root,
-                  json_extract(member.payload_json, '$.worktreePath') AS lander_checkout,
                   json_extract(reviewed.payload_json, '$.worktreePath') AS reviewed_checkout
                 FROM unit
                 JOIN landing ON landing.thread_id = unit.member_id
                 JOIN orchestration_v2_projection_threads AS reviewed ON reviewed.thread_id = unit.thread_id
-                JOIN orchestration_v2_projection_threads AS member ON member.thread_id = unit.member_id
-                LEFT JOIN projection_projects AS project ON project.project_id = reviewed.project_id
               )
-              SELECT thread_id, depth, command, at, cwd, root, lander_checkout, reviewed_checkout FROM placed
+              SELECT thread_id, depth, command, at, cwd, reviewed_checkout FROM placed
               WHERE depth = 0 OR kind = 'command'
             `;
       const landedAt = new Map<string, number>();
@@ -11626,7 +11621,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         if (landing.at === null) continue;
         if (landing.depth === 0) {
           if (landing.command !== null && !invokesLandCommand(landing.command)) continue;
-        } else if (!landedInUnitCheckout(landing)) continue;
+        } else if (!landedInReviewedCheckout(landing)) continue;
         landedAt.set(
           landing.thread_id,
           Math.max(landedAt.get(landing.thread_id) ?? -Infinity, landing.at),

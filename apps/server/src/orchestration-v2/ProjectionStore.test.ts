@@ -1895,8 +1895,9 @@ it.effect("landing readiness counts only ready, unlanded changes, longest ready 
       snapshot: {
         readonly state: "open" | "merged";
         readonly isDraft?: boolean;
-        readonly checksState?: "failing" | "passing";
+        readonly checksState?: "failing" | "passing" | "pending";
         readonly mergedAt?: string;
+        readonly syncedAt?: string;
         readonly mergeability?: "conflicting";
         readonly reviewDecision?: "review-required";
         readonly rebaseRequired?: boolean;
@@ -2107,9 +2108,10 @@ it.effect("landing readiness counts only ready, unlanded changes, longest ready 
       state: "open",
       rebaseRequired: true,
     });
-    // A delegated chat's change landed by the chat it lands through is landed.
+    // The landing script lands the HEAD of the checkout it runs in: a parent landing its own branch
+    // may not carry the delegated chat's commits, so that change still waits.
     const lander = yield* create("not-ready:landing-parent");
-    yield* reviewed("landed:by-parent", 30, undefined, lander.id);
+    yield* reviewed("ready:parent-landed-own-checkout", 30, undefined, lander.id);
     yield* landWithCommand(lander, 10, 0);
     // A reviewer's own chat lands nothing.
     yield* reviewed("not-ready:review-chat", 30, ["review"]);
@@ -2121,9 +2123,9 @@ it.effect("landing readiness counts only ready, unlanded changes, longest ready 
     const siblingRepoLander = yield* create("not-ready:sibling-repo-parent");
     yield* reviewed("ready:sibling-repo-child", 30, undefined, siblingRepoLander.id);
     yield* landWithCommand(siblingRepoLander, 10, 0, undefined, "/projects/landing-readiness/api");
-    // One run from the project root itself, or from the change's own checkout, did.
+    // Nor did one from the project root; one from the change's own checkout landed it.
     const rootLander = yield* create("not-ready:root-parent");
-    yield* reviewed("landed:by-parent-in-root", 30, undefined, rootLander.id);
+    yield* reviewed("ready:parent-landed-in-root", 30, undefined, rootLander.id);
     yield* landWithCommand(rootLander, 10, 0, undefined, "/projects/landing-readiness/");
     const visitingLander = yield* create("not-ready:visiting-parent");
     const visited = yield* reviewed(
@@ -2133,10 +2135,21 @@ it.effect("landing readiness counts only ready, unlanded changes, longest ready 
       visitingLander.id,
     );
     yield* landWithCommand(visitingLander, 10, 0, undefined, visited.worktreePath);
-    // Paths keep their case: on a case-sensitive disk this is another directory than the root.
+    // Paths keep their case: on a case-sensitive disk this is another directory than the checkout.
     const otherCaseLander = yield* create("not-ready:other-case-parent");
-    yield* reviewed("ready:parent-other-case-root", 30, undefined, otherCaseLander.id);
-    yield* landWithCommand(otherCaseLander, 10, 0, undefined, "/Projects/Landing-Readiness");
+    const otherCase = yield* reviewed(
+      "ready:parent-in-other-case-checkout",
+      30,
+      undefined,
+      otherCaseLander.id,
+    );
+    yield* landWithCommand(
+      otherCaseLander,
+      10,
+      0,
+      undefined,
+      otherCase.worktreePath?.toUpperCase(),
+    );
     // A shell item records no directory: the parent's provider may have started it in another
     // repository, so it proves nothing for the change below.
     const shellLander = yield* create("not-ready:shell-parent");
@@ -2177,6 +2190,22 @@ it.effect("landing readiness counts only ready, unlanded changes, longest ready 
       undefined,
       900,
     );
+    // A later sync on another chat that found the same pull request failing outdates this copy.
+    const outdated = yield* create("not-ready:pr-outdated-passing");
+    yield* linkPullRequest(outdated, 6 * 60, { state: "open" }, undefined, 901);
+    const refreshed = yield* create("not-ready:pr-refreshed-failing");
+    yield* linkPullRequest(
+      refreshed,
+      6 * 60,
+      { state: "open", checksState: "failing", syncedAt: iso(5) },
+      undefined,
+      901,
+    );
+    // Required checks still running: not up for merge yet.
+    yield* linkPullRequest(yield* create("not-ready:pending-checks"), 6 * 60, {
+      state: "open",
+      checksState: "pending",
+    });
     // The merge it recorded still stands once that chat is deleted.
     yield* sql`
       UPDATE orchestration_v2_projection_threads SET deleted_at = ${iso(1)}
@@ -2188,8 +2217,10 @@ it.effect("landing readiness counts only ready, unlanded changes, longest ready 
       ThreadId.make("ready:pr"),
       ThreadId.make("ready:cross-repo-child"),
       ThreadId.make("ready:no-worktree-child"),
+      ThreadId.make("ready:parent-in-other-case-checkout"),
+      ThreadId.make("ready:parent-landed-in-root"),
+      ThreadId.make("ready:parent-landed-own-checkout"),
       ThreadId.make("ready:parent-merged"),
-      ThreadId.make("ready:parent-other-case-root"),
       ThreadId.make("ready:parent-shell"),
       ThreadId.make("ready:review-30m"),
       ThreadId.make("ready:sibling-repo-child"),
