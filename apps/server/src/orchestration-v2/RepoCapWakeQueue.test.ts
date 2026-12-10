@@ -757,6 +757,71 @@ it.effect(
 );
 
 it.effect(
+  "a second ready child moves its own send ahead past the refused chat both land through",
+  () => {
+    let refusedParent: ThreadId | undefined;
+    let seats = 1;
+    const admission = RepoConcurrencyAdmission.layerTest({
+      withReservation: (input, use) =>
+        Effect.gen(function* () {
+          const gated = input.wakeThreadId === refusedParent;
+          const allowed = !gated && seats > 0;
+          if (allowed) seats -= 1;
+          const decision = {
+            allowed,
+            activeCount: 1,
+            requestedCount: 1,
+            limit: 1,
+            repoKey: "github.com/gigazoro/codeship",
+            breakdown: [],
+            ...(gated ? { gateFailure: "main_red" as const } : {}),
+          };
+          if (!allowed) return { admitted: false as const, decision };
+          return { admitted: true as const, decision, value: yield* use(decision) };
+        }),
+    });
+    return Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const older = yield* createIdleThread("sibling-older-send");
+      const parent = yield* createIdleThread("sibling-parent");
+      refusedParent = parent;
+      const first = yield* createIdleThread("sibling-first", "/worktrees/sibling-first");
+      const second = yield* createIdleThread("sibling-second", "/worktrees/sibling-second");
+      for (const child of [first, second]) {
+        yield* sql`
+        UPDATE orchestration_v2_projection_threads
+        SET payload_json = json_set(payload_json,
+          '$.lineage.parentThreadId', ${parent},
+          '$.lineage.relationshipToParent', 'subagent',
+          '$.lineage.rootThreadId', ${parent})
+        WHERE thread_id = ${child}
+      `;
+      }
+      // The first child has been ready longest but has no send waiting.
+      yield* linkReadyPullRequest(first, 18);
+      yield* TestClock.adjust("1 second");
+      yield* linkReadyPullRequest(second, 19);
+      yield* agentSend(older, "sibling-older-send", true);
+      yield* TestClock.adjust("1 second");
+      const [secondSend] = yield* agentSend(second, "sibling-second", true);
+      yield* TestClock.adjust("1 second");
+      const [landing] = yield* agentSend(parent, "sibling-parent", true);
+      const queue = yield* RepoCapWakeQueue.make;
+      yield* queue.queueChanged;
+
+      assert.deepEqual(
+        [
+          (yield* runsOf(parent)).find((run) => run.id === landing?.id)?.status,
+          (yield* runsOf(second)).find((run) => run.id === secondSend?.id)?.status,
+          (yield* runsOf(older))[0]?.status,
+        ],
+        ["queued", "starting", "queued"],
+      );
+    }).pipe(Effect.provide(Layer.merge(layerTest, admission)));
+  },
+);
+
+it.effect(
   "a delegated child without a checkout of its own, which may work in another repository, lands its own ready change",
   () =>
     Effect.gen(function* () {
