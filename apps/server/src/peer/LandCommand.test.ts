@@ -11,6 +11,8 @@ describe("invokesLandCommand", () => {
       'export PATH="$HOME/bin:$PATH"; node .github\\scripts\\landing-turn.cjs push',
       "T3_LAND=1 node .github/scripts/landing-turn.cjs land > land.log 2>&1",
       "bash -lc 'node .github/scripts/landing-turn.cjs land'",
+      '/bin/bash -lc "cd repo && node .github/scripts/landing-turn.cjs land"',
+      'node .github/scripts/landing-turn.cjs land && echo "landed"',
       "node .github/scripts/landing-turn.cjs \\\n  land",
     ]) {
       assert.isTrue(invokesLandCommand(command), command);
@@ -24,6 +26,10 @@ describe("invokesLandCommand", () => {
       "grep -n 'landing-turn.cjs land' docs/operations/release.md",
       "node .github/scripts/landing-turn.cjs status",
       "node .github/scripts/landing-turn.cjs landing",
+      "printf 'x; node .github/scripts/landing-turn.cjs land'",
+      "node .github/scripts/landing-turn.cjs land || true",
+      "node .github/scripts/landing-turn.cjs land; echo done",
+      "node .github/scripts/landing-turn.cjs land | tee land.log",
     ]) {
       assert.isFalse(invokesLandCommand(command), command);
     }
