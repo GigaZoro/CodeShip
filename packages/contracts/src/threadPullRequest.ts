@@ -58,7 +58,7 @@ export type ThreadPullRequestSnapshot = typeof ThreadPullRequestSnapshot.Type;
 
 /**
  * Up for merge: open, out of draft, and blocked by no change request, missing required review,
- * failing check, conflict or required rebase. ProjectionStore.getThreadsAwaitingLanding applies
+ * failing or pending check, conflict or required rebase. ProjectionStore.getThreadsAwaitingLanding applies
  * the same rules in SQL.
  */
 export const isPullRequestReadyToLand = (snapshot: ThreadPullRequestSnapshot | null) =>
@@ -67,6 +67,7 @@ export const isPullRequestReadyToLand = (snapshot: ThreadPullRequestSnapshot | n
   snapshot.reviewDecision !== "changes-requested" &&
   snapshot.reviewDecision !== "review-required" &&
   snapshot.checksState !== "failing" &&
+  snapshot.checksState !== "pending" &&
   snapshot.mergeability !== "conflicting" &&
   snapshot.rebaseRequired !== true;
 
