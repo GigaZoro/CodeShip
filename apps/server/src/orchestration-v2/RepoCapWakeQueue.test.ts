@@ -695,6 +695,68 @@ it.effect(
 );
 
 it.effect(
+  "a delegated child's ready change moves its own send ahead when a gate refuses the chat it lands through",
+  () => {
+    let refusedParent: ThreadId | undefined;
+    let seats = 1;
+    const admission = RepoConcurrencyAdmission.layerTest({
+      withReservation: (input, use) =>
+        Effect.gen(function* () {
+          const gated = input.wakeThreadId === refusedParent;
+          const allowed = !gated && seats > 0;
+          if (allowed) seats -= 1;
+          const decision = {
+            allowed,
+            activeCount: 1,
+            requestedCount: 1,
+            limit: 1,
+            repoKey: "github.com/gigazoro/codeship",
+            breakdown: [],
+            ...(gated ? { gateFailure: "main_red" as const } : {}),
+          };
+          if (!allowed) return { admitted: false as const, decision };
+          return { admitted: true as const, decision, value: yield* use(decision) };
+        }),
+    });
+    return Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const older = yield* createIdleThread("refused-parent-older-send");
+      const parent = yield* createIdleThread("refused-parent");
+      refusedParent = parent;
+      const child = yield* createIdleThread(
+        "refused-parent-child",
+        "/worktrees/refused-parent-child",
+      );
+      yield* sql`
+      UPDATE orchestration_v2_projection_threads
+      SET payload_json = json_set(payload_json,
+        '$.lineage.parentThreadId', ${parent},
+        '$.lineage.relationshipToParent', 'subagent',
+        '$.lineage.rootThreadId', ${parent})
+      WHERE thread_id = ${child}
+    `;
+      yield* linkReadyPullRequest(child, 17);
+      yield* agentSend(older, "refused-parent-older-send", true);
+      yield* TestClock.adjust("1 second");
+      const [childSend] = yield* agentSend(child, "refused-parent-child", true);
+      yield* TestClock.adjust("1 second");
+      const [landing] = yield* agentSend(parent, "refused-parent", true);
+      const queue = yield* RepoCapWakeQueue.make;
+      yield* queue.queueChanged;
+
+      assert.deepEqual(
+        [
+          (yield* runsOf(parent)).find((run) => run.id === landing?.id)?.status,
+          (yield* runsOf(child)).find((run) => run.id === childSend?.id)?.status,
+          (yield* runsOf(older))[0]?.status,
+        ],
+        ["queued", "starting", "queued"],
+      );
+    }).pipe(Effect.provide(Layer.merge(layerTest, admission)));
+  },
+);
+
+it.effect(
   "a delegated child without a checkout of its own, which may work in another repository, lands its own ready change",
   () =>
     Effect.gen(function* () {
