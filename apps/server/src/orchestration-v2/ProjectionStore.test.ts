@@ -2037,6 +2037,7 @@ it.effect("landing readiness counts only ready, unlanded changes, longest ready 
         readonly checksState?: "failing" | "passing";
         readonly mergedAt?: string;
       },
+      readySinceMinutesAgo?: number,
     ) =>
       store.apply({
         id: EventId.make(`event:${thread.id}:pull-requests`),
@@ -2053,6 +2054,9 @@ it.effect("landing readiness counts only ready, unlanded changes, longest ready 
               url: "https://github.com/owner/repository/pull/1",
               source: "agent" as const,
               linkedAt: iso(minutesAgo),
+              ...(readySinceMinutesAgo === undefined
+                ? {}
+                : { readySince: iso(readySinceMinutesAgo) }),
               snapshot: {
                 title: "Change",
                 headBranch: thread.id,
@@ -2067,9 +2071,15 @@ it.effect("landing readiness counts only ready, unlanded changes, longest ready 
           ],
         },
       });
-    const addReview = (thread: Thread, minutesAgo: number, status: "running" | "completed") => {
+    const addReview = (
+      thread: Thread,
+      minutesAgo: number,
+      status: "running" | "completed",
+      updatedMinutesAgo = minutesAgo,
+    ) => {
       const nodeId = NodeId.make(`node:${thread.id}:review`);
       const at = ago(minutesAgo);
+      const updatedAt = ago(updatedMinutesAgo);
       return store.apply({
         id: EventId.make(`event:${thread.id}:review`),
         type: "subagent.updated",
@@ -2077,7 +2087,7 @@ it.effect("landing readiness counts only ready, unlanded changes, longest ready 
         nodeId,
         driver,
         providerInstanceId,
-        occurredAt: at,
+        occurredAt: updatedAt,
         payload: {
           id: nodeId,
           threadId: thread.id,
@@ -2097,18 +2107,23 @@ it.effect("landing readiness counts only ready, unlanded changes, longest ready 
           result: status === "completed" ? "No findings." : null,
           startedAt: at,
           completedAt: status === "completed" ? at : null,
-          updatedAt: at,
+          updatedAt,
           workflowRole: "review",
         },
       });
     };
     const reviewed = (id: string, minutesAgo: number, tags?: ReadonlyArray<string>) =>
       create(id, tags).pipe(Effect.tap((thread) => addReview(thread, minutesAgo, "completed")));
-    const landWithCommand = (thread: Thread, minutesAgo: number, exitCode: number) =>
+    const landWithCommand = (
+      thread: Thread,
+      minutesAgo: number,
+      exitCode: number,
+      command = "node .github/scripts/landing-turn.cjs land",
+    ) =>
       sql`
         INSERT INTO command_runs (task_id, thread_id, run_id, command, cwd, directory, status, exit_code, started_at, deadline_at, ended_at)
         VALUES (${`task:${thread.id}:land`}, ${thread.id}, ${`run:${thread.id}:land`},
-          'node .github/scripts/landing-turn.cjs land', ${thread.worktreePath}, '/logs', 'exited',
+          ${command}, ${thread.worktreePath}, '/logs', 'exited',
           ${exitCode}, ${iso(minutesAgo + 1)}, ${iso(minutesAgo - 60)}, ${iso(minutesAgo)})
       `;
     const landFromShell = (thread: Thread, minutesAgo: number) =>
@@ -2142,6 +2157,30 @@ it.effect("landing readiness counts only ready, unlanded changes, longest ready 
       state: "merged",
       mergedAt: iso(10),
     });
+    // Linked 40 hours ago as a draft, ready only since a minute ago.
+    yield* linkPullRequest(yield* create("ready:pr-ready-1m"), 40 * 60, { state: "open" }, 1);
+    // An open pull request decides; a review beside its failing checks does not make it ready.
+    yield* linkPullRequest(yield* reviewed("not-ready:reviewed-failing-pr", 30), 30, {
+      state: "open",
+      checksState: "failing",
+    });
+    // Its review was updated after it landed; it is the completion that dates the review.
+    const redelivered = yield* create("landed:review-updated-after");
+    yield* addReview(redelivered, 30, "completed", 5);
+    yield* landWithCommand(redelivered, 10, 0);
+    yield* landWithCommand(
+      yield* reviewed("landed:quoted-command", 30),
+      10,
+      0,
+      'node ".github/scripts/landing-turn.cjs" "land"',
+    );
+    // A command that only names the landing script lands nothing.
+    yield* landWithCommand(
+      yield* reviewed("ready:mention-only", 25),
+      10,
+      0,
+      "printf 'node .github/scripts/landing-turn.cjs land'",
+    );
     // A reviewer's own chat lands nothing.
     yield* reviewed("not-ready:review-chat", 30, ["review"]);
 
@@ -2149,7 +2188,9 @@ it.effect("landing readiness counts only ready, unlanded changes, longest ready 
       ThreadId.make("ready:review-30h"),
       ThreadId.make("ready:pr"),
       ThreadId.make("ready:review-30m"),
+      ThreadId.make("ready:mention-only"),
       ThreadId.make("ready:land-failed"),
+      ThreadId.make("ready:pr-ready-1m"),
     ]);
   }).pipe(Effect.provide(layerTest)),
 );
