@@ -2369,13 +2369,14 @@ it.effect(
           ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
         >([]);
         const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        // The task joins its implementation parent's landing unit, which leaves only when here is short of memory.
         const a = yield* makeLaptop(database, offers, undefined, {
           headPushed: true,
           hostMetrics: {
             sampledAt: 1_000,
             cpuUtilization: 0.9,
             cpuCount: 8,
-            availableMemoryBytes: 24 * gib,
+            availableMemoryBytes: gib / 4,
             totalMemoryBytes: 32 * gib,
             loadAverage: [12, 12, 12] as const,
           },
