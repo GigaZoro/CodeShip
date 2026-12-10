@@ -2452,7 +2452,7 @@ async function removeCheckout(cwd, directory, { timeoutMs, trackChild, signal, i
     : path.resolve(directory);
   const registrations = await checkoutRegistrations(cwd, options);
   if (stopped()) return;
-  const registered = registrations.find(({ directory }) => path.relative(target, directory) === "");
+  const registered = registrations.find((entry) => path.relative(target, entry.directory) === "");
   if (registered?.locked) throw new Error(`landing: ${target} is ${registered.locked}`);
   // Git refuses to remove a checkout whose .git file vanished during an interrupted teardown.
   if (!registered || !fs.existsSync(path.join(target, ".git"))) {
