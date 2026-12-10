@@ -222,6 +222,9 @@ export const ProjectionStoreV2Error = Schema.Union([
 ]);
 export type ProjectionStoreV2Error = typeof ProjectionStoreV2Error.Type;
 
+/** Starts the message id of a run sent to another account after an OAuth refresh failure. */
+export const AUTH_REFRESH_FAILOVER_MESSAGE_PREFIX = "auth-refresh-failover:";
+
 /** A thread whose latest run a rejected login stopped. */
 export type ProjectionSignedOutCandidate = Pick<
   OrchestrationV2ThreadShell,
@@ -247,6 +250,8 @@ export type ProjectionSignedOutCandidate = Pick<
   readonly fallbackModelSelections?: ReadonlyArray<ModelSelection>;
   /** Whether the stopped run belonged to a scheduled task. */
   readonly scheduled?: boolean;
+  /** Refresh-failure failovers in the latest run's continuation chain, itself included, whatever came between. */
+  readonly authRefreshFailovers: number;
   readonly message: Pick<
     OrchestrationV2ConversationMessage,
     "text" | "context" | "attachments" | "scheduledTaskId"
@@ -5955,7 +5960,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
 
     /**
      * The scheduled task a run's continuation chain started from, and its fallbacks while no earlier
-     * run of the chain did work: a continuation's own message names no task.
+     * run of the chain did work: a continuation's own message names no task. Also counts the chain's
+     * refresh-failure failovers, which bound the next one.
      */
     const loadOriginScheduledTask = Effect.fn("ProjectionStore.loadOriginScheduledTask")(function* (
       threadId: ThreadId,
@@ -5964,6 +5970,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       const fallbacksColumn = yield* hasScheduledTaskFallbacksColumn();
       const [row] = yield* sql<{
         readonly task_id: string | null;
+        readonly auth_refresh_failovers: number;
         readonly prior_work_done: number;
         readonly fallback_model_selections_json: string | null;
       }>`
@@ -6022,6 +6029,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           FROM origin
         )
         SELECT (SELECT task_id FROM origin_task) AS task_id,
+        (
+          SELECT COUNT(*)
+          FROM origin_chain
+          WHERE substr(user_message_id, 1, ${AUTH_REFRESH_FAILOVER_MESSAGE_PREFIX.length}) = ${AUTH_REFRESH_FAILOVER_MESSAGE_PREFIX}
+        ) AS auth_refresh_failovers,
         EXISTS (
           SELECT 1
           FROM origin_chain prior
@@ -6057,6 +6069,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         Option.isSome(decoded) && decoded.value.length > 0 ? decoded.value : undefined;
       return {
         taskId: row?.task_id == null ? null : ScheduledTaskId.make(row.task_id),
+        authRefreshFailovers: row?.auth_refresh_failovers ?? 0,
         fallbacks,
       };
     });
@@ -6495,6 +6508,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             workDone: row.work_done === 1,
             ...(row.error_code === null ? {} : { failureCode: row.error_code }),
             ...(scheduled ? { scheduled: true } : {}),
+            authRefreshFailovers: origin?.authRefreshFailovers ?? 0,
             ...(origin?.fallbacks === undefined
               ? {}
               : { fallbackModelSelections: origin.fallbacks }),

@@ -529,9 +529,6 @@ export function resetCreditResumeCommand(input: FailoverInput): DispatchCommand 
 
 // A stop older than this is left to the person, as a lost connection's is.
 const MAX_SIGNED_OUT_FAILURE_AGE_MS = 24 * 60 * 60 * 1000;
-const AUTH_REFRESH_FAILOVER = "auth-refresh-failover";
-// A resume after the cooldown carries the count on, so it never restarts the failover budget.
-const AUTH_REFRESH_FAILOVER_ATTEMPT = /^(?:signed-in-resume:)?auth-refresh-failover:(\d+):/;
 /** Cap pre-work OAuth refresh failover chains so a fleet-wide outage cannot bounce indefinitely. */
 const MAX_AUTH_REFRESH_FAILOVERS = 2;
 
@@ -544,11 +541,6 @@ function isAuthRefreshFailure(
   thread: Pick<ProjectionStore.ProjectionSignedOutCandidate, "failureCode">,
 ): boolean {
   return thread.failureCode === AUTH_REFRESH_FAILED_FAILURE_CODE;
-}
-
-function authRefreshFailoverAttempt(messageId: string): number {
-  const match = AUTH_REFRESH_FAILOVER_ATTEMPT.exec(messageId);
-  return match === null ? 0 : Number(match[1]);
 }
 
 /** Whether the thread still waits on the account whose login its latest run's failure rejected. */
@@ -574,7 +566,7 @@ function signedOutSearch({ thread, ...input }: SignedOutInput) {
   );
   if (current === undefined) return null;
   if (isAuthRefreshFailure(thread)) {
-    if (authRefreshFailoverAttempt(thread.latestRunUserMessageId) >= MAX_AUTH_REFRESH_FAILOVERS) {
+    if (thread.authRefreshFailovers >= MAX_AUTH_REFRESH_FAILOVERS) {
       return null;
     }
     const completedAtMs = DateTime.toEpochMillis(thread.latestRunCompletedAt);
@@ -629,7 +621,7 @@ export function signedOutFailoverCommand(input: SignedOutInput): DispatchCommand
         : null;
   if (modelSelection === null) return null;
   const id = authRefresh
-    ? `${AUTH_REFRESH_FAILOVER}:${authRefreshFailoverAttempt(thread.latestRunUserMessageId) + 1}:${thread.id}:${thread.latestRunId}:${modelSelection.instanceId}`
+    ? `${ProjectionStore.AUTH_REFRESH_FAILOVER_MESSAGE_PREFIX}${thread.authRefreshFailovers + 1}:${thread.id}:${thread.latestRunId}:${modelSelection.instanceId}`
     : `signed-out-failover:${thread.id}:${thread.latestRunId}:${modelSelection.instanceId}`;
   return {
     type: "message.dispatch",
@@ -684,9 +676,7 @@ export function signedInResumeCommand({
   ) {
     return null;
   }
-  const id = isAuthRefreshFailure(thread)
-    ? `${SIGNED_IN_RESUME}:${AUTH_REFRESH_FAILOVER}:${authRefreshFailoverAttempt(thread.latestRunUserMessageId)}:${thread.id}:${thread.latestRunId}`
-    : `${SIGNED_IN_RESUME}:${thread.id}:${thread.latestRunId}`;
+  const id = `${SIGNED_IN_RESUME}:${thread.id}:${thread.latestRunId}`;
   return {
     type: "message.dispatch",
     commandId: CommandId.make(id),

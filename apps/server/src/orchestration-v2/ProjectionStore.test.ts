@@ -32,6 +32,7 @@ import {
   ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
   type OrchestrationV2AppThread,
   type OrchestrationV2DomainEvent,
+  type OrchestrationV2ProviderFailure,
   type OrchestrationV2ProviderThread,
   type OrchestrationV2RunStatus,
   type OrchestrationV2RuntimeRequest,
@@ -307,6 +308,105 @@ const addRolledBackRecoveryCandidate = Effect.fn("addRolledBackRecoveryCandidate
   });
 
   return threadId;
+});
+
+const authRefreshFailure: OrchestrationV2ProviderFailure = {
+  class: "provider_error",
+  message: "Could not renew the ChatGPT connection. Retry, or sign in again.",
+  code: AUTH_REFRESH_FAILED_FAILURE_CODE,
+  retryable: true,
+};
+
+/** Appends failed runs to the thread, each an automatic continuation of the one before. */
+const applyFailedRunChain = Effect.fn("applyFailedRunChain")(function* (
+  threadId: ThreadId,
+  entries: ReadonlyArray<{
+    readonly key: string;
+    readonly providerInstanceId: ProviderInstanceId;
+    readonly messageId?: string;
+    readonly scheduledTaskId?: ScheduledTaskId;
+    readonly failure: OrchestrationV2ProviderFailure;
+  }>,
+) {
+  const store = yield* ProjectionStore.ProjectionStoreV2;
+  const now = yield* DateTime.now;
+  const previous = (yield* store.getThreadProjection(threadId)).runs[0]!;
+  let continuationOf: RunId | undefined;
+  for (const [index, entry] of entries.entries()) {
+    const runId = RunId.make(`run:${threadId}:${entry.key}`);
+    const nodeId = NodeId.make(`node:${threadId}:${entry.key}`);
+    const messageId = MessageId.make(entry.messageId ?? `message:${threadId}:${entry.key}`);
+    yield* store.apply({
+      id: EventId.make(`event:${threadId}:${entry.key}:message`),
+      type: "message.updated",
+      threadId,
+      occurredAt: now,
+      payload: {
+        id: messageId,
+        threadId,
+        runId,
+        nodeId,
+        createdBy: "user",
+        creationSource: "server",
+        ...(entry.scheduledTaskId === undefined ? {} : { scheduledTaskId: entry.scheduledTaskId }),
+        role: "user",
+        text: "Run check",
+        attachments: [],
+        streaming: false,
+        createdAt: now,
+        updatedAt: now,
+      },
+    });
+    yield* store.apply({
+      id: EventId.make(`event:${threadId}:${entry.key}:run`),
+      type: "run.created",
+      threadId,
+      runId,
+      nodeId,
+      driver,
+      providerInstanceId: entry.providerInstanceId,
+      occurredAt: now,
+      payload: {
+        ...previous,
+        id: runId,
+        providerInstanceId: entry.providerInstanceId,
+        ordinal: previous.ordinal + 1 + index,
+        rootNodeId: nodeId,
+        userMessageId: messageId,
+        ...(continuationOf === undefined ? {} : { automaticContinuationOfRunId: continuationOf }),
+        status: "failed",
+        completedAt: DateTime.add(now, { seconds: 1 + index }),
+      },
+    });
+    yield* store.apply({
+      id: EventId.make(`event:${threadId}:${entry.key}:error`),
+      type: "turn-item.updated",
+      threadId,
+      runId,
+      nodeId,
+      driver,
+      occurredAt: now,
+      payload: {
+        id: TurnItemId.make(`item:${threadId}:${entry.key}:error`),
+        threadId,
+        runId,
+        nodeId,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 1,
+        status: "failed",
+        title: "Provider session failed to open",
+        startedAt: now,
+        completedAt: now,
+        updatedAt: now,
+        type: "error",
+        failure: entry.failure,
+      },
+    });
+    continuationOf = runId;
+  }
 });
 
 const failCandidateRun = Effect.fn("failCandidateRun")(function* (
@@ -10855,7 +10955,6 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         const store = yield* ProjectionStore.ProjectionStoreV2;
         const sql = yield* SqlClient.SqlClient;
         const threadId = yield* addRolledBackRecoveryCandidate("auth-refresh-chain");
-        const previous = (yield* store.getThreadProjection(threadId)).runs[0]!;
         const now = yield* DateTime.now;
         const limitedInstanceId = ProviderInstanceId.make("codex_chain_limited");
         const refreshInstanceId = ProviderInstanceId.make("codex_chain_refresh");
@@ -10883,14 +10982,13 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
             ${DateTime.formatIso(now)}, ${DateTime.formatIso(now)}, NULL, NULL, 'idle', NULL, 0
           )
         `;
-        const runs = [
+        yield* applyFailedRunChain(threadId, [
           {
             key: "origin",
             providerInstanceId: limitedInstanceId,
-            text: "Run check",
-            scheduled: true,
+            scheduledTaskId: taskId,
             failure: {
-              class: "usage_limit" as const,
+              class: "usage_limit",
               message: "Usage limit reached.",
               code: "usage_limit_reached",
               retryable: true,
@@ -10899,105 +10997,71 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           {
             key: "continuation",
             providerInstanceId: refreshInstanceId,
-            text: "Continue where you left off.",
-            scheduled: false,
-            failure: {
-              class: "provider_error" as const,
-              message: "Could not renew the ChatGPT connection. Retry, or sign in again.",
-              code: AUTH_REFRESH_FAILED_FAILURE_CODE,
-              retryable: true,
-            },
+            failure: authRefreshFailure,
           },
-        ];
-        let continuationOf: RunId | undefined;
-        for (const [index, entry] of runs.entries()) {
-          const runId = RunId.make(`run:auth-refresh-chain:${entry.key}`);
-          const nodeId = NodeId.make(`node:auth-refresh-chain:${entry.key}`);
-          const messageId = MessageId.make(`message:auth-refresh-chain:${entry.key}`);
-          yield* store.apply({
-            id: EventId.make(`event:auth-refresh-chain:${entry.key}:message`),
-            type: "message.updated",
-            threadId,
-            occurredAt: now,
-            payload: {
-              id: messageId,
-              threadId,
-              runId,
-              nodeId,
-              createdBy: "user",
-              creationSource: "server",
-              ...(entry.scheduled ? { scheduledTaskId: taskId } : {}),
-              role: "user",
-              text: entry.text,
-              attachments: [],
-              streaming: false,
-              createdAt: now,
-              updatedAt: now,
-            },
-          });
-          yield* store.apply({
-            id: EventId.make(`event:auth-refresh-chain:${entry.key}:run`),
-            type: "run.created",
-            threadId,
-            runId,
-            nodeId,
-            driver,
-            providerInstanceId: entry.providerInstanceId,
-            occurredAt: now,
-            payload: {
-              ...previous,
-              id: runId,
-              providerInstanceId: entry.providerInstanceId,
-              ordinal: previous.ordinal + 1 + index,
-              rootNodeId: nodeId,
-              userMessageId: messageId,
-              ...(continuationOf === undefined
-                ? {}
-                : { automaticContinuationOfRunId: continuationOf }),
-              status: "failed",
-              completedAt: DateTime.add(now, { seconds: 1 + index }),
-            },
-          });
-          yield* store.apply({
-            id: EventId.make(`event:auth-refresh-chain:${entry.key}:error`),
-            type: "turn-item.updated",
-            threadId,
-            runId,
-            nodeId,
-            driver,
-            occurredAt: now,
-            payload: {
-              id: TurnItemId.make(`item:auth-refresh-chain:${entry.key}:error`),
-              threadId,
-              runId,
-              nodeId,
-              providerThreadId: null,
-              providerTurnId: null,
-              nativeItemRef: null,
-              parentItemId: null,
-              ordinal: 1,
-              status: "failed",
-              title: "Provider session failed to open",
-              startedAt: now,
-              completedAt: now,
-              updatedAt: now,
-              type: "error",
-              failure: entry.failure,
-            },
-          });
-          continuationOf = runId;
-        }
+        ]);
 
         const candidate = (yield* store.getSignedOutCandidates({
           now: DateTime.add(now, { seconds: 5 }),
           maxAgeMs: 60_000,
         })).find((row) => row.id === threadId);
-        assert.equal(candidate?.latestRunId, RunId.make("run:auth-refresh-chain:continuation"));
+        assert.equal(candidate?.latestRunId, RunId.make(`run:${threadId}:continuation`));
+        assert.equal(candidate?.authRefreshFailovers, 0);
         assert.equal(candidate?.message.scheduledTaskId, undefined);
         assert.isTrue(candidate?.scheduled);
         assert.deepEqual(candidate?.fallbackModelSelections, [fallback]);
         yield* sql`DELETE FROM orchestration_v2_projection_turn_items WHERE thread_id = ${threadId}`;
         yield* sql`DELETE FROM scheduled_tasks WHERE task_id = ${taskId}`;
+      }),
+  );
+
+  it.effect(
+    "counts every refresh-failure failover in the continuation chain across other failures and resumes",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const sql = yield* SqlClient.SqlClient;
+        const threadId = yield* addRolledBackRecoveryCandidate("auth-refresh-mixed");
+        const now = yield* DateTime.now;
+        const instanceA = ProviderInstanceId.make("codex_mixed_a");
+        const instanceB = ProviderInstanceId.make("codex_mixed_b");
+        yield* applyFailedRunChain(threadId, [
+          {
+            key: "origin",
+            providerInstanceId: instanceA,
+            failure: authRefreshFailure,
+          },
+          {
+            key: "failover-1",
+            providerInstanceId: instanceB,
+            messageId: `auth-refresh-failover:1:${threadId}:origin:${instanceB}`,
+            failure: {
+              class: "provider_error",
+              message: "Authentication failed.",
+              code: "authentication_failed",
+              retryable: false,
+            },
+          },
+          {
+            key: "resume",
+            providerInstanceId: instanceB,
+            messageId: `signed-in-resume:${threadId}:failover-1`,
+            failure: authRefreshFailure,
+          },
+          {
+            key: "failover-2",
+            providerInstanceId: instanceA,
+            messageId: `auth-refresh-failover:1:${threadId}:resume:${instanceA}`,
+            failure: authRefreshFailure,
+          },
+        ]);
+
+        const candidate = (yield* store.getSignedOutCandidates({
+          now: DateTime.add(now, { seconds: 10 }),
+          maxAgeMs: 60_000,
+        })).find((row) => row.id === threadId);
+        assert.equal(candidate?.authRefreshFailovers, 2);
+        yield* sql`DELETE FROM orchestration_v2_projection_turn_items WHERE thread_id = ${threadId}`;
       }),
   );
 

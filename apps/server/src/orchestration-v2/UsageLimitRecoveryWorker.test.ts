@@ -1133,6 +1133,7 @@ const signedOutThread: ProjectionStore.ProjectionSignedOutCandidate = {
   latestRunCompletedAt: DateTime.makeUnsafe(now - 120_000),
   latestRunUserMessageId: MessageId.make("message:failover"),
   workDone: false,
+  authRefreshFailovers: 0,
   message: {
     text: "Summarise the inbox",
     context: { version: 1, records: [] },
@@ -1737,12 +1738,7 @@ describe("signedOutFailoverCommand", () => {
       assert.isNull(
         signedOutFailoverCommand({
           ...base,
-          thread: {
-            ...refreshThread,
-            latestRunUserMessageId: MessageId.make(
-              `auth-refresh-failover:2:${thread.id}:${runId}:${codexBackup}`,
-            ),
-          },
+          thread: { ...refreshThread, authRefreshFailovers: 2 },
           nowMs: now,
         }),
       );
@@ -1794,35 +1790,20 @@ describe("signedOutFailoverCommand", () => {
       );
     });
 
-    it("keeps the failover budget spent when the resume after cooldown fails to refresh again", () => {
-      const resumeSettings = { ...refreshSettings, autoResumeLimitedThreads: true };
+    it("keeps the failover budget spent when a later run of the chain fails to refresh again", () => {
       const afterCooldown = now + AUTH_REFRESH_FAILURE_COOLDOWN_MS;
-      const exhausted = {
-        ...refreshThread,
-        latestRunUserMessageId: MessageId.make(
-          `auth-refresh-failover:2:${thread.id}:${runId}:${codexBackup}`,
-        ),
-      };
-      const resumed = signedInResumeCommand({
-        mcpSignInsNeeded: new Map(),
-        thread: exhausted,
-        settings: resumeSettings,
-        providers: [codexProvider(codexMain, { checkedAt: "2026-10-29T12:30:00.000Z" })],
-        recordedLimits: new Map(),
-        nowMs: afterCooldown,
-      });
-      assert.isNotNull(resumed);
-      const resumedRunId = RunId.make("run:resumed-after-cooldown");
+      // A resume after another kind of failure starts the latest run; the chain already spent both.
       const resumedThread = {
-        ...exhausted,
-        latestRunId: resumedRunId,
-        latestRunUserMessageId: resumed!.messageId!,
+        ...refreshThread,
+        latestRunId: RunId.make("run:resumed-after-cooldown"),
+        latestRunUserMessageId: MessageId.make(`signed-in-resume:${thread.id}:${runId}`),
         latestRunCompletedAt: DateTime.makeUnsafe(afterCooldown),
+        authRefreshFailovers: 2,
       };
       const base = {
         mcpSignInsNeeded: new Map(),
         thread: resumedThread,
-        settings: resumeSettings,
+        settings: { ...refreshSettings, autoResumeLimitedThreads: true },
         providers: [
           codexProvider(codexMain, { checkedAt: "2026-10-29T13:30:00.000Z" }),
           codexProvider(codexBackup),
@@ -1834,6 +1815,13 @@ describe("signedOutFailoverCommand", () => {
       assert.isNull(signedOutFailoverCommand(base));
       assert.isNull(
         signedInResumeCommand({ ...base, nowMs: afterCooldown + AUTH_REFRESH_FAILURE_COOLDOWN_MS }),
+      );
+      assert.include(
+        signedOutFailoverCommand({
+          ...base,
+          thread: { ...resumedThread, authRefreshFailovers: 1 },
+        })?.messageId,
+        `auth-refresh-failover:2:${thread.id}:`,
       );
     });
   });
