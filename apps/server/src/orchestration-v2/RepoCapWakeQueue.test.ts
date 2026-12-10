@@ -556,12 +556,9 @@ it.effect("a refusal for lack of a seat does not hold back a later send that nee
   }).pipe(Effect.provide(Layer.merge(layerTest, admission)));
 });
 
-const oneSeatAdmission = (
-  repositoryOf?: RepoConcurrencyAdmission.RepoConcurrencyAdmission["Service"]["repositoryOf"],
-) => {
+const oneSeatAdmission = () => {
   let seats = 1;
   return RepoConcurrencyAdmission.layerTest({
-    ...(repositoryOf === undefined ? {} : { repositoryOf }),
     withReservation: (_input, use) =>
       Effect.gen(function* () {
         const allowed = seats > 0;
@@ -636,7 +633,7 @@ it.effect(
       const sql = yield* SqlClient.SqlClient;
       const older = yield* createIdleThread("child-ready-older-send");
       const parent = yield* createIdleThread("child-ready-parent");
-      const child = yield* createIdleThread("child-ready-child");
+      const child = yield* createIdleThread("child-ready-child", "/worktrees/child-ready-child");
       yield* sql`
       UPDATE orchestration_v2_projection_threads
       SET payload_json = json_set(payload_json,
@@ -667,7 +664,7 @@ it.effect(
 );
 
 it.effect(
-  "a delegated child working in another repository lands its own ready change, not through its parent",
+  "a delegated child without a checkout of its own, which may work in another repository, lands its own ready change",
   () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
@@ -693,20 +690,7 @@ it.effect(
         "starting",
       );
       assert.equal((yield* runsOf(parent)).find((run) => run.id === landing?.id)?.status, "queued");
-    }).pipe(
-      Effect.provide(
-        Layer.merge(
-          layerTest,
-          oneSeatAdmission(({ wakeThreadId }) =>
-            Effect.succeed(
-              wakeThreadId === ThreadId.make("thread:cross-repo-child")
-                ? "github.com/gigazoro/agent-config"
-                : "github.com/gigazoro/codeship",
-            ),
-          ),
-        ),
-      ),
-    ),
+    }).pipe(Effect.provide(Layer.merge(layerTest, oneSeatAdmission()))),
 );
 
 it.effect(
@@ -736,7 +720,10 @@ it.effect("a ready chat whose parent cannot be read still lets the line move", (
     const sql = yield* SqlClient.SqlClient;
     const older = yield* createIdleThread("unreadable-parent-older-send");
     const parent = yield* createIdleThread("unreadable-parent");
-    const child = yield* createIdleThread("unreadable-parent-child");
+    const child = yield* createIdleThread(
+      "unreadable-parent-child",
+      "/worktrees/unreadable-parent-child",
+    );
     yield* sql`
       UPDATE orchestration_v2_projection_threads
       SET payload_json = json_set(payload_json,
