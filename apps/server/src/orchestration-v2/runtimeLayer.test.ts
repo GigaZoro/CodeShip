@@ -5189,7 +5189,10 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         source: "agent",
       });
       let syncs = 0;
-      const sync = (snapshot: { readonly isDraft: boolean; readonly checksState?: "failing" }) =>
+      const sync = (snapshot: {
+        readonly isDraft: boolean;
+        readonly checksState?: "failing" | "pending";
+      }) =>
         orchestrator.dispatch({
           type: "thread.pull-request-link.sync",
           commandId: CommandId.make(`pr-ready-sync-${++syncs}`),
@@ -5222,6 +5225,10 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       yield* sync({ isDraft: false });
       assert.equal(yield* readySince, turnedReady);
       yield* sync({ isDraft: false, checksState: "failing" });
+      assert.isUndefined(yield* readySince);
+      // Its wait on required checks is not time spent ready to land.
+      yield* TestClock.adjust("1 hour");
+      yield* sync({ isDraft: false, checksState: "pending" });
       assert.isUndefined(yield* readySince);
       yield* TestClock.adjust("1 hour");
       yield* sync({ isDraft: false });
