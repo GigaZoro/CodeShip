@@ -172,20 +172,15 @@ export const make = Effect.gen(function* () {
     return undefined;
   });
 
-  const repositoryOfThread = (thread: Pick<OrchestrationV2AppThread, "id" | "projectId">) =>
-    Option.isNone(admission)
-      ? Effect.succeed<string>(thread.projectId)
-      : admission.value.repositoryOf({ projectId: thread.projectId, wakeThreadId: thread.id });
-
   /**
-   * The chat a ready change lands through, as MachinePlacement's landing units have it: the
-   * topmost live implementation chat up its delegated-child links in the same repository.
+   * The chat a ready change lands through, as getThreadsAwaitingLanding's landing units have it:
+   * the topmost live implementation chat up its delegated-child links in the same project. A
+   * delegate into another repository is a chat of that repository's project.
    */
   const landingHeadOf = Effect.fn("RepoCapWakeQueue.landingHeadOf")(function* (threadId: ThreadId) {
     const thread = yield* projections.findThread(threadId).pipe(NodeSqliteClient.inBackground);
     if (thread === null) return threadId;
     let head: OrchestrationV2AppThread = thread;
-    const repository = yield* repositoryOfThread(head);
     for (let depth = 0; depth < LANDING_UNIT_MAX_DEPTH; depth++) {
       const parentThreadId = head.lineage?.parentThreadId;
       if (head.lineage?.relationshipToParent !== "subagent" || parentThreadId == null) break;
@@ -195,8 +190,7 @@ export const make = Effect.gen(function* () {
       if (
         parent === null ||
         parent.projectId !== head.projectId ||
-        !isLiveImplementationThread(parent) ||
-        (yield* repositoryOfThread(parent)) !== repository
+        !isLiveImplementationThread(parent)
       ) {
         break;
       }
@@ -244,7 +238,10 @@ export const make = Effect.gen(function* () {
     let stillWaiting = false;
     let drainedMidSweep = false;
     const considered = new Set<RunId>();
-    const consider = Effect.fn("RepoCapWakeQueue.consider")(function* (run: OrchestrationV2Run) {
+    const consider = Effect.fn("RepoCapWakeQueue.consider")(function* (
+      run: OrchestrationV2Run,
+      landsReadyChange = false,
+    ) {
       considered.add(run.id);
       seenHeldIds.add(run.id);
       // A drain that began mid-sweep starts nothing; its end wakes the queue.
@@ -281,7 +278,14 @@ export const make = Effect.gen(function* () {
       );
       const isBackingOff = (candidate: OrchestrationV2Run) =>
         (blockedUntilMs.get(candidate.id) ?? 0) > nowMs;
-      const head = held[0];
+      // On a chat with a change ready to land, the send that lands it goes ahead of its others.
+      const drain = landsReadyChange
+        ? yield* firstFromDrainSender(
+            messages,
+            held.filter((candidate) => !isBackingOff(candidate)),
+          )
+        : undefined;
+      const head = drain ?? held[0];
       if (head === undefined || isBackingOff(head)) {
         stillWaiting = true;
         return;
@@ -304,7 +308,7 @@ export const make = Effect.gen(function* () {
         );
       let result = yield* reserve(head);
       const gate = result.admitted ? undefined : result.decision.gateFailure;
-      if (gate === "main_red") {
+      if (gate === "main_red" && drain === undefined) {
         // Rework waiting behind other messages on this thread still gets to clear the gate.
         const rework = yield* firstFromDrainSender(
           messages,
@@ -354,7 +358,7 @@ export const make = Effect.gen(function* () {
       if (drainedMidSweep) break;
       const runs = yield* threadRuns(threadId).pipe(skipUnreadable(threadId));
       const held = runs?.find(isHeldByRepoCap);
-      if (held !== undefined) yield* consider(held);
+      if (held !== undefined) yield* consider(held, true);
     }
     while (!drainedMidSweep && page.length > 0) {
       for (const run of page) {

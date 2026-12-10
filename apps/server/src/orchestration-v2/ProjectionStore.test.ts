@@ -1935,6 +1935,7 @@ it.effect("landing readiness counts only ready, unlanded changes, longest ready 
       status: "running" | "completed",
       updatedMinutesAgo = minutesAgo,
       verdict: "approved" | "changes_required" | "blocked" | null = "approved",
+      round = 1,
     ) => {
       const nodeId = NodeId.make(`node:${thread.id}:review:${minutesAgo}`);
       const at = ago(minutesAgo);
@@ -1973,7 +1974,7 @@ it.effect("landing readiness counts only ready, unlanded changes, longest ready 
             : {
                 review: {
                   part: 1,
-                  round: 1,
+                  round,
                   outcome: {
                     verdict,
                     reviewer: { driver, providerInstanceId, model: null },
@@ -2066,10 +2067,15 @@ it.effect("landing readiness counts only ready, unlanded changes, longest ready 
     const overruled = yield* create("not-ready:approval-then-rejection");
     yield* addReview(overruled, 60, "completed", 60, "approved");
     yield* addReview(overruled, 20, "completed", 20, "blocked");
-    // Ready from the approval that answered the rejection, not from the first review.
+    // Ready from the next round's approval that answered the rejection, not from the first review.
     const reworked = yield* create("ready:rejection-then-approval");
     yield* addReview(reworked, 60, "completed", 60, "changes_required");
-    yield* addReview(reworked, 15, "completed", 15, "approved");
+    yield* addReview(reworked, 15, "completed", 15, "approved", 2);
+    // Reviewers of one round judge the same change: one that finishes later approving it does not
+    // lift the other's veto.
+    const vetoed = yield* create("not-ready:veto-then-approval-same-round");
+    yield* addReview(vetoed, 40, "completed", 40, "changes_required");
+    yield* addReview(vetoed, 15, "completed", 15, "approved");
     yield* linkPullRequest(yield* create("not-ready:conflicting-pr"), 6 * 60, {
       state: "open",
       mergeability: "conflicting",
@@ -2086,6 +2092,10 @@ it.effect("landing readiness counts only ready, unlanded changes, longest ready 
     const lander = yield* create("not-ready:landing-parent");
     yield* reviewed("landed:by-parent", 30, undefined, lander.id);
     yield* landWithCommand(lander, 10, 0);
+    // So is one whose change merged through that chat's pull request.
+    const merger = yield* create("not-ready:merging-parent");
+    yield* reviewed("landed:by-parent-merge", 30, undefined, merger.id);
+    yield* linkPullRequest(merger, 40, { state: "merged", mergedAt: iso(10) });
     // A reviewer's own chat lands nothing.
     yield* reviewed("not-ready:review-chat", 30, ["review"]);
 
