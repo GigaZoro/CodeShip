@@ -78,6 +78,13 @@ function scriptWords(command: string): string {
 export const invokesLandCommand = (command: string): boolean =>
   landingSubcommands(command).length > 0;
 
+// A step that ends or replaces the shell (`exit 0`, `exec>/dev/null true`), runs other shell
+// code in it (`source`, `.`, `eval`), or runs a command word the shell expands can succeed
+// before the landing runs, so a command with one proves nothing.
+const ENDS_SHELL = /(?:^|[\s;&|()<>{}])(?:exit|exec|logout|source|eval|\.)(?=$|[\s;&|()<>{}])/;
+const EXPANDED_COMMAND = /(?:^|[;&|(){}])\s*(?:[A-Za-z_]\w*=\S*\s+)*[`$]/;
+const endsShell = (text: string) => ENDS_SHELL.test(text) || EXPANDED_COMMAND.test(text);
+
 /** The landing script's subcommands in a command whose success proves each of them ran. */
 const landingSubcommands = (command: string): ReadonlyArray<string> => {
   const words = scriptWords(command);
@@ -88,8 +95,6 @@ const landingSubcommands = (command: string): ReadonlyArray<string> => {
   const steps = last.split("&&");
   if (steps.some((step) => /[|&()]/.test(step))) return [];
   const landings = steps.map((step) => LAND_STEP.exec(step.trim()));
-  // A step that ends or replaces the shell, `exec true` or `exit 0`, succeeds before the landing runs.
-  const endsShell = (text: string) => /(?:^|\s)(?:exit|exec|logout)(?:\s|$)/.test(text);
   if (
     lists.some(endsShell) ||
     steps.some((step, index) => landings[index] === null && endsShell(step))

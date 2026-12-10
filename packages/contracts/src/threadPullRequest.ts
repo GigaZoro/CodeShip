@@ -155,6 +155,11 @@ export const ThreadPullRequestLink = Schema.Struct({
   linkedAt: IsoDateTime,
   /** When its snapshot last turned ready to land; absent while it is not. */
   readySince: Schema.optional(IsoDateTime),
+  /**
+   * When a sync last found it not ready to land, kept once it is ready again, so a copy in another
+   * chat that missed the block still dates its ready period from after it.
+   */
+  blockedAt: Schema.optional(IsoDateTime),
   snapshot: Schema.NullOr(ThreadPullRequestSnapshot),
   stack: Schema.NullOr(ThreadPullRequestStack),
   watch: Schema.optional(ThreadPullRequestWatch),
