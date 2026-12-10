@@ -663,6 +663,28 @@ it.effect(
     }).pipe(Effect.provide(Layer.merge(layerTest, oneSeatAdmission()))),
 );
 
+it.effect(
+  "on a ready chat, the reviewer's landing send takes the seat ahead of the chat's other sends",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`CREATE TABLE IF NOT EXISTS scheduled_task_cap_exemption (task_id TEXT PRIMARY KEY, exemption TEXT NOT NULL)`;
+      const plain = yield* createIdleThread("ready-drain-plain-sender");
+      const reviewer = yield* createIdleThread("ready-drain-reviewer", null, projectId, ["review"]);
+      const ready = yield* createIdleThread("ready-drain-target");
+      yield* linkReadyPullRequest(ready, 14);
+      const [ordinary] = yield* agentSend(ready, "ready-drain-ordinary", true, plain);
+      yield* TestClock.adjust("1 second");
+      const [landing] = yield* agentSend(ready, "ready-drain-landing", true, reviewer);
+      const queue = yield* RepoCapWakeQueue.make;
+      yield* queue.queueChanged;
+
+      const runs = yield* runsOf(ready);
+      assert.equal(runs.find((run) => run.id === landing?.id)?.status, "starting");
+      assert.equal(runs.find((run) => run.id === ordinary?.id)?.status, "queued");
+    }).pipe(Effect.provide(Layer.merge(layerTest, oneSeatAdmission()))),
+);
+
 it.effect("a ready chat whose parent cannot be read still lets the line move", () =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
