@@ -1090,6 +1090,98 @@ describe("checkpoint ref cleanup", () => {
     ),
   );
 
+  const recordCheckpointRefDeletions = (batches: string[][]) =>
+    Layer.effect(
+      GitVcsDriver.GitVcsDriver,
+      Effect.map(GitVcsDriver.GitVcsDriver, (git) => ({
+        ...git,
+        execute: (input: Parameters<typeof git.execute>[0]) => {
+          if (input.args.join(" ") === "update-ref --no-deref -z --stdin") {
+            batches.push(
+              (input.stdin ?? "")
+                .split("\0\0")
+                .filter(Boolean)
+                .map((line) => line.replace(/^delete /, "")),
+            );
+          }
+          return git.execute(input);
+        },
+      })),
+    );
+  // Packed in one write: thousands of loose ref locks would dominate the test.
+  const addEligibleBacklog = Effect.fn("test.addEligibleBacklog")(function* (
+    fixture: Effect.Success<ReturnType<typeof checkpointCleanupFixture>>,
+    owned: string[],
+    unrelated: string[],
+  ) {
+    const scopeRef = owned[0]!;
+    const backlog = Array.from(
+      { length: StorageCleanup.CHECKPOINT_REF_DELETE_BATCH_SIZE * 2 - 1 },
+      (_, index) => scopeRef.replace(/0$/, String(index + 2)),
+    );
+    const head = (yield* fixture.command(fixture.repo, ["rev-parse", "HEAD"])).stdout.trim();
+    yield* fixture.command(fixture.repo, ["pack-refs", "--all"]);
+    const packedRefsPath = NodePath.join(fixture.repo, ".git", "packed-refs");
+    const existing = (yield* fixture.fs.readFileString(packedRefsPath)).replace(/^#.*\n/, "");
+    yield* fixture.fs.writeFileString(
+      packedRefsPath,
+      existing + [...backlog, ...unrelated].map((ref) => `${head} ${ref}\n`).join(""),
+    );
+    return [...owned, ...backlog].sort();
+  });
+
+  it.live("deletes a large eligible backlog in bounded update-ref batches", () => {
+    const batches: string[][] = [];
+    return runCleanupTest(
+      Effect.gen(function* () {
+        const fixture = yield* checkpointCleanupFixture();
+        const { service, repo, command, addThread, listRefs } = fixture;
+        const owned = yield* addThread("backlog", { deleted: true });
+        const unrelated = [
+          owned[0]!.replace(/\/0$/, "/notanordinal"),
+          legacyCheckpointRef("unknown-owner", 0),
+          "refs/t3/unrelated/0",
+        ];
+        const eligible = yield* addEligibleBacklog(fixture, owned, unrelated);
+        yield* command(repo, ["symbolic-ref", owned[0]!, "refs/heads/main"]);
+        yield* command(repo, ["symbolic-ref", "refs/t3/unrelated-symbolic", "refs/heads/main"]);
+        yield* service.runNow;
+        const size = StorageCleanup.CHECKPOINT_REF_DELETE_BATCH_SIZE;
+        expect(batches.map((batch) => batch.length)).toEqual([size, size, 2]);
+        expect(batches.flat()).toEqual(eligible);
+        expect(yield* listRefs()).toEqual([...unrelated, "refs/t3/unrelated-symbolic"].sort());
+        expect(
+          (yield* command(repo, ["symbolic-ref", "refs/t3/unrelated-symbolic"])).stdout.trim(),
+        ).toBe("refs/heads/main");
+        yield* command(repo, ["show-ref", "--verify", "refs/heads/main"]);
+      }).pipe(
+        Effect.provide(Layer.merge(recordCheckpointRefDeletions(batches), Sqlite.layerMemory)),
+      ),
+    );
+  });
+
+  it.live("keeps the progress of earlier batches when a later batch fails, then retries", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const fixture = yield* checkpointCleanupFixture();
+        const { service, fs, repo, addThread, listRefs } = fixture;
+        const owned = yield* addThread("backlog", { deleted: true });
+        const unrelated = ["refs/t3/unrelated/0"];
+        const eligible = yield* addEligibleBacklog(fixture, owned, unrelated);
+        const size = StorageCleanup.CHECKPOINT_REF_DELETE_BATCH_SIZE;
+        // Another writer's lock on one ref fails that batch's whole transaction.
+        const lockPath = NodePath.join(repo, ".git", `${eligible[size]!}.lock`);
+        yield* fs.makeDirectory(NodePath.dirname(lockPath), { recursive: true });
+        yield* fs.writeFileString(lockPath, "");
+        yield* service.runNow;
+        expect(yield* listRefs()).toEqual([...eligible.slice(size), ...unrelated].sort());
+        yield* fs.remove(lockPath);
+        yield* service.runNow;
+        expect(yield* listRefs()).toEqual(unrelated);
+      }).pipe(Effect.provide(Sqlite.layerMemory)),
+    ),
+  );
+
   it.live("cleans checkpoint refs listed past Git's default output cap", () =>
     runCleanupTest(
       Effect.gen(function* () {

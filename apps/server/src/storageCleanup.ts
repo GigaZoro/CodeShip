@@ -163,6 +163,9 @@ const CLEANUP_GIT_TIMEOUT_MS = 300_000;
 const SETTLE_SCRIPT_GRACE_MS = 60_000;
 // Worktree creation can precede its thread row, including review-guide checkouts.
 const ORPHAN_WORKTREE_GRACE_MS = 60 * 60 * 1_000;
+// One transaction for 12,283 packed refs passed the 30 s Git deadline on a loaded Mac, so a
+// large backlog never shrank. Each batch commits on its own; the next sweep resumes the rest.
+export const CHECKPOINT_REF_DELETE_BATCH_SIZE = 1_000;
 
 const sentence = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
 const REPORT_ENTRY_LIMIT = 200;
@@ -3559,15 +3562,31 @@ const make = Effect.gen(function* () {
             /^(0|[1-9]\d*)$/.test(ref.slice(ordinalStart))
           );
         });
-        if (refs.length === 0) return;
-        yield* git.execute({
-          operation: "StorageCleanup.deleteCheckpointRefs",
-          cwd,
-          // Remove a symbolic checkpoint itself, never its branch/tag target.
-          args: ["update-ref", "--no-deref", "-z", "--stdin"],
-          stdin: refs.map((ref) => `delete ${ref}\0\0`).join(""),
-        });
-        yield* Effect.logInfo("storage cleanup removed checkpoint refs", { refCount: refs.length });
+        let removed = 0;
+        yield* Effect.gen(function* () {
+          for (let start = 0; start < refs.length; start += CHECKPOINT_REF_DELETE_BATCH_SIZE) {
+            const batch = refs.slice(start, start + CHECKPOINT_REF_DELETE_BATCH_SIZE);
+            yield* git.execute({
+              operation: "StorageCleanup.deleteCheckpointRefs",
+              cwd,
+              // Remove a symbolic checkpoint itself, never its branch/tag target.
+              args: ["update-ref", "--no-deref", "-z", "--stdin"],
+              stdin: batch.map((ref) => `delete ${ref}\0\0`).join(""),
+            });
+            removed += batch.length;
+          }
+        }).pipe(
+          Effect.ensuring(
+            Effect.suspend(() =>
+              removed === 0
+                ? Effect.void
+                : Effect.logInfo("storage cleanup removed checkpoint refs", {
+                    refCount: removed,
+                    remainingCount: refs.length - removed,
+                  }),
+            ),
+          ),
+        );
       }).pipe(
         Effect.catch((cause) => Effect.logWarning("checkpoint ref cleanup failed", { cause })),
       );
