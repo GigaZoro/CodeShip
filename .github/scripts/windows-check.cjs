@@ -127,8 +127,9 @@ function githubApi({ fetch, sleep, clock, now, deadline, token, signal }) {
       const backoff = backoffMs(response.headers, now);
       notBefore = clock() + (refused ? Math.max(backoff, RETRY_MS * 2 ** (refusals - 1)) : backoff);
       if (response.ok) {
-        if (response.status === 204) return { status: response.status, body: null };
-        return { status: response.status, body: await response.json() };
+        // GitHub answers an accepted cancel with 202, whose body may be empty.
+        const raw = response.status === 204 ? "" : await response.text();
+        return { status: response.status, body: raw ? JSON.parse(raw) : null };
       }
       if (!refused) return { status: response.status, body: null, text };
     }
@@ -244,7 +245,6 @@ async function cancelDispatchedRun({
 }) {
   const deadline = clock() + CANCEL_LIMIT_MS;
   const api = githubApi({ fetch, sleep, clock, now, deadline, token });
-  const listing = `/repos/${repository}/actions/workflows/${WORKFLOW}/runs?head_sha=${commit}&event=workflow_dispatch&per_page=10`;
   const finish = (outcome, line) => {
     log(`landing: Windows check: ${line}`);
     return outcome;
@@ -252,9 +252,10 @@ async function cancelDispatchedRun({
   let target = run;
   try {
     while (!target) {
-      const answer = await api(listing);
-      target = selectWorkflowRun(answer?.body?.workflow_runs, branch);
+      const found = await findRun(api, { repository, commit, event: "workflow_dispatch", branch });
+      target = found.run;
       if (target) break;
+      const { answer } = found;
       if (!answer || clock() + CANCEL_LOOKUP_MS >= deadline) {
         return finish("not-found", `found no run of ${branch} to cancel.`);
       }
@@ -281,6 +282,33 @@ function selectWorkflowRun(runs, branch) {
   if (!Array.isArray(runs) || runs.length === 0) return null;
   if (!branch) return runs[0] ?? null;
   return runs.find((candidate) => candidate?.head_branch === branch) ?? null;
+}
+
+/**
+ * The `event` run of `commit` (on `branch`, when given) from the filtered listing, else from the recent runs: GitHub's
+ * filtered index can omit a new dispatch even when the recent runs list contains it. `usedRecent` says the second
+ * request was made, and `answer` is the last one GitHub gave.
+ */
+async function findRun(get, { repository, commit, event, branch, signal }) {
+  const runsPath = `/repos/${repository}/actions/workflows/${WORKFLOW}/runs`;
+  const perPage = branch ? 10 : 1;
+  let answer = await get(`${runsPath}?head_sha=${commit}&event=${event}&per_page=${perPage}`);
+  let run = selectWorkflowRun(answer?.body?.workflow_runs, branch);
+  const usedRecent = Boolean(answer?.body) && !run && !signal?.aborted;
+  if (usedRecent) {
+    answer = await get(`${runsPath}?per_page=30`);
+    const recent = answer?.body?.workflow_runs;
+    if (Array.isArray(recent)) {
+      run =
+        recent.find(
+          (entry) =>
+            entry?.head_sha === commit &&
+            entry.event === event &&
+            (!branch || entry.head_branch === branch),
+        ) ?? null;
+    }
+  }
+  return { answer, run, usedRecent };
 }
 
 /**
@@ -313,9 +341,6 @@ async function waitForWindowsCheck({
     signal,
   });
   const workflowUrl = `https://github.com/${repository}/actions/workflows/${WORKFLOW}`;
-  const perPage = branch ? 10 : 1;
-  const runsPath = `/repos/${repository}/actions/workflows/${WORKFLOW}/runs`;
-  const listing = `${runsPath}?head_sha=${commit}&event=${event}&per_page=${perPage}`;
   let run = null;
   let problem = null;
   // Only this landing's own dispatch is cancelled: a push run serves the landed commit, and another branch's run serves
@@ -346,21 +371,25 @@ async function waitForWindowsCheck({
       return aborted();
     }
     try {
-      let answer = await get(run ? `/repos/${repository}/actions/runs/${run.id}` : listing);
-      let candidate = run ? answer?.body : selectWorkflowRun(answer?.body?.workflow_runs, branch);
-      const useRecentRuns = !run && answer?.body && !candidate && !signal?.aborted;
-      if (useRecentRuns) {
-        // GitHub's filtered index can omit a new dispatch even when the recent runs list contains it.
-        answer = await get(`${runsPath}?per_page=30`);
-        const recent = answer?.body?.workflow_runs;
-        if (Array.isArray(recent)) {
-          candidate = recent.find(
-            (entry) =>
-              entry?.head_sha === commit &&
-              entry.event === event &&
-              (!branch || entry.head_branch === branch),
-          );
-        }
+      let answer;
+      let useRecentRuns = false;
+      if (run) {
+        answer = await get(`/repos/${repository}/actions/runs/${run.id}`);
+        if (answer?.body) run = answer.body;
+      } else {
+        let found;
+        ({
+          answer,
+          run: found,
+          usedRecent: useRecentRuns,
+        } = await findRun(get, {
+          repository,
+          commit,
+          event,
+          branch,
+          signal,
+        }));
+        if (answer?.body) run = found;
       }
       if (answer?.aborted || signal?.aborted) {
         return aborted();
@@ -369,7 +398,6 @@ async function waitForWindowsCheck({
         return { status: "unfinished", url: run?.html_url ?? workflowUrl, reason: OUT_OF_REQUESTS };
       }
       if (answer.body) {
-        run = candidate ?? null;
         problem = null;
       } else if (answer.status === 404 && !run && !useRecentRuns) {
         // GitHub answers 404 for a private repository to a request without a token.
@@ -497,7 +525,9 @@ async function dispatchWindowsCheck({
       reason: `GitHub could not be reached to dispatch ${WORKFLOW}: ${error.message}`,
     };
   }
-  if (dispatch?.aborted || signal?.aborted) {
+  const accepted = dispatch && !dispatch.aborted && dispatch.status >= 200 && dispatch.status < 300;
+  // An accepted dispatch goes on to the wait, which cancels its run when the abort asks for that.
+  if (!accepted && (dispatch?.aborted || signal?.aborted)) {
     return { status: "aborted", url: workflowUrl, reason: "Windows check aborted." };
   }
   if (!dispatch) {

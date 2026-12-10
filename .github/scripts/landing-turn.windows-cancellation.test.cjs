@@ -208,3 +208,42 @@ test("a Windows check stopped for any reason other than a failed local check is 
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("a Windows check stopped mid-run because finalize refused the commit is not asked to cancel", async () => {
+  const { root, origin, git, clone, commit } = setup();
+  try {
+    const lander = clone("lander");
+    const racer = clone("racer");
+    commit(lander, "mine.txt");
+    const firstBase = git(origin, "rev-parse", "main");
+    let raced = false;
+    const reasons = [];
+    const result = await land({
+      cwd: lander,
+      remote: origin,
+      check: async (turn) => {
+        if (turn === null && !raced) {
+          raced = true;
+          commit(racer, "raced.txt");
+          git(racer, "push", "-q", "origin", "HEAD:main");
+        }
+        return true;
+      },
+      finalize: async () => false,
+      windowsCheck: async ({ base, signal }) => {
+        if (base === firstBase) return { status: "passed", url: null };
+        await new Promise((resolve) => {
+          if (signal.aborted) resolve();
+          else signal.addEventListener("abort", resolve, { once: true });
+        });
+        reasons.push(signal.reason);
+        return { status: "aborted", url: null, reason: "Windows check aborted." };
+      },
+    });
+    assert.equal(result.status, "finalize-failed");
+    assert.equal(reasons.length, 1);
+    assert.ok(!(reasons[0] instanceof LocalCheckFailed), String(reasons[0]));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

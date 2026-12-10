@@ -24,12 +24,14 @@ const RUNNING = {
 };
 
 /**
- * A fake GitHub for one dispatched run: `listed(listing)` says whether the n-th listing shows it, `cancel` answers the
- * cancel request. `abortAt(request)` lets a test abort when the landing sees a given request.
+ * A fake GitHub for one dispatched run: `listed(listing)` says whether the n-th filtered listing shows it, `recent`
+ * whether the recent runs do, `polled` is the run as its own endpoint reads, and `cancel` answers the cancel request.
  */
 function github({
   listed = () => true,
+  recent = false,
   run = RUNNING,
+  polled = run,
   cancel = () => Response.json({}, { status: 202 }),
 } = {}) {
   let elapsed = 0;
@@ -44,10 +46,10 @@ function github({
     if (method === "POST" && pathname.endsWith("/dispatches"))
       return new Response(null, { status: 204 });
     if (pathname === RUNS_PATH) {
-      const shown = searchParams.get("per_page") === "30" ? false : listed(listings++);
+      const shown = searchParams.get("per_page") === "30" ? recent : listed(listings++);
       return Response.json({ workflow_runs: shown ? [run] : [] });
     }
-    if (pathname === `/repos/example/app/actions/runs/${run.id}`) return Response.json(run);
+    if (pathname === `/repos/example/app/actions/runs/${run.id}`) return Response.json(polled);
     if (method === "POST" && pathname === CANCEL_PATH) return cancel();
     throw new Error(`unexpected request: ${method} ${url}`);
   };
@@ -199,4 +201,68 @@ test("a run another attempt can reuse is never cancelled", async () => {
     assert.equal(result.status, "aborted", label);
     assert.equal(fake.cancels(), 0, label);
   }
+});
+
+test("an abort while the run is already known cancels it without looking it up again", async () => {
+  const fake = github();
+  const controller = new AbortController();
+  // The first request lists the run; the abort lands while the second reads it.
+  abortAfter(fake, controller, 2);
+  const result = await waitForWindowsCheck({ ...fake.options, signal: controller.signal });
+  assert.equal(result.cancel, "cancelled");
+  assert.deepEqual(fake.requests, [
+    `GET ${RUNS_PATH}`,
+    "GET /repos/example/app/actions/runs/7",
+    `POST ${CANCEL_PATH}`,
+  ]);
+});
+
+test("a run that finished in the read the abort lands during is not cancelled", async () => {
+  const fake = github({ polled: { ...RUNNING, status: "completed", conclusion: "failure" } });
+  const controller = new AbortController();
+  abortAfter(fake, controller, 2);
+  const result = await waitForWindowsCheck({ ...fake.options, signal: controller.signal });
+  assert.equal(result.status, "aborted");
+  assert.equal(result.cancel, "finished");
+  assert.equal(fake.cancels(), 0);
+});
+
+test("the cancel finds a new dispatch the filtered listing omits among the recent runs", async () => {
+  const fake = github({ listed: () => false, recent: true });
+  const controller = new AbortController();
+  controller.abort(new LocalCheckFailed());
+  const result = await waitForWindowsCheck({ ...fake.options, signal: controller.signal });
+  assert.equal(result.cancel, "cancelled");
+  assert.equal(fake.cancels(), 1);
+  assert.equal(fake.elapsed(), 0, "found at once, without waiting for the lookup limit");
+});
+
+test("a cancel GitHub accepts with an empty body counts as cancelled", async () => {
+  const fake = github({ cancel: () => new Response(null, { status: 202 }) });
+  const controller = new AbortController();
+  abortAfter(fake, controller, 1);
+  const result = await waitForWindowsCheck({ ...fake.options, signal: controller.signal });
+  assert.equal(result.cancel, "cancelled");
+});
+
+test("a dispatch GitHub accepts just as the local check fails still has its run cancelled", async () => {
+  const fake = github();
+  const controller = new AbortController();
+  const fetch = fake.options.fetch;
+  const result = await dispatchWindowsCheck({
+    ...fake.options,
+    ref: `refs/heads/${BRANCH}`,
+    base: "1".repeat(40),
+    signal: controller.signal,
+    fetch: async (url, init = {}) => {
+      const response = await fetch(url, init);
+      if (init.method === "POST" && url.endsWith("/dispatches")) {
+        controller.abort(new LocalCheckFailed());
+      }
+      return response;
+    },
+  });
+  assert.equal(result.status, "aborted");
+  assert.equal(result.cancel, "cancelled");
+  assert.equal(fake.cancels(), 1);
 });
