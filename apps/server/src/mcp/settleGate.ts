@@ -7,18 +7,43 @@ export type SettleGateUnmergedWork =
   | { readonly checkFailed: string }
   | null;
 
+type SettleGateReceipt = Pick<OrchestratorMcpCommandReceipt, "command" | "status" | "exitCode">;
+
 export interface SettleGateInput {
-  /** A plan, review or other passive thread has no code outcome, so it needs no receipts. */
+  /**
+   * A plan, review or other passive thread has no code outcome, so it needs no receipts; nor does
+   * a chat whose worktree still holds exactly the files it started with.
+   */
   readonly codeOutcome: boolean;
   readonly unmergedWork: SettleGateUnmergedWork;
   /** The thread's `t3_command_run` receipts, newest first. */
-  readonly receipts: ReadonlyArray<
-    Pick<OrchestratorMcpCommandReceipt, "command" | "status" | "exitCode">
-  >;
+  readonly receipts: ReadonlyArray<SettleGateReceipt>;
 }
+
+const RECEIPTS_NAMED_MAX = 5;
+const COMMAND_SHOWN_MAX_CHARS = 120;
 
 const isVerification = (command: string) =>
   isCheckOrTestCommand(command) || isLandingOrCheckCommand(command);
+
+const shown = (receipt: SettleGateReceipt) => {
+  const command =
+    receipt.command.length > COMMAND_SHOWN_MAX_CHARS
+      ? `${receipt.command.slice(0, COMMAND_SHOWN_MAX_CHARS)}…`
+      : receipt.command;
+  return `\`${command}\` (${receipt.status}, exit ${receipt.exitCode ?? "none"})`;
+};
+
+/** Every refusal names what it judged, so an agent can tell a missing check from a misread one. */
+const receiptsSeen = (receipts: ReadonlyArray<SettleGateReceipt>) => {
+  if (receipts.length === 0) return "This thread has no t3_command_run receipts.";
+  const named = receipts.slice(0, RECEIPTS_NAMED_MAX).map(shown).join(", ");
+  const more =
+    receipts.length > RECEIPTS_NAMED_MAX
+      ? ` and ${receipts.length - RECEIPTS_NAMED_MAX} older`
+      : "";
+  return `Receipts seen, none a check, test or landing command: ${named}${more}.`;
+};
 
 /**
  * Why a settle must be refused, from facts the server holds rather than the agent's own report.
@@ -43,11 +68,11 @@ export function settleRefusals(input: SettleGateInput): ReadonlyArray<string> {
     const newest = checks[0];
     if (newest === undefined) {
       reasons.push(
-        "No check or test ran through t3_command_run, so no receipt shows the work was verified. Run the checks with t3_command_run.",
+        `The worktree differs from its snapshot when this chat started (or has none), and no check or test ran through t3_command_run, so no receipt shows the work was verified. ${receiptsSeen(input.receipts)} Run the checks with t3_command_run.`,
       );
     } else if (newest.status !== "exited" || newest.exitCode !== 0) {
       reasons.push(
-        `The newest check or test receipt did not pass (${newest.status}, exit ${newest.exitCode ?? "none"}): ${newest.command}`,
+        `The newest check or test receipt did not pass, and an older pass does not cover it: ${shown(newest)}.`,
       );
     }
   }

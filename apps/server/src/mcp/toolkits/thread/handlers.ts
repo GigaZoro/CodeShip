@@ -50,6 +50,7 @@ import { ThreadToolkit } from "./tools.ts";
 import { SettlementRequests } from "../../../peer/SettlementRequests.ts";
 import * as CommandRunner from "../../../commandRunner/CommandRunner.ts";
 import * as GitWorkflowService from "../../../git/GitWorkflowService.ts";
+import * as CheckpointStore from "../../../checkpointing/CheckpointStore.ts";
 import { settleRefusals, type SettleGateUnmergedWork } from "../../settleGate.ts";
 
 function queueEntry(
@@ -218,6 +219,50 @@ const writesThread = <P extends { readonly threadId?: ThreadId | undefined }, A,
   handle: (params: P) => Effect.Effect<A, E, R>,
 ) => McpToolAccess.writesThreads((params: P) => [params.threadId], handle);
 
+/**
+ * Whether the thread's clean worktree still holds exactly the files of the snapshot taken before its
+ * first turn: such a chat changed nothing, so there is no work for a check to verify. Anything the
+ * server cannot confirm counts as changed.
+ */
+const worktreeUnchangedSinceStart = Effect.fn("mcp.worktreeUnchangedSinceStart")(function* (
+  threadId: ThreadId,
+  worktreePath: string,
+) {
+  const projections = Option.getOrUndefined(
+    yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2),
+  );
+  const checkpointStore = Option.getOrUndefined(
+    yield* Effect.serviceOption(CheckpointStore.CheckpointStore),
+  );
+  if (projections === undefined || checkpointStore === undefined) return false;
+  return yield* Effect.gen(function* () {
+    const { checkpointScopes, checkpoints } = yield* projections.getCheckpointContext(threadId);
+    // A root scope recorded before the thread moved into its worktree names another checkout.
+    const root = checkpointScopes.find(
+      (scope) => scope.kind === "root_run" && scope.cwd === worktreePath,
+    );
+    const start = checkpoints.find(
+      (checkpoint) =>
+        checkpoint.scopeId === root?.id &&
+        checkpoint.ordinalWithinScope === 0 &&
+        checkpoint.runId === null &&
+        checkpoint.status === "ready",
+    );
+    if (start === undefined) return false;
+    return yield* checkpointStore.cleanWorktreeMatchesCheckpoint({
+      cwd: worktreePath,
+      checkpointRef: start.ref,
+    });
+  }).pipe(
+    Effect.catch((cause) =>
+      Effect.logWarning("settle gate could not compare the worktree with its start", {
+        threadId,
+        cause,
+      }).pipe(Effect.as(false)),
+    ),
+  );
+});
+
 /** What the server holds about the thread's outcome, read where the agent's own report cannot change it. */
 const refuseUnverifiedSettle = Effect.fn("mcp.refuseUnverifiedSettle")(function* (
   thread: OrchestrationV2AppThread,
@@ -245,11 +290,11 @@ const refuseUnverifiedSettle = Effect.fn("mcp.refuseUnverifiedSettle")(function*
           ),
         );
   const receipts = yield* runner.receipts(thread.id, 100);
-  const reasons = settleRefusals({
-    codeOutcome: thread.worktreePath !== null && !isNonImplementationThread(thread),
-    unmergedWork,
-    receipts,
-  });
+  const codeOutcome =
+    thread.worktreePath !== null &&
+    !isNonImplementationThread(thread) &&
+    !(yield* worktreeUnchangedSinceStart(thread.id, thread.worktreePath));
+  const reasons = settleRefusals({ codeOutcome, unmergedWork, receipts });
   if (reasons.length > 0)
     return yield* new OrchestratorMcpFailure({
       code: "invalid_request",

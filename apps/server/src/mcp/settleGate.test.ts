@@ -65,6 +65,44 @@ describe("settleRefusals", () => {
     expect(settleRefusals({ codeOutcome: true, ...facts })).toHaveLength(refusals);
   });
 
+  it("names each receipt it saw and why none counted when no check ran", () => {
+    const [reason] = settleRefusals({
+      codeOutcome: true,
+      unmergedWork: landed,
+      receipts: [
+        { command: "node tools/context-budget.mjs", status: "exited", exitCode: 0 },
+        { command: "node tools/delivery-dispatch.mjs plan", status: "exited", exitCode: 0 },
+      ],
+    });
+    expect(reason).toContain(
+      "Receipts seen, none a check, test or landing command: `node tools/context-budget.mjs` (exited, exit 0), `node tools/delivery-dispatch.mjs plan` (exited, exit 0).",
+    );
+  });
+
+  it("says a thread with no receipts has none, and bounds a long receipt list", () => {
+    const other = { command: "ls", status: "exited", exitCode: 0 } as const;
+    const [none] = settleRefusals({ codeOutcome: true, unmergedWork: landed, receipts: [] });
+    const [many] = settleRefusals({
+      codeOutcome: true,
+      unmergedWork: landed,
+      receipts: Array.from({ length: 8 }, () => other),
+    });
+    expect({ none, many }).toEqual({
+      none: expect.stringContaining("This thread has no t3_command_run receipts."),
+      many: expect.stringContaining("(exited, exit 0) and 3 older."),
+    });
+  });
+
+  it("lets an unchanged chat settle on a passing receipt that is not a check", () => {
+    expect(
+      settleRefusals({
+        codeOutcome: false,
+        unmergedWork: landed,
+        receipts: [{ command: "node tools/context-budget.mjs", status: "exited", exitCode: 0 }],
+      }),
+    ).toEqual([]);
+  });
+
   it("asks a no-code outcome for no receipts, but still refuses unmerged work", () => {
     expect(settleRefusals({ codeOutcome: false, unmergedWork: null, receipts: [] })).toEqual([]);
     expect(

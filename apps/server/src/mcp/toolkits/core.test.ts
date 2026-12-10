@@ -69,6 +69,7 @@ import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
 import * as SecretRequests from "../../secrets/SecretRequests.ts";
 import * as GitWorkflowService from "../../git/GitWorkflowService.ts";
 import * as CommandRunner from "../../commandRunner/CommandRunner.ts";
+import * as CheckpointStore from "../../checkpointing/CheckpointStore.ts";
 import * as RemoteDelegation from "../../peer/RemoteDelegation.ts";
 import * as RepoConcurrencyAdmission from "../../peer/RepoConcurrencyAdmission.ts";
 import * as ScheduledTaskService from "../../scheduledTasks/ScheduledTaskService.ts";
@@ -1592,6 +1593,11 @@ it.effect.each([
   ],
   ["no check receipt", { unmerged: 0, receipts: [] }, false],
   [
+    "a passing receipt that is not a check, in a worktree that changed",
+    { unmerged: 0, receipts: [{ command: "node tools/context-budget.mjs", exitCode: 0 }] },
+    false,
+  ],
+  [
     "landed work with a passing check",
     { unmerged: 0, receipts: [{ command: "vp run check:changed", exitCode: 0 }] },
     true,
@@ -1603,6 +1609,62 @@ it.effect.each([
       Effect.provide(Layer.merge(settleFacts(facts), settleThreadLayer(dispatched))),
     );
     expect(result.isError === true).toBe(!allowed);
+  }),
+);
+
+/** The thread's start snapshot, and whether its clean worktree still holds exactly those files. */
+const startSnapshot = (unchanged: boolean) =>
+  Layer.mergeAll(
+    Layer.mock(ProjectionStore.ProjectionStoreV2)({
+      getCheckpointContext: () =>
+        Effect.succeed({
+          checkpointScopes: [
+            { id: "root-scope", runId: "run-1", kind: "root_run", cwd: "/work/tree" },
+          ],
+          checkpoints: [
+            {
+              scopeId: "root-scope",
+              runId: null,
+              ordinalWithinScope: 0,
+              appRunOrdinal: null,
+              status: "ready",
+              ref: "refs/t3/checkpoints/root/0",
+            },
+          ],
+        } as never),
+    }),
+    Layer.mock(CheckpointStore.CheckpointStore)({
+      cleanWorktreeMatchesCheckpoint: ({ cwd, checkpointRef }) =>
+        Effect.succeed(
+          unchanged && cwd === "/work/tree" && checkpointRef === "refs/t3/checkpoints/root/0",
+        ),
+    }),
+  );
+
+it.effect.each([
+  ["settles a chat whose worktree is unchanged since it started", true, false],
+  ["refuses a chat whose worktree changed, naming the receipt it saw", false, true],
+] as const)("settle gate: %s", ([, unchanged, refused]) =>
+  Effect.gen(function* () {
+    const dispatched: Array<unknown> = [];
+    const result = yield* settleCall().pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          settleFacts({
+            unmerged: 0,
+            receipts: [{ command: "node tools/delivery-dispatch.mjs plan", exitCode: 0 }],
+          }),
+          startSnapshot(unchanged),
+          settleThreadLayer(dispatched),
+        ),
+      ),
+    );
+    expect({
+      refused: result.isError === true,
+      namesReceipt: JSON.stringify(result.content).includes(
+        "node tools/delivery-dispatch.mjs plan` (exited, exit 0)",
+      ),
+    }).toEqual({ refused, namesReceipt: refused });
   }),
 );
 

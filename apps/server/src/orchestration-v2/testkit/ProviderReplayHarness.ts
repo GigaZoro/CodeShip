@@ -142,6 +142,7 @@ const makeMemoryCheckpointStoreLayer = (): Layer.Layer<CheckpointStore.Checkpoin
       resolveCleanHead: Effect.fn("CheckpointStore.CheckpointStore.resolveCleanHead")(function* () {
         return null;
       }),
+      cleanWorktreeMatchesCheckpoint: () => Effect.succeed(false),
       captureHeadCheckpoint: Effect.fn("CheckpointStore.CheckpointStore.captureHeadCheckpoint")(
         function* ({ cwd, checkpointRef }) {
           refsFor(cwd).add(checkpointRef);

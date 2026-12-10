@@ -100,6 +100,10 @@ export interface VcsCheckpointOps {
    * Null otherwise. One status, where a capture stages the whole worktree.
    */
   readonly resolveCleanHead: (cwd: string) => Effect.Effect<string | null, VcsError>;
+  /** True when the folder is clean at a HEAD whose files are exactly the checkpoint's. */
+  readonly cleanWorktreeMatchesCheckpoint: (
+    input: Omit<VcsRestoreCheckpointInput, "fallbackToHead" | "excludePaths">,
+  ) => Effect.Effect<boolean, VcsError>;
   /** Snapshots a folder that was clean at `head` from that commit, without reading its files. */
   readonly captureHeadCheckpoint: (
     input: VcsCaptureHeadCheckpointInput,

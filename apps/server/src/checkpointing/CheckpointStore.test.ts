@@ -493,6 +493,40 @@ it.layer(layerTest)("CheckpointStore.layer", (it) => {
     );
   });
 
+  describe("cleanWorktreeMatchesCheckpoint", () => {
+    it.effect("matches only a clean worktree that holds the checkpoint's files", () =>
+      Effect.gen(function* () {
+        const tmp = yield* makeTmpDir();
+        yield* initRepoWithCommit(tmp);
+        const checkpointStore = yield* CheckpointStore.CheckpointStore;
+        const start = checkpointRefForThreadTurn(ThreadId.make("checkpoint-unchanged"), 0);
+        yield* checkpointStore.captureCheckpoint({ cwd: tmp, checkpointRef: start });
+        const matches = () =>
+          checkpointStore.cleanWorktreeMatchesCheckpoint({ cwd: tmp, checkpointRef: start });
+
+        const untouched = yield* matches();
+        yield* writeTextFile(NodePath.join(tmp, "README.md"), "# edited\n");
+        const edited = yield* matches();
+        yield* git(tmp, ["commit", "-am", "edit"]);
+        const committed = yield* matches();
+        yield* git(tmp, ["revert", "--no-edit", "HEAD"]);
+        const reverted = yield* matches();
+        const missing = yield* checkpointStore.cleanWorktreeMatchesCheckpoint({
+          cwd: tmp,
+          checkpointRef: checkpointRefForThreadTurn(ThreadId.make("checkpoint-unchanged"), 9),
+        });
+
+        expect({ untouched, edited, committed, reverted, missing }).toEqual({
+          untouched: true,
+          edited: false,
+          committed: false,
+          reverted: true,
+          missing: false,
+        });
+      }),
+    );
+  });
+
   describe("listAuthoredPaths", () => {
     it.effect("leaves out paths that only a merged upstream changed", () =>
       Effect.gen(function* () {

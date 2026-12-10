@@ -84,6 +84,11 @@ export class CheckpointStore extends Context.Service<
      */
     readonly resolveCleanHead: (cwd: string) => Effect.Effect<string | null, CheckpointStoreError>;
 
+    /** True when the folder is clean at a HEAD whose files are exactly the checkpoint's. */
+    readonly cleanWorktreeMatchesCheckpoint: (
+      input: Omit<RestoreCheckpointInput, "fallbackToHead" | "excludePaths">,
+    ) => Effect.Effect<boolean, CheckpointStoreError>;
+
     /** Snapshots a folder that was clean at `head` from that commit, without reading its files. */
     readonly captureHeadCheckpoint: (
       input: CaptureHeadCheckpointInput,
@@ -146,6 +151,12 @@ export const make = Effect.gen(function* () {
     return yield* checkpoints.resolveCleanHead(cwd);
   });
 
+  const cleanWorktreeMatchesCheckpoint: CheckpointStore["Service"]["cleanWorktreeMatchesCheckpoint"] =
+    Effect.fn("CheckpointStore.cleanWorktreeMatchesCheckpoint")(function* (input) {
+      const checkpoints = yield* resolveCheckpoints(input.cwd);
+      return yield* checkpoints.cleanWorktreeMatchesCheckpoint(input);
+    });
+
   const captureHeadCheckpoint: CheckpointStore["Service"]["captureHeadCheckpoint"] = Effect.fn(
     "CheckpointStore.captureHeadCheckpoint",
   )(function* (input) {
@@ -192,6 +203,7 @@ export const make = Effect.gen(function* () {
     isGitRepository,
     captureCheckpoint,
     resolveCleanHead,
+    cleanWorktreeMatchesCheckpoint,
     captureHeadCheckpoint,
     hasCheckpointRef,
     restoreCheckpoint,
