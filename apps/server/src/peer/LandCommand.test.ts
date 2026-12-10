@@ -21,6 +21,7 @@ describe("invokesLandCommand", () => {
       "node .github/scripts/landing-turn.cjs push 715c27a373",
       "node .github/scripts/landing-turn.cjs land-rebased --base abc123 --head def456",
       "# land it\nnode .github/scripts/landing-turn.cjs land # after checks",
+      'node .github/scripts/landing-turn.cjs land --local --finalize "printf \\"landing complete; verifying\\""',
     ]) {
       assert.isTrue(invokesLandCommand(command), command);
     }
