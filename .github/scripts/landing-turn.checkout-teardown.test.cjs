@@ -837,3 +837,69 @@ test("both slot roles skip a locked warm checkout and the sweep preserves locked
     }
   }
 });
+
+test("preWait reports a fully Git-locked pool before queueing", async (t) => {
+  const { root, dir, git, first, poolFolder } = checkoutFixture();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const zero = path.join(poolFolder(), "0");
+  git(dir, "worktree", "add", "-q", "--detach", zero, first);
+  git(dir, "worktree", "lock", "--reason", "offline", zero);
+  await assert.rejects(
+    acquireCheckoutSlot({
+      cwd: dir,
+      warmLimit: 1,
+      onWaitStart: () => assert.fail("joined the queue"),
+    }),
+    /Git-locked: .*0 \(locked offline\).*git worktree unlock/,
+  );
+});
+
+test("warm rebuild and legacy sweep recover folders left without .git", async (t) => {
+  const { root, dir, git, first, poolFolder } = checkoutFixture();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const zero = path.join(poolFolder(), "0");
+  const legacy = path.join(root, `t3-landing-${randomUUID()}`);
+  for (const checkout of [zero, legacy]) {
+    git(dir, "worktree", "add", "-q", "--detach", checkout, first);
+    fs.rmSync(path.join(checkout, ".git"));
+  }
+  await withPrivateCheckout({ cwd: dir, commit: first, warmLimit: 1 }, (directory) => {
+    assert.equal(directory, zero);
+    assert.ok(fs.existsSync(path.join(directory, "base.txt")));
+    assert.equal(fs.existsSync(legacy), false);
+  });
+});
+
+test(
+  "a cancelled warm checkout releases the slot without a Git initialization lock",
+  POSIX_ONLY,
+  async (t) => {
+    const { root, dir, first, git, poolFolder } = checkoutFixture();
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const common = git(dir, "rev-parse", "--path-format=absolute", "--git-common-dir");
+    const signals = fs.mkdtempSync(path.join(root, "signals-"));
+    const started = path.join(signals, "smudging");
+    const controller = new AbortController();
+    const watcher = fs.watch(signals, () => {
+      if (fs.existsSync(started)) controller.abort();
+    });
+    const attributes = path.join(common, "info", "attributes");
+    try {
+      fs.mkdirSync(path.dirname(attributes), { recursive: true });
+      fs.writeFileSync(attributes, "base.txt filter=hang\n");
+      git(dir, "config", "filter.hang.smudge", `touch '${started}'; exec sleep 600`);
+      await withPrivateCheckout(
+        { cwd: dir, commit: first, warmLimit: 1, signal: controller.signal },
+        () => assert.fail("cancelled checkout ran"),
+      );
+    } finally {
+      watcher.close();
+      fs.rmSync(attributes, { force: true });
+    }
+    assert.ok(controller.signal.aborted);
+    assert.equal(lockOf(git, dir, path.join(poolFolder(), "0")), null);
+    await withPrivateCheckout({ cwd: dir, commit: first, warmLimit: 1 }, (directory) => {
+      assert.ok(fs.existsSync(path.join(directory, "base.txt")));
+    });
+  },
+);
