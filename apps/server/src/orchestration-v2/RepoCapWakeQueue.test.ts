@@ -556,9 +556,9 @@ it.effect("a refusal for lack of a seat does not hold back a later send that nee
   }).pipe(Effect.provide(Layer.merge(layerTest, admission)));
 });
 
-it.effect("a change ready to land takes the only seat ahead of an older send", () => {
+const oneSeatAdmission = () => {
   let seats = 1;
-  const admission = RepoConcurrencyAdmission.layerTest({
+  return RepoConcurrencyAdmission.layerTest({
     withReservation: (_input, use) =>
       Effect.gen(function* () {
         const allowed = seats > 0;
@@ -575,35 +575,46 @@ it.effect("a change ready to land takes the only seat ahead of an older send", (
         return { admitted: true as const, decision, value: yield* use(decision) };
       }),
   });
-  return Effect.gen(function* () {
-    const orchestrator = yield* Orchestrator.OrchestratorV2;
+};
+
+/** Links an open pull request, out of draft, to the thread: its change is ready to land. */
+const linkReadyPullRequest = Effect.fn("test.repoCapWakeQueue.linkReadyPullRequest")(function* (
+  threadId: ThreadId,
+  number: number,
+) {
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  const key = { host: "github.com", repository: "gigazoro/codeship", number };
+  yield* orchestrator.dispatch({
+    type: "thread.pull-request.link",
+    commandId: CommandId.make(`command:ready-to-land:link:${number}`),
+    threadId,
+    ...key,
+    url: `https://github.com/gigazoro/codeship/pull/${number}`,
+    source: "agent",
+  });
+  yield* orchestrator.dispatch({
+    type: "thread.pull-request-link.sync",
+    commandId: CommandId.make(`command:ready-to-land:sync:${number}`),
+    threadId,
+    ...key,
+    snapshot: {
+      state: "open",
+      title: "Ready change",
+      headBranch: "feature",
+      baseBranch: "main",
+      isDraft: false,
+      updatedAt: null,
+      syncedAt: DateTime.formatIso(yield* DateTime.now),
+    },
+    stack: null,
+  });
+});
+
+it.effect("a change ready to land takes the only seat ahead of an older send", () =>
+  Effect.gen(function* () {
     const older = yield* createIdleThread("ready-older-send");
     const ready = yield* createIdleThread("ready-to-land");
-    const key = { host: "github.com", repository: "gigazoro/codeship", number: 11 };
-    yield* orchestrator.dispatch({
-      type: "thread.pull-request.link",
-      commandId: CommandId.make("command:ready-to-land:link"),
-      threadId: ready,
-      ...key,
-      url: "https://github.com/gigazoro/codeship/pull/11",
-      source: "agent",
-    });
-    yield* orchestrator.dispatch({
-      type: "thread.pull-request-link.sync",
-      commandId: CommandId.make("command:ready-to-land:sync"),
-      threadId: ready,
-      ...key,
-      snapshot: {
-        state: "open",
-        title: "Ready change",
-        headBranch: "feature",
-        baseBranch: "main",
-        isDraft: false,
-        updatedAt: null,
-        syncedAt: DateTime.formatIso(yield* DateTime.now),
-      },
-      stack: null,
-    });
+    yield* linkReadyPullRequest(ready, 11);
     yield* agentSend(older, "ready-older-send", true);
     yield* TestClock.adjust("1 second");
     const [landing] = yield* agentSend(ready, "ready-to-land", true);
@@ -612,8 +623,34 @@ it.effect("a change ready to land takes the only seat ahead of an older send", (
 
     assert.equal((yield* runsOf(ready)).find((run) => run.id === landing?.id)?.status, "starting");
     assert.equal((yield* runsOf(older))[0]?.status, "queued");
-  }).pipe(Effect.provide(Layer.merge(layerTest, admission)));
-});
+  }).pipe(Effect.provide(Layer.merge(layerTest, oneSeatAdmission()))),
+);
+
+it.effect("a delegated child's ready change moves the chat it lands through ahead", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const older = yield* createIdleThread("child-ready-older-send");
+    const parent = yield* createIdleThread("child-ready-parent");
+    const child = yield* createIdleThread("child-ready-child");
+    yield* sql`
+      UPDATE orchestration_v2_projection_threads
+      SET payload_json = json_set(payload_json,
+        '$.lineage.parentThreadId', ${parent},
+        '$.lineage.relationshipToParent', 'subagent',
+        '$.lineage.rootThreadId', ${parent})
+      WHERE thread_id = ${child}
+    `;
+    yield* linkReadyPullRequest(child, 12);
+    yield* agentSend(older, "child-ready-older-send", true);
+    yield* TestClock.adjust("1 second");
+    const [landing] = yield* agentSend(parent, "child-ready-parent", true);
+    const queue = yield* RepoCapWakeQueue.make;
+    yield* queue.queueChanged;
+
+    assert.equal((yield* runsOf(parent)).find((run) => run.id === landing?.id)?.status, "starting");
+    assert.equal((yield* runsOf(older))[0]?.status, "queued");
+  }).pipe(Effect.provide(Layer.merge(layerTest, oneSeatAdmission()))),
+);
 
 it.effect("a reviewer's send starts alone, not an older message waiting on the same thread", () => {
   let reviewer: ThreadId | undefined;

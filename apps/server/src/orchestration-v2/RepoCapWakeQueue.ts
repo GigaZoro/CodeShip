@@ -19,6 +19,7 @@ import * as Queue from "effect/Queue";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as UpdateDrain from "../cloud/updateDrain.ts";
+import { isLiveImplementationThread } from "../peer/MachinePlacement.ts";
 import * as RepoConcurrencyAdmission from "../peer/RepoConcurrencyAdmission.ts";
 import * as DueHint from "../scheduling/DueHint.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
@@ -71,6 +72,9 @@ const affectsQueue = (event: OrchestrationV2DomainEvent, waiting: boolean) => {
       event.type === "thread.settled")
   );
 };
+
+// Like MachinePlacement's landing units: real delegation chains are one or two deep.
+const LANDING_UNIT_MAX_DEPTH = 8;
 
 /**
  * Starts the messages agents sent to idle implementation threads while their repository was at
@@ -167,6 +171,23 @@ export const make = Effect.gen(function* () {
       if (drains) return run;
     }
     return undefined;
+  });
+
+  /** The chat a delegated child's change lands through: its live implementation parent. */
+  const landingParentOf = Effect.fn("RepoCapWakeQueue.landingParentOf")(function* (
+    threadId: ThreadId,
+  ) {
+    const thread = yield* projections.findThread(threadId).pipe(NodeSqliteClient.inBackground);
+    const parentThreadId = thread?.lineage?.parentThreadId;
+    if (thread?.lineage?.relationshipToParent !== "subagent" || parentThreadId == null) return null;
+    const parent = yield* projections
+      .findThread(parentThreadId)
+      .pipe(NodeSqliteClient.inBackground);
+    return parent !== null &&
+      parent.projectId === thread.projectId &&
+      isLiveImplementationThread(parent)
+      ? parent.id
+      : null;
   });
 
   const projectOf = (threadId: ThreadId) =>
@@ -295,13 +316,23 @@ export const make = Effect.gen(function* () {
       Effect.orElseSucceed((): ReadonlyArray<ThreadId> => []),
       NodeSqliteClient.inBackground,
     );
-    const readyRank = new Map(awaitingLanding.map((threadId, rank) => [threadId, rank]));
-    const readyFirst = page
-      .filter((run) => readyRank.has(run.threadId))
-      .toSorted((x, y) => readyRank.get(x.threadId)! - readyRank.get(y.threadId)!);
-    for (const run of readyFirst) {
+    // A delegated child's change lands through the chats above it, which take its place in line.
+    const readyChats: Array<ThreadId> = [];
+    const ranked = new Set<ThreadId>();
+    for (const threadId of awaitingLanding) {
+      let current: ThreadId | null = threadId;
+      for (let depth = 0; current !== null && !ranked.has(current); depth++) {
+        ranked.add(current);
+        readyChats.push(current);
+        if (depth === LANDING_UNIT_MAX_DEPTH) break;
+        current = yield* landingParentOf(current);
+      }
+    }
+    // Read per chat, so a ready change's send is found wherever it sits in the line.
+    for (const threadId of readyChats) {
       if (drainedMidSweep) break;
-      yield* consider(run);
+      const held = (yield* threadRuns(threadId)).find(isHeldByRepoCap);
+      if (held !== undefined) yield* consider(held);
     }
     while (!drainedMidSweep && page.length > 0) {
       for (const run of page) {
