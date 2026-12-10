@@ -31,6 +31,12 @@ function unquote(command: string): string {
       }
       continue;
     }
+    // Inside double quotes a backslash escapes only these, so `\"` does not end the quote.
+    if (quote === '"' && char === "\\" && /^["\\$`\n]/.test(command[index + 1] ?? "")) {
+      index++;
+      if (command[index] !== "\n") words += command[index];
+      continue;
+    }
     // A `#` that starts a word comments out the rest of its line.
     if (quote === null && char === "#" && /(?:^|[\s;&|()])$/.test(words)) {
       const end = command.indexOf("\n", index);
