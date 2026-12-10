@@ -75,33 +75,32 @@ function scriptWords(command: string): string {
  * the script runs in the command's last `;` list, joined to its other steps only by `&&`, so the
  * list's exit status, which is the command's, fails whenever the landing does.
  */
-export const invokesLandCommand = (command: string): boolean => landingSubcommand(command) !== null;
+export const invokesLandCommand = (command: string): boolean =>
+  landingSubcommands(command).length > 0;
 
-/** The landing script's subcommand in a command whose success proves the landing ran. */
-const landingSubcommand = (command: string): string | null => {
+/** The landing script's subcommands in a command whose success proves each of them ran. */
+const landingSubcommands = (command: string): ReadonlyArray<string> => {
   const words = scriptWords(command);
   const lists = words.split(/[;\n]/);
   const last = lists.pop() ?? "";
   // An earlier list that exits ends the command before the landing runs.
-  if (lists.some((list) => /(?:^|\s)exit(?:\s|$)/.test(list))) return null;
+  if (lists.some((list) => /(?:^|\s)exit(?:\s|$)/.test(list))) return [];
   const steps = last.split("&&");
-  if (steps.some((step) => /[|&()]/.test(step))) return null;
-  for (const step of steps) {
+  if (steps.some((step) => /[|&()]/.test(step))) return [];
+  return steps.flatMap((step) => {
     const landing = LAND_STEP.exec(step.trim());
-    if (landing !== null) return landing[1]!.toLowerCase();
-  }
-  return null;
+    return landing === null ? [] : [landing[1]!.toLowerCase()];
+  });
 };
 
 const CHANGES_DIRECTORY = /(?:^|[\s;&|(])(?:cd|pushd|chdir|set-location|sl)(?:\s|$)/i;
 
 /**
  * Whether a command lands the HEAD of the directory it started in: it changes directory nowhere
- * first and does not push a commit it names.
+ * and runs a landing other than a push of a commit it names.
  */
 export const landsInPlace = (command: string): boolean => {
-  const subcommand = landingSubcommand(command);
   // `push <commit>` lands the commit it names, whatever the checkout holds.
-  if (subcommand === null || subcommand === "push") return false;
+  if (!landingSubcommands(command).some((subcommand) => subcommand !== "push")) return false;
   return !CHANGES_DIRECTORY.test(scriptWords(command));
 };

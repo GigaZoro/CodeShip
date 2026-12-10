@@ -2123,6 +2123,7 @@ it.effect(
         updatedMinutesAgo = minutesAgo,
         verdict: "approved" | "changes_required" | "blocked" | null = "approved",
         round = 1,
+        replacedByMinutesAgo?: number,
       ) => {
         const nodeId = NodeId.make(`node:${thread.id}:review:${minutesAgo}`);
         const at = ago(minutesAgo);
@@ -2156,6 +2157,11 @@ it.effect(
             completedAt: status === "completed" ? at : null,
             updatedAt,
             workflowRole: "review",
+            ...(replacedByMinutesAgo === undefined
+              ? {}
+              : {
+                  replacedByTaskId: NodeId.make(`node:${thread.id}:review:${replacedByMinutesAgo}`),
+                }),
             ...(status !== "completed"
               ? { review: { part: 1, round } }
               : verdict === null
@@ -2407,6 +2413,20 @@ it.effect(
       const retried = yield* create("ready:retry-after-failed-reviewer");
       yield* addReview(retried, 40, "failed", 40, null);
       yield* addReview(retried, 30, "completed");
+      // One retry replaces one failed reviewer, never two.
+      const twoFailedOneRetry = yield* create("not-ready:two-failed-one-retry");
+      yield* addReview(twoFailedOneRetry, 42, "failed", 42, null);
+      yield* addReview(twoFailedOneRetry, 41, "failed", 41, null);
+      yield* addReview(twoFailedOneRetry, 30, "completed");
+      const oneReplaced = yield* create("not-ready:retry-replaces-the-other-failure");
+      yield* addReview(oneReplaced, 42, "failed", 42, null, 1, 30);
+      yield* addReview(oneReplaced, 41, "failed", 41, null);
+      yield* addReview(oneReplaced, 30, "completed");
+      const recordedRetry = yield* create("ready:recorded-retries");
+      yield* addReview(recordedRetry, 42, "failed", 42, null, 1, 31);
+      yield* addReview(recordedRetry, 41, "failed", 41, null, 1, 30);
+      yield* addReview(recordedRetry, 31, "completed");
+      yield* addReview(recordedRetry, 30, "completed");
       // Its age is that of the pull request up for merge, not of an older one that is not.
       const twoPullRequests = yield* create("ready:pr-new-beside-old-failing");
       yield* store.apply({
@@ -2483,6 +2503,7 @@ it.effect(
         ThreadId.make("ready:parent-landed-own-checkout"),
         ThreadId.make("ready:parent-merged"),
         ThreadId.make("ready:parent-shell"),
+        ThreadId.make("ready:recorded-retries"),
         ThreadId.make("ready:retry-after-failed-reviewer"),
         ThreadId.make("ready:review-30m"),
         ThreadId.make("ready:sibling-repo-child"),

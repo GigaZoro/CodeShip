@@ -897,6 +897,59 @@ it.effect.each([false, true])(
 );
 
 it.effect(
+  "a ready child's send goes next when the chat it lands through is let off the line but cannot start",
+  () => {
+    const admitted: Array<ThreadId> = [];
+    let stalledParent: ThreadId | undefined;
+    return Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const base = yield* Orchestrator.OrchestratorV2;
+      const older = yield* createIdleThread("stalled-older-send");
+      const parent = yield* createIdleThread("stalled-parent");
+      stalledParent = parent;
+      const child = yield* createIdleThread("stalled-child", "/worktrees/stalled-child");
+      yield* sql`
+      UPDATE orchestration_v2_projection_threads
+      SET payload_json = json_set(payload_json,
+        '$.lineage.parentThreadId', ${parent},
+        '$.lineage.relationshipToParent', 'subagent',
+        '$.lineage.rootThreadId', ${parent})
+      WHERE thread_id = ${child}
+    `;
+      yield* linkReadyPullRequest(child, 22);
+      yield* agentSend(older, "stalled-older-send", true);
+      yield* TestClock.adjust("1 second");
+      yield* agentSend(child, "stalled-child", true);
+      yield* TestClock.adjust("1 second");
+      yield* agentSend(parent, "stalled-parent", true);
+      const queue = yield* RepoCapWakeQueue.make.pipe(
+        Effect.provideService(Orchestrator.OrchestratorV2, {
+          ...base,
+          dispatch: (command) => {
+            if (command.type !== "run.repo-cap-admit") return base.dispatch(command);
+            admitted.push(command.threadId);
+            // Admitted, yet still queued behind other work, as when a worktree's setup takes it over.
+            if (command.threadId === stalledParent) {
+              return Effect.succeed({
+                commandId: command.commandId,
+                status: "accepted" as const,
+                replayed: false,
+                storedEvents: [],
+                repoCapAdmitted: true as const,
+              });
+            }
+            return base.dispatch(command);
+          },
+        }),
+      );
+      yield* queue.queueChanged;
+
+      assert.deepEqual(admitted, [parent, child, older]);
+    }).pipe(Effect.provide(layerTest));
+  },
+);
+
+it.effect(
   "a delegated child without a checkout of its own, which may work in another repository, lands its own ready change",
   () =>
     Effect.gen(function* () {
