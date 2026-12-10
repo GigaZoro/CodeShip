@@ -173,14 +173,17 @@ export const make = Effect.gen(function* () {
   });
 
   /**
-   * The chat a ready change lands through, as getThreadsAwaitingLanding's landing units have it:
-   * the topmost live implementation chat up its delegated-child links in the same project. Only a
-   * chat with a checkout of its own is known to work in the project's repository; one without may
-   * work in any, so it lands its own change.
+   * The chats that may land a ready change, the one it lands through first, as
+   * getThreadsAwaitingLanding's landing units have it: up its delegated-child links to live
+   * implementation chats in the same project, which land it by running the landing in its checkout.
+   * A chat without a checkout of its own may work in any repository, so it lands its own change.
    */
-  const landingHeadOf = Effect.fn("RepoCapWakeQueue.landingHeadOf")(function* (threadId: ThreadId) {
+  const landingChainOf = Effect.fn("RepoCapWakeQueue.landingChainOf")(function* (
+    threadId: ThreadId,
+  ) {
     const thread = yield* projections.findThread(threadId).pipe(NodeSqliteClient.inBackground);
-    if (thread === null) return threadId;
+    if (thread === null) return [threadId];
+    const chain: Array<ThreadId> = [thread.id];
     let head: OrchestrationV2AppThread = thread;
     for (let depth = 0; depth < LANDING_UNIT_MAX_DEPTH; depth++) {
       const parentThreadId = head.lineage?.parentThreadId;
@@ -202,8 +205,9 @@ export const make = Effect.gen(function* () {
         break;
       }
       head = parent;
+      chain.unshift(head.id);
     }
-    return head.id;
+    return chain;
   });
 
   const projectOf = (threadId: ThreadId) =>
@@ -356,16 +360,21 @@ export const make = Effect.gen(function* () {
           ),
           Effect.orElseSucceed(() => undefined),
         );
-    const landingHeads = new Set<ThreadId>();
+    // The send of the chat a change lands through goes first, else the closest one below it waiting.
+    const landingChains: Array<ReadonlyArray<ThreadId>> = [];
     for (const threadId of awaitingLanding) {
-      const head = yield* landingHeadOf(threadId).pipe(skipUnreadable(threadId));
-      if (head !== undefined) landingHeads.add(head);
+      const chain = yield* landingChainOf(threadId).pipe(skipUnreadable(threadId));
+      if (chain !== undefined) landingChains.push(chain);
     }
-    for (const threadId of landingHeads) {
+    for (const chain of landingChains) {
       if (drainedMidSweep) break;
-      const runs = yield* threadRuns(threadId).pipe(skipUnreadable(threadId));
-      const held = runs?.find(isHeldByRepoCap);
-      if (held !== undefined) yield* consider(held, true);
+      for (const threadId of chain) {
+        const runs = yield* threadRuns(threadId).pipe(skipUnreadable(threadId));
+        const held = runs?.find(isHeldByRepoCap);
+        if (held === undefined) continue;
+        if (!considered.has(held.id)) yield* consider(held, true);
+        break;
+      }
     }
     while (!drainedMidSweep && page.length > 0) {
       for (const run of page) {

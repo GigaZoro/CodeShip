@@ -664,6 +664,37 @@ it.effect(
 );
 
 it.effect(
+  "a delegated child's ready change moves its own send ahead while the chat it lands through has none waiting",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const older = yield* createIdleThread("idle-parent-older-send");
+      const parent = yield* createIdleThread("idle-parent");
+      const child = yield* createIdleThread("idle-parent-child", "/worktrees/idle-parent-child");
+      yield* sql`
+      UPDATE orchestration_v2_projection_threads
+      SET payload_json = json_set(payload_json,
+        '$.lineage.parentThreadId', ${parent},
+        '$.lineage.relationshipToParent', 'subagent',
+        '$.lineage.rootThreadId', ${parent})
+      WHERE thread_id = ${child}
+    `;
+      yield* linkReadyPullRequest(child, 16);
+      yield* agentSend(older, "idle-parent-older-send", true);
+      yield* TestClock.adjust("1 second");
+      const [childSend] = yield* agentSend(child, "idle-parent-child", true);
+      const queue = yield* RepoCapWakeQueue.make;
+      yield* queue.queueChanged;
+
+      assert.equal(
+        (yield* runsOf(child)).find((run) => run.id === childSend?.id)?.status,
+        "starting",
+      );
+      assert.equal((yield* runsOf(older))[0]?.status, "queued");
+    }).pipe(Effect.provide(Layer.merge(layerTest, oneSeatAdmission()))),
+);
+
+it.effect(
   "a delegated child without a checkout of its own, which may work in another repository, lands its own ready change",
   () =>
     Effect.gen(function* () {
