@@ -1856,7 +1856,22 @@ interface LandingRow {
   /** Null for a merged pull request, which landed whatever ran it. */
   readonly command: string | null;
   readonly at: number | null;
+  /** Where a command run started; null for a shell item or a merge, which record none. */
+  readonly cwd: string | null;
+  /** The checkouts an ancestor's landing must have run in to land this chat's change. */
+  readonly root: string | null;
+  readonly lander_checkout: string | null;
+  readonly reviewed_checkout: string | null;
 }
+
+const landedInUnitCheckout = (landing: LandingRow): boolean => {
+  if (landing.command === null || landing.cwd === null || !landsInPlace(landing.command))
+    return false;
+  const ranIn = normalizeProjectPathForComparison(landing.cwd);
+  return [landing.root, landing.lander_checkout, landing.reviewed_checkout].some(
+    (checkout) => checkout !== null && normalizeProjectPathForComparison(checkout) === ranIn,
+  );
+};
 
 type PayloadRow = {
   readonly payload_json: string;
@@ -11686,8 +11701,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         .toSorted((a, b) => a.since - b.since);
       const reviewedThreadIds = [...new Set(reviews.map((row) => row.thread_id))];
       // A chat with its own checkout lands through the chats above it in its project, as
-      // RepoCapWakeQueue.landingHeadOf climbs. Their landings count only when provably in the project's
-      // repository: run exactly in its root or a member's checkout, or merged from the lander's branch.
+      // RepoCapWakeQueue.landingHeadOf climbs. Their landings count only as a command run started exactly
+      // in the project's root or a member's checkout: shell items and merges record no repository.
       const landings =
         reviews.length === 0
           ? []
@@ -11706,16 +11721,16 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   AND json_extract(parent.payload_json, '$.projectId') = json_extract(child.payload_json, '$.projectId')
               ),
               landing AS (
-                SELECT thread_id, 'command' AS kind, command, julianday(ended_at) AS at, cwd, NULL AS head_branch
+                SELECT thread_id, 'command' AS kind, command, julianday(ended_at) AS at, cwd
                 FROM command_runs
                 WHERE thread_id IN (SELECT member_id FROM unit)
                   AND exit_code = 0 AND command LIKE '%landing-turn%'
                   AND julianday(ended_at) > ${reviews[0]!.since}
                 UNION ALL
                 -- A shell item starts in its chat's own checkout.
-                SELECT thread_id, 'shell', json_extract(payload_json, '$.input'), julianday(updated_at), NULL, NULL
+                SELECT thread_id, 'shell', json_extract(payload_json, '$.input'), julianday(updated_at), NULL
                 FROM orchestration_v2_projection_turn_items
-                WHERE thread_id IN (SELECT member_id FROM unit)
+                WHERE thread_id IN (SELECT member_id FROM unit WHERE depth = 0)
                   AND type = 'command_execution'
                   AND json_extract(payload_json, '$.exitCode') = 0
                   AND json_extract(payload_json, '$.input') LIKE '%landing-turn%'
@@ -11723,35 +11738,31 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 UNION ALL
                 SELECT member.thread_id, 'merge', NULL,
                   julianday(COALESCE(json_extract(link.value, '$.snapshot.mergedAt'), json_extract(link.value, '$.snapshot.syncedAt'))),
-                  NULL, json_extract(link.value, '$.snapshot.headBranch')
+                  NULL
                 FROM orchestration_v2_projection_threads AS member, json_each(member.payload_json, '$.pullRequests') AS link
-                WHERE member.thread_id IN (SELECT member_id FROM unit)
+                WHERE member.thread_id IN (SELECT member_id FROM unit WHERE depth = 0)
                   AND json_extract(link.value, '$.snapshot.state') = 'merged'
               ),
               placed AS (
-                SELECT unit.thread_id, unit.depth, landing.kind, landing.command, landing.at, landing.head_branch,
-                  lower(rtrim(replace(landing.cwd, '\\', '/'), '/')) AS cwd,
-                  lower(rtrim(replace(project.workspace_root, '\\', '/'), '/')) AS root,
-                  lower(rtrim(replace(json_extract(member.payload_json, '$.worktreePath'), '\\', '/'), '/')) AS lander_checkout,
-                  lower(rtrim(replace(json_extract(reviewed.payload_json, '$.worktreePath'), '\\', '/'), '/')) AS reviewed_checkout,
-                  json_extract(member.payload_json, '$.branch') AS lander_branch
+                SELECT unit.thread_id, unit.depth, landing.kind, landing.command, landing.at, landing.cwd,
+                  project.workspace_root AS root,
+                  json_extract(member.payload_json, '$.worktreePath') AS lander_checkout,
+                  json_extract(reviewed.payload_json, '$.worktreePath') AS reviewed_checkout
                 FROM unit
                 JOIN landing ON landing.thread_id = unit.member_id
                 JOIN orchestration_v2_projection_threads AS reviewed ON reviewed.thread_id = unit.thread_id
                 JOIN orchestration_v2_projection_threads AS member ON member.thread_id = unit.member_id
                 LEFT JOIN projection_projects AS project ON project.project_id = reviewed.project_id
               )
-              SELECT thread_id, depth, command, at FROM placed
-              WHERE depth = 0
-                OR (kind = 'command' AND cwd IN (root, lander_checkout, reviewed_checkout))
-                OR kind = 'shell'
-                OR (kind = 'merge' AND head_branch = lander_branch)
+              SELECT thread_id, depth, command, at, cwd, root, lander_checkout, reviewed_checkout FROM placed
+              WHERE depth = 0 OR kind = 'command'
             `;
       const landedAt = new Map<string, number>();
       for (const landing of landings) {
         if (landing.at === null) continue;
-        const ran = landing.depth === 0 ? invokesLandCommand : landsInPlace;
-        if (landing.command !== null && !ran(landing.command)) continue;
+        if (landing.depth === 0) {
+          if (landing.command !== null && !invokesLandCommand(landing.command)) continue;
+        } else if (!landedInUnitCheckout(landing)) continue;
         landedAt.set(
           landing.thread_id,
           Math.max(landedAt.get(landing.thread_id) ?? -Infinity, landing.at),
