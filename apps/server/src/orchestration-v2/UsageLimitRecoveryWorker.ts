@@ -32,7 +32,6 @@ import {
   type AccountEligibility,
   accountsWithRoom,
   autoLimitFailoverTarget,
-  fallbackModelSelectionTarget,
   hasActiveAuthRefreshCooldown,
   type McpSignIns,
   nextAutoFailoverRoomAt,
@@ -588,10 +587,42 @@ function signedOutSearch({ thread, ...input }: SignedOutInput) {
 }
 
 /**
+ * The fallback search of a signed-out thread that may fail over: a refresh failure, or a run with
+ * scheduled-task fallbacks, can move to them or the workspace's saved fallback. The stopped account
+ * is left out whatever the model, since its login is what failed.
+ */
+function signedOutFallbackInput(input: SignedOutInput) {
+  const { thread } = input;
+  const search = signedOutSearch(input);
+  if (
+    search === null ||
+    (!isAuthRefreshFailure(thread) && (thread.fallbackModelSelections?.length ?? 0) === 0)
+  )
+    return null;
+  const fallbackModelSelections = [
+    ...(thread.fallbackModelSelections ?? []),
+    ...(input.settings.fallbackModelSelection == null
+      ? []
+      : [input.settings.fallbackModelSelection]),
+  ];
+  if (fallbackModelSelections.length === 0) return null;
+  return {
+    ...input,
+    providers: input.providers.filter(
+      (provider) => provider.instanceId !== search.exceptInstanceId,
+    ),
+    projectId: thread.projectId,
+    selection: thread.modelSelection,
+    ...(thread.runtimeMode === undefined ? {} : { runtimeMode: thread.runtimeMode }),
+    fallbackModelSelections,
+  };
+}
+
+/**
  * Moves a thread whose run a rejected login or transient OAuth refresh failure stopped before the
- * agent did any work to the first other account of its driver that can run it, else an eligible
- * configured fallback selection (such as a scheduled task's `fallbackModelSelections`). The agent
- * never saw the message, so it is sent again.
+ * agent did any work to another account of its driver that can run it, or to a configured fallback
+ * selection (as scheduled-fallback failover chooses: plan usage before prepaid credits). The agent
+ * never saw the message, so it is sent again with the run's fresh-session choice.
  */
 export function signedOutFailoverCommand(input: SignedOutInput): DispatchCommand | null {
   const { thread } = input;
@@ -600,26 +631,19 @@ export function signedOutFailoverCommand(input: SignedOutInput): DispatchCommand
   const sameProvider = accountsWithRoom(search).find(
     (account) => account.instanceId !== search.exceptInstanceId,
   );
+  const fallbackInput = signedOutFallbackInput(input);
+  const modelSelection =
+    fallbackInput === null
+      ? sameProvider === undefined
+        ? undefined
+        : {
+            ...thread.modelSelection,
+            instanceId: sameProvider.instanceId,
+            model: sameProvider.model,
+          }
+      : scheduledFallbackFailoverTarget(fallbackInput, sameProvider);
+  if (modelSelection === undefined) return null;
   const authRefresh = isAuthRefreshFailure(thread);
-  const modelSelection: ModelSelection | null =
-    sameProvider !== undefined
-      ? {
-          ...thread.modelSelection,
-          instanceId: sameProvider.instanceId,
-          model: sameProvider.model,
-        }
-      : authRefresh || (thread.fallbackModelSelections?.length ?? 0) > 0
-        ? fallbackModelSelectionTarget({
-            ...input,
-            projectId: thread.projectId,
-            ...(thread.fallbackModelSelections === undefined
-              ? {}
-              : { fallbackModelSelections: thread.fallbackModelSelections }),
-            scheduled: thread.scheduled,
-            exceptInstanceId: search.exceptInstanceId,
-          })
-        : null;
-  if (modelSelection === null) return null;
   const id = authRefresh
     ? `${ProjectionStore.AUTH_REFRESH_FAILOVER_MESSAGE_PREFIX}${thread.authRefreshFailovers + 1}:${thread.id}:${thread.latestRunId}:${modelSelection.instanceId}`
     : `signed-out-failover:${thread.id}:${thread.latestRunId}:${modelSelection.instanceId}`;
@@ -632,6 +656,7 @@ export function signedOutFailoverCommand(input: SignedOutInput): DispatchCommand
     manualContinuationOfRunId: thread.latestRunId,
     modelSelection,
     ...thread.message,
+    ...(thread.freshContext ? { freshContext: true } : {}),
     dispatchMode: { type: "start_immediately" },
     createdBy: "user",
     creationSource: "server",
@@ -684,7 +709,9 @@ export function signedInResumeCommand({
     threadId: thread.id,
     automaticContinuationOfRunId: thread.latestRunId,
     manualContinuationOfRunId: thread.latestRunId,
-    ...(thread.workDone ? { text: CONTINUE_PROMPT, attachments: [] } : thread.message),
+    ...(thread.workDone
+      ? { text: CONTINUE_PROMPT, attachments: [] }
+      : { ...thread.message, ...(thread.freshContext ? { freshContext: true } : {}) }),
     dispatchMode: { type: "start_immediately" },
     createdBy: "user",
     creationSource: "server",
@@ -1024,11 +1051,18 @@ const makeSweep = Effect.gen(function* () {
         return failover === null ? null : signedOutSearch({ ...failover, thread });
       }),
     ];
+    // A signed-out thread that falls back to another provider moves once a fallback account frees.
+    const fallbackRoomAts = signedOut.map((thread) => {
+      const failover = failoverFor(thread);
+      const fallbackInput =
+        failover === null ? null : signedOutFallbackInput({ ...failover, thread });
+      return fallbackInput === null ? null : nextScheduledFallbackFailoverRoomAt(fallbackInput);
+    });
     const accountRoomAt = Math.min(
-      ...searches.flatMap((search) => {
-        const at = search === null ? null : nextAccountRoomAt(search);
-        return at === null ? [] : [at];
-      }),
+      ...[
+        ...searches.map((search) => (search === null ? null : nextAccountRoomAt(search))),
+        ...fallbackRoomAts,
+      ].flatMap((at) => (at === null ? [] : [at])),
     );
     yield* due.record(
       readVersion,

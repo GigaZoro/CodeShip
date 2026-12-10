@@ -1279,6 +1279,84 @@ it.effect.each([
   }),
 );
 
+it.effect("a signed-out thread wakes when its fallback provider's limit ends", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(now);
+    const queries = yield* Queue.unbounded<number>();
+    const codexFallback = ProviderInstanceId.make("codex_fallback");
+    const fallbackThread: ProjectionStore.ProjectionSignedOutCandidate = {
+      ...signedOutThread,
+      fallbackModelSelections: [{ instanceId: codexFallback, model: "gpt-5.4" }],
+    };
+    const layer = UsageLimitRecoveryWorker.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          SqlitePersistence.layerMemory,
+          Scheduler.layer,
+          Layer.mock(ProjectionStore.ProjectionStoreV2)({
+            getSignedOutCandidates: () =>
+              Clock.currentTimeMillis.pipe(
+                Effect.flatMap((nowMs) => Queue.offer(queries, nowMs - now)),
+                Effect.as([fallbackThread]),
+              ),
+            getLimitRecoveryCandidates: () => Effect.succeed([]),
+            getUsageLimitedProviderInstances: () => Effect.succeed(new Map()),
+            getLimitRecoveryWakeAt: () => Effect.succeed(Date.parse(resetAt)),
+          }),
+          Layer.mock(ThreadManagement.ThreadManagementService)({}),
+          Layer.mock(Orchestrator.OrchestratorV2)({ streamDomainEvents: Stream.never }),
+          Layer.mock(ServerSettings.ServerSettingsService)({
+            getSettings: Effect.succeed({
+              ...settings,
+              providerInstances: {
+                ...settings.providerInstances,
+                [codexFallback]: { driver: ProviderDriverKind.make("codex"), enabled: true },
+              },
+              autoResumeLimitedThreads: true,
+              snoozeLimitedThreads: false,
+              failoverLimitedThreads: true,
+            }),
+            streamChanges: Stream.never,
+          }),
+          Layer.mock(ProviderMcp.ProviderMcp)({ listLoaded: () => Effect.succeedNone }),
+          Layer.mock(ProviderRegistry.ProviderRegistry)({
+            getProviders: Effect.succeed([
+              provider("claudeAgent", { auth: { status: "unauthenticated" } }),
+              provider("codex_fallback", {
+                driver: ProviderDriverKind.make("codex"),
+                auth: { status: "authenticated", subscriptionSharing: true },
+                models: [model("gpt-5.4", "GPT-5.4")],
+                usageLimits: {
+                  checkedAt: "2026-10-29T11:00:00Z",
+                  windows: [
+                    {
+                      id: "session",
+                      kind: "session",
+                      label: "Session",
+                      usedPercent: 100,
+                      resetsAt: freedAt,
+                    },
+                  ],
+                },
+              }),
+            ]),
+            streamChanges: Stream.never,
+          }),
+          Layer.mock(AccountRouting.AccountRouting)({
+            releaseAllowedHolds: Effect.succeed(false),
+            creditAccess: () => Effect.succeed(NO_CREDIT_ACCESS),
+          }),
+        ),
+      ),
+    );
+    yield* Effect.gen(function* () {
+      assert.equal(yield* Queue.take(queries), 0);
+      yield* TestClock.adjust("10 minutes");
+      assert.equal(yield* Queue.take(queries), 120_000);
+    }).pipe(Effect.provide(layer));
+  }),
+);
+
 describe("reset credits", () => {
   const own = ProviderInstanceId.make("claudeAgent");
   const limits = (usedPercent: number, availableCount = 2) => ({
@@ -1721,6 +1799,45 @@ describe("signedOutFailoverCommand", () => {
       );
     });
 
+    const refreshFailedOn = new Map<
+      ProviderInstanceId,
+      ReadonlyArray<ProjectionStore.RecordedUsageLimit>
+    >([
+      [
+        codexMain,
+        [{ resetAt: null, refusedAt: "2026-10-29T11:59:00.000Z", authRefreshFailure: true }],
+      ],
+    ]);
+
+    it("keeps a fresh-session run's fresh context when it fails over", () => {
+      const command = signedOutFailoverCommand({
+        mcpSignInsNeeded: new Map(),
+        thread: { ...refreshThread, freshContext: true },
+        settings: refreshSettings,
+        providers: [codexProvider(codexMain), provider("claude_first")],
+        recordedLimits: refreshFailedOn,
+        nowMs: now,
+      });
+
+      assert.equal(command?.freshContext, true);
+    });
+
+    it("skips a fallback provider that cannot run the thread's runtime mode", () => {
+      const command = signedOutFailoverCommand({
+        mcpSignInsNeeded: new Map(),
+        thread: { ...refreshThread, runtimeMode: "approval-required" },
+        settings: refreshSettings,
+        providers: [
+          codexProvider(codexMain),
+          provider("claude_first", { supportedRuntimeModes: ["full-access"] }),
+        ],
+        recordedLimits: refreshFailedOn,
+        nowMs: now,
+      });
+
+      assert.isNull(command);
+    });
+
     it("does not fail over when the run already did work, when failover depth is exhausted, or after cooldown expires", () => {
       const base = {
         mcpSignInsNeeded: new Map(),
@@ -1854,6 +1971,19 @@ describe("signedInResumeCommand", () => {
       createdBy: "user",
       creationSource: "server",
     });
+  });
+
+  it("keeps a fresh-session run's fresh context when it sends the message again", () => {
+    assert.include(resume({ thread: { ...signedOutThread, freshContext: true } }), {
+      freshContext: true,
+    });
+  });
+
+  it("continues a fresh-session run that did work in its own session", () => {
+    assert.notProperty(
+      resume({ thread: { ...signedOutThread, freshContext: true, workDone: true } }),
+      "freshContext",
+    );
   });
 
   it("continues a run that did work instead of repeating its message", () => {

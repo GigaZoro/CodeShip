@@ -324,6 +324,8 @@ const applyFailedRunChain = Effect.fn("applyFailedRunChain")(function* (
     readonly key: string;
     readonly providerInstanceId: ProviderInstanceId;
     readonly messageId?: string;
+    /** An in-place restart's message, which then names the run's userMessageId. */
+    readonly restartMessageId?: string;
     readonly scheduledTaskId?: ScheduledTaskId;
     readonly failure: OrchestrationV2ProviderFailure;
   }>,
@@ -335,28 +337,35 @@ const applyFailedRunChain = Effect.fn("applyFailedRunChain")(function* (
   for (const [index, entry] of entries.entries()) {
     const runId = RunId.make(`run:${threadId}:${entry.key}`);
     const nodeId = NodeId.make(`node:${threadId}:${entry.key}`);
-    const messageId = MessageId.make(entry.messageId ?? `message:${threadId}:${entry.key}`);
-    yield* store.apply({
-      id: EventId.make(`event:${threadId}:${entry.key}:message`),
-      type: "message.updated",
-      threadId,
-      occurredAt: now,
-      payload: {
-        id: messageId,
+    const messageIds = [
+      MessageId.make(entry.messageId ?? `message:${threadId}:${entry.key}`),
+      ...(entry.restartMessageId === undefined ? [] : [MessageId.make(entry.restartMessageId)]),
+    ];
+    for (const [messageIndex, messageId] of messageIds.entries()) {
+      yield* store.apply({
+        id: EventId.make(`event:${threadId}:${entry.key}:message:${messageIndex}`),
+        type: "message.updated",
         threadId,
-        runId,
-        nodeId,
-        createdBy: "user",
-        creationSource: "server",
-        ...(entry.scheduledTaskId === undefined ? {} : { scheduledTaskId: entry.scheduledTaskId }),
-        role: "user",
-        text: "Run check",
-        attachments: [],
-        streaming: false,
-        createdAt: now,
-        updatedAt: now,
-      },
-    });
+        occurredAt: now,
+        payload: {
+          id: messageId,
+          threadId,
+          runId,
+          nodeId,
+          createdBy: "user",
+          creationSource: "server",
+          ...(entry.scheduledTaskId === undefined
+            ? {}
+            : { scheduledTaskId: entry.scheduledTaskId }),
+          role: "user",
+          text: "Run check",
+          attachments: [],
+          streaming: false,
+          createdAt: now,
+          updatedAt: now,
+        },
+      });
+    }
     yield* store.apply({
       id: EventId.make(`event:${threadId}:${entry.key}:run`),
       type: "run.created",
@@ -372,7 +381,7 @@ const applyFailedRunChain = Effect.fn("applyFailedRunChain")(function* (
         providerInstanceId: entry.providerInstanceId,
         ordinal: previous.ordinal + 1 + index,
         rootNodeId: nodeId,
-        userMessageId: messageId,
+        userMessageId: messageIds.at(-1)!,
         ...(continuationOf === undefined ? {} : { automaticContinuationOfRunId: continuationOf }),
         status: "failed",
         completedAt: DateTime.add(now, { seconds: 1 + index }),
@@ -11063,6 +11072,35 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         assert.equal(candidate?.authRefreshFailovers, 2);
         yield* sql`DELETE FROM orchestration_v2_projection_turn_items WHERE thread_id = ${threadId}`;
       }),
+  );
+
+  it.effect("counts a refresh-failure failover whose run an in-place restart took over", () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const threadId = yield* addRolledBackRecoveryCandidate("auth-refresh-restarted");
+      const now = yield* DateTime.now;
+      const instanceA = ProviderInstanceId.make("codex_restarted_a");
+      const instanceB = ProviderInstanceId.make("codex_restarted_b");
+      yield* applyFailedRunChain(threadId, [
+        { key: "origin", providerInstanceId: instanceA, failure: authRefreshFailure },
+        {
+          key: "failover-1",
+          providerInstanceId: instanceB,
+          messageId: `auth-refresh-failover:1:${threadId}:origin:${instanceB}`,
+          restartMessageId: `usage-limit-restart:${threadId}:failover-1`,
+          failure: authRefreshFailure,
+        },
+      ]);
+
+      const candidate = (yield* store.getSignedOutCandidates({
+        now: DateTime.add(now, { seconds: 10 }),
+        maxAgeMs: 60_000,
+      })).find((row) => row.id === threadId);
+
+      assert.equal(candidate?.authRefreshFailovers, 1);
+      yield* sql`DELETE FROM orchestration_v2_projection_turn_items WHERE thread_id = ${threadId}`;
+    }),
   );
 
   it.effect("counts refresh-failure failovers that lie beyond the resume depth limit", () =>

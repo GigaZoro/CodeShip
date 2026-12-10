@@ -252,6 +252,9 @@ export type ProjectionSignedOutCandidate = Pick<
   readonly scheduled?: boolean;
   /** Refresh-failure failovers in the latest run's continuation chain, itself included, whatever came between. */
   readonly authRefreshFailovers: number;
+  /** The run started a fresh session, which a resend keeps. */
+  readonly freshContext?: true;
+  readonly runtimeMode?: OrchestrationV2ThreadShell["runtimeMode"];
   readonly message: Pick<
     OrchestrationV2ConversationMessage,
     "text" | "context" | "attachments" | "scheduledTaskId"
@@ -6001,8 +6004,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           WHERE origin_chain.parent_run_id IS NOT NULL
             AND origin_chain.depth < ${RESUME_DEPTH_LIMIT}
         ),
-        failover_chain(run_id, parent_run_id, user_message_id) AS (
-          SELECT run_id, parent_run_id, user_message_id
+        failover_chain(run_id, parent_run_id) AS (
+          SELECT run_id, parent_run_id
           FROM origin_chain
           WHERE depth = 0
           UNION
@@ -6011,8 +6014,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               json_extract(cur.payload_json, '$.automaticContinuationOfRunId'),
               json_extract(cur.payload_json, '$.usageLimitContinuationOfRunId'),
               json_extract(cur.payload_json, '$.restartContinuationOfRunId')
-            ),
-            json_extract(cur.payload_json, '$.userMessageId')
+            )
           FROM failover_chain
           INNER JOIN orchestration_v2_projection_runs cur
             ON cur.thread_id = ${threadId} AND cur.run_id = failover_chain.parent_run_id
@@ -6047,9 +6049,14 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         )
         SELECT (SELECT task_id FROM origin_task) AS task_id,
         (
+          -- An in-place restart replaces a run's userMessageId; the failover message keeps its run.
           SELECT COUNT(*)
           FROM failover_chain
-          WHERE substr(user_message_id, 1, ${AUTH_REFRESH_FAILOVER_MESSAGE_PREFIX.length}) = ${AUTH_REFRESH_FAILOVER_MESSAGE_PREFIX}
+          WHERE EXISTS (
+            SELECT 1 FROM orchestration_v2_projection_messages failover
+            WHERE failover.run_id = failover_chain.run_id
+              AND substr(failover.message_id, 1, ${AUTH_REFRESH_FAILOVER_MESSAGE_PREFIX.length}) = ${AUTH_REFRESH_FAILOVER_MESSAGE_PREFIX}
+          )
         ) AS auth_refresh_failovers,
         EXISTS (
           SELECT 1
@@ -6433,9 +6440,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           readonly message_payload_json: string;
           readonly error_code: string | null;
           readonly work_done: number;
+          readonly fresh_context: number | null;
         }>`
           SELECT t.payload_json, r.run_id, r.provider_instance_id, r.completed_at,
             message.message_id, message.payload_json AS message_payload_json,
+            json_extract(r.payload_json, '$.freshContext') AS fresh_context,
             (
               SELECT json_extract(error.payload_json, '$.failure.code')
               FROM orchestration_v2_projection_turn_items error
@@ -6515,6 +6524,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             archivedAt: thread.archivedAt,
             settledOverride: thread.settledOverride,
             snoozedUntil: thread.snoozedUntil ?? null,
+            runtimeMode: thread.runtimeMode,
             latestRunId: RunId.make(row.run_id),
             latestRunProviderInstanceId:
               row.provider_instance_id === null
@@ -6526,6 +6536,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             ...(row.error_code === null ? {} : { failureCode: row.error_code }),
             ...(scheduled ? { scheduled: true } : {}),
             authRefreshFailovers: origin?.authRefreshFailovers ?? 0,
+            ...(row.fresh_context === 1 ? { freshContext: true as const } : {}),
             ...(origin?.fallbacks === undefined
               ? {}
               : { fallbackModelSelections: origin.fallbacks }),
