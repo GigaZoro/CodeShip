@@ -89,7 +89,14 @@ it.effect("cancels the native pinned download before restoring the feed", () =>
   Effect.gen(function* () {
     const started = yield* Deferred.make<void>();
     const native = Promise.withResolvers<string[]>();
-    let cancelled = false;
+    const events: string[] = [];
+    const feed = { provider: "generic", url: "https://example.test/updates" } as const;
+    const setFeed = autoUpdater.setFeedURL.bind(autoUpdater);
+    using spy = vi.spyOn(autoUpdater, "setFeedURL").mockImplementation((options) => {
+      events.push(options === feed ? "regular feed" : "pinned feed");
+      setFeed(options);
+    });
+    yield* ElectronUpdater.make.setFeedURL(feed);
     using _check = vi.spyOn(autoUpdater, "checkForUpdates").mockImplementation(async () => {
       const provider: Provider<UpdateInfo> = await Reflect.get(autoUpdater, "clientPromise");
       const info = await provider.getLatestVersion();
@@ -97,11 +104,12 @@ it.effect("cancels the native pinned download before restoring the feed", () =>
     });
     using _download = vi.spyOn(autoUpdater, "downloadUpdate").mockImplementation((token) => {
       token?.once("cancel", () => {
-        cancelled = true;
-        native.reject(new Error("cancelled"));
+        events.push("cancelled");
       });
       Deferred.doneUnsafe(started, Effect.void);
-      return native.promise;
+      return native.promise.finally(() => {
+        events.push("native settled");
+      });
     });
     const download = yield* ElectronUpdater.make
       .downloadPinnedRelease({
@@ -115,10 +123,18 @@ it.effect("cancels the native pinned download before restoring the feed", () =>
     yield* Deferred.await(started);
     const stop = yield* Fiber.interrupt(download).pipe(Effect.forkChild);
     yield* TestClock.adjust("1 second");
-    const cancelledBeforeManualCleanup = cancelled;
-    native.resolve([]);
+    const beforeSettlement = [...events];
+    native.reject(new Error("cancelled"));
     yield* Fiber.join(stop);
-    assert.isTrue(cancelledBeforeManualCleanup);
+    assert.deepEqual(beforeSettlement, ["regular feed", "pinned feed", "cancelled"]);
+    assert.deepEqual(events, [
+      "regular feed",
+      "pinned feed",
+      "cancelled",
+      "native settled",
+      "regular feed",
+    ]);
+    assert.equal(spy.mock.calls.at(-1)?.[0], feed);
   }),
 );
 

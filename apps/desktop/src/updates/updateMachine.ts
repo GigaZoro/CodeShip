@@ -241,6 +241,23 @@ export function reduceDesktopUpdateStateOnDownloadComplete(
   };
 }
 
+export function reduceDesktopUpdateStateOnDownloadLost(
+  state: DesktopUpdateState,
+  message: string | null = null,
+): DesktopUpdateState {
+  const availableVersion = state.downloadedVersion ?? state.availableVersion;
+  return {
+    ...withoutTrackMismatch(state),
+    status: message !== null ? "error" : availableVersion === null ? "idle" : "available",
+    availableVersion,
+    downloadedVersion: null,
+    downloadPercent: null,
+    message,
+    errorContext: message === null ? null : "install",
+    canRetry: false,
+  };
+}
+
 export function reduceDesktopUpdateStateOnInstallFailure(
   state: DesktopUpdateState,
   message: string,

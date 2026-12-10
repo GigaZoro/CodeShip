@@ -5644,6 +5644,8 @@ const catalog: MessageCatalog = {
   "Could not download the model": "Не вдалося завантажити модель",
   "Could not download the model. Check this environment's connection and try again.":
     "Не вдалося завантажити модель. Перевірте з’єднання цього середовища та спробуйте ще раз.",
+  "Could not download the selected update. Try again.":
+    "Не вдалося завантажити вибране оновлення. Спробуйте ще раз.",
   "Could not download the update.": "Не вдалося завантажити оновлення.",
   "Could not download update": "Не вдалося завантажити оновлення",
   "Could not edit message": "Не вдалося змінити повідомлення",
@@ -5696,6 +5698,7 @@ const catalog: MessageCatalog = {
   "Could not install {plugin}": "Не вдалося встановити {plugin}",
   "Could not install t3": "Не вдалося встановити t3",
   "Could not install the relay client.": "Не вдалося встановити клієнт ретранслятора.",
+  "Could not install the update.": "Не вдалося встановити оновлення.",
   "Could not install update": "Не вдалося встановити оновлення",
   "Could not leave plan mode. Try again.":
     "Не вдалося вийти з режиму планування. Спробуйте ще раз.",
@@ -6012,6 +6015,8 @@ const catalog: MessageCatalog = {
   "Could not remove backend": "Не вдалося видалити бекенд",
   "Could not remove connection: {cause}": "Не вдалося видалити підключення: {cause}",
   "Could not remove t3": "Не вдалося видалити t3",
+  "Could not remove the invalid installer. Check for updates again.":
+    "Не вдалося видалити пошкоджений інсталятор. Перевірте оновлення ще раз.",
   "Could not remove the local connection catalog: {cause}":
     "Не вдалося видалити локальний каталог підключень: {cause}",
   "Could not remove the snapshot.": "Не вдалося видалити знімок.",
@@ -6086,6 +6091,8 @@ const catalog: MessageCatalog = {
     "Не вдалося зберегти локальний каталог підключень: {cause}",
   "Could not save the queued message": "Не вдалося зберегти повідомлення в черзі",
   "Could not save the theme.": "Не вдалося зберегти тему.",
+  "Could not save the update before restarting. Try again.":
+    "Не вдалося зберегти оновлення перед перезапуском. Спробуйте ще раз.",
   "Could not save this change. Try again.": "Не вдалося зберегти цю зміну. Повторіть спробу.",
   "Could not save thread: {cause}": "Не вдалося зберегти чат: {cause}",
   "Could not save transcription choice": "Не вдалося зберегти вибір транскрипції",
@@ -16896,6 +16903,8 @@ const catalog: MessageCatalog = {
   "The document's fonts could not be prepared": "Не вдалося підготувати шрифти документа",
   "The downloaded installer could not be read. Check for updates again.":
     "Не вдалося прочитати завантажений інсталятор. Перевірте наявність оновлень ще раз.",
+  "The downloaded installer does not match the selected release. Check for updates again.":
+    "Завантажений інсталятор не відповідає вибраному випуску. Перевірте оновлення ще раз.",
   "The downloaded installer is missing. Check for updates again.":
     "Завантажений інсталятор відсутній. Перевірте наявність оновлень ще раз.",
   "The draft changed while voice input was running. The transcript was not added.":
@@ -17290,6 +17299,8 @@ const catalog: MessageCatalog = {
   "The selected cells could not be copied.": "Не вдалося скопіювати вибрані комірки.",
   "the selected environment": "вибране середовище",
   "The selected environment is not connected.": "Вибране середовище не підключене.",
+  "The selected installer does not match this desktop installation.":
+    "Вибраний інсталятор не підходить для цієї інсталяції застосунку.",
   "The selected machines use different agent feedback modes.":
     "На вибраних комп’ютерах установлено різні режими відгуків агентів.",
   "The selected project is unavailable. Reconnect and try again.":
@@ -17300,6 +17311,8 @@ const catalog: MessageCatalog = {
     "Вибрані цілі мають різний доступ до термінала.",
   "The selected text is still saved in your citation.":
     "Вибраний текст усе ще збережено у вашій цитаті.",
+  "The selected update is unavailable. Check for updates again.":
+    "Вибране оновлення недоступне. Перевірте оновлення ще раз.",
   "The server could not prepare it.": "Сервер не зміг це підготувати.",
   "The server could not prepare triage.": "Сервер не зміг підготувати тріаж.",
   "The server could not start ({reason}).": "Не вдалося запустити сервер ({reason}).",
