@@ -1984,197 +1984,199 @@ it.effect("shells flag a latest run triggered by a provider background wake", ()
   }).pipe(Effect.provide(layerTest)),
 );
 
-it.effect("landing readiness counts only ready, unlanded changes, longest ready first", () =>
-  Effect.gen(function* () {
-    const store = yield* ProjectionStore.ProjectionStoreV2;
-    const sql = yield* SqlClient.SqlClient;
-    const now = yield* DateTime.now;
-    const ago = (minutes: number) => DateTime.subtract(now, { minutes });
-    const iso = (minutes: number) => DateTime.formatIso(ago(minutes));
-    const create = (
-      id: string,
-      tags?: ReadonlyArray<string>,
-      parentThreadId?: ThreadId,
-      ownWorktree = true,
-    ) => {
-      const threadId = ThreadId.make(id);
-      const thread = {
-        ...(tags === undefined ? {} : { tags }),
-        createdBy: "user" as const,
-        creationSource: "web" as const,
-        id: threadId,
-        projectId: ProjectId.make("project:landing-readiness"),
-        title: id,
-        providerInstanceId,
-        modelSelection,
-        runtimeMode: "full-access" as const,
-        interactionMode: "default" as const,
-        branch: id,
-        worktreePath: ownWorktree ? `/worktrees/${id}` : null,
-        activeProviderThreadId: null,
-        lineage:
-          parentThreadId === undefined
-            ? { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId }
-            : {
-                parentThreadId,
-                relationshipToParent: "subagent" as const,
-                rootThreadId: parentThreadId,
-              },
-        forkedFrom: null,
-        createdAt: ago(48 * 60),
-        updatedAt: now,
-        archivedAt: null,
-        settledOverride: null,
-        settledAt: null,
-        lastVisitedAt: null,
-        deletedAt: null,
+it.effect(
+  "landing readiness counts only ready, unlanded changes, longest ready first, and which are under way",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const now = yield* DateTime.now;
+      const ago = (minutes: number) => DateTime.subtract(now, { minutes });
+      const iso = (minutes: number) => DateTime.formatIso(ago(minutes));
+      const create = (
+        id: string,
+        tags?: ReadonlyArray<string>,
+        parentThreadId?: ThreadId,
+        ownWorktree = true,
+      ) => {
+        const threadId = ThreadId.make(id);
+        const thread = {
+          ...(tags === undefined ? {} : { tags }),
+          createdBy: "user" as const,
+          creationSource: "web" as const,
+          id: threadId,
+          projectId: ProjectId.make("project:landing-readiness"),
+          title: id,
+          providerInstanceId,
+          modelSelection,
+          runtimeMode: "full-access" as const,
+          interactionMode: "default" as const,
+          branch: id,
+          worktreePath: ownWorktree ? `/worktrees/${id}` : null,
+          activeProviderThreadId: null,
+          lineage:
+            parentThreadId === undefined
+              ? { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId }
+              : {
+                  parentThreadId,
+                  relationshipToParent: "subagent" as const,
+                  rootThreadId: parentThreadId,
+                },
+          forkedFrom: null,
+          createdAt: ago(48 * 60),
+          updatedAt: now,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          lastVisitedAt: null,
+          deletedAt: null,
+        };
+        return store
+          .apply({
+            id: EventId.make(`event:${id}:created`),
+            type: "thread.created",
+            threadId,
+            occurredAt: now,
+            payload: thread,
+          })
+          .pipe(Effect.as(thread));
       };
-      return store
-        .apply({
-          id: EventId.make(`event:${id}:created`),
-          type: "thread.created",
-          threadId,
-          occurredAt: now,
-          payload: thread,
-        })
-        .pipe(Effect.as(thread));
-    };
-    type Thread = Effect.Success<ReturnType<typeof create>>;
-    let pullRequestNumber = 0;
-    const linkPullRequest = (
-      thread: Thread,
-      minutesAgo: number,
-      snapshot: {
-        readonly state: "open" | "merged";
-        readonly isDraft?: boolean;
-        readonly checksState?: "failing" | "passing" | "pending";
-        readonly mergedAt?: string;
-        readonly syncedAt?: string;
-        readonly mergeability?: "conflicting";
-        readonly reviewDecision?: "review-required";
-        readonly rebaseRequired?: boolean;
-        readonly headBranch?: string;
-      },
-      readySinceMinutesAgo?: number,
-      number = (pullRequestNumber += 1),
-    ) =>
-      store.apply({
-        id: EventId.make(`event:${thread.id}:pull-requests`),
-        type: "thread.pull-request-synced",
-        threadId: thread.id,
-        occurredAt: now,
-        payload: {
-          ...thread,
-          pullRequests: [
-            {
-              host: "github.com",
-              repository: "owner/repository",
-              number,
-              url: `https://github.com/owner/repository/pull/${number}`,
-              source: "agent" as const,
-              linkedAt: iso(minutesAgo),
-              ...(readySinceMinutesAgo === undefined
-                ? {}
-                : { readySince: iso(readySinceMinutesAgo) }),
-              snapshot: {
-                title: "Change",
-                headBranch: thread.id,
-                baseBranch: "main",
-                isDraft: false,
-                updatedAt: iso(minutesAgo),
-                syncedAt: snapshot.mergedAt ?? iso(minutesAgo),
-                ...snapshot,
-              },
-              stack: null,
-            },
-          ],
+      type Thread = Effect.Success<ReturnType<typeof create>>;
+      let pullRequestNumber = 0;
+      const linkPullRequest = (
+        thread: Thread,
+        minutesAgo: number,
+        snapshot: {
+          readonly state: "open" | "merged";
+          readonly isDraft?: boolean;
+          readonly checksState?: "failing" | "passing" | "pending";
+          readonly mergedAt?: string;
+          readonly syncedAt?: string;
+          readonly mergeability?: "conflicting";
+          readonly reviewDecision?: "review-required";
+          readonly rebaseRequired?: boolean;
+          readonly headBranch?: string;
         },
-      });
-    const addReview = (
-      thread: Thread,
-      minutesAgo: number,
-      status: "running" | "completed",
-      updatedMinutesAgo = minutesAgo,
-      verdict: "approved" | "changes_required" | "blocked" | null = "approved",
-      round = 1,
-    ) => {
-      const nodeId = NodeId.make(`node:${thread.id}:review:${minutesAgo}`);
-      const at = ago(minutesAgo);
-      const updatedAt = ago(updatedMinutesAgo);
-      return store.apply({
-        id: EventId.make(`event:${thread.id}:review:${minutesAgo}`),
-        type: "subagent.updated",
-        threadId: thread.id,
-        nodeId,
-        driver,
-        providerInstanceId,
-        occurredAt: updatedAt,
-        payload: {
-          id: nodeId,
+        readySinceMinutesAgo?: number,
+        number = (pullRequestNumber += 1),
+      ) =>
+        store.apply({
+          id: EventId.make(`event:${thread.id}:pull-requests`),
+          type: "thread.pull-request-synced",
           threadId: thread.id,
-          runId: null,
-          parentNodeId: NodeId.make(`node:${thread.id}:parent`),
-          origin: "app_owned",
-          createdBy: "agent",
+          occurredAt: now,
+          payload: {
+            ...thread,
+            pullRequests: [
+              {
+                host: "github.com",
+                repository: "owner/repository",
+                number,
+                url: `https://github.com/owner/repository/pull/${number}`,
+                source: "agent" as const,
+                linkedAt: iso(minutesAgo),
+                ...(readySinceMinutesAgo === undefined
+                  ? {}
+                  : { readySince: iso(readySinceMinutesAgo) }),
+                snapshot: {
+                  title: "Change",
+                  headBranch: thread.id,
+                  baseBranch: "main",
+                  isDraft: false,
+                  updatedAt: iso(minutesAgo),
+                  syncedAt: snapshot.mergedAt ?? iso(minutesAgo),
+                  ...snapshot,
+                },
+                stack: null,
+              },
+            ],
+          },
+        });
+      const addReview = (
+        thread: Thread,
+        minutesAgo: number,
+        status: "running" | "completed",
+        updatedMinutesAgo = minutesAgo,
+        verdict: "approved" | "changes_required" | "blocked" | null = "approved",
+        round = 1,
+      ) => {
+        const nodeId = NodeId.make(`node:${thread.id}:review:${minutesAgo}`);
+        const at = ago(minutesAgo);
+        const updatedAt = ago(updatedMinutesAgo);
+        return store.apply({
+          id: EventId.make(`event:${thread.id}:review:${minutesAgo}`),
+          type: "subagent.updated",
+          threadId: thread.id,
+          nodeId,
           driver,
           providerInstanceId,
-          providerThreadId: null,
-          childThreadId: ThreadId.make(`${thread.id}:reviewer`),
-          nativeTaskRef: null,
-          prompt: "Review the change",
-          title: "Review",
-          model: null,
-          status,
-          result: status === "completed" ? "No findings." : null,
-          startedAt: at,
-          completedAt: status === "completed" ? at : null,
-          updatedAt,
-          workflowRole: "review",
-          ...(status === "running"
-            ? { review: { part: 1, round } }
-            : verdict === null
-              ? {}
-              : {
-                  review: {
-                    part: 1,
-                    round,
-                    outcome: {
-                      verdict,
-                      reviewer: { driver, providerInstanceId, model: null },
+          occurredAt: updatedAt,
+          payload: {
+            id: nodeId,
+            threadId: thread.id,
+            runId: null,
+            parentNodeId: NodeId.make(`node:${thread.id}:parent`),
+            origin: "app_owned",
+            createdBy: "agent",
+            driver,
+            providerInstanceId,
+            providerThreadId: null,
+            childThreadId: ThreadId.make(`${thread.id}:reviewer`),
+            nativeTaskRef: null,
+            prompt: "Review the change",
+            title: "Review",
+            model: null,
+            status,
+            result: status === "completed" ? "No findings." : null,
+            startedAt: at,
+            completedAt: status === "completed" ? at : null,
+            updatedAt,
+            workflowRole: "review",
+            ...(status === "running"
+              ? { review: { part: 1, round } }
+              : verdict === null
+                ? {}
+                : {
+                    review: {
+                      part: 1,
+                      round,
+                      outcome: {
+                        verdict,
+                        reviewer: { driver, providerInstanceId, model: null },
+                      },
                     },
-                  },
-                }),
-        },
-      });
-    };
-    const reviewed = (
-      id: string,
-      minutesAgo: number,
-      tags?: ReadonlyArray<string>,
-      parentThreadId?: ThreadId,
-    ) =>
-      create(id, tags, parentThreadId).pipe(
-        Effect.tap((thread) => addReview(thread, minutesAgo, "completed")),
-      );
-    const landWithCommand = (
-      thread: Thread,
-      minutesAgo: number,
-      exitCode: number,
-      command = "node .github/scripts/landing-turn.cjs land",
-      cwd = thread.worktreePath,
-    ) =>
-      sql`
+                  }),
+          },
+        });
+      };
+      const reviewed = (
+        id: string,
+        minutesAgo: number,
+        tags?: ReadonlyArray<string>,
+        parentThreadId?: ThreadId,
+      ) =>
+        create(id, tags, parentThreadId).pipe(
+          Effect.tap((thread) => addReview(thread, minutesAgo, "completed")),
+        );
+      const landWithCommand = (
+        thread: Thread,
+        minutesAgo: number,
+        exitCode: number,
+        command = "node .github/scripts/landing-turn.cjs land",
+        cwd = thread.worktreePath,
+      ) =>
+        sql`
         INSERT INTO command_runs (task_id, thread_id, run_id, command, cwd, directory, status, exit_code, started_at, deadline_at, ended_at)
         VALUES (${`task:${thread.id}:land`}, ${thread.id}, ${`run:${thread.id}:land`},
           ${command}, ${cwd}, '/logs', 'exited',
           ${exitCode}, ${iso(minutesAgo + 1)}, ${iso(minutesAgo - 60)}, ${iso(minutesAgo)})
       `;
-    const landFromShell = (
-      thread: Thread,
-      minutesAgo: number,
-      input = "node .github/scripts/landing-turn.cjs land",
-    ) =>
-      sql`
+      const landFromShell = (
+        thread: Thread,
+        minutesAgo: number,
+        input = "node .github/scripts/landing-turn.cjs land",
+      ) =>
+        sql`
         INSERT INTO orchestration_v2_projection_turn_items (
           turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json
         ) VALUES (${`item:${thread.id}:land`}, ${thread.id}, ${`run:${thread.id}:1`}, 1,
@@ -2182,206 +2184,283 @@ it.effect("landing readiness counts only ready, unlanded changes, longest ready 
           ${JSON.stringify({ input, exitCode: 0 })})
       `;
 
-    yield* sql`
+      yield* sql`
       INSERT INTO projection_projects (project_id, title, workspace_root, scripts_json, created_at, updated_at)
       VALUES ('project:landing-readiness', 'Landing readiness', '/projects/landing-readiness', '[]', ${iso(0)}, ${iso(0)})
     `;
-    yield* linkPullRequest(yield* create("ready:pr"), 5 * 60, { state: "open" });
-    yield* linkPullRequest(yield* create("not-ready:failing-checks"), 6 * 60, {
-      state: "open",
-      checksState: "failing",
-    });
-    yield* linkPullRequest(yield* create("not-ready:draft"), 6 * 60, {
-      state: "open",
-      isDraft: true,
-    });
-    // Ready for 30 hours: counted, and ordered ahead of every younger change.
-    yield* reviewed("ready:review-30h", 30 * 60);
-    yield* reviewed("ready:review-30m", 30);
-    yield* landWithCommand(yield* reviewed("ready:land-failed", 20), 10, 1);
-    // Still under review: nothing is ready to land yet.
-    yield* addReview(yield* create("not-ready:reviewing"), 5, "running");
-    yield* landWithCommand(yield* reviewed("landed:command", 30), 10, 0);
-    yield* landFromShell(yield* reviewed("landed:shell", 30), 10);
-    // Squash-merged on the host after its review: landed, though its chat is not settled yet.
-    yield* linkPullRequest(yield* reviewed("landed:squash-merged", 30), 40, {
-      state: "merged",
-      mergedAt: iso(10),
-    });
-    // Linked 40 hours ago as a draft, ready only since a minute ago.
-    yield* linkPullRequest(yield* create("ready:pr-ready-1m"), 40 * 60, { state: "open" }, 1);
-    // An open pull request decides; a review beside its failing checks does not make it ready.
-    yield* linkPullRequest(yield* reviewed("not-ready:reviewed-failing-pr", 30), 30, {
-      state: "open",
-      checksState: "failing",
-    });
-    // Its review was updated after it landed; it is the completion that dates the review.
-    const redelivered = yield* create("landed:review-updated-after");
-    yield* addReview(redelivered, 30, "completed", 5);
-    yield* landWithCommand(redelivered, 10, 0);
-    yield* landWithCommand(
-      yield* reviewed("landed:quoted-command", 30),
-      10,
-      0,
-      'node ".github/scripts/landing-turn.cjs" "land"',
-    );
-    // A command that only names the landing script lands nothing.
-    yield* landWithCommand(
-      yield* reviewed("ready:mention-only", 25),
-      10,
-      0,
-      "printf 'node .github/scripts/landing-turn.cjs land'",
-    );
-    // A review that asked for changes, or a later one that did, leaves nothing ready.
-    yield* addReview(yield* create("not-ready:rejected"), 30, "completed", 30, "changes_required");
-    // A review that ended without a recorded verdict approved nothing.
-    yield* addReview(yield* create("not-ready:no-verdict"), 30, "completed", 30, null);
-    const overruled = yield* create("not-ready:approval-then-rejection");
-    yield* addReview(overruled, 60, "completed", 60, "approved");
-    yield* addReview(overruled, 20, "completed", 20, "blocked");
-    // Ready from the next round's approval that answered the rejection, not from the first review.
-    const reworked = yield* create("ready:rejection-then-approval");
-    yield* addReview(reworked, 60, "completed", 60, "changes_required");
-    yield* addReview(reworked, 15, "completed", 15, "approved", 2);
-    // Reviewers of one round judge the same change: one that finishes later approving it does not
-    // lift the other's veto.
-    const vetoed = yield* create("not-ready:veto-then-approval-same-round");
-    yield* addReview(vetoed, 40, "completed", 40, "changes_required");
-    yield* addReview(vetoed, 15, "completed", 15, "approved");
-    yield* linkPullRequest(yield* create("not-ready:conflicting-pr"), 6 * 60, {
-      state: "open",
-      mergeability: "conflicting",
-    });
-    yield* linkPullRequest(yield* create("not-ready:review-required-pr"), 6 * 60, {
-      state: "open",
-      reviewDecision: "review-required",
-    });
-    yield* linkPullRequest(yield* create("not-ready:rebase-required-pr"), 6 * 60, {
-      state: "open",
-      rebaseRequired: true,
-    });
-    // The landing script lands the HEAD of the checkout it runs in: a parent landing its own branch
-    // may not carry the delegated chat's commits, so that change still waits.
-    const lander = yield* create("not-ready:landing-parent");
-    yield* reviewed("ready:parent-landed-own-checkout", 30, undefined, lander.id);
-    yield* landWithCommand(lander, 10, 0);
-    // A reviewer's own chat lands nothing.
-    yield* reviewed("not-ready:review-chat", 30, ["review"]);
-    // A landing by the chat above, run in another repository's checkout, did not land this change.
-    const otherRepoLander = yield* create("not-ready:other-repo-parent");
-    yield* reviewed("ready:cross-repo-child", 30, undefined, otherRepoLander.id);
-    yield* landWithCommand(otherRepoLander, 10, 0, undefined, "/checkouts/other-repo");
-    // Nor did one in another repository nested under the project root.
-    const siblingRepoLander = yield* create("not-ready:sibling-repo-parent");
-    yield* reviewed("ready:sibling-repo-child", 30, undefined, siblingRepoLander.id);
-    yield* landWithCommand(siblingRepoLander, 10, 0, undefined, "/projects/landing-readiness/api");
-    // Nor did one from the project root; one from the change's own checkout landed it.
-    const rootLander = yield* create("not-ready:root-parent");
-    yield* reviewed("ready:parent-landed-in-root", 30, undefined, rootLander.id);
-    yield* landWithCommand(rootLander, 10, 0, undefined, "/projects/landing-readiness/");
-    const visitingLander = yield* create("not-ready:visiting-parent");
-    const visited = yield* reviewed(
-      "landed:by-parent-in-child-checkout",
-      30,
-      undefined,
-      visitingLander.id,
-    );
-    yield* landWithCommand(visitingLander, 10, 0, undefined, visited.worktreePath);
-    // Paths keep their case: on a case-sensitive disk this is another directory than the checkout.
-    const otherCaseLander = yield* create("not-ready:other-case-parent");
-    const otherCase = yield* reviewed(
-      "ready:parent-in-other-case-checkout",
-      30,
-      undefined,
-      otherCaseLander.id,
-    );
-    yield* landWithCommand(
-      otherCaseLander,
-      10,
-      0,
-      undefined,
-      otherCase.worktreePath?.toUpperCase(),
-    );
-    // A shell item records no directory: the parent's provider may have started it in another
-    // repository, so it proves nothing for the change below.
-    const shellLander = yield* create("not-ready:shell-parent");
-    yield* reviewed("ready:parent-shell", 30, undefined, shellLander.id);
-    yield* landFromShell(shellLander, 10);
-    // Nor does a merge: another repository's pull request of the parent's own branch name may be
-    // the one that merged.
-    const merger = yield* create("not-ready:merging-parent");
-    yield* reviewed("ready:parent-merged", 30, undefined, merger.id);
-    yield* linkPullRequest(merger, 40, {
-      state: "merged",
-      mergedAt: iso(10),
-      headBranch: merger.branch ?? undefined,
-    });
-    // A delegated chat without a worktree of its own may work in another repository: only its own
-    // landings count.
-    const sharedCheckoutLander = yield* create("not-ready:shared-checkout-parent");
-    const unplaced = yield* create(
-      "ready:no-worktree-child",
-      undefined,
-      sharedCheckoutLander.id,
-      false,
-    );
-    yield* addReview(unplaced, 30, "completed");
-    yield* landWithCommand(sharedCheckoutLander, 10, 0);
-    // An approved round followed by a round still under review is not ready.
-    const rereviewing = yield* create("not-ready:newer-round-pending");
-    yield* addReview(rereviewing, 60, "completed");
-    yield* addReview(rereviewing, 5, "running", 5, null, 2);
-    // A pull request merged as recorded on another chat is landed for every chat that links it.
-    const mergedElsewhere = yield* create("not-ready:pr-merged-elsewhere");
-    yield* linkPullRequest(mergedElsewhere, 6 * 60, { state: "open" }, undefined, 900);
-    const mergedHere = yield* create("not-ready:pr-merged-here");
-    yield* linkPullRequest(
-      mergedHere,
-      6 * 60,
-      { state: "merged", mergedAt: iso(10) },
-      undefined,
-      900,
-    );
-    // A later sync on another chat that found the same pull request failing outdates this copy.
-    const outdated = yield* create("not-ready:pr-outdated-passing");
-    yield* linkPullRequest(outdated, 6 * 60, { state: "open" }, undefined, 901);
-    const refreshed = yield* create("not-ready:pr-refreshed-failing");
-    yield* linkPullRequest(
-      refreshed,
-      6 * 60,
-      { state: "open", checksState: "failing", syncedAt: iso(5) },
-      undefined,
-      901,
-    );
-    // Required checks still running: not up for merge yet.
-    yield* linkPullRequest(yield* create("not-ready:pending-checks"), 6 * 60, {
-      state: "open",
-      checksState: "pending",
-    });
-    // The merge it recorded still stands once that chat is deleted.
-    yield* sql`
+      yield* linkPullRequest(yield* create("ready:pr"), 5 * 60, { state: "open" });
+      yield* linkPullRequest(yield* create("not-ready:failing-checks"), 6 * 60, {
+        state: "open",
+        checksState: "failing",
+      });
+      yield* linkPullRequest(yield* create("not-ready:draft"), 6 * 60, {
+        state: "open",
+        isDraft: true,
+      });
+      // Ready for 30 hours: counted, and ordered ahead of every younger change.
+      yield* reviewed("ready:review-30h", 30 * 60);
+      yield* reviewed("ready:review-30m", 30);
+      yield* landWithCommand(yield* reviewed("ready:land-failed", 20), 10, 1);
+      // Still under review: nothing is ready to land yet.
+      yield* addReview(yield* create("not-ready:reviewing"), 5, "running");
+      yield* landWithCommand(yield* reviewed("landed:command", 30), 10, 0);
+      yield* landFromShell(yield* reviewed("landed:shell", 30), 10);
+      // Squash-merged on the host after its review: landed, though its chat is not settled yet.
+      yield* linkPullRequest(yield* reviewed("landed:squash-merged", 30), 40, {
+        state: "merged",
+        mergedAt: iso(10),
+      });
+      // Linked 40 hours ago as a draft, ready only since a minute ago.
+      yield* linkPullRequest(yield* create("ready:pr-ready-1m"), 40 * 60, { state: "open" }, 1);
+      // An open pull request decides; a review beside its failing checks does not make it ready.
+      yield* linkPullRequest(yield* reviewed("not-ready:reviewed-failing-pr", 30), 30, {
+        state: "open",
+        checksState: "failing",
+      });
+      // Its review was updated after it landed; it is the completion that dates the review.
+      const redelivered = yield* create("landed:review-updated-after");
+      yield* addReview(redelivered, 30, "completed", 5);
+      yield* landWithCommand(redelivered, 10, 0);
+      yield* landWithCommand(
+        yield* reviewed("landed:quoted-command", 30),
+        10,
+        0,
+        'node ".github/scripts/landing-turn.cjs" "land"',
+      );
+      // A command that only names the landing script lands nothing.
+      yield* landWithCommand(
+        yield* reviewed("ready:mention-only", 25),
+        10,
+        0,
+        "printf 'node .github/scripts/landing-turn.cjs land'",
+      );
+      // A review that asked for changes, or a later one that did, leaves nothing ready.
+      yield* addReview(
+        yield* create("not-ready:rejected"),
+        30,
+        "completed",
+        30,
+        "changes_required",
+      );
+      // A review that ended without a recorded verdict approved nothing.
+      yield* addReview(yield* create("not-ready:no-verdict"), 30, "completed", 30, null);
+      const overruled = yield* create("not-ready:approval-then-rejection");
+      yield* addReview(overruled, 60, "completed", 60, "approved");
+      yield* addReview(overruled, 20, "completed", 20, "blocked");
+      // Ready from the next round's approval that answered the rejection, not from the first review.
+      const reworked = yield* create("ready:rejection-then-approval");
+      yield* addReview(reworked, 60, "completed", 60, "changes_required");
+      yield* addReview(reworked, 15, "completed", 15, "approved", 2);
+      // Reviewers of one round judge the same change: one that finishes later approving it does not
+      // lift the other's veto.
+      const vetoed = yield* create("not-ready:veto-then-approval-same-round");
+      yield* addReview(vetoed, 40, "completed", 40, "changes_required");
+      yield* addReview(vetoed, 15, "completed", 15, "approved");
+      yield* linkPullRequest(yield* create("not-ready:conflicting-pr"), 6 * 60, {
+        state: "open",
+        mergeability: "conflicting",
+      });
+      yield* linkPullRequest(yield* create("not-ready:review-required-pr"), 6 * 60, {
+        state: "open",
+        reviewDecision: "review-required",
+      });
+      yield* linkPullRequest(yield* create("not-ready:rebase-required-pr"), 6 * 60, {
+        state: "open",
+        rebaseRequired: true,
+      });
+      // The landing script lands the HEAD of the checkout it runs in: a parent landing its own branch
+      // may not carry the delegated chat's commits, so that change still waits.
+      const lander = yield* create("not-ready:landing-parent");
+      yield* reviewed("ready:parent-landed-own-checkout", 30, undefined, lander.id);
+      yield* landWithCommand(lander, 10, 0);
+      // A reviewer's own chat lands nothing.
+      yield* reviewed("not-ready:review-chat", 30, ["review"]);
+      // A landing by the chat above, run in another repository's checkout, did not land this change.
+      const otherRepoLander = yield* create("not-ready:other-repo-parent");
+      yield* reviewed("ready:cross-repo-child", 30, undefined, otherRepoLander.id);
+      yield* landWithCommand(otherRepoLander, 10, 0, undefined, "/checkouts/other-repo");
+      // Nor did one in another repository nested under the project root.
+      const siblingRepoLander = yield* create("not-ready:sibling-repo-parent");
+      yield* reviewed("ready:sibling-repo-child", 30, undefined, siblingRepoLander.id);
+      yield* landWithCommand(
+        siblingRepoLander,
+        10,
+        0,
+        undefined,
+        "/projects/landing-readiness/api",
+      );
+      // Nor did one from the project root; one from the change's own checkout landed it.
+      const rootLander = yield* create("not-ready:root-parent");
+      yield* reviewed("ready:parent-landed-in-root", 30, undefined, rootLander.id);
+      yield* landWithCommand(rootLander, 10, 0, undefined, "/projects/landing-readiness/");
+      const visitingLander = yield* create("not-ready:visiting-parent");
+      const visited = yield* reviewed(
+        "landed:by-parent-in-child-checkout",
+        30,
+        undefined,
+        visitingLander.id,
+      );
+      yield* landWithCommand(visitingLander, 10, 0, undefined, visited.worktreePath);
+      // Paths keep their case: on a case-sensitive disk this is another directory than the checkout.
+      const otherCaseLander = yield* create("not-ready:other-case-parent");
+      const otherCase = yield* reviewed(
+        "ready:parent-in-other-case-checkout",
+        30,
+        undefined,
+        otherCaseLander.id,
+      );
+      yield* landWithCommand(
+        otherCaseLander,
+        10,
+        0,
+        undefined,
+        otherCase.worktreePath?.toUpperCase(),
+      );
+      // A shell item records no directory: the parent's provider may have started it in another
+      // repository, so it proves nothing for the change below.
+      const shellLander = yield* create("not-ready:shell-parent");
+      yield* reviewed("ready:parent-shell", 30, undefined, shellLander.id);
+      yield* landFromShell(shellLander, 10);
+      // Nor does a merge: another repository's pull request of the parent's own branch name may be
+      // the one that merged.
+      const merger = yield* create("not-ready:merging-parent");
+      yield* reviewed("ready:parent-merged", 30, undefined, merger.id);
+      yield* linkPullRequest(merger, 40, {
+        state: "merged",
+        mergedAt: iso(10),
+        headBranch: merger.branch ?? undefined,
+      });
+      // A delegated chat without a worktree of its own may work in another repository: only its own
+      // landings count.
+      const sharedCheckoutLander = yield* create("not-ready:shared-checkout-parent");
+      const unplaced = yield* create(
+        "ready:no-worktree-child",
+        undefined,
+        sharedCheckoutLander.id,
+        false,
+      );
+      yield* addReview(unplaced, 30, "completed");
+      yield* landWithCommand(sharedCheckoutLander, 10, 0);
+      // An approved round followed by a round still under review is not ready.
+      const rereviewing = yield* create("not-ready:newer-round-pending");
+      yield* addReview(rereviewing, 60, "completed");
+      yield* addReview(rereviewing, 5, "running", 5, null, 2);
+      // A pull request merged as recorded on another chat is landed for every chat that links it.
+      const mergedElsewhere = yield* create("not-ready:pr-merged-elsewhere");
+      yield* linkPullRequest(mergedElsewhere, 6 * 60, { state: "open" }, undefined, 900);
+      const mergedHere = yield* create("not-ready:pr-merged-here");
+      yield* linkPullRequest(
+        mergedHere,
+        6 * 60,
+        { state: "merged", mergedAt: iso(10) },
+        undefined,
+        900,
+      );
+      // A later sync on another chat that found the same pull request failing outdates this copy.
+      const outdated = yield* create("not-ready:pr-outdated-passing");
+      yield* linkPullRequest(outdated, 6 * 60, { state: "open" }, undefined, 901);
+      const refreshed = yield* create("not-ready:pr-refreshed-failing");
+      yield* linkPullRequest(
+        refreshed,
+        6 * 60,
+        { state: "open", checksState: "failing", syncedAt: iso(5) },
+        undefined,
+        901,
+      );
+      // Required checks still running: not up for merge yet.
+      yield* linkPullRequest(yield* create("not-ready:pending-checks"), 6 * 60, {
+        state: "open",
+        checksState: "pending",
+      });
+      // A deleted chat's link is no longer synced: its last failure does not outdate a live copy.
+      const recovered = yield* create("ready:pr-failing-copy-deleted");
+      yield* linkPullRequest(recovered, 6 * 60, { state: "open" }, undefined, 902);
+      const abandoned = yield* create("deleted:pr-failing-copy");
+      yield* linkPullRequest(
+        abandoned,
+        6 * 60,
+        { state: "open", checksState: "failing", syncedAt: iso(5) },
+        undefined,
+        902,
+      );
+      // Its own landing counts only from its own checkout, without moving elsewhere first.
+      yield* landWithCommand(
+        yield* reviewed("ready:own-landing-moved", 30),
+        10,
+        0,
+        "cd /checkouts/other && node .github/scripts/landing-turn.cjs land",
+      );
+      yield* landWithCommand(
+        yield* reviewed("ready:own-landing-in-root", 30),
+        10,
+        0,
+        undefined,
+        "/projects/landing-readiness",
+      );
+      yield* landFromShell(
+        yield* reviewed("ready:own-shell-moved", 30),
+        10,
+        "cd /checkouts/other && node .github/scripts/landing-turn.cjs land",
+      );
+      // A chat without a checkout of its own works in the project's root.
+      const rootWorker = yield* create("landed:no-worktree-in-root", undefined, undefined, false);
+      yield* addReview(rootWorker, 30, "completed");
+      yield* landWithCommand(rootWorker, 10, 0, undefined, "/projects/landing-readiness");
+      // A settled chat has nothing left to land.
+      const settled = yield* reviewed("settled:reviewed", 30);
+      yield* sql`
+      UPDATE orchestration_v2_projection_threads
+      SET payload_json = json_set(payload_json, '$.settledAt', ${iso(1)})
+      WHERE thread_id = ${settled.id}
+    `;
+      // The merge it recorded still stands once that chat is deleted.
+      yield* sql`
       UPDATE orchestration_v2_projection_threads SET deleted_at = ${iso(1)}
-      WHERE thread_id = ${mergedHere.id}
+      WHERE thread_id IN (${mergedHere.id}, ${abandoned.id})
     `;
 
-    assert.deepEqual(yield* store.getThreadsAwaitingLanding, [
-      ThreadId.make("ready:review-30h"),
-      ThreadId.make("ready:pr"),
-      ThreadId.make("ready:cross-repo-child"),
-      ThreadId.make("ready:no-worktree-child"),
-      ThreadId.make("ready:parent-in-other-case-checkout"),
-      ThreadId.make("ready:parent-landed-in-root"),
-      ThreadId.make("ready:parent-landed-own-checkout"),
-      ThreadId.make("ready:parent-merged"),
-      ThreadId.make("ready:parent-shell"),
-      ThreadId.make("ready:review-30m"),
-      ThreadId.make("ready:sibling-repo-child"),
-      ThreadId.make("ready:mention-only"),
-      ThreadId.make("ready:land-failed"),
-      ThreadId.make("ready:rejection-then-approval"),
-      ThreadId.make("ready:pr-ready-1m"),
-    ]);
-  }).pipe(Effect.provide(layerTest)),
+      assert.deepEqual(yield* store.getThreadsAwaitingLanding, [
+        ThreadId.make("ready:review-30h"),
+        ThreadId.make("ready:pr-failing-copy-deleted"),
+        ThreadId.make("ready:pr"),
+        ThreadId.make("ready:cross-repo-child"),
+        ThreadId.make("ready:no-worktree-child"),
+        ThreadId.make("ready:own-landing-in-root"),
+        ThreadId.make("ready:own-landing-moved"),
+        ThreadId.make("ready:own-shell-moved"),
+        ThreadId.make("ready:parent-in-other-case-checkout"),
+        ThreadId.make("ready:parent-landed-in-root"),
+        ThreadId.make("ready:parent-landed-own-checkout"),
+        ThreadId.make("ready:parent-merged"),
+        ThreadId.make("ready:parent-shell"),
+        ThreadId.make("ready:review-30m"),
+        ThreadId.make("ready:sibling-repo-child"),
+        ThreadId.make("ready:mention-only"),
+        ThreadId.make("ready:land-failed"),
+        ThreadId.make("ready:rejection-then-approval"),
+        ThreadId.make("ready:pr-ready-1m"),
+      ]);
+      // A reviewer may send back a change under way, ready or not; nothing else is under way.
+      const underWay = [
+        "ready:pr",
+        "ready:review-30m",
+        "not-ready:rejected",
+        "not-ready:failing-checks",
+        "not-ready:pending-checks",
+        "not-ready:reviewing",
+        "landed:command",
+        "landed:squash-merged",
+        "not-ready:pr-merged-elsewhere",
+        "not-ready:draft",
+        "not-ready:landing-parent",
+        "not-ready:review-chat",
+        "settled:reviewed",
+      ];
+      assert.deepEqual(
+        yield* Effect.forEach(underWay, (id) => store.hasChangeInFlight(ThreadId.make(id))),
+        [true, true, true, true, true, true, false, false, false, false, false, false, false],
+      );
+    }).pipe(Effect.provide(layerTest)),
 );
 
 it.effect("SQL queue readiness skips held runs without bypassing active work", () =>

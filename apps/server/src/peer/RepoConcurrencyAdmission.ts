@@ -1092,7 +1092,6 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
             pendingSeats +
             machineUnitOverflow,
           finished: read.targetFinished,
-          wakeDrainsBuffer: read.wakeDrainsBuffer,
           unitHasRoom,
           continues,
           needed,
@@ -1126,7 +1125,6 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
           } satisfies RepoConcurrencyMachineCount,
           occupied: budget.limit,
           finished: 0,
-          wakeDrainsBuffer: false,
           unitHasRoom: false,
           continues: false,
           needed: requested,
@@ -1195,17 +1193,20 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       });
     });
 
-    // An open pull request alone does not say that a message continues it.
-    const drains = Effect.fnUntraced(function* (wakeDrainsBuffer: boolean) {
+    // A message moves a change on only when its chat has one under way, ready or sent back, and a
+    // reviewer or drain schedule sent it: an open pull request alone does not say that it does.
+    const drains = Effect.fnUntraced(function* () {
       if (scheduledPurpose === "drain" || scheduledPurpose === "slot_move") return true;
-      if (wakeDrainsBuffer && linkedSenderDrains) return true;
-      if (!wakeDrainsBuffer || !senderThreadIds?.length || Option.isNone(projections)) {
-        return false;
-      }
-      return yield* fallbackOnNonInterrupt(
-        projections.value.hasDrainSender(senderThreadIds),
+      if (wake === undefined || Option.isNone(projections)) return false;
+      if (!linkedSenderDrains && !senderThreadIds?.length) return false;
+      const store = projections.value;
+      const inFlight = yield* fallbackOnNonInterrupt(
+        store.hasChangeInFlight(wake.threadId),
         () => false,
       );
+      if (!inFlight) return false;
+      if (linkedSenderDrains) return true;
+      return yield* fallbackOnNonInterrupt(store.hasDrainSender(senderThreadIds!), () => false);
     });
 
     type Local = Effect.Success<typeof readLocal>;
@@ -1303,11 +1304,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       });
     if (judgesLocally(scheduledPurpose) && unitLocal) {
       const requested = unitLocal.needed.seats;
-      const gateFailure = gateFailureOf(
-        unitLocal,
-        yield* drains(unitLocal.wakeDrainsBuffer),
-        "unknown",
-      );
+      const gateFailure = gateFailureOf(unitLocal, yield* drains(), "unknown");
       if (gateFailure || enforcesDrainAdmission(scheduledPurpose)) {
         yield* journalDecision(unitLocal, {
           gateFailure,
@@ -1344,7 +1341,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     const finishedChanges = answered.reduce((sum, peer) => sum + peer.finished, local.finished);
     lastFleetSeats = answered.reduce((sum, peer) => sum + (peer.machineLimit ?? 0), budget.limit);
     const mainHealth = yield* mainHealthFor(targetKeys[0] ?? "");
-    const gateFailure = gateFailureOf(local, yield* drains(local.wakeDrainsBuffer), mainHealth);
+    const gateFailure = gateFailureOf(local, yield* drains(), mainHealth);
     const limit = enforce
       ? budget.limit
       : yield* stepCap(targetKeys, workspaceRoot, local.freeCheckSlots, answered);
