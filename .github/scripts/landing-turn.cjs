@@ -2370,10 +2370,36 @@ async function stopDirtyGroup(
   return true;
 }
 
-/** The only lock reasons `git worktree add` writes itself: none yet, an interrupted write, and its own. */
-const ADD_LOCK_REASONS = new Set([null, "", "initializing"]);
+/** What `git worktree add` writes into `locked` itself, under untranslated Git, before it writes `gitdir`. */
+const ADD_LOCK = "initializing\n";
 /** Pins the lock reason Git writes while adding a checkout to its untranslated `initializing`. */
 const UNTRANSLATED_GIT = { LC_ALL: "C", LANGUAGE: "C" };
+/** Holds registrations taken out of Git's sight while a cleanup checks and deletes them, one folder per attempt. */
+const RETIRED_WORKTREES = "t3-retired-worktrees";
+/** Slot names no other worktree can share, so an entry Git never linked back can be matched by its name. */
+const UNIQUE_SLOT = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/** A checkout someone other than `git worktree add` locked; cleanup leaves it, its files and its lock in place. */
+class CheckoutLockedError extends Error {
+  constructor(directory, reason) {
+    super(`${directory} is locked (${JSON.stringify(reason)}); leaving it in place`);
+    this.name = "CheckoutLockedError";
+  }
+}
+
+/**
+ * Whether `locked` is Git's own lock from adding the checkout. A write cut off mid-way leaves a prefix, even an empty
+ * file, which is also what a lock without a reason writes; Git writes `locked` before `gitdir`, so only an entry not
+ * yet linked back can hold a cut-off one.
+ */
+function isAddLock(locked, linked) {
+  return locked === null || locked === ADD_LOCK || (!linked && ADD_LOCK.startsWith(locked));
+}
+
+/** Whether Git finished writing the entry's link back to its checkout; it ends every admin file with a newline. */
+async function isLinked(files) {
+  return (await readAdminFile(path.join(files, "gitdir")))?.endsWith("\n") ?? false;
+}
 
 async function canonicalDirectory(directory) {
   try {
@@ -2386,18 +2412,52 @@ async function canonicalDirectory(directory) {
 
 async function readAdminFile(file) {
   try {
-    return (await fs.promises.readFile(file, "utf8")).trim();
+    return await fs.promises.readFile(file, "utf8");
   } catch (error) {
     if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return null;
     throw error;
   }
 }
 
+async function fileIdentity(file) {
+  try {
+    const { dev, ino } = await fs.promises.stat(file, { bigint: true });
+    return `${dev}:${ino}`;
+  } catch (error) {
+    if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return null;
+    throw error;
+  }
+}
+
+/** Whether `target` is the folder `directory` names: the same file when both exist, else the same canonical path. */
+async function sameCheckout(target, directory) {
+  const [targetId, directoryId] = await Promise.all([
+    fileIdentity(target),
+    fileIdentity(directory),
+  ]);
+  if (targetId !== null && directoryId !== null) return targetId === directoryId;
+  return (
+    path.basename(target) === path.basename(directory) &&
+    (await canonicalDirectory(path.dirname(target))) ===
+      (await canonicalDirectory(path.dirname(directory)))
+  );
+}
+
 /**
- * The Git admin entries registered for `directory`, with their lock reasons. An entry whose `gitdir` Git already wrote
- * belongs to it when that backlink names this exact folder; one cancelled before Git wrote it carries the folder's
- * name, which Git derives from the slot's basename (unique for overflow slots).
+ * Whether the admin entry whose files are in `files`, kept by Git at `location`, registers `directory`. Git links an
+ * entry back through `gitdir` (a relative link starts at `location`); one whose link Git never finished writing is
+ * matched by name, which Git takes from the folder's, and only for slots whose name no other folder can share.
  */
+async function isOwnEntry(files, location, directory) {
+  const gitdir = await readAdminFile(path.join(files, "gitdir"));
+  if (gitdir === null || !gitdir.endsWith("\n")) {
+    const base = path.basename(directory);
+    return UNIQUE_SLOT.test(base) && path.basename(location) === base;
+  }
+  return sameCheckout(path.dirname(path.resolve(location, gitdir.trim())), directory);
+}
+
+/** The Git admin entries registering `directory`, each with its lock as Git wrote it. */
 async function checkoutEntries(common, directory) {
   const admin = path.join(common, "worktrees");
   let names;
@@ -2407,62 +2467,95 @@ async function checkoutEntries(common, directory) {
     if (error?.code === "ENOENT") return [];
     throw error;
   }
-  const base = path.basename(directory);
-  const parent = await canonicalDirectory(path.dirname(directory));
   const where = await canonicalDirectory(admin);
   const entries = [];
   for (const name of names) {
     const entry = path.join(admin, name);
     const location = path.join(where, name);
-    if (!(await isOwnEntry(entry, location, base, parent))) continue;
-    entries.push({ entry, location, locked: await readAdminFile(path.join(entry, "locked")) });
+    if (!(await isOwnEntry(entry, location, directory))) continue;
+    entries.push({
+      entry,
+      location,
+      locked: await readAdminFile(path.join(entry, "locked")),
+      linked: await isLinked(entry),
+    });
   }
   return entries;
 }
 
-/** `files` holds the entry's admin files; `location` is where Git keeps it, which a relative backlink starts from. */
-async function isOwnEntry(files, location, base, parent) {
-  const gitdir = await readAdminFile(path.join(files, "gitdir"));
-  if (gitdir === null) return path.basename(location) === base;
-  if (!gitdir) return false;
-  const checkout = path.dirname(path.resolve(location, gitdir));
-  return (
-    path.basename(checkout) === base &&
-    (await canonicalDirectory(path.dirname(checkout))) === parent
-  );
+/** Throws when someone other than `git worktree add` locked a registration of `directory`. */
+async function assertCheckoutUnlocked(common, directory) {
+  for (const { locked, linked } of await checkoutEntries(common, directory)) {
+    if (!isAddLock(locked, linked)) throw new CheckoutLockedError(directory, locked);
+  }
 }
 
-/** Takes the entries out of Git's sight, then confirms no one locked or moved them meanwhile, putting them back if so. */
+/** Puts back the registrations an interrupted cleanup of `directory` had taken out of Git's sight. */
+async function restoreRetired(common, directory) {
+  const retired = path.join(common, RETIRED_WORKTREES);
+  let attempts;
+  try {
+    attempts = await fs.promises.readdir(retired);
+  } catch (error) {
+    if (error?.code === "ENOENT") return;
+    throw error;
+  }
+  const prefix = `${path.basename(directory)}-`;
+  for (const attempt of attempts.filter((name) => name.startsWith(prefix))) {
+    const folder = path.join(retired, attempt);
+    await fs.promises.mkdir(path.join(common, "worktrees"), { recursive: true });
+    for (const name of await fs.promises.readdir(folder)) {
+      await fs.promises.rename(path.join(folder, name), path.join(common, "worktrees", name));
+    }
+    await fs.promises.rmdir(folder);
+  }
+}
+
+/**
+ * Takes the entries out of Git's sight, so no one can lock or move them any more, then checks each again; any lock
+ * not Git's own, or a link that now names another folder, puts them all back. Returns the folder holding them.
+ */
 async function retireEntries(common, directory, entries) {
-  const base = path.basename(directory);
-  const parent = await canonicalDirectory(path.dirname(directory));
+  const folder = path.join(
+    common,
+    RETIRED_WORKTREES,
+    `${path.basename(directory)}-${randomUUID()}`,
+  );
   const retired = [];
-  const giveBack = async (reason) => {
+  const giveBack = async (error) => {
     for (const { entry, moved } of retired.reverse()) await fs.promises.rename(moved, entry);
-    throw new Error(`${directory} is ${reason}; leaving it in place`);
+    await fs.promises.rm(folder, RM_OPTIONS);
+    throw error;
   };
-  for (const { entry, location, locked } of entries) {
-    if (!ADD_LOCK_REASONS.has(locked)) await giveBack(`locked (${locked})`);
-    const moved = path.join(common, `t3-retired-worktree-${randomUUID()}`);
+  for (const { entry, location, locked, linked } of entries) {
+    if (!isAddLock(locked, linked)) await giveBack(new CheckoutLockedError(directory, locked));
+    await fs.promises.mkdir(folder, { recursive: true });
+    const moved = path.join(folder, path.basename(entry));
     try {
       await fs.promises.rename(entry, moved);
     } catch (error) {
       if (error?.code === "ENOENT") continue;
-      await giveBack(`not removable (${error.message})`);
+      await giveBack(error);
     }
     retired.push({ entry, moved });
-    const lockedNow = await readAdminFile(path.join(moved, "locked"));
-    if (!ADD_LOCK_REASONS.has(lockedNow)) await giveBack(`locked (${lockedNow})`);
-    if (!(await isOwnEntry(moved, location, base, parent))) {
-      await giveBack("registered elsewhere now");
+    try {
+      const lockedNow = await readAdminFile(path.join(moved, "locked"));
+      if (!isAddLock(lockedNow, await isLinked(moved))) {
+        throw new CheckoutLockedError(directory, lockedNow);
+      }
+      if (!(await isOwnEntry(moved, location, directory))) {
+        throw new Error(`${directory} was registered elsewhere meanwhile; leaving it in place`);
+      }
+    } catch (error) {
+      await giveBack(error);
     }
   }
-  return retired.map(({ moved }) => moved);
+  return folder;
 }
 
 /**
- * Removes a checkout whose slot the caller holds, and every Git registration of it, however far `git worktree add`
- * got. A registration someone locked keeps the checkout in place, and any failure throws so the slot is retried.
+ * Removes a checkout and every Git registration of it, however far `git worktree add` got. A registration someone
+ * locked keeps the checkout in place (`CheckoutLockedError`), and any failure throws so the caller retries later.
  */
 async function removeCheckout(cwd, directory, { timeoutMs, trackChild, signal, isStopping } = {}) {
   if (isStopping?.() || signal?.aborted) return;
@@ -2474,19 +2567,10 @@ async function removeCheckout(cwd, directory, { timeoutMs, trackChild, signal, i
     })
   ).stdout;
   if (isStopping?.() || signal?.aborted) return;
+  await restoreRetired(common, directory);
   const retired = await retireEntries(common, directory, await checkoutEntries(common, directory));
   await fs.promises.rm(directory, RM_OPTIONS);
-  for (const moved of retired) await fs.promises.rm(moved, RM_OPTIONS);
-}
-
-/** Lets Git remove a registered checkout only while no one holds its lock; Git refuses a locked one. */
-async function removeUnownedCheckout(cwd, directory, { timeoutMs, trackChild, signal } = {}) {
-  return gitAsync(cwd, ["worktree", "remove", "--force", directory], {
-    allowFailure: true,
-    timeoutMs,
-    trackChild,
-    signal,
-  });
+  await fs.promises.rm(retired, RM_OPTIONS);
 }
 
 /** Whether `directory` is a working checkout of the clone whose Git folder is `common`. */
@@ -2597,6 +2681,7 @@ async function prepareCheckout(
   if (isStopping?.() || signal?.aborted) return { reused: false };
   if (!forceRebuild && (await checkoutOf(directory, common, { trackChild, signal }))) {
     if (isStopping?.() || signal?.aborted) return { reused: false };
+    await assertCheckoutUnlocked(common, directory);
     try {
       await resetCheckout(directory, commit, { trackChild, signal, isStopping });
       return { reused: !isStopping?.() && !signal?.aborted };
@@ -2679,17 +2764,17 @@ async function sweepCheckouts(cwd, folder, now, warmLimit = resolveWarmLimit()) 
   for (const block of listed.stdout.split("\n\n")) {
     const worktree = block.match(/^worktree (.+)$/m)?.[1];
     if (!worktree || !OLD_CHECKOUT.test(path.basename(worktree))) continue;
-    // No slot lock covers these, so a lock means a person or another Git command still owns the checkout.
-    if (/^locked\b/m.test(block)) continue;
     try {
       const added = fs.statSync(path.join(worktree, ".git"), { throwIfNoEntry: false });
       if (!added || added.mtimeMs < now() - TURN_MAX_MS) {
-        const removed = await removeUnownedCheckout(cwd, worktree);
-        if (!removed.ok)
-          warnLanding(`sweep old temp checkout ${worktree}`, new Error(removed.stderr));
+        // Git for Windows lists `C:/…`: removal compares the path as this system writes it.
+        await removeCheckout(cwd, path.resolve(worktree));
       }
     } catch (error) {
-      warnLanding(`sweep old temp checkout ${worktree}`, error);
+      // A lock a person set is how they keep an old checkout; the sweep leaves it without a warning every landing.
+      if (!(error instanceof CheckoutLockedError)) {
+        warnLanding(`sweep old temp checkout ${worktree}`, error);
+      }
     }
   }
 }
@@ -6577,7 +6662,7 @@ module.exports = {
     withoutManagedCheckEnv,
     withPrivateCheckout,
     removeCheckout,
-    removeUnownedCheckout,
+    CheckoutLockedError,
     acquireCheckoutSlot,
     sweepCheckouts,
     checkoutsFolder,
