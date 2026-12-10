@@ -2111,10 +2111,6 @@ it.effect("landing readiness counts only ready, unlanded changes, longest ready 
     const lander = yield* create("not-ready:landing-parent");
     yield* reviewed("landed:by-parent", 30, undefined, lander.id);
     yield* landWithCommand(lander, 10, 0);
-    // So is one whose change merged through that chat's pull request.
-    const merger = yield* create("not-ready:merging-parent");
-    yield* reviewed("landed:by-parent-merge", 30, undefined, merger.id);
-    yield* linkPullRequest(merger, 40, { state: "merged", mergedAt: iso(10) });
     // A reviewer's own chat lands nothing.
     yield* reviewed("not-ready:review-chat", 30, ["review"]);
     // A landing by the chat above, run in another repository's checkout, did not land this change.
@@ -2137,21 +2133,23 @@ it.effect("landing readiness counts only ready, unlanded changes, longest ready 
       visitingLander.id,
     );
     yield* landWithCommand(visitingLander, 10, 0, undefined, visited.worktreePath);
-    // A parent's shell landing that first moved to another checkout landed something else.
-    const movedLander = yield* create("not-ready:moved-shell-parent");
-    yield* reviewed("ready:parent-shell-moved", 30, undefined, movedLander.id);
-    yield* landFromShell(
-      movedLander,
-      10,
-      "cd /checkouts/other-repo && node .github/scripts/landing-turn.cjs land",
-    );
-    // So did a pull request the parent merged from another branch than its own.
-    const otherBranchMerger = yield* create("not-ready:other-branch-parent");
-    yield* reviewed("ready:parent-merged-other-branch", 30, undefined, otherBranchMerger.id);
-    yield* linkPullRequest(otherBranchMerger, 40, {
+    // Paths keep their case: on a case-sensitive disk this is another directory than the root.
+    const otherCaseLander = yield* create("not-ready:other-case-parent");
+    yield* reviewed("ready:parent-other-case-root", 30, undefined, otherCaseLander.id);
+    yield* landWithCommand(otherCaseLander, 10, 0, undefined, "/Projects/Landing-Readiness");
+    // A shell item records no directory: the parent's provider may have started it in another
+    // repository, so it proves nothing for the change below.
+    const shellLander = yield* create("not-ready:shell-parent");
+    yield* reviewed("ready:parent-shell", 30, undefined, shellLander.id);
+    yield* landFromShell(shellLander, 10);
+    // Nor does a merge: another repository's pull request of the parent's own branch name may be
+    // the one that merged.
+    const merger = yield* create("not-ready:merging-parent");
+    yield* reviewed("ready:parent-merged", 30, undefined, merger.id);
+    yield* linkPullRequest(merger, 40, {
       state: "merged",
       mergedAt: iso(10),
-      headBranch: "someone-else",
+      headBranch: merger.branch ?? undefined,
     });
     // A delegated chat without a worktree of its own may work in another repository: only its own
     // landings count.
@@ -2190,8 +2188,9 @@ it.effect("landing readiness counts only ready, unlanded changes, longest ready 
       ThreadId.make("ready:pr"),
       ThreadId.make("ready:cross-repo-child"),
       ThreadId.make("ready:no-worktree-child"),
-      ThreadId.make("ready:parent-merged-other-branch"),
-      ThreadId.make("ready:parent-shell-moved"),
+      ThreadId.make("ready:parent-merged"),
+      ThreadId.make("ready:parent-other-case-root"),
+      ThreadId.make("ready:parent-shell"),
       ThreadId.make("ready:review-30m"),
       ThreadId.make("ready:sibling-repo-child"),
       ThreadId.make("ready:mention-only"),
