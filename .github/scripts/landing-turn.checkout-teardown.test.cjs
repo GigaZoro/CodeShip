@@ -8,7 +8,6 @@ const path = require("node:path");
 const {
   TURN_MAX_MS,
   testing: {
-    CheckoutLockedError,
     KEPT_CHECKOUTS,
     acquireCheckoutSlot,
     release,
@@ -617,28 +616,21 @@ function lockOf(git, dir, worktree) {
   return null;
 }
 
-/** Registrations an interrupted cleanup took out of Git's sight and has not put back or deleted. */
-function retiredLeft(common) {
-  const retired = path.join(common, "t3-retired-worktrees");
-  return fs.existsSync(retired) ? fs.readdirSync(retired) : [];
-}
-
 test(
-  "removing a checkout deletes every registration of it, however far Git got, and keeps every other",
+  "removing an overflow checkout deletes its registration however far Git got, and keeps every other",
   POSIX_ONLY,
   async () => {
     const { root, dir, first, git, listed } = checkoutFixture();
     try {
       const common = git(dir, "rev-parse", "--path-format=absolute", "--git-common-dir");
-      const add = (worktree, ...config) =>
-        git(dir, ...config, "worktree", "add", "-q", "--detach", worktree, first);
-      const entryOf = (worktree) =>
-        path.join(
-          common,
-          "worktrees",
-          adminEntries(common).find((entry) => entry.gitdir === path.join(worktree, ".git")).name,
-        );
-      const slot = () => path.join(root, `extra-${randomUUID()}`);
+      const add = (worktree) => git(dir, "worktree", "add", "-q", "--detach", worktree, first);
+      // The pool is reached through a symlink, so the path Git records differs from the slot's spelling.
+      const pool = path.join(root, "real-pool");
+      fs.mkdirSync(pool);
+      const alias = path.join(root, "pool");
+      fs.symlinkSync(pool, alias);
+      const slot = () => path.join(alias, `extra-${randomUUID()}`);
+      const entryOf = (worktree) => path.join(common, "worktrees", path.basename(worktree));
       /** A checkout whose add was cut off once Git had written `locked` as `lock` and `gitdir` as `gitdir`. */
       const interrupted = (lock, gitdir) => {
         const worktree = slot();
@@ -650,40 +642,16 @@ test(
         fs.rmSync(path.join(worktree, ".git"));
         return worktree;
       };
-      // A symlink to a deeper folder, with relative paths, so Git's recorded paths differ from the slot's.
-      const deep = path.join(root, "a", "b", "c");
-      fs.mkdirSync(deep, { recursive: true });
-      const alias = path.join(root, "alias");
-      fs.symlinkSync(deep, alias);
-      const throughAlias = path.join(alias, "through-alias");
-      add(throughAlias, "-c", "worktree.useRelativePaths=true");
       // Cancelled after the checkout was deleted, so the retry finds no checkout at all.
       const retried = slot();
       add(retried);
       git(dir, "worktree", "lock", "--reason", "initializing", retried);
       fs.rmSync(retried, { recursive: true, force: true });
-      // An earlier cleanup of this slot that stopped after taking its registration out of Git's sight.
-      const resumed = slot();
-      add(resumed);
-      git(dir, "worktree", "lock", "--reason", "initializing", resumed);
-      const attempt = path.join(
-        common,
-        "t3-retired-worktrees",
-        `${path.basename(resumed)}-${randomUUID()}`,
-      );
-      fs.mkdirSync(attempt, { recursive: true });
-      const resumedEntry = entryOf(resumed);
-      fs.renameSync(resumedEntry, path.join(attempt, path.basename(resumedEntry)));
-      const stale = path.join(root, "stale");
-      const kept = path.join(root, "kept");
-      add(stale);
-      add(kept);
-      git(dir, "worktree", "lock", "--reason", "initializing", kept);
-      fs.rmSync(stale, { recursive: true, force: true });
+      const human = path.join(root, "human");
+      add(human);
+      git(dir, "worktree", "lock", "--reason", "initializing", human);
       const owned = [
-        throughAlias,
         retried,
-        resumed,
         interrupted("initializing\n", null),
         interrupted("", null),
         interrupted("initializ", null),
@@ -698,163 +666,40 @@ test(
         assert.equal(fs.existsSync(gone), false);
         assert.ok(!names.includes(path.basename(gone)), `${gone} left its registration`);
       }
-      assert.deepEqual(retiredLeft(common), []);
-      const worktrees = listed();
-      assert.ok(worktrees.includes(path.resolve(stale)), "an unrelated stale registration stays");
-      assert.ok(worktrees.includes(path.resolve(kept)));
-      assert.equal(lockOf(git, dir, kept), "initializing");
-      assert.ok(fs.existsSync(path.join(kept, "base.txt")));
+      assert.ok(listed().includes(path.resolve(human)));
+      assert.equal(lockOf(git, dir, human), "initializing");
+      assert.ok(fs.existsSync(path.join(human, "base.txt")));
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
   },
 );
 
-test(
-  "removing a checkout someone locked, moved, or reached by another path leaves it, its files and its lock in place",
-  POSIX_ONLY,
-  async () => {
-    const { root, dir, first, git, listed } = checkoutFixture();
-    try {
-      const common = git(dir, "rev-parse", "--path-format=absolute", "--git-common-dir");
-      const held = path.join(root, "held");
-      const bare = path.join(root, "bare");
-      const real = path.join(root, "real");
-      fs.mkdirSync(real);
-      fs.symlinkSync(real, path.join(root, "spelled"));
-      const otherSpelling = path.join(root, "spelled", "checkout");
-      for (const worktree of [held, bare, otherSpelling]) {
-        git(dir, "worktree", "add", "-q", "--detach", worktree, first);
-        fs.writeFileSync(path.join(worktree, "notes.txt"), "mine");
-      }
-      git(dir, "worktree", "lock", "--reason", "human keep", held);
-      git(dir, "worktree", "lock", bare);
-      git(dir, "worktree", "lock", "--reason", "human keep", otherSpelling);
-      for (const [worktree, removedAs, reason] of [
-        [held, held, "human keep"],
-        [bare, bare, ""],
-        // Git records the real path, so the slot's spelling differs from the registered one.
-        [path.join(real, "checkout"), otherSpelling, "human keep"],
-      ]) {
-        await assert.rejects(removeCheckout(dir, removedAs), CheckoutLockedError);
-        assert.ok(listed().includes(path.resolve(worktree)));
-        assert.equal(lockOf(git, dir, worktree), reason);
-        assert.equal(fs.readFileSync(path.join(worktree, "notes.txt"), "utf8"), "mine");
-      }
-      assert.deepEqual(retiredLeft(common), []);
+test("removing an overflow checkout someone moved away leaves the moved checkout registered", async () => {
+  const { root, dir, first, git, listed } = checkoutFixture();
+  try {
+    const slot = path.join(root, `extra-${randomUUID()}`);
+    const moved = path.join(root, "moved");
+    git(dir, "worktree", "add", "-q", "--detach", slot, first);
+    git(dir, "worktree", "move", slot, moved);
+    git(dir, "worktree", "lock", "--reason", "initializing", moved);
+    await removeCheckout(dir, slot);
+    assert.ok(listed().includes(path.resolve(moved)));
+    assert.equal(lockOf(git, dir, moved), "initializing");
+    assert.ok(fs.existsSync(path.join(moved, "base.txt")));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
 
-      const slot = path.join(root, "slot");
-      const moved = path.join(root, "moved");
-      git(dir, "worktree", "add", "-q", "--detach", slot, first);
-      git(dir, "worktree", "move", slot, moved);
-      await removeCheckout(dir, slot);
-      assert.ok(listed().includes(path.resolve(moved)));
-      assert.ok(fs.existsSync(path.join(moved, "base.txt")));
-
-      // Another folder named like a warm slot, whose add was cut off before Git linked its entry back.
-      const pool = path.join(root, "pool");
-      const elsewhere = path.join(root, "elsewhere", "1");
-      git(dir, "worktree", "add", "-q", "--detach", elsewhere, first);
-      const entry = path.join(common, "worktrees", "1");
-      fs.writeFileSync(path.join(entry, "locked"), "initializing\n");
-      fs.rmSync(path.join(entry, "gitdir"));
-      await removeCheckout(dir, path.join(pool, "1"));
-      assert.ok(fs.existsSync(path.join(entry, "locked")));
-    } finally {
-      fs.rmSync(root, { recursive: true, force: true });
-    }
-  },
-);
-
-test("removing a checkout fails, rather than reporting it removed, when Git cannot be asked", async () => {
+test("removing an overflow checkout fails, rather than reporting it removed, when Git cannot be asked", async () => {
   const outside = fs.mkdtempSync(path.join(os.tmpdir(), "landing-no-repo-"));
   try {
-    const checkout = path.join(outside, "extra");
-    fs.mkdirSync(checkout);
-    await assert.rejects(removeCheckout(outside, checkout), /git rev-parse failed/);
-    assert.ok(fs.existsSync(checkout));
+    await assert.rejects(
+      removeCheckout(outside, path.join(outside, `extra-${randomUUID()}`)),
+      /git rev-parse failed/,
+    );
   } finally {
     fs.rmSync(outside, { recursive: true, force: true });
   }
 });
-
-test("a landing does not reuse a warm checkout someone locked, and keeps its files", async () => {
-  const { root, dir, first, second, git, listed } = checkoutFixture();
-  try {
-    let warm;
-    await withPrivateCheckout({ cwd: dir, commit: first, warmLimit: 1 }, (directory) => {
-      warm = directory;
-    });
-    git(dir, "worktree", "lock", "--reason", "human keep", warm);
-    fs.writeFileSync(path.join(warm, "notes.txt"), "mine");
-    await assert.rejects(
-      withPrivateCheckout({ cwd: dir, commit: second, warmLimit: 1 }, () => {
-        assert.fail("the locked checkout ran a check");
-      }),
-      CheckoutLockedError,
-    );
-    assert.ok(listed().includes(path.resolve(warm)));
-    assert.equal(lockOf(git, dir, warm), "human keep");
-    assert.equal(fs.readFileSync(path.join(warm, "notes.txt"), "utf8"), "mine");
-    assert.equal(git(warm, "rev-parse", "HEAD"), first);
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test("the old temp-checkout sweep leaves a person's locked worktree, mounted or not, alone", async () => {
-  const { root, dir, first, git, listed } = checkoutFixture();
-  try {
-    const unmounted = path.join(root, `t3-landing-${randomUUID()}`);
-    const mounted = path.join(root, `t3-landing-${randomUUID()}`);
-    for (const worktree of [unmounted, mounted]) {
-      git(dir, "worktree", "add", "-q", "--detach", worktree, first);
-      git(dir, "worktree", "lock", "--reason", "kept by hand", worktree);
-    }
-    fs.rmSync(unmounted, { recursive: true, force: true });
-    const outlived = fs.statSync(path.join(mounted, ".git")).mtimeMs + 2 * TURN_MAX_MS;
-    const slot = await acquireCheckoutSlot({ cwd: dir, warmLimit: 1, now: () => outlived });
-    slot.release();
-    const worktrees = listed();
-    for (const worktree of [unmounted, mounted]) {
-      assert.ok(worktrees.includes(path.resolve(worktree)));
-      assert.equal(lockOf(git, dir, worktree), "kept by hand");
-    }
-    assert.ok(fs.existsSync(path.join(mounted, "base.txt")));
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
-
-const CASE_INSENSITIVE_TMP = (() => {
-  const probe = fs.mkdtempSync(path.join(os.tmpdir(), "landing-case-"));
-  try {
-    fs.writeFileSync(path.join(probe, "a"), "");
-    return fs.existsSync(path.join(probe, "A"));
-  } finally {
-    fs.rmSync(probe, { recursive: true, force: true });
-  }
-})();
-
-test(
-  "removing a checkout keeps a locked registration whose path differs only in case",
-  { skip: CASE_INSENSITIVE_TMP },
-  async () => {
-    const { root, dir, first, git, listed } = checkoutFixture();
-    try {
-      const own = path.join(root, "Pair");
-      const other = path.join(root, "pair");
-      git(dir, "worktree", "add", "-q", "--detach", own, first);
-      git(dir, "worktree", "add", "-q", "--detach", other, first);
-      git(dir, "worktree", "lock", "--reason", "initializing", other);
-      await removeCheckout(dir, own);
-      const worktrees = listed();
-      assert.ok(!worktrees.includes(path.resolve(own)));
-      assert.ok(worktrees.includes(path.resolve(other)));
-      assert.equal(lockOf(git, dir, other), "initializing");
-      assert.ok(fs.existsSync(path.join(other, "base.txt")));
-    } finally {
-      fs.rmSync(root, { recursive: true, force: true });
-    }
-  },
-);
