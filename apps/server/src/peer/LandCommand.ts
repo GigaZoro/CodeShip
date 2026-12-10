@@ -81,8 +81,9 @@ export const invokesLandCommand = (command: string): boolean =>
 /** The landing script's subcommands in a command whose success proves each of them ran. */
 const landingSubcommands = (command: string): ReadonlyArray<string> => {
   const words = scriptWords(command);
-  // A line ending in an operator continues on the next one, so it does not start a new list.
-  const lists = words.replace(/(&&|\|\|?)[ \t]*\n/g, "$1 ").split(/[;\n]/);
+  // A line ending in an operator continues on the next line that has words, comments gone, so
+  // the blank lines between start no new list.
+  const lists = words.replace(/(&&|\|\|?)\s+/g, "$1 ").split(/[;\n]/);
   const last = lists.pop() ?? "";
   // An earlier list that exits ends the command before the landing runs.
   if (lists.some((list) => /(?:^|\s)exit(?:\s|$)/.test(list))) return [];
