@@ -5161,6 +5161,74 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     }),
   );
 
+  it.effect("dates a pull request ready to land from when it last turned ready", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadId = ThreadId.make("runtime-pull-request-ready-since");
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: CommandId.make("pr-ready-create"),
+        threadId,
+        projectId: ProjectId.make("pr-ready-project"),
+        title: "Ready",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+      });
+      const key = { host: "github.com", repository: "pingdotgg/t3code", number: 9 };
+      yield* orchestrator.dispatch({
+        type: "thread.pull-request.link",
+        commandId: CommandId.make("pr-ready-link"),
+        threadId,
+        ...key,
+        url: "https://github.com/pingdotgg/t3code/pull/9",
+        source: "agent",
+      });
+      let syncs = 0;
+      const sync = (snapshot: { readonly isDraft: boolean; readonly checksState?: "failing" }) =>
+        orchestrator.dispatch({
+          type: "thread.pull-request-link.sync",
+          commandId: CommandId.make(`pr-ready-sync-${++syncs}`),
+          threadId,
+          ...key,
+          snapshot: {
+            state: "open",
+            title: "Ready pull request",
+            headBranch: "feature",
+            baseBranch: "main",
+            updatedAt: null,
+            syncedAt: "2026-10-02T12:30:00.000Z",
+            ...snapshot,
+          },
+          stack: null,
+        });
+      const readySince = Effect.map(
+        orchestrator.getThreadShell(threadId),
+        (thread) => thread?.pullRequests?.[0]?.readySince,
+      );
+      const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
+
+      yield* sync({ isDraft: true });
+      assert.isUndefined(yield* readySince);
+      yield* TestClock.adjust("1 hour");
+      yield* sync({ isDraft: false });
+      const turnedReady = yield* nowIso;
+      assert.equal(yield* readySince, turnedReady);
+      yield* TestClock.adjust("1 hour");
+      yield* sync({ isDraft: false });
+      assert.equal(yield* readySince, turnedReady);
+      yield* sync({ isDraft: false, checksState: "failing" });
+      assert.isUndefined(yield* readySince);
+      yield* TestClock.adjust("1 hour");
+      yield* sync({ isDraft: false });
+      assert.equal(yield* readySince, yield* nowIso);
+    }),
+  );
+
   it.effect("starts, records, and stops a pull request watch", () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
