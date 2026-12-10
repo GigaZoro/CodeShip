@@ -173,13 +173,21 @@ export const make = Effect.gen(function* () {
   });
 
   /**
-   * The chat a ready change lands through, as getThreadsAwaitingLanding's landing units have it:
-   * the topmost live implementation chat up its delegated-child links in the same project. A
-   * delegate into another repository is a chat of that repository's project.
+   * The chat a ready change lands through: the topmost live implementation chat up its
+   * delegated-child links in the same project that works in the change's repository, as
+   * landingTurnRefusal decides who may land it. A same-project child can work in another
+   * repository, so it lands its own change.
    */
   const landingHeadOf = Effect.fn("RepoCapWakeQueue.landingHeadOf")(function* (threadId: ThreadId) {
     const thread = yield* projections.findThread(threadId).pipe(NodeSqliteClient.inBackground);
     if (thread === null) return threadId;
+    const repositoryKeys = (candidate: OrchestrationV2AppThread) =>
+      Option.isNone(admission)
+        ? Effect.succeed<ReadonlyArray<string>>([candidate.projectId])
+        : admission.value
+            .repositoryOf({ projectId: candidate.projectId, wakeThreadId: candidate.id })
+            .pipe(Effect.map((keys) => keys.split("\n")));
+    const changeKeys = new Set(yield* repositoryKeys(thread));
     let head: OrchestrationV2AppThread = thread;
     for (let depth = 0; depth < LANDING_UNIT_MAX_DEPTH; depth++) {
       const parentThreadId = head.lineage?.parentThreadId;
@@ -190,7 +198,8 @@ export const make = Effect.gen(function* () {
       if (
         parent === null ||
         parent.projectId !== head.projectId ||
-        !isLiveImplementationThread(parent)
+        !isLiveImplementationThread(parent) ||
+        !(yield* repositoryKeys(parent)).some((key) => changeKeys.has(key))
       ) {
         break;
       }
