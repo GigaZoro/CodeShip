@@ -216,6 +216,7 @@ test("AB#7668: T3_LANDING_REMOTE_HOST/DIR env defaults, --local override, and in
     assert.ok(cmd.startsWith("exec sh -c "));
     assert.equal(cmd.includes("\n"), false);
     assert.ok(cmd.includes("unset T3_LANDING_REMOTE_HOST T3_LANDING_REMOTE_DIR"));
+    assert.ok(cmd.includes("export T3_LANDING_SSH_WORKTREE=1"));
     assert.ok(cmd.includes("exec node .github/scripts/landing-turn.cjs"));
     assert.ok(cmd.includes("CHILD_PID=$!"));
     assert.ok(cmd.includes(shellQuote("echo 'safe $VAR'")));

@@ -3003,21 +3003,11 @@ const FORMAT_CHECK_TIMEOUT_MS = 60 * 1000;
 // Windows caps a command line at 32,767 characters.
 const FORMAT_BATCH_FILES = 100;
 
-// Best effort before a landing queues, since `git rebase --continue` runs no pre-commit hook. It installs nothing: a
-// worktree without the gate's formatter, or one that cannot run, is left to check:changed. Returns `format-failed`, or
-// null.
-function formatFailure(cwd, base, head, report) {
-  const installed = installedVitePlus(cwd);
+// A clean SSH worktree has no install. Only repair an existing local install, and only before the wait.
+async function formatFailure(cwd, base, head, { report, formatInstallCommand, allowFormatRepair }) {
   const locked = lockedVitePlus(cwd);
-  if (!installed || (locked && installed !== locked)) {
-    // Silent for a repository that locks no formatter: there is nothing it could have run.
-    if (locked) {
-      report(
-        `landing: skipped the early format check, since vite-plus here is ${installed ?? "missing"} and the gate's is ${locked}; check:changed still checks the format`,
-      );
-    }
-    return null;
-  }
+  const installed = installedVitePlus(cwd);
+  if (!installed && !locked) return null;
   const changed = git(
     cwd,
     ["diff", "--no-relative", "--name-only", "--diff-filter=ACMRT", "-z", `${base}...HEAD`],
@@ -3029,14 +3019,36 @@ function formatFailure(cwd, base, head, report) {
       (file) => file && fs.lstatSync(path.join(cwd, file), { throwIfNoEntry: false })?.isFile(),
     );
   const bin = path.join(cwd, "node_modules", "vite-plus", "bin", "vp");
+  if (changed.length === 0) return null;
+  const runFormatter = (args) =>
+    spawnSync(process.execPath, [bin, "fmt", ...args], {
+      cwd,
+      encoding: "utf8",
+      timeout: FORMAT_CHECK_TIMEOUT_MS,
+      killSignal: "SIGKILL",
+      maxBuffer: GIT_OUTPUT_MAX_BYTES,
+    });
+  if (locked && (installed !== locked || runFormatter(["--version"]).status !== 0)) {
+    if (!allowFormatRepair || !fs.existsSync(path.join(cwd, "node_modules"))) {
+      report("landing: no usable local formatter; check:changed still checks the format");
+      return null;
+    }
+    report("landing: repairing this worktree's formatter before the early format check");
+    const install = await runTreeCommand(formatInstallCommand, {
+      cwd,
+      stdio: ["ignore", 2, 2],
+      signal: AbortSignal.timeout(REFRESH_INSTALL_TIMEOUT_MS),
+      onSpawn: () => {},
+    });
+    if (!install.ok || installedVitePlus(cwd) !== locked) {
+      report("landing: formatter repair failed; check:changed still checks the format");
+      return null;
+    }
+  }
   const files = [];
   for (let at = 0; at < changed.length; at += FORMAT_BATCH_FILES) {
     const batch = changed.slice(at, at + FORMAT_BATCH_FILES);
-    const run = spawnSync(
-      process.execPath,
-      [bin, "fmt", "--list-different", "--no-error-on-unmatched-pattern", ...batch],
-      { cwd, encoding: "utf8", timeout: FORMAT_CHECK_TIMEOUT_MS, maxBuffer: GIT_OUTPUT_MAX_BYTES },
-    );
+    const run = runFormatter(["--list-different", "--no-error-on-unmatched-pattern", ...batch]);
     if (run.status === 0) continue;
     const listed = new Set(
       (run.stdout ?? "").split(/\r?\n/).map((line) => line.replaceAll("\\", "/")),
@@ -3460,6 +3472,8 @@ async function runLanding(
     now,
     awakeClock = awakeNow,
     report = (text) => console.error(text),
+    formatInstallCommand = INSTALL_COMMAND + " --force",
+    allowFormatRepair = true,
     warmLimit,
     waitSlot,
     localSlotPollMs,
@@ -3560,7 +3574,11 @@ async function runLanding(
     }
     const heldBeforeCheck = heldBySync(checked);
     if (heldBeforeCheck) return heldBeforeCheck;
-    const unformatted = formatFailure(cwd, checked, tip, report);
+    const unformatted = await formatFailure(cwd, checked, tip, {
+      report,
+      formatInstallCommand,
+      allowFormatRepair,
+    });
     if (unformatted) return unformatted;
     const notesFailure = releaseNotesFailure(cwd, checked, tip, report);
     if (notesFailure) return notesFailure;
@@ -5035,7 +5053,7 @@ const REMOTE_RUN_SHELL = [
   'if [ "$FETCHED" != "$TIP" ]; then printf "%s\\n" "landing turn: remote fetched commit $FETCHED does not match expected $TIP" >&2; exit 1; fi',
   'git -C "$REMOTE_DIR" worktree add --quiet -B "$TMP_BRANCH" "$TMP_WT" "$TIP" || exit 1',
   'if [ -n "$FINALIZE_CMD" ]; then set -- land --local --finalize "$FINALIZE_CMD"; else set -- land --local; fi',
-  '( unset T3_LANDING_REMOTE_HOST T3_LANDING_REMOTE_DIR; cd "$TMP_WT" || exit 1; exec node .github/scripts/landing-turn.cjs "$@" ) & CHILD_PID=$!',
+  '( unset T3_LANDING_REMOTE_HOST T3_LANDING_REMOTE_DIR; cd "$TMP_WT" || exit 1; export T3_LANDING_SSH_WORKTREE=1; exec node .github/scripts/landing-turn.cjs "$@" ) & CHILD_PID=$!',
   "RC=0",
   'wait "$CHILD_PID" || RC=$?',
   'CHILD_PID=""',
@@ -6319,6 +6337,7 @@ async function main(
     try {
       const result = await land({
         cwd,
+        allowFormatRepair: env.T3_LANDING_SSH_WORKTREE !== "1",
         remote: "origin",
         ...(failingMs === undefined ? {} : { failingMs }),
         rebased,

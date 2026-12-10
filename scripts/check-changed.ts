@@ -1298,8 +1298,21 @@ export const isTestSupport = (file: string) => {
       parts.slice(0, -1).some((part) => SUPPORT_DIR.test(part)))
   );
 };
-// Tests that enumerate inputs at runtime can declare relative path patterns.
-const TEST_INPUT = /^\s*\/\/\s*@test-input\s+(\.{1,2}\/\S+)\s*$/gm;
+// Runtime input declarations match relative paths, or basenames across directories (including hidden ones).
+const TEST_INPUT = /^\s*\/\/\s*@test-input(?:\s+(\.{1,2}\/\S+)|-name\s+([^/\s]+))\s*$/gm;
+function matchesTestInput(file: string, text: string, changed: ReadonlyArray<string>) {
+  for (const [, pattern, name] of text.matchAll(TEST_INPUT)) {
+    const glob = name ?? NodePath.posix.join(NodePath.posix.dirname(file), pattern!);
+    if (
+      changed.some((path) =>
+        NodePath.posix.matchesGlob(name ? NodePath.posix.basename(path) : path, glob),
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
 // Preceding token for module specifiers (`from`, `import`, `import(`, `require(`, `vi.mock(`);
 // omits `require.resolve(` so path-reading helpers stay classified as source readers.
 const MODULE_SPECIFIER_PREFIX =
@@ -1345,12 +1358,7 @@ export const testsReaching = (input: {
     const readerTargets = trackErased ? new Set<string>() : undefined;
     if (TEST.test(file)) {
       if (trackErased && (TYPE_TEST.test(file) || TYPE_ASSERTION.test(text))) typeTests.add(file);
-      for (const [, pattern] of text.matchAll(TEST_INPUT)) {
-        const glob = NodePath.posix.join(NodePath.posix.dirname(file), pattern!);
-        if (input.changed.some((changed) => NodePath.posix.matchesGlob(changed, glob))) {
-          tests.add(file);
-        }
-      }
+      if (matchesTestInput(file, text, input.changed)) tests.add(file);
     }
     if (readerTargets !== undefined && (TEST.test(file) || isTestSupport(file))) {
       // Preserve tests and helpers referencing an erased file by quoted repo-relative path.
@@ -1466,14 +1474,7 @@ export const directTests = (input: {
   for (const file of testFiles) {
     if (tests.has(file)) continue;
     const text = input.read(file);
-    let matched = false;
-    for (const [, pattern] of text.matchAll(TEST_INPUT)) {
-      const glob = NodePath.posix.join(NodePath.posix.dirname(file), pattern!);
-      if (input.changed.some((changed) => NodePath.posix.matchesGlob(changed, glob))) {
-        matched = true;
-        break;
-      }
-    }
+    let matched = matchesTestInput(file, text, input.changed);
     if (!matched) {
       for (const match of text.matchAll(RELATIVE_REFERENCE)) {
         const specifier = match[1]!;

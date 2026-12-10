@@ -34,6 +34,15 @@ test("only the delimiter that opened a code block closes it", () => {
   assert.deepEqual(overLimit(["``` a `b` ```", long]), [2]);
 });
 
+test("fences indented to column four remain inside the block", () => {
+  const long = "x".repeat(MAX_LINE_LENGTH + 1);
+  for (const indent of ["    ", "\t", "  \t"]) {
+    const markdown = ["  ~~~", indent + "~~~", long, "   ~~~~", long].join("\n");
+    assert.deepEqual(longLines(markdown), [{ line: 5, length: long.length }]);
+    assert.deepEqual(longLines(indent + "~~~\n" + long), [{ line: 2, length: long.length }]);
+  }
+});
+
 test("the docs that landing changes edit keep short lines", () => {
   assert.equal(main(), 0);
 });

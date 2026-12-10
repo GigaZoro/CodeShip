@@ -64,6 +64,70 @@ test("a landing with an unformatted file stops before it waits for a checkout, a
   }
 });
 
+test("land repairs a locked formatter that cannot load its entrypoint before it queues", async () => {
+  const { root, origin, git, clone } = setup();
+  try {
+    const dir = clone("lander");
+    installFormatter(dir);
+    const bin = path.join(dir, "node_modules/vite-plus/bin/vp");
+    const backup = path.join(root, "formatter");
+    fs.copyFileSync(bin, backup);
+    fs.writeFileSync(bin, 'require("../dist/bin.js");');
+    fs.writeFileSync(path.join(dir, "pnpm-lock.yaml"), "packages:\n  vite-plus@1.0.0:\n");
+    fs.writeFileSync(path.join(dir, "resolved.ts"), "unformatted\n");
+    git(dir, "add", ".");
+    git(dir, "commit", "-qm", "resolved");
+
+    const installer = path.join(root, "install.cjs");
+    fs.writeFileSync(
+      installer,
+      'require("node:fs").copyFileSync(process.argv[2], process.argv[3]);',
+    );
+    const result = await land({
+      cwd: dir,
+      remote: origin,
+      formatInstallCommand: `"${process.execPath}" "${installer}" "${backup}" "${bin}"`,
+      check: () => assert.fail("checked an unformatted tree"),
+      waitSlot: () => assert.fail("waited for a checkout"),
+    });
+    assert.equal(result.status, "format-failed");
+    assert.deepEqual(result.files, ["resolved.ts"]);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("land leaves a worktree without dependencies and an SSH worktree to the gate", async () => {
+  const { root, origin, git, clone } = setup();
+  try {
+    for (const local of [true, false]) {
+      const dir = clone(local ? "empty-install" : "ssh-worktree");
+      if (!local) {
+        installFormatter(dir);
+        fs.rmSync(path.join(dir, "node_modules/vite-plus/bin/vp"));
+      }
+      fs.writeFileSync(path.join(dir, "pnpm-lock.yaml"), "packages:\n  vite-plus@1.0.0:\n");
+      fs.writeFileSync(path.join(dir, "change.ts"), String(local));
+      git(dir, "add", ".");
+      git(dir, "commit", "-qm", "change");
+      const marker = path.join(root, "unexpected-install");
+      const installer = path.join(root, "install.cjs");
+      fs.writeFileSync(installer, 'require("node:fs").writeFileSync(process.argv[2], "");');
+      const result = await land({
+        cwd: dir,
+        remote: origin,
+        allowFormatRepair: local,
+        formatInstallCommand: `"${process.execPath}" "${installer}" "${marker}"`,
+        check: () => true,
+      });
+      assert.equal(result.status, "landed");
+      assert.equal(fs.existsSync(marker), false);
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("a later batch that fails keeps what an earlier one found", async () => {
   const { root, origin, git, clone } = setup();
   try {
