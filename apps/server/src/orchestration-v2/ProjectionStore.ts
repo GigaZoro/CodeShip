@@ -11717,6 +11717,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             json_extract(link.value, '$.snapshot.state') AS state,
             json_extract(link.value, '$.snapshot.isDraft') AS draft,
             julianday(json_extract(link.value, '$.snapshot.syncedAt')) AS synced,
+            julianday(json_extract(link.value, '$.blockedAt')) AS blocked,
             thread.deleted_at IS NULL AS on_live_chat,
             julianday(COALESCE(json_extract(link.value, '$.readySince'), json_extract(link.value, '$.linkedAt'))) AS since,
             (
@@ -11750,11 +11751,14 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         -- A pull request is one change however many chats link it: a merge recorded on any of them,
         -- deleted or not, landed it, and a later sync on a live one that found it not up for merge
         -- decides. A deleted chat's link is no longer synced, so its last failure proves nothing.
-        -- A chat is as long ready as its longest-ready pull request that is up for merge.
+        -- A live copy's last block counts after it recovers too, so the record of a block is not
+        -- lost when the copy that saw it is found up for merge again. A chat is as long ready as
+        -- its longest-ready pull request that is up for merge.
         pull_request_evidence AS MATERIALIZED (
           SELECT host, repository, number,
             MAX(state = 'merged') AS merged,
-            MAX(CASE WHEN on_live_chat AND up_for_merge IS NOT 1 THEN synced END) AS blocked_synced
+            MAX(CASE WHEN on_live_chat THEN CASE WHEN up_for_merge IS NOT 1 THEN synced ELSE blocked END END) AS blocked_synced,
+            MAX(CASE WHEN on_live_chat AND up_for_merge IS NOT 1 THEN synced END) AS blocked_now
           FROM pull_request_snapshots
           GROUP BY host, repository, number
         ),
@@ -11772,7 +11776,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               ), own.synced)
               ELSE own.since
             END AS since,
-            (own.up_for_merge = 1 AND COALESCE(evidence.blocked_synced > own.synced, 0) = 0) AS ready
+            (own.up_for_merge = 1 AND COALESCE(evidence.blocked_now > own.synced, 0) = 0) AS ready
           FROM live JOIN pull_request_snapshots AS own ON own.thread_id = live.thread_id
           LEFT JOIN pull_request_evidence AS evidence
             ON evidence.host = own.host AND evidence.repository = own.repository AND evidence.number = own.number
@@ -11974,24 +11978,47 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         if (since !== null) ready(threadId, since);
       }
       if (inFlight.size === 0) return { ready: [], inFlight: new Set<ThreadId>() };
+      const inFlightIds = encodeIdList([...inFlight]);
       const rows = yield* sql<{ readonly thread_id: string; readonly payload_json: string }>`
         SELECT thread_id, payload_json FROM orchestration_v2_projection_threads
-        WHERE thread_id IN (SELECT value FROM json_each(${encodeIdList([...inFlight])}))
+        WHERE thread_id IN (SELECT value FROM json_each(${inFlightIds}))
+      `;
+      // The SQL reads reviewer records field by field, so one that parses but is not a reviewer
+      // record (`{}`) would drop its veto: every subagent of a candidate must decode.
+      const subagentRows = yield* sql<{
+        readonly thread_id: string;
+        readonly payload_json: string;
+      }>`
+        SELECT thread_id, payload_json FROM orchestration_v2_projection_subagents
+        WHERE thread_id IN (SELECT value FROM json_each(${inFlightIds}))
       `;
       // Across every chat, one unreadable chat must not cost the others their place in line; asked
       // about one chat, its read failing is the answer.
-      const decoded = yield* Effect.forEach(rows, (row) =>
+      const readOrPassOver = <A, E>(threadId: string, read: Effect.Effect<A, E>) =>
         only !== null
-          ? decodeThreadPayload(row.payload_json)
-          : decodeThreadPayload(row.payload_json).pipe(
+          ? read
+          : read.pipe(
               Effect.tapError((cause) =>
                 Effect.logWarning("orchestration-v2.projection.landing-candidate-unreadable", {
-                  threadId: row.thread_id,
+                  threadId,
                   cause,
                 }),
               ),
               Effect.orElseSucceed(() => null),
-            ),
+            );
+      const unreadable = new Set<string>();
+      for (const row of subagentRows) {
+        if (unreadable.has(row.thread_id)) continue;
+        const subagent = yield* readOrPassOver(
+          row.thread_id,
+          decodeSubagentPayload(row.payload_json),
+        );
+        if (subagent === null) unreadable.add(row.thread_id);
+      }
+      const decoded = yield* Effect.forEach(rows, (row) =>
+        unreadable.has(row.thread_id)
+          ? Effect.succeed(null)
+          : readOrPassOver(row.thread_id, decodeThreadPayload(row.payload_json)),
       );
       const threads = decoded.filter((thread) => thread !== null);
       // A review, plan or research chat lands nothing, whatever it reviewed or linked.

@@ -5226,6 +5226,11 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       assert.equal(yield* readySince, turnedReady);
       yield* sync({ isDraft: false, checksState: "failing" });
       assert.isUndefined(yield* readySince);
+      const blockedAt = Effect.map(
+        orchestrator.getThreadShell(threadId),
+        (thread) => thread?.pullRequests?.[0]?.blockedAt,
+      );
+      assert.equal(yield* blockedAt, "2026-10-02T12:30:00.000Z");
       // Its wait on required checks is not time spent ready to land.
       yield* TestClock.adjust("1 hour");
       yield* sync({ isDraft: false, checksState: "pending" });
@@ -5233,6 +5238,8 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       yield* TestClock.adjust("1 hour");
       yield* sync({ isDraft: false });
       assert.equal(yield* readySince, yield* nowIso);
+      // The last block outlives the recovery, for copies of the link that missed it.
+      assert.equal(yield* blockedAt, "2026-10-02T12:30:00.000Z");
 
       // A link synced ready before readiness was dated keeps the age it was ranked by.
       const sql = yield* SqlClient.SqlClient;

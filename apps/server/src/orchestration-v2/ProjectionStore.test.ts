@@ -2083,6 +2083,7 @@ it.effect(
         },
         readySinceMinutesAgo?: number,
         number = (pullRequestNumber += 1),
+        blockedMinutesAgo?: number,
       ) =>
         store.apply({
           id: EventId.make(`event:${thread.id}:pull-requests`),
@@ -2102,6 +2103,7 @@ it.effect(
                 ...(readySinceMinutesAgo === undefined
                   ? {}
                   : { readySince: iso(readySinceMinutesAgo) }),
+                ...(blockedMinutesAgo === undefined ? {} : { blockedAt: iso(blockedMinutesAgo) }),
                 snapshot: {
                   title: "Change",
                   headBranch: thread.id,
@@ -2485,6 +2487,23 @@ it.effect(
         undefined,
         905,
       );
+      // The copy that saw the block is up for merge again: the stale copy still dates its ready
+      // period from after the block, not from its stale readySince.
+      yield* linkPullRequest(
+        yield* create("ready:pr-stale-copy-after-block-cleared"),
+        9 * 24 * 60,
+        { state: "open", syncedAt: iso(3) },
+        9 * 24 * 60,
+        906,
+      );
+      yield* linkPullRequest(
+        yield* create("ready:pr-block-cleared-copy"),
+        6 * 60,
+        { state: "open", syncedAt: iso(1.5) },
+        1.5,
+        906,
+        1.8,
+      );
       // Its own landing counts only from its own checkout, without moving elsewhere first.
       yield* landWithCommand(
         yield* reviewed("ready:own-landing-moved", 30),
@@ -2533,6 +2552,10 @@ it.effect(
       const unreadableVeto = yield* create("not-ready:unreadable-veto");
       yield* addReview(unreadableVeto, 31, "completed");
       yield* addReview(unreadableVeto, 30, "completed", 30, "changes_required");
+      // Nor a veto that parses but is no reviewer record.
+      const shapelessVeto = yield* create("not-ready:shapeless-veto");
+      yield* addReview(shapelessVeto, 31, "completed");
+      yield* addReview(shapelessVeto, 30, "completed", 30, "changes_required");
       // An unreadable landing record proves no landing.
       const unreadableLanding = yield* reviewed("ready:unreadable-landing-item", 30);
       yield* landFromShell(unreadableLanding, 10);
@@ -2549,6 +2572,10 @@ it.effect(
       yield* sql`
       UPDATE orchestration_v2_projection_subagents SET payload_json = '{not json'
       WHERE thread_id = ${unreadableVeto.id} AND subagent_id LIKE '%:review:30'
+    `;
+      yield* sql`
+      UPDATE orchestration_v2_projection_subagents SET payload_json = '{}'
+      WHERE thread_id = ${shapelessVeto.id} AND subagent_id LIKE '%:review:30'
     `;
       yield* sql`
       UPDATE orchestration_v2_projection_turn_items SET payload_json = '{not json'
@@ -2578,6 +2605,10 @@ it.effect(
         (yield* Effect.flip(store.hasChangeInFlight(unreadable.id)))._tag,
         "ProjectionStoreSetupError",
       );
+      assert.equal(
+        (yield* Effect.flip(store.hasChangeInFlight(shapelessVeto.id)))._tag,
+        "ProjectionStoreSetupError",
+      );
 
       assert.deepEqual(yield* store.getThreadsAwaitingLanding, [
         ThreadId.make("ready:review-30h"),
@@ -2605,6 +2636,8 @@ it.effect(
         ThreadId.make("ready:rejection-then-approval"),
         ThreadId.make("ready:pr-recovered-stale-copy"),
         ThreadId.make("ready:pr-new-beside-old-failing"),
+        ThreadId.make("ready:pr-block-cleared-copy"),
+        ThreadId.make("ready:pr-stale-copy-after-block-cleared"),
         ThreadId.make("ready:pr-ready-1m"),
       ]);
       // A reviewer may send back a change under way, ready or not; nothing else is under way.
