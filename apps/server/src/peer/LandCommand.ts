@@ -1,8 +1,9 @@
 // `land`, `land-rebased` and `push` each push to main under the landing turn. Node runs the script
-// as a command: at the start or after a separator, never as another command's argument, so
-// `printf`, `echo` or `grep` that only name it land nothing.
-const LAND_INVOCATION =
-  /(?:^|[;&|(\n])\s*(?:[A-Za-z_]\w*=\S*\s+)*\S*node(?:\.exe)?\s+\S*landing-turn\.cjs\s+(?:land|land-rebased|push)(?=[\s;&|)]|$)/i;
+// as a whole step, so `printf`, `echo` or `grep` that only name it land nothing.
+const LAND_STEP =
+  /^(?:[A-Za-z_]\w*=\S*\s+)*\S*node(?:\.exe)?\s+\S*landing-turn\.cjs\s+(?:land|land-rebased|push)(?:\s+\d*>>?\s*\S+)*$/i;
+/** How far up its delegating chats a change looks for the one it lands through; real chains are one or two deep. */
+export const LANDING_UNIT_MAX_DEPTH = 8;
 // A shell started on one quoted script, as Codex and `bash -c` run commands.
 const SHELL_SCRIPT =
   /^\s*\S*(?:bash|sh|zsh|pwsh|powershell)(?:\.exe)?\s+(?:-\w+\s+)*-\w*c(?:ommand)?\s+(['"])([\s\S]*)\1\s*$/i;
@@ -18,8 +19,11 @@ function unquote(command: string): string {
   for (let index = 0; index < command.length; index++) {
     const char = command[index]!;
     if (quote === null && char === "\\") {
-      const next = command[index + 1];
-      if (next === "\n" || next === "\r") words += " ";
+      const continuation = /^\r?\n/.exec(command.slice(index + 1));
+      if (continuation !== null) {
+        words += " ";
+        index += continuation[0].length;
+      }
       continue;
     }
     if (char === "'" || char === '"') {
@@ -34,15 +38,20 @@ function unquote(command: string): string {
 }
 
 /**
- * Whether a shell command runs the landing script's step that pushes to main, with that step's
- * exit status as the command's own: a later `;`, `|` or `||` step would report its own.
+ * Whether a shell command's success proves the landing script's push to main ran and succeeded:
+ * the script runs in the command's last `;` list, joined to its other steps only by `&&`, so the
+ * list's exit status, which is the command's, fails whenever the landing does.
  */
 export const invokesLandCommand = (command: string): boolean => {
   const script = SHELL_SCRIPT.exec(command)?.[2] ?? command;
-  const words = unquote(script);
-  const match = LAND_INVOCATION.exec(words);
-  if (match === null) return false;
-  const rest = words.slice(match.index + match[0].length).replace(/\d*>&\d*|&>/g, " ");
-  const next = rest.search(/[;&|\n]/);
-  return next < 0 || rest.startsWith("&&", next);
+  const words = unquote(script)
+    .replace(/\d*>&\d+|&>>?/g, " ")
+    .replace(/[\s;]+$/, "");
+  const lists = words.split(/[;\n]/);
+  const last = lists.pop() ?? "";
+  // An earlier list that exits ends the command before the landing runs.
+  if (lists.some((list) => /(?:^|\s)exit(?:\s|$)/.test(list))) return false;
+  const steps = last.split("&&");
+  if (steps.some((step) => /[|&()]/.test(step))) return false;
+  return steps.some((step) => LAND_STEP.test(step.trim()));
 };
