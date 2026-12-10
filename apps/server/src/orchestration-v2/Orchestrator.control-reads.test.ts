@@ -3556,6 +3556,58 @@ it.effect("a removed checkout's parked settlement ignores another live chat that
   }).pipe(Effect.provide(layerTest)),
 );
 
+it.effect("a removed checkout's parked settlement still rejects while it has a launched chat", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const idle = ThreadId.make("thread:parked-removed-launcher");
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make(`create:${idle}`),
+      threadId: idle,
+      projectId: ProjectId.make("project:parked-removed-launcher"),
+      title: idle,
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: "feature/parked",
+      worktreePath: "/worktrees/parked-removed-launcher",
+      createdBy: "user",
+      creationSource: "web",
+    });
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create:parked-removed-launched"),
+      threadId: ThreadId.make("thread:parked-removed-launched"),
+      projectId: ProjectId.make("project:parked-removed-launcher"),
+      title: "launched",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "agent",
+      creationSource: "mcp",
+      launchedFrom: { threadId: idle },
+    });
+    const snapshotAt = (yield* projections.getThread(idle)).updatedAt;
+
+    const rejected = yield* orchestrator
+      .dispatch({
+        type: "thread.auto-settle",
+        commandId: CommandId.make("parked-removed-launcher:settle"),
+        threadId: idle,
+        snapshotAt,
+        settledReason: "parked",
+        checkoutRemoved: true,
+      })
+      .pipe(Effect.flip);
+
+    assert.instanceOf(rejected, Orchestrator.OrchestratorDispatchError);
+    assert.isNull((yield* projections.getThread(idle)).settledOverride);
+  }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect("a parked settlement rejects once another chat is unarchived into its worktree", () =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
