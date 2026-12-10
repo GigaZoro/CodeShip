@@ -2504,6 +2504,30 @@ it.effect(
       UPDATE orchestration_v2_projection_threads SET deleted_at = ${iso(1)}
       WHERE thread_id IN (${mergedHere.id}, ${abandoned.id})
     `;
+      // Chats that cannot be read cost the others nothing.
+      const brokenLinks = yield* create("deleted:broken-links");
+      const brokenJson = yield* create("deleted:broken-json");
+      const unreadable = yield* create("unreadable:live");
+      yield* sql`
+      UPDATE orchestration_v2_projection_threads
+      SET payload_json = json_set(payload_json, '$.pullRequests', json('["broken", 7]')),
+        deleted_at = ${iso(1)}
+      WHERE thread_id = ${brokenLinks.id}
+    `;
+      yield* sql`
+      UPDATE orchestration_v2_projection_threads
+      SET payload_json = '{not json', deleted_at = ${iso(1)}
+      WHERE thread_id = ${brokenJson.id}
+    `;
+      yield* sql`
+      UPDATE orchestration_v2_projection_threads SET payload_json = '{not json'
+      WHERE thread_id = ${unreadable.id}
+    `;
+      // Asked about the unreadable chat itself, the read fails.
+      assert.equal(
+        (yield* Effect.flip(store.hasChangeInFlight(unreadable.id)))._tag,
+        "ProjectionStoreSetupError",
+      );
 
       assert.deepEqual(yield* store.getThreadsAwaitingLanding, [
         ThreadId.make("ready:review-30h"),

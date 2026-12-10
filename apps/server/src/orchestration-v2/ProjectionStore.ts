@@ -11646,9 +11646,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         WITH RECURSIVE live AS MATERIALIZED (
           SELECT thread_id, payload_json FROM orchestration_v2_projection_threads
           WHERE deleted_at IS NULL AND archived_at IS NULL
+            -- Across every chat, one unreadable chat is skipped; asked about one, its read fails.
+            ${only === null ? sql`AND json_valid(payload_json)` : sql`AND thread_id = ${only}`}
             AND json_extract(payload_json, '$.settledOverride') IS NOT 'settled'
             AND json_extract(payload_json, '$.settledAt') IS NULL
-            ${only === null ? sql`` : sql`AND thread_id = ${only}`}
         ),
         -- What each failed reviewer was replaced by, through retries that were cancelled in turn.
         -- UNION drops a row already reached, so a cycle of replacements ends the walk.
@@ -11686,7 +11687,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               AND json_extract(link.value, '$.snapshot.mergeability') IS NOT 'conflicting'
               AND json_extract(link.value, '$.snapshot.rebaseRequired') IS NOT 1
             ) AS up_for_merge
-          FROM orchestration_v2_projection_threads AS thread, json_each(thread.payload_json, '$.pullRequests') AS link
+          -- Every chat's links count, deleted ones too, so an unreadable chat or link is passed over.
+          FROM orchestration_v2_projection_threads AS thread,
+            json_each(iif(json_valid(thread.payload_json), thread.payload_json, '{}'), '$.pullRequests') AS link
+          WHERE link.type = 'object'
         ),
         -- A pull request is one change however many chats link it: a merge recorded on any of them,
         -- deleted or not, landed it, and a later sync on a live one that found it not up for merge
