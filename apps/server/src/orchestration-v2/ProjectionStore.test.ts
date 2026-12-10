@@ -2043,6 +2043,30 @@ it.effect(
       };
       type Thread = Effect.Success<ReturnType<typeof create>>;
       let pullRequestNumber = 0;
+      const pullRequestLink = (
+        thread: Thread,
+        number: number,
+        linkedMinutesAgo: number,
+        checksState: "failing" | "passing",
+      ) => ({
+        host: "github.com",
+        repository: "owner/repository",
+        number,
+        url: `https://github.com/owner/repository/pull/${number}`,
+        source: "agent" as const,
+        linkedAt: iso(linkedMinutesAgo),
+        snapshot: {
+          title: "Change",
+          headBranch: `${thread.id}-${number}`,
+          baseBranch: "main",
+          isDraft: false,
+          updatedAt: iso(linkedMinutesAgo),
+          syncedAt: iso(linkedMinutesAgo),
+          state: "open" as const,
+          checksState,
+        },
+        stack: null,
+      });
       const linkPullRequest = (
         thread: Thread,
         minutesAgo: number,
@@ -2095,7 +2119,7 @@ it.effect(
       const addReview = (
         thread: Thread,
         minutesAgo: number,
-        status: "running" | "completed",
+        status: "running" | "completed" | "failed",
         updatedMinutesAgo = minutesAgo,
         verdict: "approved" | "changes_required" | "blocked" | null = "approved",
         round = 1,
@@ -2132,7 +2156,7 @@ it.effect(
             completedAt: status === "completed" ? at : null,
             updatedAt,
             workflowRole: "review",
-            ...(status === "running"
+            ...(status !== "completed"
               ? { review: { part: 1, round } }
               : verdict === null
                 ? {}
@@ -2372,6 +2396,28 @@ it.effect(
         state: "open",
         checksState: "pending",
       });
+      // A reviewer that failed vetoes its round, and a newer round that failed overrules an approval.
+      const halfApproved = yield* create("not-ready:approval-beside-failed-reviewer");
+      yield* addReview(halfApproved, 31, "completed");
+      yield* addReview(halfApproved, 30, "failed", 30, null);
+      const failedRereview = yield* create("not-ready:newer-round-failed");
+      yield* addReview(failedRereview, 60, "completed");
+      yield* addReview(failedRereview, 10, "failed", 10, null, 2);
+      // Its age is that of the pull request up for merge, not of an older one that is not.
+      const twoPullRequests = yield* create("ready:pr-new-beside-old-failing");
+      yield* store.apply({
+        id: EventId.make(`event:${twoPullRequests.id}:pull-requests`),
+        type: "thread.pull-request-synced",
+        threadId: twoPullRequests.id,
+        occurredAt: now,
+        payload: {
+          ...twoPullRequests,
+          pullRequests: [
+            pullRequestLink(twoPullRequests, 903, 9 * 24 * 60, "failing"),
+            pullRequestLink(twoPullRequests, 904, 2, "passing"),
+          ],
+        },
+      });
       // A deleted chat's link is no longer synced: its last failure does not outdate a live copy.
       const recovered = yield* create("ready:pr-failing-copy-deleted");
       yield* linkPullRequest(recovered, 6 * 60, { state: "open" }, undefined, 902);
@@ -2438,6 +2484,7 @@ it.effect(
         ThreadId.make("ready:mention-only"),
         ThreadId.make("ready:land-failed"),
         ThreadId.make("ready:rejection-then-approval"),
+        ThreadId.make("ready:pr-new-beside-old-failing"),
         ThreadId.make("ready:pr-ready-1m"),
       ]);
       // A reviewer may send back a change under way, ready or not; nothing else is under way.
