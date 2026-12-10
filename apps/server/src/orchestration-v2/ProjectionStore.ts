@@ -11648,7 +11648,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           WHERE deleted_at IS NULL AND archived_at IS NULL
             AND json_extract(payload_json, '$.settledOverride') IS NOT 'settled'
             AND json_extract(payload_json, '$.settledAt') IS NULL
-            AND (${only} IS NULL OR thread_id = ${only})
+            ${only === null ? sql`` : sql`AND thread_id = ${only}`}
         ),
         pull_request_snapshots AS MATERIALIZED (
           SELECT thread.thread_id,
@@ -11675,26 +11675,32 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         -- A pull request is one change however many chats link it: a merge recorded on any of them,
         -- deleted or not, landed it, and a later sync on a live one that found it not up for merge
         -- decides. A deleted chat's link is no longer synced, so its last failure proves nothing.
+        -- A chat is as long ready as its longest-ready pull request that is up for merge.
         open_pull_requests AS (
-          SELECT own.thread_id, 'pull_request' AS kind, MIN(own.since) AS since,
-            MAX(own.up_for_merge = 1 AND NOT EXISTS (
-              SELECT 1 FROM pull_request_snapshots AS other
-              WHERE other.host = own.host AND other.repository = own.repository AND other.number = own.number
-                AND other.synced > own.synced AND other.up_for_merge IS NOT 1
-                AND other.thread_id IN (SELECT thread_id FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL)
-            )) AS ready,
-            NULL AS verdict, NULL AS part, NULL AS round
-          FROM live JOIN pull_request_snapshots AS own ON own.thread_id = live.thread_id
-          WHERE own.source IS NOT 'stack-dismissed' AND own.state = 'open' AND own.draft = 0
-            AND NOT EXISTS (
-              SELECT 1 FROM pull_request_snapshots AS other
-              WHERE other.host = own.host AND other.repository = own.repository AND other.number = own.number
-                AND other.state = 'merged'
-            )
-          GROUP BY own.thread_id
+          SELECT thread_id, 'pull_request' AS kind,
+            COALESCE(MIN(CASE WHEN ready = 1 THEN since END), MIN(since)) AS since,
+            MAX(ready) AS ready, NULL AS verdict, NULL AS part, NULL AS round
+          FROM (
+            SELECT own.thread_id, own.since,
+              (own.up_for_merge = 1 AND NOT EXISTS (
+                SELECT 1 FROM pull_request_snapshots AS other
+                WHERE other.host = own.host AND other.repository = own.repository AND other.number = own.number
+                  AND other.synced > own.synced AND other.up_for_merge IS NOT 1
+                  AND other.thread_id IN (SELECT thread_id FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL)
+              )) AS ready
+            FROM live JOIN pull_request_snapshots AS own ON own.thread_id = live.thread_id
+            WHERE own.source IS NOT 'stack-dismissed' AND own.state = 'open' AND own.draft = 0
+              AND NOT EXISTS (
+                SELECT 1 FROM pull_request_snapshots AS other
+                WHERE other.host = own.host AND other.repository = own.repository AND other.number = own.number
+                  AND other.state = 'merged'
+              )
+          )
+          GROUP BY thread_id
         ),
         -- A chat with an open pull request is ready when that pull request is, whatever was reviewed.
-        -- A review still in progress is dated by its last update and holds its round back.
+        -- A review still in progress, failed or interrupted is dated by its last update and holds its
+        -- round back; a cancelled one was replaced and judges nothing.
         reviews AS (
           SELECT live.thread_id, 'review' AS kind,
             julianday(CASE WHEN review.status = 'completed' THEN review.completed_at ELSE review.updated_at END) AS since,
@@ -11706,7 +11712,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           WHERE (json_type(review.payload_json, '$.review') = 'object' OR json_extract(review.payload_json, '$.workflowRole') = 'review')
             AND (
               (review.status = 'completed' AND review.completed_at IS NOT NULL)
-              OR review.status IN ('idle', 'pending', 'running', 'waiting')
+              OR review.status IN ('idle', 'pending', 'running', 'waiting', 'failed', 'interrupted')
             )
             AND NOT EXISTS (
               SELECT 1 FROM json_each(live.payload_json, '$.pullRequests') AS link
