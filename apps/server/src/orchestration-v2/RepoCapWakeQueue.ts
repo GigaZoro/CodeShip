@@ -249,6 +249,7 @@ export const make = Effect.gen(function* () {
     let stillWaiting = false;
     let drainedMidSweep = false;
     const considered = new Set<RunId>();
+    // Answers whether it started the run, so a landing chain can try the next send down.
     const consider = Effect.fn("RepoCapWakeQueue.consider")(function* (
       run: OrchestrationV2Run,
       landsReadyChange = false,
@@ -259,23 +260,23 @@ export const make = Effect.gen(function* () {
       if (yield* UpdateDrain.isDraining()) {
         stillWaiting = true;
         drainedMidSweep = true;
-        return;
+        return false;
       }
       const projectId = yield* projectOf(run.threadId);
-      if (projectId === null) return;
+      if (projectId === null) return false;
       const repository = Option.isNone(admission)
         ? projectId
         : yield* admission.value.repositoryOf({ projectId, wakeThreadId: run.threadId });
       if (refused.has(repository) || seenThreads.has(run.threadId)) {
         stillWaiting = true;
-        return;
+        return false;
       }
       seenThreads.add(run.threadId);
       const runs = yield* threadRuns(run.threadId);
       // A thread that is busy again takes nothing new; its run ending wakes the queue.
       if (runs.some(isActiveRun)) {
         stillWaiting = true;
-        return;
+        return false;
       }
       const messages = yield* projections
         .getMessagesById(
@@ -299,12 +300,12 @@ export const make = Effect.gen(function* () {
       const head = drain ?? held[0];
       if (head === undefined || isBackingOff(head)) {
         stillWaiting = true;
-        return;
+        return false;
       }
       if (Option.isNone(admission)) {
         const admitted = yield* admit(head, nowMs);
         if (!admitted.lifted || admitted.threadStillHasHeld) stillWaiting = true;
-        return;
+        return admitted.lifted;
       }
       const reserve = (target: OrchestrationV2Run) =>
         admission.value.withReservation(
@@ -332,9 +333,10 @@ export const make = Effect.gen(function* () {
           (result.decision.takesNewSlot === true ? slotHoldersOnly : refused).add(repository);
         }
         stillWaiting = true;
-      } else if (!result.value.lifted || result.value.threadStillHasHeld) {
-        stillWaiting = true;
+        return false;
       }
+      if (!result.value.lifted || result.value.threadStillHasHeld) stillWaiting = true;
+      return result.value.lifted;
     });
     // A change ready to land goes first, longest ready first: its send lands it, freeing its seat.
     const awaitingLanding = yield* projections.getThreadsAwaitingLanding.pipe(
@@ -360,7 +362,8 @@ export const make = Effect.gen(function* () {
           ),
           Effect.orElseSucceed(() => undefined),
         );
-    // The send of the chat a change lands through goes first, else the closest one below it waiting.
+    // The send of the chat a change lands through goes first, else the closest one below it waiting
+    // or the next one down when that one cannot start.
     const landingChains: Array<ReadonlyArray<ThreadId>> = [];
     for (const threadId of awaitingLanding) {
       const chain = yield* landingChainOf(threadId).pipe(skipUnreadable(threadId));
@@ -372,8 +375,7 @@ export const make = Effect.gen(function* () {
         const runs = yield* threadRuns(threadId).pipe(skipUnreadable(threadId));
         const held = runs?.find(isHeldByRepoCap);
         if (held === undefined) continue;
-        if (!considered.has(held.id)) yield* consider(held, true);
-        break;
+        if (considered.has(held.id) || (yield* consider(held, true))) break;
       }
     }
     while (!drainedMidSweep && page.length > 0) {
