@@ -636,9 +636,11 @@ test(
         const worktree = slot();
         add(worktree);
         const entry = entryOf(worktree);
+        // Git writes `locked`, then `gitdir`, then the rest, so a cut-off add left nothing else.
+        fs.rmSync(entry, { recursive: true, force: true });
+        fs.mkdirSync(entry);
         fs.writeFileSync(path.join(entry, "locked"), lock);
-        if (gitdir === null) fs.rmSync(path.join(entry, "gitdir"));
-        else fs.writeFileSync(path.join(entry, "gitdir"), gitdir);
+        if (gitdir !== null) fs.writeFileSync(path.join(entry, "gitdir"), gitdir);
         fs.rmSync(path.join(worktree, ".git"));
         return worktree;
       };
@@ -650,8 +652,23 @@ test(
       const human = path.join(root, "human");
       add(human);
       git(dir, "worktree", "lock", "--reason", "initializing", human);
+      // Recorded relative to the admin entry, as worktree.useRelativePaths has Git do.
+      const relative = slot();
+      git(
+        dir,
+        "-c",
+        "worktree.useRelativePaths=true",
+        "worktree",
+        "add",
+        "-q",
+        "--detach",
+        relative,
+        first,
+      );
+      git(dir, "worktree", "lock", "--reason", "initializing", relative);
       const owned = [
         retried,
+        relative,
         interrupted("initializing\n", null),
         interrupted("", null),
         interrupted("initializ", null),
@@ -701,5 +718,50 @@ test("removing an overflow checkout fails, rather than reporting it removed, whe
     );
   } finally {
     fs.rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+test("removing an overflow checkout moved next to the clone, recorded relatively, leaves it registered", async () => {
+  const { root, dir, first, git, listed } = checkoutFixture();
+  try {
+    const common = git(dir, "rev-parse", "--path-format=absolute", "--git-common-dir");
+    const name = `extra-${randomUUID()}`;
+    // Resolved from the worktrees folder instead of the entry, the moved checkout's gitdir would name this pool's slot.
+    const pool = path.join(path.dirname(path.dirname(common)), "pool");
+    const slot = path.join(pool, name);
+    const moved = path.join(path.dirname(common), "pool", name);
+    fs.mkdirSync(path.dirname(moved), { recursive: true });
+    git(
+      dir,
+      "-c",
+      "worktree.useRelativePaths=true",
+      "worktree",
+      "add",
+      "-q",
+      "--detach",
+      slot,
+      first,
+    );
+    git(dir, "-c", "worktree.useRelativePaths=true", "worktree", "move", slot, moved);
+    await removeCheckout(dir, slot);
+    assert.ok(listed().includes(path.resolve(moved)));
+    assert.equal(git(moved, "rev-parse", "HEAD"), first);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("removing an overflow checkout keeps a same-named registration another add filled meanwhile", async () => {
+  const { root, dir, git } = checkoutFixture();
+  try {
+    const common = git(dir, "rev-parse", "--path-format=absolute", "--git-common-dir");
+    const name = `extra-${randomUUID()}`;
+    const entry = path.join(common, "worktrees", name);
+    fs.mkdirSync(entry, { recursive: true });
+    fs.writeFileSync(path.join(entry, "commondir"), "../..\n");
+    await assert.rejects(removeCheckout(dir, path.join(root, "pool", name)), { code: "ENOTEMPTY" });
+    assert.ok(fs.existsSync(path.join(entry, "commondir")));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });

@@ -2388,17 +2388,20 @@ async function removeOverflowRegistration(cwd, directory, { timeoutMs, trackChil
   try {
     gitdir = await fs.promises.readFile(path.join(entry, "gitdir"), "utf8");
   } catch (error) {
-    if (error?.code === "ENOENT") {
-      await fs.promises.rm(entry, RM_OPTIONS);
-      return;
+    if (error?.code !== "ENOENT") throw error;
+    // Git writes `locked` before `gitdir`. Removing only that and the then empty folder never deletes an entry another
+    // `git worktree add` reusing the name has filled meanwhile: rmdir refuses it, and the slot is retried.
+    await fs.promises.rm(path.join(entry, "locked"), { force: true });
+    try {
+      await fs.promises.rmdir(entry);
+    } catch (rmdirError) {
+      if (rmdirError?.code !== "ENOENT") throw rmdirError;
     }
-    throw error;
+    return;
   }
   // Git writes the gitdir with a final newline; one without it was cut off and names nothing yet.
   if (gitdir.endsWith("\n")) {
-    const named = path.resolve(path.dirname(entry), gitdir.trimEnd());
-    if (path.basename(named) !== ".git" || path.basename(path.dirname(named)) !== name) return;
-    const folder = (target) => {
+    const real = (target) => {
       try {
         return fs.realpathSync.native(target);
       } catch (error) {
@@ -2406,8 +2409,13 @@ async function removeOverflowRegistration(cwd, directory, { timeoutMs, trackChil
         throw error;
       }
     };
-    const slots = folder(path.dirname(directory));
-    if (slots === null || folder(path.dirname(path.dirname(named))) !== slots) return;
+    const own = real(entry);
+    const slots = real(path.dirname(directory));
+    if (own === null || slots === null) return;
+    // A relative gitdir (worktree.useRelativePaths) is relative to the entry itself.
+    const named = path.resolve(own, gitdir.trimEnd());
+    if (path.basename(named) !== ".git" || path.basename(path.dirname(named)) !== name) return;
+    if (real(path.dirname(path.dirname(named))) !== slots) return;
   }
   await fs.promises.rm(entry, RM_OPTIONS);
 }
