@@ -1,3 +1,5 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- FileSystem.symlink cannot create a junction.
+import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -199,7 +201,8 @@ it.layer(NodeServices.layer)("ClaudeHome", (it) => {
         const target = path.join(root, ".claude");
         const link = path.join(root, ".claude-second-account");
         yield* fileSystem.makeDirectory(target);
-        yield* fileSystem.symlink(target, link);
+        // A junction links a directory on Windows without the symlink privilege; elsewhere the type is ignored.
+        yield* Effect.promise(() => NodeFSP.symlink(target, link, "junction"));
 
         const direct = yield* makeClaudeContinuationGroupKey({ homePath: target });
         expect(yield* makeClaudeContinuationGroupKey({ homePath: link })).toBe(direct);
