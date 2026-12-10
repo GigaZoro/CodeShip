@@ -55,16 +55,28 @@ function unquote(command: string): string {
   return words;
 }
 
+/** The words of the script a command runs, through a `bash -c` style wrapper's own quoting. */
+function scriptWords(command: string): string {
+  const wrapped = SHELL_SCRIPT.exec(command);
+  // Inside the wrapper's double quotes a backslash escapes only these, as in unquote.
+  const script =
+    wrapped === null
+      ? command
+      : wrapped[1] === '"'
+        ? wrapped[2]!.replace(/\\(["\\$`])/g, "$1")
+        : wrapped[2]!;
+  return unquote(script)
+    .replace(/\d*>&\d+|&>>?/g, " ")
+    .replace(/[\s;]+$/, "");
+}
+
 /**
  * Whether a shell command's success proves the landing script's push to main ran and succeeded:
  * the script runs in the command's last `;` list, joined to its other steps only by `&&`, so the
  * list's exit status, which is the command's, fails whenever the landing does.
  */
 export const invokesLandCommand = (command: string): boolean => {
-  const script = SHELL_SCRIPT.exec(command)?.[2] ?? command;
-  const words = unquote(script)
-    .replace(/\d*>&\d+|&>>?/g, " ")
-    .replace(/[\s;]+$/, "");
+  const words = scriptWords(command);
   const lists = words.split(/[;\n]/);
   const last = lists.pop() ?? "";
   // An earlier list that exits ends the command before the landing runs.
@@ -73,3 +85,9 @@ export const invokesLandCommand = (command: string): boolean => {
   if (steps.some((step) => /[|&()]/.test(step))) return false;
   return steps.some((step) => LAND_STEP.test(step.trim()));
 };
+
+const CHANGES_DIRECTORY = /(?:^|[\s;&|(])(?:cd|pushd|chdir|set-location|sl)(?:\s|$)/i;
+
+/** Whether a command lands from the directory it started in: it changes directory nowhere first. */
+export const landsInPlace = (command: string): boolean =>
+  invokesLandCommand(command) && !CHANGES_DIRECTORY.test(scriptWords(command));
