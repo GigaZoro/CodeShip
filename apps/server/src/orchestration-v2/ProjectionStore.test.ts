@@ -326,7 +326,9 @@ const applyFailedRunChain = Effect.fn("applyFailedRunChain")(function* (
     readonly messageId?: string;
     /** An in-place restart's message, which then names the run's userMessageId. */
     readonly restartMessageId?: string;
+    /** Marks the run's own prompt; an in-place restart's message never carries it. */
     readonly scheduledTaskId?: ScheduledTaskId;
+    readonly freshContext?: true;
     readonly failure: OrchestrationV2ProviderFailure;
   }>,
 ) {
@@ -354,7 +356,7 @@ const applyFailedRunChain = Effect.fn("applyFailedRunChain")(function* (
           nodeId,
           createdBy: "user",
           creationSource: "server",
-          ...(entry.scheduledTaskId === undefined
+          ...(entry.scheduledTaskId === undefined || messageIndex > 0
             ? {}
             : { scheduledTaskId: entry.scheduledTaskId }),
           role: "user",
@@ -363,6 +365,41 @@ const applyFailedRunChain = Effect.fn("applyFailedRunChain")(function* (
           streaming: false,
           createdAt: now,
           updatedAt: now,
+        },
+      });
+      yield* store.apply({
+        id: EventId.make(`event:${threadId}:${entry.key}:prompt:${messageIndex}`),
+        type: "turn-item.updated",
+        threadId,
+        runId,
+        nodeId,
+        driver,
+        occurredAt: now,
+        payload: {
+          id: TurnItemId.make(`item:${threadId}:${entry.key}:prompt:${messageIndex}`),
+          threadId,
+          runId,
+          nodeId,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: messageIndex,
+          status: "completed",
+          title: null,
+          startedAt: now,
+          completedAt: now,
+          updatedAt: now,
+          createdBy: "user",
+          creationSource: "server",
+          type: "user_message",
+          messageId,
+          ...(entry.scheduledTaskId === undefined || messageIndex > 0
+            ? {}
+            : { scheduledTaskId: entry.scheduledTaskId }),
+          inputIntent: "turn_start",
+          text: "Run check",
+          attachments: [],
         },
       });
     }
@@ -383,6 +420,7 @@ const applyFailedRunChain = Effect.fn("applyFailedRunChain")(function* (
         rootNodeId: nodeId,
         userMessageId: messageIds.at(-1)!,
         ...(continuationOf === undefined ? {} : { automaticContinuationOfRunId: continuationOf }),
+        ...(entry.freshContext === undefined ? {} : { freshContext: entry.freshContext }),
         status: "failed",
         completedAt: DateTime.add(now, { seconds: 1 + index }),
       },
@@ -404,7 +442,7 @@ const applyFailedRunChain = Effect.fn("applyFailedRunChain")(function* (
         providerTurnId: null,
         nativeItemRef: null,
         parentItemId: null,
-        ordinal: 1,
+        ordinal: 10,
         status: "failed",
         title: "Provider session failed to open",
         startedAt: now,
@@ -11101,6 +11139,36 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       assert.equal(candidate?.authRefreshFailovers, 1);
       yield* sql`DELETE FROM orchestration_v2_projection_turn_items WHERE thread_id = ${threadId}`;
     }),
+  );
+
+  it.effect(
+    "resends a restarted fresh-session schedule run with the task its own prompt named",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const sql = yield* SqlClient.SqlClient;
+        const threadId = yield* addRolledBackRecoveryCandidate("auth-refresh-restarted-schedule");
+        const now = yield* DateTime.now;
+        const taskId = ScheduledTaskId.make("schedule:restarted-fresh");
+        yield* applyFailedRunChain(threadId, [
+          {
+            key: "scheduled",
+            providerInstanceId: ProviderInstanceId.make("codex_restarted_schedule"),
+            scheduledTaskId: taskId,
+            restartMessageId: `usage-limit-restart:${threadId}:scheduled`,
+            freshContext: true,
+            failure: authRefreshFailure,
+          },
+        ]);
+
+        const candidate = (yield* store.getSignedOutCandidates({
+          now: DateTime.add(now, { seconds: 10 }),
+          maxAgeMs: 60_000,
+        })).find((row) => row.id === threadId);
+
+        assert.equal(candidate?.message.scheduledTaskId, taskId);
+        yield* sql`DELETE FROM orchestration_v2_projection_turn_items WHERE thread_id = ${threadId}`;
+      }),
   );
 
   it.effect("counts refresh-failure failovers that lie beyond the resume depth limit", () =>

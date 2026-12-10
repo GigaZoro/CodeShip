@@ -6441,10 +6441,20 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           readonly error_code: string | null;
           readonly work_done: number;
           readonly fresh_context: number | null;
+          readonly prompt_scheduled_task_id: string | null;
         }>`
           SELECT t.payload_json, r.run_id, r.provider_instance_id, r.completed_at,
             message.message_id, message.payload_json AS message_payload_json,
             json_extract(r.payload_json, '$.freshContext') AS fresh_context,
+            -- An in-place restart replaces userMessageId; the run's first prompt keeps its schedule.
+            (
+              SELECT json_extract(prompt.payload_json, '$.scheduledTaskId')
+              FROM orchestration_v2_projection_turn_items prompt
+              WHERE prompt.thread_id = t.thread_id AND prompt.run_id = r.run_id
+                AND prompt.type = 'user_message' AND json_valid(prompt.payload_json)
+              ORDER BY prompt.ordinal ASC
+              LIMIT 1
+            ) AS prompt_scheduled_task_id,
             (
               SELECT json_extract(error.payload_json, '$.failure.code')
               FROM orchestration_v2_projection_turn_items error
@@ -6507,9 +6517,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         const candidates: Array<ProjectionSignedOutCandidate> = [];
         for (const row of rows) {
           const thread = yield* decodeThreadPayload(row.payload_json);
-          const { text, context, attachments, scheduledTaskId } = yield* decodeMessagePayload(
-            row.message_payload_json,
-          );
+          const message = yield* decodeMessagePayload(row.message_payload_json);
+          const { text, context, attachments } = message;
+          const scheduledTaskId =
+            message.scheduledTaskId ??
+            (row.prompt_scheduled_task_id === null
+              ? undefined
+              : ScheduledTaskId.make(row.prompt_scheduled_task_id));
           // Only a run with no work fails over, so only its chain's scheduled task matters.
           const origin =
             row.work_done === 1

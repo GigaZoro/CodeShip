@@ -1979,7 +1979,7 @@ describe("signedInResumeCommand", () => {
     });
   });
 
-  it("continues a fresh-session run that did work in its own session", () => {
+  it("resumes a fresh-session run that did work without clearing the context", () => {
     assert.notProperty(
       resume({ thread: { ...signedOutThread, freshContext: true, workDone: true } }),
       "freshContext",
