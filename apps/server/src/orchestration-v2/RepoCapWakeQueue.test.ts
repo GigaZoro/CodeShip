@@ -626,12 +626,49 @@ it.effect("a change ready to land takes the only seat ahead of an older send", (
   }).pipe(Effect.provide(Layer.merge(layerTest, oneSeatAdmission()))),
 );
 
-it.effect("a delegated child's ready change moves the chat it lands through ahead", () =>
+it.effect(
+  "a delegated child's ready change moves the chat it lands through ahead of the child",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const older = yield* createIdleThread("child-ready-older-send");
+      const parent = yield* createIdleThread("child-ready-parent");
+      const child = yield* createIdleThread("child-ready-child");
+      yield* sql`
+      UPDATE orchestration_v2_projection_threads
+      SET payload_json = json_set(payload_json,
+        '$.lineage.parentThreadId', ${parent},
+        '$.lineage.relationshipToParent', 'subagent',
+        '$.lineage.rootThreadId', ${parent})
+      WHERE thread_id = ${child}
+    `;
+      yield* linkReadyPullRequest(child, 12);
+      yield* agentSend(older, "child-ready-older-send", true);
+      yield* TestClock.adjust("1 second");
+      const [childSend] = yield* agentSend(child, "child-ready-child", true);
+      yield* TestClock.adjust("1 second");
+      const [landing] = yield* agentSend(parent, "child-ready-parent", true);
+      const queue = yield* RepoCapWakeQueue.make;
+      yield* queue.queueChanged;
+
+      assert.equal(
+        (yield* runsOf(parent)).find((run) => run.id === landing?.id)?.status,
+        "starting",
+      );
+      assert.equal(
+        (yield* runsOf(child)).find((run) => run.id === childSend?.id)?.status,
+        "queued",
+      );
+      assert.equal((yield* runsOf(older))[0]?.status, "queued");
+    }).pipe(Effect.provide(Layer.merge(layerTest, oneSeatAdmission()))),
+);
+
+it.effect("a ready chat whose parent cannot be read still lets the line move", () =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
-    const older = yield* createIdleThread("child-ready-older-send");
-    const parent = yield* createIdleThread("child-ready-parent");
-    const child = yield* createIdleThread("child-ready-child");
+    const older = yield* createIdleThread("unreadable-parent-older-send");
+    const parent = yield* createIdleThread("unreadable-parent");
+    const child = yield* createIdleThread("unreadable-parent-child");
     yield* sql`
       UPDATE orchestration_v2_projection_threads
       SET payload_json = json_set(payload_json,
@@ -640,15 +677,17 @@ it.effect("a delegated child's ready change moves the chat it lands through ahea
         '$.lineage.rootThreadId', ${parent})
       WHERE thread_id = ${child}
     `;
-    yield* linkReadyPullRequest(child, 12);
-    yield* agentSend(older, "child-ready-older-send", true);
-    yield* TestClock.adjust("1 second");
-    const [landing] = yield* agentSend(parent, "child-ready-parent", true);
+    yield* linkReadyPullRequest(child, 13);
+    yield* sql`
+      UPDATE orchestration_v2_projection_threads
+      SET payload_json = json_set(payload_json, '$.title', 42)
+      WHERE thread_id = ${parent}
+    `;
+    yield* agentSend(older, "unreadable-parent-older-send", true);
     const queue = yield* RepoCapWakeQueue.make;
     yield* queue.queueChanged;
 
-    assert.equal((yield* runsOf(parent)).find((run) => run.id === landing?.id)?.status, "starting");
-    assert.equal((yield* runsOf(older))[0]?.status, "queued");
+    assert.equal((yield* runsOf(older))[0]?.status, "starting");
   }).pipe(Effect.provide(Layer.merge(layerTest, oneSeatAdmission()))),
 );
 
