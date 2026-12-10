@@ -1884,6 +1884,7 @@ it.effect("landing readiness counts only ready, unlanded changes, longest ready 
         readonly isDraft?: boolean;
         readonly checksState?: "failing" | "passing";
         readonly mergedAt?: string;
+        readonly mergeability?: "conflicting";
       },
       readySinceMinutesAgo?: number,
     ) =>
@@ -1924,12 +1925,13 @@ it.effect("landing readiness counts only ready, unlanded changes, longest ready 
       minutesAgo: number,
       status: "running" | "completed",
       updatedMinutesAgo = minutesAgo,
+      verdict?: "approved" | "changes_required" | "blocked",
     ) => {
-      const nodeId = NodeId.make(`node:${thread.id}:review`);
+      const nodeId = NodeId.make(`node:${thread.id}:review:${minutesAgo}`);
       const at = ago(minutesAgo);
       const updatedAt = ago(updatedMinutesAgo);
       return store.apply({
-        id: EventId.make(`event:${thread.id}:review`),
+        id: EventId.make(`event:${thread.id}:review:${minutesAgo}`),
         type: "subagent.updated",
         threadId: thread.id,
         nodeId,
@@ -1957,6 +1959,18 @@ it.effect("landing readiness counts only ready, unlanded changes, longest ready 
           completedAt: status === "completed" ? at : null,
           updatedAt,
           workflowRole: "review",
+          ...(verdict === undefined
+            ? {}
+            : {
+                review: {
+                  part: 1,
+                  round: 1,
+                  outcome: {
+                    verdict,
+                    reviewer: { driver, providerInstanceId, model: null },
+                  },
+                },
+              }),
         },
       });
     };
@@ -2029,6 +2043,19 @@ it.effect("landing readiness counts only ready, unlanded changes, longest ready 
       0,
       "printf 'node .github/scripts/landing-turn.cjs land'",
     );
+    // A review that asked for changes, or a later one that did, leaves nothing ready.
+    yield* addReview(yield* create("not-ready:rejected"), 30, "completed", 30, "changes_required");
+    const overruled = yield* create("not-ready:approval-then-rejection");
+    yield* addReview(overruled, 60, "completed", 60, "approved");
+    yield* addReview(overruled, 20, "completed", 20, "blocked");
+    // Ready from the approval that answered the rejection, not from the first review.
+    const reworked = yield* create("ready:rejection-then-approval");
+    yield* addReview(reworked, 60, "completed", 60, "changes_required");
+    yield* addReview(reworked, 15, "completed", 15, "approved");
+    yield* linkPullRequest(yield* create("not-ready:conflicting-pr"), 6 * 60, {
+      state: "open",
+      mergeability: "conflicting",
+    });
     // A reviewer's own chat lands nothing.
     yield* reviewed("not-ready:review-chat", 30, ["review"]);
 
@@ -2038,6 +2065,7 @@ it.effect("landing readiness counts only ready, unlanded changes, longest ready 
       ThreadId.make("ready:review-30m"),
       ThreadId.make("ready:mention-only"),
       ThreadId.make("ready:land-failed"),
+      ThreadId.make("ready:rejection-then-approval"),
       ThreadId.make("ready:pr-ready-1m"),
     ]);
   }).pipe(Effect.provide(layerTest)),
