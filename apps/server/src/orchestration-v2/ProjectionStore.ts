@@ -1123,6 +1123,13 @@ export interface ProjectionStoreV2Shape {
     ProjectionStoreSetupError
   >;
   /**
+   * Whether this live implementation chat has a change under way that a reviewer may send it back
+   * to: an open pull request not merged yet, whatever its checks, or a review since its last landing.
+   */
+  readonly hasChangeInFlight: (
+    threadId: ThreadId,
+  ) => Effect.Effect<boolean, ProjectionStoreSetupError>;
+  /**
    * Whether any of these threads exists to move finished changes on: a reviewer, or one whose
    * latest started prompt from a person or a schedule came from a schedule exempt as `drain`.
    */
@@ -1844,6 +1851,8 @@ interface LandingCandidateRow {
   readonly thread_id: string;
   readonly kind: "pull_request" | "review";
   readonly since: number;
+  /** For a pull request, whether it is up for merge and nothing newer says otherwise. */
+  readonly ready: number | null;
   readonly verdict: string | null;
   readonly part: number | null;
   readonly round: number | null;
@@ -1858,17 +1867,23 @@ interface LandingRow {
   readonly at: number | null;
   /** Where a command run started; null for a shell item or a merge, which record none. */
   readonly cwd: string | null;
-  /** Where an ancestor's landing must have run to land this chat's change. */
+  /** The reviewed chat's checkout, or its project's root when it has none of its own. */
   readonly reviewed_checkout: string | null;
 }
 
-const landedInReviewedCheckout = (landing: LandingRow): boolean =>
-  landing.command !== null &&
-  landing.cwd !== null &&
-  landing.reviewed_checkout !== null &&
-  landsInPlace(landing.command) &&
-  normalizeProjectPathForComparison(landing.cwd) ===
-    normalizeProjectPathForComparison(landing.reviewed_checkout);
+// The landing script lands the HEAD of the checkout it runs in, so a run counts only when it
+// started in the reviewed chat's checkout and moved nowhere else first. A shell item records no
+// directory but starts in its own chat's checkout; a merge landed whatever it merged.
+const landsReviewedChange = (landing: LandingRow): boolean => {
+  if (landing.command === null) return landing.depth === 0;
+  if (!landsInPlace(landing.command)) return false;
+  if (landing.cwd === null) return landing.depth === 0 && invokesLandCommand(landing.command);
+  return (
+    landing.reviewed_checkout !== null &&
+    normalizeProjectPathForComparison(landing.cwd) ===
+      normalizeProjectPathForComparison(landing.reviewed_checkout)
+  );
+};
 
 type PayloadRow = {
   readonly payload_json: string;
@@ -11622,16 +11637,18 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
     );
 
-    // A change is ready once it is approved or up for merge, and stops being ready once it lands:
-    // its pull request merged, or a landing turn in its landing unit pushed it. Longest ready first.
-    // A pull request is up for merge by isPullRequestReadyToLand's rules, applied here in SQL.
-    const getThreadsAwaitingLanding = Effect.gen(function* () {
+    // A change is in flight from its first review or open pull request until it lands, and ready
+    // once it is approved or up for merge: its pull request merged, or a landing turn in its
+    // landing unit pushed it. Longest ready first. A pull request is up for merge by
+    // isPullRequestReadyToLand's rules, applied here in SQL. Given a thread, only that one's.
+    const landingStates = Effect.fnUntraced(function* (only: ThreadId | null) {
       const candidates = yield* sql<LandingCandidateRow>`
         WITH live AS MATERIALIZED (
           SELECT thread_id, payload_json FROM orchestration_v2_projection_threads
           WHERE deleted_at IS NULL AND archived_at IS NULL
             AND json_extract(payload_json, '$.settledOverride') IS NOT 'settled'
             AND json_extract(payload_json, '$.settledAt') IS NULL
+            AND (${only} IS NULL OR thread_id = ${only})
         ),
         pull_request_snapshots AS MATERIALIZED (
           SELECT thread.thread_id,
@@ -11640,6 +11657,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             json_extract(link.value, '$.number') AS number,
             json_extract(link.value, '$.source') AS source,
             json_extract(link.value, '$.snapshot.state') AS state,
+            json_extract(link.value, '$.snapshot.isDraft') AS draft,
             julianday(json_extract(link.value, '$.snapshot.syncedAt')) AS synced,
             julianday(COALESCE(json_extract(link.value, '$.readySince'), json_extract(link.value, '$.linkedAt'))) AS since,
             (
@@ -11654,17 +11672,24 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             ) AS up_for_merge
           FROM orchestration_v2_projection_threads AS thread, json_each(thread.payload_json, '$.pullRequests') AS link
         ),
-        -- A pull request is one change however many chats link it, deleted ones included: a merge
-        -- recorded on any of them landed it, and a later sync that found it not up for merge decides.
-        ready_pull_requests AS (
+        -- A pull request is one change however many chats link it: a merge recorded on any of them,
+        -- deleted or not, landed it, and a later sync on a live one that found it not up for merge
+        -- decides. A deleted chat's link is no longer synced, so its last failure proves nothing.
+        open_pull_requests AS (
           SELECT own.thread_id, 'pull_request' AS kind, MIN(own.since) AS since,
+            MAX(own.up_for_merge = 1 AND NOT EXISTS (
+              SELECT 1 FROM pull_request_snapshots AS other
+              WHERE other.host = own.host AND other.repository = own.repository AND other.number = own.number
+                AND other.synced > own.synced AND other.up_for_merge IS NOT 1
+                AND other.thread_id IN (SELECT thread_id FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL)
+            )) AS ready,
             NULL AS verdict, NULL AS part, NULL AS round
           FROM live JOIN pull_request_snapshots AS own ON own.thread_id = live.thread_id
-          WHERE own.source IS NOT 'stack-dismissed' AND own.up_for_merge = 1
+          WHERE own.source IS NOT 'stack-dismissed' AND own.state = 'open' AND own.draft = 0
             AND NOT EXISTS (
               SELECT 1 FROM pull_request_snapshots AS other
               WHERE other.host = own.host AND other.repository = own.repository AND other.number = own.number
-                AND (other.state = 'merged' OR (other.synced > own.synced AND other.up_for_merge IS NOT 1))
+                AND other.state = 'merged'
             )
           GROUP BY own.thread_id
         ),
@@ -11673,6 +11698,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         reviews AS (
           SELECT live.thread_id, 'review' AS kind,
             julianday(CASE WHEN review.status = 'completed' THEN review.completed_at ELSE review.updated_at END) AS since,
+            NULL AS ready,
             json_extract(review.payload_json, '$.review.outcome.verdict') AS verdict,
             json_extract(review.payload_json, '$.review.part') AS part,
             json_extract(review.payload_json, '$.review.round') AS round
@@ -11693,15 +11719,14 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 AND julianday(COALESCE(json_extract(link.value, '$.snapshot.mergedAt'), json_extract(link.value, '$.snapshot.syncedAt'))) >= julianday(review.completed_at)
             )
         )
-        SELECT * FROM ready_pull_requests UNION ALL SELECT * FROM reviews
+        SELECT * FROM open_pull_requests UNION ALL SELECT * FROM reviews
       `;
       const reviews = candidates
         .filter((row) => row.kind === "review")
         .toSorted((a, b) => a.since - b.since);
       const reviewedThreadIds = [...new Set(reviews.map((row) => row.thread_id))];
       // A chat with its own checkout lands through the chats above it in its project, as
-      // RepoCapWakeQueue.landingChainOf climbs. The landing script lands the HEAD it runs at, so theirs
-      // count only as a command run started exactly in this chat's checkout.
+      // RepoCapWakeQueue.landingChainOf climbs; landsReviewedChange decides which runs landed it.
       const landings =
         reviews.length === 0
           ? []
@@ -11726,7 +11751,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   AND exit_code = 0 AND command LIKE '%landing-turn%'
                   AND julianday(ended_at) > ${reviews[0]!.since}
                 UNION ALL
-                -- A shell item starts in its chat's own checkout.
                 SELECT thread_id, 'shell', json_extract(payload_json, '$.input'), julianday(updated_at), NULL
                 FROM orchestration_v2_projection_turn_items
                 WHERE thread_id IN (SELECT member_id FROM unit WHERE depth = 0)
@@ -11743,31 +11767,33 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   AND json_extract(link.value, '$.snapshot.state') = 'merged'
               ),
               placed AS (
-                SELECT unit.thread_id, unit.depth, landing.kind, landing.command, landing.at, landing.cwd,
-                  json_extract(reviewed.payload_json, '$.worktreePath') AS reviewed_checkout
+                SELECT unit.thread_id, unit.depth, landing.command, landing.at, landing.cwd,
+                  COALESCE(json_extract(reviewed.payload_json, '$.worktreePath'), project.workspace_root) AS reviewed_checkout
                 FROM unit
                 JOIN landing ON landing.thread_id = unit.member_id
                 JOIN orchestration_v2_projection_threads AS reviewed ON reviewed.thread_id = unit.thread_id
+                LEFT JOIN projection_projects AS project
+                  ON project.project_id = json_extract(reviewed.payload_json, '$.projectId')
               )
               SELECT thread_id, depth, command, at, cwd, reviewed_checkout FROM placed
-              WHERE depth = 0 OR kind = 'command'
             `;
       const landedAt = new Map<string, number>();
       for (const landing of landings) {
-        if (landing.at === null) continue;
-        if (landing.depth === 0) {
-          if (landing.command !== null && !invokesLandCommand(landing.command)) continue;
-        } else if (!landedInReviewedCheckout(landing)) continue;
+        if (landing.at === null || !landsReviewedChange(landing)) continue;
         landedAt.set(
           landing.thread_id,
           Math.max(landedAt.get(landing.thread_id) ?? -Infinity, landing.at),
         );
       }
       const readySince = new Map<string, number>();
+      const inFlight = new Set<string>();
       const ready = (threadId: string, since: number) =>
         readySince.set(threadId, Math.min(readySince.get(threadId) ?? Infinity, since));
-      for (const row of candidates)
-        if (row.kind === "pull_request") ready(row.thread_id, row.since);
+      for (const row of candidates) {
+        if (row.kind !== "pull_request") continue;
+        inFlight.add(row.thread_id);
+        if (row.ready === 1) ready(row.thread_id, row.since);
+      }
       // The reviewers of one round judge the same change: the round approves only when every one of
       // them recorded an approval, whichever finished last, and a later round or part overrules it.
       // Ready from the first round since the last landing that approved and was not overruled. A
@@ -11780,6 +11806,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         if (row.since <= (landedAt.get(row.thread_id) ?? -Infinity)) continue;
         const rounds = roundsByThread.get(row.thread_id) ?? new Map();
         roundsByThread.set(row.thread_id, rounds);
+        inFlight.add(row.thread_id);
         const recorded = row.part !== null && row.round !== null;
         const key = recorded ? `${row.part}:${row.round}` : `unrecorded:${rounds.size}`;
         const round = rounds.get(key) ?? {
@@ -11800,21 +11827,32 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         for (const round of ordered) since = round.approved ? (since ?? round.at) : null;
         if (since !== null) ready(threadId, since);
       }
-      if (readySince.size === 0) return [];
+      if (inFlight.size === 0) return { ready: [], inFlight: new Set<ThreadId>() };
       const rows = yield* sql<{ readonly thread_id: string; readonly payload_json: string }>`
         SELECT thread_id, payload_json FROM orchestration_v2_projection_threads
-        WHERE thread_id IN (SELECT value FROM json_each(${encodeIdList([...readySince.keys()])}))
+        WHERE thread_id IN (SELECT value FROM json_each(${encodeIdList([...inFlight])}))
       `;
-      const sinceOf = (row: { readonly thread_id: string }) => readySince.get(row.thread_id) ?? 0;
-      const ordered = rows.toSorted(
-        (a, b) => sinceOf(a) - sinceOf(b) || a.thread_id.localeCompare(b.thread_id),
-      );
-      const threads = yield* Effect.forEach(ordered, (row) =>
-        decodeThreadPayload(row.payload_json),
-      );
+      const threads = yield* Effect.forEach(rows, (row) => decodeThreadPayload(row.payload_json));
       // A review, plan or research chat lands nothing, whatever it reviewed or linked.
-      return threads.flatMap((thread) => (isNonImplementationThread(thread) ? [] : [thread.id]));
-    }).pipe(Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })));
+      const implementations = threads.filter((thread) => !isNonImplementationThread(thread));
+      const sinceOf = (thread: { readonly id: ThreadId }) => readySince.get(thread.id) ?? 0;
+      return {
+        ready: implementations
+          .filter((thread) => readySince.has(thread.id))
+          .toSorted((a, b) => sinceOf(a) - sinceOf(b) || a.id.localeCompare(b.id))
+          .map((thread) => thread.id),
+        inFlight: new Set(implementations.map((thread) => thread.id)),
+      };
+    });
+    const getThreadsAwaitingLanding = landingStates(null).pipe(
+      Effect.map((states) => states.ready),
+      Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
+    );
+    const hasChangeInFlight: ProjectionStoreV2Shape["hasChangeInFlight"] = (threadId) =>
+      landingStates(threadId).pipe(
+        Effect.map((states) => states.inFlight.has(threadId)),
+        Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
+      );
     const hasDrainSender: ProjectionStoreV2Shape["hasDrainSender"] = (threadIds) =>
       threadIds.length === 0
         ? Effect.succeed(false)
@@ -13219,6 +13257,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getRepoCapacityWorktrees: readOnReader(getRepoCapacityWorktrees),
       getOpenRemoteDelegatedTasks: getOpenRemoteDelegatedTasks.pipe(NodeSqliteClient.readOnly),
       getThreadsAwaitingLanding: getThreadsAwaitingLanding.pipe(NodeSqliteClient.readOnly),
+      hasChangeInFlight: (threadId) => hasChangeInFlight(threadId).pipe(NodeSqliteClient.readOnly),
       hasDrainSender: (threadIds) => hasDrainSender(threadIds).pipe(NodeSqliteClient.readOnly),
       getOpenCommandTasks: readOpenCommandTasks(undefined).pipe(NodeSqliteClient.readOnly),
       getThreadOpenCommandTasks: (threadId) =>
