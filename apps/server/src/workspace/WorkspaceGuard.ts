@@ -80,7 +80,7 @@ const makeWorkspaceGuard = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const recovery = yield* makeWorktreeRecovery;
-  const { ownershipStore, workspaceRow, isReserved } = yield* makeOwnershipReads;
+  const { ownershipStore, workspaceRow, isReserved, releaseYields } = yield* makeOwnershipReads;
   const canonicalKey = (worktreePath: string) =>
     canonicalize(fileSystem, path, path.resolve(worktreePath)).pipe(
       Effect.map(foldedWorkspacePath),
@@ -142,11 +142,7 @@ const makeWorkspaceGuard = Effect.gen(function* () {
     );
     if (yield* isReserved(worktreePath)) {
       if (options.overrideUnheldRelease) {
-        const row = yield* workspaceRow(worktreePath);
-        // A quarantined or in-flight release holds the checkout even when no recovery stage claims it.
-        if (row === null || row.state === "quarantined" || row.state === "releasing") {
-          return yield* fail("release_held");
-        }
+        if (!(yield* releaseYields(worktreePath))) return yield* fail("release_held");
       } else if (options.entryPoint === "turn-start" || options.entryPoint === "send") {
         return { _tag: "reserved" } as const;
       } else {

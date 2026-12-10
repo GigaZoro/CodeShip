@@ -1686,7 +1686,7 @@ const make = Effect.gen(function* () {
     const requestedAtMs = arrivedAtMs ?? DateTime.toEpochMillis(yield* DateTime.now);
     if (sent.type === "thread.fork") {
       // A retried fork replays its recorded result even after the source checkout went away.
-      const source = (yield* hasReceipt(sent.commandId))
+      const source = Option.isSome(yield* readReceipt(sent.commandId))
         ? null
         : yield* orchestrator.getThreadShell(sent.sourceThreadId);
       if (source !== null) {

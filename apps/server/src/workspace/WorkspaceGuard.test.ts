@@ -135,11 +135,15 @@ const brokenCheckout = (worktreePath: string) => {
 /** Sends `thread.fork` through ThreadManagementService and lists what reached the orchestrator. */
 const dispatchFork = Effect.fn("test.dispatchFork")(function* (
   source: ReturnType<typeof threadAt>,
-  options: { readonly recorded?: boolean } = {},
+  options: { readonly recorded?: boolean; readonly receiptReadFails?: boolean } = {},
 ) {
   const guard = yield* WorkspaceGuard.WorkspaceGuard;
   const dispatched: Array<string> = [];
   const commandId = CommandId.make(`command:fork-${source.id}`);
+  const targetThreadId = ThreadId.make(`${source.id}-fork`);
+  const layerReceipts = CommandReceiptStore.layer.pipe(
+    Layer.provide(SqlitePersistence.layerMemory),
+  );
   const layerDispatch = ThreadManagementService.layerWithLegacyImporter.pipe(
     Layer.provide(
       Layer.mock(LegacyV1ThreadImporter.LegacyV1ThreadImporter)({
@@ -163,7 +167,12 @@ const dispatchFork = Effect.fn("test.dispatchFork")(function* (
     ),
     Layer.provide(ServerSettings.layerTest()),
     Layer.provideMerge(
-      CommandReceiptStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
+      options.receiptReadFails
+        ? Layer.mock(CommandReceiptStore.CommandReceiptStoreV2)({
+            getByCommandId: (id) =>
+              Effect.fail(new CommandReceiptStore.CommandReceiptStoreReadError({ commandId: id })),
+          })
+        : layerReceipts,
     ),
   );
   const exit = yield* Effect.gen(function* () {
@@ -171,7 +180,7 @@ const dispatchFork = Effect.fn("test.dispatchFork")(function* (
       const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
       yield* receipts.insertIfAbsent({
         commandId,
-        threadId: source.id,
+        threadId: targetThreadId,
         commandType: "thread.fork",
         acceptedAt: yield* DateTime.now,
         resultSequence: 1,
@@ -185,8 +194,8 @@ const dispatchFork = Effect.fn("test.dispatchFork")(function* (
         type: "thread.fork",
         commandId,
         sourceThreadId: source.id,
-        targetThreadId: ThreadId.make(`${source.id}-fork`),
-        sourceRunId: null,
+        targetThreadId,
+        sourcePoint: { type: "latest_stable" },
         title: "Side chat",
         sideChat: true,
         createdBy: "user",
@@ -385,6 +394,55 @@ describe.skipIf(isWindowsHost)("WorkspaceGuard", () => {
         }).pipe(Effect.provide(layerGuardWithStore)),
     );
 
+    it.effect("turn start keeps a checkout held by a quarantined case-variant alias", () =>
+      Effect.gen(function* () {
+        const { worktreePath, thread } = yield* missingWorktree("feat/alias-held");
+        const store = yield* WorktreeOwnershipStore;
+        yield* store.upsertWorkspace({ worktreePath });
+        yield* store.setReleaseStage({ worktreePath, state: "active", releaseStage: "queued" });
+        const exact = (yield* store.getWorkspace(worktreePath))!;
+        const alias = {
+          ...exact,
+          canonicalPath: exact.canonicalPath.toUpperCase(),
+          state: "quarantined" as const,
+        };
+        const guard = yield* WorkspaceGuard.WorkspaceGuard.pipe(
+          Effect.provide(
+            Layer.fresh(WorkspaceGuard.layer).pipe(
+              Layer.provide(guardDependencies),
+              Layer.provide(
+                Layer.succeed(WorktreeOwnershipStore, {
+                  ...store,
+                  findCaseVariantWorkspace: () => Effect.succeed(alias),
+                }),
+              ),
+              Layer.provide(layerRealGit),
+            ),
+          ),
+        );
+
+        const exit = yield* Effect.exit(
+          guard.ensure(thread, { entryPoint: "turn-start", overrideUnheldRelease: true }),
+        );
+
+        assert.strictEqual(reasonOf(exit), "release_held");
+        assert.isFalse(isLive(worktreePath));
+      }).pipe(Effect.provide(layerGuardWithStore)),
+    );
+
+    it.effect("thread.fork dispatch fails retryably when its receipt cannot be read", () =>
+      Effect.gen(function* () {
+        const { worktreePath, thread } = yield* missingWorktree("feat/fork-receipt-error");
+        brokenCheckout(worktreePath);
+        yield* releaseRecord(worktreePath);
+
+        const { exit, dispatched } = yield* dispatchFork(thread, { receiptReadFails: true });
+
+        assert.strictEqual(failureOf(exit)?._tag, "OrchestratorDispatchError");
+        assert.deepEqual(dispatched, []);
+      }).pipe(Effect.provide(layerGuardWithStore)),
+    );
+
     it.effect("thread.fork dispatch admits a reserved source that is still live", () =>
       Effect.gen(function* () {
         const root = makeRepo();
@@ -413,16 +471,18 @@ describe.skipIf(isWindowsHost)("WorkspaceGuard", () => {
       }).pipe(Effect.provide(layerGuardWithStore)),
     );
 
-    it.effect("a retried fork replays its recorded result after the source was released", () =>
-      Effect.gen(function* () {
-        const { worktreePath, thread } = yield* missingWorktree("feat/fork-replay");
-        yield* releaseRecord(worktreePath);
+    it.effect(
+      "a retried fork skips source admission and reaches receipt replay after the source was released",
+      () =>
+        Effect.gen(function* () {
+          const { worktreePath, thread } = yield* missingWorktree("feat/fork-replay");
+          yield* releaseRecord(worktreePath);
 
-        const { exit, dispatched } = yield* dispatchFork(thread, { recorded: true });
+          const { exit, dispatched } = yield* dispatchFork(thread, { recorded: true });
 
-        assert.isTrue(Exit.isSuccess(exit));
-        assert.deepEqual(dispatched, ["thread.fork"]);
-      }).pipe(Effect.provide(layerGuardWithStore)),
+          assert.isTrue(Exit.isSuccess(exit));
+          assert.deepEqual(dispatched, ["thread.fork"]);
+        }).pipe(Effect.provide(layerGuardWithStore)),
     );
 
     it.effect("turn start receives a released checkout to restore from its receipt", () =>

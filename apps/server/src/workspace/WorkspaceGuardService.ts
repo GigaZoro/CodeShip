@@ -9,6 +9,7 @@ import * as Schema from "effect/Schema";
 
 import * as ServerConfig from "../config.ts";
 import {
+  findCaseVariantWorkspaceInDatabase,
   getWorkspaceInDatabase,
   gitObjectIdPattern,
   isWorktreeReservedInDatabase,
@@ -183,6 +184,24 @@ export const makeOwnershipReads = Effect.gen(function* () {
           ? getWorkspaceInDatabase(dbPath, worktreePath)
           : Effect.succeed(null)
       ).pipe(Effect.orElseSucceed(() => null)),
+    // A quarantined or in-flight release, a case-variant alias, or an unreadable record holds the checkout.
+    releaseYields: Effect.fn("WorkspaceGuard.releaseYields")(
+      function* (worktreePath: string) {
+        const row =
+          ownershipStore !== undefined
+            ? yield* ownershipStore.getWorkspace(worktreePath)
+            : dbPath !== undefined
+              ? yield* getWorkspaceInDatabase(dbPath, worktreePath)
+              : null;
+        if (row === null || row.state === "quarantined" || row.state === "releasing") return false;
+        const variant =
+          ownershipStore !== undefined
+            ? yield* ownershipStore.findCaseVariantWorkspace(worktreePath)
+            : yield* findCaseVariantWorkspaceInDatabase(dbPath!, worktreePath);
+        return variant === null;
+      },
+      Effect.orElseSucceed(() => false),
+    ),
     // An unreadable record counts as reserved, so a release in flight is never raced.
     isReserved: (worktreePath: string) =>
       (ownershipStore !== undefined
