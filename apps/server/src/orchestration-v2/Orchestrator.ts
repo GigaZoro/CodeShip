@@ -7244,13 +7244,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               if (!isPullRequestReadyToLand(command.snapshot)) {
                 return { ...synced, snapshot: command.snapshot, stack: command.stack };
               }
-              // Kept across ready syncs, so its wait to land counts from when it became ready.
+              // Kept across ready syncs, so its wait to land counts from when it became ready. A
+              // link synced ready before this was recorded keeps the age it was ranked by.
               return {
                 ...synced,
-                readySince:
-                  readySince !== undefined && isPullRequestReadyToLand(link.snapshot)
-                    ? readySince
-                    : DateTime.formatIso(now),
+                readySince: isPullRequestReadyToLand(link.snapshot)
+                  ? (readySince ?? link.linkedAt)
+                  : DateTime.formatIso(now),
                 snapshot: command.snapshot,
                 stack: command.stack,
               };
