@@ -2368,64 +2368,39 @@ async function stopDirtyGroup(
   return true;
 }
 
-// Git records a checkout's real path (symlinks and Windows short names resolved), and the checkout itself is gone by
-// now, so both sides resolve through the parent folder that still exists.
-// oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone Node tooling has no Effect runtime.
-function settledCheckoutPath(directory, platform = process.platform) {
-  const resolved = path.resolve(directory);
-  let settled;
-  try {
-    settled = path.join(fs.realpathSync.native(path.dirname(resolved)), path.basename(resolved));
-  } catch (error) {
-    if (error?.code !== "ENOENT" && error?.code !== "ENOTDIR") throw error;
-    settled = resolved;
-  }
-  return platform === "win32" ? settled.toLowerCase() : settled;
-}
-
 /**
- * A `git worktree add` killed mid-initialization leaves its admin entry locked, and prune skips locked entries. The
- * caller holds the slot of `directory` and has deleted it, so only the entry naming exactly that checkout is unlocked;
- * every other worktree's lock, a person's included, stays.
+ * The Git admin entry `directory` belongs to, read from its `.git` file before the checkout is deleted. A `git worktree
+ * add` killed mid-initialization leaves that entry locked and prune skips locked entries, so the caller, which holds
+ * the slot of `directory`, unlocks exactly this entry and no other.
  */
-async function unlockOwnRegistration(cwd, directory, { timeoutMs, trackChild, signal } = {}) {
-  const shown = await gitAsync(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"], {
-    allowFailure: true,
-    timeoutMs,
-    trackChild,
-    signal,
-  });
-  if (!shown.ok) return;
-  const admin = path.join(shown.stdout, "worktrees");
-  let names;
+async function ownAdminEntry(directory) {
+  const dotGit = path.join(directory, ".git");
+  let entry;
+  let own;
+  let back;
   try {
-    names = await fs.promises.readdir(admin);
+    const gitdir = /^gitdir: (.+)$/m.exec(await fs.promises.readFile(dotGit, "utf8"))?.[1]?.trim();
+    if (!gitdir) return null;
+    entry = path.resolve(directory, gitdir);
+    if (path.basename(path.dirname(entry)) !== "worktrees") return null;
+    const recorded = (await fs.promises.readFile(path.join(entry, "gitdir"), "utf8")).trim();
+    if (!recorded) return null;
+    // Git may reuse an entry's name for another checkout; the entry must still point back at this `.git` file.
+    own = await fs.promises.realpath(dotGit);
+    back = await fs.promises.realpath(path.resolve(entry, recorded));
   } catch (error) {
-    if (error?.code === "ENOENT") return;
+    if (["ENOENT", "ENOTDIR", "EISDIR"].includes(error?.code)) return null;
     throw error;
   }
-  const own = settledCheckoutPath(directory);
-  for (const name of names) {
-    const entry = path.join(admin, name);
-    let gitdir;
-    try {
-      gitdir = (await fs.promises.readFile(path.join(entry, "gitdir"), "utf8")).trim();
-    } catch (error) {
-      if (error?.code === "ENOENT" || error?.code === "ENOTDIR") continue;
-      throw error;
-    }
-    if (!gitdir) continue;
-    if (settledCheckoutPath(path.dirname(path.resolve(entry, gitdir))) !== own) continue;
-    await fs.promises.rm(path.join(entry, "locked"), { force: true });
-  }
+  return own === back ? entry : null;
 }
 
 async function removeCheckout(cwd, directory, { timeoutMs, trackChild, signal, isStopping } = {}) {
   if (isStopping?.() || signal?.aborted) return;
+  const admin = await ownAdminEntry(directory);
   await fs.promises.rm(directory, RM_OPTIONS);
   if (isStopping?.() || signal?.aborted) return;
-  await unlockOwnRegistration(cwd, directory, { timeoutMs, trackChild, signal });
-  if (isStopping?.() || signal?.aborted) return;
+  if (admin) await fs.promises.rm(path.join(admin, "locked"), { force: true });
   await gitAsync(cwd, ["worktree", "prune"], {
     allowFailure: true,
     timeoutMs,
@@ -2622,6 +2597,8 @@ async function sweepCheckouts(cwd, folder, now, warmLimit = resolveWarmLimit()) 
   for (const block of listed.stdout.split("\n\n")) {
     const worktree = block.match(/^worktree (.+)$/m)?.[1];
     if (!worktree || !OLD_CHECKOUT.test(path.basename(worktree))) continue;
+    // No slot lock covers these, so a lock means a person or another Git command still owns the checkout.
+    if (/^locked\b/m.test(block)) continue;
     try {
       const added = fs.statSync(path.join(worktree, ".git"), { throwIfNoEntry: false });
       if (!added || added.mtimeMs < now() - TURN_MAX_MS) {
