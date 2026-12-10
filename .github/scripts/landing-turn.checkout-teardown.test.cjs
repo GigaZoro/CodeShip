@@ -652,7 +652,7 @@ test(
       const human = path.join(root, "human");
       add(human);
       git(dir, "worktree", "lock", "--reason", "initializing", human);
-      // Recorded relative to the admin entry, as worktree.useRelativePaths has Git do.
+      // Recorded relative to the admin entry where Git honours worktree.useRelativePaths (2.48 and later).
       const relative = slot();
       git(
         dir,
@@ -666,9 +666,6 @@ test(
         first,
       );
       git(dir, "worktree", "lock", "--reason", "initializing", relative);
-      assert.ok(
-        !path.isAbsolute(fs.readFileSync(path.join(entryOf(relative), "gitdir"), "utf8").trim()),
-      );
       /** A slot whose earlier cleanup or prune was cut off once it had deleted all but `kept` of its entry. */
       const halfDeleted = (...kept) => {
         const worktree = slot();
