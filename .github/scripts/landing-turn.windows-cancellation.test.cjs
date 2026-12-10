@@ -7,6 +7,7 @@ const {
   testing: { acquireCheckoutSlot },
 } = require("./landing-turn.cjs");
 const { setup } = require("./landing-turn.repo.testkit.cjs");
+const { LocalCheckFailed } = require("./windows-check.cjs");
 
 test("a failed or rejected pre-turn Windows check stops the local check before releasing its checkout", async () => {
   const { root, origin, git, clone, commit } = setup();
@@ -127,6 +128,81 @@ test("a landing recovers a warm checkout left locked by an interrupted add", asy
 
     const result = await land({ cwd: lander, remote: origin, warmLimit: 1, check: () => true });
     assert.equal(result.status, "landed");
+    assert.equal(git(origin, "rev-parse", "main"), git(lander, "rev-parse", "HEAD"));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a failed local check before or under the turn asks its Windows check to cancel the run", async () => {
+  for (const stage of ["preWait", "underTurn"]) {
+    const { root, origin, git, clone, commit } = setup();
+    try {
+      const lander = clone("lander");
+      const racer = clone("racer");
+      commit(lander, "mine.txt");
+      const firstBase = git(origin, "rev-parse", "main");
+      let raced = false;
+      const reasons = [];
+      const result = await land({
+        cwd: lander,
+        remote: origin,
+        check: async (turn) => {
+          if (turn === null && stage === "underTurn") {
+            if (!raced) {
+              raced = true;
+              commit(racer, "raced.txt");
+              git(racer, "push", "-q", "origin", "HEAD:main");
+            }
+            return true;
+          }
+          return false;
+        },
+        windowsCheck: async ({ base, signal }) => {
+          if (stage === "underTurn" && base === firstBase) return { status: "passed", url: null };
+          await new Promise((resolve) => {
+            if (signal.aborted) resolve();
+            else signal.addEventListener("abort", resolve, { once: true });
+          });
+          reasons.push(signal.reason);
+          // A cancel GitHub refused leaves the landing's own result as it was.
+          return {
+            status: "aborted",
+            url: null,
+            reason: "Windows check aborted.",
+            cancel: "refused",
+          };
+        },
+      });
+      assert.equal(result.status, "check-failed", stage);
+      assert.equal(reasons.length, 1, stage);
+      assert.ok(reasons[0] instanceof LocalCheckFailed, `${stage}: ${reasons[0]}`);
+      assert.equal(git(origin, "for-each-ref", "refs/heads/landing-win-check"), "");
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
+
+test("a Windows check stopped for any reason other than a failed local check is not asked to cancel", async () => {
+  const { root, origin, git, clone, commit } = setup();
+  try {
+    const lander = clone("lander");
+    commit(lander, "mine.txt");
+    let reason = null;
+    const result = await land({
+      cwd: lander,
+      remote: origin,
+      check: () => true,
+      windowsCheck: async ({ signal }) => {
+        signal.addEventListener("abort", () => {
+          reason = signal.reason;
+        });
+        return { status: "passed", url: null };
+      },
+    });
+    assert.equal(result.status, "landed");
+    assert.ok(!(reason instanceof LocalCheckFailed), String(reason));
     assert.equal(git(origin, "rev-parse", "main"), git(lander, "rev-parse", "HEAD"));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });

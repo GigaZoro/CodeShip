@@ -1,0 +1,202 @@
+const assert = require("node:assert/strict");
+const { test } = require("node:test");
+
+const {
+  LocalCheckFailed,
+  dispatchWindowsCheck,
+  waitForWindowsCheck,
+} = require("./windows-check.cjs");
+
+const COMMIT = "a".repeat(40);
+const BRANCH = "landing-win-check/current";
+const RUN_URL = "https://github.com/example/app/actions/runs/7";
+const RUNS_PATH = "/repos/example/app/actions/workflows/windows-check-fork.yml/runs";
+const CANCEL_PATH = "/repos/example/app/actions/runs/7/cancel";
+const MINUTE = 60 * 1000;
+const RUNNING = {
+  id: 7,
+  head_sha: COMMIT,
+  event: "workflow_dispatch",
+  head_branch: BRANCH,
+  html_url: RUN_URL,
+  status: "in_progress",
+  conclusion: null,
+};
+
+/**
+ * A fake GitHub for one dispatched run: `listed(listing)` says whether the n-th listing shows it, `cancel` answers the
+ * cancel request. `abortAt(request)` lets a test abort when the landing sees a given request.
+ */
+function github({
+  listed = () => true,
+  run = RUNNING,
+  cancel = () => Response.json({}, { status: 202 }),
+} = {}) {
+  let elapsed = 0;
+  let listings = 0;
+  const requests = [];
+  const hooks = [];
+  const fetch = async (url, init = {}) => {
+    const { pathname, searchParams } = new URL(url);
+    const method = init.method ?? "GET";
+    requests.push(`${method} ${pathname}`);
+    for (const hook of hooks) hook(`${method} ${pathname}`);
+    if (method === "POST" && pathname.endsWith("/dispatches"))
+      return new Response(null, { status: 204 });
+    if (pathname === RUNS_PATH) {
+      const shown = searchParams.get("per_page") === "30" ? false : listed(listings++);
+      return Response.json({ workflow_runs: shown ? [run] : [] });
+    }
+    if (pathname === `/repos/example/app/actions/runs/${run.id}`) return Response.json(run);
+    if (method === "POST" && pathname === CANCEL_PATH) return cancel();
+    throw new Error(`unexpected request: ${method} ${url}`);
+  };
+  return {
+    options: {
+      repository: "example/app",
+      commit: COMMIT,
+      event: "workflow_dispatch",
+      branch: BRANCH,
+      token: "test-token",
+      fetch,
+      clock: () => elapsed,
+      now: () => elapsed,
+      sleep: async (ms, signal) => {
+        if (!signal?.aborted) elapsed += ms;
+      },
+    },
+    requests,
+    cancels: () => requests.filter((request) => request === `POST ${CANCEL_PATH}`).length,
+    onRequest: (hook) => hooks.push(hook),
+    elapsed: () => elapsed,
+  };
+}
+
+/** Aborts `controller` for `reason` once the fake GitHub has answered `count` requests. */
+function abortAfter(fake, controller, count, reason = new LocalCheckFailed()) {
+  let seen = 0;
+  fake.onRequest(() => {
+    seen += 1;
+    if (seen === count) queueMicrotask(() => controller.abort(reason));
+  });
+}
+
+test("an abort after a failed local check cancels the dispatched Windows run once", async () => {
+  const fake = github();
+  const controller = new AbortController();
+  const logs = [];
+  abortAfter(fake, controller, 1);
+  const result = await waitForWindowsCheck({
+    ...fake.options,
+    signal: controller.signal,
+    log: (line) => logs.push(line),
+  });
+  assert.equal(result.status, "aborted");
+  assert.equal(result.cancel, "cancelled");
+  assert.equal(fake.cancels(), 1);
+  assert.match(logs.join("\n"), /cancelled .*runs\/7/);
+});
+
+test("a run GitHub lists only after the abort is looked for a bounded time, then cancelled or given up", async () => {
+  for (const [shownFrom, outcome, cancels] of [
+    [3, "cancelled", 1],
+    [Infinity, "not-found", 0],
+  ]) {
+    const fake = github({ listed: (listing) => listing >= shownFrom });
+    const controller = new AbortController();
+    controller.abort(new LocalCheckFailed());
+    const result = await waitForWindowsCheck({
+      ...fake.options,
+      signal: controller.signal,
+      log: () => {},
+    });
+    assert.equal(result.status, "aborted");
+    assert.equal(result.cancel, outcome);
+    assert.equal(fake.cancels(), cancels);
+    assert.ok(fake.elapsed() <= 2 * MINUTE, `looked for ${fake.elapsed()}ms`);
+  }
+});
+
+test("a dispatch the local check fails during is looked up and cancelled", async () => {
+  const fake = github({ listed: (listing) => listing >= 1 });
+  const controller = new AbortController();
+  const fetch = fake.options.fetch;
+  const result = await dispatchWindowsCheck({
+    ...fake.options,
+    ref: `refs/heads/${BRANCH}`,
+    base: "1".repeat(40),
+    signal: controller.signal,
+    log: () => {},
+    fetch: async (url, init = {}) => {
+      if (init.method === "POST" && url.endsWith("/dispatches")) {
+        // GitHub took the dispatch, but the landing stopped waiting for its answer.
+        await fetch(url, init);
+        controller.abort(new LocalCheckFailed());
+        throw new DOMException("This operation was aborted", "AbortError");
+      }
+      return fetch(url, init);
+    },
+  });
+  assert.equal(result.status, "aborted");
+  assert.equal(result.cancel, "cancelled");
+  assert.equal(fake.cancels(), 1);
+});
+
+test("a refused or failing cancel is logged and leaves the aborted result as it was", async () => {
+  for (const cancel of [
+    () => new Response('{"message":"Resource not accessible by integration"}', { status: 403 }),
+    () =>
+      new Response('{"message":"Cannot cancel a workflow run that is completed."}', {
+        status: 409,
+      }),
+    () => {
+      throw new TypeError("fetch failed");
+    },
+  ]) {
+    const fake = github({ cancel });
+    const controller = new AbortController();
+    const logs = [];
+    abortAfter(fake, controller, 1);
+    const result = await waitForWindowsCheck({
+      ...fake.options,
+      signal: controller.signal,
+      log: (line) => logs.push(line),
+    });
+    assert.equal(result.status, "aborted");
+    assert.equal(result.reason, "Windows check aborted.");
+    assert.notEqual(result.cancel, "cancelled");
+    assert.equal(fake.cancels(), 1);
+    assert.equal(logs.length, 1);
+    assert.ok(fake.elapsed() <= 2 * MINUTE);
+  }
+});
+
+test("a run another attempt can reuse is never cancelled", async () => {
+  const cases = [
+    // The landing stopped for another reason, such as a lost turn: its result may still serve the next try.
+    { reason: new Error("turn lost") },
+    // A push run belongs to the landed commit on main.
+    { event: "push", branch: undefined },
+    // Another lander's dispatch for the same commit.
+    { run: { ...RUNNING, head_branch: "landing-win-check/other" } },
+    // A finished run holds a result already.
+    { run: { ...RUNNING, status: "completed", conclusion: "success" }, abortAt: 0 },
+  ];
+  for (const { reason, event, branch, run, abortAt = 1, ...rest } of cases) {
+    const fake = github({ run: run ?? { ...RUNNING, ...(event ? { event } : {}) } });
+    const controller = new AbortController();
+    if (abortAt === 0) controller.abort(reason ?? new LocalCheckFailed());
+    else abortAfter(fake, controller, abortAt, reason);
+    const options = { ...fake.options, ...rest };
+    if (event) options.event = event;
+    if (event) options.branch = branch;
+    const result = await waitForWindowsCheck({
+      ...options,
+      signal: controller.signal,
+      log: () => {},
+    });
+    const label = JSON.stringify({ reason: reason?.message, event, run });
+    assert.equal(result.status, "aborted", label);
+    assert.equal(fake.cancels(), 0, label);
+  }
+});

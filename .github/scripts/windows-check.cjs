@@ -23,6 +23,10 @@ const REQUEST_TIMEOUT_MS = 30 * 1000;
 const RETRY_MS = 60 * 1000;
 const MAX_FAILURES = 20;
 const NOT_PASSED_EXIT = 3;
+// Bounds cancelling a run after the landing stopped waiting, so teardown never waits long on GitHub.
+const CANCEL_LIMIT_MS = 2 * 60 * 1000;
+// GitHub lists a dispatched run within seconds of the dispatch.
+const CANCEL_LOOKUP_MS = 10 * 1000;
 const GH_TOKEN_TIMEOUT_MS = 10 * 1000;
 
 /** The GitHub owner and repository a remote URL points at, or null for any other host. */
@@ -208,6 +212,71 @@ async function failuresOf(get, repository, run, observations) {
   return failures.slice(0, MAX_FAILURES);
 }
 
+/**
+ * The abort reason that asks a Windows check to cancel its dispatched run: the local check of the same commit failed,
+ * so no attempt can land it or reuse the run's result.
+ */
+class LocalCheckFailed extends Error {
+  constructor(message = "The local check failed.") {
+    super(message);
+    this.name = "LocalCheckFailed";
+  }
+}
+
+const cancelRequested = (signal) =>
+  signal?.aborted === true && signal.reason instanceof LocalCheckFailed;
+
+/**
+ * Cancels the still-running `workflow_dispatch` run on this landing's own `branch`, looking for it for a bounded time
+ * when `run` is not known yet. Never throws: the outcome is logged and returned, and leaves the landing's result as it is.
+ */
+async function cancelDispatchedRun({
+  repository,
+  commit,
+  branch,
+  run,
+  token,
+  fetch,
+  sleep,
+  clock,
+  now,
+  log,
+}) {
+  const deadline = clock() + CANCEL_LIMIT_MS;
+  const api = githubApi({ fetch, sleep, clock, now, deadline, token });
+  const listing = `/repos/${repository}/actions/workflows/${WORKFLOW}/runs?head_sha=${commit}&event=workflow_dispatch&per_page=10`;
+  const finish = (outcome, line) => {
+    log(`landing: Windows check: ${line}`);
+    return outcome;
+  };
+  let target = run;
+  try {
+    while (!target) {
+      const answer = await api(listing);
+      target = selectWorkflowRun(answer?.body?.workflow_runs, branch);
+      if (target) break;
+      if (!answer || clock() + CANCEL_LOOKUP_MS >= deadline) {
+        return finish("not-found", `found no run of ${branch} to cancel.`);
+      }
+      await sleep(CANCEL_LOOKUP_MS);
+    }
+    if (target.status === "completed") return "finished";
+    const url = target.html_url ?? `https://github.com/${repository}/actions/runs/${target.id}`;
+    const answer = await api(`/repos/${repository}/actions/runs/${target.id}/cancel`, {
+      method: "POST",
+    });
+    if (answer && answer.status >= 200 && answer.status < 300) {
+      return finish("cancelled", `cancelled ${url} because the local check failed.`);
+    }
+    const detail = answer
+      ? `HTTP ${answer.status}${answer.text ? ` (${answer.text.slice(0, 200).trim()})` : ""}`
+      : OUT_OF_REQUESTS;
+    return finish("refused", `GitHub did not cancel ${url}: ${detail}`);
+  } catch (error) {
+    return finish("unreachable", `could not cancel the run of ${branch}: ${error.message}`);
+  }
+}
+
 function selectWorkflowRun(runs, branch) {
   if (!Array.isArray(runs) || runs.length === 0) return null;
   if (!branch) return runs[0] ?? null;
@@ -231,6 +300,7 @@ async function waitForWindowsCheck({
   sleep = sleepWithSignal,
   clock = () => performance.now(),
   now = () => Date.now(),
+  log = () => {},
 }) {
   const started = clock();
   const get = githubApi({
@@ -248,13 +318,32 @@ async function waitForWindowsCheck({
   const listing = `${runsPath}?head_sha=${commit}&event=${event}&per_page=${perPage}`;
   let run = null;
   let problem = null;
+  // Only this landing's own dispatch is cancelled: a push run serves the landed commit, and another branch's run serves
+  // another lander.
+  const aborted = async () => {
+    const result = {
+      status: "aborted",
+      url: run?.html_url ?? workflowUrl,
+      reason: "Windows check aborted.",
+    };
+    if (!cancelRequested(signal) || event !== "workflow_dispatch" || !branch) return result;
+    const cancel = await cancelDispatchedRun({
+      repository,
+      commit,
+      branch,
+      run,
+      token,
+      fetch,
+      sleep,
+      clock,
+      now,
+      log,
+    });
+    return { ...result, cancel };
+  };
   for (;;) {
     if (signal?.aborted) {
-      return {
-        status: "aborted",
-        url: run?.html_url ?? workflowUrl,
-        reason: "Windows check aborted.",
-      };
+      return aborted();
     }
     try {
       let answer = await get(run ? `/repos/${repository}/actions/runs/${run.id}` : listing);
@@ -274,11 +363,7 @@ async function waitForWindowsCheck({
         }
       }
       if (answer?.aborted || signal?.aborted) {
-        return {
-          status: "aborted",
-          url: run?.html_url ?? workflowUrl,
-          reason: "Windows check aborted.",
-        };
+        return aborted();
       }
       if (!answer) {
         return { status: "unfinished", url: run?.html_url ?? workflowUrl, reason: OUT_OF_REQUESTS };
@@ -298,11 +383,7 @@ async function waitForWindowsCheck({
       }
     } catch (error) {
       if (signal?.aborted) {
-        return {
-          status: "aborted",
-          url: run?.html_url ?? workflowUrl,
-          reason: "Windows check aborted.",
-        };
+        return aborted();
       }
       problem = `GitHub could not be reached: ${error.message}`;
     }
@@ -364,6 +445,7 @@ async function dispatchWindowsCheck({
   sleep = sleepWithSignal,
   clock = () => performance.now(),
   now = () => Date.now(),
+  log = () => {},
 }) {
   const workflowUrl = `https://github.com/${repository}/actions/workflows/${WORKFLOW}`;
   if (!token) {
@@ -392,7 +474,22 @@ async function dispatchWindowsCheck({
     });
   } catch (error) {
     if (signal?.aborted) {
-      return { status: "aborted", url: workflowUrl, reason: "Windows check aborted." };
+      const result = { status: "aborted", url: workflowUrl, reason: "Windows check aborted." };
+      // GitHub may have taken the dispatch before the landing stopped waiting for its answer.
+      if (!cancelRequested(signal)) return result;
+      const cancel = await cancelDispatchedRun({
+        repository,
+        commit,
+        branch,
+        run: null,
+        token,
+        fetch,
+        sleep,
+        clock,
+        now,
+        log,
+      });
+      return { ...result, cancel };
     }
     return {
       status: "unreadable",
@@ -426,6 +523,7 @@ async function dispatchWindowsCheck({
     sleep,
     clock,
     now,
+    log,
   });
 }
 
@@ -603,6 +701,7 @@ if (require.main === module) {
 }
 
 module.exports = {
+  LocalCheckFailed,
   dispatchWindowsCheck,
   githubRepository,
   main,

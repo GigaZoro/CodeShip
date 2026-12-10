@@ -35,6 +35,7 @@ const { checkReleaseNotes, readNotesAt } = require("./release-notes.cjs");
 const { QUEUE_STALE_MS, createQueueWaiter, machineTag } = require("./lease-queue.cjs");
 const { STOP_TREE_MS, endGroup, probeGroup, spawnChild, spawnTree } = require("./process-tree.cjs");
 const {
+  LocalCheckFailed,
   dispatchWindowsCheck,
   prePushWindowsCheckPlan,
   resolveGitHubToken,
@@ -3280,6 +3281,7 @@ async function runManagedWindowsCheck({
   windowsCheck,
   platform = os.platform(),
   plan: givenPlan,
+  report = () => {},
 }) {
   const plan =
     givenPlan ?? planManagedWindowsCheck({ cwd, remote, commit, base, windowsCheck, platform });
@@ -3348,6 +3350,7 @@ async function runManagedWindowsCheck({
       base,
       token,
       signal,
+      log: report,
     });
   } finally {
     if (pushed) {
@@ -3638,6 +3641,7 @@ async function runLanding(
             windowsCheck,
             platform,
             plan: preWinPlan,
+            report,
           });
           stopLocalCheckOnWindowsFailure(preWinPromise, preWinController.signal, localController);
         } else if (!windowsCheckPassed(preWinResult)) {
@@ -3666,7 +3670,7 @@ async function runLanding(
           preSlot.release();
         }
         if (!preWaitPassed && !localSignal.aborted) {
-          if (preWinController) preWinController.abort();
+          if (preWinController) preWinController.abort(new LocalCheckFailed());
           return { status: "check-failed" };
         }
         if (preWinPromise) {
@@ -3739,6 +3743,7 @@ async function runLanding(
             windowsCheck,
             platform,
             plan,
+            report,
           }),
         )
         .catch((error) => ({
@@ -4066,6 +4071,7 @@ async function runLanding(
                   windowsCheck,
                   platform,
                   plan: turnWinPlan,
+                  report,
                 });
                 stopLocalCheckOnWindowsFailure(
                   turnWinPromise,
@@ -4144,7 +4150,10 @@ async function runLanding(
                 );
                 if (signal.aborted) return lostTurn();
                 if (!turnLocalSignal.aborted) {
-                  if (!passed) return { status: "check-failed" };
+                  if (!passed) {
+                    turnWinController?.abort(new LocalCheckFailed());
+                    return { status: "check-failed" };
+                  }
                   const drift = await verifyUnchanged(tip, base);
                   if (drift) return drift;
                 }
