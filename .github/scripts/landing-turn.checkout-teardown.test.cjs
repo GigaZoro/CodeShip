@@ -10,7 +10,6 @@ const {
   testing: {
     KEPT_CHECKOUTS,
     acquireCheckoutSlot,
-    checkoutLockReason,
     release,
     removeCheckout,
     removeUnownedCheckout,
@@ -586,7 +585,7 @@ test(
       assert.ok(worktrees.includes(path.resolve(human)));
       assert.ok(worktrees.includes(path.resolve(plain)));
       assert.deepEqual(
-        adminEntries(common).filter((entry) => /extra-/.test(`${entry.locked} ${entry.gitdir}`)),
+        adminEntries(common).filter((entry) => /extra-/.test(`${entry.name} ${entry.gitdir}`)),
         [],
       );
       assert.equal(lockOf(git, dir, human), "initializing");
@@ -619,25 +618,19 @@ function lockOf(git, dir, worktree) {
 }
 
 test(
-  "removing an owned checkout deletes only its own registration, however far Git got, and keeps every other",
+  "removing a checkout deletes every registration of it, however far Git got, and keeps every other",
   POSIX_ONLY,
   async () => {
     const { root, dir, first, git, listed } = checkoutFixture();
     try {
       const common = git(dir, "rev-parse", "--path-format=absolute", "--git-common-dir");
-      const ownedAdd = (worktree, ...config) =>
-        git(
-          dir,
-          ...config,
-          "worktree",
-          "add",
-          "-q",
-          "--detach",
-          "--lock",
-          "--reason",
-          checkoutLockReason(worktree),
-          worktree,
-          first,
+      const add = (worktree, ...config) =>
+        git(dir, ...config, "worktree", "add", "-q", "--detach", worktree, first);
+      const entryOf = (worktree) =>
+        path.join(
+          common,
+          "worktrees",
+          adminEntries(common).find((entry) => entry.gitdir === path.join(worktree, ".git")).name,
         );
       // A symlink to a deeper folder, with relative paths, so Git's recorded paths differ from the slot's.
       const deep = path.join(root, "a", "b", "c");
@@ -645,33 +638,44 @@ test(
       const alias = path.join(root, "alias");
       fs.symlinkSync(deep, alias);
       const throughAlias = path.join(alias, "through-alias");
-      ownedAdd(throughAlias, "-c", "worktree.useRelativePaths=true");
-      // Cancelled after Git locked the entry but before it wrote the checkout's `.git` and the entry's gitdir.
+      add(throughAlias, "-c", "worktree.useRelativePaths=true");
+      // Cancelled after Git locked the entry but before it wrote the entry's gitdir and the checkout's `.git`.
       const early = path.join(root, "early");
-      ownedAdd(early);
-      const earlyEntry = adminEntries(common).find(
-        (entry) => entry.locked === checkoutLockReason(early),
-      );
+      add(early);
+      const earlyEntry = entryOf(early);
+      fs.writeFileSync(path.join(earlyEntry, "locked"), "initializing\n");
+      fs.rmSync(path.join(earlyEntry, "gitdir"));
       fs.rmSync(path.join(early, ".git"));
-      fs.rmSync(path.join(common, "worktrees", earlyEntry.name, "gitdir"));
+      // Cancelled while Git was still writing the lock reason.
+      const halfLocked = path.join(root, "half-locked");
+      add(halfLocked);
+      const halfEntry = entryOf(halfLocked);
+      fs.writeFileSync(path.join(halfEntry, "locked"), "");
+      fs.rmSync(path.join(halfEntry, "gitdir"));
       // Cancelled after the checkout was deleted, so the retry finds no checkout at all.
       const retried = path.join(root, "retried");
-      ownedAdd(retried);
+      add(retried);
+      git(dir, "worktree", "lock", "--reason", "initializing", retried);
       fs.rmSync(retried, { recursive: true, force: true });
       const stale = path.join(root, "stale");
       const kept = path.join(root, "kept");
-      git(dir, "worktree", "add", "-q", "--detach", stale, first);
-      git(dir, "worktree", "add", "-q", "--detach", kept, first);
+      add(stale);
+      add(kept);
       git(dir, "worktree", "lock", "--reason", "initializing", kept);
       fs.rmSync(stale, { recursive: true, force: true });
+      const owned = [throughAlias, early, halfLocked, retried];
 
-      for (const worktree of [throughAlias, early, retried]) await removeCheckout(dir, worktree);
+      for (const worktree of owned) await removeCheckout(dir, worktree);
 
+      const names = adminEntries(common).map((entry) => entry.name);
+      for (const gone of owned) {
+        assert.equal(fs.existsSync(gone), false);
+        assert.ok(!names.includes(path.basename(gone)), `${gone} left its registration`);
+      }
       assert.deepEqual(
-        adminEntries(common).filter((entry) => entry.locked?.startsWith("t3 landing checkout ")),
+        fs.readdirSync(common).filter((name) => name.startsWith("t3-retired-")),
         [],
       );
-      for (const gone of [throughAlias, early, retried]) assert.equal(fs.existsSync(gone), false);
       const worktrees = listed();
       assert.ok(worktrees.includes(path.resolve(stale)), "an unrelated stale registration stays");
       assert.ok(worktrees.includes(path.resolve(kept)));
@@ -682,6 +686,42 @@ test(
     }
   },
 );
+
+test("removing a checkout someone locked or moved away leaves it, its files and its lock in place", async () => {
+  const { root, dir, first, git, listed } = checkoutFixture();
+  try {
+    const held = path.join(root, "held");
+    git(dir, "worktree", "add", "-q", "--detach", held, first);
+    git(dir, "worktree", "lock", "--reason", "human keep", held);
+    fs.writeFileSync(path.join(held, "notes.txt"), "mine");
+    await assert.rejects(removeCheckout(dir, held), /locked \(human keep\)/);
+    assert.ok(listed().includes(path.resolve(held)));
+    assert.equal(lockOf(git, dir, held), "human keep");
+    assert.equal(fs.readFileSync(path.join(held, "notes.txt"), "utf8"), "mine");
+
+    const slot = path.join(root, "slot");
+    const moved = path.join(root, "moved");
+    git(dir, "worktree", "add", "-q", "--detach", slot, first);
+    git(dir, "worktree", "move", slot, moved);
+    await removeCheckout(dir, slot);
+    assert.ok(listed().includes(path.resolve(moved)));
+    assert.ok(fs.existsSync(path.join(moved, "base.txt")));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("removing a checkout fails, rather than reporting it removed, when Git cannot be asked", async () => {
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "landing-no-repo-"));
+  try {
+    const checkout = path.join(outside, "extra");
+    fs.mkdirSync(checkout);
+    await assert.rejects(removeCheckout(outside, checkout), /git rev-parse failed/);
+    assert.ok(fs.existsSync(checkout));
+  } finally {
+    fs.rmSync(outside, { recursive: true, force: true });
+  }
+});
 
 test("an old temp checkout locked after the sweep listed it stays registered and on disk", async () => {
   const { root, dir, first, git, listed } = checkoutFixture();
@@ -734,25 +774,14 @@ const CASE_INSENSITIVE_TMP = (() => {
 })();
 
 test(
-  "removing an owned checkout keeps a locked registration whose path differs only in case",
+  "removing a checkout keeps a locked registration whose path differs only in case",
   { skip: CASE_INSENSITIVE_TMP },
   async () => {
     const { root, dir, first, git, listed } = checkoutFixture();
     try {
       const own = path.join(root, "Pair");
       const other = path.join(root, "pair");
-      git(
-        dir,
-        "worktree",
-        "add",
-        "-q",
-        "--detach",
-        "--lock",
-        "--reason",
-        checkoutLockReason(own),
-        own,
-        first,
-      );
+      git(dir, "worktree", "add", "-q", "--detach", own, first);
       git(dir, "worktree", "add", "-q", "--detach", other, first);
       git(dir, "worktree", "lock", "--reason", "initializing", other);
       await removeCheckout(dir, own);
