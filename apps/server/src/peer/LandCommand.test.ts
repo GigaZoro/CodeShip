@@ -43,8 +43,10 @@ describe("invokesLandCommand", () => {
         "node .github/scripts/landing-turn.cjs land-rebased --base abc123 --head def456",
         'node .github/scripts/landing-turn.cjs land --local --finalize "echo landing-turn.cjs push"',
         "echo landing-turn.cjs push && node .github/scripts/landing-turn.cjs land",
+        "node .github/scripts/landing-turn.cjs push abc123 && node .github/scripts/landing-turn.cjs land",
+        "node .github/scripts/landing-turn.cjs land && node .github/scripts/landing-turn.cjs push abc123",
       ].map(landsInPlace),
-      [true, true, false, false, false, false, false, false, true, true, true],
+      [true, true, false, false, false, false, false, false, true, true, true, true, true],
     );
   });
 

@@ -11717,6 +11717,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               (review.status = 'completed' AND review.completed_at IS NOT NULL)
               OR review.status IN ('idle', 'pending', 'running', 'waiting', 'failed', 'interrupted')
             )
+            -- The retry is the one the failure records as its replacement; without that record, a
+            -- later review of the round no other failure claims, when no other failure is unrecorded.
             AND NOT (
               review.status IN ('failed', 'interrupted')
               AND EXISTS (
@@ -11725,9 +11727,30 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   AND retry.subagent_id <> review.subagent_id
                   AND retry.status <> 'cancelled'
                   AND (json_type(retry.payload_json, '$.review') = 'object' OR json_extract(retry.payload_json, '$.workflowRole') = 'review')
-                  AND json_extract(retry.payload_json, '$.review.part') IS json_extract(review.payload_json, '$.review.part')
-                  AND json_extract(retry.payload_json, '$.review.round') IS json_extract(review.payload_json, '$.review.round')
-                  AND julianday(COALESCE(retry.started_at, retry.updated_at)) >= julianday(review.updated_at)
+                  AND (
+                    retry.subagent_id = json_extract(review.payload_json, '$.replacedByTaskId')
+                    OR (
+                      json_extract(review.payload_json, '$.replacedByTaskId') IS NULL
+                      AND json_extract(retry.payload_json, '$.review.part') IS json_extract(review.payload_json, '$.review.part')
+                      AND json_extract(retry.payload_json, '$.review.round') IS json_extract(review.payload_json, '$.review.round')
+                      AND julianday(COALESCE(retry.started_at, retry.updated_at)) >= julianday(review.updated_at)
+                      AND NOT EXISTS (
+                        SELECT 1 FROM orchestration_v2_projection_subagents AS claimant
+                        WHERE claimant.thread_id = review.thread_id
+                          AND json_extract(claimant.payload_json, '$.replacedByTaskId') = retry.subagent_id
+                      )
+                      AND NOT EXISTS (
+                        SELECT 1 FROM orchestration_v2_projection_subagents AS twin
+                        WHERE twin.thread_id = review.thread_id
+                          AND twin.subagent_id <> review.subagent_id
+                          AND twin.status IN ('failed', 'interrupted')
+                          AND json_extract(twin.payload_json, '$.replacedByTaskId') IS NULL
+                          AND (json_type(twin.payload_json, '$.review') = 'object' OR json_extract(twin.payload_json, '$.workflowRole') = 'review')
+                          AND json_extract(twin.payload_json, '$.review.part') IS json_extract(review.payload_json, '$.review.part')
+                          AND json_extract(twin.payload_json, '$.review.round') IS json_extract(review.payload_json, '$.review.round')
+                      )
+                    )
+                  )
               )
             )
             AND NOT EXISTS (
