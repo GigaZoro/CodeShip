@@ -100,6 +100,9 @@ export const listen: Effect.Effect<
           ...(terminal?.pinnedRelease === undefined
             ? {}
             : { pinnedRelease: terminal.pinnedRelease }),
+          ...(!state.enabled || updates.updateTarget === undefined
+            ? {}
+            : { updateTarget: updates.updateTarget }),
           ...(reason ? { reason } : {}),
           state,
         }),
@@ -176,6 +179,26 @@ export const listen: Effect.Effect<
         });
         if (!shouldStart) return;
 
+        const stagePin = (pin: PinnedRelease) =>
+          Effect.raceFirst(
+            updates.stagePinnedRelease(pin).pipe(
+              Effect.as(true),
+              Effect.catch((error) =>
+                updates.getState.pipe(
+                  Effect.flatMap((state) =>
+                    publishReport(
+                      state,
+                      { outcome: "failed", reason: error.message },
+                      request.requestId,
+                    ),
+                  ),
+                  Effect.as(false),
+                ),
+              ),
+            ),
+            Deferred.await(cancellation).pipe(Effect.as(false)),
+          );
+
         const now = yield* Clock.currentTimeMillis;
         const prepared = yield* Ref.modify(preparedUpdateRef, (current) =>
           Option.isSome(current) &&
@@ -195,8 +218,10 @@ export const listen: Effect.Effect<
                 (yield* updates.installableVersion) === prepared.value.downloadedVersion
               : samePinnedRelease(request.pinnedRelease, prepared.value.pinnedRelease))
           ) {
+            if (request.pinnedRelease !== undefined && !(yield* stagePin(request.pinnedRelease)))
+              return;
             yield* publishReport(
-              state,
+              yield* updates.getState,
               {
                 outcome: "ready-to-install",
                 preparedRequestId: prepared.value.requestId,
@@ -225,24 +250,7 @@ export const listen: Effect.Effect<
         });
         if (request.pinnedRelease !== undefined) {
           const pin = request.pinnedRelease;
-          const staged = yield* Effect.raceFirst(
-            updates.stagePinnedRelease(pin).pipe(
-              Effect.as(true),
-              Effect.catch((error) =>
-                updates.getState.pipe(
-                  Effect.flatMap((state) =>
-                    publishReport(
-                      state,
-                      { outcome: "failed", reason: error.message },
-                      request.requestId,
-                    ),
-                  ),
-                  Effect.as(false),
-                ),
-              ),
-            ),
-            Deferred.await(cancellation).pipe(Effect.as(false)),
-          );
+          const staged = yield* stagePin(pin);
           if (!staged) return;
           yield* Ref.set(
             preparedUpdateRef,

@@ -2,6 +2,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import { ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { DesktopUpdateTarget } from "@t3tools/contracts/resourceTelemetry";
 import type { OrchestrationV2RestartHold } from "@t3tools/contracts/orchestrationV2";
 import {
   ServerSelfUpdateError,
@@ -259,7 +260,8 @@ interface HarnessOptions {
   /** A managed policy turned updates off. */
   readonly updatesOff?: boolean;
   /** GitHub's answer for the first page of the release index, in place of `newest` and `undue`. */
-  readonly releaseIndex?: ReadonlyArray<ReturnType<typeof indexedRelease>>;
+  readonly releaseIndex?: ReadonlyArray<unknown>;
+  readonly desktopTarget?: DesktopUpdateTarget;
   readonly platform?: NodeJS.Platform;
   readonly kernelRelease?: string;
 }
@@ -267,16 +269,20 @@ interface HarnessOptions {
 const makeHarness = Effect.fn("test.make_auto_update_harness")(function* (
   options: HarnessOptions = {},
 ) {
+  const indexed = yield* Ref.make(options.releaseIndex);
   const releaseIndexClient = HttpClient.make((request, url) =>
-    Effect.succeed(
-      HttpClientResponse.fromWeb(
-        request,
-        Response.json(url.searchParams.get("page") === "1" ? options.releaseIndex : []),
+    Ref.get(indexed).pipe(
+      Effect.map((releases) =>
+        HttpClientResponse.fromWeb(
+          request,
+          Response.json(url.searchParams.get("page") === "1" ? releases : []),
+        ),
       ),
     ),
   );
   const events: Array<string> = [];
   const prepareEvents: Array<{ readonly version: string; readonly draining: boolean }> = [];
+  const desktopAssets: string[] = [];
   const newest = yield* Ref.make(NEWER);
   // A release published after the install time, listed above the newest due one.
   const undue = yield* Ref.make<string | undefined>(undefined);
@@ -354,8 +360,15 @@ const makeHarness = Effect.fn("test.make_auto_update_harness")(function* (
     }),
     Layer.mock(ServerSelfUpdate.ServerSelfUpdate)({
       notAppliedDesktopVersion: Effect.succeed(options.notAppliedDesktopVersion),
+      desktopUpdateTarget: Effect.succeed(
+        options.desktopTarget ??
+          (options.platform === "win32" || options.kernelRelease?.includes("microsoft")
+            ? { platform: "win32", arch: "x64", packageKind: "nsis" }
+            : { platform: "darwin", arch: "arm64", packageKind: "zip" }),
+      ),
       prepareDesktop: (release) =>
         Effect.gen(function* () {
+          desktopAssets.push(release.assetName);
           prepareEvents.push({
             version: release.version,
             draining: (yield* SubscriptionRef.get(drain)).holders > 0,
@@ -551,6 +564,8 @@ const makeHarness = Effect.fn("test.make_auto_update_harness")(function* (
     auto,
     events,
     prepareEvents,
+    desktopAssets,
+    indexed,
     newest,
     undue,
     lookups,
@@ -641,7 +656,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerMac))(
         expect(harness.prepareEvents).toEqual([{ version: NEWER, draining: false }]);
 
         yield* Effect.sync(() => harness.events.push("released"));
-        yield* Ref.set(harness.newest, NEWEST_AFTER);
+        yield* Ref.set(harness.undue, NEWEST_AFTER);
         yield* SubscriptionRef.set(harness.otherHold, { work: [], runningTurns: [] });
         yield* Fiber.join(check);
 
@@ -1019,6 +1034,119 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerMac))(
         }),
       );
     });
+
+    it.effect.each([
+      {
+        arch: "x64",
+        names: [`T3-Code-${NEWER}-arm64.zip`, `T3-Code-${NEWER}-x64.zip`],
+        expected: [`T3-Code-${NEWER}-x64.zip`],
+      },
+      {
+        arch: "arm64",
+        names: [`T3-Code-${NEWER}-x64.zip`, `T3-Code-${NEWER}-arm64.zip`],
+        expected: [`T3-Code-${NEWER}-arm64.zip`],
+      },
+      { arch: "x64", names: [`T3-Code-${NEWER}-arm64.zip`], expected: [] },
+      {
+        arch: "x64",
+        names: [`T3-Code-${NEWER}-x64.zip`, `T3-Code-${NEWER}-x86_64.zip`],
+        expected: [],
+      },
+    ])("pins only one matching $arch installer from $names", ({ arch, names, expected }) =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness({
+          desktop: true,
+          desktopTarget: { platform: "darwin", arch, packageKind: "zip" },
+          releaseIndex: [
+            indexedRelease(NEWER, Object.fromEntries(names.map((name) => [name, LONG_PUBLISHED]))),
+          ],
+        });
+        yield* harness.auto.check();
+        expect(harness.desktopAssets).toEqual(expected);
+        if (expected.length === 0) expect(harness.events).toEqual([]);
+      }),
+    );
+
+    it.effect("selects the signed-off .deb package for a Linux .deb installation", () =>
+      Effect.gen(function* () {
+        const deb = `T3-Code-${NEWER}-x64.deb`;
+        const harness = yield* makeHarness({
+          desktop: true,
+          platform: "linux",
+          desktopTarget: { platform: "linux", arch: "x64", packageKind: "deb" },
+          releaseIndex: [
+            indexedRelease(NEWER, {
+              [deb]: LONG_PUBLISHED,
+              [`T3-Code-${NEWER}-x64.AppImage`]: LONG_PUBLISHED,
+            }),
+          ],
+        });
+        yield* harness.auto.check();
+        expect(harness.desktopAssets).toEqual([deb]);
+        expect(harness.events).toEqual([`update ${NEWER}`, `handoff ${NEWER}`]);
+      }),
+    );
+
+    it.effect("holds a desktop release without immutable release and asset IDs", () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness({
+          desktop: true,
+          releaseIndex: [
+            {
+              tag_name: `v${NEWER}`,
+              published_at: isoTime(LONG_PUBLISHED),
+              assets: [
+                {
+                  name: `T3-Code-${NEWER}-arm64.zip`,
+                  created_at: isoTime(LONG_PUBLISHED),
+                  digest: `sha256:${"a".repeat(64)}`,
+                },
+              ],
+            },
+          ],
+        });
+        const lines = yield* updateLines(harness.auto.check());
+        expect(harness.events).toEqual([]);
+        expect(lines).toContainEqual([
+          "Automatic update is holding off an unpinnable desktop release.",
+          { targetVersion: NEWER, reason: "missing-identity" },
+        ]);
+      }),
+    );
+
+    it.effect.each(["release-id", "asset-id", "digest", "gone"] as const)(
+      "holds the handoff when the staged release changes in the index (%s)",
+      (change) =>
+        Effect.gen(function* () {
+          const release = indexedRelease(NEWER, { [`T3-Code-${NEWER}-arm64.zip`]: LONG_PUBLISHED });
+          const harness = yield* makeHarness({
+            desktop: true,
+            hold: [work("a")],
+            releaseIndex: [release],
+          });
+          const check = yield* Effect.forkChild(harness.auto.check());
+          yield* Deferred.await(harness.holdSeen);
+          yield* Ref.set(
+            harness.indexed,
+            change === "gone"
+              ? []
+              : [
+                  {
+                    ...release,
+                    id: change === "release-id" ? release.id + 1 : release.id,
+                    assets: release.assets.map((asset) => ({
+                      ...asset,
+                      id: change === "asset-id" ? asset.id + 1 : asset.id,
+                      digest: change === "digest" ? `sha256:${"b".repeat(64)}` : asset.digest,
+                    })),
+                  },
+                ],
+          );
+          yield* SubscriptionRef.set(harness.hold, { work: [] });
+          yield* Fiber.join(check);
+          expect(harness.events).toEqual([]);
+        }),
+    );
 
     it.effect("does nothing with the setting off", () =>
       Effect.gen(function* () {

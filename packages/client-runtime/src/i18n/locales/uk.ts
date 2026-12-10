@@ -16886,6 +16886,10 @@ const catalog: MessageCatalog = {
     "Не вдалося завантажити зміни, тому уривків немає: {error}",
   "The document produced no pages": "Після обробки документ не містить сторінок",
   "The document's fonts could not be prepared": "Не вдалося підготувати шрифти документа",
+  "The downloaded installer could not be read. Check for updates again.":
+    "Не вдалося прочитати завантажений інсталятор. Перевірте наявність оновлень ще раз.",
+  "The downloaded installer is missing. Check for updates again.":
+    "Завантажений інсталятор відсутній. Перевірте наявність оновлень ще раз.",
   "The draft changed while voice input was running. The transcript was not added.":
     "Чернетка змінилася під час голосового введення. Транскрипцію не додано.",
   "The draft has new content.": "У чернетці є новий вміст.",

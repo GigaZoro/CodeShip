@@ -1,8 +1,8 @@
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import type { PinnedRelease } from "@t3tools/contracts/resourceTelemetry";
+import type { DesktopUpdateTarget, PinnedRelease } from "@t3tools/contracts/resourceTelemetry";
 import {
   cliReleaseIndexPageUrl,
-  DESKTOP_ARTIFACT_PREFIX,
+  matchesDesktopUpdateAsset,
   newestCliReleaseVersion,
   type CliReleaseChannel,
 } from "@t3tools/shared/cliRelease";
@@ -24,14 +24,14 @@ export class ReleaseIndexError extends Schema.TaggedError<ReleaseIndexError>()(
 
 const ReleaseIndex = Schema.Array(
   Schema.Struct({
-    id: Schema.Int,
+    id: Schema.optionalKey(Schema.Int),
     tag_name: Schema.String,
     draft: Schema.optional(Schema.Boolean),
     published_at: Schema.optional(Schema.NullOr(Schema.String)),
     assets: Schema.optional(
       Schema.Array(
         Schema.Struct({
-          id: Schema.Int,
+          id: Schema.optionalKey(Schema.Int),
           name: Schema.String,
           created_at: Schema.String,
           digest: Schema.optional(Schema.NullOr(Schema.String)),
@@ -77,12 +77,13 @@ export interface DatedRelease {
   readonly version: string;
   readonly publishedAtMillis: number | undefined;
   readonly pinnedRelease?: PinnedRelease;
+  readonly desktopBlock?: "missing-asset" | "ambiguous-asset" | "missing-identity";
 }
 
 export interface PublishedRelease extends DatedRelease {
-  readonly releaseSeq: number;
+  readonly releaseSeq: number | undefined;
   readonly assets: ReadonlyArray<{
-    readonly id: number;
+    readonly id: number | undefined;
     readonly name: string;
     readonly attachedAtMillis: number | undefined;
     readonly digest?: string | null | undefined;
@@ -125,35 +126,30 @@ export const publishedReleases = (channel: CliReleaseChannel) =>
     ),
   );
 
-/** The file each platform's desktop update feed installs from. */
-const DESKTOP_INSTALLER_EXTENSIONS: Partial<Record<NodeJS.Platform, string>> = {
-  darwin: ".zip",
-  linux: ".AppImage",
-  win32: ".exe",
-};
-
 /**
- * `release` as a desktop app on `platform` can install it: published once its installer is
+ * `release` as the requesting desktop app can install it: published once its installer is
  * attached too. A macOS build follows its release by hours, or never comes when no runner starts.
  */
-export function desktopRelease(release: PublishedRelease, platform: NodeJS.Platform): DatedRelease {
-  const extension = DESKTOP_INSTALLER_EXTENSIONS[platform];
-  const asset = release.assets.find(
-    ({ name }) =>
-      extension !== undefined &&
-      name.startsWith(DESKTOP_ARTIFACT_PREFIX) &&
-      name.endsWith(extension),
-  );
+export function desktopRelease(
+  release: PublishedRelease,
+  target: DesktopUpdateTarget,
+): DatedRelease {
+  const assets = release.assets.filter(({ name }) => matchesDesktopUpdateAsset(name, target));
+  const unavailable = { version: release.version, publishedAtMillis: undefined };
+  const [asset] = assets;
+  if (asset === undefined) return { ...unavailable, desktopBlock: "missing-asset" };
+  if (assets.length > 1) return { ...unavailable, desktopBlock: "ambiguous-asset" };
   const sha256 = /^sha256:([0-9a-f]{64})$/.exec(asset?.digest ?? "")?.[1];
   if (
-    asset === undefined ||
     asset.attachedAtMillis === undefined ||
     release.publishedAtMillis === undefined ||
     sha256 === undefined ||
+    asset.id === undefined ||
     asset.id <= 0 ||
+    release.releaseSeq === undefined ||
     release.releaseSeq <= 0
   ) {
-    return { version: release.version, publishedAtMillis: undefined };
+    return { ...unavailable, desktopBlock: "missing-identity" };
   }
   return {
     version: release.version,

@@ -1,10 +1,10 @@
+import { samePinnedRelease, type PinnedRelease } from "@t3tools/contracts/resourceTelemetry";
 import {
   ServerSelfUpdateError,
   type ServerSelfUpdateOutcome,
   type ServerSelfUpdateResult,
 } from "@t3tools/contracts/serverUpdate";
 import { cliReleaseChannelOf, type CliReleaseChannel } from "@t3tools/shared/cliRelease";
-import * as HostProcess from "@t3tools/shared/HostProcess";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import {
   isRestartHoldEmpty,
@@ -44,6 +44,7 @@ import { compareExactServiceVersions } from "./serviceProtocol.ts";
  * starting from a boot, keeps a run of releases from becoming a run of restarts.
  */
 const AUTO_UPDATE_CHECK_INTERVAL = Duration.minutes(30);
+const DESKTOP_PIN_RECHECK_TIMEOUT = Duration.seconds(30);
 /**
  * The last automatic attempt from the running version. It outlives the process: a handoff stops
  * it, and an install that did not apply starts this version again, which must then wait.
@@ -291,17 +292,7 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
   );
   const installerVersion = (target: AutomaticUpdateTarget) =>
     config.mode === "desktop" ? target.due : target.newest;
-  const platform = yield* HostProcess.Platform;
-  const kernelRelease = yield* HostProcess.KernelRelease;
-  // In WSL this server is a Windows app's backend, and Windows installs the update.
-  const desktopPlatform =
-    platform === "linux" && kernelRelease.toLowerCase().includes("microsoft") ? "win32" : platform;
-  const releasesToInstall = (channel: CliReleaseChannel) => {
-    const releases = lookup.releases(channel);
-    return config.mode === "desktop"
-      ? Stream.map(releases, (release) => ReleaseIndex.desktopRelease(release, desktopPlatform))
-      : releases;
-  };
+  const reportedDesktopBlock = yield* Ref.make<string | undefined>(undefined);
   const canPrestage = launcher.managed && config.mode !== "desktop";
 
   /** The record of an earlier attempt from the running version, if there is one. */
@@ -464,7 +455,9 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
           schedule,
           afterPatience,
           preStaged,
-          desktop === undefined ? undefined : { version, activate: desktop.activate },
+          desktop === undefined || desktopPin === undefined
+            ? undefined
+            : { pin: desktopPin, activate: desktop.activate },
         ),
       fail: (reason) => recordFailure(version, reason),
     });
@@ -594,6 +587,49 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
     );
   });
 
+  const confirmDesktopPin = Effect.fn("cloud.auto_update.confirm_desktop_pin")(function* (
+    schedule: UpdateSchedule,
+    pin: PinnedRelease,
+  ) {
+    const target = yield* selfUpdate.desktopUpdateTarget;
+    if (target === undefined) return false;
+    const match = yield* Effect.raceFirst(
+      lookup.releases(schedule.channel).pipe(
+        Stream.filter((release) => release.version === pin.version),
+        Stream.runHead,
+        Effect.map(
+          Option.exists((release) =>
+            samePinnedRelease(pin, ReleaseIndex.desktopRelease(release, target).pinnedRelease),
+          ),
+        ),
+        Effect.timeoutOrElse({
+          duration: DESKTOP_PIN_RECHECK_TIMEOUT,
+          orElse: () =>
+            Effect.fail(
+              new ReleaseIndex.ReleaseIndexError({
+                reason: "Timed out confirming the pinned desktop release.",
+              }),
+            ),
+        }),
+        Effect.catch((error) =>
+          Effect.logDebug("Automatic update could not confirm the pinned desktop release.", {
+            error,
+          }).pipe(Effect.as(false)),
+        ),
+      ),
+      schedule.changed.pipe(Effect.as(false)),
+    );
+    if (!match) {
+      yield* Effect.logInfo(
+        "Automatic update is holding off a desktop release whose pin could not be confirmed.",
+        {
+          targetVersion: pin.version,
+        },
+      );
+    }
+    return match;
+  });
+
   /**
    * `"handed-off"` once the installer has the release, and `"chats"` when a chat that started
    * while the release was prepared put the handoff off.
@@ -603,11 +639,12 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
     afterPatience: boolean,
     preStaged?: ServerSelfUpdate.PreparedServerSelfUpdate,
     desktop?: {
-      readonly version: string;
+      readonly pin: PinnedRelease;
       readonly activate: Effect.Effect<ServerSelfUpdateResult, ServerSelfUpdateError>;
     },
   ) {
-    let version = desktop?.version;
+    if (desktop !== undefined && !(yield* confirmDesktopPin(schedule, desktop.pin))) return;
+    let version = desktop?.pin.version;
     if (version === undefined) {
       const found = yield* findTarget(schedule);
       if (found._tag !== "due") return;
@@ -780,8 +817,25 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
     schedule: UpdateSchedule,
   ): Effect.fn.Return<TargetLookup> {
     const now = yield* nowLocal;
+    const desktopTarget =
+      config.mode === "desktop" ? yield* selfUpdate.desktopUpdateTarget : undefined;
+    if (config.mode === "desktop" && desktopTarget === undefined) return { _tag: "held" };
+    const blocked = yield* Ref.make<ReleaseIndex.DatedRelease | undefined>(undefined);
+    const releases = lookup.releases(schedule.channel);
+    const inspected =
+      desktopTarget === undefined
+        ? releases
+        : releases.pipe(
+            Stream.map((release) => ReleaseIndex.desktopRelease(release, desktopTarget)),
+            Stream.tap((release) =>
+              release.desktopBlock !== undefined &&
+              compareExactServiceVersions(release.version, packageJson.version) > 0
+                ? Ref.update(blocked, (first) => first ?? release)
+                : Effect.void,
+            ),
+          );
     const target = yield* automaticUpdateTarget(
-      releasesToInstall(schedule.channel),
+      inspected,
       packageJson.version,
       now,
       schedule.time,
@@ -793,7 +847,18 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
       ),
     );
     if (target === undefined) return { _tag: "held" };
-    if (Option.isNone(target)) return { _tag: "none-due" };
+    if (Option.isNone(target)) {
+      const refused = yield* Ref.get(blocked);
+      if (refused === undefined) return { _tag: "none-due" };
+      const key = `${refused.version}:${refused.desktopBlock}`;
+      if ((yield* Ref.getAndSet(reportedDesktopBlock, key)) !== key) {
+        yield* Effect.logInfo("Automatic update is holding off an unpinnable desktop release.", {
+          targetVersion: refused.version,
+          reason: refused.desktopBlock,
+        });
+      }
+      return { _tag: "held" };
+    }
     const found = target.value;
     const decision = decideAutoUpdate({
       dueVersion: found.due,

@@ -321,6 +321,7 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
       }),
     remove: (path) =>
       Effect.sync(() => {
+        artifactContents.delete(path);
         updateRestartMarkers.delete(path);
         updateMarkerContents.delete(path);
         installRecords.delete(path);

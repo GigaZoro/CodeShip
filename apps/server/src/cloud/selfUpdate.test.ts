@@ -228,6 +228,7 @@ const makeHarness = Effect.fn("test.make_self_update_harness")(function* (
       DesktopAppUpdate.DesktopAppUpdate,
       options.desktopAppUpdate ?? {
         available: false,
+        target: Effect.undefined,
         run: () => Effect.die("unexpected desktop app update run"),
       },
     ),
@@ -372,6 +373,7 @@ it.layer(NodeServices.layer)("server self update", (it) => {
         desktopAppUpdate: {
           available: true,
           notAppliedVersion: Effect.undefined,
+          target: Effect.undefined,
           cancel: () => Effect.void,
           run: () => Effect.die("unexpected desktop app update run"),
           commit: () => Effect.never,
@@ -426,6 +428,7 @@ it.layer(NodeServices.layer)("server self update", (it) => {
         desktopAppUpdate: {
           available: true,
           notAppliedVersion: Effect.undefined,
+          target: Effect.undefined,
           cancel: () => Effect.void,
           run: (reportProgress) =>
             reportProgress("downloading").pipe(
@@ -671,6 +674,7 @@ it.layer(NodeServices.layer)("server self update", (it) => {
             available: true,
             run: () => Effect.die("unexpected desktop run"),
             notAppliedVersion: Effect.undefined,
+            target: Effect.undefined,
             cancel: () => Effect.void,
             commit: (_requestId, onHandoffAccepted) =>
               Effect.gen(function* () {
@@ -720,6 +724,7 @@ it.layer(NodeServices.layer)("server self update", (it) => {
             available: true,
             run: () => Effect.die("unexpected desktop run"),
             notAppliedVersion: Effect.undefined,
+            target: Effect.undefined,
             cancel: () => Effect.void,
             commit: (_requestId, onHandoffAccepted) =>
               Effect.gen(function* () {

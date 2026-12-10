@@ -36,7 +36,7 @@ const pin: PinnedRelease = {
   version: "1.2.4",
   sha256: "fceac3aae5a14833402422f8f370756463b3657e56f1b86aec2b137c74eb4b77",
   assetId: 42,
-  assetName: "T3-Code-1.2.4-arm64.zip",
+  assetName: "T3-Code-1.2.4-x64.zip",
   releaseSeq: 10,
 };
 const pinnedFile = `/cache/pending/${pin.assetName}`;
@@ -835,6 +835,10 @@ describe("DesktopUpdates", () => {
 
         const result = yield* updates.installPrepared(pin.version);
         assert.isTrue(result.failed);
+        assert.equal(
+          result.state.message,
+          "The downloaded installer is missing. Check for updates again.",
+        );
         assert.equal(harness.checkCount(), 0);
         assert.equal(harness.downloadCount(), 0);
         assert.equal(harness.quitAndInstalls(), 0);
@@ -1312,6 +1316,92 @@ describe("DesktopUpdates", () => {
         assert.deepEqual(harness.installSteps, []);
         assert.equal(harness.checkCount(), 0);
         assert.equal(harness.downloadCount(), 0);
+      }),
+    ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
+  });
+
+  it.effect.each([
+    { phase: "prepare", missing: true },
+    { phase: "prepare", missing: false },
+    { phase: "install", missing: true },
+    { phase: "install", missing: false },
+  ])(
+    "re-stages the same pin after $phase finds invalid bytes (missing: $missing)",
+    ({ phase, missing }) => {
+      const downloads: PinnedRelease[] = [];
+      const harness = makeHarness({
+        downloadPinnedRelease: (release) =>
+          Effect.sync(() => {
+            downloads.push(release);
+            assert.isFalse(harness.artifactContents.has(pinnedFile));
+            harness.deletedFiles.delete(pinnedFile);
+            harness.artifactContents.set(pinnedFile, pinnedBytes);
+            return pinnedFile;
+          }),
+      });
+      return Effect.scoped(
+        Effect.gen(function* () {
+          const updates = yield* DesktopUpdates.DesktopUpdates;
+          yield* updates.configure;
+          yield* updates.stagePinnedRelease(pin);
+          if (missing) {
+            harness.artifactContents.delete(pinnedFile);
+            harness.deletedFiles.add(pinnedFile);
+          } else {
+            harness.artifactContents.set(pinnedFile, "corrupted");
+          }
+          if (phase === "install") {
+            assert.isTrue((yield* updates.installPrepared(pin.version, pin)).failed);
+            assert.equal(harness.quitAndInstalls(), 0);
+            assert.isFalse(harness.artifactContents.has(pinnedFile));
+          }
+          yield* updates.stagePinnedRelease(pin);
+          assert.isTrue((yield* updates.installPrepared(pin.version, pin)).accepted);
+          assert.deepEqual(downloads, [pin, pin]);
+          assert.equal(harness.quitAndInstalls(), 1);
+        }),
+      ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
+    },
+  );
+
+  it.effect("rejects a pin for another desktop architecture before downloading", () => {
+    const wrongArch = { ...pin, assetName: "T3-Code-1.2.4-arm64.zip" };
+    const harness = makeHarness({ downloadPinnedRelease: () => Effect.succeed(pinnedFile) });
+    harness.artifactContents.set(pinnedFile, pinnedBytes);
+    return Effect.scoped(
+      Effect.gen(function* () {
+        const updates = yield* DesktopUpdates.DesktopUpdates;
+        yield* updates.configure;
+        const error = yield* updates.stagePinnedRelease(wrongArch).pipe(Effect.flip);
+        assert.equal(error.reason, "target-mismatch");
+      }),
+    ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
+  });
+
+  it.effect("stages and installs the pinned .deb on a Debian-package desktop", () => {
+    const deb = { ...pin, assetName: "T3-Code-1.2.4-x64.deb" };
+    const harness = makeHarness({
+      platform: "linux",
+      packageType: "deb\n",
+      downloadPinnedRelease: (release) =>
+        Effect.sync(() => {
+          assert.deepEqual(release, deb);
+          return pinnedFile;
+        }),
+    });
+    harness.artifactContents.set(pinnedFile, pinnedBytes);
+    return Effect.scoped(
+      Effect.gen(function* () {
+        const updates = yield* DesktopUpdates.DesktopUpdates;
+        yield* updates.configure;
+        assert.deepEqual(updates.updateTarget, {
+          platform: "linux",
+          arch: "x64",
+          packageKind: "deb",
+        });
+        yield* updates.stagePinnedRelease(deb);
+        assert.isTrue((yield* updates.installPrepared(deb.version, deb)).accepted);
+        assert.equal(harness.quitAndInstalls(), 1);
       }),
     ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
   });
