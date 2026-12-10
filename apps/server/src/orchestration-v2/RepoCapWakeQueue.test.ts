@@ -1022,16 +1022,48 @@ it.effect("a ready chat whose parent cannot be read still lets the line move", (
     // The unreadable chat's own send waits ahead of the healthy one.
     yield* agentSend(parent, "unreadable-parent-own-send", true);
     yield* TestClock.adjust("1 second");
+    yield* agentSend(older, "unreadable-parent-older-send", true);
+    yield* TestClock.adjust("1 second");
+    // The ready child still lands its change ahead of the older send.
+    yield* agentSend(child, "unreadable-parent-child-send", true);
     yield* sql`
       UPDATE orchestration_v2_projection_threads
       SET payload_json = json_set(payload_json, '$.title', 42)
       WHERE thread_id = ${parent}
     `;
-    yield* agentSend(older, "unreadable-parent-older-send", true);
     const queue = yield* RepoCapWakeQueue.make;
     yield* queue.queueChanged;
 
-    assert.equal((yield* runsOf(older))[0]?.status, "starting");
+    assert.deepEqual(
+      [(yield* runsOf(child))[0]?.status, (yield* runsOf(older))[0]?.status],
+      ["starting", "queued"],
+    );
+  }).pipe(Effect.provide(Layer.merge(layerTest, oneSeatAdmission()))),
+);
+
+it.effect("a ready chat still goes first when another ready chat cannot be read", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const older = yield* createIdleThread("unreadable-candidate-older-send");
+    const broken = yield* createIdleThread("unreadable-candidate-broken");
+    const ready = yield* createIdleThread("unreadable-candidate-ready");
+    yield* linkReadyPullRequest(broken, 16);
+    yield* linkReadyPullRequest(ready, 17);
+    yield* sql`
+      UPDATE orchestration_v2_projection_threads
+      SET payload_json = json_set(payload_json, '$.title', 42)
+      WHERE thread_id = ${broken}
+    `;
+    yield* agentSend(older, "unreadable-candidate-older-send", true);
+    yield* TestClock.adjust("1 second");
+    yield* agentSend(ready, "unreadable-candidate-ready-send", true);
+    const queue = yield* RepoCapWakeQueue.make;
+    yield* queue.queueChanged;
+
+    assert.deepEqual(
+      [(yield* runsOf(ready))[0]?.status, (yield* runsOf(older))[0]?.status],
+      ["starting", "queued"],
+    );
   }).pipe(Effect.provide(Layer.merge(layerTest, oneSeatAdmission()))),
 );
 
