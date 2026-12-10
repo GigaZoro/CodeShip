@@ -1845,6 +1845,10 @@ interface ReadySinceRow {
   readonly since: number;
 }
 
+interface ReviewRow extends ReadySinceRow {
+  readonly verdict: string | null;
+}
+
 interface LandingCommandRow {
   readonly thread_id: string;
   readonly command: string | null;
@@ -11622,17 +11626,19 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           AND json_extract(link.value, '$.snapshot.isDraft') = 0
           AND json_extract(link.value, '$.snapshot.reviewDecision') IS NOT 'changes-requested'
           AND json_extract(link.value, '$.snapshot.checksState') IS NOT 'failing'
+          AND json_extract(link.value, '$.snapshot.mergeability') IS NOT 'conflicting'
         GROUP BY live.thread_id
       `;
       // A chat with an open pull request is ready when that pull request is, whatever was reviewed.
-      const reviews = yield* sql<ReadySinceRow>`
+      const reviews = yield* sql<ReviewRow>`
         WITH live AS MATERIALIZED (
           SELECT thread_id, payload_json FROM orchestration_v2_projection_threads
           WHERE deleted_at IS NULL AND archived_at IS NULL
             AND json_extract(payload_json, '$.settledOverride') IS NOT 'settled'
             AND json_extract(payload_json, '$.settledAt') IS NULL
         )
-        SELECT live.thread_id, julianday(review.completed_at) AS since
+        SELECT live.thread_id, julianday(review.completed_at) AS since,
+          json_extract(review.payload_json, '$.review.outcome.verdict') AS verdict
         FROM live JOIN orchestration_v2_projection_subagents AS review ON review.thread_id = live.thread_id
         WHERE (json_type(review.payload_json, '$.review') = 'object' OR json_extract(review.payload_json, '$.workflowRole') = 'review')
           AND review.status = 'completed'
@@ -11681,8 +11687,19 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           Math.min(readySince.get(row.thread_id) ?? Infinity, row.since),
         );
       for (const row of readyPullRequests) ready(row);
-      for (const row of reviews) {
-        if (row.since > (landedAt.get(row.thread_id) ?? -Infinity)) ready(row);
+      // Ready from the first approval since its last landing that no later review rejected.
+      // A review recorded before verdicts were (no outcome) approves, as it did then.
+      const approvedSince = new Map<string, number | null>();
+      for (const row of reviews.toSorted((a, b) => a.since - b.since)) {
+        if (row.since <= (landedAt.get(row.thread_id) ?? -Infinity)) continue;
+        const since = approvedSince.get(row.thread_id) ?? null;
+        approvedSince.set(
+          row.thread_id,
+          row.verdict === null || row.verdict === "approved" ? (since ?? row.since) : null,
+        );
+      }
+      for (const [thread_id, since] of approvedSince) {
+        if (since !== null) ready({ thread_id, since });
       }
       if (readySince.size === 0) return [];
       const rows = yield* sql<{ readonly thread_id: string; readonly payload_json: string }>`
