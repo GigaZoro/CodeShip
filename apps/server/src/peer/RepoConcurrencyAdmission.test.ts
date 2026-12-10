@@ -20,6 +20,7 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import { ChildProcessSpawner } from "effect/process";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -151,6 +152,8 @@ function makeAdmissionDependencies(input: {
   >;
   readonly threads?: ReadonlyMap<ThreadId, OrchestrationV2AppThread>;
   readonly awaitingLanding?: ReadonlyArray<ThreadId>;
+  /** Changes under way that are not ready to land: sent back, or with checks still red. */
+  readonly inFlight?: ReadonlyArray<ThreadId>;
   /** Threads whose turn only waits on another thread. */
   readonly blocked?: ReadonlySet<ThreadId>;
   readonly drainSenders?: ReadonlyArray<ThreadId>;
@@ -218,6 +221,10 @@ function makeAdmissionDependencies(input: {
         ),
       getRepoCapacityWorktrees: () => Effect.succeed(input.worktrees ?? []),
       getThreadsAwaitingLanding: Effect.succeed(input.awaitingLanding ?? []),
+      hasChangeInFlight: (threadId) =>
+        Effect.succeed(
+          [...(input.awaitingLanding ?? []), ...(input.inFlight ?? [])].includes(threadId),
+        ),
       hasDrainSender: (threadIds) =>
         Effect.succeed(threadIds.some((id) => input.drainSenders?.includes(id) === true)),
       getThread: (threadId) => {
@@ -257,6 +264,8 @@ function makeAdmissionLayer(input: {
   >;
   readonly threads?: ReadonlyMap<ThreadId, OrchestrationV2AppThread>;
   readonly awaitingLanding?: ReadonlyArray<ThreadId>;
+  /** Changes under way that are not ready to land: sent back, or with checks still red. */
+  readonly inFlight?: ReadonlyArray<ThreadId>;
   readonly blocked?: ReadonlySet<ThreadId>;
   readonly drainSenders?: ReadonlyArray<ThreadId>;
   readonly peerLinks?: ReadonlyArray<PeerLinkSummary>;
@@ -933,6 +942,41 @@ describe("RepoConcurrencyAdmission.check", () => {
         }).pipe(Effect.provide(layer));
       }
     }),
+  );
+
+  it.effect(
+    "lets a reviewer send a change back past red checks on main, though it is not ready to land",
+    () =>
+      Effect.gen(function* () {
+        const sentBack = ThreadId.make("thread:sent-back");
+        const idle = ThreadId.make("thread:no-change");
+        const reviewer = ThreadId.make("thread:reviewer");
+        const person = ThreadId.make("thread:person");
+        const redMain = Layer.mock(ChildProcessSpawner.ChildProcessSpawner)({
+          string: () => Effect.succeed("FAILURE"),
+        });
+        const layer = makeAdmissionLayer({
+          threads: new Map([
+            [sentBack, gateThread],
+            [idle, gateThread],
+          ]),
+          inFlight: [sentBack],
+          drainSenders: [reviewer],
+        }).pipe(Layer.provide(Layer.merge(gateSettings("enforce", 4), redMain)));
+        const failures = yield* Effect.gen(function* () {
+          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+          const wake = (wakeThreadId: ThreadId, senderThreadIds: ReadonlyArray<ThreadId>) =>
+            admission
+              .check({ projectId: TARGET_PROJECT_ID, wakeThreadId, senderThreadIds })
+              .pipe(Effect.map((decision) => decision.gateFailure ?? "admitted"));
+          return [
+            yield* wake(sentBack, [reviewer]),
+            yield* wake(sentBack, [person]),
+            yield* wake(idle, [reviewer]),
+          ];
+        }).pipe(Effect.provide(layer));
+        assert.deepEqual(failures, ["admitted", "main_red", "main_red"]);
+      }),
   );
 
   it.effect("admits a linked environment's wake whether or not its sender drains", () =>
