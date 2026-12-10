@@ -11895,7 +11895,22 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         SELECT thread_id, payload_json FROM orchestration_v2_projection_threads
         WHERE thread_id IN (SELECT value FROM json_each(${encodeIdList([...inFlight])}))
       `;
-      const threads = yield* Effect.forEach(rows, (row) => decodeThreadPayload(row.payload_json));
+      // Across every chat, one unreadable chat must not cost the others their place in line; asked
+      // about one chat, its read failing is the answer.
+      const decoded = yield* Effect.forEach(rows, (row) =>
+        only !== null
+          ? decodeThreadPayload(row.payload_json)
+          : decodeThreadPayload(row.payload_json).pipe(
+              Effect.tapError((cause) =>
+                Effect.logWarning("orchestration-v2.projection.landing-candidate-unreadable", {
+                  threadId: row.thread_id,
+                  cause,
+                }),
+              ),
+              Effect.orElseSucceed(() => null),
+            ),
+      );
+      const threads = decoded.filter((thread) => thread !== null);
       // A review, plan or research chat lands nothing, whatever it reviewed or linked.
       const implementations = threads.filter((thread) => !isNonImplementationThread(thread));
       const sinceOf = (thread: { readonly id: ThreadId }) => readySince.get(thread.id) ?? 0;

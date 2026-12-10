@@ -196,9 +196,17 @@ export const make = Effect.gen(function* () {
       ) {
         break;
       }
-      const parent = yield* projections
-        .findThread(parentThreadId)
-        .pipe(NodeSqliteClient.inBackground);
+      // An unreadable parent ends the chain where it is: the chats below still land the change.
+      const parent = yield* projections.findThread(parentThreadId).pipe(
+        NodeSqliteClient.inBackground,
+        Effect.tapError((cause) =>
+          Effect.logWarning("orchestration-v2.repo-cap-queue.chat-read-failed", {
+            threadId: parentThreadId,
+            cause,
+          }),
+        ),
+        Effect.orElseSucceed(() => null),
+      );
       if (
         parent === null ||
         parent.projectId !== head.projectId ||
