@@ -1849,7 +1849,7 @@ export function applyToProjection(
 
 interface LandingCandidateRow {
   readonly thread_id: string;
-  readonly kind: "pull_request" | "review";
+  readonly kind: "pull_request" | "review" | "unreadable";
   readonly since: number;
   /** For a pull request, whether it is up for merge and nothing newer says otherwise. */
   readonly ready: number | null;
@@ -11643,34 +11643,65 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
     // isPullRequestReadyToLand's rules, applied here in SQL. Given a thread, only that one's.
     const landingStates = Effect.fnUntraced(function* (only: ThreadId | null) {
       const candidates = yield* sql<LandingCandidateRow>`
-        WITH RECURSIVE live AS MATERIALIZED (
-          -- Only the pull request links are kept: copying every live chat's whole payload costs more.
-          SELECT thread_id, json_extract(payload_json, '$.pullRequests') AS pull_requests
-          FROM orchestration_v2_projection_threads
-          WHERE deleted_at IS NULL AND archived_at IS NULL
-            -- Across every chat, one unreadable chat is skipped; asked about one, its read fails.
-            ${only === null ? sql`AND json_valid(payload_json)` : sql`AND thread_id = ${only}`}
-            AND json_extract(payload_json, '$.settledOverride') IS NOT 'settled'
-            AND json_extract(payload_json, '$.settledAt') IS NULL
+        WITH RECURSIVE checked AS MATERIALIZED (
+          -- Across every chat, a chat whose payload or one of whose subagents cannot be read is
+          -- reported and passed over, so a missing veto cannot approve it; asked about one chat,
+          -- its read fails. Only the pull request links are kept: copying whole payloads costs more.
+          SELECT thread_id, readable,
+            CASE WHEN readable AND json_type(payload_json, '$.pullRequests') = 'array'
+              THEN json_extract(payload_json, '$.pullRequests')
+            END AS pull_requests
+          FROM (
+            SELECT thread_id, payload_json,
+              ${
+                only === null
+                  ? sql`json_valid(payload_json) AND NOT EXISTS (
+                      SELECT 1 FROM orchestration_v2_projection_subagents AS subagent
+                      WHERE subagent.thread_id = thread.thread_id AND NOT json_valid(subagent.payload_json)
+                    )`
+                  : sql`1`
+              } AS readable
+            FROM orchestration_v2_projection_threads AS thread
+            WHERE deleted_at IS NULL AND archived_at IS NULL
+              ${only === null ? sql`` : sql`AND thread_id = ${only}`}
+          )
+          WHERE CASE WHEN readable
+            THEN json_extract(payload_json, '$.settledOverride') IS NOT 'settled'
+              AND json_extract(payload_json, '$.settledAt') IS NULL
+            ELSE 1
+          END
+        ),
+        live AS MATERIALIZED (SELECT thread_id, pull_requests FROM checked WHERE readable),
+        -- The live chats' subagents, each payload read once. CROSS JOIN keeps the chats the outer
+        -- loop, so only a readable chat's subagent is ever parsed; later steps compare columns.
+        subagents AS MATERIALIZED (
+          SELECT subagent.subagent_id, subagent.thread_id, subagent.status, subagent.completed_at,
+            subagent.updated_at, subagent.started_at,
+            (
+              json_type(subagent.payload_json, '$.review') = 'object'
+              OR json_extract(subagent.payload_json, '$.workflowRole') = 'review'
+            ) AS is_review,
+            json_extract(subagent.payload_json, '$.review.outcome.verdict') AS verdict,
+            json_extract(subagent.payload_json, '$.review.part') AS part,
+            json_extract(subagent.payload_json, '$.review.round') AS round,
+            json_extract(subagent.payload_json, '$.replacedByTaskId') AS replaced_by
+          FROM live
+          CROSS JOIN orchestration_v2_projection_subagents AS subagent ON subagent.thread_id = live.thread_id
         ),
         -- What each failed reviewer was replaced by, through retries that were cancelled in turn.
         -- UNION drops a row already reached, so a cycle of replacements ends the walk.
         review_replacements(origin_id, thread_id, target_id) AS (
-          SELECT failed.subagent_id, failed.thread_id, json_extract(failed.payload_json, '$.replacedByTaskId')
-          FROM live JOIN orchestration_v2_projection_subagents AS failed ON failed.thread_id = live.thread_id
-          WHERE failed.status IN ('failed', 'interrupted')
-            AND json_extract(failed.payload_json, '$.replacedByTaskId') IS NOT NULL
+          SELECT subagent_id, thread_id, replaced_by FROM subagents
+          WHERE status IN ('failed', 'interrupted') AND replaced_by IS NOT NULL
           UNION
-          SELECT chain.origin_id, chain.thread_id, json_extract(next.payload_json, '$.replacedByTaskId')
+          SELECT chain.origin_id, chain.thread_id, next.replaced_by
           FROM review_replacements AS chain
-          JOIN orchestration_v2_projection_subagents AS next
-            ON next.subagent_id = chain.target_id AND next.thread_id = chain.thread_id
-          WHERE next.status = 'cancelled'
-            AND json_extract(next.payload_json, '$.replacedByTaskId') IS NOT NULL
+          JOIN subagents AS next ON next.subagent_id = chain.target_id AND next.thread_id = chain.thread_id
+          WHERE next.status = 'cancelled' AND next.replaced_by IS NOT NULL
         ),
         own_links AS MATERIALIZED (
           SELECT live.thread_id, link.value AS link
-          FROM live, json_each(CASE WHEN json_type(live.pull_requests) = 'array' THEN live.pull_requests END) AS link
+          FROM live, json_each(live.pull_requests) AS link
           WHERE link.type = 'object'
         ),
         linked_repositories AS MATERIALIZED (
@@ -11727,8 +11758,20 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           FROM pull_request_snapshots
           GROUP BY host, repository, number
         ),
+        -- A copy that missed a block another live copy saw keeps a stale readySince: the current
+        -- ready period starts after the last block, at a copy's own start when that is later, else
+        -- at the first sync that found it up for merge again.
         linked_open_pull_requests AS MATERIALIZED (
-          SELECT own.thread_id, own.since,
+          SELECT own.thread_id,
+            CASE WHEN evidence.blocked_synced >= own.since
+              THEN COALESCE((
+                SELECT MIN(CASE WHEN copy.since > evidence.blocked_synced THEN copy.since ELSE copy.synced END)
+                FROM pull_request_snapshots AS copy
+                WHERE copy.host = own.host AND copy.repository = own.repository AND copy.number = own.number
+                  AND copy.on_live_chat AND copy.up_for_merge = 1 AND copy.synced > evidence.blocked_synced
+              ), own.synced)
+              ELSE own.since
+            END AS since,
             (own.up_for_merge = 1 AND COALESCE(evidence.blocked_synced > own.synced, 0) = 0) AS ready
           FROM live JOIN pull_request_snapshots AS own ON own.thread_id = live.thread_id
           LEFT JOIN pull_request_evidence AS evidence
@@ -11748,14 +11791,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         -- round back until a retry of its round starts after it; a cancelled one was replaced and
         -- judges nothing.
         reviews AS (
-          SELECT live.thread_id, 'review' AS kind,
+          SELECT review.thread_id, 'review' AS kind,
             julianday(CASE WHEN review.status = 'completed' THEN review.completed_at ELSE review.updated_at END) AS since,
-            NULL AS ready,
-            json_extract(review.payload_json, '$.review.outcome.verdict') AS verdict,
-            json_extract(review.payload_json, '$.review.part') AS part,
-            json_extract(review.payload_json, '$.review.round') AS round
-          FROM live JOIN orchestration_v2_projection_subagents AS review ON review.thread_id = live.thread_id
-          WHERE (json_type(review.payload_json, '$.review') = 'object' OR json_extract(review.payload_json, '$.workflowRole') = 'review')
+            NULL AS ready, review.verdict, review.part, review.round
+          FROM subagents AS review
+          WHERE review.is_review
             AND (
               (review.status = 'completed' AND review.completed_at IS NOT NULL)
               OR review.status IN ('idle', 'pending', 'running', 'waiting', 'failed', 'interrupted')
@@ -11766,34 +11806,34 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             AND NOT (
               review.status IN ('failed', 'interrupted')
               AND EXISTS (
-                SELECT 1 FROM orchestration_v2_projection_subagents AS retry
+                SELECT 1 FROM subagents AS retry
                 WHERE retry.thread_id = review.thread_id
                   AND retry.subagent_id <> review.subagent_id
                   AND retry.status <> 'cancelled'
-                  AND (json_type(retry.payload_json, '$.review') = 'object' OR json_extract(retry.payload_json, '$.workflowRole') = 'review')
+                  AND retry.is_review
                   AND (
                     retry.subagent_id IN (
                       SELECT target_id FROM review_replacements WHERE origin_id = review.subagent_id
                     )
                     OR (
-                      json_extract(review.payload_json, '$.replacedByTaskId') IS NULL
-                      AND json_extract(retry.payload_json, '$.review.part') IS json_extract(review.payload_json, '$.review.part')
-                      AND json_extract(retry.payload_json, '$.review.round') IS json_extract(review.payload_json, '$.review.round')
+                      review.replaced_by IS NULL
+                      AND retry.part IS review.part
+                      AND retry.round IS review.round
                       AND julianday(COALESCE(retry.started_at, retry.updated_at)) >= julianday(review.updated_at)
                       AND NOT EXISTS (
-                        SELECT 1 FROM orchestration_v2_projection_subagents AS claimant
+                        SELECT 1 FROM subagents AS claimant
                         WHERE claimant.thread_id = review.thread_id
-                          AND json_extract(claimant.payload_json, '$.replacedByTaskId') = retry.subagent_id
+                          AND claimant.replaced_by = retry.subagent_id
                       )
                       AND NOT EXISTS (
-                        SELECT 1 FROM orchestration_v2_projection_subagents AS twin
+                        SELECT 1 FROM subagents AS twin
                         WHERE twin.thread_id = review.thread_id
                           AND twin.subagent_id <> review.subagent_id
                           AND twin.status IN ('failed', 'interrupted')
-                          AND json_extract(twin.payload_json, '$.replacedByTaskId') IS NULL
-                          AND (json_type(twin.payload_json, '$.review') = 'object' OR json_extract(twin.payload_json, '$.workflowRole') = 'review')
-                          AND json_extract(twin.payload_json, '$.review.part') IS json_extract(review.payload_json, '$.review.part')
-                          AND json_extract(twin.payload_json, '$.review.round') IS json_extract(review.payload_json, '$.review.round')
+                          AND twin.replaced_by IS NULL
+                          AND twin.is_review
+                          AND twin.part IS review.part
+                          AND twin.round IS review.round
                       )
                     )
                   )
@@ -11801,19 +11841,27 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             )
             AND NOT EXISTS (
               SELECT 1 FROM own_links AS own
-              WHERE own.thread_id = live.thread_id
+              WHERE own.thread_id = review.thread_id
                 AND json_extract(own.link, '$.source') IS NOT 'stack-dismissed'
                 AND json_extract(own.link, '$.snapshot.state') = 'open'
             )
             AND NOT EXISTS (
               SELECT 1 FROM own_links AS own
-              WHERE own.thread_id = live.thread_id
+              WHERE own.thread_id = review.thread_id
                 AND json_extract(own.link, '$.snapshot.state') = 'merged'
                 AND julianday(COALESCE(json_extract(own.link, '$.snapshot.mergedAt'), json_extract(own.link, '$.snapshot.syncedAt'))) >= julianday(review.completed_at)
             )
         )
         SELECT * FROM open_pull_requests UNION ALL SELECT * FROM reviews
+        UNION ALL
+        SELECT thread_id, 'unreadable', NULL, NULL, NULL, NULL, NULL FROM checked WHERE NOT readable
       `;
+      for (const row of candidates) {
+        if (row.kind !== "unreadable") continue;
+        yield* Effect.logWarning("orchestration-v2.projection.landing-candidate-unreadable", {
+          threadId: row.thread_id,
+        });
+      }
       const reviews = candidates
         .filter((row) => row.kind === "review")
         .toSorted((a, b) => a.since - b.since);
@@ -11850,8 +11898,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 FROM orchestration_v2_projection_turn_items
                 WHERE thread_id IN (SELECT member_id FROM unit WHERE depth = 0)
                   AND type = 'command_execution'
-                  AND json_extract(payload_json, '$.exitCode') = 0
-                  AND json_extract(payload_json, '$.input') LIKE '%landing-turn%'
+                  -- Across every chat an unreadable item proves no landing; asked about one, it fails.
+                  AND (CASE WHEN ${only === null ? sql`json_valid(payload_json)` : sql`1`}
+                    THEN json_extract(payload_json, '$.exitCode') = 0
+                      AND json_extract(payload_json, '$.input') LIKE '%landing-turn%'
+                  END)
                   AND julianday(updated_at) > ${reviews[0]!.since}
                 UNION ALL
                 SELECT member.thread_id, 'merge', NULL,
