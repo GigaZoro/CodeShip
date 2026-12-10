@@ -1991,7 +1991,7 @@ it.effect("landing readiness counts only ready, unlanded changes, longest ready 
     const now = yield* DateTime.now;
     const ago = (minutes: number) => DateTime.subtract(now, { minutes });
     const iso = (minutes: number) => DateTime.formatIso(ago(minutes));
-    const create = (id: string, tags?: ReadonlyArray<string>) => {
+    const create = (id: string, tags?: ReadonlyArray<string>, parentThreadId?: ThreadId) => {
       const threadId = ThreadId.make(id);
       const thread = {
         ...(tags === undefined ? {} : { tags }),
@@ -2007,7 +2007,14 @@ it.effect("landing readiness counts only ready, unlanded changes, longest ready 
         branch: id,
         worktreePath: `/worktrees/${id}`,
         activeProviderThreadId: null,
-        lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+        lineage:
+          parentThreadId === undefined
+            ? { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId }
+            : {
+                parentThreadId,
+                relationshipToParent: "subagent" as const,
+                rootThreadId: parentThreadId,
+              },
         forkedFrom: null,
         createdAt: ago(48 * 60),
         updatedAt: now,
@@ -2037,6 +2044,8 @@ it.effect("landing readiness counts only ready, unlanded changes, longest ready 
         readonly checksState?: "failing" | "passing";
         readonly mergedAt?: string;
         readonly mergeability?: "conflicting";
+        readonly reviewDecision?: "review-required";
+        readonly rebaseRequired?: boolean;
       },
       readySinceMinutesAgo?: number,
     ) =>
@@ -2077,7 +2086,7 @@ it.effect("landing readiness counts only ready, unlanded changes, longest ready 
       minutesAgo: number,
       status: "running" | "completed",
       updatedMinutesAgo = minutesAgo,
-      verdict?: "approved" | "changes_required" | "blocked",
+      verdict: "approved" | "changes_required" | "blocked" | null = "approved",
     ) => {
       const nodeId = NodeId.make(`node:${thread.id}:review:${minutesAgo}`);
       const at = ago(minutesAgo);
@@ -2111,7 +2120,7 @@ it.effect("landing readiness counts only ready, unlanded changes, longest ready 
           completedAt: status === "completed" ? at : null,
           updatedAt,
           workflowRole: "review",
-          ...(verdict === undefined
+          ...(verdict === null
             ? {}
             : {
                 review: {
@@ -2126,8 +2135,15 @@ it.effect("landing readiness counts only ready, unlanded changes, longest ready 
         },
       });
     };
-    const reviewed = (id: string, minutesAgo: number, tags?: ReadonlyArray<string>) =>
-      create(id, tags).pipe(Effect.tap((thread) => addReview(thread, minutesAgo, "completed")));
+    const reviewed = (
+      id: string,
+      minutesAgo: number,
+      tags?: ReadonlyArray<string>,
+      parentThreadId?: ThreadId,
+    ) =>
+      create(id, tags, parentThreadId).pipe(
+        Effect.tap((thread) => addReview(thread, minutesAgo, "completed")),
+      );
     const landWithCommand = (
       thread: Thread,
       minutesAgo: number,
@@ -2197,6 +2213,8 @@ it.effect("landing readiness counts only ready, unlanded changes, longest ready 
     );
     // A review that asked for changes, or a later one that did, leaves nothing ready.
     yield* addReview(yield* create("not-ready:rejected"), 30, "completed", 30, "changes_required");
+    // A review that ended without a recorded verdict approved nothing.
+    yield* addReview(yield* create("not-ready:no-verdict"), 30, "completed", 30, null);
     const overruled = yield* create("not-ready:approval-then-rejection");
     yield* addReview(overruled, 60, "completed", 60, "approved");
     yield* addReview(overruled, 20, "completed", 20, "blocked");
@@ -2208,6 +2226,18 @@ it.effect("landing readiness counts only ready, unlanded changes, longest ready 
       state: "open",
       mergeability: "conflicting",
     });
+    yield* linkPullRequest(yield* create("not-ready:review-required-pr"), 6 * 60, {
+      state: "open",
+      reviewDecision: "review-required",
+    });
+    yield* linkPullRequest(yield* create("not-ready:rebase-required-pr"), 6 * 60, {
+      state: "open",
+      rebaseRequired: true,
+    });
+    // A delegated chat's change landed by the chat it lands through is landed.
+    const lander = yield* create("not-ready:landing-parent");
+    yield* reviewed("landed:by-parent", 30, undefined, lander.id);
+    yield* landWithCommand(lander, 10, 0);
     // A reviewer's own chat lands nothing.
     yield* reviewed("not-ready:review-chat", 30, ["review"]);
 
