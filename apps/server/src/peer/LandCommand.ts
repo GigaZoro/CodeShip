@@ -1,7 +1,8 @@
-// `land`, `land-rebased` and `push` each push to main under the landing turn. Node runs the script
-// as a whole step, so `printf`, `echo` or `grep` that only name it land nothing.
+// `land`, `land-rebased` and `push` each push to main under the landing turn, whatever their
+// arguments. Node runs the script as a whole step, so `printf`, `echo` or `grep` that only name it
+// land nothing.
 const LAND_STEP =
-  /^(?:[A-Za-z_]\w*=\S*\s+)*\S*node(?:\.exe)?\s+\S*landing-turn\.cjs\s+(?:land|land-rebased|push)(?:\s+\d*>>?\s*\S+)*$/i;
+  /^(?:[A-Za-z_]\w*=\S*\s+)*\S*node(?:\.exe)?\s+\S*landing-turn\.cjs\s+(?:land|land-rebased|push)(?:\s.*)?$/i;
 /** How far up its delegating chats a change looks for the one it lands through; real chains are one or two deep. */
 export const LANDING_UNIT_MAX_DEPTH = 8;
 // A shell started on one quoted script, as Codex and `bash -c` run commands.
@@ -10,8 +11,8 @@ const SHELL_SCRIPT =
 const SEPARATORS = new Set([";", "&", "|", "(", ")", "\n"]);
 
 /**
- * The words a shell runs, without their quoting: quotes and escapes go, and a separator inside
- * quotes is only text.
+ * The words a shell runs, without their quoting or comments: quotes and escapes go, and a quoted
+ * or escaped separator is only text.
  */
 function unquote(command: string): string {
   let words = "";
@@ -23,7 +24,18 @@ function unquote(command: string): string {
       if (continuation !== null) {
         words += " ";
         index += continuation[0].length;
+      } else if (index + 1 < command.length) {
+        index++;
+        const escaped = command[index]!;
+        words += SEPARATORS.has(escaped) ? " " : escaped;
       }
+      continue;
+    }
+    // A `#` that starts a word comments out the rest of its line.
+    if (quote === null && char === "#" && /(?:^|[\s;&|()])$/.test(words)) {
+      const end = command.indexOf("\n", index);
+      if (end === -1) break;
+      index = end - 1;
       continue;
     }
     if (char === "'" || char === '"') {
