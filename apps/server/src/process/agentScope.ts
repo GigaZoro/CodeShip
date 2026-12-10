@@ -440,21 +440,23 @@ export const make = Effect.gen(function* () {
       | Pick<TrackedScope, "unit" | "name" | "shared" | "continues" | "capBytes" | "slice">
       | undefined,
   ) {
+    const tracked: TrackedScope | undefined =
+      scope === undefined
+        ? undefined
+        : {
+            ...scope,
+            sliceControlGroup: "",
+            seenScopeOoms: undefined,
+            seenOoms: 0,
+            seenKills: 0,
+            peakBytes: undefined,
+            killed: undefined,
+          };
+    // Read before replacing the thread's entry, so an overlapping wrap still sees the previous one.
+    if (tracked !== undefined) tracked.seenScopeOoms = yield* readScopeOoms(systemctl, tracked);
     const previous = scopeByThread.get(threadId);
     scopeByThread.delete(threadId);
-    if (scope !== undefined) {
-      const tracked: TrackedScope = {
-        ...scope,
-        sliceControlGroup: "",
-        seenScopeOoms: undefined,
-        seenOoms: 0,
-        seenKills: 0,
-        peakBytes: undefined,
-        killed: undefined,
-      };
-      tracked.seenScopeOoms = yield* readScopeOoms(systemctl, tracked);
-      scopeByThread.set(threadId, tracked);
-    }
+    if (tracked !== undefined) scopeByThread.set(threadId, tracked);
     if (previous !== undefined) yield* forget(systemctl, previous.unit);
     if (scopeByThread.size > MAX_TRACKED_THREADS) yield* evictOldest(systemctl);
   });
@@ -723,7 +725,8 @@ export const make = Effect.gen(function* () {
                 shared: shared === true,
                 continues: continuing,
                 capBytes,
-                slice: owned && capBytes !== undefined ? slice : undefined,
+                // AGENT_SLICE's counters also hold every owned slice's scope OOMs.
+                slice: owned && capBytes !== undefined && slice === ownedSlice ? slice : undefined,
               }
             : undefined,
         );

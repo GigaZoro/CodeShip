@@ -805,6 +805,41 @@ describe("AgentScope service", () => {
     ),
   );
 
+  it.effect("names a cap kill in a slice the scope's launch created", () =>
+    withFakeSystemd(({ scope, units, cgroupRoot, stateDir }) =>
+      Effect.gen(function* () {
+        const unit = unitOf(
+          yield* scope.wrap({ command: "agent", args: [], name: "claude", threadId: "a" }),
+        );
+        ownedSliceOoms(units, cgroupRoot, stateDir)(1, 0);
+        units.set(unit, { activeState: "failed", result: "oom-kill" });
+
+        const killed = yield* scope.memoryKill("a");
+
+        expect(killed?.capBytes).toBe(scopeMemoryMax("agent", memory.total));
+      }),
+    ),
+  );
+
+  it.effect("claims no cap kill when the slice's counters were unreadable at launch", () =>
+    withFakeSystemd(({ scope, units, cgroupRoot, stateDir }) =>
+      Effect.gen(function* () {
+        const slice = ownedAgentSlice(stateDir);
+        NodeFS.mkdirSync(NodePath.join(cgroupRoot, slice), { recursive: true });
+        units.set(slice, { activeState: "active", result: "success", controlGroup: `/${slice}` });
+        const unit = unitOf(
+          yield* scope.wrap({ command: "agent", args: [], name: "claude", threadId: "a" }),
+        );
+        ownedSliceOoms(units, cgroupRoot, stateDir)(1, 0);
+        units.set(unit, { activeState: "failed", result: "oom-kill" });
+
+        const killed = yield* scope.memoryKill("a");
+
+        expect(killed).toEqual({ scope: "claude", capBytes: undefined, peakBytes: undefined });
+      }),
+    ),
+  );
+
   it.effect("reads the peak from a live agent cgroup where systemd does not report it", () =>
     withFakeSystemd(({ scope, units, cgroupRoot }) =>
       Effect.gen(function* () {
