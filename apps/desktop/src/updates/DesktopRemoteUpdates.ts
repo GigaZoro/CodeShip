@@ -2,7 +2,9 @@ import type {
   DesktopTelemetryRequestDesktopUpdate,
   DesktopUpdateRemoteOutcome,
   DesktopUpdateState,
+  PinnedRelease,
 } from "@t3tools/contracts";
+import { samePinnedRelease } from "@t3tools/contracts/resourceTelemetry";
 import * as Duration from "effect/Duration";
 import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
@@ -29,12 +31,15 @@ const { logInfo, logError } = DesktopObservability.makeComponentLogger("desktop-
 
 const ACTION_RETRY_DELAY = Duration.millis(250);
 const PREPARED_UPDATE_TTL = Duration.minutes(5);
+// A scheduled pin stays staged through chat patience, drain, and the final background-work grace.
+const PINNED_UPDATE_TTL = Duration.hours(7);
 
 interface PreparedUpdate {
   readonly requestId: string;
   readonly channel: DesktopTelemetryRequestDesktopUpdate["channel"];
   readonly targetVersion: DesktopTelemetryRequestDesktopUpdate["targetVersion"];
   readonly downloadedVersion: string;
+  readonly pinnedRelease?: PinnedRelease;
   readonly status: "prepared" | "committing" | "failed";
   readonly failureReason?: string;
   readonly expiresAt: number;
@@ -73,6 +78,7 @@ export const listen: Effect.Effect<
       readonly outcome: DesktopUpdateRemoteOutcome;
       readonly reason?: string;
       readonly preparedRequestId?: string;
+      readonly pinnedRelease?: PinnedRelease;
     },
     explicitRequestId?: string,
   ): Effect.Effect<void> => {
@@ -91,6 +97,9 @@ export const listen: Effect.Effect<
           ...(terminal?.preparedRequestId === undefined
             ? {}
             : { preparedRequestId: terminal.preparedRequestId }),
+          ...(terminal?.pinnedRelease === undefined
+            ? {}
+            : { pinnedRelease: terminal.pinnedRelease }),
           ...(reason ? { reason } : {}),
           state,
         }),
@@ -181,11 +190,20 @@ export const listen: Effect.Effect<
             prepared.value.status === "prepared" &&
             prepared.value.channel === request.channel &&
             prepared.value.targetVersion === request.targetVersion &&
-            (yield* updates.installableVersion) === prepared.value.downloadedVersion
+            (request.pinnedRelease === undefined
+              ? prepared.value.pinnedRelease === undefined &&
+                (yield* updates.installableVersion) === prepared.value.downloadedVersion
+              : samePinnedRelease(request.pinnedRelease, prepared.value.pinnedRelease))
           ) {
             yield* publishReport(
               state,
-              { outcome: "ready-to-install", preparedRequestId: prepared.value.requestId },
+              {
+                outcome: "ready-to-install",
+                preparedRequestId: prepared.value.requestId,
+                ...(prepared.value.pinnedRelease === undefined
+                  ? {}
+                  : { pinnedRelease: prepared.value.pinnedRelease }),
+              },
               request.requestId,
             );
             return;
@@ -205,6 +223,46 @@ export const listen: Effect.Effect<
           requestId: request.requestId,
           channel: request.channel,
         });
+        if (request.pinnedRelease !== undefined) {
+          const pin = request.pinnedRelease;
+          const staged = yield* Effect.raceFirst(
+            updates.stagePinnedRelease(pin).pipe(
+              Effect.as(true),
+              Effect.catch((error) =>
+                updates.getState.pipe(
+                  Effect.flatMap((state) =>
+                    publishReport(
+                      state,
+                      { outcome: "failed", reason: error.message },
+                      request.requestId,
+                    ),
+                  ),
+                  Effect.as(false),
+                ),
+              ),
+            ),
+            Deferred.await(cancellation).pipe(Effect.as(false)),
+          );
+          if (!staged) return;
+          yield* Ref.set(
+            preparedUpdateRef,
+            Option.some({
+              requestId: request.requestId,
+              channel: request.channel,
+              targetVersion: request.targetVersion,
+              downloadedVersion: pin.version,
+              pinnedRelease: pin,
+              status: "prepared",
+              expiresAt: (yield* Clock.currentTimeMillis) + Duration.toMillis(PINNED_UPDATE_TTL),
+            }),
+          );
+          yield* publishReport(
+            yield* updates.getState,
+            { outcome: "ready-to-install", pinnedRelease: pin },
+            request.requestId,
+          );
+          return;
+        }
         // A switch saves its track first, so the step machine never sees the old track's offer.
         // The saved track is the user's intent and stays even if this request fails: a track saved
         // toward Stable never offers an older build outside a guarded switch.
@@ -275,12 +333,7 @@ export const listen: Effect.Effect<
         const step = Effect.fn("DesktopRemoteUpdates.step")(function* (
           state: DesktopUpdateState,
         ): Effect.fn.Return<boolean, never, Scope.Scope> {
-          const next = nextRemoteDesktopUpdateStep(
-            state,
-            attempts,
-            disabledReason,
-            request.minimumVersion,
-          );
+          const next = nextRemoteDesktopUpdateStep(state, attempts, disabledReason);
           switch (next.action) {
             case "wait":
               return false;
@@ -507,16 +560,23 @@ export const listen: Effect.Effect<
         return;
       }
       yield* Ref.set(activeRequestIdRef, Option.some(commit.requestId));
-      if ((yield* updates.installableVersion) !== claim.prepared.downloadedVersion) {
+      if (
+        claim.prepared.pinnedRelease === undefined &&
+        (yield* updates.installableVersion) !== claim.prepared.downloadedVersion
+      ) {
         const reason = "This desktop update is no longer prepared.";
         if (yield* recordPreparedFailure(commit.requestId, reason)) {
           yield* publishReport(current, { outcome: "failed", reason }, commit.requestId);
         }
         return;
       }
-      const result = yield* updates.installPrepared(claim.prepared.downloadedVersion);
+      const result = yield* updates.installPrepared(
+        claim.prepared.downloadedVersion,
+        claim.prepared.pinnedRelease,
+      );
       if (
         !result.accepted &&
+        claim.prepared.pinnedRelease === undefined &&
         (yield* updates.installableVersion) === claim.prepared.downloadedVersion &&
         (yield* updates.isInstallActive)
       ) {

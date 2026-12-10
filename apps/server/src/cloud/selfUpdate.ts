@@ -1,5 +1,6 @@
 import { DESKTOP_UPDATE_IN_PROGRESS_MARKER_FILE } from "@t3tools/contracts/desktopBootstrap";
 import type { ServerSelfUpdateCapability } from "@t3tools/contracts/environment";
+import type { PinnedRelease } from "@t3tools/contracts/resourceTelemetry";
 import {
   ServerSelfUpdateError,
   type ServerSelfUpdateInput,
@@ -18,6 +19,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
+import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { HttpClient } from "effect/http";
 
@@ -85,6 +87,13 @@ export class ServerSelfUpdate extends Context.Service<
         stage: ServerSelfUpdateProgressStage,
       ) => Effect.Effect<void, ServerSelfUpdateError>,
     ) => Effect.Effect<PreparedServerSelfUpdate, ServerSelfUpdateError>;
+    readonly prepareDesktop: (
+      release: PinnedRelease,
+    ) => Effect.Effect<
+      { readonly activate: Effect.Effect<ServerSelfUpdateResult, ServerSelfUpdateError> },
+      ServerSelfUpdateError,
+      Scope.Scope
+    >;
     /**
      * Hands an already-prepared boot-service release to the launcher. `beforeHandoff` is the last
      * check before the launcher takes over; when it fails, nothing is handed off and the staged
@@ -98,10 +107,7 @@ export class ServerSelfUpdate extends Context.Service<
       onHandoffAccepted?: () => Effect.Effect<void>,
       beforeHandoff?: () => Effect.Effect<void, ServerSelfUpdateError>,
     ) => Effect.Effect<ServerSelfUpdateResult, ServerSelfUpdateError>;
-    /**
-     * Automatic installs pass `beforeHandoff` to recheck after preparation and commit in the
-     * same request. A manual desktop update returns a token for the client's separate commit.
-     */
+    /** A desktop update returns a token for the client's separate commit. */
     readonly update: (
       input: ServerSelfUpdateInput,
       reportProgress?: (
@@ -538,6 +544,31 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
     }).pipe(Effect.onError(() => Ref.set(inFlight, false)));
   });
 
+  const prepareDesktop = Effect.fn("cloud.server_self_update.prepare_desktop")(function* (
+    pinnedRelease: PinnedRelease,
+  ) {
+    const refusal = managedUpdateRefusal(
+      policy.document,
+      cliReleaseChannelOf(pinnedRelease.version),
+    );
+    if (refusal !== undefined) return yield* failWith(refusal);
+    return yield* Effect.uninterruptibleMask((restore) =>
+      Effect.gen(function* () {
+        const prepared = yield* restore(desktopAppUpdate.run(() => Effect.void, { pinnedRelease }));
+        const token = prepared.desktopUpdateToken;
+        if (token === undefined)
+          return yield* failWith("The desktop app did not prepare the pinned release.");
+        desktopTargets.set(token, pinnedRelease.version);
+        yield* Effect.addFinalizer(() =>
+          desktopAppUpdate
+            .cancel(token)
+            .pipe(Effect.ensuring(Effect.sync(() => desktopTargets.delete(token)))),
+        );
+        return { activate: commitDesktopWithDrainHold(token) };
+      }),
+    );
+  });
+
   const update: ServerSelfUpdate["Service"]["update"] = Effect.fn(
     "cloud.server_self_update.update",
   )(function* (
@@ -561,21 +592,12 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
           reportProgress,
           input.channel !== undefined
             ? { channel: input.channel, targetVersion: input.targetVersion }
-            : beforeHandoff !== undefined
-              ? { minimumVersion: input.targetVersion }
-              : undefined,
+            : undefined,
         );
         if (prepared.desktopUpdateToken !== undefined) {
           desktopTargets.set(prepared.desktopUpdateToken, prepared.targetVersion);
         }
-        if (beforeHandoff === undefined || prepared.desktopUpdateToken === undefined) {
-          return prepared;
-        }
-        const token = prepared.desktopUpdateToken;
-        return yield* beforeHandoff().pipe(
-          Effect.andThen(commitDesktopWithDrainHold(token, onHandoffAccepted)),
-          Effect.onError(() => desktopAppUpdate.cancel(token)),
-        );
+        return prepared;
       }
       return yield* failWith(
         "This server is managed by the T3.CodeShip desktop app on its machine; update the desktop app to update it.",
@@ -620,6 +642,7 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
 
   return ServerSelfUpdate.of({
     prepare,
+    prepareDesktop,
     activatePrepared,
     update,
     notAppliedDesktopVersion: desktopAppUpdate.available

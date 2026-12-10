@@ -1,3 +1,6 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Installer verification hashes a stream without buffering the full installer.
+import * as NodeCrypto from "node:crypto";
+
 import { t } from "@t3tools/shared/i18n";
 import {
   DESKTOP_UPDATE_RESTART_MARKER_FILE,
@@ -5,6 +8,8 @@ import {
   DESKTOP_UPDATE_IN_PROGRESS_TTL_MS,
   DESKTOP_UPDATE_RESUME_THREADS_MARKER_FILE,
   DesktopUpdateChannelSchema,
+  PinnedRelease,
+  samePinnedRelease,
   type DesktopRuntimeInfo,
   type DesktopUpdateActionResult,
   type DesktopUpdateChannel,
@@ -78,6 +83,7 @@ interface DesktopPreparedUpdateInstallResult extends DesktopUpdateActionResult {
 export interface DesktopUpdateInstallOptions {
   /** Installs only that downloaded build, never one that replaced it. */
   readonly expectedVersion?: string | undefined;
+  readonly pinnedRelease?: PinnedRelease | undefined;
   /** Running threads resume after the restart even where the setting would stop them. */
   readonly resumeThreads?: boolean | undefined;
 }
@@ -99,7 +105,11 @@ const DownloadProgressInfo = Schema.Struct({
 });
 export const DESKTOP_UPDATE_INSTALL_RECORD_FILE = "desktop-update-install.json";
 const DesktopUpdateInstallRecord = Schema.fromJsonString(
-  Schema.Struct({ fromVersion: Schema.String, targetVersion: Schema.String }),
+  Schema.Struct({
+    fromVersion: Schema.String,
+    targetVersion: Schema.String,
+    pinnedRelease: Schema.optionalKey(PinnedRelease),
+  }),
 );
 export const decodeInstallRecord = Schema.decodeUnknownEffect(DesktopUpdateInstallRecord);
 const encodeInstallRecord = Schema.encodeEffect(DesktopUpdateInstallRecord);
@@ -182,6 +192,19 @@ export class DesktopUpdateUnexpectedActionError extends Schema.TaggedError<Deskt
   }
 }
 
+export class PinnedDesktopArtifactError extends Schema.TaggedError<PinnedDesktopArtifactError>()(
+  "PinnedDesktopArtifactError",
+  {
+    version: Schema.String,
+    reason: Schema.Literals(["unavailable", "download", "missing", "digest-mismatch", "record"]),
+    cause: Schema.optionalKey(Schema.Defect()),
+  },
+) {
+  override get message(): string {
+    return `Could not use pinned desktop release ${this.version} (${this.reason}).`;
+  }
+}
+
 export class DesktopUpdateChannelManagedError extends Schema.TaggedError<DesktopUpdateChannelManagedError>()(
   "DesktopUpdateChannelManagedError",
   {
@@ -231,11 +254,15 @@ export class DesktopUpdates extends Context.Service<
       options?: { readonly allowDowngrade?: boolean },
     ) => Effect.Effect<DesktopUpdateCheckResult>;
     readonly download: Effect.Effect<DesktopUpdateActionResult>;
+    readonly stagePinnedRelease: (
+      release: PinnedRelease,
+    ) => Effect.Effect<void, PinnedDesktopArtifactError>;
     readonly install: (
       options?: DesktopUpdateInstallOptions,
     ) => Effect.Effect<DesktopUpdateActionResult>;
     readonly installPrepared: (
       expectedVersion: string,
+      pinnedRelease?: PinnedRelease,
     ) => Effect.Effect<DesktopPreparedUpdateInstallResult>;
   }
 >()("@t3tools/desktop/updates/DesktopUpdates") {}
@@ -441,6 +468,10 @@ export const make = Effect.gen(function* () {
   const lastLoggedDownloadMilestoneRef = yield* Ref.make(-1);
   const notAppliedVersionRef = yield* Ref.make(Option.none<string>());
   const downloadedFileRef = yield* Ref.make(Option.none<string>());
+  const pinDownloading = yield* Ref.make(false);
+  const stagedPinRef = yield* Ref.make<
+    { readonly release: PinnedRelease; readonly file: string } | undefined
+  >(undefined);
   const supersededDownloadRef = yield* Ref.make(Option.none<string>());
   // The release a track switch's database check cleared. A build crosses to another track only
   // through such a switch, and never below that release: version order alone cannot tell whether
@@ -732,37 +763,34 @@ export const make = Effect.gen(function* () {
   );
   const installableVersion = Effect.map(readInstallable, ({ version }) => version);
 
-  // Install refreshes before downloading, and a second check could pick a stale, older release.
-  const downloadAvailableUpdate = Effect.fn("desktop.updates.downloadAvailableUpdate")(function* (
-    refresh: boolean,
-  ) {
-    const admission = yield* Effect.scoped(
-      admitAfterCheck(
-        Effect.gen(function* () {
-          const state = yield* Ref.get(updateStateRef);
-          if (!(yield* Ref.get(updaterConfiguredRef)) || state.status !== "available") {
-            return "refused" as const;
-          }
-          const activeAction = yield* Ref.get(activeUpdateActionRef);
-          if (Option.isSome(activeAction)) {
-            return activeAction.value === "check"
-              ? ("wait-for-check" as const)
+  const downloadAvailableUpdate = Effect.fn("desktop.updates.downloadAvailableUpdate")(
+    function* () {
+      const admission = yield* Effect.scoped(
+        admitAfterCheck(
+          Effect.gen(function* () {
+            const state = yield* Ref.get(updateStateRef);
+            if (!(yield* Ref.get(updaterConfiguredRef)) || state.status !== "available") {
+              return "refused" as const;
+            }
+            const activeAction = yield* Ref.get(activeUpdateActionRef);
+            if (Option.isSome(activeAction)) {
+              return activeAction.value === "check"
+                ? ("wait-for-check" as const)
+                : ("refused" as const);
+            }
+            return (yield* tryStartUpdateAction("download"))
+              ? ("admitted" as const)
               : ("refused" as const);
-          }
-          return (yield* tryStartUpdateAction("download"))
-            ? ("admitted" as const)
-            : ("refused" as const);
-        }),
-      ),
-    );
-    if (admission === "refused") {
-      return { accepted: false, completed: false };
-    }
+          }),
+        ),
+      );
+      if (admission === "refused") {
+        return { accepted: false, completed: false };
+      }
 
-    const offered = yield* Ref.get(updateStateRef);
-    let state = offered;
-    return yield* Effect.gen(function* () {
-      if (refresh) {
+      const offered = yield* Ref.get(updateStateRef);
+      let state = offered;
+      return yield* Effect.gen(function* () {
         // electron-updater downloads what its last check found, which can be hours old.
         yield* logUpdaterInfo("checking for updates", { reason: "download" });
         yield* runUpdaterCheck(
@@ -777,58 +805,172 @@ export const make = Effect.gen(function* () {
               }),
           }),
         );
-      }
-      state = yield* Ref.get(updateStateRef);
-      if (state.status !== "available") {
-        return { accepted: true, completed: false };
-      }
-      yield* setState(reduceDesktopUpdateStateOnDownloadStart(state));
-      yield* electronUpdater.setDisableDifferentialDownload(
-        isArm64HostRunningIntelBuild(environment.runtimeInfo),
-      );
-      yield* logUpdaterInfo("downloading update");
-      yield* electronUpdater.downloadUpdate;
-      return { accepted: true, completed: true };
-    }).pipe(
-      Effect.catchTags({
-        ElectronUpdaterDownloadUpdateError: Effect.fn("desktop.updates.handleDownloadFailure")(
-          function* (error) {
-            const cause = describeUpdateErrorCause(error.cause);
+        state = yield* Ref.get(updateStateRef);
+        if (state.status !== "available") {
+          return { accepted: true, completed: false };
+        }
+        yield* setState(reduceDesktopUpdateStateOnDownloadStart(state));
+        yield* electronUpdater.setDisableDifferentialDownload(
+          isArm64HostRunningIntelBuild(environment.runtimeInfo),
+        );
+        yield* logUpdaterInfo("downloading update");
+        yield* Ref.set(stagedPinRef, undefined);
+        yield* electronUpdater.downloadUpdate;
+        return { accepted: true, completed: true };
+      }).pipe(
+        Effect.catchTags({
+          ElectronUpdaterDownloadUpdateError: Effect.fn("desktop.updates.handleDownloadFailure")(
+            function* (error) {
+              const cause = describeUpdateErrorCause(error.cause);
+              yield* updateState((current) =>
+                reduceDesktopUpdateStateOnDownloadFailure(current, `${error.message} ${cause}`),
+              );
+              yield* logUpdaterError(error.message, {
+                errorTag: error._tag,
+                cause,
+                channel: error.channel,
+              });
+              return { accepted: true, completed: false };
+            },
+          ),
+        }),
+        Effect.onInterrupt(() =>
+          updateState((current) => (current.status === "downloading" ? state : current)).pipe(
+            Effect.asVoid,
+          ),
+        ),
+        Effect.catchCause((cause) => {
+          if (Cause.hasInterruptsOnly(cause)) {
+            return Effect.failCause(cause);
+          }
+          const error = new DesktopUpdateUnexpectedActionError({ action: "download", cause });
+          return Effect.gen(function* () {
             yield* updateState((current) =>
-              reduceDesktopUpdateStateOnDownloadFailure(current, `${error.message} ${cause}`),
+              reduceDesktopUpdateStateOnDownloadFailure(current, error.message),
             );
             yield* logUpdaterError(error.message, {
               errorTag: error._tag,
-              cause,
-              channel: error.channel,
+              cause: describeUpdateErrorCause(error.cause),
+              action: error.action,
             });
             return { accepted: true, completed: false };
-          },
+          });
+        }),
+        Effect.ensuring(finishUpdateAction("download")),
+      );
+    },
+  );
+
+  const verifyPinnedRelease = Effect.fn("desktop.updates.verifyPinnedRelease")(function* (
+    release: PinnedRelease,
+    file: string,
+  ) {
+    const hash = NodeCrypto.createHash("sha256");
+    yield* fileSystem.stream(file).pipe(
+      Stream.runForEach((bytes) =>
+        Effect.sync(() => {
+          hash.update(bytes);
+        }),
+      ),
+      Effect.mapError(
+        (cause) =>
+          new PinnedDesktopArtifactError({ version: release.version, reason: "missing", cause }),
+      ),
+      Effect.timeoutOrElse({
+        duration: UPDATE_CHECK_WAIT,
+        orElse: () =>
+          Effect.fail(
+            new PinnedDesktopArtifactError({ version: release.version, reason: "unavailable" }),
+          ),
+      }),
+    );
+    if (hash.digest("hex") !== release.sha256) {
+      return yield* new PinnedDesktopArtifactError({
+        version: release.version,
+        reason: "digest-mismatch",
+      });
+    }
+  });
+
+  const stagePinnedRelease = Effect.fn("desktop.updates.stagePinnedRelease")(function* (
+    release: PinnedRelease,
+  ) {
+    const unavailable = () =>
+      new PinnedDesktopArtifactError({ version: release.version, reason: "unavailable" });
+    const admission = yield* Effect.scoped(
+      admitAfterCheck(
+        Effect.gen(function* () {
+          const state = yield* Ref.get(updateStateRef);
+          if (
+            !(yield* Ref.get(updaterConfiguredRef)) ||
+            (yield* Ref.get(desktopState.quitting)) ||
+            !state.enabled ||
+            isDebPackage ||
+            state.notAppliedVersion === release.version ||
+            !(yield* offerable(release.version, state))
+          )
+            return "refused" as const;
+          const active = yield* activeUpdateAction;
+          if (Option.isSome(active) && active.value === "check") return "wait-for-check" as const;
+          return (yield* tryStartUpdateAction("download"))
+            ? ("admitted" as const)
+            : ("refused" as const);
+        }),
+      ),
+    );
+    if (admission === "refused") return yield* unavailable();
+    let stateWithoutDownload: DesktopUpdateState | undefined;
+    return yield* Effect.gen(function* () {
+      const staged = yield* Ref.get(stagedPinRef);
+      if (staged !== undefined && samePinnedRelease(staged.release, release)) {
+        yield* verifyPinnedRelease(release, staged.file);
+        return;
+      }
+      // The native updater keeps only one download. A failed replacement also invalidates it.
+      yield* Ref.set(stagedPinRef, undefined);
+      yield* Ref.set(downloadedFileRef, Option.none());
+      yield* Ref.set(pinDownloading, true);
+      stateWithoutDownload = yield* noOfferState(
+        yield* Ref.get(updateStateRef),
+        yield* currentIsoTimestamp,
+      );
+      yield* setState(reduceDesktopUpdateStateOnDownloadStart(stateWithoutDownload));
+      yield* Ref.set(supersededDownloadRef, Option.none());
+      const file = yield* electronUpdater.downloadPinnedRelease(release, policy.feedUrl).pipe(
+        Effect.mapError(
+          (cause) =>
+            new PinnedDesktopArtifactError({
+              version: release.version,
+              reason: "download",
+              cause,
+            }),
         ),
+      );
+      yield* verifyPinnedRelease(release, file);
+      yield* Ref.set(stagedPinRef, { release, file });
+      yield* Ref.set(downloadedFileRef, Option.some(file));
+      yield* updateState((state) =>
+        reduceDesktopUpdateStateOnDownloadComplete(state, release.version),
+      );
+    }).pipe(
+      Effect.tapError((error) => {
+        return Effect.all(
+          [
+            updateState((state) => reduceDesktopUpdateStateOnDownloadFailure(state, error.message)),
+            logUpdaterError(error.message, {
+              errorTag: error._tag,
+              cause: describeUpdateErrorCause(error.cause),
+            }),
+          ],
+          { discard: true },
+        );
       }),
       Effect.onInterrupt(() =>
-        updateState((current) => (current.status === "downloading" ? state : current)).pipe(
-          Effect.asVoid,
-        ),
+        stateWithoutDownload === undefined ? Effect.void : setState(stateWithoutDownload),
       ),
-      Effect.catchCause((cause) => {
-        if (Cause.hasInterruptsOnly(cause)) {
-          return Effect.failCause(cause);
-        }
-        const error = new DesktopUpdateUnexpectedActionError({ action: "download", cause });
-        return Effect.gen(function* () {
-          yield* updateState((current) =>
-            reduceDesktopUpdateStateOnDownloadFailure(current, error.message),
-          );
-          yield* logUpdaterError(error.message, {
-            errorTag: error._tag,
-            cause: describeUpdateErrorCause(error.cause),
-            action: error.action,
-          });
-          return { accepted: true, completed: false };
-        });
-      }),
-      Effect.ensuring(finishUpdateAction("download")),
+      Effect.ensuring(
+        Ref.set(pinDownloading, false).pipe(Effect.andThen(finishUpdateAction("download"))),
+      ),
     );
   });
 
@@ -897,11 +1039,23 @@ export const make = Effect.gen(function* () {
     updateRestartMarkerDir,
     DESKTOP_UPDATE_INSTALL_RECORD_FILE,
   );
-  const writeInstallRecord = (targetVersion: string) =>
-    encodeInstallRecord({ fromVersion: environment.appVersion, targetVersion }).pipe(
+  const writeInstallRecord = (targetVersion: string, pinnedRelease: PinnedRelease | undefined) =>
+    encodeInstallRecord({
+      fromVersion: environment.appVersion,
+      targetVersion,
+      ...(pinnedRelease === undefined ? {} : { pinnedRelease }),
+    }).pipe(
       Effect.flatMap((text) => fileSystem.writeFileString(installRecordPath, text)),
       Effect.catch((error) =>
-        logUpdaterWarning("Could not record the update install.", { errorTag: error._tag }),
+        pinnedRelease === undefined
+          ? logUpdaterWarning("Could not record the update install.", { errorTag: error._tag })
+          : Effect.fail(
+              new PinnedDesktopArtifactError({
+                version: targetVersion,
+                reason: "record",
+                cause: error,
+              }),
+            ),
       ),
     );
   const removeInstallRecord = fileSystem
@@ -913,7 +1067,15 @@ export const make = Effect.gen(function* () {
     Effect.option,
     Effect.map((record) =>
       Option.flatMap(record, (value) =>
-        Option.fromNullishOr(resolveNotAppliedInstallVersion(value, environment.appVersion)),
+        Option.fromNullishOr(
+          resolveNotAppliedInstallVersion(
+            {
+              fromVersion: value.fromVersion,
+              targetVersion: value.pinnedRelease?.version ?? value.targetVersion,
+            },
+            environment.appVersion,
+          ),
+        ),
       ),
     ),
     Effect.tap((notAppliedVersion) =>
@@ -1004,6 +1166,7 @@ export const make = Effect.gen(function* () {
 
   const installDownloadedUpdate = ({
     expectedVersion,
+    pinnedRelease,
     resumeThreads,
   }: DesktopUpdateInstallOptions) =>
     Effect.scoped(
@@ -1032,7 +1195,16 @@ export const make = Effect.gen(function* () {
             if (!(yield* Ref.get(updaterConfiguredRef))) {
               return refuse("the updater is not configured");
             }
-            const downloaded = state.downloadedVersion ?? superseded;
+            const staged = yield* Ref.get(stagedPinRef);
+            if (pinnedRelease !== undefined && !samePinnedRelease(pinnedRelease, staged?.release)) {
+              return refuse("the pinned desktop artifact is no longer staged");
+            }
+            if (pinnedRelease !== undefined && !(yield* offerable(pinnedRelease.version, state))) {
+              return refuse(
+                "the pinned desktop release is outside the selected track or its floor",
+              );
+            }
+            const downloaded = pinnedRelease?.version ?? state.downloadedVersion ?? superseded;
             if (downloaded === null) return refuse("no update is downloaded");
             if (expectedVersion !== undefined && downloaded !== expectedVersion) {
               return refuse("the downloaded update is not the expected version");
@@ -1050,6 +1222,7 @@ export const make = Effect.gen(function* () {
                 : refuse("another update action is running");
             }
             const hasInstallableDownload =
+              pinnedRelease !== undefined ||
               superseded !== null ||
               state.status === "downloaded" ||
               (state.status === "error" &&
@@ -1070,14 +1243,35 @@ export const make = Effect.gen(function* () {
           return { accepted: false, completed: false, failed: false };
         }
 
-        yield* Ref.set(desktopState.quitting, true);
-        yield* Ref.set(installRunningBackendsRef, []);
-
         return yield* Effect.gen(function* () {
+          const staged = yield* Ref.get(stagedPinRef);
+          const pinned = staged?.release.version === installTarget ? staged : undefined;
+          if (pinned !== undefined) {
+            yield* verifyPinnedRelease(pinned.release, pinned.file);
+          } else {
+            const file = yield* Ref.get(downloadedFileRef);
+            if (Option.isSome(file)) {
+              const version = installTarget ?? environment.appVersion;
+              const exists = yield* fileSystem
+                .exists(file.value)
+                .pipe(
+                  Effect.mapError(
+                    (cause) =>
+                      new PinnedDesktopArtifactError({ version, reason: "unavailable", cause }),
+                  ),
+                );
+              if (!exists) {
+                yield* updateState(reduceDesktopUpdateStateOnDownloadLost);
+                return yield* new PinnedDesktopArtifactError({ version, reason: "missing" });
+              }
+            }
+          }
+          yield* Ref.set(desktopState.quitting, true);
+          yield* Ref.set(installRunningBackendsRef, []);
           yield* writeUpdateRestartMarker;
           yield* writeResumeThreadsMarker(resumeThreads === true);
           yield* writeUpdateInProgressMarker;
-          if (installTarget !== null) yield* writeInstallRecord(installTarget);
+          if (installTarget !== null) yield* writeInstallRecord(installTarget, pinned?.release);
           // Stop pooled backends and SSH tunnels before quitAndInstall can outrun their scope finalizers.
           const instances = yield* pool.list;
           // stop clears desiredRunning, so retain the recovery set beforehand.
@@ -1097,6 +1291,7 @@ export const make = Effect.gen(function* () {
             ],
             { concurrency: "unbounded" },
           );
+          if (pinned !== undefined) yield* verifyPinnedRelease(pinned.release, pinned.file);
           yield* electronUpdater.quitAndInstall({
             isSilent: true,
             isForceRunAfter: true,
@@ -1104,6 +1299,16 @@ export const make = Effect.gen(function* () {
           return { accepted: true, completed: false, failed: false };
         }).pipe(
           Effect.catchTags({
+            PinnedDesktopArtifactError: (error) =>
+              recoverFailedInstall(error.message).pipe(
+                Effect.andThen(
+                  logUpdaterError(error.message, {
+                    errorTag: error._tag,
+                    cause: describeUpdateErrorCause(error.cause),
+                  }),
+                ),
+                Effect.as({ accepted: true, completed: false, failed: true }),
+              ),
             ElectronUpdaterQuitAndInstallError: Effect.fn("desktop.updates.handleInstallFailure")(
               function* (error) {
                 yield* recoverFailedInstall(error.message);
@@ -1138,107 +1343,12 @@ export const make = Effect.gen(function* () {
       }),
     ).pipe(Effect.withSpan("desktop.updates.installDownloadedUpdate"));
 
-  const downloadedFileMissing = Ref.get(downloadedFileRef).pipe(
-    Effect.flatMap(
-      Option.match({
-        onNone: () => Effect.succeed(false),
-        onSome: (path) =>
-          fileSystem.exists(path).pipe(
-            Effect.map((exists) => !exists),
-            Effect.orElseSucceed(() => false),
-          ),
-      }),
-    ),
-  );
-
   const installWithOptions = Effect.fn("desktop.updates.install")(function* (
     options: DesktopUpdateInstallOptions,
   ) {
     yield* Effect.annotateCurrentSpan({ resumeThreads: options.resumeThreads === true });
-    if (yield* Ref.get(desktopState.quitting)) {
-      yield* logInstallRefusal("the app is quitting", options.expectedVersion);
-      return {
-        accepted: false,
-        completed: false,
-        failed: false,
-        state: yield* Ref.get(updateStateRef),
-      };
-    }
-    const { expectedVersion } = options;
-    let installVersion = expectedVersion;
-    const { state: retained, version: retainedVersion } = yield* readInstallable;
-    const retainsExpectedDownload =
-      retainedVersion !== null &&
-      (expectedVersion === undefined || retainedVersion === expectedVersion);
-    // A cache cleaner can delete the archive; Squirrel.Mac would then fail every install attempt.
-    if (retainsExpectedDownload && (yield* downloadedFileMissing)) {
-      yield* logUpdaterWarning("the downloaded update file is gone; downloading it again", {
-        version: retainedVersion,
-      });
-      yield* updateState(reduceDesktopUpdateStateOnDownloadLost);
-      yield* stateMutex.withPermits(1)(Ref.set(supersededDownloadRef, Option.none()));
-      const download = yield* downloadAvailableUpdate(true);
-      if (!download.accepted) {
-        yield* logInstallRefusal("the update could not start downloading again", expectedVersion);
-      }
-      if (!download.completed) {
-        return {
-          accepted: download.accepted,
-          completed: false,
-          failed: download.accepted,
-          state: yield* Ref.get(updateStateRef),
-        };
-      }
-      if (expectedVersion !== undefined) {
-        installVersion = (yield* Ref.get(updateStateRef)).downloadedVersion ?? expectedVersion;
-      }
-    } else if (
-      // A download can be hours old: a release published since replaces it before restarting.
-      retainsExpectedDownload &&
-      // After a failed check the newer offer cannot download either, and starting it would
-      // discard the download that can still install.
-      (yield* runUpdateCheck(
-        "install",
-        "acquire",
-        retained.channel !== desktopUpdateChannelOf(environment.appVersion),
-      )) === "checked" &&
-      (yield* Ref.get(updateStateRef)).status === "available"
-    ) {
-      const refreshed = yield* Ref.get(updateStateRef);
-      // electron-updater compares a stale feed with the running build, not the retained download.
-      if (
-        refreshed.availableVersion === null ||
-        compareSemverVersions(refreshed.availableVersion, retainedVersion) <= 0
-      ) {
-        yield* setState(retained);
-      } else {
-        const download = yield* downloadAvailableUpdate(false);
-        if (!download.accepted) {
-          yield* logInstallRefusal(
-            "the newer release could not start downloading",
-            expectedVersion,
-          );
-        }
-        if (!download.completed) {
-          return {
-            accepted: download.accepted,
-            completed: false,
-            failed: download.accepted,
-            state: yield* Ref.get(updateStateRef),
-          };
-        }
-        if (expectedVersion !== undefined) {
-          installVersion = (yield* Ref.get(updateStateRef)).downloadedVersion ?? expectedVersion;
-        }
-      }
-    }
-    const result = yield* installDownloadedUpdate({ ...options, expectedVersion: installVersion });
-    return {
-      accepted: result.accepted,
-      completed: result.completed,
-      failed: result.failed,
-      state: yield* Ref.get(updateStateRef),
-    };
+    const result = yield* installDownloadedUpdate(options);
+    return { ...result, state: yield* Ref.get(updateStateRef) };
   });
 
   const startUpdatePollers: Effect.Effect<void, never, Scope.Scope> = Effect.gen(function* () {
@@ -1535,10 +1645,18 @@ export const make = Effect.gen(function* () {
         );
       });
       yield* electronUpdater.on("update-available", (info: unknown) => {
-        runEffect(handleUpdateAvailable(info));
+        runEffect(
+          Ref.get(pinDownloading).pipe(
+            Effect.flatMap((pinned) => (pinned ? Effect.void : handleUpdateAvailable(info))),
+          ),
+        );
       });
       yield* electronUpdater.on("update-not-available", () => {
-        runEffect(handleUpdateNotAvailable);
+        runEffect(
+          Ref.get(pinDownloading).pipe(
+            Effect.flatMap((pinned) => (pinned ? Effect.void : handleUpdateNotAvailable)),
+          ),
+        );
       });
       yield* electronUpdater.on("error", (error: unknown) => {
         runEffect(handleUpdaterError(error));
@@ -1547,7 +1665,11 @@ export const make = Effect.gen(function* () {
         runEffect(handleDownloadProgress(progress));
       });
       yield* electronUpdater.on("update-downloaded", (info: unknown) => {
-        runEffect(handleUpdateDownloaded(info));
+        runEffect(
+          Ref.get(pinDownloading).pipe(
+            Effect.flatMap((pinned) => (pinned ? Effect.void : handleUpdateDownloaded(info))),
+          ),
+        );
       });
 
       yield* startUpdatePollers;
@@ -1637,7 +1759,7 @@ export const make = Effect.gen(function* () {
       };
     }),
     download: Effect.gen(function* () {
-      const result = yield* downloadAvailableUpdate(true);
+      const result = yield* downloadAvailableUpdate();
       return {
         accepted: result.accepted,
         completed: result.completed,
@@ -1649,9 +1771,12 @@ export const make = Effect.gen(function* () {
         Effect.map(({ accepted, completed, state }) => ({ accepted, completed, state })),
       );
     }),
-    installPrepared: Effect.fn("DesktopUpdates.installPrepared")(function (expectedVersion) {
-      return installWithOptions({ expectedVersion });
-    }),
+    stagePinnedRelease,
+    installPrepared: Effect.fn("DesktopUpdates.installPrepared")(
+      function (expectedVersion, pinnedRelease) {
+        return installWithOptions({ expectedVersion, pinnedRelease });
+      },
+    ),
   });
 });
 

@@ -1,5 +1,9 @@
 import type { DesktopUpdateState } from "@t3tools/contracts/ipc";
-import type { DesktopUpdateStatusReport } from "@t3tools/contracts/resourceTelemetry";
+import {
+  type DesktopUpdateStatusReport,
+  type PinnedRelease,
+  samePinnedRelease,
+} from "@t3tools/contracts/resourceTelemetry";
 import {
   ServerSelfUpdateError,
   type ServerSelfUpdateProgressStage,
@@ -75,6 +79,7 @@ export const make = Effect.fn("desktopUpdate.desktopAppUpdate.make")(function* (
       stage: ServerSelfUpdateProgressStage,
     ) => Effect.Effect<void, ServerSelfUpdateError>,
     trackSwitch: boolean,
+    pinnedRelease: PinnedRelease | undefined,
   ) {
     const lastStage = yield* Ref.make<ServerSelfUpdateProgressStage | null>(null);
     const emitStage = (
@@ -114,8 +119,12 @@ export const make = Effect.fn("desktopUpdate.desktopAppUpdate.make")(function* (
 
     const report = terminal.value;
     if (report.outcome === "ready-to-install") {
+      if (pinnedRelease !== undefined && !samePinnedRelease(pinnedRelease, report.pinnedRelease)) {
+        return yield* failWith("The desktop app did not stage the pinned release.");
+      }
       yield* emitStage("installing");
       const targetVersion =
+        pinnedRelease?.version ??
         report.state.downloadedVersion ??
         report.state.availableVersion ??
         report.state.currentVersion;
@@ -187,8 +196,17 @@ export const make = Effect.fn("desktopUpdate.desktopAppUpdate.make")(function* (
             changes,
             reportProgress,
             options !== undefined && "channel" in options,
+            options !== undefined && "pinnedRelease" in options ? options.pinnedRelease : undefined,
           ).pipe(
-            Effect.onInterrupt(() => receiver.cancelDesktopUpdate(requestId).pipe(Effect.ignore)),
+            Effect.onError(() =>
+              receiver
+                .cancelDesktopUpdate(requestId)
+                .pipe(
+                  Effect.catch((error) =>
+                    Effect.logWarning("Could not cancel desktop update preparation.", { error }),
+                  ),
+                ),
+            ),
           );
         }),
       ).pipe(

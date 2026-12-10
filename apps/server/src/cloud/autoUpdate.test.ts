@@ -57,12 +57,15 @@ const isoTime = (millis: number) => DateTime.formatIso(DateTime.makeUnsafe(milli
 
 /** A release as GitHub's index lists it, with the time each of its files was attached. */
 const indexedRelease = (version: string, assets: Readonly<Record<string, number>>) => ({
+  id: 100 + Number(version.split(".").at(-1)),
   tag_name: `v${version}`,
   draft: false,
   published_at: isoTime(LONG_PUBLISHED),
-  assets: Object.entries(assets).map(([name, attachedAt]) => ({
+  assets: Object.entries(assets).map(([name, attachedAt], index) => ({
+    id: index + 1,
     name,
     created_at: isoTime(attachedAt),
+    digest: `sha256:${"a".repeat(64)}`,
   })),
 });
 
@@ -351,6 +354,20 @@ const makeHarness = Effect.fn("test.make_auto_update_harness")(function* (
     }),
     Layer.mock(ServerSelfUpdate.ServerSelfUpdate)({
       notAppliedDesktopVersion: Effect.succeed(options.notAppliedDesktopVersion),
+      prepareDesktop: (release) =>
+        Effect.gen(function* () {
+          prepareEvents.push({
+            version: release.version,
+            draining: (yield* SubscriptionRef.get(drain)).holders > 0,
+          });
+          return {
+            activate: Effect.gen(function* () {
+              events.push(`update ${release.version}`, `handoff ${release.version}`);
+              yield* Deferred.succeed(handedOff, undefined);
+              return { targetVersion: release.version, method: "desktop-app" as const };
+            }),
+          };
+        }),
       prepare: (input) =>
         Effect.gen(function* () {
           const isDrainingNow = (yield* SubscriptionRef.get(drain)).holders > 0;
@@ -439,10 +456,13 @@ const makeHarness = Effect.fn("test.make_auto_update_harness")(function* (
               const now = yield* Clock.currentTimeMillis;
               const release = (version: string, publishedAtMillis: number) => ({
                 version,
+                releaseSeq: 100 + Number(version.split(".").at(-1)),
                 publishedAtMillis,
-                assets: ["arm64.zip", "x64.exe", "x86_64.AppImage"].map((file) => ({
+                assets: ["arm64.zip", "x64.exe", "x86_64.AppImage"].map((file, index) => ({
+                  id: index + 1,
                   name: `T3-Code-${version}-${file}`,
                   attachedAtMillis: publishedAtMillis,
+                  digest: `sha256:${"a".repeat(64)}`,
                 })),
               });
               return Stream.make(
@@ -618,8 +638,10 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerMac))(
           Fiber.join(check).pipe(Effect.as("installed")),
         );
         expect(first).toBe("waiting");
+        expect(harness.prepareEvents).toEqual([{ version: NEWER, draining: false }]);
 
         yield* Effect.sync(() => harness.events.push("released"));
+        yield* Ref.set(harness.newest, NEWEST_AFTER);
         yield* SubscriptionRef.set(harness.otherHold, { work: [], runningTurns: [] });
         yield* Fiber.join(check);
 
@@ -930,7 +952,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerMac))(
 
     it.effect.each([
       { name: "a launcher installs the newest release", desktop: false, installs: NEWEST_AFTER },
-      { name: "a desktop app gets the due release as its minimum", desktop: true, installs: NEWER },
+      { name: "a desktop app installs the due release", desktop: true, installs: NEWER },
     ])("$name", ({ desktop, installs }) =>
       Effect.gen(function* () {
         const harness = yield* makeHarness({ desktop });

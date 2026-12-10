@@ -1,6 +1,7 @@
 import {
   ServerSelfUpdateError,
   type ServerSelfUpdateOutcome,
+  type ServerSelfUpdateResult,
 } from "@t3tools/contracts/serverUpdate";
 import { cliReleaseChannelOf, type CliReleaseChannel } from "@t3tools/shared/cliRelease";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -105,11 +106,9 @@ const layerReleaseLookup = Layer.effect(
 export interface AutomaticUpdateTarget {
   /** The newest release above the running one: what a launcher installs. */
   readonly newest: string;
-  /**
-   * The newest release published by the install time. A desktop app takes its feed's newest
-   * release, so this is the least it may install.
-   */
+  /** The newest release published by the install time. */
   readonly due: string;
+  readonly pinnedRelease?: ReleaseIndex.DatedRelease["pinnedRelease"];
 }
 
 /** Why the last check before the handoff put it off; `chats` when chats are what hold it. */
@@ -213,20 +212,28 @@ export function automaticUpdateTarget<E, R>(
     Stream.takeWhile(({ version }) => compareExactServiceVersions(version, currentVersion) !== 0),
     Stream.filter(({ version }) => compareExactServiceVersions(version, currentVersion) > 0),
     Stream.runFold(
-      (): { newest: string | undefined; due: string | undefined } => ({
+      (): { newest: string | undefined; due: ReleaseIndex.DatedRelease | undefined } => ({
         newest: undefined,
         due: undefined,
       }),
       (found, release) => ({
         newest: higherVersion(found.newest, release.version),
         due:
-          release.publishedAtMillis !== undefined && release.publishedAtMillis <= cutoff
-            ? higherVersion(found.due, release.version)
+          release.publishedAtMillis !== undefined &&
+          release.publishedAtMillis <= cutoff &&
+          higherVersion(found.due?.version, release.version) === release.version
+            ? release
             : found.due,
       }),
     ),
     Effect.map(({ newest, due }) =>
-      newest !== undefined && due !== undefined ? Option.some({ newest, due }) : Option.none(),
+      newest !== undefined && due !== undefined
+        ? Option.some({
+            newest,
+            due: due.version,
+            ...(due.pinnedRelease === undefined ? {} : { pinnedRelease: due.pinnedRelease }),
+          })
+        : Option.none(),
     ),
   );
 }
@@ -282,7 +289,6 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
   const nowLocal = DateTime.now.pipe(
     Effect.map((now) => DateTime.setZone(now, DateTime.zoneMakeLocal())),
   );
-  // A desktop app installs its feed's newest release, so it gets the least it may install.
   const installerVersion = (target: AutomaticUpdateTarget) =>
     config.mode === "desktop" ? target.due : target.newest;
   const platform = yield* HostProcess.Platform;
@@ -421,6 +427,25 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
       dueVersion: target.due,
     });
     const version = installerVersion(target);
+    const desktopPin = target.pinnedRelease;
+    let desktop:
+      | { readonly activate: Effect.Effect<ServerSelfUpdateResult, ServerSelfUpdateError> }
+      | undefined;
+    if (config.mode === "desktop") {
+      if (desktopPin === undefined) return;
+      yield* Ref.set(schedule.attempted, version);
+      desktop = yield* Effect.raceFirst(
+        selfUpdate
+          .prepareDesktop(desktopPin)
+          .pipe(
+            Effect.catch((error) =>
+              recordFailure(version, error.reason).pipe(Effect.as(undefined)),
+            ),
+          ),
+        schedule.changed.pipe(Effect.as(undefined)),
+      );
+      if (desktop === undefined) return;
+    }
     let preStaged: ServerSelfUpdate.PreparedServerSelfUpdate | undefined;
     return yield* whenDrained({
       schedule,
@@ -434,10 +459,16 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
             }),
           )
         : Effect.succeed(true),
-      finish: (afterPatience) => handOff(schedule, afterPatience, preStaged),
+      finish: (afterPatience) =>
+        handOff(
+          schedule,
+          afterPatience,
+          preStaged,
+          desktop === undefined ? undefined : { version, activate: desktop.activate },
+        ),
       fail: (reason) => recordFailure(version, reason),
     });
-  });
+  }, Effect.scoped);
 
   /**
    * Waits for chats to finish, up to the patience, then drains: scheduled starts wait, running
@@ -571,10 +602,18 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
     schedule: UpdateSchedule,
     afterPatience: boolean,
     preStaged?: ServerSelfUpdate.PreparedServerSelfUpdate,
+    desktop?: {
+      readonly version: string;
+      readonly activate: Effect.Effect<ServerSelfUpdateResult, ServerSelfUpdateError>;
+    },
   ) {
-    const found = yield* findTarget(schedule);
-    if (found._tag !== "due") return;
-    const version = installerVersion(found.target);
+    let version = desktop?.version;
+    if (version === undefined) {
+      const found = yield* findTarget(schedule);
+      if (found._tag !== "due") return;
+      version = installerVersion(found.target);
+    }
+    const targetVersion = version;
     yield* Ref.set(schedule.attempted, version);
     yield* Effect.logInfo("Automatic update starting.", { targetVersion: version });
     // Set when the last check puts the update off, which is not a failed attempt.
@@ -613,9 +652,11 @@ export const make = Effect.fn("cloud.auto_update.make")(function* () {
       Deferred.await(handingOff).pipe(Effect.as(false)),
     ).pipe(Effect.flatMap((changed) => (changed ? Effect.void : Effect.never)));
     const prepare = (
-      prepared !== undefined
-        ? selfUpdate.activatePrepared(prepared, undefined, undefined, beforeHandoff)
-        : selfUpdate.update({ targetVersion: version }, undefined, undefined, beforeHandoff)
+      desktop !== undefined
+        ? beforeHandoff().pipe(Effect.andThen(desktop.activate))
+        : prepared !== undefined
+          ? selfUpdate.activatePrepared(prepared, undefined, undefined, beforeHandoff)
+          : selfUpdate.update({ targetVersion }, undefined, undefined, beforeHandoff)
     ).pipe(
       Effect.flatMap((result) =>
         Effect.logInfo("Automatic update handed to its installer.", {

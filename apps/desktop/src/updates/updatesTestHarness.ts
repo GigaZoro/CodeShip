@@ -5,12 +5,14 @@ import {
   DESKTOP_UPDATE_RESTART_MARKER_FILE,
   DESKTOP_UPDATE_RESUME_THREADS_MARKER_FILE,
   type DesktopUpdateState,
+  type PinnedRelease,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as PlatformError from "effect/PlatformError";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Stream from "effect/Stream";
 
 import * as DesktopBackendPool from "../backend/DesktopBackendPool.ts";
 import * as DesktopConfig from "../app/DesktopConfig.ts";
@@ -34,6 +36,9 @@ export interface UpdatesHarnessOptions {
   readonly setUpdateChannelError?: DesktopAppSettings.DesktopSettingsWriteError;
   readonly setDisableDifferentialDownload?: Effect.Effect<void>;
   readonly downloadUpdate?: Effect.Effect<void, ElectronUpdater.ElectronUpdaterDownloadUpdateError>;
+  readonly downloadPinnedRelease?: (
+    release: PinnedRelease,
+  ) => Effect.Effect<string, ElectronUpdater.ElectronUpdaterDownloadUpdateError>;
   readonly quitAndInstall?: Effect.Effect<void, ElectronUpdater.ElectronUpdaterQuitAndInstallError>;
   readonly stopBackend?: Effect.Effect<void>;
   readonly startBackend?: Effect.Effect<void>;
@@ -106,6 +111,8 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
     downloadUpdate: Effect.sync(() => {
       downloadCount += 1;
     }).pipe(Effect.andThen(options.downloadUpdate ?? Effect.void)),
+    downloadPinnedRelease: (release) =>
+      options.downloadPinnedRelease?.(release) ?? Effect.die("unexpected pinned download"),
     quitAndInstall: () =>
       Effect.sync(() => {
         quitAndInstallCount += 1;
@@ -252,6 +259,7 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
   const updateMarkerContents = new Map<string, string>();
   const installRecords = new Map<string, string>();
   const deletedFiles = new Set<string>();
+  const artifactContents = new Map<string, string>();
   let previousInstallRecord = options.installRecord;
   const basename = (path: string) => path.split(/[\\/]/).at(-1);
   const isInstallRecord = (path: string) =>
@@ -276,6 +284,20 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
           );
     },
     exists: (path) => Effect.succeed(!deletedFiles.has(path)),
+    stream: (path) =>
+      Stream.suspend(() => {
+        const contents = artifactContents.get(path);
+        return contents === undefined || deletedFiles.has(path)
+          ? Stream.fail(
+              PlatformError.systemError({
+                module: "FileSystem",
+                method: "stream",
+                _tag: "NotFound",
+                pathOrDescriptor: path,
+              }),
+            )
+          : Stream.make(Buffer.from(contents));
+      }),
     makeDirectory: () => Effect.void,
     writeFileString: (path, data) =>
       Effect.sync(() => {
@@ -340,6 +362,7 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
     installRecords,
     /** Paths removed behind the app's back, as by a cache cleaner. */
     deletedFiles,
+    artifactContents,
     previousInstallRecord: () => previousInstallRecord,
     downloadCount: () => downloadCount,
     feedUrls: (): ElectronUpdater.ElectronUpdaterFeedUrl[] => feedUrls,
