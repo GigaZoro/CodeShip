@@ -2370,6 +2370,21 @@ async function stopDirtyGroup(
   return true;
 }
 
+// Git records a checkout's real path (symlinks and Windows short names resolved), and the checkout itself is gone by
+// now, so both sides resolve through the parent folder that still exists.
+// oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone Node tooling has no Effect runtime.
+function settledCheckoutPath(directory, platform = process.platform) {
+  const resolved = path.resolve(directory);
+  let settled;
+  try {
+    settled = path.join(fs.realpathSync.native(path.dirname(resolved)), path.basename(resolved));
+  } catch (error) {
+    if (error?.code !== "ENOENT" && error?.code !== "ENOTDIR") throw error;
+    settled = resolved;
+  }
+  return platform === "win32" ? settled.toLowerCase() : settled;
+}
+
 /**
  * A `git worktree add` killed mid-initialization leaves its admin entry locked, and prune skips locked entries. The
  * caller holds the slot of `directory` and has deleted it, so only the entry naming exactly that checkout is unlocked;
@@ -2391,7 +2406,7 @@ async function unlockOwnRegistration(cwd, directory, { timeoutMs, trackChild, si
     if (error?.code === "ENOENT") return;
     throw error;
   }
-  const own = path.resolve(directory, ".git");
+  const own = settledCheckoutPath(directory);
   for (const name of names) {
     const entry = path.join(admin, name);
     let gitdir;
@@ -2401,7 +2416,8 @@ async function unlockOwnRegistration(cwd, directory, { timeoutMs, trackChild, si
       if (error?.code === "ENOENT" || error?.code === "ENOTDIR") continue;
       throw error;
     }
-    if (path.resolve(gitdir) !== own) continue;
+    if (!gitdir) continue;
+    if (settledCheckoutPath(path.dirname(path.resolve(entry, gitdir))) !== own) continue;
     await fs.promises.rm(path.join(entry, "locked"), { force: true });
   }
 }
@@ -6501,6 +6517,7 @@ module.exports = {
     gitCommand,
     withoutManagedCheckEnv,
     withPrivateCheckout,
+    removeCheckout,
     acquireCheckoutSlot,
     sweepCheckouts,
     checkoutsFolder,

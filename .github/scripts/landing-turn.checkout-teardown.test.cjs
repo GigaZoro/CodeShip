@@ -11,6 +11,7 @@ const {
     KEPT_CHECKOUTS,
     acquireCheckoutSlot,
     release,
+    removeCheckout,
     stopDirtyGroup,
     tryAcquire,
     withPrivateCheckout,
@@ -586,6 +587,48 @@ test(
         .split("\n\n")
         .find((block) => block.startsWith(`worktree ${human}`));
       assert.match(humanLock, /^locked initializing$/m);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  "checkout removal unlocks its own registration through a symlinked path or a relative gitdir, and no other",
+  POSIX_ONLY,
+  async () => {
+    const { root, dir, first, git, listed } = checkoutFixture();
+    try {
+      const real = path.join(root, "real");
+      const linked = path.join(root, "linked");
+      fs.mkdirSync(real);
+      fs.symlinkSync(real, linked);
+      const viaLink = path.join(linked, "via-link");
+      const relative = path.join(real, "relative");
+      const other = path.join(real, "other");
+      git(dir, "worktree", "add", "-q", "--detach", viaLink, first);
+      git(
+        dir,
+        "-c",
+        "worktree.useRelativePaths=true",
+        "worktree",
+        "add",
+        "-q",
+        "--detach",
+        relative,
+        first,
+      );
+      git(dir, "worktree", "add", "-q", "--detach", other, first);
+      for (const worktree of [viaLink, relative, other]) {
+        git(dir, "worktree", "lock", "--reason", "initializing", worktree);
+      }
+      fs.rmSync(path.join(real, "other"), { recursive: true, force: true });
+      await removeCheckout(dir, viaLink);
+      await removeCheckout(dir, relative);
+      const worktrees = listed();
+      assert.ok(!worktrees.includes(path.join(real, "via-link")));
+      assert.ok(!worktrees.includes(relative));
+      assert.ok(worktrees.includes(other));
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
