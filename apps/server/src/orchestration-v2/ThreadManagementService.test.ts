@@ -48,10 +48,7 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as LegacyV1ThreadImporter from "./legacy/LegacyV1ThreadImporter.ts";
-import {
-  ThreadWorktreeRestore,
-  WorktreeRecreateError,
-} from "../workspace/restoreMissingWorktree.ts";
+import * as WorkspaceGuard from "../workspace/WorkspaceGuard.ts";
 
 it("stamps authoritative provenance on commands that create threads or messages", () => {
   const command: OrchestrationV2Command = {
@@ -968,11 +965,11 @@ it.effect.each([
   const dispatched: Array<string> = [];
   const layerTest = ThreadManagementService.layerWithLegacyImporter.pipe(
     Layer.provide(
-      Layer.succeed(ThreadWorktreeRestore, {
+      Layer.mock(WorkspaceGuard.WorkspaceGuard)({
         takeRecreated: () => Effect.undefined,
         restore: () =>
           Effect.fail(
-            new WorktreeRecreateError({
+            new WorkspaceGuard.WorktreeRecreateError({
               worktreePath: "/worktrees/gone",
               branch: "t3/gone",
               cause: new Error("branch_checked_out_in_worktree"),

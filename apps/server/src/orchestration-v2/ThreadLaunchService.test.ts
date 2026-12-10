@@ -88,10 +88,7 @@ import {
 } from "../workspace/TaskFolders.testkit.ts";
 import * as ThreadLaunch from "./ThreadLaunchService.ts";
 import { layerNoTaskFolders, layerRealGit } from "./ProviderTurnStartService.testkit.ts";
-import {
-  layerThreadWorktreeRestore,
-  ThreadWorktreeRestore,
-} from "../workspace/restoreMissingWorktree.ts";
+import * as WorkspaceGuard from "../workspace/WorkspaceGuard.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import {
   GIT_REMOTE_TIMED_OUT_DETAIL,
@@ -2168,7 +2165,7 @@ it.effect(
       const harness = makeHarness({
         git: { currentBranch: (cwd) => gitWorkflow.currentBranch(cwd) },
       });
-      const restoreLayer = layerThreadWorktreeRestore.pipe(
+      const restoreLayer = WorkspaceGuard.layer.pipe(
         Layer.provide(
           Layer.mergeAll(
             layerNoTaskFolders,
@@ -2178,6 +2175,7 @@ it.effect(
               baseDir: root,
               worktreesDir,
               stateDir,
+              dbPath: path.join(stateDir, "statev2.sqlite"),
             } as ServerConfig.ServerConfig["Service"]),
             ServerSettings.layerTest(),
             Layer.succeed(GitWorkflow.GitWorkflowService, gitWorkflow),
@@ -2191,7 +2189,7 @@ it.effect(
       yield* Effect.gen(function* () {
         const launches = yield* ThreadLaunch.ThreadLaunchService;
         const threads = yield* ThreadManagement.ThreadManagementService;
-        const worktreeRestore = yield* ThreadWorktreeRestore;
+        const worktreeRestore = yield* WorkspaceGuard.WorkspaceGuard;
 
         // Initial thread.create (no initialMessage) records the worktree's checked-out branch.
         const createdOnly = yield* launches.launch(

@@ -138,6 +138,8 @@ it.effect(
       assert.strictEqual(after?.state, "released");
       assert.strictEqual(after?.releaseStage, "released");
       assert.isNull(after?.releaseEpoch);
+      // The receipt keeps the released head; recovery must not restore the old checkout's tip.
+      assert.isNull(after?.lastKnownHeadSha);
       assert.isTrue(yield* store.isReserved(worktreePath));
 
       const viewRows = yield* sql<{ readonly state: string; readonly thread_id: string }>`

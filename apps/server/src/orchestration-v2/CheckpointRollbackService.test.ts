@@ -62,6 +62,7 @@ import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import { backgroundWorkStoppedNoticeId } from "./RestartBackgroundNote.ts";
 import * as RuntimePolicy from "./RuntimePolicy.ts";
 import { layerNoTaskFolders } from "./ProviderTurnStartService.testkit.ts";
+import * as WorkspaceGuard from "../workspace/WorkspaceGuard.ts";
 
 const unrelatedProject = Option.some({
   workspaceRoot: "/nonexistent/t3-rollback-project",
@@ -71,6 +72,7 @@ const layerCheckpointRollbackService = CheckpointRollbackService.layer.pipe(
     Layer.mergeAll(
       NodeServices.layer,
       layerNoTaskFolders,
+      WorkspaceGuard.layerNoop,
       Layer.mock(ServerConfig.ServerConfig)({ worktreesDir: "/synthetic-worktrees" } as never),
       ServerSettings.layerTest(),
       Layer.mock(GitWorkflow.GitWorkflowService)({}),
@@ -355,6 +357,46 @@ it.effect.each([
             NodeServices.layer,
             layerNoTaskFolders,
             ownershipLayer,
+            // Recovery itself is covered by WorkspaceGuard.test.ts; this checks its place in the lease.
+            Layer.effect(
+              WorkspaceGuard.WorkspaceGuard,
+              Effect.gen(function* () {
+                const base = yield* WorkspaceGuard.WorkspaceGuard;
+                return {
+                  ...base,
+                  ensure: (thread, options) =>
+                    Effect.gen(function* () {
+                      const outcome = yield* base.ensure(thread, options);
+                      const live = yield* fileSystem
+                        .exists(path.join(worktreePath, ".git"))
+                        .pipe(Effect.orDie);
+                      if (outcome._tag === "reserved" || unmanaged || live) return outcome;
+                      assert.deepEqual(options, {
+                        entryPoint: "rollback",
+                        explicitRetry: true,
+                        refreshIndexInBackground: !restoreFiles,
+                      });
+                      calls.push("recover");
+                      if (createFails) {
+                        return yield* new WorkspaceGuard.WorktreeRecreateError({
+                          worktreePath,
+                          branch,
+                          cause: "the branch is gone",
+                        });
+                      }
+                      yield* fileSystem
+                        .makeDirectory(path.join(worktreePath, ".git"), { recursive: true })
+                        .pipe(Effect.orDie);
+                      return {
+                        _tag: "recovered",
+                        project: { workspaceRoot } as never,
+                        worktreePath,
+                        notice: undefined,
+                      } as WorkspaceGuard.WorkspaceGuardOutcome;
+                    }),
+                };
+              }),
+            ).pipe(Layer.provide(WorkspaceGuard.layerNoop.pipe(Layer.provide(ownershipLayer)))),
             Layer.mock(ServerConfig.ServerConfig)({ worktreesDir, stateDir, dbPath } as never),
             ServerSettings.layerTest(),
             Layer.mock(ProjectStore.ProjectStoreV2)({
@@ -363,28 +405,7 @@ it.effect.each([
                 return Effect.succeedSome({ workspaceRoot } as never);
               },
             }),
-            Layer.mock(GitWorkflow.GitWorkflowService)({
-              pruneWorktrees: (input) =>
-                Effect.sync(() => {
-                  assert.deepEqual(input, { cwd: workspaceRoot });
-                  calls.push("prune");
-                }),
-              createWorktree: (input, options) =>
-                Effect.gen(function* () {
-                  assert.deepEqual(input, {
-                    cwd: workspaceRoot,
-                    refName: branch,
-                    path: worktreePath,
-                  });
-                  assert.equal(options?.refreshIndexInBackground, !restoreFiles);
-                  calls.push("create");
-                  if (createFails) return yield* Effect.die("the branch is gone");
-                  yield* fileSystem
-                    .makeDirectory(path.join(worktreePath, ".git"), { recursive: true })
-                    .pipe(Effect.orDie);
-                  return {} as never;
-                }),
-            }),
+            Layer.mock(GitWorkflow.GitWorkflowService)({}),
             Layer.mock(CheckpointService.CheckpointServiceV2)({
               discardRepositorySnapshots: () => Effect.void,
               restore: () =>
@@ -550,7 +571,7 @@ it.effect.each([
       }
       if (createFails) {
         yield* Fiber.join(rollback).pipe(Effect.exit);
-        assert.deepEqual(calls, ["cleanup", "prune", "create"]);
+        assert.deepEqual(calls, ["cleanup", "recover"]);
         assert.equal(
           yield* fileSystem.readFileString(path.join(worktreePath, "unsaved.txt")),
           "keep",
@@ -563,16 +584,12 @@ it.effect.each([
       const rollbackCalls = restoreFiles
         ? ["session", "files", "projection"]
         : ["session", "projection"];
-      const recreates = !leavesFolder || restoreFiles;
       assert.deepEqual(
         calls,
         order === "cleanup-first"
-          ? ["cleanup", ...(recreates ? ["prune", "create"] : []), ...rollbackCalls]
+          ? ["cleanup", "recover", ...rollbackCalls]
           : [...rollbackCalls, "cleanup"],
       );
-      if (!recreates) {
-        assert.isTrue(yield* fileSystem.exists(path.join(worktreePath, "unsaved.txt")));
-      }
     }).pipe(Effect.provide(testLayer));
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
@@ -644,6 +661,7 @@ it.effect.each([
               get: () => Effect.succeedSome({ workspaceRoot } as never),
             }),
             layerNoTaskFolders,
+            WorkspaceGuard.layerNoop,
             Layer.mock(GitWorkflow.GitWorkflowService)({}),
             Layer.mock(CheckpointService.CheckpointServiceV2)({
               discardRepositorySnapshots: () => Effect.void,

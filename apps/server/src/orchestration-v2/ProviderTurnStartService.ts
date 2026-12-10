@@ -94,7 +94,6 @@ import {
   type ReleaseStage,
   type WorkspaceState,
 } from "../workspace/WorktreeOwnershipStore.ts";
-import { makeIsManagedWorktreePath } from "../worktreesDirectory.ts";
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as ProjectService from "../project/ProjectService.ts";
@@ -103,12 +102,8 @@ import * as ProviderAuthService from "../provider/ProviderAuthService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ProviderSkills from "../provider/ProviderSkills.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import {
-  makeRestoreMissingWorktree,
-  ThreadWorktreeRestore,
-  WorktreeRecreateError,
-} from "../workspace/restoreMissingWorktree.ts";
-import * as TaskFolders from "../workspace/TaskFolders.ts";
+import * as WorkspaceGuard from "../workspace/WorkspaceGuardService.ts";
+import { WorktreeRecreateError } from "../workspace/WorkspaceGuardService.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
@@ -441,6 +436,7 @@ const SETUP_REFUSAL_TAGS = [
   "RuntimePolicyReadOnlyUnsupportedError",
   "WorktreeRecreateNoBaseError",
   "WorktreeRecreateBlockedError",
+  "WorkspaceMissingDiagnostic",
   "WorktreeReleaseReceiptError",
   "AcpModelSelectionError",
   "CursorModelUnavailableError",
@@ -693,8 +689,7 @@ export const layer: Layer.Layer<
   | RunExecutionService.RunExecutionServiceV2
   | RuntimePolicy.RuntimePolicyV2
   | TurnItemPositionStore.TurnItemPositionStoreV2
-  | TaskFolders.TaskFolders
-  | ThreadWorktreeRestore
+  | WorkspaceGuard.WorkspaceGuard
   | TerminalManager.TerminalManager
 > = Layer.effect(
   ProviderTurnStartServiceV2,
@@ -724,8 +719,6 @@ export const layer: Layer.Layer<
       Option.isSome(ownershipStore)
         ? ownershipStore.value.setReleaseStage(input)
         : setReleaseStageInDatabase(config.dbPath, input);
-    const isManagedWorktreePath = yield* makeIsManagedWorktreePath;
-    const taskFolders = yield* TaskFolders.TaskFolders;
     const setupTracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
     const serviceScope = yield* Effect.scope;
     const activeSetups = new Map<string, Deferred.Deferred<void, RecoveredWorktreeSetupError>>();
@@ -927,8 +920,9 @@ export const layer: Layer.Layer<
         });
       },
     );
-    const restoreMissingWorktree = yield* makeRestoreMissingWorktree;
-    const worktreeRestore = yield* ThreadWorktreeRestore;
+    const workspaceGuard = yield* WorkspaceGuard.WorkspaceGuard;
+    // Recovery notices wait here for the run's prompt, past the setup-script restart.
+    const recoveryNotices = new Map<ThreadId, string>();
     const turnItemPositions = yield* TurnItemPositionStore.TurnItemPositionStoreV2;
 
     const resolveRecreateBase = Effect.fn("ProviderTurnStartService.resolveRecreateBase")(
@@ -1140,8 +1134,9 @@ export const layer: Layer.Layer<
           }),
           config.dbPath,
         );
-        const worktreePath = released?.request.family ? canonical : input.worktreePath;
-        if (exists && !released) return;
+        // WorkspaceGuard owns every checkout without a release record.
+        if (!released) return "unreserved" as const;
+        const worktreePath = released.request.family ? canonical : input.worktreePath;
         if (input.readOnly) return yield* new ReadOnlyWorktreeRecoveryError();
         // Recover a verified setup plan or finish a stage Git has already unregistered.
         if (!exists && released?.stage === "releasing" && (yield* HostProcess.isWindows)) {
@@ -1218,14 +1213,9 @@ export const layer: Layer.Layer<
         )
           return yield* new WorktreeRecreateBlockedError({ worktreePath, reason: "occupied" });
 
-        const project = yield* released
-          ? lookup
-          : lookup.pipe(Effect.orElseSucceed(() => undefined));
-        if (!project) {
-          if (released)
-            return yield* new WorktreeRecreateBlockedError({ worktreePath, reason: "project" });
-          return;
-        }
+        const project = yield* lookup;
+        if (!project)
+          return yield* new WorktreeRecreateBlockedError({ worktreePath, reason: "project" });
         const cwd = project.workspaceRoot;
         if (branch === null) {
           yield* Effect.logWarning("provider turn start recovering worktree", {
@@ -1320,91 +1310,59 @@ export const layer: Layer.Layer<
         const primaryRemoteName = gitWorkflow
           .resolvePrimaryRemoteName(cwd)
           .pipe(Effect.orElseSucceed(() => null));
-        if (released) {
-          const base = yield* resolveRecreateBase(cwd, yield* primaryRemoteName);
-          if (!base) return yield* new WorktreeRecreateNoBaseError({ worktreePath, branch });
-          // The family stage verifies Git registration and files before its setup stage is published.
-          // A singleton may already owe setup if Git added its checkout just before interruption.
-          if (released.request.family) {
-            if (released.stage !== "restoring") {
-              yield* updateReleaseStage({
-                worktreePath: canonical,
-                state: "released",
-                releaseStage: "restoring",
-                expectedRequestJson: released.contents,
-              });
-            }
+        const base = yield* resolveRecreateBase(cwd, yield* primaryRemoteName);
+        if (!base) return yield* new WorktreeRecreateNoBaseError({ worktreePath, branch });
+        // The family stage verifies Git registration and files before its setup stage is published.
+        // A singleton may already owe setup if Git added its checkout just before interruption.
+        if (released.request.family) {
+          if (released.stage !== "restoring") {
+            yield* updateReleaseStage({
+              worktreePath: canonical,
+              state: "released",
+              releaseStage: "restoring",
+              expectedRequestJson: released.contents,
+            });
           }
-          const singletonSetup = released.request.family
-            ? undefined
-            : yield* prepareSetup(released);
-          const restoreOptions = {
-            releasedBranch: {
-              previousHead: released.request.head,
-              ...(released.request.branchBase
-                ? {
-                    recordedBase: {
-                      ...released.request.branchBase,
-                      receiptHash: releaseDigest(released.contents),
-                    },
-                  }
-                : {}),
-              baseRef: base.refName,
-              durableRefs: [released.request.durableRef, ...(released.request.alsoDurable ?? [])],
-            },
-            ...(released.request.family ? { releasedFamily: true, ...retryHook } : {}),
-          };
-          if (localBranchNames.includes(branch)) {
-            yield* gitWorkflow.createWorktree(
-              { cwd, refName: branch, path: worktreePath },
-              restoreOptions,
-            );
-          } else {
-            yield* gitWorkflow.createWorktree(
-              {
-                cwd,
-                refName: base.refName,
-                newRefName: branch,
-                path: worktreePath,
-                ...(base.baseRefName ? { baseRefName: base.baseRefName } : {}),
-              },
-              restoreOptions,
-            );
-          }
-          if (released.request.family) {
-            yield* gitWorkflow.recoverInterruptedWorktree(worktreePath, cwd, branch, retryHook);
-            return yield* prepareSetup(released);
-          }
-          return singletonSetup;
         }
+        const singletonSetup = released.request.family ? undefined : yield* prepareSetup(released);
+        const restoreOptions = {
+          releasedBranch: {
+            previousHead: released.request.head,
+            ...(released.request.branchBase
+              ? {
+                  recordedBase: {
+                    ...released.request.branchBase,
+                    receiptHash: releaseDigest(released.contents),
+                  },
+                }
+              : {}),
+            baseRef: base.refName,
+            durableRefs: [released.request.durableRef, ...(released.request.alsoDurable ?? [])],
+          },
+          ...(released.request.family ? { releasedFamily: true, ...retryHook } : {}),
+        };
         if (localBranchNames.includes(branch)) {
-          yield* gitWorkflow.createWorktree({ cwd, refName: branch, path: worktreePath });
-          return { plainRecreated: { project, worktreePath } } as const;
+          yield* gitWorkflow.createWorktree(
+            { cwd, refName: branch, path: worktreePath },
+            restoreOptions,
+          );
+        } else {
+          yield* gitWorkflow.createWorktree(
+            {
+              cwd,
+              refName: base.refName,
+              newRefName: branch,
+              path: worktreePath,
+              ...(base.baseRefName ? { baseRefName: base.baseRefName } : {}),
+            },
+            restoreOptions,
+          );
         }
-        const remoteName = yield* primaryRemoteName;
-        // Push keeps the tracking ref current, so recovery reads it without fetching.
-        const pushedRef = remoteName === null ? null : `refs/remotes/${remoteName}/${branch}`;
-        if (pushedRef !== null && (yield* gitWorkflow.hasCommit({ cwd, refName: pushedRef }))) {
-          yield* gitWorkflow.createWorktree({
-            cwd,
-            refName: pushedRef,
-            newRefName: branch,
-            path: worktreePath,
-          });
-          return { plainRecreated: { project, worktreePath } } as const;
+        if (released.request.family) {
+          yield* gitWorkflow.recoverInterruptedWorktree(worktreePath, cwd, branch, retryHook);
+          return yield* prepareSetup(released);
         }
-        const base = yield* resolveRecreateBase(cwd, remoteName);
-        if (base === null) {
-          return yield* new WorktreeRecreateNoBaseError({ worktreePath, branch });
-        }
-        yield* gitWorkflow.createWorktree({
-          cwd,
-          refName: base.refName,
-          newRefName: branch,
-          ...(base.baseRefName === undefined ? {} : { baseRefName: base.baseRefName }),
-          path: worktreePath,
-        });
-        return { plainRecreated: { project, worktreePath } } as const;
+        return singletonSetup;
       },
     );
 
@@ -2061,41 +2019,8 @@ export const layer: Layer.Layer<
           yield* startWithWorkspaceLease(input);
         }),
       });
-      const taskFolder =
-        worktreePath !== null && branch !== null
-          ? yield* taskFolders.find(worktreePath).pipe(Effect.orElseSucceed(() => null))
-          : null;
-      const isManagedWorktree =
-        worktreePath !== null && taskFolder === null
-          ? yield* isManagedWorktreePath(worktreePath)
-          : false;
-      let plainRecreated:
-        | {
-            readonly project: NonNullable<
-              Parameters<
-                ProjectSetupScriptRunner.ProjectSetupScriptRunner["Service"]["runForThread"]
-              >[0]["project"]
-            >;
-            readonly worktreePath: string;
-          }
-        | undefined;
-      if (
-        worktreePath !== null &&
-        (taskFolder !== null || (branch === null && !isManagedWorktree))
-      ) {
-        const recreateResult = yield* Effect.result(restoreMissingWorktree(projection.thread));
-        if (recreateResult._tag === "Failure") {
-          if (retriesLater(recreateResult.failure)) return yield* recreateResult.failure;
-          yield* settleStartFailure({
-            signal: "worktree-recreate-failure",
-            title: "Couldn't recreate thread workspace",
-            error: recreateResult.failure,
-            message: recreateResult.failure.message,
-          });
-          return;
-        }
-        plainRecreated = recreateResult.success ?? undefined;
-      } else if (worktreePath !== null && isManagedWorktree) {
+      let plainRecreated: WorkspaceGuard.RecoveredWorktree | undefined;
+      if (worktreePath !== null) {
         const { thread, runs } = yield* projectionStore.getThreadRecords(
           projection.thread.id,
           ["runs"],
@@ -2107,40 +2032,20 @@ export const layer: Layer.Layer<
         const readOnly =
           RuntimePolicy.isReadOnlyGuestRun(thread, current) ||
           (Predicate.hasProperty(sandboxPolicy, "type") && sandboxPolicy.type === "readOnly");
-        const recreateResult = yield* Effect.result(
-          recreateMissingWorktree({
-            thread: projection.thread,
-            worktreePath,
-            branch,
-            readOnly,
-            followUpAt:
-              typedByPersonInClient(message) &&
-              message.role === "user" &&
-              message.context?.guest === undefined &&
-              !message.delegatedCompletion &&
-              !message.idleCompaction &&
-              !message.notification &&
-              !message.senderThreadId &&
-              !current.automaticContinuationOfRunId &&
-              !current.restartContinuationOfRunId &&
-              (current.demandId === undefined ||
-                current.demandId === originalDemandId("message", thread.id, message.id))
-                ? DateTime.toEpochMillis(message.createdAt)
-                : undefined,
-          }).pipe(
-            Effect.mapError((cause) => {
-              if (cause._tag === "GitCommandError" && cause.operation === familyHookOperation)
-                return new RecoveredWorktreeSetupError({ detail: cause.detail });
-              return cause._tag === "WorktreeRecreateNoBaseError" ||
-                cause._tag === "RecoveredWorktreeSetupError" ||
-                cause._tag === "WorktreeReleaseReceiptError" ||
-                cause._tag === "WorktreeRecreateBlockedError" ||
-                cause._tag === "ReadOnlyWorktreeRecoveryError"
-                ? cause
-                : new WorktreeRecreateError({ worktreePath, branch, cause });
-            }),
-          ),
-        );
+        const followUpAt =
+          typedByPersonInClient(message) &&
+          message.role === "user" &&
+          message.context?.guest === undefined &&
+          !message.delegatedCompletion &&
+          !message.idleCompaction &&
+          !message.notification &&
+          !message.senderThreadId &&
+          !current.automaticContinuationOfRunId &&
+          !current.restartContinuationOfRunId &&
+          (current.demandId === undefined ||
+            current.demandId === originalDemandId("message", thread.id, message.id))
+            ? DateTime.toEpochMillis(message.createdAt)
+            : undefined;
         const failRecovery = Effect.fn("ProviderTurnStartService.failRecovery")(function* (
           error:
             | WorktreeRecreateNoBaseError
@@ -2148,9 +2053,13 @@ export const layer: Layer.Layer<
             | WorktreeRecreateBlockedError
             | WorktreeReleaseReceiptError
             | RecoveredWorktreeSetupError
-            | ReadOnlyWorktreeRecoveryError,
+            | ReadOnlyWorktreeRecoveryError
+            | WorkspaceGuard.WorkspaceMissingDiagnostic,
         ) {
-          if (error._tag === "ReadOnlyWorktreeRecoveryError") {
+          if (
+            error._tag === "ReadOnlyWorktreeRecoveryError" ||
+            (error._tag === "WorkspaceMissingDiagnostic" && error.reason === "read_only")
+          ) {
             yield* settleRunBeforeStart({
               signal: "read-only-worktree-recovery",
               status: "failed",
@@ -2162,7 +2071,7 @@ export const layer: Layer.Layer<
                 title: "Workspace needs recovery",
                 failure: makeProviderFailure({
                   class: "permission_error",
-                  message: error.message,
+                  message: new ReadOnlyWorktreeRecoveryError().message,
                 }),
               },
             });
@@ -2199,45 +2108,93 @@ export const layer: Layer.Layer<
             message: error.message,
           });
         });
-        if (recreateResult._tag === "Failure") {
-          yield* failRecovery(recreateResult.failure);
+        const guarded = yield* Effect.result(
+          workspaceGuard.ensure(projection.thread, {
+            entryPoint: "turn-start",
+            readOnly,
+            explicitRetry: followUpAt !== undefined,
+          }),
+        );
+        if (guarded._tag === "Failure") {
+          yield* failRecovery(guarded.failure);
           return;
         }
-        const recreatedOutcome = recreateResult.success;
-        if (recreatedOutcome && "contents" in recreatedOutcome) {
-          if (recreatedOutcome.contents !== input.readySetupContents) {
-            return {
-              receiptContents: recreatedOutcome.contents,
-              ready: setupRecoveredWorktree(recreatedOutcome).pipe(
-                Effect.as(true),
-                Effect.catch((cause) => failRecovery(cause).pipe(Effect.as(false))),
-              ),
-            };
-          }
-        } else if (recreatedOutcome && "plainRecreated" in recreatedOutcome) {
-          plainRecreated = recreatedOutcome.plainRecreated;
-        } else if (!readOnly) {
-          // Handle Windows leftover folders (node_modules / .next without .git).
-          const leftoverResult = yield* Effect.result(restoreMissingWorktree(projection.thread));
-          if (leftoverResult._tag === "Failure") {
-            if (retriesLater(leftoverResult.failure)) return yield* leftoverResult.failure;
-            yield* settleStartFailure({
-              signal: "worktree-recreate-failure",
-              title: "Couldn't recreate thread workspace",
-              error: leftoverResult.failure,
-              message: leftoverResult.failure.message,
-            });
+        if (guarded.success._tag === "recovered") {
+          plainRecreated = guarded.success;
+        } else if (guarded.success._tag === "reserved") {
+          const recreateResult = yield* Effect.result(
+            recreateMissingWorktree({
+              thread: projection.thread,
+              worktreePath,
+              branch,
+              readOnly,
+              followUpAt,
+            }).pipe(
+              Effect.mapError((cause) => {
+                if (cause._tag === "GitCommandError" && cause.operation === familyHookOperation)
+                  return new RecoveredWorktreeSetupError({ detail: cause.detail });
+                return cause._tag === "WorktreeRecreateNoBaseError" ||
+                  cause._tag === "RecoveredWorktreeSetupError" ||
+                  cause._tag === "WorktreeReleaseReceiptError" ||
+                  cause._tag === "WorktreeRecreateBlockedError" ||
+                  cause._tag === "ReadOnlyWorktreeRecoveryError"
+                  ? cause
+                  : new WorktreeRecreateError({ worktreePath, branch, cause });
+              }),
+            ),
+          );
+          if (recreateResult._tag === "Failure") {
+            yield* failRecovery(recreateResult.failure);
             return;
           }
-          plainRecreated = leftoverResult.success ?? undefined;
+          const recreatedOutcome = recreateResult.success;
+          if (
+            recreatedOutcome &&
+            recreatedOutcome !== "unreserved" &&
+            "contents" in recreatedOutcome
+          ) {
+            if (recreatedOutcome.contents !== input.readySetupContents) {
+              return {
+                receiptContents: recreatedOutcome.contents,
+                ready: setupRecoveredWorktree(recreatedOutcome).pipe(
+                  Effect.as(true),
+                  Effect.catch((cause) => failRecovery(cause).pipe(Effect.as(false))),
+                ),
+              };
+            }
+          } else if (
+            recreatedOutcome &&
+            recreatedOutcome !== "unreserved" &&
+            "plainRecreated" in recreatedOutcome
+          ) {
+            plainRecreated = { ...recreatedOutcome.plainRecreated, notice: undefined };
+          } else if (recreatedOutcome === "unreserved") {
+            const unreservedGuarded = yield* Effect.result(
+              workspaceGuard.ensure(projection.thread, {
+                entryPoint: "turn-start",
+                readOnly,
+                explicitRetry: followUpAt !== undefined,
+                ignoreReservation: true,
+              }),
+            );
+            if (unreservedGuarded._tag === "Failure") {
+              yield* failRecovery(unreservedGuarded.failure);
+              return;
+            }
+            if (unreservedGuarded.success._tag === "recovered") {
+              plainRecreated = unreservedGuarded.success;
+            }
+          }
         }
       }
-      const recreatedBeforeDispatch = yield* worktreeRestore.takeRecreated(projection.thread.id);
+      const recreatedBeforeDispatch = yield* workspaceGuard.takeRecreated(projection.thread.id);
       const recreated =
         plainRecreated ??
         (recreatedBeforeDispatch?.worktreePath === projection.thread.worktreePath
           ? recreatedBeforeDispatch
           : undefined);
+      if (recreated?.notice !== undefined)
+        recoveryNotices.set(projection.thread.id, recreated.notice);
       if (recreated !== undefined) {
         // Opening the setup terminal takes its own workspace lease.
         return runPlainWorktreeSetup(recreated);
@@ -3289,7 +3246,10 @@ export const layer: Layer.Layer<
                   { subagentRunIds: stoppedRunIds },
                 )).subagents,
               });
+        const recoveryNotice = recoveryNotices.get(projection.thread.id);
+        recoveryNotices.delete(projection.thread.id);
         const restartNote = [
+          recoveryNotice ?? "",
           backgroundWorkNote.text,
           stoppedTasks.length === 0 ? "" : stoppedDelegatedTasksNote(stoppedTasks),
           restartRetryNotices(run.id, projection.turnItems).at(-1)?.delivery === "unconfirmed"

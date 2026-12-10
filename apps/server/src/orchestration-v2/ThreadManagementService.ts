@@ -103,7 +103,8 @@ import { cancelledBeforeStart } from "./RestartBackgroundNote.ts";
 import { contextBoundaryOrdinal } from "./contextBoundary.ts";
 import * as LegacyV1ThreadImporter from "./legacy/LegacyV1ThreadImporter.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import { ThreadWorktreeRestore } from "../workspace/restoreMissingWorktree.ts";
+import * as WorkspaceGuard from "../workspace/WorkspaceGuardService.ts";
+import { admitForkWorkspace } from "./ThreadForkService.ts";
 import { checkOutput, outputRequestProblem } from "./runOutput.ts";
 import { routineSpan } from "@t3tools/shared/observability";
 
@@ -889,7 +890,7 @@ const make = Effect.gen(function* () {
   const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
   // Optional so test runtimes without provider state keep every selection as sent.
   const accountRouting = yield* Effect.serviceOption(AccountRouting.AccountRouting);
-  const worktreeRestore = yield* ThreadWorktreeRestore;
+  const workspaceGuard = yield* WorkspaceGuard.WorkspaceGuard;
   const quotaRouting = Option.getOrUndefined(
     yield* Effect.serviceOption(AutoQuotaRouting.AutoQuotaRouting),
   );
@@ -1683,6 +1684,22 @@ const make = Effect.gen(function* () {
     "ThreadManagementService.dispatch",
   )(function* (sent, recorder, arrivedAtMs) {
     const requestedAtMs = arrivedAtMs ?? DateTime.toEpochMillis(yield* DateTime.now);
+    if (sent.type === "thread.fork") {
+      const source = yield* orchestrator.getThreadShell(sent.sourceThreadId);
+      if (source !== null) {
+        yield* admitForkWorkspace(source).pipe(
+          Effect.provideService(WorkspaceGuard.WorkspaceGuard, workspaceGuard),
+          Effect.mapError(
+            (cause) =>
+              new Orchestrator.OrchestratorCommandRejectedError({
+                commandId: sent.commandId,
+                commandType: sent.type,
+                cause,
+              }),
+          ),
+        );
+      }
+    }
     const run = dispatchRouted(sent, recorder, requestedAtMs);
     if (!quotaRouting) return yield* run;
     if (
@@ -1864,7 +1881,7 @@ const make = Effect.gen(function* () {
       // Turn start would fail on its own after the send reported success; a recorded rejection
       // replays its answer. A live steer and a receipt replay without a target turn need no workspace.
       if (dispatchMode.type !== "steer_active") {
-        yield* worktreeRestore
+        yield* workspaceGuard
           .restore(target.thread)
           .pipe(
             Effect.catch((cause) =>
@@ -3158,15 +3175,6 @@ const make = Effect.gen(function* () {
   });
 });
 
-const layerThreadWorktreeRestoreNoop = Layer.succeed(ThreadWorktreeRestore, {
-  restore: Effect.fn("ThreadWorktreeRestore.restore")(function () {
-    return Effect.void;
-  }),
-  takeRecreated: Effect.fn("ThreadWorktreeRestore.takeRecreated")(function () {
-    return Effect.undefined;
-  }),
-});
-
 const layerLegacyV1ThreadImporterNoop = Layer.succeed(
   LegacyV1ThreadImporter.LegacyV1ThreadImporter,
   LegacyV1ThreadImporter.LegacyV1ThreadImporter.of({
@@ -3188,7 +3196,7 @@ export const layer: Layer.Layer<
   | CommandReceiptStore.CommandReceiptStoreV2
 > = Layer.effect(ThreadManagementService, make).pipe(
   Layer.provide(layerLegacyV1ThreadImporterNoop),
-  Layer.provide(layerThreadWorktreeRestoreNoop),
+  Layer.provide(WorkspaceGuard.layerNoop),
   Layer.provide(ThreadCommandExecutor.layer),
 );
 
@@ -3196,7 +3204,7 @@ export const layerWithLegacyImporter: Layer.Layer<
   ThreadManagementService,
   never,
   | LegacyV1ThreadImporter.LegacyV1ThreadImporter
-  | ThreadWorktreeRestore
+  | WorkspaceGuard.WorkspaceGuard
   | Orchestrator.OrchestratorV2
   | ProviderSessionManager.ProviderSessionManagerV2
   | ServerSettings.ServerSettingsService

@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off -- The release CLI reads its thread bindings from SQLite.
+import * as NodeChildProcess from "node:child_process";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeFSP from "node:fs/promises";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
@@ -111,10 +112,7 @@ import {
   writeSetupProof,
 } from "../../../../scripts/lib/worktree-setup-proof.ts";
 import * as GitWorkflow from "../git/GitWorkflowService.ts";
-import {
-  layerThreadWorktreeRestore,
-  ThreadWorktreeRestore,
-} from "../workspace/restoreMissingWorktree.ts";
+import * as WorkspaceGuard from "../workspace/WorkspaceGuard.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import {
   familyHookOperation,
@@ -177,15 +175,6 @@ const encodeShellBranch = Schema.encodeEffect(OrchestrationV2ThreadShell.fields.
 const decodeAppBranch = Schema.decodeEffect(OrchestrationV2AppThread.fields.branch);
 
 const managedWorktreesDir = "/tmp/provider-turn-start-worktrees";
-// fs.realpath applies `..` and `.` before following symlinks.
-const normalize = (target: string) => {
-  const parts: Array<string> = [];
-  for (const part of target.split("/")) {
-    if (part === "..") parts.pop();
-    else if (part !== "" && part !== ".") parts.push(part);
-  }
-  return `/${parts.join("/")}`;
-};
 const initOwnershipDb = Effect.fn("test.initOwnershipDb")(function* (stateDir: string) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -262,392 +251,6 @@ const layerWorktreeLocation = (
         }),
   );
 
-function startWithMissingWorktree(
-  worktreePath: string,
-  realPaths: Record<string, string> = {
-    [managedWorktreesDir]: managedWorktreesDir,
-    [`${managedWorktreesDir}/project`]: `${managedWorktreesDir}/project`,
-  },
-) {
-  const threadId = ThreadId.make("thread_provider_turn_start_projection_failure");
-  const runId = RunId.make("run_provider_turn_start_projection_failure");
-  const attemptId = RunAttemptId.make("attempt_provider_turn_start_projection_failure");
-  const rootNodeId = NodeId.make("node_provider_turn_start_projection_failure");
-  const providerThreadId = ProviderThreadId.make(
-    "provider_thread_provider_turn_start_projection_failure",
-  );
-  const providerSessionId = ProviderSessionId.make(
-    "provider_session_provider_turn_start_projection_failure",
-  );
-  const messageId = MessageId.make("message_provider_turn_start_projection_failure");
-  const checkpointScopeId = CheckpointScopeId.make(
-    "checkpoint_scope_provider_turn_start_projection_failure",
-  );
-  const projection = {
-    thread: {
-      id: threadId,
-      projectId: ProjectId.make("project_provider_turn_start_projection_failure"),
-      branch: "feature/restore",
-      worktreePath,
-      lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
-    },
-    runs: [
-      {
-        id: runId,
-        status: "starting",
-        modelSelection: { instanceId: ProviderInstanceId.make("codex-personal"), model: "gpt-5.4" },
-        rootNodeId,
-        activeAttemptId: attemptId,
-        providerThreadId,
-        userMessageId: messageId,
-        ordinal: 2,
-      },
-    ],
-    nodes: [{ id: rootNodeId, checkpointScopeId }],
-    attempts: [{ id: attemptId }],
-    providerThreads: [{ id: providerThreadId, providerSessionId }],
-    messages: [{ id: messageId, text: "Continue", attachments: [] }],
-    checkpointScopes: [{ id: checkpointScopeId }],
-    contextHandoffs: [],
-    contextTransfers: [],
-    turnItems: [],
-  } as unknown as OrchestrationV2ThreadProjection;
-  let projectionReadCount = 0;
-  const writeIfRunCurrent = vi.fn(() =>
-    Effect.succeed({ committed: true, storedEvents: [] } as never),
-  );
-  const startRootRun = vi.fn(() => Effect.void);
-  const pruneWorktrees = vi.fn(() => Effect.void);
-  let worktreeExists = false;
-  const createWorktree = vi.fn(() =>
-    Effect.sync(() => {
-      worktreeExists = true;
-      return {} as never;
-    }),
-  );
-  const listLocalBranchNames = vi.fn(() => Effect.succeed(["feature/restore"]));
-  const layer = ProviderTurnStart.layer.pipe(
-    Layer.provide(
-      Layer.mergeAll(
-        WorktreeSetupTracker.layer,
-        Layer.mock(ProjectSetupScriptRunner.ProjectSetupScriptRunner)({
-          runForThread: () => Effect.succeed({ status: "no-script" }),
-        }),
-        Layer.mock(TerminalManager.TerminalManager)({
-          activeWorkspaces: Effect.succeed([]),
-        }),
-        Layer.mock(ThreadWorktreeRestore)({ takeRecreated: () => Effect.undefined }),
-        Layer.mock(ContextHandoffService.ContextHandoffServiceV2)({}),
-        Layer.mock(EventSink.EventSinkV2)({ writeIfRunCurrent }),
-        IdAllocator.layer,
-        Layer.mock(TurnItemPositionStore.TurnItemPositionStoreV2)({}),
-        Layer.succeed(FileSystem.FileSystem, {
-          exists: () => Effect.succeed(worktreeExists),
-          realPath: (target: string) =>
-            normalize(target) in realPaths
-              ? Effect.succeed(realPaths[normalize(target)])
-              : Effect.fail(
-                  PlatformError.systemError({
-                    _tag: "NotFound",
-                    module: "FileSystem",
-                    method: "realPath",
-                    pathOrDescriptor: target,
-                  }),
-                ),
-        } as never),
-        layerWorktreeLocation(),
-        layerNoTaskFolders,
-        Layer.mock(GitWorkflow.GitWorkflowService)({
-          pruneWorktrees,
-          createWorktree,
-          listLocalBranchNames,
-        }),
-        Layer.mock(ProjectService.ProjectService)({
-          getById: () =>
-            Effect.succeedSome({ workspaceRoot: "/tmp/provider-turn-start-project" } as never),
-        }),
-        Layer.mock(ProjectionStore.ProjectionStoreV2)({
-          getForkSourceRunIds: () => Effect.succeed(projection.runs.map((run) => run.id)),
-          listActiveCommandCwds: () => Effect.succeed([]),
-          getThreadRecords: () => {
-            projectionReadCount += 1;
-            return Effect.succeed(projection);
-          },
-          getTurnStartContext: () => {
-            projectionReadCount += 1;
-            return Effect.succeed({
-              ...projection,
-              hasConversation: projection.messages.some(
-                (m) =>
-                  m.role === "user" &&
-                  (m.text.trim().toLowerCase() !== "/compact" || m.attachments.length > 0),
-              ),
-            });
-          },
-          getRuntimeRecoveryProjection: () => {
-            projectionReadCount += 1;
-            return Effect.fail(
-              new ProjectionStore.ProjectionStoreReadError({
-                threadId,
-                cause: "simulated inherited-background projection failure",
-              }),
-            );
-          },
-        }),
-        Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
-          occupiedWorkspaces: Effect.succeed([]),
-        }),
-        Layer.mock(TerminalManager.TerminalManager)({
-          activeWorkspaces: Effect.succeed([]),
-        }),
-        Layer.mock(ProviderAuthService.ProviderAuthService)({
-          tryHandlePromptCommand: () => Effect.succeed(false),
-        }),
-        Layer.mock(RunExecutionService.RunExecutionServiceV2)({ startRootRun }),
-        Layer.mock(RuntimePolicy.RuntimePolicyV2)({
-          resolve: () =>
-            Effect.succeed({
-              runtimeMode: "approval-required",
-              interactionMode: "default",
-              cwd: worktreePath,
-            }),
-        }),
-      ),
-    ),
-  );
-
-  const start = Effect.gen(function* () {
-    return yield* (yield* ProviderTurnStart.ProviderTurnStartServiceV2)
-      .start({ threadId, runId, willRetry: true })
-      .pipe(Effect.flip);
-  }).pipe(Effect.provide(layer), Effect.runPromise);
-  return {
-    start,
-    pruneWorktrees,
-    createWorktree,
-    writeIfRunCurrent,
-    startRootRun,
-    projectionReads: () => projectionReadCount,
-  };
-}
-
-it.each([
-  {
-    label: "<managed>/<repo>/<branch>",
-    worktreePath: `${managedWorktreesDir}/project/feature-restore`,
-    recreated: true,
-  },
-  {
-    label: "the real path of a symlinked managed folder",
-    worktreePath: "/real-worktrees/project/feature-restore",
-    realPaths: { [managedWorktreesDir]: "/real-worktrees", "/real-worktrees": "/real-worktrees" },
-    recreated: true,
-  },
-  {
-    label: "a path outside the managed folder",
-    worktreePath: "/tmp/provider-turn-start-project/.git/hooks",
-    recreated: false,
-  },
-  {
-    label: "a symlink inside the managed folder that leads out",
-    worktreePath: `${managedWorktreesDir}/project/hooks`,
-    realPaths: {
-      [managedWorktreesDir]: managedWorktreesDir,
-      [`${managedWorktreesDir}/project`]: "/tmp/provider-turn-start-project/.git",
-    },
-    recreated: false,
-  },
-  {
-    label: "a folder nested below a worktree",
-    worktreePath: `${managedWorktreesDir}/project/feature-restore/link/hooks`,
-    recreated: false,
-  },
-  {
-    label: "'..' out of the managed folder",
-    worktreePath: `${managedWorktreesDir}/project/../../outside`,
-    recreated: false,
-  },
-  {
-    // Left raw on purpose: git follows `link` before applying `..`.
-    label: "'..' after a symlink inside the managed folder",
-    worktreePath: `${managedWorktreesDir}/project/x/link/../../hooks`,
-    realPaths: {
-      [managedWorktreesDir]: managedWorktreesDir,
-      [`${managedWorktreesDir}/project`]: `${managedWorktreesDir}/project`,
-      [`${managedWorktreesDir}/project/x`]: `${managedWorktreesDir}/project/x`,
-      [`${managedWorktreesDir}/project/x/link`]: "/tmp/provider-turn-start-project/.git/refs/heads",
-    },
-    recreated: false,
-  },
-  { label: "a relative path", worktreePath: "project/feature-restore", recreated: false },
-])("recreates a missing worktree only at the managed location: $label", async (input) => {
-  const harness = startWithMissingWorktree(input.worktreePath, input.realPaths);
-  await harness.start;
-  expect(harness.createWorktree).toHaveBeenCalledTimes(input.recreated ? 1 : 0);
-});
-
-const restoreLeaseExists = vi.fn(() => Effect.succeed(false));
-const restoreLeaseCreateWorktree = vi.fn(() => Effect.succeed({} as never));
-const layerRestoreLeaseTest = layerThreadWorktreeRestore.pipe(
-  Layer.provide(
-    Layer.mergeAll(
-      layerNoTaskFolders,
-      Layer.succeed(FileSystem.FileSystem, {
-        exists: restoreLeaseExists,
-        realPath: (target: string) => Effect.succeed(normalize(target)),
-      } as never),
-      layerWorktreeLocation(),
-      Layer.mock(GitWorkflow.GitWorkflowService)({
-        pruneWorktrees: () => Effect.void,
-        createWorktree: restoreLeaseCreateWorktree,
-        listLocalBranchNames: () => Effect.succeed(["feature/restore"]),
-      }),
-      Layer.mock(ProjectService.ProjectService)({
-        getById: () =>
-          Effect.succeedSome({ workspaceRoot: "/tmp/provider-turn-start-project" } as never),
-      }),
-    ),
-  ),
-);
-
-effectIt.effect("restores a missing worktree before a send only under the workspace lease", () =>
-  Effect.gen(function* () {
-    const worktreePath = `${managedWorktreesDir}/project/feature-restore`;
-    const { restore, takeRecreated } = yield* ThreadWorktreeRestore;
-    yield* withWorkspaceLease(
-      worktreePath,
-      Effect.gen(function* () {
-        const restoring = yield* restore({
-          id: ThreadId.make("thread_send_restore_lease"),
-          projectId: ProjectId.make("project_send_restore_lease"),
-          worktreePath,
-          branch: "feature/restore",
-        }).pipe(Effect.forkChild({ startImmediately: true }));
-        expect(restoreLeaseExists).not.toHaveBeenCalled();
-        return restoring;
-      }),
-    ).pipe(Effect.flatMap(Fiber.join));
-    expect(restoreLeaseCreateWorktree).toHaveBeenCalledTimes(1);
-    // Turn start finds the checkout present, so it runs setup from this hand-over, once.
-    const threadId = ThreadId.make("thread_send_restore_lease");
-    expect(yield* takeRecreated(threadId)).toMatchObject({ worktreePath });
-    expect(yield* takeRecreated(threadId)).toBeUndefined();
-  }).pipe(Effect.provide(layerRestoreLeaseTest)),
-);
-
-effectIt.effect("restores into a leftover worktree folder that cannot itself be removed", () => {
-  const worktreePath = `${managedWorktreesDir}/project/feature-restore`;
-  // Windows refuses to remove a folder that is still some process's cwd.
-  const remove = vi.fn((target: string) =>
-    target === worktreePath
-      ? Effect.fail(
-          PlatformError.systemError({
-            _tag: "Busy",
-            module: "FileSystem",
-            method: "remove",
-            pathOrDescriptor: target,
-          }),
-        )
-      : Effect.void,
-  );
-  const createWorktree = vi.fn(() => Effect.succeed({} as never));
-  return Effect.gen(function* () {
-    const { restore } = yield* ThreadWorktreeRestore;
-    yield* restore({
-      id: ThreadId.make("thread_leftover_restore"),
-      projectId: ProjectId.make("project_leftover_restore"),
-      worktreePath,
-      branch: "feature/restore",
-    });
-    expect(remove).toHaveBeenCalledWith(`${worktreePath}/node_modules`, { recursive: true });
-    expect(createWorktree).toHaveBeenCalledTimes(1);
-  }).pipe(
-    Effect.provide(
-      layerThreadWorktreeRestore.pipe(
-        Layer.provide(
-          Layer.mergeAll(
-            layerNoTaskFolders,
-            Layer.succeed(FileSystem.FileSystem, {
-              exists: (target: string) =>
-                Effect.succeed(
-                  target === worktreePath ||
-                    (target.startsWith(`${worktreePath}/`) && !target.endsWith("/.git")),
-                ),
-              readDirectory: () => Effect.succeed(["node_modules"]),
-              stat: () => Effect.succeed({ type: "Directory" }),
-              realPath: (target: string) => Effect.succeed(normalize(target)),
-              remove,
-            } as never),
-            layerWorktreeLocation(),
-            Layer.mock(GitWorkflow.GitWorkflowService)({
-              pruneWorktrees: () => Effect.void,
-              createWorktree,
-              listLocalBranchNames: () => Effect.succeed(["feature/restore"]),
-            }),
-            Layer.mock(ProjectService.ProjectService)({
-              getById: () =>
-                Effect.succeedSome({ workspaceRoot: "/tmp/provider-turn-start-project" } as never),
-            }),
-          ),
-        ),
-      ),
-    ),
-  );
-});
-
-it.each([
-  { label: "directly in the scratch root", folder: "/tmp/t3-home/scratch/notes", recreated: true },
-  { label: "below another folder", folder: "/tmp/t3-home/scratch/notes/deep", recreated: false },
-  {
-    label: "in another project",
-    folder: "/tmp/elsewhere/notes",
-    workspaceRoot: "/tmp/elsewhere",
-    recreated: false,
-  },
-])("recreates a pruned No project folder only $label", async (input) => {
-  const makeDirectory = vi.fn(() => Effect.void);
-  await Effect.gen(function* () {
-    const { restore } = yield* ThreadWorktreeRestore;
-    yield* restore({
-      id: ThreadId.make("thread_scratch_restore"),
-      projectId: ProjectId.make("project_scratch_restore"),
-      worktreePath: input.folder,
-      branch: null,
-    });
-  }).pipe(
-    Effect.provide(
-      layerThreadWorktreeRestore.pipe(
-        Layer.provide(
-          Layer.mergeAll(
-            layerNoTaskFolders,
-            Layer.succeed(FileSystem.FileSystem, {
-              exists: () => Effect.succeed(false),
-              realPath: (target: string) => Effect.succeed(target),
-              makeDirectory,
-            } as never),
-            Path.layer,
-            Layer.mock(ServerConfig.ServerConfig)({
-              baseDir: "/tmp/t3-home",
-              worktreesDir: managedWorktreesDir,
-              dbPath: "/tmp/t3-home/state/statev2.sqlite",
-            } as ServerConfig.ServerConfig["Service"]),
-            ServerSettings.layerTest(),
-            Layer.mock(GitWorkflow.GitWorkflowService)({}),
-            Layer.mock(ProjectService.ProjectService)({
-              getById: () =>
-                Effect.succeedSome({
-                  workspaceRoot: input.workspaceRoot ?? "/tmp/t3-home/scratch",
-                } as never),
-            }),
-          ),
-        ),
-      ),
-    ),
-    Effect.runPromise,
-  );
-  expect(makeDirectory).toHaveBeenCalledTimes(input.recreated ? 1 : 0);
-});
-
 /** What an adapter fails with when this account may not replay a conversation's history. */
 const foreignHistoryCause = () =>
   new ProviderAdapter.ProviderAdapterProtocolError({
@@ -655,6 +258,28 @@ const foreignHistoryCause = () =>
     reason: "history_from_another_account",
     detail: "The session holds another account's thinking.",
   });
+
+const gitSync = (cwd: string, args: ReadonlyArray<string>) =>
+  NodeChildProcess.execFileSync("git", args, { cwd, encoding: "utf8", stdio: "pipe" });
+const makeGitProject = (workspaceRoot: string) => {
+  gitSync(workspaceRoot, ["init", "-q", "-b", "main"]);
+  gitSync(workspaceRoot, [
+    "-c",
+    "user.name=Test",
+    "-c",
+    "user.email=test@example.test",
+    "commit",
+    "-q",
+    "--allow-empty",
+    "-m",
+    "base",
+  ]);
+};
+// The workspace guard only accepts a real linked checkout of the project as live.
+const addLiveWorktree = (workspaceRoot: string, worktreePath: string) =>
+  Effect.sync(() =>
+    gitSync(workspaceRoot, ["worktree", "add", "-q", "-f", "--detach", worktreePath]),
+  );
 
 function makeLocalCommandHarness(input: {
   readonly text: string;
@@ -673,6 +298,8 @@ function makeLocalCommandHarness(input: {
   readonly workspaceRoot?: string;
   readonly gitWorkflow?: GitWorkflow.GitWorkflowService["Service"];
   readonly gitWorkflowMock?: Partial<GitWorkflow.GitWorkflowService["Service"]>;
+  /** Runs the real workspace guard over the mocked Git workflow instead of the no-op one. */
+  readonly realGuard?: boolean;
   readonly runSetup?: ProjectSetupScriptRunner.ProjectSetupScriptRunner["Service"]["runForThread"];
   readonly fileSystem?: FileSystem.FileSystem;
   readonly recreatedBeforeDispatch?: boolean;
@@ -1722,6 +1349,18 @@ function makeLocalCommandHarness(input: {
     ),
   );
   const recreatedBeforeDispatch = { pending: input.recreatedBeforeDispatch === true };
+  const gitWorkflowLayer =
+    input.gitWorkflow === undefined
+      ? Layer.mock(GitWorkflow.GitWorkflowService)(
+          input.gitWorkflowMock ?? {
+            pruneWorktrees: () => Effect.void,
+            listLocalBranchNames: () => Effect.succeed(["feature/restore"]),
+            currentBranch: () => Effect.succeed("feature/restore"),
+            resolvePrimaryRemoteName: () => Effect.succeed("origin"),
+            createWorktree,
+          },
+        )
+      : Layer.succeed(GitWorkflow.GitWorkflowService, input.gitWorkflow);
   const layer = ProviderTurnStart.layer.pipe(
     Layer.provideMerge(WorktreeSetupTracker.layer),
     Layer.provide(
@@ -1746,19 +1385,53 @@ function makeLocalCommandHarness(input: {
         IdAllocator.layer,
         Layer.mock(TurnItemPositionStore.TurnItemPositionStoreV2)({}),
         layerNoTaskFolders,
-        Layer.mock(ThreadWorktreeRestore)({
-          takeRecreated: () =>
-            Effect.sync(() => {
-              if (!recreatedBeforeDispatch.pending || input.worktreePath === undefined) return;
-              recreatedBeforeDispatch.pending = false;
-              return {
-                project: {
-                  workspaceRoot: input.workspaceRoot ?? "/tmp/native-account-project",
-                } as never,
-                worktreePath: input.worktreePath,
-              };
-            }),
-        }),
+        Layer.effect(
+          WorkspaceGuard.WorkspaceGuard,
+          Effect.gen(function* () {
+            const guard = yield* WorkspaceGuard.WorkspaceGuard;
+            return {
+              ...guard,
+              takeRecreated: () =>
+                Effect.sync(() => {
+                  if (!recreatedBeforeDispatch.pending || input.worktreePath === undefined) return;
+                  recreatedBeforeDispatch.pending = false;
+                  return {
+                    project: {
+                      workspaceRoot: input.workspaceRoot ?? "/tmp/native-account-project",
+                    } as never,
+                    worktreePath: input.worktreePath,
+                    notice: undefined,
+                  };
+                }),
+            };
+          }),
+        ).pipe(
+          Layer.provide(
+            input.gitWorkflow === undefined && !input.realGuard
+              ? WorkspaceGuard.layerNoop
+              : WorkspaceGuard.layer.pipe(
+                  Layer.provide(
+                    Layer.mergeAll(
+                      gitWorkflowLayer,
+                      GitVcsDriver.layer.pipe(
+                        Layer.provide(
+                          ServerConfig.layerTest(process.cwd(), { prefix: "t3-guard-git-" }),
+                        ),
+                        Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+                      ),
+                      layerNoTaskFolders,
+                      Layer.mock(ProjectService.ProjectService)({ getById: getProject }),
+                      input.fileSystem === undefined
+                        ? NodeServices.layer
+                        : Layer.succeed(FileSystem.FileSystem, input.fileSystem),
+                    ),
+                  ),
+                ),
+          ),
+          Layer.provide(
+            layerWorktreeLocation(input.worktreesDir, undefined, NodePath.layer, input.stateDir),
+          ),
+        ),
         layerWorktreeLocation(
           input.worktreesDir,
           input.skillFailure,
@@ -1789,16 +1462,7 @@ function makeLocalCommandHarness(input: {
                 Effect.succeed(!target.endsWith(ServerConfig.WORKTREE_RELEASE_DIRECTORY)),
             })
           : Layer.succeed(FileSystem.FileSystem, input.fileSystem),
-        input.gitWorkflow === undefined
-          ? Layer.mock(GitWorkflow.GitWorkflowService)(
-              input.gitWorkflowMock ?? {
-                pruneWorktrees: () => Effect.void,
-                listLocalBranchNames: () => Effect.succeed(["feature/restore"]),
-                currentBranch: () => Effect.succeed("feature/restore"),
-                createWorktree,
-              },
-            )
-          : Layer.succeed(GitWorkflow.GitWorkflowService, input.gitWorkflow),
+        gitWorkflowLayer,
         Layer.mock(ProjectService.ProjectService)({ getById: getProject }),
         Layer.mock(ProjectionStore.ProjectionStoreV2)({
           getUsageLimitedProviderInstances: () => Effect.succeed(new Map()),
@@ -2771,6 +2435,9 @@ effectIt.effect.each([
     const path = yield* Path.Path;
     const worktreesDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-restore-setup-" });
     const worktreePath = path.join(worktreesDir, "project", "restore");
+    const workspaceRoot = path.join(worktreesDir, "repo");
+    yield* fileSystem.makeDirectory(workspaceRoot);
+    makeGitProject(workspaceRoot);
     const setupStarted = yield* Deferred.make<void>();
     const setupDone = yield* Deferred.make<ProjectSetupScriptRunner.ProjectSetupScriptCompletion>();
     const completionObserved = yield* Deferred.make<void>();
@@ -2778,7 +2445,9 @@ effectIt.effect.each([
       text: "Continue",
       worktreesDir,
       worktreePath,
+      workspaceRoot,
       fileSystem,
+      realGuard: true,
       failReadsAfterRunning: true,
       runSetup: () =>
         withWorkspaceLease(worktreePath, Deferred.succeed(setupStarted, undefined)).pipe(
@@ -2798,9 +2467,7 @@ effectIt.effect.each([
         ),
     });
     harness.createWorktree.mockImplementation(() =>
-      fileSystem
-        .makeDirectory(path.join(worktreePath, ".git"), { recursive: true })
-        .pipe(Effect.as({} as never), Effect.orDie),
+      addLiveWorktree(workspaceRoot, worktreePath).pipe(Effect.as({} as never)),
     );
 
     const startup = yield* harness.start.pipe(Effect.forkChild({ startImmediately: true }));
@@ -3097,6 +2764,81 @@ effectIt.live.each([
         legacy ? base : null,
       );
     }).pipe(Effect.provide(layerRealGit), Effect.scoped),
+);
+
+effectIt.live("recreates a missing managed worktree when a release is only queued", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const gitWorkflow = yield* GitWorkflow.GitWorkflowService;
+    const driver = yield* GitVcsDriver.GitVcsDriver;
+    const git = (cwd: string, args: string[]) =>
+      driver
+        .execute({ operation: "test.queuedMissing", cwd, args })
+        .pipe(Effect.map((result) => gitOutputLine(result.stdout)));
+    const root = yield* releasePath(
+      yield* fs.makeTempDirectoryScoped({ prefix: "t3-turn-start-queued-missing-" }),
+    );
+    const workspaceRoot = path.join(root, "repo");
+    const worktreesDir = path.join(root, "worktrees");
+    const stateDir = path.join(root, "state");
+    const worktreePath = path.join(worktreesDir, "repo", "queued-missing");
+    const branch = "feat/queued-missing";
+    yield* fs.makeDirectory(workspaceRoot, { recursive: true });
+    yield* fs.makeDirectory(path.dirname(worktreePath), { recursive: true });
+    yield* git(workspaceRoot, ["init", "-b", "main"]);
+    yield* git(workspaceRoot, ["config", "user.email", "test@example.com"]);
+    yield* git(workspaceRoot, ["config", "user.name", "Test User"]);
+    yield* git(workspaceRoot, ["commit", "--allow-empty", "-m", "initial"]);
+    yield* gitWorkflow.createWorktree({
+      cwd: workspaceRoot,
+      refName: "main",
+      newRefName: branch,
+      path: worktreePath,
+    });
+    yield* driver.awaitWorktreeIndexRefresh(path.join(workspaceRoot, ".git"));
+    const harness = makeLocalCommandHarness({
+      text: "Continue",
+      nativeTurn: true,
+      workspaceRoot,
+      worktreePath,
+      worktreesDir,
+      stateDir,
+      fileSystem: fs,
+      gitWorkflow,
+      runSetup: () => Effect.succeed({ status: "no-script" as const }),
+    });
+    const { thread } = harness.projection();
+    harness.setProjection({
+      ...harness.projection(),
+      thread: { ...thread, branch },
+    });
+    const dbPath = yield* initOwnershipDb(stateDir);
+    const canonical = yield* releasePath(worktreePath);
+    const head = yield* git(worktreePath, ["rev-parse", "HEAD"]);
+    yield* seedReleaseStageInDatabase(dbPath, {
+      worktreePath: canonical,
+      state: "active",
+      releaseStage: "queued",
+      request: {
+        threadId: thread.id,
+        runId: RunId.make("queued-missing-run"),
+        worktreePath: canonical,
+        branch,
+        durableRef: "refs/heads/main",
+        head,
+        identity: "1/2/3/4",
+      },
+    });
+    yield* fs.remove(worktreePath, { recursive: true });
+
+    yield* harness.start;
+
+    expect(harness.open).toHaveBeenCalledOnce();
+    expect(harness.startTurn).toHaveBeenCalledOnce();
+    expect(yield* fs.exists(path.join(worktreePath, ".git"))).toBe(true);
+    expect(yield* git(worktreePath, ["branch", "--show-current"])).toBe(branch);
+  }).pipe(Effect.provide(layerRealGit), Effect.scoped),
 );
 
 for (const scenario of [
@@ -4032,6 +3774,7 @@ effectIt.effect.each([
         worktreesDir,
         worktreePath,
         nativeTurn: true,
+        realGuard: checkout === "missing",
         gitWorkflowMock: {
           pruneWorktrees,
           createWorktree,
@@ -4396,11 +4139,15 @@ effectIt.effect(
         prefix: "t3-recreate-failure-",
       });
       const worktreePath = path.join(worktreesDir, "project", "restore");
+      const workspaceRoot = path.join(worktreesDir, "repo");
+      yield* fileSystem.makeDirectory(workspaceRoot);
       const harness = makeLocalCommandHarness({
         text: "Continue",
         worktreesDir,
         worktreePath,
+        workspaceRoot,
         fileSystem,
+        realGuard: true,
         failReadsAfterRunning: true,
       });
       harness.createWorktree.mockImplementationOnce(() => Effect.interrupt);
@@ -5268,7 +5015,8 @@ effectIt.effect.each(["cleanup-first", "startup-first"])(
       yield* linkDirectory(managed, workspaceRoot);
       const worktreePath = path.join(workspaceRoot, "project", "worktree");
       const canonical = path.join(managed, "project", "worktree");
-      yield* fileSystem.makeDirectory(path.join(worktreePath, ".git"), { recursive: true });
+      makeGitProject(workspaceRoot);
+      yield* addLiveWorktree(workspaceRoot, worktreePath);
       const release = yield* Deferred.make<void>();
       const openEntered = yield* Deferred.make<void>();
       const cleanupHeld = yield* Deferred.make<void>();
@@ -5277,14 +5025,14 @@ effectIt.effect.each(["cleanup-first", "startup-first"])(
         text: "Continue",
         worktreePath,
         worktreesDir: workspaceRoot,
+        workspaceRoot,
         fileSystem,
+        realGuard: true,
         failReadsAfterRunning: true,
       });
       harness.createWorktree.mockImplementation(({ path: savedPath }) => {
         expect(savedPath).toBe(worktreePath);
-        return fileSystem
-          .makeDirectory(path.join(worktreePath, ".git"), { recursive: true })
-          .pipe(Effect.as({} as never), Effect.orDie);
+        return addLiveWorktree(workspaceRoot, worktreePath).pipe(Effect.as({} as never));
       });
       const open = harness.open.getMockImplementation()!;
       harness.open.mockImplementation(() =>
@@ -5343,11 +5091,10 @@ effectIt.effect.each(["cleanup-first", "startup-first"])(
       yield* Fiber.join(startup);
       if (laterCleanup !== undefined) yield* Fiber.join(laterCleanup);
       if (order === "cleanup-first") {
-        expect(harness.createWorktree).toHaveBeenCalledWith({
-          cwd: "/tmp/native-account-project",
-          refName: "feature/restore",
-          path: worktreePath,
-        });
+        expect(harness.createWorktree).toHaveBeenCalledWith(
+          { cwd: workspaceRoot, refName: "feature/restore", path: worktreePath },
+          { refreshIndexInBackground: true },
+        );
       }
       expect(harness.resolveRuntimePolicy).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -7405,7 +7152,10 @@ function makeUsageLimitFailoverHarness(input: {
         Layer.mock(TerminalManager.TerminalManager)({
           activeWorkspaces: Effect.succeed([]),
         }),
-        Layer.mock(ThreadWorktreeRestore)({ takeRecreated: () => Effect.undefined }),
+        Layer.mock(WorkspaceGuard.WorkspaceGuard)({
+          ensure: () => Effect.succeed({ _tag: "unmanaged" }),
+          takeRecreated: () => Effect.undefined,
+        }),
         Layer.mock(TurnItemPositionStore.TurnItemPositionStoreV2)({
           allocate: () => Effect.succeed(1),
         }),
@@ -8682,71 +8432,6 @@ effectIt.effect.each(["missing", "leftover"] as const)(
     }).pipe(Effect.provide(layerRealGit), Effect.scoped),
 );
 
-effectIt.effect(
-  "restores a missing branchless managed worktree directly through ThreadWorktreeRestore",
-  () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const driver = yield* GitVcsDriver.GitVcsDriver;
-      const gitWorkflow = yield* GitWorkflow.GitWorkflowService;
-      const root = yield* fs.realPath(
-        yield* fs.makeTempDirectoryScoped({ prefix: "t3-branchless-direct-" }),
-      );
-      const workspaceRoot = path.join(root, "project");
-      const worktreesDir = path.join(root, "worktrees");
-      const stateDir = path.join(root, "state");
-      const worktreePath = path.join(worktreesDir, "project", "feat-direct-branchless");
-      const git = (cwd: string, args: string[]) =>
-        driver.execute({ operation: "test.branchlessDirectRestore", cwd, args });
-
-      yield* fs.makeDirectory(workspaceRoot, { recursive: true });
-      yield* fs.makeDirectory(path.dirname(worktreePath), { recursive: true });
-      yield* git(workspaceRoot, ["init", "-b", "main"]);
-      yield* git(workspaceRoot, ["config", "user.name", "Test"]);
-      yield* git(workspaceRoot, ["config", "user.email", "test@example.test"]);
-      yield* fs.writeFileString(path.join(workspaceRoot, "README.md"), "direct\n");
-      yield* git(workspaceRoot, ["add", "."]);
-      yield* git(workspaceRoot, ["commit", "-m", "base"]);
-      const baseSha = (yield* git(workspaceRoot, ["rev-parse", "HEAD"])).stdout.trim();
-
-      const restoreLayer = layerThreadWorktreeRestore.pipe(
-        Layer.provide(
-          Layer.mergeAll(
-            layerNoTaskFolders,
-            Layer.succeed(FileSystem.FileSystem, fs),
-            Layer.succeed(Path.Path, path),
-            Layer.mock(ServerConfig.ServerConfig)({
-              baseDir: root,
-              worktreesDir,
-              stateDir,
-              dbPath: path.join(stateDir, "statev2.sqlite"),
-            } as ServerConfig.ServerConfig["Service"]),
-            ServerSettings.layerTest(),
-            Layer.succeed(GitWorkflow.GitWorkflowService, gitWorkflow),
-            Layer.mock(ProjectService.ProjectService)({
-              getById: () => Effect.succeedSome({ workspaceRoot } as never),
-            }),
-          ),
-        ),
-      );
-
-      yield* Effect.gen(function* () {
-        const { restore, takeRecreated } = yield* ThreadWorktreeRestore;
-        const threadId = ThreadId.make("thread_branchless_direct");
-        yield* restore({
-          id: threadId,
-          projectId: ProjectId.make("project_branchless_direct"),
-          worktreePath,
-          branch: null,
-        });
-        expect(yield* fs.exists(path.join(worktreePath, "README.md"))).toBe(true);
-        expect((yield* git(worktreePath, ["rev-parse", "HEAD"])).stdout.trim()).toBe(baseSha);
-        expect(yield* takeRecreated(threadId)).toMatchObject({ worktreePath });
-      }).pipe(Effect.provide(restoreLayer));
-    }).pipe(Effect.provide(layerRealGit), Effect.scoped),
-);
-
 effectIt.effect.each(["read-only", "release-receipt"] as const)(
   "respects %s guard when a branchless managed worktree is missing",
   (guard) =>
@@ -8771,6 +8456,7 @@ effectIt.effect.each(["read-only", "release-receipt"] as const)(
         stateDir,
         worktreePath,
         fileSystem: fs,
+        realGuard: true,
         gitWorkflowMock: {
           pruneWorktrees: () => Effect.void,
           createWorktree,

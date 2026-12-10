@@ -62,7 +62,7 @@ import * as ProviderRuntimeRecoveryService from "./ProviderRuntimeRecoveryServic
 import * as ProviderSwitchService from "./ProviderSwitchService.ts";
 import * as ProviderTurnControlService from "./ProviderTurnControlService.ts";
 import * as ProviderTurnStartService from "./ProviderTurnStartService.ts";
-import { layerThreadWorktreeRestore } from "../workspace/restoreMissingWorktree.ts";
+import * as WorkspaceGuard from "../workspace/WorkspaceGuard.ts";
 import * as RunExecutionService from "./RunExecutionService.ts";
 import * as RunFinalizationService from "./RunFinalizationService.ts";
 import * as ResourceCleanupService from "./ResourceCleanupService.ts";
@@ -141,6 +141,8 @@ export const layerProjectService = ProjectService.layer.pipe(
   ),
 );
 
+const layerWorkspaceGuardProvided = WorkspaceGuard.layer.pipe(Layer.provide(GitVcsDriver.layer));
+
 const layerProviderEventIngestorProvided = ProviderEventIngestor.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
@@ -178,6 +180,7 @@ const layerProviderSessionManagerProvided = ProviderSessionManager.layer.pipe(
       layerProviderEventIngestorProvided,
       ProjectionStore.layer,
       ProviderInstallationGate.layer,
+      layerWorkspaceGuardProvided,
     ),
   ),
 );
@@ -217,7 +220,7 @@ const layerProviderTurnStartServiceProvided = ProviderTurnStartService.layer.pip
       TurnItemPositionStore.layer,
       layerAwakeSinceWake,
       // The same instance as thread management's, which hands over send-time recreations.
-      layerThreadWorktreeRestore,
+      layerWorkspaceGuardProvided,
     ),
   ),
 );
@@ -247,6 +250,7 @@ const layerCheckpointRollbackServiceProvided = CheckpointRollbackService.layer.p
       layerProviderSessionManagerProvided,
       ThreadCommandExecutor.layer,
       layerRuntimePolicyProvided,
+      layerWorkspaceGuardProvided,
     ),
   ),
 );
@@ -302,7 +306,6 @@ const layerAgentSessionImporterProvided = AgentSessionImporter.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
       layerAgentSessionScannerProvided,
-      layerProjectService,
       layerManagedProjectFoldersProvided,
       layerOrchestratorProvided,
       layerEventSink,
@@ -311,7 +314,7 @@ const layerAgentSessionImporterProvided = AgentSessionImporter.layer.pipe(
       ProviderSessionRuntime.layer,
       ProviderAdapterRegistry.layerFromProviderInstanceRegistry,
       ThreadCommandExecutor.layer,
-    ),
+    ).pipe(Layer.provideMerge(layerProjectService)),
   ),
 );
 
@@ -322,7 +325,7 @@ const layerThreadManagementProvided = ThreadManagementService.layerWithLegacyImp
       layerLegacyV1ThreadImporterProvided,
       layerCommandReceiptStoreProvided,
       layerProviderSessionManagerProvided,
-      layerThreadWorktreeRestore,
+      layerWorkspaceGuardProvided,
     ),
   ),
 );

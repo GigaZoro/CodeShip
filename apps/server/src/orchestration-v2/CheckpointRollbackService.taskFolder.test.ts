@@ -38,6 +38,8 @@ import {
   type TaskFoldersTestState,
 } from "../workspace/TaskFolders.testkit.ts";
 import * as WorkspaceFolders from "../workspace/WorkspaceFolders.ts";
+import * as WorkspaceGuard from "../workspace/WorkspaceGuard.ts";
+import * as ProjectService from "../project/ProjectService.ts";
 import * as CheckpointCaptureService from "./CheckpointCaptureService.ts";
 import * as CheckpointRollbackService from "./CheckpointRollbackService.ts";
 import * as CheckpointService from "./CheckpointService.ts";
@@ -148,6 +150,8 @@ const layerFor = (state: State, options: Options) => {
             Effect.andThen(git.createWorktree(input, options)),
           ),
         pruneWorktrees: git.pruneWorktrees,
+        listLocalBranchNames: git.listLocalBranchNames,
+        resolvePrimaryRemoteName: git.resolvePrimaryRemoteName,
       });
     }),
   ).pipe(Layer.provide(layerGit));
@@ -182,6 +186,19 @@ const layerFor = (state: State, options: Options) => {
           layerNode,
           ServerSettings.layerTest(),
           ThreadCommandExecutor.layer,
+          WorkspaceGuard.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                layerWorkflow,
+                layerGit,
+                layerTaskFolders,
+                layerConfig,
+                layerNode,
+                ServerSettings.layerTest(),
+                Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
+              ),
+            ),
+          ),
           Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
             open: () =>
               Effect.succeed({

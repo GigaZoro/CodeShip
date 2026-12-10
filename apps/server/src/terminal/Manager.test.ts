@@ -53,7 +53,8 @@ import * as T3ProjectFileLoader from "../project/T3ProjectFileLoader.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as TerminalManager from "./Manager.ts";
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
-import { makePrepareTerminalLaunch } from "../workspace/restoreMissingWorktree.ts";
+import { makePrepareTerminalLaunch } from "../workspace/WorkspaceGuard.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { layerNoTaskFolders } from "../orchestration-v2/ProviderTurnStartService.testkit.ts";
 import { observeWorkspaceStarts, withWorkspaceLease } from "../workspace/workspaceLease.ts";
 import { letAdmissionsRun } from "../workspace/workspaceLease.testkit.ts";
@@ -629,14 +630,21 @@ it.layer(
               Layer.mock(ServerConfig.ServerConfig)({
                 worktreesDir,
                 stateDir: baseDir,
+                dbPath: path.join(baseDir, "statev2.sqlite"),
               } as ServerConfig.ServerConfig["Service"]),
               ServerSettings.layerTest(),
+              GitVcsDriver.layer.pipe(
+                Layer.provide(
+                  ServerConfig.layerTest(process.cwd(), { prefix: "t3-terminal-git-" }),
+                ),
+              ),
               Layer.mock(ProjectService.ProjectService)({
                 getById: () => Effect.succeedSome({ workspaceRoot: baseDir } as never),
               }),
               layerNoTaskFolders,
               Layer.mock(GitWorkflowService.GitWorkflowService)({
                 pruneWorktrees: () => Effect.void,
+                resolvePrimaryRemoteName: () => Effect.succeed("origin"),
                 listLocalBranchNames: () => Effect.succeed(["feature"]),
                 createWorktree: () =>
                   Effect.gen(function* () {

@@ -27,6 +27,7 @@ import * as ProjectStore from "./ProjectStore.ts";
 import { ProviderSessionManagerV2 } from "./ProviderSessionManager.ts";
 import { RuntimePolicyV2 } from "./RuntimePolicy.ts";
 import { layerNoTaskFolders } from "./ProviderTurnStartService.testkit.ts";
+import * as WorkspaceGuard from "../workspace/WorkspaceGuard.ts";
 
 it.effect.each([
   "nested",
@@ -102,6 +103,7 @@ it.effect.each([
           ThreadCommandExecutor.layer,
           IdAllocator.layer,
           layerNoTaskFolders,
+          WorkspaceGuard.layerNoop,
           Layer.mock(GitWorkflowService.GitWorkflowService)({}),
           Layer.mock(ProjectStore.ProjectStoreV2)({
             get: () => Effect.succeedSome({ workspaceRoot: parent } as never),

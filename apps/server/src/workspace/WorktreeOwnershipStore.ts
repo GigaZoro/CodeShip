@@ -566,6 +566,14 @@ export interface WorktreeOwnershipStoreShape {
     { readonly importedCount: number; readonly deletedFiles: number; readonly skipped: boolean },
     WorktreeOwnershipError
   >;
+  /** WorkspaceGuard's per-epoch recovery circuit breaker; null clears it. */
+  readonly readRecoveryBreaker: (
+    worktreePath: string,
+  ) => Effect.Effect<string | null, WorktreeOwnershipError>;
+  readonly writeRecoveryBreaker: (
+    worktreePath: string,
+    value: string | null,
+  ) => Effect.Effect<void, WorktreeOwnershipError>;
 }
 
 export class WorktreeOwnershipStore extends Context.Service<
@@ -1042,6 +1050,7 @@ export const makeWorktreeOwnershipStore = Effect.fn("WorktreeOwnershipStore.make
                 UPDATE workspaces
                 SET state = 'released',
                     release_stage = 'released',
+                    last_known_head_sha = NULL,
                     release_epoch = NULL,
                     hold_reason = NULL,
                     updated_at = ${now}
@@ -1177,6 +1186,7 @@ export const makeWorktreeOwnershipStore = Effect.fn("WorktreeOwnershipStore.make
               ) {
                 return false;
               }
+              // A released checkout is gone and its receipt keeps the head; a stale one would steer recovery.
               const nextRequestJson =
                 input.requestJson !== undefined ? input.requestJson : existing.requestJson;
               const nextHoldReason =
@@ -1185,6 +1195,7 @@ export const makeWorktreeOwnershipStore = Effect.fn("WorktreeOwnershipStore.make
                 UPDATE workspaces
                 SET state = ${input.state},
                     release_stage = ${input.releaseStage},
+                    last_known_head_sha = ${input.state === "released" ? null : existing.lastKnownHeadSha},
                     release_epoch = ${input.state === "releasing" ? bootEpoch : null},
                     request_json = ${nextRequestJson},
                     hold_reason = ${nextHoldReason},
@@ -1840,6 +1851,36 @@ export const makeWorktreeOwnershipStore = Effect.fn("WorktreeOwnershipStore.make
         return { importedCount, deletedFiles, skipped: false };
       });
 
+    const recoveryBreakerKey = (worktreePath: string) =>
+      canonicalize(worktreePath).pipe(
+        Effect.map(
+          (canonicalPath) => `workspace_recovery_breaker:${workspaceIdForPath(canonicalPath)}`,
+        ),
+      );
+    const readRecoveryBreaker: WorktreeOwnershipStoreShape["readRecoveryBreaker"] = Effect.fn(
+      "WorktreeOwnershipStore.readRecoveryBreaker",
+    )(function* (worktreePath) {
+      const key = yield* recoveryBreakerKey(worktreePath);
+      const rows = yield* sql<{ readonly value: string }>`
+        SELECT value FROM worktree_ownership_meta WHERE key = ${key} LIMIT 1
+      `.pipe(Effect.mapError(wrapSqlError("readRecoveryBreaker", worktreePath)));
+      return rows[0]?.value ?? null;
+    });
+    const writeRecoveryBreaker: WorktreeOwnershipStoreShape["writeRecoveryBreaker"] = Effect.fn(
+      "WorktreeOwnershipStore.writeRecoveryBreaker",
+    )(function* (worktreePath, value) {
+      const key = yield* recoveryBreakerKey(worktreePath);
+      const now = yield* nowIso;
+      yield* (
+        value === null
+          ? sql`DELETE FROM worktree_ownership_meta WHERE key = ${key}`
+          : sql`
+              INSERT OR REPLACE INTO worktree_ownership_meta (key, value, updated_at)
+              VALUES (${key}, ${value}, ${now})
+            `
+      ).pipe(Effect.mapError(wrapSqlError("writeRecoveryBreaker", worktreePath)));
+    });
+
     return {
       schemaVersion: CODESHIP_WORKTREE_OWNERS_V1,
       bootEpoch,
@@ -1864,6 +1905,8 @@ export const makeWorktreeOwnershipStore = Effect.fn("WorktreeOwnershipStore.make
       syncLiveOwnersFromProjection,
       syncWorkspaceOwnersFromProjection,
       importLegacyReleaseReceipts,
+      readRecoveryBreaker,
+      writeRecoveryBreaker,
     } satisfies WorktreeOwnershipStoreShape;
   },
 );
@@ -2330,6 +2373,7 @@ export const setReleaseStageInDatabase = Effect.fn(
           UPDATE workspaces
           SET state = ?,
               release_stage = ?,
+              last_known_head_sha = ?,
               release_epoch = NULL,
               request_json = ?,
               hold_reason = ?,
@@ -2339,6 +2383,7 @@ export const setReleaseStageInDatabase = Effect.fn(
         `).run(
           input.state,
           input.releaseStage,
+          input.state === "released" ? null : existing.last_known_head_sha,
           nextRequestJson,
           nextHoldReason,
           input.releaseStage === null ? null : existing.queued_at,

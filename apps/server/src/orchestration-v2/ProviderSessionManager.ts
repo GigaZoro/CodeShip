@@ -57,6 +57,7 @@ import {
   withMetrics,
 } from "../observability/Metrics.ts";
 import { ProviderWorkspaceMissingError } from "../provider/Errors.ts";
+import * as WorkspaceGuard from "../workspace/WorkspaceGuardService.ts";
 import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
@@ -584,6 +585,8 @@ export const layerWithOptions = (
       /** Unreadable settings must preserve explicit browser-access opt-outs. */
       const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
       const projectService = yield* Effect.serviceOption(ProjectService.ProjectService);
+      // Replay harnesses run without Git checkouts; the server runtime always provides the guard.
+      const workspaceGuard = yield* Effect.serviceOption(WorkspaceGuard.WorkspaceGuard);
       const eventSink = yield* EventSink.EventSinkV2;
       const commandOutput = yield* CommandOutputHub.CommandOutputHub;
       const promptSuggestionStore = yield* SubscriptionRef.make<
@@ -4303,6 +4306,23 @@ export const layerWithOptions = (
                       threadId: input.threadId,
                       cwd,
                     });
+                  }
+                  // A provider must never start in a folder that lost its checkout: it would run
+                  // Git against the enclosing repository.
+                  if (Option.isSome(workspaceGuard)) {
+                    const thread = yield* projectionStore
+                      .getThreadShell(input.threadId)
+                      .pipe(Effect.orElseSucceed(() => null));
+                    if (thread !== null && thread.worktreePath !== null) {
+                      yield* workspaceGuard.value
+                        .verify(thread, "session")
+                        .pipe(
+                          Effect.mapError(
+                            () =>
+                              new ProviderWorkspaceMissingError({ threadId: input.threadId, cwd }),
+                          ),
+                        );
+                    }
                   }
                 }
                 const key = sessionKey(input.providerSessionId);

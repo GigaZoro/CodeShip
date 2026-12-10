@@ -16,6 +16,9 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 
+import * as WorkspaceGuard from "../workspace/WorkspaceGuardService.ts";
+import { withWorkspaceLease } from "../workspace/workspaceLease.ts";
+
 export interface ThreadForkPlanV2 {
   readonly targetThread: OrchestrationV2AppThread;
   readonly transfer: OrchestrationV2ContextTransfer;
@@ -29,6 +32,47 @@ export class ThreadForkPlanError extends Schema.TaggedError<ThreadForkPlanError>
     cause: Schema.optional(Schema.Defect()),
   },
 ) {}
+
+export class ThreadForkWorkspaceError extends Schema.TaggedError<ThreadForkWorkspaceError>()(
+  "ThreadForkWorkspaceError",
+  {
+    sourceThreadId: ThreadId,
+    worktreePath: Schema.String,
+    reason: Schema.optional(WorkspaceGuard.WorkspaceMissingReason),
+    cause: Schema.Defect(),
+  },
+) {
+  override get message(): string {
+    const why =
+      this.reason === undefined
+        ? ""
+        : `: ${WorkspaceGuard.workspaceMissingReasonText[this.reason]}`;
+    return `Couldn't fork: the source thread's workspace ${this.worktreePath} is not a usable checkout${why}.`;
+  }
+}
+
+/** A fork inherits the source's checkout, so the source must hold a live one first. */
+export const admitForkWorkspace = Effect.fn("ThreadForkService.admitForkWorkspace")(function* (
+  source: WorkspaceGuard.WorktreeThread,
+) {
+  const worktreePath = source.worktreePath;
+  if (worktreePath === null) return;
+  const guard = yield* WorkspaceGuard.WorkspaceGuard;
+  yield* withWorkspaceLease(
+    worktreePath,
+    guard.ensure(source, { entryPoint: "fork", explicitRetry: true }),
+  ).pipe(
+    Effect.mapError(
+      (cause) =>
+        new ThreadForkWorkspaceError({
+          sourceThreadId: source.id,
+          worktreePath,
+          ...(WorkspaceGuard.isWorkspaceMissingDiagnostic(cause) ? { reason: cause.reason } : {}),
+          cause,
+        }),
+    ),
+  );
+});
 
 /** waiting means provider-finished with checkpoint capture pending. */
 export function isForkableSourceRunStatus(status: OrchestrationV2Run["status"]): boolean {
