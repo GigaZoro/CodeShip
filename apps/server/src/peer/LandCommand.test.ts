@@ -1,6 +1,6 @@
 import { assert, describe, it } from "@effect/vitest";
 
-import { invokesLandCommand } from "./LandCommand.ts";
+import { invokesLandCommand, landsInPlace } from "./LandCommand.ts";
 
 describe("invokesLandCommand", () => {
   it("recognizes the landing script run as a command, however it is quoted", () => {
@@ -22,9 +22,26 @@ describe("invokesLandCommand", () => {
       "node .github/scripts/landing-turn.cjs land-rebased --base abc123 --head def456",
       "# land it\nnode .github/scripts/landing-turn.cjs land # after checks",
       'node .github/scripts/landing-turn.cjs land --local --finalize "printf \\"landing complete; verifying\\""',
+      `bash -lc 'node .github/scripts/landing-turn.cjs land --local --finalize "printf \\"landing complete; verifying\\""'`,
+      'bash -lc "node .github/scripts/landing-turn.cjs land --local --finalize \\"printf \\\\\\"landing complete; verifying\\\\\\"\\""',
     ]) {
       assert.isTrue(invokesLandCommand(command), command);
     }
+  });
+
+  it("knows a landing that ran from the directory it started in from one that moved first", () => {
+    assert.deepEqual(
+      [
+        "node .github/scripts/landing-turn.cjs land",
+        'bash -lc "node .github/scripts/landing-turn.cjs land --finalize \\"vp run check\\""',
+        "cd ../other-repo && node .github/scripts/landing-turn.cjs land",
+        "pushd /checkouts/other; node .github/scripts/landing-turn.cjs land",
+        "bash -lc 'cd /checkouts/other && node .github/scripts/landing-turn.cjs land'",
+        "Set-Location C:/checkouts/other; node .github/scripts/landing-turn.cjs land",
+        "printf 'node .github/scripts/landing-turn.cjs land'",
+      ].map(landsInPlace),
+      [true, true, false, false, false, false, false],
+    );
   });
 
   it("rejects commands that only name the script or run another step", () => {

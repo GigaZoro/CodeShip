@@ -1900,6 +1900,7 @@ it.effect("landing readiness counts only ready, unlanded changes, longest ready 
         readonly mergeability?: "conflicting";
         readonly reviewDecision?: "review-required";
         readonly rebaseRequired?: boolean;
+        readonly headBranch?: string;
       },
       readySinceMinutesAgo?: number,
       number = (pullRequestNumber += 1),
@@ -2015,15 +2016,23 @@ it.effect("landing readiness counts only ready, unlanded changes, longest ready 
           ${command}, ${cwd}, '/logs', 'exited',
           ${exitCode}, ${iso(minutesAgo + 1)}, ${iso(minutesAgo - 60)}, ${iso(minutesAgo)})
       `;
-    const landFromShell = (thread: Thread, minutesAgo: number) =>
+    const landFromShell = (
+      thread: Thread,
+      minutesAgo: number,
+      input = "node .github/scripts/landing-turn.cjs land",
+    ) =>
       sql`
         INSERT INTO orchestration_v2_projection_turn_items (
           turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json
         ) VALUES (${`item:${thread.id}:land`}, ${thread.id}, ${`run:${thread.id}:1`}, 1,
           'command_execution', 'completed', ${iso(minutesAgo)},
-          ${JSON.stringify({ input: "node .github/scripts/landing-turn.cjs land", exitCode: 0 })})
+          ${JSON.stringify({ input, exitCode: 0 })})
       `;
 
+    yield* sql`
+      INSERT INTO projection_projects (project_id, title, workspace_root, scripts_json, created_at, updated_at)
+      VALUES ('project:landing-readiness', 'Landing readiness', '/projects/landing-readiness', '[]', ${iso(0)}, ${iso(0)})
+    `;
     yield* linkPullRequest(yield* create("ready:pr"), 5 * 60, { state: "open" });
     yield* linkPullRequest(yield* create("not-ready:failing-checks"), 6 * 60, {
       state: "open",
@@ -2112,6 +2121,38 @@ it.effect("landing readiness counts only ready, unlanded changes, longest ready 
     const otherRepoLander = yield* create("not-ready:other-repo-parent");
     yield* reviewed("ready:cross-repo-child", 30, undefined, otherRepoLander.id);
     yield* landWithCommand(otherRepoLander, 10, 0, undefined, "/checkouts/other-repo");
+    // Nor did one in another repository nested under the project root.
+    const siblingRepoLander = yield* create("not-ready:sibling-repo-parent");
+    yield* reviewed("ready:sibling-repo-child", 30, undefined, siblingRepoLander.id);
+    yield* landWithCommand(siblingRepoLander, 10, 0, undefined, "/projects/landing-readiness/api");
+    // One run from the project root itself, or from the change's own checkout, did.
+    const rootLander = yield* create("not-ready:root-parent");
+    yield* reviewed("landed:by-parent-in-root", 30, undefined, rootLander.id);
+    yield* landWithCommand(rootLander, 10, 0, undefined, "/projects/landing-readiness/");
+    const visitingLander = yield* create("not-ready:visiting-parent");
+    const visited = yield* reviewed(
+      "landed:by-parent-in-child-checkout",
+      30,
+      undefined,
+      visitingLander.id,
+    );
+    yield* landWithCommand(visitingLander, 10, 0, undefined, visited.worktreePath);
+    // A parent's shell landing that first moved to another checkout landed something else.
+    const movedLander = yield* create("not-ready:moved-shell-parent");
+    yield* reviewed("ready:parent-shell-moved", 30, undefined, movedLander.id);
+    yield* landFromShell(
+      movedLander,
+      10,
+      "cd /checkouts/other-repo && node .github/scripts/landing-turn.cjs land",
+    );
+    // So did a pull request the parent merged from another branch than its own.
+    const otherBranchMerger = yield* create("not-ready:other-branch-parent");
+    yield* reviewed("ready:parent-merged-other-branch", 30, undefined, otherBranchMerger.id);
+    yield* linkPullRequest(otherBranchMerger, 40, {
+      state: "merged",
+      mergedAt: iso(10),
+      headBranch: "someone-else",
+    });
     // A delegated chat without a worktree of its own may work in another repository: only its own
     // landings count.
     const sharedCheckoutLander = yield* create("not-ready:shared-checkout-parent");
@@ -2130,23 +2171,29 @@ it.effect("landing readiness counts only ready, unlanded changes, longest ready 
     // A pull request merged as recorded on another chat is landed for every chat that links it.
     const mergedElsewhere = yield* create("not-ready:pr-merged-elsewhere");
     yield* linkPullRequest(mergedElsewhere, 6 * 60, { state: "open" }, undefined, 900);
+    const mergedHere = yield* create("not-ready:pr-merged-here");
     yield* linkPullRequest(
-      yield* create("not-ready:pr-merged-here"),
+      mergedHere,
       6 * 60,
-      {
-        state: "merged",
-        mergedAt: iso(10),
-      },
+      { state: "merged", mergedAt: iso(10) },
       undefined,
       900,
     );
+    // The merge it recorded still stands once that chat is deleted.
+    yield* sql`
+      UPDATE orchestration_v2_projection_threads SET deleted_at = ${iso(1)}
+      WHERE thread_id = ${mergedHere.id}
+    `;
 
     assert.deepEqual(yield* store.getThreadsAwaitingLanding, [
       ThreadId.make("ready:review-30h"),
       ThreadId.make("ready:pr"),
       ThreadId.make("ready:cross-repo-child"),
       ThreadId.make("ready:no-worktree-child"),
+      ThreadId.make("ready:parent-merged-other-branch"),
+      ThreadId.make("ready:parent-shell-moved"),
       ThreadId.make("ready:review-30m"),
+      ThreadId.make("ready:sibling-repo-child"),
       ThreadId.make("ready:mention-only"),
       ThreadId.make("ready:land-failed"),
       ThreadId.make("ready:rejection-then-approval"),
