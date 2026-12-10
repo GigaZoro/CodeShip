@@ -461,6 +461,7 @@ export interface ResolveClaudeUseApiCreditsInput {
   readonly model: string | null;
   readonly apiCreditBalance: Option.Option<ApiCreditBalance["Service"]>;
   readonly getProviderSnapshot?: Effect.Effect<ServerProvider>;
+  readonly planRefused?: boolean;
   readonly readRefusals?: (
     now: DateTime.Utc,
   ) => Effect.Effect<ReadonlyArray<{ readonly apiCredit?: true; readonly modelScope?: string }>>;
@@ -510,7 +511,7 @@ export const resolveClaudeUseApiCredits = Effect.fn("ApiCreditBalance.resolveUse
       { ...provider, payPerUse: { ...credit, enabled: true } },
       nowMs,
       input.model,
-      planRefused,
+      input.planRefused ?? planRefused,
     );
   },
 );

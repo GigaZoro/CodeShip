@@ -138,6 +138,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
    * only where the environment runs Auto.
    */
   auto?: {
+    readonly capability?: "backgroundTextAuto" | "quotaAwareAuto";
     /** The selection is Auto. */
     readonly checked: boolean;
     readonly onSelect: () => void;
@@ -202,7 +203,8 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
     activeEntry !== null && shouldShowInstanceBadge(activeEntry, props.instanceEntries);
   const supportsAuto = useAtomValue(
     serverEnvironment.configValueAtom(props.environmentId),
-    (config) => config?.environment.capabilities.quotaAwareAuto === true,
+    (config) =>
+      config?.environment.capabilities[props.auto?.capability ?? "quotaAwareAuto"] === true,
   );
   const autoProp = supportsAuto && props.selectedModels === undefined ? props.auto : undefined;
   const autoChecked = autoProp?.checked === true;

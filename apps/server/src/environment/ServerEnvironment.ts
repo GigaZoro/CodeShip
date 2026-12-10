@@ -260,6 +260,7 @@ export const make = Effect.gen(function* () {
       usageLimitAccountFailover: true,
       usageResetRedeemer: true,
       quotaAwareAuto: true,
+      backgroundTextAuto: true,
       lastPickedModel: true,
       providerSkillCopy: true,
       scheduledTaskDefaultModel: true,

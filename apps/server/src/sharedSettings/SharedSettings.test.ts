@@ -115,6 +115,7 @@ const machine = (
   environmentId: EnvironmentId,
   registrySync: Layer.Layer<ProviderInstanceRegistrySync.ProviderInstanceRegistrySync> = ProviderInstanceRegistrySync.layerTest,
   quotaAwareAuto = false,
+  backgroundTextAuto = false,
 ) => {
   const settings = Settings.layerTest({ followSharedSettings: true, ...overrides }, managedPolicy);
   const settingsSeen =
@@ -140,7 +141,9 @@ const machine = (
     Layer.provideMerge(
       Layer.mock(ServerEnvironment.ServerEnvironment)({
         getEnvironmentId: Effect.succeed(environmentId),
-        getDescriptor: Effect.succeed({ capabilities: { quotaAwareAuto } } as never),
+        getDescriptor: Effect.succeed({
+          capabilities: { quotaAwareAuto, backgroundTextAuto },
+        } as never),
       }),
     ),
     Layer.provideMerge(Layer.fresh(SqlitePersistence.layerMemory)),
@@ -158,6 +161,7 @@ const run = <A, E>(
   managedPolicy?: ManagedPolicySummary,
   environmentId: EnvironmentId = HERE,
   quotaAwareAuto = false,
+  backgroundTextAuto = false,
 ) =>
   Effect.gen(function* () {
     yield* TestClock.setTime(Date.parse(NOW));
@@ -176,6 +180,7 @@ const run = <A, E>(
           environmentId,
           undefined,
           quotaAwareAuto,
+          backgroundTextAuto,
         ),
       ),
     );
@@ -812,6 +817,43 @@ it.effect("shares fresh Auto without binding a receiver to the originating accou
         undefined,
         undefined,
         OTHER,
+        supported,
+      );
+    }
+  }),
+);
+
+it.effect("a server that supports only chat Auto defers the background writer choice", () =>
+  Effect.gen(function* () {
+    const pick = {
+      instanceId: ProviderInstanceId.make("codex"),
+      model: "gpt-6.2-astra",
+      quotaAwareAuto: true,
+    };
+    const saved = yield* run(
+      (shared) => shared.updateForAllMachines({ sourceControlWriterModelSelection: pick }),
+      {},
+      undefined,
+      undefined,
+      HERE,
+      true,
+      true,
+    );
+    expect(saved.share.values[0]?.value).toEqual({ backgroundTextAuto: pick });
+    for (const supported of [false, true]) {
+      yield* run(
+        (shared, settings) =>
+          Effect.gen(function* () {
+            yield* shared.update({}, saved.share);
+            expect((yield* settings.getSettings).sourceControlWriterModelSelection).toEqual(
+              supported ? pick : null,
+            );
+          }),
+        {},
+        undefined,
+        undefined,
+        OTHER,
+        true,
         supported,
       );
     }

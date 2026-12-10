@@ -1,6 +1,8 @@
 # Text generation models
 
-T3.CodeShip uses an LLM for lightweight background text tasks: thread titles, branch names, commit messages, PR titles/descriptions, and voice transcript cleanup. Configure the default in **Settings → Threads → Text generation model** (overridable separately in **Settings → Source control & issues** and **Settings → Voice**).
+Open **Settings → Providers & models → Models → Titles and background text** to choose the model for generated titles and other background text. Branch names, commit messages and pull request text follow that choice unless you set **Commit and pull request writing model**. Voice settings can override it for transcript cleanup.
+
+Choose **Auto** in Favorites or search for it in the model picker. Before each request, the machine running the task uses its cached account usage and model availability to choose an eligible provider. If an account reports that it has reached its allowance, CodeShip can retry once on another eligible account. When the cache cannot identify a usable route, Auto reports that in the request.
 
 By default, a coding agent handles these tasks by starting a session per request. Adding a dedicated **text generator** API is usually much faster and cheaper.
 
@@ -16,5 +18,5 @@ Click **Test** beside a model picker to verify the key works, or **Show models**
 
 ## Limitations
 
-- **Review guides** always require a coding agent (Codex or Claude), not a text generator—choose one under **Settings → Source control & issues → Review guide model**.
+- **Review guides** require a coding agent that can read the checkout. Choose its model or Auto under **Settings → Providers & models → Models → Review guides**.
 - A [managed policy](./managed-policy.md) that restricts providers also disables text generators.

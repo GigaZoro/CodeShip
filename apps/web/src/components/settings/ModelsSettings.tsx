@@ -61,7 +61,11 @@ function useProviderSetupLink(environmentId: EnvironmentId | null) {
 }
 
 function useEveryEnvironmentSupports(
-  capability: "lastPickedModel" | "scheduledTaskDefaultModel" | "quotaAwareAuto",
+  capability:
+    | "lastPickedModel"
+    | "scheduledTaskDefaultModel"
+    | "quotaAwareAuto"
+    | "backgroundTextAuto",
 ) {
   const { connectedEnvironments } = useSettingsScope();
   return (
@@ -433,6 +437,10 @@ function useTextGenerationState() {
     (provider) => provider.supportsTextGeneration !== false,
   );
   const projectId = target?.projectId ?? null;
+  const supportsAuto = useEveryEnvironmentSupports("backgroundTextAuto");
+  const autoPick = supportsAuto
+    ? autoModePick({ settings, accounts: textGenerationProviders, projectId })
+    : null;
   const entries = providerInstanceEntriesFor(textGenerationProviders, settings, projectId);
   const enabledInstanceIds = new Set(
     entries.filter((entry) => entry.enabled && entry.isAvailable).map((entry) => entry.instanceId),
@@ -450,6 +458,7 @@ function useTextGenerationState() {
     ),
     entries,
     hasTextGenerationProvider: enabledInstanceIds.size > 0,
+    autoPick,
     disabledReason: useScopedModelDisabledReason(settings, entries),
   };
 }
@@ -486,7 +495,7 @@ function TextGenerationModelControl({
   if (!state.hasServerTargets) {
     return <span className="text-sm text-muted-foreground">{unavailableMessage}</span>;
   }
-  if (!state.hasTextGenerationProvider) {
+  if (!state.hasTextGenerationProvider && !state.autoPick) {
     return (
       <span className="text-sm text-muted-foreground">
         {t("No text generation providers available.")}
@@ -506,7 +515,16 @@ function TextGenerationModelControl({
         shown.model,
       )}
       {...(triggerLabel !== undefined ? { triggerLabel } : {})}
-      showEffort={showEffort}
+      {...(state.autoPick
+        ? {
+            auto: {
+              capability: "backgroundTextAuto",
+              pick: state.autoPick,
+              checked: triggerLabel === undefined && shown.quotaAwareAuto === true,
+            },
+          }
+        : {})}
+      showEffort={showEffort && shown.quotaAwareAuto !== true}
       disabledReason={disabledReason ?? state.disabledReason}
       failureTitle={failureTitle}
       {...(openProviderSetup ? { onOpenProviderSetup: openProviderSetup } : {})}

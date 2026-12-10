@@ -985,6 +985,20 @@ describe("instance-scoped model selection", () => {
     expect(state.selectedModel).toBe(kimiModel);
   });
 
+  it("preserves a background Auto pick when its placeholder has no matching provider", () => {
+    const pick = {
+      instanceId: ProviderInstanceId.make("auto"),
+      model: "auto",
+      quotaAwareAuto: true,
+    };
+    expect(
+      resolveAppModelSelectionState(
+        { ...settingsWithProviderInstances(), textGenerationModelSelection: pick },
+        [],
+      ),
+    ).toEqual(pick);
+  });
+
   it("self-heals a persisted selection pointing at a text-generation-incapable instance", () => {
     const providers = [
       provider({

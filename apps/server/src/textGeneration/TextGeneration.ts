@@ -41,16 +41,24 @@ import {
   routeAccount,
   runLiftsScope,
 } from "../orchestration-v2/AccountRouting.ts";
+import * as AutoQuotaRouting from "../orchestration-v2/AutoQuotaRouting.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadTitleLinks from "./ThreadTitleLinks.ts";
 import * as TextGenerators from "./TextGenerators.ts";
 import * as TextGenerationUsageRepository from "../persistence/TextGenerationUsage.ts";
 import {
   TextGenerationAttribution,
+  TextGenerationPlanRefused,
   type TextGenerationCallUsage,
   TextGenerationUsageSink,
   unknownCallUsage,
 } from "./TextGenerationUsage.ts";
+
+interface GenerationTarget {
+  readonly modelSelection: ModelSelection;
+  readonly projectId?: ProjectId | null | undefined;
+  readonly cwd: string;
+}
 
 type RecordedLimits = Map<ProviderInstanceId, Array<ProjectionStore.RecordedUsageLimit>>;
 /** The account a call reached, once its provider is resolved. */
@@ -182,6 +190,7 @@ export const make = Effect.gen(function* () {
         ),
       );
   });
+  const quota = yield* Effect.serviceOption(AutoQuotaRouting.AutoQuotaRouting);
   const balances = yield* Effect.serviceOption(ApiCreditBalance);
   const usage = yield* Effect.serviceOption(UsageService);
   const providerRegistry = yield* Effect.serviceOption(ProviderRegistry);
@@ -221,10 +230,6 @@ export const make = Effect.gen(function* () {
           ...refusal,
         });
       }
-      // The refusal can come before the account's own meter shows the limit; read it again.
-      if (Option.isSome(providerRegistry)) {
-        yield* Effect.forkDetach(providerRegistry.value.refreshInstance(instanceId));
-      }
     },
     (effect, operation, instanceId) =>
       effect.pipe(
@@ -239,8 +244,7 @@ export const make = Effect.gen(function* () {
   );
   const generate = Effect.fn("TextGeneration.generate")(function* <A>(
     operation: TextGenerationOp,
-    selection: ModelSelection,
-    projectId: ProjectId | null | undefined,
+    target: GenerationTarget,
     invoke: (
       service: ProviderTextGeneration,
       modelSelection: ModelSelection,
@@ -266,17 +270,13 @@ export const make = Effect.gen(function* () {
       ]);
       return true;
     });
-    const first = yield* Effect.exit(
-      generateOnce(operation, selection, projectId, invoke, refused, attempt),
-    );
+    const first = yield* Effect.exit(generateOnce(operation, target, invoke, refused, attempt));
     // Read through a closure: TypeScript keeps `attempt.ran` narrowed after the `delete` below.
     const reached = () => attempt.ran?.instanceId;
     const refusedInstance = reached();
     if (!(yield* noteRefusal(first))) return yield* first;
     delete attempt.ran;
-    const second = yield* Effect.exit(
-      generateOnce(operation, selection, projectId, invoke, refused, attempt),
-    );
+    const second = yield* Effect.exit(generateOnce(operation, target, invoke, refused, attempt));
     // No other account could take it: the provider's own refusal says more than "no account".
     if (
       attempt.ran === undefined &&
@@ -297,8 +297,7 @@ export const make = Effect.gen(function* () {
   });
   const generateOnce = Effect.fn("TextGeneration.generateOnce")(function* <A>(
     operation: TextGenerationOp,
-    selection: ModelSelection,
-    projectId: ProjectId | null | undefined,
+    { modelSelection, cwd, projectId }: GenerationTarget,
     invoke: (
       service: ProviderTextGeneration,
       modelSelection: ModelSelection,
@@ -306,15 +305,11 @@ export const make = Effect.gen(function* () {
     refused: RecordedLimits,
     attempt: Attempt,
   ) {
-    if (selection.quotaAwareAuto === true) {
-      return yield* new TextGenerationError({
-        operation,
-        detail:
-          "Quota-aware Auto is unavailable for background text generation. Choose a model under Settings → Models.",
-        retryable: false,
-      });
-    }
-    const textGenerator = yield* textGenerators.runner(selection.instanceId);
+    const automatic = modelSelection.quotaAwareAuto === true;
+    let selection = modelSelection;
+    const textGenerator = automatic
+      ? undefined
+      : yield* textGenerators.runner(selection.instanceId);
     // A review guide reaches a text generator only through a fallback; it needs an agent instead.
     const textGeneratorId = selection.instanceId;
     const textGeneratorCannotRun =
@@ -362,23 +357,78 @@ export const make = Effect.gen(function* () {
     for (const [instanceId, refusals] of refused) {
       recordedLimits.set(instanceId, [...(recordedLimits.get(instanceId) ?? []), ...refusals]);
     }
+    const coversScope = runLiftsScope(snapshots);
+    // A credit observation cannot undo a refusal from the call we are retrying.
     const outOfUsage = (provider: ServerProvider | undefined, model: string) =>
-      provider !== undefined && hasUsableApiCredit(provider, now)
-        ? false
-        : exhaustedUsageWindow(provider, now, model) ||
-          (provider !== undefined && recordedLimitHolds(provider, recordedLimits, now, model));
+      provider !== undefined &&
+      (refused
+        .get(provider.instanceId)
+        ?.some(
+          (limit) =>
+            limit.modelScope === undefined ||
+            coversScope(provider.instanceId, limit.modelScope, model),
+        ) ||
+        (!hasUsableApiCredit(provider, now) &&
+          (exhaustedUsageWindow(provider, now, model) ||
+            recordedLimitHolds(provider, recordedLimits, now, model))));
+    const routingProject = projectId ?? ProjectId.make("text-generation");
+    const accepts = (provider: ServerProvider, { model }: ModelSelection) =>
+      instanceById.has(provider.instanceId) &&
+      isProviderTextGenerationCapable(provider) &&
+      provider.models.find((candidate) => candidate.slug === model)?.supportsTextGeneration !==
+        false &&
+      (operation !== "generateReviewGuide" ||
+        instanceById.get(provider.instanceId)?.textGeneration.supportsInvestigation === true) &&
+      !outOfUsage(provider, model);
+    const cachedPick = Effect.fnUntraced(function* () {
+      if (Option.isNone(quota)) return undefined;
+      const availability = yield* quota.value
+        .availability({
+          projectId: routingProject,
+          cwd,
+          workClass: "text",
+          cachedOnly: true,
+          background: true,
+          accepts,
+        })
+        .pipe(
+          Effect.mapError(
+            (cause) =>
+              new TextGenerationError({
+                operation,
+                detail: "Could not read cached account availability for text generation.",
+                cause,
+              }),
+          ),
+        );
+      return availability.kind === "ready" ? availability.selection : undefined;
+    });
     const route = (candidate: ModelSelection) =>
       routeAccount({
         selection: candidate,
         settings,
         providers: snapshots,
         nowMs: now,
-        projectId: ProjectId.make("text-generation"),
+        projectId: routingProject,
+        background: true,
         currentInstanceId: candidate.instanceId,
         recordedLimits,
         mcpSignInsNeeded: new Map(),
       });
-    selection = route(selection);
+    if (automatic) {
+      const pick = yield* cachedPick();
+      if (pick === undefined) {
+        return yield* new TextGenerationError({
+          operation,
+          detail:
+            "Auto could not find an eligible text generation account in the cached usage data.",
+          retryable: false,
+        });
+      }
+      selection = pick;
+    } else {
+      selection = route(selection);
+    }
     const selected = snapshots.find((provider) => provider.instanceId === selection.instanceId);
     const selectedDisabled = selected?.enabled === false;
     // Only a failed probe counts: a pending one is also not installed yet.
@@ -391,7 +441,7 @@ export const make = Effect.gen(function* () {
             ?.supportsTextGeneration === false ||
           (selected.status === "error" &&
             (!selected.installed || selected.auth.status === "unauthenticated"))));
-    if (unusable || outOfUsage(selected, selection.model)) {
+    if (!automatic && (unusable || outOfUsage(selected, selection.model))) {
       const rejected = selection;
       const fallbackWhere = (sameInstance: boolean) =>
         fallbackTextGenerationModelSelection(
@@ -408,12 +458,7 @@ export const make = Effect.gen(function* () {
               provider.auth.status !== "unauthenticated" &&
               provider.status !== "error" &&
               isProviderAvailable(provider) &&
-              isProviderTextGenerationCapable(provider) &&
-              provider.models.find((candidate) => candidate.slug === model)
-                ?.supportsTextGeneration !== false &&
-              (operation !== "generateReviewGuide" ||
-                instanceById.get(instanceId)?.textGeneration.supportsInvestigation === true) &&
-              !outOfUsage(provider, model)
+              accepts(provider, { instanceId, model })
             );
           },
           {
@@ -421,7 +466,8 @@ export const make = Effect.gen(function* () {
           },
         );
       // Another instance first; the rejected instance's other models only when none qualifies.
-      selection = route(fallbackWhere(false) ?? fallbackWhere(true) ?? selection);
+      const cached = yield* cachedPick().pipe(Effect.orElseSucceed(() => undefined));
+      selection = cached ?? route(fallbackWhere(false) ?? fallbackWhere(true) ?? selection);
     }
     if (textGeneratorCannotRun && selection.instanceId === textGeneratorId) {
       return yield* new TextGenerationError({
@@ -447,14 +493,27 @@ export const make = Effect.gen(function* () {
         detail: "The selected provider account is unavailable or not authenticated.",
       });
     }
-    const paid =
+    if (provider && outOfUsage(provider, selection.model)) {
+      return yield* new TextGenerationError({
+        operation,
+        detail: "No provider account has usage available for text generation.",
+      });
+    }
+    const planRefusals = recordedLimits
+      .get(selection.instanceId)
+      ?.filter((refusal) => !refusal.apiCredit && !refusal.authRefreshFailure);
+    const planRefused =
       provider !== undefined &&
-      shouldUseClaudeApiCredits(
+      planRefusals !== undefined &&
+      recordedLimitHolds(
         provider,
+        new Map([[selection.instanceId, planRefusals]]),
         now,
         selection.model,
-        recordedLimitHolds(provider, recordedLimits, now, selection.model),
       );
+    const paid =
+      provider !== undefined &&
+      shouldUseClaudeApiCredits(provider, now, selection.model, planRefused);
     if (paid && Option.isNone(balances)) {
       return yield* new TextGenerationError({
         operation,
@@ -469,12 +528,6 @@ export const make = Effect.gen(function* () {
             (cause) => new TextGenerationError({ operation, detail: cause.message, cause }),
           ),
         );
-    }
-    if (provider && outOfUsage(provider, selection.model)) {
-      return yield* new TextGenerationError({
-        operation,
-        detail: "No provider account has usage available for text generation.",
-      });
     }
     return yield* installationGate.execute(
       selection.instanceId,
@@ -493,7 +546,9 @@ export const make = Effect.gen(function* () {
         let dispatched = 0;
         let written = 0;
         let settled: UsageOutcome | undefined;
-        const generation = invoke(instance.textGeneration, selection);
+        const generation = invoke(instance.textGeneration, selection).pipe(
+          Effect.provideService(TextGenerationPlanRefused, planRefused),
+        );
         const tracked = Option.isSome(balances)
           ? generation.pipe(Effect.provideService(ApiCreditBalance, balances.value))
           : generation;
@@ -529,80 +584,58 @@ export const make = Effect.gen(function* () {
   });
   return TextGeneration.of({
     generateCommitMessage: Effect.fn("TextGeneration.generateCommitMessage")(function (input) {
-      return generate(
-        "generateCommitMessage",
-        input.modelSelection,
-        input.projectId,
-        (service, modelSelection) => service.generateCommitMessage({ ...input, modelSelection }),
+      return generate("generateCommitMessage", input, (service, modelSelection) =>
+        service.generateCommitMessage({ ...input, modelSelection }),
       );
     }),
     generatePrContent: Effect.fn("TextGeneration.generatePrContent")(function (input) {
-      return generate(
-        "generatePrContent",
-        input.modelSelection,
-        input.projectId,
-        (service, modelSelection) => service.generatePrContent({ ...input, modelSelection }),
+      return generate("generatePrContent", input, (service, modelSelection) =>
+        service.generatePrContent({ ...input, modelSelection }),
       );
     }),
     generateBranchName: Effect.fn("TextGeneration.generateBranchName")(function (input) {
-      return generate(
-        "generateBranchName",
-        input.modelSelection,
-        input.projectId,
-        (service, modelSelection) => service.generateBranchName({ ...input, modelSelection }),
+      return generate("generateBranchName", input, (service, modelSelection) =>
+        service.generateBranchName({ ...input, modelSelection }),
       );
     }),
     generateReviewGuide: Effect.fn("TextGeneration.generateReviewGuide")(function (input) {
       return generate(
         "generateReviewGuide",
-        input.modelSelection,
-        input.projectId,
+        { ...input, cwd: input.projectCwd },
         (service, modelSelection) => service.generateReviewGuide({ ...input, modelSelection }),
       );
     }),
     generateTranscriptionPostProcessing: Effect.fn(
       "TextGeneration.generateTranscriptionPostProcessing",
     )(function (input) {
-      return generate(
-        "generateTranscriptionPostProcessing",
-        input.modelSelection,
-        null,
-        (service, modelSelection) =>
-          service.generateTranscriptionPostProcessing({ ...input, modelSelection }),
+      return generate("generateTranscriptionPostProcessing", input, (service, modelSelection) =>
+        service.generateTranscriptionPostProcessing({ ...input, modelSelection }),
       );
     }),
     generateManualStepReview: Effect.fn("TextGeneration.generateManualStepReview")(
       function (input) {
-        return generate(
-          "generateManualStepReview",
-          input.modelSelection,
-          null,
-          (service, modelSelection) =>
-            service.generateManualStepReview({ ...input, modelSelection }),
+        return generate("generateManualStepReview", input, (service, modelSelection) =>
+          service.generateManualStepReview({ ...input, modelSelection }),
         );
       },
     ),
     generateThreadTitle: Effect.fn("TextGeneration.generateThreadTitle")(function (input) {
-      return generate(
-        "generateThreadTitle",
-        input.modelSelection,
-        input.projectId,
-        (textGeneration, modelSelection) =>
-          Effect.gen(function* () {
-            const linkedContext =
-              input.linkedContext ??
-              (yield* ThreadTitleLinks.resolveThreadTitleLinks(input).pipe(
-                Effect.provideService(
-                  SourceControlProviderRegistry.SourceControlProviderRegistry,
-                  sourceControl,
-                ),
-              ));
-            return yield* textGeneration.generateThreadTitle({
-              ...input,
-              linkedContext,
-              modelSelection,
-            });
-          }),
+      return generate("generateThreadTitle", input, (textGeneration, modelSelection) =>
+        Effect.gen(function* () {
+          const linkedContext =
+            input.linkedContext ??
+            (yield* ThreadTitleLinks.resolveThreadTitleLinks(input).pipe(
+              Effect.provideService(
+                SourceControlProviderRegistry.SourceControlProviderRegistry,
+                sourceControl,
+              ),
+            ));
+          return yield* textGeneration.generateThreadTitle({
+            ...input,
+            linkedContext,
+            modelSelection,
+          });
+        }),
       );
     }),
   });

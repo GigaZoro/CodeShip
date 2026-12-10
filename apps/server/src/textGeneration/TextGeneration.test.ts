@@ -21,10 +21,13 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vite-plus/test";
 
+import * as AutoQuotaRouting from "../orchestration-v2/AutoQuotaRouting.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import { PersistenceSqlError } from "../persistence/Errors.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as TextGenerationUsageRepository from "../persistence/TextGenerationUsage.ts";
+import * as ApiCreditBalance from "../provider/ApiCreditBalance.ts";
+import { layerNoSpend } from "../provider/ApiCreditBalance.testkit.ts";
 import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
@@ -32,7 +35,11 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
 import * as TextGeneration from "./TextGeneration.ts";
 import * as TextGenerators from "./TextGenerators.ts";
-import { TextGenerationAttribution, TextGenerationUsageSink } from "./TextGenerationUsage.ts";
+import {
+  TextGenerationAttribution,
+  TextGenerationPlanRefused,
+  TextGenerationUsageSink,
+} from "./TextGenerationUsage.ts";
 
 const CURSOR = ProviderInstanceId.make("cursor_work");
 const FAKE = ProviderInstanceId.make("claude_work");
@@ -384,19 +391,22 @@ const storedLimits = Effect.gen(function* () {
 /** A Claude account that may be out of usage, and a Codex account that can take its calls. */
 const makeLimitHarness = Effect.fn(function* (options: {
   readonly backup: boolean;
+  readonly auto?: boolean;
+  readonly credit?: boolean;
   readonly model?: string;
 }) {
   const calls: Array<ProviderInstanceId> = [];
+  const planRefusals: boolean[] = [];
   const refusals = new Map<ProviderInstanceId, TextGenerationError>();
   const runner = (instanceId: ProviderInstanceId) =>
     ({
       generateBranchName: (input) =>
-        Effect.suspend(() => {
+        Effect.gen(function* () {
+          planRefusals.push(yield* TextGenerationPlanRefused);
           calls.push(instanceId);
           const refusal = refusals.get(instanceId);
-          return refusal
-            ? Effect.fail(refusal)
-            : Effect.succeed({ branch: `from-${input.modelSelection.instanceId}` });
+          if (refusal) return yield* refusal;
+          return { branch: `from-${input.modelSelection.instanceId}` };
         }),
     }) as ProviderInstance["textGeneration"];
   const instances = [
@@ -405,6 +415,22 @@ const makeLimitHarness = Effect.fn(function* (options: {
       ? [instanceOf(BACKUP, ProviderDriverKind.make("codex"), runner(BACKUP))]
       : []),
   ];
+  const snapshots = yield* Effect.forEach(instances, (instance) => instance.snapshot.getSnapshot);
+  const creditBalance = options.credit
+    ? yield* ApiCreditBalance.make.pipe(
+        Effect.provide(Layer.merge(layerNoSpend(), SqlitePersistence.layerMemory)),
+      )
+    : undefined;
+  if (creditBalance) {
+    yield* creditBalance.configure(FAKE, {
+      linkedPlanInstanceId: FAKE,
+      grantUsd: 200,
+      cycleEnd: "2099-01-01T00:00:00.000Z",
+    });
+    const payPerUse = yield* creditBalance.snapshot(FAKE);
+    expect(payPerUse?.balanceState).toBe("available");
+    snapshots[0] = { ...snapshots[0]!, ...(payPerUse ? { payPerUse } : {}) };
+  }
   const service = yield* TextGeneration.make.pipe(
     Effect.provide(
       Layer.mergeAll(
@@ -412,6 +438,13 @@ const makeLimitHarness = Effect.fn(function* (options: {
           listInstances: Effect.succeed(instances),
           getInstance: (id) =>
             Effect.succeed(instances.find((instance) => instance.instanceId === id)),
+        }),
+        creditBalance
+          ? Layer.succeed(ApiCreditBalance.ApiCreditBalance, creditBalance)
+          : Layer.empty,
+        Layer.mock(ProviderRegistry.ProviderRegistry)({
+          getProviders: Effect.succeed(snapshots),
+          refreshInstance: () => Effect.die("text routing must not probe an account"),
         }),
         ServerSettings.layerTest({
           providerInstances: {
@@ -435,10 +468,15 @@ const makeLimitHarness = Effect.fn(function* (options: {
   const branch = service.generateBranchName({
     cwd: "/workspace",
     message: "Add usage routing",
-    modelSelection: { instanceId: FAKE, model: options.model ?? "claude-haiku" },
+    modelSelection: {
+      instanceId: FAKE,
+      model: options.model ?? "claude-haiku",
+      ...(options.auto ? { quotaAwareAuto: true } : {}),
+    },
   });
   return {
     calls,
+    planRefusals,
     branch,
     refuse: (instanceId = FAKE, error = WEEKLY_LIMIT) => {
       refusals.set(instanceId, error);
@@ -447,6 +485,83 @@ const makeLimitHarness = Effect.fn(function* (options: {
 });
 
 describe("TextGeneration usage limits", () => {
+  it.effect(
+    "a fresh weekly refusal moves branch naming off the account even with an available grant",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeLimitHarness({ backup: true, credit: true });
+        harness.refuse();
+        expect(yield* harness.branch).toEqual({ branch: `from-${BACKUP}` });
+        expect(harness.calls).toEqual([FAKE, BACKUP]);
+      }).pipe(
+        Effect.provide(
+          ProjectionStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory)),
+        ),
+      ),
+  );
+
+  it.effect(
+    "passes a stored plan refusal to the runner when an authorized grant still has room",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        yield* store.recordUsageLimitRefusal({
+          providerInstanceId: FAKE,
+          refusedAt: yield* DateTime.now,
+        });
+        const harness = yield* makeLimitHarness({ backup: true, credit: true });
+        yield* harness.branch;
+        expect(harness.calls).toEqual([FAKE]);
+        expect(harness.planRefusals).toEqual([true]);
+      }).pipe(
+        Effect.provide(
+          ProjectionStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory)),
+        ),
+      ),
+  );
+
+  it.effect("dispatches an Auto branch name to the account selected from cached usage", () =>
+    Effect.gen(function* () {
+      const requests: string[] = [];
+      const harness = yield* makeLimitHarness({ backup: true, auto: true }).pipe(
+        Effect.provide(
+          Layer.mock(AutoQuotaRouting.AutoQuotaRouting)({
+            availability: (request) => {
+              expect(request.cachedOnly).toBe(true);
+              expect(request.background).toBe(true);
+              expect(request.workClass).toBe("text");
+              requests.push(request.cwd!);
+              return Effect.succeed({
+                kind: "ready",
+                selection: { instanceId: BACKUP, model: "codex-mini" },
+                driver: ProviderDriverKind.make("codex"),
+                entitlement: null,
+                onCredits: false,
+              });
+            },
+          }),
+        ),
+      );
+      expect(yield* harness.branch).toEqual({ branch: `from-${BACKUP}` });
+      expect(requests).toEqual(["/workspace"]);
+      expect(harness.calls).toEqual([BACKUP]);
+    }),
+  );
+
+  it.effect("Auto leaves the anchor untouched when cached usage cannot establish a route", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeLimitHarness({ backup: true, auto: true }).pipe(
+        Effect.provide(
+          Layer.mock(AutoQuotaRouting.AutoQuotaRouting)({
+            availability: () => Effect.succeed({ kind: "unknown" }),
+          }),
+        ),
+      );
+      expect((yield* Effect.flip(harness.branch)).detail).toContain("cached usage");
+      expect(harness.calls).toEqual([]);
+    }),
+  );
+
   it.effect("skips an account a chat already found out of usage", () =>
     Effect.gen(function* () {
       const store = yield* ProjectionStore.ProjectionStoreV2;

@@ -134,6 +134,14 @@ const SHARED_MODEL_SELECTION_KEYS: ReadonlySet<MachineSharedSettingKey> = new Se
   "reviewGuideModelSelection",
 ]);
 
+export function sharedAutoCapability(key: string): "backgroundTextAuto" | "quotaAwareAuto" {
+  return key === "textGenerationModelSelection" ||
+    key === "sourceControlWriterModelSelection" ||
+    key === "reviewGuideModelSelection"
+    ? "backgroundTextAuto"
+    : "quotaAwareAuto";
+}
+
 export function isSharedQuotaAwareSelection(key: string, value: unknown): boolean {
   return (
     SHARED_MODEL_SELECTION_KEYS.has(key as MachineSharedSettingKey) &&

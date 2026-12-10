@@ -37,7 +37,11 @@ export function ModelSelectionControl({
   /** Shows the effort picker, for a model this row stores itself. */
   readonly showEffort: boolean;
   /** Offers Auto in the picker, storing `pick`; `checked` marks the shown selection as Auto. */
-  readonly auto?: { readonly pick: ModelSelection; readonly checked: boolean };
+  readonly auto?: {
+    readonly capability?: "backgroundTextAuto";
+    readonly pick: ModelSelection;
+    readonly checked: boolean;
+  };
   /** Why a model cannot be saved here; a refused pick shows it as `failureTitle`'s toast. */
   readonly disabledReason?: (instanceId: ProviderInstanceId, model: string) => string | null;
   readonly failureTitle?: string;
@@ -83,7 +87,9 @@ export function ModelSelectionControl({
         onInstanceModelChange={(instanceId, model) =>
           save(
             pickModelSelection(
-              triggerLabel !== undefined || auto?.checked === true ? null : shown,
+              triggerLabel !== undefined || auto?.checked === true || shown.quotaAwareAuto === true
+                ? null
+                : shown,
               instanceId,
               model,
             ),
@@ -91,7 +97,7 @@ export function ModelSelectionControl({
         }
         {...(auto
           ? {
-              auto: { checked: auto.checked, onSelect: () => save(auto.pick) },
+              auto: { ...auto, onSelect: () => save(auto.pick) },
             }
           : {})}
       />

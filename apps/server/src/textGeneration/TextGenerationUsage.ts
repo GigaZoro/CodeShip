@@ -26,6 +26,12 @@ export const TextGenerationUsageSink = Context.Reference<
   (usage: ReadonlyArray<TextGenerationCallUsage>) => void
 >("t3/textGeneration/TextGenerationUsage/Sink", { defaultValue: () => () => {} });
 
+/** Whether the selected account has a recorded plan refusal covering this call's model. */
+export const TextGenerationPlanRefused = Context.Reference<boolean>(
+  "t3/textGeneration/PlanRefused",
+  { defaultValue: () => false },
+);
+
 /** The thread and demand a one-shot call serves. Left unset, its usage is unattributed. */
 export const TextGenerationAttribution = Context.Reference<{
   readonly threadId: ThreadId | null;

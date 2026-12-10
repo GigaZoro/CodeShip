@@ -1,6 +1,7 @@
 import {
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
+  ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
   type ServerSettings,
@@ -102,6 +103,7 @@ describe("saving a change for all machines", () => {
       /** A server from before `server.shareSettings`. */
       readonly older?: boolean;
       readonly quotaAwareAuto?: boolean;
+      readonly backgroundTextAuto?: boolean;
     } = {},
   ) => ({
     environmentId: EnvironmentId.make(id),
@@ -115,6 +117,7 @@ describe("saving a change for all machines", () => {
         capabilities: {
           shareSettings: options.older !== true,
           quotaAwareAuto: options.quotaAwareAuto === true,
+          backgroundTextAuto: options.backgroundTextAuto === true,
         },
       },
     },
@@ -393,6 +396,59 @@ describe("saving a change for all machines", () => {
     });
     const direct = machine("Direct", { quotaAwareAuto: true });
     expect(plan([direct], roles, direct).writes[0]?.patch).toEqual(roles);
+  });
+
+  it("sends background Auto only to servers that advertise it, including overrides and stamped writes", async () => {
+    const chatOnly = machine("Chat", { follows: true, quotaAwareAuto: true });
+    const capable = machine("Background", {
+      follows: true,
+      quotaAwareAuto: true,
+      backgroundTextAuto: true,
+    });
+    const pin = DEFAULT_SERVER_SETTINGS.textGenerationModelSelection;
+    const auto = { ...pin, quotaAwareAuto: true };
+    const project = ProjectId.make("project");
+    const both = {
+      textGenerationModelSelection: auto,
+      sourceControlWriterModelSelection: auto,
+      reviewGuideModelSelection: auto,
+      defaultModelSelection: auto,
+    };
+    const patch = {
+      ...both,
+      projectSettingsOverrides: { [project]: { ...both, reviewGuideModelSelection: pin } },
+    };
+    const planned = plan([chatOnly, capable], patch, chatOnly);
+    expect(planned.share?.authority).toBe(capable.environmentId);
+    expect(planned.writes.find((w) => w.environmentId === chatOnly.environmentId)?.patch).toEqual({
+      projectSettingsOverrides: {
+        [project]: { defaultModelSelection: auto, reviewGuideModelSelection: pin },
+      },
+    });
+    const saved = { ...DEFAULT_SERVER_SETTINGS, ...both };
+    const update = vi.fn(async (_request: unknown) => success(saved));
+    const values = Object.keys(both).map((key) => ({
+      key,
+      value:
+        key === "defaultModelSelection" ? { quotaAwareAuto: auto } : { backgroundTextAuto: auto },
+    }));
+    await persistSharedSettingsWrites(planned, {
+      update,
+      share: async () => success({ settings: saved, share: { stamp: stamped.stamp, values } }),
+    });
+    expect(update).toHaveBeenCalledWith({
+      environmentId: chatOnly.environmentId,
+      input: {
+        patch: planned.writes.find((w) => w.environmentId === chatOnly.environmentId)?.patch,
+        share: {
+          stamp: stamped.stamp,
+          values: values.filter(({ key }) => key === "defaultModelSelection"),
+        },
+      },
+    });
+    expect(plan([chatOnly], both, chatOnly).writes[0]?.patch).toEqual({
+      defaultModelSelection: auto,
+    });
   });
 
   it("stamps a change itself and sends it to every follower at once", async () => {

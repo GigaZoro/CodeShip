@@ -416,6 +416,7 @@ export function resolveAppModelSelectionState(
     instanceId: DEFAULT_TEXT_GENERATION_INSTANCE_ID,
     model: DEFAULT_TEXT_GENERATION_MODEL,
   };
+  if (selection.quotaAwareAuto === true) return selection;
   const supportedProviders = providers.filter(
     (provider) => provider.supportsTextGeneration !== false,
   );

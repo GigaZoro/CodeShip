@@ -1,4 +1,9 @@
-import type { AgentTerminalAccess, ServerSettings, WorktreeSubmodules } from "@t3tools/contracts";
+import {
+  type AgentTerminalAccess,
+  isSharedQuotaAwareSelection,
+  type ServerSettings,
+  type WorktreeSubmodules,
+} from "@t3tools/contracts";
 
 import { msg, t, tn, type Message } from "~/i18n";
 import { resolveEnvModeLabel, WORKTREE_SUBMODULES_LABELS } from "../BranchToolbar.logic";
@@ -79,6 +84,7 @@ export function formatSettingValue(key: keyof ServerSettings, value: unknown): s
       const label = BACKGROUND_ACTIVITY_PROFILE_LABELS[value.profile];
       return label === undefined ? value.profile : t(label);
     }
+    if (isSharedQuotaAwareSelection(key, value)) return t("Auto");
     if ("model" in value && typeof value.model === "string") return value.model;
     if ("mode" in value && typeof value.mode === "string") {
       if (key === "worktreeCleanup") return value.mode === "off" ? t("Off") : t("Custom");

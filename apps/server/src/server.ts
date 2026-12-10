@@ -305,6 +305,7 @@ import * as ThreadPullRequestService from "./orchestration-v2/ThreadPullRequestS
 import * as ThreadIssueService from "./orchestration-v2/ThreadIssueService.ts";
 import * as RunFinalizationService from "./orchestration-v2/RunFinalizationService.ts";
 import * as ProjectionMaintenance from "./orchestration-v2/ProjectionMaintenance.ts";
+import * as AutoQuotaRouting from "./orchestration-v2/AutoQuotaRouting.ts";
 import * as AccountRouting from "./orchestration-v2/AccountRouting.ts";
 import * as ResetCreditRedemption from "./orchestration-v2/ResetCreditRedemption.ts";
 import * as ProjectionStoreV2 from "./orchestration-v2/ProjectionStore.ts";
@@ -617,7 +618,12 @@ const layerGitManager = GitManager.layer.pipe(
   Layer.provideMerge(WorktreeSetupTracker.layer),
   Layer.provideMerge(GitVcsDriver.layer),
   Layer.provideMerge(layerSourceControlProviderRegistry),
-  Layer.provideMerge(TextGeneration.layer.pipe(Layer.provide(layerSourceControlProviderRegistry))),
+  Layer.provideMerge(
+    TextGeneration.layer.pipe(
+      Layer.provide(AutoQuotaRouting.layer.pipe(Layer.provide(RuntimeLayer.layerProjectService))),
+      Layer.provide(layerSourceControlProviderRegistry),
+    ),
+  ),
 );
 
 const layerGit = Layer.empty.pipe(

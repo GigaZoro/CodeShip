@@ -7,6 +7,8 @@ import {
   TextGeneratorConfig,
   type TextGeneratorModel,
 } from "@t3tools/contracts";
+import { autoModePick } from "@t3tools/shared/serverSettings";
+import { useServerConfigs } from "../../state/entities";
 import { pickModelSelection } from "@t3tools/shared/model";
 import { AsyncResult } from "effect/reactivity";
 import * as Option from "effect/Option";
@@ -531,6 +533,12 @@ function TextGenerationTaskPicker({
 }) {
   const settings = useEnvironmentSettings(environmentId);
   const updateSettings = useUpdateEnvironmentSettings(environmentId);
+  const supportsAuto =
+    useServerConfigs().get(environmentId)?.environment.capabilities.backgroundTextAuto === true;
+  const autoPick =
+    supportsAuto && settingKey !== "speechPostProcessingModelSelection"
+      ? autoModePick({ settings, accounts: providers, projectId: null })
+      : null;
   const own = settings[settingKey];
   // Source control and voice follow the text generation model until they get their own.
   const selection = own ?? settings.textGenerationModelSelection;
@@ -592,8 +600,23 @@ function TextGenerationTaskPicker({
             selection.model,
           )}
           triggerClassName={SETTINGS_PICKER_TRIGGER_CLASSNAME}
+          {...(autoPick
+            ? {
+                auto: {
+                  capability: "backgroundTextAuto",
+                  checked: selection.quotaAwareAuto === true,
+                  onSelect: () => updateSettings({ [settingKey]: autoPick }),
+                },
+              }
+            : {})}
           onInstanceModelChange={(instanceId, model) =>
-            updateSettings({ [settingKey]: pickModelSelection(selection, instanceId, model) })
+            updateSettings({
+              [settingKey]: pickModelSelection(
+                selection.quotaAwareAuto ? null : selection,
+                instanceId,
+                model,
+              ),
+            })
           }
         />
       </div>

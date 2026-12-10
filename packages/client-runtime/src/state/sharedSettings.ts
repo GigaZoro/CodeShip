@@ -8,6 +8,7 @@ import {
   type ServerSettings,
   type ServerSettingsPatch,
   type ServerShareSettingsResult,
+  sharedAutoCapability,
   sharedSettingKeysIn,
   sharedSettingValue,
   type SharedSettingStamp,
@@ -120,12 +121,19 @@ function onlySharedSettings(patch: ServerSettingsPatch): ServerSettingsPatch {
   ) as ServerSettingsPatch;
 }
 
+type AutoCapabilities = Pick<
+  ExecutionEnvironmentCapabilities,
+  "quotaAwareAuto" | "backgroundTextAuto"
+>;
+
 function withoutQuotaAwareSelections<T extends Readonly<Record<string, unknown>>>(
   requested: T,
+  capabilities: AutoCapabilities | undefined,
   previous?: Readonly<Record<string, unknown>>,
 ): T {
-  const protectedKeys = Object.entries(requested).filter(([key, value]) =>
-    isSharedQuotaAwareSelection(key, value),
+  const protectedKeys = Object.entries(requested).filter(
+    ([key, value]) =>
+      isSharedQuotaAwareSelection(key, value) && capabilities?.[sharedAutoCapability(key)] !== true,
   );
   if (protectedKeys.length === 0) return requested;
   const safe: Record<string, unknown> = { ...requested };
@@ -135,9 +143,6 @@ function withoutQuotaAwareSelections<T extends Readonly<Record<string, unknown>>
   }
   return safe as T;
 }
-
-const setsQuotaAwareSelection = (patch: ServerSettingsPatch) =>
-  sharedSettingKeysIn(patch).some((key) => isSharedQuotaAwareSelection(key, patch[key]));
 
 /** A machine as a client knows it: connected now or not, with the settings it last reported. */
 export interface SharedSettingsMachine {
@@ -154,9 +159,6 @@ export interface SharedSettingsMachine {
 function servesShareSettings(machine: SharedSettingsMachine): boolean {
   return machine.serverConfig?.environment?.capabilities.shareSettings === true;
 }
-
-const supportsQuotaAwareAuto = (config: SharedSettingsMachine["serverConfig"] | undefined) =>
-  config?.environment?.capabilities.quotaAwareAuto === true;
 
 /**
  * Each shared setting `patch` sets, as the whole value `base` holds once the patch is applied, for
@@ -202,7 +204,8 @@ export interface SharedSettingsGroupMember {
   readonly previous: ServerSettings;
   /** It takes a server's stamped share; an older one takes the stamp, with the values in its patch. */
   readonly servesShareSettings: boolean;
-  readonly quotaAwareAuto?: true;
+  readonly quotaAwareAuto?: boolean;
+  readonly backgroundTextAuto?: boolean;
 }
 
 export interface SharedSettingsPlan<W extends MachineSettingsWrite> {
@@ -241,14 +244,15 @@ export function settingsWriteForDestination<W extends MachineSettingsWrite>(
   write: W,
   config: SharedSettingsMachine["serverConfig"] | undefined,
 ): W {
-  if (supportsQuotaAwareAuto(config)) return write;
+  const capabilities = config?.environment?.capabilities;
+  if (capabilities?.quotaAwareAuto && capabilities.backgroundTextAuto) return write;
   const requested = write.patch;
-  const singles = withoutQuotaAwareSelections(requested);
+  const singles = withoutQuotaAwareSelections(requested, capabilities);
   const patch = { ...singles };
   let unavailable = singles !== requested;
 
   const roles = Object.entries(requested.delegatedTaskModelSelections ?? {});
-  if (roles.some(([, pick]) => pick?.quotaAwareAuto === true)) {
+  if (!capabilities?.quotaAwareAuto && roles.some(([, pick]) => pick?.quotaAwareAuto === true)) {
     const manual = roles.filter(([, pick]) => pick?.quotaAwareAuto !== true);
     if (manual.length) patch.delegatedTaskModelSelections = Object.fromEntries(manual);
     else delete patch.delegatedTaskModelSelections;
@@ -261,11 +265,11 @@ export function settingsWriteForDestination<W extends MachineSettingsWrite>(
     // Project override entries replace the whole entry. Restore the previous selection or its absence.
     const safe = withoutQuotaAwareSelections(
       entry,
+      capabilities,
       config?.settings.projectSettingsOverrides[projectId],
     );
     if (safe === entry) continue;
-    if (Object.entries(safe).some(([key, value]) => isSharedQuotaAwareSelection(key, value)))
-      delete overrides[projectId];
+    if (withoutQuotaAwareSelections(safe, capabilities) !== safe) delete overrides[projectId];
     else overrides[projectId] = safe;
     patch.projectSettingsOverrides = overrides;
     unavailable = true;
@@ -333,21 +337,21 @@ export function planSharedSettingsWrites<W extends MachineSettingsWrite>(input: 
   }
   const stampedBy = stampers.length > 0 ? "server" : "client";
   const preferredPatch = onlySharedSettings(input.sharedPatch(preferred.serverConfig.settings));
-  const sharesAuto = setsQuotaAwareSelection(preferredPatch);
-  const authority =
-    sharesAuto && !supportsQuotaAwareAuto(preferred.serverConfig)
-      ? (stampers.find((machine) => supportsQuotaAwareAuto(machine.serverConfig)) ?? preferred)
-      : preferred;
+  const supportsPicks = (machine: (typeof connectedFollowers)[number]) =>
+    withoutQuotaAwareSelections(preferredPatch, machine.serverConfig.environment?.capabilities) ===
+    preferredPatch;
+  const authority = supportsPicks(preferred)
+    ? preferred
+    : (stampers.find(supportsPicks) ?? preferred);
   const requestedPatch =
     authority === preferred
       ? preferredPatch
       : onlySharedSettings(input.sharedPatch(authority.serverConfig.settings));
-  const missingAuthority =
-    sharesAuto &&
-    !(supportsQuotaAwareAuto(authority.serverConfig) && servesShareSettings(authority));
-  const sharedPatch = missingAuthority
-    ? withoutQuotaAwareSelections(requestedPatch)
-    : requestedPatch;
+  const sharedPatch = withoutQuotaAwareSelections(
+    requestedPatch,
+    servesShareSettings(authority) ? authority.serverConfig.environment?.capabilities : undefined,
+  );
+  const missingAuthority = sharedPatch !== requestedPatch;
   const keys = sharedSettingKeysIn(sharedPatch);
   // Stamped here, every follower carries the whole values, which a server would complete itself.
   const followerShared =
@@ -411,7 +415,9 @@ export function planSharedSettingsWrites<W extends MachineSettingsWrite>(input: 
     offlineFollowers,
     sharedGroup: connectedFollowers.map((machine) => ({
       environmentId: machine.environmentId,
-      ...(supportsQuotaAwareAuto(machine.serverConfig) ? { quotaAwareAuto: true as const } : {}),
+      quotaAwareAuto: machine.serverConfig.environment?.capabilities.quotaAwareAuto === true,
+      backgroundTextAuto:
+        machine.serverConfig.environment?.capabilities.backgroundTextAuto === true,
       previous: machine.serverConfig.settings,
       servesShareSettings: servesShareSettings(machine),
     })),
@@ -613,19 +619,18 @@ export async function persistSharedSettingsWrites<W extends MachineSettingsWrite
       } as ServerSettingsPatch;
       const takesShare = takesServerShare.has(write.environmentId);
       // A stamp-only server can pick up the protected version later by pulling from a follower.
-      const takesAuto =
-        takesShare &&
-        plan.sharedGroup.some(
-          (member) => member.environmentId === write.environmentId && member.quotaAwareAuto,
-        );
-      const sent = takesAuto ? stampedPatch : withoutQuotaAwareSelections(stampedPatch);
+      const member = plan.sharedGroup.find((item) => item.environmentId === write.environmentId);
+      const sent = withoutQuotaAwareSelections(stampedPatch, takesShare ? member : undefined);
+      const values = stamped.share.values.filter(
+        ({ key }) => sharedAutoCapability(key) !== "backgroundTextAuto" || Object.hasOwn(sent, key),
+      );
       return {
         write,
         sent,
         result: await update({
           environmentId: write.environmentId,
           input: takesShare
-            ? { patch: write.patch, share: stamped.share }
+            ? { patch: write.patch, share: { ...stamped.share, values } }
             : { patch: sent, share: stamped.share.stamp },
         }),
       };

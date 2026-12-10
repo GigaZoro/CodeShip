@@ -144,6 +144,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   usageResetRedeemer: Schema.optionalKey(Schema.Boolean),
   /** Resolves fresh `ModelSelection.quotaAwareAuto` picks on the destination. */
   quotaAwareAuto: Schema.optionalKey(Schema.Boolean),
+  /** Resolves quota-aware Auto for background text, source control writing and reviews. */
+  backgroundTextAuto: Schema.optionalKey(Schema.Boolean),
   /** Stores `newThreadsUseLastModel`; hide its switch where absent. */
   lastPickedModel: Schema.optionalKey(Schema.Boolean),
   /** Serves provider.skills.export and provider.skills.install; hide Copy to machine where absent. */

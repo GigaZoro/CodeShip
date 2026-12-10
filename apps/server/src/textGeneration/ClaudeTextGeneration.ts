@@ -45,6 +45,7 @@ import * as ServerConfig from "../config.ts";
 import {
   nonNegativeCount,
   type TextGenerationCallUsage,
+  TextGenerationPlanRefused,
   TextGenerationUsageSink,
   unknownCallUsage,
 } from "./TextGenerationUsage.ts";
@@ -130,12 +131,14 @@ const NON_RETRYABLE_CLAUDE_ERROR_CODES = new Set([
   "rate_limit",
   "authentication_failed",
   "billing_error",
-  "invalid_request",
 ]);
 const NON_RETRYABLE_CLAUDE_RESULT_PATTERN =
   /\b(?:5-hour\s+limit\s+reached|weekly\s+limit\s+reached|your\s+organization\s+has\s+disabled\s+this\s+model|invalid\s+bearer\s+token|claude\s+auth\s+login|credit\s+balance\s+(?:is\s+)?too\s+low|usage\s+limit|rate\s+limit(?:ed)?|too\s+many\s+requests|you(?:'ve|\s+have)\s+(?:hit|reached)\s+(?:your|the)\s+(?:[a-z0-9-]+\s+)?limit|authentication[\s_]+(?:failed|error)|not\s+logged\s+in|signed\s+out|logged\s+out|invalid\s+(?:api[\s_]+key|x-api-key)|api\s+error:\s*(?:401|402|403|429)|http\s+(?:401|402|403|429)|(?:401\s+unauthorized|402\s+payment\s+required|403\s+forbidden|429\s+too\s+many\s+requests))\b/i;
 
-function hasNonRetryableClaudeEnvelope(messages: ReadonlyArray<unknown>): boolean {
+function hasNonRetryableClaudeEnvelope(
+  messages: ReadonlyArray<unknown>,
+  withImages: boolean,
+): boolean {
   return messages.some((message) => {
     if (typeof message !== "object" || message === null) return false;
     const status = Reflect.get(message, "api_error_status");
@@ -143,13 +146,17 @@ function hasNonRetryableClaudeEnvelope(messages: ReadonlyArray<unknown>): boolea
       return true;
     }
     const errorCode = Reflect.get(message, "error");
-    return typeof errorCode === "string" && NON_RETRYABLE_CLAUDE_ERROR_CODES.has(errorCode);
+    return (
+      (typeof errorCode === "string" && NON_RETRYABLE_CLAUDE_ERROR_CODES.has(errorCode)) ||
+      (errorCode === "invalid_request" && !withImages)
+    );
   });
 }
 
 // Claude reports JSON errors on stdout; stderr may contain only wrapper notices.
 function claudeErrorResult(
   stdout: string,
+  withImages = false,
 ): { readonly detail: string; readonly retryable?: false } | undefined {
   const output = Option.getOrUndefined(decodeJsonOption(stdout));
   const messages: ReadonlyArray<unknown> = Array.isArray(output) ? output : [output];
@@ -166,7 +173,8 @@ function claudeErrorResult(
     .findLast((result) => result.length > 0);
   if (detail === undefined) return undefined;
   const nonRetryable =
-    hasNonRetryableClaudeEnvelope(messages) || NON_RETRYABLE_CLAUDE_RESULT_PATTERN.test(detail);
+    hasNonRetryableClaudeEnvelope(messages, withImages) ||
+    NON_RETRYABLE_CLAUDE_RESULT_PATTERN.test(detail);
   return nonRetryable ? { detail, retryable: false } : { detail };
 }
 
@@ -335,6 +343,7 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
       instanceId: modelSelection.instanceId,
       settings: claudeSettings,
       model: modelSelection.model,
+      planRefused: yield* TextGenerationPlanRefused,
       apiCreditBalance: balances,
       ...(getProviderSnapshot === undefined ? {} : { getProviderSnapshot }),
     });
@@ -629,7 +638,10 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
     const rawStdout = yield* runClaudeAttempt(true).pipe(
       // Text-only models (custom models behind Anthropic-compatible endpoints) reject image blocks.
       Effect.filterOrElse(
-        (result) => result.exitCode === 0 || imageStdin === undefined,
+        (result) => {
+          if (result.exitCode === 0 || imageStdin === undefined) return true;
+          return claudeErrorResult(result.stdout.trim(), true)?.retryable === false;
+        },
         (imageResult) =>
           runClaudeAttempt(false).pipe(
             Effect.tap((result) =>

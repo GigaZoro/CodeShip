@@ -34,7 +34,11 @@ import * as TextGeneration from "./TextGeneration.ts";
 import { sanitizeThreadTitle } from "@t3tools/provider-core/server/textGenerationUtils";
 import { layerChildProcessSpawner } from "../process/childProcessSpawner.ts";
 import { makeClaudeTextGeneration } from "./ClaudeTextGeneration.ts";
-import { type TextGenerationCallUsage, TextGenerationUsageSink } from "./TextGenerationUsage.ts";
+import {
+  type TextGenerationCallUsage,
+  TextGenerationPlanRefused,
+  TextGenerationUsageSink,
+} from "./TextGenerationUsage.ts";
 import { writeFakeCli } from "@t3tools/provider-testing/fakeCli";
 const decodeClaudeSettings = Schema.decodeSync(ClaudeSettings);
 
@@ -317,13 +321,10 @@ it.layer(layerClaudeTextGenerationTest)("ClaudeTextGeneration", (it) => {
       Effect.gen(function* () {
         yield* TestClock.setTime(Date.parse("2026-12-08T12:00:00.000Z"));
         const balance = yield* ApiCreditBalance.make.pipe(Effect.provide(layerNoSpend()));
-        const instanceId = ProviderInstanceId.make("claudeAgent");
-        yield* balance.configure(instanceId, {
-          linkedPlanInstanceId: instanceId,
-          grantUsd: 200,
-          cycleEnd: "2026-12-31T00:00:00.000Z",
-        });
-        const snapshot = (usageAllowed: boolean): ServerProvider => ({
+        const snapshot = (
+          instanceId: ProviderInstanceId,
+          usageAllowed: boolean,
+        ): ServerProvider => ({
           instanceId,
           driver: ProviderDriverKind.make("claudeAgent"),
           enabled: true,
@@ -355,16 +356,25 @@ it.layer(layerClaudeTextGenerationTest)("ClaudeTextGeneration", (it) => {
           apiCreditGrantUsd: 200,
           apiCreditCycleEnd: "2026-12-31T00:00:00.000Z",
         };
-        for (const [usageAllowed, expectedEntrypoint] of [
-          [false, "sdk-ts"],
-          [true, "t3-code"],
+        for (const [usageAllowed, planRefused, creditsEnabled, expectedEntrypoint] of [
+          [false, false, true, "sdk-ts"],
+          [true, false, true, "t3-code"],
+          [true, true, true, "sdk-ts"],
+          [true, true, false, "t3-code"],
         ] as const) {
+          const instanceId = ProviderInstanceId.make(
+            `claude-${usageAllowed}-${planRefused}-${creditsEnabled}`,
+          );
           yield* withFakeClaudeEnv(
             {
-              claudeConfig,
-              baseEnv: { CLAUDE_CODE_ENTRYPOINT: "t3-code" },
+              claudeConfig: { ...claudeConfig, apiCreditsEnabled: creditsEnabled },
+              baseEnv: {
+                CLAUDE_CODE_ENTRYPOINT: "t3-code",
+                CLAUDE_CODE_OAUTH_TOKEN: "fixture-plan-token",
+                T3_FAKE_CLAUDE_CHECK_CREDENTIALS: expectedEntrypoint,
+              },
               entrypointMustBe: expectedEntrypoint,
-              getProviderSnapshot: Effect.succeed(snapshot(usageAllowed)),
+              getProviderSnapshot: Effect.succeed(snapshot(instanceId, usageAllowed)),
               output: JSON.stringify({
                 is_error: false,
                 structured_output: { title: "Check entrypoint" },
@@ -376,7 +386,10 @@ it.layer(layerClaudeTextGenerationTest)("ClaudeTextGeneration", (it) => {
                 message: "Check entrypoint",
                 modelSelection: { instanceId, model: SYNTHETIC_CLAUDE_STANDARD_MODEL },
               }),
-          ).pipe(Effect.provideService(ApiCreditBalance.ApiCreditBalance, balance));
+          ).pipe(
+            Effect.provideService(ApiCreditBalance.ApiCreditBalance, balance),
+            Effect.provideService(TextGenerationPlanRefused, planRefused),
+          );
         }
       }).pipe(Effect.scoped, Effect.provide(SqlitePersistence.layerMemory)),
   );
@@ -619,14 +632,18 @@ it.layer(layerClaudeTextGenerationTest)("ClaudeTextGeneration", (it) => {
 
   it.effect.each([
     // A model that cannot take images is remembered, so later calls go straight to text only.
-    { rejection: "Image inputs are not supported by this model", imageAttempts: 1 },
+    {
+      rejection: "Image inputs are not supported by this model",
+      attempts: ["image", "text", "text"],
+    },
     // A rejection of this request's images says nothing about the model.
     {
       rejection:
         "At least one of the image dimensions exceed max allowed size for many-image requests: 2000 pixels",
-      imageAttempts: 2,
+      attempts: ["image", "text", "image", "text"],
     },
-  ])("still generates text when images are rejected: $rejection", ({ rejection, imageAttempts }) =>
+    { rejection: "Weekly limit reached", attempts: ["image"] },
+  ])("handles a CLI refusal with images: $rejection", ({ rejection, attempts }) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -663,14 +680,21 @@ it.layer(layerClaudeTextGenerationTest)("ClaudeTextGeneration", (it) => {
               },
             });
 
+            if (attempts.length === 1) {
+              const error = yield* Effect.flip(generate);
+              expect(error.detail).toContain(rejection);
+              expect(error.retryable).toBe(false);
+              expect(yield* fs.readFileString(imageAttemptLog)).toBe("image\n");
+              return;
+            }
             const [first, second] = yield* Effect.all([generate, generate]).pipe(
               Effect.ensuring(fs.remove(imagePath).pipe(Effect.ignore)),
             );
 
             expect(first.branch).toBe("fix/login-button");
             expect(second.branch).toBe("fix/login-button");
-            const attempts = yield* fs.readFileString(imageAttemptLog);
-            expect(attempts.trim().split("\n")).toHaveLength(imageAttempts);
+            const attemptLog = yield* fs.readFileString(imageAttemptLog);
+            expect(attemptLog.trim().split("\n")).toEqual(attempts);
           }),
       );
     }).pipe(Effect.scoped),

@@ -120,10 +120,14 @@ if (stdinMustContain && !stdinContent.includes(stdinMustContain)) {
 }
 
 const imageRejection = process.env.T3_FAKE_CLAUDE_IMAGE_REJECTION;
-if (imageRejection && stdinContent.includes('"type":"image"')) {
-  if (process.env.T3_FAKE_CLAUDE_IMAGE_ATTEMPT_LOG) {
-    NodeFS.appendFileSync(process.env.T3_FAKE_CLAUDE_IMAGE_ATTEMPT_LOG, "image\n");
-  }
+const hasImage = stdinContent.includes('"type":"image"');
+if (process.env.T3_FAKE_CLAUDE_IMAGE_ATTEMPT_LOG) {
+  NodeFS.appendFileSync(
+    process.env.T3_FAKE_CLAUDE_IMAGE_ATTEMPT_LOG,
+    hasImage ? "image\n" : "text\n",
+  );
+}
+if (imageRejection && hasImage) {
   process.stdout.write(
     JSON.stringify({
       type: "result",
@@ -144,6 +148,17 @@ if (configDirMustBe && process.env.CLAUDE_CONFIG_DIR !== configDirMustBe) {
 const entrypointMustBe = process.env.T3_FAKE_CLAUDE_ENTRYPOINT_MUST_BE;
 if (entrypointMustBe && process.env.CLAUDE_CODE_ENTRYPOINT !== entrypointMustBe) {
   fail("CLAUDE_CODE_ENTRYPOINT was " + (process.env.CLAUDE_CODE_ENTRYPOINT ?? ""), 19);
+}
+
+const credentials = process.env.T3_FAKE_CLAUDE_CHECK_CREDENTIALS;
+if (credentials) {
+  const paid = credentials === "sdk-ts";
+  if (
+    process.env.ANTHROPIC_API_KEY !== (paid ? "consolidated-text-key" : "") ||
+    process.env.CLAUDE_CODE_OAUTH_TOKEN !== (paid ? "" : "fixture-plan-token")
+  ) {
+    fail("unexpected Claude dispatch credentials", 20);
+  }
 }
 
 const stderrText = process.env.T3_FAKE_CLAUDE_STDERR;

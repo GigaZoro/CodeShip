@@ -736,6 +736,7 @@ export function EnvironmentProviderSettings({
       const isDisabling = next.enabled === false && resolveProviderInstanceEnabled(previous);
       const shouldClearTextGen =
         isDisabling &&
+        settings.textGenerationModelSelection.quotaAwareAuto !== true &&
         resolveAppModelSelectionState(settings, serverProviders).instanceId === instanceId &&
         readEnvironmentScope(environmentId, AuthSettingsWriteScope);
       return persistInstance(

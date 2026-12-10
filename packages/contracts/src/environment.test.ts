@@ -25,6 +25,19 @@ describe("ExecutionEnvironmentDescriptor", () => {
     ).toEqual({ ...descriptor.capabilities, quotaAwareAuto: true });
   });
 
+  it("advertises background Auto independently of chat Auto", () => {
+    const capabilities = { ...descriptor.capabilities, quotaAwareAuto: true };
+    expect(
+      decodeDescriptor({ ...descriptor, capabilities }).capabilities.backgroundTextAuto,
+    ).toBeUndefined();
+    expect(
+      decodeDescriptor({
+        ...descriptor,
+        capabilities: { ...capabilities, backgroundTextAuto: true },
+      }).capabilities.backgroundTextAuto,
+    ).toBe(true);
+  });
+
   it("decodes old, recognized and future manual installation descriptors", () => {
     expect(decodeDescriptor(descriptor).capabilities.serverInstallation).toBeUndefined();
     for (const installation of [
