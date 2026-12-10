@@ -111,6 +111,10 @@ function parseCgroupCounter(text: string, key: string): number | undefined {
   return match === null ? undefined : Number(match[1]);
 }
 
+/** Only a counter known at both reads can show a new event. */
+const rose = (before: number | undefined, after: number | undefined) =>
+  before !== undefined && after !== undefined && after > before;
+
 const parseBytes = (value: string | undefined) =>
   value !== undefined && /^\d+$/.test(value.trim()) ? Number(value.trim()) : undefined;
 
@@ -327,9 +331,12 @@ export const make = Effect.gen(function* () {
     sliceControlGroup: string;
     /** The slice's OOMs at its scopes' caps when this scope was last seen running. */
     seenScopeOoms: number | undefined;
-    /** A shared scope's counters at the last turn end, so each turn claims only its own kill. */
-    seenOoms: number;
-    seenKills: number;
+    /**
+     * A shared scope's counters at the last turn end, so each turn claims only its own kill.
+     * Unknown after an unreadable turn end, so the next one only takes a new baseline.
+     */
+    seenOoms: number | undefined;
+    seenKills: number | undefined;
     peakBytes: number | undefined;
     killed: AgentScopeMemoryKill | undefined;
   }
@@ -388,15 +395,18 @@ export const make = Effect.gen(function* () {
       // A slice without a cgroup yet starts its counters at zero with its first scope.
       if (tracked.sliceControlGroup === "") return 0;
     }
+    const readOwn = Effect.map(
+      readCgroupFile(tracked.sliceControlGroup, "memory.events.local"),
+      (text) => parseCgroupCounter(text, "oom"),
+    );
+    // The slice's own OOMs count in both files: one between the reads would skew the difference.
+    const own = yield* readOwn;
     const all = parseCgroupCounter(
       yield* readCgroupFile(tracked.sliceControlGroup, "memory.events"),
       "oom",
     );
-    const own = parseCgroupCounter(
-      yield* readCgroupFile(tracked.sliceControlGroup, "memory.events.local"),
-      "oom",
-    );
-    return all === undefined || own === undefined ? undefined : all - own;
+    if (own === undefined || all === undefined || (yield* readOwn) !== own) return undefined;
+    return all - own;
   });
 
   const clearFailed = Effect.fn("agentScope.clearFailed")(function* (
@@ -472,7 +482,13 @@ export const make = Effect.gen(function* () {
       let capOoms: number | undefined;
       for (let attempt = 0; attempt < STOPPING_POLL_ATTEMPTS; attempt++) {
         const state = yield* readScope(scope.systemctl, tracked.unit);
-        if (state === undefined) return undefined;
+        if (state === undefined) {
+          // Events this turn end missed would otherwise be claimed by a later one.
+          tracked.seenScopeOoms = undefined;
+          tracked.seenOoms = undefined;
+          tracked.seenKills = undefined;
+          return undefined;
+        }
         capOoms = state.capOoms ?? capOoms;
         tracked.peakBytes = state.peakBytes ?? tracked.peakBytes;
         if (tracked.continues) {
@@ -483,11 +499,10 @@ export const make = Effect.gen(function* () {
           const { capBytes, peakBytes } = tracked;
           if (capBytes === undefined) return undefined;
           if (state.controlGroup === "") yield* forget(scope.systemctl, tracked.unit);
-          const newOom = state.capOoms !== undefined && state.capOoms > tracked.seenOoms;
-          const newKill = state.oomKills !== undefined && state.oomKills > tracked.seenKills;
-          tracked.seenOoms = state.capOoms ?? tracked.seenOoms;
-          tracked.seenKills = state.oomKills ?? tracked.seenKills;
-          if (!newOom || !newKill) return undefined;
+          const { seenOoms, seenKills } = tracked;
+          tracked.seenOoms = state.capOoms;
+          tracked.seenKills = state.oomKills;
+          if (!rose(seenOoms, state.capOoms) || !rose(seenKills, state.oomKills)) return undefined;
           const killed = {
             scope: tracked.name,
             capBytes,
@@ -503,8 +518,7 @@ export const make = Effect.gen(function* () {
         const status = classifyScope(state);
         if (status === "running") {
           // Only OOMs after this turn's start can be this scope's, not a sibling's from before.
-          tracked.seenScopeOoms =
-            (yield* readScopeOoms(scope.systemctl, tracked)) ?? tracked.seenScopeOoms;
+          tracked.seenScopeOoms = yield* readScopeOoms(scope.systemctl, tracked);
           return undefined;
         }
         if (status === "stopping") {

@@ -74,6 +74,8 @@ const withFakeSystemd = <A, E>(
     readonly agentPath: string;
     /** systemd-run fails as it does when XDG_RUNTIME_DIR is full. */
     readonly breakScopes: () => void;
+    /** Runs after each cgroup file read, as the kernel's counters can move between reads. */
+    readonly afterCgroupRead: (hook: ((file: string) => void) | undefined) => void;
   }) => Effect.Effect<A, E>,
   // A user manager older than systemd 253 rejects OOMPolicy on scopes.
   {
@@ -162,6 +164,7 @@ const withFakeSystemd = <A, E>(
     }
     const toFakeCgroup = (path: string) =>
       path.replaceAll("\\", "/").replace("/sys/fs/cgroup", cgroupRoot);
+    let readHook: ((file: string) => void) | undefined;
     const scope = yield* make.pipe(
       Effect.provideService(ProviderProcesses.ProviderProcesses, { hasOtherLiveOwner: liveOwner }),
       Effect.provideService(ProcessRunner.ProcessRunner, runner),
@@ -181,7 +184,10 @@ const withFakeSystemd = <A, E>(
       Effect.provideService(FileSystem.FileSystem, {
         ...fileSystem,
         exists: (path) => (path === "/bin/sh" ? Effect.succeed(!noBinSh) : fileSystem.exists(path)),
-        readFileString: (path, encoding) => fileSystem.readFileString(toFakeCgroup(path), encoding),
+        readFileString: (path, encoding) =>
+          fileSystem
+            .readFileString(toFakeCgroup(path), encoding)
+            .pipe(Effect.tap(() => Effect.sync(() => readHook?.(toFakeCgroup(path))))),
         writeFileString: (path, data, options) =>
           fileSystem.writeFileString(toFakeCgroup(path), data, options),
       }),
@@ -199,6 +205,9 @@ const withFakeSystemd = <A, E>(
       cgroupRoot,
       agentPath,
       breakScopes,
+      afterCgroupRead: (hook) => {
+        readHook = hook;
+      },
     }).pipe(
       Effect.ensuring(Effect.sync(() => NodeFS.rmSync(bin, { recursive: true, force: true }))),
     );
@@ -821,6 +830,66 @@ describe("AgentScope service", () => {
     ),
   );
 
+  // Recorded on systemd 255 (Ubuntu 24.04) with a 96 MiB cap, where a leaker died in 0.35 s
+  // (AB#9930). The kill is replayed here so no test has to create memory pressure.
+  it.effect.each([
+    {
+      read: "while systemd deactivated the scope",
+      unit: { activeState: "deactivating", result: "oom-kill" },
+      cgroup: true,
+      peakBytes: 100663296,
+    },
+    {
+      read: "after systemd released its cgroup",
+      unit: { activeState: "failed", result: "oom-kill", memoryPeak: 262144 },
+      cgroup: false,
+      peakBytes: undefined,
+    },
+  ] as const)(
+    "replays a real systemd 255 cap kill read $read",
+    ({ unit: recorded, cgroup, peakBytes }) => {
+      memory.total = 128 * 1024 ** 2;
+      return withFakeSystemd(({ scope, units, cgroupRoot, stateDir }) =>
+        Effect.gen(function* () {
+          const sliceOoms = ownedSliceOoms(units, cgroupRoot, stateDir);
+          sliceOoms(0, 0);
+          const unit = unitOf(
+            yield* scope.wrap({ command: "agent", args: [], name: "claude", threadId: "a" }),
+          );
+          sliceOoms(1, 0);
+          const controlGroup = `/${unit}`;
+          if (cgroup) {
+            const events = "low 0\nhigh 0\nmax 20\noom 1\noom_kill 4\noom_group_kill 1\n";
+            NodeFS.mkdirSync(NodePath.join(cgroupRoot, controlGroup), { recursive: true });
+            for (const file of ["memory.events", "memory.events.local"]) {
+              NodeFS.writeFileSync(NodePath.join(cgroupRoot, controlGroup, file), events);
+            }
+            NodeFS.writeFileSync(
+              NodePath.join(cgroupRoot, controlGroup, "memory.peak"),
+              "100663296\n",
+            );
+            NodeFS.writeFileSync(
+              NodePath.join(cgroupRoot, controlGroup, "cgroup.events"),
+              "populated 1\nfrozen 0\n",
+            );
+          }
+          units.set(unit, { ...recorded, ...(cgroup ? { controlGroup } : {}) });
+
+          const killed = yield* scope.memoryKill("a");
+
+          expect(killed).toEqual({ scope: "claude", capBytes: 100663296, peakBytes });
+          expect(memoryKillFailure(killed!).code).toBe("memory_cap_exceeded");
+        }),
+      ).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            memory.total = 16 * GiB;
+          }),
+        ),
+      );
+    },
+  );
+
   it.effect("claims no cap kill when the slice's counters were unreadable at launch", () =>
     withFakeSystemd(({ scope, units, cgroupRoot, stateDir }) =>
       Effect.gen(function* () {
@@ -838,6 +907,114 @@ describe("AgentScope service", () => {
         expect(killed).toEqual({ scope: "claude", capBytes: undefined, peakBytes: undefined });
       }),
     ),
+  );
+
+  it.effect.each(["memory.events", "memory.events.local"])(
+    "claims no cap kill from a slice OOM counted while its %s was read",
+    (landsAfter) =>
+      withFakeSystemd(({ scope, units, cgroupRoot, stateDir, afterCgroupRead }) =>
+        Effect.gen(function* () {
+          const slice = ownedAgentSlice(stateDir);
+          const sliceOoms = ownedSliceOoms(units, cgroupRoot, stateDir);
+          // Three scopes died at their caps and the slice's own limit was hit once.
+          sliceOoms(4, 1);
+          const unit = unitOf(
+            yield* scope.wrap({ command: "agent", args: [], name: "claude", threadId: "a" }),
+          );
+          exitedAgent(units, cgroupRoot, unit, { populated: true, oomKills: 0 });
+          // The slice's own limit is hit again between the turn end's reads of its two files.
+          afterCgroupRead((file) => {
+            if (
+              NodePath.basename(file) !== landsAfter ||
+              NodePath.basename(NodePath.dirname(file)) !== slice
+            ) {
+              return;
+            }
+            afterCgroupRead(undefined);
+            sliceOoms(5, 2);
+          });
+          expect(yield* scope.memoryKill("a")).toBeUndefined();
+          // Host pressure then kills this scope well below its cap.
+          units.set(unit, { activeState: "failed", result: "oom-kill" });
+
+          const killed = yield* scope.memoryKill("a");
+
+          expect(killed).toEqual({ scope: "claude", capBytes: undefined, peakBytes: undefined });
+        }),
+      ),
+  );
+
+  it.effect.each(["its slice's counters", "its scope"])(
+    "drops a turn end's baseline when %s cannot be read",
+    (unreadable) =>
+      withFakeSystemd(({ scope, units, cgroupRoot, stateDir, failingVerbs }) =>
+        Effect.gen(function* () {
+          const slice = ownedAgentSlice(stateDir);
+          const sliceOoms = ownedSliceOoms(units, cgroupRoot, stateDir);
+          sliceOoms(0, 0);
+          const unit = unitOf(
+            yield* scope.wrap({ command: "agent", args: [], name: "claude", threadId: "a" }),
+          );
+          exitedAgent(units, cgroupRoot, unit, { populated: true, oomKills: 0 });
+          expect(yield* scope.memoryKill("a")).toBeUndefined();
+          // A sibling dies at its cap during the next turn, whose end cannot read the baseline.
+          sliceOoms(1, 0);
+          const memoryEvents = NodePath.join(cgroupRoot, slice, "memory.events");
+          if (unreadable === "its scope") failingVerbs.add("show");
+          else NodeFS.rmSync(memoryEvents);
+          expect(yield* scope.memoryKill("a")).toBeUndefined();
+          failingVerbs.delete("show");
+          sliceOoms(1, 0);
+          // Host pressure kills this scope in a later turn.
+          units.set(unit, { activeState: "failed", result: "oom-kill" });
+
+          const killed = yield* scope.memoryKill("a");
+
+          expect(killed).toEqual({ scope: "claude", capBytes: undefined, peakBytes: undefined });
+        }),
+      ),
+  );
+
+  it.effect.each([
+    {
+      unreadable: "the scope",
+      file: undefined,
+      next: { oomKills: 1, capOoms: 1 },
+    },
+    {
+      // A nested container's OOM kill counts only in the hierarchical memory.events.
+      unreadable: "its cap counter",
+      file: "memory.events.local",
+      next: { oomKills: 2, capOoms: 1 },
+    },
+    {
+      // An OOM at the cap that killed nothing counts only in memory.events.local.
+      unreadable: "its kill counter",
+      file: "memory.events",
+      next: { oomKills: 1, capOoms: 2 },
+    },
+  ] as const)(
+    "drops a shared scope's baseline when $unreadable cannot be read at a turn end",
+    ({ file, next }) =>
+      withFakeSystemd(({ scope, units, cgroupRoot, failingVerbs }) =>
+        Effect.gen(function* () {
+          const unit = unitOf(yield* launchCodex(scope, "b"));
+          exitedAgent(units, cgroupRoot, unit, { populated: true, oomKills: 0, capOoms: 0 });
+          expect(yield* scope.memoryKill("b")).toBeUndefined();
+          // A process dies at the cap during a turn whose end cannot read the counters.
+          exitedAgent(units, cgroupRoot, unit, { populated: true, oomKills: 1, capOoms: 1 });
+          if (file === undefined) failingVerbs.add("show");
+          else NodeFS.rmSync(NodePath.join(cgroupRoot, unit, file));
+          expect(yield* scope.memoryKill("b")).toBeUndefined();
+          failingVerbs.delete("show");
+          exitedAgent(units, cgroupRoot, unit, { populated: true, ...next });
+
+          // The next turn fails for its own reason.
+          const killed = yield* scope.memoryKill("b");
+
+          expect(killed).toBeUndefined();
+        }),
+      ),
   );
 
   it.effect("reads the peak from a live agent cgroup where systemd does not report it", () =>
