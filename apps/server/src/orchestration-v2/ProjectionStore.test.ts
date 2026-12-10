@@ -2403,6 +2403,10 @@ it.effect(
       const failedRereview = yield* create("not-ready:newer-round-failed");
       yield* addReview(failedRereview, 60, "completed");
       yield* addReview(failedRereview, 10, "failed", 10, null, 2);
+      // A retry started after a reviewer failed replaces it in the same round.
+      const retried = yield* create("ready:retry-after-failed-reviewer");
+      yield* addReview(retried, 40, "failed", 40, null);
+      yield* addReview(retried, 30, "completed");
       // Its age is that of the pull request up for merge, not of an older one that is not.
       const twoPullRequests = yield* create("ready:pr-new-beside-old-failing");
       yield* store.apply({
@@ -2479,6 +2483,7 @@ it.effect(
         ThreadId.make("ready:parent-landed-own-checkout"),
         ThreadId.make("ready:parent-merged"),
         ThreadId.make("ready:parent-shell"),
+        ThreadId.make("ready:retry-after-failed-reviewer"),
         ThreadId.make("ready:review-30m"),
         ThreadId.make("ready:sibling-repo-child"),
         ThreadId.make("ready:mention-only"),
