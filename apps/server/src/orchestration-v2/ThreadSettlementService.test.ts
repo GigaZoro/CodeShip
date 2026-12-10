@@ -2191,6 +2191,105 @@ describe("ThreadSettlementServiceV2 worker", () => {
       }),
     );
 
+    it.effect("parks a removed folder's chat as a checkout no other chat can be using", () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(NOW));
+        const thread = makeThread("gone-park-removed", gone);
+        const fixture = yield* makeHarness({
+          snapshot: makeSnapshot([thread]),
+          settings: { ...DEFAULT_SERVER_SETTINGS, sidebarAutoSettleAfterDays: 3 },
+          repository: { localBranches: { feature: TIP } },
+          parkBranchTip: (input) =>
+            Effect.succeed({
+              status: "parked",
+              sha: input.sha,
+              ref: `refs/t3/parked/${input.threadId}/${input.sha}`,
+              handoff: "not-configured",
+            } as const),
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+
+          yield* startHarness(service, fixture.activation, fixture.snapshotReads);
+
+          expect(
+            (yield* Ref.get(fixture.commands)).map((command) => [
+              command.settledReason,
+              command.checkoutRemoved,
+            ]),
+          ).toEqual([["parked", true]]);
+        }).pipe(Effect.provide(fixture.layer));
+      }),
+    );
+
+    it.effect("looks up pull requests again once a folder whose check ran out comes back", () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(NOW));
+        const thread = makeThread("gone-returns", gone);
+        const existingWorktreePaths: Array<string> = [];
+        const fixture = yield* makeHarness({
+          snapshot: makeSnapshot([thread]),
+          settings: {
+            ...DEFAULT_SERVER_SETTINGS,
+            sidebarAutoSettleAfterDays: 3,
+            sidebarAutoSettleOnMerge: true,
+            sidebarAutoSettleKeepPullRequests: true,
+          },
+          repository: { failing: ["rev-parse"] },
+          existingWorktreePaths,
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+          yield* startHarness(service, fixture.activation, fixture.snapshotReads);
+          for (let index = 1; index <= 6; index += 1) {
+            yield* TestClock.adjust("1 hour");
+            yield* sweepThread(fixture, thread.id, index);
+          }
+          const beforeReturn = (yield* Ref.get(fixture.branchCalls)).length;
+          existingWorktreePaths.push(gone.worktreePath, `${gone.worktreePath}/.git`);
+
+          yield* TestClock.adjust("1 hour");
+          yield* sweepThread(fixture, thread.id, 7);
+
+          expect((yield* Ref.get(fixture.branchCalls)).length).toBeGreaterThan(beforeReturn);
+        }).pipe(Effect.provide(fixture.layer));
+      }),
+    );
+
+    it.effect("looks up no pull request for a folder without .git while its work is held", () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(NOW));
+        const thread = makeThread("no-git-held", gone);
+        const fixture = yield* makeHarness({
+          snapshot: makeSnapshot([thread]),
+          settings: {
+            ...DEFAULT_SERVER_SETTINGS,
+            sidebarAutoSettleAfterDays: 3,
+            sidebarAutoSettleOpensPullRequests: false,
+            sidebarAutoSettleOnMerge: true,
+            sidebarAutoSettleKeepPullRequests: true,
+          },
+          existingWorktreePaths: [gone.worktreePath],
+          unmergedWork: { refName: "feature", changedFileCount: 1, unmergedCommitCount: 2 },
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+          yield* startHarness(service, fixture.activation, fixture.snapshotReads);
+          const afterFirstSweep = (yield* Ref.get(fixture.branchCalls)).length;
+
+          for (let index = 1; index <= 3; index += 1) {
+            yield* TestClock.adjust("1 minute");
+            yield* sweepThread(fixture, thread.id, index);
+          }
+
+          expect({
+            settled: yield* Ref.get(fixture.commands),
+            lookups: (yield* Ref.get(fixture.branchCalls)).length,
+          }).toEqual({ settled: [], lookups: afterFirstSweep });
+        }).pipe(Effect.provide(fixture.layer));
+      }),
+    );
+
     it.effect("looks up no pull request for a held chat until its hold ends", () =>
       Effect.gen(function* () {
         yield* TestClock.setTime(Date.parse(NOW));

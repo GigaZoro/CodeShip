@@ -20964,6 +20964,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                       ? { cancelledBeforeStart: true as const }
                       : {}),
                     ...(command.settledReason === "parked" ? { parked: true as const } : {}),
+                    ...(command.checkoutRemoved === true ? { checkoutRemoved: true as const } : {}),
                     ...(command.sharedWorktree === undefined
                       ? {}
                       : { sharedWorktree: command.sharedWorktree }),

@@ -4110,6 +4110,8 @@ export const OrchestrationV2Command = Schema.Union([
     settledReason: ThreadAutoSettledReason,
     /** Leaves this worktree's unmerged work to another live chat there, so it rejects once none is. */
     sharedWorktree: Schema.optional(OrchestrationV2SharedWorktreeSettlement),
+    /** A `parked` settle of a chat whose worktree folder is gone, so no other chat can be using it. */
+    checkoutRemoved: Schema.optional(Schema.Literal(true)),
   }),
   Schema.Struct({
     type: Schema.Literal("thread.unsettle"),

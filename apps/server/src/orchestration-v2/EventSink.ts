@@ -431,6 +431,7 @@ export interface EventSinkV2Shape {
       readonly agentStarted?: true;
       readonly cancelledBeforeStart?: true;
       readonly parked?: true;
+      readonly checkoutRemoved?: true;
       readonly sharedWorktree?: OrchestrationV2SharedWorktreeSettlement;
     };
   }) => Effect.Effect<
@@ -1176,7 +1177,8 @@ const layerBase: Layer.Layer<
       }
       if (guard.parked === true) {
         const [candidate] = yield* projectionStore.getSettlementCandidates(threadId);
-        const worktreePath = thread.worktreePath;
+        // A removed folder has no checkout left for another chat to be using; owed work still counts.
+        const worktreePath = guard.checkoutRemoved === true ? null : thread.worktreePath;
         const bound =
           worktreePath === null ? [] : yield* projectionStore.getCheckoutThreads(worktreePath);
         if (

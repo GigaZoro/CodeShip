@@ -3506,6 +3506,56 @@ it.effect("a parked settlement rejects once another chat in its worktree has a t
   }).pipe(Effect.provide(layerTest)),
 );
 
+it.effect("a removed checkout's parked settlement ignores another live chat that shared it", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const threadIds = ["idle", "side"].map((name) =>
+      ThreadId.make(`thread:parked-removed:${name}`),
+    );
+    for (const threadId of threadIds) {
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make(`create:${threadId}`),
+        threadId,
+        projectId: ProjectId.make("project:parked-removed"),
+        title: threadId,
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: "feature/parked",
+        worktreePath: "/worktrees/parked-removed",
+        createdBy: "user",
+        creationSource: "web",
+      });
+    }
+    const [idle, side] = threadIds as [ThreadId, ThreadId];
+    const snapshotAt = (yield* projections.getThread(idle)).updatedAt;
+    yield* orchestrator.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("parked-removed:turn"),
+      threadId: side,
+      messageId: MessageId.make("parked-removed:turn"),
+      text: "Keep working",
+      attachments: [],
+      dispatchMode: { type: "defer_start" },
+      createdBy: "user",
+      creationSource: "web",
+    });
+
+    yield* orchestrator.dispatch({
+      type: "thread.auto-settle",
+      commandId: CommandId.make("parked-removed:settle"),
+      threadId: idle,
+      snapshotAt,
+      settledReason: "parked",
+      checkoutRemoved: true,
+    });
+
+    assert.isNotNull((yield* projections.getThread(idle)).settledOverride);
+  }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect("a parked settlement rejects once another chat is unarchived into its worktree", () =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;

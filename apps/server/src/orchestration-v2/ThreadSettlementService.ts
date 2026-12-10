@@ -812,6 +812,24 @@ export const make = Effect.gen(function* () {
     return "held-with-finding" as const;
   });
 
+  const releasesRemovedWorktree = Effect.fnUntraced(function* (
+    thread: ProjectionStore.ProjectionSettlementCandidate,
+    branch: string,
+    nowMs: number,
+  ) {
+    if (
+      holdsThread(thread.id, nowMs) ||
+      missingWorktreeChecksStopped(thread) ||
+      missingWorktreeChecksRunning.has(thread.id)
+    ) {
+      return "hold" as const;
+    }
+    missingWorktreeChecksRunning.add(thread.id);
+    return yield* checkMissingWorktree(thread, branch, nowMs).pipe(
+      Effect.ensuring(Effect.sync(() => missingWorktreeChecksRunning.delete(thread.id))),
+    );
+  });
+
   /**
    * "hold" keeps the thread active so its worktree's unmerged work stays in view. That work gets a
    * pull request first when the setting allows and the user wrote in the thread; the link it adds
@@ -827,21 +845,12 @@ export const make = Effect.gen(function* () {
     if (cwd === null) return "release" as const;
     if (!(yield* fileSystem.exists(cwd))) {
       // Work in other repositories than the project's is not tracked by a recorded branch yet.
-      const branch = thread.branch;
-      if (branch === null) return "release" as const;
-      if (
-        holdsThread(thread.id, nowMs) ||
-        missingWorktreeChecksStopped(thread) ||
-        missingWorktreeChecksRunning.has(thread.id)
-      ) {
-        return "hold" as const;
-      }
-      missingWorktreeChecksRunning.add(thread.id);
-      return yield* checkMissingWorktree(thread, branch, nowMs).pipe(
-        Effect.ensuring(Effect.sync(() => missingWorktreeChecksRunning.delete(thread.id))),
-      );
+      return thread.branch === null
+        ? ("release" as const)
+        : yield* releasesRemovedWorktree(thread, thread.branch, nowMs);
     }
     missingWorktreeUnknownChecks.delete(thread.id);
+    missingWorktreeChecksExhausted.delete(thread.id);
     if (holdsThread(thread.id, nowMs) || holdsUnmergedWork(cwd, nowMs)) return "hold" as const;
     worktreesBeingChecked.add(cwd);
     return yield* Effect.gen(function* () {
@@ -1169,6 +1178,7 @@ export const make = Effect.gen(function* () {
         let settledAt = deliveredAt;
         // A child settling with its parent has handed its work back like one that delivered it.
         let settledReason: ThreadAutoSettledReason = "delivered";
+        let checkoutRemoved = false;
         const dispatchSettle = Effect.fnUntraced(function* (
           sharedWorktree?: OrchestrationV2SharedWorktreeSettlement,
         ) {
@@ -1197,6 +1207,7 @@ export const make = Effect.gen(function* () {
                 ? {}
                 : { parentResultKey: thread.parentResultKey }),
               ...(sharedWorktree === undefined ? {} : { sharedWorktree }),
+              ...(checkoutRemoved ? { checkoutRemoved: true as const } : {}),
             })
             .pipe(
               // A settle that failed may be retried from the same snapshot.
@@ -1263,18 +1274,21 @@ export const make = Effect.gen(function* () {
         ) {
           if (released === "hold") return yield* holdForUnmergedWork();
           if (released === "held-with-finding") return yield* holdForUnmergedWork(true);
+          // Only a removed folder's check parks here, and its checkout no other chat can be using.
           if (released === "park") {
             settledAt = null;
             settledReason = "parked";
+            checkoutRemoved = true;
           }
           yield* dispatchSettle();
         });
-        // Chats of a removed folder each answer for their own recorded branch, so none defers.
-        if (
-          thread.worktreePath === null ||
-          (thread.branch !== null && !(yield* fileSystem.exists(thread.worktreePath)))
-        ) {
+        if (thread.worktreePath === null) {
           yield* settleOrHold(yield* releases);
+          return null;
+        }
+        // Chats of a removed folder each answer for their own recorded branch, so none defers.
+        if (thread.branch !== null && !(yield* fileSystem.exists(thread.worktreePath))) {
+          yield* settleOrHold(yield* releasesRemovedWorktree(thread, thread.branch, decisionNowMs));
           return null;
         }
         const worktreePath = thread.worktreePath;
@@ -1388,6 +1402,7 @@ export const make = Effect.gen(function* () {
           thread.branchPullRequest != null,
       );
     const lookupCwdByThreadId = new Map<string, string>();
+    const removedWorktreeThreadIds = new Set<string>();
     yield* Effect.forEach(
       lookupCandidates,
       (thread) =>
@@ -1396,15 +1411,19 @@ export const make = Effect.gen(function* () {
           if (project === undefined || thread.branch === null) return;
           // A worktree folder can outlive its .git, and git there fails with not_a_repository.
           // An unreadable .git keeps the worktree, so git fails there and the thread is skipped.
-          lookupCwdByThreadId.set(
-            thread.id,
-            thread.worktreePath !== null &&
-              (yield* fileSystem
-                .exists(path.join(thread.worktreePath, ".git"))
-                .pipe(Effect.orElseSucceed(() => true)))
-              ? thread.worktreePath
-              : project.workspaceRoot,
-          );
+          const worktreePath = thread.worktreePath;
+          if (worktreePath === null) {
+            lookupCwdByThreadId.set(thread.id, project.workspaceRoot);
+            return;
+          }
+          const exists = (target: string) =>
+            fileSystem.exists(target).pipe(Effect.orElseSucceed(() => true));
+          if (yield* exists(path.join(worktreePath, ".git"))) {
+            lookupCwdByThreadId.set(thread.id, worktreePath);
+            return;
+          }
+          lookupCwdByThreadId.set(thread.id, project.workspaceRoot);
+          if (!(yield* exists(worktreePath))) removedWorktreeThreadIds.add(thread.id);
         }),
       { concurrency: 8, discard: true },
     );
@@ -1440,9 +1459,9 @@ export const make = Effect.gen(function* () {
       (thread) =>
         thread.worktreePath === null ||
         (!holdsThread(thread.id, nowMs) &&
-          !missingWorktreeChecksStopped(thread) &&
-          (lookupCwdByThreadId.get(thread.id) !== thread.worktreePath ||
-            !holdsUnmergedWork(thread.worktreePath, nowMs))),
+          (removedWorktreeThreadIds.has(thread.id)
+            ? !missingWorktreeChecksStopped(thread)
+            : !holdsUnmergedWork(thread.worktreePath, nowMs))),
     );
     const groups = Map.groupBy(unheldCandidates, lookupKey);
     // A thread with no link of its own does not settle from a pull request another thread links,
