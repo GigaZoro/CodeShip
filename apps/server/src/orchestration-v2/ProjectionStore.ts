@@ -98,7 +98,7 @@ import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { makeThreadFind } from "./ThreadFind.ts";
-import { invokesLandCommand } from "../peer/LandCommand.ts";
+import { invokesLandCommand, LANDING_UNIT_MAX_DEPTH } from "../peer/LandCommand.ts";
 import { isNonImplementationThread } from "../peer/ThreadIntent.ts";
 import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2ManualContinuation";
 import {
@@ -1817,12 +1817,10 @@ export function applyToProjection(
   }
 }
 
-interface ReadySinceRow {
+interface LandingCandidateRow {
   readonly thread_id: string;
+  readonly kind: "pull_request" | "review";
   readonly since: number;
-}
-
-interface ReviewRow extends ReadySinceRow {
   readonly verdict: string | null;
 }
 
@@ -11471,69 +11469,91 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
     );
 
-    // A change is ready once it is reviewed or up for merge, and stops being ready once it lands:
-    // its pull request merged, or a landing turn on its chat pushed it. Longest ready first.
-    // MachinePlacement's isReadyPullRequest reads the same pull requests as ready to land.
+    // A change is ready once it is approved or up for merge, and stops being ready once it lands:
+    // its pull request merged, or a landing turn in its landing unit pushed it. Longest ready first.
+    // A pull request is up for merge by isPullRequestReadyToLand's rules, applied here in SQL.
     const getThreadsAwaitingLanding = Effect.gen(function* () {
-      const readyPullRequests = yield* sql<ReadySinceRow>`
+      const candidates = yield* sql<LandingCandidateRow>`
         WITH live AS MATERIALIZED (
           SELECT thread_id, payload_json FROM orchestration_v2_projection_threads
           WHERE deleted_at IS NULL AND archived_at IS NULL
             AND json_extract(payload_json, '$.settledOverride') IS NOT 'settled'
             AND json_extract(payload_json, '$.settledAt') IS NULL
+        ),
+        ready_pull_requests AS (
+          SELECT live.thread_id, 'pull_request' AS kind,
+            MIN(julianday(COALESCE(json_extract(link.value, '$.readySince'), json_extract(link.value, '$.linkedAt')))) AS since,
+            NULL AS verdict
+          FROM live, json_each(live.payload_json, '$.pullRequests') AS link
+          WHERE json_extract(link.value, '$.source') IS NOT 'stack-dismissed'
+            AND json_extract(link.value, '$.snapshot.state') = 'open'
+            AND json_extract(link.value, '$.snapshot.isDraft') = 0
+            AND json_extract(link.value, '$.snapshot.reviewDecision') IS NOT 'changes-requested'
+            AND json_extract(link.value, '$.snapshot.reviewDecision') IS NOT 'review-required'
+            AND json_extract(link.value, '$.snapshot.checksState') IS NOT 'failing'
+            AND json_extract(link.value, '$.snapshot.mergeability') IS NOT 'conflicting'
+            AND json_extract(link.value, '$.snapshot.rebaseRequired') IS NOT 1
+          GROUP BY live.thread_id
+        ),
+        -- A chat with an open pull request is ready when that pull request is, whatever was reviewed.
+        reviews AS (
+          SELECT live.thread_id, 'review' AS kind, julianday(review.completed_at) AS since,
+            json_extract(review.payload_json, '$.review.outcome.verdict') AS verdict
+          FROM live JOIN orchestration_v2_projection_subagents AS review ON review.thread_id = live.thread_id
+          WHERE (json_type(review.payload_json, '$.review') = 'object' OR json_extract(review.payload_json, '$.workflowRole') = 'review')
+            AND review.status = 'completed'
+            AND review.completed_at IS NOT NULL
+            AND NOT EXISTS (
+              SELECT 1 FROM json_each(live.payload_json, '$.pullRequests') AS link
+              WHERE json_extract(link.value, '$.source') IS NOT 'stack-dismissed'
+                AND json_extract(link.value, '$.snapshot.state') = 'open'
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM json_each(live.payload_json, '$.pullRequests') AS link
+              WHERE json_extract(link.value, '$.snapshot.state') = 'merged'
+                AND julianday(COALESCE(json_extract(link.value, '$.snapshot.mergedAt'), json_extract(link.value, '$.snapshot.syncedAt'))) >= julianday(review.completed_at)
+            )
         )
-        SELECT live.thread_id,
-          MIN(julianday(COALESCE(json_extract(link.value, '$.readySince'), json_extract(link.value, '$.linkedAt')))) AS since
-        FROM live, json_each(live.payload_json, '$.pullRequests') AS link
-        WHERE json_extract(link.value, '$.source') IS NOT 'stack-dismissed'
-          AND json_extract(link.value, '$.snapshot.state') = 'open'
-          AND json_extract(link.value, '$.snapshot.isDraft') = 0
-          AND json_extract(link.value, '$.snapshot.reviewDecision') IS NOT 'changes-requested'
-          AND json_extract(link.value, '$.snapshot.checksState') IS NOT 'failing'
-          AND json_extract(link.value, '$.snapshot.mergeability') IS NOT 'conflicting'
-        GROUP BY live.thread_id
+        SELECT * FROM ready_pull_requests UNION ALL SELECT * FROM reviews
       `;
-      // A chat with an open pull request is ready when that pull request is, whatever was reviewed.
-      const reviews = yield* sql<ReviewRow>`
-        WITH live AS MATERIALIZED (
-          SELECT thread_id, payload_json FROM orchestration_v2_projection_threads
-          WHERE deleted_at IS NULL AND archived_at IS NULL
-            AND json_extract(payload_json, '$.settledOverride') IS NOT 'settled'
-            AND json_extract(payload_json, '$.settledAt') IS NULL
-        )
-        SELECT live.thread_id, julianday(review.completed_at) AS since,
-          json_extract(review.payload_json, '$.review.outcome.verdict') AS verdict
-        FROM live JOIN orchestration_v2_projection_subagents AS review ON review.thread_id = live.thread_id
-        WHERE (json_type(review.payload_json, '$.review') = 'object' OR json_extract(review.payload_json, '$.workflowRole') = 'review')
-          AND review.status = 'completed'
-          AND review.completed_at IS NOT NULL
-          AND NOT EXISTS (
-            SELECT 1 FROM json_each(live.payload_json, '$.pullRequests') AS link
-            WHERE json_extract(link.value, '$.source') IS NOT 'stack-dismissed'
-              AND json_extract(link.value, '$.snapshot.state') = 'open'
-          )
-          AND NOT EXISTS (
-            SELECT 1 FROM json_each(live.payload_json, '$.pullRequests') AS link
-            WHERE json_extract(link.value, '$.snapshot.state') = 'merged'
-              AND julianday(COALESCE(json_extract(link.value, '$.snapshot.mergedAt'), json_extract(link.value, '$.snapshot.syncedAt'))) >= julianday(review.completed_at)
-          )
-      `;
+      const reviews = candidates
+        .filter((row) => row.kind === "review")
+        .toSorted((a, b) => a.since - b.since);
       const reviewedThreadIds = [...new Set(reviews.map((row) => row.thread_id))];
+      // A delegated chat's change lands through the chats above it, so their landings count too.
       // Only text naming the script is fetched; invokesLandCommand decides which of it ran a landing.
       const landings =
-        reviewedThreadIds.length === 0
+        reviews.length === 0
           ? []
           : yield* sql<LandingCommandRow>`
-              SELECT thread_id, command, julianday(ended_at) AS at FROM command_runs
-              WHERE thread_id IN ${sql.in(reviewedThreadIds)}
-                AND exit_code = 0 AND command LIKE '%landing-turn%'
-              UNION ALL
-              SELECT thread_id, json_extract(payload_json, '$.input') AS command, julianday(updated_at) AS at
-              FROM orchestration_v2_projection_turn_items
-              WHERE thread_id IN ${sql.in(reviewedThreadIds)}
-                AND type = 'command_execution'
-                AND json_extract(payload_json, '$.exitCode') = 0
-                AND json_extract(payload_json, '$.input') LIKE '%landing-turn%'
+              WITH RECURSIVE unit(thread_id, member_id, depth) AS (
+                SELECT value, value, 0 FROM json_each(${encodeIdList(reviewedThreadIds)})
+                UNION ALL
+                SELECT unit.thread_id, parent.thread_id, unit.depth + 1
+                FROM unit
+                JOIN orchestration_v2_projection_threads AS child ON child.thread_id = unit.member_id
+                JOIN orchestration_v2_projection_threads AS parent
+                  ON parent.thread_id = json_extract(child.payload_json, '$.lineage.parentThreadId')
+                WHERE unit.depth < ${LANDING_UNIT_MAX_DEPTH}
+                  AND json_extract(child.payload_json, '$.lineage.relationshipToParent') = 'subagent'
+                  AND json_extract(parent.payload_json, '$.projectId') = json_extract(child.payload_json, '$.projectId')
+              ),
+              landing AS (
+                SELECT thread_id, command, julianday(ended_at) AS at FROM command_runs
+                WHERE thread_id IN (SELECT member_id FROM unit)
+                  AND exit_code = 0 AND command LIKE '%landing-turn%'
+                  AND julianday(ended_at) > ${reviews[0]!.since}
+                UNION ALL
+                SELECT thread_id, json_extract(payload_json, '$.input'), julianday(updated_at)
+                FROM orchestration_v2_projection_turn_items
+                WHERE thread_id IN (SELECT member_id FROM unit)
+                  AND type = 'command_execution'
+                  AND json_extract(payload_json, '$.exitCode') = 0
+                  AND json_extract(payload_json, '$.input') LIKE '%landing-turn%'
+                  AND julianday(updated_at) > ${reviews[0]!.since}
+              )
+              SELECT unit.thread_id, landing.command, landing.at
+              FROM unit JOIN landing ON landing.thread_id = unit.member_id
             `;
       const landedAt = new Map<string, number>();
       for (const landing of landings) {
@@ -11545,30 +11565,23 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         );
       }
       const readySince = new Map<string, number>();
-      const ready = (row: ReadySinceRow) =>
-        readySince.set(
-          row.thread_id,
-          Math.min(readySince.get(row.thread_id) ?? Infinity, row.since),
-        );
-      for (const row of readyPullRequests) ready(row);
-      // Ready from the first approval since its last landing that no later review rejected.
-      // A review recorded before verdicts were (no outcome) approves, as it did then.
+      const ready = (threadId: string, since: number) =>
+        readySince.set(threadId, Math.min(readySince.get(threadId) ?? Infinity, since));
+      for (const row of candidates)
+        if (row.kind === "pull_request") ready(row.thread_id, row.since);
+      // Ready from the first approval since its last landing that no later review overruled. Only
+      // a recorded approval approves: a review that ended without one did not.
       const approvedSince = new Map<string, number | null>();
-      for (const row of reviews.toSorted((a, b) => a.since - b.since)) {
+      for (const row of reviews) {
         if (row.since <= (landedAt.get(row.thread_id) ?? -Infinity)) continue;
         const since = approvedSince.get(row.thread_id) ?? null;
-        approvedSince.set(
-          row.thread_id,
-          row.verdict === null || row.verdict === "approved" ? (since ?? row.since) : null,
-        );
+        approvedSince.set(row.thread_id, row.verdict === "approved" ? (since ?? row.since) : null);
       }
-      for (const [thread_id, since] of approvedSince) {
-        if (since !== null) ready({ thread_id, since });
-      }
+      for (const [threadId, since] of approvedSince) if (since !== null) ready(threadId, since);
       if (readySince.size === 0) return [];
       const rows = yield* sql<{ readonly thread_id: string; readonly payload_json: string }>`
         SELECT thread_id, payload_json FROM orchestration_v2_projection_threads
-        WHERE thread_id IN ${sql.in([...readySince.keys()])}
+        WHERE thread_id IN (SELECT value FROM json_each(${encodeIdList([...readySince.keys()])}))
       `;
       const sinceOf = (row: { readonly thread_id: string }) => readySince.get(row.thread_id) ?? 0;
       const ordered = rows.toSorted(
