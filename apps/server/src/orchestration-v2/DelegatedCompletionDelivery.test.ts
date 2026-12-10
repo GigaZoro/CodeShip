@@ -1856,6 +1856,210 @@ it.layer(layerTest)("delegated completion delivery repairs", (it) => {
         );
       }),
   );
+
+  const seedAutoParentWithQueuedDelivery = (input: {
+    readonly key: string;
+    readonly legacyAutoOwnerOnly?: boolean;
+    readonly wakeSelection?: ModelSelection;
+    readonly wakeAutoRoute?: OrchestrationV2Run["autoRoute"];
+  }) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const now = yield* DateTime.now;
+      const threadId = ThreadId.make(`${input.key}-parent`);
+      const originRunId = RunId.make(`${input.key}-origin`);
+      const taskId = NodeId.make(`${input.key}-task`);
+      yield* seedParentWithTerminalTask({
+        threadId,
+        projectId: ProjectId.make(`${input.key}-project`),
+        runId: originRunId,
+        rootNodeId: NodeId.make(`${input.key}-root`),
+        taskId,
+        deliveryState: "claimed",
+        deliveryTaskIds: [taskId],
+        completionWake: "always",
+        parentRunStatus: "running",
+        now,
+      });
+      const seeded = yield* orchestrator.getThreadProjection(threadId);
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make(`${threadId}:mark-auto`),
+            type: "thread.model-selection-updated",
+            threadId,
+            providerInstanceId: modelSelection.instanceId,
+            occurredAt: now,
+            payload: {
+              ...seeded.thread,
+              modelSelection: input.legacyAutoOwnerOnly
+                ? modelSelection
+                : { ...modelSelection, quotaAwareAuto: true },
+              ...(input.legacyAutoOwnerOnly ? { autoRouteOwnerRunId: originRunId } : {}),
+              updatedAt: now,
+            },
+          },
+        ],
+      });
+      const origin = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+      const delivery = origin.delegatedCompletion!.delivery!;
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        createdBy: "agent",
+        creationSource: "server",
+        commandId: CommandId.make(`${threadId}:queue-wake`),
+        threadId,
+        messageId: delivery.messageId,
+        text: "Delegated task completed",
+        attachments: [],
+        modelSelection: input.wakeSelection ?? modelSelection,
+        requestedModelSelection: { ...modelSelection, quotaAwareAuto: true },
+        ...(input.wakeAutoRoute === undefined
+          ? {}
+          : { autoRoute: input.wakeAutoRoute, autoRoutePreviousRunId: originRunId }),
+        dispatchMode: { type: "queue_after_active" },
+        delegatedCompletion: {
+          parentRunId: originRunId,
+          generation: delivery.generation,
+          taskIds: delivery.taskIds,
+        },
+      });
+      const completeOriginAndResume = Effect.gen(function* () {
+        const current = yield* orchestrator.getThreadProjection(threadId);
+        const activeOrigin = current.runs.find((run) => run.id === originRunId)!;
+        yield* sink.write({
+          events: [
+            {
+              ...runEvent({ threadId, runId: originRunId, ordinal: 1, status: "completed", now }),
+              payload: { ...activeOrigin, status: "completed", completedAt: now },
+            },
+          ],
+        });
+        yield* orchestrator.resumeQueuedRuns;
+      });
+      return { orchestrator, threadId, delivery, completeOriginAndResume };
+    });
+
+  it.effect(
+    "starts a queued delegated completion on a started Auto thread without copying quotaAwareAuto onto the run",
+    () =>
+      Effect.gen(function* () {
+        const { orchestrator, threadId, delivery, completeOriginAndResume } =
+          yield* seedAutoParentWithQueuedDelivery({ key: "auto-queued-completion" });
+        const queued = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+          (run) => run.userMessageId === delivery.messageId,
+        );
+        assert.equal(queued?.status, "queued");
+        assert.deepEqual(queued?.modelSelection, modelSelection);
+
+        yield* completeOriginAndResume;
+
+        const after = yield* orchestrator.getThreadProjection(threadId);
+        const wake = after.runs.find((run) => run.userMessageId === delivery.messageId);
+        assert.equal(wake?.status, "starting");
+        assert.deepEqual(wake?.modelSelection, modelSelection);
+        assert.isUndefined(wake?.modelSelection.quotaAwareAuto);
+        assert.deepEqual(after.thread.modelSelection, { ...modelSelection, quotaAwareAuto: true });
+      }),
+  );
+
+  it.effect(
+    "preserves a queued delegated completion autoRoute while the thread stays on Auto and clears it on a manual pin",
+    () =>
+      Effect.gen(function* () {
+        const reroutedSelection = { ...modelSelection, model: "gpt-5.5" } satisfies ModelSelection;
+        const otherPinnedSelection = {
+          ...modelSelection,
+          model: "gpt-5.6",
+        } satisfies ModelSelection;
+        const makeAutoRoute = () => ({
+          version: 1 as const,
+          driver,
+          selection: reroutedSelection,
+          entitlement: null,
+          decidedAt: "2026-12-10T00:22:18.000Z",
+          workClass: "scheduled" as const,
+          reason: "provider_rotation" as const,
+          alternative: null,
+          resetsAt: null,
+          observedAt: null,
+          inventory: "measured" as const,
+        });
+
+        for (const scenario of [
+          "stays-auto",
+          "legacy-auto-owner",
+          "manually-pinned-different",
+          "manually-pinned-same-model",
+        ] as const) {
+          const { orchestrator, threadId, delivery, completeOriginAndResume } =
+            yield* seedAutoParentWithQueuedDelivery({
+              key: `auto-reroute-queued-${scenario}`,
+              legacyAutoOwnerOnly: scenario === "legacy-auto-owner",
+              wakeSelection: reroutedSelection,
+              wakeAutoRoute: makeAutoRoute(),
+            });
+
+          if (scenario === "stays-auto") {
+            // A subsequent unpinned queued message behind a rerouted Auto completion sees the
+            // rerouted selection in queueTailModelSelection instead of the pre-reroute model.
+            yield* orchestrator.dispatch({
+              type: "message.dispatch",
+              createdBy: "user",
+              creationSource: "web",
+              commandId: CommandId.make(`${threadId}:follow-up`),
+              threadId,
+              messageId: MessageId.make(`${threadId}:follow-up`),
+              text: "Follow-up behind rerouted completion",
+              attachments: [],
+              dispatchMode: { type: "queue_after_active" },
+            });
+            const tailRun = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+              (run) => run.userMessageId === MessageId.make(`${threadId}:follow-up`),
+            );
+            assert.deepEqual(tailRun?.modelSelection, reroutedSelection);
+            assert.isUndefined(tailRun?.modelSelection.quotaAwareAuto);
+          }
+
+          if (
+            scenario === "manually-pinned-different" ||
+            scenario === "manually-pinned-same-model"
+          ) {
+            yield* orchestrator.dispatch({
+              type: "thread.model-selection.set",
+              commandId: CommandId.make(`${threadId}:manual-pin`),
+              threadId,
+              modelSelection:
+                scenario === "manually-pinned-same-model"
+                  ? reroutedSelection
+                  : otherPinnedSelection,
+            });
+          }
+
+          yield* completeOriginAndResume;
+
+          const after = yield* orchestrator.getThreadProjection(threadId);
+          const wake = after.runs.find((run) => run.userMessageId === delivery.messageId);
+          assert.equal(wake?.status, "starting");
+          if (scenario === "stays-auto" || scenario === "legacy-auto-owner") {
+            assert.deepEqual(wake?.modelSelection, reroutedSelection);
+            assert.deepEqual(wake?.autoRoute?.selection, reroutedSelection);
+            assert.deepEqual(after.thread.modelSelection, {
+              ...reroutedSelection,
+              quotaAwareAuto: true,
+            });
+          } else {
+            const expectedPin =
+              scenario === "manually-pinned-same-model" ? reroutedSelection : otherPinnedSelection;
+            assert.deepEqual(wake?.modelSelection, expectedPin);
+            assert.isUndefined(wake?.autoRoute);
+            assert.deepEqual(after.thread.modelSelection, expectedPin);
+            assert.isUndefined(after.thread.autoRouteOwnerRunId);
+          }
+        }
+      }),
+  );
 });
 
 const reconcileCommandId = (name: string) => CommandId.make(`command:runtime-reconcile:${name}`);

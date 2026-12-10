@@ -11823,6 +11823,463 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       }),
   );
 
+  it.effect(
+    "starts a queued message that names no model on a started Auto thread without leaking quotaAwareAuto onto the run",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const threadId = ThreadId.make("runtime-layer-queued-auto-follows-thread-selection");
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make(`${threadId}:create`),
+          threadId,
+          projectId: ProjectId.make(`${threadId}:project`),
+          createdBy: "user",
+          creationSource: "web",
+          title: "Queued message on started Auto thread",
+          modelSelection: { ...modelSelection, quotaAwareAuto: true },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: process.cwd(),
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`${threadId}:active`),
+          threadId,
+          messageId: MessageId.make(`${threadId}:active`),
+          text: "active",
+          attachments: [],
+          modelSelection,
+          requestedModelSelection: { ...modelSelection, quotaAwareAuto: true },
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`${threadId}:queued`),
+          threadId,
+          messageId: MessageId.make(`${threadId}:queued`),
+          text: "Message that names no model",
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "agent",
+          creationSource: "mcp",
+        });
+        const [active, queued] = (yield* orchestrator.getThreadProjection(threadId)).runs;
+        assert.isDefined(active);
+        assert.isDefined(queued);
+        assert.deepEqual(queued.modelSelection, modelSelection);
+        assert.isUndefined(queued.modelSelection.quotaAwareAuto);
+
+        const now = yield* DateTime.now;
+        const current = yield* orchestrator.getThreadProjection(threadId);
+        yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make(`${active.id}:completed`),
+              type: "run.updated",
+              threadId,
+              runId: active.id,
+              occurredAt: now,
+              payload: {
+                ...current.runs.find((run) => run.id === active.id)!,
+                status: "completed",
+                completedAt: now,
+              },
+            },
+          ],
+        });
+        yield* orchestrator.resumeQueuedRuns;
+        const after = yield* orchestrator.getThreadProjection(threadId);
+        const delivered = after.runs.find((run) => run.id === queued.id)!;
+        assert.equal(delivered.status, "starting");
+        assert.deepEqual(delivered.modelSelection, modelSelection);
+        assert.isUndefined(delivered.modelSelection.quotaAwareAuto);
+        assert.deepEqual(after.thread.modelSelection, { ...modelSelection, quotaAwareAuto: true });
+      }),
+  );
+
+  it.effect(
+    "starts an idle server wake without modelSelection on a started Auto thread without leaking quotaAwareAuto, while keeping unstarted Auto unresolved",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const startedThreadId = ThreadId.make("runtime-layer-idle-wake-started-auto");
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make(`${startedThreadId}:create`),
+          threadId: startedThreadId,
+          projectId: ProjectId.make(`${startedThreadId}:project`),
+          createdBy: "user",
+          creationSource: "web",
+          title: "Idle wake on started Auto thread",
+          modelSelection: { ...modelSelection, quotaAwareAuto: true },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: process.cwd(),
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`${startedThreadId}:first`),
+          threadId: startedThreadId,
+          messageId: MessageId.make(`${startedThreadId}:first`),
+          text: "first",
+          attachments: [],
+          modelSelection,
+          requestedModelSelection: { ...modelSelection, quotaAwareAuto: true },
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const firstRun = (yield* orchestrator.getThreadProjection(startedThreadId)).runs[0]!;
+        const now = yield* DateTime.now;
+        yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make(`${firstRun.id}:completed`),
+              type: "run.updated",
+              threadId: startedThreadId,
+              runId: firstRun.id,
+              occurredAt: now,
+              payload: { ...firstRun, status: "completed", completedAt: now },
+            },
+          ],
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`${startedThreadId}:wake`),
+          threadId: startedThreadId,
+          messageId: MessageId.make(`${startedThreadId}:wake`),
+          text: "Pull request updated",
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "agent",
+          creationSource: "server",
+          notification: {
+            source: { kind: "monitor" },
+            outcome: "updated",
+            summary: "Pull request updated",
+          },
+        });
+        const startedProjection = yield* orchestrator.getThreadProjection(startedThreadId);
+        const wakeRun = startedProjection.runs.find(
+          (run) => run.userMessageId === MessageId.make(`${startedThreadId}:wake`),
+        )!;
+        assert.equal(wakeRun.status, "starting");
+        assert.deepEqual(wakeRun.modelSelection, modelSelection);
+        assert.isUndefined(wakeRun.modelSelection.quotaAwareAuto);
+        assert.deepEqual(startedProjection.thread.modelSelection, {
+          ...modelSelection,
+          quotaAwareAuto: true,
+        });
+
+        // Negative control: an unstarted Auto thread without a resolved run must keep quotaAwareAuto: true
+        // so ProviderTurnStartService still fails closed with auto_route_unresolved.
+        const unstartedThreadId = ThreadId.make("runtime-layer-unstarted-auto-fails-closed");
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make(`${unstartedThreadId}:create`),
+          threadId: unstartedThreadId,
+          projectId: ProjectId.make(`${unstartedThreadId}:project`),
+          createdBy: "user",
+          creationSource: "web",
+          title: "Unstarted Auto thread",
+          modelSelection: { ...modelSelection, quotaAwareAuto: true },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: process.cwd(),
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`${unstartedThreadId}:first`),
+          threadId: unstartedThreadId,
+          messageId: MessageId.make(`${unstartedThreadId}:first`),
+          text: "unrouted",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const unstartedProjection = yield* orchestrator.getThreadProjection(unstartedThreadId);
+        assert.isTrue(unstartedProjection.runs[0]?.modelSelection.quotaAwareAuto);
+
+        // Started thread whose user switched models and toggled Auto on (no run on the new model yet)
+        // still resolves the selection cleanly instead of failing with auto-route-unresolved.
+        const switchedSelection = { ...modelSelection, model: "gpt-5.5" } satisfies ModelSelection;
+        const switchedThreadId = ThreadId.make("runtime-layer-idle-wake-started-auto-model-switch");
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make(`${switchedThreadId}:create`),
+          threadId: switchedThreadId,
+          projectId: ProjectId.make(`${switchedThreadId}:project`),
+          createdBy: "user",
+          creationSource: "web",
+          title: "Model switched then Auto toggled on",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: process.cwd(),
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`${switchedThreadId}:first`),
+          threadId: switchedThreadId,
+          messageId: MessageId.make(`${switchedThreadId}:first`),
+          text: "first",
+          attachments: [],
+          modelSelection,
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const switchedFirst = (yield* orchestrator.getThreadProjection(switchedThreadId)).runs[0]!;
+        yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make(`${switchedFirst.id}:completed`),
+              type: "run.updated",
+              threadId: switchedThreadId,
+              runId: switchedFirst.id,
+              occurredAt: now,
+              payload: { ...switchedFirst, status: "completed", completedAt: now },
+            },
+          ],
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.model-selection.set",
+          commandId: CommandId.make(`${switchedThreadId}:switch-auto`),
+          threadId: switchedThreadId,
+          modelSelection: { ...switchedSelection, quotaAwareAuto: true },
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`${switchedThreadId}:wake`),
+          threadId: switchedThreadId,
+          messageId: MessageId.make(`${switchedThreadId}:wake`),
+          text: "Pull request updated",
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "agent",
+          creationSource: "server",
+          notification: {
+            source: { kind: "monitor" },
+            outcome: "updated",
+            summary: "Pull request updated",
+          },
+        });
+        const switchedProjection = yield* orchestrator.getThreadProjection(switchedThreadId);
+        const switchedWake = switchedProjection.runs.find(
+          (run) => run.userMessageId === MessageId.make(`${switchedThreadId}:wake`),
+        )!;
+        assert.equal(switchedWake.status, "starting");
+        assert.deepEqual(switchedWake.modelSelection, switchedSelection);
+        assert.isUndefined(switchedWake.modelSelection.quotaAwareAuto);
+        assert.deepEqual(switchedProjection.thread.modelSelection, {
+          ...switchedSelection,
+          quotaAwareAuto: true,
+        });
+
+        // Negative control: an unstarted Auto thread with only a never-started cancelled or
+        // rolled_back concrete run must still keep quotaAwareAuto: true so turn start fails closed.
+        for (const unstartedStatus of ["cancelled", "rolled_back"] as const) {
+          const gatedThreadId = ThreadId.make(
+            `runtime-layer-unstarted-auto-${unstartedStatus}-fails-closed`,
+          );
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make(`${gatedThreadId}:create`),
+            threadId: gatedThreadId,
+            projectId: ProjectId.make(`${gatedThreadId}:project`),
+            createdBy: "user",
+            creationSource: "web",
+            title: `Unstarted Auto with ${unstartedStatus} run`,
+            modelSelection: { ...modelSelection, quotaAwareAuto: true },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: process.cwd(),
+          });
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make(`${gatedThreadId}:seed-${unstartedStatus}`),
+                type: "run.created",
+                threadId: gatedThreadId,
+                runId: RunId.make(`${gatedThreadId}:run-1`),
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id: RunId.make(`${gatedThreadId}:run-1`),
+                  threadId: gatedThreadId,
+                  ordinal: 1,
+                  providerInstanceId: modelSelection.instanceId,
+                  modelSelection,
+                  providerThreadId: null,
+                  userMessageId: MessageId.make(`${gatedThreadId}:seed-msg`),
+                  rootNodeId: null,
+                  activeAttemptId: null,
+                  status: unstartedStatus,
+                  queuePosition: null,
+                  requestedAt: now,
+                  startedAt: null,
+                  completedAt: now,
+                  checkpointId: null,
+                  contextHandoffId: null,
+                },
+              },
+            ],
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`${gatedThreadId}:next`),
+            threadId: gatedThreadId,
+            messageId: MessageId.make(`${gatedThreadId}:next`),
+            text: "unrouted after cancelled run",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          const gatedProjection = yield* orchestrator.getThreadProjection(gatedThreadId);
+          const nextRun = gatedProjection.runs.find(
+            (run) => run.userMessageId === MessageId.make(`${gatedThreadId}:next`),
+          );
+          assert.isTrue(nextRun?.modelSelection.quotaAwareAuto);
+        }
+      }),
+  );
+
+  it.effect(
+    "resolves quotaAwareAuto in queued-run.edit on started Auto threads and clears stale autoRoute on manual pin",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const now = yield* DateTime.now;
+        const reroutedSelection = { ...modelSelection, model: "gpt-5.5" } satisfies ModelSelection;
+        const autoRoute = {
+          version: 1 as const,
+          driver: ProviderDriverKind.make("codex"),
+          selection: reroutedSelection,
+          entitlement: null,
+          decidedAt: "2026-12-10T00:22:18.000Z",
+          workClass: "interactive" as const,
+          reason: "provider_rotation" as const,
+          alternative: null,
+          resetsAt: null,
+          observedAt: null,
+          inventory: "measured" as const,
+        };
+
+        for (const mode of ["edit-with-auto", "edit-manual-pin-same-model"] as const) {
+          const threadId = ThreadId.make(`runtime-layer-queued-edit-${mode}`);
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make(`${threadId}:create`),
+            threadId,
+            projectId: ProjectId.make(`${threadId}:project`),
+            createdBy: "user",
+            creationSource: "web",
+            title: "Queued edit on Auto thread",
+            modelSelection: { ...modelSelection, quotaAwareAuto: true },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: process.cwd(),
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`${threadId}:active`),
+            threadId,
+            messageId: MessageId.make(`${threadId}:active`),
+            text: "active",
+            attachments: [],
+            modelSelection,
+            requestedModelSelection: { ...modelSelection, quotaAwareAuto: true },
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          const active = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`${threadId}:queued`),
+            threadId,
+            messageId: MessageId.make(`${threadId}:queued`),
+            text: "queued follow-up",
+            attachments: [],
+            modelSelection:
+              mode === "edit-manual-pin-same-model" ? reroutedSelection : modelSelection,
+            requestedModelSelection: { ...modelSelection, quotaAwareAuto: true },
+            ...(mode === "edit-manual-pin-same-model"
+              ? { autoRoute, autoRoutePreviousRunId: active.id }
+              : {}),
+            dispatchMode: { type: "queue_after_active" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          const queued = (yield* orchestrator.getThreadProjection(threadId)).runs[1]!;
+          yield* orchestrator.dispatch({
+            type: "queued-run.edit",
+            commandId: CommandId.make(`${threadId}:edit`),
+            threadId,
+            runId: queued.id,
+            text: "edited queued follow-up",
+            modelSelection:
+              mode === "edit-with-auto"
+                ? { ...modelSelection, quotaAwareAuto: true }
+                : reroutedSelection,
+          });
+          const edited = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+            (run) => run.id === queued.id,
+          )!;
+          assert.isUndefined(edited.modelSelection.quotaAwareAuto);
+          if (mode === "edit-with-auto") {
+            assert.deepEqual(edited.modelSelection, modelSelection);
+          } else {
+            assert.deepEqual(edited.modelSelection, reroutedSelection);
+            assert.isUndefined(edited.autoRoute);
+          }
+
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make(`${active.id}:completed`),
+                type: "run.updated",
+                threadId,
+                runId: active.id,
+                occurredAt: now,
+                payload: { ...active, status: "completed", completedAt: now },
+              },
+            ],
+          });
+          yield* orchestrator.resumeQueuedRuns;
+          const after = yield* orchestrator.getThreadProjection(threadId);
+          const started = after.runs.find((run) => run.id === queued.id)!;
+          assert.equal(started.status, "starting");
+          assert.isUndefined(started.modelSelection.quotaAwareAuto);
+          if (mode === "edit-with-auto") {
+            assert.deepEqual(started.modelSelection, modelSelection);
+            assert.deepEqual(after.thread.modelSelection, {
+              ...modelSelection,
+              quotaAwareAuto: true,
+            });
+          } else {
+            assert.deepEqual(started.modelSelection, reroutedSelection);
+            assert.isUndefined(started.autoRoute);
+            assert.deepEqual(after.thread.modelSelection, reroutedSelection);
+          }
+        }
+      }),
+  );
+
   it.effect("keeps a buffered provider wake on its own provider behind a queued pick", () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;

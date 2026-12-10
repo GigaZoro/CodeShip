@@ -1,0 +1,3 @@
+## 2026-12-10 — Queued wakes in Auto threads no longer fail with unresolved Auto selection
+
+- Fixed a race in Auto threads where queued delegated-task or background-command wakeups, queued unpinned or edited messages, and internal server wakes inherited `quotaAwareAuto: true` onto the starting run and failed with "Auto could not select a provider: This server could not resolve the Auto selection." Started Auto threads now resolve their run selection cleanly while keeping Auto enabled on the thread, preserve queued Auto reroutes while Auto remains on, and strip stale Auto routing when the user manually pins a model.

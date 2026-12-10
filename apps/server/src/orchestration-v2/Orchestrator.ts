@@ -878,6 +878,12 @@ function withThreadModelSelection(
   };
 }
 
+function threadIsAuto(
+  thread: Pick<OrchestrationV2AppThread, "modelSelection" | "autoRouteOwnerRunId">,
+): boolean {
+  return thread.modelSelection.quotaAwareAuto === true || thread.autoRouteOwnerRunId !== undefined;
+}
+
 function threadSelectionWithAuto(
   modelSelection: ModelSelection,
   keepAuto: boolean,
@@ -897,9 +903,8 @@ function dispatchKeepsAuto(
   autoRoute: OrchestrationV2Run["autoRoute"],
 ): boolean {
   if (autoRoute !== undefined) return true;
-  const threadIsAuto =
-    thread.modelSelection.quotaAwareAuto === true || thread.autoRouteOwnerRunId !== undefined;
-  if (command.type !== "message.dispatch") return threadIsAuto;
+  const auto = threadIsAuto(thread);
+  if (command.type !== "message.dispatch") return auto;
   if (
     command.modelSelection?.quotaAwareAuto === true ||
     command.requestedModelSelection?.quotaAwareAuto === true
@@ -907,7 +912,7 @@ function dispatchKeepsAuto(
     return true;
   }
   return (
-    threadIsAuto &&
+    auto &&
     (command.modelSelection === undefined || command.automaticContinuationOfRunId !== undefined)
   );
 }
@@ -1707,14 +1712,47 @@ function followsCurrentConversation(
   );
 }
 
+// Auto threads store `quotaAwareAuto: true` on `thread.modelSelection`, while executable runs must
+// carry a resolved selection so ProviderTurnStartService only rejects genuinely unrouted Auto runs.
+function hasStartedResolvedRun(
+  projection: Pick<OrchestrationV2ThreadProjection, "thread" | "runs">,
+): boolean {
+  return (
+    projection.thread.autoRouteOwnerRunId !== undefined ||
+    projection.runs.some(
+      (candidate) =>
+        candidate.modelSelection.quotaAwareAuto !== true &&
+        candidate.status !== "queued" &&
+        candidate.status !== "rolled_back" &&
+        (candidate.status !== "cancelled" || candidate.startedAt !== null),
+    )
+  );
+}
+
+function resolveStartedAutoSelection(
+  projection: Pick<OrchestrationV2ThreadProjection, "thread" | "runs">,
+  selection: ModelSelection,
+): ModelSelection {
+  if (selection.quotaAwareAuto !== true) return selection;
+  return hasStartedResolvedRun(projection) ? pinnedModelSelection(selection) : selection;
+}
+
+function resolvedThreadModelSelection(
+  projection: Pick<OrchestrationV2ThreadProjection, "thread" | "runs">,
+): ModelSelection {
+  return resolveStartedAutoSelection(projection, projection.thread.modelSelection);
+}
+
 function queuedRunModelSelection(
-  projection: Pick<OrchestrationV2ThreadProjection, "thread" | "messages">,
+  projection: Pick<OrchestrationV2ThreadProjection, "thread" | "messages" | "runs">,
   run: OrchestrationV2Run,
 ): ModelSelection {
   const message = projection.messages.find((candidate) => candidate.id === run.userMessageId);
-  return followsCurrentConversation(message)
-    ? projection.thread.modelSelection
-    : run.modelSelection;
+  if (!followsCurrentConversation(message)) return run.modelSelection;
+  if (run.autoRoute !== undefined && threadIsAuto(projection.thread)) {
+    return pinnedModelSelection(run.modelSelection);
+  }
+  return resolvedThreadModelSelection(projection);
 }
 
 /** When a run stopped working: its end or when its background work was first stopped, or the start of the usage-limit hold that keeps it. */
@@ -1744,14 +1782,16 @@ function runStoppedAt(
 function queueTailModelSelection(
   projection: Pick<OrchestrationV2ThreadProjection, "thread" | "runs" | "messages">,
 ): ModelSelection {
-  return (
-    queuedRunsInDeliveryOrder(projection).findLast(
-      (run) =>
-        !followsCurrentConversation(
-          projection.messages.find((message) => message.id === run.userMessageId),
-        ),
-    )?.modelSelection ?? projection.thread.modelSelection
-  );
+  const lastTailRun = queuedRunsInDeliveryOrder(projection).findLast((run) => {
+    const message = projection.messages.find((candidate) => candidate.id === run.userMessageId);
+    return (
+      !followsCurrentConversation(message) ||
+      (run.autoRoute !== undefined && threadIsAuto(projection.thread))
+    );
+  });
+  return lastTailRun === undefined
+    ? resolvedThreadModelSelection(projection)
+    : resolveStartedAutoSelection(projection, lastTailRun.modelSelection);
 }
 
 function attemptStillHeldForUsage(
@@ -3636,7 +3676,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           }
         }
         const withQueuedModel = (run: OrchestrationV2Run) => {
+          const message = projection.messages.find(
+            (candidate) => candidate.id === run.userMessageId,
+          );
           const modelSelection = queuedRunModelSelection(projection, run);
+          if (
+            run.autoRoute !== undefined &&
+            ((followsCurrentConversation(message) && !threadIsAuto(projection.thread)) ||
+              !modelSelectionsEqual(run.autoRoute.selection, modelSelection))
+          ) {
+            const { autoRoute: _superseded, ...withoutAutoRoute } = run;
+            return {
+              ...withoutAutoRoute,
+              modelSelection,
+              providerInstanceId: modelSelection.instanceId,
+            };
+          }
           return { ...run, modelSelection, providerInstanceId: modelSelection.instanceId };
         };
         const nextRun = withQueuedModel(storedQueuedRun);
@@ -4454,7 +4509,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           : "Provider or model selection changed.";
         const queuedKeepAuto =
           queuedRun.autoRoute !== undefined ||
-          (projection.thread.modelSelection.quotaAwareAuto === true &&
+          (threadIsAuto(projection.thread) &&
             modelSelectionsEqual(projection.thread.modelSelection, queuedRun.modelSelection));
         const nextQueuedThreadSelection = threadSelectionWithAuto(
           queuedRun.modelSelection,
@@ -9942,7 +9997,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     let modelSelection =
       boundRun?.modelSelection ??
       (staleLaunchRoute ? explicitRequest : command.modelSelection) ??
-      projection.thread.modelSelection;
+      resolvedThreadModelSelection(projection);
     if (staleLaunchRoute || boundRun !== undefined) {
       const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
       if (
@@ -15992,7 +16047,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: "A guest's message cannot be edited. Cancel it instead.",
       });
     }
-    const modelSelection = command.modelSelection ?? queuedRunModelSelection(projection, queuedRun);
+    const editedSelection =
+      command.modelSelection === undefined
+        ? undefined
+        : resolveStartedAutoSelection(projection, command.modelSelection);
+    const modelSelection = editedSelection ?? queuedRunModelSelection(projection, queuedRun);
     yield* ensureGoalCommandSupported(
       command,
       { text: command.text, attachments: command.attachments ?? queuedMessage.attachments },
@@ -16019,9 +16078,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const now = yield* DateTime.now;
     const emitEvent = emit(events, command);
     let updatedRun =
-      command.modelSelection === undefined
+      editedSelection === undefined
         ? queuedRun
-        : { ...queuedRun, modelSelection, providerInstanceId: modelSelection.instanceId };
+        : (() => {
+            const clearsAutoRoute =
+              queuedRun.autoRoute !== undefined &&
+              (command.modelSelection?.quotaAwareAuto !== true ||
+                !modelSelectionsEqual(queuedRun.autoRoute.selection, editedSelection));
+            const { autoRoute: _superseded, ...baseRun } = queuedRun;
+            return {
+              ...(clearsAutoRoute ? baseRun : queuedRun),
+              modelSelection: editedSelection,
+              providerInstanceId: editedSelection.instanceId,
+            };
+          })();
     if (
       updatedRun.steerWhenReadyRunId !== undefined &&
       (isSlashCommand({
