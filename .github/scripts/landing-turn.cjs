@@ -2370,15 +2370,9 @@ async function stopDirtyGroup(
   return true;
 }
 
-/**
- * Unlocks the Git registration of the overflow checkout `directory` once its folder is gone, so the prune after it can
- * delete it. Cancelled mid-`git worktree add`, a landing leaves that registration locked, which prune skips. The slot's
- * unique name is its admin entry's; one whose gitdir names another folder was moved there and keeps its lock. Prune
- * finishes whatever an earlier attempt or Git left half deleted. Throws when it cannot tell, so the slot is retried.
- */
-async function unlockOverflowRegistration(cwd, directory, { timeoutMs, trackChild, signal }) {
+// Interrupted overflow adds can leave an incomplete entry that Git cannot list or remove by checkout path.
+async function removeOverflowRegistration(cwd, directory, { timeoutMs, trackChild, signal }) {
   const name = path.basename(directory);
-  if (!EXTRA_SLOT_NAME.test(name)) return;
   const shown = await gitAsync(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"], {
     timeoutMs,
     trackChild,
@@ -2409,21 +2403,59 @@ async function unlockOverflowRegistration(cwd, directory, { timeoutMs, trackChil
     if (path.basename(named) !== ".git" || path.basename(path.dirname(named)) !== name) return;
     if (real(path.dirname(path.dirname(named))) !== slots) return;
   }
-  await fs.promises.rm(path.join(entry, "locked"), { force: true });
+  // Keep the ownership record until last so a later retry can still identify a partial deletion.
+  let files;
+  try {
+    files = await fs.promises.readdir(entry);
+  } catch (error) {
+    if (error?.code === "ENOENT") return;
+    throw error;
+  }
+  for (const file of files) {
+    if (file !== "gitdir") await fs.promises.rm(path.join(entry, file), RM_OPTIONS);
+  }
+  await fs.promises.rm(path.join(entry, "gitdir"), { force: true });
+  await fs.promises.rmdir(entry);
+}
+
+async function checkoutRegistrations(cwd, options) {
+  const listed = await gitAsync(cwd, ["worktree", "list", "--porcelain", "-z"], {
+    ...options,
+    trimOutput: false,
+  });
+  return listed.stdout
+    .split("\0\0")
+    .filter(Boolean)
+    .map((block) => {
+      const [location, ...attributes] = block.split("\0");
+      return {
+        directory: path.resolve(location.slice("worktree ".length)),
+        locked: attributes.some((field) => field === "locked" || field.startsWith("locked ")),
+      };
+    });
 }
 
 async function removeCheckout(cwd, directory, { timeoutMs, trackChild, signal, isStopping } = {}) {
-  if (isStopping?.() || signal?.aborted) return;
-  await fs.promises.rm(directory, RM_OPTIONS);
-  if (isStopping?.() || signal?.aborted) return;
-  await unlockOverflowRegistration(cwd, directory, { timeoutMs, trackChild, signal });
-  if (isStopping?.() || signal?.aborted) return;
-  await gitAsync(cwd, ["worktree", "prune"], {
-    allowFailure: true,
-    timeoutMs,
-    trackChild,
-    signal,
-  });
+  const stopped = () => isStopping?.() || signal?.aborted;
+  if (stopped()) return;
+  const options = { timeoutMs, trackChild, signal };
+  if (EXTRA_SLOT_NAME.test(path.basename(directory))) {
+    await fs.promises.rm(directory, RM_OPTIONS);
+    if (stopped()) return;
+    await removeOverflowRegistration(cwd, directory, options);
+  }
+  if (stopped()) return;
+  const parent = path.dirname(directory);
+  const target = fs.existsSync(parent)
+    ? path.join(fs.realpathSync.native(parent), path.basename(directory))
+    : path.resolve(directory);
+  const registrations = await checkoutRegistrations(cwd, options);
+  if (stopped()) return;
+  if (registrations.some((registration) => path.relative(target, registration.directory) === "")) {
+    await gitAsync(cwd, ["worktree", "remove", "--force", target], options);
+  } else {
+    await fs.promises.rm(directory, RM_OPTIONS);
+  }
 }
 
 /** Whether `directory` is a working checkout of the clone whose Git folder is `common`. */
@@ -2508,16 +2540,11 @@ async function rebuildCheckout(cwd, directory, commit, { trackChild, signal, isS
   if (isStopping?.() || signal?.aborted) return;
   await removeCheckout(cwd, directory, { trackChild, signal, isStopping });
   if (isStopping?.() || signal?.aborted) return;
-  // The slot lock is held and the directory is gone. An interrupted add can leave Git's initialization lock behind.
-  const added = await gitAsync(
-    cwd,
-    ["worktree", "add", "--quiet", "--detach", "--force", "--force", directory, commit],
-    {
-      trackChild,
-      signal,
-      allowFailure: true,
-    },
-  );
+  const added = await gitAsync(cwd, ["worktree", "add", "--quiet", "--detach", directory, commit], {
+    trackChild,
+    signal,
+    allowFailure: true,
+  });
   if (isStopping?.() || signal?.aborted) return;
   if (!added.ok) throw new Error(`git worktree failed: ${added.stderr}`);
 }
@@ -2605,15 +2632,13 @@ async function sweepCheckouts(cwd, folder, now, warmLimit = resolveWarmLimit()) 
   }
   let listed;
   try {
-    listed = await gitAsync(cwd, ["worktree", "list", "--porcelain"], { allowFailure: true });
+    listed = await checkoutRegistrations(cwd);
   } catch (error) {
     warnLanding("list git worktrees for sweep", error);
     return;
   }
-  if (!listed.ok) return;
-  for (const block of listed.stdout.split("\n\n")) {
-    const worktree = block.match(/^worktree (.+)$/m)?.[1];
-    if (!worktree || !OLD_CHECKOUT.test(path.basename(worktree))) continue;
+  for (const { directory: worktree, locked } of listed) {
+    if (locked || !OLD_CHECKOUT.test(path.basename(worktree))) continue;
     try {
       const added = fs.statSync(path.join(worktree, ".git"), { throwIfNoEntry: false });
       if (!added || added.mtimeMs < now() - TURN_MAX_MS) {
@@ -2654,14 +2679,26 @@ async function acquireCheckoutSlot({
   const folder = checkoutsFolder(common);
   fs.mkdirSync(folder, { recursive: true });
 
-  const tryLockWarm = () => {
+  const tryLockWarm = async () => {
+    const registrations = await checkoutRegistrations(cwd, { signal });
+    const realFolder = fs.realpathSync.native(folder);
+    const lockWarm = (index) => {
+      const target = path.join(realFolder, String(index));
+      if (
+        registrations.some(
+          ({ locked, directory }) => locked && path.relative(target, directory) === "",
+        )
+      )
+        return null;
+      return lockCheckout(folder, index);
+    };
     if (Number.isInteger(preferredIndex) && preferredIndex >= 0 && preferredIndex < limit) {
-      const db = lockCheckout(folder, preferredIndex);
+      const db = lockWarm(preferredIndex);
       if (db) return { index: preferredIndex, db };
     }
     for (let index = 0; index < limit; index += 1) {
       if (index === preferredIndex) continue;
-      const db = lockCheckout(folder, index);
+      const db = lockWarm(index);
       if (db) return { index, db };
     }
     return null;
@@ -2711,7 +2748,7 @@ async function acquireCheckoutSlot({
   };
 
   if (role === "underTurn") {
-    const warm = tryLockWarm();
+    const warm = await tryLockWarm();
     if (warm) return makeSlot(warm.index, warm.db, false, { extra: false });
     for (let attempt = 0; attempt < MAX_UNIQUE_LOCK_ATTEMPTS; attempt += 1) {
       const slotName = `extra-${randomUUID()}`;
@@ -2725,7 +2762,7 @@ async function acquireCheckoutSlot({
   throwIfAborted(signal);
   const queueDir = path.join(folder, QUEUE_FOLDER);
   if (!hasLiveWaiter(queueDir)) {
-    const warm = tryLockWarm();
+    const warm = await tryLockWarm();
     if (warm) {
       if (signal?.aborted) {
         warm.db.close();
@@ -2741,7 +2778,7 @@ async function acquireCheckoutSlot({
     for (;;) {
       throwIfAborted(signal);
       if (isFirstWaiter(queueDir, ticket.name)) {
-        const warm = tryLockWarm();
+        const warm = await tryLockWarm();
         if (warm) {
           if (signal?.aborted) {
             warm.db.close();
@@ -6506,6 +6543,7 @@ module.exports = {
     acquireWorktreeLock,
     gitCommand,
     withoutManagedCheckEnv,
+    runInCheckoutSlot,
     withPrivateCheckout,
     acquireCheckoutSlot,
     removeCheckout,

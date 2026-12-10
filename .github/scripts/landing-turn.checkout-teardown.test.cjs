@@ -12,6 +12,7 @@ const {
     acquireCheckoutSlot,
     release,
     removeCheckout,
+    runInCheckoutSlot,
     stopDirtyGroup,
     tryAcquire,
     withPrivateCheckout,
@@ -774,5 +775,65 @@ test("removing an overflow checkout moved next to the clone, recorded relatively
     assert.equal(lockOf(git, dir, moved), "initializing");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("checkout removal preserves unrelated stale registrations", async (t) => {
+  const { root, dir, git, first, listed } = checkoutFixture();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const target = path.join(root, "0");
+  const stale = path.join(root, "unrelated");
+  for (const checkout of [target, stale]) {
+    git(dir, "worktree", "add", "-q", "--detach", checkout, first);
+    fs.rmSync(checkout, { recursive: true });
+  }
+  await removeCheckout(dir, target);
+  assert.ok(listed().includes(stale));
+  assert.ok(!listed().includes(target));
+});
+
+test("warm rebuild preserves a registration locked after slot acquisition", async (t) => {
+  const { root, dir, git, first, poolFolder, listed } = checkoutFixture();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const slot = await acquireCheckoutSlot({ cwd: dir, warmLimit: 1 });
+  try {
+    git(dir, "worktree", "add", "-q", "--detach", slot.directory, first);
+    git(dir, "worktree", "lock", "--reason", "offline", slot.directory);
+    fs.rmSync(slot.directory, { recursive: true });
+    await assert.rejects(
+      runInCheckoutSlot(slot, first, () => {}),
+      /locked/i,
+    );
+    assert.ok(listed().includes(path.join(poolFolder(), "0")));
+    assert.equal(lockOf(git, dir, slot.directory), "offline");
+    assert.equal(fs.existsSync(slot.directory), false);
+  } finally {
+    slot.release();
+  }
+});
+
+test("both slot roles skip a locked warm checkout and the sweep preserves locked legacy files", async (t) => {
+  const { root, dir, git, first, poolFolder } = checkoutFixture();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const zero = path.join(poolFolder(), "0");
+  const legacy = path.join(root, `t3-landing-${randomUUID()}`);
+  for (const target of [zero, legacy]) {
+    git(dir, "worktree", "add", "-q", "--detach", target, first);
+    git(dir, "worktree", "lock", target);
+  }
+  for (const role of ["preWait", "underTurn"]) {
+    const slot = await acquireCheckoutSlot({
+      cwd: dir,
+      role,
+      warmLimit: 2,
+      preferredIndex: 0,
+      now: () => fs.statSync(path.join(legacy, ".git")).mtimeMs + TURN_MAX_MS * 2,
+    });
+    try {
+      assert.ok(fs.existsSync(path.join(legacy, "base.txt")));
+      assert.equal(slot.index, 1);
+    } finally {
+      slot.release();
+    }
   }
 });
