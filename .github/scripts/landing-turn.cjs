@@ -2371,11 +2371,12 @@ async function stopDirtyGroup(
 }
 
 /**
- * Deletes the Git registration of the overflow checkout `directory` once its folder is gone. Cancelled mid-`git worktree
- * add`, a landing leaves that registration locked, which prune skips. The slot's unique name is its admin entry's; one
- * whose gitdir names another folder was moved there and stays. Throws when it cannot tell, so the slot is retried.
+ * Unlocks the Git registration of the overflow checkout `directory` once its folder is gone, so the prune after it can
+ * delete it. Cancelled mid-`git worktree add`, a landing leaves that registration locked, which prune skips. The slot's
+ * unique name is its admin entry's; one whose gitdir names another folder was moved there and keeps its lock. Prune
+ * finishes whatever an earlier attempt or Git left half deleted. Throws when it cannot tell, so the slot is retried.
  */
-async function removeOverflowRegistration(cwd, directory, { timeoutMs, trackChild, signal }) {
+async function unlockOverflowRegistration(cwd, directory, { timeoutMs, trackChild, signal }) {
   const name = path.basename(directory);
   if (!EXTRA_SLOT_NAME.test(name)) return;
   const shown = await gitAsync(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"], {
@@ -2384,22 +2385,13 @@ async function removeOverflowRegistration(cwd, directory, { timeoutMs, trackChil
     signal,
   });
   const entry = path.join(shown.stdout, "worktrees", name);
-  let gitdir;
+  let gitdir = "";
   try {
     gitdir = await fs.promises.readFile(path.join(entry, "gitdir"), "utf8");
   } catch (error) {
     if (error?.code !== "ENOENT") throw error;
-    // Git writes `locked` before `gitdir`. Removing only that and the then empty folder never deletes an entry another
-    // `git worktree add` reusing the name has filled meanwhile: rmdir refuses it, and the slot is retried.
-    await fs.promises.rm(path.join(entry, "locked"), { force: true });
-    try {
-      await fs.promises.rmdir(entry);
-    } catch (rmdirError) {
-      if (rmdirError?.code !== "ENOENT") throw rmdirError;
-    }
-    return;
   }
-  // Git writes the gitdir with a final newline; one without it was cut off and names nothing yet.
+  // Git writes `locked` before the gitdir, and the gitdir with a final newline; without one, the add was cut off.
   if (gitdir.endsWith("\n")) {
     const real = (target) => {
       try {
@@ -2417,19 +2409,14 @@ async function removeOverflowRegistration(cwd, directory, { timeoutMs, trackChil
     if (path.basename(named) !== ".git" || path.basename(path.dirname(named)) !== name) return;
     if (real(path.dirname(path.dirname(named))) !== slots) return;
   }
-  // The gitdir goes last, so a deletion cut off midway still finds the entry this slot's, or one left empty.
-  for (const file of await fs.promises.readdir(entry)) {
-    if (file !== "gitdir") await fs.promises.rm(path.join(entry, file), RM_OPTIONS);
-  }
-  await fs.promises.rm(path.join(entry, "gitdir"), { force: true });
-  await fs.promises.rmdir(entry);
+  await fs.promises.rm(path.join(entry, "locked"), { force: true });
 }
 
 async function removeCheckout(cwd, directory, { timeoutMs, trackChild, signal, isStopping } = {}) {
   if (isStopping?.() || signal?.aborted) return;
   await fs.promises.rm(directory, RM_OPTIONS);
   if (isStopping?.() || signal?.aborted) return;
-  await removeOverflowRegistration(cwd, directory, { timeoutMs, trackChild, signal });
+  await unlockOverflowRegistration(cwd, directory, { timeoutMs, trackChild, signal });
   if (isStopping?.() || signal?.aborted) return;
   await gitAsync(cwd, ["worktree", "prune"], {
     allowFailure: true,
