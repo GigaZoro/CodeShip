@@ -2469,6 +2469,22 @@ it.effect(
         undefined,
         902,
       );
+      // A copy that missed a block another live copy saw is ready only since it was found up for
+      // merge again, not since its stale readySince.
+      yield* linkPullRequest(
+        yield* create("ready:pr-recovered-stale-copy"),
+        9 * 24 * 60,
+        { state: "open", syncedAt: iso(3) },
+        9 * 24 * 60,
+        905,
+      );
+      yield* linkPullRequest(
+        yield* create("not-ready:pr-stale-copy-blocker"),
+        6 * 60,
+        { state: "open", checksState: "failing", syncedAt: iso(4) },
+        undefined,
+        905,
+      );
       // Its own landing counts only from its own checkout, without moving elsewhere first.
       yield* landWithCommand(
         yield* reviewed("ready:own-landing-moved", 30),
@@ -2512,10 +2528,31 @@ it.effect(
       const unreadableParent = yield* create("not-ready:unreadable-parent");
       yield* reviewed("ready:unreadable-parent-child", 30, undefined, unreadableParent.id);
       yield* landWithCommand(unreadableParent, 10, 0);
+      const textLinks = yield* reviewed("unreadable:links-text", 30);
+      // An unreadable veto must not leave the approval beside it standing.
+      const unreadableVeto = yield* create("not-ready:unreadable-veto");
+      yield* addReview(unreadableVeto, 31, "completed");
+      yield* addReview(unreadableVeto, 30, "completed", 30, "changes_required");
+      // An unreadable landing record proves no landing.
+      const unreadableLanding = yield* reviewed("ready:unreadable-landing-item", 30);
+      yield* landFromShell(unreadableLanding, 10);
       yield* sql`
       UPDATE orchestration_v2_projection_threads
       SET payload_json = json_set(payload_json, '$.pullRequests', json('["broken", 7]'))
       WHERE thread_id = ${brokenLinksReviewed.id}
+    `;
+      yield* sql`
+      UPDATE orchestration_v2_projection_threads
+      SET payload_json = json_set(payload_json, '$.pullRequests', 'broken')
+      WHERE thread_id = ${textLinks.id}
+    `;
+      yield* sql`
+      UPDATE orchestration_v2_projection_subagents SET payload_json = '{not json'
+      WHERE thread_id = ${unreadableVeto.id} AND subagent_id LIKE '%:review:30'
+    `;
+      yield* sql`
+      UPDATE orchestration_v2_projection_turn_items SET payload_json = '{not json'
+      WHERE thread_id = ${unreadableLanding.id}
     `;
       yield* sql`
       UPDATE orchestration_v2_projection_threads SET payload_json = '{not json'
@@ -2561,10 +2598,12 @@ it.effect(
         ThreadId.make("ready:retry-chain-through-cancelled"),
         ThreadId.make("ready:review-30m"),
         ThreadId.make("ready:sibling-repo-child"),
+        ThreadId.make("ready:unreadable-landing-item"),
         ThreadId.make("ready:unreadable-parent-child"),
         ThreadId.make("ready:mention-only"),
         ThreadId.make("ready:land-failed"),
         ThreadId.make("ready:rejection-then-approval"),
+        ThreadId.make("ready:pr-recovered-stale-copy"),
         ThreadId.make("ready:pr-new-beside-old-failing"),
         ThreadId.make("ready:pr-ready-1m"),
       ]);

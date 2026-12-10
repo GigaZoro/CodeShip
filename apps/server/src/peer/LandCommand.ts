@@ -85,14 +85,18 @@ const landingSubcommands = (command: string): ReadonlyArray<string> => {
   // the blank lines between start no new list.
   const lists = words.replace(/(&&|\|\|?)\s+/g, "$1 ").split(/[;\n]/);
   const last = lists.pop() ?? "";
-  // An earlier list that exits ends the command before the landing runs.
-  if (lists.some((list) => /(?:^|\s)exit(?:\s|$)/.test(list))) return [];
   const steps = last.split("&&");
   if (steps.some((step) => /[|&()]/.test(step))) return [];
-  return steps.flatMap((step) => {
-    const landing = LAND_STEP.exec(step.trim());
-    return landing === null ? [] : [landing[1]!.toLowerCase()];
-  });
+  const landings = steps.map((step) => LAND_STEP.exec(step.trim()));
+  // A step that ends or replaces the shell, `exec true` or `exit 0`, succeeds before the landing runs.
+  const endsShell = (text: string) => /(?:^|\s)(?:exit|exec|logout)(?:\s|$)/.test(text);
+  if (
+    lists.some(endsShell) ||
+    steps.some((step, index) => landings[index] === null && endsShell(step))
+  ) {
+    return [];
+  }
+  return landings.flatMap((landing) => (landing === null ? [] : [landing[1]!.toLowerCase()]));
 };
 
 const CHANGES_DIRECTORY = /(?:^|[\s;&|(])(?:cd|pushd|chdir|set-location|sl)(?:\s|$)/i;
