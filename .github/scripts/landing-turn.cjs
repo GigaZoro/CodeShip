@@ -2415,7 +2415,12 @@ async function removeOverflowRegistration(cwd, directory, { timeoutMs, trackChil
     if (path.basename(named) !== ".git" || path.basename(path.dirname(named)) !== name) return;
     if (real(path.dirname(path.dirname(named))) !== slots) return;
   }
-  await fs.promises.rm(entry, RM_OPTIONS);
+  // The gitdir goes last, so a deletion cut off midway still finds the entry this slot's, or one left empty.
+  for (const file of await fs.promises.readdir(entry)) {
+    if (file !== "gitdir") await fs.promises.rm(path.join(entry, file), RM_OPTIONS);
+  }
+  await fs.promises.rm(path.join(entry, "gitdir"), { force: true });
+  await fs.promises.rmdir(entry);
 }
 
 async function removeCheckout(cwd, directory, { timeoutMs, trackChild, signal, isStopping } = {}) {
