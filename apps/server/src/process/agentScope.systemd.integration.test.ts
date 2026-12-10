@@ -9,6 +9,7 @@ import { afterAll, afterEach, describe, expect, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { isLinuxHost } from "@t3tools/shared/testing/hostPlatform";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import { ChildProcessSpawner } from "effect/process";
 
@@ -47,6 +48,11 @@ const toTestSlice = (arg: string) =>
     (_, flag?: string) => `${flag ?? ""}${SLICE}`,
   );
 
+// What a scope's counter files read after the kernel killed one of its processes at the cap.
+const KILLED_AT_CAP_EVENTS = "low 0\nhigh 0\nmax 20\noom 1\noom_kill 1\noom_group_kill 0\n";
+
+/** Counter files the code under test reads as recorded instead of live, by full path. */
+const replayed = new Map<string, string>();
 const ownUnits = new Set<string>();
 const ownPids = new Set<number>();
 const blocked: Array<string> = [];
@@ -92,7 +98,17 @@ const guarded = (real: ProcessRunner.ProcessRunner["Service"]) =>
 const withRealScope = <A, E>(body: (scope: Effect.Success<typeof make>) => Effect.Effect<A, E>) =>
   Effect.gen(function* () {
     const real = yield* ProcessRunner.make();
+    const fileSystem = yield* FileSystem.FileSystem;
     const scope = yield* make.pipe(
+      Effect.provideService(FileSystem.FileSystem, {
+        ...fileSystem,
+        readFileString: (path, encoding) => {
+          const text = replayed.get(path);
+          return text === undefined
+            ? fileSystem.readFileString(path, encoding)
+            : Effect.succeed(text);
+        },
+      }),
       // Never stop a slice, even the test's own, from the code under test.
       Effect.provideService(ProviderProcesses.ProviderProcesses, { hasOtherLiveOwner: true }),
       Effect.provideService(ProcessRunner.ProcessRunner, guarded(real)),
@@ -186,6 +202,7 @@ describe.skipIf(!hasRealSystemd)("AgentScope on a real systemd user manager", ()
       NodeChildProcess.spawnSync("systemctl", ["--user", "reset-failed", unit], { timeout: 5_000 });
     }
     ownUnits.clear();
+    replayed.clear();
     expect(blocked.splice(0)).toEqual([]);
   });
 
@@ -242,7 +259,7 @@ describe.skipIf(!hasRealSystemd)("AgentScope on a real systemd user manager", ()
     ),
   );
 
-  it.live("keeps a shared scope's process running and claims no kill at its turn ends", () =>
+  it.live("keeps a shared scope's process running and claims its cap kill once", () =>
     withRealScope((scope) =>
       Effect.gen(function* () {
         const wrapped = yield* scope.wrap({
@@ -268,6 +285,19 @@ describe.skipIf(!hasRealSystemd)("AgentScope on a real systemd user manager", ()
         expect(yield* scope.memoryKill("shared")).toBeUndefined();
         expect(yield* scope.memoryKill("shared")).toBeUndefined();
         expect(NodeFS.existsSync(`/proc/${running.pid}`)).toBe(true);
+
+        // A process of the live scope dies at its cap; no workload here leaks, so its counters are replayed.
+        for (const file of ["memory.events", "memory.events.local"]) {
+          replayed.set(`/sys/fs/cgroup${controlGroup}/${file}`, KILLED_AT_CAP_EVENTS);
+        }
+        expect(yield* scope.memoryKill("shared")).toMatchObject({
+          scope: "codex",
+          capBytes: scopeMemoryMax("agent", NodeOS.totalmem()),
+        });
+        // A later turn that fails with the counters unchanged is not relabelled.
+        expect(yield* scope.memoryKill("shared")).toBeUndefined();
+        expect(NodeFS.existsSync(`/proc/${running.pid}`)).toBe(true);
+        replayed.clear();
 
         yield* stopProcess(running);
         expect(yield* scope.memoryKill("shared")).toBeUndefined();

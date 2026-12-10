@@ -1017,6 +1017,36 @@ describe("AgentScope service", () => {
       ),
   );
 
+  it.effect.each(["memory.events", "memory.events.local"])(
+    "claims no later cap kill from a shared scope's kill counted while its %s was read",
+    (landsAfter) =>
+      withFakeSystemd(({ scope, units, cgroupRoot, afterCgroupRead }) =>
+        Effect.gen(function* () {
+          const unit = unitOf(yield* launchCodex(scope, "b"));
+          exitedAgent(units, cgroupRoot, unit, { populated: true, oomKills: 0, capOoms: 0 });
+          expect(yield* scope.memoryKill("b")).toBeUndefined();
+          // A process dies at the cap between the next turn end's reads of the scope's two files.
+          afterCgroupRead((file) => {
+            if (
+              NodePath.basename(file) !== landsAfter ||
+              NodePath.basename(NodePath.dirname(file)) !== unit
+            ) {
+              return;
+            }
+            afterCgroupRead(undefined);
+            exitedAgent(units, cgroupRoot, unit, { populated: true, oomKills: 1, capOoms: 1 });
+          });
+          expect(yield* scope.memoryKill("b")).toBeUndefined();
+          // The next turn hits the cap without a kill, then fails for its own reason.
+          exitedAgent(units, cgroupRoot, unit, { populated: true, oomKills: 1, capOoms: 2 });
+
+          const killed = yield* scope.memoryKill("b");
+
+          expect(killed).toBeUndefined();
+        }),
+      ),
+  );
+
   it.effect("reads the peak from a live agent cgroup where systemd does not report it", () =>
     withFakeSystemd(({ scope, units, cgroupRoot }) =>
       Effect.gen(function* () {

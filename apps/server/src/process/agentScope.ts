@@ -67,7 +67,8 @@ export interface ScopeState {
   /**
    * OOMs at this scope's own memory.max, from memory.events.local so a nested
    * cgroup's limit does not count. Not `max`, which also counts page cache
-   * reclaimed at the cap, as when a large file is read.
+   * reclaimed at the cap, as when a large file is read. Unknown when it changed
+   * while memory.events was read, so it never pairs with an older kill count.
    */
   readonly capOoms?: number | undefined;
   /** systemd's MemoryPeak, which outlives the cgroup on systemd 256 and later. Reported, never proof. */
@@ -173,6 +174,16 @@ export const make = Effect.gen(function* () {
     fileSystem
       .readFileString(path.join("/sys/fs/cgroup", controlGroup, file))
       .pipe(Effect.orElseSucceed(() => ""));
+
+  /** A cgroup's own OOMs count in both files, so one between their reads leaves that count unknown. */
+  const readOomEvents = Effect.fn("agentScope.readOomEvents")(function* (controlGroup: string) {
+    const readLocalOoms = Effect.map(readCgroupFile(controlGroup, "memory.events.local"), (text) =>
+      parseCgroupCounter(text, "oom"),
+    );
+    const localOoms = yield* readLocalOoms;
+    const events = yield* readCgroupFile(controlGroup, "memory.events");
+    return { events, localOoms: (yield* readLocalOoms) === localOoms ? localOoms : undefined };
+  });
 
   // Old agents keep their scopes when the server is killed, and the restarted
   // server resumes their sessions. Stop them first, so two copies of one
@@ -352,10 +363,9 @@ export const make = Effect.gen(function* () {
     if (shown._tag === "None" || shown.value.code !== 0) return undefined;
     const values = parseKeyValues(shown.value.stdout);
     const controlGroup = values.get("ControlGroup") ?? "";
-    const memoryEvents = controlGroup ? yield* readCgroupFile(controlGroup, "memory.events") : "";
-    const localEvents = controlGroup
-      ? yield* readCgroupFile(controlGroup, "memory.events.local")
-      : "";
+    const { events: memoryEvents, localOoms: capOoms } = controlGroup
+      ? yield* readOomEvents(controlGroup)
+      : { events: "", localOoms: undefined };
     const cgroupEvents = controlGroup ? yield* readCgroupFile(controlGroup, "cgroup.events") : "";
     const populated = parseCgroupCounter(cgroupEvents, "populated");
     // systemd reports MemoryPeak only from 255 on; the live cgroup has it on every kernel since 5.19.
@@ -367,7 +377,7 @@ export const make = Effect.gen(function* () {
       activeState: values.get("ActiveState") ?? "",
       result: values.get("Result") ?? "",
       oomKills: parseCgroupCounter(memoryEvents, "oom_kill"),
-      capOoms: parseCgroupCounter(localEvents, "oom"),
+      capOoms,
       peakBytes: livePeak ?? parseBytes(values.get("MemoryPeak")),
       populated: populated === undefined ? undefined : populated === 1,
       controlGroup,
@@ -395,18 +405,10 @@ export const make = Effect.gen(function* () {
       // A slice without a cgroup yet starts its counters at zero with its first scope.
       if (tracked.sliceControlGroup === "") return 0;
     }
-    const readOwn = Effect.map(
-      readCgroupFile(tracked.sliceControlGroup, "memory.events.local"),
-      (text) => parseCgroupCounter(text, "oom"),
-    );
-    // The slice's own OOMs count in both files: one between the reads would skew the difference.
-    const own = yield* readOwn;
-    const all = parseCgroupCounter(
-      yield* readCgroupFile(tracked.sliceControlGroup, "memory.events"),
-      "oom",
-    );
-    if (own === undefined || all === undefined || (yield* readOwn) !== own) return undefined;
-    return all - own;
+    const { events, localOoms } = yield* readOomEvents(tracked.sliceControlGroup);
+    const all = parseCgroupCounter(events, "oom");
+    if (localOoms === undefined || all === undefined) return undefined;
+    return all - localOoms;
   });
 
   const clearFailed = Effect.fn("agentScope.clearFailed")(function* (
@@ -501,7 +503,8 @@ export const make = Effect.gen(function* () {
           if (state.controlGroup === "") yield* forget(scope.systemctl, tracked.unit);
           const { seenOoms, seenKills } = tracked;
           tracked.seenOoms = state.capOoms;
-          tracked.seenKills = state.oomKills;
+          // A kill counter read beside an unknown cap counter may predate an OOM already counted.
+          tracked.seenKills = state.capOoms === undefined ? undefined : state.oomKills;
           if (!rose(seenOoms, state.capOoms) || !rose(seenKills, state.oomKills)) return undefined;
           const killed = {
             scope: tracked.name,
