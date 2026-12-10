@@ -4,7 +4,8 @@ The app you use and the server running your agents can be on different machines.
 When a server is behind your web or desktop app, the update button at the bottom
 of the sidebar and **Settings → Machines & access** offer to update it. The desktop
 app checks for new releases on its own, so the update button appears only when
-there is something to update.
+there is something to update. If a downloaded update's installer goes missing,
+the button offers **Check again** so the update can be downloaded again.
 
 Open **Release notes** beside **Details** to see what changed in your installed
 version. Search by date, title, or a word in a note to find older changes offline.

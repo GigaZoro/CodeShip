@@ -154,7 +154,7 @@ import { UpdateTrackSwitchDialog } from "./UpdateTrackSwitchDialog";
 import { environmentIdsKey } from "~/state/environmentAtomList";
 import { environmentSessionStatesAtom } from "~/state/session";
 import { canUpdateServer } from "../ServerUpdateAction";
-import { downloadLocalUpdate } from "../sidebar/SidebarUpdatePill";
+import { checkLocalUpdate, downloadLocalUpdate } from "../sidebar/SidebarUpdatePill";
 import { useUpdateEverythingRun } from "../sidebar/updateEverythingRun";
 import { awaitsTrackSwitch, channelSwitchLabel } from "../sidebar/updateEverything.logic";
 import { isHostedByThisApp } from "../sidebar/useUpdateEverything";
@@ -260,6 +260,13 @@ function AboutVersionSection() {
       return;
     }
 
+    if (action === "check") {
+      if (isUpdateActionPending) return;
+      setIsUpdateActionPending(true);
+      void checkLocalUpdate(bridge).finally(() => setIsUpdateActionPending(false));
+      return;
+    }
+
     if (action === "install") {
       if (isUpdateActionPending) return;
       if (thisAppThreads.busy) {
@@ -332,9 +339,13 @@ function AboutVersionSection() {
         ? t("Downloading…")
         : pendingAction === "install"
           ? t("Install")
-          : t("Download");
+          : pendingAction === "check"
+            ? t("Check again")
+            : t("Download");
   const description = showUpdateButton
-    ? t("Update available.")
+    ? pendingAction === "check"
+      ? (buttonTooltip ?? t("Update available."))
+      : t("Update available.")
     : (getDesktopUpdateDisabledReason(updateState, updatesDenial) ??
       t("Current version of the application."));
 

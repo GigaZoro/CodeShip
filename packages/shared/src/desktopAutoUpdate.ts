@@ -1,6 +1,6 @@
 import type { DesktopUpdateState } from "@t3tools/contracts/ipc";
 
-export type DesktopUpdateButtonAction = "download" | "install" | "none";
+export type DesktopUpdateButtonAction = "check" | "download" | "install" | "none";
 
 /** The download RPC can beat the updater's downloadedVersion event; fall back to the requested version. */
 export function getDesktopUpdateDownloadedVersion(
@@ -27,6 +27,8 @@ export function resolveDesktopUpdateButtonAction(
     if (state.errorContext === "download" && state.availableVersion) {
       return "download";
     }
+    // The installer was lost, so only a new check can offer the update again.
+    if (state.errorContext === "install") return "check";
   }
   return "none";
 }

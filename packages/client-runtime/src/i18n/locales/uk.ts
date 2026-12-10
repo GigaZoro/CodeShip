@@ -5486,6 +5486,7 @@ const catalog: MessageCatalog = {
     "Не вдалося перевірити доступ до запусків запланованих завдань у середовищі {environment}.",
   "Could not check desktop capture support. Check your desktop session and try again.":
     "Не вдалося перевірити підтримку захоплення екрана. Перевірте сеанс стільниці та повторіть спробу.",
+  "Could not check for updates": "Не вдалося перевірити оновлення",
   "Could not check for updates.": "Не вдалося перевірити оновлення.",
   "Could not check GNOME extension setup.": "Не вдалося перевірити налаштування розширення GNOME.",
   "Could not check permissions. We'll try again automatically.":

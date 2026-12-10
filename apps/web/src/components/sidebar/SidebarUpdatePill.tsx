@@ -146,6 +146,22 @@ const toastUpdateError: ReportLocalUpdateError = (title, description) => {
   toastManager.add(stackedThreadToast({ type: "error", title, description }));
 };
 
+/** After a lost installer, a new check offers the update for download again. */
+export async function checkLocalUpdate(
+  bridge: Pick<DesktopBridge, "checkForUpdate">,
+  reportError: ReportLocalUpdateError = toastUpdateError,
+): Promise<boolean> {
+  try {
+    return (await bridge.checkForUpdate()).checked;
+  } catch (error) {
+    reportError(
+      t("Could not check for updates"),
+      thrownErrorMessage(error, t) ?? t(msg("An unexpected error occurred.")),
+    );
+    return false;
+  }
+}
+
 export async function downloadLocalUpdate(
   bridge: DesktopBridge,
   {
@@ -180,7 +196,10 @@ export async function installLocalUpdate(
   try {
     const result = await installDesktopUpdate(bridge, expectedVersion, { resumeThreads: true });
     if (!result.accepted) {
-      showDesktopUpdateDownloadedToast(bridge, result.state);
+      // A refused install leaves a downloaded update only when its install is still offered.
+      if (resolveDesktopUpdateButtonAction(result.state) === "install") {
+        showDesktopUpdateDownloadedToast(bridge, result.state);
+      }
       return false;
     }
     const actionError = shouldToastDesktopUpdateActionResult(result)
@@ -255,7 +274,9 @@ function SidebarUpdateControl() {
   const isWaitingOnRecheck = state?.status === "checking" && pendingAction !== "none";
   const isDownloading = state?.status === "downloading";
   const localUpdateVersion =
-    state && pendingAction !== "none" ? getDesktopUpdateDownloadedVersion(state) : null;
+    state && (pendingAction === "download" || pendingAction === "install")
+      ? getDesktopUpdateDownloadedVersion(state)
+      : null;
   const everything = useUpdateEverything(localUpdateVersion);
   const checkProviderUpdates = useCheckProviderUpdates();
   const runsEverything = everything.hasUpdates && !isDownloading;
@@ -328,6 +349,11 @@ function SidebarUpdateControl() {
       return;
     }
 
+    if (action === "check") {
+      void checkLocalUpdate(bridge).finally(() => setIsActionPending(false));
+      return;
+    }
+
     let confirmed = false;
     try {
       confirmed = await ensureLocalApi().dialogs.confirm(
@@ -365,7 +391,7 @@ function SidebarUpdateControl() {
                 downloadLocalUpdate(bridge, { notifyDownloaded: false, reportError }),
             }
           : {}),
-        ...(local && bridge && action !== "none"
+        ...(local && bridge && (action === "download" || action === "install")
           ? { installLocal: (reportError) => installLocalUpdateWhenIdle(bridge, reportError) }
           : {}),
       }),
@@ -547,7 +573,9 @@ export function SidebarUpdateRunCapsule() {
   const action = state ? resolveDesktopUpdateButtonAction(state) : "none";
   const pendingAction = resolveDesktopUpdatePendingAction(state);
   const localUpdateVersion =
-    state && pendingAction !== "none" ? getDesktopUpdateDownloadedVersion(state) : null;
+    state && (pendingAction === "download" || pendingAction === "install")
+      ? getDesktopUpdateDownloadedVersion(state)
+      : null;
   const { iconStatus } = resolveSidebarUpdatePresentation({
     action: pendingAction,
     showsEverything: false,

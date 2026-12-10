@@ -865,7 +865,51 @@ describe("DesktopUpdates", () => {
     ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
   });
 
-  it.effect("refuses an install when the download has no installer file reference", () => {
+  it.effect("fails the download when the downloaded event names no installer file", () => {
+    const harness = makeHarness({
+      downloadUpdate: Effect.sync(() =>
+        harness.emit("update-downloaded", { version: pin.version, downloadedFile: undefined }),
+      ),
+    });
+    return Effect.scoped(
+      Effect.gen(function* () {
+        const updates = yield* DesktopUpdates.DesktopUpdates;
+        yield* updates.configure;
+        harness.emit("update-available", { version: pin.version });
+        yield* flushCallbacks;
+
+        yield* updates.download;
+        yield* flushCallbacks;
+        const state = yield* updates.getState;
+        const install = yield* updates.installPrepared(pin.version);
+
+        assert.deepEqual(
+          {
+            status: state.status,
+            errorContext: state.errorContext,
+            message: state.message,
+            downloadedVersion: state.downloadedVersion,
+            installableVersion: yield* updates.installableVersion,
+            buttonAction: resolveDesktopUpdateButtonAction(state),
+            installAccepted: install.accepted,
+            quits: harness.quitAndInstalls(),
+          },
+          {
+            status: "available",
+            errorContext: "download",
+            message: "Could not download the update.",
+            downloadedVersion: null,
+            installableVersion: null,
+            buttonAction: "download",
+            installAccepted: false,
+            quits: 0,
+          },
+        );
+      }),
+    ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
+  });
+
+  it.effect("ignores a downloaded event without an installer file outside a download", () => {
     const harness = makeHarness();
     return Effect.scoped(
       Effect.gen(function* () {
@@ -873,11 +917,11 @@ describe("DesktopUpdates", () => {
         yield* updates.configure;
         harness.emit("update-downloaded", { version: pin.version, downloadedFile: undefined });
         yield* flushCallbacks;
-        const result = yield* updates.installPrepared(pin.version);
-        assert.isFalse(result.accepted);
-        assert.isEmpty(harness.installSteps);
-        assert.equal(harness.installRecords.size, 0);
-        assert.equal(harness.quitAndInstalls(), 0);
+        const state = yield* updates.getState;
+        assert.deepEqual(
+          { status: state.status, downloadedVersion: state.downloadedVersion },
+          { status: "idle", downloadedVersion: null },
+        );
       }),
     ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
   });
@@ -1402,7 +1446,7 @@ describe("DesktopUpdates", () => {
             quits: 0,
             downloadedVersion: null,
             remoteAction: "check",
-            buttonAction: "none",
+            buttonAction: "check",
           },
         );
         assert.equal(result.state.message, message);

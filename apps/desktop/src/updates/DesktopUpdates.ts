@@ -98,8 +98,10 @@ const UpdateInfo = Schema.Struct({
   releaseNotes: Schema.optional(Schema.Unknown),
   releaseName: Schema.optional(Schema.NullOr(Schema.String)),
   releaseDate: Schema.optional(Schema.String),
-  downloadedFile: Schema.optional(Schema.String),
 });
+
+// Only the file makes a download installable, so an event without one is a failed download.
+const DownloadedUpdateInfo = Schema.Struct({ ...UpdateInfo.fields, downloadedFile: Schema.String });
 
 const DownloadProgressInfo = Schema.Struct({
   percent: Schema.Number,
@@ -117,6 +119,7 @@ const encodeInstallRecord = Schema.encodeEffect(DesktopUpdateInstallRecord);
 
 const decodeAppUpdateYmlConfig = Schema.decodeUnknownEffect(AppUpdateYmlConfig);
 const decodeUpdateInfo = Schema.decodeUnknownEffect(UpdateInfo);
+const decodeDownloadedUpdateInfo = Schema.decodeUnknownEffect(DownloadedUpdateInfo);
 const decodeDownloadProgressInfo = Schema.decodeUnknownEffect(DownloadProgressInfo);
 
 const currentIsoTimestamp = DateTime.now.pipe(Effect.map(DateTime.formatIso));
@@ -1434,11 +1437,7 @@ export const make = Effect.gen(function* () {
                   errorTag: error._tag,
                   cause: describeUpdateErrorCause(error.cause),
                 });
-                return {
-                  accepted: error.reason !== "no-reference",
-                  completed: false,
-                  failed: true,
-                };
+                return { accepted: true, completed: false, failed: true };
               },
             ),
             PinnedDesktopArtifactError: (error) =>
@@ -1672,7 +1671,7 @@ export const make = Effect.gen(function* () {
   const handleUpdateDownloaded = Effect.fn("desktop.updates.handleUpdateDownloaded")(function* (
     raw: unknown,
   ) {
-    yield* decodeUpdateInfo(raw).pipe(
+    yield* decodeDownloadedUpdateInfo(raw).pipe(
       Effect.flatMap(
         Effect.fn("desktop.updates.applyUpdateDownloaded")(function* (info) {
           const state = yield* Ref.get(updateStateRef);
@@ -1690,7 +1689,7 @@ export const make = Effect.gen(function* () {
             }
             return;
           }
-          yield* Ref.set(downloadedFileRef, Option.fromNullishOr(info.downloadedFile));
+          yield* Ref.set(downloadedFileRef, Option.some(info.downloadedFile));
           yield* setState(reduceDesktopUpdateStateOnDownloadComplete(state, info.version));
           yield* logUpdaterInfo("update downloaded", { version: info.version });
         }),
@@ -1700,11 +1699,23 @@ export const make = Effect.gen(function* () {
           return Effect.void;
         }
         const error = new DesktopUpdateEventHandlingError({ event: "update-downloaded", cause });
-        return logUpdaterWarning(error.message, {
-          errorTag: error._tag,
-          cause: describeUpdateErrorCause(error.cause),
-          event: error.event,
-        });
+        // Left "downloading", the updater would block every later check and download.
+        return updateState((current) =>
+          current.status === "downloading"
+            ? reduceDesktopUpdateStateOnDownloadFailure(
+                current,
+                t("Could not download the update."),
+              )
+            : current,
+        ).pipe(
+          Effect.andThen(
+            logUpdaterError(error.message, {
+              errorTag: error._tag,
+              cause: describeUpdateErrorCause(error.cause),
+              event: error.event,
+            }),
+          ),
+        );
       }),
     );
   });

@@ -1,10 +1,11 @@
-import type { DesktopUpdateState } from "@t3tools/contracts";
+import type { DesktopBridge, DesktopUpdateState } from "@t3tools/contracts";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
 import { act, render } from "../../../test/render";
-import { SidebarUpdatePill } from "./SidebarUpdatePill";
+import { toastManager } from "../ui/toast";
+import { installLocalUpdate, SidebarUpdatePill } from "./SidebarUpdatePill";
 import type { UpdateEverythingRow } from "./updateEverything.logic";
 
 const mocks = vi.hoisted(() => {
@@ -251,5 +252,47 @@ describe("SidebarUpdatePill update everything", () => {
     const row = table.getByRole("row", { name: new RegExp(label) });
     await expect.element(row.getByRole("cell", { name: label, exact: true })).toBeVisible();
     await expect.element(row.getByRole("cell", { name: "Claude", exact: true })).toBeVisible();
+  });
+});
+
+describe("SidebarUpdatePill lost installer", () => {
+  const lostInstaller: DesktopUpdateState = {
+    ...nightlyUpdate([]),
+    status: "error",
+    message: "The downloaded installer is missing. Check for updates again.",
+    errorContext: "install",
+  };
+
+  function stubDesktopBridge(bridge: Partial<DesktopBridge>): Disposable {
+    window.desktopBridge = bridge as DesktopBridge;
+    return { [Symbol.dispose]: () => delete window.desktopBridge };
+  }
+
+  it("checks for updates again from the update button", async () => {
+    const checkForUpdate = vi.fn(async () => ({ checked: true, state: lostInstaller }));
+    using _bridge = stubDesktopBridge({ checkForUpdate });
+    setup(lostInstaller);
+    await using screen = await render(<SidebarUpdatePill />);
+
+    await userEvent.click(
+      screen.getByRole("button", {
+        name: "The downloaded installer is missing. Check for updates again.",
+      }),
+    );
+
+    await vi.waitFor(() => expect(checkForUpdate).toHaveBeenCalledOnce());
+  });
+
+  it("does not announce a download when the desktop refuses an install without one", async () => {
+    const add = vi.spyOn(toastManager, "add");
+    using _restore = { [Symbol.dispose]: () => add.mockRestore() };
+    const bridge = {
+      installUpdate: async () => ({ accepted: false, completed: false, state: lostInstaller }),
+      onUpdateState: () => () => {},
+    } as unknown as DesktopBridge;
+
+    const installed = await installLocalUpdate(bridge);
+
+    expect({ installed, toasts: add.mock.calls.length }).toEqual({ installed: false, toasts: 0 });
   });
 });

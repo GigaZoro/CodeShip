@@ -132,7 +132,7 @@ export function resolveLocalVersionStatusLabel(state: DesktopUpdateState | null)
     const version = getDesktopUpdateDownloadedVersion(state);
     return version ? t("Update {version} downloaded", { version }) : t("Update downloaded");
   }
-  if (action === "download") {
+  if (action === "download" || action === "check") {
     return state.availableVersion
       ? t("Update {version} available", { version: state.availableVersion })
       : t("Update available");

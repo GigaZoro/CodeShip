@@ -75,6 +75,26 @@ describe("desktop update button state", () => {
     expect(getDesktopUpdateButtonTooltip(state)).toBe("Install failed for 1.1.0. Click to retry.");
   });
 
+  it("offers a new check once the downloaded installer is lost", () => {
+    // reduceDesktopUpdateStateOnDownloadLost after the installer went missing.
+    const state: DesktopUpdateState = {
+      ...baseState,
+      status: "error",
+      availableVersion: "1.1.0",
+      message: "The downloaded installer is missing. Check for updates again.",
+      errorContext: "install",
+    };
+    expect({
+      action: resolveDesktopUpdateButtonAction(state),
+      pendingAction: resolveDesktopUpdatePendingAction(state),
+      tooltip: getDesktopUpdateButtonTooltip(state),
+    }).toEqual({
+      action: "check",
+      pendingAction: "check",
+      tooltip: "The downloaded installer is missing. Check for updates again.",
+    });
+  });
+
   it("reports an install the desktop refuses after accepting it", async () => {
     const downloaded: DesktopUpdateState = {
       ...baseState,
