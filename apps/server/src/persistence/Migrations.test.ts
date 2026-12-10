@@ -258,6 +258,7 @@ describe("runMigrations", () => {
           [76, "ResetFalseApiCreditEntrypointExhaustion"],
           [77, "SubagentRunIndex"],
           [78, "WorktreeOwnership"],
+          [79, "ThreadPullRequestLinksIndex"],
         ]);
         assert.deepEqual(yield* runMigrations(), []);
       }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
