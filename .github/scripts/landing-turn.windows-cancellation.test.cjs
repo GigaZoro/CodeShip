@@ -144,6 +144,8 @@ test("a failed local check before or under the turn asks its Windows check to ca
       const firstBase = git(origin, "rev-parse", "main");
       let raced = false;
       const reasons = [];
+      // A local check that fails before the temporary ref is pushed stops the Windows check before it dispatches.
+      const windowsStarted = Promise.withResolvers();
       const result = await land({
         cwd: lander,
         remote: origin,
@@ -156,10 +158,12 @@ test("a failed local check before or under the turn asks its Windows check to ca
             }
             return true;
           }
+          await windowsStarted.promise;
           return false;
         },
         windowsCheck: async ({ base, signal }) => {
           if (stage === "underTurn" && base === firstBase) return { status: "passed", url: null };
+          windowsStarted.resolve();
           await new Promise((resolve) => {
             if (signal.aborted) resolve();
             else signal.addEventListener("abort", resolve, { once: true });
@@ -218,6 +222,7 @@ test("a Windows check stopped mid-run because finalize refused the commit is not
     const firstBase = git(origin, "rev-parse", "main");
     let raced = false;
     const reasons = [];
+    const windowsStarted = Promise.withResolvers();
     const result = await land({
       cwd: lander,
       remote: origin,
@@ -229,9 +234,13 @@ test("a Windows check stopped mid-run because finalize refused the commit is not
         }
         return true;
       },
-      finalize: async () => false,
+      finalize: async () => {
+        await windowsStarted.promise;
+        return false;
+      },
       windowsCheck: async ({ base, signal }) => {
         if (base === firstBase) return { status: "passed", url: null };
+        windowsStarted.resolve();
         await new Promise((resolve) => {
           if (signal.aborted) resolve();
           else signal.addEventListener("abort", resolve, { once: true });
