@@ -76,8 +76,21 @@ class ParkStepError extends Schema.TaggedError<ParkStepError>()("ParkStepError",
  */
 export class ParkedWork extends Context.Service<
   ParkedWork,
-  { readonly park: (input: ParkInput) => Effect.Effect<ParkResult> }
+  {
+    readonly park: (input: ParkInput) => Effect.Effect<ParkResult>;
+    /**
+     * Pins a branch tip whose worktree folder is gone under the same private ref, in the project's
+     * repository. No handoff runs: the command expects the checkout it would run in.
+     */
+    readonly parkBranchTip: (input: ParkBranchTipInput) => Effect.Effect<ParkResult>;
+  }
 >()("t3/orchestration-v2/ParkedWork") {}
+
+export interface ParkBranchTipInput {
+  readonly threadId: string;
+  readonly repositoryPath: string;
+  readonly sha: string;
+}
 
 // Also a ref component, so no dots; the end of a thread id is the part that tells threads apart.
 const safeName = (value: string) => value.replace(/[^A-Za-z0-9_-]/g, "-").slice(-120);
@@ -123,11 +136,9 @@ const make = Effect.gen(function* () {
         ),
       );
 
-  /** Pins the checkout's branch tip and reads the ref back. */
-  const pinTip = Effect.fnUntraced(function* (input: ParkInput) {
-    const cwd = input.worktreePath;
-    const sha = yield* git(cwd, ["rev-parse", "--verify", "HEAD^{commit}"]);
-    const ref = `${REF_PREFIX}/${safeName(input.threadId)}/${sha}`;
+  /** Pins a commit under the thread's parked ref and reads the ref back. */
+  const pinCommit = Effect.fnUntraced(function* (cwd: string, threadId: string, sha: string) {
+    const ref = `${REF_PREFIX}/${safeName(threadId)}/${sha}`;
     // A symbolic ref at this name would otherwise move the branch it points to.
     yield* git(cwd, ["update-ref", "--no-deref", ref, sha]);
     const written = yield* git(cwd, ["rev-parse", "--verify", `${ref}^{commit}`]);
@@ -135,6 +146,12 @@ const make = Effect.gen(function* () {
       return yield* new ParkStepError({ detail: `${ref} reads ${written}` });
     }
     return { sha, ref };
+  });
+
+  /** Pins the checkout's branch tip. */
+  const pinTip = Effect.fnUntraced(function* (input: ParkInput) {
+    const sha = yield* git(input.worktreePath, ["rev-parse", "--verify", "HEAD^{commit}"]);
+    return yield* pinCommit(input.worktreePath, input.threadId, sha);
   });
 
   const runHandoff = Effect.fnUntraced(function* (
@@ -219,7 +236,23 @@ const make = Effect.gen(function* () {
     }).pipe(Effect.catch((error) => Effect.succeed(held("handoff-failed", failureDetail(error)))));
   });
 
-  return ParkedWork.of({ park });
+  const parkBranchTip = Effect.fn("ParkedWork.parkBranchTip")(function* (
+    input: ParkBranchTipInput,
+  ) {
+    const pinned = yield* pinCommit(input.repositoryPath, input.threadId, input.sha).pipe(
+      Effect.result,
+    );
+    if (pinned._tag === "Failure") {
+      return {
+        status: "held",
+        reason: "ref-failed",
+        detail: clip(failureDetail(pinned.failure)),
+      } satisfies ParkResult;
+    }
+    return { status: "parked", ...pinned.success, handoff: "not-configured" } satisfies ParkResult;
+  });
+
+  return ParkedWork.of({ park, parkBranchTip });
 });
 
 export const layer = Layer.effect(ParkedWork, make);

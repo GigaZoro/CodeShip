@@ -236,4 +236,38 @@ it.layer(layer)("ParkedWork", (it) => {
       }),
     ),
   );
+  it.effect("pins a branch tip in the project repository without a checkout of its own", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { git, parked, cwd } = yield* repo;
+        const head = yield* git(["rev-parse", "HEAD"]);
+        const result = yield* parked.parkBranchTip({
+          threadId: "thread:gone",
+          repositoryPath: cwd,
+          sha: head,
+        });
+        assert.deepEqual(result, {
+          status: "parked",
+          sha: head,
+          ref: `refs/t3/parked/thread-gone/${head}`,
+          handoff: "not-configured",
+        });
+        assert.equal(yield* git(["rev-parse", `refs/t3/parked/thread-gone/${head}`]), head);
+      }),
+    ),
+  );
+
+  it.effect("holds a branch tip the repository does not have", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { parked, cwd } = yield* repo;
+        const result = yield* parked.parkBranchTip({
+          threadId: "thread:missing",
+          repositoryPath: cwd,
+          sha: "0".repeat(40),
+        });
+        assert.equal(result.status === "held" ? result.reason : null, "ref-failed");
+      }),
+    ),
+  );
 });

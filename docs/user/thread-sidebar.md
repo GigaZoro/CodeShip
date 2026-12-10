@@ -611,6 +611,15 @@ request merges into it. When Git cannot read the worktree, settling says its wor
 could not be checked, and automatic settlement leaves the thread active until a
 later check succeeds.
 
+When a thread's worktree folder was removed, automatic settlement checks the
+thread's branch in the project's repository instead, first locally and then on
+the remote. The thread settles once the branch reached the default branch, or its
+merged pull request ends at the branch's latest commit, as a squash merge does.
+Otherwise the thread is parked: a pointer to that commit is saved, so the work
+stays recoverable. When the branch cannot be checked, the thread stays active;
+after a few failed checks T3.CodeShip logs it once and stops checking until the
+thread changes.
+
 Automatic settlement keeps that work in view too. Before such a thread you wrote
 in settles on its own, T3.CodeShip commits its changes and opens a pull request,
 then settles it. With **Keep threads with a PR** on, the thread stays active with

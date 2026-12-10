@@ -39,6 +39,7 @@ import * as GitManager from "../git/GitManager.ts";
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import { linkCreatedPullRequest } from "../git/linkCreatedPullRequest.ts";
 import * as ParkedWork from "./ParkedWork.ts";
+import { checkMissingWorktreeBranch } from "./missingWorktreeBranch.ts";
 import { observeWorkspaceStarts, withWorkspaceProcessStart } from "../workspace/workspaceLease.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
@@ -83,6 +84,9 @@ const UNMERGED_WORK_RETRY_AFTER_FAILURE_MS = 6 * HOUR_MS;
 // Each git spawn blocks the server's main thread on Windows, so a sweep stays far below this.
 const SETTLEMENT_SWEEP_SPAWN_BUDGET = 150;
 const DECISION_LOG_LIMIT = 200;
+// A branch whose worktree folder is gone and that cannot be checked is rechecked on the unmerged
+// work cadence this many times, then left to the user with one logged finding.
+const MISSING_WORKTREE_CHECK_LIMIT = 6;
 // A held parking may have run the handoff command, so it is not repeated on every sweep.
 const PARK_RETRY_AFTER_MS = 15 * 60_000;
 
@@ -105,6 +109,7 @@ export interface ThreadSettlementDecision {
     | ThreadAutoSettledReason
     | "agent-started-blocked"
     | "unmerged-work"
+    | "missing-worktree-unknown"
     | `park-held-${ParkedWork.ParkHoldReason | "unsupported-layout"}`;
   readonly blockers: ReadonlyArray<AgentStartedSettlementBlocker>;
   /** What parking reported, such as the failing git output's tail. Absent for other decisions. */
@@ -545,6 +550,7 @@ export const make = Effect.gen(function* () {
   const identities = yield* RepositoryIdentityResolver.RepositoryIdentityResolver;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const projectStore = yield* ProjectStore.ProjectStoreV2;
+  const parkedWork = Option.getOrUndefined(yield* Effect.serviceOption(ParkedWork.ParkedWork));
   const settingsService = yield* ServerSettings.ServerSettingsService;
   const git = yield* GitManager.GitManager;
   const gitWorkflow = yield* GitWorkflowService.GitWorkflowService;
@@ -553,6 +559,7 @@ export const make = Effect.gen(function* () {
   const random = yield* SecureRandom.SecureRandom;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const gitDriver = yield* GitVcsDriver.GitVcsDriver;
   const scheduledTasks = yield* ScheduledTaskService.ScheduledTaskService;
   const decisions: Array<ThreadSettlementDecision> = [];
   // Every auto-settle is reversible with Unsettle, so wrong ones must be visible: each decision is
@@ -705,10 +712,91 @@ export const make = Effect.gen(function* () {
     return false;
   });
 
+  // Consecutive checks of a missing worktree's branch that ended unknown, and the threads whose
+  // checks ran out, by the snapshot they ran out at: those stay active for the user with no
+  // further git calls until the chat changes.
+  const missingWorktreeUnknownChecks = new Map<ThreadId, number>();
+  const missingWorktreeChecksExhausted = new Map<ThreadId, number>();
+
   /**
-   * False keeps the thread active so its worktree's unmerged work stays in view. That work gets a
+   * A chat whose worktree folder is gone settles as finished only once its recorded branch landed.
+   * Unlanded or unknown work with a tip is parked instead, which pins the tip and frees the chat.
+   */
+  const missingWorktreeRelease = Effect.fnUntraced(function* (
+    thread: ProjectionStore.ProjectionSettlementCandidate,
+    nowMs: number,
+  ) {
+    // Work in other repositories than the project's is not tracked by a recorded branch yet.
+    if (thread.branch === null) return "release" as const;
+    if (
+      missingWorktreeChecksExhausted.get(thread.id) === DateTime.toEpochMillis(thread.updatedAt) ||
+      holdsThread(thread.id, nowMs)
+    ) {
+      return "hold" as const;
+    }
+    const project = Option.getOrUndefined(yield* projectStore.getShell(thread.projectId));
+    const checked =
+      project === undefined
+        ? ({ status: "unknown", tip: null, detail: "the project is gone" } as const)
+        : yield* checkMissingWorktreeBranch(
+            { repositoryPath: project.workspaceRoot, branch: thread.branch },
+            { driver: gitDriver, branchPullRequest: git.branchPullRequest },
+          );
+    if (checked.status === "landed") {
+      missingWorktreeUnknownChecks.delete(thread.id);
+      return "release" as const;
+    }
+    const pinned =
+      checked.tip === null || project === undefined || parkedWork === undefined
+        ? null
+        : yield* parkedWork.parkBranchTip({
+            threadId: thread.id,
+            repositoryPath: project.workspaceRoot,
+            sha: checked.tip,
+          });
+    if (pinned?.status === "parked") {
+      missingWorktreeUnknownChecks.delete(thread.id);
+      yield* Effect.logInfo("parked work of a removed worktree", {
+        threadId: thread.id,
+        status: checked.status,
+        ref: pinned.ref,
+        sha: pinned.sha,
+      });
+      return "park" as const;
+    }
+    const detail =
+      pinned?.status === "held"
+        ? `parking the tip failed: ${pinned.detail}`
+        : checked.status === "unknown"
+          ? checked.detail
+          : "the work is not landed and cannot be parked";
+    const attempts = (missingWorktreeUnknownChecks.get(thread.id) ?? 0) + 1;
+    if (attempts < MISSING_WORKTREE_CHECK_LIMIT) {
+      missingWorktreeUnknownChecks.set(thread.id, attempts);
+      threadsHeldUntilMs.set(thread.id, nowMs + UNMERGED_WORK_RECHECK_MS);
+      return "hold" as const;
+    }
+    missingWorktreeUnknownChecks.delete(thread.id);
+    missingWorktreeChecksExhausted.set(thread.id, DateTime.toEpochMillis(thread.updatedAt));
+    yield* Effect.logWarning("the branch of a removed worktree could not be checked", {
+      threadId: thread.id,
+      attempts,
+      detail,
+    });
+    yield* recordDecision({
+      threadId: thread.id,
+      outcome: "held",
+      reason: "missing-worktree-unknown",
+      blockers: [],
+      detail,
+    });
+    return "hold" as const;
+  });
+
+  /**
+   * "hold" keeps the thread active so its worktree's unmerged work stays in view. That work gets a
    * pull request first when the setting allows and the user wrote in the thread; the link it adds
-   * sweeps the thread again.
+   * sweeps the thread again. "park" settles it as parked rather than finished.
    */
   const releasesUnmergedWork = Effect.fnUntraced(function* (
     thread: ProjectionStore.ProjectionSettlementCandidate,
@@ -717,8 +805,9 @@ export const make = Effect.gen(function* () {
     nowMs: number,
   ) {
     const cwd = thread.worktreePath;
-    if (cwd === null || !(yield* fileSystem.exists(cwd))) return true;
-    if (holdsThread(thread.id, nowMs) || holdsUnmergedWork(cwd, nowMs)) return false;
+    if (cwd === null) return "release" as const;
+    if (!(yield* fileSystem.exists(cwd))) return yield* missingWorktreeRelease(thread, nowMs);
+    if (holdsThread(thread.id, nowMs) || holdsUnmergedWork(cwd, nowMs)) return "hold" as const;
     worktreesBeingChecked.add(cwd);
     return yield* Effect.gen(function* () {
       // A park that committed since the sweep read the chat has settled it; none commits while this
@@ -728,7 +817,7 @@ export const make = Effect.gen(function* () {
         current === undefined ||
         DateTime.toEpochMillis(current.updatedAt) !== DateTime.toEpochMillis(thread.updatedAt)
       )
-        return false;
+        return "hold" as const;
       // Only a thread the user wrote in is theirs to publish; agents and scheduled tasks decide how
       // the work of the threads they started lands.
       const action: UnmergedWorkAction = handedBack
@@ -739,6 +828,7 @@ export const make = Effect.gen(function* () {
             ? "open-pull-request"
             : "keep-thread-active";
       return yield* checkUnmergedWork(thread, cwd, action, nowMs).pipe(
+        Effect.map((released) => (released ? ("release" as const) : ("hold" as const))),
         Effect.catchCauseIf(
           (cause) => !Cause.hasInterruptsOnly(cause),
           (cause) =>
@@ -749,7 +839,7 @@ export const make = Effect.gen(function* () {
               Effect.andThen(
                 Effect.sync(() => {
                   holdUnmergedWork(thread.id, cwd, action, nowMs + UNMERGED_WORK_RECHECK_MS);
-                  return false;
+                  return "hold" as const;
                 }),
               ),
             ),
@@ -761,7 +851,6 @@ export const make = Effect.gen(function* () {
     );
   });
   const noPullRequestRechecks = makeNoPullRequestRechecks();
-  const parkedWork = Option.getOrUndefined(yield* Effect.serviceOption(ParkedWork.ParkedWork));
   // Dated by the chat's last activity, so a wake drops a hold without anyone clearing it.
   const parkSkips = new Map<
     ThreadId,
@@ -988,6 +1077,12 @@ export const make = Effect.gen(function* () {
       for (const [id, sentMs] of settleSentAtSnapshot) {
         if (snapshotMs.get(id) !== sentMs) settleSentAtSnapshot.delete(id);
       }
+      for (const [id, exhaustedMs] of missingWorktreeChecksExhausted) {
+        if (snapshotMs.get(id) !== exhaustedMs) missingWorktreeChecksExhausted.delete(id);
+      }
+      for (const id of missingWorktreeUnknownChecks.keys()) {
+        if (!snapshotMs.has(id)) missingWorktreeUnknownChecks.delete(id);
+      }
     }
     if (threads.length === 0) return;
     outcome.candidates = threads;
@@ -1128,8 +1223,16 @@ export const make = Effect.gen(function* () {
           handedBack,
           decisionNowMs,
         );
+        const settleOrHold = Effect.fnUntraced(function* (released: "release" | "hold" | "park") {
+          if (released === "hold") return yield* holdForUnmergedWork();
+          if (released === "park") {
+            settledAt = null;
+            settledReason = "parked";
+          }
+          yield* dispatchSettle();
+        });
         if (thread.worktreePath === null) {
-          yield* (yield* releases) ? dispatchSettle() : holdForUnmergedWork();
+          yield* settleOrHold(yield* releases);
           return null;
         }
         const worktreePath = thread.worktreePath;
@@ -1165,12 +1268,15 @@ export const make = Effect.gen(function* () {
         );
         if (check === null) return null;
         yield* Effect.gen(function* () {
-          if (!(yield* releases)) return yield* holdForUnmergedWork();
+          const released = yield* releases;
+          if (released === "hold") return yield* holdForUnmergedWork();
           // A chat that deferred to this one during the check stays this one's to check next sweep.
           yield* worktreeDecisions.withLock(
             worktreePath,
             Effect.suspend(() =>
-              check.running.deferrals === check.deferralsBefore ? dispatchSettle() : Effect.void,
+              check.running.deferrals === check.deferralsBefore
+                ? settleOrHold(released)
+                : Effect.void,
             ),
           );
         }).pipe(

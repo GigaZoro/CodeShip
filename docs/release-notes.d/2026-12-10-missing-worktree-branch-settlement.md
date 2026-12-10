@@ -1,0 +1,3 @@
+## 2026-12-10 — A chat whose worktree folder is gone no longer settles with unlanded work
+
+- Automatic settling no longer treats a chat whose worktree folder was removed as finished on sight. It checks the chat's branch in the project's repository, first locally and then on the remote. A branch that reached the default branch, or whose merged pull request ends at the branch tip (a squash merge), settles as before. Work that has not landed is parked, with its tip kept under a private ref, so it stays recoverable and holds no slot. A check that fails is retried a few times and then left open with one logged finding; it is never counted as landed.
