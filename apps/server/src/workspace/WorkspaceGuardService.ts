@@ -143,10 +143,10 @@ export interface EnsureOptions {
   /** False when the caller reads the recreated index right away. Defaults to true. */
   readonly refreshIndexInBackground?: boolean | undefined;
   /**
-   * Caller confirmed under the lease that no recovery-stage release owns this checkout. Only a
-   * queued release on an active record yields; a quarantined or otherwise held record still blocks.
+   * Caller confirmed under the lease that no recovery-stage release owns this checkout for this
+   * thread. An active or finished record yields; a quarantined or in-flight release still blocks.
    */
-  readonly overrideQueuedRelease?: boolean | undefined;
+  readonly overrideUnheldRelease?: boolean | undefined;
 }
 
 export interface LiveWorktreeHead {

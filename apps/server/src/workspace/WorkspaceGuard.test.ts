@@ -362,9 +362,11 @@ describe.skipIf(isWindowsHost)("WorkspaceGuard", () => {
 
     it.effect.each([
       { state: "active", expected: "recovered" },
+      { state: "released", expected: "recovered" },
       { state: "quarantined", expected: "release_held" },
+      { state: "releasing", expected: "release_held" },
     ] as const)(
-      "turn start overrides a queued release only when its record is $state",
+      "turn start overrides a release record only when it is not held: $state",
       ({ state, expected }) =>
         Effect.gen(function* () {
           const { worktreePath, thread } = yield* missingWorktree(`feat/queued-${state}`);
@@ -374,7 +376,7 @@ describe.skipIf(isWindowsHost)("WorkspaceGuard", () => {
           const guard = yield* WorkspaceGuard.WorkspaceGuard;
 
           const exit = yield* Effect.exit(
-            guard.ensure(thread, { entryPoint: "turn-start", overrideQueuedRelease: true }),
+            guard.ensure(thread, { entryPoint: "turn-start", overrideUnheldRelease: true }),
           );
 
           const outcome = Exit.isSuccess(exit) ? exit.value._tag : reasonOf(exit);

@@ -137,13 +137,14 @@ const makeWorkspaceGuard = Effect.gen(function* () {
       Effect.fail(new WorkspaceMissingDiagnostic({ reason, worktreePath, branch, ...extra }));
     // A release receipt owns its checkout through every stage, live or not. Only turn start
     // (and the send that precedes it) restores one; anything else would inherit a missing checkout.
-    const findProject = recovery
-      .findProject(thread.projectId)
-      .pipe(Effect.mapError((cause) => new WorktreeRecreateError({ worktreePath, branch, cause })));
+    const findProject = Effect.suspend(() => recovery.findProject(thread.projectId)).pipe(
+      Effect.mapError((cause) => new WorktreeRecreateError({ worktreePath, branch, cause })),
+    );
     if (yield* isReserved(worktreePath)) {
-      if (options.overrideQueuedRelease) {
+      if (options.overrideUnheldRelease) {
         const row = yield* workspaceRow(worktreePath);
-        if (row?.state !== "active" || row.releaseStage !== "queued") {
+        // A quarantined or in-flight release holds the checkout even when no recovery stage claims it.
+        if (row === null || row.state === "quarantined" || row.state === "releasing") {
           return yield* fail("release_held");
         }
       } else if (options.entryPoint === "turn-start" || options.entryPoint === "send") {
