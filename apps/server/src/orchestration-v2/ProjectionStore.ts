@@ -2033,9 +2033,6 @@ const encodeContextTransferPayload = Schema.encodeEffect(
 );
 
 const decodeTaskSchedule = Schema.decodeEffect(Schema.fromJsonString(ScheduledTaskSchedule));
-const decodeFallbackModelSelections = Schema.decodeUnknownOption(
-  Schema.fromJsonString(Schema.Array(ModelSelection)),
-);
 const PullRequestThread = OrchestrationV2AppThreadJsonSchema.mapFields(
   ({
     id,
@@ -5956,11 +5953,17 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       return false;
     });
 
-    const loadZeroWorkScheduledFallbacks = Effect.fn(
-      "ProjectionStore.loadZeroWorkScheduledFallbacks",
-    )(function* (threadId: ThreadId, runId: RunId) {
-      if (!(yield* hasScheduledTaskFallbacksColumn())) return undefined;
+    /**
+     * The scheduled task a run's continuation chain started from, and its fallbacks while no earlier
+     * run of the chain did work: a continuation's own message names no task.
+     */
+    const loadOriginScheduledTask = Effect.fn("ProjectionStore.loadOriginScheduledTask")(function* (
+      threadId: ThreadId,
+      runId: RunId,
+    ) {
+      const fallbacksColumn = yield* hasScheduledTaskFallbacksColumn();
       const [row] = yield* sql<{
+        readonly task_id: string | null;
         readonly prior_work_done: number;
         readonly fallback_model_selections_json: string | null;
       }>`
@@ -6018,7 +6021,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           ) AS task_id
           FROM origin
         )
-        SELECT EXISTS (
+        SELECT (SELECT task_id FROM origin_task) AS task_id,
+        EXISTS (
           SELECT 1
           FROM origin_chain prior
           INNER JOIN orchestration_v2_projection_turn_items work
@@ -6032,23 +6036,33 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               AND json_extract(work.payload_json, '$.input') = ${WORKSPACE_PREPARATION_INPUT}
             )
         ) AS prior_work_done,
-        (
+        ${
+          fallbacksColumn
+            ? sql`(
           SELECT st.fallback_model_selections_json
           FROM scheduled_tasks st
           WHERE st.task_id = (SELECT task_id FROM origin_task)
           LIMIT 1
-        ) AS fallback_model_selections_json
+        )`
+            : sql`NULL`
+        } AS fallback_model_selections_json
       `;
-      if (
+      const decoded =
         row === undefined ||
         row.prior_work_done === 1 ||
         row.fallback_model_selections_json === null
-      ) {
-        return undefined;
-      }
-      const decoded = decodeFallbackModelSelectionsOption(row.fallback_model_selections_json);
-      return Option.isSome(decoded) && decoded.value.length > 0 ? decoded.value : undefined;
+          ? Option.none()
+          : decodeFallbackModelSelectionsOption(row.fallback_model_selections_json);
+      const fallbacks =
+        Option.isSome(decoded) && decoded.value.length > 0 ? decoded.value : undefined;
+      return {
+        taskId: row?.task_id == null ? null : ScheduledTaskId.make(row.task_id),
+        fallbacks,
+      };
     });
+
+    const loadZeroWorkScheduledFallbacks = (threadId: ThreadId, runId: RunId) =>
+      loadOriginScheduledTask(threadId, runId).pipe(Effect.map((origin) => origin.fallbacks));
 
     const getLimitRecoveryCandidates = Effect.fn("ProjectionStore.getLimitRecoveryCandidates")(
       function* (options: Parameters<ProjectionStoreV2Shape["getLimitRecoveryCandidates"]>[0]) {
@@ -6371,19 +6385,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
     );
 
-    let scheduledTaskFallbackColumnPresent = false;
-    const hasScheduledTaskFallbackColumn = Effect.fn(
-      "ProjectionStore.hasScheduledTaskFallbackColumn",
-    )(function* () {
-      if (scheduledTaskFallbackColumnPresent) return true;
-      const columns = yield* sql<{ readonly name: string }>`PRAGMA table_info(scheduled_tasks)`;
-      if (columns.some((column) => column.name === "fallback_model_selections_json")) {
-        scheduledTaskFallbackColumnPresent = true;
-        return true;
-      }
-      return false;
-    });
-
     const getSignedOutCandidates = Effect.fn("ProjectionStore.getSignedOutCandidates")(
       function* (options: Parameters<ProjectionStoreV2Shape["getSignedOutCandidates"]>[0]) {
         const cutoff = DateTime.formatIso(
@@ -6464,44 +6465,18 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             )
           ORDER BY t.thread_id
         `;
-        const decoded = yield* Effect.forEach(rows, (row) =>
-          Effect.gen(function* () {
-            const thread = yield* decodeThreadPayload(row.payload_json);
-            const message = yield* decodeMessagePayload(row.message_payload_json);
-            return { row, thread, message };
-          }),
-        );
-        const scheduledTaskIds = [
-          ...new Set(
-            decoded.flatMap(({ message }) =>
-              message.scheduledTaskId === undefined ? [] : [message.scheduledTaskId],
-            ),
-          ),
-        ];
-        const fallbacksByTaskId = new Map<ScheduledTaskId, ReadonlyArray<ModelSelection>>();
-        if (scheduledTaskIds.length > 0 && (yield* hasScheduledTaskFallbackColumn())) {
-          const taskRows = yield* sql<{
-            readonly task_id: string;
-            readonly fallback_model_selections_json: string | null;
-          }>`
-            SELECT task_id, fallback_model_selections_json
-            FROM scheduled_tasks
-            WHERE task_id IN ${sql.in(scheduledTaskIds)}
-              AND fallback_model_selections_json IS NOT NULL
-          `;
-          for (const taskRow of taskRows) {
-            if (taskRow.fallback_model_selections_json === null) continue;
-            const parsed = decodeFallbackModelSelections(taskRow.fallback_model_selections_json);
-            if (Option.isSome(parsed) && parsed.value.length > 0) {
-              fallbacksByTaskId.set(ScheduledTaskId.make(taskRow.task_id), parsed.value);
-            }
-          }
-        }
         const candidates: Array<ProjectionSignedOutCandidate> = [];
-        for (const { row, thread, message } of decoded) {
-          const { text, context, attachments, scheduledTaskId } = message;
-          const fallbackModelSelections =
-            scheduledTaskId === undefined ? undefined : fallbacksByTaskId.get(scheduledTaskId);
+        for (const row of rows) {
+          const thread = yield* decodeThreadPayload(row.payload_json);
+          const { text, context, attachments, scheduledTaskId } = yield* decodeMessagePayload(
+            row.message_payload_json,
+          );
+          // Only a run with no work fails over, so only its chain's scheduled task matters.
+          const origin =
+            row.work_done === 1
+              ? undefined
+              : yield* loadOriginScheduledTask(thread.id, RunId.make(row.run_id));
+          const scheduled = scheduledTaskId !== undefined || origin?.taskId != null;
           candidates.push({
             id: thread.id,
             projectId: thread.projectId,
@@ -6519,8 +6494,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             latestRunUserMessageId: MessageId.make(row.message_id),
             workDone: row.work_done === 1,
             ...(row.error_code === null ? {} : { failureCode: row.error_code }),
-            ...(scheduledTaskId === undefined ? {} : { scheduled: true }),
-            ...(fallbackModelSelections === undefined ? {} : { fallbackModelSelections }),
+            ...(scheduled ? { scheduled: true } : {}),
+            ...(origin?.fallbacks === undefined
+              ? {}
+              : { fallbackModelSelections: origin.fallbacks }),
             message: {
               text,
               attachments,
@@ -6738,14 +6715,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               AND json_extract(refused.payload_json, '$.failure.code') = ${MODEL_NOT_SUPPORTED_FAILURE_CODE}
               AND NULLIF(json_extract(refused.payload_json, '$.failure.modelScope'), '') IS NOT NULL
               AND julianday(refused.updated_at, '+5 hours') > julianday(${nowIso})
-            UNION ALL
-            -- A transient OAuth token-refresh failure during session open cools the account down
-            -- briefly so consecutive launches fail over without signing the account out.
-            SELECT refresh_failed.thread_id, refresh_failed.run_id, refresh_failed.node_id, ${sql.literal(turnItemPayloadSql("refresh_failed"))} AS payload_json
-            FROM orchestration_v2_projection_turn_items refresh_failed
-            WHERE refresh_failed.type = 'error' AND refresh_failed.status = 'failed'
-              AND json_extract(refresh_failed.payload_json, '$.failure.code') = ${AUTH_REFRESH_FAILED_FAILURE_CODE}
-              AND julianday(refresh_failed.updated_at) > julianday(${authRefreshCutoffIso})
             UNION ALL
             -- A turn the provider holds until the reset; the first status term matches the
             -- live-item partial index.

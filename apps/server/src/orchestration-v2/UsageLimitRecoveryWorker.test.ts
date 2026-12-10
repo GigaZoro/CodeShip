@@ -1793,6 +1793,49 @@ describe("signedOutFailoverCommand", () => {
         }),
       );
     });
+
+    it("keeps the failover budget spent when the resume after cooldown fails to refresh again", () => {
+      const resumeSettings = { ...refreshSettings, autoResumeLimitedThreads: true };
+      const afterCooldown = now + AUTH_REFRESH_FAILURE_COOLDOWN_MS;
+      const exhausted = {
+        ...refreshThread,
+        latestRunUserMessageId: MessageId.make(
+          `auth-refresh-failover:2:${thread.id}:${runId}:${codexBackup}`,
+        ),
+      };
+      const resumed = signedInResumeCommand({
+        mcpSignInsNeeded: new Map(),
+        thread: exhausted,
+        settings: resumeSettings,
+        providers: [codexProvider(codexMain, { checkedAt: "2026-10-29T12:30:00.000Z" })],
+        recordedLimits: new Map(),
+        nowMs: afterCooldown,
+      });
+      assert.isNotNull(resumed);
+      const resumedRunId = RunId.make("run:resumed-after-cooldown");
+      const resumedThread = {
+        ...exhausted,
+        latestRunId: resumedRunId,
+        latestRunUserMessageId: resumed!.messageId!,
+        latestRunCompletedAt: DateTime.makeUnsafe(afterCooldown),
+      };
+      const base = {
+        mcpSignInsNeeded: new Map(),
+        thread: resumedThread,
+        settings: resumeSettings,
+        providers: [
+          codexProvider(codexMain, { checkedAt: "2026-10-29T13:30:00.000Z" }),
+          codexProvider(codexBackup),
+          provider("claude_first"),
+        ],
+        recordedLimits: new Map(),
+        nowMs: afterCooldown + 1000,
+      };
+      assert.isNull(signedOutFailoverCommand(base));
+      assert.isNull(
+        signedInResumeCommand({ ...base, nowMs: afterCooldown + AUTH_REFRESH_FAILURE_COOLDOWN_MS }),
+      );
+    });
   });
 });
 

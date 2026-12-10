@@ -2947,25 +2947,25 @@ export const layer: Layer.Layer<
         );
         if (sessionResult._tag === "Failure") {
           const failure = sessionResult.failure;
-          const refusal = yield* recoverSetupRefusal(failure);
-          if (refusal === "replaced") {
-            if (
-              makeProviderFailure({ cause: failure, class: "provider_error" }).code ===
-              AUTH_REFRESH_FAILED_FAILURE_CODE
-            ) {
-              const now = yield* DateTime.now;
-              yield* recordSilentUsageLimitRefusal(activeRun.providerInstanceId, {
-                class: "provider_error",
-                code: AUTH_REFRESH_FAILED_FAILURE_CODE,
-                message: "",
-                retryable: true,
-                resetAt: DateTime.formatIso(
-                  DateTime.add(now, { milliseconds: AUTH_REFRESH_FAILURE_COOLDOWN_MS }),
-                ),
-              });
-            }
-            return { _tag: "stop" as const };
+          // Cool down the account that failed to open, whichever way the run then settles: a run
+          // already moved off a limited account settles with that account's error instead.
+          if (
+            makeProviderFailure({ cause: failure, class: "provider_error" }).code ===
+            AUTH_REFRESH_FAILED_FAILURE_CODE
+          ) {
+            const now = yield* DateTime.now;
+            yield* recordSilentUsageLimitRefusal(activeRun.providerInstanceId, {
+              class: "provider_error",
+              code: AUTH_REFRESH_FAILED_FAILURE_CODE,
+              message: "",
+              retryable: true,
+              resetAt: DateTime.formatIso(
+                DateTime.add(now, { milliseconds: AUTH_REFRESH_FAILURE_COOLDOWN_MS }),
+              ),
+            });
           }
+          const refusal = yield* recoverSetupRefusal(failure);
+          if (refusal === "replaced") return { _tag: "stop" as const };
           if (refusal === "unproven" && failure._tag !== "ProviderStartStepTimeoutError") {
             if (
               yield* tryFailoverOnUsageLimit({

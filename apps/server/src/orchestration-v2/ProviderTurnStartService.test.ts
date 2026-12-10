@@ -45,6 +45,7 @@ import {
 import { GitCommandError } from "@t3tools/contracts/git";
 import { PROVIDER_SEND_TURN_MAX_INPUT_CHARS } from "@t3tools/contracts/chatAttachment";
 import {
+  AUTH_REFRESH_FAILED_FAILURE_CODE,
   ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
   type OrchestrationV2ProviderFailure,
   type OrchestrationV2ThreadProjection,
@@ -7416,6 +7417,44 @@ effectIt.effect(
         harness.accountA,
         accountB,
       ]);
+    }),
+);
+
+effectIt.effect(
+  "cools down an alternate account whose sign-in fails to renew after a usage-limit failover (AB#11710)",
+  () =>
+    Effect.gen(function* () {
+      const accountB = ProviderInstanceId.make("codex-account-b");
+      const harness = makeUsageLimitFailoverHarness({
+        prompt: "Run the migration",
+        openUsageLimitInstances: new Set([ProviderInstanceId.make("codex-account-a")]),
+        openNonLimitErrors: new Map([
+          [
+            accountB,
+            new ProviderAdapter.ProviderAdapterOpenSessionError({
+              driver: ProviderDriverKind.make("codex"),
+              providerSessionId: ProviderSessionId.make("provider-session-refresh-b"),
+              failure: {
+                class: "provider_error",
+                code: AUTH_REFRESH_FAILED_FAILURE_CODE,
+                message: "Could not renew the ChatGPT connection.",
+                retryable: true,
+              },
+            }),
+          ],
+        ]),
+        accountsWithRoom: [{ instanceId: accountB, model: "gpt-5.4" }],
+      });
+
+      yield* harness.start;
+
+      expect(harness.openedInstances).toEqual([harness.accountA, accountB]);
+      expect(harness.recordedSilentRefusals).toContainEqual(
+        expect.objectContaining({
+          providerInstanceId: accountB,
+          code: AUTH_REFRESH_FAILED_FAILURE_CODE,
+        }),
+      );
     }),
 );
 

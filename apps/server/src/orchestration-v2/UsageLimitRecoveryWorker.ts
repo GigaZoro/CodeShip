@@ -530,7 +530,8 @@ export function resetCreditResumeCommand(input: FailoverInput): DispatchCommand 
 // A stop older than this is left to the person, as a lost connection's is.
 const MAX_SIGNED_OUT_FAILURE_AGE_MS = 24 * 60 * 60 * 1000;
 const AUTH_REFRESH_FAILOVER = "auth-refresh-failover";
-const AUTH_REFRESH_FAILOVER_ATTEMPT = /^auth-refresh-failover:(\d+):/;
+// A resume after the cooldown carries the count on, so it never restarts the failover budget.
+const AUTH_REFRESH_FAILOVER_ATTEMPT = /^(?:signed-in-resume:)?auth-refresh-failover:(\d+):/;
 /** Cap pre-work OAuth refresh failover chains so a fleet-wide outage cannot bounce indefinitely. */
 const MAX_AUTH_REFRESH_FAILOVERS = 2;
 
@@ -683,7 +684,9 @@ export function signedInResumeCommand({
   ) {
     return null;
   }
-  const id = `${SIGNED_IN_RESUME}:${thread.id}:${thread.latestRunId}`;
+  const id = isAuthRefreshFailure(thread)
+    ? `${SIGNED_IN_RESUME}:${AUTH_REFRESH_FAILOVER}:${authRefreshFailoverAttempt(thread.latestRunUserMessageId)}:${thread.id}:${thread.latestRunId}`
+    : `${SIGNED_IN_RESUME}:${thread.id}:${thread.latestRunId}`;
   return {
     type: "message.dispatch",
     commandId: CommandId.make(id),
