@@ -556,6 +556,65 @@ it.effect("a refusal for lack of a seat does not hold back a later send that nee
   }).pipe(Effect.provide(Layer.merge(layerTest, admission)));
 });
 
+it.effect("a change ready to land takes the only seat ahead of an older send", () => {
+  let seats = 1;
+  const admission = RepoConcurrencyAdmission.layerTest({
+    withReservation: (_input, use) =>
+      Effect.gen(function* () {
+        const allowed = seats > 0;
+        if (allowed) seats -= 1;
+        const decision = {
+          allowed,
+          activeCount: 1,
+          requestedCount: 1,
+          limit: 1,
+          repoKey: "github.com/gigazoro/codeship",
+          breakdown: [],
+        };
+        if (!allowed) return { admitted: false as const, decision };
+        return { admitted: true as const, decision, value: yield* use(decision) };
+      }),
+  });
+  return Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const older = yield* createIdleThread("ready-older-send");
+    const ready = yield* createIdleThread("ready-to-land");
+    const key = { host: "github.com", repository: "gigazoro/codeship", number: 11 };
+    yield* orchestrator.dispatch({
+      type: "thread.pull-request.link",
+      commandId: CommandId.make("command:ready-to-land:link"),
+      threadId: ready,
+      ...key,
+      url: "https://github.com/gigazoro/codeship/pull/11",
+      source: "agent",
+    });
+    yield* orchestrator.dispatch({
+      type: "thread.pull-request-link.sync",
+      commandId: CommandId.make("command:ready-to-land:sync"),
+      threadId: ready,
+      ...key,
+      snapshot: {
+        state: "open",
+        title: "Ready change",
+        headBranch: "feature",
+        baseBranch: "main",
+        isDraft: false,
+        updatedAt: null,
+        syncedAt: DateTime.formatIso(yield* DateTime.now),
+      },
+      stack: null,
+    });
+    yield* agentSend(older, "ready-older-send", true);
+    yield* TestClock.adjust("1 second");
+    const [landing] = yield* agentSend(ready, "ready-to-land", true);
+    const queue = yield* RepoCapWakeQueue.make;
+    yield* queue.queueChanged;
+
+    assert.equal((yield* runsOf(ready)).find((run) => run.id === landing?.id)?.status, "starting");
+    assert.equal((yield* runsOf(older))[0]?.status, "queued");
+  }).pipe(Effect.provide(Layer.merge(layerTest, admission)));
+});
+
 it.effect("a reviewer's send starts alone, not an older message waiting on the same thread", () => {
   let reviewer: ThreadId | undefined;
   const admission = RepoConcurrencyAdmission.layerTest({

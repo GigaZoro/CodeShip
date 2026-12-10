@@ -56,6 +56,13 @@ export const ThreadPullRequestSnapshot = Schema.Struct({
 });
 export type ThreadPullRequestSnapshot = typeof ThreadPullRequestSnapshot.Type;
 
+/** Up for merge: open, out of draft, with no change request and no failing check. */
+export const isPullRequestReadyToLand = (snapshot: ThreadPullRequestSnapshot | null) =>
+  snapshot?.state === "open" &&
+  !snapshot.isDraft &&
+  snapshot.reviewDecision !== "changes-requested" &&
+  snapshot.checksState !== "failing";
+
 export const ThreadPullRequestStackLayer = Schema.Struct({
   number: PositiveInt,
   headBranch: GitRefName,
@@ -138,6 +145,8 @@ export const ThreadPullRequestLink = Schema.Struct({
   repositoryWebUrl: Schema.optional(TrimmedNonEmptyString),
   source: ThreadPullRequestLinkSource,
   linkedAt: IsoDateTime,
+  /** When its snapshot last turned ready to land; absent while it is not. */
+  readySince: Schema.optional(IsoDateTime),
   snapshot: Schema.NullOr(ThreadPullRequestSnapshot),
   stack: Schema.NullOr(ThreadPullRequestStack),
   watch: Schema.optional(ThreadPullRequestWatch),
