@@ -16,6 +16,11 @@ describe("invokesLandCommand", () => {
       "node .github/scripts/landing-turn.cjs \\\n  land",
       "node .github/scripts/landing-turn.cjs land;",
       "node .github/scripts/landing-turn.cjs land\n",
+      "node .github/scripts/landing-turn.cjs land --local",
+      'node .github/scripts/landing-turn.cjs land --local --finalize "vp run a; vp run b"',
+      "node .github/scripts/landing-turn.cjs push 715c27a373",
+      "node .github/scripts/landing-turn.cjs land-rebased --base abc123 --head def456",
+      "# land it\nnode .github/scripts/landing-turn.cjs land # after checks",
     ]) {
       assert.isTrue(invokesLandCommand(command), command);
     }
@@ -36,6 +41,9 @@ describe("invokesLandCommand", () => {
       "node .github/scripts/landing-turn.cjs land && echo landed || true",
       "exit 0; node .github/scripts/landing-turn.cjs land",
       "(node .github/scripts/landing-turn.cjs land) &",
+      "true # ; node .github/scripts/landing-turn.cjs land",
+      "true \\; node .github/scripts/landing-turn.cjs land",
+      "node .github/scripts/landing-turn.cjs holder",
     ]) {
       assert.isFalse(invokesLandCommand(command), command);
     }
