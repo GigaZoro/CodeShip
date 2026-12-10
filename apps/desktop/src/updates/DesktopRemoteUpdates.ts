@@ -188,7 +188,10 @@ export const listen: Effect.Effect<
                   Effect.flatMap((state) =>
                     publishReport(
                       state,
-                      { outcome: "failed", reason: error.message },
+                      {
+                        outcome: "failed",
+                        reason: DesktopUpdates.pinnedDesktopArtifactMessage(error.reason),
+                      },
                       request.requestId,
                     ),
                   ),

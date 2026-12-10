@@ -378,8 +378,13 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
       ),
     sentStates,
     emit: (eventName: string, payload?: unknown) => {
+      // Native download events include the installer path. Tests can override it to model a bad event.
+      const event =
+        eventName === "update-downloaded" && typeof payload === "object" && payload !== null
+          ? { downloadedFile: "/cache/pending/installer", ...payload }
+          : payload;
       for (const listener of listeners.get(eventName) ?? []) {
-        listener(payload);
+        listener(event);
       }
     },
   };

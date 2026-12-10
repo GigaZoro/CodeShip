@@ -60,6 +60,7 @@ import {
   reduceDesktopUpdateStateOnCheckStart,
   reduceDesktopUpdateStateOnDownloadComplete,
   reduceDesktopUpdateStateOnDownloadFailure,
+  reduceDesktopUpdateStateOnDownloadLost,
   reduceDesktopUpdateStateOnDownloadProgress,
   reduceDesktopUpdateStateOnDownloadStart,
   reduceDesktopUpdateStateOnInstallFailure,
@@ -213,10 +214,31 @@ export class PinnedDesktopArtifactError extends Schema.TaggedError<PinnedDesktop
   }
 }
 
+export function pinnedDesktopArtifactMessage(reason: PinnedDesktopArtifactError["reason"]): string {
+  switch (reason) {
+    case "missing":
+      return t("The downloaded installer is missing. Check for updates again.");
+    case "digest-mismatch":
+      return t(
+        "The downloaded installer does not match the selected release. Check for updates again.",
+      );
+    case "download":
+      return t("Could not download the selected update. Try again.");
+    case "target-mismatch":
+      return t("The selected installer does not match this desktop installation.");
+    case "cleanup":
+      return t("Could not remove the invalid installer. Check for updates again.");
+    case "record":
+      return t("Could not save the update before restarting. Try again.");
+    case "unavailable":
+      return t("The selected update is unavailable. Check for updates again.");
+  }
+}
+
 class DownloadedDesktopArtifactError extends Schema.TaggedError<DownloadedDesktopArtifactError>()(
   "DownloadedDesktopArtifactError",
   {
-    reason: Schema.Literals(["unreadable", "missing"]),
+    reason: Schema.Literals(["unreadable", "missing", "no-reference"]),
     cause: Schema.optionalKey(Schema.Defect()),
   },
 ) {
@@ -751,7 +773,11 @@ export const make = Effect.gen(function* () {
           )(function* (error) {
             const failedAt = yield* currentIsoTimestamp;
             yield* updateState((current) =>
-              reduceDesktopUpdateStateOnCheckFailure(current, error.message, failedAt),
+              reduceDesktopUpdateStateOnCheckFailure(
+                current,
+                t("Could not check for updates."),
+                failedAt,
+              ),
             );
             yield* logUpdaterError(error.message, {
               errorTag: error._tag,
@@ -786,6 +812,9 @@ export const make = Effect.gen(function* () {
   const readInstallable = stateMutex.withPermits(1)(
     Effect.gen(function* () {
       const state = yield* Ref.get(updateStateRef);
+      if (Option.isNone(yield* Ref.get(downloadedFileRef)) && !(yield* Ref.get(stagedPinRef))) {
+        return { state, version: null };
+      }
       if (state.downloadedVersion !== null) return { state, version: state.downloadedVersion };
       const superseded = Option.getOrNull(yield* Ref.get(supersededDownloadRef));
       const installable =
@@ -857,7 +886,10 @@ export const make = Effect.gen(function* () {
             function* (error) {
               const cause = describeUpdateErrorCause(error.cause);
               yield* updateState((current) =>
-                reduceDesktopUpdateStateOnDownloadFailure(current, `${error.message} ${cause}`),
+                reduceDesktopUpdateStateOnDownloadFailure(
+                  current,
+                  t("Could not download the update."),
+                ),
               );
               yield* logUpdaterError(error.message, {
                 errorTag: error._tag,
@@ -880,7 +912,10 @@ export const make = Effect.gen(function* () {
           const error = new DesktopUpdateUnexpectedActionError({ action: "download", cause });
           return Effect.gen(function* () {
             yield* updateState((current) =>
-              reduceDesktopUpdateStateOnDownloadFailure(current, error.message),
+              reduceDesktopUpdateStateOnDownloadFailure(
+                current,
+                t("Could not download the update."),
+              ),
             );
             yield* logUpdaterError(error.message, {
               errorTag: error._tag,
@@ -933,10 +968,9 @@ export const make = Effect.gen(function* () {
   const discardDownload = Effect.gen(function* () {
     yield* Ref.set(stagedPinRef, undefined);
     yield* Ref.set(downloadedFileRef, Option.none());
-    yield* setState(
-      yield* noOfferState(yield* Ref.get(updateStateRef), yield* currentIsoTimestamp),
-    );
+    const state = yield* updateState(reduceDesktopUpdateStateOnDownloadLost);
     yield* Ref.set(supersededDownloadRef, Option.none());
+    return state;
   });
 
   const hasInvalidBytes = (error: PinnedDesktopArtifactError) =>
@@ -1010,15 +1044,9 @@ export const make = Effect.gen(function* () {
         if (retained) return;
       }
       // The native updater keeps only one download. A failed replacement also invalidates it.
-      yield* Ref.set(stagedPinRef, undefined);
-      yield* Ref.set(downloadedFileRef, Option.none());
       yield* Ref.set(pinDownloading, true);
-      stateWithoutDownload = yield* noOfferState(
-        yield* Ref.get(updateStateRef),
-        yield* currentIsoTimestamp,
-      );
+      stateWithoutDownload = yield* discardDownload;
       yield* setState(reduceDesktopUpdateStateOnDownloadStart(stateWithoutDownload));
-      yield* Ref.set(supersededDownloadRef, Option.none());
       const file = yield* electronUpdater.downloadPinnedRelease(release, policy.feedUrl).pipe(
         Effect.mapError(
           (cause) =>
@@ -1039,7 +1067,12 @@ export const make = Effect.gen(function* () {
       Effect.tapError((error) => {
         return Effect.all(
           [
-            updateState((state) => reduceDesktopUpdateStateOnDownloadFailure(state, error.message)),
+            updateState((state) =>
+              reduceDesktopUpdateStateOnDownloadFailure(
+                state,
+                pinnedDesktopArtifactMessage(error.reason),
+              ),
+            ),
             logUpdaterError(error.message, {
               errorTag: error._tag,
               cause: describeUpdateErrorCause(error.cause),
@@ -1221,8 +1254,9 @@ export const make = Effect.gen(function* () {
         discard: true,
       }).pipe(Effect.exit);
       yield* updateState((current) => {
-        const failure = reduceDesktopUpdateStateOnInstallFailure(current, message);
-        return checkAgain ? { ...failure, status: "error" } : failure;
+        return checkAgain
+          ? reduceDesktopUpdateStateOnDownloadLost(current, message)
+          : reduceDesktopUpdateStateOnInstallFailure(current, message);
       });
       if (Exit.isFailure(restartExit)) {
         yield* logUpdaterError("Desktop update install recovery could not restart every backend.");
@@ -1249,6 +1283,21 @@ export const make = Effect.gen(function* () {
       expectedVersion: expectedVersion ?? null,
       activeAction: Option.getOrNull(yield* Ref.get(activeUpdateActionRef)),
     });
+  });
+
+  const verifyManualInstaller = Effect.gen(function* () {
+    const file = yield* Ref.get(downloadedFileRef);
+    if (Option.isNone(file)) {
+      return yield* new DownloadedDesktopArtifactError({ reason: "no-reference" });
+    }
+    const exists = yield* fileSystem
+      .exists(file.value)
+      .pipe(
+        Effect.mapError(
+          (cause) => new DownloadedDesktopArtifactError({ reason: "unreadable", cause }),
+        ),
+      );
+    if (!exists) return yield* new DownloadedDesktopArtifactError({ reason: "missing" });
   });
 
   const installDownloadedUpdate = ({
@@ -1336,19 +1385,7 @@ export const make = Effect.gen(function* () {
           if (pinned !== undefined) {
             yield* verifyStagedBytes(pinned.release, pinned.file);
           } else {
-            const file = yield* Ref.get(downloadedFileRef);
-            if (Option.isSome(file)) {
-              const exists = yield* fileSystem
-                .exists(file.value)
-                .pipe(
-                  Effect.mapError(
-                    (cause) => new DownloadedDesktopArtifactError({ reason: "unreadable", cause }),
-                  ),
-                );
-              if (!exists) {
-                return yield* new DownloadedDesktopArtifactError({ reason: "missing" });
-              }
-            }
+            yield* verifyManualInstaller;
           }
           yield* Ref.set(desktopState.quitting, true);
           yield* Ref.set(installRunningBackendsRef, []);
@@ -1376,6 +1413,7 @@ export const make = Effect.gen(function* () {
             { concurrency: "unbounded" },
           );
           if (pinned !== undefined) yield* verifyStagedBytes(pinned.release, pinned.file);
+          else yield* verifyManualInstaller;
           yield* electronUpdater.quitAndInstall({
             isSilent: true,
             isForceRunAfter: true,
@@ -1387,21 +1425,25 @@ export const make = Effect.gen(function* () {
               function* (error) {
                 yield* discardDownload;
                 yield* recoverFailedInstall(
-                  error.reason === "missing"
-                    ? t("The downloaded installer is missing. Check for updates again.")
-                    : t("The downloaded installer could not be read. Check for updates again."),
+                  error.reason === "unreadable"
+                    ? t("The downloaded installer could not be read. Check for updates again.")
+                    : t("The downloaded installer is missing. Check for updates again."),
                   true,
                 );
                 yield* logUpdaterError(error.message, {
                   errorTag: error._tag,
                   cause: describeUpdateErrorCause(error.cause),
                 });
-                return { accepted: true, completed: false, failed: true };
+                return {
+                  accepted: error.reason !== "no-reference",
+                  completed: false,
+                  failed: true,
+                };
               },
             ),
             PinnedDesktopArtifactError: (error) =>
               recoverFailedInstall(
-                error.message,
+                pinnedDesktopArtifactMessage(error.reason),
                 error.reason === "missing" ||
                   error.reason === "digest-mismatch" ||
                   error.reason === "cleanup",
@@ -1416,7 +1458,7 @@ export const make = Effect.gen(function* () {
               ),
             ElectronUpdaterQuitAndInstallError: Effect.fn("desktop.updates.handleInstallFailure")(
               function* (error) {
-                yield* recoverFailedInstall(error.message);
+                yield* recoverFailedInstall(t("Could not install the update."));
                 yield* logUpdaterError(error.message, {
                   errorTag: error._tag,
                   cause: describeUpdateErrorCause(error.cause),
@@ -1435,7 +1477,7 @@ export const make = Effect.gen(function* () {
                 return yield* Effect.failCause(cause);
               }
               const error = new DesktopUpdateUnexpectedActionError({ action: "install", cause });
-              yield* recoverFailedInstall(error.message);
+              yield* recoverFailedInstall(t("Could not install the update."));
               yield* logUpdaterError(error.message, {
                 errorTag: error._tag,
                 cause: describeUpdateErrorCause(error.cause),
@@ -1567,7 +1609,7 @@ export const make = Effect.gen(function* () {
       cause,
     });
     if (Option.isSome(activeAction) && activeAction.value === "install") {
-      yield* recoverFailedInstall(error.message);
+      yield* recoverFailedInstall(t("Could not install the update."));
       yield* logUpdaterError(error.message, {
         errorTag: error._tag,
         cause: describeUpdateErrorCause(error.cause),
@@ -1579,7 +1621,11 @@ export const make = Effect.gen(function* () {
     if (Option.isNone(activeAction)) {
       const checkedAt = yield* currentIsoTimestamp;
       yield* updateState((current) =>
-        reduceDesktopUpdateStateOnBackgroundError(current, error.message, checkedAt),
+        reduceDesktopUpdateStateOnBackgroundError(
+          current,
+          t("Could not check for updates."),
+          checkedAt,
+        ),
       );
     }
 

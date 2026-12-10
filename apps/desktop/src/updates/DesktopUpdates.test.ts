@@ -29,6 +29,8 @@ import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import * as DesktopState from "../app/DesktopState.ts";
 import * as DesktopUpdatePolicy from "./DesktopUpdatePolicy.ts";
 import * as DesktopUpdates from "./DesktopUpdates.ts";
+import { nextRemoteDesktopUpdateStep } from "./remoteUpdateFlow.ts";
+import { resolveDesktopUpdateButtonAction } from "@t3tools/shared/desktopAutoUpdate";
 import { flushCallbacks, makeHarness } from "./updatesTestHarness.ts";
 
 const pinnedBytes = "installer A";
@@ -607,10 +609,7 @@ describe("DesktopUpdates", () => {
         );
         assert.notProperty(loggedAnnotation, "error");
         assert.notInclude(Object.values(loggedAnnotation).map(String).join(" "), "secret");
-        assert.equal(
-          state.message,
-          "Electron updater failed to check for updates on channel default.",
-        );
+        assert.equal(state.message, "Could not check for updates.");
         assert.notInclude(state.message ?? "", "secret");
       }),
     ).pipe(
@@ -649,7 +648,7 @@ describe("DesktopUpdates", () => {
         const failedState = yield* updates.getState;
         assert.equal(failedState.status, "available");
         assert.equal(failedState.errorContext, "download");
-        assert.equal(failedState.message, "Desktop update download action failed unexpectedly.");
+        assert.equal(failedState.message, "Could not download the update.");
 
         const changedState = yield* updates.setChannel("nightly");
         assert.equal(changedState.channel, "nightly");
@@ -657,7 +656,7 @@ describe("DesktopUpdates", () => {
     ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
   });
 
-  it.effect("shows why a download failed, not only the channel", () => {
+  it.effect("shows a translated download failure without the native error", () => {
     const harness = makeHarness({
       downloadUpdate: Effect.fail(
         new ElectronUpdater.ElectronUpdaterDownloadUpdateError({
@@ -679,7 +678,7 @@ describe("DesktopUpdates", () => {
 
         const state = yield* updates.getState;
         assert.equal(state.errorContext, "download");
-        assert.include(state.message ?? "", "ERR_CONTENT_LENGTH_MISMATCH");
+        assert.equal(state.message, "Could not download the update.");
       }),
     ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
   });
@@ -823,7 +822,15 @@ describe("DesktopUpdates", () => {
   });
 
   it.effect("does not refresh the feed if a manual download disappears before install", () => {
-    const harness = makeHarness();
+    const harness = makeHarness({
+      checkForUpdates: Effect.sync(() =>
+        harness.emit("update-available", { version: pin.version }),
+      ),
+      downloadUpdate: Effect.sync(() => {
+        harness.deletedFiles.delete(pinnedFile);
+        harness.emit("update-downloaded", { version: pin.version, downloadedFile: pinnedFile });
+      }),
+    });
 
     return Effect.scoped(
       Effect.gen(function* () {
@@ -841,7 +848,60 @@ describe("DesktopUpdates", () => {
         );
         assert.equal(harness.checkCount(), 0);
         assert.equal(harness.downloadCount(), 0);
+        assert.isFalse((yield* updates.installPrepared(pin.version)).accepted);
         assert.equal(harness.quitAndInstalls(), 0);
+        assert.isEmpty(harness.installSteps);
+        assert.equal(harness.installRecords.size, 0);
+
+        const checked = yield* updates.check("manual");
+        assert.equal(checked.state.status, "available");
+        assert.equal(checked.state.availableVersion, pin.version);
+        assert.isNull(checked.state.downloadedVersion);
+        const downloaded = yield* updates.download;
+        assert.isTrue(downloaded.completed);
+        yield* flushCallbacks;
+        assert.equal((yield* updates.getState).downloadedVersion, pin.version);
+      }),
+    ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
+  });
+
+  it.effect("refuses an install when the download has no installer file reference", () => {
+    const harness = makeHarness();
+    return Effect.scoped(
+      Effect.gen(function* () {
+        const updates = yield* DesktopUpdates.DesktopUpdates;
+        yield* updates.configure;
+        harness.emit("update-downloaded", { version: pin.version, downloadedFile: undefined });
+        yield* flushCallbacks;
+        const result = yield* updates.installPrepared(pin.version);
+        assert.isFalse(result.accepted);
+        assert.isEmpty(harness.installSteps);
+        assert.equal(harness.installRecords.size, 0);
+        assert.equal(harness.quitAndInstalls(), 0);
+      }),
+    ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
+  });
+
+  it.effect("clears the old installer offer when replacement staging fails", () => {
+    const harness = makeHarness({ downloadPinnedRelease: () => Effect.succeed(pinnedFile) });
+    return Effect.scoped(
+      Effect.gen(function* () {
+        const updates = yield* DesktopUpdates.DesktopUpdates;
+        yield* updates.configure;
+        harness.emit("update-downloaded", { version: "1.2.5" });
+        yield* flushCallbacks;
+        assert.equal(yield* updates.installableVersion, "1.2.5");
+        harness.artifactContents.set(pinnedFile, "different bytes for the same version");
+
+        const failure = yield* updates.stagePinnedRelease(pin).pipe(Effect.flip);
+        assert.equal(failure.reason, "digest-mismatch");
+        const state = yield* updates.getState;
+        assert.isNull(state.downloadedVersion);
+        assert.isNull(yield* updates.installableVersion);
+        assert.equal(
+          state.message,
+          "The downloaded installer does not match the selected release. Check for updates again.",
+        );
       }),
     ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
   });
@@ -907,7 +967,7 @@ describe("DesktopUpdates", () => {
         const failedState = yield* updates.getState;
         assert.equal(failedState.status, "downloaded");
         assert.equal(failedState.errorContext, "install");
-        assert.equal(failedState.message, "Desktop update install action failed unexpectedly.");
+        assert.equal(failedState.message, "Could not install the update.");
 
         const changedState = yield* updates.setChannel("nightly");
         assert.equal(changedState.channel, "nightly");
@@ -1296,9 +1356,18 @@ describe("DesktopUpdates", () => {
   );
 
   it.effect.each([
-    { reason: "digest-mismatch", contents: "different bytes for the same version" },
-    { reason: "missing", contents: undefined },
-  ])("fails closed when a pinned cache hit is $reason", ({ reason, contents }) => {
+    {
+      reason: "digest-mismatch",
+      contents: "different bytes for the same version",
+      message:
+        "The downloaded installer does not match the selected release. Check for updates again.",
+    },
+    {
+      reason: "missing",
+      contents: undefined,
+      message: "The downloaded installer is missing. Check for updates again.",
+    },
+  ])("fails closed when a pinned cache hit is $reason", ({ contents, message }) => {
     const harness = makeHarness({ downloadPinnedRelease: () => Effect.succeed(pinnedFile) });
     harness.artifactContents.set(pinnedFile, pinnedBytes);
 
@@ -1312,8 +1381,33 @@ describe("DesktopUpdates", () => {
 
         const result = yield* updates.installPrepared(pin.version, pin);
         assert.isTrue(result.failed);
-        assert.include(result.state.message, reason);
+        const retry = yield* updates.installPrepared(pin.version);
+        const pinnedRetry = yield* updates.installPrepared(pin.version, pin);
+        assert.deepEqual(
+          {
+            retryAccepted: retry.accepted,
+            pinnedRetryAccepted: pinnedRetry.accepted,
+            quits: harness.quitAndInstalls(),
+            downloadedVersion: result.state.downloadedVersion,
+            remoteAction: nextRemoteDesktopUpdateStep(
+              result.state,
+              { checks: 0, downloads: 0 },
+              null,
+            ).action,
+            buttonAction: resolveDesktopUpdateButtonAction(result.state),
+          },
+          {
+            retryAccepted: false,
+            pinnedRetryAccepted: false,
+            quits: 0,
+            downloadedVersion: null,
+            remoteAction: "check",
+            buttonAction: "none",
+          },
+        );
+        assert.equal(result.state.message, message);
         assert.deepEqual(harness.installSteps, []);
+        assert.equal(harness.installRecords.size, 0);
         assert.equal(harness.checkCount(), 0);
         assert.equal(harness.downloadCount(), 0);
       }),
