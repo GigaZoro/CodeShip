@@ -10,8 +10,10 @@ const {
   testing: {
     KEPT_CHECKOUTS,
     acquireCheckoutSlot,
+    checkoutLockReason,
     release,
     removeCheckout,
+    removeUnownedCheckout,
     stopDirtyGroup,
     tryAcquire,
     withPrivateCheckout,
@@ -583,57 +585,119 @@ test(
       );
       assert.ok(worktrees.includes(path.resolve(human)));
       assert.ok(worktrees.includes(path.resolve(plain)));
-      const humanLock = git(dir, "worktree", "list", "--porcelain")
-        .split("\n\n")
-        .find((block) => block.startsWith(`worktree ${human}`));
-      assert.match(humanLock, /^locked initializing$/m);
+      assert.deepEqual(
+        adminEntries(common).filter((entry) => /extra-/.test(`${entry.locked} ${entry.gitdir}`)),
+        [],
+      );
+      assert.equal(lockOf(git, dir, human), "initializing");
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
   },
 );
 
+/** Each Git admin entry of the clone, with its lock reason and recorded gitdir when present. */
+function adminEntries(common) {
+  const admin = path.join(common, "worktrees");
+  const read = (file) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8").trim() : null);
+  return (fs.existsSync(admin) ? fs.readdirSync(admin) : []).map((name) => ({
+    name,
+    locked: read(path.join(admin, name, "locked")),
+    gitdir: read(path.join(admin, name, "gitdir")),
+  }));
+}
+
+/** The lock reason Git lists for `worktree`, or null when it is unlocked or not registered. */
+function lockOf(git, dir, worktree) {
+  for (const block of git(dir, "worktree", "list", "--porcelain").split("\n\n")) {
+    const listed = block.match(/^worktree (.+)$/m)?.[1];
+    if (listed && path.resolve(listed) === path.resolve(worktree)) {
+      return block.match(/^locked ?(.*)$/m)?.[1] ?? null;
+    }
+  }
+  return null;
+}
+
 test(
-  "checkout removal unlocks its own registration through a symlinked path or a relative gitdir, and no other",
+  "removing an owned checkout deletes only its own registration, however far Git got, and keeps every other",
   POSIX_ONLY,
   async () => {
     const { root, dir, first, git, listed } = checkoutFixture();
     try {
-      const real = path.join(root, "real");
-      const linked = path.join(root, "linked");
-      fs.mkdirSync(real);
-      fs.symlinkSync(real, linked);
-      const viaLink = path.join(linked, "via-link");
-      const relative = path.join(real, "relative");
-      const other = path.join(real, "other");
-      git(dir, "worktree", "add", "-q", "--detach", viaLink, first);
-      git(
-        dir,
-        "-c",
-        "worktree.useRelativePaths=true",
-        "worktree",
-        "add",
-        "-q",
-        "--detach",
-        relative,
-        first,
+      const common = git(dir, "rev-parse", "--path-format=absolute", "--git-common-dir");
+      const ownedAdd = (worktree, ...config) =>
+        git(
+          dir,
+          ...config,
+          "worktree",
+          "add",
+          "-q",
+          "--detach",
+          "--lock",
+          "--reason",
+          checkoutLockReason(worktree),
+          worktree,
+          first,
+        );
+      // A symlink to a deeper folder, with relative paths, so Git's recorded paths differ from the slot's.
+      const deep = path.join(root, "a", "b", "c");
+      fs.mkdirSync(deep, { recursive: true });
+      const alias = path.join(root, "alias");
+      fs.symlinkSync(deep, alias);
+      const throughAlias = path.join(alias, "through-alias");
+      ownedAdd(throughAlias, "-c", "worktree.useRelativePaths=true");
+      // Cancelled after Git locked the entry but before it wrote the checkout's `.git` and the entry's gitdir.
+      const early = path.join(root, "early");
+      ownedAdd(early);
+      const earlyEntry = adminEntries(common).find(
+        (entry) => entry.locked === checkoutLockReason(early),
       );
-      git(dir, "worktree", "add", "-q", "--detach", other, first);
-      for (const worktree of [viaLink, relative, other]) {
-        git(dir, "worktree", "lock", "--reason", "initializing", worktree);
-      }
-      fs.rmSync(path.join(real, "other"), { recursive: true, force: true });
-      await removeCheckout(dir, viaLink);
-      await removeCheckout(dir, relative);
+      fs.rmSync(path.join(early, ".git"));
+      fs.rmSync(path.join(common, "worktrees", earlyEntry.name, "gitdir"));
+      // Cancelled after the checkout was deleted, so the retry finds no checkout at all.
+      const retried = path.join(root, "retried");
+      ownedAdd(retried);
+      fs.rmSync(retried, { recursive: true, force: true });
+      const stale = path.join(root, "stale");
+      const kept = path.join(root, "kept");
+      git(dir, "worktree", "add", "-q", "--detach", stale, first);
+      git(dir, "worktree", "add", "-q", "--detach", kept, first);
+      git(dir, "worktree", "lock", "--reason", "initializing", kept);
+      fs.rmSync(stale, { recursive: true, force: true });
+
+      for (const worktree of [throughAlias, early, retried]) await removeCheckout(dir, worktree);
+
+      assert.deepEqual(
+        adminEntries(common).filter((entry) => entry.locked?.startsWith("t3 landing checkout ")),
+        [],
+      );
+      for (const gone of [throughAlias, early, retried]) assert.equal(fs.existsSync(gone), false);
       const worktrees = listed();
-      assert.ok(!worktrees.includes(path.join(real, "via-link")));
-      assert.ok(!worktrees.includes(relative));
-      assert.ok(worktrees.includes(other));
+      assert.ok(worktrees.includes(path.resolve(stale)), "an unrelated stale registration stays");
+      assert.ok(worktrees.includes(path.resolve(kept)));
+      assert.equal(lockOf(git, dir, kept), "initializing");
+      assert.ok(fs.existsSync(path.join(kept, "base.txt")));
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
   },
 );
+
+test("an old temp checkout locked after the sweep listed it stays registered and on disk", async () => {
+  const { root, dir, first, git, listed } = checkoutFixture();
+  try {
+    const old = path.join(root, `t3-landing-${randomUUID()}`);
+    git(dir, "worktree", "add", "-q", "--detach", old, first);
+    git(dir, "worktree", "lock", "--reason", "kept by hand", old);
+    const removed = await removeUnownedCheckout(dir, old);
+    assert.equal(removed.ok, false);
+    assert.ok(listed().includes(path.resolve(old)));
+    assert.equal(lockOf(git, dir, old), "kept by hand");
+    assert.ok(fs.existsSync(path.join(old, "base.txt")));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test("the old temp-checkout sweep leaves a person's locked worktree, mounted or not, alone", async () => {
   const { root, dir, first, git, listed } = checkoutFixture();
@@ -649,14 +713,11 @@ test("the old temp-checkout sweep leaves a person's locked worktree, mounted or 
     const slot = await acquireCheckoutSlot({ cwd: dir, warmLimit: 1, now: () => outlived });
     slot.release();
     const worktrees = listed();
-    assert.ok(worktrees.includes(path.resolve(unmounted)));
-    assert.ok(worktrees.includes(path.resolve(mounted)));
-    assert.ok(fs.existsSync(path.join(mounted, "base.txt")));
-    const blocks = git(dir, "worktree", "list", "--porcelain").split("\n\n");
     for (const worktree of [unmounted, mounted]) {
-      const block = blocks.find((entry) => entry.startsWith(`worktree ${worktree}\n`));
-      assert.match(block, /^locked kept by hand$/m);
+      assert.ok(worktrees.includes(path.resolve(worktree)));
+      assert.equal(lockOf(git, dir, worktree), "kept by hand");
     }
+    assert.ok(fs.existsSync(path.join(mounted, "base.txt")));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -673,26 +734,33 @@ const CASE_INSENSITIVE_TMP = (() => {
 })();
 
 test(
-  "checkout removal unlocks its own registration and not one whose path differs only in case",
+  "removing an owned checkout keeps a locked registration whose path differs only in case",
   { skip: CASE_INSENSITIVE_TMP },
   async () => {
     const { root, dir, first, git, listed } = checkoutFixture();
     try {
       const own = path.join(root, "Pair");
       const other = path.join(root, "pair");
-      for (const worktree of [own, other]) {
-        git(dir, "worktree", "add", "-q", "--detach", worktree, first);
-        git(dir, "worktree", "lock", "--reason", "initializing", worktree);
-      }
+      git(
+        dir,
+        "worktree",
+        "add",
+        "-q",
+        "--detach",
+        "--lock",
+        "--reason",
+        checkoutLockReason(own),
+        own,
+        first,
+      );
+      git(dir, "worktree", "add", "-q", "--detach", other, first);
+      git(dir, "worktree", "lock", "--reason", "initializing", other);
       await removeCheckout(dir, own);
       const worktrees = listed();
-      assert.ok(!worktrees.includes(own));
-      assert.ok(worktrees.includes(other));
+      assert.ok(!worktrees.includes(path.resolve(own)));
+      assert.ok(worktrees.includes(path.resolve(other)));
+      assert.equal(lockOf(git, dir, other), "initializing");
       assert.ok(fs.existsSync(path.join(other, "base.txt")));
-      const block = git(dir, "worktree", "list", "--porcelain")
-        .split("\n\n")
-        .find((entry) => entry.startsWith(`worktree ${other}\n`));
-      assert.match(block, /^locked initializing$/m);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
