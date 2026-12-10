@@ -1991,7 +1991,12 @@ it.effect("landing readiness counts only ready, unlanded changes, longest ready 
     const now = yield* DateTime.now;
     const ago = (minutes: number) => DateTime.subtract(now, { minutes });
     const iso = (minutes: number) => DateTime.formatIso(ago(minutes));
-    const create = (id: string, tags?: ReadonlyArray<string>, parentThreadId?: ThreadId) => {
+    const create = (
+      id: string,
+      tags?: ReadonlyArray<string>,
+      parentThreadId?: ThreadId,
+      ownWorktree = true,
+    ) => {
       const threadId = ThreadId.make(id);
       const thread = {
         ...(tags === undefined ? {} : { tags }),
@@ -2005,7 +2010,7 @@ it.effect("landing readiness counts only ready, unlanded changes, longest ready 
         runtimeMode: "full-access" as const,
         interactionMode: "default" as const,
         branch: id,
-        worktreePath: `/worktrees/${id}`,
+        worktreePath: ownWorktree ? `/worktrees/${id}` : null,
         activeProviderThreadId: null,
         lineage:
           parentThreadId === undefined
@@ -2035,6 +2040,7 @@ it.effect("landing readiness counts only ready, unlanded changes, longest ready 
         .pipe(Effect.as(thread));
     };
     type Thread = Effect.Success<ReturnType<typeof create>>;
+    let pullRequestNumber = 0;
     const linkPullRequest = (
       thread: Thread,
       minutesAgo: number,
@@ -2048,6 +2054,7 @@ it.effect("landing readiness counts only ready, unlanded changes, longest ready 
         readonly rebaseRequired?: boolean;
       },
       readySinceMinutesAgo?: number,
+      number = (pullRequestNumber += 1),
     ) =>
       store.apply({
         id: EventId.make(`event:${thread.id}:pull-requests`),
@@ -2060,8 +2067,8 @@ it.effect("landing readiness counts only ready, unlanded changes, longest ready 
             {
               host: "github.com",
               repository: "owner/repository",
-              number: 1,
-              url: "https://github.com/owner/repository/pull/1",
+              number,
+              url: `https://github.com/owner/repository/pull/${number}`,
               source: "agent" as const,
               linkedAt: iso(minutesAgo),
               ...(readySinceMinutesAgo === undefined
@@ -2121,18 +2128,20 @@ it.effect("landing readiness counts only ready, unlanded changes, longest ready 
           completedAt: status === "completed" ? at : null,
           updatedAt,
           workflowRole: "review",
-          ...(verdict === null
-            ? {}
-            : {
-                review: {
-                  part: 1,
-                  round,
-                  outcome: {
-                    verdict,
-                    reviewer: { driver, providerInstanceId, model: null },
+          ...(status === "running"
+            ? { review: { part: 1, round } }
+            : verdict === null
+              ? {}
+              : {
+                  review: {
+                    part: 1,
+                    round,
+                    outcome: {
+                      verdict,
+                      reviewer: { driver, providerInstanceId, model: null },
+                    },
                   },
-                },
-              }),
+                }),
         },
       });
     };
@@ -2150,11 +2159,12 @@ it.effect("landing readiness counts only ready, unlanded changes, longest ready 
       minutesAgo: number,
       exitCode: number,
       command = "node .github/scripts/landing-turn.cjs land",
+      cwd = thread.worktreePath,
     ) =>
       sql`
         INSERT INTO command_runs (task_id, thread_id, run_id, command, cwd, directory, status, exit_code, started_at, deadline_at, ended_at)
         VALUES (${`task:${thread.id}:land`}, ${thread.id}, ${`run:${thread.id}:land`},
-          ${command}, ${thread.worktreePath}, '/logs', 'exited',
+          ${command}, ${cwd}, '/logs', 'exited',
           ${exitCode}, ${iso(minutesAgo + 1)}, ${iso(minutesAgo - 60)}, ${iso(minutesAgo)})
       `;
     const landFromShell = (thread: Thread, minutesAgo: number) =>
@@ -2250,10 +2260,44 @@ it.effect("landing readiness counts only ready, unlanded changes, longest ready 
     yield* linkPullRequest(merger, 40, { state: "merged", mergedAt: iso(10) });
     // A reviewer's own chat lands nothing.
     yield* reviewed("not-ready:review-chat", 30, ["review"]);
+    // A landing by the chat above, run in another repository's checkout, did not land this change.
+    const otherRepoLander = yield* create("not-ready:other-repo-parent");
+    yield* reviewed("ready:cross-repo-child", 30, undefined, otherRepoLander.id);
+    yield* landWithCommand(otherRepoLander, 10, 0, undefined, "/checkouts/other-repo");
+    // A delegated chat without a worktree of its own may work in another repository: only its own
+    // landings count.
+    const sharedCheckoutLander = yield* create("not-ready:shared-checkout-parent");
+    const unplaced = yield* create(
+      "ready:no-worktree-child",
+      undefined,
+      sharedCheckoutLander.id,
+      false,
+    );
+    yield* addReview(unplaced, 30, "completed");
+    yield* landWithCommand(sharedCheckoutLander, 10, 0);
+    // An approved round followed by a round still under review is not ready.
+    const rereviewing = yield* create("not-ready:newer-round-pending");
+    yield* addReview(rereviewing, 60, "completed");
+    yield* addReview(rereviewing, 5, "running", 5, null, 2);
+    // A pull request merged as recorded on another chat is landed for every chat that links it.
+    const mergedElsewhere = yield* create("not-ready:pr-merged-elsewhere");
+    yield* linkPullRequest(mergedElsewhere, 6 * 60, { state: "open" }, undefined, 900);
+    yield* linkPullRequest(
+      yield* create("not-ready:pr-merged-here"),
+      6 * 60,
+      {
+        state: "merged",
+        mergedAt: iso(10),
+      },
+      undefined,
+      900,
+    );
 
     assert.deepEqual(yield* store.getThreadsAwaitingLanding, [
       ThreadId.make("ready:review-30h"),
       ThreadId.make("ready:pr"),
+      ThreadId.make("ready:cross-repo-child"),
+      ThreadId.make("ready:no-worktree-child"),
       ThreadId.make("ready:review-30m"),
       ThreadId.make("ready:mention-only"),
       ThreadId.make("ready:land-failed"),
