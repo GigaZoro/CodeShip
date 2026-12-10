@@ -17,6 +17,7 @@ Credential fields in Settings (provider env vars, source control tokens, usage k
 
 - Click the check button to verify a reference immediately.
 - T3.CodeShip reads secrets on demand (e.g. when starting a provider). If 1Password is locked, unlock it on the server and click **Refresh** in **Settings → Providers**.
+- A key the account can run without does not stop it while 1Password is locked: a Claude plan account without its **API credits key** runs on its plan login, and an Antigravity account signed in with Google runs without its API key. The account picks the key up after you unlock 1Password and click **Refresh**. A key the account needs, such as a pay-per-use Claude account's key, still stops it until it can be read.
 - Removing a secret provider clears fields referencing it in T3.CodeShip without touching 1Password.
 
 ## When an agent asks for a secret

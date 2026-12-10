@@ -203,10 +203,16 @@ const readInstanceSecrets = Effect.fn("ProviderInstanceRegistry.readInstanceSecr
 
 function materializeInstanceSecrets(
   variables: ProviderInstanceEnvironment,
-  configFields: ReadonlyArray<{ readonly field: string; readonly key?: string | undefined }>,
+  configFields: ReadonlyArray<{
+    readonly field: string;
+    readonly key?: string | undefined;
+    readonly required: boolean;
+  }>,
   values: ReadonlyArray<string | undefined>,
 ) {
   const unreadable: Array<string> = [];
+  // Config credentials the settings can run without, such as a plan's API credits key.
+  const skipped: Array<string> = [];
   let index = 0;
   // An empty secret reads as unreadable, so a driver cannot fall back to an inherited credential.
   const next = () => {
@@ -222,14 +228,19 @@ function materializeInstanceSecrets(
     }
     return [{ ...variable, value: secret, sensitive: true }];
   });
-  const config = configFields.flatMap(({ field, key }) => {
+  const config = configFields.flatMap(({ field, key, required }) => {
     const secret = next();
     if (secret !== undefined) return [{ field, key, value: secret }];
-    unreadable.push(field);
-    return [];
+    if (required) {
+      unreadable.push(field);
+      return [];
+    }
+    skipped.push(field);
+    // Empty, not left out: the driver never sees the reference, and a checked value replaces it.
+    return [{ field, key, value: "" }];
   });
   const secrets: InstanceSecrets = { environment, config };
-  return { secrets, unreadable };
+  return { secrets, unreadable, skipped };
 }
 
 // Replaces only the checked reference's value in the secrets a live instance already holds, so
@@ -376,13 +387,14 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
       }),
     };
   }
-  const { secrets, unreadable } = carriedSecrets
-    ? { secrets: carriedSecrets, unreadable: [] }
+  const { secrets, unreadable, skipped } = carriedSecrets
+    ? { secrets: carriedSecrets, unreadable: [], skipped: [] }
     : enabled
       ? yield* readInstanceSecrets(driver, entry)
       : {
           secrets: { environment: withoutSecretReferences(entry.environment ?? []), config: [] },
           unreadable: [],
+          skipped: [],
         };
   // Starting with a blank credential would fail later with a less useful error, or fall back to
   // whatever the server inherited.
@@ -398,6 +410,16 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
         reason: `Could not read ${unreadable.join(", ")} from its secret provider. Unlock it, then refresh.`,
       }),
     };
+  }
+  if (skipped.length > 0) {
+    yield* Effect.logWarning(
+      "Starting provider instance without optional secrets it could not read",
+      {
+        instanceId: rawInstanceId,
+        driver: entry.driver,
+        fields: skipped,
+      },
+    );
   }
 
   const childScope = yield* Scope.fork(parentScope);
@@ -753,12 +775,16 @@ export const makeProviderInstanceRegistry = Effect.fn(
           }
           continue;
         }
-        const { secrets, unreadable } = yield* readInstanceSecrets(
+        const { secrets, unreadable, skipped } = yield* readInstanceSecrets(
           driversById.get(entry.driver),
           entry,
         );
-        // A failed re-read keeps the working instance and the value it already holds.
-        if (unreadable.length === 0 && !Equal.equals(secrets, current.secrets)) {
+        // A failed re-read keeps the working instance and the values it already holds.
+        if (
+          unreadable.length === 0 &&
+          skipped.length === 0 &&
+          !Equal.equals(secrets, current.secrets)
+        ) {
           rebuild.add(current.instance.instanceId);
         }
       }

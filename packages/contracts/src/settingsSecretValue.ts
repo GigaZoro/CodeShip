@@ -1,4 +1,5 @@
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SchemaAST from "effect/SchemaAST";
 
@@ -12,8 +13,20 @@ declare module "effect/Schema" {
       readonly settingsSecret?: boolean | undefined;
       /** Set by `SettingsSecretValue`: the credential may name a secret provider reference. */
       readonly settingsSecretReference?: boolean | undefined;
+      /**
+       * The settings that need this credential. Under any others its consumer runs without it, so
+       * a reference that cannot be read leaves it empty instead of stopping the consumer. Without
+       * this annotation every setting needs it.
+       */
+      readonly settingsSecretRequiredWhen?: SettingsSecretRequiredWhen | undefined;
     }
   }
+}
+
+/** One settings field, and the values of it under which a credential is needed. */
+export interface SettingsSecretRequiredWhen {
+  readonly field: string;
+  readonly values: ReadonlyArray<string>;
 }
 
 export function secretSetting<S extends Schema.Top>(schema: S): S["Rebuild"] {
@@ -104,6 +117,7 @@ const declaresSecretReference = (ast: SchemaAST.AST) =>
 interface SecretReferenceField {
   readonly field: string;
   readonly keyed: boolean;
+  readonly requiredWhen: SettingsSecretRequiredWhen | undefined;
 }
 
 /**
@@ -114,10 +128,11 @@ function secretReferenceSettingsFields(schema: Schema.Top): ReadonlyArray<Secret
   if (!SchemaAST.isObjects(schema.ast)) return [];
   return schema.ast.propertySignatures.flatMap<SecretReferenceField>(({ name, type }) => {
     if (typeof name !== "string") return [];
-    if (declaresSecretReference(type)) return [{ field: name, keyed: false }];
+    const requiredWhen = type.context?.annotations?.settingsSecretRequiredWhen;
+    if (declaresSecretReference(type)) return [{ field: name, keyed: false, requiredWhen }];
     return SchemaAST.isObjects(type) &&
       type.indexSignatures.some((signature) => declaresSecretReference(signature.type))
-      ? [{ field: name, keyed: true }]
+      ? [{ field: name, keyed: true, requiredWhen }]
       : [];
   });
 }
@@ -130,7 +145,22 @@ export interface SettingsSecretSlot {
 
 interface SettingsSecretReference extends SettingsSecretSlot {
   readonly reference: SecretReference;
+  /** Whether `settings` need the credential; see `settingsSecretRequiredWhen`. */
+  readonly required: boolean;
 }
+
+// Judged on the decoded settings, so a field left at its default counts as that default. Settings
+// that do not decode need every credential.
+const requiredUnder = (schema: Schema.Top, settings: unknown) => {
+  let decoded: Option.Option<Readonly<Record<string, unknown>>> | undefined;
+  return (requiredWhen: SettingsSecretRequiredWhen | undefined): boolean => {
+    if (requiredWhen === undefined) return true;
+    decoded ??= Schema.decodeUnknownOption(schema as never)(settings);
+    if (Option.isNone(decoded)) return true;
+    const value = decoded.value[requiredWhen.field];
+    return typeof value !== "string" || requiredWhen.values.includes(value);
+  };
+};
 
 /** Each declared reference slot of `settings` that holds a reference, in field order. */
 export function secretReferencesInSettings(
@@ -139,14 +169,19 @@ export function secretReferencesInSettings(
 ): ReadonlyArray<SettingsSecretReference> {
   if (settings === null || typeof settings !== "object") return [];
   const values = settings as Readonly<Record<string, unknown>>;
+  const isRequired = requiredUnder(schema, settings);
   return secretReferenceSettingsFields(schema).flatMap<SettingsSecretReference>(
-    ({ field, keyed }) => {
+    ({ field, keyed, requiredWhen }) => {
       const value = values[field];
       if (!keyed)
-        return isSecretReference(value) ? [{ field, key: undefined, reference: value }] : [];
+        return isSecretReference(value)
+          ? [{ field, key: undefined, reference: value, required: isRequired(requiredWhen) }]
+          : [];
       if (value === null || typeof value !== "object") return [];
       return Object.entries(value).flatMap(([key, entry]) =>
-        isSecretReference(entry) ? [{ field, key, reference: entry }] : [],
+        isSecretReference(entry)
+          ? [{ field, key, reference: entry, required: isRequired(requiredWhen) }]
+          : [],
       );
     },
   );

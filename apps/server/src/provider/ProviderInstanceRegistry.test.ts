@@ -8,7 +8,7 @@ import {
 import { SecretProviderId, type SecretReference } from "@t3tools/contracts/secretReference";
 import {
   AntigravitySettings,
-  type ClaudeSettings,
+  ClaudeSettings,
   type CodexSettings,
 } from "@t3tools/contracts/settings";
 import { SettingsSecretValue } from "@t3tools/contracts/settingsSecretValue";
@@ -1406,6 +1406,71 @@ describe("ProviderInstanceRegistry secret environment", () => {
     return Effect.gen(function* () {
       yield* fixture.make;
       expect(fixture.configs).toEqual([expect.objectContaining({ [field]: "provider-live" })]);
+    });
+  });
+
+  // A plan account signs in on its own; a locked vault must not take it away for a key it can do without.
+  it.effect.each([
+    { name: "a Claude plan's API credits key", schema: ClaudeSettings, config: {}, live: true },
+    {
+      name: "a pay-per-use Claude account's key",
+      schema: ClaudeSettings,
+      config: { billingKind: "payPerUse" },
+      live: false,
+    },
+    {
+      name: "an Antigravity key under Google sign-in",
+      schema: AntigravitySettings,
+      config: {},
+      live: true,
+    },
+    {
+      name: "an Antigravity key under Gemini API key sign-in",
+      schema: AntigravitySettings,
+      config: { authMethod: "gemini-api-key" },
+      live: false,
+    },
+  ])("when $name cannot be read, live is $live", ({ schema, config, live }) => {
+    const apiKey: SecretReference = { ...secret, reference: "op://Private/Claude/credits" };
+    const fixture = setup({ [secret.reference]: "sk-live" }, schema, {
+      ...config,
+      enabled: true,
+      apiKey,
+    });
+    return Effect.gen(function* () {
+      const { registry } = yield* fixture.make;
+
+      if (live) {
+        expect(yield* registry.getInstance(instanceId)).toBeDefined();
+        expect(yield* registry.listUnavailable).toEqual([]);
+        expect(fixture.configs).toEqual([expect.objectContaining({ apiKey: "" })]);
+      } else {
+        expect(yield* registry.getInstance(instanceId)).toBeUndefined();
+        const [unavailable] = yield* registry.listUnavailable;
+        expect(unavailable?.unavailableReason).toContain("apiKey");
+      }
+    });
+  });
+
+  it.effect("picks up an optional key once its vault unlocks and keeps it while locked", () => {
+    const apiKey: SecretReference = { ...secret, reference: "op://Private/Claude/credits" };
+    const fixture = setup({ [secret.reference]: "sk-live" }, ClaudeSettings, {
+      enabled: true,
+      apiKey,
+    });
+    return Effect.gen(function* () {
+      const { registry, mutator } = yield* fixture.make;
+
+      fixture.vault.set(apiKey.reference, "sk-ant-credits");
+      yield* mutator.reloadSecrets();
+      fixture.vault.delete(apiKey.reference);
+      yield* mutator.reloadSecrets();
+
+      expect(yield* registry.getInstance(instanceId)).toBeDefined();
+      expect(fixture.configs.map((config) => (config as ClaudeSettings).apiKey)).toEqual([
+        "",
+        "sk-ant-credits",
+      ]);
     });
   });
 

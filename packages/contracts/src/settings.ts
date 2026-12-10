@@ -1115,6 +1115,8 @@ export const ClaudeSettings = makeProviderSettingsSchema(
         description:
           "Optional Anthropic API key from this plan's linked Console organization to spend its monthly API credits. Stored in the secret store.",
         providerSettingsForm: { control: "password", clearWhenEmpty: "omit" },
+        // A plan signs in with its own login and only spends API credits with the key.
+        settingsSecretRequiredWhen: { field: "billingKind", values: ["payPerUse"] },
       }),
     ),
 
@@ -1244,6 +1246,11 @@ const antigravityGcpFieldVisibility = {
   field: "authMethod",
   values: ["oauth-business", "agent-platform"],
 } satisfies ProviderSettingsFormAnnotation["visibleWhen"];
+// The sign-in methods that use the API key; Google sign-ins run without it.
+const antigravityApiKeyAuthMethods = {
+  field: "authMethod",
+  values: ["gemini-api-key", "agent-platform"] satisfies ReadonlyArray<AntigravityAuthMethod>,
+} satisfies ProviderSettingsFormAnnotation["visibleWhen"];
 
 export const AntigravitySettings = makeProviderSettingsSchema(
   {
@@ -1274,8 +1281,9 @@ export const AntigravitySettings = makeProviderSettingsSchema(
           control: "password",
           placeholder: "Optional",
           clearWhenEmpty: "omit",
-          visibleWhen: { field: "authMethod", values: ["gemini-api-key", "agent-platform"] },
+          visibleWhen: antigravityApiKeyAuthMethods,
         },
+        settingsSecretRequiredWhen: antigravityApiKeyAuthMethods,
       }),
     ),
     gcpProject: TrimmedString.pipe(
