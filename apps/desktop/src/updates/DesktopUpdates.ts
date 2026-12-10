@@ -15,6 +15,7 @@ import {
   type DesktopUpdateChannel,
   type DesktopUpdateCheckResult,
   type DesktopUpdateState,
+  type DesktopUpdateTarget,
 } from "@t3tools/contracts";
 import { errorTag } from "@t3tools/shared/observability";
 import * as Cause from "effect/Cause";
@@ -50,7 +51,7 @@ import {
   normalizeDesktopUpdateReleaseNotes,
   releaseNotesOfOfferedVersion,
 } from "./releaseNotes.ts";
-import { desktopUpdateChannelOf } from "@t3tools/shared/cliRelease";
+import { desktopUpdateChannelOf, matchesDesktopUpdateAsset } from "@t3tools/shared/cliRelease";
 import { compareSemverVersions } from "@t3tools/shared/semver";
 import {
   createInitialDesktopUpdateState,
@@ -59,7 +60,6 @@ import {
   reduceDesktopUpdateStateOnCheckStart,
   reduceDesktopUpdateStateOnDownloadComplete,
   reduceDesktopUpdateStateOnDownloadFailure,
-  reduceDesktopUpdateStateOnDownloadLost,
   reduceDesktopUpdateStateOnDownloadProgress,
   reduceDesktopUpdateStateOnDownloadStart,
   reduceDesktopUpdateStateOnInstallFailure,
@@ -196,12 +196,32 @@ export class PinnedDesktopArtifactError extends Schema.TaggedError<PinnedDesktop
   "PinnedDesktopArtifactError",
   {
     version: Schema.String,
-    reason: Schema.Literals(["unavailable", "download", "missing", "digest-mismatch", "record"]),
+    reason: Schema.Literals([
+      "unavailable",
+      "download",
+      "missing",
+      "digest-mismatch",
+      "record",
+      "cleanup",
+      "target-mismatch",
+    ]),
     cause: Schema.optionalKey(Schema.Defect()),
   },
 ) {
   override get message(): string {
     return `Could not use pinned desktop release ${this.version} (${this.reason}).`;
+  }
+}
+
+class DownloadedDesktopArtifactError extends Schema.TaggedError<DownloadedDesktopArtifactError>()(
+  "DownloadedDesktopArtifactError",
+  {
+    reason: Schema.Literals(["unreadable", "missing"]),
+    cause: Schema.optionalKey(Schema.Defect()),
+  },
+) {
+  override get message(): string {
+    return `Could not use the downloaded desktop installer (${this.reason}).`;
   }
 }
 
@@ -257,6 +277,7 @@ export class DesktopUpdates extends Context.Service<
     readonly stagePinnedRelease: (
       release: PinnedRelease,
     ) => Effect.Effect<void, PinnedDesktopArtifactError>;
+    readonly updateTarget: DesktopUpdateTarget | undefined;
     readonly install: (
       options?: DesktopUpdateInstallOptions,
     ) => Effect.Effect<DesktopUpdateActionResult>;
@@ -547,6 +568,19 @@ export const make = Effect.gen(function* () {
             Effect.orElseSucceed(() => false),
           )
       : false;
+  const updateTarget: DesktopUpdateTarget | undefined = (() => {
+    const { platform, processArch: arch } = environment;
+    switch (platform) {
+      case "darwin":
+        return { platform, arch, packageKind: "zip" };
+      case "win32":
+        return { platform, arch, packageKind: "nsis" };
+      case "linux":
+        return { platform, arch, packageKind: isDebPackage ? "deb" : "appimage" };
+      default:
+        return undefined;
+    }
+  })();
 
   const hasUpdateFeedConfig = Ref.get(appUpdateYmlConfigRef).pipe(
     Effect.map(
@@ -874,7 +908,11 @@ export const make = Effect.gen(function* () {
       ),
       Effect.mapError(
         (cause) =>
-          new PinnedDesktopArtifactError({ version: release.version, reason: "missing", cause }),
+          new PinnedDesktopArtifactError({
+            version: release.version,
+            reason: cause.reason._tag === "NotFound" ? "missing" : "unavailable",
+            cause,
+          }),
       ),
       Effect.timeoutOrElse({
         duration: UPDATE_CHECK_WAIT,
@@ -892,9 +930,47 @@ export const make = Effect.gen(function* () {
     }
   });
 
+  const discardDownload = Effect.gen(function* () {
+    yield* Ref.set(stagedPinRef, undefined);
+    yield* Ref.set(downloadedFileRef, Option.none());
+    yield* setState(
+      yield* noOfferState(yield* Ref.get(updateStateRef), yield* currentIsoTimestamp),
+    );
+    yield* Ref.set(supersededDownloadRef, Option.none());
+  });
+
+  const hasInvalidBytes = (error: PinnedDesktopArtifactError) =>
+    error.reason === "missing" || error.reason === "digest-mismatch";
+
+  const verifyStagedBytes = (release: PinnedRelease, file: string) =>
+    verifyPinnedRelease(release, file).pipe(
+      Effect.catchIf(hasInvalidBytes, (error) => {
+        // electron-updater can reuse an existing file by its metadata without reading its bytes.
+        return discardDownload.pipe(
+          Effect.andThen(fileSystem.remove(file, { force: true })),
+          Effect.mapError(
+            (cause) =>
+              new PinnedDesktopArtifactError({
+                version: release.version,
+                reason: "cleanup",
+                cause,
+              }),
+          ),
+          Effect.andThen(Effect.fail(error)),
+          Effect.uninterruptible,
+        );
+      }),
+    );
+
   const stagePinnedRelease = Effect.fn("desktop.updates.stagePinnedRelease")(function* (
     release: PinnedRelease,
   ) {
+    if (updateTarget === undefined || !matchesDesktopUpdateAsset(release.assetName, updateTarget)) {
+      return yield* new PinnedDesktopArtifactError({
+        version: release.version,
+        reason: "target-mismatch",
+      });
+    }
     const unavailable = () =>
       new PinnedDesktopArtifactError({ version: release.version, reason: "unavailable" });
     const admission = yield* Effect.scoped(
@@ -905,7 +981,6 @@ export const make = Effect.gen(function* () {
             !(yield* Ref.get(updaterConfiguredRef)) ||
             (yield* Ref.get(desktopState.quitting)) ||
             !state.enabled ||
-            isDebPackage ||
             state.notAppliedVersion === release.version ||
             !(yield* offerable(release.version, state))
           )
@@ -923,8 +998,16 @@ export const make = Effect.gen(function* () {
     return yield* Effect.gen(function* () {
       const staged = yield* Ref.get(stagedPinRef);
       if (staged !== undefined && samePinnedRelease(staged.release, release)) {
-        yield* verifyPinnedRelease(release, staged.file);
-        return;
+        const retained = yield* verifyStagedBytes(release, staged.file).pipe(
+          Effect.as(true),
+          Effect.catchIf(hasInvalidBytes, (error) =>
+            logUpdaterInfo("re-staging the pinned release after losing its cached bytes", {
+              version: release.version,
+              reason: error.reason,
+            }).pipe(Effect.as(false)),
+          ),
+        );
+        if (retained) return;
       }
       // The native updater keeps only one download. A failed replacement also invalidates it.
       yield* Ref.set(stagedPinRef, undefined);
@@ -946,7 +1029,7 @@ export const make = Effect.gen(function* () {
             }),
         ),
       );
-      yield* verifyPinnedRelease(release, file);
+      yield* verifyStagedBytes(release, file);
       yield* Ref.set(stagedPinRef, { release, file });
       yield* Ref.set(downloadedFileRef, Option.some(file));
       yield* updateState((state) =>
@@ -1114,6 +1197,7 @@ export const make = Effect.gen(function* () {
 
   const recoverFailedInstall = Effect.fn("desktop.updates.recoverFailedInstall")(function* (
     message: string,
+    checkAgain = false,
   ) {
     const ownsRecovery = yield* Ref.modify(activeUpdateActionRef, (activeAction) =>
       Option.isSome(activeAction) && activeAction.value === "install"
@@ -1136,7 +1220,10 @@ export const make = Effect.gen(function* () {
         concurrency: "unbounded",
         discard: true,
       }).pipe(Effect.exit);
-      yield* updateState((current) => reduceDesktopUpdateStateOnInstallFailure(current, message));
+      yield* updateState((current) => {
+        const failure = reduceDesktopUpdateStateOnInstallFailure(current, message);
+        return checkAgain ? { ...failure, status: "error" } : failure;
+      });
       if (Exit.isFailure(restartExit)) {
         yield* logUpdaterError("Desktop update install recovery could not restart every backend.");
       }
@@ -1247,22 +1334,19 @@ export const make = Effect.gen(function* () {
           const staged = yield* Ref.get(stagedPinRef);
           const pinned = staged?.release.version === installTarget ? staged : undefined;
           if (pinned !== undefined) {
-            yield* verifyPinnedRelease(pinned.release, pinned.file);
+            yield* verifyStagedBytes(pinned.release, pinned.file);
           } else {
             const file = yield* Ref.get(downloadedFileRef);
             if (Option.isSome(file)) {
-              const version = installTarget ?? environment.appVersion;
               const exists = yield* fileSystem
                 .exists(file.value)
                 .pipe(
                   Effect.mapError(
-                    (cause) =>
-                      new PinnedDesktopArtifactError({ version, reason: "unavailable", cause }),
+                    (cause) => new DownloadedDesktopArtifactError({ reason: "unreadable", cause }),
                   ),
                 );
               if (!exists) {
-                yield* updateState(reduceDesktopUpdateStateOnDownloadLost);
-                return yield* new PinnedDesktopArtifactError({ version, reason: "missing" });
+                return yield* new DownloadedDesktopArtifactError({ reason: "missing" });
               }
             }
           }
@@ -1291,7 +1375,7 @@ export const make = Effect.gen(function* () {
             ],
             { concurrency: "unbounded" },
           );
-          if (pinned !== undefined) yield* verifyPinnedRelease(pinned.release, pinned.file);
+          if (pinned !== undefined) yield* verifyStagedBytes(pinned.release, pinned.file);
           yield* electronUpdater.quitAndInstall({
             isSilent: true,
             isForceRunAfter: true,
@@ -1299,8 +1383,29 @@ export const make = Effect.gen(function* () {
           return { accepted: true, completed: false, failed: false };
         }).pipe(
           Effect.catchTags({
+            DownloadedDesktopArtifactError: Effect.fn("desktop.updates.handleMissingInstaller")(
+              function* (error) {
+                yield* discardDownload;
+                yield* recoverFailedInstall(
+                  error.reason === "missing"
+                    ? t("The downloaded installer is missing. Check for updates again.")
+                    : t("The downloaded installer could not be read. Check for updates again."),
+                  true,
+                );
+                yield* logUpdaterError(error.message, {
+                  errorTag: error._tag,
+                  cause: describeUpdateErrorCause(error.cause),
+                });
+                return { accepted: true, completed: false, failed: true };
+              },
+            ),
             PinnedDesktopArtifactError: (error) =>
-              recoverFailedInstall(error.message).pipe(
+              recoverFailedInstall(
+                error.message,
+                error.reason === "missing" ||
+                  error.reason === "digest-mismatch" ||
+                  error.reason === "cleanup",
+              ).pipe(
                 Effect.andThen(
                   logUpdaterError(error.message, {
                     errorTag: error._tag,
@@ -1772,6 +1877,7 @@ export const make = Effect.gen(function* () {
       );
     }),
     stagePinnedRelease,
+    updateTarget,
     installPrepared: Effect.fn("DesktopUpdates.installPrepared")(
       function (expectedVersion, pinnedRelease) {
         return installWithOptions({ expectedVersion, pinnedRelease });

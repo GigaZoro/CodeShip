@@ -1,3 +1,4 @@
+import type { DesktopUpdateTarget } from "@t3tools/contracts/resourceTelemetry";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
@@ -41,6 +42,25 @@ export function cliInstallCommand(
 export const CLI_RELEASE_CHECKSUMS_FILE = "SHA256SUMS";
 /** Starts the name of every desktop app file in a release; automatic updates look for it there. */
 export const DESKTOP_ARTIFACT_PREFIX = "T3-Code-";
+
+export function matchesDesktopUpdateAsset(name: string, target: DesktopUpdateTarget): boolean {
+  if (!name.startsWith(DESKTOP_ARTIFACT_PREFIX)) return false;
+  const suffix = /[-_](x64|x86_64|amd64|arm64|aarch64)\.(zip|exe|AppImage|deb)$/.exec(name);
+  if (suffix === null) return false;
+  const [, arch, extension] = suffix;
+  const architecture = arch === "arm64" || arch === "aarch64" ? "arm64" : "x64";
+  if (architecture !== target.arch) return false;
+  switch (target.packageKind) {
+    case "zip":
+      return target.platform === "darwin" && extension === "zip";
+    case "nsis":
+      return target.platform === "win32" && extension === "exe";
+    case "appimage":
+      return target.platform === "linux" && extension === "AppImage";
+    case "deb":
+      return target.platform === "linux" && extension === "deb";
+  }
+}
 // Release staging also embeds this inventory in the desktop server archive.
 export const CODEX_METADATA_INVENTORY = "codex-metadata.files";
 // For the mounted WSL backend, an empty value means the distribution requires an unavailable sidecar.

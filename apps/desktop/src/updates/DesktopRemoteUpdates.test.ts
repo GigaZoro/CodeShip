@@ -87,6 +87,45 @@ function terminalReports(reports: DesktopUpdateStatusReport[]): DesktopUpdateSta
 }
 
 describe("DesktopRemoteUpdates", () => {
+  it.effect("a server cancellation releases the pinned download reservation", () => {
+    const started = Deferred.makeUnsafe<void>();
+    const harness = makeHarness({
+      downloadPinnedRelease: () =>
+        Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never)),
+    });
+
+    return runRemoteUpdatesTest(harness, ({ reports, requests, cancellations }) =>
+      Effect.gen(function* () {
+        assert.deepEqual(reports[0]?.updateTarget, {
+          platform: "darwin",
+          arch: "x64",
+          packageKind: "zip",
+        });
+        yield* Queue.offer(requests, {
+          ...request("req-pin-cancel"),
+          pinnedRelease: {
+            version: "1.2.4",
+            releaseSeq: 12,
+            assetId: 34,
+            assetName: "T3-Code-1.2.4-x64.zip",
+            sha256: "a".repeat(64),
+          },
+        });
+        yield* Deferred.await(started);
+        const updates = yield* DesktopUpdates.DesktopUpdates;
+        assert.isTrue(yield* updates.isActionActive);
+        yield* Queue.offer(cancellations, {
+          version: 1,
+          type: "cancelDesktopUpdate",
+          requestId: "req-pin-cancel",
+        });
+        yield* settle;
+        assert.isFalse(yield* updates.isActionActive);
+        assert.notEqual((yield* updates.getState).status, "downloading");
+      }),
+    );
+  });
+
   it.effect("drives check, download, and install with no local confirmation", () => {
     const harness = makeHarness();
 

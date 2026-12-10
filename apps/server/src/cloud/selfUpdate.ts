@@ -1,6 +1,6 @@
 import { DESKTOP_UPDATE_IN_PROGRESS_MARKER_FILE } from "@t3tools/contracts/desktopBootstrap";
 import type { ServerSelfUpdateCapability } from "@t3tools/contracts/environment";
-import type { PinnedRelease } from "@t3tools/contracts/resourceTelemetry";
+import type { DesktopUpdateTarget, PinnedRelease } from "@t3tools/contracts/resourceTelemetry";
 import {
   ServerSelfUpdateError,
   type ServerSelfUpdateInput,
@@ -121,6 +121,7 @@ export class ServerSelfUpdate extends Context.Service<
       onHandoffAccepted?: () => Effect.Effect<void>,
     ) => Effect.Effect<never, ServerSelfUpdateError>;
     readonly notAppliedDesktopVersion: Effect.Effect<string | undefined>;
+    readonly desktopUpdateTarget: Effect.Effect<DesktopUpdateTarget | undefined>;
   }
 >()("t3/cloud/selfUpdate/ServerSelfUpdate") {}
 
@@ -645,6 +646,7 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
     prepareDesktop,
     activatePrepared,
     update,
+    desktopUpdateTarget: desktopAppUpdate.available ? desktopAppUpdate.target : Effect.undefined,
     notAppliedDesktopVersion: desktopAppUpdate.available
       ? desktopAppUpdate.notAppliedVersion
       : Effect.undefined,

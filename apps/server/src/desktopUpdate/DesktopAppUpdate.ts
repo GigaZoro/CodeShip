@@ -1,6 +1,7 @@
 import type { DesktopUpdateState } from "@t3tools/contracts/ipc";
 import {
   type DesktopUpdateStatusReport,
+  type DesktopUpdateTarget,
   type PinnedRelease,
   samePinnedRelease,
 } from "@t3tools/contracts/resourceTelemetry";
@@ -44,6 +45,7 @@ export class DesktopAppUpdate extends Context.Service<
   DesktopAppUpdate,
   {
     readonly available: boolean;
+    readonly target: Effect.Effect<DesktopUpdateTarget | undefined>;
     readonly run: (
       reportProgress: (
         stage: ServerSelfUpdateProgressStage,
@@ -261,11 +263,13 @@ export const make = Effect.fn("desktopUpdate.desktopAppUpdate.make")(function* (
     );
   });
 
-  const notAppliedVersion = Effect.scoped(
-    receiver.desktopUpdates.pipe(
-      Effect.map(({ latest }) => Option.getOrUndefined(latest)?.state.notAppliedVersion),
-    ),
+  const latestReport = Effect.scoped(
+    receiver.desktopUpdates.pipe(Effect.map(({ latest }) => Option.getOrUndefined(latest))),
   );
+  const notAppliedVersion = latestReport.pipe(
+    Effect.map((report) => report?.state.notAppliedVersion),
+  );
+  const target = latestReport.pipe(Effect.map((report) => report?.updateTarget));
   const cancel = (requestId: string) =>
     receiver
       .cancelDesktopUpdate(requestId)
@@ -274,7 +278,7 @@ export const make = Effect.fn("desktopUpdate.desktopAppUpdate.make")(function* (
           Effect.logWarning("Could not cancel a prepared desktop update.", { error }),
         ),
       );
-  return DesktopAppUpdate.of({ available, run, commit, notAppliedVersion, cancel });
+  return DesktopAppUpdate.of({ available, target, run, commit, notAppliedVersion, cancel });
 });
 
 export const layer = Layer.effect(DesktopAppUpdate, make());

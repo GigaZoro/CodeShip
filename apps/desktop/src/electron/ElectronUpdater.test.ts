@@ -3,11 +3,16 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
+import * as TestClock from "effect/testing/TestClock";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { autoUpdater, type Provider, type UpdateInfo } from "electron-updater";
+import { autoUpdater, CancellationToken, type Provider, type UpdateInfo } from "electron-updater";
+import { ElectronHttpExecutor } from "electron-updater/out/electronHttpExecutor.js";
 import type * as NodeChildProcess from "node:child_process";
+import * as NodeHttp from "node:http";
 import * as NodeModule from "node:module";
 import { vi } from "vite-plus/test";
 
@@ -78,6 +83,109 @@ it.effect("stages only the asset identified by the pin through electron-updater"
     });
     assert.equal(yield* ElectronUpdater.make.downloadPinnedRelease(release), downloadedFile);
   }),
+);
+
+it.effect("cancels the native pinned download before restoring the feed", () =>
+  Effect.gen(function* () {
+    const started = yield* Deferred.make<void>();
+    const native = Promise.withResolvers<string[]>();
+    let cancelled = false;
+    using _check = vi.spyOn(autoUpdater, "checkForUpdates").mockImplementation(async () => {
+      const provider: Provider<UpdateInfo> = await Reflect.get(autoUpdater, "clientPromise");
+      const info = await provider.getLatestVersion();
+      return { isUpdateAvailable: true, updateInfo: info, versionInfo: info };
+    });
+    using _download = vi.spyOn(autoUpdater, "downloadUpdate").mockImplementation((token) => {
+      token?.once("cancel", () => {
+        cancelled = true;
+        native.reject(new Error("cancelled"));
+      });
+      Deferred.doneUnsafe(started, Effect.void);
+      return native.promise;
+    });
+    const download = yield* ElectronUpdater.make
+      .downloadPinnedRelease({
+        version: "1.0.1",
+        sha256: "a".repeat(64),
+        releaseSeq: 12,
+        assetId: 34,
+        assetName: "T3-Code-1.0.1-x64.exe",
+      })
+      .pipe(Effect.forkChild);
+    yield* Deferred.await(started);
+    const stop = yield* Fiber.interrupt(download).pipe(Effect.forkChild);
+    yield* TestClock.adjust("1 second");
+    const cancelledBeforeManualCleanup = cancelled;
+    native.resolve([]);
+    yield* Fiber.join(stop);
+    assert.isTrue(cancelledBeforeManualCleanup);
+  }),
+);
+
+class InstallerFixtureError extends Schema.TaggedError<InstallerFixtureError>()(
+  "InstallerFixtureError",
+  {
+    message: Schema.String,
+    cause: Schema.optionalKey(Schema.Defect()),
+  },
+) {}
+
+it.live("electron-updater verifies the pinned artifact bytes from a local fixture", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const temp = yield* fs.makeTempDirectoryScoped({ prefix: "t3-pinned-updater-" });
+      const filename = path.join(temp, "installer.exe");
+      const fixture = yield* Effect.acquireRelease(
+        Effect.tryPromise({
+          try: () =>
+            new Promise<NodeHttp.Server>((resolve, reject) => {
+              const server = NodeHttp.createServer((_request, response) =>
+                response.end("installer A"),
+              );
+              server.once("error", reject);
+              server.listen(0, "127.0.0.1", () => resolve(server));
+            }),
+          catch: (cause) =>
+            new InstallerFixtureError({ message: "Could not start the installer fixture.", cause }),
+        }),
+        (server) =>
+          Effect.promise(
+            () =>
+              new Promise<void>((resolve) => {
+                server.close(() => resolve());
+              }),
+          ),
+      );
+      const address = fixture.address();
+      if (address === null || typeof address === "string")
+        return yield* new InstallerFixtureError({ message: "Expected a loopback address." });
+      const executor = new ElectronHttpExecutor();
+      // Vitest has no Electron net session. Keep the real updater HTTP executor and hash pipeline.
+      using _transport = vi
+        .spyOn(executor, "createRequest")
+        .mockImplementation(
+          (options, receive) =>
+            NodeHttp.request(options, receive) as unknown as Electron.ClientRequest,
+        );
+      const url = new URL(`http://127.0.0.1:${address.port}/installer.exe`);
+      const download = (sha2: string) =>
+        Effect.tryPromise({
+          try: () =>
+            executor.download(url, filename, { cancellationToken: new CancellationToken(), sha2 }),
+          catch: (cause) =>
+            new InstallerFixtureError({
+              message: "The fixture installer download failed.",
+              cause,
+            }),
+        });
+      yield* download("fceac3aae5a14833402422f8f370756463b3657e56f1b86aec2b137c74eb4b77");
+      assert.equal(yield* fs.readFileString(filename), "installer A");
+      const failure = yield* download("b".repeat(64)).pipe(Effect.flip);
+      assert.match(String(failure.cause), /checksum mismatch/i);
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
 );
 
 describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")(

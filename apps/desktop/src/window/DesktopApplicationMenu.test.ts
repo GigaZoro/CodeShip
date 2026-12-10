@@ -99,6 +99,7 @@ const layerDesktopUpdates = ({ checkResult }: MenuServices) =>
     install: () => Effect.die("unexpected install"),
     installPrepared: () => Effect.die("unexpected installPrepared"),
     stagePinnedRelease: () => Effect.die("unexpected stagePinnedRelease"),
+    updateTarget: undefined,
   } satisfies DesktopUpdates.DesktopUpdates["Service"]);
 
 const layerDesktopWindow = (selectedAction: Deferred.Deferred<string>) =>

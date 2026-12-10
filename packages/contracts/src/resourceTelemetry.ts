@@ -314,6 +314,13 @@ export const PinnedRelease = Schema.Struct({
 });
 export type PinnedRelease = typeof PinnedRelease.Type;
 
+export const DesktopUpdateTarget = Schema.Struct({
+  platform: Schema.Literals(["darwin", "linux", "win32"]),
+  arch: TrimmedNonEmptyString,
+  packageKind: Schema.Literals(["zip", "nsis", "appimage", "deb"]),
+});
+export type DesktopUpdateTarget = typeof DesktopUpdateTarget.Type;
+
 export function samePinnedRelease(left: PinnedRelease, right: PinnedRelease | undefined): boolean {
   return (
     right !== undefined &&
@@ -331,6 +338,7 @@ export const DesktopUpdateStatusReport = Schema.Struct({
   requestId: Schema.optionalKey(TrimmedNonEmptyString),
   preparedRequestId: Schema.optionalKey(TrimmedNonEmptyString),
   pinnedRelease: Schema.optionalKey(PinnedRelease),
+  updateTarget: Schema.optionalKey(DesktopUpdateTarget),
   outcome: Schema.optionalKey(DesktopUpdateRemoteOutcome),
   reason: Schema.optionalKey(TrimmedNonEmptyString),
   state: DesktopUpdateStateSchema,

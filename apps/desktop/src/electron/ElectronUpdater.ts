@@ -189,77 +189,91 @@ export const make = ElectronUpdater.of({
   downloadPinnedRelease: Effect.fn("ElectronUpdater.downloadPinnedRelease")(
     function (release, mirror) {
       const channel = autoUpdater.channel;
-      return Effect.tryPromise({
-        try: async () => {
-          const url =
-            mirror === undefined
-              ? new URL(
-                  `https://api.github.com/repos/${CLI_RELEASE_REPOSITORY}/releases/assets/${release.assetId}`,
-                )
-              : new URL(releaseAssetUrl(mirror, release.assetName));
-          // The runtime accepts SHA-256 as sha2. Its types only describe the SHA-512 feed format.
-          const file = {
-            url: release.assetName,
-            sha2: release.sha256,
-          } as unknown as UpdateFileInfo;
-          const info = {
-            version: release.version,
-            files: [file],
-            path: release.assetName,
-            sha512: "",
-            releaseDate: "",
-          } satisfies UpdateInfo;
-          const differential = autoUpdater.disableDifferentialDownload;
+      return Effect.uninterruptibleMask((restore) =>
+        Effect.gen(function* () {
           const cancellation = new CancellationToken();
-          const deadline = AbortSignal.timeout(PINNED_DOWNLOAD_TIMEOUT_MS);
-          const cancel = () => cancellation.cancel();
-          deadline.addEventListener("abort", cancel, { once: true });
-          let downloadedFile: string | undefined;
-          const downloaded = (event: UpdateDownloadedEvent) => {
-            if (event.version === release.version) downloadedFile = event.downloadedFile;
-          };
-          autoUpdater.on("update-downloaded", downloaded);
-          try {
-            autoUpdater.setFeedURL({
-              provider: "custom",
-              updateProvider: class extends Provider<UpdateInfo> {
-                constructor(
-                  _options: unknown,
-                  _updater: AutoUpdater,
-                  runtime: ProviderRuntimeOptions,
-                ) {
-                  super(runtime);
-                }
-                override get fileExtraDownloadHeaders() {
-                  return mirror === undefined ? { Accept: "application/octet-stream" } : null;
-                }
-                getLatestVersion() {
-                  return Promise.resolve(info);
-                }
-                resolveFiles() {
-                  return [{ info: file, url }];
-                }
-              },
-            });
-            autoUpdater.disableDifferentialDownload = true;
-            const checked = await autoUpdater.checkForUpdates();
-            if (!checked?.isUpdateAvailable || checked.updateInfo !== info) {
-              throw new Error("The pinned desktop release was not offered.");
+          const stage = async () => {
+            const url =
+              mirror === undefined
+                ? new URL(
+                    `https://api.github.com/repos/${CLI_RELEASE_REPOSITORY}/releases/assets/${release.assetId}`,
+                  )
+                : new URL(releaseAssetUrl(mirror, release.assetName));
+            // The runtime accepts SHA-256 as sha2. Its types only describe the SHA-512 feed format.
+            const file = {
+              url: release.assetName,
+              sha2: release.sha256,
+            } as unknown as UpdateFileInfo;
+            const info = {
+              version: release.version,
+              files: [file],
+              path: release.assetName,
+              sha512: "",
+              releaseDate: "",
+            } satisfies UpdateInfo;
+            const differential = autoUpdater.disableDifferentialDownload;
+            const deadline = AbortSignal.timeout(PINNED_DOWNLOAD_TIMEOUT_MS);
+            const cancel = () => cancellation.cancel();
+            deadline.addEventListener("abort", cancel, { once: true });
+            let downloadedFile: string | undefined;
+            const downloaded = (event: UpdateDownloadedEvent) => {
+              if (event.version === release.version) downloadedFile = event.downloadedFile;
+            };
+            autoUpdater.on("update-downloaded", downloaded);
+            try {
+              autoUpdater.setFeedURL({
+                provider: "custom",
+                updateProvider: class extends Provider<UpdateInfo> {
+                  constructor(
+                    _options: unknown,
+                    _updater: AutoUpdater,
+                    runtime: ProviderRuntimeOptions,
+                  ) {
+                    super(runtime);
+                  }
+                  override get fileExtraDownloadHeaders() {
+                    return mirror === undefined ? { Accept: "application/octet-stream" } : null;
+                  }
+                  getLatestVersion() {
+                    return Promise.resolve(info);
+                  }
+                  resolveFiles() {
+                    return [{ info: file, url }];
+                  }
+                },
+              });
+              autoUpdater.disableDifferentialDownload = true;
+              const checked = await autoUpdater.checkForUpdates();
+              if (!checked?.isUpdateAvailable || checked.updateInfo !== info) {
+                throw new Error("The pinned desktop release was not offered.");
+              }
+              await autoUpdater.downloadUpdate(cancellation);
+              if (downloadedFile === undefined)
+                throw new Error("The pinned download returned no file.");
+              return downloadedFile;
+            } finally {
+              deadline.removeEventListener("abort", cancel);
+              autoUpdater.removeListener("update-downloaded", downloaded);
+              autoUpdater.disableDifferentialDownload = differential;
+              if (configuredFeed === undefined) autoUpdater.updateConfigPath = null;
+              else autoUpdater.setFeedURL(configuredFeed);
             }
-            await autoUpdater.downloadUpdate(cancellation);
-            if (downloadedFile === undefined)
-              throw new Error("The pinned download returned no file.");
-            return downloadedFile;
-          } finally {
-            deadline.removeEventListener("abort", cancel);
-            autoUpdater.removeListener("update-downloaded", downloaded);
-            autoUpdater.disableDifferentialDownload = differential;
-            if (configuredFeed === undefined) autoUpdater.updateConfigPath = null;
-            else autoUpdater.setFeedURL(configuredFeed);
-          }
-        },
-        catch: (cause) => new ElectronUpdaterDownloadUpdateError({ channel, cause }),
-      }).pipe(Effect.uninterruptible);
+          };
+          const pending = stage();
+          const settled = Effect.tryPromise({
+            try: () => pending,
+            catch: (cause) => new ElectronUpdaterDownloadUpdateError({ channel, cause }),
+          });
+          // The caller holds the updater reservation until native cleanup restores the shared feed.
+          return yield* restore(settled).pipe(
+            Effect.onInterrupt(() =>
+              Effect.sync(() => cancellation.cancel()).pipe(
+                Effect.andThen(settled.pipe(Effect.ignore({ log: true }))),
+              ),
+            ),
+          );
+        }),
+      );
     },
   ),
   quitAndInstall: Effect.fn("ElectronUpdater.quitAndInstall")(function ({
