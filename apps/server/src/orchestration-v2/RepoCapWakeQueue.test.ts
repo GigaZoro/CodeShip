@@ -1019,6 +1019,9 @@ it.effect("a ready chat whose parent cannot be read still lets the line move", (
       WHERE thread_id = ${child}
     `;
     yield* linkReadyPullRequest(child, 13);
+    // The unreadable chat's own send waits ahead of the healthy one.
+    yield* agentSend(parent, "unreadable-parent-own-send", true);
+    yield* TestClock.adjust("1 second");
     yield* sql`
       UPDATE orchestration_v2_projection_threads
       SET payload_json = json_set(payload_json, '$.title', 42)
