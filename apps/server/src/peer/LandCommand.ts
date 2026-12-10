@@ -87,7 +87,15 @@ export const invokesLandCommand = (command: string): boolean => {
 };
 
 const CHANGES_DIRECTORY = /(?:^|[\s;&|(])(?:cd|pushd|chdir|set-location|sl)(?:\s|$)/i;
+// `push <commit>` lands the commit it names, whatever the checkout holds.
+const PUSHES_NAMED_COMMIT = /landing-turn\.cjs\s+push(?:\s|$)/i;
 
-/** Whether a command lands from the directory it started in: it changes directory nowhere first. */
-export const landsInPlace = (command: string): boolean =>
-  invokesLandCommand(command) && !CHANGES_DIRECTORY.test(scriptWords(command));
+/**
+ * Whether a command lands the HEAD of the directory it started in: it changes directory nowhere
+ * first and does not push a commit it names.
+ */
+export const landsInPlace = (command: string): boolean => {
+  if (!invokesLandCommand(command)) return false;
+  const words = scriptWords(command);
+  return !CHANGES_DIRECTORY.test(words) && !PUSHES_NAMED_COMMIT.test(words);
+};

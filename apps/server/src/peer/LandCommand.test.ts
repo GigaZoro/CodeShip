@@ -39,8 +39,10 @@ describe("invokesLandCommand", () => {
         "bash -lc 'cd /checkouts/other && node .github/scripts/landing-turn.cjs land'",
         "Set-Location C:/checkouts/other; node .github/scripts/landing-turn.cjs land",
         "printf 'node .github/scripts/landing-turn.cjs land'",
+        "node .github/scripts/landing-turn.cjs push 715c27a373",
+        "node .github/scripts/landing-turn.cjs land-rebased --base abc123 --head def456",
       ].map(landsInPlace),
-      [true, true, false, false, false, false, false],
+      [true, true, false, false, false, false, false, false, true],
     );
   });
 
