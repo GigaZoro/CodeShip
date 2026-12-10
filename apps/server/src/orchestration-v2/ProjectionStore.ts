@@ -11644,7 +11644,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
     const landingStates = Effect.fnUntraced(function* (only: ThreadId | null) {
       const candidates = yield* sql<LandingCandidateRow>`
         WITH RECURSIVE live AS MATERIALIZED (
-          SELECT thread_id, payload_json FROM orchestration_v2_projection_threads
+          -- Only the pull request links are kept: copying every live chat's whole payload costs more.
+          SELECT thread_id, json_extract(payload_json, '$.pullRequests') AS pull_requests
+          FROM orchestration_v2_projection_threads
           WHERE deleted_at IS NULL AND archived_at IS NULL
             -- Across every chat, one unreadable chat is skipped; asked about one, its read fails.
             ${only === null ? sql`AND json_valid(payload_json)` : sql`AND thread_id = ${only}`}
@@ -11665,6 +11667,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             ON next.subagent_id = chain.target_id AND next.thread_id = chain.thread_id
           WHERE next.status = 'cancelled'
             AND json_extract(next.payload_json, '$.replacedByTaskId') IS NOT NULL
+        ),
+        own_links AS MATERIALIZED (
+          SELECT live.thread_id, link.value AS link
+          FROM live, json_each(CASE WHEN json_type(live.pull_requests) = 'array' THEN live.pull_requests END) AS link
+          WHERE link.type = 'object'
+        ),
+        linked_repositories AS MATERIALIZED (
+          SELECT DISTINCT json_extract(link, '$.repository') AS repository FROM own_links
+          WHERE json_type(link, '$.repository') = 'text'
         ),
         pull_request_snapshots AS MATERIALIZED (
           SELECT thread.thread_id,
@@ -11687,10 +11698,23 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               AND json_extract(link.value, '$.snapshot.mergeability') IS NOT 'conflicting'
               AND json_extract(link.value, '$.snapshot.rebaseRequired') IS NOT 1
             ) AS up_for_merge
-          -- Every chat's links count, deleted ones too, so an unreadable chat or link is passed over.
-          FROM orchestration_v2_projection_threads AS thread,
-            json_each(iif(json_valid(thread.payload_json), thread.payload_json, '{}'), '$.pullRequests') AS link
-          WHERE link.type = 'object'
+          -- Every chat's links to a repository a live chat links count, deleted ones too, and an
+          -- unreadable chat or link is passed over. The first condition is the partial index of
+          -- chats with pull request links (CodeShip migration 79), so only those are read; JSON
+          -- text holds a quoted state verbatim, so a deleted chat without a merge stays unparsed.
+          FROM orchestration_v2_projection_threads AS thread
+          CROSS JOIN json_each(
+            CASE
+              WHEN (thread.deleted_at IS NULL OR instr(thread.payload_json, '"merged"') > 0)
+                AND json_valid(thread.payload_json)
+              THEN thread.payload_json
+              ELSE '{}'
+            END,
+            '$.pullRequests'
+          ) AS link
+          JOIN linked_repositories AS linked
+            ON linked.repository = (CASE WHEN link.type = 'object' THEN json_extract(link.value, '$.repository') END)
+          WHERE CASE WHEN json_valid(thread.payload_json) THEN json_type(thread.payload_json, '$.pullRequests[0]') END IS NOT NULL
         ),
         -- A pull request is one change however many chats link it: a merge recorded on any of them,
         -- deleted or not, landed it, and a later sync on a live one that found it not up for merge
@@ -11776,14 +11800,16 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               )
             )
             AND NOT EXISTS (
-              SELECT 1 FROM json_each(live.payload_json, '$.pullRequests') AS link
-              WHERE json_extract(link.value, '$.source') IS NOT 'stack-dismissed'
-                AND json_extract(link.value, '$.snapshot.state') = 'open'
+              SELECT 1 FROM own_links AS own
+              WHERE own.thread_id = live.thread_id
+                AND json_extract(own.link, '$.source') IS NOT 'stack-dismissed'
+                AND json_extract(own.link, '$.snapshot.state') = 'open'
             )
             AND NOT EXISTS (
-              SELECT 1 FROM json_each(live.payload_json, '$.pullRequests') AS link
-              WHERE json_extract(link.value, '$.snapshot.state') = 'merged'
-                AND julianday(COALESCE(json_extract(link.value, '$.snapshot.mergedAt'), json_extract(link.value, '$.snapshot.syncedAt'))) >= julianday(review.completed_at)
+              SELECT 1 FROM own_links AS own
+              WHERE own.thread_id = live.thread_id
+                AND json_extract(own.link, '$.snapshot.state') = 'merged'
+                AND julianday(COALESCE(json_extract(own.link, '$.snapshot.mergedAt'), json_extract(own.link, '$.snapshot.syncedAt'))) >= julianday(review.completed_at)
             )
         )
         SELECT * FROM open_pull_requests UNION ALL SELECT * FROM reviews
@@ -11809,7 +11835,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 WHERE unit.depth < ${LANDING_UNIT_MAX_DEPTH}
                   AND json_extract(child.payload_json, '$.lineage.relationshipToParent') = 'subagent'
                   AND json_extract(child.payload_json, '$.worktreePath') IS NOT NULL
-                  AND json_extract(parent.payload_json, '$.projectId') = json_extract(child.payload_json, '$.projectId')
+                  -- An unreadable parent ends only its own chain.
+                  AND (CASE WHEN json_valid(parent.payload_json) THEN json_extract(parent.payload_json, '$.projectId') END)
+                    = json_extract(child.payload_json, '$.projectId')
               ),
               landing AS (
                 SELECT thread_id, 'command' AS kind, command, julianday(ended_at) AS at, cwd
@@ -11831,7 +11859,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   NULL
                 FROM orchestration_v2_projection_threads AS member, json_each(member.payload_json, '$.pullRequests') AS link
                 WHERE member.thread_id IN (SELECT member_id FROM unit WHERE depth = 0)
-                  AND json_extract(link.value, '$.snapshot.state') = 'merged'
+                  AND (CASE WHEN link.type = 'object' THEN json_extract(link.value, '$.snapshot.state') END) = 'merged'
               ),
               placed AS (
                 SELECT unit.thread_id, unit.depth, landing.command, landing.at, landing.cwd,
