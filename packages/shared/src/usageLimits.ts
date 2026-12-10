@@ -9,6 +9,7 @@ import {
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { isProviderAvailable } from "@t3tools/contracts/provider";
 import type { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { usageLoginAccountKey } from "@t3tools/contracts/providerUsageLimits";
 import type {
   ProviderConsumeResetCreditInput,
   ServerProviderResetCredits,
@@ -917,35 +918,83 @@ const nativeReport = (provider: ServerProvider): AccountReport => ({
   usageLimits: provider.usageLimits,
 });
 
-type AccountWorkspace = readonly [login: string, workspace: string];
+interface AccountIdentity {
+  readonly login: string | null;
+  readonly subscription: string | null;
+  readonly workspace: string | undefined;
+}
+
+function accountIdentity(report: AccountReport): AccountIdentity {
+  const subscription = usageLoginAccountKey(report.driver, report.usageLimits);
+  return {
+    login: accountKey(report.driver, report.email, report.usageLimits),
+    subscription: subscription ? `${report.driver}:account:${subscription}` : null,
+    workspace: report.workspaceId,
+  };
+}
 
 export interface LimitAccountWorkspaces {
-  readonly byLogin: ReadonlyMap<string, ReadonlySet<string>>;
-  readonly byHub: ReadonlyMap<string, readonly AccountWorkspace[]>;
-  readonly byNative: ReadonlyMap<string, readonly AccountWorkspace[]>;
+  readonly resolveKey: ReturnType<typeof accountKeyResolver>;
+  readonly byHub: ReadonlyMap<string, readonly AccountIdentity[]>;
+  readonly byNative: ReadonlyMap<string, AccountIdentity>;
 }
 
-function accountWorkspace(report: AccountReport): AccountWorkspace[] {
-  const login = accountKey(report.driver, report.email, report.usageLimits);
-  return login && report.workspaceId ? [[login, report.workspaceId]] : [];
+function addEvidence(index: Map<string, Set<string>>, key: string, value: string) {
+  const known = index.get(key);
+  if (known) known.add(value);
+  else index.set(key, new Set([value]));
 }
 
-function accountWorkspaces(evidence: Iterable<AccountWorkspace>) {
+function accountKeyResolver(evidence: readonly AccountIdentity[]) {
   const workspaces = new Map<string, Set<string>>();
-  for (const [login, workspace] of evidence) {
-    const known = workspaces.get(login);
-    if (known === undefined) workspaces.set(login, new Set([workspace]));
-    else known.add(workspace);
+  const subscriptions = new Map<string, Set<string>>();
+  for (const { login, subscription, workspace } of evidence) {
+    if (workspace && login) addEvidence(workspaces, login, workspace);
+    if (workspace && subscription) addEvidence(workspaces, subscription, workspace);
   }
-  return workspaces;
+
+  const workspaceFor = (key: string, workspace: string | undefined) => {
+    const known = workspaces.get(key);
+    if (workspace || !known) return workspace;
+    return known.size === 1 ? [...known][0] : null;
+  };
+  const scoped = (key: string, workspace: string | undefined) =>
+    workspace ? `${key}:${workspace}` : key;
+
+  // An email-only hub or older server needs a report linking its login to the subscription.
+  for (const { login, subscription, workspace } of evidence) {
+    if (!login || !subscription) continue;
+    const loginWorkspace = workspaceFor(login, workspace);
+    const subscriptionWorkspace = workspaceFor(subscription, workspace);
+    if (loginWorkspace === null || subscriptionWorkspace === null) continue;
+    if (loginWorkspace && subscriptionWorkspace && loginWorkspace !== subscriptionWorkspace)
+      continue;
+    addEvidence(
+      subscriptions,
+      scoped(login, loginWorkspace),
+      scoped(subscription, subscriptionWorkspace),
+    );
+  }
+
+  return (report: AccountReport): string | null => {
+    const { login, subscription, workspace } = accountIdentity(report);
+    const key = subscription ?? login;
+    if (!key) return null;
+    const resolvedWorkspace = workspaceFor(key, workspace);
+    if (resolvedWorkspace === null) return null;
+    const scopedKey = scoped(key, resolvedWorkspace);
+    const matches = subscriptions.get(scopedKey);
+    if (!matches) return scopedKey;
+    return matches.size === 1 ? [...matches][0]! : null;
+  };
 }
 
 export function limitAccountWorkspaces(
   presentations: LimitPresentations,
   previous?: LimitAccountWorkspaces,
 ): LimitAccountWorkspaces {
-  const byHub = new Map<string, readonly AccountWorkspace[]>();
-  const byNative = new Map<string, readonly AccountWorkspace[]>();
+  const byHub = new Map<string, readonly AccountIdentity[]>();
+  const byNative = new Map<string, AccountIdentity>();
   for (const [environmentId, { serverConfig }] of presentations) {
     for (const source of serverConfig?.usageLimitSources ?? []) {
       const key = JSON.stringify([environmentId, source.id]);
@@ -954,7 +1003,7 @@ export function limitAccountWorkspaces(
         key,
         source.error !== undefined
           ? (previous?.byHub.get(key) ?? [])
-          : source.accounts.flatMap(accountWorkspace),
+          : source.accounts.map(accountIdentity),
       );
     }
     for (const provider of serverConfig?.providers ?? []) {
@@ -966,26 +1015,15 @@ export function limitAccountWorkspaces(
       byNative.set(
         key,
         unavailable
-          ? (previous?.byNative.get(key) ?? accountWorkspace(nativeReport(provider)))
-          : accountWorkspace(nativeReport(provider)),
+          ? (previous?.byNative.get(key) ?? accountIdentity(nativeReport(provider)))
+          : accountIdentity(nativeReport(provider)),
       );
     }
   }
   return {
-    byLogin: accountWorkspaces([...byNative.values(), ...byHub.values()].flat()),
+    resolveKey: accountKeyResolver([...byNative.values(), ...[...byHub.values()].flat()]),
     byHub,
     byNative,
-  };
-}
-
-function accountKeyResolver(workspaces: LimitAccountWorkspaces["byLogin"]) {
-  return (report: AccountReport): string | null => {
-    const key = accountKey(report.driver, report.email, report.usageLimits);
-    if (!key) return null;
-    const known = workspaces.get(key);
-    if (report.workspaceId) return `${key}:${report.workspaceId}`;
-    if (!known || known.size === 0) return key;
-    return known.size === 1 ? `${key}:${[...known][0]}` : null;
   };
 }
 
@@ -1117,6 +1155,7 @@ export function collectLimitAccounts(
     const displayName = previous.displayName ?? next.displayName;
     accounts.set(key, {
       ...previous,
+      email: previous.email ?? next.email,
       displayName:
         hubEmail &&
         displayName?.toLowerCase() === PROVIDER_DISPLAY_NAMES[previous.driver]?.toLowerCase()
@@ -1138,7 +1177,7 @@ export function collectLimitAccounts(
       },
     });
   };
-  const resolveKey = accountKeyResolver(workspaces.byLogin);
+  const resolveKey = workspaces.resolveKey;
   for (const [environmentId, presentation] of presentations) {
     const label = presentation.entry.target.label;
     for (const provider of providersWithLimits(presentation.serverConfig?.providers ?? [])) {
@@ -1244,7 +1283,7 @@ export function limitsFreshness(accounts: readonly LimitAccount[]): {
 function unshownFailedHubAccounts(
   presentations: LimitPresentations,
 ): ReadonlyMap<UsageLimitSourceAccount, string> {
-  const resolveKey = accountKeyResolver(limitAccountWorkspaces(presentations).byLogin);
+  const resolveKey = limitAccountWorkspaces(presentations).resolveKey;
   const shownRows = new Set<string>();
   for (const [environmentId, presentation] of presentations) {
     for (const provider of providersWithLimits(presentation.serverConfig?.providers ?? [])) {
@@ -2006,12 +2045,10 @@ export function collectProviderUsageLimits(
     return null;
   }
   const resolveKey = accountKeyResolver(
-    accountWorkspaces(
-      [
-        ...providers.filter((provider) => provider.enabled).map(nativeReport),
-        ...sources.flatMap((source) => source.accounts),
-      ].flatMap(accountWorkspace),
-    ),
+    [
+      ...providers.filter((provider) => provider.enabled).map(nativeReport),
+      ...sources.flatMap((source) => source.accounts),
+    ].map(accountIdentity),
   );
   // Behind a hub, a local login counts only when it is one of the accounts the hub routes to.
   const routedKeys =

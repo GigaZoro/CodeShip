@@ -144,7 +144,7 @@ export const ServerProviderUsageLimits = Schema.Struct({
   /** A $0 monthly spend cap has no percentage, so it cannot be a window. */
   zeroSpendCap: Schema.optional(Schema.Boolean),
   credentialFingerprint: Schema.optional(TrimmedNonEmptyString),
-  /** The provider account's `usageAccountKey`: equal on every machine, never the id itself. */
+  /** The provider's hashed ID, stable across machines. Its scope follows the driver's usage format. */
   accountKey: Schema.optional(TrimmedNonEmptyString),
   plan: Schema.optional(TrimmedNonEmptyString),
   credits: Schema.optional(ServerProviderUsageCredits),
@@ -182,6 +182,19 @@ export const ServerProviderUsageLimits = Schema.Struct({
   ),
 });
 export type ServerProviderUsageLimits = typeof ServerProviderUsageLimits.Type;
+
+// The scope of the ID each producer passes to usageAccountKey, including in older snapshots.
+const usageAccountKeyScopes: Readonly<Partial<Record<string, "login" | "workspace">>> = {
+  claudeAgent: "login",
+  codex: "workspace",
+};
+
+export function usageLoginAccountKey(
+  driver: ProviderDriverKind,
+  limits: ServerProviderUsageLimits | undefined,
+): string | undefined {
+  return usageAccountKeyScopes[driver] === "login" ? limits?.accountKey : undefined;
+}
 
 export function hasSupportedUsageLimits(
   driver: ProviderDriverKind,

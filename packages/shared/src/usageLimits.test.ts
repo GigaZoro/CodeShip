@@ -832,6 +832,7 @@ describe("pools", () => {
               {
                 ...native,
                 usageLimits: {
+                  accountKey: "account-a",
                   checkedAt: "2026-09-03T11:30:00.000Z",
                   windows: [{ ...window, usedPercent: 55 }],
                 },
@@ -858,7 +859,7 @@ describe("pools", () => {
     const accounts = collectLimitAccounts(input);
     expect(accounts).toHaveLength(1);
     expect(accounts[0]).toMatchObject({
-      key: "claudeAgent:same@example.com",
+      key: "claudeAgent:account:account-a",
       sourceLabel: null,
       redeem: { environmentId: "env-b", input: { instanceId: "claude" } },
       environments: [
@@ -867,6 +868,74 @@ describe("pools", () => {
       ],
     });
     expect(accounts[0]?.limits.windows[0]?.usedPercent).toBe(55);
+  });
+
+  it("counts a Claude subscription once when two machines report its account ID without an email", () => {
+    const login = (accountKey: string, usedPercent: number, email?: string) =>
+      provider({
+        driver: claude,
+        instanceId: ProviderInstanceId.make("claude-work"),
+        displayName: "Work",
+        auth: { status: "authenticated", workspaceId: "org", ...(email ? { email } : {}) },
+        usageLimits: {
+          checkedAt: `2026-09-03T11:${usedPercent}:00.000Z`,
+          accountKey,
+          windows: [{ ...weekly, usedPercent }],
+        },
+      });
+    const readings = [
+      login("account-a", 53),
+      login("account-a", 54),
+      login("account-a", 55, "same@example.com"),
+      login("account-b", 15),
+    ];
+    const input = new Map(
+      readings.map(
+        (reading, i) =>
+          [
+            EnvironmentId.make(`env-${i}`),
+            { ...laptop, serverConfig: { providers: [reading] } },
+          ] as const,
+      ),
+    );
+
+    const accounts = collectLimitAccounts(input);
+    expect(accounts).toHaveLength(2);
+    expect(accounts.find((account) => account.email === "same@example.com")).toMatchObject({
+      environments: [0, 1, 2].map((i) => ({ environmentId: `env-${i}`, label: "Laptop" })),
+      limits: { windows: [{ usedPercent: 55 }] },
+    });
+    expect(collectLimitPools(accounts, now)[0]?.windows[0]?.remainingPercent).toBe(65);
+  });
+
+  it("keeps Claude workspaces and ambiguous email-only readings separate", () => {
+    const reading = (accountKey: string | undefined, workspaceId: string) =>
+      provider({
+        driver: claude,
+        auth: { status: "authenticated", email: "same@example.com", workspaceId },
+        usageLimits: { checkedAt, windows: [window], ...(accountKey ? { accountKey } : {}) },
+      });
+    const reports = [
+      reading("a", "personal"),
+      reading("a", "team"),
+      reading("b", "team"),
+      reading(undefined, "team"),
+      reading(undefined, "personal"),
+    ];
+    const input = new Map(
+      reports.map(
+        (report, i) =>
+          [
+            EnvironmentId.make(`env-${i}`),
+            { ...laptop, serverConfig: { providers: [report] } },
+          ] as const,
+      ),
+    );
+    expect(
+      collectLimitAccounts(input).map(({ environments }) =>
+        environments.map(({ environmentId }) => environmentId),
+      ),
+    ).toEqual([["env-0", "env-4"], ["env-1"], ["env-2"], ["env-3"]]);
   });
 
   it("keeps a disconnected environment's last reading apart from the live check time", () => {
@@ -1286,7 +1355,7 @@ describe("pools", () => {
       provider({
         displayName,
         auth: { status: "authenticated", email, workspaceId: "work" },
-        usageLimits: { checkedAt, windows: [window] },
+        usageLimits: { checkedAt, accountKey: "shared-codex-workspace", windows: [window] },
       });
     const alpha = login("Alpha", "a@example.com");
     const input = (first: ServerProvider) =>
