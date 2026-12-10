@@ -821,6 +821,81 @@ it.effect(
   },
 );
 
+it.effect.each([false, true])(
+  "a chat that started the send landing two ready children leads both, whichever of its sends came first (rework first: %s)",
+  (reworkFirst) => {
+    let seats = 2;
+    const admission = RepoConcurrencyAdmission.layerTest({
+      withReservation: (_input, use) =>
+        Effect.gen(function* () {
+          const allowed = seats > 0;
+          if (allowed) seats -= 1;
+          const decision = {
+            allowed,
+            activeCount: 1,
+            requestedCount: 1,
+            limit: 2,
+            repoKey: "github.com/gigazoro/codeship",
+            breakdown: [],
+          };
+          if (!allowed) return { admitted: false as const, decision };
+          return { admitted: true as const, decision, value: yield* use(decision) };
+        }),
+    });
+    return Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`CREATE TABLE IF NOT EXISTS scheduled_task_cap_exemption (task_id TEXT PRIMARY KEY, exemption TEXT NOT NULL)`;
+      const tag = reworkFirst ? "rework-first" : "ordinary-first";
+      const older = yield* createIdleThread(`led-older-${tag}`);
+      const plain = yield* createIdleThread(`led-plain-${tag}`);
+      const reviewer = yield* createIdleThread(`led-reviewer-${tag}`, null, projectId, ["review"]);
+      const parent = yield* createIdleThread(`led-parent-${tag}`);
+      const first = yield* createIdleThread(`led-first-${tag}`, `/worktrees/led-first-${tag}`);
+      const second = yield* createIdleThread(`led-second-${tag}`, `/worktrees/led-second-${tag}`);
+      for (const child of [first, second]) {
+        yield* sql`
+          UPDATE orchestration_v2_projection_threads
+          SET payload_json = json_set(payload_json,
+            '$.lineage.parentThreadId', ${parent},
+            '$.lineage.relationshipToParent', 'subagent',
+            '$.lineage.rootThreadId', ${parent})
+          WHERE thread_id = ${child}
+        `;
+      }
+      yield* linkReadyPullRequest(first, 20);
+      yield* TestClock.adjust("1 second");
+      yield* linkReadyPullRequest(second, 21);
+      yield* agentSend(older, `led-older-${tag}`, true);
+      yield* TestClock.adjust("1 second");
+      const [secondSend] = yield* agentSend(second, `led-second-${tag}`, true);
+      yield* TestClock.adjust("1 second");
+      const sendRework = agentSend(parent, `led-rework-${tag}`, true, reviewer);
+      const sendOrdinary = agentSend(parent, `led-ordinary-${tag}`, true, plain);
+      let rework: ReadonlyArray<{ readonly id: unknown }> = [];
+      if (reworkFirst) {
+        rework = yield* sendRework;
+        yield* TestClock.adjust("1 second");
+        yield* sendOrdinary;
+      } else {
+        yield* sendOrdinary;
+        yield* TestClock.adjust("1 second");
+        rework = yield* sendRework;
+      }
+      const queue = yield* RepoCapWakeQueue.make;
+      yield* queue.queueChanged;
+
+      assert.deepEqual(
+        [
+          (yield* runsOf(parent)).find((run) => run.id === rework[0]?.id)?.status,
+          (yield* runsOf(older))[0]?.status,
+          (yield* runsOf(second)).find((run) => run.id === secondSend?.id)?.status,
+        ],
+        ["starting", "starting", "queued"],
+      );
+    }).pipe(Effect.provide(Layer.merge(layerTest, admission)));
+  },
+);
+
 it.effect(
   "a delegated child without a checkout of its own, which may work in another repository, lands its own ready change",
   () =>

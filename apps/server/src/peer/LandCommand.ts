@@ -2,7 +2,7 @@
 // arguments. Node runs the script as a whole step, so `printf`, `echo` or `grep` that only name it
 // land nothing.
 const LAND_STEP =
-  /^(?:[A-Za-z_]\w*=\S*\s+)*\S*node(?:\.exe)?\s+\S*landing-turn\.cjs\s+(?:land|land-rebased|push)(?:\s.*)?$/i;
+  /^(?:[A-Za-z_]\w*=\S*\s+)*\S*node(?:\.exe)?\s+\S*landing-turn\.cjs\s+(land|land-rebased|push)(?:\s.*)?$/i;
 /** How far up its delegating chats a change looks for the one it lands through; real chains are one or two deep. */
 export const LANDING_UNIT_MAX_DEPTH = 8;
 // A shell started on one quoted script, as Codex and `bash -c` run commands.
@@ -75,27 +75,33 @@ function scriptWords(command: string): string {
  * the script runs in the command's last `;` list, joined to its other steps only by `&&`, so the
  * list's exit status, which is the command's, fails whenever the landing does.
  */
-export const invokesLandCommand = (command: string): boolean => {
+export const invokesLandCommand = (command: string): boolean => landingSubcommand(command) !== null;
+
+/** The landing script's subcommand in a command whose success proves the landing ran. */
+const landingSubcommand = (command: string): string | null => {
   const words = scriptWords(command);
   const lists = words.split(/[;\n]/);
   const last = lists.pop() ?? "";
   // An earlier list that exits ends the command before the landing runs.
-  if (lists.some((list) => /(?:^|\s)exit(?:\s|$)/.test(list))) return false;
+  if (lists.some((list) => /(?:^|\s)exit(?:\s|$)/.test(list))) return null;
   const steps = last.split("&&");
-  if (steps.some((step) => /[|&()]/.test(step))) return false;
-  return steps.some((step) => LAND_STEP.test(step.trim()));
+  if (steps.some((step) => /[|&()]/.test(step))) return null;
+  for (const step of steps) {
+    const landing = LAND_STEP.exec(step.trim());
+    if (landing !== null) return landing[1]!.toLowerCase();
+  }
+  return null;
 };
 
 const CHANGES_DIRECTORY = /(?:^|[\s;&|(])(?:cd|pushd|chdir|set-location|sl)(?:\s|$)/i;
-// `push <commit>` lands the commit it names, whatever the checkout holds.
-const PUSHES_NAMED_COMMIT = /landing-turn\.cjs\s+push(?:\s|$)/i;
 
 /**
  * Whether a command lands the HEAD of the directory it started in: it changes directory nowhere
  * first and does not push a commit it names.
  */
 export const landsInPlace = (command: string): boolean => {
-  if (!invokesLandCommand(command)) return false;
-  const words = scriptWords(command);
-  return !CHANGES_DIRECTORY.test(words) && !PUSHES_NAMED_COMMIT.test(words);
+  const subcommand = landingSubcommand(command);
+  // `push <commit>` lands the commit it names, whatever the checkout holds.
+  if (subcommand === null || subcommand === "push") return false;
+  return !CHANGES_DIRECTORY.test(scriptWords(command));
 };
