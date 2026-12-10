@@ -6,7 +6,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { autoUpdater } from "electron-updater";
+import { autoUpdater, type Provider, type UpdateInfo } from "electron-updater";
 import type * as NodeChildProcess from "node:child_process";
 import * as NodeModule from "node:module";
 import { vi } from "vite-plus/test";
@@ -45,6 +45,40 @@ const childProcess = NodeModule.createRequire(import.meta.url)("node:child_proce
     options: NodeChildProcess.SpawnOptions,
   ) => NodeChildProcess.ChildProcess;
 };
+
+it.effect("stages only the asset identified by the pin through electron-updater", () =>
+  Effect.gen(function* () {
+    const release = {
+      version: "1.0.1",
+      sha256: "a".repeat(64),
+      releaseSeq: 12,
+      assetId: 34,
+      assetName: "T3-Code-1.0.1-x64.exe",
+    };
+    let info: UpdateInfo | undefined;
+    const downloadedFile = "/cache/pending/T3-Code-1.0.1-x64.exe";
+    // Drive the provider that electron-updater built, with the network and installer replaced.
+    using _check = vi.spyOn(autoUpdater, "checkForUpdates").mockImplementation(async () => {
+      const provider: Provider<UpdateInfo> = await Reflect.get(autoUpdater, "clientPromise");
+      info = await provider.getLatestVersion();
+      const [file] = provider.resolveFiles(info);
+      if (file === undefined) throw new Error("Pinned provider returned no file.");
+      assert.equal(info.version, release.version);
+      assert.equal(file.url.origin, "https://api.github.com");
+      assert.isTrue(file.url.pathname.endsWith("/releases/assets/34"));
+      assert.equal(file.info.url, release.assetName);
+      assert.equal(Reflect.get(file.info, "sha2"), release.sha256);
+      assert.deepEqual(provider.fileExtraDownloadHeaders, { Accept: "application/octet-stream" });
+      return { isUpdateAvailable: true, updateInfo: info, versionInfo: info };
+    });
+    using _download = vi.spyOn(autoUpdater, "downloadUpdate").mockImplementation(async () => {
+      if (info === undefined) throw new Error("Download started before the pinned release check.");
+      autoUpdater.emit("update-downloaded", { ...info, downloadedFile });
+      return [downloadedFile];
+    });
+    assert.equal(yield* ElectronUpdater.make.downloadPinnedRelease(release), downloadedFile);
+  }),
+);
 
 describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
   "ElectronUpdater AppImage install",

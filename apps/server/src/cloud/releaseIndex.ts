@@ -1,4 +1,5 @@
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import type { PinnedRelease } from "@t3tools/contracts/resourceTelemetry";
 import {
   cliReleaseIndexPageUrl,
   DESKTOP_ARTIFACT_PREFIX,
@@ -23,11 +24,19 @@ export class ReleaseIndexError extends Schema.TaggedError<ReleaseIndexError>()(
 
 const ReleaseIndex = Schema.Array(
   Schema.Struct({
+    id: Schema.Int,
     tag_name: Schema.String,
     draft: Schema.optional(Schema.Boolean),
     published_at: Schema.optional(Schema.NullOr(Schema.String)),
     assets: Schema.optional(
-      Schema.Array(Schema.Struct({ name: Schema.String, created_at: Schema.String })),
+      Schema.Array(
+        Schema.Struct({
+          id: Schema.Int,
+          name: Schema.String,
+          created_at: Schema.String,
+          digest: Schema.optional(Schema.NullOr(Schema.String)),
+        }),
+      ),
     ),
   }),
 );
@@ -67,12 +76,16 @@ const readReleasePage = Effect.fn("cloud.release_index.read_page")(function* (pa
 export interface DatedRelease {
   readonly version: string;
   readonly publishedAtMillis: number | undefined;
+  readonly pinnedRelease?: PinnedRelease;
 }
 
 export interface PublishedRelease extends DatedRelease {
+  readonly releaseSeq: number;
   readonly assets: ReadonlyArray<{
+    readonly id: number;
     readonly name: string;
     readonly attachedAtMillis: number | undefined;
+    readonly digest?: string | null | undefined;
   }>;
 }
 
@@ -93,10 +106,13 @@ export const publishedReleases = (channel: CliReleaseChannel) =>
               return [
                 {
                   version,
+                  releaseSeq: release.id,
                   publishedAtMillis: parseMillis(release.published_at),
                   assets: (release.assets ?? []).map((asset) => ({
+                    id: asset.id,
                     name: asset.name,
                     attachedAtMillis: parseMillis(asset.created_at),
+                    digest: asset.digest,
                   })),
                 },
               ];
@@ -122,18 +138,33 @@ const DESKTOP_INSTALLER_EXTENSIONS: Partial<Record<NodeJS.Platform, string>> = {
  */
 export function desktopRelease(release: PublishedRelease, platform: NodeJS.Platform): DatedRelease {
   const extension = DESKTOP_INSTALLER_EXTENSIONS[platform];
-  const attachedAtMillis = release.assets.find(
+  const asset = release.assets.find(
     ({ name }) =>
       extension !== undefined &&
       name.startsWith(DESKTOP_ARTIFACT_PREFIX) &&
       name.endsWith(extension),
-  )?.attachedAtMillis;
+  );
+  const sha256 = /^sha256:([0-9a-f]{64})$/.exec(asset?.digest ?? "")?.[1];
+  if (
+    asset === undefined ||
+    asset.attachedAtMillis === undefined ||
+    release.publishedAtMillis === undefined ||
+    sha256 === undefined ||
+    asset.id <= 0 ||
+    release.releaseSeq <= 0
+  ) {
+    return { version: release.version, publishedAtMillis: undefined };
+  }
   return {
     version: release.version,
-    publishedAtMillis:
-      release.publishedAtMillis === undefined || attachedAtMillis === undefined
-        ? undefined
-        : Math.max(release.publishedAtMillis, attachedAtMillis),
+    publishedAtMillis: Math.max(release.publishedAtMillis, asset.attachedAtMillis),
+    pinnedRelease: {
+      version: release.version,
+      releaseSeq: release.releaseSeq,
+      assetId: asset.id,
+      assetName: asset.name,
+      sha256,
+    },
   };
 }
 

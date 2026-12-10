@@ -1,10 +1,21 @@
+import type { PinnedRelease } from "@t3tools/contracts/resourceTelemetry";
+import { CLI_RELEASE_REPOSITORY, releaseAssetUrl } from "@t3tools/shared/cliRelease";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 
-import { AppImageUpdater, autoUpdater } from "electron-updater";
+import {
+  AppImageUpdater,
+  autoUpdater,
+  CancellationToken,
+  Provider,
+  type UpdateDownloadedEvent,
+  type UpdateFileInfo,
+  type UpdateInfo,
+} from "electron-updater";
+import type { ProviderRuntimeOptions } from "electron-updater/out/providers/Provider.js";
 
 type AutoUpdater = typeof autoUpdater;
 type SpawnLog = (cmd: string, args?: Array<string>, ...rest: Array<unknown>) => Promise<boolean>;
@@ -29,6 +40,9 @@ const relaunchWithoutInheritedDescriptors = (updater: AppImageUpdater) => {
 };
 
 export type ElectronUpdaterFeedUrl = Parameters<AutoUpdater["setFeedURL"]>[0];
+
+const PINNED_DOWNLOAD_TIMEOUT_MS = 18 * 60 * 1000;
+let configuredFeed: ElectronUpdaterFeedUrl | undefined;
 
 export class ElectronUpdaterCheckForUpdatesError extends Schema.TaggedError<ElectronUpdaterCheckForUpdatesError>()(
   "ElectronUpdaterCheckForUpdatesError",
@@ -89,6 +103,10 @@ export class ElectronUpdater extends Context.Service<
     readonly setDisableDifferentialDownload: (value: boolean) => Effect.Effect<void>;
     readonly checkForUpdates: Effect.Effect<void, ElectronUpdaterCheckForUpdatesError>;
     readonly downloadUpdate: Effect.Effect<void, ElectronUpdaterDownloadUpdateError>;
+    readonly downloadPinnedRelease: (
+      release: PinnedRelease,
+      mirror?: string,
+    ) => Effect.Effect<string, ElectronUpdaterDownloadUpdateError>;
     readonly quitAndInstall: (options: {
       readonly isSilent: boolean;
       readonly isForceRunAfter: boolean;
@@ -105,6 +123,7 @@ export const make = ElectronUpdater.of({
   setFeedURL: Effect.fn("ElectronUpdater.setFeedURL")(function (options) {
     return Effect.suspend(() => {
       autoUpdater.setFeedURL(options);
+      configuredFeed = options;
       return Effect.void;
     });
   }),
@@ -167,6 +186,82 @@ export const make = ElectronUpdater.of({
       catch: (cause) => new ElectronUpdaterDownloadUpdateError({ channel, cause }),
     }).pipe(Effect.asVoid);
   }),
+  downloadPinnedRelease: Effect.fn("ElectronUpdater.downloadPinnedRelease")(
+    function (release, mirror) {
+      const channel = autoUpdater.channel;
+      return Effect.tryPromise({
+        try: async () => {
+          const url =
+            mirror === undefined
+              ? new URL(
+                  `https://api.github.com/repos/${CLI_RELEASE_REPOSITORY}/releases/assets/${release.assetId}`,
+                )
+              : new URL(releaseAssetUrl(mirror, release.assetName));
+          // The runtime accepts SHA-256 as sha2. Its types only describe the SHA-512 feed format.
+          const file = {
+            url: release.assetName,
+            sha2: release.sha256,
+          } as unknown as UpdateFileInfo;
+          const info = {
+            version: release.version,
+            files: [file],
+            path: release.assetName,
+            sha512: "",
+            releaseDate: "",
+          } satisfies UpdateInfo;
+          const differential = autoUpdater.disableDifferentialDownload;
+          const cancellation = new CancellationToken();
+          const deadline = AbortSignal.timeout(PINNED_DOWNLOAD_TIMEOUT_MS);
+          const cancel = () => cancellation.cancel();
+          deadline.addEventListener("abort", cancel, { once: true });
+          let downloadedFile: string | undefined;
+          const downloaded = (event: UpdateDownloadedEvent) => {
+            if (event.version === release.version) downloadedFile = event.downloadedFile;
+          };
+          autoUpdater.on("update-downloaded", downloaded);
+          try {
+            autoUpdater.setFeedURL({
+              provider: "custom",
+              updateProvider: class extends Provider<UpdateInfo> {
+                constructor(
+                  _options: unknown,
+                  _updater: AutoUpdater,
+                  runtime: ProviderRuntimeOptions,
+                ) {
+                  super(runtime);
+                }
+                override get fileExtraDownloadHeaders() {
+                  return mirror === undefined ? { Accept: "application/octet-stream" } : null;
+                }
+                getLatestVersion() {
+                  return Promise.resolve(info);
+                }
+                resolveFiles() {
+                  return [{ info: file, url }];
+                }
+              },
+            });
+            autoUpdater.disableDifferentialDownload = true;
+            const checked = await autoUpdater.checkForUpdates();
+            if (!checked?.isUpdateAvailable || checked.updateInfo !== info) {
+              throw new Error("The pinned desktop release was not offered.");
+            }
+            await autoUpdater.downloadUpdate(cancellation);
+            if (downloadedFile === undefined)
+              throw new Error("The pinned download returned no file.");
+            return downloadedFile;
+          } finally {
+            deadline.removeEventListener("abort", cancel);
+            autoUpdater.removeListener("update-downloaded", downloaded);
+            autoUpdater.disableDifferentialDownload = differential;
+            if (configuredFeed === undefined) autoUpdater.updateConfigPath = null;
+            else autoUpdater.setFeedURL(configuredFeed);
+          }
+        },
+        catch: (cause) => new ElectronUpdaterDownloadUpdateError({ channel, cause }),
+      }).pipe(Effect.uninterruptible);
+    },
+  ),
   quitAndInstall: Effect.fn("ElectronUpdater.quitAndInstall")(function ({
     isSilent,
     isForceRunAfter,

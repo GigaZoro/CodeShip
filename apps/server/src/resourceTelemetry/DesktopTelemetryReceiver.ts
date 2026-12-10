@@ -16,6 +16,7 @@ import {
   type DesktopUpdateControlCommand,
   type DesktopUpdateControlReport,
   type DesktopUpdateStatusReport,
+  type PinnedRelease,
   type ResourceTelemetrySourceStatus,
 } from "@t3tools/contracts/resourceTelemetry";
 import { resolveServerBackgroundActivitySettings } from "@t3tools/shared/backgroundActivitySettings";
@@ -178,7 +179,7 @@ export interface DesktopTelemetryReceiverHealth {
 
 export type DesktopUpdatePreparation =
   | { readonly channel: DesktopUpdateChannel; readonly targetVersion: string }
-  | { readonly minimumVersion: string };
+  | { readonly pinnedRelease: PinnedRelease };
 
 export class DesktopTelemetryReceiver extends Context.Service<
   DesktopTelemetryReceiver,

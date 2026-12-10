@@ -305,11 +305,32 @@ export const DesktopUpdateRemoteOutcome = Schema.Literals([
 ]);
 export type DesktopUpdateRemoteOutcome = typeof DesktopUpdateRemoteOutcome.Type;
 
+export const PinnedRelease = Schema.Struct({
+  version: TrimmedNonEmptyString,
+  sha256: Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/)),
+  releaseSeq: PositiveInt,
+  assetId: PositiveInt,
+  assetName: Schema.String.check(Schema.isPattern(/^[A-Za-z0-9][A-Za-z0-9._-]*$/)),
+});
+export type PinnedRelease = typeof PinnedRelease.Type;
+
+export function samePinnedRelease(left: PinnedRelease, right: PinnedRelease | undefined): boolean {
+  return (
+    right !== undefined &&
+    left.version === right.version &&
+    left.sha256 === right.sha256 &&
+    left.releaseSeq === right.releaseSeq &&
+    left.assetId === right.assetId &&
+    left.assetName === right.assetName
+  );
+}
+
 export const DesktopUpdateStatusReport = Schema.Struct({
   version: Schema.Literal(1),
   type: Schema.Literal("desktopUpdateStatus"),
   requestId: Schema.optionalKey(TrimmedNonEmptyString),
   preparedRequestId: Schema.optionalKey(TrimmedNonEmptyString),
+  pinnedRelease: Schema.optionalKey(PinnedRelease),
   outcome: Schema.optionalKey(DesktopUpdateRemoteOutcome),
   reason: Schema.optionalKey(TrimmedNonEmptyString),
   state: DesktopUpdateStateSchema,
@@ -416,7 +437,7 @@ export const DesktopTelemetryRequestDesktopUpdate = Schema.Struct({
   /** A track switch: move to this channel first, and install only `targetVersion`. */
   channel: Schema.optionalKey(DesktopUpdateChannelSchema),
   targetVersion: Schema.optionalKey(TrimmedNonEmptyString),
-  minimumVersion: Schema.optionalKey(TrimmedNonEmptyString),
+  pinnedRelease: Schema.optionalKey(PinnedRelease),
 });
 export type DesktopTelemetryRequestDesktopUpdate = typeof DesktopTelemetryRequestDesktopUpdate.Type;
 

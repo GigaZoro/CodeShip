@@ -2,7 +2,10 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import type { DesktopUpdateState } from "@t3tools/contracts/ipc";
-import type { DesktopUpdateStatusReport } from "@t3tools/contracts/resourceTelemetry";
+import type {
+  DesktopUpdateStatusReport,
+  PinnedRelease,
+} from "@t3tools/contracts/resourceTelemetry";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -157,6 +160,30 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("desktop app upda
       expect(
         (yield* service.commit(prepared.desktopUpdateToken ?? "missing").pipe(Effect.flip)).reason,
       ).toBe("installer refused");
+    }),
+  );
+
+  it.effect("refuses a ready report for the same version with a different asset digest", () =>
+    Effect.gen(function* () {
+      const pinnedRelease: PinnedRelease = {
+        version: "1.2.4",
+        releaseSeq: 12,
+        assetId: 34,
+        assetName: "T3-Code-1.2.4-arm64.zip",
+        sha256: "a".repeat(64),
+      };
+      const { service } = yield* makeHarness({
+        reports: (requestId) => [
+          {
+            ...report(requestId, makeState({ status: "downloaded", downloadedVersion: "1.2.4" }), {
+              outcome: "ready-to-install",
+            }),
+            pinnedRelease: { ...pinnedRelease, sha256: "b".repeat(64) },
+          },
+        ],
+      });
+      const result = yield* service.run(() => Effect.void, { pinnedRelease }).pipe(Effect.flip);
+      expect(result.reason).toBe("The desktop app did not stage the pinned release.");
     }),
   );
 
