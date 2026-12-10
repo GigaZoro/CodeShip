@@ -11065,6 +11065,51 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       }),
   );
 
+  it.effect("counts refresh-failure failovers that lie beyond the resume depth limit", () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const threadId = yield* addRolledBackRecoveryCandidate("auth-refresh-deep");
+      const now = yield* DateTime.now;
+      const instanceA = ProviderInstanceId.make("codex_deep_a");
+      const instanceB = ProviderInstanceId.make("codex_deep_b");
+      const usageLimited = Array.from({ length: 14 }, (_, index) => ({
+        key: `limited-${index}`,
+        providerInstanceId: instanceA,
+        failure: {
+          class: "usage_limit" as const,
+          message: "Usage limit reached.",
+          code: "usage_limit_reached",
+          retryable: true,
+        },
+      }));
+      yield* applyFailedRunChain(threadId, [
+        { key: "origin", providerInstanceId: instanceA, failure: authRefreshFailure },
+        {
+          key: "failover-1",
+          providerInstanceId: instanceB,
+          messageId: `auth-refresh-failover:1:${threadId}:origin:${instanceB}`,
+          failure: authRefreshFailure,
+        },
+        {
+          key: "failover-2",
+          providerInstanceId: instanceA,
+          messageId: `auth-refresh-failover:2:${threadId}:failover-1:${instanceA}`,
+          failure: authRefreshFailure,
+        },
+        ...usageLimited,
+        { key: "latest", providerInstanceId: instanceA, failure: authRefreshFailure },
+      ]);
+
+      const candidate = (yield* store.getSignedOutCandidates({
+        now: DateTime.add(now, { seconds: 30 }),
+        maxAgeMs: 60_000,
+      })).find((row) => row.id === threadId);
+      assert.equal(candidate?.authRefreshFailovers, 2);
+      yield* sql`DELETE FROM orchestration_v2_projection_turn_items WHERE thread_id = ${threadId}`;
+    }),
+  );
+
   it.effect(
     "leaves latestRunWorkDone false for Antigravity/Claude refusal notices and zero-progress restarted held attempts",
     () =>

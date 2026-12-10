@@ -5961,7 +5961,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
     /**
      * The scheduled task a run's continuation chain started from, and its fallbacks while no earlier
      * run of the chain did work: a continuation's own message names no task. Also counts the chain's
-     * refresh-failure failovers, which bound the next one.
+     * refresh-failure failovers, which bound the next one: over the whole chain, since a depth-limited
+     * walk would lose spent failovers behind later continuations and restart the budget.
      */
     const loadOriginScheduledTask = Effect.fn("ProjectionStore.loadOriginScheduledTask")(function* (
       threadId: ThreadId,
@@ -6000,6 +6001,22 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           WHERE origin_chain.parent_run_id IS NOT NULL
             AND origin_chain.depth < ${RESUME_DEPTH_LIMIT}
         ),
+        failover_chain(run_id, parent_run_id, user_message_id) AS (
+          SELECT run_id, parent_run_id, user_message_id
+          FROM origin_chain
+          WHERE depth = 0
+          UNION
+          SELECT cur.run_id,
+            COALESCE(
+              json_extract(cur.payload_json, '$.automaticContinuationOfRunId'),
+              json_extract(cur.payload_json, '$.usageLimitContinuationOfRunId'),
+              json_extract(cur.payload_json, '$.restartContinuationOfRunId')
+            ),
+            json_extract(cur.payload_json, '$.userMessageId')
+          FROM failover_chain
+          INNER JOIN orchestration_v2_projection_runs cur
+            ON cur.thread_id = ${threadId} AND cur.run_id = failover_chain.parent_run_id
+        ),
         origin AS (
           SELECT run_id, user_message_id
           FROM origin_chain
@@ -6031,7 +6048,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         SELECT (SELECT task_id FROM origin_task) AS task_id,
         (
           SELECT COUNT(*)
-          FROM origin_chain
+          FROM failover_chain
           WHERE substr(user_message_id, 1, ${AUTH_REFRESH_FAILOVER_MESSAGE_PREFIX.length}) = ${AUTH_REFRESH_FAILOVER_MESSAGE_PREFIX}
         ) AS auth_refresh_failovers,
         EXISTS (
