@@ -137,17 +137,27 @@ const makeWorkspaceGuard = Effect.gen(function* () {
       Effect.fail(new WorkspaceMissingDiagnostic({ reason, worktreePath, branch, ...extra }));
     // A release receipt owns its checkout through every stage, live or not. Only turn start
     // (and the send that precedes it) restores one; anything else would inherit a missing checkout.
-    if (!options.ignoreReservation && (yield* isReserved(worktreePath))) {
-      const restoresReleases = options.entryPoint === "turn-start" || options.entryPoint === "send";
-      const checkedOut = yield* fileSystem
-        .exists(path.join(worktreePath, ".git"))
-        .pipe(Effect.orElseSucceed(() => false));
-      if (!restoresReleases && !checkedOut) return yield* fail("release_pending");
-      return { _tag: "reserved" } as const;
-    }
-    const project = yield* recovery
+    const findProject = recovery
       .findProject(thread.projectId)
       .pipe(Effect.mapError((cause) => new WorktreeRecreateError({ worktreePath, branch, cause })));
+    if (yield* isReserved(worktreePath)) {
+      if (options.overrideQueuedRelease) {
+        const row = yield* workspaceRow(worktreePath);
+        if (row?.state !== "active" || row.releaseStage !== "queued") {
+          return yield* fail("release_held");
+        }
+      } else if (options.entryPoint === "turn-start" || options.entryPoint === "send") {
+        return { _tag: "reserved" } as const;
+      } else {
+        // Other entry points inherit the checkout as is, so it must pass the full liveness check.
+        const project = yield* findProject;
+        if (project === undefined) return yield* fail("project_missing");
+        const live = yield* recovery.inspectWorktree(worktreePath, project.workspaceRoot);
+        if (live === null) return yield* fail("release_pending");
+        return { _tag: "reserved" } as const;
+      }
+    }
+    const project = yield* findProject;
     if (project === undefined) return yield* fail("project_missing");
     const live = yield* recovery.inspectWorktree(worktreePath, project.workspaceRoot);
     if (live !== null) {

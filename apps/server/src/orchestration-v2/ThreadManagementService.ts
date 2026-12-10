@@ -1685,7 +1685,10 @@ const make = Effect.gen(function* () {
   )(function* (sent, recorder, arrivedAtMs) {
     const requestedAtMs = arrivedAtMs ?? DateTime.toEpochMillis(yield* DateTime.now);
     if (sent.type === "thread.fork") {
-      const source = yield* orchestrator.getThreadShell(sent.sourceThreadId);
+      // A retried fork replays its recorded result even after the source checkout went away.
+      const source = (yield* hasReceipt(sent.commandId))
+        ? null
+        : yield* orchestrator.getThreadShell(sent.sourceThreadId);
       if (source !== null) {
         yield* admitForkWorkspace(source).pipe(
           Effect.provideService(WorkspaceGuard.WorkspaceGuard, workspaceGuard),

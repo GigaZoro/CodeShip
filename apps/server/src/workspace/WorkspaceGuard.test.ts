@@ -4,11 +4,13 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { assert, describe, it } from "@effect/vitest";
-import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { CommandId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
 import type { Project } from "@t3tools/contracts/project";
 import { TerminalCwdNotFoundError } from "@t3tools/contracts/terminal";
 import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
@@ -19,6 +21,12 @@ import * as ServerConfig from "../config.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { runMigrations } from "../persistence/Migrations.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
+import * as LegacyV1ThreadImporter from "../orchestration-v2/legacy/LegacyV1ThreadImporter.ts";
+import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import * as ProviderSessionManager from "../orchestration-v2/ProviderSessionManager.ts";
+import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import {
   layerNoTaskFolders,
   layerRealGit,
@@ -114,6 +122,80 @@ const reasonOf = <A, E extends { readonly _tag: string }>(exit: Exit.Exit<A, E>)
   const error = failureOf(exit);
   return error !== undefined && "reason" in error ? error.reason : error?._tag;
 };
+
+/** Turns a removed checkout back into a folder whose `.git` points at nothing. */
+const brokenCheckout = (worktreePath: string) => {
+  NodeFS.mkdirSync(worktreePath, { recursive: true });
+  NodeFS.writeFileSync(
+    NodePath.join(worktreePath, ".git"),
+    `gitdir: ${NodePath.join(NodeOS.tmpdir(), "t3-missing-gitdir")}\n`,
+  );
+};
+
+/** Sends `thread.fork` through ThreadManagementService and lists what reached the orchestrator. */
+const dispatchFork = Effect.fn("test.dispatchFork")(function* (
+  source: ReturnType<typeof threadAt>,
+  options: { readonly recorded?: boolean } = {},
+) {
+  const guard = yield* WorkspaceGuard.WorkspaceGuard;
+  const dispatched: Array<string> = [];
+  const commandId = CommandId.make(`command:fork-${source.id}`);
+  const layerDispatch = ThreadManagementService.layerWithLegacyImporter.pipe(
+    Layer.provide(
+      Layer.mock(LegacyV1ThreadImporter.LegacyV1ThreadImporter)({
+        ensureTranscript: () => Effect.succeed({ importedThreadCount: 0, importedMessageCount: 0 }),
+      }),
+    ),
+    Layer.provide(Layer.succeed(WorkspaceGuard.WorkspaceGuard, guard)),
+    Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
+    Layer.provide(
+      Layer.mock(Orchestrator.OrchestratorV2)({
+        getThreadShell: (id) =>
+          Effect.succeed(
+            id === source.id ? (source as unknown as OrchestrationV2ThreadShell) : null,
+          ),
+        dispatch: (command) =>
+          Effect.sync(() => {
+            dispatched.push(command.type);
+            return { sequence: 1, storedEvents: [], replayed: options.recorded } as never;
+          }),
+      }),
+    ),
+    Layer.provide(ServerSettings.layerTest()),
+    Layer.provideMerge(
+      CommandReceiptStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
+    ),
+  );
+  const exit = yield* Effect.gen(function* () {
+    if (options.recorded) {
+      const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
+      yield* receipts.insertIfAbsent({
+        commandId,
+        threadId: source.id,
+        commandType: "thread.fork",
+        acceptedAt: yield* DateTime.now,
+        resultSequence: 1,
+        status: "accepted",
+        error: null,
+      });
+    }
+    const threads = yield* ThreadManagementService.ThreadManagementService;
+    return yield* Effect.exit(
+      threads.dispatch({
+        type: "thread.fork",
+        commandId,
+        sourceThreadId: source.id,
+        targetThreadId: ThreadId.make(`${source.id}-fork`),
+        sourceRunId: null,
+        title: "Side chat",
+        sideChat: true,
+        createdBy: "user",
+        creationSource: "web",
+      } as never),
+    );
+  }).pipe(Effect.provide(layerDispatch));
+  return { exit, dispatched };
+});
 
 const releaseRecord = Effect.fn("test.releaseRecord")(function* (worktreePath: string) {
   const store = yield* WorktreeOwnershipStore;
@@ -244,6 +326,101 @@ describe.skipIf(isWindowsHost)("WorkspaceGuard", () => {
           assert.strictEqual(reason, "release_pending");
           assert.isFalse(NodeFS.existsSync(worktreePath));
         }).pipe(Effect.provide(layerGuardWithStore)),
+    );
+
+    it.effect.each(["fork", "rollback", "terminal"] as const)(
+      "%s refuses a reserved folder whose .git points at no checkout",
+      (entryPoint) =>
+        Effect.gen(function* () {
+          const { worktreePath, thread } = yield* missingWorktree(`feat/broken-${entryPoint}`);
+          brokenCheckout(worktreePath);
+          yield* releaseRecord(worktreePath);
+          const guard = yield* WorkspaceGuard.WorkspaceGuard;
+
+          const reason = reasonOf(yield* Effect.exit(guard.ensure(thread, { entryPoint })));
+
+          assert.strictEqual(reason, "release_pending");
+        }).pipe(Effect.provide(layerGuardWithStore)),
+    );
+
+    it.effect("fork admits a reserved checkout that is still live", () =>
+      Effect.gen(function* () {
+        const root = makeRepo();
+        const { worktreesDir } = yield* ServerConfig.ServerConfig;
+        const worktreePath = NodePath.join(worktreesDir, "project", "reserved-live");
+        git(root, "worktree", "add", "-q", "-b", "feat/reserved-live", worktreePath);
+        yield* releaseRecord(worktreePath);
+        const guard = yield* WorkspaceGuard.WorkspaceGuard;
+
+        const outcome = yield* guard.ensure(threadAt(worktreePath, "feat/reserved-live"), {
+          entryPoint: "fork",
+        });
+
+        assert.strictEqual(outcome._tag, "reserved");
+      }).pipe(Effect.provide(layerGuardWithStore)),
+    );
+
+    it.effect.each([
+      { state: "active", expected: "recovered" },
+      { state: "quarantined", expected: "release_held" },
+    ] as const)(
+      "turn start overrides a queued release only when its record is $state",
+      ({ state, expected }) =>
+        Effect.gen(function* () {
+          const { worktreePath, thread } = yield* missingWorktree(`feat/queued-${state}`);
+          const store = yield* WorktreeOwnershipStore;
+          yield* store.upsertWorkspace({ worktreePath });
+          yield* store.setReleaseStage({ worktreePath, state, releaseStage: "queued" });
+          const guard = yield* WorkspaceGuard.WorkspaceGuard;
+
+          const exit = yield* Effect.exit(
+            guard.ensure(thread, { entryPoint: "turn-start", overrideQueuedRelease: true }),
+          );
+
+          const outcome = Exit.isSuccess(exit) ? exit.value._tag : reasonOf(exit);
+          assert.strictEqual(outcome, expected);
+          assert.strictEqual(isLive(worktreePath), expected === "recovered");
+        }).pipe(Effect.provide(layerGuardWithStore)),
+    );
+
+    it.effect("thread.fork dispatch admits a reserved source that is still live", () =>
+      Effect.gen(function* () {
+        const root = makeRepo();
+        const { worktreesDir } = yield* ServerConfig.ServerConfig;
+        const worktreePath = NodePath.join(worktreesDir, "project", "fork-live");
+        git(root, "worktree", "add", "-q", "-b", "feat/fork-live", worktreePath);
+        yield* releaseRecord(worktreePath);
+
+        const { exit, dispatched } = yield* dispatchFork(threadAt(worktreePath, "feat/fork-live"));
+
+        assert.isTrue(Exit.isSuccess(exit));
+        assert.deepEqual(dispatched, ["thread.fork"]);
+      }).pipe(Effect.provide(layerGuardWithStore)),
+    );
+
+    it.effect("thread.fork dispatch rejects a reserved source with a broken checkout", () =>
+      Effect.gen(function* () {
+        const { worktreePath, thread } = yield* missingWorktree("feat/fork-broken");
+        brokenCheckout(worktreePath);
+        yield* releaseRecord(worktreePath);
+
+        const { exit, dispatched } = yield* dispatchFork(thread);
+
+        assert.strictEqual(failureOf(exit)?._tag, "OrchestratorCommandRejectedError");
+        assert.deepEqual(dispatched, []);
+      }).pipe(Effect.provide(layerGuardWithStore)),
+    );
+
+    it.effect("a retried fork replays its recorded result after the source was released", () =>
+      Effect.gen(function* () {
+        const { worktreePath, thread } = yield* missingWorktree("feat/fork-replay");
+        yield* releaseRecord(worktreePath);
+
+        const { exit, dispatched } = yield* dispatchFork(thread, { recorded: true });
+
+        assert.isTrue(Exit.isSuccess(exit));
+        assert.deepEqual(dispatched, ["thread.fork"]);
+      }).pipe(Effect.provide(layerGuardWithStore)),
     );
 
     it.effect("turn start receives a released checkout to restore from its receipt", () =>

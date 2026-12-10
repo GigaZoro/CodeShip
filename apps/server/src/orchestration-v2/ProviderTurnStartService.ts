@@ -2174,7 +2174,7 @@ export const layer: Layer.Layer<
                 entryPoint: "turn-start",
                 readOnly,
                 explicitRetry: followUpAt !== undefined,
-                ignoreReservation: true,
+                overrideQueuedRelease: true,
               }),
             );
             if (unreservedGuarded._tag === "Failure") {

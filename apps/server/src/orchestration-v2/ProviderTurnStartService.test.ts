@@ -2774,80 +2774,108 @@ effectIt.live.each([
     }).pipe(Effect.provide(layerRealGit), Effect.scoped),
 );
 
-effectIt.live("recreates a missing managed worktree when a release is only queued", () =>
-  Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const gitWorkflow = yield* GitWorkflow.GitWorkflowService;
-    const driver = yield* GitVcsDriver.GitVcsDriver;
-    const git = (cwd: string, args: string[]) =>
-      driver
-        .execute({ operation: "test.queuedMissing", cwd, args })
-        .pipe(Effect.map((result) => gitOutputLine(result.stdout)));
-    const root = yield* releasePath(
-      yield* fs.makeTempDirectoryScoped({ prefix: "t3-turn-start-queued-missing-" }),
-    );
-    const workspaceRoot = path.join(root, "repo");
-    const worktreesDir = path.join(root, "worktrees");
-    const stateDir = path.join(root, "state");
-    const worktreePath = path.join(worktreesDir, "repo", "queued-missing");
-    const branch = "feat/queued-missing";
-    yield* fs.makeDirectory(workspaceRoot, { recursive: true });
-    yield* fs.makeDirectory(path.dirname(worktreePath), { recursive: true });
-    yield* git(workspaceRoot, ["init", "-b", "main"]);
-    yield* git(workspaceRoot, ["config", "user.email", "test@example.com"]);
-    yield* git(workspaceRoot, ["config", "user.name", "Test User"]);
-    yield* git(workspaceRoot, ["commit", "--allow-empty", "-m", "initial"]);
-    yield* gitWorkflow.createWorktree({
-      cwd: workspaceRoot,
-      refName: "main",
-      newRefName: branch,
-      path: worktreePath,
-    });
-    yield* driver.awaitWorktreeIndexRefresh(path.join(workspaceRoot, ".git"));
-    const harness = makeLocalCommandHarness({
-      text: "Continue",
-      nativeTurn: true,
-      workspaceRoot,
-      worktreePath,
-      worktreesDir,
-      stateDir,
-      fileSystem: fs,
-      gitWorkflow,
-      runSetup: () => Effect.succeed({ status: "no-script" as const }),
-    });
-    const { thread } = harness.projection();
-    harness.setProjection({
-      ...harness.projection(),
-      thread: { ...thread, branch },
-    });
-    const dbPath = yield* initOwnershipDb(stateDir);
-    const canonical = yield* releasePath(worktreePath);
-    const head = yield* git(worktreePath, ["rev-parse", "HEAD"]);
-    yield* seedReleaseStageInDatabase(dbPath, {
-      worktreePath: canonical,
-      state: "active",
-      releaseStage: "queued",
-      request: {
-        threadId: thread.id,
-        runId: RunId.make("queued-missing-run"),
-        worktreePath: canonical,
-        branch,
-        durableRef: "refs/heads/main",
-        head,
-        identity: "1/2/3/4",
-      },
-    });
-    yield* fs.remove(worktreePath, { recursive: true });
+for (const state of ["active", "quarantined"] as const) {
+  effectIt.live(
+    state === "active"
+      ? "recreates a missing managed worktree when a release is only queued"
+      : "keeps a quarantined queued release missing and locked instead of recreating it",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const gitWorkflow = yield* GitWorkflow.GitWorkflowService;
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        const git = (cwd: string, args: string[]) =>
+          driver
+            .execute({ operation: "test.queuedMissing", cwd, args })
+            .pipe(Effect.map((result) => gitOutputLine(result.stdout)));
+        const root = yield* releasePath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "t3-turn-start-queued-missing-" }),
+        );
+        const workspaceRoot = path.join(root, "repo");
+        const worktreesDir = path.join(root, "worktrees");
+        const stateDir = path.join(root, "state");
+        const worktreePath = path.join(worktreesDir, "repo", "queued-missing");
+        const branch = "feat/queued-missing";
+        yield* fs.makeDirectory(workspaceRoot, { recursive: true });
+        yield* fs.makeDirectory(path.dirname(worktreePath), { recursive: true });
+        yield* git(workspaceRoot, ["init", "-b", "main"]);
+        yield* git(workspaceRoot, ["config", "user.email", "test@example.com"]);
+        yield* git(workspaceRoot, ["config", "user.name", "Test User"]);
+        yield* git(workspaceRoot, ["commit", "--allow-empty", "-m", "initial"]);
+        yield* gitWorkflow.createWorktree({
+          cwd: workspaceRoot,
+          refName: "main",
+          newRefName: branch,
+          path: worktreePath,
+        });
+        yield* driver.awaitWorktreeIndexRefresh(path.join(workspaceRoot, ".git"));
+        yield* git(workspaceRoot, [
+          "worktree",
+          "lock",
+          "--reason",
+          WorkspaceGuard.MANAGED_WORKTREE_LOCK_REASON,
+          worktreePath,
+        ]);
+        const harness = makeLocalCommandHarness({
+          text: "Continue",
+          nativeTurn: true,
+          workspaceRoot,
+          worktreePath,
+          worktreesDir,
+          stateDir,
+          fileSystem: fs,
+          gitWorkflow,
+          runSetup: () => Effect.succeed({ status: "no-script" as const }),
+        });
+        const { thread } = harness.projection();
+        harness.setProjection({
+          ...harness.projection(),
+          thread: { ...thread, branch },
+        });
+        const dbPath = yield* initOwnershipDb(stateDir);
+        const canonical = yield* releasePath(worktreePath);
+        const head = yield* git(worktreePath, ["rev-parse", "HEAD"]);
+        yield* seedReleaseStageInDatabase(dbPath, {
+          worktreePath: canonical,
+          state,
+          releaseStage: "queued",
+          request: {
+            threadId: thread.id,
+            runId: RunId.make("queued-missing-run"),
+            worktreePath: canonical,
+            branch,
+            durableRef: "refs/heads/main",
+            head,
+            identity: "1/2/3/4",
+          },
+        });
+        yield* fs.remove(worktreePath, { recursive: true });
 
-    yield* harness.start;
+        yield* harness.start;
 
-    expect(harness.open).toHaveBeenCalledOnce();
-    expect(harness.startTurn).toHaveBeenCalledOnce();
-    expect(yield* fs.exists(path.join(worktreePath, ".git"))).toBe(true);
-    expect(yield* git(worktreePath, ["branch", "--show-current"])).toBe(branch);
-  }).pipe(Effect.provide(layerRealGit), Effect.scoped),
-);
+        if (state === "active") {
+          expect(harness.open).toHaveBeenCalledOnce();
+          expect(harness.startTurn).toHaveBeenCalledOnce();
+          expect(yield* fs.exists(path.join(worktreePath, ".git"))).toBe(true);
+          expect(yield* git(worktreePath, ["branch", "--show-current"])).toBe(branch);
+          return;
+        }
+        expect(harness.open).not.toHaveBeenCalled();
+        expect(harness.startTurn).not.toHaveBeenCalled();
+        expect(yield* fs.exists(worktreePath)).toBe(false);
+        expect(harness.settledRuns).toEqual(["failed"]);
+        const worktrees = yield* driver
+          .execute({
+            operation: "test.queuedMissing",
+            cwd: workspaceRoot,
+            args: ["worktree", "list", "--porcelain"],
+          })
+          .pipe(Effect.map((result) => result.stdout));
+        expect(worktrees).toContain(`locked ${WorkspaceGuard.MANAGED_WORKTREE_LOCK_REASON}`);
+      }).pipe(Effect.provide(layerRealGit), Effect.scoped),
+  );
+}
 
 for (const scenario of [
   "new fork",

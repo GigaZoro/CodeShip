@@ -52,6 +52,7 @@ export const WorkspaceMissingReason = Schema.Literals([
   "detached_head_missing",
   "read_only",
   "release_pending",
+  "release_held",
   "circuit_open",
 ]);
 export type WorkspaceMissingReason = typeof WorkspaceMissingReason.Type;
@@ -68,6 +69,7 @@ export const workspaceMissingReasonText: Record<WorkspaceMissingReason, string> 
   detached_head_missing: "its detached commit no longer exists",
   read_only: "a read-only run cannot recreate it",
   release_pending: "it was released, and only a new message can restore it",
+  release_held: "its release record holds it for recovery, so it is not recreated automatically",
   circuit_open: "the last automatic recovery failed; send a new message to retry",
 };
 
@@ -140,8 +142,11 @@ export interface EnsureOptions {
   readonly explicitRetry?: boolean | undefined;
   /** False when the caller reads the recreated index right away. Defaults to true. */
   readonly refreshIndexInBackground?: boolean | undefined;
-  /** Caller confirmed under the lease that no recovery-stage release owns this checkout. */
-  readonly ignoreReservation?: boolean | undefined;
+  /**
+   * Caller confirmed under the lease that no recovery-stage release owns this checkout. Only a
+   * queued release on an active record yields; a quarantined or otherwise held record still blocks.
+   */
+  readonly overrideQueuedRelease?: boolean | undefined;
 }
 
 export interface LiveWorktreeHead {
