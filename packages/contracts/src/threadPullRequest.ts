@@ -56,13 +56,19 @@ export const ThreadPullRequestSnapshot = Schema.Struct({
 });
 export type ThreadPullRequestSnapshot = typeof ThreadPullRequestSnapshot.Type;
 
-/** Up for merge: open, out of draft, with no change request, failing check or conflict. */
+/**
+ * Up for merge: open, out of draft, and blocked by no change request, missing required review,
+ * failing check, conflict or required rebase. ProjectionStore.getThreadsAwaitingLanding applies
+ * the same rules in SQL.
+ */
 export const isPullRequestReadyToLand = (snapshot: ThreadPullRequestSnapshot | null) =>
   snapshot?.state === "open" &&
   !snapshot.isDraft &&
   snapshot.reviewDecision !== "changes-requested" &&
+  snapshot.reviewDecision !== "review-required" &&
   snapshot.checksState !== "failing" &&
-  snapshot.mergeability !== "conflicting";
+  snapshot.mergeability !== "conflicting" &&
+  snapshot.rebaseRequired !== true;
 
 export const ThreadPullRequestStackLayer = Schema.Struct({
   number: PositiveInt,
