@@ -2119,7 +2119,7 @@ it.effect(
       const addReview = (
         thread: Thread,
         minutesAgo: number,
-        status: "running" | "completed" | "failed",
+        status: "running" | "completed" | "failed" | "cancelled",
         updatedMinutesAgo = minutesAgo,
         verdict: "approved" | "changes_required" | "blocked" | null = "approved",
         round = 1,
@@ -2427,6 +2427,14 @@ it.effect(
       yield* addReview(recordedRetry, 41, "failed", 41, null, 1, 30);
       yield* addReview(recordedRetry, 31, "completed");
       yield* addReview(recordedRetry, 30, "completed");
+      // A retry that was cancelled hands the failure on to the retry that replaced it.
+      const throughCancelled = yield* create("ready:retry-chain-through-cancelled");
+      yield* addReview(throughCancelled, 44, "failed", 44, null, 1, 43);
+      yield* addReview(throughCancelled, 43, "cancelled", 43, null, 1, 30);
+      yield* addReview(throughCancelled, 30, "completed");
+      const endsCancelled = yield* create("not-ready:retry-chain-ends-cancelled");
+      yield* addReview(endsCancelled, 44, "failed", 44, null, 1, 43);
+      yield* addReview(endsCancelled, 43, "cancelled", 43, null);
       // Its age is that of the pull request up for merge, not of an older one that is not.
       const twoPullRequests = yield* create("ready:pr-new-beside-old-failing");
       yield* store.apply({
@@ -2505,6 +2513,7 @@ it.effect(
         ThreadId.make("ready:parent-shell"),
         ThreadId.make("ready:recorded-retries"),
         ThreadId.make("ready:retry-after-failed-reviewer"),
+        ThreadId.make("ready:retry-chain-through-cancelled"),
         ThreadId.make("ready:review-30m"),
         ThreadId.make("ready:sibling-repo-child"),
         ThreadId.make("ready:mention-only"),

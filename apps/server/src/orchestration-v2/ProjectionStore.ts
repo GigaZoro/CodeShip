@@ -1847,6 +1847,9 @@ export function applyToProjection(
   }
 }
 
+/** How many cancelled retries in a row a failed reviewer's replacement is followed through. */
+const REVIEW_REPLACEMENT_MAX_DEPTH = 8;
+
 interface LandingCandidateRow {
   readonly thread_id: string;
   readonly kind: "pull_request" | "review";
@@ -11643,12 +11646,27 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
     // isPullRequestReadyToLand's rules, applied here in SQL. Given a thread, only that one's.
     const landingStates = Effect.fnUntraced(function* (only: ThreadId | null) {
       const candidates = yield* sql<LandingCandidateRow>`
-        WITH live AS MATERIALIZED (
+        WITH RECURSIVE live AS MATERIALIZED (
           SELECT thread_id, payload_json FROM orchestration_v2_projection_threads
           WHERE deleted_at IS NULL AND archived_at IS NULL
             AND json_extract(payload_json, '$.settledOverride') IS NOT 'settled'
             AND json_extract(payload_json, '$.settledAt') IS NULL
             ${only === null ? sql`` : sql`AND thread_id = ${only}`}
+        ),
+        -- What each failed reviewer was replaced by, through retries that were cancelled in turn.
+        review_replacements(origin_id, thread_id, target_id, depth) AS (
+          SELECT failed.subagent_id, failed.thread_id, json_extract(failed.payload_json, '$.replacedByTaskId'), 0
+          FROM live JOIN orchestration_v2_projection_subagents AS failed ON failed.thread_id = live.thread_id
+          WHERE failed.status IN ('failed', 'interrupted')
+            AND json_extract(failed.payload_json, '$.replacedByTaskId') IS NOT NULL
+          UNION ALL
+          SELECT chain.origin_id, chain.thread_id, json_extract(next.payload_json, '$.replacedByTaskId'), chain.depth + 1
+          FROM review_replacements AS chain
+          JOIN orchestration_v2_projection_subagents AS next
+            ON next.subagent_id = chain.target_id AND next.thread_id = chain.thread_id
+          WHERE next.status = 'cancelled'
+            AND json_extract(next.payload_json, '$.replacedByTaskId') IS NOT NULL
+            AND chain.depth < ${REVIEW_REPLACEMENT_MAX_DEPTH}
         ),
         pull_request_snapshots AS MATERIALIZED (
           SELECT thread.thread_id,
@@ -11717,7 +11735,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               (review.status = 'completed' AND review.completed_at IS NOT NULL)
               OR review.status IN ('idle', 'pending', 'running', 'waiting', 'failed', 'interrupted')
             )
-            -- The retry is the one the failure records as its replacement; without that record, a
+            -- The retry is the one the failure records as its replacement, or that replacement's own
+            -- when it was cancelled; without that record, a
             -- later review of the round no other failure claims, when no other failure is unrecorded.
             AND NOT (
               review.status IN ('failed', 'interrupted')
@@ -11728,7 +11747,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   AND retry.status <> 'cancelled'
                   AND (json_type(retry.payload_json, '$.review') = 'object' OR json_extract(retry.payload_json, '$.workflowRole') = 'review')
                   AND (
-                    retry.subagent_id = json_extract(review.payload_json, '$.replacedByTaskId')
+                    retry.subagent_id IN (
+                      SELECT target_id FROM review_replacements WHERE origin_id = review.subagent_id
+                    )
                     OR (
                       json_extract(review.payload_json, '$.replacedByTaskId') IS NULL
                       AND json_extract(retry.payload_json, '$.review.part') IS json_extract(review.payload_json, '$.review.part')
