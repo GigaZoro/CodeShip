@@ -1847,9 +1847,6 @@ export function applyToProjection(
   }
 }
 
-/** How many cancelled retries in a row a failed reviewer's replacement is followed through. */
-const REVIEW_REPLACEMENT_MAX_DEPTH = 8;
-
 interface LandingCandidateRow {
   readonly thread_id: string;
   readonly kind: "pull_request" | "review";
@@ -11654,19 +11651,19 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             ${only === null ? sql`` : sql`AND thread_id = ${only}`}
         ),
         -- What each failed reviewer was replaced by, through retries that were cancelled in turn.
-        review_replacements(origin_id, thread_id, target_id, depth) AS (
-          SELECT failed.subagent_id, failed.thread_id, json_extract(failed.payload_json, '$.replacedByTaskId'), 0
+        -- UNION drops a row already reached, so a cycle of replacements ends the walk.
+        review_replacements(origin_id, thread_id, target_id) AS (
+          SELECT failed.subagent_id, failed.thread_id, json_extract(failed.payload_json, '$.replacedByTaskId')
           FROM live JOIN orchestration_v2_projection_subagents AS failed ON failed.thread_id = live.thread_id
           WHERE failed.status IN ('failed', 'interrupted')
             AND json_extract(failed.payload_json, '$.replacedByTaskId') IS NOT NULL
-          UNION ALL
-          SELECT chain.origin_id, chain.thread_id, json_extract(next.payload_json, '$.replacedByTaskId'), chain.depth + 1
+          UNION
+          SELECT chain.origin_id, chain.thread_id, json_extract(next.payload_json, '$.replacedByTaskId')
           FROM review_replacements AS chain
           JOIN orchestration_v2_projection_subagents AS next
             ON next.subagent_id = chain.target_id AND next.thread_id = chain.thread_id
           WHERE next.status = 'cancelled'
             AND json_extract(next.payload_json, '$.replacedByTaskId') IS NOT NULL
-            AND chain.depth < ${REVIEW_REPLACEMENT_MAX_DEPTH}
         ),
         pull_request_snapshots AS MATERIALIZED (
           SELECT thread.thread_id,
