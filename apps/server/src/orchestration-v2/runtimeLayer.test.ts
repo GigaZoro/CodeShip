@@ -5226,6 +5226,19 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       yield* TestClock.adjust("1 hour");
       yield* sync({ isDraft: false });
       assert.equal(yield* readySince, yield* nowIso);
+
+      // A link synced ready before readiness was dated keeps the age it was ranked by.
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`
+        UPDATE orchestration_v2_projection_threads
+        SET payload_json = json_remove(payload_json, '$.pullRequests[0].readySince')
+        WHERE thread_id = ${threadId}
+      `;
+      const linkedAt = (yield* orchestrator.getThreadShell(threadId))?.pullRequests?.[0]?.linkedAt;
+      assert.isUndefined(yield* readySince);
+      yield* TestClock.adjust("1 hour");
+      yield* sync({ isDraft: false });
+      assert.equal(yield* readySince, linkedAt);
     }),
   );
 
