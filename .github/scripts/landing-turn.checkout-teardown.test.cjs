@@ -634,3 +634,67 @@ test(
     }
   },
 );
+
+test("the old temp-checkout sweep leaves a person's locked worktree, mounted or not, alone", async () => {
+  const { root, dir, first, git, listed } = checkoutFixture();
+  try {
+    const unmounted = path.join(root, `t3-landing-${randomUUID()}`);
+    const mounted = path.join(root, `t3-landing-${randomUUID()}`);
+    for (const worktree of [unmounted, mounted]) {
+      git(dir, "worktree", "add", "-q", "--detach", worktree, first);
+      git(dir, "worktree", "lock", "--reason", "kept by hand", worktree);
+    }
+    fs.rmSync(unmounted, { recursive: true, force: true });
+    const outlived = fs.statSync(path.join(mounted, ".git")).mtimeMs + 2 * TURN_MAX_MS;
+    const slot = await acquireCheckoutSlot({ cwd: dir, warmLimit: 1, now: () => outlived });
+    slot.release();
+    const worktrees = listed();
+    assert.ok(worktrees.includes(path.resolve(unmounted)));
+    assert.ok(worktrees.includes(path.resolve(mounted)));
+    assert.ok(fs.existsSync(path.join(mounted, "base.txt")));
+    const blocks = git(dir, "worktree", "list", "--porcelain").split("\n\n");
+    for (const worktree of [unmounted, mounted]) {
+      const block = blocks.find((entry) => entry.startsWith(`worktree ${worktree}\n`));
+      assert.match(block, /^locked kept by hand$/m);
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+const CASE_INSENSITIVE_TMP = (() => {
+  const probe = fs.mkdtempSync(path.join(os.tmpdir(), "landing-case-"));
+  try {
+    fs.writeFileSync(path.join(probe, "a"), "");
+    return fs.existsSync(path.join(probe, "A"));
+  } finally {
+    fs.rmSync(probe, { recursive: true, force: true });
+  }
+})();
+
+test(
+  "checkout removal unlocks its own registration and not one whose path differs only in case",
+  { skip: CASE_INSENSITIVE_TMP },
+  async () => {
+    const { root, dir, first, git, listed } = checkoutFixture();
+    try {
+      const own = path.join(root, "Pair");
+      const other = path.join(root, "pair");
+      for (const worktree of [own, other]) {
+        git(dir, "worktree", "add", "-q", "--detach", worktree, first);
+        git(dir, "worktree", "lock", "--reason", "initializing", worktree);
+      }
+      await removeCheckout(dir, own);
+      const worktrees = listed();
+      assert.ok(!worktrees.includes(own));
+      assert.ok(worktrees.includes(other));
+      assert.ok(fs.existsSync(path.join(other, "base.txt")));
+      const block = git(dir, "worktree", "list", "--porcelain")
+        .split("\n\n")
+        .find((entry) => entry.startsWith(`worktree ${other}\n`));
+      assert.match(block, /^locked initializing$/m);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
