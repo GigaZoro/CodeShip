@@ -2370,9 +2370,47 @@ async function stopDirtyGroup(
   return true;
 }
 
+/**
+ * A `git worktree add` killed mid-initialization leaves its admin entry locked, and prune skips locked entries. The
+ * caller holds the slot of `directory` and has deleted it, so only the entry naming exactly that checkout is unlocked;
+ * every other worktree's lock, a person's included, stays.
+ */
+async function unlockOwnRegistration(cwd, directory, { timeoutMs, trackChild, signal } = {}) {
+  const shown = await gitAsync(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"], {
+    allowFailure: true,
+    timeoutMs,
+    trackChild,
+    signal,
+  });
+  if (!shown.ok) return;
+  const admin = path.join(shown.stdout, "worktrees");
+  let names;
+  try {
+    names = await fs.promises.readdir(admin);
+  } catch (error) {
+    if (error?.code === "ENOENT") return;
+    throw error;
+  }
+  const own = path.resolve(directory, ".git");
+  for (const name of names) {
+    const entry = path.join(admin, name);
+    let gitdir;
+    try {
+      gitdir = (await fs.promises.readFile(path.join(entry, "gitdir"), "utf8")).trim();
+    } catch (error) {
+      if (error?.code === "ENOENT" || error?.code === "ENOTDIR") continue;
+      throw error;
+    }
+    if (path.resolve(gitdir) !== own) continue;
+    await fs.promises.rm(path.join(entry, "locked"), { force: true });
+  }
+}
+
 async function removeCheckout(cwd, directory, { timeoutMs, trackChild, signal, isStopping } = {}) {
   if (isStopping?.() || signal?.aborted) return;
   await fs.promises.rm(directory, RM_OPTIONS);
+  if (isStopping?.() || signal?.aborted) return;
+  await unlockOwnRegistration(cwd, directory, { timeoutMs, trackChild, signal });
   if (isStopping?.() || signal?.aborted) return;
   await gitAsync(cwd, ["worktree", "prune"], {
     allowFailure: true,

@@ -524,3 +524,70 @@ test("a landing removes the temp-folder checkouts older landings left, once no t
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test(
+  "a landing cancelled while git initializes its overflow checkout removes the directory and its locked registration",
+  POSIX_ONLY,
+  async () => {
+    const { root, dir, first, second, git, listed, poolFolder } = checkoutFixture();
+    try {
+      const common = git(dir, "rev-parse", "--path-format=absolute", "--git-common-dir");
+      const human = path.join(root, "human");
+      const plain = path.join(root, "plain");
+      git(dir, "worktree", "add", "-q", "--detach", human, first);
+      git(dir, "worktree", "add", "-q", "--detach", plain, first);
+      git(dir, "worktree", "lock", "--reason", "initializing", human);
+      const signals = fs.mkdtempSync(path.join(root, "signals-"));
+      const started = path.join(signals, "smudging");
+      const controller = new AbortController();
+      const watcher = fs.watch(signals, () => {
+        if (fs.existsSync(started)) controller.abort();
+      });
+      try {
+        await withKeptHeld(
+          dir,
+          first,
+          async () => {
+            // A smudge filter that never ends holds `git worktree add` in initialization, its admin entry locked.
+            fs.mkdirSync(path.join(common, "info"), { recursive: true });
+            fs.writeFileSync(path.join(common, "info", "attributes"), "base.txt filter=hang\n");
+            git(dir, "config", "filter.hang.smudge", `touch '${started}'; exec sleep 600`);
+            const ran = await withPrivateCheckout(
+              {
+                cwd: dir,
+                commit: second,
+                role: "underTurn",
+                warmLimit: 1,
+                signal: controller.signal,
+              },
+              () => assert.fail("the cancelled landing must not run its check"),
+            );
+            assert.equal(ran, undefined);
+          },
+          1,
+        );
+      } finally {
+        watcher.close();
+        git(dir, "config", "--unset", "filter.hang.smudge");
+      }
+      assert.equal(controller.signal.aborted, true);
+      const worktrees = listed();
+      assert.deepEqual(
+        worktrees.filter((worktree) => EXTRA_BASENAME.test(path.basename(worktree))),
+        [],
+      );
+      assert.deepEqual(
+        fs.readdirSync(poolFolder()).filter((name) => EXTRA_BASENAME.test(name)),
+        [],
+      );
+      assert.ok(worktrees.includes(path.resolve(human)));
+      assert.ok(worktrees.includes(path.resolve(plain)));
+      const humanLock = git(dir, "worktree", "list", "--porcelain")
+        .split("\n\n")
+        .find((block) => block.startsWith(`worktree ${human}`));
+      assert.match(humanLock, /^locked initializing$/m);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
