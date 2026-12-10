@@ -2508,6 +2508,19 @@ it.effect(
       const brokenLinks = yield* create("deleted:broken-links");
       const brokenJson = yield* create("deleted:broken-json");
       const unreadable = yield* create("unreadable:live");
+      const brokenLinksReviewed = yield* reviewed("unreadable:links-reviewed", 30);
+      const unreadableParent = yield* create("not-ready:unreadable-parent");
+      yield* reviewed("ready:unreadable-parent-child", 30, undefined, unreadableParent.id);
+      yield* landWithCommand(unreadableParent, 10, 0);
+      yield* sql`
+      UPDATE orchestration_v2_projection_threads
+      SET payload_json = json_set(payload_json, '$.pullRequests', json('["broken", 7]'))
+      WHERE thread_id = ${brokenLinksReviewed.id}
+    `;
+      yield* sql`
+      UPDATE orchestration_v2_projection_threads SET payload_json = '{not json'
+      WHERE thread_id = ${unreadableParent.id}
+    `;
       yield* sql`
       UPDATE orchestration_v2_projection_threads
       SET payload_json = json_set(payload_json, '$.pullRequests', json('["broken", 7]')),
@@ -2548,6 +2561,7 @@ it.effect(
         ThreadId.make("ready:retry-chain-through-cancelled"),
         ThreadId.make("ready:review-30m"),
         ThreadId.make("ready:sibling-repo-child"),
+        ThreadId.make("ready:unreadable-parent-child"),
         ThreadId.make("ready:mention-only"),
         ThreadId.make("ready:land-failed"),
         ThreadId.make("ready:rejection-then-approval"),
