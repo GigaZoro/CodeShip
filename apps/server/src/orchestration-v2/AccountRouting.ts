@@ -53,6 +53,7 @@ import {
   isAccountReady,
   orderProviderInstancesForFailover,
   quotaAwareAutoProfiles,
+  quotaAwareAutoModelTier,
   resolveFallbackProviderDriver,
   resolveQuotaAwareAutoProfiles,
   supportsAccountFailover,
@@ -742,6 +743,7 @@ export interface AutoQuotaCandidateRequest {
   readonly acceptsAccount?: (provider: ServerProvider) => boolean;
   readonly requiredOptions?: ModelSelection["options"];
   readonly acceptsSelection?: (provider: ServerProvider, selection: ModelSelection) => boolean;
+  readonly includeTierAlternatives?: boolean;
   readonly seats: readonly ProviderWorkflowParticipant[];
   /** A pending first prompt re-probes its own destination while using cached observations for peers. */
   readonly refreshWorkspaceInstanceId?: ProviderInstanceId;
@@ -2844,9 +2846,12 @@ export const layer = Layer.effect(
             options: ModelSelection["options"],
             accepts?: typeof input.acceptsSelection,
           ) => {
-            const profiles = resolveQuotaAwareAutoProfiles(provider, allowed, options).filter(
-              (profile) => !accepts || accepts(provider, profile),
-            );
+            const profiles = resolveQuotaAwareAutoProfiles(
+              provider,
+              allowed,
+              options,
+              input.includeTierAlternatives,
+            ).filter((profile) => !accepts || accepts(provider, profile));
             if (profiles.length) groups.push(profiles);
             for (const profile of profiles) models.add(profile.model);
             return profiles[0];
@@ -3054,16 +3059,20 @@ export const layer = Layer.effect(
                     c.provider.instanceId !== provider.instanceId,
                 );
                 for (const profiles of groups) {
-                  const covered: string[][] = [];
+                  const covered = new Map<string | null, string[][]>();
                   for (const [index, profile] of profiles.entries()) {
                     const slug = profile.model;
+                    const tier = input.includeTierAlternatives
+                      ? quotaAwareAutoModelTier(bySlug.get(slug)!)
+                      : null;
+                    const coveredPools = covered.get(tier) ?? [];
                     const pools = (provider.usageLimits?.windows ?? [])
                       .filter((w) => usageWindowAppliesToModel(provider, w, slug))
                       .map((w) => w.id);
                     if (
                       !peerMayShareAllowance &&
                       !previouslyPriced.has(slug) &&
-                      covered.some(
+                      coveredPools.some(
                         (seen) =>
                           seen.length === pools.length && seen.every((p, i) => p === pools[i]),
                       )
@@ -3094,7 +3103,10 @@ export const layer = Layer.effect(
                       ...initialAdmission,
                       workspaceFundingByModel: proofs,
                     });
-                    if (admission.kind === "eligible" && !admission.onCredits) covered.push(pools);
+                    if (admission.kind === "eligible" && !admission.onCredits) {
+                      coveredPools.push(pools);
+                      covered.set(tier, coveredPools);
+                    }
                   }
                 }
               }),

@@ -1,6 +1,6 @@
 import { expect, it } from "@effect/vitest";
 import { NodeId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
-import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { AutoRoutingConstraints, ModelSelection } from "@t3tools/contracts/modelSelection";
 import { AutoRouteDecision } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ProviderWorkflowParticipant } from "@t3tools/contracts/providerWorkflow";
@@ -460,6 +460,7 @@ const selectAccount = (
   pinnedModel?: string,
   verify: NonNullable<ProviderRegistry["Service"]["fundingForWorkspace"]> = ({ model, cwd }) =>
     Effect.succeed(cwd === "/project" && model !== "paid" ? "included" : "metered"),
+  routingConstraints?: AutoRoutingConstraints,
 ) => {
   const seat: ProviderWorkflowParticipant = {
     id: "worker",
@@ -472,6 +473,8 @@ const selectAccount = (
     cwd: "/project",
     registered: new Set([account.instanceId]),
     requiredOptions: options,
+    includeTierAlternatives:
+      routingConstraints?.capabilityTier !== undefined || routingConstraints?.minTier !== undefined,
   };
   const dependencies = Layer.mergeAll(
     ServerSettings.layerTest({
@@ -494,6 +497,7 @@ const selectAccount = (
     const accounts = yield* AccountRouting.AccountRouting;
     const destination = {
       requiredOptions: options,
+      routingConstraints,
       ...(pinnedModel
         ? {
             declarationTaskId: source,
@@ -757,6 +761,106 @@ it("reads vendor families across driver kinds and multi-vendor model slugs", () 
   expect(excludes("anthropic", "opencode", "anthropic/claude-sonnet-4-5")).toBe(true);
   expect(excludes("grok", "opencode", "xai/grok-4")).toBe(true);
 });
+
+it.effect("honors Auto routing constraints over native profiles with available allowance", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(now);
+    yield* runMigrations();
+    const frontier = "gpt-6.2-astra";
+    const fast = "gpt-6-luna";
+    const account: ServerProvider = {
+      ...provider("codex"),
+      models: [frontier, fast].map((slug) => ({
+        slug,
+        name: slug,
+        isCustom: false,
+        capabilities: {
+          optionDescriptors: [
+            {
+              id: "reasoningEffort",
+              label: "Reasoning effort",
+              type: "select",
+              options: [{ id: "xhigh", label: "Extra high" }],
+            },
+          ],
+        },
+      })),
+    };
+    const input = {
+      ...context,
+      providers: [account],
+      executableInstanceIds: new Set([account.instanceId]),
+      selections: [{ instanceId: account.instanceId, model: frontier }],
+    };
+    const rows: ReadonlyArray<{
+      routing: AutoRoutingConstraints;
+      expected: string | null;
+      exhausted?: string;
+    }> = [
+      { routing: {}, expected: frontier },
+      { routing: { capabilityTier: "fast" }, expected: fast },
+      { routing: { capabilityTier: "fast" }, exhausted: fast, expected: frontier },
+      { routing: { capabilityTier: "deep" }, expected: frontier },
+      { routing: { capabilityTier: "fast", minTier: "deep" }, expected: frontier },
+      { routing: { minTier: "deep" }, exhausted: frontier, expected: null },
+      { routing: { excludeVendorFamily: "openai", minTier: "deep" }, expected: frontier },
+    ];
+    for (const { routing, expected, exhausted } of rows) {
+      const { usageLimits } = account;
+      const accounts: readonly ServerProvider[] =
+        exhausted && usageLimits
+          ? [
+              {
+                ...account,
+                usageLimits: {
+                  ...usageLimits,
+                  windows: [
+                    ...usageLimits.windows,
+                    {
+                      ...usageLimits.windows[0]!,
+                      id: "model-limit",
+                      scope: { models: [exhausted] },
+                      usedPercent: 100,
+                    },
+                  ],
+                },
+              },
+            ]
+          : input.providers;
+      const choice = yield* chooseQuotaDestination({ ...input, providers: accounts }, "delegated", {
+        routingConstraints: routing,
+      });
+      expect(
+        choice.kind === "selected" ? choice.decision.selection.model : null,
+        JSON.stringify({ routing, exhausted }),
+      ).toBe(expected);
+      if (expected === null) {
+        expect(choice).toMatchObject({
+          kind: "unavailable",
+          recovery: { selection: { model: frontier } },
+        });
+      }
+    }
+
+    const workspace: ServerProvider = {
+      ...account,
+      auth: { ...account.auth, fundingScope: "workspace" },
+    };
+    for (const funding of ["included", "metered"] as const) {
+      const route = yield* selectAccount(
+        workspace,
+        [],
+        undefined,
+        ({ model }) => Effect.succeed(model === fast ? funding : "included"),
+        { capabilityTier: "fast" },
+      );
+      expect(route).toMatchObject({
+        kind: "selected",
+        decision: { selection: { model: funding === "included" ? fast : frontier } },
+      });
+    }
+  }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
 
 it.effect("routes around an excluded vendor family and falls back when no other has room", () =>
   Effect.gen(function* () {

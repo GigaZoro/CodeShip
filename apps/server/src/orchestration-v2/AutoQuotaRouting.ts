@@ -179,6 +179,9 @@ export const layer = Layer.effect(
           registered,
           ...(input.accepts ? { acceptsSelection: input.accepts } : {}),
           ...(input.requiredOptions?.length ? { requiredOptions: input.requiredOptions } : {}),
+          includeTierAlternatives:
+            input.routingConstraints?.capabilityTier !== undefined ||
+            input.routingConstraints?.minTier !== undefined,
           seats: input.linkedSeat ? [...seats, input.linkedSeat.participant] : seats,
           ...(input.retryOfRunId === undefined ? {} : { retrying: true }),
           cachedOnly,

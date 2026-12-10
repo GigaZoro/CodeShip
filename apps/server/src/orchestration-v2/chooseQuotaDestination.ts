@@ -1,7 +1,11 @@
 import type { NodeId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { DelegatedTaskRole } from "@t3tools/contracts/delegatedTaskRole";
 import { isReasoningEffortOption } from "@t3tools/contracts/model";
-import { ModelSelection, type AutoRoutingConstraints } from "@t3tools/contracts/modelSelection";
+import {
+  AutoCapabilityTier,
+  ModelSelection,
+  type AutoRoutingConstraints,
+} from "@t3tools/contracts/modelSelection";
 import type { AutoRouteDecision } from "@t3tools/contracts/orchestrationV2";
 import {
   type ProviderWorkflowParticipation,
@@ -17,6 +21,7 @@ import {
   withLegacyThinkingLevelOption,
 } from "@t3tools/shared/model";
 import {
+  quotaAwareAutoModelTier,
   resolveQuotaAwareAutoProfiles,
   supportsNativeAutoOptions,
 } from "@t3tools/shared/serverSettings";
@@ -198,6 +203,7 @@ function selectionsForSeat(
   context: AutoQuotaCandidateContext,
   seat?: ProviderWorkflowParticipant,
   required: NonNullable<ModelSelection["options"]> = [],
+  includeTierAlternatives = false,
 ) {
   const selections: ModelSelection[] = [];
   if (new Set(required.map((option) => option.id)).size !== required.length) return selections;
@@ -238,7 +244,12 @@ function selectionsForSeat(
         const requested = new Map([...targetOptions, ...requiredOptions].map((o) => [o.id, o]));
         const options = [...requested.values()];
         if (!base && !options.length) continue;
-        for (const profile of resolveQuotaAwareAutoProfiles(account, funded, options))
+        for (const profile of resolveQuotaAwareAutoProfiles(
+          account,
+          funded,
+          options,
+          includeTierAlternatives,
+        ))
           append(profile);
         continue;
       }
@@ -495,23 +506,23 @@ export const chooseQuotaDestination = Effect.fn("AutoQuota.chooseDestination")(f
   workClass: AutoRouteDecision["workClass"],
   options: DestinationOptions = {},
 ) {
-  const { routingConstraints, ...unconstrained } = options;
+  const { routingConstraints } = options;
   if (excludedVendorFamilies(routingConstraints).size > 0) {
     const dissimilar = yield* chooseRoute(context, workClass, {
-      ...unconstrained,
+      ...options,
       accepts: (provider, selection) =>
         !excludesQuotaVendor(routingConstraints, provider.driver, selection.model) &&
         (!options.accepts || options.accepts(provider, selection)),
     });
     if (dissimilar.kind === "selected") return dissimilar;
   }
-  return yield* chooseRoute(context, workClass, unconstrained);
+  return yield* chooseRoute(context, workClass, options);
 });
 
 const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
   context: AutoQuotaCandidateContext,
   workClass: AutoRouteDecision["workClass"],
-  options: Omit<DestinationOptions, "routingConstraints">,
+  options: DestinationOptions,
 ) {
   const demand = yield* acceptedDemand(context.projectId, options);
   const unavailable: {
@@ -559,12 +570,30 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
   const futureSeats = futurePlans
     .flatMap((p) => p.rounds.flatMap((r) => r.participants.filter((s) => !p.assignments.has(s.id))))
     .slice(0, 128);
-  const currentSelections = selectionsForSeat(context, seat, options.requiredOptions).filter(
-    (s) => {
-      const provider = context.providers.find((p) => p.instanceId === s.instanceId)!;
-      return !options.accepts || options.accepts(provider, s);
-    },
-  );
+  const { capabilityTier, minTier } = options.routingConstraints ?? {};
+  const tierOf = (selection: ModelSelection) => {
+    const model = context.providers
+      .find((p) => p.instanceId === selection.instanceId)
+      ?.models.find((m) => m.slug === selection.model);
+    return model ? quotaAwareAutoModelTier(model) : null;
+  };
+  const preferredTier = (candidate: AutoQuotaCandidate) =>
+    tierOf(candidate.route.selection) === capabilityTier;
+  const currentSelections = selectionsForSeat(
+    context,
+    seat,
+    options.requiredOptions,
+    capabilityTier !== undefined || minTier !== undefined,
+  ).filter((selection) => {
+    const provider = context.providers.find((p) => p.instanceId === selection.instanceId)!;
+    if (options.accepts && !options.accepts(provider, selection)) return false;
+    if (minTier === undefined) return true;
+    const tier = tierOf(selection);
+    return (
+      tier !== null &&
+      AutoCapabilityTier.literals.indexOf(tier) >= AutoCapabilityTier.literals.indexOf(minTier)
+    );
+  });
   const future: readonly ProviderWorkflowParticipant[] = futureSeats.length
     ? futureSeats
     : [{ id: "prospective" }];
@@ -768,7 +797,9 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
   const candidates = preferredInstanceRoutes(
     protectedRoutes,
     currentSelections,
-    sameProtectedChoice,
+    (a, b) =>
+      sameProtectedChoice(a, b) &&
+      (capabilityTier === undefined || preferredTier(a) === preferredTier(b)),
   );
   const result = chooseAutoQuotaRoute(
     candidates,
@@ -779,6 +810,7 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
       flexibleArrivalsPerHour: arrivals,
     },
     context.providers.find((p) => p.instanceId === options.reviewOfInstanceId)?.driver,
+    capabilityTier === undefined ? undefined : preferredTier,
   );
   if (!result) {
     const eligibleAccounts = accounts.map((a) => ({

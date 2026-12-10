@@ -5,7 +5,7 @@ import {
   DEFAULT_TEXT_GENERATION_MODEL_BY_PROVIDER,
   type ModelCapabilities,
 } from "@t3tools/contracts/model";
-import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { AutoCapabilityTier, ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   isProviderAvailable,
   isProviderTextGenerationCapable,
@@ -301,6 +301,21 @@ type AutoProfileModel = Pick<ServerProviderModel, "slug"> & {
   readonly isLegacy?: ServerProviderModel["isLegacy"] | undefined;
 };
 
+const QUOTA_AUTO_TIERS: ReadonlyArray<readonly [AutoCapabilityTier, RegExp]> = [
+  ["frontier", /^(?:gpt-.*astra|gemini-.*neon)\b/i],
+  ["fast", /^(?:claude-.*(?:haiku|sonnet)|gpt-.*(?:luna|sol|mini)|gemini-.*(?:flash|hydrogen))\b/i],
+  ["standard", /^(?:gpt-.*terra|gemini-.*carbon)\b/i],
+  ["deep", /^(?:gpt-.*codex|gemini-.*(?:argon|pro))\b/i],
+];
+
+export function quotaAwareAutoModelTier(model: AutoProfileModel): AutoCapabilityTier | null {
+  if (model.isCustom) return null;
+  const slug = (model.nativeModelFamily ?? model.slug).split("/").at(-1)!;
+  const family = (antigravityModelFamily(slug) ?? slug).replace(/^openai\./i, "");
+  if (CLAUDE_OPUS_FAMILY.test(family)) return "frontier";
+  return QUOTA_AUTO_TIERS.find(([, pattern]) => pattern.test(family))?.[0] ?? null;
+}
+
 interface AutoProfileAccount {
   readonly instanceId: ProviderInstanceId;
   readonly driver: ProviderDriverKind;
@@ -443,13 +458,27 @@ export function resolveQuotaAwareAutoProfiles(
   account: AutoProfileAccount,
   acceptsModel: (slug: string) => boolean = () => true,
   required: NonNullable<ModelSelection["options"]> = [],
+  includeTierAlternatives = false,
 ): ModelSelection[] {
   const native = NATIVE_AUTO_PROFILES.get(account.driver);
   if (native === undefined) return fallbackAutoProfiles(account, acceptsModel, required);
-  return native.flatMap((profile) => {
+  const preferred = native.flatMap((profile) => {
     const selection = nativeAutoProfile(account, profile, acceptsModel, required);
     return selection === null ? [] : [selection];
   });
+  if (!includeTierAlternatives) return preferred;
+  const tierAlternatives = fallbackAutoProfiles(
+    {
+      ...account,
+      models: account.models.filter((model) => {
+        const tier = quotaAwareAutoModelTier(model);
+        return !model.isLegacy && tier !== null && tier !== "frontier";
+      }),
+    },
+    acceptsModel,
+    required,
+  );
+  return [...preferred, ...tierAlternatives];
 }
 
 export function resolveQuotaAwareAutoProfile(
