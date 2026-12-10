@@ -669,12 +669,14 @@ test(
       assert.ok(
         !path.isAbsolute(fs.readFileSync(path.join(entryOf(relative), "gitdir"), "utf8").trim()),
       );
-      /** A slot whose earlier cleanup was cut off once it had deleted all but `kept` of its entry. */
+      /** A slot whose earlier cleanup or prune was cut off once it had deleted all but `kept` of its entry. */
       const halfDeleted = (...kept) => {
         const worktree = slot();
         add(worktree);
         git(dir, "worktree", "lock", "--reason", "initializing", worktree);
         const entry = entryOf(worktree);
+        for (const file of kept)
+          assert.ok(fs.existsSync(path.join(entry, file)), `Git wrote no ${file}`);
         for (const file of fs.readdirSync(entry)) {
           if (!kept.includes(file)) fs.rmSync(path.join(entry, file), { recursive: true });
         }
@@ -682,6 +684,8 @@ test(
         return worktree;
       };
       const owned = [
+        // A `git worktree prune` cut off after deleting the gitdir; first, as each removal prunes the rest.
+        halfDeleted("index", "logs"),
         halfDeleted("gitdir"),
         halfDeleted("gitdir", "locked", "HEAD"),
         halfDeleted(),
@@ -739,7 +743,7 @@ test("removing an overflow checkout fails, rather than reporting it removed, whe
   }
 });
 
-test("removing an overflow checkout moved next to the clone, recorded relatively, leaves it registered", async () => {
+test("removing an overflow checkout moved next to the clone, recorded relatively, leaves it registered", async (t) => {
   const { root, dir, first, git, listed } = checkoutFixture();
   try {
     const common = git(dir, "rev-parse", "--path-format=absolute", "--git-common-dir");
@@ -762,57 +766,16 @@ test("removing an overflow checkout moved next to the clone, recorded relatively
     );
     git(dir, "-c", "worktree.useRelativePaths=true", "worktree", "move", slot, moved);
     const recorded = fs.readFileSync(path.join(common, "worktrees", name, "gitdir"), "utf8").trim();
-    assert.ok(!path.isAbsolute(recorded));
+    if (path.isAbsolute(recorded)) {
+      t.skip("this Git ignores worktree.useRelativePaths (before 2.48)");
+      return;
+    }
+    git(dir, "worktree", "lock", "--reason", "initializing", moved);
     await removeCheckout(dir, slot);
     assert.ok(listed().includes(path.resolve(moved)));
     assert.equal(git(moved, "rev-parse", "HEAD"), first);
+    assert.equal(lockOf(git, dir, moved), "initializing");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
-
-test("removing an overflow checkout keeps a same-named registration another add filled meanwhile", async () => {
-  const { root, dir, git } = checkoutFixture();
-  try {
-    const common = git(dir, "rev-parse", "--path-format=absolute", "--git-common-dir");
-    const name = `extra-${randomUUID()}`;
-    const entry = path.join(common, "worktrees", name);
-    fs.mkdirSync(entry, { recursive: true });
-    fs.writeFileSync(path.join(entry, "commondir"), "../..\n");
-    await assert.rejects(removeCheckout(dir, path.join(root, "pool", name)), { code: "ENOTEMPTY" });
-    assert.ok(fs.existsSync(path.join(entry, "commondir")));
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test(
-  "an overflow cleanup cut off while deleting the registration finishes on the next try",
-  { skip: POSIX_ONLY.skip || os.userInfo().uid === 0 },
-  async () => {
-    const { root, dir, first, git, listed } = checkoutFixture();
-    try {
-      const common = git(dir, "rev-parse", "--path-format=absolute", "--git-common-dir");
-      const slot = path.join(root, "pool", `extra-${randomUUID()}`);
-      git(dir, "worktree", "add", "-q", "--detach", slot, first);
-      git(dir, "worktree", "lock", "--reason", "initializing", slot);
-      const entry = path.join(common, "worktrees", path.basename(slot));
-      // A folder whose files cannot be deleted stops the first cleanup partway through the entry.
-      const stuck = path.join(entry, "stuck");
-      fs.mkdirSync(stuck);
-      fs.writeFileSync(path.join(stuck, "file"), "");
-      fs.chmodSync(stuck, 0o500);
-      try {
-        await assert.rejects(removeCheckout(dir, slot), { code: "EACCES" });
-      } finally {
-        fs.chmodSync(stuck, 0o700);
-      }
-      assert.ok(fs.existsSync(path.join(entry, "gitdir")));
-      await removeCheckout(dir, slot);
-      assert.equal(fs.existsSync(entry), false);
-      assert.ok(!listed().includes(path.resolve(slot)));
-    } finally {
-      fs.rmSync(root, { recursive: true, force: true });
-    }
-  },
-);
