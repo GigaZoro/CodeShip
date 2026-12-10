@@ -3900,6 +3900,118 @@ describe("verified funding for automatic admission", () => {
     },
   );
 
+  it.effect.each([
+    { driver: "codex", model: "gpt-6.2-astra", optionId: "reasoningEffort", retrying: false },
+    { driver: "antigravity", model: "gemini-4-neon", optionId: "thought_level", retrying: true },
+  ] as const)(
+    "rechecks unavailable $driver accounts before choosing an Auto route (retry=$retrying)",
+    ({ driver, model, optionId, retrying }) =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(nowMs);
+        const instanceId = ProviderInstanceId.make(driver);
+        const old = "2026-11-02T12:00:00.000Z";
+        const ready = provider(instanceId, {
+          driver: ProviderDriverKind.make(driver),
+          auth: {
+            status: "authenticated",
+            funding: "included",
+            ...(driver === "codex" ? { fundingScope: "workspace" } : {}),
+          },
+          models: [
+            {
+              slug: model,
+              name: model,
+              isCustom: false,
+              capabilities: {
+                optionDescriptors: [
+                  {
+                    id: optionId,
+                    label: "Reasoning effort",
+                    type: "select",
+                    options: [{ id: "xhigh", label: "Extra high" }],
+                  },
+                ],
+              },
+            },
+          ],
+        });
+        const signedOut = provider(primary, {
+          status: "warning",
+          auth: { status: "unauthenticated" },
+          checkedAt: old,
+          models: [],
+        });
+        const snapshots = yield* Ref.make<readonly ServerProvider[]>([
+          {
+            ...ready,
+            status: "error",
+            checkedAt: retrying ? ready.checkedAt : old,
+            auth: { status: "unknown" },
+          },
+          signedOut,
+        ]);
+        const probes = yield* Ref.make<readonly ProviderInstanceId[]>([]);
+        const request = {
+          projectId,
+          cwd: "/workspace",
+          registered: new Set([instanceId, primary]),
+          background: true,
+          seats: [],
+          retrying,
+        };
+        yield* Effect.gen(function* () {
+          const routing = yield* AccountRouting.AccountRouting;
+          const cached = yield* routing.quotaCandidateContext({ ...request, cachedOnly: true });
+          assert.deepEqual(cached.selections, []);
+          assert.deepEqual(yield* Ref.get(probes), []);
+          const current = yield* routing.quotaCandidateContext(request);
+          assert.deepEqual(current.selections, [
+            {
+              instanceId,
+              model,
+              options: [{ id: optionId, value: "xhigh" }],
+            },
+          ]);
+          assert.isFalse(current.executableInstanceIds.has(primary));
+          assert.sameMembers([...(yield* Ref.get(probes))], [instanceId, primary]);
+        }).pipe(
+          Effect.provide(
+            AccountRouting.layer.pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  ServerSettings.layerTest({
+                    ...DEFAULT_SERVER_SETTINGS,
+                    providerInstances: {
+                      [instanceId]: { driver: ready.driver, enabled: true },
+                      [primary]: { driver: claude, enabled: true },
+                    },
+                  }),
+                  Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                    getUsageLimitedProviderInstances: () => Effect.succeed(new Map()),
+                  }),
+                  Layer.mock(ProviderMcp.ProviderMcp)({ listLoaded: () => Effect.succeedNone }),
+                  Layer.mock(ProviderRegistry.ProviderRegistry)({
+                    getProviders: Ref.get(snapshots),
+                    refreshUsageIfStale: () => Ref.get(snapshots),
+                    autoWorkspaceModels: () => Effect.undefined,
+                    fundingForWorkspace: () => Effect.succeed("included"),
+                    observeAutoStartAccount: (id) =>
+                      Ref.update(probes, (ids) => [...ids, id]).pipe(
+                        Effect.andThen(
+                          id === instanceId
+                            ? Ref.set(snapshots, [ready, signedOut]).pipe(Effect.as(ready))
+                            : Effect.succeed(null),
+                        ),
+                      ),
+                  }),
+                ),
+              ),
+            ),
+          ),
+        );
+      }),
+  );
+
   it.effect(
     "discovers a project-only model and rechecks devReplay/showcase after a cold registry restart",
     () => {

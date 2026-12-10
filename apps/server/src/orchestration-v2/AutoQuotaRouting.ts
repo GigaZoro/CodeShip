@@ -180,6 +180,7 @@ export const layer = Layer.effect(
           ...(input.accepts ? { acceptsSelection: input.accepts } : {}),
           ...(input.requiredOptions?.length ? { requiredOptions: input.requiredOptions } : {}),
           seats: input.linkedSeat ? [...seats, input.linkedSeat.participant] : seats,
+          ...(input.retryOfRunId === undefined ? {} : { retrying: true }),
           cachedOnly,
           ...(background ? { background: true } : {}),
         });

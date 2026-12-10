@@ -25,6 +25,7 @@ import type { ServerProvider } from "@t3tools/contracts/server";
 import {
   CodexSettings,
   isProviderInstanceBackgroundAllowed,
+  resolveProjectProviderInstanceEnabled,
   type ServerSettingsError,
   type ServerSettings as ServerSettingsValue,
 } from "@t3tools/contracts/settings";
@@ -49,6 +50,7 @@ import {
 } from "@t3tools/shared/model";
 import {
   canAccountRun,
+  isAccountReady,
   orderProviderInstancesForFailover,
   quotaAwareAutoProfiles,
   resolveFallbackProviderDriver,
@@ -743,6 +745,7 @@ export interface AutoQuotaCandidateRequest {
   readonly seats: readonly ProviderWorkflowParticipant[];
   /** A pending first prompt re-probes its own destination while using cached observations for peers. */
   readonly refreshWorkspaceInstanceId?: ProviderInstanceId;
+  readonly retrying?: boolean;
   readonly cachedOnly?: boolean;
   readonly background?: boolean;
 }
@@ -2886,11 +2889,14 @@ export const layer = Layer.effect(
           }
           return { provider, base, models, groups, named, bySlug };
         };
-        const local = (provider: ServerProvider) =>
+        const configured = (provider: ServerProvider) =>
           !isPayPerUseAccount(provider) &&
           input.registered.has(provider.instanceId) &&
           (input.acceptsAccount?.(provider) ?? true) &&
-          canAccountRun(provider, settings, input.projectId, { background: input.background });
+          resolveProjectProviderInstanceEnabled(settings, input.projectId, provider.instanceId) &&
+          (!input.background || isProviderInstanceBackgroundAllowed(settings, provider.instanceId));
+        const local = (provider: ServerProvider) =>
+          configured(provider) && isAccountReady(provider);
         const unverifiedCatalogs = new Set<ProviderInstanceId>();
         const workspaceCatalogs = Effect.fn("AccountRouting.workspaceCatalogs")(function* (
           rows: ReadonlyArray<ServerProvider>,
@@ -2921,12 +2927,34 @@ export const layer = Layer.effect(
             { concurrency: 4 },
           );
         });
+        let snapshots = yield* providerRegistry.getProviders;
+        const started = DateTime.toEpochMillis(yield* DateTime.now);
+        const observe = providerRegistry.observeAutoStartAccount;
+        if (!input.cachedOnly && observe) {
+          // A failed status probe can hide an account from the usage and funding reads below.
+          const recheck = snapshots.filter(
+            (provider) =>
+              configured(provider) &&
+              provider.enabled &&
+              provider.installed &&
+              isProviderAvailable(provider) &&
+              (!isAccountReady(provider) || provider.auth.status === "unknown") &&
+              (!usageObservationFresh(provider.checkedAt, started) ||
+                (input.retrying && provider.auth.status === "unknown")),
+          );
+          if (recheck.length > 0) {
+            yield* Effect.forEach(recheck, (provider) => observe(provider.instanceId), {
+              concurrency: 4,
+              discard: true,
+            });
+            snapshots = yield* providerRegistry.getProviders;
+          }
+        }
         const initial = yield* workspaceCatalogs(
-          yield* providerRegistry.getProviders,
+          snapshots,
           input.cachedOnly === true,
           input.refreshWorkspaceInstanceId,
         );
-        const started = DateTime.toEpochMillis(yield* DateTime.now);
         const availableById = new Map(
           initial.map((provider) => [provider.instanceId, catalog(provider).models]),
         );
