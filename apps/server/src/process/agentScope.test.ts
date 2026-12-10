@@ -256,6 +256,26 @@ const exitedAgent = (
   units.set(unit, { activeState: "active", result: "success", controlGroup });
 };
 
+/**
+ * The owned slice outlives its scopes' cgroups. Its hierarchical `oom` also counts each OOM at a
+ * scope's own cap; the local one only the slice's own limit.
+ */
+const ownedSliceOoms = (units: Map<string, FakeUnit>, cgroupRoot: string, stateDir: string) => {
+  const slice = ownedAgentSlice(stateDir);
+  NodeFS.mkdirSync(NodePath.join(cgroupRoot, slice), { recursive: true });
+  units.set(slice, { activeState: "active", result: "success", controlGroup: `/${slice}` });
+  return (all: number, local: number) => {
+    NodeFS.writeFileSync(
+      NodePath.join(cgroupRoot, slice, "memory.events"),
+      `low 0\nhigh 0\nmax 0\noom ${all}\noom_kill ${all}\noom_group_kill 0\n`,
+    );
+    NodeFS.writeFileSync(
+      NodePath.join(cgroupRoot, slice, "memory.events.local"),
+      `low 0\nhigh 0\nmax 0\noom ${local}\noom_kill 0\noom_group_kill 0\n`,
+    );
+  };
+};
+
 const stopsOf = (calls: ReadonlyArray<ReadonlyArray<string>>) =>
   calls.filter(([, verb]) => verb === "stop");
 const launchCodex = (
@@ -595,11 +615,37 @@ describe("AgentScope service", () => {
   });
 
   it.effect("names the cap only when the scope died at its own cap", () =>
-    withFakeSystemd(({ scope, units, cgroupRoot }) =>
+    withFakeSystemd(({ scope, units, cgroupRoot, stateDir }) =>
       Effect.gen(function* () {
         const cap = scopeMemoryMax("agent", memory.total);
         const launch = (threadId: string) =>
           scope.wrap({ command: "agent", args: [], name: "claude", threadId });
+        const sliceOoms = ownedSliceOoms(units, cgroupRoot, stateDir);
+        sliceOoms(0, 0);
+
+        // systemd 255 releases the cgroup before the agent's pipes close and keeps no peak.
+        const released = unitOf(yield* launch("released"));
+        sliceOoms(1, 0);
+        units.set(released, { activeState: "failed", result: "oom-kill" });
+        expect(yield* scope.memoryKill("released")).toEqual({
+          scope: "claude",
+          capBytes: cap,
+          peakBytes: undefined,
+        });
+
+        // The slice's own limit, not the scope's, ran out.
+        const sliceLimit = unitOf(yield* launch("slice"));
+        sliceOoms(2, 1);
+        units.set(sliceLimit, { activeState: "failed", result: "oom-kill" });
+        expect((yield* scope.memoryKill("slice"))?.capBytes).toBeUndefined();
+
+        // A sibling died at its cap before this turn ended; then host pressure killed this one.
+        const sibling = unitOf(yield* launch("sibling"));
+        exitedAgent(units, cgroupRoot, sibling, { populated: true, oomKills: 0 });
+        sliceOoms(3, 1);
+        expect(yield* scope.memoryKill("sibling")).toBeUndefined();
+        units.set(sibling, { activeState: "failed", result: "oom-kill" });
+        expect((yield* scope.memoryKill("sibling"))?.capBytes).toBeUndefined();
 
         // The kernel counted an OOM at the scope's own limit; its cgroup is not yet released.
         const atLimit = unitOf(yield* launch("limit"));
@@ -617,10 +663,10 @@ describe("AgentScope service", () => {
           retryable: false,
         });
 
-        // systemd 256+ keeps MemoryPeak after the cgroup is gone.
+        // A file read filled the cap with page cache: a peak at the cap alone is no cap kill.
         const peaked = unitOf(yield* launch("peak"));
-        units.set(peaked, { activeState: "failed", result: "oom-kill", memoryPeak: cap - 4096 });
-        expect((yield* scope.memoryKill("peak"))?.capBytes).toBe(cap);
+        units.set(peaked, { activeState: "failed", result: "oom-kill", memoryPeak: cap });
+        expect((yield* scope.memoryKill("peak"))?.capBytes).toBeUndefined();
 
         // Host or slice pressure picked this scope well below its cap.
         const pressured = unitOf(yield* launch("host"));
@@ -642,6 +688,16 @@ describe("AgentScope service", () => {
           memoryPeak: cap,
         });
         expect((yield* scope.memoryKill("cache"))?.capBytes).toBeUndefined();
+
+        // systemd 255 keeps the peak it last reported while the scope ran, below the cap it died at.
+        const stale = unitOf(yield* launch("stale"));
+        sliceOoms(4, 1);
+        units.set(stale, { activeState: "failed", result: "oom-kill", memoryPeak: GiB });
+        expect(yield* scope.memoryKill("stale")).toEqual({
+          scope: "claude",
+          capBytes: cap,
+          peakBytes: undefined,
+        });
       }),
     ),
   );
@@ -727,9 +783,11 @@ describe("AgentScope service", () => {
   );
 
   it.effect("names a later turn's cap kill after an earlier turn ended healthy", () =>
-    withFakeSystemd(({ scope, units, cgroupRoot }) =>
+    withFakeSystemd(({ scope, units, cgroupRoot, stateDir }) =>
       Effect.gen(function* () {
         const cap = scopeMemoryMax("agent", memory.total);
+        const sliceOoms = ownedSliceOoms(units, cgroupRoot, stateDir);
+        sliceOoms(0, 0);
         const unit = unitOf(
           yield* scope.wrap({ command: "agent", args: [], name: "claude", threadId: "a" }),
         );
@@ -737,7 +795,8 @@ describe("AgentScope service", () => {
         exitedAgent(units, cgroupRoot, unit, { populated: true, oomKills: 0, capOoms: 0 });
         expect(yield* scope.memoryKill("a")).toBeUndefined();
         // The second turn leaks to the cap, and OOMPolicy=kill removes the cgroup before the read.
-        units.set(unit, { activeState: "failed", result: "oom-kill", memoryPeak: cap - 4096 });
+        sliceOoms(1, 0);
+        units.set(unit, { activeState: "failed", result: "oom-kill" });
 
         const killed = yield* scope.memoryKill("a");
 
@@ -752,7 +811,7 @@ describe("AgentScope service", () => {
         const unit = unitOf(
           yield* scope.wrap({ command: "agent", args: [], name: "claude", threadId: "a" }),
         );
-        exitedAgent(units, cgroupRoot, unit, { populated: false, oomKills: 1, capOoms: 1 });
+        exitedAgent(units, cgroupRoot, unit, { populated: false, oomKills: 1, capOoms: 0 });
         NodeFS.writeFileSync(NodePath.join(cgroupRoot, unit, "memory.peak"), `${3 * GiB}\n`);
         units.set(unit, { activeState: "failed", result: "oom-kill", controlGroup: `/${unit}` });
 

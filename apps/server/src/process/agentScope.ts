@@ -59,9 +59,6 @@ export function scopeMemoryMax(cap: AgentScopeMemoryCap, totalBytes: number) {
   return Math.min(Math.max(floor, Math.floor(totalBytes * share)), agentSliceMemoryMax(totalBytes));
 }
 
-// systemd rounds peaks to pages; a scope that came this close to its cap was killed by it.
-const CAP_HIT_RATIO = 0.9;
-
 export interface ScopeState {
   readonly loadState: string;
   readonly activeState: string;
@@ -73,7 +70,7 @@ export interface ScopeState {
    * reclaimed at the cap, as when a large file is read.
    */
   readonly capOoms?: number | undefined;
-  /** systemd's MemoryPeak, which outlives the cgroup on systemd 256 and later. */
+  /** systemd's MemoryPeak, which outlives the cgroup on systemd 256 and later. Reported, never proof. */
   readonly peakBytes?: number | undefined;
   readonly populated: boolean | undefined;
   /** Empty once systemd released the unit's cgroup. */
@@ -325,6 +322,11 @@ export const make = Effect.gen(function* () {
     /** OOMPolicy=continue: the scope outlives the process its cap killed. */
     readonly continues: boolean;
     readonly capBytes: number | undefined;
+    /** The slice an owned capped scope runs in, whose counters outlive the scope's cgroup. */
+    readonly slice: string | undefined;
+    sliceControlGroup: string;
+    /** The slice's OOMs at its scopes' caps when this scope was last seen running. */
+    seenScopeOoms: number | undefined;
     /** A shared scope's counters at the last turn end, so each turn claims only its own kill. */
     seenOoms: number;
     seenKills: number;
@@ -365,6 +367,38 @@ export const make = Effect.gen(function* () {
     } satisfies ScopeState;
   });
 
+  // A scope that dies at its cap counts an OOM in its slice's hierarchical memory.events but not
+  // in the slice's own memory.events.local; host pressure counts none. systemd 255 releases the
+  // scope's cgroup before its agent's pipes close and keeps no peak, so this is the lasting proof.
+  // A container's own limit inside a scope counts there too, which is rare enough to accept.
+  const readScopeOoms = Effect.fn("agentScope.readScopeOoms")(function* (
+    systemctl: string,
+    tracked: TrackedScope,
+  ) {
+    if (tracked.slice === undefined) return undefined;
+    if (tracked.sliceControlGroup === "") {
+      const shown = yield* run(systemctl, [
+        "--user",
+        "show",
+        tracked.slice,
+        "--property=ControlGroup",
+      ]);
+      if (shown._tag === "None" || shown.value.code !== 0) return undefined;
+      tracked.sliceControlGroup = parseKeyValues(shown.value.stdout).get("ControlGroup") ?? "";
+      // A slice without a cgroup yet starts its counters at zero with its first scope.
+      if (tracked.sliceControlGroup === "") return 0;
+    }
+    const all = parseCgroupCounter(
+      yield* readCgroupFile(tracked.sliceControlGroup, "memory.events"),
+      "oom",
+    );
+    const own = parseCgroupCounter(
+      yield* readCgroupFile(tracked.sliceControlGroup, "memory.events.local"),
+      "oom",
+    );
+    return all === undefined || own === undefined ? undefined : all - own;
+  });
+
   const clearFailed = Effect.fn("agentScope.clearFailed")(function* (
     systemctl: string,
     unit: string,
@@ -402,18 +436,24 @@ export const make = Effect.gen(function* () {
   const track = Effect.fn("agentScope.track")(function* (
     systemctl: string,
     threadId: string,
-    scope: Pick<TrackedScope, "unit" | "name" | "shared" | "continues" | "capBytes"> | undefined,
+    scope:
+      | Pick<TrackedScope, "unit" | "name" | "shared" | "continues" | "capBytes" | "slice">
+      | undefined,
   ) {
     const previous = scopeByThread.get(threadId);
     scopeByThread.delete(threadId);
     if (scope !== undefined) {
-      scopeByThread.set(threadId, {
+      const tracked: TrackedScope = {
         ...scope,
+        sliceControlGroup: "",
+        seenScopeOoms: undefined,
         seenOoms: 0,
         seenKills: 0,
         peakBytes: undefined,
         killed: undefined,
-      });
+      };
+      tracked.seenScopeOoms = yield* readScopeOoms(systemctl, tracked);
+      scopeByThread.set(threadId, tracked);
     }
     if (previous !== undefined) yield* forget(systemctl, previous.unit);
     if (scopeByThread.size > MAX_TRACKED_THREADS) yield* evictOldest(systemctl);
@@ -459,24 +499,36 @@ export const make = Effect.gen(function* () {
           return killed;
         }
         const status = classifyScope(state);
-        if (status === "running") return undefined;
+        if (status === "running") {
+          // Only OOMs after this turn's start can be this scope's, not a sibling's from before.
+          tracked.seenScopeOoms =
+            (yield* readScopeOoms(scope.systemctl, tracked)) ?? tracked.seenScopeOoms;
+          return undefined;
+        }
         if (status === "stopping") {
           yield* Effect.sleep(STOPPING_POLL_INTERVAL);
           continue;
         }
         yield* forget(scope.systemctl, tracked.unit);
         if (status === "gone") return undefined;
-        const { capBytes, peakBytes } = tracked;
-        // A counter read before the cgroup went is proof either way; a peak only stands in for it.
+        const { capBytes, peakBytes, seenScopeOoms } = tracked;
+        // The scope's own counter, when read before its cgroup went, is proof either way. A peak
+        // at the cap is not: page cache from a file read fills the cap too.
+        const scopeOoms =
+          capBytes === undefined || capOoms !== undefined
+            ? undefined
+            : yield* readScopeOoms(scope.systemctl, tracked);
         const atCap =
           capBytes !== undefined &&
           (capOoms === undefined
-            ? peakBytes !== undefined && peakBytes >= capBytes * CAP_HIT_RATIO
+            ? scopeOoms !== undefined && seenScopeOoms !== undefined && scopeOoms > seenScopeOoms
             : capOoms > 0);
+        // A death at the cap peaked at it; a lower peak is one systemd cached while the scope ran.
         const killed = {
           scope: tracked.name,
           capBytes: atCap ? capBytes : undefined,
-          peakBytes,
+          peakBytes:
+            atCap && peakBytes !== undefined && peakBytes < capBytes ? undefined : peakBytes,
         } satisfies AgentScopeMemoryKill;
         yield* Effect.logWarning("Agent scope was killed: out of memory", {
           threadId,
@@ -658,13 +710,21 @@ export const make = Effect.gen(function* () {
       const cap = memoryCap ?? "agent";
       const capBytes =
         cap !== "none" && scope.capsScopes ? scopeMemoryMax(cap, NodeOS.totalmem()) : undefined;
+      const slice = survivesRestart === true ? AGENT_SLICE : ownedSlice;
       // A continuing shared scope is tracked only to report kills at its own cap.
       if (threadId !== undefined) {
         yield* track(
           scope.systemctl,
           threadId,
           owned || capBytes !== undefined
-            ? { unit, name, shared: shared === true, continues: continuing, capBytes }
+            ? {
+                unit,
+                name,
+                shared: shared === true,
+                continues: continuing,
+                capBytes,
+                slice: owned && capBytes !== undefined ? slice : undefined,
+              }
             : undefined,
         );
       }
@@ -674,7 +734,7 @@ export const make = Effect.gen(function* () {
       const systemdScope: AgentSystemdScope = {
         systemdRun: scope.systemdRun,
         runtimeDir: scope.runtimeDir,
-        slice: survivesRestart === true ? AGENT_SLICE : ownedSlice,
+        slice,
         unit,
         // Without an owning thread nothing reads the result, so let systemd
         // unload the unit even when it fails.
