@@ -249,6 +249,7 @@ export const make = Effect.gen(function* () {
     let stillWaiting = false;
     let drainedMidSweep = false;
     const considered = new Set<RunId>();
+    const started = new Set<RunId>();
     // Answers whether it started the run, so a landing chain can try the next send down.
     const consider = Effect.fn("RepoCapWakeQueue.consider")(function* (
       run: OrchestrationV2Run,
@@ -375,7 +376,8 @@ export const make = Effect.gen(function* () {
         const runs = yield* threadRuns(threadId).pipe(skipUnreadable(threadId));
         const held = runs?.find(isHeldByRepoCap);
         if (held === undefined) continue;
-        if (considered.has(held.id) || (yield* consider(held, true))) break;
+        if (!considered.has(held.id) && (yield* consider(held, true))) started.add(held.id);
+        if (started.has(held.id)) break;
       }
     }
     while (!drainedMidSweep && page.length > 0) {

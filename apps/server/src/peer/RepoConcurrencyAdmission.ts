@@ -1289,22 +1289,23 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
         seat: unitLocal.seat,
       };
     }
-    const gateFailureOf = (
+    // Draining passes only red checks on main, so it is read only when they would refuse the start.
+    const gateFailureOf = Effect.fnUntraced(function* (
       local: Local,
-      drainsBuffer: boolean,
       mainHealth: "red" | "green" | "unknown",
-    ) =>
-      implementationGateFailure({
+    ) {
+      return implementationGateFailure({
         occupied: local.occupied,
         limit: budget.limit,
         requestedSeats: local.needed.seats,
         requestedSlots: local.gatedSlots,
-        drainsBuffer,
+        drainsBuffer: mainHealth === "red" && local.gatedSlots > 0 && (yield* drains()),
         mainHealth,
       });
+    });
     if (judgesLocally(scheduledPurpose) && unitLocal) {
       const requested = unitLocal.needed.seats;
-      const gateFailure = gateFailureOf(unitLocal, yield* drains(), "unknown");
+      const gateFailure = yield* gateFailureOf(unitLocal, "unknown");
       if (gateFailure || enforcesDrainAdmission(scheduledPurpose)) {
         yield* journalDecision(unitLocal, {
           gateFailure,
@@ -1341,7 +1342,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     const finishedChanges = answered.reduce((sum, peer) => sum + peer.finished, local.finished);
     lastFleetSeats = answered.reduce((sum, peer) => sum + (peer.machineLimit ?? 0), budget.limit);
     const mainHealth = yield* mainHealthFor(targetKeys[0] ?? "");
-    const gateFailure = gateFailureOf(local, yield* drains(), mainHealth);
+    const gateFailure = yield* gateFailureOf(local, mainHealth);
     const limit = enforce
       ? budget.limit
       : yield* stepCap(targetKeys, workspaceRoot, local.freeCheckSlots, answered);
