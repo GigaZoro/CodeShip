@@ -67,6 +67,24 @@ jobs:
       - name: Install Chromium for server browser tests
         run: node apps/server/node_modules/playwright-core/cli.js install --only-shell chromium
 
+      - name: Verify the clean workspace helper on Windows
+        shell: pwsh
+        run: |
+          $files = @("packages/provider-testing/src/replayWorkspace.ts", "packages/provider-testing/src/replayWorkspace.test.ts")
+          git fetch --depth=2 origin refs/heads/cs/ab12032-windows-proof
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $commit = git rev-parse 'FETCH_HEAD^'
+          if ($commit -ne 'e83177acbfafa9bcb946c82ca2c88085e709e19f') { throw "Unexpected implementation commit" }
+          git restore --source=$commit -- $files
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          try {
+            vp test run packages/provider-testing/src/replayWorkspace.test.ts
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            git restore --source=HEAD -- $files
+          }
+          exit 0
+
       - name: Trace assignment-isolated Claude review cleanup
         working-directory: apps/server
         shell: pwsh

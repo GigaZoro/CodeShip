@@ -1514,7 +1514,7 @@ describe("orchestrator MCP toolkit", () => {
     }),
   );
 
-  it.live.each(Array.from({ length: 50 }, (_, index) => index + 1))(
+  it.live.each(Array.from({ length: 120 }, (_, index) => index + 1))(
     "runs an assignment-isolated Claude review and reports what it verified and read (iteration %s)",
     () =>
       Effect.scoped(

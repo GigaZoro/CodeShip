@@ -52,7 +52,7 @@ if (procmon && procmonLog) {
       startedMonitor = true;
       const monitor = childProcess.spawn(
         procmon,
-        ["-AcceptEula", "-Quiet", "-Minimized", "-BackingFile", procmonLog, "-Runtime", "480"],
+        ["-AcceptEula", "-Quiet", "-Minimized", "-BackingFile", procmonLog, "-Runtime", "840"],
         { stdio: "ignore", windowsHide: true },
       );
       monitor.on("error", (error) =>
