@@ -45,29 +45,12 @@ function someShellStep(
   return tokens.length > 0 && matches(tokens);
 }
 
-const CHANGED_FILES_CHECK_NAME = /check-changed|check:changed(?![\w:-])/i;
-const PROTECTED_NAME = new RegExp(
-  `landing-turn|upstream-sync|${CHANGED_FILES_CHECK_NAME.source}`,
-  "i",
-);
+const PROTECTED_STEMS = ["landing-turn", "upstream-sync", "check-changed", "check:changed"];
+const PROTECTED_NAME = /landing-turn|upstream-sync|check-changed|check:changed(?![\w:-])/i;
 const LAND_COMMAND_PATTERN =
   /(?<![\w.:-])landing-turn\.cjs\s+(?:land|land-rebased|push)(?=[\s;&|)`]|$)/i;
 const FILE_READERS = /^(?:cat|head|tail|grep|wc|ls|diff|get-content)$/i;
 const TEST_FILE = /(?:^|[/\\])[^/\\]+\.test\.[a-z\d]+$/i;
-const SED_PRINT_SCRIPT = /^(?:\d+|\$)(?:,(?:\d+|\$))?p$/;
-
-function isSedPrint(args: ReadonlyArray<string>): boolean {
-  if (args[0] !== "-n") return false;
-  let index = 1;
-  if (args[index] === "-e") {
-    while (args[index] === "-e" && SED_PRINT_SCRIPT.test(args[index + 1] ?? "")) index += 2;
-    if (index === 1) return false;
-  } else {
-    if (!SED_PRINT_SCRIPT.test(args[index] ?? "")) return false;
-    index += 1;
-  }
-  return args[index] === "--" || args.slice(index).every((arg) => !arg.startsWith("-"));
-}
 
 function isFileReadOrFocusedTest(tokens: ReadonlyArray<string>): boolean {
   if (
@@ -84,16 +67,6 @@ function isFileReadOrFocusedTest(tokens: ReadonlyArray<string>): boolean {
     return false;
   const [program, ...args] = tokens.map(unquoteWord);
   const executable = program?.toLowerCase();
-  if (executable === "git") {
-    return (
-      /^(?:show|log|diff|cat-file|ls-files|grep)$/.test(args[0] ?? "") &&
-      !args.some((arg) =>
-        /^(?:--(?:config-env|open-files-in-pager|ext-diff|textconv)(?:=|$)|-[^-]*[cO])/.test(arg),
-      )
-    );
-  }
-  if (executable === "rg") return !args.some((arg) => /^--pre(?:-glob)?(?:=|$)/.test(arg));
-  if (executable === "sed") return isSedPrint(args);
   if (FILE_READERS.test(executable ?? "")) return true;
   const files =
     executable === "node" && args[0] === "--test"
@@ -106,30 +79,130 @@ function isFileReadOrFocusedTest(tokens: ReadonlyArray<string>): boolean {
   return files.length > 0 && files.every((file) => !file.startsWith("-") && TEST_FILE.test(file));
 }
 
-function matchesProtectedCommand(command: string, pattern: RegExp): boolean {
-  return (
-    someShellStep(command, (tokens) => {
-      const text = tokens.join(" ").replace(/['"`]/g, "");
-      return pattern.test(text) || pattern.test(text.replaceAll("\\", ""));
-    }) &&
-    // A reader can send a protected name or script to another step, so every step must be safe.
-    someShellStep(command, (tokens) => !isFileReadOrFocusedTest(tokens))
-  );
+function matchesUnquotedStep(
+  tokens: ReadonlyArray<string>,
+  matches: (text: string) => boolean,
+): boolean {
+  const text = tokens.join(" ").replace(/['"`]/g, "");
+  return matches(text) || matches(text.replaceAll("\\", ""));
+}
+
+function someUnquotedStep(command: string, matches: (text: string) => boolean): boolean {
+  return someShellStep(command, (tokens) => matchesUnquotedStep(tokens, matches));
+}
+
+function maskExpansions(command: string): string {
+  const fragments: Array<string> = [];
+  const closing: Array<string> = [];
+  let start = 0;
+  let consumed = 0;
+  for (const { 0: token, index } of command.matchAll(
+    /\$[({]|\$(?:[a-z_]\w*|[\d?@*#$!-])|[(){}]|`(?:\\[\s\S]|[^`\\])*`/gi,
+  )) {
+    if (closing.length === 0) {
+      if (!token.startsWith("$") && !token.startsWith("`")) continue;
+      start = index;
+      if (token === "$(" || token === "${") {
+        closing.push(token === "$(" ? ")" : "}");
+        continue;
+      }
+    } else {
+      if (token.endsWith("(") || token.endsWith("{")) {
+        closing.push(token.endsWith("(") ? ")" : "}");
+        continue;
+      }
+      if (token !== closing.at(-1)) continue;
+      closing.pop();
+      if (closing.length > 0) continue;
+    }
+    fragments.push(command.slice(consumed, start), "*");
+    consumed = index + token.length;
+  }
+  fragments.push(command.slice(consumed));
+  return fragments.join("");
+}
+
+function bracketIncludes(part: string, character: string): boolean {
+  const negated = part[1] === "!" || part[1] === "^";
+  const end = part.length - 1;
+  let index = negated ? 2 : 1;
+  while (index < end) {
+    if (part[index + 1] === "-" && index + 2 < end) {
+      if (part[index]! <= character && character <= part[index + 2]!) return !negated;
+      index += 3;
+    } else {
+      if (part[index] === character) return !negated;
+      index += 1;
+    }
+  }
+  return negated;
+}
+
+function couldSpellStem(parts: ReadonlyArray<string>, stem: string): boolean {
+  // The target length bounds the state space even for a word with many adjacent wildcards.
+  const reachable = Array.from({ length: stem.length + 1 }, (_, index) => index === 0);
+  for (const part of parts) {
+    if (part === "*") {
+      const first = reachable.indexOf(true);
+      if (first === -1) return false;
+      reachable.fill(true, first);
+    } else {
+      const bracket = part.startsWith("[") && part.length > 1;
+      for (let index = stem.length; index > 0; index -= 1) {
+        const character = stem[index - 1]!;
+        reachable[index] =
+          reachable[index - 1]! &&
+          (part === "?" || part === character || (bracket && bracketIncludes(part, character)));
+      }
+      reachable[0] = false;
+    }
+  }
+  return reachable[stem.length]!;
+}
+
+function hasAmbiguousProtectedStem(text: string): boolean {
+  return text
+    .toLowerCase()
+    .split(/[\s/\\=;&|(){}]+/)
+    .some((word) => {
+      if (!/[*?[]/.test(word)) return false;
+      const parts: ReadonlyArray<string> = word.match(/\[[^[\]]+\]|./g) ?? [];
+      const extension = parts.indexOf(".");
+      const stemParts = extension === -1 ? parts : parts.slice(0, extension);
+      // An extension or a generic wildcard alone does not identify a protected stem.
+      return (
+        stemParts.some((part) => /^(?:[a-z]|\[[a-z]\])$/.test(part)) &&
+        PROTECTED_STEMS.some((stem) => couldSpellStem(stemParts, stem))
+      );
+    });
+}
+
+function hasNonReaderStep(command: string): boolean {
+  // A reader can send a protected name or script to another step, so every step must qualify.
+  return someShellStep(command, (tokens) => !isFileReadOrFocusedTest(tokens));
 }
 
 /** Admission recognizes protected names even when a wrapper controls how the command runs. */
 export function isLandingOrCheckCommand(command: string): boolean {
-  return matchesProtectedCommand(command, PROTECTED_NAME);
+  return (
+    (someUnquotedStep(
+      command,
+      (text) => PROTECTED_NAME.test(text) || hasAmbiguousProtectedStem(text),
+    ) ||
+      (/[$`]/.test(command) &&
+        someUnquotedStep(maskExpansions(command), hasAmbiguousProtectedStem))) &&
+    hasNonReaderStep(command)
+  );
 }
 
 /** Landing attribution needs a push subcommand in a step the admission guard would protect. */
 export function isLandCommand(command: string): boolean {
-  return matchesProtectedCommand(command, LAND_COMMAND_PATTERN);
-}
-
-/** A wrapped changed-files check can reserve capacity even without a settle receipt. */
-export function isChangedFilesCheckCommand(command: string): boolean {
-  return matchesProtectedCommand(command, CHANGED_FILES_CHECK_NAME);
+  return someShellStep(
+    command,
+    (tokens) =>
+      !isFileReadOrFocusedTest(tokens) &&
+      matchesUnquotedStep(tokens, (text) => LAND_COMMAND_PATTERN.test(text)),
+  );
 }
 
 function isLandingOrCheckStep(words: ReadonlyArray<string>): boolean {
