@@ -34,6 +34,7 @@ import * as RepoConcurrencyAdmission from "../peer/RepoConcurrencyAdmission.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as EventSink from "./EventSink.ts";
+import * as EffectOutbox from "./EffectOutbox.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
@@ -1137,15 +1138,47 @@ it.effect("a person's own send starts the held one: app messages are never held 
   }).pipe(Effect.provide(layerTest)),
 );
 
-it.effect(
-  "a provider failure takes over a waiting repo-cap send so the queue does not start it",
-  () =>
+it.effect.each([false, true])(
+  "a provider failure takes over a waiting repo-cap send (delivery order differs from ordinal order: %s)",
+  (reordered) =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const projections = yield* ProjectionStore.ProjectionStoreV2;
-      const threadId = yield* createIdleThread("provider-fail", "/tmp/worktree-provider-fail");
+      const threadId = yield* createIdleThread(
+        `provider-fail-${reordered}`,
+        "/tmp/worktree-provider-fail",
+      );
       const [held] = yield* agentSend(threadId, "provider-fail-r2", true);
-      assert.equal(held?.queueHeldByRepoCap, true);
+      assert.isDefined(held);
+      assert.equal(held.queueHeldByRepoCap, true);
+      const waiting = [held];
+      if (reordered) {
+        const [front] = yield* agentSend(threadId, "provider-fail-front", true);
+        assert.isDefined(front);
+        waiting.push(front);
+        const otherProvider = ProviderInstanceId.make("codex-other");
+        for (const [run, queuePosition] of [
+          [held, 2],
+          [front, 1],
+        ] as const) {
+          yield* projections.apply({
+            id: EventId.make(`event:reorder:${run.id}`),
+            type: "run.updated",
+            threadId,
+            occurredAt: yield* DateTime.now,
+            payload: {
+              ...run,
+              queuePosition,
+              ...(run === held
+                ? {
+                    providerInstanceId: otherProvider,
+                    modelSelection: { ...modelSelection, instanceId: otherProvider },
+                  }
+                : {}),
+            },
+          });
+        }
+      }
 
       // A server run starts on the thread while the agent handoff waits for a repo-cap slot.
       yield* orchestrator.dispatch({
@@ -1184,13 +1217,36 @@ it.effect(
         },
       });
 
-      const queue = yield* RepoCapWakeQueue.make;
-      yield* queue.queueChanged;
-
-      const after = (yield* runsOf(threadId)).find((run) => run.id === held?.id);
-      assert.equal(after?.status, "queued");
-      assert.equal(after?.queueHeld, true);
-      assert.equal(after?.queueHeldByRepoCap, undefined);
+      const sink = yield* EventSink.EventSinkV2;
+      if (!reordered) {
+        yield* (yield* RepoCapWakeQueue.make).queueChanged;
+      } else {
+        const takeover = yield* sink.stream({ threadId }).pipe(
+          Stream.filter(
+            ({ event }) =>
+              event.type === "run.updated" &&
+              event.payload.id === held.id &&
+              event.payload.queueHeldByRepoCap === undefined,
+          ),
+          Stream.runHead,
+          Effect.timeoutOption("2 seconds"),
+          TestClock.withLive,
+        );
+        assert.isTrue(
+          takeover._tag === "Some",
+          "the first-to-deliver provider must take over the queue",
+        );
+      }
+      const after = (yield* runsOf(threadId)).filter((run) =>
+        waiting.some(({ id }) => run.id === id),
+      );
+      assert.lengthOf(after, waiting.length);
+      for (const run of after) {
+        assert.equal(run.status, "queued");
+        assert.equal(run.queueHeld, true);
+        assert.isUndefined(run.queueHeldByRepoCap);
+        assert.equal(run.queueHeldByFailure, r1.id);
+      }
       const now = yield* DateTime.now;
       const candidates = yield* projections.getNetworkRecoveryCandidates({
         now,
@@ -1200,8 +1256,166 @@ it.effect(
         candidates.some((candidate) => candidate.run.id === r1.id && candidate.heldQueue),
         "network recovery never takes the thread",
       );
-      assert.equal(after?.queueHeldByFailure, r1.id);
       assert.deepEqual(yield* projections.getRepoCapHeldRuns(), []);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect.each([false, true])(
+  "AB#12051: an automatic send joins the live recovery queue (at capacity: %s)",
+  (atCapacity) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const threadId = yield* createIdleThread(
+        `late-recovery-${atCapacity}`,
+        "/tmp/worktree-late-recovery",
+      );
+      const queue = yield* RepoCapWakeQueue.make;
+      const failAfter = yield* sink.latestSequence({ threadId });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("command:msg:late-recovery-source"),
+        threadId,
+        messageId: MessageId.make("message:late-recovery-source"),
+        text: "Server run",
+        attachments: [],
+        dispatchMode: {
+          type: "defer_start",
+          workspaceStrategy: { type: "worktree", baseRef: "main" },
+        },
+        createdBy: "agent",
+        creationSource: "server",
+        modelSelection,
+      });
+      const [source] = yield* runsOf(threadId);
+      assert.isDefined(source);
+      const [earlier] = yield* agentSend(threadId, "late-recovery-earlier", false);
+      assert.isDefined(earlier);
+      yield* orchestrator.dispatch({
+        type: "prepared-run.fail",
+        commandId: CommandId.make("command:fail:late-recovery"),
+        threadId,
+        runId: source.id,
+        failure: {
+          class: "transport_error",
+          message: "getaddrinfo ENOTFOUND",
+          code: null,
+          retryable: false,
+        },
+      });
+      const observeRun = (afterSequence: number, runId: RunId, expected: "held" | "starting") =>
+        sink.stream({ threadId, afterSequence, eventType: "run.updated" }).pipe(
+          Stream.filter(
+            ({ event }) =>
+              event.type === "run.updated" &&
+              event.payload.id === runId &&
+              (expected === "held"
+                ? event.payload.queueHeldByFailure === source.id
+                : event.payload.status === "starting"),
+          ),
+          Stream.runHead,
+        );
+      yield* observeRun(failAfter, earlier.id, "held");
+      const [late] = yield* agentSend(threadId, "late-recovery-late", atCapacity);
+      assert.isDefined(late);
+
+      yield* queue.queueChanged;
+      yield* orchestrator.dispatch({
+        type: "run.repo-cap-admit",
+        commandId: CommandId.make("command:admit:late-recovery-stale"),
+        threadId,
+        runId: late.id,
+      });
+      const before = yield* runsOf(threadId);
+      assert.equal(
+        before.find((run) => run.id === late.id)?.status,
+        "queued",
+        "the late send started ahead of the held queue",
+      );
+      for (const pending of [earlier, late]) {
+        assert.deepInclude(
+          before.find((run) => run.id === pending.id),
+          {
+            status: "queued",
+            queueHeld: true,
+            queueHeldByFailure: source.id,
+          },
+        );
+        assert.isUndefined(before.find((run) => run.id === pending.id)?.queueHeldByRepoCap);
+      }
+      assert.deepEqual(yield* projections.getRepoCapHeldRuns(), []);
+      const now = yield* DateTime.now;
+      const candidates = yield* projections.getNetworkRecoveryCandidates({
+        now,
+        since: DateTime.subtract(now, { hours: 24 }),
+        threadId,
+      });
+      assert.deepEqual(
+        candidates.map(({ run, heldQueue }) => [run.id, heldQueue]),
+        [[source.id, true]],
+      );
+
+      yield* orchestrator.dispatch({
+        type: "prepared-run.retry",
+        commandId: CommandId.make(`network-retry-run:1:${source.id}`),
+        automatic: true,
+        threadId,
+        runId: source.id,
+      });
+      yield* orchestrator.dispatch({
+        type: "prepared-run.release",
+        commandId: CommandId.make("command:release:late-recovery"),
+        threadId,
+        runId: source.id,
+      });
+      const afterRetry = yield* runsOf(threadId);
+      assert.deepEqual(
+        afterRetry.map(({ id, status }) => [id, status]),
+        [
+          [source.id, "starting"],
+          [earlier.id, "queued"],
+          [late.id, "queued"],
+        ],
+      );
+      for (const [completed, next] of [
+        [source, earlier],
+        [earlier, late],
+      ] as const) {
+        const afterSequence = yield* sink.latestSequence({ threadId });
+        const run = (yield* runsOf(threadId)).find(({ id }) => id === completed.id)!;
+        const now = yield* DateTime.now;
+        yield* sink.write({
+          events: [
+            {
+              id: EventId.make(`event:complete:${run.id}`),
+              type: "run.updated",
+              threadId,
+              runId: run.id,
+              occurredAt: now,
+              payload: { ...run, status: "completed", completedAt: now },
+            },
+          ],
+        });
+        yield* observeRun(afterSequence, next.id, "starting");
+        yield* queue.queueChanged;
+        const active = (yield* runsOf(threadId)).filter(({ status }) => status === "starting");
+        assert.deepEqual(
+          active.map(({ id }) => id),
+          [next.id],
+        );
+      }
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      for (const run of [earlier, late]) {
+        const commandId = CommandId.make(`command:system:start-queued:${run.id}`);
+        const effects = yield* outbox.listByCommandId(commandId);
+        assert.lengthOf(
+          effects.filter(
+            ({ request }) => request.type === "provider-turn.start" && request.runId === run.id,
+          ),
+          1,
+        );
+      }
     }).pipe(Effect.provide(layerTest)),
 );
 

@@ -4905,41 +4905,41 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     endedRun.completedAt === null ||
     !DateTime.isGreaterThan(run.requestedAt, endedRun.completedAt);
 
-  const failureTakesOverRepoCapHolds = Effect.fn("Orchestrator.failureTakesOverRepoCapHolds")(
-    function* (
-      projection: Pick<
-        OrchestrationV2ThreadProjection,
-        "thread" | "runs" | "messages" | "turnItems" | "providerSessions"
-      >,
-      endedRun: OrchestrationV2Run,
-      held: ReadonlyArray<OrchestrationV2Run>,
+  const repoCapHoldTakeover = Effect.fn("Orchestrator.repoCapHoldTakeover")(function* (
+    projection: Pick<
+      OrchestrationV2ThreadProjection,
+      "thread" | "runs" | "messages" | "turnItems" | "providerSessions"
+    >,
+    endedRun: OrchestrationV2Run,
+    held: ReadonlyArray<OrchestrationV2Run>,
+  ) {
+    const [next] = queuedRunsInDeliveryOrder({ runs: held, messages: projection.messages });
+    if (next === undefined) return;
+    if (
+      endedRun.workspacePreparation?.type === "worktree" &&
+      projection.thread.worktreePath === null
     ) {
-      if (held.length === 0) return false;
-      if (
-        endedRun.workspacePreparation?.type === "worktree" &&
-        projection.thread.worktreePath === null
-      ) {
-        return true;
-      }
-      if (!held.some((candidate) => runPredatedOrAccompanied(candidate, endedRun))) {
-        return false;
-      }
-      const oldestHeld = held.reduce((oldest, candidate) =>
-        candidate.ordinal < oldest.ordinal ? candidate : oldest,
-      );
-      const nextProviderInstanceId = queuedRunModelSelection(projection, oldestHeld).instanceId;
-      if (usageLimitHoldsQueue(projection, nextProviderInstanceId)) return false;
-      if (endedRun.status !== "failed" || (yield* awaitsRestartContinuation(endedRun))) {
-        return false;
-      }
-      const failureClass = latestRootProviderFailure(endedRun, projection.turnItems)?.class;
-      return (
-        failureClass !== undefined &&
-        failureClass !== "validation_error" &&
-        endedRun.providerInstanceId === nextProviderInstanceId
-      );
-    },
-  );
+      return { owner: undefined };
+    }
+    const nextProvider = queuedRunModelSelection(projection, next).instanceId;
+    if (
+      !held.some((candidate) => runPredatedOrAccompanied(candidate, endedRun)) ||
+      usageLimitHoldsQueue(projection, nextProvider) ||
+      endedRun.status !== "failed" ||
+      (yield* awaitsRestartContinuation(endedRun))
+    ) {
+      return;
+    }
+    const failureClass = latestRootProviderFailure(endedRun, projection.turnItems)?.class;
+    if (
+      failureClass === undefined ||
+      failureClass === "validation_error" ||
+      endedRun.providerInstanceId !== nextProvider
+    ) {
+      return;
+    }
+    return { owner: yield* takeoverFailureOwner(projection, endedRun, next) };
+  });
 
   // A failure hold takes over queued sends waiting for a repo slot, just as it holds unheld queued
   // work in startNextQueuedRun, so RepoCapWakeQueue never starts them behind the person's back.
@@ -4975,10 +4975,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         },
       );
       if (!sameRunCompletion(latestExecutedRun(projection.runs), endedRun)) return;
-      if (yield* failureTakesOverRepoCapHolds(projection, endedRun, held)) {
-        const owner = isWorktreeMissing
-          ? undefined
-          : yield* takeoverFailureOwner(projection, endedRun, held[0]!);
+      const takeover = yield* repoCapHoldTakeover(projection, endedRun, held);
+      if (takeover !== undefined) {
         const now = yield* DateTime.now;
         yield* writeSystemEvents(
           held.map((run) => ({
@@ -4987,7 +4985,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             runId: run.id,
             providerInstanceId: run.providerInstanceId,
             occurredAt: now,
-            payload: withFailureQueueHold(run, owner),
+            payload: withFailureQueueHold(run, takeover.owner),
           })),
         );
       }
@@ -10740,6 +10738,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           !usageLimitHoldsQueue(projection, queuedProvider, nowForQueue)
         );
       });
+    // A recovering thread drains its own queue. An independent cap wake would move it past
+    // the failed turn that recovery still owes.
     const queueForProviderRecovery =
       queueBehindRun === undefined &&
       startsOrQueuesRun &&
@@ -10956,10 +10956,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(command.explicitQueue === true ? { explicitQueue: true as const } : {}),
         ...(steerWhenReadyRunId === undefined ? {} : { steerWhenReadyRunId }),
         // A restart cancels its run; nobody knows whether the provider read the steer, so a person decides.
-        ...(joinsRepoCapQueue
-          ? { queueHeld: true, queueHeldByRepoCap: true }
-          : queueForProviderRecovery
-            ? { queueHeld: true, queueHeldByFailure: latestRun.id }
+        ...(queueForProviderRecovery
+          ? { queueHeld: true, queueHeldByFailure: latestRun.id }
+          : joinsRepoCapQueue
+            ? { queueHeld: true, queueHeldByRepoCap: true }
             : worktreeMissingRun !== undefined ||
                 stoppedSteerRun !== undefined ||
                 steerFollowUpSource?.status === "cancelled" ||
@@ -16769,18 +16769,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       latest.status === "failed" &&
       !matchesSettledFailure(lastSettledFailureRunByThread.get(command.threadId), latest) &&
       repoCapHeld.some((candidate) => runPredatedOrAccompanied(candidate, latest));
-    const worktreeMissing = worktreeSetupPending(projection);
-    if (
-      worktreeMissing ||
-      (unsettledFailure &&
-        (yield* failureTakesOverRepoCapHolds(projection, latest, repoCapHeld).pipe(
-          mapDispatchError(command),
-        )))
-    ) {
-      const owner =
-        worktreeMissing || latest === null
-          ? undefined
-          : yield* takeoverFailureOwner(projection, latest, repoCapHeld[0]!);
+    const takeover = worktreeSetupPending(projection)
+      ? { owner: undefined }
+      : unsettledFailure
+        ? yield* repoCapHoldTakeover(projection, latest, repoCapHeld).pipe(
+            mapDispatchError(command),
+          )
+        : undefined;
+    if (takeover !== undefined) {
       const now = yield* DateTime.now;
       for (const heldRun of repoCapHeld) {
         yield* emit(
@@ -16792,7 +16788,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           runId: heldRun.id,
           providerInstanceId: heldRun.providerInstanceId,
           occurredAt: now,
-          payload: withFailureQueueHold(heldRun, owner),
+          payload: withFailureQueueHold(heldRun, takeover.owner),
         });
       }
       return "skip";
