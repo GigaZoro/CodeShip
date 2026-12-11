@@ -1,7 +1,6 @@
 // Agent steps in a linked environment: the same three operations, as that environment's T3 tools.
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
-  OrchestratorMcpFailure,
   OrchestratorMcpThreadInterruptResult,
   OrchestratorMcpThreadReadResult,
   OrchestratorMcpThreadSendResult,
@@ -22,6 +21,7 @@ import type * as Schema from "effect/Schema";
 
 import { ProjectToolkit } from "../mcp/toolkits/project/tools.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
+import { classifyPeerFailure } from "../peer/PeerFailure.ts";
 import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
 import {
   type AgentResult,
@@ -38,13 +38,6 @@ const LIMITS = { runtimeMode: "full-access", interactionMode: "default" } as con
 
 // T3 Connect's edge drops a request that is idle for about 100 s, so a wait goes out in pieces.
 const WAIT_PIECE = Duration.seconds(50);
-
-/** The link is gone or the thread is: asking again cannot help. */
-const isFinal = (error: OrchestratorMcpFailure) =>
-  error.code === "capability_denied" ||
-  error.code === "thread_not_found" ||
-  error.code === "run_not_found" ||
-  error.code === "invalid_request";
 
 // The other machine asleep or a dropped route is worth a few more tries before the run pauses.
 const retried = { schedule: Schedule.exponential("2 seconds"), times: 5 };
@@ -70,7 +63,10 @@ export const make = Effect.gen(function* () {
         success,
       })
       .pipe(
-        Effect.retry({ ...retried, while: (error) => !isFinal(error) }),
+        Effect.retry({
+          ...retried,
+          while: (error) => classifyPeerFailure(error).retryableInWorkflow,
+        }),
         Effect.mapError(
           (error) =>
             new WorkflowAgentError({

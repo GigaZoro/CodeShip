@@ -9,6 +9,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import type * as Scope from "effect/Scope";
 
+import { peerFailureLogContext } from "../peer/PeerFailure.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
 import { forkParked } from "../serverActivation.ts";
@@ -72,6 +73,12 @@ const make = Effect.gen(function* () {
       stored.filter((link) => DateTime.isGreaterThan(link.expiresAt, now)),
       (link) =>
         pullFrom(link).pipe(
+          Effect.catch((error) =>
+            Effect.logWarning("Could not pull shared settings from a linked machine", {
+              peer: link.environmentId,
+              ...peerFailureLogContext(error),
+            }),
+          ),
           Effect.catchCause((cause) =>
             Effect.logWarning("Could not pull shared settings from a linked machine", {
               peer: link.environmentId,

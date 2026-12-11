@@ -42,6 +42,7 @@ import * as ProjectionStore from "../../../orchestration-v2/ProjectionStore.ts";
 import * as MachinePlacement from "../../../peer/MachinePlacement.ts";
 import * as RepoCapTuner from "../../../peer/RepoCapTuner.ts";
 import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
+import { mayHaveStartedPeerLaunch } from "../../../peer/PeerFailure.ts";
 import * as PeerLinks from "../../../peer/PeerLinks.ts";
 import * as RepoConcurrencyAdmission from "../../../peer/RepoConcurrencyAdmission.ts";
 import * as RepoWorktreeCapacity from "../../../peer/RepoWorktreeCapacity.ts";
@@ -339,17 +340,6 @@ const forgetPlacement = (commandId: CommandId, entry: RememberedPlacement) => {
 };
 
 /**
- * Failures after which the other machine may have made the thread, so a retry goes back: an
- * answer lost or unreadable, or the machine unreachable this time.
- */
-const OUTCOME_UNKNOWN_CODES: ReadonlySet<OrchestratorMcpFailure["code"]> = new Set([
-  "no_answer",
-  "unreachable",
-  "orchestration_error",
-  "version_mismatch",
-]);
-
-/**
  * The linked machine a new worktree thread naming no environment goes to, as `delegate_task`
  * places one: the least-loaded one holding the project, or none to launch here.
  */
@@ -458,7 +448,7 @@ const placeLaunch = Effect.fn("mcp.placeLaunch")(function* (input: {
     /** Lets a retry place the launch again after the other machine refused it outright. */
     forget: (failure: OrchestratorMcpFailure) =>
       Effect.sync(() => {
-        if (entry !== undefined && !OUTCOME_UNKNOWN_CODES.has(failure.code))
+        if (entry !== undefined && !mayHaveStartedPeerLaunch(failure))
           forgetPlacement(input.commandId, entry);
       }),
     /**
@@ -472,7 +462,7 @@ const placeLaunch = Effect.fn("mcp.placeLaunch")(function* (input: {
       rememberPlacement(input.commandId, here);
       return (failure: OrchestratorMcpFailure) =>
         Effect.sync(() => {
-          if (!OUTCOME_UNKNOWN_CODES.has(failure.code)) forgetPlacement(input.commandId, here);
+          if (!mayHaveStartedPeerLaunch(failure)) forgetPlacement(input.commandId, here);
         });
     }),
   };

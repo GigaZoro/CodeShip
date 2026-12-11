@@ -268,13 +268,23 @@ memory_short
 auto_mode_unavailable
 no_answer
 unreachable
+peer_offline
+peer_framing_error
+peer_envelope_error
+peer_schema_error
 version_mismatch
 ```
 
-`no_answer` means a linked environment's answer did not arrive, so whether it
-acted is unknown; the same call sent again with its `clientRequestId` is
-recorded there once. An address that answers with a server error (HTTP 5xx)
-gives `no_answer` too, since a gateway can answer that after the call ran.
-`unreachable` means no address of the linked environment answered as it, so
-this call was not sent there; a call sent earlier with the same
-`clientRequestId` may still have arrived.
+`no_answer` means the linked environment did not complete its handshake or
+return the tool reply. `executed: "no"` means the tool was never sent.
+`executed: "unknown"` means it may have run. When supported, reuse the same
+`clientRequestId` to retry an ambiguous call. An earlier attempt with that
+ID can have succeeded even when the current attempt reports `unreachable`
+or `peer_offline`.
+
+`peer_offline` identifies a relay with no connected origin. A malformed reply
+uses `peer_framing_error`, and an invalid or missing JSON-RPC response uses
+`peer_envelope_error`. An invalid tool result uses `peer_schema_error` and
+includes the tool and schema path. When both application versions are known
+and differ, a tool-result schema mismatch uses `version_mismatch` and names
+the older side.

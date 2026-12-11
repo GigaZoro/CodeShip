@@ -2154,8 +2154,8 @@ export class OrchestratorMcpFailure extends Schema.TaggedError<OrchestratorMcpFa
       /** Auto has no account with room where the thread would start, or that T3.CodeShip has no Auto. */
       "auto_mode_unavailable",
       /**
-       * A linked environment's answer did not arrive, so whether it acted is unknown. The same
-       * call sent again with its clientRequestId is recorded there once.
+       * A linked environment's answer did not arrive. Check executed to tell a failed handshake
+       * from a lost tool reply.
        */
       "no_answer",
       /**
@@ -2163,12 +2163,21 @@ export class OrchestratorMcpFailure extends Schema.TaggedError<OrchestratorMcpFa
        * sent earlier with the same clientRequestId may still have arrived.
        */
       "unreachable",
-      /** A linked environment answered, but its version answers in a way this one cannot read. */
+      "peer_offline",
+      "peer_framing_error",
+      "peer_envelope_error",
+      "peer_schema_error",
+      /** A known different peer version returned a tool result this version cannot read. */
       "version_mismatch",
       /** The provider refused a requested option value as the child's session opened. */
       "option_unsupported",
     ]),
     message: Schema.String,
+    /** Whether the requested tool could have executed on the linked environment. */
+    executed: Schema.optional(Schema.Literals(["no", "unknown"])),
+    tool: Schema.optional(Schema.String),
+    /** A result-schema path with dynamic keys removed. */
+    schemaPath: Schema.optional(Schema.String),
     /** The refused option id, with `value`, for `option_unsupported`. */
     option: Schema.optional(Schema.String),
     value: Schema.optional(Schema.String),

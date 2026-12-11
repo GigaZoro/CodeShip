@@ -18,6 +18,7 @@ import type * as Scope from "effect/Scope";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import { peerFailureLogContext } from "../peer/PeerFailure.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
 import { forkParked } from "../serverActivation.ts";
@@ -264,6 +265,12 @@ const make = Effect.gen(function* () {
           })
           .pipe(
             Effect.timeoutOption(PeerMcpClient.PEER_READ_TIMEOUT),
+            Effect.catch((error) =>
+              Effect.logWarning("Could not pull fleet pauses from a linked machine", {
+                peer: link.environmentId,
+                ...peerFailureLogContext(error),
+              }).pipe(Effect.as(Option.none())),
+            ),
             Effect.flatMap((answer) =>
               Option.isSome(answer) && Option.isSome(answer.value)
                 ? Effect.forEach(

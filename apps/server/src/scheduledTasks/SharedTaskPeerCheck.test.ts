@@ -59,6 +59,8 @@ const peerCheckLayer = (
 
 const MISMATCH = "Peer runs T3.CodeShip 9.0.0, newer than 1.0.0 here. Update T3.CodeShip here.";
 
+const SCHEMA_DEFECT = "The peer returned an invalid list_scheduled_tasks result.";
+
 /** As the real client answers: decoded with the schema the call asks for. */
 const decodedAs =
   (answer: PeerAnswer) =>
@@ -88,7 +90,16 @@ const check = (input: PeerSetup & { readonly answer: PeerAnswer; readonly occurr
     Effect.provide(
       peerCheckLayer(input, {
         call: decodedAs(input.answer) as never,
-        recordUnreadable: () => Effect.succeed(MISMATCH),
+        recordResultSchemaFailure: (_environmentId, tool, schemaPath) =>
+          Effect.succeed(
+            new OrchestratorMcpFailure({
+              code: "peer_schema_error",
+              message: SCHEMA_DEFECT,
+              tool,
+              schemaPath,
+              executed: "unknown",
+            }),
+          ),
       }),
     ),
   );
@@ -434,8 +445,8 @@ it.effect.each([
   {
     name: "it lists a task this version cannot tell the id of",
     input: { answer: () => Effect.succeed({ tasks: [{ id: TASK }] }) },
-    reason: MISMATCH,
-    otherVersion: true,
+    reason: SCHEMA_DEFECT,
+    otherVersion: false,
   },
   {
     name: "the client cannot read its answer",
@@ -449,20 +460,20 @@ it.effect.each([
   {
     name: "it predates lastRun",
     input: { answer: () => Effect.succeed({ tasks: [{ scheduledTaskId: TASK }] }) },
-    reason: MISMATCH,
+    reason: SCHEMA_DEFECT,
     otherVersion: true,
   },
   {
     name: "its answer is not a list of tasks",
     input: { answer: () => Effect.succeed({ tasks: null }) },
-    reason: MISMATCH,
-    otherVersion: true,
+    reason: SCHEMA_DEFECT,
+    otherVersion: false,
   },
   {
     name: "its answer about the task does not decode",
     input: { answer: peerTask({ at: OCCURRENCE, outcome: "paused" }) },
-    reason: MISMATCH,
-    otherVersion: true,
+    reason: SCHEMA_DEFECT,
+    otherVersion: false,
   },
 ])("a peer is unchecked when $name", ({ input, reason, otherVersion }) =>
   check(input).pipe(
@@ -536,7 +547,7 @@ it.effect.each([
   {
     name: "it predates claims",
     input: { answer: () => Effect.succeedNone },
-    reason: "It runs an older version of T3.CodeShip.",
+    reason: "It does not offer the scheduled-task claim tool.",
   },
   {
     name: "the call fails",

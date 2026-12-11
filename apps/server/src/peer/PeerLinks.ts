@@ -16,7 +16,6 @@ import {
   type PeerLinkSummary,
 } from "@t3tools/contracts/peerLink";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
-import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -43,13 +42,12 @@ import * as HttpClientError from "effect/http/HttpClientError";
 import * as HttpApi from "effect/http-api/HttpApi";
 import * as HttpApiClient from "effect/http-api/HttpApiClient";
 import { isLocalLoopbackHost, isTailnetHost } from "@t3tools/shared/hostClassification";
-import { compareSemverVersions, parseSemver } from "@t3tools/shared/semver";
 
-import packageJson from "../../package.json" with { type: "json" };
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { forkParked } from "../serverActivation.ts";
+import { isPeerRelayFailure, PEER_OFFLINE_MESSAGE, peerVersionSkewMessage } from "./PeerFailure.ts";
 
 const PeerHttpApi = HttpApi.make(EnvironmentHttpApi.identifier)
   .add(EnvironmentHttpApi.groups.metadata)
@@ -106,23 +104,6 @@ export interface ResolvedPeerLink {
   /** What the peer said it can do when it answered. */
   readonly capabilities: ExecutionEnvironmentCapabilities;
 }
-
-/** Why this version cannot read an answer from `peer`, naming the side to update when the versions tell. */
-export const unreadableAnswerMessage = (peer: {
-  readonly label: string;
-  readonly serverVersion: string;
-}) => {
-  const here = packageJson.version;
-  const order =
-    parseSemver(peer.serverVersion) === null || parseSemver(here) === null
-      ? 0
-      : compareSemverVersions(peer.serverVersion, here);
-  return order < 0
-    ? `${peer.label} runs T3.CodeShip ${peer.serverVersion}, older than ${here} here, so this version cannot read its answer. Update T3.CodeShip on ${peer.label}.`
-    : order > 0
-      ? `${peer.label} runs T3.CodeShip ${peer.serverVersion}, newer than ${here} here, so this version cannot read its answer. Update T3.CodeShip here.`
-      : "The linked environment's answer did not match this version. Update both environments.";
-};
 
 /** What a link's session is called in the peer's Connections, before this environment's label. */
 export const LINK_CLIENT_NAME_PREFIX = "T3.CodeShip · ";
@@ -282,16 +263,12 @@ const connectionCode = (cause: unknown) =>
 /** Why `origin` did not answer as T3.CodeShip, short enough for a toast. Never echoes a body. */
 const probeFailure = (
   origin: string,
-  error: HttpClientError.HttpClientError | Schema.SchemaError | Cause.TimeoutError,
-  timeout: Duration.Duration,
+  error: HttpClientError.HttpClientError | Schema.SchemaError,
 ) => {
   const unreachable = (message: string) => new PeerLinkError({ reason: "unreachable", message });
   const certificate = certificateErrorCode(error);
   if (certificate !== undefined) {
     return unreachable(`${origin} presented a certificate this machine rejected (${certificate}).`);
-  }
-  if (Cause.isTimeoutError(error)) {
-    return unreachable(`${origin} did not answer within ${Duration.toSeconds(timeout)} seconds.`);
   }
   if (HttpClientError.isHttpClientError(error) && error.reason._tag === "TransportError") {
     const code = connectionCode(error.reason.cause);
@@ -301,7 +278,7 @@ const probeFailure = (
   }
   return new PeerLinkError({
     reason: "not_a_t3_environment",
-    message: `${origin} answered, but not as a T3.CodeShip environment this version understands.`,
+    message: `${origin} answered, but did not return a valid T3.CodeShip environment descriptor.`,
   });
 };
 
@@ -357,9 +334,31 @@ const make = Effect.gen(function* () {
         schedule: Schedule.spaced(PROBE_RETRY_DELAY),
         while: (error) => certificateErrorCode(error) === undefined,
       }),
-      Effect.timeout(timeout),
       // No cause: a decode error can carry the response body to the client.
-      Effect.mapError((error) => probeFailure(origin, error, timeout)),
+      Effect.catch((error) => {
+        const response = HttpClientError.isHttpClientError(error) ? error.response : undefined;
+        return response === undefined
+          ? Effect.fail(probeFailure(origin, error))
+          : isPeerRelayFailure(response).pipe(
+              Effect.flatMap((offline) =>
+                Effect.fail(
+                  offline
+                    ? new PeerLinkError({ reason: "peer_offline", message: PEER_OFFLINE_MESSAGE })
+                    : probeFailure(origin, error),
+                ),
+              ),
+            );
+      }),
+      Effect.timeoutOrElse({
+        duration: timeout,
+        orElse: () =>
+          Effect.fail(
+            new PeerLinkError({
+              reason: "unreachable",
+              message: `${origin} did not answer within ${Duration.toSeconds(timeout)} seconds.`,
+            }),
+          ),
+      }),
     );
   };
 
@@ -472,7 +471,7 @@ const make = Effect.gen(function* () {
       if (redirect === null) {
         return yield* new PeerLinkError({
           reason: "incompatible",
-          message: `${origin} answered the sign-in with an address this version cannot read. Update both environments.`,
+          message: `${origin} returned an invalid sign-in address. Try linking again.`,
         });
       }
       const code = redirect.searchParams.get("code");
@@ -511,12 +510,11 @@ const make = Effect.gen(function* () {
         // Endpoint errors are mapped above; what is left is the transport or an
         // answer this version cannot decode.
         Effect.catchTags({
-          SchemaError: (cause) =>
+          SchemaError: () =>
             Effect.fail(
               new PeerLinkError({
                 reason: "incompatible",
-                message: `${origin} answered in a shape this version does not understand. Update both environments.`,
-                cause,
+                message: `${origin} returned an invalid sign-in response. Try linking again.`,
               }),
             ),
           HttpClientError: (cause) =>
@@ -738,6 +736,20 @@ const make = Effect.gen(function* () {
           WHERE environment_id = ${link.environmentId}
         `.pipe(Effect.ignoreCause({ log: true }), Effect.as({ ...link, label }));
 
+  const firstAnswer = (link: PeerLink, misses: Array<PeerLinkError>) =>
+    Effect.raceAll(
+      link.urls.map((url, index) =>
+        answersAs(url, link.environmentId).pipe(
+          Effect.tapError((miss) =>
+            Effect.sync(() => {
+              misses[index] = miss;
+            }),
+          ),
+          Effect.map((peer) => ({ url, peer })),
+        ),
+      ),
+    );
+
   const statusOf = Effect.fn("PeerLinks.statusOf")(function* (
     link: PeerLink,
     now: DateTime.Utc,
@@ -747,13 +759,24 @@ const make = Effect.gen(function* () {
     if (link.rejectedAt !== undefined) return { ...link, status: "rejected" };
     // A race over no addresses never settles.
     if (link.urls.length === 0) return { ...link, status: "unreachable" };
-    const answered = yield* Effect.raceAll(
-      link.urls.map((url) => answersAs(url, link.environmentId)),
-    ).pipe(Effect.timeoutOption(LIST_PROBE_TIMEOUT), Effect.orElseSucceed(Option.none));
-    if (Option.isNone(answered)) return { ...link, status: "unreachable" };
-    yield* sawVersion(link.environmentId, answered.value.serverVersion);
+    const misses: Array<PeerLinkError> = [];
+    const answered = yield* firstAnswer(link, misses).pipe(
+      Effect.timeoutOption(LIST_PROBE_TIMEOUT),
+      Effect.orElseSucceed(Option.none),
+    );
+    if (Option.isNone(answered)) {
+      return {
+        ...link,
+        status: "unreachable",
+        lastError: misses.some((miss) => miss.reason === "peer_offline")
+          ? PEER_OFFLINE_MESSAGE
+          : link.lastError,
+      };
+    }
+    const { peer } = answered.value;
+    yield* sawVersion(link.environmentId, peer.serverVersion);
     yield* renewOnContact(link.environmentId);
-    return { ...(yield* withLabel(link, answered.value.label)), status: "reachable" };
+    return { ...(yield* withLabel(link, peer.label)), status: "reachable" };
   });
   // In memory: what this version could not read, so a restart, usually onto another version,
   // forgets it, and the next unreadable answer records it again.
@@ -778,13 +801,13 @@ const make = Effect.gen(function* () {
     // One that does not answer now is judged by the version it last ran.
     const unreadable = yield* Ref.get(unreadableVersions);
     return statuses.map((link) => {
-      const version = unreadable.get(link.environmentId);
-      return version === undefined
-        ? link
-        : {
-            ...link,
-            versionWarning: unreadableAnswerMessage({ label: link.label, serverVersion: version }),
-          };
+      const serverVersion = unreadable.get(link.environmentId);
+      const versionWarning =
+        serverVersion === undefined ||
+        (link.status === "unreachable" && link.lastError === PEER_OFFLINE_MESSAGE)
+          ? undefined
+          : peerVersionSkewMessage({ label: link.label, serverVersion });
+      return versionWarning === undefined ? link : { ...link, versionWarning };
     });
   });
 
@@ -914,19 +937,10 @@ const make = Effect.gen(function* () {
       const answered =
         link.urls.length === 0
           ? Option.none()
-          : yield* Effect.raceAll(
-              link.urls.map((url, index) =>
-                answersAs(url, environmentId).pipe(
-                  Effect.tapError((miss) =>
-                    Effect.sync(() => {
-                      misses[index] = miss;
-                    }),
-                  ),
-                  Effect.map((peer) => ({ url, peer })),
-                ),
-              ),
-            ).pipe(Effect.option);
+          : yield* firstAnswer(link, misses).pipe(Effect.option);
       if (Option.isNone(answered)) {
+        const offline = misses.find((miss) => miss.reason === "peer_offline");
+        if (offline !== undefined) return yield* offline;
         return yield* new PeerLinkError({
           reason: "unreachable",
           message: `${link.label} did not answer: ${misses.map((miss) => miss.message).join(" ")}`,

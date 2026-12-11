@@ -292,13 +292,11 @@ other field never hides its run. The answer also names the machine's
 `SCHEDULED_TASK_CLAIM_PROTOCOL`, raised with every change to how occurrences are
 checked, claimed or settled: machines on different protocols can each decide an
 occurrence is theirs, and one from before the number runs it outside the claims.
-So a machine that sees any member holding the task on another protocol, or answering in a way
-it cannot read (too old to report runs, an entry that does not decode, an entry
-without an id it reads when none matches, or an answer the client fails as
-`version_mismatch`; a JSON-RPC error is not one), runs none of its occurrences:
-it records each skipped, `other_version`, naming that machine, and the task list
-asks to update both. The older machine then runs it alone; two machines on
-different newer protocols both skip until one is updated. A machine that cannot
+A peer on a different claim protocol can hold the task outside the local
+claims. A machine that sees that protocol difference, or a tool-result
+failure with verified application version skew, records `other_version`
+and names the peer. An unreadable reply without a version comparison leaves
+the peer unchecked. A machine that cannot
 be reached is left to the claims, which is what lets a later machine take over
 from one that is off. Every recheck
 while watching asks all the machines again, not only the one watched, since

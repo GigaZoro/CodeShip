@@ -18,6 +18,7 @@ import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import * as Struct from "effect/Struct";
 
+import { classifyPeerFailure } from "../peer/PeerFailure.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
 
@@ -75,8 +76,8 @@ export interface PeerCheckResult {
     readonly reason: string;
   }>;
   /**
-   * Machines that answered, so they are up, on another claim protocol than this one's or in a way
-   * this one cannot read. Each may decide the occurrence is its own whatever this one does.
+   * Machines that answered on another claim protocol or with a verified application version
+   * mismatch. Each may claim the occurrence independently.
    */
   readonly otherVersion: ReadonlyArray<EnvironmentId>;
 }
@@ -98,7 +99,7 @@ interface PeerAnswer {
   readonly environmentId: EnvironmentId;
   /** Why it could not be asked; null when it answered. */
   readonly reason: string | null;
-  /** It answered, on another claim protocol or in a way this one cannot read. */
+  /** It answered on another claim protocol or with a verified application version mismatch. */
   readonly otherVersion: boolean;
   readonly has: "working" | "completed" | null;
   readonly noWork: PeerCheckResult["noWork"];
@@ -235,15 +236,22 @@ const make = Effect.gen(function* () {
             ),
             // The client recorded an answer it could not read already.
             Effect.catch((error) =>
-              Effect.succeed(unchecked(error.message, error.code === "version_mismatch")),
+              Effect.succeed(
+                unchecked(error.message, classifyPeerFailure(error).impliesProtocolSkew),
+              ),
             ),
           );
         if (!Option.isOption(listed)) return listed;
-        // It answered, so it is up, but not in a way that says whether it has the occurrence.
-        const unreadable = Effect.map(client.recordUnreadable(environmentId), (reason) =>
-          unchecked(reason, true),
-        );
-        if (Option.isNone(listed)) return yield* unreadable;
+        const unreadable = (schemaPath: string, protocolSkew = false) =>
+          Effect.map(
+            client.recordResultSchemaFailure(environmentId, "list_scheduled_tasks", schemaPath),
+            (failure) =>
+              unchecked(
+                failure.message,
+                protocolSkew || classifyPeerFailure(failure).impliesProtocolSkew,
+              ),
+          );
+        if (Option.isNone(listed)) return yield* unreadable("$.tasks");
         const entry = listed.value.tasks.find(
           (candidate) =>
             Predicate.hasProperty(candidate, "scheduledTaskId") &&
@@ -257,14 +265,21 @@ const make = Effect.gen(function* () {
               typeof candidate.scheduledTaskId !== "string",
           );
           // Without the task it cannot run it, whichever protocol it follows.
-          return unidentified ? yield* unreadable : unchecked("It does not have this task yet.");
+          return unidentified
+            ? yield* unreadable("$.tasks[*].scheduledTaskId")
+            : unchecked("It does not have this task yet.");
         }
-        const decoded = decodePeerTask(entry);
-        if (Option.isNone(decoded)) return yield* unreadable;
         const otherVersion = listed.value.claimProtocol !== SCHEDULED_TASK_CLAIM_PROTOCOL;
+        const decoded = decodePeerTask(entry);
+        if (Option.isNone(decoded))
+          return yield* unreadable(
+            "$.tasks[*]",
+            typeof listed.value.claimProtocol === "number" && otherVersion,
+          );
         const task = decoded.value;
         // A version before `lastRun` reports no run it started outside the claims.
-        if (task.lastRun === undefined) return yield* unreadable;
+        if (task.lastRun === undefined)
+          return yield* unreadable("$.tasks[*].lastRun", otherVersion);
         // A peer without live-run counts reports only whether its last run's chat works.
         const liveRuns =
           task.liveRuns ??
@@ -355,7 +370,7 @@ const make = Effect.gen(function* () {
               Option.isNone(answer)
                 ? { environmentId, reason: "It did not answer in time." }
                 : Option.isNone(answer.value)
-                  ? { environmentId, reason: "It runs an older version of T3.CodeShip." }
+                  ? { environmentId, reason: "It does not offer the scheduled-task claim tool." }
                   : { environmentId, holder: answer.value.value.holder },
             ),
             Effect.catch((error) => Effect.succeed({ environmentId, reason: error.message })),

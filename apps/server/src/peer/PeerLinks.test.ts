@@ -710,7 +710,7 @@ it.effect("never sends a link's token to an address that stops answering as that
       const refused = yield* a.links
         .resolve(box.environmentId)
         .pipe(Effect.flip, retryProbesAtOnce);
-      const notT3 = `${b.url} answered, but not as a T3.CodeShip environment this version understands.`;
+      const notT3 = `${b.url} answered, but did not return a valid T3.CodeShip environment descriptor.`;
       expect(refused.message).toBe(`Box did not answer: ${notT3}`);
       expect(refused.cause).toMatchObject([{ reason: "not_a_t3_environment", message: notT3 }]);
       expect(yield* Ref.get(b.bearers)).toEqual([]);
@@ -1222,7 +1222,7 @@ it.live(
           a.links.link({ url, pairingCode: "unused", access: "auto" }).pipe(Effect.flip);
         expect((yield* linking(closed)).message).toBe(`${closed} did not answer (ECONNREFUSED).`);
         expect((yield* linking(notT3)).message).toBe(
-          `${notT3} answered, but not as a T3.CodeShip environment this version understands.`,
+          `${notT3} answered, but did not return a valid T3.CodeShip environment descriptor.`,
         );
         expect(yield* a.links.list).toEqual([]);
       }),
@@ -1317,7 +1317,7 @@ it.effect("linking a picked machine that answers nowhere names it and links noth
       expect(failed.reason).toBe("unreachable");
       expect(failed.answeredAs).toBe("Impostor");
       expect(failed.message).toBe(
-        `This environment could not reach Box: ${new URL(impostor.url).origin} answered as another environment, Impostor. ${missing} answered, but not as a T3.CodeShip environment this version understands. http://192.168.1.20:3773 is plain http, which would send the link's credentials unencrypted. Use its https address, or its Tailscale address.`,
+        `This environment could not reach Box: ${new URL(impostor.url).origin} answered as another environment, Impostor. ${missing} answered, but did not return a valid T3.CodeShip environment descriptor. http://192.168.1.20:3773 is plain http, which would send the link's credentials unencrypted. Use its https address, or its Tailscale address.`,
       );
       expect(failed.cause).toMatchObject([
         { reason: "unreachable", message: expect.stringContaining("Impostor") },

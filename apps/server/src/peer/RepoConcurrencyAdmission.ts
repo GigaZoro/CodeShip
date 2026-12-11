@@ -37,6 +37,7 @@ import * as RepoCapTuning from "./RepoCapTuning.ts";
 import * as RepoWorktreeCapacity from "./RepoWorktreeCapacity.ts";
 import * as AdmissionJournal from "./AdmissionJournal.ts";
 import { isNonImplementationThread } from "./ThreadIntent.ts";
+import { classifyPeerFailure } from "./PeerFailure.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 import * as PeerMcpClient from "./PeerMcpClient.ts";
 
@@ -44,11 +45,6 @@ const DEFAULT_REPO_CONCURRENCY_PEER_PROBE_TIMEOUT = Duration.millis(1500);
 // A reachable peer whose probe times out keeps its last answer this long, so one slow answer
 // cannot admit launches past the cap; a peer that never answered or refused counts as 0.
 const PEER_COUNT_REUSE_WINDOW = Duration.minutes(10);
-const TRANSIENT_PEER_FAILURE_CODES: ReadonlySet<OrchestratorMcpFailure["code"]> = new Set([
-  "no_answer",
-  "unreachable",
-]);
-
 type HoldersByRepo = Readonly<
   Record<string, ReadonlyArray<OrchestratorMcpImplementationSlotHolder>>
 >;
@@ -887,7 +883,9 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
         Effect.map(Option.getOrElse(() => TRANSIENT_MISS)),
         Effect.catch((failure) =>
           Effect.succeed(
-            TRANSIENT_PEER_FAILURE_CODES.has(failure.code) ? TRANSIENT_MISS : DEFINITE_MISS,
+            classifyPeerFailure(failure).preserveLastCapacityObservation
+              ? TRANSIENT_MISS
+              : DEFINITE_MISS,
           ),
         ),
         Effect.catchDefect(() => Effect.succeed(DEFINITE_MISS)),

@@ -102,6 +102,7 @@ export const servePeer = <E, R, E2 = never, R2 = never>(
     const probes = yield* Ref.make(0);
     const renewalError = yield* Ref.make<AuthMcpTokenError["error"] | undefined>(undefined);
     const asleep = yield* Ref.make(false);
+    const relayError = yield* Ref.make<{ status: number; body: string } | undefined>(undefined);
     const unanswered = yield* Queue.unbounded<void>();
     const wake = yield* Deferred.make<void>();
     const contacts = yield* Ref.make<ReadonlyArray<EnvironmentId>>([]);
@@ -119,6 +120,9 @@ export const servePeer = <E, R, E2 = never, R2 = never>(
       (httpEffect) =>
         Effect.gen(function* () {
           const request = yield* HttpServerRequest.HttpServerRequest;
+          const edge = yield* Ref.get(relayError);
+          if (edge !== undefined)
+            return HttpServerResponse.text(edge.body, { status: edge.status });
           if (request.url === "/oauth/mcp/token") {
             const error = yield* Ref.get(renewalError);
             if (
@@ -218,6 +222,7 @@ export const servePeer = <E, R, E2 = never, R2 = never>(
       probes,
       /** While set, its descriptor never answers, as a machine that is asleep. */
       asleep,
+      relayError,
       /** One entry per descriptor request it left unanswered while asleep. */
       unanswered,
       /** The sessions linking created there, which its Connections lists. */

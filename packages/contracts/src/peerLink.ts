@@ -162,6 +162,7 @@ export class PeerLinkError extends Schema.TaggedError<PeerLinkError>()("PeerLink
   reason: Schema.Literals([
     "unreachable",
     "not_a_t3_environment",
+    "peer_offline",
     "incompatible",
     "self",
     "pairing_rejected",
@@ -186,7 +187,9 @@ export const peerLinkFailureKind = (
 ): PeerLinkFailureKind =>
   error.answeredAs !== undefined
     ? "wrong_environment"
-    : error.reason === "unreachable" || error.reason === "not_a_t3_environment"
+    : error.reason === "unreachable" ||
+        error.reason === "not_a_t3_environment" ||
+        error.reason === "peer_offline"
       ? "unreachable"
       : error.reason === "pairing_rejected"
         ? "code_refused"

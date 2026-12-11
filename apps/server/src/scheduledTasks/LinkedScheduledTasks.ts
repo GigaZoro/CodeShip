@@ -24,6 +24,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 
+import { peerFailureLogContext } from "../peer/PeerFailure.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
 import { forkParked } from "../serverActivation.ts";
@@ -87,6 +88,12 @@ const make = Effect.gen(function* () {
         success: OrchestratorMcpListScheduledTasksResult,
       })
       .pipe(
+        Effect.tapError((failure) =>
+          Effect.logDebug("Could not read a linked machine's scheduled tasks", {
+            peer: environmentId,
+            ...peerFailureLogContext(failure),
+          }),
+        ),
         Effect.timeoutOption(PeerMcpClient.PEER_READ_TIMEOUT),
         Effect.flatMap((answer) =>
           Option.isSome(answer)

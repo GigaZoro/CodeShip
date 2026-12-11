@@ -488,6 +488,50 @@ const failureOf = (result: McpSchema.CallToolResult) => {
   return result.isError === true && text?.type === "text" ? JSON.parse(text.text) : undefined;
 };
 
+it.live("reports the offline relay through the link list and forwarded tools", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const b = yield* serveBox(yield* Ref.make<Seen>(nothingSeen), yield* Ref.make(""));
+      const a = yield* makeLaptop;
+      yield* linkTo(a.links, b, "auto");
+      const list = a.call("thread:laptop-full", "t3_environment_links", {});
+      const read = a.call("thread:laptop-full", "t3_thread_list", {
+        environmentId: box.environmentId,
+        projectId: boxProject,
+      });
+      expect((yield* read).isError).toBe(false);
+
+      const advice =
+        "The peer is offline: the relay has no connected origin. Bring the machine or its T3.CodeShip app back online.";
+      for (const edge of [
+        { status: 530, body: "error code: 1033" },
+        { status: 502, body: "<html>Bad gateway: canary-secret</html>" },
+      ]) {
+        yield* Ref.set(b.relayError, edge);
+        const [failed, listed] = yield* Effect.all([read, list], { concurrency: "unbounded" });
+        expect(failed.isError).toBe(true);
+        const content = failed.content[0];
+        expect(content?.type === "text" ? JSON.parse(content.text) : content).toMatchObject({
+          code: "peer_offline",
+          executed: "no",
+          message: advice,
+        });
+        expect(listed.structuredContent).toMatchObject({
+          links: [{ status: "unreachable", lastError: advice }],
+        });
+        expect(JSON.stringify(listed.structuredContent)).not.toContain("versionWarning");
+        expect(JSON.stringify([failed.content, listed.structuredContent])).not.toContain(edge.body);
+      }
+
+      yield* Ref.set(b.relayError, undefined);
+      expect((yield* read).isError).toBe(false);
+      expect((yield* list).structuredContent).toMatchObject({
+        links: [{ status: "reachable", lastError: null }],
+      });
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
 it.effect("an agent here works on a linked environment's threads within its own modes", () =>
   Effect.scoped(
     Effect.gen(function* () {

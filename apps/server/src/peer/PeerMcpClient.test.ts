@@ -59,7 +59,11 @@ const toolkit = Toolkit.make(
 );
 
 /** One `probe` call to a linked peer at a remote address, answered by `http`. */
-const probeThrough = Effect.fn(function* (http: HttpClient.HttpClient) {
+const probeThrough = Effect.fn(function* (
+  http: HttpClient.HttpClient,
+  serverVersion = "0.0.0-test",
+  unreadableVersions: Array<string> = [],
+) {
   const box = descriptorOf("environment-box", "Box");
   const context = yield* Layer.build(
     PeerMcpClient.layer.pipe(
@@ -81,10 +85,14 @@ const probeThrough = Effect.fn(function* (http: HttpClient.HttpClient) {
                 },
                 url: "https://peer.example",
                 token: "fixture",
-                serverVersion: "0.0.0-test",
+                serverVersion,
                 capabilities: box.capabilities,
               }),
             recordOutcome: () => Effect.void,
+            recordUnreadable: (_id, version) =>
+              Effect.sync(() => {
+                unreadableVersions.push(version);
+              }),
           }),
         ),
       ),
@@ -100,8 +108,87 @@ const probeThrough = Effect.fn(function* (http: HttpClient.HttpClient) {
 });
 
 const probeResult = JSON.stringify({
+  jsonrpc: "2.0",
+  id: 1,
   result: { content: [{ type: "text", text: '{"modes":"approval-required/plan"}' }] },
 });
+
+it.effect.each([
+  {
+    name: "initialize 503",
+    status: 503,
+    body: "",
+    code: "no_answer",
+    executed: "no",
+  },
+  {
+    name: "same-version multi-event framing",
+    sse: true,
+    body: 'data: {"jsonrpc":"2.0","method":"notifications/tools/list_changed"}\n\ndata: {truncated\n\n',
+    code: "peer_framing_error",
+    executed: "unknown",
+  },
+  {
+    name: "empty JSON-RPC result",
+    body: '{"jsonrpc":"2.0","id":1}',
+    code: "peer_envelope_error",
+    executed: "unknown",
+  },
+  {
+    name: "same-version result schema",
+    body: '{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{}"}]}}',
+    code: "peer_schema_error",
+    executed: "unknown",
+  },
+  {
+    name: "unknown-version result schema",
+    body: '{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{}"}]}}',
+    version: "dev",
+    code: "peer_schema_error",
+    executed: "unknown",
+  },
+  {
+    name: "cross-version result schema",
+    body: '{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{}"}]}}',
+    version: "0.0.1",
+    code: "version_mismatch",
+    executed: "unknown",
+  },
+])("classifies $name at the peer tool call", ({ status, body, sse, version, code, executed }) =>
+  Effect.gen(function* () {
+    const unreadableVersions: Array<string> = [];
+    const methods: Array<string> = [];
+    const http = HttpClient.make((request) =>
+      Effect.sync(() => {
+        const { method } = JSON.parse(
+          request.body._tag === "Uint8Array" ? new TextDecoder().decode(request.body.body) : "{}",
+        ) as { method: string };
+        methods.push(method);
+        const response =
+          method === "initialize"
+            ? new Response("", { status: status ?? 200, headers: { "mcp-session-id": "s" } })
+            : method === "notifications/initialized"
+              ? new Response("", { status: 202 })
+              : new Response(body, {
+                  headers: { "content-type": sse ? "text/event-stream" : "application/json" },
+                });
+        return HttpClientResponse.fromWeb(request, response);
+      }),
+    );
+    const call = yield* probeThrough(http, version ?? packageJson.version, unreadableVersions);
+    const failure = yield* Effect.flip(call);
+    expect(failure).toMatchObject({ code, executed });
+    expect(failure.message).not.toContain("Update both environments");
+    if (code === "version_mismatch") {
+      expect(failure.message).toContain("Update T3.CodeShip on Box");
+    }
+    if (code === "peer_schema_error") {
+      expect(failure).toMatchObject({ tool: "probe", schemaPath: "$.modes" });
+    }
+    expect(unreadableVersions).toEqual(code === "version_mismatch" ? [version] : []);
+    expect(methods.includes("tools/call")).toBe(executed === "unknown");
+  }).pipe(Effect.scoped),
+);
 
 const refusal = new OrchestratorMcpFailure({
   code: "repo_capacity_full",
@@ -206,8 +293,8 @@ it.effect("times out a peer that accepts a request and records the transport fai
           message: "The linked environment stopped answering.",
         }),
       );
-      expect(Option.getOrThrow(yield* links.get(box.environmentId)).lastError).toContain(
-        "Peer MCP request deadline exceeded",
+      expect(Option.getOrThrow(yield* links.get(box.environmentId)).lastError).toBe(
+        "The linked environment stopped answering.",
       );
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
@@ -324,12 +411,6 @@ it.effect.each([
     serverVersion: "999.0.0",
     message: `Box runs T3.CodeShip 999.0.0, newer than ${packageJson.version} here, so this version cannot read its answer. Update T3.CodeShip here.`,
   },
-  {
-    name: "a peer whose version does not compare",
-    serverVersion: "dev",
-    message:
-      "The linked environment's answer did not match this version. Update both environments.",
-  },
 ])(
   "an answer this version cannot read from $name names the side to update",
   ({ serverVersion, message }) =>
@@ -372,9 +453,6 @@ it.effect.each([
           success: Result,
         });
         expect(yield* listed).toEqual({ lastError: null, versionWarning: message });
-        // A caller that decodes part of an answer itself records the same message.
-        expect(yield* client.recordUnreadable(box.environmentId)).toBe(message);
-        expect(yield* listed).toEqual({ lastError: message, versionWarning: message });
         // Once it is seen on another version, by a call or by the list, an outage does not bring the warning back.
         const goesQuiet = Ref.set(b.descriptor, descriptorOf("environment-elsewhere", "Elsewhere"));
         yield* Ref.set(b.descriptor, { ...box, serverVersion: "0.0.3" });
@@ -388,7 +466,15 @@ it.effect.each([
         yield* goesQuiet;
         expect((yield* listed).versionWarning).toBeUndefined();
         yield* Ref.set(b.descriptor, { ...box, serverVersion: "0.0.3" });
-        yield* client.recordUnreadable(box.environmentId);
+        yield* Effect.flip(
+          client.call({
+            environmentId: box.environmentId,
+            tool: "probe",
+            arguments: {},
+            limits: PeerMcpClient.READ_ONLY_PEER_LIMITS,
+            success: Schema.Struct({ modes: Schema.Number }),
+          }),
+        );
         yield* Ref.set(b.descriptor, { ...box, serverVersion: "0.0.4" });
         expect((yield* listed).versionWarning).toBeUndefined();
         yield* goesQuiet;
@@ -564,7 +650,7 @@ const fakePeerClient = Effect.fn("fakePeerClient")(function* (properties: Record
           yield* Deferred.succeed(held.received, undefined);
           yield* Deferred.await(held.release);
         }
-        return answer(200, { result: { tools } });
+        return answer(200, { jsonrpc: "2.0", id: 1, result: { tools } });
       }
       ran.push(body.params?.arguments);
       if (callStatus !== undefined) {
@@ -598,7 +684,11 @@ const fakePeerClient = Effect.fn("fakePeerClient")(function* (properties: Record
           ),
         );
       }
-      return answer(200, { result: { content: [{ type: "text", text: '{"modes":"ran"}' }] } });
+      return answer(200, {
+        jsonrpc: "2.0",
+        id: 1,
+        result: { content: [{ type: "text", text: '{"modes":"ran"}' }] },
+      });
     }),
   );
   const box = descriptorOf("environment-box", "Box");
@@ -896,6 +986,8 @@ it.effect("renews a missing peer session once and reuses its replacement", () =>
               ? "{}"
               : index >= 5
                 ? JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: 1,
                     result: {
                       content: [{ type: "text", text: '{"modes":"approval-required/plan"}' }],
                     },
@@ -1016,8 +1108,9 @@ it.effect("bounds the session handshake, not a tool call that waits longer", () 
       yield* Queue.takeN(arrived, requestsBeforeStall);
       yield* TestClock.adjust(Duration.seconds(10));
       expect(yield* Fiber.join(stalled)).toMatchObject({
-        code: "orchestration_error",
-        message: "The linked environment stopped answering.",
+        code: "no_answer",
+        executed: "no",
+        message: expect.stringContaining("MCP handshake"),
       });
     }
 
@@ -1194,21 +1287,25 @@ it.effect(
 it.effect.each([
   {
     name: "only notifications without a matching response",
+    code: "peer_envelope_error",
     body: 'event: message\ndata: {"jsonrpc":"2.0","method":"notifications/tools/list_changed"}\n\n',
   },
   {
     name: "a response for another JSON-RPC id",
+    code: "peer_envelope_error",
     body: 'event: message\ndata: {"jsonrpc":"2.0","id":99,"result":{"content":[{"type":"text","text":"{\\"modes\\":\\"wrong\\"}"}]}}\n\n',
   },
   {
     name: "malformed JSON in the SSE payload",
+    code: "peer_framing_error",
     body: "event: message\ndata: {not-json}\n\n",
   },
   {
     name: "a response whose result shape does not match",
+    code: "peer_envelope_error",
     body: 'event: message\ndata: {"jsonrpc":"2.0","id":1,"result":{"unexpected":true}}\n\n',
   },
-])("still reports version_mismatch when an SSE stream carries $name", ({ body }) =>
+])("reports $code when an SSE stream carries $name", ({ body, code }) =>
   Effect.gen(function* () {
     const unreadableVersions: Array<string> = [];
     const http = HttpClient.make((request) =>
@@ -1278,8 +1375,8 @@ it.effect.each([
         success: Result,
       })
       .pipe(Effect.flip);
-    expect(failure.code).toBe("version_mismatch");
-    expect(unreadableVersions).toEqual(["0.0.0-test"]);
+    expect(failure).toMatchObject({ code, executed: "unknown" });
+    expect(unreadableVersions).toEqual([]);
   }).pipe(Effect.scoped),
 );
 

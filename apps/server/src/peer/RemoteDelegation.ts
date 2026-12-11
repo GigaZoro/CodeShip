@@ -87,6 +87,7 @@ import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import { classifyPeerFailure, mayHaveStartedPeerLaunch } from "./PeerFailure.ts";
 import * as PeerForwarding from "./PeerForwarding.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 
@@ -207,13 +208,6 @@ const isFinal = (error: OrchestratorMcpFailure) =>
   error.code === "capability_denied" ||
   error.code === "thread_not_found" ||
   error.code === "run_not_found";
-
-/**
- * A launch that failed without an answer from the other machine: its answer was lost, or the
- * machine could not be reached this time. A launch sent before with the same key may have started.
- */
-const launchOutcomeUnknown = (error: OrchestratorMcpFailure) =>
-  error.code === "no_answer" || error.code === "unreachable";
 
 const make = Effect.gen(function* () {
   const followRetry = yield* FollowRetrySchedule;
@@ -988,11 +982,16 @@ const make = Effect.gen(function* () {
             }
             // This request just recorded the task, so an unreachable link means nothing was sent
             // there, and nothing there needs a stop.
-            if (first.failure.code === "unreachable") {
+            if (
+              first.failure.executed === "no" ||
+              (first.failure.executed === undefined &&
+                classifyPeerFailure(first.failure).linkHealthClass === "unavailable" &&
+                !classifyPeerFailure(first.failure).postDispatchOutcomeUnknown)
+            ) {
               yield* failHere(first.failure);
               return yield* first.failure;
             }
-            if (!launchOutcomeUnknown(first.failure)) {
+            if (!mayHaveStartedPeerLaunch(first.failure)) {
               yield* notStarted(first.failure);
               return yield* first.failure;
             }
@@ -1003,7 +1002,7 @@ const make = Effect.gen(function* () {
             yield* Ref.set(
               relaunch,
               launch.pipe(
-                Effect.retry({ schedule: followRetry, while: launchOutcomeUnknown }),
+                Effect.retry({ schedule: followRetry, while: mayHaveStartedPeerLaunch }),
                 Effect.matchEffect({ onSuccess: started, onFailure: notStarted }),
               ),
             );
