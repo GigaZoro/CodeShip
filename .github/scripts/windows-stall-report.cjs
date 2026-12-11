@@ -1,6 +1,10 @@
 const fs = require("node:fs");
 const path = require("node:path");
-const { FAILED_OUTLIERS_TITLE, jobMinute, selectStallSamples } = require("./windows-check.cjs");
+const {
+  FAILED_OUTLIERS_TITLE,
+  jobMinute,
+  selectStallSamples,
+} = require("../../scripts/lib/windows-stall.ts");
 
 const MAX_NOTICES = 8;
 const MAX_ROWS = 120;

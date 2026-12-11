@@ -4059,6 +4059,7 @@ function cachedGroupFixture() {
     "scripts/lib/windows-landing.ts",
     "scripts/lib/cached-vitest-options.ts",
     "scripts/lib/run-cached-test-group.ts",
+    "scripts/lib/windows-stall.ts",
     ".github/scripts/check-test-failures.cjs",
     ".github/scripts/git-history.cjs",
   ]) {
@@ -4170,6 +4171,7 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
     "scripts/lib/windows-landing.ts",
     "scripts/lib/cached-vitest-options.ts",
     "scripts/lib/run-cached-test-group.ts",
+    "scripts/lib/windows-stall.ts",
     "scripts/lib/staged-test-cache.ts",
     "scripts/lib/erased-type-edit.ts",
     "scripts/lib/import-targets.ts",

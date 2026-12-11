@@ -1116,6 +1116,7 @@ describe("cachedTestTasks", () => {
       await NodeFSP.mkdir(lib, { recursive: true });
       for (const file of [
         "run-cached-test-group.ts",
+        "windows-stall.ts",
         "cached-vitest-options.ts",
         "cached-tests.ts",
         "sharded-tests.ts",
@@ -1383,6 +1384,20 @@ describe("cachedTestTasks", () => {
       }
       const failing = runGroup("pkg", "--allow-excluded", "./Excluded.test.ts", "--");
       expect(failing.status, failing.stdout + failing.stderr).toBe(1);
+    }));
+
+  it("runs a cached group with Windows workflow diagnostics in a minimal checkout", () =>
+    withTestPackage("vp test run", async ({ directory, runtimeEnv, write, runGroup }) => {
+      runtimeEnv.T3_TEST_WINDOWS_JOB_START = String(Date.UTC(2026, 11, 11, 17));
+      runtimeEnv.T3_TEST_WINDOWS_OUTLIERS = NodePath.join(directory, "outliers.jsonl");
+      await write(
+        "pkg/Selected.test.ts",
+        'import { test } from "vite-plus/test"; test("selected", () => {});',
+      );
+
+      const result = runGroup("pkg", "--allow-excluded", "./Selected.test.ts", "--");
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      expect(result.stdout).toContain("Selected.test.ts");
     }));
 
   const withTestPackage = (test: string, body: Parameters<typeof withFixture>[0]) =>

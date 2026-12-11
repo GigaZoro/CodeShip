@@ -1,6 +1,10 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
-const { jobMinute, selectStallSamples, testDurationOutlier } = require("./windows-check.cjs");
+const {
+  jobMinute,
+  selectStallSamples,
+  testDurationOutlier,
+} = require("../../scripts/lib/windows-stall.ts");
 
 const MINUTE = 60_000;
 const started = Date.UTC(2026, 11, 11, 17);

@@ -2,6 +2,7 @@
 // landing-turn.cjs runs this before pushing to main; CLI mode `windows-check.cjs <commit>` waits for a landed run (exit 0 pass/none, 3 otherwise).
 const { spawnSync } = require("node:child_process");
 const os = require("node:os");
+const { FAILED_OUTLIERS_TITLE, MINUTE_MS } = require("../../scripts/lib/windows-stall.ts");
 const { desktopPackagingChange } = require("./desktop-package-changes.cjs");
 const { GIT_CALL_LIMITS, GIT_OUTPUT_MAX_BYTES, REAL_HISTORY_ENV } = require("./git-history.cjs");
 
@@ -22,68 +23,12 @@ const REQUEST_TIMEOUT_MS = 30 * 1000;
 // GitHub asks a client it refuses to wait at least a minute when it names no time, and longer after each refusal.
 const RETRY_MS = 60 * 1000;
 const MAX_FAILURES = 20;
-const MINUTE_MS = 60_000;
-const OUTLIER_EXCESS_MS = 15_000;
-const WINDOW_PADDING_MS = 10_000;
-const FAILED_OUTLIERS_TITLE = "Windows failed test outliers";
 const NOT_PASSED_EXIT = 3;
 // Bounds cancelling a run after the landing stopped waiting, so teardown never waits long on GitHub.
 const CANCEL_LIMIT_MS = 2 * 60 * 1000;
 // GitHub lists a dispatched run within seconds of the dispatch.
 const CANCEL_LOOKUP_MS = 10 * 1000;
 const GH_TOKEN_TIMEOUT_MS = 10 * 1000;
-
-/** @param {number} started @param {number} at */
-function jobMinute(started, at) {
-  return Math.max(0, Math.floor((at - started) / MINUTE_MS));
-}
-
-/**
- * @param {{file: string, name: string, startTime: number | undefined, durationMs: number | undefined, state: string}} test
- * @param {number | undefined} recordedMs
- * @param {number} started
- */
-function testDurationOutlier(test, recordedMs, started) {
-  const { file, name, startTime, durationMs, state } = test;
-  if (
-    (state !== "passed" && state !== "failed") ||
-    recordedMs === undefined ||
-    !Number.isFinite(recordedMs) ||
-    recordedMs <= 0 ||
-    startTime === undefined ||
-    !Number.isFinite(startTime) ||
-    !Number.isFinite(started) ||
-    durationMs === undefined ||
-    !Number.isFinite(durationMs) ||
-    durationMs - recordedMs <= OUTLIER_EXCESS_MS
-  ) {
-    return null;
-  }
-  return {
-    file,
-    name,
-    failed: state === "failed",
-    startTime,
-    durationMs,
-    recordedMs,
-    minute: jobMinute(started, startTime),
-  };
-}
-
-function selectStallSamples(samples, outliers, started) {
-  if (!outliers.length) {
-    return samples.filter(
-      ({ at }) => at >= started + 3 * MINUTE_MS && at < started + 11 * MINUTE_MS,
-    );
-  }
-  return samples.filter(({ at, wallGapMs }) =>
-    outliers.some(
-      ({ startTime, durationMs }) =>
-        at >= startTime - WINDOW_PADDING_MS &&
-        at - wallGapMs <= startTime + durationMs + WINDOW_PADDING_MS,
-    ),
-  );
-}
 
 /** The GitHub owner and repository a remote URL points at, or null for any other host. */
 function githubRepository(url) {
@@ -813,11 +758,7 @@ if (require.main === module) {
 }
 
 module.exports = {
-  FAILED_OUTLIERS_TITLE,
   LocalCheckFailed,
-  jobMinute,
-  selectStallSamples,
-  testDurationOutlier,
   dispatchWindowsCheck,
   githubRepository,
   main,
