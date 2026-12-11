@@ -1,4 +1,5 @@
 import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { GitCommandError } from "@t3tools/contracts/git";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
   DEFAULT_MAX_TERMINAL_BUFFER_BYTES,
@@ -596,98 +597,150 @@ it.layer(
   ),
   { excludeTestServices: true },
 )("TerminalManager", (it) => {
-  it.effect.each([
-    { method: "open", location: "managed" },
-    { method: "attach", location: "managed" },
-    { method: "open", location: "subdirectory" },
-    { method: "open", location: "unmanaged" },
-    { method: "open", location: "no-worktree" },
-  ] as const)(
-    "recovers $method with a $location cwd without a cleanup gap",
-    ({ method, location }) =>
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const { manager, ptyAdapter, baseDir } = yield* createManager();
-        const worktreesDir = path.join(baseDir, "worktrees");
-        const worktreePath =
-          location === "unmanaged"
-            ? path.join(baseDir, "missing")
-            : path.join(worktreesDir, "project", "feature");
-        const cwd = location === "subdirectory" ? path.join(worktreePath, "src") : worktreePath;
-        const cleanupQueued = yield* Deferred.make<Fiber.Fiber<void>>();
-        let creations = 0;
-        const prepareLaunch = yield* makePrepareTerminalLaunch(() =>
-          Effect.succeed({
-            id: ThreadId.make("thread-1"),
-            projectId: ProjectId.make("project-1"),
-            worktreePath: location === "no-worktree" ? null : worktreePath,
-            branch: "feature",
-          }),
-        ).pipe(
-          Effect.provide(
-            Layer.mergeAll(
-              Layer.mock(ServerConfig.ServerConfig)({
-                worktreesDir,
-                stateDir: baseDir,
-                dbPath: path.join(baseDir, "statev2.sqlite"),
-              } as ServerConfig.ServerConfig["Service"]),
-              ServerSettings.layerTest(),
-              GitVcsDriver.layer.pipe(
-                Layer.provide(
-                  ServerConfig.layerTest(process.cwd(), { prefix: "t3-terminal-git-" }),
-                ),
-              ),
-              Layer.mock(ProjectService.ProjectService)({
-                getById: () => Effect.succeedSome({ workspaceRoot: baseDir } as never),
-              }),
-              layerNoTaskFolders,
-              Layer.mock(GitWorkflowService.GitWorkflowService)({
-                pruneWorktrees: () => Effect.void,
-                resolvePrimaryRemoteName: () => Effect.succeed("origin"),
-                listLocalBranchNames: () => Effect.succeed(["feature"]),
-                createWorktree: () =>
-                  Effect.gen(function* () {
-                    creations++;
-                    yield* fs.makeDirectory(cwd, { recursive: true }).pipe(Effect.orDie);
-                    const cleanup = yield* withWorkspaceLease(
-                      worktreePath,
-                      Effect.sync(() => {
-                        assert.equal(ptyAdapter.spawnInputs.length, 1);
-                      }),
-                    ).pipe(Effect.orDie, Effect.forkChild({ startImmediately: true }));
-                    yield* Deferred.succeed(cleanupQueued, cleanup);
-                    return {} as never;
-                  }),
-              }),
-            ),
+  it.effect.each(
+    (
+      [
+        { method: "open", location: "managed" },
+        { method: "attach", location: "managed" },
+        { method: "open", location: "managed", gitFailure: "once" },
+        { method: "open", location: "managed", gitFailure: "persistent" },
+        { method: "attach", location: "managed", gitFailure: "persistent" },
+        { method: "open", location: "subdirectory" },
+        { method: "open", location: "unmanaged" },
+        { method: "open", location: "no-worktree" },
+      ] as const
+    ).map((testCase) => ({
+      ...testCase,
+      title:
+        "gitFailure" in testCase
+          ? `${testCase.method} with a managed cwd and a ${testCase.gitFailure === "once" ? "transient" : "persistent"} Git timeout`
+          : `recovers ${testCase.method} with a ${testCase.location} cwd without a cleanup gap`,
+    })),
+  )("$title", (testCase) =>
+    Effect.gen(function* () {
+      const { method, location } = testCase;
+      const gitFailure = "gitFailure" in testCase ? testCase.gitFailure : undefined;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { manager, ptyAdapter, baseDir } = yield* createManager();
+      const worktreesDir = path.join(baseDir, "worktrees");
+      const worktreePath =
+        location === "unmanaged"
+          ? path.join(baseDir, "missing")
+          : path.join(worktreesDir, "project", "feature");
+      const cwd = location === "subdirectory" ? path.join(worktreePath, "src") : worktreePath;
+      const cleanupQueued = yield* Deferred.make<Fiber.Fiber<void>>();
+      let creations = 0;
+      let worktreeLists = 0;
+      const prepareLaunch = yield* makePrepareTerminalLaunch(() =>
+        Effect.succeed({
+          id: ThreadId.make("thread-1"),
+          projectId: ProjectId.make("project-1"),
+          worktreePath: location === "no-worktree" ? null : worktreePath,
+          branch: "feature",
+        }),
+      ).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            Layer.mock(ServerConfig.ServerConfig)({
+              worktreesDir,
+              stateDir: baseDir,
+              dbPath: path.join(baseDir, "statev2.sqlite"),
+            } as ServerConfig.ServerConfig["Service"]),
+            ServerSettings.layerTest(),
+            Layer.mock(GitVcsDriver.GitVcsDriver)({
+              execute: ({ operation, cwd, args }) =>
+                Effect.suspend(() => {
+                  if (args[0] === "worktree") {
+                    assert.deepEqual(args, ["worktree", "list", "--porcelain"]);
+                    worktreeLists++;
+                    if (
+                      gitFailure === "persistent" ||
+                      (gitFailure === "once" && worktreeLists === 1)
+                    ) {
+                      return Effect.fail(
+                        new GitCommandError({
+                          operation,
+                          cwd,
+                          command: "git",
+                          detail: "Git command timed out.",
+                          reason: "timed_out",
+                        }),
+                      );
+                    }
+                  } else {
+                    assert.deepEqual(args, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
+                  }
+                  return Effect.succeed({
+                    exitCode: ChildProcessSpawner.ExitCode(0),
+                    stdout: args[0] === "worktree" ? "" : "a".repeat(40),
+                    stderr: "",
+                    stdoutTruncated: false,
+                    stderrTruncated: false,
+                  });
+                }),
+            }),
+            Layer.mock(ProjectService.ProjectService)({
+              getById: () => Effect.succeedSome({ workspaceRoot: baseDir } as never),
+            }),
+            layerNoTaskFolders,
+            Layer.mock(GitWorkflowService.GitWorkflowService)({
+              pruneWorktrees: () => Effect.void,
+              resolvePrimaryRemoteName: () => Effect.succeed("origin"),
+              listLocalBranchNames: () => Effect.succeed(["feature"]),
+              createWorktree: () =>
+                Effect.gen(function* () {
+                  creations++;
+                  yield* fs.makeDirectory(cwd, { recursive: true }).pipe(Effect.orDie);
+                  const cleanup = yield* withWorkspaceLease(
+                    worktreePath,
+                    Effect.sync(() => {
+                      assert.equal(ptyAdapter.spawnInputs.length, 1);
+                    }),
+                  ).pipe(Effect.orDie, Effect.forkChild({ startImmediately: true }));
+                  yield* Deferred.succeed(cleanupQueued, cleanup);
+                  return {} as never;
+                }),
+            }),
           ),
-        );
-        const input = openInput({
-          cwd,
-          worktreePath: location === "subdirectory" ? null : worktreePath,
-        });
-        const launch = prepareLaunch(input).pipe(
-          Effect.flatMap(({ input, recover }) =>
-            (method === "attach"
-              ? manager.attachStream(input, () => Effect.void).pipe(Effect.asVoid)
-              : manager.open(input).pipe(Effect.asVoid)
-            ).pipe(Effect.provideService(TerminalManager.TerminalCwdRecovery, recover)),
-          ),
-        );
-        if (location === "unmanaged" || location === "no-worktree") {
-          const error = yield* launch.pipe(Effect.flip);
-          assert.deepEqual(error, new TerminalCwdNotFoundError({ cwd }));
-          assert.equal(creations, 0);
-          assert.equal(ptyAdapter.spawnInputs.length, 0);
-          return;
-        }
-        yield* launch;
-        yield* Fiber.join(yield* Deferred.await(cleanupQueued));
-        assert.equal(creations, 1);
-        assert.equal(ptyAdapter.spawnInputs.length, 1);
-        assert.isTrue(yield* fs.exists(cwd));
-      }),
+        ),
+      );
+      const input = openInput({
+        cwd,
+        worktreePath: location === "subdirectory" ? null : worktreePath,
+      });
+      const launch = prepareLaunch(input).pipe(
+        Effect.flatMap(({ input, recover }) =>
+          (method === "attach"
+            ? manager.attachStream(input, () => Effect.void).pipe(Effect.asVoid)
+            : manager.open(input).pipe(Effect.asVoid)
+          ).pipe(Effect.provideService(TerminalManager.TerminalCwdRecovery, recover)),
+        ),
+      );
+      if (gitFailure === "persistent") {
+        const error = yield* launch.pipe(Effect.flip);
+        assert.propertyVal(error, "_tag", "GitCommandError");
+        assert.propertyVal(error, "reason", "timed_out");
+        assert.include(error.message, "Git command timed out.");
+        assert.equal(worktreeLists, 2);
+        assert.equal(creations, 0);
+        assert.equal(ptyAdapter.spawnInputs.length, 0);
+        return;
+      }
+      if (location === "unmanaged" || location === "no-worktree") {
+        const error = yield* launch.pipe(Effect.flip);
+        assert.deepEqual(error, new TerminalCwdNotFoundError({ cwd }));
+        assert.equal(creations, 0);
+        assert.equal(ptyAdapter.spawnInputs.length, 0);
+        return;
+      }
+      yield* launch;
+      yield* Fiber.join(yield* Deferred.await(cleanupQueued));
+      assert.equal(worktreeLists, gitFailure === "once" ? 2 : 1);
+      assert.equal(creations, 1);
+      assert.equal(ptyAdapter.spawnInputs.length, 1);
+      assert.isTrue(yield* fs.exists(cwd));
+    }),
   );
 
   it.effect("spawns lazily and reuses running terminal per thread", () =>

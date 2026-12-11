@@ -5,6 +5,7 @@ import {
   ThreadId,
   TrimmedNonEmptyString,
 } from "./baseSchemas.ts";
+import { GitCommandError } from "./git.ts";
 import { ProviderInstanceId } from "./providerInstance.ts";
 
 export const DEFAULT_TERMINAL_ID = "term-1";
@@ -719,6 +720,7 @@ export class TerminalProcessChangedError extends Schema.TaggedError<TerminalProc
 
 export const TerminalError = Schema.Union([
   TerminalCwdError,
+  GitCommandError,
   TerminalHistoryError,
   TerminalSessionLookupError,
   TerminalProviderInstanceNotFoundError,

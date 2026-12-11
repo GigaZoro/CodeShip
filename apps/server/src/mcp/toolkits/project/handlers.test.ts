@@ -2548,6 +2548,7 @@ it.effect("an agent's clone is not cut off while git is still transferring", () 
                       operation: input.operation,
                       command: "git",
                       cwd: input.cwd,
+                      reason: "timed_out",
                       detail: "Git command timed out.",
                     }),
                   ),

@@ -2067,7 +2067,7 @@ export const layer: Layer.Layer<
             | WorktreeReleaseReceiptError
             | RecoveredWorktreeSetupError
             | ReadOnlyWorktreeRecoveryError
-            | WorkspaceGuard.WorkspaceMissingDiagnostic,
+            | WorkspaceGuard.WorktreeRecoveryError,
         ) {
           if (
             error._tag === "ReadOnlyWorktreeRecoveryError" ||

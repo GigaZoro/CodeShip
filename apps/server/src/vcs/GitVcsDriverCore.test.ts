@@ -298,6 +298,50 @@ it.effect("does not fetch for status when the automatic fetch interval is zero",
   ).pipe(Effect.provide(layerTest)),
 );
 
+it.effect("reports a typed timeout when a local Git command does not exit", () =>
+  Effect.gen(function* () {
+    const started = yield* Deferred.make<void>();
+    const spawner = ChildProcessSpawner.make(() =>
+      Effect.succeed(
+        ChildProcessSpawner.makeHandle({
+          ...makeNonRepositoryHandle(),
+          exitCode: Effect.never,
+          isRunning: Effect.succeed(true),
+          stderr: Stream.empty,
+        }),
+      ),
+    );
+    const driver = yield* makeGitVcsDriverCore().pipe(
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+    );
+    const cwd = yield* makeTmpDir();
+    const command = yield* driver
+      .execute({
+        operation: "GitVcsDriver.test.revParse",
+        cwd,
+        args: ["rev-parse", "--git-common-dir"],
+        allowNonZeroExit: true,
+        timeoutMs: 1_000,
+        progress: {
+          onProcessStarted: () => Deferred.succeed(started, undefined).pipe(Effect.asVoid),
+        },
+      })
+      .pipe(Effect.flip, Effect.forkChild);
+    yield* Deferred.await(started);
+    yield* TestClock.adjust("1 second");
+    const error = yield* Fiber.join(command);
+
+    assert.deepInclude(error, { _tag: "GitCommandError", reason: "timed_out" });
+    assert.include(error.message, "Git command timed out.");
+  }).pipe(
+    Effect.provide(
+      layerServerConfig.pipe(
+        Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      ),
+    ),
+  ),
+);
+
 it.effect("names the credential helper that never answered when a fetch times out", () =>
   Effect.gen(function* () {
     const helperStarted = yield* Deferred.make<void>();
@@ -340,7 +384,7 @@ it.effect("names the credential helper that never answered when a fetch times ou
     yield* TestClock.adjust("5 minutes");
     const error = yield* Fiber.join(fetch);
 
-    assert.equal(error.detail, GIT_REMOTE_TIMED_OUT_DETAIL);
+    assert.deepInclude(error, { reason: "timed_out", detail: GIT_REMOTE_TIMED_OUT_DETAIL });
     assert.include(error.message, "credential helper git-credential-hang get still running after");
     assert.notInclude(error.message, "/home/me");
   }).pipe(

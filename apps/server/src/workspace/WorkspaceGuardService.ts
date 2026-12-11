@@ -1,4 +1,5 @@
 import type { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { GitCommandError } from "@t3tools/contracts/git";
 import type { OrchestrationV2LinkOrigin } from "@t3tools/contracts/orchestrationV2";
 import type { Project } from "@t3tools/contracts/project";
 import * as Context from "effect/Context";
@@ -96,6 +97,12 @@ export class WorkspaceMissingDiagnostic extends Schema.TaggedError<WorkspaceMiss
 
 export const isWorkspaceMissingDiagnostic = Schema.is(WorkspaceMissingDiagnostic);
 
+const isGitCommandError = Schema.is(GitCommandError);
+export const isWorkspaceGitTimeout = (
+  cause: unknown,
+): cause is GitCommandError & { readonly reason: "timed_out" } =>
+  isGitCommandError(cause) && cause.reason === "timed_out";
+
 export interface WorktreeThread {
   readonly id: ThreadId;
   readonly projectId: ProjectId;
@@ -105,6 +112,7 @@ export interface WorktreeThread {
 }
 
 export type WorktreeRecoveryError =
+  | GitCommandError
   | WorkspaceMissingDiagnostic
   | WorktreeRecreateError
   | WorktreeRecreateNoBaseError;
@@ -233,7 +241,7 @@ export class WorkspaceGuard extends Context.Service<
     readonly isLiveWorktree: (
       worktreePath: string,
       expectedRepoRoot: string,
-    ) => Effect.Effect<LiveWorktreeHead | null>;
+    ) => Effect.Effect<LiveWorktreeHead | null, GitCommandError>;
     /** Send path: takes the lease itself and keeps a recreated checkout for turn start's setup. */
     readonly restore: (thread: WorktreeThread) => Effect.Effect<void, WorktreeRecoveryError>;
     /** A checkout this guard recreated for the thread whose setup has not run yet. */

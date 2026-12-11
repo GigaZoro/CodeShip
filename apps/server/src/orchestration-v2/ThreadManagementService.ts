@@ -494,6 +494,8 @@ export class ThreadManagementWorktreeRestoreError extends Schema.TaggedError<Thr
   },
 ) {
   override get message(): string {
+    if (WorkspaceGuard.isWorkspaceGitTimeout(this.cause))
+      return `Couldn't send the message. ${this.cause.message}`;
     const detail = this.cause instanceof Error ? ` ${this.cause.message}` : "";
     return `Couldn't recreate the missing workspace of thread ${this.threadId}, so the message was not sent.${detail}`;
   }

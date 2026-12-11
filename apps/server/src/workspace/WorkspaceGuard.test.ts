@@ -3,8 +3,11 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import { CommandId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { GitCommandError } from "@t3tools/contracts/git";
 import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
 import type { Project } from "@t3tools/contracts/project";
 import { TerminalCwdNotFoundError } from "@t3tools/contracts/terminal";
@@ -13,9 +16,12 @@ import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Metric from "effect/Metric";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ServerConfig from "../config.ts";
 import * as ProjectService from "../project/ProjectService.ts";
@@ -27,6 +33,8 @@ import * as LegacyV1ThreadImporter from "../orchestration-v2/legacy/LegacyV1Thre
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProviderSessionManager from "../orchestration-v2/ProviderSessionManager.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import * as GitWorkflowService from "../git/GitWorkflowService.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import {
   layerNoTaskFolders,
   layerRealGit,
@@ -211,6 +219,89 @@ const releaseRecord = Effect.fn("test.releaseRecord")(function* (worktreePath: s
   yield* store.upsertWorkspace({ worktreePath });
   yield* store.setReleaseStage({ worktreePath, state: "released", releaseStage: "released" });
 });
+
+it.effect.each(["common directory", "checkout", "unborn checkout", "none"] as const)(
+  "workspace Git probe preserves the outcome for %s",
+  (probe) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { worktreesDir } = yield* ServerConfig.ServerConfig;
+      const workspaceRoot = yield* fs.makeTempDirectoryScoped();
+      const worktreePath = path.join(worktreesDir, "probe", path.basename(workspaceRoot));
+      const commonDir = path.join(workspaceRoot, ".git");
+      yield* fs.makeDirectory(path.join(worktreePath, ".git"), { recursive: true });
+      const layerProbe = WorkspaceGuard.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            layerNoTaskFolders,
+            ServerSettings.layerTest(),
+            Layer.mock(ProjectService.ProjectService)({
+              getById: () => Effect.succeedSome({ workspaceRoot } as Project),
+            }),
+            Layer.mock(GitWorkflowService.GitWorkflowService)({}),
+            Layer.mock(GitVcsDriver.GitVcsDriver)({
+              execute: ({ cwd, args, operation }) => {
+                const common = cwd === workspaceRoot;
+                const withHead = args.includes("HEAD");
+                if (
+                  (common && probe === "common directory") ||
+                  (!common && withHead && probe === "checkout") ||
+                  (!common && !withHead && probe === "unborn checkout")
+                ) {
+                  return Effect.fail(
+                    new GitCommandError({
+                      operation,
+                      cwd,
+                      command: "git",
+                      detail: "Git command timed out.",
+                      reason: "timed_out",
+                    }),
+                  );
+                }
+                const unborn = withHead && probe === "unborn checkout";
+                return Effect.succeed({
+                  exitCode: ChildProcessSpawner.ExitCode(unborn ? 128 : 0),
+                  stdout: common ? commonDir : `${worktreePath}\n${commonDir}\n`,
+                  stderr: unborn ? "fatal: ambiguous argument 'HEAD'" : "",
+                  stdoutTruncated: false,
+                  stderrTruncated: false,
+                });
+              },
+            }),
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const guard = yield* WorkspaceGuard.WorkspaceGuard;
+        const thread = threadAt(worktreePath, "probe");
+        const ensured = yield* Effect.exit(guard.ensure(thread, { entryPoint: "terminal" }));
+        const verified = yield* Effect.exit(guard.verify(thread, "session"));
+        if (probe === "none") {
+          assert.deepEqual(ensured, Exit.succeed({ _tag: "live" }));
+          assert.deepEqual(verified, Exit.void);
+          return;
+        }
+        const failures = [Exit.findErrorOption(ensured), Exit.findErrorOption(verified)].map(
+          (failure) =>
+            Option.map(failure, (error) => ({
+              tag: error._tag,
+              reason: "reason" in error ? error.reason : undefined,
+            })).pipe(Option.getOrUndefined),
+        );
+        assert.deepEqual(failures, [
+          { tag: "GitCommandError", reason: "timed_out" },
+          { tag: "GitCommandError", reason: "timed_out" },
+        ]);
+      }).pipe(Effect.provide(layerProbe));
+    }).pipe(
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), { prefix: "t3-workspace-probe-" }).pipe(
+          Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        ),
+      ),
+    ),
+);
 
 describe.skipIf(isWindowsHost)("WorkspaceGuard", () => {
   describe("entry points", () => {

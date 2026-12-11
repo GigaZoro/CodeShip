@@ -1,6 +1,7 @@
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
+import { GitCommandError } from "./git.ts";
 import {
   chunkTerminalWrite,
   DEFAULT_TERMINAL_ID,
@@ -42,6 +43,20 @@ describe("terminal snapshot replay after an omitted DCS", () => {
 function decodeSync<S extends Schema.Top>(schema: S, input: unknown): Schema.Schema.Type<S> {
   return Schema.decodeUnknownSync(schema as never)(input) as Schema.Schema.Type<S>;
 }
+
+it("round-trips the Git timeout that prevented workspace recovery", () => {
+  const error = new GitCommandError({
+    operation: "WorkspaceGuard.git",
+    command: "git",
+    cwd: "/tmp/project",
+    reason: "timed_out",
+    detail: "Git command timed out.",
+  });
+  const decoded = decodeTerminalError(encodeTerminalError(error));
+
+  expect(decoded).toMatchObject({ _tag: "GitCommandError", reason: "timed_out" });
+  expect(decoded.message).toContain("Git command timed out.");
+});
 
 describe("TerminalProviderEnvironmentError", () => {
   it("round-trips its required cause without exposing it in the message", () => {
