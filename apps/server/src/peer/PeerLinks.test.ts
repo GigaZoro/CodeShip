@@ -33,6 +33,7 @@ import {
   HttpServerResponse,
 } from "effect/http";
 
+import packageJson from "../../package.json" with { type: "json" };
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
@@ -663,6 +664,37 @@ it.effect("never follows a peer's redirect with the pairing code", () =>
         .pipe(Effect.flip);
       expect(yield* Ref.get(received)).toEqual([]);
       expect(yield* a.links.list).toEqual([]);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect.each([
+  { version: packageJson.version, advice: "returned an invalid sign-in response" },
+  { version: "0.0.1", advice: "Update T3.CodeShip on Box" },
+])("uses the probed version $version for an invalid sign-in response", ({ version, advice }) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const peer = { ...descriptorOf("environment-sign-in", "Box"), serverVersion: version };
+      const front = yield* serveRaw((request) =>
+        Effect.succeed(
+          HttpServerResponse.text(
+            request.url.startsWith("/.well-known/t3/environment") ? JSON.stringify(peer) : "{}",
+            {
+              status: request.url.startsWith("/.well-known/t3/environment") ? 200 : 201,
+              contentType: "application/json",
+            },
+          ),
+        ),
+      );
+      const a = yield* makeA(laptop);
+      const pairing = yield* (yield* serveB(box)).auth.issuePairingCredential();
+      const failure = yield* a.links
+        .link({ url: front, pairingCode: pairing.credential, access: "auto" })
+        .pipe(Effect.flip);
+      expect(failure).toMatchObject({
+        reason: "incompatible",
+        message: expect.stringContaining(advice),
+      });
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

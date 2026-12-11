@@ -5,7 +5,10 @@ import {
   MCP_PEER_LINK_SOFTWARE_ID,
 } from "@t3tools/contracts/auth";
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import type { ExecutionEnvironmentCapabilities } from "@t3tools/contracts/environment";
+import type {
+  ExecutionEnvironmentCapabilities,
+  ExecutionEnvironmentDescriptor,
+} from "@t3tools/contracts/environment";
 import { EnvironmentHttpApi } from "@t3tools/contracts/environmentHttp";
 import {
   LINKED_ENVIRONMENTS_SETTINGS_PATH,
@@ -47,7 +50,12 @@ import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { forkParked } from "../serverActivation.ts";
-import { isPeerRelayFailure, PEER_OFFLINE_MESSAGE, peerVersionSkewMessage } from "./PeerFailure.ts";
+import {
+  isPeerOfflineLinkError,
+  isPeerRelayFailure,
+  PEER_OFFLINE_MESSAGE,
+  peerVersionSkewMessage,
+} from "./PeerFailure.ts";
 
 const PeerHttpApi = HttpApi.make(EnvironmentHttpApi.identifier)
   .add(EnvironmentHttpApi.groups.metadata)
@@ -343,7 +351,7 @@ const make = Effect.gen(function* () {
               Effect.flatMap((offline) =>
                 Effect.fail(
                   offline
-                    ? new PeerLinkError({ reason: "peer_offline", message: PEER_OFFLINE_MESSAGE })
+                    ? new PeerLinkError({ reason: "unreachable", message: PEER_OFFLINE_MESSAGE })
                     : probeFailure(origin, error),
                 ),
               ),
@@ -413,6 +421,7 @@ const make = Effect.gen(function* () {
       origin: string,
       input: PeerLinkCreateInput,
       self: { readonly environmentId: EnvironmentId; readonly label: string },
+      peer: Pick<ExecutionEnvironmentDescriptor, "label" | "serverVersion">,
     ) {
       const client = yield* clientFor(origin);
       // Only the peer's own refusals are rejections. A dropped connection or
@@ -471,7 +480,9 @@ const make = Effect.gen(function* () {
       if (redirect === null) {
         return yield* new PeerLinkError({
           reason: "incompatible",
-          message: `${origin} returned an invalid sign-in address. Try linking again.`,
+          message:
+            peerVersionSkewMessage(peer) ??
+            `${origin} returned an invalid sign-in address. Try linking again.`,
         });
       }
       const code = redirect.searchParams.get("code");
@@ -505,28 +516,33 @@ const make = Effect.gen(function* () {
           ),
         );
     },
-    (effect, origin) =>
-      effect.pipe(
-        // Endpoint errors are mapped above; what is left is the transport or an
-        // answer this version cannot decode.
+    (effect, origin, _input, _self, peer) => {
+      const invalidResponse = new PeerLinkError({
+        reason: "incompatible",
+        message:
+          peerVersionSkewMessage(peer) ??
+          `${origin} returned an invalid sign-in response. Try linking again.`,
+      });
+      return effect.pipe(
         Effect.catchTags({
-          SchemaError: () =>
-            Effect.fail(
-              new PeerLinkError({
-                reason: "incompatible",
-                message: `${origin} returned an invalid sign-in response. Try linking again.`,
-              }),
-            ),
-          HttpClientError: (cause) =>
-            Effect.fail(
-              new PeerLinkError({
-                reason: "unreachable",
-                message: `${origin} stopped answering while linking.`,
-                cause,
-              }),
-            ),
+          SchemaError: () => Effect.fail(invalidResponse),
+          HttpClientError: (error) => {
+            const status = error.response?.status;
+            return Effect.fail(
+              error.reason._tag === "DecodeError" &&
+                status !== undefined &&
+                status >= 200 &&
+                status < 300
+                ? invalidResponse
+                : new PeerLinkError({
+                    reason: "unreachable",
+                    message: `${origin} stopped answering while linking.`,
+                  }),
+            );
+          },
         }),
-      ),
+      );
+    },
   );
 
   /**
@@ -647,7 +663,7 @@ const make = Effect.gen(function* () {
     if (onlyNew && Option.isSome(yield* readRow(peer.environmentId))) {
       return yield* alreadyLinked(peer.label);
     }
-    const issued = yield* signIn(primary, input, self);
+    const issued = yield* signIn(primary, input, self, peer);
     const now = yield* DateTime.now;
     const linked: PeerLink = {
       environmentId: peer.environmentId,
@@ -768,9 +784,7 @@ const make = Effect.gen(function* () {
       return {
         ...link,
         status: "unreachable",
-        lastError: misses.some((miss) => miss.reason === "peer_offline")
-          ? PEER_OFFLINE_MESSAGE
-          : link.lastError,
+        lastError: misses.some(isPeerOfflineLinkError) ? PEER_OFFLINE_MESSAGE : link.lastError,
       };
     }
     const { peer } = answered.value;
@@ -939,7 +953,7 @@ const make = Effect.gen(function* () {
           ? Option.none()
           : yield* firstAnswer(link, misses).pipe(Effect.option);
       if (Option.isNone(answered)) {
-        const offline = misses.find((miss) => miss.reason === "peer_offline");
+        const offline = misses.find(isPeerOfflineLinkError);
         if (offline !== undefined) return yield* offline;
         return yield* new PeerLinkError({
           reason: "unreachable",

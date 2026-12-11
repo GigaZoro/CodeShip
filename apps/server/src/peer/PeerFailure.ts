@@ -1,3 +1,4 @@
+import type { PeerLinkError } from "@t3tools/contracts/peerLink";
 import type { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import { compareSemverVersions, parseSemver } from "@t3tools/shared/semver";
 import * as Effect from "effect/Effect";
@@ -15,6 +16,7 @@ interface PeerFailurePolicy {
   readonly preserveLastCapacityObservation: boolean;
   readonly impliesProtocolSkew: boolean;
   readonly retryableInWorkflow: boolean;
+  readonly delegatedRelaunch: "never" | "bounded" | "transient";
   readonly linkHealthClass: "refused" | "unavailable" | "unreadable" | "version_skew";
 }
 
@@ -23,6 +25,7 @@ const refused = {
   preserveLastCapacityObservation: false,
   impliesProtocolSkew: false,
   retryableInWorkflow: false,
+  delegatedRelaunch: "never",
   linkHealthClass: "refused",
 } as const;
 
@@ -31,12 +34,14 @@ const retryableRefusal = { ...refused, retryableInWorkflow: true } as const;
 const unavailable = {
   ...retryableRefusal,
   preserveLastCapacityObservation: true,
+  delegatedRelaunch: "transient",
   linkHealthClass: "unavailable",
 } as const;
 
 const unreadable = {
   ...unavailable,
   postDispatchOutcomeUnknown: true,
+  delegatedRelaunch: "bounded",
   linkHealthClass: "unreadable",
 } as const;
 
@@ -70,11 +75,12 @@ const peerFailurePolicies = {
   peer_offline: unavailable,
   peer_framing_error: unreadable,
   peer_envelope_error: unreadable,
-  peer_schema_error: { ...unreadable, retryableInWorkflow: false },
+  peer_schema_error: { ...unreadable, retryableInWorkflow: false, delegatedRelaunch: "never" },
   version_mismatch: {
     ...unreadable,
     impliesProtocolSkew: true,
     linkHealthClass: "version_skew",
+    delegatedRelaunch: "never",
     retryableInWorkflow: false,
   },
   option_unsupported: retryableRefusal,
@@ -98,19 +104,20 @@ export const peerFailureLogContext = (failure: PeerFailure) => ({
   linkHealthClass: classifyPeerFailure(failure).linkHealthClass,
 });
 
+export const peerVersionOrder = (version: string): number | undefined =>
+  /^[0-9A-Za-z.+-]{1,80}$/.test(version) &&
+  parseSemver(version) !== null &&
+  parseSemver(packageJson.version) !== null
+    ? compareSemverVersions(version, packageJson.version)
+    : undefined;
+
 export const peerVersionSkewMessage = (peer: {
   readonly label: string;
   readonly serverVersion: string;
 }) => {
   const here = packageJson.version;
-  if (
-    !/^[0-9A-Za-z.+-]{1,80}$/.test(peer.serverVersion) ||
-    parseSemver(peer.serverVersion) === null ||
-    parseSemver(here) === null
-  )
-    return undefined;
-  const order = compareSemverVersions(peer.serverVersion, here);
-  if (order === 0) return undefined;
+  const order = peerVersionOrder(peer.serverVersion);
+  if (order === undefined || order === 0) return undefined;
   return order < 0
     ? `${peer.label} runs T3.CodeShip ${peer.serverVersion}, older than ${here} here, so this version cannot read its answer. Update T3.CodeShip on ${peer.label}.`
     : `${peer.label} runs T3.CodeShip ${peer.serverVersion}, newer than ${here} here, so this version cannot read its answer. Update T3.CodeShip here.`;
@@ -118,6 +125,9 @@ export const peerVersionSkewMessage = (peer: {
 
 export const PEER_OFFLINE_MESSAGE =
   "The peer is offline: the relay has no connected origin. Bring the machine or its T3.CodeShip app back online.";
+
+export const isPeerOfflineLinkError = (error: Pick<PeerLinkError, "reason" | "message">) =>
+  error.reason === "unreachable" && error.message === PEER_OFFLINE_MESSAGE;
 
 const EDGE_BODY_PREFIX_BYTES = 1024;
 
@@ -161,7 +171,12 @@ export const isPeerRelayFailure = (
               .flatMap((line) =>
                 line.startsWith("data:") ? [line.slice("data:".length).trim()] : [],
               );
-        return !frames.some((frame) => Option.isSome(decodeCodeShipErrorFrame(frame)));
+        return !frames.some(
+          (frame) =>
+            Option.isSome(decodeCodeShipErrorFrame(frame)) ||
+            (prefix.length === EDGE_BODY_PREFIX_BYTES &&
+              /^\s*\{\s*"(?:jsonrpc|_tag)"\s*:/.test(frame)),
+        );
       }),
     ),
     Effect.orElseSucceed(() => false),

@@ -58,9 +58,15 @@ describe.each(OrchestratorMcpFailure.fields.code.literals)("peer failure policy 
   const failure = new OrchestratorMcpFailure({ code, message: "unsanitized peer message" });
   const policy = classifyPeerFailure(failure);
 
-  it("keeps a delegated launch attached when an earlier attempt may have run", () => {
+  it("allows delegated relaunches only for transient failures", () => {
     expect(policy.postDispatchOutcomeUnknown).toBe(unknown);
-    expect(mayHaveStartedPeerLaunch(failure)).toBe(unknown || health === "unavailable");
+    expect(policy.delegatedRelaunch).toBe(
+      health === "unavailable"
+        ? "transient"
+        : health === "unreadable" && workflowRetry
+          ? "bounded"
+          : "never",
+    );
   });
 
   it("keeps a project launch on the same machine when an earlier attempt may have run", () => {

@@ -77,7 +77,14 @@ const decodedAs =
     );
   };
 
-const check = (input: PeerSetup & { readonly answer: PeerAnswer; readonly occurrence?: string }) =>
+const check = (
+  input: PeerSetup & {
+    readonly answer: PeerAnswer;
+    readonly occurrence?: string;
+    readonly peerVersionMatches?: boolean;
+    readonly failureCode?: OrchestratorMcpFailure["code"];
+  },
+) =>
   Effect.gen(function* () {
     const service = yield* SharedTaskPeerCheck.SharedTaskPeerCheck;
     return yield* service.check({
@@ -92,13 +99,16 @@ const check = (input: PeerSetup & { readonly answer: PeerAnswer; readonly occurr
         call: decodedAs(input.answer) as never,
         recordResultSchemaFailure: (_environmentId, tool, schemaPath) =>
           Effect.succeed(
-            new OrchestratorMcpFailure({
-              code: "peer_schema_error",
-              message: SCHEMA_DEFECT,
-              tool,
-              schemaPath,
-              executed: "unknown",
-            }),
+            Object.assign(
+              new OrchestratorMcpFailure({
+                code: input.failureCode ?? "peer_schema_error",
+                message: input.failureCode === "version_mismatch" ? MISMATCH : SCHEMA_DEFECT,
+                tool,
+                schemaPath,
+                executed: "unknown",
+              }),
+              { peerVersionMatches: input.peerVersionMatches ?? false },
+            ),
           ),
       }),
     ),
@@ -443,10 +453,48 @@ it.effect.each([
     reason: "It does not have this task yet.",
   },
   {
-    name: "it lists a task this version cannot tell the id of",
+    name: "it lists a task this version cannot tell the id of, with no claim protocol",
     input: { answer: () => Effect.succeed({ tasks: [{ id: TASK }] }) },
     reason: SCHEMA_DEFECT,
+    otherVersion: true,
+  },
+  {
+    name: "the same version and claim protocol return an undecodable entry",
+    input: {
+      peerVersionMatches: true,
+      answer: () =>
+        Effect.succeed({
+          tasks: [{ id: TASK }],
+          claimProtocol: SCHEDULED_TASK_CLAIM_PROTOCOL,
+        }),
+    },
+    reason: SCHEMA_DEFECT,
     otherVersion: false,
+  },
+  {
+    name: "an unknown version returns an undecodable entry",
+    input: {
+      answer: () =>
+        Effect.succeed({
+          tasks: [{ id: TASK }],
+          claimProtocol: SCHEDULED_TASK_CLAIM_PROTOCOL,
+        }),
+    },
+    reason: SCHEMA_DEFECT,
+    otherVersion: true,
+  },
+  {
+    name: "another version returns an undecodable entry and names the older side",
+    input: {
+      failureCode: "version_mismatch" as const,
+      answer: () =>
+        Effect.succeed({
+          tasks: [{ id: TASK }],
+          claimProtocol: SCHEDULED_TASK_CLAIM_PROTOCOL,
+        }),
+    },
+    reason: MISMATCH,
+    otherVersion: true,
   },
   {
     name: "the client cannot read its answer",
@@ -467,13 +515,13 @@ it.effect.each([
     name: "its answer is not a list of tasks",
     input: { answer: () => Effect.succeed({ tasks: null }) },
     reason: SCHEMA_DEFECT,
-    otherVersion: false,
+    otherVersion: true,
   },
   {
     name: "its answer about the task does not decode",
     input: { answer: peerTask({ at: OCCURRENCE, outcome: "paused" }) },
     reason: SCHEMA_DEFECT,
-    otherVersion: false,
+    otherVersion: true,
   },
 ])("a peer is unchecked when $name", ({ input, reason, otherVersion }) =>
   check(input).pipe(

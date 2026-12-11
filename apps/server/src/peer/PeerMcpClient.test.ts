@@ -129,6 +129,13 @@ it.effect.each([
     executed: "no",
   },
   {
+    name: "initialize 500 with a CodeShip error larger than the gateway prefix",
+    status: 500,
+    body: JSON.stringify({ _tag: "EnvironmentHttpInternalServerError", message: "x".repeat(1500) }),
+    code: "no_answer",
+    executed: "no",
+  },
+  {
     name: "same-version multi-event framing",
     sse: true,
     body: 'data: {"jsonrpc":"2.0","method":"notifications/tools/list_changed"}\n\ndata: {truncated\n\n',
@@ -198,6 +205,55 @@ it.effect.each([
     expect(unreadableVersions).toEqual(code === "version_mismatch" ? [version] : []);
     expect(methods.includes("tools/call")).toBe(executed === "unknown");
   }).pipe(Effect.scoped),
+);
+
+it.effect.each([
+  { peerCode: "introduced_on_newer_peer", code: "orchestration_error" },
+  { peerCode: "version_mismatch", code: "version_mismatch" },
+])("preserves the peer's $peerCode refusal on the same local version", ({ peerCode, code }) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const recorded: Array<string> = [];
+      const message = "A linked dependency refused this tool.";
+      const http = HttpClient.make((request) =>
+        Effect.sync(() => {
+          const { method } = JSON.parse(
+            request.body._tag === "Uint8Array" ? new TextDecoder().decode(request.body.body) : "{}",
+          ) as { method: string };
+          const response =
+            method === "initialize"
+              ? new Response("", { headers: { "mcp-session-id": "s" } })
+              : method === "notifications/initialized"
+                ? new Response(null, { status: 202 })
+                : new Response(
+                    JSON.stringify({
+                      jsonrpc: "2.0",
+                      id: 1,
+                      result: {
+                        isError: true,
+                        content: [
+                          {
+                            type: "text",
+                            text: JSON.stringify({
+                              code: peerCode,
+                              message,
+                              executed: "no",
+                            }),
+                          },
+                        ],
+                      },
+                    }),
+                  );
+          return HttpClientResponse.fromWeb(request, response);
+        }),
+      );
+      const probe = yield* probeThrough(http, packageJson.version, recorded);
+      const failure = yield* Effect.flip(probe);
+      expect(failure).toMatchObject({ code, message });
+      if (code === "version_mismatch") expect(failure.executed).toBe("no");
+      expect(recorded).toEqual([]);
+    }),
+  ),
 );
 
 const refusal = new OrchestratorMcpFailure({
@@ -463,6 +519,10 @@ it.effect.each([
           success: Result,
         });
         expect(yield* listed).toEqual({ lastError: null, versionWarning: message });
+        expect(
+          yield* client.recordResultSchemaFailure(box.environmentId, "probe", "$.modes"),
+        ).toMatchObject({ code: "version_mismatch", message });
+        expect(yield* listed).toEqual({ lastError: message, versionWarning: message });
         // Once it is seen on another version, by a call or by the list, an outage does not bring the warning back.
         const goesQuiet = Ref.set(b.descriptor, descriptorOf("environment-elsewhere", "Elsewhere"));
         yield* Ref.set(b.descriptor, { ...box, serverVersion: "0.0.3" });

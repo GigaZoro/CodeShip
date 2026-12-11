@@ -215,7 +215,7 @@ const make = Effect.gen(function* () {
         });
         const problem = yield* linkProblem(environmentId);
         if (problem !== null) return unchecked(problem);
-        const listed = yield* client
+        const response = yield* client
           .call({
             environmentId,
             tool: "list_scheduled_tasks",
@@ -231,7 +231,12 @@ const make = Effect.gen(function* () {
             Effect.map(
               Option.match({
                 onNone: () => unchecked("It did not answer in time."),
-                onSome: (answer) => decodePeerTaskList(answer),
+                onSome: (answer) => ({
+                  listed: decodePeerTaskList(answer),
+                  protocolMatches:
+                    Predicate.isReadonlyObject(answer) &&
+                    answer.claimProtocol === SCHEDULED_TASK_CLAIM_PROTOCOL,
+                }),
               }),
             ),
             // The client recorded an answer it could not read already.
@@ -241,14 +246,17 @@ const make = Effect.gen(function* () {
               ),
             ),
           );
-        if (!Option.isOption(listed)) return listed;
-        const unreadable = (schemaPath: string, protocolSkew = false) =>
+        if (!("listed" in response)) return response;
+        const { listed, protocolMatches } = response;
+        const unreadable = (schemaPath: string) =>
           Effect.map(
             client.recordResultSchemaFailure(environmentId, "list_scheduled_tasks", schemaPath),
             (failure) =>
               unchecked(
                 failure.message,
-                protocolSkew || classifyPeerFailure(failure).impliesProtocolSkew,
+                !protocolMatches ||
+                  failure.peerVersionMatches !== true ||
+                  classifyPeerFailure(failure).impliesProtocolSkew,
               ),
           );
         if (Option.isNone(listed)) return yield* unreadable("$.tasks");
@@ -269,17 +277,12 @@ const make = Effect.gen(function* () {
             ? yield* unreadable("$.tasks[*].scheduledTaskId")
             : unchecked("It does not have this task yet.");
         }
-        const otherVersion = listed.value.claimProtocol !== SCHEDULED_TASK_CLAIM_PROTOCOL;
+        const otherVersion = !protocolMatches;
         const decoded = decodePeerTask(entry);
-        if (Option.isNone(decoded))
-          return yield* unreadable(
-            "$.tasks[*]",
-            typeof listed.value.claimProtocol === "number" && otherVersion,
-          );
+        if (Option.isNone(decoded)) return yield* unreadable("$.tasks[*]");
         const task = decoded.value;
         // A version before `lastRun` reports no run it started outside the claims.
-        if (task.lastRun === undefined)
-          return yield* unreadable("$.tasks[*].lastRun", otherVersion);
+        if (task.lastRun === undefined) return yield* unreadable("$.tasks[*].lastRun");
         // A peer without live-run counts reports only whether its last run's chat works.
         const liveRuns =
           task.liveRuns ??

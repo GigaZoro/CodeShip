@@ -87,7 +87,7 @@ import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
-import { classifyPeerFailure, mayHaveStartedPeerLaunch } from "./PeerFailure.ts";
+import { classifyPeerFailure } from "./PeerFailure.ts";
 import * as PeerForwarding from "./PeerForwarding.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 
@@ -95,6 +95,7 @@ import * as PeerLinks from "./PeerLinks.ts";
 const replyTypes: ReadonlyArray<string> = SUBAGENT_REPLY_TURN_ITEM_TYPES;
 /** How long one follow of a remote task waits on its thread there before checking again. */
 const FOLLOW_WAIT_MS = 10 * 60 * 1_000;
+const MAX_UNREADABLE_LAUNCH_RETRIES = 5;
 const FOLLOW_MAX_BACKOFF = Duration.seconds(30);
 /** After this retry window, a thread that could not be settled there stays active. */
 const SETTLE_RETRY_WINDOW_MS = Duration.toMillis(Duration.minutes(20));
@@ -991,19 +992,36 @@ const make = Effect.gen(function* () {
               yield* failHere(first.failure);
               return yield* first.failure;
             }
-            if (!mayHaveStartedPeerLaunch(first.failure)) {
+            const firstRelaunch = classifyPeerFailure(first.failure).delegatedRelaunch;
+            if (firstRelaunch === "never") {
               yield* notStarted(first.failure);
               return yield* first.failure;
             }
-            // The launch may have started there or not. Sent again with the same key until the
-            // machine answers, it is answered as recorded there, or starts then, so the task runs
-            // once. A task stopped or cancelled meanwhile has its thread there stopped once the
-            // launch answers.
+            // A lost reply can hide a live thread. After bounded resends, follow that thread
+            // by its deterministic ID without resending the launch or trying to stop it.
+            let bounded = firstRelaunch === "bounded";
+            let relaunches = 1;
             yield* Ref.set(
               relaunch,
               launch.pipe(
-                Effect.retry({ schedule: followRetry, while: mayHaveStartedPeerLaunch }),
-                Effect.matchEffect({ onSuccess: started, onFailure: notStarted }),
+                Effect.retry({
+                  schedule: followRetry,
+                  while: (error) => {
+                    const retry = classifyPeerFailure(error).delegatedRelaunch;
+                    if (retry === "never") return false;
+                    bounded ||= retry === "bounded";
+                    if (bounded && relaunches >= MAX_UNREADABLE_LAUNCH_RETRIES) return false;
+                    relaunches += 1;
+                    return true;
+                  },
+                }),
+                Effect.matchEffect({
+                  onSuccess: started,
+                  onFailure: (error) =>
+                    classifyPeerFailure(error).delegatedRelaunch === "never"
+                      ? notStarted(error)
+                      : Effect.void,
+                }),
               ),
             );
             return { taskId };

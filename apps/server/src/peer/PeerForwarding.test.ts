@@ -514,6 +514,10 @@ it.live("reports the offline relay through the link list and forwarded tools", (
       ]) {
         yield* Ref.set(b.relayError, edge);
         const [failed, listed] = yield* Effect.all([read, list], { concurrency: "unbounded" });
+        expect(yield* a.links.resolve(box.environmentId).pipe(Effect.flip)).toMatchObject({
+          reason: "unreachable",
+          message: advice,
+        });
         expect(failed.isError).toBe(true);
         const content = failed.content[0];
         expect(content?.type === "text" ? JSON.parse(content.text) : content).toMatchObject({

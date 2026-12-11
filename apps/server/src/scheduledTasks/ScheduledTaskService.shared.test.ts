@@ -2678,6 +2678,70 @@ it.effect.each([
     ),
 );
 
+it.effect("an unreadable older peer blocks a one-machine scheduled occurrence", () =>
+  Effect.gen(function* () {
+    const activated = yield* Deferred.make<void>();
+    const launches = yield* Queue.unbounded<unknown>();
+    const peerCalls = yield* Ref.make(0);
+    const peerCheck = SharedTaskPeerCheck.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.mock(PeerLinks.PeerLinks)({
+            enabled: Effect.succeed(true),
+            listStored: Effect.succeed([]),
+            get: (environmentId) =>
+              Effect.succeedSome({
+                environmentId,
+                expiresAt: DateTime.makeUnsafe("2100-01-01T00:00:00Z"),
+              } as never),
+          }),
+          Layer.mock(PeerMcpClient.PeerMcpClient)({
+            call: () => Effect.succeed({ tasks: [{ id: "scheduled-task:shared" }] }) as never,
+            // A legacy peer names neither the current id field nor the claim protocol.
+            recordResultSchemaFailure: () =>
+              Effect.succeed(
+                new OrchestratorMcpFailure({
+                  code: "peer_schema_error",
+                  message: "The linked task entry is unreadable.",
+                }),
+              ),
+            callIfAvailable: ({ arguments: args }) =>
+              Ref.update(peerCalls, (count) => count + 1).pipe(
+                Effect.andThen(Effect.succeedSome({ holder: args.holder })),
+              ) as never,
+          }),
+        ),
+      ),
+    );
+    yield* withService(
+      (service, sql) =>
+        Effect.gen(function* () {
+          yield* service.upsert(
+            upsertInput({
+              shared: oneMachineShared([HERE_ENVIRONMENT_ID, OTHER]),
+              schedule: { type: "interval", everyMs: HOUR_MS },
+            }),
+            ScheduledTaskService.CHANGED_IN_APP,
+          );
+          yield* fireWhenDue({ sql, ...(yield* watchTicks(service, activated)) });
+          expect(
+            (yield* service.listRuns({ id: "scheduled-task:shared" as ScheduledTaskId })).runs,
+          ).toMatchObject([{ outcome: "skipped", skipReason: "other_version", ranOn: OTHER }]);
+          expect(yield* Ref.get(peerCalls)).toBe(0);
+          expect(yield* claimsOf(sql)).toEqual([]);
+          expect(yield* Queue.size(launches)).toBe(0);
+        }).pipe(Effect.scoped),
+      [repoProject, plainProject],
+      {
+        peerCheck,
+        activation: Deferred.await(activated),
+        launch: (input) =>
+          Queue.offer(launches, input).pipe(Effect.as({ threadId: "thread-1" } as never)),
+      },
+    );
+  }),
+);
+
 it.effect("a machine that lost its wait to a restart still asks about the occurrence", () =>
   runScenario([OTHER, HERE_ENVIRONMENT_ID], FINISHED_THERE, (scenario) =>
     Effect.gen(function* () {

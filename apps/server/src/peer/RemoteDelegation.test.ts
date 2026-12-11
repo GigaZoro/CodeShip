@@ -45,6 +45,7 @@ import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schedule from "effect/Schedule";
 import * as TestClock from "effect/testing/TestClock";
+import packageJson from "../../package.json" with { type: "json" };
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
@@ -2761,6 +2762,73 @@ it.effect("a launch whose answer is lost on the way is sent again and followed t
       Effect.provideService(FetchHttpClient.Fetch, fetch),
     );
   }),
+);
+
+it.effect.each([
+  { code: "peer_schema_error", version: "same", malformed: "schema", stop: true },
+  { code: "version_mismatch", version: "older", malformed: "schema", stop: true },
+  { code: "peer_framing_error", version: "same", malformed: "framing", stop: false },
+  { code: "peer_envelope_error", version: "same", malformed: "envelope", stop: false },
+])("handles $code at the delegated launch consumer", ({ code, version, malformed, stop }) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const nativeFetch = yield* FetchHttpClient.Fetch;
+      const keys: Array<string | undefined> = [];
+      const fetch: typeof globalThis.fetch = async (input, init) => {
+        const body = init?.body instanceof Uint8Array ? new TextDecoder().decode(init.body) : null;
+        const rpc: { params?: { name?: string; arguments?: { clientRequestId?: string } } } =
+          body?.startsWith("{") ? JSON.parse(body) : {};
+        const response = await nativeFetch(input, init);
+        if (rpc.params?.name !== "t3_thread_launch") return response;
+        keys.push(rpc.params.arguments?.clientRequestId);
+        if (keys.length > 6) return response;
+        await response.arrayBuffer();
+        return new Response(
+          malformed === "framing"
+            ? "{truncated"
+            : malformed === "envelope"
+              ? '{"jsonrpc":"2.0","id":1}'
+              : '{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{}"}]}}',
+          { headers: { "content-type": "application/json" } },
+        );
+      };
+      return yield* Effect.gen(function* () {
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread);
+        yield* Ref.set(b.descriptor, {
+          ...box,
+          serverVersion: version === "older" ? "0.0.1" : packageJson.version,
+        });
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const a = yield* makeLaptop(database, offers).pipe(
+          Effect.provideService(RemoteDelegation.FollowRetrySchedule, Schedule.recurs(8)),
+        );
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a);
+        const result = yield* a.call("delegate_task", refusedLaunchRequest("unreadable-launch"));
+        if (stop) {
+          expect(result.isError).toBe(true);
+          expect(result.content[0]).toMatchObject({ text: expect.stringContaining(code) });
+          expect(yield* Ref.get(thread.stops)).toContain("thread.stop");
+          expect(keys).toHaveLength(1);
+        } else {
+          expect(result.isError).toBe(false);
+          const { taskId } = result.structuredContent as { taskId: NodeId };
+          yield* Ref.set(thread.reply, "Finished after the unreadable reply.");
+          yield* Ref.set(thread.status, "completed");
+          yield* Deferred.succeed(thread.finished, undefined);
+          expect(yield* taskResult(a, taskId)).toMatchObject({ status: "completed" });
+          expect(yield* Ref.get(thread.stops)).toEqual([]);
+          expect(keys).toHaveLength(6);
+          expect(keys[0]).toEqual(expect.any(String));
+          expect(new Set(keys)).toEqual(new Set([keys[0]]));
+        }
+      }).pipe(Effect.provideService(FetchHttpClient.Fetch, fetch));
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
 it.effect(

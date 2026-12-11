@@ -24,7 +24,13 @@ import type * as HttpClientResponse from "effect/http/HttpClientResponse";
 
 import { unknownArguments } from "../mcp/advertisedJsonSchema.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
-import { isPeerRelayFailure, PEER_OFFLINE_MESSAGE, peerVersionSkewMessage } from "./PeerFailure.ts";
+import {
+  isPeerOfflineLinkError,
+  isPeerRelayFailure,
+  PEER_OFFLINE_MESSAGE,
+  peerVersionOrder,
+  peerVersionSkewMessage,
+} from "./PeerFailure.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 
 /** The only MCP protocol version a T3.CodeShip `/mcp` registers. */
@@ -109,7 +115,7 @@ export class PeerMcpClient extends Context.Service<
       environmentId: EnvironmentId,
       tool: string,
       schemaPath: string,
-    ) => Effect.Effect<OrchestratorMcpFailure>;
+    ) => Effect.Effect<OrchestratorMcpFailure & { readonly peerVersionMatches?: boolean }>;
   }
 >()("t3/peer/PeerMcpClient") {}
 
@@ -140,15 +146,34 @@ const ToolsListResponse = Schema.Struct({
 const decodeToolCallResponse = Schema.decodeUnknownEffect(ToolCallResponse);
 const decodeToolsListResponse = Schema.decodeUnknownEffect(ToolsListResponse);
 const decodeJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
-const decodeFailure = Schema.decodeUnknownOption(
-  Schema.fromJsonString(
-    Schema.Struct({
-      code: OrchestratorMcpFailure.fields.code,
-      message: Schema.String,
-      gateFailure: OrchestratorMcpFailure.fields.gateFailure,
-    }),
-  ),
+const decodeRefusal = Schema.decodeUnknownOption(
+  Schema.Struct({ code: Schema.String, message: Schema.String }),
 );
+const decodeKnownFailure = Schema.decodeUnknownOption(OrchestratorMcpFailure);
+const isKnownFailureCode = Schema.is(OrchestratorMcpFailure.fields.code);
+
+const refusedByPeer = (text: string): OrchestratorMcpFailure => {
+  const payload = Option.getOrUndefined(decodeJson(text));
+  const refusal = decodeRefusal(payload);
+  if (Option.isNone(refusal)) {
+    return new OrchestratorMcpFailure({
+      code: "orchestration_error",
+      message: "The linked environment refused the call.",
+    });
+  }
+  const { code, message } = refusal.value;
+  return Option.getOrElse(
+    decodeKnownFailure({
+      ...(Predicate.isReadonlyObject(payload) ? payload : {}),
+      _tag: "OrchestratorMcpFailure",
+    }),
+    () =>
+      new OrchestratorMcpFailure({
+        code: isKnownFailureCode(code) ? code : "orchestration_error",
+        message,
+      }),
+  );
+};
 
 /** A peer link problem, as the agent that asked hears it. */
 const fromLinkError = (error: PeerLinkError) =>
@@ -158,7 +183,7 @@ const fromLinkError = (error: PeerLinkError) =>
         ? "invalid_request"
         : error.reason === "expired" || error.reason === "incompatible"
           ? "capability_denied"
-          : error.reason === "peer_offline"
+          : isPeerOfflineLinkError(error)
             ? "peer_offline"
             : error.reason === "unreachable"
               ? "unreachable"
@@ -479,23 +504,26 @@ const make = Effect.gen(function* () {
       ),
   );
 
-  const badToolResult = (peer: Peer, tool: string, schemaPath: string) => {
-    const message = peerVersionSkewMessage(peer);
-    if (message === undefined) return Effect.fail(schemaFailure(tool, schemaPath, "unknown"));
-    return links.recordUnreadable(peer.environmentId, peer.serverVersion).pipe(
-      Effect.andThen(
-        Effect.fail(
-          new OrchestratorMcpFailure({
-            code: "version_mismatch",
-            executed: "unknown",
-            tool,
-            schemaPath,
-            message,
-          }),
-        ),
-      ),
-    );
-  };
+  const resultSchemaFailure = Effect.fnUntraced(function* (
+    peer: Pick<Peer, "environmentId" | "label" | "serverVersion"> | undefined,
+    tool: string,
+    schemaPath: string,
+  ) {
+    if (peer !== undefined) {
+      const message = peerVersionSkewMessage(peer);
+      if (message !== undefined) {
+        yield* links.recordUnreadable(peer.environmentId, peer.serverVersion);
+        return new OrchestratorMcpFailure({
+          code: "version_mismatch",
+          executed: "unknown",
+          tool,
+          schemaPath,
+          message,
+        });
+      }
+    }
+    return schemaFailure(tool, schemaPath, "unknown");
+  });
 
   const startSession = Effect.fnUntraced(function* (peer: Peer) {
     const sessionId = yield* openSession(peer, peer.callHeaders);
@@ -758,28 +786,18 @@ const make = Effect.gen(function* () {
     ) {
       return yield* answerTooLarge(input.maxResultBytes);
     }
-    if (body.result.isError === true) {
-      // A refusal keeps the peer's own code, so the agent sees why it was refused.
-      const refused = decodeFailure(text);
-      if (Option.isSome(refused) && refused.value.code === "version_mismatch") {
-        return yield* badToolResult(peer, input.tool, "$");
-      }
-      return Result.fail(
-        Option.isSome(refused)
-          ? new OrchestratorMcpFailure(refused.value)
-          : new OrchestratorMcpFailure({
-              code: "orchestration_error",
-              message: "The linked environment refused the call.",
-            }),
-      );
-    }
+    if (body.result.isError === true) return Result.fail(refusedByPeer(text));
     const value = yield* Effect.fromOption(decodeJson(text)).pipe(
       Effect.mapError(() => framingFailure("unknown")),
     );
     return Result.succeed(
       Option.some(
         yield* SchemaParser.decodeUnknownEffect(input.success)(value).pipe(
-          Effect.catch((error) => badToolResult(peer, input.tool, `$${schemaIssuePath(error)}`)),
+          Effect.catch((error) =>
+            resultSchemaFailure(peer, input.tool, `$${schemaIssuePath(error)}`).pipe(
+              Effect.flatMap(Effect.fail),
+            ),
+          ),
         ),
       ),
     );
@@ -816,9 +834,18 @@ const make = Effect.gen(function* () {
   const recordResultSchemaFailure: PeerMcpClient["Service"]["recordResultSchemaFailure"] =
     Effect.fn("PeerMcpClient.recordResultSchemaFailure")(
       function* (environmentId, tool, schemaPath) {
-        const failure = schemaFailure(tool, schemaPath, "unknown");
+        const resolved = yield* links.resolve(environmentId).pipe(Effect.option);
+        const peer = Option.map(resolved, ({ link, serverVersion }) => ({
+          label: link.label,
+          serverVersion,
+          environmentId,
+        }));
+        const failure = yield* resultSchemaFailure(Option.getOrUndefined(peer), tool, schemaPath);
         yield* links.recordOutcome(environmentId, { error: failure.message });
-        return failure;
+        return Object.assign(failure, {
+          peerVersionMatches:
+            Option.isSome(peer) && peerVersionOrder(peer.value.serverVersion) === 0,
+        });
       },
     );
 
