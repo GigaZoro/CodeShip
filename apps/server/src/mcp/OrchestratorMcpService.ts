@@ -164,7 +164,11 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import * as AccountRouting from "../orchestration-v2/AccountRouting.ts";
-import { acceptedLinkedSeat, linkedQuotaProof } from "../orchestration-v2/AutoQuotaRouting.ts";
+import {
+  acceptedLinkedSeat,
+  describeAutoRouteExclusions,
+  linkedQuotaProof,
+} from "../orchestration-v2/AutoQuotaRouting.ts";
 import { runningTaskForScopeKey } from "../orchestration-v2/DelegatedWorkKey.ts";
 import * as ApiCreditUsage from "../provider/ApiCreditUsage.ts";
 import * as UsageResetRedeemer from "../usage/UsageResetRedeemer.ts";
@@ -882,11 +886,12 @@ export const requireAccountWithRoom = Effect.fn("OrchestratorMcpService.requireA
       }
       return yield* failure(
         "auto_mode_unavailable",
-        route.kind === "unknown"
+        (route.kind === "unknown"
           ? "Auto has no eligible provider for this launch, and the next available time is unknown. The thread was not created."
           : route.kind === "usage_limited"
             ? "Auto has no eligible route now; every eligible provider is currently usage-limited and the next available time is unknown. The thread was not created."
-            : `Auto has no eligible route now; the earliest ${route.kind} recovery is ${DateTime.formatIso(DateTime.makeUnsafe(route.atMs))}. The thread was not created.`,
+            : `Auto has no eligible route now; the earliest ${route.kind} recovery is ${DateTime.formatIso(DateTime.makeUnsafe(route.atMs))}. The thread was not created.`) +
+          describeAutoRouteExclusions(route.exclusions),
       );
     }
     if (Option.isNone(routing)) return;

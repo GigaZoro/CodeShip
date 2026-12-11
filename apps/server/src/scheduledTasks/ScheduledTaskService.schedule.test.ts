@@ -1,4 +1,4 @@
-import { MessageId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { CommandId, MessageId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { MemoryShortage } from "@t3tools/contracts/hostMemory";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type {
@@ -35,6 +35,8 @@ import * as TestClock from "effect/testing/TestClock";
 
 import * as AccountRouting from "../orchestration-v2/AccountRouting.ts";
 import * as AutoQuotaRoutingModule from "../orchestration-v2/AutoQuotaRouting.ts";
+import { quotaEvidenceKey } from "../orchestration-v2/AutoQuotaShadow.ts";
+import { codexWorkspaceFunding } from "../provider/CodexProvider.ts";
 import { AutoQuotaRouting } from "../orchestration-v2/AutoQuotaRouting.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectService from "../project/ProjectService.ts";
@@ -3229,13 +3231,17 @@ it.effect(
 );
 
 it.effect(
-  "scheduled Auto skips usage-limited Claude and Antigravity model-pool accounts across consecutive occurrences, including unknown resets and bound Auto threads (AB#10745)",
+  "scheduled Auto skips usage-limited accounts and starts on a verified Codex subscription (AB#10745, AB#12046)",
   () =>
     Effect.gen(function* () {
       const start = "2026-11-10T12:00:00.000Z";
       yield* TestClock.setTime(Date.parse(start));
       const projectId = ProjectId.make("project-run-history");
       const claudeDriver = ProviderDriverKind.make("claudeAgent");
+      const codexDriver = ProviderDriverKind.make("codex");
+      const codex = ProviderInstanceId.make("codex");
+      const redirected = ProviderInstanceId.make("codex_redirected");
+      const mismatched = ProviderInstanceId.make("codex_mismatched");
       const agDriver = ProviderDriverKind.make("antigravity");
       const claudeA = ProviderInstanceId.make("claudeAgent_akucheri");
       const claudeB = ProviderInstanceId.make("claudeAgent_school_acc");
@@ -3325,6 +3331,42 @@ it.effect(
         skills: [],
       });
 
+      const makeCodex = (instanceId: ProviderInstanceId): ServerProvider => ({
+        ...makeClaude(instanceId, {
+          checkedAt: start,
+          plan: "pro",
+          usageAllowed: true,
+          windows: [],
+        }),
+        driver: codexDriver,
+        auth: {
+          status: "authenticated",
+          type: "chatgpt",
+          funding: "unknown",
+          ...(instanceId === redirected ? {} : { fundingScope: "workspace" }),
+          workspaceId: instanceId,
+          email: "member@example.test",
+        },
+        models: [
+          {
+            slug: "gpt-6.2-astra",
+            name: "GPT-6.2 Astra",
+            aliases: [],
+            isCustom: false,
+            capabilities: {
+              optionDescriptors: effortDescriptors.map((option) => ({
+                ...option,
+                id: "reasoningEffort",
+              })),
+            },
+          },
+        ],
+      });
+      const autoSelection = {
+        instanceId: claudeA,
+        model: "claude-opus-5-5",
+        quotaAwareAuto: true,
+      };
       const providersRef = yield* Ref.make<ReadonlyArray<ServerProvider>>([
         makeClaude(claudeA),
         makeClaude(claudeB),
@@ -3335,8 +3377,12 @@ it.effect(
 
       const settingsLayer = ServerSettings.layerTest({
         failoverLimitedThreads: true,
+        scheduledTaskModelSelection: autoSelection,
         providerInstanceFailoverOrder: [claudeA, claudeB, agA, agB],
         providerInstances: {
+          [codex]: { driver: codexDriver, enabled: true },
+          [redirected]: { driver: codexDriver, enabled: true },
+          [mismatched]: { driver: codexDriver, enabled: true },
           [claudeA]: { driver: claudeDriver, enabled: true },
           [claudeB]: { driver: claudeDriver, enabled: true },
           [agA]: { driver: agDriver, enabled: true },
@@ -3348,7 +3394,31 @@ it.effect(
         getProviders: Ref.get(providersRef),
         refreshUsageIfStale: () => Ref.get(providersRef),
         autoWorkspaceModels: () => Effect.undefined,
-        fundingForWorkspace: () => Effect.succeed("included"),
+        fundingForWorkspace: (input) => {
+          const provider = input.provider;
+          if (provider.driver !== codexDriver) return Effect.succeed("unknown");
+          const client = {
+            request: (method: string) => {
+              switch (method) {
+                case "config/read":
+                  return Effect.succeed({
+                    config: { chatgpt_base_url: "https://chatgpt.com/backend-api/" },
+                  });
+                case "account/read":
+                  return Effect.succeed({
+                    account: { type: "chatgpt", email: provider.auth.email, planType: "pro" },
+                    requiresOpenaiAuth: true,
+                  });
+                default:
+                  return Effect.succeed({
+                    accountId: provider.instanceId === codex ? codex : "another-workspace",
+                    rateLimits: { planType: "pro" },
+                  });
+              }
+            },
+          } as unknown as Parameters<typeof codexWorkspaceFunding>[0];
+          return codexWorkspaceFunding(client, input, {});
+        },
         observedWorkspaceFunding: () => Effect.succeed("included"),
       });
       const instancesLayer = Layer.mock(ProviderInstanceRegistry)({
@@ -3452,6 +3522,7 @@ it.effect(
 
       const fullLayer = Layer.mergeAll(
         projectionLayer,
+        autoQuotaLayer,
         ScheduledTaskService.layer.pipe(
           Layer.provide(
             Layer.mergeAll(
@@ -3535,16 +3606,22 @@ it.effect(
         yield* TestClock.adjust("20 minutes");
         yield* Fiber.join(twoClaudeSkips);
         const claudeRuns = (yield* service.listRuns({ id: claudeTask.id })).runs;
+        const exclusions = [claudeA, claudeB].map((instanceId) => ({
+          instanceId,
+          model: "claude-opus-5-5",
+          reason: "usage_limited",
+          fundingSource: "model",
+        }));
         expect(claudeRuns.slice(0, 2)).toMatchObject([
           {
             outcome: "skipped",
             skipReason: "usage_limited",
-            usageLimit: { until: "2026-11-10T17:00:00.000Z" },
+            usageLimit: { until: "2026-11-10T17:00:00.000Z", exclusions },
           },
           {
             outcome: "skipped",
             skipReason: "usage_limited",
-            usageLimit: { until: "2026-11-10T17:00:00.000Z" },
+            usageLimit: { until: "2026-11-10T17:00:00.000Z", exclusions },
           },
         ]);
         expect((yield* Ref.get(pickedRoutes)).length).toBe(2);
@@ -3633,6 +3710,87 @@ it.effect(
           { outcome: "skipped", skipReason: "usage_limited", usageLimit: { until: null } },
           { outcome: "skipped", skipReason: "usage_limited", usageLimit: { until: null } },
         ]);
+
+        yield* service.setEnabled(
+          { id: agTask.id, enabled: false },
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        const exhausted = makeAntigravity(agA, {
+          checkedAt: DateTime.formatIso(yield* DateTime.now),
+          usageAllowed: false,
+          windows: [],
+        });
+        const unverified = [makeCodex(redirected), makeCodex(mismatched), exhausted];
+        yield* Ref.set(providersRef, [makeCodex(codex), ...unverified]);
+        const { task: codexTask } = yield* service.upsert(
+          yield* historyTask("Auto follows the scheduled default", {
+            schedule: { type: "interval", everyMs: 10 * 60_000 },
+            followsDefaultModel: true,
+          }),
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        const scheduledStart = yield* waitRuns(codexTask.id, 1);
+        yield* TestClock.adjust("11 minutes");
+        yield* Fiber.join(scheduledStart);
+        expect((yield* service.listRuns({ id: codexTask.id })).runs[0]).toMatchObject({
+          outcome: "succeeded",
+        });
+        yield* service.runNow({ id: codexTask.id });
+        expect((yield* Ref.get(pickedRoutes)).slice(-2).map((pick) => pick.instanceId)).toEqual([
+          codex,
+          codex,
+        ]);
+
+        yield* Ref.set(providersRef, unverified);
+        const scheduledSkip = yield* waitRuns(codexTask.id, 3);
+        yield* TestClock.adjust("10 minutes");
+        yield* Fiber.join(scheduledSkip);
+        const exclusionsAfterLoss = [
+          {
+            instanceId: redirected,
+            model: "gpt-6.2-astra",
+            reason: "funding_unverified",
+            fundingSource: "snapshot",
+          },
+          {
+            instanceId: mismatched,
+            model: "gpt-6.2-astra",
+            reason: "funding_unverified",
+            fundingSource: "workspace",
+          },
+          {
+            instanceId: agA,
+            model: "gemini-4-neon",
+            reason: "usage_limited",
+            fundingSource: "model",
+          },
+        ];
+        expect((yield* service.listRuns({ id: codexTask.id })).runs[0]).toMatchObject({
+          outcome: "skipped",
+          skipReason: "usage_limited",
+          usageLimit: { exclusions: exclusionsAfterLoss },
+        });
+
+        const routing = yield* AutoQuotaRouting;
+        const requestId = CommandId.make("ab12046-no-route");
+        const decision = yield* routing
+          .select({
+            requestId,
+            projectId,
+            workClass: "scheduled",
+            accepts: () => true,
+          })
+          .pipe(Effect.flip);
+        expect(decision).toMatchObject({
+          _tag: "QuotaRouteUnavailable",
+          exclusions: exclusionsAfterLoss,
+        });
+        const sql = yield* SqlClient.SqlClient;
+        const [shadow] = yield* sql<{ exclusions_json: string; funding_evidence: string }>`
+          SELECT exclusions_json, funding_evidence FROM auto_quota_shadow
+          WHERE request_key = ${quotaEvidenceKey("request", requestId)}`;
+        expect(shadow?.funding_evidence).toBe("unknown");
+        expect(JSON.parse(shadow!.exclusions_json)).toEqual(exclusionsAfterLoss);
       }).pipe(Effect.provide(fullLayer));
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );

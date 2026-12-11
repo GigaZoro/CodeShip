@@ -4135,6 +4135,7 @@ export const layer = Layer.effect(
           provider.supportedRuntimeModes.includes(boundAutoThread?.runtimeMode ?? task.runtimeMode),
         cachedOnly: options.cachedOnly,
       });
+      const exclusions = recovery.kind === "ready" ? undefined : recovery.exclusions;
       if (
         (recovery.kind === "measured" || recovery.kind === "estimated") &&
         // An unknown end outlasts any measured recovery.
@@ -4147,6 +4148,7 @@ export const layer = Layer.effect(
           until: DateTime.formatIso(DateTime.makeUnsafe(recovery.atMs)),
           accounts: recovery.accounts ?? [recovery.selection.instanceId],
           ...(unresolvedFallbacks.length > 0 ? { unresolvedFallbacks } : {}),
+          ...(exclusions === undefined ? {} : { exclusions }),
         };
       }
       if (recovery.kind === "usage_limited" && (!block || block.until !== null)) {
@@ -4157,9 +4159,10 @@ export const layer = Layer.effect(
           until: null,
           accounts: recovery.accounts,
           ...(unresolvedFallbacks.length > 0 ? { unresolvedFallbacks } : {}),
+          ...(exclusions === undefined ? {} : { exclusions }),
         };
       }
-      return block;
+      return block && exclusions !== undefined ? { ...block, exclusions } : block;
     });
 
     /**
@@ -4211,7 +4214,11 @@ export const layer = Layer.effect(
             : {}),
           next: waitsForRoom ? block.until : following,
           now,
-          usageLimit: { driver: block.driver, until: block.until },
+          usageLimit: {
+            driver: block.driver,
+            until: block.until,
+            ...("exclusions" in block ? { exclusions: block.exclusions } : {}),
+          },
           ...(block.unresolvedFallbacks?.length
             ? { unresolvedFallbacks: block.unresolvedFallbacks }
             : {}),

@@ -1170,7 +1170,9 @@ function nativeCodexBackend(
   const redirected = (values: Record<string, unknown>) =>
     (values.model_provider != null && values.model_provider !== "openai") ||
     values.openai_base_url != null ||
-    values.chatgpt_base_url != null ||
+    // config/read materializes the native default even when the user has no URL override.
+    (values.chatgpt_base_url != null &&
+      values.chatgpt_base_url !== "https://chatgpt.com/backend-api/") ||
     (isRecord(values.model_providers) && Object.hasOwn(values.model_providers, "openai"));
   if (
     redirected(config) ||

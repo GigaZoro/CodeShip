@@ -13,7 +13,12 @@ import {
   TrimmedNonEmptyString,
 } from "./baseSchemas.ts";
 import { MemoryShortage } from "./hostMemory.ts";
-import { AutoRoutingConstraints, ModelPick, ModelSelection } from "./modelSelection.ts";
+import {
+  AutoRouteExclusion,
+  AutoRoutingConstraints,
+  ModelPick,
+  ModelSelection,
+} from "./modelSelection.ts";
 import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
 import {
   OrchestrationV2Actor,
@@ -395,6 +400,7 @@ export type ScheduledTaskRunCheck = typeof ScheduledTaskRunCheck.Type;
 export const ScheduledTaskRunUsageLimit = Schema.Struct({
   driver: ProviderDriverKind,
   until: Schema.NullOr(IsoDateTime),
+  exclusions: Schema.optionalKey(Schema.Array(AutoRouteExclusion)),
 });
 export type ScheduledTaskRunUsageLimit = typeof ScheduledTaskRunUsageLimit.Type;
 

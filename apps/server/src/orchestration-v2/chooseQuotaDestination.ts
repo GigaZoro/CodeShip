@@ -3,6 +3,7 @@ import type { DelegatedTaskRole } from "@t3tools/contracts/delegatedTaskRole";
 import { isReasoningEffortOption } from "@t3tools/contracts/model";
 import {
   AutoCapabilityTier,
+  type AutoRouteExclusion,
   ModelSelection,
   type AutoRoutingConstraints,
 } from "@t3tools/contracts/modelSelection";
@@ -30,7 +31,12 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import type { AutoQuotaCandidateContext } from "./AccountRouting.ts";
+import {
+  autoDiagnosticModel,
+  autoFundingEvidence,
+  automaticAccountEligibility,
+  type AutoQuotaCandidateContext,
+} from "./AccountRouting.ts";
 import {
   autoQuotaAccountBinding,
   autoQuotaCapacities,
@@ -519,24 +525,68 @@ export const chooseQuotaDestination = Effect.fn("AutoQuota.chooseDestination")(f
   return yield* chooseRoute(context, workClass, options);
 });
 
+function routeExclusions(
+  context: AutoQuotaCandidateContext,
+  seat: ProviderWorkflowParticipant | undefined,
+  required: ModelSelection["options"],
+  eligibleAccounts: readonly AutoQuotaEntitlement[] | undefined,
+): AutoRouteExclusion[] {
+  const routes = Map.groupBy(
+    eligibleAccounts?.flatMap((account) => account.routes) ?? [],
+    (route) => route.selection.instanceId,
+  );
+  return context.providers.map((provider) => {
+    const admitted = routes.get(provider.instanceId);
+    const limited = admitted?.find((route) => route.recovery.kind !== "ready");
+    const targeted = seat?.targets?.find(
+      (target) =>
+        !target.environmentId &&
+        (!target.driverKind || target.driverKind === provider.driver) &&
+        (!target.providerInstanceId || target.providerInstanceId === provider.instanceId),
+    );
+    const profile = resolveQuotaAwareAutoProfiles(provider, () => true, required)[0];
+    const model =
+      (admitted?.find((route) => route.recovery.kind === "ready") ?? limited)?.selection.model ??
+      targeted?.model ??
+      profile?.model ??
+      null;
+    const { source } = autoFundingEvidence(provider, model, context);
+    let reason: AutoRouteExclusion["reason"] = "not_eligible";
+    if (admitted?.length && admitted.every((route) => route.recovery.kind !== "ready")) {
+      reason = "usage_limited";
+    } else if (
+      !admitted?.length &&
+      eligibleAccounts !== undefined &&
+      context.executableInstanceIds.has(provider.instanceId) &&
+      (!seat?.targets || targeted) &&
+      model !== null
+    ) {
+      const admission = automaticAccountEligibility(provider, { ...context, model });
+      if (admission.kind === "funding_unverified" || admission.kind === "metered")
+        reason = admission.kind;
+    }
+    return {
+      instanceId: provider.instanceId,
+      model: autoDiagnosticModel(provider, model),
+      reason,
+      fundingSource: source,
+    };
+  });
+}
+
 const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
   context: AutoQuotaCandidateContext,
   workClass: AutoRouteDecision["workClass"],
   options: DestinationOptions,
 ) {
   const demand = yield* acceptedDemand(context.projectId, options);
-  const unavailable: {
-    readonly kind: "unavailable";
-    readonly recovery: { readonly kind: "unknown"; readonly selection: null };
-    readonly limited?: {
-      readonly driver: ServerProvider["driver"];
-      readonly accounts: ReadonlyArray<ServerProvider["instanceId"]>;
+  if (!demand)
+    return {
+      kind: "unavailable" as const,
+      recovery: { kind: "unknown" as const, selection: null },
+      limited: undefined,
+      exclusions: routeExclusions(context, undefined, options.requiredOptions, undefined),
     };
-  } = {
-    kind: "unavailable",
-    recovery: { kind: "unknown", selection: null },
-  };
-  if (!demand) return unavailable;
   const { plans, plan, claim } = demand;
   const role =
     options.role ??
@@ -835,6 +885,7 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
     return {
       kind: "unavailable" as const,
       recovery,
+      exclusions: routeExclusions(context, seat, options.requiredOptions, eligibleAccounts),
       ...(limitedDriver !== null && limitedAccounts.length > 0
         ? { limited: { driver: limitedDriver, accounts: limitedAccounts } }
         : {}),

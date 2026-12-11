@@ -1,6 +1,6 @@
 import type { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { DEFAULT_MODEL_BY_PROVIDER, type ServerProviderFunding } from "@t3tools/contracts/model";
-import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { AutoRouteExclusion, ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
 import { isProviderAvailable } from "@t3tools/contracts/provider";
 import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
@@ -634,6 +634,35 @@ function usableModel(provider: ServerProvider, input: ModelAdmissionInput): stri
 const knownLimitEnd = (limit: LimitEnd | null) =>
   limit !== null && Number.isFinite(limit.end) ? limit : null;
 
+export function autoFundingEvidence(
+  provider: ServerProvider,
+  model: string | null,
+  context: Pick<AccountRoutingContext, "workspaceFunding" | "workspaceFundingByModel">,
+): { funding: ServerProviderFunding | undefined; source: AutoRouteExclusion["fundingSource"] } {
+  const modelFunding = provider.models.find((entry) => entry.slug === model)?.funding;
+  if (provider.auth.fundingScope === "workspace") {
+    if (modelFunding === "metered" || modelFunding === "unknown")
+      return { funding: modelFunding, source: "model" };
+    const funding = context.workspaceFundingByModel
+      ? model === null
+        ? undefined
+        : context.workspaceFundingByModel.get(provider.instanceId)?.get(model)
+      : context.workspaceFunding?.get(provider.instanceId);
+    return { funding, source: "workspace" };
+  }
+  if (modelFunding !== undefined) return { funding: modelFunding, source: "model" };
+  const funding = provider.auth.funding;
+  return { funding, source: funding === undefined ? "none" : "snapshot" };
+}
+
+export function autoDiagnosticModel(provider: ServerProvider, model: string | null): string | null {
+  return model !== null &&
+    /^[a-z0-9][a-z0-9_.:/-]{0,95}$/i.test(model) &&
+    provider.models.some((entry) => entry.slug === model && !entry.isCustom)
+    ? model
+    : null;
+}
+
 /** Checks a proposed automatic pick before ranking it or waiting for its usage to reset. */
 export function automaticAccountEligibility(
   provider: ServerProvider,
@@ -648,15 +677,7 @@ export function automaticAccountEligibility(
   )
     return { kind: "account_unavailable" } as const;
   if (isCodexCloudAccount(provider)) return { kind: "metered" } as const;
-  const modelFunding = provider.models.find((entry) => entry.slug === model)?.funding;
-  const funding =
-    provider.auth.fundingScope === "workspace"
-      ? modelFunding === "metered" || modelFunding === "unknown"
-        ? modelFunding
-        : input.workspaceFundingByModel === undefined
-          ? input.workspaceFunding?.get(provider.instanceId)
-          : input.workspaceFundingByModel.get(provider.instanceId)?.get(model)
-      : (modelFunding ?? provider.auth.funding);
+  const { funding } = autoFundingEvidence(provider, model, input);
   if (isPayPerUseAccount(provider)) return { kind: "metered" } as const;
   if (funding !== "included")
     return { kind: funding === "metered" ? "metered" : "funding_unverified" } as const;
@@ -3047,6 +3068,12 @@ export const layer = Layer.effect(
                   if (cached) return cached;
                   const funding = yield* verify({ provider, model, cwd });
                   byModel.set(model, funding);
+                  yield* Effect.annotateCurrentSpan({
+                    "provider.instance_id": provider.instanceId,
+                    "provider.model": autoDiagnosticModel(provider, model) ?? "",
+                    "funding.verdict": funding,
+                    "funding.source": input.cachedOnly ? "workspace_cache" : "workspace_probe",
+                  });
                   return funding;
                 });
                 for (const model of named) yield* check(model);

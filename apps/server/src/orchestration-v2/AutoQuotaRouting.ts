@@ -2,10 +2,11 @@ import * as Schema from "effect/Schema";
 import { usageAccountKey } from "@t3tools/provider-core/server/usageLimits";
 import type { CommandId, NodeId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { DelegatedTaskRole } from "@t3tools/contracts/delegatedTaskRole";
-import type {
-  AutoRoutingConstraints,
-  ModelSelection,
-  QuotaProfileBinding,
+import {
+  AutoRouteExclusion,
+  type AutoRoutingConstraints,
+  type ModelSelection,
+  type QuotaProfileBinding,
 } from "@t3tools/contracts/modelSelection";
 import type { AutoRouteDecision } from "@t3tools/contracts/orchestrationV2";
 import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
@@ -78,7 +79,7 @@ export const acceptedLinkedSeat = (
 });
 export class QuotaRouteUnavailable extends Schema.TaggedError<QuotaRouteUnavailable>()(
   "QuotaRouteUnavailable",
-  { message: Schema.String },
+  { message: Schema.String, exclusions: Schema.optionalKey(Schema.Array(AutoRouteExclusion)) },
 ) {}
 
 type QuotaRouteError =
@@ -110,7 +111,21 @@ export interface QuotaDestinationRequest {
   readonly accepts: (provider: ServerProvider, selection: ModelSelection) => boolean;
 }
 
-type QuotaAvailability =
+export function describeAutoRouteExclusions(exclusions: readonly AutoRouteExclusion[] | undefined) {
+  return exclusions?.length
+    ? " Excluded accounts (" +
+        exclusions
+          .map(({ instanceId, model, reason, fundingSource }) =>
+            [instanceId, model, reason, fundingSource].filter((value) => value !== null).join(" "),
+          )
+          .join(", ") +
+        ")."
+    : "";
+}
+
+type UnavailableQuota = {
+  readonly exclusions?: readonly AutoRouteExclusion[];
+} & (
   | { readonly kind: "unknown" }
   | {
       readonly kind: "usage_limited";
@@ -118,19 +133,23 @@ type QuotaAvailability =
       readonly accounts: ReadonlyArray<ServerProvider["instanceId"]>;
     }
   | {
+      readonly kind: "measured" | "estimated";
+      readonly atMs: number;
+      readonly selection: ModelSelection;
+      readonly driver: ServerProvider["driver"];
+      readonly accounts?: ReadonlyArray<ServerProvider["instanceId"]>;
+    }
+);
+
+type QuotaAvailability =
+  | UnavailableQuota
+  | {
       readonly kind: "ready";
       readonly selection: ModelSelection;
       readonly driver: ServerProvider["driver"];
       readonly entitlement: string | null;
       readonly onCredits: boolean;
       readonly accountBinding?: string | null;
-    }
-  | {
-      readonly kind: "measured" | "estimated";
-      readonly atMs: number;
-      readonly selection: ModelSelection;
-      readonly driver: ServerProvider["driver"];
-      readonly accounts?: ReadonlyArray<ServerProvider["instanceId"]>;
     };
 
 export class AutoQuotaRouting extends Context.Service<
@@ -188,6 +207,14 @@ export const layer = Layer.effect(
           ...(background ? { background: true } : {}),
         });
         const chosen = yield* chooseQuotaDestination(context, input.workClass, input);
+        if (chosen.kind === "unavailable") {
+          yield* Effect.annotateCurrentSpan({
+            "auto.exclusions": chosen.exclusions.map(
+              ({ instanceId, model, reason, fundingSource }) =>
+                [instanceId, model ?? "", reason, fundingSource].join(" "),
+            ),
+          });
+        }
         return { chosen, context };
       },
       Effect.provideService(SqlClient.SqlClient, ledger),
@@ -199,7 +226,12 @@ export const layer = Layer.effect(
         const proposed = chosen.kind === "selected" ? chosen.decision : null;
         yield* recordQuotaShadow({
           ...(input.retryOfRunId === undefined ? {} : { retryOfRunId: input.retryOfRunId }),
-          fundingEvidence: context.fundingEvidence ?? "known",
+          fundingEvidence:
+            chosen.kind === "unavailable" &&
+            chosen.exclusions.some((entry) => entry.reason === "funding_unverified")
+              ? "unknown"
+              : (context.fundingEvidence ?? "known"),
+          ...(chosen.kind === "unavailable" ? { exclusions: chosen.exclusions } : {}),
           requestId: input.requestId,
           projectId: input.projectId,
           workClass: input.workClass,
@@ -228,16 +260,16 @@ export const layer = Layer.effect(
               : { accountBinding: chosen.decision.accountBinding }),
             onCredits: chosen.decision.onCredits === true,
           };
-        const recovery = chosen.recovery;
-        if (recovery.kind !== "measured" && recovery.kind !== "estimated") {
-          return chosen.limited !== undefined
-            ? {
-                kind: "usage_limited" as const,
-                driver: chosen.limited.driver,
-                accounts: chosen.limited.accounts,
-              }
-            : { kind: "unknown" as const };
-        }
+        const { recovery, exclusions, limited } = chosen;
+        const unavailable = limited
+          ? {
+              kind: "usage_limited" as const,
+              driver: limited.driver,
+              accounts: limited.accounts,
+              exclusions,
+            }
+          : { kind: "unknown" as const, exclusions };
+        if (recovery.kind !== "measured" && recovery.kind !== "estimated") return unavailable;
         const selection = recovery.selection;
         const driver = context.providers.find(
           (provider) => provider.instanceId === selection?.instanceId,
@@ -246,17 +278,12 @@ export const layer = Layer.effect(
           ? {
               kind: recovery.kind,
               atMs: recovery.atMs,
+              exclusions,
               selection,
               driver,
-              ...(chosen.limited === undefined ? {} : { accounts: chosen.limited.accounts }),
+              ...(limited === undefined ? {} : { accounts: limited.accounts }),
             }
-          : chosen.limited !== undefined
-            ? {
-                kind: "usage_limited" as const,
-                driver: chosen.limited.driver,
-                accounts: chosen.limited.accounts,
-              }
-            : { kind: "unknown" as const };
+          : unavailable;
       }),
       select: Effect.fn("AutoQuotaRouting.select")(function* (input) {
         const chosen = yield* decide(input);
@@ -279,7 +306,10 @@ export const layer = Layer.effect(
             : chosen.limited !== undefined
               ? "Auto has no eligible route now. Every eligible provider is currently usage-limited and the next available time is unknown."
               : "Auto has no eligible provider with verified funding for this workspace. The next available time is unknown.";
-        return yield* new QuotaRouteUnavailable({ message });
+        return yield* new QuotaRouteUnavailable({
+          message: message + describeAutoRouteExclusions(chosen.exclusions),
+          exclusions: chosen.exclusions,
+        });
       }),
     };
   }),

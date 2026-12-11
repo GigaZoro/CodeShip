@@ -6,6 +6,14 @@ import { TrimmedNonEmptyString } from "./baseSchemas.ts";
 import { ProviderOptionSelection, ProviderOptionSelections } from "./model.ts";
 import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
 
+export const AutoRouteExclusion = Schema.Struct({
+  instanceId: ProviderInstanceId,
+  model: Schema.NullOr(TrimmedNonEmptyString),
+  reason: Schema.Literals(["usage_limited", "funding_unverified", "metered", "not_eligible"]),
+  fundingSource: Schema.Literals(["workspace", "model", "snapshot", "none"]),
+});
+export type AutoRouteExclusion = typeof AutoRouteExclusion.Type;
+
 export const QuotaProfileBinding = Schema.Struct({
   driver: ProviderDriverKind,
   proof: Schema.String.check(Schema.isPattern(/^[a-f0-9]{16}$/)),

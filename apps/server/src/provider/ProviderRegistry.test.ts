@@ -852,6 +852,10 @@ it.layer(
               request: (method: string, params: { cwd?: string } | null) => {
                 if (method === "config/read") {
                   assert.equal(params?.cwd, cwd);
+                  if (cwd === "/redirected-chatgpt")
+                    return Effect.succeed({
+                      config: { chatgpt_base_url: "https://proxy.example.test/backend-api/" },
+                    });
                   if (cwd === "/redirected")
                     return Effect.succeed({ config: { model_provider: "paid" } });
                   if (cwd === "/shadowed")
@@ -860,7 +864,9 @@ it.layer(
                         model_providers: { openai: { base_url: "https://metered.example" } },
                       },
                     });
-                  return Effect.succeed({ config: {} });
+                  return Effect.succeed({
+                    config: { chatgpt_base_url: "https://chatgpt.com/backend-api/" },
+                  });
                 }
                 if (method === "account/read")
                   return Effect.succeed({
@@ -878,6 +884,7 @@ it.layer(
           };
           assert.equal(yield* read("/subscription"), "included");
           assert.equal(yield* read("/redirected"), "unknown");
+          assert.equal(yield* read("/redirected-chatgpt"), "unknown");
           assert.equal(yield* read("/shadowed"), "unknown");
           assert.equal(yield* read("/subscription", "enterprise_cbp_usage_based"), "metered");
           assert.equal(yield* read("/subscription", "plus", "other-workspace"), "unknown");
@@ -1249,7 +1256,10 @@ it.layer(
                 account: { type: "chatgpt", email: "test@example.com", planType: "pro" },
                 requiresOpenaiAuth: true,
               },
-              "config/read": { config: {}, origins: {} },
+              "config/read": {
+                config: { chatgpt_base_url: "https://chatgpt.com/backend-api/" },
+                origins: {},
+              },
               "skills/list": { data: [] },
               "model/list": { data: [] },
             };
@@ -1304,6 +1314,8 @@ it.layer(
         const status = yield* Fiber.join(fiber);
 
         assert.strictEqual(status.auth.status, "authenticated");
+        assert.strictEqual(status.auth.funding, "unknown");
+        assert.strictEqual(status.auth.fundingScope, "workspace");
         assert.isUndefined(status.usageLimits?.unavailable);
         assert.strictEqual(status.usageLimits?.windows[0]?.usedPercent, 42);
       }),
