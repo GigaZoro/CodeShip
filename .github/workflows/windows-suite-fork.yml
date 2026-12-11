@@ -81,8 +81,49 @@ jobs:
           } catch {
             Write-Host "Handle unavailable: $_"
           }
+          $monitorArchive = Join-Path $env:RUNNER_TEMP ProcessMonitor.zip
+          $monitorDirectory = Join-Path $env:RUNNER_TEMP procmon
+          $env:REVIEW_PROCMON_LOG = Join-Path $env:RUNNER_TEMP review-file-operations.pml
+          $env:REVIEW_PROCMON_FAILURE = Join-Path $env:RUNNER_TEMP review-failed-workspace.txt
+          $csv = Join-Path $env:RUNNER_TEMP review-file-operations.csv
+          try {
+            Invoke-WebRequest https://download.sysinternals.com/files/ProcessMonitor.zip -OutFile $monitorArchive -TimeoutSec 30
+            Expand-Archive $monitorArchive $monitorDirectory
+            $monitor = Join-Path $monitorDirectory Procmon64.exe
+            $signature = Get-AuthenticodeSignature $monitor
+            if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notlike '*Microsoft*') {
+              throw "Unexpected Process Monitor signature: $($signature.Status)"
+            }
+            $env:REVIEW_PROCMON_EXE = $monitor
+          } catch {
+            Write-Host "Process Monitor unavailable: $_"
+          }
           $trace = Join-Path $env:GITHUB_WORKSPACE .github/scripts/claude-review-windows-trace.cjs
           $trace = $trace.Replace([char]92, [char]47)
           $env:REVIEW_PROCESS_TRACE = Join-Path $env:RUNNER_TEMP review-processes.jsonl
           $env:NODE_OPTIONS = "$env:NODE_OPTIONS --require=`"$trace`""
-          vp test run --shard 2/8
+          $testStatus = 1
+          try {
+            $PSNativeCommandUseErrorActionPreference = $false
+            vp test run --shard 2/8
+            $testStatus = $LASTEXITCODE
+          } finally {
+            $env:NODE_OPTIONS = ""
+            if ($env:REVIEW_PROCMON_EXE -and (Test-Path $env:REVIEW_PROCMON_LOG)) {
+              Start-Process $env:REVIEW_PROCMON_EXE -ArgumentList "-AcceptEula", "-Quiet", "-Terminate" -Wait
+              if (Test-Path $env:REVIEW_PROCMON_FAILURE) {
+                try {
+                  Start-Process $env:REVIEW_PROCMON_EXE -ArgumentList "-AcceptEula", "-Quiet", "-OpenLog", $env:REVIEW_PROCMON_LOG, "-SaveAs", $csv -Wait
+                  if (Test-Path $csv) {
+                    python ../../.github/scripts/windows-review-file-events.py $csv $env:REVIEW_PROCMON_FAILURE
+                  } else {
+                    Write-Host "Process Monitor did not export its trace"
+                  }
+                } finally {
+                  Remove-Item $csv -Force -ErrorAction SilentlyContinue
+                }
+              }
+              Remove-Item $env:REVIEW_PROCMON_LOG -Force -ErrorAction SilentlyContinue
+            }
+          }
+          exit $testStatus
