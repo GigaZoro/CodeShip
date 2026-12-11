@@ -40,11 +40,21 @@ vi.mock(import("./office/WordDocument"), async () => {
   };
 });
 
+import { expectNoColdModules } from "../../../test/coldModules";
 import { AttachmentFilePreview } from "./AttachmentFilePreview";
 import JSZip from "jszip";
 import { OFFICE_PREVIEW_MAX_COLUMNS, type OfficeWorkerResult } from "./officePreviewProtocol";
 import { WORD_LIMITS } from "./officeArchive";
 import { previewErrorText, previewFailureText } from "./previewFailureMessages";
+import "./OfficeFilePreview";
+import "./OfficeViewer";
+import "./OpenXmlOfficeViewer";
+import "./office/OfficePages";
+import "./office/Presentation";
+import "./office/Spreadsheet";
+import "./office/WordDocument";
+
+expectNoColdModules();
 
 it.each(["<w:body/>", "<w:body></w:body>"])(
   "opens an empty Word document with %s",

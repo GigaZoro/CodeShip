@@ -47,6 +47,8 @@ Rules for writing tests, and for asking for them in review.
   });
   ```
 
+- A test that mounts `lazy()` components imports them statically at the top of the file. Otherwise its timed wait includes one dev-server round trip per import level, which fails on a congested runner. `expectNoColdModules()` from `apps/web/test/coldModules.ts` enforces this in a file that calls it.
+
 ## Traps
 
 - **Shared database.** Tests inside one `it.layer(layerTest)` block (`runtimeLayer.test.ts`, `FoundationPersistence.test.ts`) share a database, and `worker.runOnce()` claims the oldest effect from any thread. A test that leaves outbox rows pending breaks later ones: run the handler directly and settle or delete only your own rows by `effect_id` or `thread_id`.

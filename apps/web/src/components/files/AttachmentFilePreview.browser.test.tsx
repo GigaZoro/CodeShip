@@ -83,6 +83,7 @@ vi.mock(import("pdfjs-dist/build/pdf.worker.min.mjs?url"), async () => {
 });
 
 import { __setClientSettingsForTests, getClientSettings } from "~/hooks/useSettings";
+import { expectNoColdModules, loadedModules } from "../../../test/coldModules";
 import { AttachmentFilePreview } from "./AttachmentFilePreview";
 import { WorkspaceBrowserPreview, WorkspaceLargeTextPreview } from "./FilePreviewPanel";
 import LargeTextViewer from "./LargeTextViewer";
@@ -96,8 +97,19 @@ import { decodeImagePreview } from "./decodeImagePreview";
 import type { BinaryWorkerResult } from "./binaryPreviewProtocol";
 import type { TextPreviewResult } from "./largeTextProtocol";
 import type { ReactElement } from "react";
+import "./FontFilePreview";
+import "./FontViewer";
+import "./MermaidViewer";
+import "./NotebookPreview";
+import "./OfficeViewer";
+import "./OpenXmlOfficeViewer";
+import "./PdfViewer";
+import "./PreviewImageContent";
+import "./office/WordDocument";
 import type { OfficeWorkerResult } from "./officePreviewProtocol";
 import { previewErrorText } from "./previewFailureMessages";
+
+expectNoColdModules();
 
 // Real worker imports and WASM initialization can exceed waitFor's default second
 // when the full browser project runs concurrently on CI.
@@ -1284,6 +1296,10 @@ it("reloads a workspace Word file after a preview remount", async () => {
     timeout: 10_000,
   });
   expect(screen.container.textContent).not.toContain("Original outlook");
+  // Each document starts its own preparation worker, which compiles everything it imports again.
+  const modules = loadedModules();
+  expect(modules.filter((path) => path.includes("officePreview.worker"))).toHaveLength(2);
+  expect(modules.filter((path) => /\/deps\/effect[_.-]/.test(path))).toEqual([]);
 });
 
 it("clears an Office metadata error when the same URL becomes previewable", async () => {
