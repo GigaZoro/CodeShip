@@ -2618,6 +2618,12 @@ it.effect(
       );
       // So may a review whose date does not parse.
       const undatedReview = yield* reviewed("unreadable:review-date", 30);
+      // A JSON null is no link either.
+      const nullLink = yield* create("unreadable:null-link");
+      yield* linkPullRequest(nullLink, 6 * 60, { state: "open" }, undefined, 917);
+      // A merge recorded at the instant of the approval landed it, however each date is read.
+      const mergedAtApproval = yield* reviewed("landed:merged-at-approval", 30);
+      yield* linkPullRequest(mergedAtApproval, 40, { state: "merged", mergedAt: iso(30) });
       // Its own landing counts only from its own checkout, without moving elsewhere first.
       yield* landWithCommand(
         yield* reviewed("ready:own-landing-moved", 30),
@@ -2750,6 +2756,23 @@ it.effect(
       WHERE thread_id = ${undatedReview.id}
     `;
       yield* sql`
+      UPDATE orchestration_v2_projection_threads
+      SET payload_json = json_set(payload_json, '$.pullRequests', json('[null]'))
+      WHERE thread_id = ${nullLink.id}
+    `;
+      // At this instant a plain conversion to Julian days and SQLite's differ in the last bit.
+      const approvalInstant = "2026-12-10T00:01:55.000Z";
+      yield* sql`
+      UPDATE orchestration_v2_projection_subagents SET completed_at = ${approvalInstant}
+      WHERE thread_id = ${mergedAtApproval.id}
+    `;
+      yield* sql`
+      UPDATE orchestration_v2_projection_threads
+      SET payload_json = json_set(payload_json, '$.pullRequests[0].snapshot.mergedAt', ${approvalInstant},
+        '$.pullRequests[0].snapshot.syncedAt', ${approvalInstant})
+      WHERE thread_id = ${mergedAtApproval.id}
+    `;
+      yield* sql`
       UPDATE orchestration_v2_projection_subagents SET payload_json = '{}'
       WHERE thread_id = ${shapelessVeto.id} AND subagent_id LIKE '%:review:30'
     `;
@@ -2797,6 +2820,11 @@ it.effect(
         (yield* Effect.flip(store.hasChangeInFlight(undatedReview.id)))._tag,
         "ProjectionStoreSetupError",
       );
+      assert.equal(
+        (yield* Effect.flip(store.hasChangeInFlight(nullLink.id)))._tag,
+        "ProjectionStoreSetupError",
+      );
+      assert.isFalse(yield* store.hasChangeInFlight(mergedAtApproval.id));
 
       assert.deepEqual(yield* store.getThreadsAwaitingLanding, [
         ThreadId.make("ready:review-30h"),

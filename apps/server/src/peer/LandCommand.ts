@@ -134,13 +134,21 @@ function wordsOutsideRedirections(script: string): ReadonlyArray<string> {
       else if (index + 1 < script.length) word += script[++index];
       continue;
     }
-    if (char === "'" || char === '"') {
-      const end = script.indexOf(char, index + 1);
+    if (char === "'") {
+      const end = script.indexOf("'", index + 1);
       const close = end === -1 ? script.length : end;
-      const text = script.slice(index + 1, close);
-      word += char === '"' ? text.replace(/\\(["\\$`])/g, "$1") : text;
+      word += script.slice(index + 1, close);
       quoted = true;
       index = close;
+      continue;
+    }
+    if (char === '"') {
+      // Inside double quotes a backslash escapes `"`, `\`, `$` and a backtick, so `\"` closes nothing.
+      for (index++; index < script.length && script[index] !== '"'; index++) {
+        const escaped = script[index] === "\\" && /["\\$`]/.test(script[index + 1] ?? "");
+        word += script[escaped ? ++index : index];
+      }
+      quoted = true;
       continue;
     }
     if (char === "#" && word === "" && !quoted) {

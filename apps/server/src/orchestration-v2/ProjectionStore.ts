@@ -1872,7 +1872,9 @@ interface LandingCandidateRow {
 }
 
 const decodeLandingLink = Schema.decodeUnknownEffect(Schema.fromJsonString(ThreadPullRequestLink));
-const julianDay = (iso: string) => Date.parse(iso) / 86_400_000 + 2_440_587.5;
+// SQLite's julianday divides whole milliseconds since the Julian epoch once; the same division keeps
+// a date read here equal to the same date read in SQL.
+const julianDay = (iso: string) => (Date.parse(iso) + 210_866_760_000_000) / 86_400_000;
 
 interface LandingCopy {
   readonly link: ThreadPullRequestLink;
@@ -11773,7 +11775,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         -- link at all may hide the chat's veto.
         own_links AS MATERIALIZED (
           SELECT live.thread_id,
-            CASE WHEN link.atom IS NULL THEN link.value ELSE json_quote(link.value) END AS link
+            CASE WHEN link.type IN ('object', 'array') THEN link.value ELSE json_quote(link.value) END AS link
           FROM live, json_each(live.pull_requests) AS link
         ),
         linked_pull_requests AS MATERIALIZED (
