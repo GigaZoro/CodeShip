@@ -49,7 +49,6 @@ import {
   type OrchestratorMcpModelOption,
   type OrchestratorMcpModelTarget,
   type OrchestratorMcpReportScheduledRunInput,
-  type OrchestratorMcpReportScheduledRunResult,
   type OrchestratorMcpRequestSecretInput,
   type OrchestratorMcpRequestSecretResult,
   type OrchestratorMcpReviewAssignmentInput,
@@ -402,8 +401,10 @@ export interface OrchestratorMcpServiceShape {
   ) => Effect.Effect<OrchestratorMcpClaimScheduledTaskOccurrenceResult, OrchestratorMcpFailure>;
   readonly reportScheduledRun: (
     scope: McpInvocationScope,
-    input: OrchestratorMcpReportScheduledRunInput,
-  ) => Effect.Effect<OrchestratorMcpReportScheduledRunResult, OrchestratorMcpFailure>;
+    input: Omit<OrchestratorMcpReportScheduledRunInput, "outcome"> & {
+      readonly outcome: OrchestratorMcpReportScheduledRunInput["outcome"] | "no_work";
+    },
+  ) => Effect.Effect<ScheduledTaskId, OrchestratorMcpFailure>;
   readonly updateScheduledTask: (
     scope: McpInvocationScope,
     input: OrchestratorMcpUpdateScheduledTaskInput,
@@ -4000,14 +4001,13 @@ const make = Effect.gen(function* () {
             "Only the chat of a scheduled run can report its result.",
           );
         }
-        const scheduledTaskId = yield* scheduledTasks
+        return yield* scheduledTasks
           .reportRunResult({ threadId: scope.thread.threadId, ...input })
           .pipe(
             Effect.mapError((error) =>
               failure("invalid_request", `Could not report the run: ${error.message}`),
             ),
           );
-        return { scheduledTaskId, outcome: input.outcome };
       },
     ),
     updateScheduledTask: Effect.fn("OrchestratorMcpService.updateScheduledTask")(

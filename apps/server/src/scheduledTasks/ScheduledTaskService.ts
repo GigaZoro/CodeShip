@@ -25,6 +25,7 @@ import {
   defaultScheduledTaskMachineOrder,
   MAX_SCHEDULED_TASK_DESCRIPTION_LENGTH,
   MAX_SCHEDULED_TASK_MAX_LIVE_RUNS,
+  MIN_SCHEDULED_TASK_INTERVAL_MS,
   RUN_CONDITION_FAILING_STREAK,
   ScheduledTask,
   type ScheduledTaskApplySharedInput,
@@ -221,6 +222,7 @@ const revisionConflict = (taskId: ScheduledTaskId) =>
 const ORIGIN_KEYED_SHARES_UPGRADE = "origin-keyed-shares";
 const INTERRUPTED_BY_RESTART = "Run was interrupted by a server restart.";
 const MINUTE_MS = 60_000;
+const MAX_INTERVAL_BACKOFF_MS = 2 * 60 * MINUTE_MS;
 // An occurrence of a one-machine task counts as run if a machine started it within this
 // long before the occurrence was due.
 const ONE_MACHINE_WINDOW_CAP_MS = 12 * 60 * MINUTE_MS;
@@ -805,7 +807,7 @@ export class ScheduledTaskService extends Context.Service<
      */
     readonly reportRunResult: (input: {
       readonly threadId: ThreadId;
-      readonly outcome: "completed" | "incomplete";
+      readonly outcome: "completed" | "incomplete" | "no_work";
       readonly summary: string;
     }) => Effect.Effect<ScheduledTaskId, ScheduledTaskError>;
     /** Deletes only tasks that still target this thread, including their webhook deliveries. */
@@ -2022,8 +2024,13 @@ export const layer = Layer.effect(
         readonly secret: string | null;
         readonly secretChanged: boolean;
       },
-    ) =>
-      sql<{ task_id: string }>`
+    ) => {
+      const keepRunTiming = sql`${keptSchedule !== null ? 1 : 0} = 1
+        AND scheduled_tasks.schedule_json IN (
+          excluded.schedule_json, ${keptSchedule === null ? null : JSON.stringify(keptSchedule)}
+        )
+        AND scheduled_tasks.enabled = excluded.enabled`;
+      return sql<{ task_id: string }>`
         INSERT INTO scheduled_tasks (
           incarnation_id,
           task_id,
@@ -2119,16 +2126,10 @@ export const layer = Layer.effect(
           updated_at = excluded.updated_at,
           -- Keep a next_run_at that a finishing run moved during this save, unless
           -- another edit changed the schedule or enabled state meanwhile.
-          next_run_at = CASE
-            WHEN ${keptSchedule === null ? 0 : 1} = 1
-              AND scheduled_tasks.schedule_json IN (
-                excluded.schedule_json,
-                ${keptSchedule === null ? null : JSON.stringify(keptSchedule)}
-              )
-              AND scheduled_tasks.enabled = excluded.enabled
-            THEN scheduled_tasks.next_run_at
-            ELSE excluded.next_run_at
-          END,
+          next_run_at = CASE WHEN ${keepRunTiming}
+            THEN scheduled_tasks.next_run_at ELSE excluded.next_run_at END,
+          backoff_interval_ms = CASE WHEN ${keepRunTiming}
+            THEN scheduled_tasks.backoff_interval_ms ELSE NULL END,
           -- Only rotate changes a live token, so a save racing a rotation
           -- cannot bring the old URL back.
           webhook_token = CASE
@@ -2150,6 +2151,7 @@ export const layer = Layer.effect(
             : taskError("Schedule task not found.", { taskId: task.id }),
         ),
       );
+    };
 
     const toRevision = (row: SharedRevisionRow | undefined): ScheduledTaskSharedRevision | null =>
       row === undefined
@@ -2483,6 +2485,16 @@ export const layer = Layer.effect(
         UPDATE scheduled_tasks
         SET updated_at = ${input.startedAtIso},
             last_run_at = ${input.startedAtIso},
+            backoff_interval_ms = CASE
+              WHEN ${input.trigger} IN ('scheduled', 'catch_up')
+                AND backoff_interval_ms IS NOT NULL AND EXISTS (
+                  SELECT 1 FROM scheduled_task_runs
+                  WHERE run_id = scheduled_tasks.last_run_id
+                    AND outcome = 'succeeded' AND reported_outcome = 'no_work'
+                )
+              THEN backoff_interval_ms
+              ELSE NULL
+            END,
             last_run_id = ${input.runId},
             last_run_trigger = ${input.trigger},
             last_run_scheduled_for = ${input.scheduledFor},
@@ -2951,6 +2963,22 @@ export const layer = Layer.effect(
       ),
     );
 
+    const clearIntervalBackoff = (id: ScheduledTaskId) => sql`
+      UPDATE scheduled_tasks
+      SET next_run_at = CASE WHEN next_run_at = (
+            SELECT strftime('%Y-%m-%dT%H:%M:%fZ',
+              unixepoch(completed_at, 'subsec') + backoff_interval_ms / 1000.0, 'unixepoch')
+            FROM scheduled_task_runs WHERE run_id = scheduled_tasks.last_run_id
+          ) THEN (
+            SELECT strftime('%Y-%m-%dT%H:%M:%fZ', unixepoch(completed_at, 'subsec') +
+              max(json_extract(schedule_json, '$.everyMs'), ${MIN_SCHEDULED_TASK_INTERVAL_MS}) / 1000.0,
+              'unixepoch')
+            FROM scheduled_task_runs WHERE run_id = scheduled_tasks.last_run_id
+          ) ELSE next_run_at END,
+          backoff_interval_ms = NULL
+      WHERE task_id = ${id} AND backoff_interval_ms IS NOT NULL
+    `;
+
     // A dispatch is recorded once the message is accepted; the provider can still
     // reject the turn after that, so follow the run and record its failure. A one-time
     // task whose turn completed at or after its runAt is spent, so it is removed; its
@@ -3005,15 +3033,22 @@ export const layer = Layer.effect(
         return;
       const error =
         latestRootProviderFailure(run, turnItems)?.message ?? UNSUCCESSFUL_RUN_ERRORS[run.status];
-      const updated = yield* sql`
-        UPDATE scheduled_tasks
-        SET last_run_status = 'failed', last_run_error = ${error}
-        WHERE task_id = ${taskId} AND last_run_at = ${startedAtIso}
-          AND (last_run_status = 'succeeded'
-            OR (last_run_status = 'failed' AND last_run_error = ${HELD_OCCURRENCE_ERROR}))
-        RETURNING task_id
-      `;
-      if (updated.length > 0) yield* notifyChanged;
+      const updated = yield* sql.withTransaction(
+        Effect.gen(function* () {
+          const rows = yield* sql`
+            UPDATE scheduled_tasks
+            SET last_run_status = 'failed', last_run_error = ${error}
+            WHERE task_id = ${taskId} AND last_run_at = ${startedAtIso}
+              AND (last_run_status = 'succeeded'
+                OR (last_run_status = 'failed' AND last_run_error = ${HELD_OCCURRENCE_ERROR}))
+            RETURNING task_id
+          `;
+          if (rows.length === 0) return false;
+          yield* clearIntervalBackoff(taskId);
+          return true;
+        }),
+      );
+      if (updated) yield* notifyChanged;
     });
 
     const holdForUpdate = Effect.fn("ScheduledTaskService.holdForUpdate")(function* (
@@ -4679,7 +4714,7 @@ export const layer = Layer.effect(
               ON CONFLICT (task_id) DO UPDATE SET
                 command = excluded.command,
                 timeout_seconds = excluded.timeout_seconds
-            `;
+            `.pipe(Effect.andThen(clearIntervalBackoff(id)));
 
     const writeCatchUp = (id: ScheduledTaskId, enabled: boolean | undefined) =>
       enabled === undefined
@@ -6952,6 +6987,7 @@ export const layer = Layer.effect(
               UPDATE scheduled_tasks
               SET enabled = ${input.enabled ? 1 : 0},
                   next_run_at = ${next},
+                  backoff_interval_ms = NULL,
                   updated_at = ${iso(now)}
               WHERE task_id = ${input.id}
               RETURNING task_id
@@ -7027,7 +7063,7 @@ export const layer = Layer.effect(
                 VALUES (${pauseId}, ${iso(now)})`;
                 const turnedOff = yield* sql<{ task_id: ScheduledTaskId }>`
                 UPDATE scheduled_tasks
-                SET enabled = 0, next_run_at = NULL, updated_at = ${iso(now)}
+                SET enabled = 0, next_run_at = NULL, backoff_interval_ms = NULL, updated_at = ${iso(now)}
                 WHERE enabled = 1
                 RETURNING task_id`;
                 for (const { task_id } of turnedOff) {
@@ -7101,7 +7137,7 @@ export const layer = Layer.effect(
             for (const id of input.paused ? ids : []) {
               const [paused] = yield* sql<{ task_id: ScheduledTaskId }>`
                 UPDATE scheduled_tasks
-                SET enabled = 0, next_run_at = NULL, updated_at = ${iso(now)}
+                SET enabled = 0, next_run_at = NULL, backoff_interval_ms = NULL, updated_at = ${iso(now)}
                 WHERE task_id = ${id} AND enabled = 1
                   AND EXISTS (SELECT 1 FROM scheduled_task_group g WHERE g.task_id = ${id})
                 RETURNING task_id
@@ -7271,6 +7307,40 @@ export const layer = Layer.effect(
         Effect.as({ id: input.id }),
       );
 
+    const applyNoWorkBackoff = Effect.fnUntraced(function* (
+      id: ScheduledTaskId,
+      runId: string,
+      completedAt: string,
+    ) {
+      // Fleet-wide claims key off shared time slots. One copy cannot move those slots on its own.
+      const [row] = yield* sql<{
+        readonly schedule_json: string;
+        readonly next_run_at: string;
+        readonly backoff_interval_ms: number | null;
+      }>`
+        SELECT schedule_json, next_run_at, backoff_interval_ms FROM scheduled_tasks
+        WHERE task_id = ${id} AND enabled = 1 AND next_run_at IS NOT NULL
+          AND last_run_id = ${runId} AND last_run_status = 'succeeded'
+          AND NOT EXISTS (SELECT 1 FROM scheduled_task_run_conditions WHERE task_id = ${id})
+          AND NOT EXISTS (SELECT 1 FROM scheduled_task_shared WHERE task_id = ${id} AND run_on = 'one')
+      `.pipe(NodeSqliteClient.readOnly);
+      if (row === undefined) return;
+      const decoded = yield* Effect.result(decodeScheduleJson(row.schedule_json));
+      if (Result.isFailure(decoded) || decoded.success.type !== "interval") return;
+      const schedule = decoded.success;
+      const base = Math.max(schedule.everyMs, MIN_SCHEDULED_TASK_INTERVAL_MS);
+      if (base >= MAX_INTERVAL_BACKOFF_MS) return;
+      const from = DateTime.makeUnsafe(completedAt);
+      // A late report cannot move an occurrence the scheduler or an edit has already moved.
+      if (row.next_run_at !== nextRunAt({ enabled: true, schedule }, from)) return;
+      const interval = Math.min(MAX_INTERVAL_BACKOFF_MS, 2 * (row.backoff_interval_ms ?? base));
+      const next = iso(DateTime.addDuration(from, interval));
+      yield* sql`
+        UPDATE scheduled_tasks SET backoff_interval_ms = ${interval}, next_run_at = ${next}
+        WHERE task_id = ${id}
+      `;
+    });
+
     const reportRunResult: ScheduledTaskService["Service"]["reportRunResult"] = Effect.fn(
       "ScheduledTaskService.reportRunResult",
     )(function* (input) {
@@ -7281,9 +7351,11 @@ export const layer = Layer.effect(
               readonly run_id: string;
               readonly task_id: ScheduledTaskId;
               readonly outcome: string;
+              readonly completed_at: string | null;
+              readonly trigger: string;
               readonly reported_outcome: string | null;
             }>`
-              SELECT run_id, task_id, outcome, reported_outcome
+              SELECT run_id, task_id, outcome, completed_at, trigger, reported_outcome
               FROM scheduled_task_runs
               WHERE thread_id = ${input.threadId} AND outcome <> 'skipped'
               ORDER BY started_at DESC
@@ -7318,6 +7390,14 @@ export const layer = Layer.effect(
                 WHERE task_id = ${run.task_id} AND last_run_id = ${run.run_id}
                   AND last_run_status = 'succeeded'
               `;
+            }
+            if (
+              input.outcome === "no_work" &&
+              run.outcome === "succeeded" &&
+              run.completed_at !== null &&
+              (run.trigger === "scheduled" || run.trigger === "catch_up")
+            ) {
+              yield* applyNoWorkBackoff(run.task_id, run.run_id, run.completed_at);
             }
             return run.task_id;
           }),

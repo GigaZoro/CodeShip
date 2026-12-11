@@ -242,7 +242,17 @@ const handlers = {
     Effect.gen(function* () {
       const scope = yield* McpInvocationContext.McpInvocationContext;
       const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-      return yield* service.reportScheduledRun(scope, input);
+      const scheduledTaskId = yield* service.reportScheduledRun(scope, input);
+      return { scheduledTaskId, outcome: input.outcome };
+    }),
+  ),
+  report_scheduled_run_no_work: McpToolAccess.actsAsCaller(({ summary }) =>
+    Effect.gen(function* () {
+      const scope = yield* McpInvocationContext.McpInvocationContext;
+      const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+      const outcome = "no_work";
+      const scheduledTaskId = yield* service.reportScheduledRun(scope, { outcome, summary });
+      return { scheduledTaskId, outcome };
     }),
   ),
   t3_shared_settings: McpToolAccess.reads(() =>

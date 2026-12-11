@@ -408,6 +408,21 @@ count and last run do not change. A **Once** task moves to that time instead.
 - **Run now** and webhook runs always start.
 - Agents set it with `schedule_task` (`delegateProviders`).
 
+## Idle interval tasks
+
+When an interval task confirms that there is no work using
+`report_scheduled_run_no_work`, the scheduler doubles the wait for its next
+run, up to a fixed two hours. Intervals of two hours or more keep their usual
+cadence. Reporting `completed` or using a pre-run check also keeps the regular
+cadence.
+
+The task list shows the next run time. **Run now**, an interval edit, pausing
+or re-enabling a task, or adding a pre-run check resets the wait. An agent
+that adds work can start its task with `run_scheduled_task_now`.
+
+Fixed-time, one-time, webhook, and shared **One machine** tasks keep their
+regular timing.
+
 ## Wait while memory is short
 
 Automated work does not start while the machine that would run it is short of

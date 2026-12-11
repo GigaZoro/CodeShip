@@ -8,6 +8,8 @@ import {
   OrchestratorMcpClaimScheduledTaskOccurrenceInput,
   OrchestratorMcpClaimScheduledTaskOccurrenceResult,
   OrchestratorMcpReportScheduledRunInput,
+  OrchestratorMcpReportScheduledRunNoWorkInput,
+  OrchestratorMcpReportScheduledRunNoWorkResult,
   OrchestratorMcpReportScheduledRunResult,
   OrchestratorMcpEnvironmentLinkInput,
   OrchestratorMcpEnvironmentLinkResult,
@@ -334,7 +336,7 @@ const FleetPauseHoldTool = Tool.make("t3_fleet_pause_hold", {
 
 const ReportScheduledRunTool = Tool.make("report_scheduled_run", {
   description:
-    "In a scheduled run: report how it ended, once, before your final answer. `incomplete` when a required step could not be done (the run shows as failed); `completed` when the work is done or verified to need none.",
+    "In a scheduled run, report once before your final answer: `completed` when work was done or `incomplete` when a required step failed. If you verified there was no work, use report_scheduled_run_no_work.",
   parameters: OrchestratorMcpReportScheduledRunInput,
   success: OrchestratorMcpReportScheduledRunResult,
   failure: OrchestratorMcpFailure,
@@ -342,6 +344,19 @@ const ReportScheduledRunTool = Tool.make("report_scheduled_run", {
   dependencies,
 })
   .annotate(Tool.Title, "Report a scheduled run's result")
+  .annotate(Tool.Destructive, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
+const ReportScheduledRunNoWorkTool = Tool.make("report_scheduled_run_no_work", {
+  description:
+    "Report once in a scheduled run, before your final answer, when you checked and confirmed there was no work. This can delay the next interval run. If you did work or could not finish the check, use report_scheduled_run.",
+  parameters: OrchestratorMcpReportScheduledRunNoWorkInput,
+  success: OrchestratorMcpReportScheduledRunNoWorkResult,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies,
+})
+  .annotate(Tool.Title, "Report no work in a scheduled run")
   .annotate(Tool.Destructive, false)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
@@ -572,6 +587,7 @@ export const OrchestratorToolkit = Toolkit.make(
   FleetPausesTool,
   FleetPauseHoldTool,
   ReportScheduledRunTool,
+  ReportScheduledRunNoWorkTool,
   SharedSettingsTool,
   DeleteScheduledTaskTool,
   RequestSecretTool,

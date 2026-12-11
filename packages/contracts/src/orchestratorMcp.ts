@@ -1795,6 +1795,14 @@ export const OrchestratorMcpReportScheduledRunResult = Schema.Struct({
 export type OrchestratorMcpReportScheduledRunResult =
   typeof OrchestratorMcpReportScheduledRunResult.Type;
 
+export const OrchestratorMcpReportScheduledRunNoWorkInput = Schema.Struct({
+  summary: OrchestratorMcpReportScheduledRunInput.fields.summary,
+});
+export const OrchestratorMcpReportScheduledRunNoWorkResult = Schema.Struct({
+  scheduledTaskId: ScheduledTaskId,
+  outcome: Schema.Literal("no_work"),
+});
+
 /** For a linked machine: the shared settings this machine knows, so it can catch up with no client open. */
 export const OrchestratorMcpSharedSettingsResult = Schema.Struct({
   versions: Schema.Array(SharedSettingVersion),

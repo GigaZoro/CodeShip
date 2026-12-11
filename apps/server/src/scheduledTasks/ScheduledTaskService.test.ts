@@ -2002,6 +2002,7 @@ const withRunConditions = <A, E>(
   policy?: Parameters<typeof ManagedPolicy.layerTest>[0],
   memory: Layer.Layer<MemoryAdmission.MemoryAdmission> = MemoryAdmission.layerTest(),
   database = SqlitePersistence.layerMemory,
+  failDispatchedRun?: Deferred.Deferred<void>,
 ) =>
   Effect.gen(function* () {
     const launches = yield* Queue.unbounded<LaunchInput>();
@@ -2016,6 +2017,7 @@ const withRunConditions = <A, E>(
     const threadCommands = yield* Ref.make<ReadonlyArray<ThreadCommand>>([]);
     // The first chat keeps the plain id the older tests expect; later ones are numbered.
     let launched = 0;
+    const dispatchedMessages = new Map<ThreadId, MessageId>();
     const workers = new Map<string, Effect.Effect<void>>();
     const layer = ScheduledTaskService.layer.pipe(
       Layer.provide(
@@ -2026,16 +2028,35 @@ const withRunConditions = <A, E>(
           Layer.mock(ThreadLaunchService.ThreadLaunchService)({
             isNonGitProject: () => Effect.succeed(false),
             launch: (input) =>
-              Queue.offer(launches, input).pipe(
-                Effect.as({
-                  threadId: ThreadId.make(
-                    ++launched === 1 ? "thread:launched" : `thread:launched:${launched}`,
-                  ),
-                  resumed: false,
-                } as never),
-              ),
+              Effect.gen(function* () {
+                const threadId = ThreadId.make(
+                  ++launched === 1 ? "thread:launched" : `thread:launched:${launched}`,
+                );
+                if (input.initialMessage?.messageId !== undefined) {
+                  dispatchedMessages.set(threadId, input.initialMessage.messageId);
+                }
+                yield* Queue.offer(launches, input);
+                return { threadId, resumed: false } as never;
+              }),
           }),
           Layer.mock(ThreadManagementService.ThreadManagementService)({
+            ...(failDispatchedRun === undefined
+              ? {}
+              : {
+                  getThreadShell: () => Effect.succeed(threadShell(ProjectId.make("project:test"))),
+                  getProjectThreadRecords: ({ threadId }: { readonly threadId: ThreadId }) =>
+                    Effect.succeed({
+                      runs: [
+                        { id: "run:provider", userMessageId: dispatchedMessages.get(threadId) },
+                      ],
+                      messages: [],
+                      turnItems: [],
+                    } as never),
+                  waitForThread: () =>
+                    Deferred.await(failDispatchedRun).pipe(
+                      Effect.as({ run: { id: "run:provider", status: "failed" } } as never),
+                    ),
+                }),
             getThreadRecords: (threadId) =>
               Effect.gen(function* () {
                 // A delegated task's chat is "<chat>/task/<depth>".
@@ -4085,6 +4106,303 @@ const revisionTestLayer = (
       ),
     ),
   );
+
+const BACKOFF_MINUTE = 60_000;
+const BACKOFF_START = Date.parse("2026-11-10T12:00:00.000Z");
+
+it.effect("backs off consecutive no-work reports and resets on work and Run now", () =>
+  withRunConditions(
+    () => Effect.succeed(FOUND_WORK),
+    ({ service, poll, whenTask }) =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BACKOFF_START);
+        const schedule = { type: "interval", everyMs: 30 * BACKOFF_MINUTE } as const;
+        const config = conditionTask({ schedule, runCondition: null });
+        const editedSchedule = { type: "interval", everyMs: 15 * BACKOFF_MINUTE } as const;
+        const { task } = yield* service.upsert(config, ScheduledTaskService.CHANGED_IN_APP);
+        const current = service.list().pipe(Effect.map(({ tasks }) => tasks[0]!));
+        const tick = (outcome: "no_work" | "completed" | null, intervalMinutes: number) =>
+          Effect.gen(function* () {
+            const before = yield* current;
+            const due = Date.parse(before.nextRunAt!);
+            const ended = yield* whenTask((task) => task.runCount === before.runCount + 1);
+            yield* TestClock.setTime(due);
+            yield* poll;
+            yield* ended;
+            const [run] = (yield* runsOf(service)).filter(({ outcome }) => outcome === "succeeded");
+            if (outcome !== null) {
+              yield* service.reportRunResult({
+                threadId: run!.threadId!,
+                outcome,
+                summary: "Checked the queue.",
+              });
+            }
+            assert.equal(
+              Date.parse((yield* current).nextRunAt!) - due,
+              intervalMinutes * BACKOFF_MINUTE,
+            );
+          });
+        yield* tick("no_work", 60);
+        yield* tick("no_work", 120);
+        yield* tick("no_work", 120);
+        yield* tick("completed", 30);
+        yield* tick("no_work", 60);
+        yield* tick("no_work", 120);
+
+        const ran = yield* service.runNow({ id: task.id });
+        assert.equal(
+          Date.parse(ran.task.nextRunAt!) - Date.parse(ran.task.lastRunAt!),
+          schedule.everyMs,
+        );
+        yield* service.reportRunResult({
+          threadId: ran.threadId!,
+          outcome: "no_work",
+          summary: "Checked by hand.",
+        });
+        assert.equal((yield* current).nextRunAt, ran.task.nextRunAt);
+        yield* tick("no_work", 60);
+        yield* tick(null, 30);
+        yield* tick("no_work", 60);
+
+        const active = yield* current;
+        assert.deepEqual(active.schedule, schedule);
+        yield* service.upsert(
+          { ...config, title: "Renamed poll" },
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        assert.equal((yield* current).nextRunAt, active.nextRunAt);
+
+        yield* service.upsert(
+          { ...config, schedule: editedSchedule },
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        assert.equal(
+          Date.parse((yield* current).nextRunAt!) - Date.parse(active.lastRunAt!),
+          15 * BACKOFF_MINUTE,
+        );
+        yield* tick("no_work", 30);
+
+        yield* service.setEnabled(
+          { id: task.id, enabled: false },
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        assert.isNull((yield* current).nextRunAt);
+        yield* service.setEnabled(
+          { id: task.id, enabled: true },
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        yield* tick("no_work", 30);
+
+        const backedOff = yield* current;
+        yield* service.upsert(
+          { ...config, schedule: editedSchedule, runCondition: RUN_CONDITION },
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        assert.equal(
+          Date.parse((yield* current).nextRunAt!) - Date.parse(backedOff.lastRunAt!),
+          15 * BACKOFF_MINUTE,
+        );
+      }),
+  ),
+);
+
+it.effect.each([
+  {
+    name: "fixed time",
+    schedule: { type: "fixed_time", timeOfDay: "13:00" },
+    runCondition: null,
+    report: "no_work",
+  },
+  {
+    name: "pre-run check",
+    schedule: { type: "interval", everyMs: BACKOFF_MINUTE },
+    runCondition: RUN_CONDITION,
+    report: "no_work",
+  },
+  {
+    name: "two-hour interval",
+    schedule: { type: "interval", everyMs: 120 * BACKOFF_MINUTE },
+    runCondition: null,
+    report: "no_work",
+  },
+  {
+    name: "One machine",
+    schedule: { type: "interval", everyMs: BACKOFF_MINUTE },
+    runCondition: null,
+    report: "no_work",
+  },
+  {
+    name: "legacy report",
+    schedule: { type: "interval", everyMs: BACKOFF_MINUTE },
+    runCondition: null,
+    report: "completed",
+  },
+] as const)("keeps the existing schedule for $name", ({ name, schedule, runCondition, report }) =>
+  withRunConditions(
+    () => Effect.succeed(FOUND_WORK),
+    ({ service, sql, poll, whenTask }) =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BACKOFF_START);
+        const { task } = yield* service.upsert(
+          conditionTask({ schedule, runCondition }),
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        const ended = yield* whenTask((task) => task.runCount === 1);
+        yield* TestClock.setTime(Date.parse(task.nextRunAt!));
+        yield* poll;
+        yield* ended;
+        const [run] = yield* runsOf(service);
+        // Share after dispatch so the due time still matches the ordinary interval cursor.
+        if (name === "One machine") {
+          yield* sql`
+            INSERT INTO scheduled_task_shared
+              (task_id, revision_at, revision_environment_id, project_json,
+               excluded_environment_ids_json, run_on)
+            VALUES (${task.id}, ${run!.startedAt}, 'environment:here', '{"type":"none"}', '[]', 'one')
+          `;
+        }
+        const {
+          tasks: [before],
+        } = yield* service.list();
+        yield* service.reportRunResult({
+          threadId: run!.threadId!,
+          outcome: report,
+          summary: "Nothing to change.",
+        });
+        const {
+          tasks: [after],
+        } = yield* service.list();
+        assert.equal(after?.nextRunAt, before?.nextRunAt);
+      }),
+  ),
+);
+
+it.effect("a provider failure after a no-work report restores the base interval", () =>
+  Effect.gen(function* () {
+    const failDispatchedRun = yield* Deferred.make<void>();
+    yield* withRunConditions(
+      () => Effect.succeed(FOUND_WORK),
+      ({ service, poll, whenTask }) =>
+        Effect.gen(function* () {
+          yield* TestClock.setTime(BACKOFF_START);
+          const { task } = yield* service.upsert(
+            conditionTask({ runCondition: null }),
+            ScheduledTaskService.CHANGED_IN_APP,
+          );
+          const dispatched = yield* whenTask((task) => task.runCount === 1);
+          const start = Date.parse(task.nextRunAt!);
+          yield* TestClock.setTime(start);
+          yield* poll;
+          yield* dispatched;
+          const [run] = yield* runsOf(service);
+          yield* service.reportRunResult({
+            threadId: run!.threadId!,
+            outcome: "no_work",
+            summary: "The queue is empty.",
+          });
+          const [backedOff] = (yield* service.list()).tasks;
+          assert.equal(Date.parse(backedOff!.nextRunAt!) - start, 2 * BACKOFF_MINUTE);
+
+          const failed = yield* whenTask((task) => task.lastRunStatus === "failed");
+          yield* Deferred.succeed(failDispatchedRun, undefined);
+          yield* failed;
+          const [reset] = (yield* service.list()).tasks;
+          assert.equal(Date.parse(reset!.nextRunAt!) - start, BACKOFF_MINUTE);
+
+          const next = yield* whenTask((task) => task.runCount === 2);
+          yield* TestClock.setTime(Date.parse(reset!.nextRunAt!));
+          yield* poll;
+          yield* next;
+          assert.equal(Date.parse((yield* runsOf(service))[0]!.startedAt) - start, BACKOFF_MINUTE);
+        }),
+      undefined,
+      undefined,
+      undefined,
+      failDispatchedRun,
+    );
+  }),
+);
+
+it.effect("a late no-work report cannot postpone a newer dispatched run", () =>
+  withRunConditions(
+    () => Effect.succeed(FOUND_WORK),
+    ({ service, poll, whenTask }) =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BACKOFF_START);
+        const { task } = yield* service.upsert(
+          conditionTask({ runCondition: null }),
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        const ended = yield* whenTask((task) => task.runCount === 1);
+        yield* TestClock.setTime(Date.parse(task.nextRunAt!));
+        yield* poll;
+        yield* ended;
+        const [old] = yield* runsOf(service);
+        yield* TestClock.adjust("1 second");
+        const latest = yield* service.runNow({ id: task.id });
+        yield* service.reportRunResult({
+          threadId: old!.threadId!,
+          outcome: "no_work",
+          summary: "The earlier queue was empty.",
+        });
+        assert.equal((yield* service.list()).tasks[0]?.nextRunAt, latest.task.nextRunAt);
+      }),
+  ),
+);
+
+it.effect("replays seven synthetic days with fewer starts and a bounded wait", () =>
+  withRunConditions(
+    () => Effect.succeed(FOUND_WORK),
+    ({ service, poll, whenTask }) =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(BACKOFF_START);
+        const hour = 60 * BACKOFF_MINUTE;
+        const day = 24 * hour;
+        const everyMs = hour / 2;
+        const end = BACKOFF_START + 7 * day;
+        // Two weekday bursts of work with quiet nights and a quiet weekend.
+        const arrivals = Array.from({ length: 5 }, (_, d) =>
+          [9, 9.25, 16.25].map((h) => BACKOFF_START + d * day + h * hour),
+        ).flat();
+        const { task } = yield* service.upsert(
+          conditionTask({ schedule: { type: "interval", everyMs }, runCondition: null }),
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        let due = Date.parse(task.nextRunAt!);
+        let started = 0;
+        let handled = 0;
+        let maximumWait = 0;
+        while (due <= end) {
+          started++;
+          const ended = yield* whenTask((task) => task.runCount === started);
+          yield* TestClock.setTime(due);
+          yield* poll;
+          yield* ended;
+          const [run] = yield* runsOf(service);
+          const firstPending = handled;
+          while (handled < arrivals.length && arrivals[handled]! <= due) {
+            maximumWait = Math.max(maximumWait, due - arrivals[handled]!);
+            handled++;
+          }
+          yield* service.reportRunResult({
+            threadId: run!.threadId!,
+            outcome: handled === firstPending ? "no_work" : "completed",
+            summary: "Replayed queue check.",
+          });
+          due = Date.parse((yield* service.list()).tasks[0]!.nextRunAt!);
+        }
+        const baselineStarts = (end - BACKOFF_START) / everyMs;
+        yield* Effect.logInfo("Synthetic seven-day replay", {
+          baselineStarts,
+          started,
+          maximumWaitMs: maximumWait,
+        });
+        assert.equal(handled, arrivals.length);
+        assert.isAtMost(started, baselineStarts * 0.6);
+        assert.isAtMost(maximumWait, 2 * hour);
+      }),
+  ),
+);
 
 const revisionTaskInput = (
   id: ScheduledTaskId,

@@ -259,6 +259,7 @@ describe("runMigrations", () => {
           [77, "SubagentRunIndex"],
           [78, "WorktreeOwnership"],
           [79, "AutoQuotaExclusions"],
+          [80, "ScheduledTaskIntervalBackoff"],
         ]);
         assert.deepEqual(yield* sql`SELECT request_key, exclusions_json FROM auto_quota_shadow`, [
           { request_key: "existing", exclusions_json: null },
