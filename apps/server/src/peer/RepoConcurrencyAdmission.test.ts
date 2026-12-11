@@ -19,6 +19,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import { ChildProcessSpawner } from "effect/process";
 import * as TestClock from "effect/testing/TestClock";
@@ -1400,6 +1401,87 @@ describe("RepoConcurrencyAdmission.check", () => {
       }),
   );
 
+  it.effect("admits a replacement when an unreachable peer's grace period expires", () =>
+    Effect.gen(function* () {
+      const repoKey = REPO_IDENTITY.canonicalKey;
+      const holder = {
+        threadId: ThreadId.make("thread:away"),
+        title: "Private work",
+        reason: "active",
+        createdAt: "1969-12-30T09:16:00Z",
+        worktreePath: null,
+      };
+      const links = [makeLink(PEER_A_ID, { label: "Laptop" })];
+      let online = true;
+      const layer = makeAdmissionLayer({
+        options: { limit: 1 },
+        peerLinks: links,
+        onPeerCall: () =>
+          online
+            ? Effect.succeed({
+                capacity: {
+                  activeImplementationThreadsByRepo: { [repoKey]: 1 },
+                  implementationSlotHoldersByRepo: { [repoKey]: [holder] },
+                },
+              })
+            : Effect.fail(new OrchestratorMcpFailure({ code: "unreachable", message: "offline" })),
+      });
+      const warnings: unknown[] = [];
+      const logger = Logger.make(({ message }) => {
+        if (Array.isArray(message) && message[0] === "repo-capacity.peer-return-overshoot") {
+          warnings.push(message[1]);
+        }
+      });
+      yield* Effect.gen(function* () {
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        const input = { projectId: TARGET_PROJECT_ID };
+        const check = admission.check(input);
+        assert.isFalse((yield* check).allowed);
+        online = false;
+        yield* TestClock.adjust(Duration.minutes(9));
+        assert.isFalse((yield* check).allowed);
+        yield* TestClock.adjust(Duration.minutes(1));
+        const replacement = yield* admission.withReservation(input, () => Effect.void);
+        assert.isTrue(replacement.admitted);
+
+        links[0] = makeLink(PEER_A_ID, { label: "Laptop", status: "unreachable" });
+        yield* TestClock.adjust(Duration.hours(38));
+        const start = yield* admission.withReservation(input, () =>
+          Effect.gen(function* () {
+            const full = yield* check;
+            assert.isFalse(full.allowed);
+            assert.equal(full.activeCount, 1);
+            const { message } = RepoConcurrencyAdmission.formatRepoConcurrencyFailure(full);
+            assert.include(message, "Laptop (parked, last answer 2290m ago)");
+            assert.include(message, holder.threadId);
+            assert.deepEqual(yield* admission.parkedImplementationSlots!, [
+              {
+                environmentId: PEER_A_ID,
+                label: "Laptop",
+                repoKey,
+                count: 1,
+                threadIds: [holder.threadId],
+                lastAnswerAgeMs: 2290 * 60_000,
+              },
+            ]);
+            online = true;
+            links[0] = makeLink(PEER_A_ID, { label: "Laptop" });
+            // A probe for a different repository can learn of the return first.
+            yield* admission.check({ projectId: OTHER_PROJECT_ID });
+            const returned = yield* check;
+            assert.equal(returned.activeCount, 2);
+            assert.isFalse(returned.allowed);
+            assert.deepEqual(yield* admission.parkedImplementationSlots!, []);
+            yield* check;
+            assert.deepEqual(warnings, [{ activeCount: 2, limit: 1, overshoot: 1 }]);
+          }),
+        );
+        assert.isTrue(start.admitted);
+        assert.equal((yield* check).activeCount, 1);
+      }).pipe(Effect.provide(Layer.merge(layer, Logger.layer([logger]))));
+    }),
+  );
+
   it.effect(
     "keeps a peer's last answered count when its probe later times out, until the reuse window passes or the peer refuses",
     () =>
@@ -1464,11 +1546,18 @@ describe("RepoConcurrencyAdmission.check", () => {
           peer = "answering";
           yield* admission.check({ projectId: TARGET_PROJECT_ID });
           links[0] = makeLink(PEER_A_ID, { label: "Zoro-PC", status: "unreachable" });
-          yield* admission.check({ projectId: TARGET_PROJECT_ID });
+          const offline = yield* admission.check({ projectId: TARGET_PROJECT_ID });
+          assert.equal(offline.activeCount, 3);
           links[0] = makeLink(PEER_A_ID, { label: "Zoro-PC" });
           peer = "stalled";
           const afterRestart = yield* checkWithProbeTimeout;
-          assert.equal(afterRestart.activeCount, 0);
+          assert.equal(afterRestart.activeCount, 3);
+          yield* TestClock.adjust(Duration.minutes(10));
+          assert.isTrue((yield* checkWithProbeTimeout).allowed);
+          assert.equal((yield* admission.parkedImplementationSlots!)[0]?.count, 3);
+          links[0] = makeLink(PEER_A_ID, { status: "rejected" });
+          yield* admission.check({ projectId: TARGET_PROJECT_ID });
+          assert.deepEqual(yield* admission.parkedImplementationSlots!, []);
         }).pipe(Effect.provide(layer));
       }),
   );
