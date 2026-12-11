@@ -2459,7 +2459,10 @@ const withRealGitRepo = <A, E, R>(
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const git = yield* GitVcsDriver.GitVcsDriver;
-    const directory = yield* fs.makeTempDirectoryScoped({ prefix: "launch-base-fallback-" });
+    // The dependency installer requires a canonical parent even when the temporary path is a symlink.
+    const directory = yield* fs.realPath(
+      yield* fs.makeTempDirectoryScoped({ prefix: "launch-base-fallback-" }),
+    );
     const cwd = path.join(directory, "repo");
     const worktreePath = path.join(directory, "worktree");
     yield* fs.makeDirectory(cwd);
