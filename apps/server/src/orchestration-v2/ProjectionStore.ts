@@ -12018,17 +12018,19 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                     = json_extract(child.payload_json, '$.projectId')
               ),
               -- The chat's task record outlives the runner's, which goes after a week or sooner
-              -- under its log budget; the run, while kept, dates the end exactly. A task completes
-              -- only on a clean exit.
+              -- under its log budget. A task completes only on a clean exit; dated by its start, it
+              -- lands only reviews finished before the script could have pushed. A record that is
+              -- no command task proves no landing.
               command_task AS (
                 SELECT task.thread_id,
-                  CASE WHEN ${only === null ? sql`json_valid(task.payload_json)` : sql`1`}
-                    THEN json_extract(task.payload_json, '$.command.command') END AS command,
-                  CASE WHEN ${only === null ? sql`json_valid(task.payload_json)` : sql`1`}
-                    THEN json_extract(task.payload_json, '$.command.cwd') END AS cwd,
-                  COALESCE(julianday(run.ended_at), julianday(task.completed_at)) AS at
+                  CASE WHEN json_valid(task.payload_json)
+                    AND json_type(task.payload_json, '$.command.command') = 'text'
+                    AND json_type(task.payload_json, '$.command.cwd') = 'text'
+                  THEN json_extract(task.payload_json, '$.command.command') END AS command,
+                  json_extract(CASE WHEN json_valid(task.payload_json) THEN task.payload_json END,
+                    '$.command.cwd') AS cwd,
+                  julianday(task.started_at) AS at
                 FROM orchestration_v2_projection_subagents AS task
-                LEFT JOIN command_runs AS run ON run.task_id = task.subagent_id
                 WHERE task.thread_id IN (SELECT member_id FROM unit)
                   AND task.origin = 'app_owned' AND task.status = 'completed'
               ),

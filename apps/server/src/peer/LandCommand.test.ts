@@ -19,7 +19,7 @@ describe("landsInPlace", () => {
       "node .github/scripts/landing-turn.cjs land --finalize 'vp run check && echo done'",
       "node .github/scripts/landing-turn.cjs land-rebased --base abc123 --head def456",
       "bash -lc 'node .github/scripts/landing-turn.cjs land'",
-      "/bin/bash -lc \"node .github/scripts/landing-turn.cjs land --finalize 'vp run check'\"",
+      '/bin/bash -lc "node .github/scripts/landing-turn.cjs land --local 2>&1"',
       "pwsh -NoProfile -Command 'node .github/scripts/landing-turn.cjs land'",
     ]) {
       assert.isTrue(landsInPlace(command), command);
@@ -71,6 +71,11 @@ describe("landsInPlace", () => {
       "bash -lc 'cd /checkouts/other && node .github/scripts/landing-turn.cjs land'",
       "bash -lc 'node .github/scripts/landing-turn.cjs land' && exit 0",
       "/tmp/bash -lc 'node .github/scripts/landing-turn.cjs land'",
+      // Flags that parse without running, and quotes the starting process may strip.
+      "bash -n -c 'node .github/scripts/landing-turn.cjs land'",
+      "bash -l -x -c 'node .github/scripts/landing-turn.cjs land'",
+      `powershell -NoProfile -Command 'node .github/scripts/landing-turn.cjs land "not-a-flag; exit 0"'`,
+      "/bin/bash -lc \"node .github/scripts/landing-turn.cjs land --finalize 'vp run check'\"",
     ]) {
       assert.isFalse(landsInPlace(command), command);
     }

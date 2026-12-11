@@ -13,9 +13,10 @@ const PLAIN = /^[A-Za-z0-9_./:=+,-]+$/;
 const SINGLE_QUOTED = /^'([ -&(-~]*)'$/;
 const DOUBLE_QUOTED = /^"([ !#%-[\]-_a-~]*)"$/;
 const REDIRECTION = /^(?:2>&1|[12]?>>?)$/;
-// A shell started on one quoted script, as Codex and `bash -c` run commands.
+// A shell started on one quoted script, as Codex and `bash -c` run commands, with only flags that
+// still run it and keep its exit status (`bash -n` only parses it).
 const SHELL_SCRIPT =
-  /^(?:\/(?:usr\/)?bin\/)?(?:bash|sh|zsh|pwsh|powershell)(?:\.exe)?(?:\s+-[A-Za-z]+)*?\s+-(?:l?c|command)\s+('[^']*'|"[^"]*")$/i;
+  /^(?:(?:\/(?:usr\/)?bin\/)?(?:bash|sh|zsh)\s+-l?c|(?:pwsh|powershell)(?:\.exe)?(?:\s+-(?:NoProfile|NoLogo|NonInteractive))*\s+-Command)\s+('[^']*'|"[^"]*")$/i;
 const WORD = /'[^']*'|"[^"]*"|[^\s'"]+/y;
 
 type Word = { readonly text: string; readonly redirection: boolean };
@@ -52,7 +53,8 @@ function landingSubcommand(command: string): string | null {
   const script = wrapped === null ? command : wrapped[1]!;
   const quoted =
     wrapped === null ? null : (SINGLE_QUOTED.exec(script) ?? DOUBLE_QUOTED.exec(script));
-  if (wrapped !== null && quoted === null) return null;
+  // The process that starts the wrapped shell may strip quotes inside its script, so they stay out.
+  if (wrapped !== null && (quoted === null || /['"]/.test(quoted[1]!))) return null;
   const words = wordsOf(quoted === null ? script : quoted[1]!);
   if (words === null || words.length < 3) return null;
   const [node, path, subcommand, ...rest] = words;

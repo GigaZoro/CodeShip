@@ -2287,6 +2287,41 @@ it.effect(
       yield* addReview(splitRound, 30, "completed", 30, "changes_required");
       yield* landWithCommand(splitRound, 20, 0);
       yield* addReview(splitRound, 10, "completed");
+      // A review finished after the landing started may postdate its push, pruned record or not.
+      const reviewedDuringLanding = yield* reviewed("ready:review-during-landing", 10.5);
+      yield* landWithCommand(reviewedDuringLanding, 10, 0);
+      const reviewedDuringPrunedLanding = yield* reviewed(
+        "ready:review-during-pruned-landing",
+        10.4,
+      );
+      yield* landWithCommand(reviewedDuringPrunedLanding, 10, 0);
+      yield* sql`DELETE FROM command_runs WHERE thread_id = ${reviewedDuringPrunedLanding.id}`;
+      // A malformed landing task of a parent proves nothing and breaks no query.
+      const numericCwdParent = yield* create("not-ready:malformed-cwd-parent");
+      const numericCwdChild = yield* reviewed(
+        "ready:malformed-cwd-parent-child",
+        30,
+        undefined,
+        numericCwdParent.id,
+      );
+      yield* landWithCommand(numericCwdParent, 10, 0);
+      yield* sql`
+      UPDATE orchestration_v2_projection_subagents
+      SET payload_json = json_set(payload_json, '$.command.cwd', 42)
+      WHERE thread_id = ${numericCwdParent.id} AND subagent_id LIKE '%:land'
+    `;
+      const brokenTaskParent = yield* create("not-ready:malformed-json-parent");
+      const brokenTaskChild = yield* reviewed(
+        "ready:malformed-json-parent-child",
+        30,
+        undefined,
+        brokenTaskParent.id,
+      );
+      yield* landWithCommand(brokenTaskParent, 10, 0);
+      yield* sql`
+      UPDATE orchestration_v2_projection_subagents SET payload_json = '{not json'
+      WHERE thread_id = ${brokenTaskParent.id} AND subagent_id LIKE '%:land'
+    `;
       yield* landFromShell(yield* reviewed("landed:shell", 30), 10);
       // Squash-merged on the host after its review: landed, though its chat is not settled yet.
       yield* linkPullRequest(yield* reviewed("landed:squash-merged", 30), 40, {
@@ -2947,12 +2982,18 @@ it.effect(
       assert.isTrue(yield* store.hasChangeInFlight(dismissedMergedElsewhere.id));
       assert.isFalse(yield* store.hasChangeInFlight(prunedLanding.id));
       assert.isTrue(yield* store.hasChangeInFlight(splitRound.id));
+      assert.isTrue(yield* store.hasChangeInFlight(reviewedDuringLanding.id));
+      assert.isTrue(yield* store.hasChangeInFlight(reviewedDuringPrunedLanding.id));
+      assert.isTrue(yield* store.hasChangeInFlight(numericCwdChild.id));
+      assert.isTrue(yield* store.hasChangeInFlight(brokenTaskChild.id));
 
       assert.deepEqual(yield* store.getThreadsAwaitingLanding, [
         ThreadId.make("ready:review-30h"),
         ThreadId.make("ready:pr-failing-copy-deleted"),
         ThreadId.make("ready:pr"),
         ThreadId.make("ready:cross-repo-child"),
+        ThreadId.make("ready:malformed-cwd-parent-child"),
+        ThreadId.make("ready:malformed-json-parent-child"),
         ThreadId.make("ready:no-worktree-child"),
         ThreadId.make("ready:own-landing-in-root"),
         ThreadId.make("ready:own-landing-moved"),
@@ -2972,6 +3013,8 @@ it.effect(
         ThreadId.make("ready:mention-only"),
         ThreadId.make("ready:land-failed"),
         ThreadId.make("ready:rejection-then-approval"),
+        ThreadId.make("ready:review-during-landing"),
+        ThreadId.make("ready:review-during-pruned-landing"),
         ThreadId.make("ready:pr-recovered-stale-copy"),
         ThreadId.make("ready:pr-beside-malformed-merged-copy"),
         ThreadId.make("ready:pr-beside-invalid-merged-copy"),
