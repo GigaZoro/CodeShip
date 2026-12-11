@@ -895,14 +895,6 @@ export function accountsWithRoom(
     return [];
   }
   const eligible = input.providers.flatMap((provider) => {
-    if (provider.driver !== input.driver) {
-      observe?.(provider.instanceId, "driver_pinned");
-      return [];
-    }
-    if (input.funding !== "verified" && !providerKnowsModelRoom(provider, input, input.model)) {
-      observe?.(provider.instanceId, "unsupported_driver");
-      return [];
-    }
     const admission = accountSearchEligibility(provider, input);
     observe?.(provider.instanceId, admission.kind);
     if (admission.kind !== "eligible") return [];
@@ -946,7 +938,10 @@ export function accountsWithRoom(
 }
 
 function accountSearchEligibility(provider: ServerProvider, input: AccountSearch) {
+  if (provider.driver !== input.driver) return { kind: "driver_pinned" } as const;
   if (input.funding === "verified") return automaticAccountEligibility(provider, input);
+  if (!providerKnowsModelRoom(provider, input, input.model))
+    return { kind: "unsupported_driver" } as const;
   const model = usableModel(provider, input);
   if (model === null) return { kind: "account_unavailable" } as const;
   const limitedUntilMs = accountLimitEnd(provider, input, model);
@@ -964,10 +959,6 @@ function accountsByLimitEnd(input: AccountSearch) {
     return [];
   }
   return input.providers.flatMap((provider) => {
-    if (provider.driver !== input.driver) return [];
-    if (input.funding !== "verified" && !providerKnowsModelRoom(provider, input, input.model)) {
-      return [];
-    }
     const admission = accountSearchEligibility(provider, input);
     return admission.kind === "eligible" ||
       (admission.kind === "usage_limited" && admission.limitedUntilMs !== null)
@@ -1948,28 +1939,39 @@ function waitForRoom(
  * switching on any account of its provider, each with when its limits end and when its plan has
  * room again.
  */
-function selectionAccounts(input: AccountRoutingContext & LaunchInput, selection: ModelSelection) {
+function selectionAccounts(
+  input: AccountRoutingContext & LaunchInput & { readonly runtimeMode?: RuntimeMode | undefined },
+  selection: ModelSelection,
+) {
   const own = input.providers.find((provider) => provider.instanceId === selection.instanceId);
   if (own === undefined) return null;
-  const switching =
-    input.settings.failoverLimitedThreads &&
-    driverKnowsModelRoom(input, own.driver, selection.model);
+  const search = { ...input, driver: own.driver, model: selection.model, background: true };
   const accounts = input.providers.flatMap((provider) => {
-    const model =
-      provider.instanceId === own.instanceId
-        ? runnableModel(provider, { ...input, model: selection.model })
-        : switching && provider.driver === own.driver
-          ? usableModel(provider, { ...input, background: true, model: selection.model })
-          : null;
-    return model === null
-      ? []
-      : [
-          {
-            instanceId: provider.instanceId,
-            end: accountLimitEnd(provider, input, model),
-            planEnd: accountLimitDetail(provider, input, model, usedUpWindowEnd)?.end ?? null,
-          },
-        ];
+    let model: string;
+    let end: number | null;
+    if (provider === own) {
+      const selectedModel = runnableModel(own, { ...input, model: selection.model });
+      if (selectedModel === null) return [];
+      model = selectedModel;
+      end = accountLimitEnd(own, input, model);
+    } else {
+      if (
+        !input.settings.failoverLimitedThreads ||
+        !supportsRuntimeMode(provider, input.runtimeMode)
+      )
+        return [];
+      const admission = accountSearchEligibility(provider, search);
+      if (admission.kind !== "eligible" && admission.kind !== "usage_limited") return [];
+      model = admission.model;
+      end = admission.limitedUntilMs;
+    }
+    return [
+      {
+        instanceId: provider.instanceId,
+        end,
+        planEnd: accountLimitDetail(provider, input, model, usedUpWindowEnd)?.end ?? null,
+      },
+    ];
   });
   return { driver: own.driver, accounts };
 }
@@ -2011,7 +2013,9 @@ function launchWait(input: AccountRoutingContext & LaunchInput): UsageWait | nul
 }
 
 /** The limited thread's own provider, with the first reset the thread can actually use. */
-function startedThreadWait(input: AccountRoutingContext & LaunchInput) {
+function startedThreadWait(
+  input: AccountRoutingContext & LaunchInput & { readonly runtimeMode?: RuntimeMode | undefined },
+) {
   const own = selectionAccounts(input, input.selection);
   return own === null ? null : waitForRoom(own.driver, own.accounts);
 }
@@ -2099,26 +2103,86 @@ export interface UsageBlock {
   readonly unresolvedFallbacks?: ReadonlyArray<ScheduledTaskRunUnresolvedFallback>;
 }
 
+interface ScheduledContinuation {
+  readonly runtimeMode?: RuntimeMode;
+  readonly fallbackModelSelections?: ReadonlyArray<ModelSelection>;
+}
+
+interface ScheduledUsageRequest {
+  readonly selection: ModelSelection | null;
+  readonly projectId: ProjectId;
+  readonly delegates: ReadonlyArray<ProviderDriverKind>;
+  readonly fallbackModelSelections?: ReadonlyArray<ModelSelection>;
+  readonly requesterThreadId?: ThreadId;
+  readonly continuation?: ScheduledContinuation & {
+    readonly currentInstanceId: ProviderInstanceId | null;
+  };
+  readonly cachedOnly?: boolean;
+}
+
+function scheduledContinuationTarget(
+  input: AccountRoutingContext & McpSignIns & LaunchInput & ScheduledContinuation,
+): ModelSelection | undefined {
+  if (!input.settings.failoverLimitedThreads) return undefined;
+  const { instanceId, model } = input.selection;
+  const source = input.providers.find((entry) => entry.instanceId === instanceId);
+  if (source === undefined || accountLimitEnd(source, input, model) === null) return undefined;
+  const sibling = accountsWithRoom({
+    ...input,
+    background: true,
+    driver: source.driver,
+    model,
+    preferEarliestReset: true,
+  }).find(
+    (account) =>
+      account.instanceId !== instanceId &&
+      supportsRuntimeMode(
+        input.providers.find((entry) => entry.instanceId === account.instanceId),
+        input.runtimeMode,
+      ),
+  );
+  return scheduledFallbackFailoverTarget(
+    { ...input, fallbackModelSelections: input.fallbackModelSelections ?? [] },
+    sibling,
+  );
+}
+
+function continuationWait(input: AccountRoutingContext & LaunchInput & ScheduledContinuation) {
+  const wait = startedThreadWait(input);
+  if (wait === null) return null;
+  let end = wait.end;
+  const fallbacks = input.fallbackModelSelections;
+  if (input.settings.failoverLimitedThreads && fallbacks?.length) {
+    if (scheduledContinuationTarget({ ...input, mcpSignInsNeeded: new Map() }) !== undefined)
+      return null;
+    const reset = nextScheduledFallbackFailoverRoomAt({
+      ...input,
+      fallbackModelSelections: fallbacks,
+    });
+    if (reset !== null) end = Math.min(end, reset);
+  }
+  return Number.isFinite(end) ? { ...wait, end } : null;
+}
+
 /**
  * Why a run should not start now: every account a new thread on `selection` could start on, or
  * every account of a provider it delegates to, is out of usage. Null when it can start, or when
- * no account could run it at all, which is not a usage limit. A null selection judges only the
- * delegates, as for a run sent to an existing thread, which waits for its own account.
+ * no account could run it at all, which is not a usage limit. A continuation uses the resolved
+ * account of the existing thread. A null selection judges only the delegates.
  */
 export function usageBlock(
-  input: AccountRoutingContext & {
-    readonly selection: ModelSelection | null;
-    readonly projectId: ProjectId;
-    readonly delegates: ReadonlyArray<ProviderDriverKind>;
-    readonly fallbackModelSelections?: ReadonlyArray<ModelSelection>;
-    readonly background?: boolean | undefined;
-    readonly scheduled?: boolean | undefined;
-  },
+  input: AccountRoutingContext &
+    ScheduledUsageRequest & {
+      readonly background?: boolean | undefined;
+      readonly scheduled?: boolean | undefined;
+    },
 ): UsageBlock | null {
   const waits = [
     input.selection === null || input.selection.quotaAwareAuto
       ? null
-      : launchWait({ ...input, selection: input.selection }),
+      : input.continuation === undefined
+        ? launchWait({ ...input, selection: input.selection })
+        : continuationWait({ ...input, ...input.continuation, selection: input.selection }),
     ...scheduledWorkflowParticipants(input.delegates).map(({ targets }) =>
       delegateWait(input, targets[0].driverKind),
     ),
@@ -2210,6 +2274,7 @@ export class AccountRouting extends Context.Service<
         readonly scheduled?: boolean;
         readonly background?: boolean | undefined;
         readonly observe?: ObserveAccount;
+        readonly scheduledContinuation?: ScheduledContinuation;
       } & CreditRequest,
     ) => Effect.Effect<ModelSelection>;
     /** Accounts and observations available for a fresh quota-aware selection at its destination. */
@@ -2322,12 +2387,7 @@ export class AccountRouting extends Context.Service<
      * first, at most once an hour per account, and a reading that shows room lifts its recorded
      * holds. A failed check returns null, so it never keeps a task from running.
      */
-    readonly scheduledRunBlock: (input: {
-      readonly selection: ModelSelection | null;
-      readonly projectId: ProjectId;
-      readonly delegates: ReadonlyArray<ProviderDriverKind>;
-      readonly fallbackModelSelections?: ReadonlyArray<ModelSelection>;
-    }) => Effect.Effect<UsageBlock | null>;
+    readonly scheduledRunBlock: (input: ScheduledUsageRequest) => Effect.Effect<UsageBlock | null>;
     /** Saved fallbacks that resolve to no eligible subscription account on this machine, with why. */
     readonly unresolvedFallbacks?: (input: {
       readonly projectId: ProjectId;
@@ -2588,27 +2648,35 @@ export const layer = Layer.effect(
           ),
         ),
       );
-    const readUsageBlock = Effect.fn("AccountRouting.readUsageBlock")(function* (input: {
-      readonly selection: ModelSelection | null;
-      readonly projectId: ProjectId;
-      readonly delegates: ReadonlyArray<ProviderDriverKind>;
-      readonly fallbackModelSelections?: ReadonlyArray<ModelSelection>;
-      readonly background?: boolean | undefined;
-      readonly scheduled?: boolean | undefined;
-    }) {
+    const readUsageBlock = Effect.fn("AccountRouting.readUsageBlock")(function* (
+      input: ScheduledUsageRequest & { readonly background: true; readonly scheduled: true },
+    ) {
       const now = yield* DateTime.now;
       const providers = yield* providerRegistry.getProviders;
       const recordedLimits = yield* readLimits(now, providers);
       const settings = yield* serverSettings.getSettings;
-      // An occurrence has no thread yet, so only credits allowed to every thread let it run.
-      const block = usageBlock({
+      const context = {
         ...input,
         settings,
         providers,
         recordedLimits,
         nowMs: DateTime.toEpochMillis(now),
-        creditAccess: yield* readCreditAccess(settings, providers, undefined),
-      });
+        creditAccess: yield* readCreditAccess(settings, providers, input.requesterThreadId),
+      };
+      const named = providers.find((entry) => entry.instanceId === input.selection?.instanceId);
+      const selection =
+        input.selection !== null &&
+        input.continuation !== undefined &&
+        named !== undefined &&
+        isPayPerUseAccount(named)
+          ? routeAccount({
+              ...context,
+              ...input.continuation,
+              selection: input.selection,
+              mcpSignInsNeeded: yield* readMcpSignIns(mcp, { ...context, mode: "loaded" }),
+            })
+          : input.selection;
+      const block = usageBlock({ ...context, selection });
       return { block, providers, recordedLimits };
     });
     const probedAt = yield* Ref.make(new Map<ProviderInstanceId, number>());
@@ -2772,9 +2840,9 @@ export const layer = Layer.effect(
       ),
       scheduledRunBlock: Effect.fn("AccountRouting.scheduledRunBlock")(
         function* (input) {
-          const scheduledInput = { ...input, background: true, scheduled: true };
+          const scheduledInput = { ...input, background: true, scheduled: true } as const;
           const read = yield* readUsageBlock(scheduledInput);
-          if (read.block === null) return null;
+          if (read.block === null || input.cachedOnly) return read.block;
           const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
           const probeable = read.block.accounts.flatMap((instanceId) => {
             const usage = read.providers.find(
@@ -3554,11 +3622,15 @@ export const layer = Layer.effect(
           const named = providers.find(
             (provider) => provider.instanceId === input.selection.instanceId,
           );
-          if (named === undefined || !isPayPerUseAccount(named)) return input.selection;
+          if (
+            named === undefined ||
+            (!isPayPerUseAccount(named) && input.scheduledContinuation === undefined)
+          )
+            return input.selection;
           const now = yield* DateTime.now;
           const settings = yield* serverSettings.getSettings;
           // A message dispatch must not wait on or start a provider, so only what is loaded counts.
-          return routeAccount({
+          const context = {
             ...input,
             settings,
             providers,
@@ -3571,7 +3643,15 @@ export const layer = Layer.effect(
             }),
             nowMs: DateTime.toEpochMillis(now),
             creditAccess: yield* readCreditAccess(settings, providers, input.requesterThreadId),
-          });
+          };
+          const selection = routeAccount(context);
+          return input.scheduledContinuation === undefined
+            ? selection
+            : (scheduledContinuationTarget({
+                ...context,
+                ...input.scheduledContinuation,
+                selection,
+              }) ?? selection);
         },
         // Routing only improves where a turn starts; the selected account still runs without it.
         (effect, input) =>

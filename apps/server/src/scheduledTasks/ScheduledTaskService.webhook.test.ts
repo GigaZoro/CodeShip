@@ -30,6 +30,8 @@ import * as TestClock from "effect/testing/TestClock";
 import * as Tracer from "effect/Tracer";
 
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
+import * as AccountRouting from "../orchestration-v2/AccountRouting.ts";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
   UpdateDrain,
   whileDraining,
@@ -335,6 +337,7 @@ const withService = <A, E>(
     readonly workers?: Map<string, Effect.Effect<void>>;
     readonly policy?: ManagedPolicyDocument;
     readonly runConditionCheck?: Layer.Layer<RunConditionCheck.RunConditionCheck>;
+    readonly accountRouting?: Layer.Layer<AccountRouting.AccountRouting>;
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -418,6 +421,7 @@ const withService = <A, E>(
       ServerSettings.layerTest(),
       MemoryAdmission.layerTest(),
       ManagedPolicy.layerTest(options.policy),
+      options.accountRouting ?? Layer.empty,
     );
     return yield* Effect.gen(function* () {
       const service = yield* ScheduledTaskService.ScheduledTaskService;
@@ -458,6 +462,39 @@ it.effect("a delivery runs without a run condition, even one stored for the task
             Ref.update(checks, (n) => n + 1).pipe(
               Effect.as({ outcome: "skip", failure: null, exitCode: 10, detail: null } as const),
             ),
+        }),
+      },
+    );
+  }),
+);
+
+it.effect("dispatches webhook deliveries outside the timed usage gate", () =>
+  Effect.gen(function* () {
+    const usageChecks = yield* Ref.make(0);
+    yield* withService(
+      ({ service, launches }) =>
+        Effect.gen(function* () {
+          const { task } = yield* service.upsert(
+            yield* webhookTaskInput(),
+            ScheduledTaskService.CHANGED_IN_APP,
+          );
+          const delivery = yield* service.triggerWebhook(requestFor(task));
+          assert.equal(delivery._tag, "accepted");
+          const launched = yield* Queue.take(launches);
+          assert.deepEqual(launched.modelSelection, task.modelSelection);
+          assert.equal(yield* Ref.get(usageChecks), 0);
+        }),
+      {
+        accountRouting: Layer.mock(AccountRouting.AccountRouting)({
+          scheduledRunBlock: () =>
+            Ref.update(usageChecks, (n) => n + 1).pipe(
+              Effect.as({
+                driver: ProviderDriverKind.make("codex"),
+                accounts: [ProviderInstanceId.make("codex")],
+                until: "2027-01-01T00:00:00.000Z",
+              }),
+            ),
+          failoverLaunch: ({ selection }) => Effect.succeed({ selection, failover: null }),
         }),
       },
     );

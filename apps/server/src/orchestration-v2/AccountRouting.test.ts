@@ -2989,6 +2989,30 @@ describe("a thread whose provider has no account with room", () => {
     [codexSpare, spareReset],
   ] as const;
 
+  it("reports the earliest known reset of an eligible continuation account", () => {
+    const request = {
+      ...input(codexOut),
+      delegates: [],
+      scheduled: true,
+      continuation: { currentInstanceId: codexMain },
+    };
+    assert.equal(usageBlock(request)?.until, spareReset);
+
+    const unknownReset = {
+      ...request,
+      providers: request.providers.map((account) => ({
+        ...account,
+        usageLimits: {
+          checkedAt: "2026-11-03T11:59:00Z",
+          usageAllowed: false,
+          windows: [],
+        },
+      })),
+      recordedLimits: new Map(),
+    };
+    assert.isNull(usageBlock(unknownReset));
+  });
+
   describe("threadLimitStand", () => {
     const stand = (
       limited: ReadonlyArray<readonly [ProviderInstanceId, string]>,
@@ -3540,6 +3564,82 @@ describe("usageBlock", () => {
     assert.deepEqual(block(input), expected ?? null);
   });
 });
+
+it.effect.each([
+  { behavior: "waits for the pinned account when sibling usage is unread", siblingHasUsage: false },
+  { behavior: "routes to a sibling with known room", siblingHasUsage: true },
+])("scheduled Cursor continuation $behavior (AB#10745)", ({ siblingHasUsage }) =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(nowMs);
+    const driver = ProviderDriverKind.make("cursor");
+    const own = ProviderInstanceId.make("cursor_main");
+    const sibling = ProviderInstanceId.make("cursor_spare");
+    const resetAt = "2026-11-03T20:00:00.000Z";
+    const continuation = { currentInstanceId: own };
+    const request = {
+      selection: { instanceId: own, model: "claude-opus-5-5" },
+      projectId,
+    };
+    const siblingUsage = {
+      checkedAt: "2026-11-03T11:59:00.000Z",
+      windows: [
+        {
+          id: "apiPercentUsed",
+          kind: "session" as const,
+          label: "API",
+          usedPercent: 20,
+          resetsAt: resetAt,
+        },
+      ],
+    };
+    const layer = AccountRouting.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.mock(ProviderMcp.ProviderMcp)({ listLoaded: () => Effect.succeedNone }),
+          ServerSettings.layerTest({
+            failoverLimitedThreads: true,
+            providerInstances: {
+              [own]: { driver, enabled: true },
+              [sibling]: { driver, enabled: true },
+            },
+          }),
+          Layer.mock(ProjectionStore.ProjectionStoreV2)({
+            getUsageLimitedProviderInstances: () =>
+              Effect.succeed(
+                new Map([[own, [{ refusedAt: "2026-11-03T11:50:00.000Z", resetAt }]]]),
+              ),
+          }),
+          Layer.mock(ProviderRegistry.ProviderRegistry)({
+            getProviders: Effect.succeed([
+              provider(own, { driver }),
+              provider(sibling, {
+                driver,
+                ...(siblingHasUsage ? { usageLimits: siblingUsage } : {}),
+              }),
+            ]),
+          }),
+        ),
+      ),
+    );
+    yield* Effect.gen(function* () {
+      const routing = yield* AccountRouting.AccountRouting;
+      const block = yield* routing.scheduledRunBlock({ ...request, delegates: [], continuation });
+      const selection = yield* routing.route({
+        ...request,
+        ...continuation,
+        scheduled: true,
+        scheduledContinuation: {},
+      });
+      if (siblingHasUsage) {
+        assert.isNull(block);
+        assert.equal(selection.instanceId, sibling);
+      } else {
+        assert.equal(selection.instanceId, own);
+        assert.deepEqual(block, { driver, until: resetAt, accounts: [own] });
+      }
+    }).pipe(Effect.provide(layer));
+  }),
+);
 
 it.effect("reads a held account's usage at most hourly, and frees it once the usage has room", () =>
   Effect.gen(function* () {
