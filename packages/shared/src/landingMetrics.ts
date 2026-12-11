@@ -181,6 +181,7 @@ export interface DayMetrics {
   /** localSlotWait plus checkSlotWait, and their share of the time of the attempts that measure them. */
   readonly queueing: { readonly minutes: number; readonly share: number | null };
   readonly phases: Readonly<Record<LandingPhase, PhaseStats>>;
+  readonly underTurnCheckByScope: { readonly scoped: PhaseStats; readonly unscoped: PhaseStats };
   /** The day's waitForTurn samples as threshold counts, for pooling across machines. */
   readonly waitForTurnCounts: WaitForTurnCounts;
 }
@@ -208,6 +209,7 @@ interface LandingRecord {
   readonly remoteFallback: string | undefined;
   readonly tree: string | undefined;
   readonly failedStepCount: number;
+  readonly turnScoped: boolean | undefined;
   readonly windowsFailureCount: number;
   readonly installs: Counts<"ran" | "skipped">;
   readonly testCache: Counts<"hits" | "misses">;
@@ -233,6 +235,14 @@ const REMOTE_FALLBACK_RE = /^[a-z]+(?:-[a-z]+)*$/;
 
 const isMs = (value: unknown): value is number =>
   typeof value === "number" && Number.isFinite(value) && value >= 0;
+
+function turnScope(loads: unknown): boolean | undefined {
+  if (!loads || typeof loads !== "object" || !("turn" in loads)) return undefined;
+  const { turn } = loads;
+  return turn && typeof turn === "object" && "scoped" in turn && typeof turn.scoped === "boolean"
+    ? turn.scoped
+    : undefined;
+}
 
 function parseRecord(line: string): LandingRecord | null {
   let value: unknown;
@@ -282,6 +292,7 @@ function parseRecord(line: string): LandingRecord | null {
           (step) => (step as { outcome?: unknown } | null)?.outcome === "FAIL",
         ).length
       : 0,
+    turnScoped: turnScope(record.checkLoads),
     windowsFailureCount: Array.isArray(record.windowsFailures) ? record.windowsFailures.length : 0,
     installs: countsOf(record.installs, ["ran", "skipped"]),
     testCache: countsOf(record.testCache, ["hits", "misses"]),
@@ -385,17 +396,15 @@ function summarizeDay(
   }
   const byReason = Object.fromEntries(reasons);
   const remoteRefused = [...reasons.values()].reduce((sum, count) => sum + count, 0);
+  const stats = (phase: LandingPhase, samples: ReadonlyArray<LandingRecord>) => {
+    const values = samples
+      .map((record) => record.phases[phase])
+      .filter((ms): ms is number => ms !== undefined)
+      .sort((a, b) => a - b);
+    return { count: values.length, p50Ms: percentile(values, 50), p90Ms: percentile(values, 90) };
+  };
   const phases = Object.fromEntries(
-    REPORTED_PHASES.map((phase) => {
-      const values = records
-        .map((record) => record.phases[phase])
-        .filter((ms): ms is number => ms !== undefined)
-        .sort((a, b) => a - b);
-      return [
-        phase,
-        { count: values.length, p50Ms: percentile(values, 50), p90Ms: percentile(values, 90) },
-      ];
-    }),
+    REPORTED_PHASES.map((phase) => [phase, stats(phase, records)]),
   ) as Record<LandingPhase, PhaseStats>;
   return {
     date,
@@ -439,6 +448,16 @@ function summarizeDay(
       byReason,
     },
     phases,
+    underTurnCheckByScope: {
+      scoped: stats(
+        "underTurnCheck",
+        records.filter((record) => record.turnScoped === true),
+      ),
+      unscoped: stats(
+        "underTurnCheck",
+        records.filter((record) => record.turnScoped === false),
+      ),
+    },
     waitForTurnCounts: countWaitForTurn(
       records.flatMap((record) =>
         record.phases.waitForTurn === undefined ? [] : [record.phases.waitForTurn],
@@ -502,4 +521,31 @@ export function summarizeLandingConflicts(
     files: [...counts].sort(([a, aCount], [b, bCount]) => bCount - aCount || a.localeCompare(b)),
     withoutPaths,
   };
+}
+
+const REGRESSION_FACTOR = 1.3;
+const REGRESSION_MIN_BASELINE_DAYS = 3;
+const REGRESSION_MIN_CHECKS = 3;
+
+/**
+ * The days whose underTurnCheck p50 is over 1.3 times the median of the p50s of all earlier days, once at least three
+ * earlier days and three checks that day exist. A CPU-weight or load change that slows the check under the turn shows
+ * here before it shows in the wait for the turn.
+ */
+export function underTurnCheckRegressions(metrics: LandingMetrics): ReadonlyArray<string> {
+  const earlier: number[] = [];
+  const flagged: string[] = [];
+  for (const day of metrics.days) {
+    const { count, p50Ms } = day.phases.underTurnCheck;
+    if (p50Ms === null || count === 0) continue;
+    if (earlier.length >= REGRESSION_MIN_BASELINE_DAYS && count >= REGRESSION_MIN_CHECKS) {
+      const baseline = percentile(
+        [...earlier].sort((a, b) => a - b),
+        50,
+      )!;
+      if (p50Ms > baseline * REGRESSION_FACTOR) flagged.push(day.date);
+    }
+    earlier.push(p50Ms);
+  }
+  return flagged;
 }

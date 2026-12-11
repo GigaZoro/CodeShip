@@ -17,6 +17,7 @@ export interface AgentScopeShape {
      */
     readonly shared?: boolean | undefined;
     /** The scope's memory cap tier; agents are capped unless they opt out with `none`. */
+    readonly innerLoop?: boolean | undefined;
     readonly memoryCap?: AgentScopeMemoryCap | "none" | undefined;
   }) => Effect.Effect<AgentScopeCommand>;
   /** Why the thread's scope died for memory, or a shared one killed a process at its cap. */

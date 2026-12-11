@@ -80,7 +80,13 @@ import {
   isLandingOrCheckCommand,
   isNonImplementationThread,
 } from "../peer/ThreadIntent.ts";
-import { checkNicePrefix, readMachineCheckPolicy } from "@t3tools/shared/machineCheckPolicy";
+import {
+  checkNicePrefix,
+  readMachineCheckPolicy,
+  cpuWeightsActive,
+  CPU_WEIGHTS_ENV,
+  checkWorkerEnv,
+} from "@t3tools/shared/machineCheckPolicy";
 import * as PortScanner from "../preview/PortScanner.ts";
 import { escapePowerShellStringLiteral } from "../process/externalLauncher.ts";
 import * as ProcessRunner from "../processRunner.ts";
@@ -2504,10 +2510,20 @@ const make = Effect.gen(function* () {
       });
     }
     if (!windows) {
-      const { env, prefix } = posixLaunchEnvironment(hostCommandEnv, commandEnv);
-      const nice = isCheckOrTestCommand(command)
-        ? checkNicePrefix(readMachineCheckPolicy(home, hostname).settings, platform)
-        : [];
+      const policy = isCheckOrTestCommand(command)
+        ? readMachineCheckPolicy(home, hostname)
+        : undefined;
+      const nice = checkNicePrefix(policy?.settings ?? null, platform);
+      const innerLoop =
+        platform === "linux" &&
+        policy?.linuxServer === true &&
+        cpuWeightsActive(commandEnv[CPU_WEIGHTS_ENV], yield* Clock.currentTimeMillis);
+      const { env, prefix } = posixLaunchEnvironment(
+        hostCommandEnv,
+        platform === "linux" && policy?.linuxServer && policy.settings
+          ? checkWorkerEnv(commandEnv, policy.settings)
+          : commandEnv,
+      );
       const wrapper = {
         command: "/bin/sh",
         args: [
@@ -2534,6 +2550,7 @@ const make = Effect.gen(function* () {
         ...held,
         name: "command",
         memoryCap: "command",
+        innerLoop,
         env,
         survivesRestart: true,
       });

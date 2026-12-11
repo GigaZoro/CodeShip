@@ -304,10 +304,20 @@ function startLandingRecord({ now, clock, carried }) {
     if (!thrown.has(error)) thrown.set(error, phase);
   };
 
+  const checkLoads = {};
+  const pressure = (value) => (isTime(value) && value >= 0 && value <= 100 ? value : null);
   return {
     begin,
     add,
     measure,
+    noteCheckLoad(checkClass, { scoped, psiStart, psiEnd }) {
+      if (!["turn", "speculative", "preWait"].includes(checkClass)) return;
+      checkLoads[checkClass] = {
+        scoped: scoped === true,
+        psiStart: pressure(psiStart),
+        psiEnd: pressure(psiEnd),
+      };
+    },
     async time(name, run) {
       const end = begin(name);
       try {
@@ -382,6 +392,7 @@ function startLandingRecord({ now, clock, carried }) {
           ...(windowsFailuresOf(fields.windowsFailures).length
             ? { windowsFailures: windowsFailuresOf(fields.windowsFailures) }
             : {}),
+          ...(Object.keys(checkLoads).length > 0 ? { checkLoads } : {}),
           ...(Array.isArray(failedSteps) ? { failedSteps } : {}),
           ...failureOf(status, fields),
           ...(typeof checkMode === "string" ? { checkMode } : {}),

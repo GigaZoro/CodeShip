@@ -19,6 +19,7 @@ interface CheckPolicy {
 
 interface MachinePolicy {
   readonly settings: CheckPolicy | null;
+  readonly linuxServer?: boolean;
   readonly disabledReason?: string;
 }
 const unmanaged: MachinePolicy = { settings: null };
@@ -87,7 +88,10 @@ function decodePolicy(value: unknown, machine: Record<string, unknown>): Machine
       "check_slots.workloads may include linux, docker or testcontainers only on a Linux personal server",
     );
   }
-  return { settings: { slots, nice, max_workers, min_available_memory_gib, workloads: allowed } };
+  return {
+    ...(linuxServer ? { linuxServer: true } : {}),
+    settings: { slots, nice, max_workers, min_available_memory_gib, workloads: allowed },
+  };
 }
 
 export function readMachineCheckPolicy(
@@ -198,6 +202,72 @@ export function checkNicePrefix(
     return [];
   const delta = Math.min(policy.nice, Math.max(0, 19 - readPriority()));
   return delta > 0 ? ["/usr/bin/nice", "-n", String(delta)] : [];
+}
+
+export function checkWorkerLimit(
+  settings: Pick<CheckPolicy, "slots" | "max_workers">,
+  cores = NodeOS.availableParallelism(),
+) {
+  return Math.min(settings.max_workers, Math.max(1, Math.floor(cores / settings.slots)));
+}
+
+export function checkWorkerEnv<Env extends Readonly<Record<string, string | undefined>>>(
+  env: Env,
+  settings: CheckPolicy,
+) {
+  const requested = Number(env.GOMAXPROCS);
+  const ceiling = checkWorkerLimit(settings);
+  return {
+    ...env,
+    GOMAXPROCS: String(
+      Number.isSafeInteger(requested) && requested > 0 ? Math.min(requested, ceiling) : ceiling,
+    ),
+  };
+}
+
+/** CPU weight of each class of landing check; the default weight of a cgroup is 100. */
+export const CHECK_CPU_WEIGHTS = { turn: 1000, speculative: 300, preWait: 100 } as const;
+type CheckClass = keyof typeof CHECK_CPU_WEIGHTS;
+export const CPU_WEIGHTS_ENV = "T3_LANDING_CPU_WEIGHTS";
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * `on` and `off` force the weights; anything else alternates two UTC days on, two off, so a comparison of the two
+ * needs no flipping and covers the same hours of the day.
+ */
+export function cpuWeightsActive(mode: string | undefined, nowMs: number): boolean {
+  const value = mode?.trim().toLowerCase();
+  if (value === "on") return true;
+  if (value === "off") return false;
+  return Math.floor(nowMs / DAY_MS) % 4 < 2;
+}
+
+/**
+ * Runs a check in its own systemd scope so the kernel gives the lease holder's checks more CPU than the ones queued
+ * behind it; `nice` cannot, since autogroup makes it count within a session only. Empty off Linux and when `enabled`
+ * is false.
+ */
+export function checkScopePrefix(
+  checkClass: CheckClass,
+  platform: NodeJS.Platform,
+  enabled: boolean,
+): string[] {
+  if (!enabled || platform !== "linux") return [];
+  return [
+    "systemd-run",
+    "--user",
+    "--scope",
+    "--quiet",
+    "--slice=app-t3code-agents.slice",
+    "-p",
+    `CPUWeight=${CHECK_CPU_WEIGHTS[checkClass]}`,
+  ];
+}
+
+/** The `some avg10` CPU pressure percentage from the text of /proc/pressure/cpu, or null. */
+export function parseCpuPressure(text: string): number | null {
+  const match = /^some .*?avg10=(\d+(?:\.\d+)?)/m.exec(text);
+  return match ? Number(match[1]) : null;
 }
 
 export function landingCheckoutsRoot(

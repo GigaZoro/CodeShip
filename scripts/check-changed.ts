@@ -37,7 +37,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeURL from "node:url";
-import { readMachineCheckPolicy } from "@t3tools/shared/machineCheckPolicy";
+import { readMachineCheckPolicy, checkWorkerLimit } from "@t3tools/shared/machineCheckPolicy";
 
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -2359,10 +2359,13 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
   );
   const home = yield* HostProcess.HomeDirectory;
   const hostname = yield* HostProcess.Hostname;
-  const { settings: checkPolicy } = yield* Effect.sync(() =>
+  const { settings: checkPolicy, linuxServer } = yield* Effect.sync(() =>
     readMachineCheckPolicy(home, hostname),
   );
-  const workerOptions = checkPolicy !== null ? { maxWorkers: checkPolicy.max_workers } : {};
+  const workerOptions =
+    checkPolicy !== null
+      ? { maxWorkers: linuxServer ? checkWorkerLimit(checkPolicy) : checkPolicy.max_workers }
+      : {};
   const timeoutOverride = yield* override("timeout", input.timeout, "CHECK_CHANGED_TIMEOUT");
   const explicitTimeout = Option.isSome(timeoutOverride);
   const timeoutSeconds = Option.getOrElse(timeoutOverride, () => 900);

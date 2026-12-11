@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { aggregateLandings } from "./landingMetrics.ts";
+import { aggregateLandings, underTurnCheckRegressions } from "./landingMetrics.ts";
 
 const fixture = [
   '{"schema":1,"startedAt":"2026-11-27T23:50:00.000Z","branch":"t3/day-one-a","base":"aaaa111","head":"bbbb111","status":"landed","stage":"under-turn","releaseConfirmed":true,"durationMs":600000,"phases":{"rebase":2000,"preWaitCheck":300000,"waitForTurn":60000,"underTurnCheck":200000,"windowsCheck":180000,"push":8000,"leaseHold":230000}}',
@@ -65,6 +65,7 @@ describe("aggregateLandings", () => {
             remoteProbe: none,
             remoteLand: none,
           },
+          underTurnCheckByScope: { scoped: none, unscoped: none },
           waitForTurnCounts: {
             count: 1,
             below2Min: 1,
@@ -113,6 +114,7 @@ describe("aggregateLandings", () => {
             remoteProbe: none,
             remoteLand: none,
           },
+          underTurnCheckByScope: { scoped: none, unscoped: none },
           waitForTurnCounts: {
             count: 3,
             below2Min: 3,
@@ -347,5 +349,48 @@ describe("time lost and wait phases", () => {
     ];
     expect(failuresByDay([later, earlier])).toEqual(expected);
     expect(failuresByDay([earlier, later])).toEqual(expected);
+  });
+});
+
+describe("CPU-weighted turn checks", () => {
+  const line = (day: number, underTurnCheck: number, scoped?: boolean) =>
+    JSON.stringify({
+      schema: 1,
+      startedAt: `2026-12-${String(day).padStart(2, "0")}T10:00:00.000Z`,
+      status: "landed",
+      durationMs: underTurnCheck,
+      phases: { underTurnCheck },
+      ...(scoped === undefined ? {} : { checkLoads: { turn: { scoped } } }),
+    });
+
+  it("splits the under-turn check by whether its scope was weighted", () => {
+    const [day] = aggregateLandings([
+      [line(1, 100_000, true), line(1, 300_000), line(1, 200_000, false)].join("\n"),
+    ]).days;
+    expect(day?.underTurnCheckByScope).toEqual({
+      scoped: { count: 1, p50Ms: 100_000, p90Ms: 100_000 },
+      unscoped: { count: 1, p50Ms: 200_000, p90Ms: 200_000 },
+    });
+  });
+
+  it("flags a day whose under-turn p50 is over 1.3 times the earlier days' median", () => {
+    const steady = [1, 2, 3].flatMap((day) => [
+      line(day, 100_000),
+      line(day, 100_000),
+      line(day, 100_000),
+    ]);
+    const slow = [200_000, 200_000, 200_000].map((ms) => line(4, ms));
+    const fine = [110_000, 110_000, 110_000].map((ms) => line(5, ms));
+    expect(
+      underTurnCheckRegressions(aggregateLandings([[...steady, ...slow, ...fine].join("\n")])),
+    ).toEqual(["2026-12-04"]);
+  });
+
+  it("flags nothing before three earlier days exist", () => {
+    const early = [1, 2].flatMap((day) => [100_000, 100_000, 100_000].map((ms) => line(day, ms)));
+    const slow = [900_000, 900_000, 900_000].map((ms) => line(3, ms));
+    expect(underTurnCheckRegressions(aggregateLandings([[...early, ...slow].join("\n")]))).toEqual(
+      [],
+    );
   });
 });

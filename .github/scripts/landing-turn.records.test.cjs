@@ -793,3 +793,24 @@ test("land() records checkMode from check:changed metrics in landings.jsonl", as
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("a landing record carries each check class's scope and CPU pressure, and ignores unknown classes", () => {
+  const record = startLandingRecord({ now: () => 0, clock: () => 0 });
+  record.noteCheckLoad("turn", { scoped: true, psiStart: 41.5, psiEnd: 12.25 });
+  record.noteCheckLoad("preWait", { scoped: false, psiStart: "x", psiEnd: null });
+  record.noteCheckLoad("surprise", { scoped: true, psiStart: 1, psiEnd: 1 });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "t3-record-loads-"));
+  try {
+    record.write(() => dir, "landed");
+    const [line] = fs
+      .readFileSync(path.join(dir, "t3-landing", "landings.jsonl"), "utf8")
+      .trim()
+      .split("\n");
+    assert.deepEqual(JSON.parse(line).checkLoads, {
+      turn: { scoped: true, psiStart: 41.5, psiEnd: 12.25 },
+      preWait: { scoped: false, psiStart: null, psiEnd: null },
+    });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

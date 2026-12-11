@@ -633,6 +633,7 @@ export const make = Effect.gen(function* () {
       survivesRestart,
       shared,
       memoryCap,
+      innerLoop,
     }) {
       const resolved = yield* resolve(command, env ?? hostEnvironment, cwd);
       if (resolved === null) return { command, args };
@@ -680,6 +681,12 @@ export const make = Effect.gen(function* () {
         // unload the unit even when it fails.
         options: [
           ...SCOPE_OPTIONS,
+          ...(innerLoop
+            ? [
+                "--property=CPUWeight=20",
+                ...(capBytes === undefined ? [] : ["--property=MemoryHigh=8G"]),
+              ]
+            : []),
           ...(scope.supportsOomPolicy ? [`--property=OOMPolicy=${oomPolicy}`] : []),
           // Without swap off, a leak would page out past its cap instead of being killed.
           ...(capBytes === undefined

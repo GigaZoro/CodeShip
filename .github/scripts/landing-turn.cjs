@@ -14,6 +14,12 @@ const {
   DEFAULT_WARM_CHECKOUTS: KEPT_CHECKOUTS,
   WARM_CHECKOUTS_ENV,
   checkNicePrefix,
+  checkWorkerEnv,
+  CHECK_CPU_WEIGHTS,
+  CPU_WEIGHTS_ENV,
+  cpuWeightsActive,
+  checkScopePrefix,
+  parseCpuPressure,
   landingCheckoutsRoot,
   landingCheckPolicyProblem,
   landingCheckSlots,
@@ -3678,7 +3684,9 @@ async function runLanding(
       record.tally("testCache", "misses", misses);
     };
     const recordCheckMode = (checkMode) => record.note({ checkMode });
+    const recordCheckLoad = (kind, load) => record.noteCheckLoad(kind, load);
     const checkRecorders = {
+      recordCheckLoad,
       recordSlotWait,
       recordFailedSteps,
       recordCheckFailure,
@@ -3936,6 +3944,8 @@ async function runLanding(
                     ...checkoutContext,
                     rebuild: (rebuildSignal) => checkoutContext.rebuild(rebuildSignal, specTip),
                     recordSlotWait,
+                    recordCheckLoad,
+                    checkClass: "speculative",
                     recordInstall,
                     recordTestCache,
                     recordCheckMode,
@@ -4459,18 +4469,63 @@ async function refreshRebasedDependencies(
   return { refreshed: true };
 }
 
+function cpuPressure() {
+  try {
+    return parseCpuPressure(fs.readFileSync("/proc/pressure/cpu", "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+// A command already has a scope. Moving its children out would lose its hard memory cap and restart-safe stop.
+function checkScope(kind) {
+  const run = (command, args) =>
+    spawnSync(command, args, { stdio: "ignore", timeout: 2000 }).status === 0;
+  try {
+    const group = fs.readFileSync("/proc/self/cgroup", "utf8").trim().split("0::").at(-1);
+    const unit = path.basename(group);
+    if (/^t3code-command-[a-zA-Z0-9-]+[.]scope$/.test(unit)) {
+      const current = fs
+        .readFileSync(path.join("/sys/fs/cgroup", group, "cpu.weight"), "utf8")
+        .trim();
+      const set = (weight) =>
+        run("/usr/bin/systemctl", [
+          "--user",
+          "--runtime",
+          "set-property",
+          unit,
+          `CPUWeight=${weight}`,
+        ]);
+      if (!/^\d+$/.test(current) || !set(CHECK_CPU_WEIGHTS[kind])) return null;
+      return {
+        prefix: [],
+        restore: () => {
+          if (!set(current))
+            process.stderr.write("landing: could not restore the command CPU weight.\n");
+        },
+      };
+    }
+    if (group.includes("/app-t3code.slice/")) return null;
+    const prefix = checkScopePrefix(kind, "linux", true);
+    return run(prefix[0], [...prefix.slice(1), "/usr/bin/true"]) ? { prefix } : null;
+  } catch (error) {
+    warnLanding("configure CPU priority", error);
+    return null;
+  }
+}
+
 async function runTreeCommand(
   command,
-  { cwd, stdio, env, signal, onSpawn, trackChild, isStopping, nicePrefix = [] },
+  { cwd, stdio, env, signal, onSpawn, trackChild, isStopping, commandPrefix = [] },
 ) {
   if (signal?.aborted || isStopping?.()) return { ok: false, stopped: true };
-  const [nice, ...niceArgs] = nicePrefix;
+  const [launcher, ...launcherArgs] = commandPrefix;
   const { child, stop, done, group } = spawnTree(
-    nice ?? command,
-    nice ? [...niceArgs, "/bin/sh", "-c", command] : [],
+    launcher ?? command,
+    launcher ? [...launcherArgs, "/bin/sh", "-c", command] : [],
     {
       cwd,
-      shell: nice === undefined,
+      shell: launcher === undefined,
       stdio,
       env,
     },
@@ -4508,7 +4563,44 @@ function withoutManagedCheckEnv(source = process.env) {
  * install in a reused checkout rebuilds it once. A reused checkout whose install stamp matches skips the install, and a
  * check that then fails installs in full and checks again. A lost turn stops every process they started.
  */
-async function runCheck(
+async function runCheck(directory, turn, base, budgetSeconds, signal, options = {}) {
+  const {
+    env: sourceEnv = process.env,
+    policy = readMachineCheckPolicy(),
+    checkClass = turn ? "turn" : "preWait",
+    recordCheckLoad,
+    // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone Node tooling has no Effect runtime.
+    platform = process.platform,
+    scopeFor = checkScope,
+  } = options;
+  const server = platform === "linux" && policy.linuxServer && policy.settings;
+  const nicePrefix = checkNicePrefix(policy.settings, platform);
+  const scope =
+    server && recordCheckLoad && cpuWeightsActive(sourceEnv[CPU_WEIGHTS_ENV], Date.now())
+      ? scopeFor(checkClass)
+      : null;
+  const psiStart = platform === "linux" ? cpuPressure() : null;
+  try {
+    return await executeCheck(directory, turn, base, budgetSeconds, signal, {
+      ...options,
+      commandPrefix: [...(scope?.prefix ?? []), ...nicePrefix],
+      env: server ? checkWorkerEnv(sourceEnv, server) : sourceEnv,
+    });
+  } finally {
+    scope?.restore?.();
+    try {
+      recordCheckLoad?.(checkClass, {
+        scoped: scope !== null,
+        psiStart,
+        psiEnd: platform === "linux" ? cpuPressure() : null,
+      });
+    } catch (error) {
+      warnLanding("record check load", error);
+    }
+  }
+}
+
+async function executeCheck(
   directory,
   turn,
   base,
@@ -4537,12 +4629,10 @@ async function runCheck(
     rebuild,
     trackChild,
     isStopping,
-    env: sourceEnv = process.env,
-    policy = readMachineCheckPolicy(),
-  } = {},
+    env: sourceEnv,
+    commandPrefix,
+  },
 ) {
-  // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone Node tooling has no Effect runtime.
-  const nicePrefix = checkNicePrefix(policy.settings, process.platform);
   const testStepMaxSeconds = resolveTestStepMaxSeconds(budgetSeconds, sourceEnv);
   const env = {
     ...withoutManagedCheckEnv(sourceEnv),
@@ -4561,7 +4651,7 @@ async function runCheck(
       onSpawn,
       trackChild,
       isStopping,
-      nicePrefix,
+      commandPrefix,
     });
   const stoppedBy = (result) => result.stopped || signal?.aborted || isStopping?.();
   const reportFailure = (failedSteps, fallback) => {

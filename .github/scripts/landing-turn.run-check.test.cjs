@@ -268,3 +268,25 @@ test("runCheck sets CHECK_CHANGED_FAIL_FAST=1 for pre-wait and under-turn checks
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("runCheck restores command priority after a failed turn and records unsupported hosts unweighted", async () => {
+  const events = [];
+  const options = {
+    command: `"${process.execPath}" -e "process.exit(1)"`,
+    stdio: "pipe",
+    env: { ...process.env, T3_LANDING_CPU_WEIGHTS: "on" },
+    policy: { linuxServer: true, settings: { slots: 4, max_workers: 9, nice: 0 } },
+    scopeFor: (kind) => {
+      events.push(kind);
+      return { prefix: [], restore: () => events.push("restored") };
+    },
+    recordCheckLoad: (kind, load) => events.push([kind, load.scoped]),
+  };
+  for (const platform of ["linux", "darwin"]) {
+    assert.equal(
+      await runCheck(os.tmpdir(), "lease", "base", 60, undefined, { ...options, platform }),
+      false,
+    );
+  }
+  assert.deepEqual(events, ["turn", "restored", ["turn", true], ["turn", false]]);
+});
