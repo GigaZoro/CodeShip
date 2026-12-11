@@ -98,9 +98,8 @@ export class WorkspaceMissingDiagnostic extends Schema.TaggedError<WorkspaceMiss
 export const isWorkspaceMissingDiagnostic = Schema.is(WorkspaceMissingDiagnostic);
 
 const isGitCommandError = Schema.is(GitCommandError);
-export const isWorkspaceGitTimeout = (
-  cause: unknown,
-): cause is GitCommandError & { readonly reason: "timed_out" } =>
+export type WorkspaceGitTimeout = GitCommandError & { readonly reason: "timed_out" };
+export const isWorkspaceGitTimeout = (cause: unknown): cause is WorkspaceGitTimeout =>
   isGitCommandError(cause) && cause.reason === "timed_out";
 
 export interface WorktreeThread {
@@ -112,7 +111,7 @@ export interface WorktreeThread {
 }
 
 export type WorktreeRecoveryError =
-  | GitCommandError
+  | WorkspaceGitTimeout
   | WorkspaceMissingDiagnostic
   | WorktreeRecreateError
   | WorktreeRecreateNoBaseError;
@@ -241,7 +240,7 @@ export class WorkspaceGuard extends Context.Service<
     readonly isLiveWorktree: (
       worktreePath: string,
       expectedRepoRoot: string,
-    ) => Effect.Effect<LiveWorktreeHead | null, GitCommandError>;
+    ) => Effect.Effect<LiveWorktreeHead | null, WorkspaceGitTimeout>;
     /** Send path: takes the lease itself and keeps a recreated checkout for turn start's setup. */
     readonly restore: (thread: WorktreeThread) => Effect.Effect<void, WorktreeRecoveryError>;
     /** A checkout this guard recreated for the thread whose setup has not run yet. */

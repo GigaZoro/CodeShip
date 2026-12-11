@@ -55,7 +55,7 @@ it("round-trips the Git timeout that prevented workspace recovery", () => {
   const decoded = decodeTerminalError(encodeTerminalError(error));
 
   expect(decoded).toMatchObject({ _tag: "GitCommandError", reason: "timed_out" });
-  expect(decoded.message).toContain("Git command timed out.");
+  expect(decoded.message).toBe("Git timed out, so please try again.");
 });
 
 describe("TerminalProviderEnvironmentError", () => {

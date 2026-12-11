@@ -332,7 +332,7 @@ it.effect("reports a typed timeout when a local Git command does not exit", () =
     const error = yield* Fiber.join(command);
 
     assert.deepInclude(error, { _tag: "GitCommandError", reason: "timed_out" });
-    assert.include(error.message, "Git command timed out.");
+    assert.strictEqual(error.message, "Git timed out, so please try again.");
   }).pipe(
     Effect.provide(
       layerServerConfig.pipe(

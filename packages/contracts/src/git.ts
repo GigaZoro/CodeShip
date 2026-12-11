@@ -424,6 +424,8 @@ export class GitCommandError extends Schema.TaggedError<GitCommandError>()("GitC
   cause: Schema.optional(Schema.Defect()),
 }) {
   override get message(): string {
+    if (this.reason === "timed_out" && this.diagnostics === undefined)
+      return "Git timed out, so please try again.";
     const reason = this.reason === undefined ? "" : ` (${this.reason})`;
     const diagnostics = this.diagnostics === undefined ? "" : ` ${this.diagnostics}`;
     return `Git command failed in ${this.operation} (${this.cwd}): ${this.detail}${reason}${diagnostics}`;

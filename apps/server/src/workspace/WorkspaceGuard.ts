@@ -387,7 +387,12 @@ export const makePrepareTerminalLaunch = Effect.fn("WorkspaceGuard.makePrepareTe
         guard.ensure(thread, { entryPoint: "terminal" }).pipe(
           Effect.asVoid,
           Effect.catchIf(
-            (cause) => cause._tag !== "GitCommandError",
+            isWorkspaceGitTimeout,
+            (cause) =>
+              Effect.logWarning("Git timed out while recovering a missing terminal workspace", {
+                threadId: thread.id,
+                cause,
+              }).pipe(Effect.andThen(Effect.fail(cause))),
             (cause) =>
               Effect.logWarning("failed to recreate missing worktree", {
                 threadId: thread.id,
@@ -404,7 +409,12 @@ export const makePrepareTerminalLaunch = Effect.fn("WorkspaceGuard.makePrepareTe
           guard.ensure(thread, { entryPoint: "terminal" }),
         ).pipe(
           Effect.catchIf(
-            (cause) => cause._tag !== "GitCommandError",
+            isWorkspaceGitTimeout,
+            (cause) =>
+              Effect.logWarning("Git timed out while recovering an existing terminal workspace", {
+                threadId: thread.id,
+                cause,
+              }),
             (cause) =>
               Effect.logWarning("failed to recover a worktree folder without its checkout", {
                 threadId: thread.id,

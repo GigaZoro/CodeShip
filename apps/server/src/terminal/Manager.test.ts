@@ -605,6 +605,7 @@ it.layer(
         { method: "open", location: "managed", gitFailure: "once" },
         { method: "open", location: "managed", gitFailure: "persistent" },
         { method: "attach", location: "managed", gitFailure: "persistent" },
+        { method: "open", location: "existing", gitFailure: "persistent" },
         { method: "open", location: "subdirectory" },
         { method: "open", location: "unmanaged" },
         { method: "open", location: "no-worktree" },
@@ -612,9 +613,11 @@ it.layer(
     ).map((testCase) => ({
       ...testCase,
       title:
-        "gitFailure" in testCase
-          ? `${testCase.method} with a managed cwd and a ${testCase.gitFailure === "once" ? "transient" : "persistent"} Git timeout`
-          : `recovers ${testCase.method} with a ${testCase.location} cwd without a cleanup gap`,
+        testCase.location === "existing"
+          ? "opens existing folder after a Git timeout"
+          : "gitFailure" in testCase
+            ? `${testCase.method} with a managed cwd and a ${testCase.gitFailure === "once" ? "transient" : "persistent"} Git timeout`
+            : `recovers ${testCase.method} with a ${testCase.location} cwd without a cleanup gap`,
     })),
   )("$title", (testCase) =>
     Effect.gen(function* () {
@@ -629,6 +632,11 @@ it.layer(
           ? path.join(baseDir, "missing")
           : path.join(worktreesDir, "project", "feature");
       const cwd = location === "subdirectory" ? path.join(worktreePath, "src") : worktreePath;
+      const leftoverFile = path.join(worktreePath, "notes.txt");
+      if (location === "existing") {
+        yield* fs.makeDirectory(worktreePath, { recursive: true });
+        yield* fs.writeFileString(leftoverFile, "left behind");
+      }
       const cleanupQueued = yield* Deferred.make<Fiber.Fiber<void>>();
       let creations = 0;
       let worktreeLists = 0;
@@ -717,11 +725,23 @@ it.layer(
           ).pipe(Effect.provideService(TerminalManager.TerminalCwdRecovery, recover)),
         ),
       );
+      if (location === "existing") {
+        const result = yield* Effect.result(launch);
+        assert.isTrue(
+          result._tag === "Success",
+          "the terminal should still open in the existing folder",
+        );
+        assert.equal(worktreeLists, 2);
+        assert.equal(creations, 0);
+        assert.equal(ptyAdapter.spawnInputs.length, 1);
+        assert.equal(yield* fs.readFileString(leftoverFile), "left behind");
+        return;
+      }
       if (gitFailure === "persistent") {
         const error = yield* launch.pipe(Effect.flip);
         assert.propertyVal(error, "_tag", "GitCommandError");
         assert.propertyVal(error, "reason", "timed_out");
-        assert.include(error.message, "Git command timed out.");
+        assert.strictEqual(error.message, "Git timed out, so please try again.");
         assert.equal(worktreeLists, 2);
         assert.equal(creations, 0);
         assert.equal(ptyAdapter.spawnInputs.length, 0);

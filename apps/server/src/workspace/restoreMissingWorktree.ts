@@ -64,14 +64,14 @@ export const makeWorktreeRecovery = Effect.gen(function* () {
     return path.sep === "\\" ? a.toLowerCase() === b.toLowerCase() : a === b;
   });
 
-  const readLayout = (cwd: string, args: ReadonlyArray<string>) =>
-    readGit(cwd, args, false).pipe(
-      Effect.map((result) => result.stdout.trim()),
-      Effect.catchIf(
-        (error) => error.reason === "not_a_repository",
-        () => Effect.succeed(null),
+  const probeGit = (cwd: string, args: ReadonlyArray<string>, allowNonZeroExit: boolean) =>
+    readGit(cwd, args, allowNonZeroExit).pipe(
+      Effect.catchIf(isWorkspaceGitTimeout, Effect.fail, (cause) =>
+        Effect.logDebug("could not inspect Git workspace layout", { cause }).pipe(Effect.as(null)),
       ),
     );
+  const readLayout = (cwd: string, args: ReadonlyArray<string>) =>
+    probeGit(cwd, args, false).pipe(Effect.map((result) => result?.stdout.trim() ?? null));
   const commonDirOf = (cwd: string) =>
     readLayout(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
 
@@ -89,15 +89,20 @@ export const makeWorktreeRecovery = Effect.gen(function* () {
         .pipe(Effect.orElseSucceed(() => false)))
     )
       return null;
-    const result = yield* readGit(worktreePath, [
-      "rev-parse",
-      "--path-format=absolute",
-      "--show-toplevel",
-      "--git-common-dir",
-      "HEAD",
-      "--symbolic-full-name",
-      "HEAD",
-    ]);
+    const result = yield* probeGit(
+      worktreePath,
+      [
+        "rev-parse",
+        "--path-format=absolute",
+        "--show-toplevel",
+        "--git-common-dir",
+        "HEAD",
+        "--symbolic-full-name",
+        "HEAD",
+      ],
+      true,
+    );
+    if (result === null) return null;
     // An unborn HEAD fails the HEAD lookups; the layout lines still decide liveness.
     const layout =
       result.exitCode === 0
@@ -403,9 +408,15 @@ export const makeWorktreeRecovery = Effect.gen(function* () {
       ),
     );
     return yield* commitOf(worktreePath, "HEAD").pipe(
-      Effect.catchIf(
-        (error) => error.reason !== "timed_out",
-        () => Effect.succeed(null),
+      Effect.tap((headSha) =>
+        headSha === null
+          ? Effect.logWarning("could not find HEAD after recovering a workspace", { worktreePath })
+          : Effect.void,
+      ),
+      Effect.catch((cause) =>
+        Effect.logWarning("could not record HEAD after recovering a workspace", { cause }).pipe(
+          Effect.as(null),
+        ),
       ),
     );
   });
