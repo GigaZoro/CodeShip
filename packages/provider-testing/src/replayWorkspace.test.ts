@@ -2,12 +2,13 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { vi } from "vite-plus/test";
 
-import { checkpointWorkspace } from "./replayWorkspace.ts";
+import { checkpointWorkspace, withTestWorkspace } from "./replayWorkspace.ts";
 
 const git = (cwd: string, args: ReadonlyArray<string>) =>
   Effect.gen(function* () {
@@ -25,6 +26,33 @@ const repositoryState = (repo: string, worktree: string, worktreeIndex: string) 
       worktreeIndex: yield* git(repo, ["hash-object", "--no-filters", worktreeIndex]),
     };
   });
+
+it.live("releases a layer's process before removing its working directory", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const cwd = yield* withTestWorkspace(checkpointWorkspace("release-order"), (cwd) =>
+      Layer.build(
+        Layer.effectDiscard(
+          Effect.gen(function* () {
+            yield* spawner.spawn(
+              ChildProcess.make(process.execPath, ["-e", "setInterval(() => {}, 1e9)"], {
+                cwd,
+                stdin: "ignore",
+                stdout: "ignore",
+                stderr: "ignore",
+              }),
+            );
+            yield* Effect.addFinalizer(() =>
+              fs.exists(cwd).pipe(Effect.orDie, Effect.map(assert.isTrue)),
+            );
+          }),
+        ),
+      ).pipe(Effect.as(cwd)),
+    );
+    assert.isFalse(yield* fs.exists(cwd));
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
 
 it.layer(NodeServices.layer)("checkpointWorkspace", (it) => {
   // `git bisect run` and `git rebase --exec` export GIT_DIR to what they run, and hooks add

@@ -84,16 +84,14 @@ const getOrCreateTemplateWorkspace = Effect.fn("getOrCreateTemplateWorkspace")(f
   return templateDir;
 });
 
-const makeCheckpointWorkspaceEffect = Effect.fn("makeCheckpointWorkspace")(function* (
+const initializeCheckpointWorkspace = Effect.fn("initializeCheckpointWorkspace")(function* (
+  cwd: string,
   fixtureName: string,
   files: ReplayWorkspaceFiles = {},
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const templateDir = yield* getOrCreateTemplateWorkspace();
-  const cwd = yield* fs.makeTempDirectory({
-    prefix: `t3-orchestrator-v2-${fixtureName}-`,
-  });
   yield* fs.copy(templateDir, cwd, { overwrite: true });
   const extraFiles = Object.keys(files);
   if (extraFiles.length > 0) {
@@ -109,17 +107,21 @@ const makeCheckpointWorkspaceEffect = Effect.fn("makeCheckpointWorkspace")(funct
   return cwd;
 });
 
-const removeCheckpointWorkspaceEffect = Effect.fn("removeCheckpointWorkspace")(function* (
-  cwd: string,
+export const checkpointWorkspace = Effect.fn("checkpointWorkspace")(function* (
+  fixtureName: string,
+  files?: ReplayWorkspaceFiles,
 ) {
   const fs = yield* FileSystem.FileSystem;
-  yield* fs.remove(cwd, { recursive: true });
-});
+  const cwd = yield* fs.makeTempDirectoryScoped({ prefix: `t3-orchestrator-v2-${fixtureName}-` });
+  return yield* initializeCheckpointWorkspace(cwd, fixtureName, files);
+}, Effect.provide(NodeServices.layer));
 
-export const checkpointWorkspace = (fixtureName: string, files?: ReplayWorkspaceFiles) =>
-  Effect.acquireRelease(makeCheckpointWorkspaceEffect(fixtureName, files), (cwd) =>
-    removeCheckpointWorkspaceEffect(cwd).pipe(Effect.orDie),
-  ).pipe(Effect.provide(NodeServices.layer));
+export const withTestWorkspace = <E, R, A, E2, R2>(
+  workspace: Effect.Effect<string, E, R>,
+  use: (cwd: string) => Effect.Effect<A, E2, R2>,
+) =>
+  // Close the entire fixture graph before removing its working directory on Windows.
+  Effect.scoped(Effect.flatMap(workspace, (cwd) => Effect.scoped(use(cwd))));
 
 export const scratchWorkspace = (fixtureName: string) =>
   Effect.flatMap(FileSystem.FileSystem, (fs) =>
@@ -131,6 +133,10 @@ export async function makeCheckpointWorkspace(
   files?: ReplayWorkspaceFiles,
 ): Promise<string> {
   return await Effect.runPromise(
-    makeCheckpointWorkspaceEffect(fixtureName, files).pipe(Effect.provide(NodeServices.layer)),
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const cwd = yield* fs.makeTempDirectory({ prefix: `t3-orchestrator-v2-${fixtureName}-` });
+      return yield* initializeCheckpointWorkspace(cwd, fixtureName, files);
+    }).pipe(Effect.provide(NodeServices.layer)),
   );
 }

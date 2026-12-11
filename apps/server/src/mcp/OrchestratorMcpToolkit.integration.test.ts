@@ -56,7 +56,7 @@ import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 import { ProviderEventLoggers } from "@t3tools/provider-core/server/ProviderEventLoggers";
-import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
+import { checkpointWorkspace, withTestWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as ProviderReplayHarness from "../orchestration-v2/testkit/ProviderReplayHarness.ts";
 import {
   decodeProviderReplayNdjson,
@@ -350,11 +350,12 @@ const busyParentSession: ClaudeAdapterV2.ClaudeAgentSdkQuerySession = {
  */
 const openRestrictedClaudeReview = Effect.fn("openRestrictedClaudeReview")(function* (options: {
   readonly name: string;
+  readonly cwd: string;
   readonly model: string;
   readonly environment: NodeJS.ProcessEnv;
   readonly reviewRunner: ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerShape;
 }) {
-  const cwd = yield* checkpointWorkspace(options.name);
+  const { cwd } = options;
   const credentials = yield* McpSessionRegistry.McpSessionRegistry;
   const assignments = yield* ReviewAssignmentRegistry.ReviewAssignmentRegistry;
   const fileSystem = yield* FileSystem.FileSystem;
@@ -1502,7 +1503,7 @@ describe("orchestrator MCP toolkit", () => {
   );
 
   it.live("runs an assignment-isolated Claude review and reports what it verified and read", () =>
-    Effect.scoped(
+    withTestWorkspace(checkpointWorkspace("restricted-claude-review"), (cwd) =>
       Effect.gen(function* () {
         const credentials = yield* McpSessionRegistry.McpSessionRegistry;
         const assignments = yield* ReviewAssignmentRegistry.ReviewAssignmentRegistry;
@@ -1617,6 +1618,7 @@ describe("orchestrator MCP toolkit", () => {
         };
         const review = yield* openRestrictedClaudeReview({
           name: "restricted-claude-review",
+          cwd,
           model: claudeModel,
           environment: {},
           reviewRunner,
@@ -1711,8 +1713,8 @@ describe("orchestrator MCP toolkit", () => {
             text: expect.stringMatching(/invalid_request[\s\S]*registered no review assignment/),
           }),
         ]);
-      }),
-    ).pipe(Effect.provide(layerReviewRegistries)),
+      }).pipe(Effect.scoped, Effect.provide(layerReviewRegistries)),
+    ),
   );
 
   // Opt-in, because it spends a real turn on the default Claude login: set
@@ -1723,11 +1725,12 @@ describe("orchestrator MCP toolkit", () => {
   it.live.runIf(liveReviewEnvironment.T3_TEST_LIVE_CLAUDE_REVIEW === "1")(
     "attests and runs an assignment-isolated review on the real Claude CLI",
     () =>
-      Effect.scoped(
+      withTestWorkspace(checkpointWorkspace("live-restricted-claude-review"), (cwd) =>
         Effect.gen(function* () {
           const runner = yield* Layer.build(layerClaudeQueryRunner);
           const review = yield* openRestrictedClaudeReview({
             name: "live-restricted-claude-review",
+            cwd,
             model: liveReviewModel,
             environment: liveReviewEnvironment,
             reviewRunner: Context.get(runner, ClaudeAdapterV2.ClaudeAgentSdkQueryRunner),
@@ -1760,7 +1763,7 @@ describe("orchestrator MCP toolkit", () => {
             ],
           });
           expect((yield* review.revoke(registered.handle)).revoked).toBe(true);
-        }),
-      ).pipe(Effect.provide(layerReviewRegistries)),
+        }).pipe(Effect.scoped, Effect.provide(layerReviewRegistries)),
+      ),
   );
 });
