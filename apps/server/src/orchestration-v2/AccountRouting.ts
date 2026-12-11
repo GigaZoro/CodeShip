@@ -179,7 +179,7 @@ interface LimitEnd {
 }
 
 /** When a refusal stops holding: its future reset, else the bounded hold from the refusal. */
-function recordedUsageLimitEnd(
+export function recordedUsageLimitEnd(
   provider: ServerProvider,
   refusal: ProjectionStore.RecordedUsageLimit,
 ): LimitEnd {
@@ -204,12 +204,15 @@ function recordedUsageLimitEnd(
 }
 
 /** Whether a refusal still holds: one scoped to a quota meter ends once a later reading shows room. */
-const refusalHolds = (provider: ServerProvider, refusal: ProjectionStore.RecordedUsageLimit) =>
+export const refusalHolds = (
+  provider: ServerProvider,
+  refusal: ProjectionStore.RecordedUsageLimit,
+) =>
   refusal.modelScope === undefined ||
   !meterReadingShowsRoom(provider, refusal.modelScope, refusal.refusedAt);
 
 /** Future ends of the refusals that hold `model`; a null model counts only account-wide ones. */
-function refusalEnds(
+export function refusalEnds(
   provider: ServerProvider,
   refusals: ReadonlyArray<ProjectionStore.RecordedUsageLimit>,
   nowMs: number,

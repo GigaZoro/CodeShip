@@ -5,7 +5,7 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
-export type AutoDecisionEventKind = "budget_envelope";
+export type AutoDecisionEventKind = "budget_envelope" | "recovery_resume";
 
 export interface AutoDecisionEvent {
   readonly kind: AutoDecisionEventKind;

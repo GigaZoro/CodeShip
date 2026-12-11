@@ -198,7 +198,6 @@ const makeSweep = Effect.gen(function* () {
           anyOffline = true;
           continue;
         }
-        dispatchedAny = true;
         const { command } = plan;
         const dispatch =
           command.type === "prepared-run.retry"
@@ -210,31 +209,48 @@ const makeSweep = Effect.gen(function* () {
                 }),
               )
             : threads.dispatch(command);
-        yield* dispatch.pipe(
-          // The thread moved on since this tick read it: a person resumed it, or another run started.
+        const refuse = () =>
+          Effect.sync(() => {
+            recordNetworkRecoveryRefusal(projections, command.commandId);
+            return "refused" as const;
+          });
+        const outcome = yield* dispatch.pipe(
+          Effect.as("dispatched" as const),
           Effect.catchTags({
-            OrchestratorCommandPreviouslyRejectedError: () =>
-              Effect.sync(() => recordNetworkRecoveryRefusal(projections, plan.command.commandId)),
-            OrchestratorDispatchError: () =>
-              Effect.sync(() => recordNetworkRecoveryRefusal(projections, plan.command.commandId)),
-            // Not refused for good: the thread is a candidate again once its snooze ends.
-            OrchestratorContinuationSnoozedError: () => Effect.void,
+            OrchestratorCommandPreviouslyRejectedError: refuse,
+            OrchestratorDispatchError: refuse,
+            OrchestratorRecoveryLimitReachedError: refuse,
+            // Not refused for good: the thread is a candidate again once its snooze or deferral ends.
+            OrchestratorContinuationSnoozedError: () =>
+              Effect.sync(() => {
+                wakeAtMs = Math.min(wakeAtMs, nowMs + OFFLINE_RECHECK_MS);
+                return "deferred" as const;
+              }),
+            OrchestratorRecoveryDeferredError: (error) =>
+              Effect.sync(() => {
+                const notBeforeMs =
+                  error.notBeforeAt === undefined ? NaN : Date.parse(error.notBeforeAt);
+                const nextAt =
+                  Number.isFinite(notBeforeMs) && notBeforeMs > nowMs
+                    ? notBeforeMs
+                    : nowMs + OFFLINE_RECHECK_MS;
+                wakeAtMs = Math.min(wakeAtMs, nextAt);
+                return "deferred" as const;
+              }),
           }),
           Effect.catchCause((cause) =>
             Effect.logWarning("orchestration-v2.network-recovery.dispatch-failed", {
               threadId: plan.command.threadId,
               cause,
-            }),
+            }).pipe(Effect.as("failed" as const)),
           ),
         );
+        if (outcome === "dispatched" || outcome === "failed") dispatchedAny = true;
       }
       if (anyOffline) {
         wakeAtMs = Math.min(wakeAtMs, nowMs + OFFLINE_RECHECK_MS);
       }
-      if (dispatchedAny && !anyOffline) {
-        // The resumed threads stop being candidates; the next tick reads what is left.
-        return;
-      }
+      if (dispatchedAny && !anyOffline) return;
     }
     yield* due.record(readVersion, wakeAtMs, nowMs);
   });

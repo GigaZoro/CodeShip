@@ -32,6 +32,8 @@ import type * as ReviewAssignmentRegistry from "../../mcp/ReviewAssignmentRegist
 import * as VcsDriverRegistry from "../../vcs/VcsDriverRegistry.ts";
 import * as GitVcsDriver from "../../vcs/GitVcsDriver.ts";
 import * as VcsProcess from "../../vcs/VcsProcess.ts";
+import * as AutoDecisionRecord from "../AutoDecisionRecord.ts";
+import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
 import * as CheckpointCaptureService from "../CheckpointCaptureService.ts";
 import * as CheckpointService from "../CheckpointService.ts";
 import * as CheckpointRollbackService from "../CheckpointRollbackService.ts";
@@ -309,6 +311,7 @@ export function layerWithRegistry<Error>(
     readonly mcp?: Layer.Layer<
       McpSessionRegistry.McpSessionRegistry | ReviewAssignmentRegistry.ReviewAssignmentRegistry
     >;
+    readonly providerRegistry?: Layer.Layer<ProviderRegistry.ProviderRegistry>;
   } = {},
 ): Layer.Layer<
   | Orchestrator.OrchestratorV2
@@ -579,6 +582,8 @@ export function layerWithRegistry<Error>(
   const layerOrchestratorProvided = Orchestrator.layer.pipe(
     Layer.provide(
       Layer.mergeAll(
+        AutoDecisionRecord.layer.pipe(Layer.provide(layerDatabase)),
+        ...(options.providerRegistry === undefined ? [] : [options.providerRegistry]),
         layerCheckpointServiceProvided,
         CommandPolicy.layer,
         layerContextHandoffServiceProvided,

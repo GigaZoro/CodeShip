@@ -35,12 +35,15 @@ function dispatchWasNotAccepted(
     case "OrchestratorProviderSelectionBusyError":
     case "OrchestratorRuntimeModeAboveCeilingError":
     case "OrchestratorContinuationSnoozedError":
+    case "OrchestratorRecoveryLimitReachedError":
+    case "OrchestratorRecoveryDeferredError":
     case "OrchestratorReviewRoundLimitError":
     case "OrchestratorRepoCapAdmissionRequiredError":
     case "OrchestratorAutoRouteUnavailableError":
     case "ThreadManagementThreadArchivedError":
     case "ThreadManagementProviderInstanceDisabledError":
     case "ThreadManagementWorktreeRestoreError":
+    case "ThreadManagementRunNotResumedError":
       return true;
     default:
       return false;

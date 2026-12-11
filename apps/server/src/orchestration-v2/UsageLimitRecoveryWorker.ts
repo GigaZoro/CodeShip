@@ -818,6 +818,8 @@ const makeSweep = Effect.gen(function* () {
     const routingFor = (thread: { readonly id: ThreadId }) => routings.get(thread.id) ?? null;
     const failoverFor = (thread: { readonly id: ThreadId }) =>
       switching ? routingFor(thread) : null;
+    let acted = false;
+    let targetRoomAt = Infinity;
     const dispatchContinuation = (
       command: DispatchCommand,
       failureMessage: string,
@@ -831,6 +833,18 @@ const makeSweep = Effect.gen(function* () {
           OrchestratorCommandPreviouslyRejectedError: () => Effect.succeed("refused" as const),
           ThreadManagementProviderInstanceDisabledError: () => Effect.succeed("refused" as const),
           OrchestratorContinuationSnoozedError: () => Effect.succeed("refused" as const),
+          OrchestratorRecoveryLimitReachedError: () => Effect.succeed("refused" as const),
+          OrchestratorRecoveryDeferredError: (error) =>
+            Effect.sync(() => {
+              const notBeforeMs =
+                error.notBeforeAt === undefined ? NaN : Date.parse(error.notBeforeAt);
+              const nextAt =
+                Number.isFinite(notBeforeMs) && notBeforeMs > nowMs
+                  ? notBeforeMs
+                  : nowMs + LIFT_RECHECK_MS;
+              targetRoomAt = Math.min(targetRoomAt, nextAt);
+              return "refused" as const;
+            }),
         }),
         Effect.catchIf(Orchestrator.isStaleDispatchError, () => Effect.succeed("refused" as const)),
         Effect.catchCause((cause) =>
@@ -839,8 +853,6 @@ const makeSweep = Effect.gen(function* () {
           ),
         ),
       );
-    let acted = false;
-    let targetRoomAt = Infinity;
     for (const thread of signedOut) {
       // Moving needs the account still signed out, resuming it signed in, so at most one applies.
       const failover = failoverFor(thread);
@@ -1004,28 +1016,27 @@ const makeSweep = Effect.gen(function* () {
         }
         continue;
       }
-      acted = true;
-      yield* Effect.gen(function* () {
-        if (command.type === "thread.limit-recovery.arm")
-          yield* orchestrator.autoArmLimitRecovery(command);
-        else {
-          yield* dispatchRecorded(
+      if (command.type === "thread.limit-recovery.arm") {
+        acted = true;
+        yield* orchestrator.autoArmLimitRecovery(command).pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("orchestration-v2.limit-recovery.dispatch-failed", {
+              threadId: thread.id,
+              cause,
+            }),
+          ),
+        );
+      } else {
+        const outcome = yield* dispatchRecorded(
+          command,
+          resetEvidence(
             command,
-            resetEvidence(
-              command,
-              command.modelSelection === undefined ? "reset_elapsed" : "early_resume_room",
-            ),
-            "orchestration-v2.limit-recovery.dispatch-failed",
-          );
-        }
-      }).pipe(
-        Effect.catchCause((cause) =>
-          Effect.logWarning("orchestration-v2.limit-recovery.dispatch-failed", {
-            threadId: thread.id,
-            cause,
-          }),
-        ),
-      );
+            command.modelSelection === undefined ? "reset_elapsed" : "early_resume_room",
+          ),
+          "orchestration-v2.limit-recovery.dispatch-failed",
+        );
+        if (outcome !== "refused") acted = true;
+      }
     }
     // A sweep that acted, or failed to, re-checks on the next tick.
     if (acted) return;

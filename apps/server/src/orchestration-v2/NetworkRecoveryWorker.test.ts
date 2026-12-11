@@ -449,3 +449,61 @@ it.effect(
       }).pipe(Effect.provide(layer));
     }),
 );
+
+it.effect("backs off instead of retrying every 5s when recovery is deferred", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(nowMs);
+    const probes = yield* Queue.unbounded<number>();
+    const dispatches = yield* Queue.unbounded<CommandId>();
+    const run = failedRun({
+      id: "run:deferred",
+      userMessageId: "m:user",
+      ranMs: 60_000,
+      failedAgoMs: 1_000,
+    });
+    const layer = NetworkRecoveryWorker.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          Scheduler.layer,
+          Layer.succeed(
+            NetworkRecoveryWorker.NetworkProbe,
+            Queue.offer(probes, 1).pipe(Effect.as(true)),
+          ),
+          Layer.mock(ProjectionStore.ProjectionStoreV2)({
+            getNetworkRecoveryCandidates: () => Effect.succeed([stopped(run)]),
+          }),
+          Layer.mock(ThreadManagement.ThreadManagementService)({
+            dispatch: (command: OrchestrationV2Command) =>
+              Queue.offer(dispatches, command.commandId).pipe(
+                Effect.andThen(
+                  Effect.fail(
+                    new Orchestrator.OrchestratorRecoveryDeferredError({
+                      commandId: command.commandId,
+                      threadId,
+                      reason: "low_remaining_headroom",
+                    }),
+                  ),
+                ),
+              ),
+          } as never),
+          Layer.mock(ThreadLaunch.ThreadLaunchService)({}),
+          Layer.mock(Orchestrator.OrchestratorV2)({ streamDomainEvents: Stream.never }),
+          Layer.mock(ServerSettings.ServerSettingsService)({
+            getSettings: Effect.succeed({ retryThreadsAfterNetworkErrors: true } as never),
+            streamChanges: Stream.never,
+          }),
+        ),
+      ),
+    );
+    yield* Effect.gen(function* () {
+      assert.equal(yield* Queue.take(dispatches), "network-resume:1:run:deferred");
+      assert.equal(yield* Queue.take(probes), 1);
+      // Must stay idle across five 5-second ticks (25s) until OFFLINE_RECHECK_MS (30s) elapses.
+      yield* TestClock.adjust("25 seconds");
+      assert.equal(yield* Queue.size(dispatches), 0);
+      assert.equal(yield* Queue.size(probes), 0);
+      yield* TestClock.adjust("5 seconds");
+      assert.equal(yield* Queue.take(dispatches), "network-resume:1:run:deferred");
+    }).pipe(Effect.provide(layer));
+  }),
+);

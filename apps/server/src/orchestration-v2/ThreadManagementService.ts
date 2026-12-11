@@ -9,6 +9,7 @@ import {
   type TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
 import { modelSelectionsEqual, pinnedModelSelection } from "@t3tools/shared/model";
+import { latestExecutedRun } from "@t3tools/shared/orchestrationV2ThreadError";
 import {
   isDelegatedAppThread,
   isListedThreadLineage,
@@ -1983,12 +1984,23 @@ const make = Effect.gen(function* () {
         ? (acceptedMessage.payload.runId ?? acceptedMessage.runId)
         : undefined;
     const run = projection.runs.find((candidate) => candidate.id === runId);
-    // A resume the orchestrator skipped records its notice instead of the message.
-    if (acceptedMessage === undefined && input.manualContinuationOfRunId !== undefined) {
-      return yield* new ThreadManagementRunNotResumedError({
-        threadId: input.threadId,
-        runId: input.manualContinuationOfRunId,
-      });
+    // A resume the orchestrator skipped records its notice/metadata instead of the message.
+    if (acceptedMessage === undefined) {
+      const skippedRunId =
+        input.manualContinuationOfRunId ?? latestExecutedRun(projection.runs)?.id;
+      const skippedRecovery =
+        input.manualContinuationOfRunId !== undefined ||
+        dispatched.storedEvents.some(
+          ({ event }) =>
+            (event.type === "turn-item.updated" && event.payload.type === "system_notice") ||
+            event.type === "thread.metadata-updated",
+        );
+      if (skippedRecovery && skippedRunId !== undefined) {
+        return yield* new ThreadManagementRunNotResumedError({
+          threadId: input.threadId,
+          runId: skippedRunId,
+        });
+      }
     }
     const turnItem =
       projection.turnItems.find(

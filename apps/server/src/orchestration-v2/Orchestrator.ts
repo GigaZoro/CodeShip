@@ -202,6 +202,16 @@ import {
   visibleDeltaRunOrdinals,
 } from "./ContextHandoffService.ts";
 import { CONTINUE_PROMPT, continuesAfterRestart } from "./RestartContinuation.ts";
+import { runLiftsScope } from "./AccountRouting.ts";
+import * as AutoDecisionRecord from "./AutoDecisionRecord.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import {
+  classifyRecoverySend,
+  evaluateRecoveryResumeGuard,
+  evaluateRecoveryScarcity,
+  isRecoveryRun,
+  threadStartedByUser,
+} from "./RecoveryResumeGuard.ts";
 import { runningTaskForScopeKey, supersedingTaskId, tasksReplacedBy } from "./DelegatedWorkKey.ts";
 import { commonSource, notificationTurnItem } from "@t3tools/provider-core/server/notification";
 import {
@@ -471,6 +481,37 @@ export class OrchestratorContinuationSnoozedError extends Schema.TaggedError<Orc
   }
 }
 
+export class OrchestratorRecoveryLimitReachedError extends Schema.TaggedError<OrchestratorRecoveryLimitReachedError>()(
+  "OrchestratorRecoveryLimitReachedError",
+  {
+    commandId: CommandId,
+    threadId: ThreadId,
+    demandKey: Schema.String,
+    priorResumes: Schema.Number,
+    maxResumes: Schema.Number,
+  },
+) {
+  override get message(): string {
+    return `Thread ${this.threadId} already used its automatic resume limit (${this.priorResumes}/${this.maxResumes}) for this demand.`;
+  }
+}
+
+export class OrchestratorRecoveryDeferredError extends Schema.TaggedError<OrchestratorRecoveryDeferredError>()(
+  "OrchestratorRecoveryDeferredError",
+  {
+    commandId: CommandId,
+    threadId: ThreadId,
+    reason: Schema.String,
+    notBeforeAt: Schema.optional(Schema.String),
+  },
+) {
+  override get message(): string {
+    return this.notBeforeAt === undefined
+      ? `Automatic resume for thread ${this.threadId} deferred (${this.reason}).`
+      : `Automatic resume for thread ${this.threadId} deferred (${this.reason}) until ${this.notBeforeAt}.`;
+  }
+}
+
 export class OrchestratorProviderSelectionBusyError extends Schema.TaggedError<OrchestratorProviderSelectionBusyError>()(
   "OrchestratorProviderSelectionBusyError",
   { commandId: CommandId, threadId: ThreadId },
@@ -621,6 +662,8 @@ export const OrchestratorV2Error = Schema.Union([
   OrchestratorProviderSelectionBusyError,
   OrchestratorRuntimeModeAboveCeilingError,
   OrchestratorContinuationSnoozedError,
+  OrchestratorRecoveryLimitReachedError,
+  OrchestratorRecoveryDeferredError,
   OrchestratorReviewRoundLimitError,
   OrchestratorRepoCapAdmissionRequiredError,
   OrchestratorRepoCapQueueHeldError,
@@ -2430,6 +2473,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const providerSwitchService = yield* ProviderSwitchServiceV2;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const runtimePolicy = yield* RuntimePolicyV2;
+  const providerRegistry = Option.getOrUndefined(
+    yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry),
+  );
+  const autoDecisionRecord = Option.getOrUndefined(
+    yield* Effect.serviceOption(AutoDecisionRecord.AutoDecisionRecord),
+  );
+  const recordRecoveryDecision = (input: {
+    readonly threadId: ThreadId;
+    readonly runId?: RunId | null;
+    readonly demandId?: string | null;
+    readonly detail: Readonly<Record<string, unknown>>;
+  }) =>
+    autoDecisionRecord === undefined
+      ? Effect.void
+      : autoDecisionRecord.record({ kind: "recovery_resume", ...input });
   const threadForkService = yield* ThreadForkServiceV2;
   const threadDispatch = yield* ThreadCommandExecutor.ThreadCommandExecutor;
   const messageIntake = yield* KeyedLock.make<ThreadId>();
@@ -3952,24 +4010,36 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           freshContext,
         );
         const contextBoundary = freshContext ? ordinal : contextBoundaryOrdinal(projection);
+        const isQueuedRecoveryCrossProviderSwitch =
+          !freshContext &&
+          isRecoveryRun(queuedRun, projection) &&
+          ((activeProviderThread !== undefined &&
+            activeProviderThread.driver !== targetAdapter.driver) ||
+            projection.runs.some((run) => {
+              if (!isHandoffSourceRun(run) || run.ordinal < contextBoundary) return false;
+              const driver = providerThreadForRun(projection, run)?.driver;
+              return driver !== undefined && driver !== targetAdapter.driver;
+            }));
         // A run queued before a fresh run started is bound to the conversation that run left behind.
         const followsLatestContext =
           !freshContext &&
           (followsCurrent ||
             storedProviderThread.providerInstanceId !== queuedRun.providerInstanceId ||
             providerThreadPredatesBoundary(storedProviderThread, contextBoundary));
-        const targetProviderThread = followsLatestContext
-          ? activeProviderThread?.providerInstanceId === queuedRun.providerInstanceId &&
-            !providerThreadPredatesBoundary(activeProviderThread, contextBoundary)
-            ? activeProviderThread
-            : rootProviderThreadsForProvider(projection, queuedRun.providerInstanceId)[0]
-          : freshContext &&
-              // The reserved row belongs to the instance the run queued on, which may have changed.
-              (storedProviderThread.providerInstanceId !== queuedRun.providerInstanceId ||
-                storedProviderThread.firstRunOrdinal !== null ||
-                storedProviderThread.nativeThreadRef !== null)
-            ? undefined
-            : storedProviderThread;
+        const targetProviderThread = isQueuedRecoveryCrossProviderSwitch
+          ? undefined
+          : followsLatestContext
+            ? activeProviderThread?.providerInstanceId === queuedRun.providerInstanceId &&
+              !providerThreadPredatesBoundary(activeProviderThread, contextBoundary)
+              ? activeProviderThread
+              : rootProviderThreadsForProvider(projection, queuedRun.providerInstanceId)[0]
+            : freshContext &&
+                // The reserved row belongs to the instance the run queued on, which may have changed.
+                (storedProviderThread.providerInstanceId !== queuedRun.providerInstanceId ||
+                  storedProviderThread.firstRunOrdinal !== null ||
+                  storedProviderThread.nativeThreadRef !== null)
+              ? undefined
+              : storedProviderThread;
         const queuedProviderThread =
           targetProviderThread ??
           pendingQueuedProviderThread(
@@ -3978,7 +4048,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             queuedRun.providerInstanceId,
             // The queue reserved `pending:<run>` for this run; another run may have taken it. An edit
             // that moved the run to another instance of the same driver must not replace that row.
-            freshContext
+            freshContext || isQueuedRecoveryCrossProviderSwitch
               ? `pending:${queuedRun.id}:fresh`
               : storedProviderThread.providerInstanceId === queuedRun.providerInstanceId
                 ? `pending:${queuedRun.id}`
@@ -4116,7 +4186,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           latestHandoffRun !== undefined &&
           latestHandoffRun.providerInstanceId !== queuedRun.providerInstanceId;
         const requiresFullProviderSwitchContext =
-          isProviderSwitch && pendingMergeBackTransfer !== undefined;
+          isProviderSwitch &&
+          (pendingMergeBackTransfer !== undefined || isQueuedRecoveryCrossProviderSwitch);
         const coveredRuns = !isProviderSwitch
           ? []
           : projection.runs.filter(
@@ -4166,56 +4237,83 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             strategy: needsFullContext ? "full_thread_summary" : "delta_context",
           });
         }
+        const handoffItems =
+          transferId === null || latestHandoffRun === undefined
+            ? []
+            : [
+                ...(needsFullContext && contextBoundary === 0
+                  ? yield* readInheritedItems(projection.thread)
+                  : []),
+                ...(needsFullContext && latestCompletedRun !== undefined ? legacyImportItems : []),
+                ...(yield* readHandoffItems(
+                  threadId,
+                  coveredRuns.map((run) => run.id),
+                )),
+              ];
         const handoff =
           transferId === null || latestHandoffRun === undefined
             ? null
-            : yield* contextHandoffService
-                .prepareProviderHandoff({
-                  threadId,
-                  targetRunId: queuedRun.id,
-                  transferId,
-                  fromProviderThreadIds: Array.from(
-                    new Set(
-                      coveredRuns.flatMap((run) =>
-                        run.providerThreadId === null ? [] : [run.providerThreadId],
-                      ),
-                    ),
-                  ),
-                  toProviderThreadId: queuedProviderThread.id,
-                  fromProviderInstanceId: latestHandoffRun.providerInstanceId,
-                  toProviderInstanceId: queuedRun.providerInstanceId,
-                  coveredRunOrdinals: {
-                    from: coveredRuns[0]!.ordinal,
-                    to: coveredRuns.at(-1)!.ordinal,
-                  },
-                  runs: projection.runs,
-                  strategy: handoffStrategy,
-                  items: [
-                    ...(needsFullContext && contextBoundary === 0
-                      ? yield* readInheritedItems(projection.thread)
-                      : []),
-                    ...(needsFullContext && latestCompletedRun !== undefined
-                      ? legacyImportItems
-                      : []),
-                    ...(yield* readHandoffItems(
+            : yield* (
+                isQueuedRecoveryCrossProviderSwitch
+                  ? contextHandoffService.prepareCompactRecoverySummary({
                       threadId,
-                      coveredRuns.map((run) => run.id),
-                    )),
-                  ],
-                  createdAt: now,
-                })
-                .pipe(
-                  Effect.mapError(
-                    (cause) =>
-                      new OrchestratorDispatchError({
-                        commandId,
-                        commandType: "message.dispatch",
-                        cause,
-                      }),
-                  ),
-                );
+                      targetRunId: queuedRun.id,
+                      transferId,
+                      fromProviderThreadIds: Array.from(
+                        new Set(
+                          coveredRuns.flatMap((run) =>
+                            run.providerThreadId === null ? [] : [run.providerThreadId],
+                          ),
+                        ),
+                      ),
+                      toProviderThreadId: queuedProviderThread.id,
+                      fromProviderInstanceId: latestHandoffRun.providerInstanceId,
+                      toProviderInstanceId: queuedRun.providerInstanceId,
+                      coveredRunOrdinals: {
+                        from: coveredRuns[0]!.ordinal,
+                        to: coveredRuns.at(-1)!.ordinal,
+                      },
+                      items: handoffItems,
+                      createdAt: now,
+                    })
+                  : contextHandoffService.prepareProviderHandoff({
+                      threadId,
+                      targetRunId: queuedRun.id,
+                      transferId,
+                      fromProviderThreadIds: Array.from(
+                        new Set(
+                          coveredRuns.flatMap((run) =>
+                            run.providerThreadId === null ? [] : [run.providerThreadId],
+                          ),
+                        ),
+                      ),
+                      toProviderThreadId: queuedProviderThread.id,
+                      fromProviderInstanceId: latestHandoffRun.providerInstanceId,
+                      toProviderInstanceId: queuedRun.providerInstanceId,
+                      coveredRunOrdinals: {
+                        from: coveredRuns[0]!.ordinal,
+                        to: coveredRuns.at(-1)!.ordinal,
+                      },
+                      runs: projection.runs,
+                      strategy: handoffStrategy,
+                      items: handoffItems,
+                      createdAt: now,
+                    })
+              ).pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new OrchestratorDispatchError({
+                      commandId,
+                      commandType: "message.dispatch",
+                      cause,
+                    }),
+                ),
+              );
         const legacyImportRecoveryHandoff =
-          latestCompletedRun === undefined && needsFullContext && legacyImportItems.length > 0
+          !isQueuedRecoveryCrossProviderSwitch &&
+          latestCompletedRun === undefined &&
+          needsFullContext &&
+          legacyImportItems.length > 0
             ? yield* contextHandoffService
                 .prepareLegacyImport({
                   threadId,
@@ -8486,6 +8584,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     readonly notification?: OrchestrationV2ConversationMessage["notification"];
     readonly crossProviderFailoverFrom?: ProviderInstanceId;
     readonly forceRestart: boolean;
+    readonly recoveryOrigin?: boolean;
     readonly restartReason: Extract<
       OrchestrationV2RunAttempt["reason"],
       "steering_restart" | "provider_recovery"
@@ -8879,10 +8978,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           strategy: "full_thread_summary",
         }),
       );
-      const existingTargetProviderThread = rootProviderThreadsForProvider(
-        input.projection,
-        input.modelSelection.instanceId,
-      ).find((candidate) => candidate.id !== providerThread.id);
+      const contextBoundary = contextBoundaryOrdinal(input.projection);
+      const restartCoveredRuns = input.projection.runs.filter(
+        (run) =>
+          (run.id === targetRun.id || isHandoffSourceRun(run)) && run.ordinal >= contextBoundary,
+      );
+      const isRecoveryRestartCrossProvider =
+        input.recoveryOrigin === true &&
+        (providerThread.driver !== targetAdapter.driver ||
+          restartCoveredRuns.some((run) => {
+            const driver = providerThreadForRun(input.projection, run)?.driver;
+            return driver !== undefined && driver !== targetAdapter.driver;
+          }));
+      const existingTargetProviderThread = isRecoveryRestartCrossProvider
+        ? undefined
+        : rootProviderThreadsForProvider(input.projection, input.modelSelection.instanceId).find(
+            (candidate) => candidate.id !== providerThread.id,
+          );
       const targetProviderSessionId =
         existingTargetProviderThread?.providerSessionId ??
         (yield* mapDispatchError(input.command)(
@@ -8928,30 +9040,45 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           type: "provider_handoff",
         }),
       );
-      const contextBoundary = contextBoundaryOrdinal(input.projection);
-      restartHandoff = yield* contextHandoffService
-        .prepareProviderHandoff({
-          threadId: input.command.threadId,
-          targetRunId: targetRun.id,
-          transferId,
-          fromProviderThreadIds: [providerThread.id],
-          toProviderThreadId: targetProviderThreadBase.id,
-          fromProviderInstanceId: targetRun.providerInstanceId,
-          toProviderInstanceId: input.modelSelection.instanceId,
-          coveredRunOrdinals: { from: Math.max(1, contextBoundary), to: targetRun.ordinal },
-          strategy: "full_thread_summary",
-          items: yield* readHandoffItems(
-            input.command.threadId,
-            contextBoundary === 0
-              ? undefined
-              : input.projection.runs
-                  .filter((run) => run.ordinal >= contextBoundary)
-                  .map((run) => run.id),
-          ),
-          runs: input.projection.runs,
-          createdAt: now,
-        })
-        .pipe(mapDispatchError(input.command));
+      const restartHandoffRunIds: Array<RunId | null> = [
+        ...(contextBoundary === 0 && input.projection.thread.historyOrigin === "v1_import"
+          ? [null]
+          : []),
+        ...restartCoveredRuns.map((run) => run.id),
+      ];
+      const restartHandoffItems = visibleConversationItems(
+        input.projection,
+        yield* readHandoffItems(input.command.threadId, restartHandoffRunIds),
+      );
+      restartHandoff = yield* (
+        isRecoveryRestartCrossProvider
+          ? contextHandoffService.prepareCompactRecoverySummary({
+              threadId: input.command.threadId,
+              targetRunId: targetRun.id,
+              transferId,
+              fromProviderThreadIds: [providerThread.id],
+              toProviderThreadId: targetProviderThreadBase.id,
+              fromProviderInstanceId: targetRun.providerInstanceId,
+              toProviderInstanceId: input.modelSelection.instanceId,
+              coveredRunOrdinals: { from: Math.max(1, contextBoundary), to: targetRun.ordinal },
+              items: restartHandoffItems,
+              createdAt: now,
+            })
+          : contextHandoffService.prepareProviderHandoff({
+              threadId: input.command.threadId,
+              targetRunId: targetRun.id,
+              transferId,
+              fromProviderThreadIds: [providerThread.id],
+              toProviderThreadId: targetProviderThreadBase.id,
+              fromProviderInstanceId: targetRun.providerInstanceId,
+              toProviderInstanceId: input.modelSelection.instanceId,
+              coveredRunOrdinals: { from: Math.max(1, contextBoundary), to: targetRun.ordinal },
+              strategy: "full_thread_summary",
+              items: restartHandoffItems,
+              runs: input.projection.runs,
+              createdAt: now,
+            })
+      ).pipe(mapDispatchError(input.command));
       restartProviderThread = {
         ...targetProviderThreadBase,
         handoffIds: Array.from(
@@ -9035,6 +9162,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       );
     const restartedRun: OrchestrationV2Run = {
       ...targetRun,
+      ...(input.recoveryOrigin === true ? { recoveryOrigin: true as const } : {}),
       ...(input.crossProviderFailoverFrom === undefined
         ? {}
         : { crossProviderFailoverFrom: input.crossProviderFailoverFrom }),
@@ -9380,7 +9508,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const staleScheduledNotice = Effect.fnUntraced(function* (
     command: Extract<
       OrchestrationV2Command,
-      { readonly type: "message.dispatch" | "prepared-run.retry" }
+      {
+        readonly type:
+          | "message.dispatch"
+          | "prepared-run.retry"
+          | "queue.resume"
+          | "queued-run.start";
+      }
     >,
     candidate: OrchestrationV2Run,
     projection: Pick<OrchestrationV2ThreadProjection, "thread" | "runs" | "messages" | "turnItems">,
@@ -9440,7 +9574,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const skipStaleRecovery = Effect.fn("Orchestrator.skipStaleRecovery")(function* (
     command: Extract<
       OrchestrationV2Command,
-      { readonly type: "message.dispatch" | "prepared-run.retry" }
+      {
+        readonly type:
+          | "message.dispatch"
+          | "prepared-run.retry"
+          | "queue.resume"
+          | "queued-run.start";
+      }
     >,
     sourceRunId: RunId,
     projection: Pick<OrchestrationV2ThreadProjection, "thread" | "runs" | "messages" | "turnItems">,
@@ -9721,10 +9861,30 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       command.usageLimitContinuationOfRunId ??
       command.restartContinuationOfRunId;
     const continuationSourceRunId = command.manualContinuationOfRunId ?? automaticSourceRunId;
+    const recoveryOrigin = classifyRecoverySend({
+      command,
+      projection,
+      hasDelegatedCompletion: command.delegatedCompletion !== undefined,
+    });
     if (automaticSourceRunId !== undefined) {
       const skipped = yield* skipStaleRecovery(
         command,
         automaticSourceRunId,
+        projection,
+        events,
+        effects,
+      );
+      if (skipped !== null) return skipped.cancelUnsettledEffects;
+    }
+    if (
+      automaticSourceRunId === undefined &&
+      recoveryOrigin?.kind === "external_agent" &&
+      recoveryOrigin.targetRunId !== undefined &&
+      latestExecutedRun(projection.runs)?.id === recoveryOrigin.targetRunId
+    ) {
+      const skipped = yield* skipStaleRecovery(
+        command,
+        recoveryOrigin.targetRunId,
         projection,
         events,
         effects,
@@ -9747,25 +9907,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       command.dispatchMode.targetRunId === command.manualContinuationOfRunId;
     if (command.manualContinuationOfRunId !== undefined) {
       const source = projection.runs.find((run) => run.id === command.manualContinuationOfRunId);
-      const { lineage, delegatedFrom } = projection.thread;
-      const sentByDelegator =
-        (lineage.parentThreadId !== null && command.senderThreadId === lineage.parentThreadId) ||
-        (delegatedFrom != null &&
-          command.linkedSender?.environmentId === delegatedFrom.environmentId &&
-          command.linkedSender.threadId === delegatedFrom.threadId);
-      // Another agent, such as a recovery sweep or a linked machine, must not redo work the
-      // delegating chat moved past; the skip leaves its notice and settles the chat.
-      if (
-        automaticSourceRunId === undefined &&
-        isDelegatedAppThread(projection.thread) &&
-        command.createdBy !== "user" &&
-        !sentByDelegator &&
-        source !== undefined &&
-        latestExecutedRun(projection.runs)?.id === source.id
-      ) {
-        const skipped = yield* skipStaleRecovery(command, source.id, projection, events, effects);
-        if (skipped !== null) return skipped.cancelUnsettledEffects;
-      }
       const stopped = latestRootProviderFailure(source ?? null, projection.turnItems);
       const resumesStoppedRun =
         command.dispatchMode.type === "start_immediately" &&
@@ -9887,6 +10028,134 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           payload: projection.thread,
         });
         return;
+      }
+    }
+
+    if (recoveryOrigin !== null && recoveryOrigin.targetRunId !== undefined) {
+      // Compacted projections keep only recent runs' messages; reload full history if the first
+      // run's message or any legacy manual-continuation run's message is missing.
+      const firstRun = projection.runs.reduce<OrchestrationV2Run | undefined>(
+        (earliest, candidate) =>
+          earliest === undefined || candidate.ordinal < earliest.ordinal ? candidate : earliest,
+        undefined,
+      );
+      const missingFirstRunMessage =
+        firstRun !== undefined &&
+        !projection.messages.some((message) => message.id === firstRun.userMessageId);
+      const missingLegacyManualMessage = projection.runs.some(
+        (run) =>
+          run.manualContinuationOfRunId !== undefined &&
+          run.recoveryOrigin === undefined &&
+          !projection.messages.some((message) => message.id === run.userMessageId),
+      );
+      if (missingFirstRunMessage || missingLegacyManualMessage) {
+        projection = yield* getProjectionWithPendingEvents(command.threadId, events);
+      }
+      const targetRun = projection.runs.find((run) => run.id === recoveryOrigin.targetRunId);
+      if (targetRun !== undefined) {
+        const now = yield* DateTime.now;
+        const nowMs = DateTime.toEpochMillis(now);
+        const plannedSelection = command.modelSelection ?? projection.thread.modelSelection;
+        const targetFailure = latestRootProviderFailure(targetRun, projection.turnItems);
+        // Server-origin continuations already verified reset/early-room eligibility; external
+        // callers must wait out a usage-limit reset when staying on the limited instance.
+        const allowEarlySameInstance = recoveryOrigin.kind !== "external_agent";
+        const guard = evaluateRecoveryResumeGuard({
+          projection,
+          targetRun,
+          targetInstanceId: plannedSelection.instanceId,
+          targetFailureClass: targetFailure?.class,
+          targetResetAt: targetFailure?.resetAt,
+          nowMs,
+          allowEarlySameInstance,
+        });
+        if (guard.kind === "cap_reached") {
+          yield* recordRecoveryDecision({
+            threadId: command.threadId,
+            runId: targetRun.id,
+            demandId: targetRun.demandId ?? null,
+            detail: {
+              action: "refused_cap",
+              origin: recoveryOrigin.kind,
+              demandKey: guard.demandKey,
+              priorResumes: guard.priorResumes,
+              maxResumes: guard.maxResumes,
+            },
+          });
+          return yield* new OrchestratorRecoveryLimitReachedError({
+            commandId: command.commandId,
+            threadId: command.threadId,
+            demandKey: guard.demandKey,
+            priorResumes: guard.priorResumes,
+            maxResumes: guard.maxResumes,
+          });
+        }
+        if (guard.kind === "backoff") {
+          const notBeforeAt = DateTime.formatIso(DateTime.makeUnsafe(guard.notBeforeMs));
+          yield* recordRecoveryDecision({
+            threadId: command.threadId,
+            runId: targetRun.id,
+            demandId: targetRun.demandId ?? null,
+            detail: {
+              action: "deferred_backoff",
+              origin: recoveryOrigin.kind,
+              demandKey: guard.demandKey,
+              notBeforeAt,
+            },
+          });
+          return yield* new OrchestratorRecoveryDeferredError({
+            commandId: command.commandId,
+            threadId: command.threadId,
+            reason: "backoff",
+            notBeforeAt,
+          });
+        }
+        if (providerRegistry !== undefined) {
+          const startedByUser = threadStartedByUser(projection);
+          if (!startedByUser) {
+            const providers = yield* providerRegistry.getProviders;
+            const recordedLimits = yield* projectionStore
+              .getUsageLimitedProviderInstances(now, runLiftsScope(providers))
+              .pipe(Effect.orElseSucceed(() => new Map()));
+            const sourceProviderThread = projection.providerThreads.find(
+              (candidate) => candidate.id === projection.thread.activeProviderThreadId,
+            );
+            const sourceDriver =
+              sourceProviderThread?.driver ??
+              providers.find((provider) => provider.instanceId === targetRun.providerInstanceId)
+                ?.driver ??
+              null;
+            const scarcity = evaluateRecoveryScarcity({
+              providers,
+              targetInstanceId: plannedSelection.instanceId,
+              targetModel: plannedSelection.model,
+              sourceDriver,
+              startedByUser,
+              nowMs,
+              recordedLimits,
+            });
+            if (scarcity.kind === "defer") {
+              yield* recordRecoveryDecision({
+                threadId: command.threadId,
+                runId: targetRun.id,
+                demandId: targetRun.demandId ?? null,
+                detail: {
+                  action: "deferred_scarcity",
+                  origin: recoveryOrigin.kind,
+                  reason: scarcity.reason,
+                  remainingPercent: scarcity.remainingPercent ?? null,
+                  targetInstanceId: plannedSelection.instanceId,
+                  targetModel: plannedSelection.model,
+                },
+              });
+              return yield* new OrchestratorRecoveryDeferredError({
+                commandId: command.commandId,
+                threadId: command.threadId,
+                reason: scarcity.reason,
+              });
+            }
+          }
+        }
       }
     }
 
@@ -10121,7 +10390,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         });
       }
     }
-    const demandSourceRunId = continuationSourceRunId ?? command.demandSourceRunId;
+    const demandSourceRunId =
+      continuationSourceRunId ??
+      (recoveryOrigin?.kind === "external_agent" ? recoveryOrigin.targetRunId : undefined) ??
+      command.demandSourceRunId;
     // Undefined lets a person's steering message join the target demand; a new turn starts its own.
     let incomingDemand: string | null | undefined;
     if (command.guestMessageId !== undefined) {
@@ -10603,6 +10875,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(command.idleCompaction === undefined ? {} : { idleCompaction: command.idleCompaction }),
         ...(crossProviderFailoverFrom === undefined ? {} : { crossProviderFailoverFrom }),
         forceRestart: dispatchMode.type === "restart_active",
+        ...(recoveryOrigin === null ? {} : { recoveryOrigin: true }),
         // A continuation restarts its run to recover it; any other mid-run send steers it.
         restartReason:
           continuationSourceRunId === undefined ? "steering_restart" : "provider_recovery",
@@ -11009,6 +11282,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(command.usageLimitContinuationOfRunId === undefined
           ? {}
           : { usageLimitContinuationOfRunId: command.usageLimitContinuationOfRunId }),
+        ...(recoveryOrigin === null ? {} : { recoveryOrigin: true as const }),
         ...(dispatchMode.type === "defer_start" && dispatchMode.workspaceStrategy !== undefined
           ? { workspacePreparation: dispatchMode.workspaceStrategy }
           : {}),
@@ -11468,6 +11742,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(command.usageLimitContinuationOfRunId === undefined
           ? {}
           : { usageLimitContinuationOfRunId: command.usageLimitContinuationOfRunId }),
+        ...(recoveryOrigin === null ? {} : { recoveryOrigin: true as const }),
         ...(dispatchMode.type === "defer_start" && dispatchMode.workspaceStrategy !== undefined
           ? { workspacePreparation: dispatchMode.workspaceStrategy }
           : {}),
@@ -11796,8 +12071,24 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           }),
       ),
     );
-    const targetProviderThread =
-      isProviderSwitch && !canResumeAcrossInstances
+    const isRecoveryCrossProviderSwitch =
+      recoveryOrigin !== null &&
+      isProviderSwitch &&
+      !canResumeAcrossInstances &&
+      (activeProviderThread.driver !== adapter.driver ||
+        projection.runs.some((run) => {
+          if (
+            !isHandoffSourceRun(run) ||
+            run.ordinal < contextBoundary ||
+            (latestHandoffRun !== undefined && run.ordinal > latestHandoffRun.ordinal)
+          )
+            return false;
+          const driver = providerThreadForRun(projection, run)?.driver;
+          return driver !== undefined && driver !== adapter.driver;
+        }));
+    const targetProviderThread = isRecoveryCrossProviderSwitch
+      ? undefined
+      : isProviderSwitch && !canResumeAcrossInstances
         ? rootProviderThreadsForProvider(projection, modelSelection.instanceId)[0]
         : activeProviderThread;
     const providerSessionId =
@@ -12001,7 +12292,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             })
             .pipe(mapDispatchError(command));
     const requiresFullProviderSwitchContext =
-      isProviderSwitch && pendingMergeBackTransfer !== undefined;
+      isProviderSwitch && (pendingMergeBackTransfer !== undefined || isRecoveryCrossProviderSwitch);
     const targetLastCompletedRun =
       targetProviderThread === undefined
         ? undefined
@@ -12060,43 +12351,84 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const providerSwitchHandoff =
       providerSwitchTransferId === null || latestHandoffRun === undefined
         ? null
-        : yield* contextHandoffService
-            .prepareProviderHandoff({
-              threadId: command.threadId,
-              targetRunId: runId,
-              transferId: providerSwitchTransferId,
-              fromProviderThreadIds: Array.from(
-                new Set(
-                  providerSwitchCoveredRuns.flatMap((run) =>
-                    run.providerThreadId === null ? [] : [run.providerThreadId],
+        : yield* (
+            isRecoveryCrossProviderSwitch
+              ? contextHandoffService
+                  .prepareCompactRecoverySummary({
+                    threadId: command.threadId,
+                    targetRunId: runId,
+                    transferId: providerSwitchTransferId,
+                    fromProviderThreadIds: Array.from(
+                      new Set(
+                        providerSwitchCoveredRuns.flatMap((run) =>
+                          run.providerThreadId === null ? [] : [run.providerThreadId],
+                        ),
+                      ),
+                    ),
+                    toProviderThreadId: ensuredProviderThread.id,
+                    fromProviderInstanceId: latestHandoffRun.providerInstanceId,
+                    toProviderInstanceId: modelSelection.instanceId,
+                    coveredRunOrdinals: {
+                      from: providerSwitchCoveredRuns[0]!.ordinal,
+                      to: providerSwitchCoveredRuns.at(-1)!.ordinal,
+                    },
+                    items: providerSwitchItems,
+                    createdAt: now,
+                  })
+                  .pipe(
+                    Effect.tap(() =>
+                      recordRecoveryDecision({
+                        threadId: command.threadId,
+                        runId,
+                        demandId,
+                        detail: {
+                          action: "compact_handoff",
+                          origin: recoveryOrigin.kind,
+                          fromInstanceId: latestHandoffRun.providerInstanceId,
+                          toInstanceId: modelSelection.instanceId,
+                          fromDriver: activeProviderThread.driver,
+                          toDriver: adapter.driver,
+                        },
+                      }),
+                    ),
+                  )
+              : contextHandoffService.prepareProviderHandoff({
+                  threadId: command.threadId,
+                  targetRunId: runId,
+                  transferId: providerSwitchTransferId,
+                  fromProviderThreadIds: Array.from(
+                    new Set(
+                      providerSwitchCoveredRuns.flatMap((run) =>
+                        run.providerThreadId === null ? [] : [run.providerThreadId],
+                      ),
+                    ),
                   ),
-                ),
-              ),
-              toProviderThreadId: ensuredProviderThread.id,
-              fromProviderInstanceId: latestHandoffRun.providerInstanceId,
-              toProviderInstanceId: modelSelection.instanceId,
-              coveredRunOrdinals: {
-                from: providerSwitchCoveredRuns[0]!.ordinal,
-                to: providerSwitchCoveredRuns.at(-1)!.ordinal,
-              },
-              strategy: providerSwitchNeedsFullContext
-                ? "full_thread_summary"
-                : "delta_since_target_last_seen",
-              items: providerSwitchItems,
-              runs: projection.runs,
-              createdAt: now,
-            })
-            .pipe(
-              Effect.mapError(
-                (cause) =>
-                  new OrchestratorDispatchError({
-                    commandId: command.commandId,
-                    commandType: command.type,
-                    cause,
-                  }),
-              ),
-            );
+                  toProviderThreadId: ensuredProviderThread.id,
+                  fromProviderInstanceId: latestHandoffRun.providerInstanceId,
+                  toProviderInstanceId: modelSelection.instanceId,
+                  coveredRunOrdinals: {
+                    from: providerSwitchCoveredRuns[0]!.ordinal,
+                    to: providerSwitchCoveredRuns.at(-1)!.ordinal,
+                  },
+                  strategy: providerSwitchNeedsFullContext
+                    ? "full_thread_summary"
+                    : "delta_since_target_last_seen",
+                  items: providerSwitchItems,
+                  runs: projection.runs,
+                  createdAt: now,
+                })
+          ).pipe(
+            Effect.mapError(
+              (cause) =>
+                new OrchestratorDispatchError({
+                  commandId: command.commandId,
+                  commandType: command.type,
+                  cause,
+                }),
+            ),
+          );
     const legacyImportRecoveryHandoff =
+      !isRecoveryCrossProviderSwitch &&
       isProviderSwitch &&
       !canResumeAcrossInstances &&
       ensuredProviderThread.nativeThreadRef === null &&
@@ -12299,6 +12631,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ...(command.usageLimitContinuationOfRunId === undefined
         ? {}
         : { usageLimitContinuationOfRunId: command.usageLimitContinuationOfRunId }),
+      ...(recoveryOrigin === null ? {} : { recoveryOrigin: true as const }),
       ...(continuedTaskId === undefined ? {} : { delegatedTaskId: continuedTaskId }),
       ...readOnlyGuestRun,
       ...wakeWorkStartedAt(projection, command),
@@ -12574,7 +12907,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         status: "consumed",
         resolution: {
           strategy:
-            providerSwitchHandoff.strategy === "full_thread_summary"
+            providerSwitchHandoff.strategy === "full_thread_summary" ||
+            providerSwitchHandoff.strategy === "checkpoint_summary"
               ? "portable_context"
               : "delta_context",
           contextHandoffId: providerSwitchHandoff.id,
@@ -15849,6 +16183,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ...(queuedMessage.idleCompaction === undefined
         ? {}
         : { idleCompaction: queuedMessage.idleCompaction }),
+      ...(isRecoveryRun(queuedRun, projection) ? { recoveryOrigin: true as const } : {}),
       forceRestart: false,
       restartReason: "steering_restart",
     });
@@ -20764,6 +21099,25 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           });
         }
         if (command.respectRepoCapHold === true) {
+          const latest = latestExecutedRun(projection.runs);
+          if (
+            latest !== null &&
+            (isDelegatedAppThread(projection.thread) ||
+              latest.status === "failed" ||
+              latest.status === "interrupted")
+          ) {
+            const skipped = yield* skipStaleRecovery(
+              command,
+              latest.id,
+              projection,
+              events,
+              effects,
+            );
+            if (skipped !== null) {
+              cancelUnsettledEffects = skipped.cancelUnsettledEffects;
+              break;
+            }
+          }
           const waitingCount = projection.runs.filter(
             (run) => run.status === "queued" && run.queueHeldByRepoCap === true,
           ).length;
@@ -21019,6 +21373,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     );
   });
 
+  // A stale recovery also writes queued runs to preserve pending user messages.
+  // Its receipt must never authorize a start, including when the command is replayed.
+  const queueStartAccepted = (storedEvents: ReadonlyArray<OrchestrationV2StoredEvent>) =>
+    storedEvents.some(({ event }) => event.type === "run.updated") &&
+    !storedEvents.some(
+      ({ event }) =>
+        event.type === "turn-item.updated" &&
+        event.payload.runId !== null &&
+        event.payload.id === skippedRecoveryItemId(event.payload.runId),
+    );
+
   const replayCommandReceipt = Effect.fn("orchestrationV2.dispatch.replayReceipt")(function* (
     command: OrchestrationV2ServerCommand,
     receipt: CommandReceiptV2,
@@ -21038,7 +21403,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
     }
     const storedEvents = knownEvents ?? (yield* readCommandEvents(command));
-    if (command.type === "queue.resume" || command.type === "queued-run.start") {
+    if (
+      (command.type === "queue.resume" || command.type === "queued-run.start") &&
+      queueStartAccepted(storedEvents)
+    ) {
       yield* mapDispatchError(command)(
         startNextQueuedRun(command.threadId, {
           userStarted: true,
@@ -21178,6 +21546,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             cause._tag === "OrchestratorThreadAboveModeLimitError" ||
             cause._tag === "OrchestratorRuntimeModeAboveCeilingError" ||
             cause._tag === "OrchestratorContinuationSnoozedError" ||
+            cause._tag === "OrchestratorRecoveryDeferredError" ||
             cause._tag === "OrchestratorReviewRoundLimitError" ||
             cause._tag === "OrchestratorRepoCapAdmissionRequiredError" ||
             cause._tag === "OrchestratorRepoCapQueueHeldError" ||
@@ -21424,8 +21793,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
     }
     if (
-      command.type === "queue.resume" ||
-      command.type === "queued-run.start" ||
+      ((command.type === "queue.resume" || command.type === "queued-run.start") &&
+        queueStartAccepted(committed.storedEvents)) ||
       (command.type === "thread.runtime-mode.set" && runtimeModeCeiling !== undefined)
     ) {
       yield* mapDispatchError(command)(

@@ -19707,6 +19707,156 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
         );
       }),
   );
+
+  it.effect(
+    "maps an untagged MCP recovery send skipped on a settled/superseded delegate or stale scheduled task to ThreadManagementRunNotResumedError",
+    () =>
+      Effect.gen(function* () {
+        const now = yield* DateTime.now;
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const events = yield* EventSink.EventSinkV2;
+        const threadManagement = yield* ThreadManagementService.ThreadManagementService;
+        const projectId = ProjectId.make("recovery:project:untagged-mcp-skipped");
+        yield* seedProject({
+          projectId,
+          title: "Recovery untagged MCP project",
+          workspaceRoot: process.cwd(),
+          defaultModelSelection: modelSelection,
+          createdAt: DateTime.formatIso(now),
+        });
+        const threadId = ThreadId.make("thread:untagged-mcp-skipped-delegate");
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("create:untagged-mcp-skipped-delegate"),
+          projectId,
+          threadId,
+          title: "Delegated untagged MCP thread",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          linkOrigin: { sessionId: "mcp-session:upstream", label: "Upstream" },
+          delegatedFrom: {
+            environmentId: EnvironmentId.make("environment:upstream"),
+            threadId: ThreadId.make("thread:upstream"),
+            title: "upstream",
+          },
+          createdBy: "agent",
+          creationSource: "mcp",
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("seed:untagged-mcp-skipped-delegate"),
+          threadId,
+          messageId: MessageId.make("seed:untagged-mcp-skipped-delegate"),
+          text: "Work on this.",
+          attachments: [],
+          dispatchMode: { type: "defer_start" },
+          createdBy: "agent",
+          creationSource: "mcp",
+        });
+        const run = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+        yield* events.write({
+          commandId: CommandId.make("fail:untagged-mcp-skipped-delegate"),
+          events: [
+            {
+              id: EventId.make("ev:fail:untagged-mcp-skipped-delegate"),
+              type: "run.updated",
+              threadId,
+              occurredAt: now,
+              payload: { ...run, status: "failed", completedAt: now },
+            },
+          ],
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.settle",
+          commandId: CommandId.make("recovery:settle:untagged-mcp-delegate"),
+          threadId,
+        });
+
+        const refused = yield* threadManagement
+          .sendToThread({
+            projectId,
+            commandId: CommandId.make("recovery:untagged-mcp:settled-delegate"),
+            threadId,
+            messageId: MessageId.make("recovery:untagged-mcp:settled-delegate"),
+            text: "Continue without continuationOfRunId.",
+            attachments: [],
+            mode: "auto",
+            createdBy: "agent",
+            creationSource: "mcp",
+          })
+          .pipe(Effect.flip);
+
+        assert.equal(refused._tag, "ThreadManagementRunNotResumedError");
+        const after = yield* orchestrator.getThreadProjection(threadId);
+        assert.equal(after.runs.length, 1);
+
+        // Superseded scheduled-task thread (its task no longer exists in DB): untagged MCP send must skip cleanly.
+        const schedThreadId = ThreadId.make("thread:untagged-mcp-stale-scheduled");
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("create:untagged-mcp-stale-scheduled"),
+          projectId,
+          threadId: schedThreadId,
+          title: "Stale scheduled task",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdBy: "agent",
+          creationSource: "server",
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("seed:untagged-mcp-stale-scheduled"),
+          threadId: schedThreadId,
+          messageId: MessageId.make("seed:untagged-mcp-stale-scheduled"),
+          scheduledTaskId: ScheduledTaskId.make("task:deleted-for-mcp-test"),
+          text: "Scheduled run prompt",
+          attachments: [],
+          dispatchMode: { type: "defer_start" },
+          createdBy: "agent",
+          creationSource: "server",
+        });
+        const schedRun = (yield* orchestrator.getThreadProjection(schedThreadId)).runs[0]!;
+        yield* events.write({
+          commandId: CommandId.make("fail:untagged-mcp-stale-scheduled"),
+          events: [
+            {
+              id: EventId.make("ev:fail:untagged-mcp-stale-scheduled"),
+              type: "run.updated",
+              threadId: schedThreadId,
+              occurredAt: now,
+              payload: { ...schedRun, status: "failed", completedAt: now },
+            },
+          ],
+        });
+
+        const schedRefused = yield* threadManagement
+          .sendToThread({
+            projectId,
+            commandId: CommandId.make("recovery:untagged-mcp:stale-scheduled"),
+            threadId: schedThreadId,
+            messageId: MessageId.make("recovery:untagged-mcp:stale-scheduled"),
+            text: "Continue scheduled task.",
+            attachments: [],
+            mode: "auto",
+            createdBy: "agent",
+            creationSource: "mcp",
+          })
+          .pipe(Effect.flip);
+
+        assert.equal(schedRefused._tag, "ThreadManagementRunNotResumedError");
+        const schedAfter = yield* orchestrator.getThreadProjection(schedThreadId);
+        assert.deepEqual(
+          { runs: schedAfter.runs.length, settled: schedAfter.thread.settledOverride },
+          { runs: 1, settled: "settled" },
+        );
+      }),
+  );
 });
 
 const queueResumeDisabledInstanceProjectId = ProjectId.make(

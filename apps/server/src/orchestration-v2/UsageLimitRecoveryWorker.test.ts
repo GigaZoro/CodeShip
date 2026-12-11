@@ -2474,3 +2474,78 @@ describe("null-reset zero-work scheduled task failover (AB#11712)", () => {
       }),
   );
 });
+
+it.effect("backs off instead of tight-looping when limit recovery is deferred", () =>
+  Effect.gen(function* () {
+    const startMs = Date.parse(resetAt) + 60_000;
+    yield* TestClock.setTime(startMs);
+    const dispatches = yield* Queue.unbounded<CommandId>();
+    const deferredCandidate = {
+      ...thread,
+      limitRecovery: {
+        runId,
+        resetAt,
+        autoResume: true,
+        requestId: CommandId.make("req:deferred:1"),
+      },
+    };
+    const layer = UsageLimitRecoveryWorker.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          SqlitePersistence.layerMemory,
+          Scheduler.layer,
+          Layer.mock(ProjectionStore.ProjectionStoreV2)({
+            getSignedOutCandidates: () => Effect.succeed([]),
+            getLimitRecoveryCandidates: () => Effect.succeed([deferredCandidate]),
+            getUsageLimitedProviderInstances: () => Effect.succeed(new Map()),
+            getLimitRecoveryWakeAt: () => Effect.succeed(null),
+          }),
+          Layer.mock(ThreadManagement.ThreadManagementService)({
+            dispatch: (command: { readonly commandId: CommandId }) =>
+              Queue.offer(dispatches, command.commandId).pipe(
+                Effect.andThen(
+                  Effect.fail(
+                    new Orchestrator.OrchestratorRecoveryDeferredError({
+                      commandId: command.commandId,
+                      threadId: deferredCandidate.id,
+                      reason: "low_remaining_headroom",
+                    }),
+                  ),
+                ),
+              ),
+          } as never),
+          Layer.mock(Orchestrator.OrchestratorV2)({
+            streamDomainEvents: Stream.never,
+          }),
+          Layer.mock(ServerSettings.ServerSettingsService)({
+            getSettings: Effect.succeed({
+              autoResumeLimitedThreads: true,
+              snoozeLimitedThreads: false,
+              failoverLimitedThreads: false,
+              redeemUsageResets: false,
+            } as never),
+            streamChanges: Stream.never,
+          }),
+          Layer.mock(ProviderMcp.ProviderMcp)({ listLoaded: () => Effect.succeedNone }),
+          Layer.mock(ProviderRegistry.ProviderRegistry)({
+            getProviders: Effect.succeed([provider("claudeAgent")]),
+            streamChanges: Stream.never,
+          }),
+          Layer.mock(AccountRouting.AccountRouting)({
+            releaseAllowedHolds: Effect.succeed(false),
+            creditAccess: () => Effect.succeed(NO_CREDIT_ACCESS),
+          }),
+        ),
+      ),
+    );
+    yield* Effect.gen(function* () {
+      const firstId = yield* Queue.take(dispatches);
+      assert.isTrue(firstId.startsWith("limit-resume:"));
+      // Must stay idle across 55 seconds (11 scheduler ticks) until LIFT_RECHECK_MS (60s).
+      yield* TestClock.adjust("55 seconds");
+      assert.equal(yield* Queue.size(dispatches), 0);
+      yield* TestClock.adjust("5 seconds");
+      assert.equal(yield* Queue.take(dispatches), firstId);
+    }).pipe(Effect.provide(layer));
+  }),
+);

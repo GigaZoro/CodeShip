@@ -85,6 +85,19 @@ export interface ContextHandoffServiceV2Shape {
     readonly items: ReadonlyArray<OrchestrationV2TurnItem>;
     readonly createdAt: DateTime.Utc;
   }) => Effect.Effect<OrchestrationV2ContextHandoff, ContextHandoffServiceV2Error>;
+  /** Compact recovery summary for a cross-provider recovery switch (never replays raw transcript). */
+  readonly prepareCompactRecoverySummary: (input: {
+    readonly threadId: ThreadId;
+    readonly targetRunId: RunId;
+    readonly transferId: OrchestrationV2ContextHandoff["transferId"];
+    readonly fromProviderThreadIds: ReadonlyArray<ProviderThreadId>;
+    readonly toProviderThreadId: ProviderThreadId;
+    readonly fromProviderInstanceId: ProviderInstanceId;
+    readonly toProviderInstanceId: ProviderInstanceId;
+    readonly coveredRunOrdinals: OrchestrationV2ContextHandoff["coveredRunOrdinals"];
+    readonly items: ReadonlyArray<OrchestrationV2TurnItem>;
+    readonly createdAt: DateTime.Utc;
+  }) => Effect.Effect<OrchestrationV2ContextHandoff, ContextHandoffServiceV2Error>;
   /** Parent activity after the fork point, prepended to a side chat's first provider turn. */
   readonly prepareSideChatContext: (input: {
     readonly threadId: ThreadId;
@@ -266,6 +279,91 @@ function makeForkDeltaSummary(input: {
     "Fork delta:",
     ...(itemLines.length === 0 ? ["- No user-visible delta items."] : itemLines),
   ].join("\n");
+}
+
+const COMPACT_RECOVERY_MAX_CHARS = 4_000;
+
+/**
+ * Compact fresh-session recovery handoff for a cross-provider recovery switch: carries only the
+ * original request, latest plan, changed file paths/diff summary, and last error—never the raw
+ * conversation transcript from the previous provider.
+ */
+export function makeCompactRecoverySummary(input: {
+  readonly threadId: ThreadId;
+  readonly fromProviderInstanceId: ProviderInstanceId;
+  readonly toProviderInstanceId: ProviderInstanceId;
+  readonly coveredRunOrdinals: OrchestrationV2ContextHandoff["coveredRunOrdinals"];
+  readonly items: ReadonlyArray<OrchestrationV2TurnItem>;
+}): string {
+  const firstUserMessage = input.items.find(
+    (item): item is Extract<OrchestrationV2TurnItem, { readonly type: "user_message" }> =>
+      item.type === "user_message" && item.text.trim().length > 0,
+  );
+  const latestUserMessage = input.items.findLast(
+    (item): item is Extract<OrchestrationV2TurnItem, { readonly type: "user_message" }> =>
+      item.type === "user_message" && item.text.trim().length > 0,
+  );
+  const latestPlan = input.items.findLast(
+    (item): item is Extract<OrchestrationV2TurnItem, { readonly type: "proposed_plan" }> =>
+      item.type === "proposed_plan" && item.markdown.trim().length > 0,
+  );
+  const latestError = input.items.findLast(
+    (item): item is Extract<OrchestrationV2TurnItem, { readonly type: "error" }> =>
+      item.type === "error",
+  );
+  const changedFiles = new Set<string>();
+  for (const item of input.items) {
+    if (item.type === "file_change") {
+      if (item.changes?.length) {
+        for (const change of item.changes) {
+          if (change.path.trim().length > 0) changedFiles.add(change.path.trim());
+        }
+      } else if (item.fileName.trim().length > 0) {
+        changedFiles.add(item.fileName.trim());
+      }
+    } else if (item.type === "checkpoint") {
+      for (const file of item.files) {
+        if (file.path.trim().length > 0) changedFiles.add(file.path.trim());
+      }
+    }
+  }
+
+  const lines: Array<string> = [
+    `Cross-provider recovery summary (fresh session on ${input.toProviderInstanceId}; previous provider: ${input.fromProviderInstanceId}; runs ${input.coveredRunOrdinals.from}-${input.coveredRunOrdinals.to}).`,
+    "The raw transcript from the previous provider is intentionally omitted. Verify workspace state directly before repeating or changing work.",
+  ];
+  if (firstUserMessage !== undefined) {
+    lines.push("", `Original goal: ${compactText(firstUserMessage.text, 600)}`);
+  }
+  if (
+    latestUserMessage !== undefined &&
+    (firstUserMessage === undefined || latestUserMessage.id !== firstUserMessage.id)
+  ) {
+    lines.push("", `Latest request: ${compactText(latestUserMessage.text, 600)}`);
+  }
+  if (latestPlan !== undefined) {
+    lines.push("", `Latest plan: ${compactText(latestPlan.markdown, 1_200)}`);
+  }
+  if (changedFiles.size > 0) {
+    const fileList = Array.from(changedFiles);
+    const renderedFiles = compactText(fileList.join(", "), 1_000);
+    lines.push("", `Changed files (${fileList.length}): ${renderedFiles}`);
+  }
+  if (latestError !== undefined) {
+    const codePart = latestError.failure.code ? ` [${latestError.failure.code}]` : "";
+    lines.push(
+      "",
+      `Last error (${latestError.failure.class}${codePart}): ${compactText(latestError.failure.message, 600)}`,
+    );
+  }
+  lines.push(
+    "",
+    `Use t3_thread_read({threadId:"${input.threadId}",view:"activity"}) only if a specific earlier detail is required.`,
+  );
+  const full = lines.join("\n");
+  return full.length <= COMPACT_RECOVERY_MAX_CHARS
+    ? full
+    : compactText(full, COMPACT_RECOVERY_MAX_CHARS);
 }
 
 const SIDE_CHAT_CONTEXT_MAX_CHARS = 8_000;
@@ -589,6 +687,47 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
       } satisfies OrchestrationV2ContextHandoff;
     });
 
+    const prepareCompactRecoverySummary = Effect.fn(
+      "orchestrationV2.contextHandoff.prepareCompactRecoverySummary",
+    )(function* (
+      input: Parameters<ContextHandoffServiceV2Shape["prepareCompactRecoverySummary"]>[0],
+    ) {
+      const handoffId = yield* idAllocator.allocate
+        .contextHandoff({
+          threadId: input.threadId,
+          fromProviderInstanceId: input.fromProviderInstanceId,
+          toProviderInstanceId: input.toProviderInstanceId,
+        })
+        .pipe(
+          Effect.mapError(
+            (cause) =>
+              new ContextHandoffPrepareError({
+                threadId: input.threadId,
+                targetRunId: input.targetRunId,
+                fromProviderThreadIds: Array.from(input.fromProviderThreadIds),
+                toProviderThreadId: input.toProviderThreadId,
+                cause,
+              }),
+          ),
+        );
+      return {
+        id: handoffId,
+        transferId: input.transferId,
+        threadId: input.threadId,
+        targetRunId: input.targetRunId,
+        fromProviderThreadIds: Array.from(input.fromProviderThreadIds),
+        toProviderThreadId: input.toProviderThreadId,
+        coveredRunOrdinals: input.coveredRunOrdinals,
+        strategy: "checkpoint_summary",
+        status: "ready",
+        summaryMessageId: null,
+        summaryText: makeCompactRecoverySummary(input),
+        createdByProviderInstanceId: null,
+        createdAt: input.createdAt,
+        updatedAt: input.createdAt,
+      } satisfies OrchestrationV2ContextHandoff;
+    });
+
     const prepareSideChatContext = Effect.fn(
       "orchestrationV2.contextHandoff.prepareSideChatContext",
     )(function* (input: Parameters<ContextHandoffServiceV2Shape["prepareSideChatContext"]>[0]) {
@@ -635,6 +774,7 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
       prepareLegacyImport,
       prepareForkDelta,
       prepareProviderHandoff,
+      prepareCompactRecoverySummary,
       prepareSideChatContext,
     });
   },
