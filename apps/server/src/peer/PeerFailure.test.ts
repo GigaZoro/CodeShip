@@ -24,6 +24,7 @@ const cases = {
   thread_not_sendable: [false, false, false, true, "refused"],
   thread_not_interruptible: [false, false, false, true, "refused"],
   invalid_request: [false, false, false, false, "refused"],
+  worktree_commit_unavailable: [false, false, false, true, "refused"],
   orchestration_error: [false, false, false, true, "refused"],
   thread_credential_required: [false, false, false, true, "refused"],
   target_required: [false, false, false, true, "refused"],

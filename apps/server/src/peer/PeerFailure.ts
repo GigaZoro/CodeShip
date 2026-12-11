@@ -60,6 +60,7 @@ const peerFailurePolicies = {
   thread_not_sendable: retryableRefusal,
   thread_not_interruptible: retryableRefusal,
   invalid_request: refused,
+  worktree_commit_unavailable: retryableRefusal,
   orchestration_error: retryableRefusal,
   thread_credential_required: retryableRefusal,
   target_required: retryableRefusal,
