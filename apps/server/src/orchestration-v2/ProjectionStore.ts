@@ -11912,7 +11912,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       // valid link proves nothing, and a candidate with one is passed over.
       const copiesByPullRequest = new Map<string, Array<LandingCopy>>();
       const ownLinks: Array<{ threadId: string; key: string; judges?: boolean }> = [];
-      const ownMerges: Array<{ threadId: string; at: number }> = [];
+      const ownMerges: Array<{ threadId: string; key: string }> = [];
       for (const row of candidates) {
         if (row.kind !== "link" || row.link === null) continue;
         const own = row.own === 1;
@@ -11949,10 +11949,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           own,
         };
         group.push(placed);
-        // A dismissed link is no longer the chat's change: only a merge its own copy recorded
-        // before the dismissal speaks for it.
+        // A dismissed link is no longer the chat's change: only a merge its own copy saw speaks for
+        // it, dated by the earliest record of that merge.
         if (own && copy.link.source === "stack-dismissed") {
-          if (copy.merged !== null) ownMerges.push({ threadId: row.thread_id, at: copy.merged });
+          if (copy.merged !== null) ownMerges.push({ threadId: row.thread_id, key });
         } else if (own) {
           ownLinks.push({ threadId: row.thread_id, key, judges: copy.snapshot.state === "open" });
         }
@@ -11984,7 +11984,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           }
         }
       }
-      for (const merge of ownMerges) landed(merge.threadId, merge.at);
+      for (const merge of ownMerges) landed(merge.threadId, mergedAt.get(merge.key) ?? -Infinity);
       for (const link of ownLinks) {
         const merge = mergedAt.get(link.key);
         if (merge !== undefined) landed(link.threadId, merge);

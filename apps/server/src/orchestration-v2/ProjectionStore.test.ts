@@ -2647,6 +2647,23 @@ it.effect(
         undefined,
         920,
       );
+      // A dismissed copy that saw the merge only at a later sync dates it by the earliest record.
+      const dismissedSyncedLate = yield* create("ready:review-before-dismissed-copy-saw-merge");
+      yield* addReview(dismissedSyncedLate, 0.55, "completed");
+      yield* linkPullRequest(
+        dismissedSyncedLate,
+        60,
+        { state: "merged", syncedAt: iso(0.3) },
+        undefined,
+        921,
+      );
+      yield* linkPullRequest(
+        yield* create("landed:merge-recorded-921"),
+        60,
+        { state: "merged", mergedAt: iso(0.6) },
+        undefined,
+        921,
+      );
       // A stale open copy of a merged pull request no longer speaks for the chat: its review of
       // newer work counts.
       const reviewedAfterMerge = yield* create("ready:review-after-merge-elsewhere");
@@ -2805,6 +2822,11 @@ it.effect(
       SET payload_json = json_set(payload_json, '$.pullRequests[0].source', 'stack-dismissed')
       WHERE thread_id = ${dismissedMergedElsewhere.id}
     `;
+      yield* sql`
+      UPDATE orchestration_v2_projection_threads
+      SET payload_json = json_set(payload_json, '$.pullRequests[0].source', 'stack-dismissed')
+      WHERE thread_id = ${dismissedSyncedLate.id}
+    `;
       // At this instant a plain conversion to Julian days and SQLite's differ in the last bit.
       const approvalInstant = "2026-12-10T00:01:55.000Z";
       yield* sql`
@@ -2910,6 +2932,7 @@ it.effect(
         ThreadId.make("ready:pr-dated-from-block"),
         ThreadId.make("ready:pr-ready-1m"),
         ThreadId.make("ready:review-beside-dismissed-merged-pr"),
+        ThreadId.make("ready:review-before-dismissed-copy-saw-merge"),
         ThreadId.make("ready:review-after-merge-elsewhere"),
       ]);
       // A reviewer may send back a change under way, ready or not; nothing else is under way.

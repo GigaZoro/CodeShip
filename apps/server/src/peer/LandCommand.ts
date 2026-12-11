@@ -10,6 +10,9 @@ const SHELL_SCRIPT =
   /^\s*\S*(?:bash|sh|zsh|pwsh|powershell)(?:\.exe)?\s+(?:-\w+\s+)*-\w*c(?:ommand)?\s+(['"])([\s\S]*)\1\s*$/i;
 const SEPARATORS = new Set([";", "&", "|", "(", ")", "\n"]);
 const QUOTED_BLANK = "\u0000";
+// Joins a double-quoted word that substitutes a command: one word to the landing match, separate
+// words to the checks of what the substitution runs.
+const SUBSTITUTED_BLANK = "\u0001";
 
 /** Whether the double-quoted text starting at `start` substitutes a command: `$(…)` or a backtick. */
 function runsCode(command: string, start: number): boolean {
@@ -65,14 +68,13 @@ function unquote(command: string): string {
       else words += char;
       continue;
     }
-    // Quoted literal text stays one word: `"node landing-turn.cjs land"` is a string PowerShell prints
-    // and no shell runs as the script. Double quotes that substitute a command run it, so their
-    // words stay apart for the checks of what runs.
+    // Quoted text stays one word: `"node landing-turn.cjs land"` is a string PowerShell prints and
+    // no shell runs as the script, a substitution in it included.
     words +=
       quote !== null && (SEPARATORS.has(char) || /\s/.test(char))
         ? literal
           ? QUOTED_BLANK
-          : " "
+          : SUBSTITUTED_BLANK
         : char;
   }
   return words;
@@ -107,8 +109,9 @@ export const invokesLandCommand = (command: string): boolean =>
 // A step that ends or replaces the shell (`exit 0`, `exec>/dev/null true`), runs other shell
 // code in it (`source`, `.`, `eval`), or runs a command word the shell expands can succeed
 // before the landing runs, so a command with one proves nothing.
-const ENDS_SHELL = /(?:^|[\s;&|()<>{}])(?:exit|exec|logout|source|eval|\.)(?=$|[\s;&|()<>{}])/;
-const EXPANDED_COMMAND = /(?:^|[;&|(){}])\s*(?:[A-Za-z_]\w*=\S*\s+)*[`$]/;
+const ENDS_SHELL =
+  /(?:^|[\s;&|()<>{}\u0001])(?:exit|exec|logout|source|eval|\.)(?=$|[\s;&|()<>{}\u0001])/;
+const EXPANDED_COMMAND = /(?:^|[;&|(){}\u0001])\s*(?:[A-Za-z_]\w*=\S*\s+)*[`$]/;
 const endsShell = (text: string) => ENDS_SHELL.test(text) || EXPANDED_COMMAND.test(text);
 
 /** The landing script's subcommands in a command whose success proves each of them ran. */
@@ -172,7 +175,10 @@ function wordsOutsideRedirections(script: string): ReadonlyArray<string> {
     }
     if (char === '"') {
       // Inside double quotes a backslash escapes `"`, `\`, `$` and a backtick, so `\"` closes nothing,
-      // and before a line break joins the lines, so `"c\<newline>d"` is `cd`.
+      // and before a line break joins the lines, so `"c\<newline>d"` is `cd`. A substitution runs its
+      // words, and PowerShell's `"$(cd ..)"` moves the shell itself.
+      const substitutes = runsCode(script, index + 1);
+      const start = word.length;
       for (index++; index < script.length && script[index] !== '"'; index++) {
         if (script[index] === "\\") {
           const continuation = continuationLength(script, index + 1);
@@ -183,6 +189,14 @@ function wordsOutsideRedirections(script: string): ReadonlyArray<string> {
         }
         const escaped = script[index] === "\\" && /["\\$`]/.test(script[index + 1] ?? "");
         word += script[escaped ? ++index : index];
+      }
+      if (substitutes) {
+        words.push(
+          ...word
+            .slice(start)
+            .split(/[\s;&|()<>`{}$]+/)
+            .filter((part) => part !== ""),
+        );
       }
       quoted = true;
       continue;

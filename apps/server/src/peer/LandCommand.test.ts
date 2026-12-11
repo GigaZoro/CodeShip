@@ -61,6 +61,7 @@ describe("invokesLandCommand", () => {
         'node .github/scripts/landing-turn.cjs land >"build\\" cd"',
         '"c\\\nd" ../other-repo && node .github/scripts/landing-turn.cjs land',
         "c\\\r\nd ../other-repo && node .github/scripts/landing-turn.cjs land",
+        'Write-Output "$(cd ../other-repo)"; node .github/scripts/landing-turn.cjs land',
       ].map(landsInPlace),
       [
         true,
@@ -87,6 +88,7 @@ describe("invokesLandCommand", () => {
         true,
         false,
         false,
+        false,
       ],
     );
   });
@@ -99,6 +101,8 @@ describe("invokesLandCommand", () => {
       "'node .github/scripts/landing-turn.cjs land'",
       // PowerShell runs a subexpression inside double quotes in its own scope, so this ends it.
       'Write-Output "$(exit 0)"; node .github/scripts/landing-turn.cjs land',
+      // A string with a subexpression is still a string PowerShell prints.
+      '"node .github/scripts/landing-turn.cjs land $(1)"',
       `powershell -Command "'node .github/scripts/landing-turn.cjs land'"`,
       'echo "run node .github/scripts/landing-turn.cjs land next"',
       "grep -n 'landing-turn.cjs land' docs/operations/release.md",
