@@ -669,18 +669,20 @@ it.effect("never follows a peer's redirect with the pairing code", () =>
 );
 
 it.effect.each([
-  { version: packageJson.version, advice: "returned an invalid sign-in response" },
-  { version: "0.0.1", advice: "Update T3.CodeShip on Box" },
-])("uses the probed version $version for an invalid sign-in response", ({ version, advice }) =>
+  { version: packageJson.version, advice: "returned an invalid sign-in response", status: 201 },
+  { version: "0.0.1", advice: "Update T3.CodeShip on Box", status: 201 },
+  { version: packageJson.version, advice: "stopped answering while linking", status: 503 },
+])("explains an invalid sign-in reply (peer $version, HTTP $status)", (row) =>
   Effect.scoped(
     Effect.gen(function* () {
+      const { version, advice, status } = row;
       const peer = { ...descriptorOf("environment-sign-in", "Box"), serverVersion: version };
       const front = yield* serveRaw((request) =>
         Effect.succeed(
           HttpServerResponse.text(
             request.url.startsWith("/.well-known/t3/environment") ? JSON.stringify(peer) : "{}",
             {
-              status: request.url.startsWith("/.well-known/t3/environment") ? 200 : 201,
+              status: request.url.startsWith("/.well-known/t3/environment") ? 200 : status,
               contentType: "application/json",
             },
           ),
@@ -692,8 +694,9 @@ it.effect.each([
         .link({ url: front, pairingCode: pairing.credential, access: "auto" })
         .pipe(Effect.flip);
       expect(failure).toMatchObject({
-        reason: "incompatible",
+        reason: status === 201 ? "incompatible" : "unreachable",
         message: expect.stringContaining(advice),
+        ...(status === 503 ? { cause: { _tag: "HttpClientError" } } : {}),
       });
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),

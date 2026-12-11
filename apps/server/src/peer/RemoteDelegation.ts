@@ -808,10 +808,8 @@ const make = Effect.gen(function* () {
                 .pipe(Effect.asVoid),
         ),
       );
-      // Before it follows, the follower's fiber sends again a launch whose answer was lost, then
-      // retries the write it owes here: the stop owed to a launch that answered, or a failure that
-      // could not be recorded. It looks there only once the launch answered, and no other result
-      // is recorded ahead of that failure.
+      // Before it follows, the follower resends a launch whose answer was lost, then retries any
+      // owed write. A cancelled task may owe a stop even when the launch's reply is unreadable.
       const relaunch = yield* Ref.make<Effect.Effect<void>>(Effect.void);
       const owed = yield* Ref.make<
         Effect.Effect<
@@ -997,10 +995,9 @@ const make = Effect.gen(function* () {
               yield* notStarted(first.failure);
               return yield* first.failure;
             }
-            // A lost reply can hide a live thread. After bounded resends, follow that thread
-            // by its deterministic ID without resending the launch or trying to stop it.
-            let bounded = firstRelaunch === "bounded";
-            let relaunches = 1;
+            // A lost reply can hide a live thread. After bounded resends, follow it by its
+            // deterministic ID, re-arming the stop if the task ended while we were launching.
+            let unreadableResends = firstRelaunch === "bounded" ? 1 : 0;
             yield* Ref.set(
               relaunch,
               launch.pipe(
@@ -1008,10 +1005,9 @@ const make = Effect.gen(function* () {
                   schedule: followRetry,
                   while: (error) => {
                     const retry = classifyPeerFailure(error).delegatedRelaunch;
-                    if (retry === "never") return false;
-                    bounded ||= retry === "bounded";
-                    if (bounded && relaunches >= MAX_UNREADABLE_LAUNCH_RETRIES) return false;
-                    relaunches += 1;
+                    if (retry !== "bounded") return retry === "transient";
+                    if (unreadableResends >= MAX_UNREADABLE_LAUNCH_RETRIES) return false;
+                    unreadableResends += 1;
                     return true;
                   },
                 }),
@@ -1020,7 +1016,7 @@ const make = Effect.gen(function* () {
                   onFailure: (error) =>
                     classifyPeerFailure(error).delegatedRelaunch === "never"
                       ? notStarted(error)
-                      : Effect.void,
+                      : Ref.set(owed, owedStop),
                 }),
               ),
             );

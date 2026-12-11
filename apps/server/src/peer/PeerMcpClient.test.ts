@@ -521,7 +521,10 @@ it.effect.each([
         expect(yield* listed).toEqual({ lastError: null, versionWarning: message });
         expect(
           yield* client.recordResultSchemaFailure(box.environmentId, "probe", "$.modes"),
-        ).toMatchObject({ code: "version_mismatch", message });
+        ).toMatchObject({
+          failure: { code: "version_mismatch", message },
+          peerVersionMatches: false,
+        });
         expect(yield* listed).toEqual({ lastError: message, versionWarning: message });
         // Once it is seen on another version, by a call or by the list, an outage does not bring the warning back.
         const goesQuiet = Ref.set(b.descriptor, descriptorOf("environment-elsewhere", "Elsewhere"));

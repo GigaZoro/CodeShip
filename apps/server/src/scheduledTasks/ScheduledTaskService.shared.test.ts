@@ -2699,12 +2699,13 @@ it.effect("an unreadable older peer blocks a one-machine scheduled occurrence", 
             call: () => Effect.succeed({ tasks: [{ id: "scheduled-task:shared" }] }) as never,
             // A legacy peer names neither the current id field nor the claim protocol.
             recordResultSchemaFailure: () =>
-              Effect.succeed(
-                new OrchestratorMcpFailure({
+              Effect.succeed({
+                failure: new OrchestratorMcpFailure({
                   code: "peer_schema_error",
                   message: "The linked task entry is unreadable.",
                 }),
-              ),
+                peerVersionMatches: false,
+              }),
             callIfAvailable: ({ arguments: args }) =>
               Ref.update(peerCalls, (count) => count + 1).pipe(
                 Effect.andThen(Effect.succeedSome({ holder: args.holder })),

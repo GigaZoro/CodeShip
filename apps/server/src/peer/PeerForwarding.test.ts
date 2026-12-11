@@ -46,6 +46,7 @@ import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { liveThreadShell, threadRecordsFromShell } from "../mcp/McpToolAccess.testkit.ts";
 import * as PeerForwarding from "./PeerForwarding.ts";
+import { PEER_OFFLINE_MESSAGE } from "./PeerFailure.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 import * as SharedSettings from "../sharedSettings/SharedSettings.ts";
 import * as PeerLinkBack from "./PeerLinkBack.ts";
@@ -501,8 +502,9 @@ it.live("reports the offline relay through the link list and forwarded tools", (
       });
       expect((yield* read).isError).toBe(false);
 
-      const advice =
-        "The peer is offline: the relay has no connected origin. Bring the machine or its T3.CodeShip app back online.";
+      expect(PEER_OFFLINE_MESSAGE).toBe(
+        "The peer is offline: the relay has no connected origin. Bring the machine or its T3.CodeShip app back online.",
+      );
       for (const edge of [
         { status: 530, body: "error code: 1033" },
         { status: 502, body: "<html>Bad gateway: canary-secret</html>" },
@@ -516,17 +518,17 @@ it.live("reports the offline relay through the link list and forwarded tools", (
         const [failed, listed] = yield* Effect.all([read, list], { concurrency: "unbounded" });
         expect(yield* a.links.resolve(box.environmentId).pipe(Effect.flip)).toMatchObject({
           reason: "unreachable",
-          message: advice,
+          message: PEER_OFFLINE_MESSAGE,
         });
         expect(failed.isError).toBe(true);
         const content = failed.content[0];
         expect(content?.type === "text" ? JSON.parse(content.text) : content).toMatchObject({
           code: "peer_offline",
           executed: "no",
-          message: advice,
+          message: PEER_OFFLINE_MESSAGE,
         });
         expect(listed.structuredContent).toMatchObject({
-          links: [{ status: "unreachable", lastError: advice }],
+          links: [{ status: "unreachable", lastError: PEER_OFFLINE_MESSAGE }],
         });
         expect(JSON.stringify(listed.structuredContent)).not.toContain("versionWarning");
         expect(JSON.stringify([failed.content, listed.structuredContent])).not.toContain(edge.body);

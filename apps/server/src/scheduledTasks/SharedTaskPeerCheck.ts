@@ -251,11 +251,11 @@ const make = Effect.gen(function* () {
         const unreadable = (schemaPath: string) =>
           Effect.map(
             client.recordResultSchemaFailure(environmentId, "list_scheduled_tasks", schemaPath),
-            (failure) =>
+            ({ failure, peerVersionMatches }) =>
               unchecked(
                 failure.message,
                 !protocolMatches ||
-                  failure.peerVersionMatches !== true ||
+                  !peerVersionMatches ||
                   classifyPeerFailure(failure).impliesProtocolSkew,
               ),
           );

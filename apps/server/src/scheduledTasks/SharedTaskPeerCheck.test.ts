@@ -98,18 +98,16 @@ const check = (
       peerCheckLayer(input, {
         call: decodedAs(input.answer) as never,
         recordResultSchemaFailure: (_environmentId, tool, schemaPath) =>
-          Effect.succeed(
-            Object.assign(
-              new OrchestratorMcpFailure({
-                code: input.failureCode ?? "peer_schema_error",
-                message: input.failureCode === "version_mismatch" ? MISMATCH : SCHEMA_DEFECT,
-                tool,
-                schemaPath,
-                executed: "unknown",
-              }),
-              { peerVersionMatches: input.peerVersionMatches ?? false },
-            ),
-          ),
+          Effect.succeed({
+            failure: new OrchestratorMcpFailure({
+              code: input.failureCode ?? "peer_schema_error",
+              message: input.failureCode === "version_mismatch" ? MISMATCH : SCHEMA_DEFECT,
+              tool,
+              schemaPath,
+              executed: "unknown",
+            }),
+            peerVersionMatches: input.peerVersionMatches ?? false,
+          }),
       }),
     ),
   );

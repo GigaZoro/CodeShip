@@ -115,7 +115,10 @@ export class PeerMcpClient extends Context.Service<
       environmentId: EnvironmentId,
       tool: string,
       schemaPath: string,
-    ) => Effect.Effect<OrchestratorMcpFailure & { readonly peerVersionMatches?: boolean }>;
+    ) => Effect.Effect<{
+      readonly failure: OrchestratorMcpFailure;
+      readonly peerVersionMatches: boolean;
+    }>;
   }
 >()("t3/peer/PeerMcpClient") {}
 
@@ -842,10 +845,11 @@ const make = Effect.gen(function* () {
         }));
         const failure = yield* resultSchemaFailure(Option.getOrUndefined(peer), tool, schemaPath);
         yield* links.recordOutcome(environmentId, { error: failure.message });
-        return Object.assign(failure, {
+        return {
+          failure,
           peerVersionMatches:
             Option.isSome(peer) && peerVersionOrder(peer.value.serverVersion) === 0,
-        });
+        };
       },
     );
 

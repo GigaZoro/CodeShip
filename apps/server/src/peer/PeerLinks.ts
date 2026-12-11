@@ -537,6 +537,7 @@ const make = Effect.gen(function* () {
                 : new PeerLinkError({
                     reason: "unreachable",
                     message: `${origin} stopped answering while linking.`,
+                    cause: error,
                   }),
             );
           },

@@ -2765,13 +2765,45 @@ it.effect("a launch whose answer is lost on the way is sent again and followed t
 );
 
 it.effect.each([
-  { code: "peer_schema_error", version: "same", malformed: "schema", stop: true },
-  { code: "version_mismatch", version: "older", malformed: "schema", stop: true },
-  { code: "peer_framing_error", version: "same", malformed: "framing", stop: false },
-  { code: "peer_envelope_error", version: "same", malformed: "envelope", stop: false },
-])("handles $code at the delegated launch consumer", ({ code, version, malformed, stop }) =>
+  {
+    code: "peer_schema_error",
+    version: "same",
+    malformed: "schema",
+    stop: true,
+    transientFailures: 0,
+  },
+  {
+    code: "version_mismatch",
+    version: "older",
+    malformed: "schema",
+    stop: true,
+    transientFailures: 0,
+  },
+  {
+    code: "peer_framing_error",
+    version: "same",
+    malformed: "framing",
+    stop: false,
+    transientFailures: 0,
+  },
+  {
+    code: "peer_envelope_error",
+    version: "same",
+    malformed: "envelope",
+    stop: false,
+    transientFailures: 0,
+  },
+  {
+    code: "peer_framing_error",
+    version: "same",
+    malformed: "framing",
+    stop: false,
+    transientFailures: 6,
+  },
+])("handles $code after $transientFailures transient failures", (row) =>
   Effect.scoped(
     Effect.gen(function* () {
+      const { code, version, malformed, stop, transientFailures } = row;
       const nativeFetch = yield* FetchHttpClient.Fetch;
       const keys: Array<string | undefined> = [];
       const fetch: typeof globalThis.fetch = async (input, init) => {
@@ -2781,8 +2813,9 @@ it.effect.each([
         const response = await nativeFetch(input, init);
         if (rpc.params?.name !== "t3_thread_launch") return response;
         keys.push(rpc.params.arguments?.clientRequestId);
-        if (keys.length > 6) return response;
+        if (keys.length > 6 + transientFailures) return response;
         await response.arrayBuffer();
+        if (keys.length <= transientFailures) throw new TypeError("fetch failed");
         return new Response(
           malformed === "framing"
             ? "{truncated"
@@ -2804,7 +2837,7 @@ it.effect.each([
         >([]);
         const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
         const a = yield* makeLaptop(database, offers).pipe(
-          Effect.provideService(RemoteDelegation.FollowRetrySchedule, Schedule.recurs(8)),
+          Effect.provideService(RemoteDelegation.FollowRetrySchedule, Schedule.recurs(16)),
         );
         yield* linkTo(a.links, b, "full-access");
         yield* seedParent(a);
@@ -2822,13 +2855,77 @@ it.effect.each([
           yield* Deferred.succeed(thread.finished, undefined);
           expect(yield* taskResult(a, taskId)).toMatchObject({ status: "completed" });
           expect(yield* Ref.get(thread.stops)).toEqual([]);
-          expect(keys).toHaveLength(6);
+          expect(keys).toHaveLength(6 + transientFailures);
           expect(keys[0]).toEqual(expect.any(String));
           expect(new Set(keys)).toEqual(new Set([keys[0]]));
         }
       }).pipe(Effect.provideService(FetchHttpClient.Fetch, fetch));
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.live.each(["clean", "framing", "envelope"] as const)(
+  "a task cancelled before its %s launch answers has the thread it started stopped",
+  (reply) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const nativeFetch = yield* FetchHttpClient.Fetch;
+        const fetch: typeof globalThis.fetch = async (input, init) => {
+          const body =
+            init?.body instanceof Uint8Array ? new TextDecoder().decode(init.body) : null;
+          const rpc: { params?: { name?: string } } = body?.startsWith("{") ? JSON.parse(body) : {};
+          const response = await nativeFetch(input, init);
+          if (reply === "clean" || rpc.params?.name !== "t3_thread_launch") return response;
+          await response.arrayBuffer();
+          return new Response(reply === "framing" ? "{truncated" : '{"jsonrpc":"2.0","id":1}', {
+            headers: { "content-type": "application/json" },
+          });
+        };
+        return yield* Effect.gen(function* () {
+          const thread = yield* makeBoxThread;
+          const b = yield* serveBox(thread);
+          const offers = yield* SubscriptionRef.make<
+            ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+          >([]);
+          const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+          const a = yield* makeLaptop(database, offers).pipe(
+            Effect.provideService(RemoteDelegation.FollowRetrySchedule, Schedule.recurs(8)),
+          );
+          yield* a.remote.start();
+          yield* linkTo(a.links, b, "full-access");
+          yield* seedParent(a);
+          const launchArrived = yield* Deferred.make<void>();
+          const allowLaunchReply = yield* Deferred.make<void>();
+          yield* Ref.set(
+            thread.afterLaunch,
+            Deferred.succeed(launchArrived, undefined).pipe(
+              Effect.andThen(Deferred.await(allowLaunchReply)),
+            ),
+          );
+          const pending = yield* delegateToBox(a).pipe(Effect.forkChild);
+          yield* Deferred.await(launchArrived);
+          const [open] = yield* a.projections.getOpenRemoteDelegatedTasks;
+          const cancel = yield* a
+            .call("task_cancel", { taskId: open!.taskId })
+            .pipe(Effect.ensuring(Deferred.succeed(allowLaunchReply, undefined)));
+          expect(cancel.isError, JSON.stringify(cancel.content)).toBe(false);
+          const delegated = yield* Fiber.join(pending);
+          expect(yield* taskResult(a, delegated.taskId)).toMatchObject({ status: "cancelled" });
+          // The launch's run may start after the cancel's stop, so it owes that thread a second stop.
+          const restopped = yield* stoppedThere(a, delegated.taskId, 1).pipe(
+            Effect.timeoutOption(Duration.seconds(15)),
+          );
+          const stops = yield* Ref.get(thread.stops);
+          const launchCalls = yield* Ref.get(thread.launchCalls);
+          expect(
+            Option.isSome(restopped),
+            `stops: ${JSON.stringify(stops)}, launchCalls: ${launchCalls}`,
+          ).toBe(true);
+          expect(stops.filter((stop) => stop === "thread.stop")).toHaveLength(2);
+          expect(launchCalls).toBe(reply === "clean" ? 1 : 6);
+        }).pipe(Effect.provideService(FetchHttpClient.Fetch, fetch));
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
 it.effect(
