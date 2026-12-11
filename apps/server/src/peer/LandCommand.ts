@@ -55,17 +55,20 @@ function unquote(command: string): string {
   return words;
 }
 
-/** The words of the script a command runs, through a `bash -c` style wrapper's own quoting. */
-function scriptWords(command: string): string {
+/** The script a command runs, through a `bash -c` style wrapper's own quoting. */
+function wrappedScript(command: string): string {
   const wrapped = SHELL_SCRIPT.exec(command);
   // Inside the wrapper's double quotes a backslash escapes only these, as in unquote.
-  const script =
-    wrapped === null
-      ? command
-      : wrapped[1] === '"'
-        ? wrapped[2]!.replace(/\\(["\\$`])/g, "$1")
-        : wrapped[2]!;
-  return unquote(script)
+  return wrapped === null
+    ? command
+    : wrapped[1] === '"'
+      ? wrapped[2]!.replace(/\\(["\\$`])/g, "$1")
+      : wrapped[2]!;
+}
+
+/** The words of the script a command runs, through a `bash -c` style wrapper's own quoting. */
+function scriptWords(command: string): string {
+  return unquote(wrappedScript(command))
     .replace(/\d*>&\d+|&>>?/g, " ")
     .replace(/[\s;]+$/, "");
 }
@@ -104,9 +107,66 @@ const landingSubcommands = (command: string): ReadonlyArray<string> => {
   return landings.flatMap((landing) => (landing === null ? [] : [landing[1]!.toLowerCase()]));
 };
 
-const CHANGES_DIRECTORY =
-  /(?:^|[\s;&|()<>{}])(?:cd|pushd|chdir|set-location|sl)(?=$|[\s;&|()<>{}])/i;
-const REDIRECTION = /\d*(?:&>>?|<<?|>>?)&?\s*[^\s;&|()<>{}]+/g;
+const CHANGES_DIRECTORY = /^(?:cd|pushd|chdir|set-location|sl)$/i;
+const OPERATOR_CHARS = new Set([";", "&", "|", "(", ")", "<", ">", "`", "{", "}", "\n"]);
+
+/**
+ * A script's shell words, quoting gone but each quoted word kept whole, minus every redirection
+ * and its target: `land &>cd` and `land >"build cd"` write files and move nowhere.
+ */
+function wordsOutsideRedirections(script: string): ReadonlyArray<string> {
+  const words: Array<string> = [];
+  let word = "";
+  let quoted = false;
+  let redirecting = false;
+  const endWord = () => {
+    if (word !== "" || quoted) {
+      if (!redirecting) words.push(word);
+      redirecting = false;
+    }
+    word = "";
+    quoted = false;
+  };
+  for (let index = 0; index < script.length; index++) {
+    const char = script[index]!;
+    if (char === "\\") {
+      if (script[index + 1] === "\n") index++;
+      else if (index + 1 < script.length) word += script[++index];
+      continue;
+    }
+    if (char === "'" || char === '"') {
+      const end = script.indexOf(char, index + 1);
+      const close = end === -1 ? script.length : end;
+      const text = script.slice(index + 1, close);
+      word += char === '"' ? text.replace(/\\(["\\$`])/g, "$1") : text;
+      quoted = true;
+      index = close;
+      continue;
+    }
+    if (char === "#" && word === "" && !quoted) {
+      const end = script.indexOf("\n", index);
+      if (end === -1) break;
+      index = end - 1;
+      continue;
+    }
+    if (/\s/.test(char) || OPERATOR_CHARS.has(char)) {
+      if (char === "<" || char === ">") {
+        // `2>` and `&>` redirect; the digits before them are no word.
+        if (!quoted && /^\d*$/.test(word)) word = "";
+        endWord();
+        while (/[<>&|]/.test(script[index + 1] ?? "")) index++;
+        redirecting = true;
+        continue;
+      }
+      endWord();
+      if (OPERATOR_CHARS.has(char)) redirecting = false;
+      continue;
+    }
+    word += char;
+  }
+  endWord();
+  return words;
+}
 
 /**
  * Whether a command lands the HEAD of the directory it started in: it changes directory nowhere
@@ -115,6 +175,7 @@ const REDIRECTION = /\d*(?:&>>?|<<?|>>?)&?\s*[^\s;&|()<>{}]+/g;
 export const landsInPlace = (command: string): boolean => {
   // `push <commit>` lands the commit it names, whatever the checkout holds.
   if (!landingSubcommands(command).some((subcommand) => subcommand !== "push")) return false;
-  // A redirection's target is a file, not a command word: `land>cd` writes to a file named cd.
-  return !CHANGES_DIRECTORY.test(scriptWords(command).replace(REDIRECTION, " "));
+  return !wordsOutsideRedirections(wrappedScript(command)).some((word) =>
+    CHANGES_DIRECTORY.test(word),
+  );
 };

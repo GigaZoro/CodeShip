@@ -2575,6 +2575,49 @@ it.effect(
       // A link whose dates do not parse may hide a block: its chat is passed over.
       const undatedLink = yield* create("unreadable:link-date");
       yield* linkPullRequest(undatedLink, 30, { state: "open" }, 30, 913);
+      // A merge whose date does not parse proves nothing.
+      yield* linkPullRequest(
+        yield* create("ready:pr-beside-undated-merged-copy"),
+        2.25,
+        { state: "open" },
+        undefined,
+        914,
+      );
+      const undatedMerge = yield* create("deleted:pr-undated-merged-copy");
+      yield* linkPullRequest(
+        undatedMerge,
+        6 * 60,
+        { state: "merged", mergedAt: iso(2) },
+        undefined,
+        914,
+      );
+      // A candidate's unreadable link costs it its place, not the merge beside it.
+      const mergeBesideBroken = yield* create("unreadable:merge-beside-broken-link");
+      yield* linkPullRequest(
+        mergeBesideBroken,
+        6 * 60,
+        { state: "merged", mergedAt: iso(3) },
+        undefined,
+        915,
+      );
+      yield* linkPullRequest(
+        yield* create("not-ready:pr-merged-beside-broken-link"),
+        6 * 60,
+        { state: "open" },
+        undefined,
+        915,
+      );
+      // A merge it cannot read may have landed its reviews: asked about it, the read fails.
+      const brokenMergeReviewed = yield* reviewed("unreadable:reviewed-merge-no-repository", 30);
+      yield* linkPullRequest(
+        brokenMergeReviewed,
+        6 * 60,
+        { state: "merged", mergedAt: iso(10) },
+        undefined,
+        916,
+      );
+      // So may a review whose date does not parse.
+      const undatedReview = yield* reviewed("unreadable:review-date", 30);
       // Its own landing counts only from its own checkout, without moving elsewhere first.
       yield* landWithCommand(
         yield* reviewed("ready:own-landing-moved", 30),
@@ -2687,6 +2730,26 @@ it.effect(
       WHERE thread_id = ${undatedLink.id}
     `;
       yield* sql`
+      UPDATE orchestration_v2_projection_threads
+      SET payload_json = json_set(payload_json, '$.pullRequests[0].snapshot.mergedAt', 'soon'),
+        deleted_at = ${iso(1)}
+      WHERE thread_id = ${undatedMerge.id}
+    `;
+      yield* sql`
+      UPDATE orchestration_v2_projection_threads
+      SET payload_json = json_set(payload_json, '$.pullRequests', json_array('broken', json(json_extract(payload_json, '$.pullRequests[0]'))))
+      WHERE thread_id = ${mergeBesideBroken.id}
+    `;
+      yield* sql`
+      UPDATE orchestration_v2_projection_threads
+      SET payload_json = json_remove(payload_json, '$.pullRequests[0].repository')
+      WHERE thread_id = ${brokenMergeReviewed.id}
+    `;
+      yield* sql`
+      UPDATE orchestration_v2_projection_subagents SET completed_at = 'soon'
+      WHERE thread_id = ${undatedReview.id}
+    `;
+      yield* sql`
       UPDATE orchestration_v2_projection_subagents SET payload_json = '{}'
       WHERE thread_id = ${shapelessVeto.id} AND subagent_id LIKE '%:review:30'
     `;
@@ -2726,6 +2789,14 @@ it.effect(
         (yield* Effect.flip(store.hasChangeInFlight(undatedLink.id)))._tag,
         "ProjectionStoreSetupError",
       );
+      assert.equal(
+        (yield* Effect.flip(store.hasChangeInFlight(brokenMergeReviewed.id)))._tag,
+        "ProjectionStoreSetupError",
+      );
+      assert.equal(
+        (yield* Effect.flip(store.hasChangeInFlight(undatedReview.id)))._tag,
+        "ProjectionStoreSetupError",
+      );
 
       assert.deepEqual(yield* store.getThreadsAwaitingLanding, [
         ThreadId.make("ready:review-30h"),
@@ -2754,6 +2825,7 @@ it.effect(
         ThreadId.make("ready:pr-recovered-stale-copy"),
         ThreadId.make("ready:pr-beside-malformed-merged-copy"),
         ThreadId.make("ready:pr-beside-invalid-merged-copy"),
+        ThreadId.make("ready:pr-beside-undated-merged-copy"),
         ThreadId.make("ready:pr-beside-archived-failing-copy"),
         ThreadId.make("ready:pr-beside-dismissed-failing-copy"),
         ThreadId.make("ready:pr-beside-settled-failing-copy"),
@@ -2778,10 +2850,26 @@ it.effect(
         "not-ready:landing-parent",
         "not-ready:review-chat",
         "settled:reviewed",
+        "not-ready:pr-merged-beside-broken-link",
       ];
       assert.deepEqual(
         yield* Effect.forEach(underWay, (id) => store.hasChangeInFlight(ThreadId.make(id))),
-        [true, true, true, true, true, true, false, false, false, false, false, false, false],
+        [
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false,
+        ],
       );
     }).pipe(Effect.provide(layerTest)),
 );
