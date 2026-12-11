@@ -6445,10 +6445,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       // Archiving a parent stops and archives its side chats alongside it.
       if (options?.cascadeSideChat !== true) {
         const { runs } = yield* loadProjectionForCommand(command, ["runs"], { turnItemTypes: [] });
-        const latestRun = runs.at(-1);
+        const observed =
+          command.expectedLatestRunId === undefined
+            ? null
+            : yield* projectionStore
+                .getThreadShell(command.threadId)
+                .pipe(mapDispatchError(command));
         if (
           command.expectedLatestRunId !== undefined &&
-          ((latestRun?.id ?? null) !== command.expectedLatestRunId ||
+          ((observed?.latestRunId ?? observed?.activeRunId ?? null) !==
+            command.expectedLatestRunId ||
             runs.some((run) => !isOrchestrationV2TerminalRunStatus(run.status)))
         ) {
           return yield* new OrchestratorDispatchError({

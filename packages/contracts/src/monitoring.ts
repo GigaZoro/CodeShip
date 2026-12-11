@@ -658,6 +658,7 @@ export type IncidentFixRequest = typeof IncidentFixRequest.Type;
 
 export const IncidentOccurrence = Schema.Struct({
   incidentFix: IncidentFixRequest,
+  ownerLabel: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(200))),
   projectId: ProjectId.check(Schema.isMaxLength(200)),
   threadId: ThreadId.check(Schema.isMaxLength(200)),
   code: MonitoringFindingCode,

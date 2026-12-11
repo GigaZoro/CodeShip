@@ -4579,3 +4579,81 @@ it.effect("rejects stale retirement and refuses to reopen a retired incident wor
     assert.isNotNull((yield* orchestrator.getThreadProjection(threadId)).thread.archivedAt);
   }).pipe(Effect.provide(layerTest)),
 );
+
+it.effect.each(["steered", "compaction"] as const)(
+  "retires a worker using the presented run after %s",
+  (scenario) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = ThreadId.make(
+        scenario === "steered" ? "incident-fix:320:1" : "incident-fix:321:1",
+      );
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make(`${threadId}:create`),
+        threadId,
+        projectId: ProjectId.make("project:incident-retire"),
+        title: "Incident worker",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      const send = (id: string, text: string, background: boolean) =>
+        orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`${threadId}:${id}`),
+          messageId: MessageId.make(`${threadId}:${id}`),
+          threadId,
+          text,
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          ...(background
+            ? { createdBy: "agent", creationSource: "server" }
+            : { createdBy: "user", creationSource: "web" }),
+        });
+      yield* send("worker", "Fix it", false);
+      yield* send(
+        "follow-up",
+        scenario === "compaction" ? "/compact" : "Steer the work",
+        scenario === "compaction",
+      );
+      const { runs } = yield* projections.getThreadRecords(threadId, ["runs"]);
+      assert.lengthOf(runs, 2);
+      const now = yield* DateTime.now;
+      yield* eventSink.write({
+        events: runs.map((run, index) => ({
+          type: "run.updated" as const,
+          id: EventId.make(`${threadId}:terminal:${index}`),
+          threadId,
+          runId: run.id,
+          occurredAt: now,
+          payload: {
+            ...run,
+            status:
+              index === 1 && scenario === "steered"
+                ? ("cancelled" as const)
+                : ("completed" as const),
+            startedAt: index === 1 && scenario === "steered" ? null : now,
+            completedAt: now,
+          },
+        })),
+      });
+      const shell = yield* orchestrator.getThreadShell(threadId);
+      assert.equal(shell?.latestRunId, runs[0]!.id);
+      yield* orchestrator.dispatch({
+        type: "thread.archive",
+        commandId: CommandId.make(`${threadId}:retire`),
+        threadId,
+        retireIncidentFix: true,
+        onlyIfNoQueuedMessage: true,
+        expectedLatestRunId: shell!.latestRunId,
+      });
+      assert.isNotNull((yield* orchestrator.getThreadProjection(threadId)).thread.archivedAt);
+    }).pipe(Effect.provide(layerTest)),
+);

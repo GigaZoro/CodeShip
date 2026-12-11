@@ -335,7 +335,7 @@ const IncidentOccurrenceTool = Tool.make("t3_incident_record_occurrence", {
 const IncidentFixOutcomeTool = Tool.make("t3_incident_fix_outcome", {
   ...shared,
   description:
-    "Report the verified outcome for an incident worker after its work ends. Fixed means the fix landed.",
+    "The worker or its launching chat reports the outcome after all turns end. Report fixed only after the fix lands on origin’s default branch.",
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
     ...IncidentFixOutcome.fields,

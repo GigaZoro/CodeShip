@@ -497,13 +497,16 @@ const make = Effect.gen(function* () {
         firstMessageId,
         projectId,
         title: `Fix weak point: ${WEAK_POINT_TEXT[input.code].title}`,
-        text: monitoringFixChatMessage(
-          input.code,
-          hits,
-          projectTitles,
-          input.previousFixThreadId,
-          evidence.linkedIncidents ?? [],
-        ),
+        text: [
+          monitoringFixChatMessage(
+            input.code,
+            hits,
+            projectTitles,
+            input.previousFixThreadId,
+            evidence.linkedIncidents ?? [],
+          ),
+          ...(claim === undefined ? [] : [IncidentFixes.incidentOutcomeInstructions]),
+        ].join("\n\n"),
         creationSource: input.creationSource ?? "web",
         workspace: "project-default",
       }).pipe(
@@ -546,18 +549,20 @@ const make = Effect.gen(function* () {
       const plain = yield* threads
         .getThreadShell(plainId)
         .pipe(Effect.mapError(() => failure("launch-failed", "Could not read the chat.")));
-      if (plain !== null && plain.deletedAt === null) {
+      const retryPlain = plain !== null && plain.deletedAt === null;
+      if (retryPlain && plain.latestUserMessageAt !== null) {
         return yield* startWeakPoint(input, undefined, {});
       }
 
+      const requestedIncident = retryPlain ? undefined : input.incidentFix;
       const view =
-        "view" in input && input.incidentFix === undefined ? yield* loadView(input) : undefined;
+        "view" in input && requestedIncident === undefined ? yield* loadView(input) : undefined;
       const threadIds =
         "threadIds" in input
           ? [...new Set(input.threadIds)]
           : (view?.examples.map(({ threadId }) => threadId) ?? []);
       const links =
-        input.incidentFix === undefined
+        requestedIncident === undefined
           ? yield* incidents
               .fromEvidence(threadIds, input.code)
               .pipe(Effect.mapError((error) => failure("launch-failed", error.message)))
@@ -567,7 +572,12 @@ const make = Effect.gen(function* () {
         (a, b) => a - b,
       );
       let selection;
-      if ("threadIds" in input && excluded.size > 0 && excluded.size === threadIds.length) {
+      if (
+        !retryPlain &&
+        "threadIds" in input &&
+        excluded.size > 0 &&
+        excluded.size === threadIds.length
+      ) {
         selection = links[0];
         if (linkedIncidents.length > 1) {
           return yield* failure(
@@ -576,7 +586,7 @@ const make = Effect.gen(function* () {
           );
         }
       }
-      const incidentFix = input.incidentFix ?? selection?.incidentFix;
+      const incidentFix = requestedIncident ?? selection?.incidentFix;
       if (incidentFix === undefined) {
         return yield* startWeakPoint(input, undefined, {
           ...(view === undefined ? {} : { view }),

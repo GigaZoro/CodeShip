@@ -4064,7 +4064,7 @@ export const OrchestrationV2Command = Schema.Union([
     type: Schema.Literal("thread.archive"),
     commandId: CommandId,
     threadId: ThreadId,
-    /** Retire an observed worker only while its latest run is unchanged and terminal. */
+    /** Retire only if the shell still shows this run and all raw runs are terminal. */
     expectedLatestRunId: Schema.optional(Schema.NullOr(RunId)),
     retireIncidentFix: Schema.optional(Schema.Literal(true)),
     /** Refuse while a message someone sent waits in the queue, as settle does, instead of cancelling it. */

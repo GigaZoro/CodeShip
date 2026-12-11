@@ -17,11 +17,15 @@ import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.t
 import * as Sqlite from "../persistence/Sqlite.ts";
 import * as Project from "../project/ProjectService.ts";
 import * as Git from "../vcs/GitVcsDriver.ts";
+import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as IncidentFixes from "./IncidentFixes.ts";
+import { OrchestratorDispatchError } from "../orchestration-v2/Orchestrator.ts";
+import * as SqlClient from "effect/sql/SqlClient";
 
 const projectId = ProjectId.make("codeship");
 const environmentId = EnvironmentId.make("owning-machine");
 const runId = RunId.make("opening-run");
+const launcher = ThreadId.make("launcher");
 const createdAt = "2026-12-11T00:00:00.000Z";
 const request: IncidentFixRequest = {
   incidentId: 9688,
@@ -31,9 +35,11 @@ const request: IncidentFixRequest = {
 };
 
 const harness = () => {
-  let main = "first-sha";
+  let main = "1".repeat(40);
+  let descendsFromStart = true;
   const workers = new Map<ThreadId, OrchestrationV2RunStatus>();
   const archived = new Set<ThreadId>();
+  const refused = new Set<ThreadId>();
   const deleted = new Set<ThreadId>();
   let branch: string | null = "trunk";
   const settled = new Set<ThreadId>();
@@ -53,6 +59,7 @@ const harness = () => {
                   workers.has(threadId)
                     ? ({
                         id: threadId,
+                        launchedFrom: { threadId: launcher },
                         activeRunId: null,
                         latestRunId: runId,
                         archivedAt: archived.has(threadId) ? stamp : null,
@@ -63,10 +70,18 @@ const harness = () => {
                     : null,
                 ),
               dispatch: (command) =>
-                Effect.sync(() => {
-                  if (command.type === "thread.archive") archived.add(command.threadId);
-                  return { sequence: 1 } as never;
-                }),
+                command.type === "thread.archive" && refused.has(command.threadId)
+                  ? Effect.fail(
+                      new OrchestratorDispatchError({
+                        commandId: command.commandId,
+                        commandType: command.type,
+                        cause: "Unfinished work",
+                      }),
+                    )
+                  : Effect.sync(() => {
+                      if (command.type === "thread.archive") archived.add(command.threadId);
+                      return { sequence: 1 } as never;
+                    }),
               getThreadRecords: (threadId) =>
                 Effect.sync(
                   () =>
@@ -88,6 +103,16 @@ const harness = () => {
                   deletedAt: null,
                 }),
             }),
+            Layer.mock(VcsProcess.VcsProcess)({
+              run: () =>
+                Effect.sync(
+                  () =>
+                    ({
+                      exitCode: descendsFromStart ? 0 : 1,
+                      stdout: "",
+                    }) as VcsProcess.VcsProcessOutput,
+                ),
+            }),
             Layer.mock(Git.GitVcsDriver)({
               resolveDefaultBranchName: () => Effect.sync(() => branch),
               resolveCommit: () => Effect.sync(() => ({ commitSha: main })),
@@ -107,14 +132,18 @@ const harness = () => {
     start,
     workers,
     archived,
+    refused,
     deleted,
     clearDefaultBranch: () => {
       branch = null;
     },
     settled,
     limited,
+    rejectAncestry: () => {
+      descendsFromStart = false;
+    },
     advanceMain: () => {
-      main = "next-sha";
+      main = "2".repeat(40);
     },
   };
 };
@@ -259,19 +288,101 @@ it.layer(Sqlite.layerMemory)("IncidentFixes", (it) => {
     }),
   );
 
+  it.effect("rejects reports from a running worker before archive dispatch", () =>
+    Effect.gen(function* () {
+      const { rebuild, start, advanceMain, refused } = harness();
+      const input = { ...request, incidentId: 9714, reproduced: true };
+      const claims = yield* rebuild;
+      const worker = yield* claims.withClaim(input, projectId, start);
+      advanceMain();
+      refused.add(worker);
+      const error = yield* claims
+        .reportOutcome({ incidentId: input.incidentId, threadId: worker, outcome: "fixed" }, worker)
+        .pipe(Effect.flip);
+      expect(error.reason).toBe("unfinished-worker");
+    }),
+  );
+
+  it.effect("clears the pending outcome when guarded retirement refuses", () =>
+    Effect.gen(function* () {
+      const { rebuild, start, workers, advanceMain, refused } = harness();
+      const input = { ...request, incidentId: 9715, reproduced: true };
+      const claims = yield* rebuild;
+      const worker = yield* claims.withClaim(input, projectId, start);
+      workers.set(worker, "completed");
+      advanceMain();
+      refused.add(worker);
+      expect(
+        (yield* claims
+          .reportOutcome(
+            { incidentId: input.incidentId, threadId: worker, outcome: "fixed" },
+            worker,
+          )
+          .pipe(Effect.flip)).reason,
+      ).toBe("retire-failed");
+      const sql = yield* SqlClient.SqlClient;
+      expect(
+        yield* sql`SELECT retire_outcome FROM incident_fix_attempts WHERE incident_id = ${input.incidentId}`,
+      ).toEqual([{ retire_outcome: null }]);
+    }),
+  );
+
+  it.effect("requires a worker or launcher and branch progress to report a fix", () =>
+    Effect.gen(function* () {
+      const { rebuild, start, workers, advanceMain } = harness();
+      const input = { ...request, incidentId: 9716, reproduced: true };
+      const claims = yield* rebuild;
+      const worker = yield* claims.withClaim(input, projectId, start);
+      workers.set(worker, "completed");
+      const report = { incidentId: input.incidentId, threadId: worker, outcome: "fixed" as const };
+      expect(
+        (yield* claims.reportOutcome(report, ThreadId.make("unrelated")).pipe(Effect.flip)).reason,
+      ).toBe("outcome-access");
+      expect((yield* claims.reportOutcome(report, worker).pipe(Effect.flip)).reason).toBe(
+        "main-unchanged",
+      );
+      advanceMain();
+      yield* claims.reportOutcome(report, launcher);
+    }),
+  );
+
+  it.effect("refuses a fixed report after a branch rewrite that drops the starting commit", () =>
+    Effect.gen(function* () {
+      const { rebuild, start, workers, advanceMain, rejectAncestry } = harness();
+      const input = { ...request, incidentId: 9717, reproduced: true };
+      const claims = yield* rebuild;
+      const worker = yield* claims.withClaim(input, projectId, start);
+      workers.set(worker, "completed");
+      advanceMain();
+      rejectAncestry();
+      expect(
+        (yield* claims
+          .reportOutcome(
+            { incidentId: input.incidentId, threadId: worker, outcome: "fixed" },
+            launcher,
+          )
+          .pipe(Effect.flip)).reason,
+      ).toBe("main-unchanged");
+    }),
+  );
+
   it.effect("honors a reported fix until evidence recurs", () =>
     Effect.gen(function* () {
       yield* TestClock.setTime(Date.parse(createdAt));
-      const { rebuild, start, workers, archived } = harness();
+      const { rebuild, start, workers, archived, advanceMain } = harness();
       const input = { ...request, incidentId: 9694, reproduced: true };
       const claims = yield* rebuild;
       const first = yield* claims.withClaim(input, projectId, start);
       workers.set(first, "completed");
-      yield* claims.reportOutcome({
-        incidentId: input.incidentId,
-        threadId: first,
-        outcome: "fixed",
-      });
+      advanceMain();
+      yield* claims.reportOutcome(
+        {
+          incidentId: input.incidentId,
+          threadId: first,
+          outcome: "fixed",
+        },
+        first,
+      );
       expect(archived.has(first)).toBe(true);
       expect((yield* claims.withClaim(input, projectId, start).pipe(Effect.flip)).reason).toBe(
         "resolved",
