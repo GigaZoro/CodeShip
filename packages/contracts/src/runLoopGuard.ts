@@ -83,7 +83,7 @@ export const RunLoopRoleLimits = Schema.Struct({
 export type RunLoopRoleLimits = typeof RunLoopRoleLimits.Type;
 
 /**
- * Per-role turn/tool-call caps and consecutive identical-error thrash breaker for provider runs.
+ * Per-role turn/tool-call caps and a breaker for repeated tool failures between successful calls or completed root turns.
  * Automated roles use strict ceilings by default; interactive sessions keep high ceilings.
  */
 export const RunLoopGuardSettings = Schema.Struct({

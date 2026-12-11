@@ -1,3 +1,5 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- The synchronous guard hashes provider inputs before logging decisions.
+import * as NodeCrypto from "node:crypto";
 import type {
   ProviderThreadId,
   ProviderTurnId,
@@ -17,6 +19,7 @@ import {
   type RunLoopRoleLimit,
 } from "@t3tools/contracts/runLoopGuard";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import { stableStringify } from "@t3tools/shared/relaySigning";
 import { commandIndicatesFailure, compactDynamicToolOutput } from "@t3tools/shared/toolOutput";
 import * as Predicate from "effect/Predicate";
 
@@ -42,10 +45,7 @@ export interface RunLoopGuardState {
   readonly completedRootTurnIds: Set<ProviderTurnId>;
   readonly seenToolCallIds: Set<TurnItemId>;
   readonly settledToolCallIds: Set<TurnItemId>;
-  lastErrorSignature: string | null;
-  /** Model step of the error that last advanced the streak; its parallel siblings are not retries. */
-  lastCountedErrorStepId: string | null;
-  consecutiveErrorCount: number;
+  readonly failuresBySignature: Map<string, { count: number; stepIds: Set<string> }>;
   abortedDecision: RunLoopAbortDecision | null;
 }
 
@@ -60,6 +60,7 @@ const COUNTED_TOOL_CALL_TYPES: ReadonlySet<OrchestrationV2TurnItem["type"]> = ne
 
 const MAX_OUTPUT_SCAN_CHARS = 32_768;
 const MAX_SIGNATURE_DETAIL_CHARS = 200;
+const MAX_TRACKED_ERROR_SIGNATURES = 64;
 const ANSI_ESCAPE_RE = new RegExp(`${String.fromCharCode(0x1b)}\\[[0-9;]*[A-Za-z]`, "g");
 const ISO_TIMESTAMP_RE =
   /\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b/gi;
@@ -134,17 +135,9 @@ export function makeRunLoopGuardState(input: {
     completedRootTurnIds: new Set(),
     seenToolCallIds: new Set(),
     settledToolCallIds: new Set(),
-    lastErrorSignature: null,
-    lastCountedErrorStepId: null,
-    consecutiveErrorCount: 0,
+    failuresBySignature: new Map(),
     abortedDecision: null,
   };
-}
-
-function resetErrorStreak(state: RunLoopGuardState): void {
-  state.lastErrorSignature = null;
-  state.lastCountedErrorStepId = null;
-  state.consecutiveErrorCount = 0;
 }
 
 function nonEmptyTrimmed(value: string | null | undefined): string | undefined {
@@ -177,9 +170,34 @@ function normalizeToolErrorDetail(raw: string): string {
   return `${normalized.slice(0, MAX_SIGNATURE_DETAIL_CHARS - 3)}...`;
 }
 
-function formatErrorSignature(prefix: string, detail: string): string {
+function digestErrorInput(input: unknown): string | undefined {
+  if (input == null) return undefined;
+  try {
+    return NodeCrypto.createHash("sha256").update(stableStringify(input)).digest("hex");
+  } catch {
+    return undefined;
+  }
+}
+
+function formatErrorSignature(
+  prefix: string,
+  input: unknown,
+  detail: string,
+  title: string | null,
+): string {
+  const digest = digestErrorInput(input);
+  let identity = "input=unreported";
+  if (digest !== undefined) {
+    identity = `input=${digest}`;
+  } else {
+    const fallbackTitle = normalizeToolErrorDetail(title ?? "");
+    if (fallbackTitle) {
+      identity = `title=${NodeCrypto.createHash("sha256").update(fallbackTitle).digest("hex")}`;
+    }
+  }
+  const signature = `${prefix} [${identity}]`;
   const normalizedDetail = normalizeToolErrorDetail(detail);
-  return normalizedDetail.length === 0 ? prefix : `${prefix}: ${normalizedDetail}`;
+  return normalizedDetail.length === 0 ? signature : `${signature}: ${normalizedDetail}`;
 }
 
 function collectDynamicToolErrorText(
@@ -239,12 +257,13 @@ export function extractToolItemErrorSignature(item: OrchestrationV2TurnItem): st
         item.exitCode !== undefined && item.exitCode !== 0
           ? `command_execution(exit=${item.exitCode})`
           : "command_execution";
-      const detail =
-        nonEmptyTrimmed(outputHead) ??
-        nonEmptyTrimmed(item.title) ??
-        nonEmptyTrimmed(item.input) ??
-        "command failed";
-      return formatErrorSignature(prefix, detail);
+      const detail = nonEmptyTrimmed(outputHead) ?? nonEmptyTrimmed(item.title) ?? "command failed";
+      return formatErrorSignature(
+        prefix,
+        item.input.trim() ? item.input : undefined,
+        detail,
+        item.title,
+      );
     }
     case "dynamic_tool": {
       const compact = item.output === undefined ? undefined : compactDynamicToolOutput(item.output);
@@ -253,42 +272,63 @@ export function extractToolItemErrorSignature(item: OrchestrationV2TurnItem): st
       const failed = item.status === "failed" || compact?.isError === true || scanState.hasErrorTag;
       if (!failed) return undefined;
       const toolLabel = nonEmptyTrimmed(item.toolName) ?? "unknown";
-      const detail = extractedText ?? nonEmptyTrimmed(item.title) ?? "tool failed";
-      return formatErrorSignature(`dynamic_tool(${toolLabel.toLowerCase()})`, detail);
+      return formatErrorSignature(
+        `dynamic_tool(${toolLabel})`,
+        item.input,
+        extractedText ?? "tool failed",
+        item.title,
+      );
     }
     case "file_change": {
       if (item.status !== "failed") return undefined;
-      return formatErrorSignature("file_change", nonEmptyTrimmed(item.title) ?? item.fileName);
+      return formatErrorSignature(
+        "file_change",
+        [
+          item.fileName,
+          item.changes?.map(({ operation, path, oldPath }) => [operation, path, oldPath]),
+          item.diffStr,
+          item.oldStr,
+          item.newStr,
+        ],
+        "file change failed",
+        item.title,
+      );
     }
     case "file_search": {
       if (item.status !== "failed") return undefined;
       const preview = item.results
         ?.map((result) => nonEmptyTrimmed(result.preview))
         .find((value): value is string => value !== undefined);
+      const pattern = nonEmptyTrimmed(item.pattern);
       return formatErrorSignature(
         "file_search",
-        preview ??
-          nonEmptyTrimmed(item.title) ??
-          nonEmptyTrimmed(item.pattern) ??
-          "file search failed",
+        pattern === undefined ? undefined : [pattern, nonEmptyTrimmed(item.title)],
+        preview ?? "file search failed",
+        item.title,
       );
     }
     case "web_search": {
       if (item.status !== "failed") return undefined;
-      const patterns = nonEmptyTrimmed(item.patterns?.join(" "));
+      const patterns = item.patterns?.map((pattern) => pattern.trim()).filter(Boolean);
       return formatErrorSignature(
         "web_search",
-        nonEmptyTrimmed(item.title) ?? patterns ?? "web search failed",
+        patterns?.length ? patterns : undefined,
+        "web search failed",
+        item.title,
       );
     }
     case "subagent": {
       if (item.status !== "failed") return undefined;
       return formatErrorSignature(
         "subagent",
+        nonEmptyTrimmed(item.prompt) === undefined
+          ? undefined
+          : [item.driver, item.providerInstanceId, item.prompt],
         nonEmptyTrimmed(item.result) ??
           nonEmptyTrimmed(item.progress) ??
           nonEmptyTrimmed(item.title) ??
           "subagent failed",
+        item.title,
       );
     }
     default:
@@ -345,7 +385,7 @@ export function stepRunLoopGuard(
       !state.completedRootTurnIds.has(event.providerTurn.id)
     ) {
       state.completedRootTurnIds.add(event.providerTurn.id);
-      resetErrorStreak(state);
+      state.failuresBySignature.clear();
     }
     return null;
   }
@@ -384,39 +424,40 @@ export function stepRunLoopGuard(
   state.settledToolCallIds.add(item.id);
 
   const errorSignature = extractToolItemErrorSignature(item);
-  if (errorSignature !== undefined) {
-    if (state.lastErrorSignature === errorSignature) {
-      // Calls written in one model step ran before the model saw any of their results, so a
-      // sibling's identical failure is the same attempt, not a retry. Timestamps cannot tell
-      // this: Claude starts tool calls while the message streams, and adapters mix clocks.
-      if (
-        item.providerStepId !== undefined &&
-        item.providerStepId === state.lastCountedErrorStepId
-      ) {
-        return null;
-      }
-      state.consecutiveErrorCount += 1;
-    } else {
-      state.lastErrorSignature = errorSignature;
-      state.consecutiveErrorCount = 1;
-    }
-    state.lastCountedErrorStepId = item.providerStepId ?? null;
-    if (
-      state.settings.thrashBreakerEnabled &&
-      state.consecutiveErrorCount >= state.settings.identicalErrorThreshold
-    ) {
-      return recordAbort(state, {
-        code: "thrash_circuit_breaker",
-        role: state.role,
-        observedCount: state.consecutiveErrorCount,
-        limit: state.settings.identicalErrorThreshold,
-        errorSignature,
-        reason: `Run aborted by thrash circuit breaker (${state.role} hit ${state.consecutiveErrorCount} consecutive identical tool errors: ${errorSignature}).`,
-      });
-    }
+  const failures = state.failuresBySignature;
+  if (errorSignature === undefined) {
+    failures.clear();
     return null;
   }
+  if (!state.settings.thrashBreakerEnabled) return null;
 
-  resetErrorStreak(state);
-  return null;
+  const entry = failures.get(errorSignature) ?? { count: 0, stepIds: new Set<string>() };
+  // Parallel siblings are one attempt even when their replies arrive after a later step.
+  if (item.providerStepId !== undefined) {
+    if (entry.stepIds.has(item.providerStepId)) return null;
+    entry.stepIds.add(item.providerStepId);
+  }
+  entry.count += 1;
+  failures.delete(errorSignature);
+  failures.set(errorSignature, entry);
+  if (failures.size > MAX_TRACKED_ERROR_SIGNATURES) {
+    const oldest = failures.keys().next();
+    if (!oldest.done) failures.delete(oldest.value);
+  }
+
+  if (entry.count < state.settings.identicalErrorThreshold) {
+    return null;
+  }
+  const summary = errorSignature.replace(
+    /\[(input|title)=([0-9a-f]{12})[0-9a-f]{52}\]/u,
+    "[$1=$2]",
+  );
+  return recordAbort(state, {
+    code: "thrash_circuit_breaker",
+    role: state.role,
+    observedCount: entry.count,
+    limit: state.settings.identicalErrorThreshold,
+    errorSignature,
+    reason: `Run aborted by thrash circuit breaker (${state.role} hit ${entry.count} matching tool failures without progress: ${summary}).`,
+  });
 }

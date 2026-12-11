@@ -11,7 +11,7 @@ import {
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2TurnItem } from "@t3tools/contracts/orchestrationV2";
-import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { DEFAULT_RUN_LOOP_GUARD_SETTINGS } from "@t3tools/contracts/runLoopGuard";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as DateTime from "effect/DateTime";
@@ -31,6 +31,33 @@ const rootNodeId = NodeId.make("node:guard");
 const rootProviderThreadId = ProviderThreadId.make("provider-thread:guard");
 const rootProviderTurnId = ProviderTurnId.make("provider-turn:guard:1");
 const now = DateTime.makeUnsafe(0);
+
+const failedCall = {
+  threadId,
+  runId,
+  nodeId: rootNodeId,
+  providerThreadId: rootProviderThreadId,
+  providerTurnId: rootProviderTurnId,
+  nativeItemRef: null,
+  parentItemId: null,
+  status: "failed",
+  title: "Tool failed",
+  startedAt: now,
+  completedAt: now,
+  updatedAt: now,
+} as const;
+
+type ToolFailureItem<Item = OrchestrationV2TurnItem> = Item extends {
+  type:
+    | "web_search"
+    | "file_search"
+    | "dynamic_tool"
+    | "command_execution"
+    | "file_change"
+    | "subagent";
+}
+  ? Omit<Item, keyof typeof failedCall | "id" | "ordinal"> & { title?: string | null }
+  : never;
 
 function makeCommandItem(input: {
   readonly id: string;
@@ -305,7 +332,8 @@ describe("RunLoopGuard", () => {
     assert.equal(tripped.observedCount, 3);
     assert.equal(tripped.limit, 3);
     assert.include(tripped.reason, "thrash circuit breaker");
-    assert.include(tripped.reason, tripped.errorSignature ?? "");
+    assert.match(tripped.reason, /\[input=[0-9a-f]{12}\]/u);
+    assert.match(tripped.errorSignature ?? "", /\[input=[0-9a-f]{64}\]/u);
   });
 
   it("counts parallel calls from one model step as a single attempt", () => {
@@ -331,7 +359,10 @@ describe("RunLoopGuard", () => {
     for (const id of ["p:1", "p:2", "p:3", "p:4"]) {
       assert.isNull(step("msg:1", id));
     }
-    assert.equal(state.consecutiveErrorCount, 1);
+    assert.deepEqual(
+      [...state.failuresBySignature.values()].map(({ count }) => count),
+      [1],
+    );
 
     assert.isNull(step("msg:2", "r:1"));
     const tripped = step("msg:3", "r:2");
@@ -360,10 +391,244 @@ describe("RunLoopGuard", () => {
     assert.equal(step("c:3")?.code, "thrash_circuit_breaker");
   });
 
-  it("resets consecutive error counter on distinct error, successful tool, or completed root turn", () => {
+  const toolFailures: ReadonlyArray<{
+    kind: string;
+    item: (input: string) => ToolFailureItem;
+  }> = [
+    {
+      kind: "web search",
+      item: (input: string) => ({
+        type: "web_search",
+        title: "Searched files",
+        patterns: [`https://example.test/${input}`],
+      }),
+    },
+    {
+      kind: "file search without a preview",
+      item: (input: string) => ({
+        type: "file_search",
+        title: "Searched files",
+        pattern: input,
+      }),
+    },
+    {
+      kind: "file search with a preview",
+      item: (input: string) => ({
+        type: "file_search",
+        title: "Searched files",
+        pattern: input,
+        results: [{ fileName: ".", preview: "Search service unavailable" }],
+      }),
+    },
+    {
+      kind: "Codex dynamic tool",
+      item: (input: string) => ({
+        type: "dynamic_tool",
+        toolName: "t3-code.link_issue",
+        input: { issue: Number(input) },
+        output: {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: "Issue operation detail failed: Azure DevOps could not find the requested work item.",
+            },
+          ],
+        },
+      }),
+    },
+    {
+      kind: "MCP tool",
+      item: (input: string) => ({
+        type: "dynamic_tool",
+        toolName: "workspace.read_file",
+        input: { path: `/tmp/${input}/document.txt` },
+        output: { isError: true, content: [{ type: "text", text: "Permission denied" }] },
+      }),
+    },
+    {
+      kind: "command execution",
+      item: (input: string) => ({
+        type: "command_execution",
+        input: `cat /tmp/${input}/document.txt`,
+        exitCode: 1,
+        output: "Permission denied",
+      }),
+    },
+    {
+      kind: "file change",
+      item: (input: string) => ({
+        type: "file_change",
+        fileName: "document.txt",
+        newStr: input,
+      }),
+    },
+    {
+      kind: "subagent",
+      item: (input: string) => ({
+        type: "subagent",
+        subagentId: NodeId.make("subagent:guard"),
+        origin: "provider_native",
+        driver,
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        childThreadId: null,
+        prompt: `Review work item ${input}`,
+        result: "Permission denied",
+      }),
+    },
+  ];
+
+  function runFailedCalls(items: readonly ToolFailureItem[], stepIds?: readonly string[]) {
+    const state = makeRunLoopGuardState({ role: "delegated" });
+    const decisions = items.map((item, index) =>
+      stepRunLoopGuard(state, {
+        event: {
+          type: "turn_item.updated",
+          driver,
+          turnItem: {
+            ...failedCall,
+            id: TurnItemId.make(`failure:${index}`),
+            ordinal: index + 1,
+            providerStepId: stepIds?.[index] ?? `step:${index}`,
+            ...item,
+          },
+        },
+        attemptId,
+        rootThreadId: threadId,
+        rootProviderThreadId,
+      }),
+    );
+    return { decisions, state };
+  }
+
+  describe.each(toolFailures)("$kind", ({ item }) => {
+    it("keeps three distinct inputs with the same error from tripping the breaker", () => {
+      const { decisions, state } = runFailedCalls(["11886", "11995", "10824"].map(item));
+      assert.deepEqual(decisions, [null, null, null]);
+      assert.equal(state.failuresBySignature.size, 3);
+    });
+
+    it("trips the breaker on the third failure with the same input and error", () => {
+      const { decisions } = runFailedCalls(["11886", "11886", "11886"].map(item));
+      assert.isNull(decisions[0]);
+      assert.isNull(decisions[1]);
+      assert.equal(decisions[2]?.code, "thrash_circuit_breaker");
+    });
+  });
+
+  it("recognizes equivalent nested MCP arguments with different key order", () => {
+    const common = {
+      type: "dynamic_tool" as const,
+      toolName: "workspace.search",
+      output: { error: "Permission denied" },
+    };
+    const first = {
+      ...common,
+      input: { query: { text: "src", filters: ["ts", "tsx"] }, limit: 5 },
+    };
+    const second = {
+      ...common,
+      input: { limit: 5, query: { filters: ["ts", "tsx"], text: "src" } },
+    };
+    assert.equal(
+      runFailedCalls([first, second, first]).decisions[2]?.code,
+      "thrash_circuit_breaker",
+    );
+  });
+
+  const missingInputFailures: readonly ToolFailureItem[] = [
+    { type: "command_execution", input: "" },
+    { type: "dynamic_tool", toolName: "workspace.search", input: null },
+    { type: "file_change", fileName: "File change" },
+    { type: "file_search" },
+    { type: "web_search", patterns: [], title: null },
+    {
+      type: "subagent",
+      subagentId: NodeId.make("subagent:guard"),
+      origin: "provider_native",
+      driver,
+      providerInstanceId: ProviderInstanceId.make("codex"),
+      childThreadId: null,
+      prompt: "",
+      result: "Permission denied",
+    },
+  ];
+
+  it.each(missingInputFailures)("counts failed $type calls without reported input", (item) => {
+    const { decisions } = runFailedCalls([item, item, item]);
+    assert.isNull(decisions[0]);
+    assert.isNull(decisions[1]);
+    assert.equal(decisions[2]?.code, "thrash_circuit_breaker");
+  });
+
+  it("counts failed calls even when the arguments cannot be serialized", () => {
+    const item = { type: "dynamic_tool" as const, toolName: "workspace.search", input: 1n };
+    assert.equal(runFailedCalls([item, item, item]).decisions[2]?.code, "thrash_circuit_breaker");
+  });
+
+  it("uses the normalized title to distinguish otherwise unreported call inputs", () => {
+    const { decisions } = runFailedCalls(
+      [
+        "Search latest news",
+        "Search flight times",
+        " SEARCH LATEST NEWS ",
+        "Search latest news",
+      ].map((title) => ({ type: "web_search", title })),
+    );
+    assert.deepEqual(decisions.slice(0, 3), [null, null, null]);
+    assert.match(decisions[3]?.reason ?? "", /\[title=[0-9a-f]{12}\]/u);
+  });
+
+  const issueFailure = (id: number) => ({
+    type: "dynamic_tool" as const,
+    toolName: "t3-code.link_issue",
+    input: { issue: id },
+    output: { error: "Work item could not be found" },
+  });
+
+  it("counts alternating retries separately up to the threshold for either input", () => {
+    const { decisions } = runFailedCalls([1, 2, 1, 2, 1].map(issueFailure));
+    assert.deepEqual(decisions.slice(0, 4), [null, null, null, null]);
+    assert.equal(decisions[4]?.code, "thrash_circuit_breaker");
+  });
+
+  it("counts each retried parallel batch once per input even when replies interleave", () => {
+    const { decisions } = runFailedCalls([1, 2, 1, 1, 2, 1, 1].map(issueFailure), [
+      "step:1",
+      "step:1",
+      "step:2",
+      "step:1",
+      "step:2",
+      "step:2",
+      "step:3",
+    ]);
+    assert.deepEqual(decisions.slice(0, 6), [null, null, null, null, null, null]);
+    assert.equal(decisions[6]?.code, "thrash_circuit_breaker");
+  });
+
+  it("keeps the same file search pattern in different folders separate", () => {
+    const { decisions } = runFailedCalls(
+      ["src", "tests", "docs"].map((folder) => ({
+        type: "file_search",
+        title: `Searched *.ts in ${folder}`,
+        pattern: "*.ts",
+      })),
+    );
+    assert.deepEqual(decisions, [null, null, null]);
+  });
+
+  it("bounds tracked failures and retains recently retried inputs", () => {
+    const { decisions, state } = runFailedCalls(
+      [1, ...Array.from({ length: 63 }, (_, index) => index + 2), 1, 65, 1].map(issueFailure),
+    );
+    assert.equal(state.failuresBySignature.size, 64);
+    assert.isTrue(decisions.slice(0, -1).every((decision) => decision === null));
+    assert.equal(decisions.at(-1)?.code, "thrash_circuit_breaker");
+  });
+
+  it("clears all tracked errors on successful tools or completed root turns", () => {
     const state = makeRunLoopGuardState({ role: "scheduled" });
 
-    // Two identical MCP failures -> distinct error resets to 1 -> two more distinct -> no trip.
     for (const [id, message] of [
       ["d:1", "ECONNREFUSED 127.0.0.1:5432"],
       ["d:2", "ECONNREFUSED 127.0.0.1:5432"],
@@ -383,7 +648,10 @@ describe("RunLoopGuard", () => {
         }),
       );
     }
-    assert.equal(state.consecutiveErrorCount, 2);
+    assert.deepEqual(
+      [...state.failuresBySignature.values()].map(({ count }) => count),
+      [2, 2],
+    );
 
     // Intervening successful tool call resets counter to 0.
     assert.isNull(
@@ -394,7 +662,7 @@ describe("RunLoopGuard", () => {
         rootProviderThreadId,
       }),
     );
-    assert.equal(state.consecutiveErrorCount, 0);
+    assert.equal(state.failuresBySignature.size, 0);
 
     // Two more identical errors + completed root turn -> counter resets cleanly again.
     assert.isNull(
@@ -431,7 +699,7 @@ describe("RunLoopGuard", () => {
         rootProviderThreadId,
       }),
     );
-    assert.equal(state.consecutiveErrorCount, 0);
+    assert.equal(state.failuresBySignature.size, 0);
     assert.isNull(
       stepRunLoopGuard(state, {
         event: makeCommandItem({
@@ -445,7 +713,10 @@ describe("RunLoopGuard", () => {
         rootProviderThreadId,
       }),
     );
-    assert.equal(state.consecutiveErrorCount, 1);
+    assert.deepEqual(
+      [...state.failuresBySignature.values()].map(({ count }) => count),
+      [1],
+    );
     assert.isNull(state.abortedDecision);
   });
 
@@ -659,7 +930,7 @@ describe("RunLoopGuard", () => {
       );
     }
     assert.strictEqual(state.seenToolCallIds.size, 0);
-    assert.strictEqual(state.consecutiveErrorCount, 0);
+    assert.strictEqual(state.failuresBySignature.size, 0);
   });
 
   it("distinguishes failed file_search items by error preview rather than generic title", () => {
@@ -702,7 +973,7 @@ describe("RunLoopGuard", () => {
         }),
       );
     }
-    assert.strictEqual(state.consecutiveErrorCount, 1);
+    assert.strictEqual(state.failuresBySignature.size, 3);
   });
 
   it("does not extract an error signature for clean rg/grep no-match exit 1", () => {
